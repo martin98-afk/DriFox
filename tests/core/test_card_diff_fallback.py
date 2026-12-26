@@ -23,6 +23,7 @@
 - AST 断言防回退（方案 A fallback 调用 / 方案 C 会话级兜底 / 引导文案）
 """
 
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -97,7 +98,9 @@ class TestShowDiffFromMessagesInRound:
         result = mw._show_diff_from_messages_in_round(win, session, round_index=0, call_ids=["call_1"])
         assert result is True, "round 内 tool 消息带 diff 时 fallback 必须生效"
         assert len(shown) == 1, "必须展示 diff viewer"
-        assert "new line" in shown[0], "diff 内容必须包含实际差异"
+        # Pygments 会给每个词包一层 span，按增行的可见文字校验。
+        content = re.sub(r"</?span\b[^>]*>", "", shown[0])
+        assert 'data-type="added"' in content and "new line" in content, "diff 内容必须包含实际差异"
 
     def test_round_diff_fallback_multi_call_ids(self, monkeypatch):
         """多 call_id 匹配：subagent 派发场景 round 内多个 tool 消息，任一 diff 均提取。"""

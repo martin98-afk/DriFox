@@ -2,7 +2,10 @@
 
 import hashlib
 from datetime import datetime
-from sqlite3 import Connection
+from sqlite3 import Connection, OperationalError, sqlite_version_info
+from threading import Event
+
+from loguru import logger
 
 import orjson
 
@@ -10,6 +13,7 @@ from app.core.store.serde import deserialize, serialize
 
 PREFIX = "df-log-v1:"
 DIGEST_SIZE = 32
+FTS_TABLE = "session_search_grams"
 
 
 def initialize_message_log(db) -> None:
@@ -38,13 +42,33 @@ def initialize_message_log(db) -> None:
             """CREATE INDEX IF NOT EXISTS idx_session_stream
                ON session_stream_parts(session_id, revision, id)"""
         )
+        conn.execute("DROP TRIGGER IF EXISTS clear_session_message_log")
+        # 当前连接的会话元数据变更计数。流式片段、统计和输入历史不影响列表。
+        epoch = 0
+
+        def mark_changed():
+            nonlocal epoch
+            epoch += 1
+
+        conn.create_function("mark_history_changed", 0, mark_changed)
+        conn.create_function("history_epoch", 0, lambda: epoch)
+        for operation in ("INSERT", "UPDATE", "DELETE"):
+            conn.execute(
+                f"""CREATE TEMP TRIGGER IF NOT EXISTS history_{operation} AFTER {operation} ON main.sessions
+                    BEGIN SELECT mark_history_changed(); END"""
+            )
+        fts_line = ""
+        if _initialize_search(conn):
+            fts_line = """
+                DELETE FROM session_search_keys WHERE session_id=OLD.session_id;
+                DELETE FROM session_search_pending WHERE session_id=OLD.session_id;
+            """
         conn.execute(
-            """CREATE TRIGGER IF NOT EXISTS clear_session_message_log AFTER DELETE ON sessions BEGIN
+            f"""CREATE TRIGGER clear_session_message_log AFTER DELETE ON sessions BEGIN
                 DELETE FROM session_stream_parts WHERE session_id=OLD.session_id;
                 DELETE FROM session_message_events WHERE session_id=OLD.session_id;
                 DELETE FROM session_message_objects WHERE session_id=OLD.session_id;
-                DELETE FROM session_msg_extras WHERE session_id=OLD.session_id;
-            END"""
+{fts_line}            END"""
         )
 
 
@@ -59,8 +83,13 @@ def revision(value) -> int:
     return 0
 
 
+def canonical_bytes(message: dict) -> bytes:
+    """与持久化摘要共用同一份规范化 JSON，区分布尔、整数和浮点数。"""
+    return orjson.dumps(message, option=orjson.OPT_SORT_KEYS)
+
+
 def digest(message: dict) -> bytes:
-    return hashlib.sha256(orjson.dumps(message, option=orjson.OPT_SORT_KEYS)).digest()
+    return hashlib.sha256(canonical_bytes(message)).digest()
 
 
 def stable_message_id(index: int, message_digest: bytes) -> str:
@@ -68,8 +97,75 @@ def stable_message_id(index: int, message_digest: bytes) -> str:
     return f"{index}:{message_digest.hex()}"
 
 
-def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
-    refs: list[bytes] = []
+def searchable_text(value) -> str:
+    """把消息 content（str / 多模态 list / dict）拍平成可搜索文本。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(searchable_text(part) for part in value)
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        return "\n".join(searchable_text(part) for part in value.values())
+    return ""
+
+
+def _initialize_search(conn: Connection) -> bool:
+    """索引仅保存三元组和对象编号，正文仍由消息对象表提供。老库分批回填。"""
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (FTS_TABLE,)).fetchone()
+    keys_exist = conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone()
+    options = ", content='', contentless_delete=1" if sqlite_version_info >= (3, 43) else ""
+    try:
+        conn.execute(
+            f"""CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE} USING fts5(
+                content, tokenize='trigram case_sensitive 1', detail=none{options}
+            )"""
+        )
+        conn.execute(f"SELECT rowid FROM {FTS_TABLE} LIMIT 0")
+    except OperationalError as exc:
+        logger.warning(f"SQLite 不支持当前全文索引，使用分页搜索: {exc}")
+        if exists:
+            # 不可用的派生索引可以在下次初始化时从正文重建。
+            conn.execute("DROP TRIGGER IF EXISTS remove_search_key")
+            conn.execute("DROP TABLE IF EXISTS session_search_keys")
+        return False
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS session_search_keys (
+            id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, digest BLOB NOT NULL,
+            UNIQUE(session_id, digest)
+        )"""
+    )
+    conn.execute("CREATE TABLE IF NOT EXISTS session_search_pending(session_id TEXT PRIMARY KEY) WITHOUT ROWID")
+    conn.execute(
+        f"""CREATE TRIGGER IF NOT EXISTS remove_search_key AFTER DELETE ON session_search_keys
+            BEGIN DELETE FROM {FTS_TABLE} WHERE rowid=OLD.id; END"""
+    )
+    if not exists or not keys_exist:
+        if exists:
+            conn.execute(f"DELETE FROM {FTS_TABLE}")
+        conn.execute("DELETE FROM session_search_keys")
+        conn.execute("INSERT OR IGNORE INTO session_search_pending SELECT session_id FROM sessions")
+        # 旧索引只覆盖部分正文，且重复存储原文。迁移事务只替换派生数据。
+        conn.execute("DROP TABLE IF EXISTS session_message_fts")
+    return True
+
+
+def _fts_put(conn: Connection, sid: str, key: bytes, msg: dict) -> int:
+    text = searchable_text(msg.get("content")).casefold()
+    if len(text) < 3:
+        return 0
+    inserted = conn.execute("INSERT OR IGNORE INTO session_search_keys(session_id,digest) VALUES(?,?)", (sid, key))
+    if inserted.rowcount:
+        conn.execute(
+            f"INSERT INTO {FTS_TABLE}(rowid,content) VALUES(?,?)",
+            (inserted.lastrowid, text.replace(chr(0), " ")),
+        )
+    return inserted.rowcount
+
+
+def packed_refs(conn: Connection, sid: str, head: int) -> bytearray:
+    """在连续内存中重放引用，分页时只把请求的区间拆成独立摘要。"""
+    refs = bytearray()
     count = 0
     for rev, pos, removed, data in conn.execute(
         """SELECT revision, position, removed, refs FROM session_message_events
@@ -77,12 +173,19 @@ def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
         (sid, head),
     ):
         count += 1
-        if rev != count or pos < 0 or removed < 0 or pos + removed > len(refs) or len(data) % DIGEST_SIZE:
+        start = pos * DIGEST_SIZE
+        end = start + removed * DIGEST_SIZE
+        if rev != count or pos < 0 or removed < 0 or end > len(refs) or len(data) % DIGEST_SIZE:
             raise ValueError("消息事件序号或区间损坏")
-        refs[pos : pos + removed] = [data[i : i + DIGEST_SIZE] for i in range(0, len(data), DIGEST_SIZE)]
+        refs[start:end] = data
     if count != head:
         raise ValueError("消息事件缺失")
     return refs
+
+
+def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
+    refs = bytes(packed_refs(conn, sid, head))
+    return [refs[i : i + DIGEST_SIZE] for i in range(0, len(refs), DIGEST_SIZE)]
 
 
 def prune_stream_parts(conn: Connection, sid: str, head: int) -> int:
@@ -104,16 +207,20 @@ def append_change(
     fields: tuple[str, ...],
 ) -> int:
     """按最长公共前后缀定位变化。中部删改、重复消息和撤销不重写后缀正文。"""
-    start = 0
     limit = min(len(previous), len(current))
-    while start < limit and previous[start] == current[start]:
-        start += 1
+    if len(previous) <= len(current) and current[:limit] == previous:
+        start = limit
+    else:
+        start = 0
+        while start < limit and previous[start] == current[start]:
+            start += 1
     suffix = 0
     while suffix < limit - start and previous[-1 - suffix] == current[-1 - suffix]:
         suffix += 1
     end = len(current) - suffix
     removed = len(previous) - start - suffix
     seen = set(previous) if start < len(previous) else set()
+    indexed = end > start and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone()
     for i in range(start, end):
         key = current[i]
         if key in seen:
@@ -122,11 +229,13 @@ def append_change(
         msg = messages[i]
         extra = {f: msg[f] for f in fields if msg.get(f)}
         body = {k: v for k, v in msg.items() if k not in extra} if extra else msg
-        conn.execute(
+        inserted = conn.execute(
             """INSERT INTO session_message_objects(session_id,digest,body,extra)
                VALUES(?,?,?,?) ON CONFLICT(session_id,digest) DO NOTHING""",
             (sid, key, serialize(body), serialize(extra) if extra else None),
         )
+        if indexed and inserted.rowcount:
+            _fts_put(conn, sid, key, msg)
     next_head = head + 1
     conn.execute(
         "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
@@ -209,6 +318,7 @@ def read_message_window(
     recent: int,
     *,
     full: bool = True,
+    packed: bytearray | None = None,
 ) -> dict:
     """Read a bounded message window from the append-only reference index.
 
@@ -217,27 +327,31 @@ def read_message_window(
     """
     if limit <= 0:
         raise ValueError("limit must be positive")
-    refs = replay(conn, sid, head)
-    end = len(refs) if before_index is None else min(len(refs), max(0, int(before_index)))
+    if packed is None:
+        packed = packed_refs(conn, sid, head)
+    count = len(packed) // DIGEST_SIZE
+    end = count if before_index is None else min(count, max(0, int(before_index)))
     start = max(0, end - limit)
-    selected = refs[start:end]
+    raw = bytes(packed[start * DIGEST_SIZE : end * DIGEST_SIZE])
+    selected = [raw[i : i + DIGEST_SIZE] for i in range(0, len(raw), DIGEST_SIZE)]
     messages = []
-    if selected:
-        placeholders = ",".join("?" * len(selected))
+    for offset in range(0, len(selected), 400):
+        batch = selected[offset : offset + 400]
+        placeholders = ",".join("?" * len(batch))
         rows = conn.execute(
             f"""SELECT digest,body,extra IS NOT NULL,extra FROM session_message_objects
                 WHERE session_id=? AND digest IN ({placeholders})""",
-            (sid, *selected),
+            (sid, *batch),
         )
         objects = {key: (body, has_extra, extra) for key, body, has_extra, extra in rows}
-        for index, key in enumerate(selected, start):
+        for index, key in enumerate(batch, start + offset):
             body, has_extra, extra = objects[key]
             message = deserialize(body)
             if has_extra:
-                if index < len(refs) - recent:
+                if index < count - recent:
                     message["_x_idx"] = index
                     message["_x_ref"] = key.hex()
-                if full or index >= len(refs) - recent:
+                if full or index >= count - recent:
                     message.update(deserialize(extra))
             message["message_index"] = index
             # Digest alone identifies shared immutable content, not a transcript
@@ -247,7 +361,7 @@ def read_message_window(
             messages.append(message)
 
     partial = None
-    if end == len(refs):
+    if end == count:
         chunks: dict[str, list[str]] = {}
         for field, piece, stamp, model, config in conn.execute(
             """SELECT field,piece,stamp,model,config FROM session_stream_parts
@@ -261,7 +375,7 @@ def read_message_window(
             chunks.setdefault(field, []).append(piece)
         if partial is not None:
             partial.update({field: "".join(pieces) for field, pieces in chunks.items()})
-            partial["message_index"] = len(refs)
+            partial["message_index"] = count
             messages.append(partial)
     return {
         "messages": messages,
@@ -269,5 +383,251 @@ def read_message_window(
         "end_index": end,
         "has_more_before": start > 0,
         "next_before_index": start if start > 0 else None,
-        "message_count": len(refs),
+        "message_count": count,
     }
+
+
+def compact_session(conn: Connection, sid: str, head: int, keep: int = 4) -> int:
+    """把会话日志压缩为最近 keep 个版本，并回收不再被引用的对象。
+
+    - 事件重编号为 1..n（n <= keep，首条为完整快照），sessions.messages 同步到新 head；
+    - 保留最近 keep 个版本引用过的全部对象（覆盖 UI 撤销恢复所需的 _x_ref）；
+    - 流式片段只保留当前版本的未完成回复并重编号。
+
+    返回删除的对象行数。调用方负责事务。
+    """
+    if keep < 1:
+        raise ValueError("keep must be positive")
+    if not head:
+        return 0
+    events = conn.execute(
+        """SELECT revision, position, removed, refs FROM session_message_events
+           WHERE session_id=? AND revision<=? ORDER BY revision""",
+        (sid, head),
+    ).fetchall()
+    if not events:
+        raise ValueError("消息事件缺失")
+    # 仅重放至新基线。后面的增量直接复制，未发生删除时无需扫描对象表。
+    refs = bytearray()
+    baseline = max(1, len(events) - keep + 1)
+    count = 0
+    for index, (rev, pos, removed, data) in enumerate(events, 1):
+        if rev != index or pos < 0 or removed < 0 or pos + removed > count or len(data) % DIGEST_SIZE:
+            raise ValueError("消息事件序号或区间损坏")
+        count += len(data) // DIGEST_SIZE - removed
+        if index <= baseline:
+            refs[pos * DIGEST_SIZE : (pos + removed) * DIGEST_SIZE] = data
+    if len(events) != head:
+        raise ValueError("消息事件缺失")
+
+    if len(events) > keep:
+        new_head = keep
+        conn.execute("DELETE FROM session_message_events WHERE session_id=?", (sid,))
+        conn.execute(
+            "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,1,0,0,?)",
+            (sid, refs),
+        )
+        for offset, (_rev, pos, removed, data) in enumerate(events[len(events) - keep + 1 :], start=2):
+            conn.execute(
+                "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
+                (sid, offset, pos, removed, data),
+            )
+        conn.execute(
+            "UPDATE sessions SET messages=? WHERE session_id=?",
+            (f"{PREFIX}{new_head}".encode("ascii"), sid),
+        )
+        conn.execute(
+            "UPDATE session_stream_parts SET revision=? WHERE session_id=? AND revision=?",
+            (new_head, sid, head),
+        )
+        conn.execute(
+            "DELETE FROM session_stream_parts WHERE session_id=? AND revision<>?",
+            (sid, new_head),
+        )
+
+    if not any(row[2] for row in events):
+        return 0
+    # 保留基线和其后每个事件引入的对象；该并集恰好等于所有保留版本的引用并集。
+    keep_set = {
+        data[i : i + DIGEST_SIZE]
+        for data in (bytes(refs), *(row[3] for row in events[baseline:]))
+        for i in range(0, len(data), DIGEST_SIZE)
+    }
+    # 用临时表做集合差：避免把整会话对象 digest 读进 Python（大库实测 2.6s → 1.9s/会话）
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _compact_keep (digest BLOB PRIMARY KEY) WITHOUT ROWID")
+    conn.execute("DELETE FROM temp._compact_keep")
+    if keep_set:
+        conn.executemany("INSERT INTO temp._compact_keep(digest) VALUES(?)", [(digest,) for digest in keep_set])
+    cursor = conn.execute(
+        "DELETE FROM session_message_objects WHERE session_id=? "
+        "AND digest NOT IN (SELECT digest FROM temp._compact_keep)",
+        (sid,),
+    )
+    deleted = max(0, cursor.rowcount)
+    if deleted and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone():
+        conn.execute(
+            "DELETE FROM session_search_keys WHERE session_id=? "
+            "AND digest NOT IN (SELECT digest FROM temp._compact_keep)",
+            (sid,),
+        )
+    return deleted
+
+
+def compact_all(conn: Connection, keep: int = 4) -> dict:
+    """压缩库内全部 message_log 会话（调用方负责事务）。"""
+    from loguru import logger
+
+    processed = 0
+    deleted = 0
+    skipped = 0
+    for row in conn.execute("SELECT session_id, messages FROM sessions").fetchall():
+        sid = row[0]
+        head = revision(row[1])
+        if not head:
+            continue
+        try:
+            deleted += compact_session(conn, sid, head, keep)
+            processed += 1
+        except Exception as e:  # noqa: BLE001 — 单会话损坏不阻断其余会话清理
+            skipped += 1
+            logger.warning(f"[message_log] 跳过压缩会话 {sid[:8]}: {e}")
+    return {"sessions": processed, "deleted_objects": deleted, "skipped": skipped}
+
+
+def _index_session(conn: Connection, sid: str, raw) -> int:
+    """回填所有仍可撤销的对象，逐条解码，避免全库正文驻留内存。"""
+    count = 0
+    if revision(raw):
+        for key, body in conn.execute("SELECT digest,body FROM session_message_objects WHERE session_id=?", (sid,)):
+            count += _fts_put(conn, sid, key, deserialize(body))
+    elif raw:
+        for msg in deserialize(raw) or []:
+            if isinstance(msg, dict):
+                count += _fts_put(conn, sid, digest(msg), msg)
+    conn.execute("DELETE FROM session_search_pending WHERE session_id=?", (sid,))
+    return count
+
+
+def backfill_fts(conn: Connection) -> int:
+    """显式重建，调用方负责提交或回滚。"""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (FTS_TABLE,)).fetchone():
+        return 0
+    conn.execute("DELETE FROM session_search_keys")
+    return sum(_index_session(conn, sid, raw) for sid, raw in conn.execute("SELECT session_id,messages FROM sessions"))
+
+
+def _backfill_legacy(conn: Connection, sid: str, raw, stop: Event) -> None:
+    """旧库每个 BLOB 包含整段对话。先解码，再分批写入，直至最后一批才解除搜索回退。"""
+    messages = deserialize(raw) or []
+    start = 0
+    while not stop.is_set():
+        batch = []
+        size = 0
+        while start < len(messages) and len(batch) < 128 and size < 512 * 1024:
+            msg = messages[start]
+            start += 1
+            if isinstance(msg, dict):
+                batch.append((digest(msg), msg))
+                size += len(searchable_text(msg.get("content")).encode("utf-8"))
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                """SELECT 1 FROM sessions JOIN session_search_pending USING(session_id)
+                   WHERE session_id=? AND messages IS ?""",
+                (sid, raw),
+            ).fetchone():
+                # 并发保存会在同一事务中为新日志建立索引。旧快照作废，保留待办。
+                return
+            for key, msg in batch:
+                _fts_put(conn, sid, key, msg)
+            if start == len(messages):
+                conn.execute("DELETE FROM session_search_pending WHERE session_id=?", (sid,))
+                return
+
+
+def _backfill_batches(conn: Connection, sid: str, stop: Event) -> None:
+    """对象按主键有序续读。新写入对象已在保存事务内建索引。"""
+    row = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    if row and not revision(row[0]):
+        _backfill_legacy(conn, sid, row[0], stop)
+        return
+    after = b""
+    while not stop.is_set():
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT messages FROM sessions JOIN session_search_pending USING(session_id) WHERE session_id=?",
+                (sid,),
+            ).fetchone()
+            if not row:
+                return
+            if not revision(row[0]):
+                return
+            count = 0
+            total = 0
+            for key, body in conn.execute(
+                """SELECT digest,body FROM session_message_objects
+                   WHERE session_id=? AND digest>? ORDER BY digest LIMIT 128""",
+                (sid, after),
+            ):
+                _fts_put(conn, sid, key, deserialize(body))
+                count += 1
+                total += len(body)
+                after = key
+                if total >= 512 * 1024:
+                    break
+            if count < 128 and total < 512 * 1024:
+                conn.execute("DELETE FROM session_search_pending WHERE session_id=?", (sid,))
+                return
+
+
+def drain_pending_search(conn: Connection, stop: Event | None = None) -> None:
+    """后台分批提交。中断后从待办会话恢复，已索引对象由唯一键去重。"""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone():
+        return
+    stop = stop or Event()
+    ids = conn.execute("SELECT session_id FROM session_search_pending").fetchall()
+    for (sid,) in ids:
+        if stop.is_set():
+            return
+        try:
+            _backfill_batches(conn, sid, stop)
+        except Exception as exc:
+            logger.warning(f"会话 {sid} 索引回填失败，保留分页查询: {exc}")
+
+
+def search_candidates(conn: Connection, query: str):
+    """无位置索引只做必要条件筛选，长词均匀取样，最终以原文校验。"""
+    needle = query.casefold().replace(chr(0), " ")
+    step = max(1, (len(needle) - 2 + 15) // 16)
+    grams = dict.fromkeys(needle[i : i + 3] for i in range(0, len(needle) - 2, step))
+    match = " AND ".join('"' + word.replace('"', '""') + '"' for word in grams)
+    return conn.execute(
+        f"""SELECT k.session_id,k.digest FROM {FTS_TABLE} AS f
+            JOIN session_search_keys AS k ON k.id=f.rowid WHERE {FTS_TABLE} MATCH ?""",
+        (match,),
+    )
+
+
+def fts_match(conn: Connection, query: str, limit: int | None = None) -> dict[str, set[str]] | None:
+    """诊断用短语查询，包含尚未压缩的旧版本对象。"""
+    out: dict[str, set[str]] = {}
+    try:
+        for sid, key in search_candidates(conn, query):
+            row = conn.execute(
+                "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
+            ).fetchone()
+            if row:
+                msgs = [deserialize(row[0])]
+            else:
+                raw = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()[0]
+                msgs = [m for m in deserialize(raw) if isinstance(m, dict) and digest(m) == key]
+            if any(query.casefold() in searchable_text(m.get("content")).casefold() for m in msgs):
+                out.setdefault(sid, set()).add(key.hex())
+                if limit is not None:
+                    limit -= 1
+                    if limit <= 0:
+                        break
+    except OperationalError:
+        return None
+    return out

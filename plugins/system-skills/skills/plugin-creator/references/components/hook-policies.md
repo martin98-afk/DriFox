@@ -55,7 +55,7 @@ def register(registry):
 session = services["create_engine_session"]("my-engine", hook_policy_id="my_selective")
 ```
 
-`hook_policy_id` 优先于 `hook_policy` 枚举（ALL/TOOL_EVENTS_ONLY/NONE 回落为 all/tool_only/none）。注册表见 `app/plugins/registries/hook_policy_registry.py`（按 scope 分域激活槽 + 回落链）。
+`hook_policy_id` 优先于 `hook_policy` 枚举（ALL/TOOL_EVENTS_ONLY/NONE 回落为 all/tool_only/none）。按 scope 分域激活。
 
 ### 关键约束
 

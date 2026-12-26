@@ -88,7 +88,7 @@ def _edit_view(page, text):
 class TestReadTextMeta:
     def test_utf8_plain(self, tmp_path):
         p = tmp_path / "a.txt"
-        p.write_text("hi\n", encoding="utf-8")
+        p.write_bytes(b"hi\n")
         text, hint, meta = read_text_full(str(p))
         assert text == "hi\n"
         assert hint == ""
@@ -560,16 +560,34 @@ class TestTreeSearch:
             card.deleteLater()
             QApplication.processEvents()
 
-    def test_tree_uses_native_scrollbar(self, tmp_path, monkeypatch):
+    def test_tree_uses_unified_scrollbar(self, tmp_path, monkeypatch):
         from PyQt5.QtWidgets import QAbstractItemView
+        import app.plugins.sdk as sdk
 
         root = tmp_path / "root"
         root.mkdir()
         (root / "a.txt").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(
+            sdk,
+            "get_unified_scrollbar_style",
+            lambda width=6: f"QScrollBar:vertical {{ width: {width}px; }}",
+            raising=False,
+        )
         card = self._make_card(root, monkeypatch)
         try:
-            # 无统一滚动条 QSS、无 qfw 平滑滚动委托；保留逐像素滚动供吸顶用
-            assert card._scrollbar_qss == ""
+            card.set_context(
+                {
+                    "project_root": str(root),
+                    "font_family": "Microsoft YaHei",
+                    "font_size": 14,
+                    "is_dark": True,
+                    "colors": {},
+                }
+            )
+            card._apply_latest_theme()
+            # 统一滚动条 QSS 注入到树；无 qfw 平滑滚动委托，保留逐像素滚动供吸顶用
+            assert "QScrollBar:vertical" in card._scrollbar_qss
+            assert card._scrollbar_qss in card._tree_view.styleSheet()
             assert card._tree_view.verticalScrollMode() == QAbstractItemView.ScrollPerPixel
         finally:
             card._cleanup_worker()

@@ -1,10 +1,10 @@
 # 统一会话架构（Unified Conversation）
 
-> 状态：设计方案 v1（分支 `arch/unified-conversation`）
+> 运行模型为单一对话视图和多个并行会话。第 6 节记录当前生命周期约定。
 > 目标：对话前端只有一套、后端统一服务处理并行会话、活动状态驱动侧栏、资源由服务端集中管控。
 > 参考：DeepSeek Harness（dsh）的 Host `sessionController` + 投影/订阅模型；HanaAgent 的单主进程 + 渲染层切换会话。
 
-## 1. 现状与问题
+## 1. 迁移前的结构与问题
 
 - 一个标签页 = 一个 `OpenAIChatToolWindow`（`app/main_widget.py`，约 2.6 万行）= 一整套前端控件 + 一整套后端：
   `ChatBackend`（每窗一个）里各自持有 `SessionManager`、`HookManager`、`QThreadPool`、`ChatEngine`、`ToolExecutor`、`SubAgentManager` 等。
@@ -37,7 +37,7 @@
 3. 一个会话同一时刻最多一个活跃 run；不同会话可并行 run。
 4. 会话运行状态的权威只在服务端 `ActivityTable`，前端只做投影，不自存状态。
 5. 活动会话 = `running` | `waiting_answer` | `error`。`finished` / `stopped` 立即移出（默认不显示）。
-6. 资源所有权在服务端：订阅者与 run 是运行时引用；无引用 → 冷却 → 超时释放重对象（消息体从 DB 重载）。
+6. 资源所有权在服务端：订阅者、排队请求与 run 都是运行时引用；无引用 → 冷却 → 超时释放重对象（消息体从 DB 重载）。
 7. 事件带 `seq`：先快照后增量；发现 seq 缺口用快照重同步。
 8. UI 层不直接持有会话运行时对象；只持有订阅句柄和快照数据。
 
@@ -66,12 +66,28 @@
 | 项 | 策略 |
 |---|---|
 | 并行 run 上限 | `max_parallel_runs`（可配置，默认 32：最大支持 32 并发对话）；超额 send 进入队列，run 腾出后自动 dispatched |
-| 运行时驻留 | 有引用（订阅者 / 活跃 run）保活；无引用进入冷却，`idle_ttl_s` 到期自动 `release_runtime` |
+| 运行时驻留 | 有引用（订阅者 / 活跃 run / 已排队请求）保活；无引用进入冷却，`idle_ttl_s` 到期自动 `release_runtime` |
 | 驻留上限 | `max_runtimes`（默认 32）；超额驱逐最久未用的无引用 runtime |
-| 会话缓存 | `DEFAULT_MAX_CACHED_SESSIONS = 32`（对齐最大并发）；运行中会话由 pin 谓词保护，不淘汰、不释放消息体 |
-| 消息体 | 非绑定、非 running 会话可释放（`release_messages`），需要时从 DB 重载（已有 loader 路径） |
+| 会话缓存 | `DEFAULT_MAX_CACHED_SESSIONS = 32`（对齐最大并发）；运行中或已排队的会话由 pin 谓词保护，不淘汰、不释放消息体 |
+| 消息体 | 未绑定且没有运行或排队请求的会话可释放（`release_messages`），需要时从 DB 重载（已有 loader 路径） |
 | 共享重组件 | `HookManager / ToolExecutor / AgentManager / MemoryManager / QThreadPool` 全局各一份，per-session 状态以参数传入 |
 | 事件 | 只发订阅者 + 活动表增量；流式正文用现有稳定前缀+变动尾块（16ms） |
+
+### 会话生命周期
+
+| 动作 | 所有权与结果 |
+| --- | --- |
+| 创建、分支、切换、移除后重置 | 由主视图在绑定成功后发布一次 `session_bound`。重复绑定不重复通知，找不到目标时保留原视图。临时会话禁止向持久历史创建分支。 |
+| 提交、排队、运行 | 每个会话同时最多运行一个请求。全局按可运行队首的入队时间分配空位。排队保留引擎和消息，切换视图不停止任务。 |
+| 正常结束 | 服务校验 `request_id`。前后台使用同一成功终态信号，主线程复核会话、事件序号和忙闲状态后续发。 |
+| 停止、错误、确认错误 | 活动行变化只更新显示。取消排队不影响本轮提问或审批。回收插话和附件时按来源会话领取，撤回优先按轮次去重。后台错误广播携带来源会话的模型和服务商。 |
+| 交接 | 源会话的工具提交一个携带正文和继续指令的动作，源请求正常结束才执行。用户待发队列随交接迁移，之后显式发给源会话的消息仍归原会话。 |
+| 冷却 | 无订阅、运行或排队时开始计时。释放引擎后保留历史归属和事件序号，重新绑定可从历史恢复。 |
+| 归档、删除、丢弃临时会话 | 对运行、排队或仍在写入的目标拒绝移除。归档期间拒绝新发送，等待在途保存成功后才能删库。完成后仅释放已移除会话的订阅、运行时、队列、缓存、草稿、工作台和定时任务。若已切换到其他会话，保留当前视图。 |
+
+活动条关闭只结束相应活动或确认错误。永久移除经 `ChatBackend.forget_session` 撤销归属，并发布 `session_removed` 通知插件清理。团队成员的停止冷却、重检和草稿均以成员会话 ID 为键。团队工具从执行上下文获取发起会话，后台普通会话不能借用前台成员身份。逐轮保存和自动保存都从会话自身的 metadata.team 读取团队身份与成员快照所属的 run_id。
+
+回归入口为 `tests/core/test_session_lifecycle.py` 和 `tests/ui/test_session_lifecycle.py`。后者需要显式传入测试路径，使用隔离历史和假引擎。
 
 ## 7. 进展与迁移分期
 
@@ -90,6 +106,7 @@
   `_make_service_bridge` 按会话 `session_id` 发布事件 + 无头落盘（`messages_updated` 合并写回 + 持久化，
   `stream_finished`/`error` 持久化；`message_merge.py` 抽共享纯函数，主窗口同源委托）。
   切换当前会话（`set_current_session`）不停已派发的后台会话 run。
+  `SessionManager` 为每个会话 ID 只保留一个对象。重开历史会话时替换旧副本，发送按 ID 读取最新的模型选择。
   测试：`tests/core/test_session_runner_dispatch.py`、`tests/core/test_backend_session_runner.py`。
 - **P2b UI 接入完成（当前会话引擎绑定 / 切会话不停流 / 切回重建）**：
   `ChatBackend.bind_ui_session(sid)`（`_ui_session_id` 动态分发：服务桥总是执行、UI 回调仅当前 UI 绑定会话；
@@ -118,13 +135,16 @@
   `tabSelected(index)`→`strip.session_at(index)`→`_bind_session(sid)`；`tabCloseRequested`→报错行 dismiss、运行行 stop+forget。
   `_update_tab_icon` / `refresh_capsule_for_window` 在活动条模式下跳过（窗口索引不再对应行）。
 - **P4b 基本完成（插件 scope / UIHost）**：`WindowServiceRegistry` `scope=` 已支持；回调 ctx 加 `session_id`；
-  `EV_SESSION_BOUND` 已定义并在 `_bind_session` 发布；`GLOBAL_SCOPE` 别名（= `GLOBAL_WINDOW_ID`）；
+  `_publish_session_bound` 在 UI 绑定成功后发布 `EV_SESSION_BOUND`。`GLOBAL_SCOPE` 是 `GLOBAL_WINDOW_ID` 的别名。
   `UIPluginRegistry` 的 `set_context_provider` / `_build_card_context` / `_make_context_provider` /
   `unregister_window` 接受 `scope=`（与 `window_id` 同时给时双写/双清）；卡片 ctx 必含 `session_id`
   （provider 未给时从宿主当前会话补）。
   作用域调用点切 session_id：`_apply_active_window_switch` 用 `_current_view_session_id() or window_id` 驱动
   `workbench_panel.switch_scope` 与 `UIPluginRegistry.sync_floating_cards_to_tab`（工作台页签集合/浮动卡可见集合/
-  工作台卡片 scope 按会话记忆）；`_resolve_tab_scope` 优先返回当前视图 session_id，回退 window_id。
+  工作台卡片 scope 按会话记忆）。`_resolve_tab_scope` 优先使用当前投影的作用域，未投影时再查会话 ID 和窗口 ID。
+  新建会话完成时统一调用 `_activate_new_session`。启动草稿获得会话 ID 时，工作台原地转移展开状态、
+  自动收起标记、当前页签、插件页和右侧卡片的归属。首发只登记已经显示的视图，保留页签实例和当前布局。
+  从已有对话另建会话时，工作台按新会话独立初始化。切回原会话时恢复其页签和选中项。
   `CapabilityPool` host→`UIHost`（`app/plugins/capabilities/ui_host.py`：属性访问动态转发当前活跃窗口；
   `get_ui_pool` 进程一份池；`_build_ui_capabilities` 走进程池）。
   测试：`tests/plugins/test_ui_registry_scope.py`、`tests/plugins/test_ui_host.py`。
@@ -140,7 +160,9 @@
     SCROLL_MAX_CACHE_TTL / JUMP_SETTLE_* / JUMP_SCROLL_LOCK_*（main_widget 同名 re-export）；
   - `helpers.py`：`image_path_to_data_uri`（原 `_image_path_to_data_uri`）；
   - `history_first_paint_mixin.py`（7 方法）：首屏揭示胶水（`MessageCard` 走 `_message_card_cls()` 动态解析，
-    保持 `patch("app.main_widget.MessageCard")` 有效）；
+    保持 `patch("app.main_widget.MessageCard")` 有效）。视口内的历史占位计入未就绪项，定位后触发可见区同步。
+    驻留会话跳过首屏等待，切回时若还有占位也主动同步一次，覆盖滚动条值未变化的情况。
+    未渲染的卡片随会话驻留，切回并校准尾段后，只恢复仍在布局中且未渲染的卡片。
   - `reading_position_mixin.py`（4 方法）：会话阅读位置记忆/恢复；
   - `scroll_follow_mixin.py`（33 方法）：贴底判定/跟随、跳转锁、用户滚动输入、回到底部胶囊（`time` 走代理，
     保持 `patch.object(mw, "time")` 有效）；

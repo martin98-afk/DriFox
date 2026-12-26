@@ -69,6 +69,8 @@ def _create_impl(tool_ctx, **kwargs) -> ToolResult:
             error=f"已存在同名或同 id 的子代理：{existing.id}。换个名字，或直接用 subagent 派发它。",
         )
 
+    # 旧调用传入的档位仍走实体库枚举校验，显式档案优先且允许自定义 ID。
+    profile = str(kwargs.get("model_profile") or "").strip()
     try:
         sa = store.create(
             name=name,
@@ -77,7 +79,8 @@ def _create_impl(tool_ctx, **kwargs) -> ToolResult:
             model=str(kwargs.get("model") or "").strip(),
             permission=preset,
             steps=kwargs.get("steps"),
-            model_profile=kwargs.get("model_profile") or kwargs.get("model_tier") or "",
+            model_profile=profile,
+            model_tier="" if profile else str(kwargs.get("model_tier") or "").strip(),
         )
     except Exception as e:
         return ToolResult(False, error=f"创建失败: {e}")

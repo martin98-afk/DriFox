@@ -1,0 +1,173 @@
+"""供应商模型编辑的真实 Servo 交互，使用合成配置。"""
+
+import json
+
+import pytest
+
+from app.widgets.cards.settings.web_settings_page import _document
+from app.widgets.servo_view import ServoView, servo_host_path
+
+
+@pytest.fixture
+def model_list(qtbot):
+    if servo_host_path() is None:
+        pytest.skip("需要 drifox-servo-host")
+    items = [{"name": name, "enabled": True} for name in ("beta", "alpha", "gamma")]
+    row = {"type": "models", "items": items, "key": "pe_models"}
+    state = {"sections": [{"rows": [row]}], "values": {}}
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(860, 520)
+    view.show()
+    script = "Object.assign(state, " + json.dumps(state) + "); render();"
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml(_document(state, extra_script=script, auto_connect=False))
+
+    def js(code):
+        response = []
+        view.runJavaScript(code, response.append)
+        qtbot.waitUntil(lambda: bool(response), timeout=5000)
+        return response[0]
+
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.model-row').length") == 3)
+    js("""
+        window.rows = () => [...document.querySelectorAll('.model-row')];
+        window.names = () => rows().map(r => r.dataset.model).join(',');
+        window.beta = rows()[0];
+        window.toggle = document.querySelector('.models-toggle');
+        window.search = document.querySelector('.models input');
+    """)
+    yield js
+    view.close()
+
+
+def test_switch_keeps_counts_sort_and_filter_in_sync(model_list):
+    js = model_list
+    js("beta.querySelector('.switch').click()")
+    assert js("state.values['pe:model_on:beta']") is False
+    assert js("beta.dataset.enabled") == "false"
+    assert js("document.querySelector('.plugins-summary').textContent") == "共 3 个 · 停用 1 个"
+    assert js("toggle.click(); names()") == "alpha,gamma"
+    assert js("rows()[0].querySelector('.switch').click(); names()") == "gamma"
+    assert js("toggle.click(); document.querySelector('.model-head-tail').click(); names()") == "beta,alpha,gamma"
+    assert js("beta.querySelector('.switch').click(); names()") == "alpha,beta,gamma"
+    assert js("document.querySelectorAll('.model-row[data-selected=true]').length") == 0
+
+
+def test_reuse_rows_on_sort_and_search_but_replace_provider_data(model_list, qtbot):
+    js = model_list
+    js("beta.click(); document.querySelector('.model-head-name').click()")
+    assert js("names()") == "alpha,beta,gamma"
+    assert js("rows()[1] === beta && beta.dataset.selected === 'false'")
+    js("search.value='eta'; search.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js("names()") == "beta")
+    assert js("rows()[0] === beta && beta.querySelector('.model-name').getAttribute('data-query') === 'eta'")
+    js("document.querySelector('.plugins-clear').click()")
+    assert js("rows()[1] === beta && beta.querySelector('.model-name').textContent === 'beta'")
+    js("window.__setModels([{name:'beta',enabled:false,meta:'256K'}])")
+    assert js("rows().length === 1 && rows()[0] !== beta")
+    assert js("rows()[0].querySelector('.model-meta').textContent") == "256K"
+    assert js("rows()[0].querySelector('.switch').getAttribute('aria-checked')") == "false"
+
+
+def test_match_highlight_preserves_fit_and_refreshes_when_hidden_theme_changes(model_list, qtbot):
+    js = model_list
+    js("""
+        window.__setModels([{name:'alpha-'+'very-long-name-'.repeat(12),enabled:true},{name:'beta',enabled:true}]);
+        window.label = rows()[0].querySelector('.model-name');
+        window.shortName = label.textContent;
+        window.setQuery = text => { search.value=text; search.dispatchEvent(new Event('input')) };
+        setQuery('alp');
+    """)
+    qtbot.waitUntil(lambda: js("!!label.querySelector('mark')"))
+    assert js("label.textContent === shortName && label.querySelector('mark').textContent === 'alp'")
+    js("setQuery('beta')")
+    qtbot.waitUntil(lambda: js("names()") == "beta")
+    js("""
+        window.__applyTheme(document.getElementById('theme').textContent + '#root .model-name{font-size:28px}', 'light');
+        document.querySelector('.plugins-clear').click();
+    """)
+    assert js("label.isConnected && !label.querySelector('mark')")
+    assert js("label.textContent.length") < js("shortName.length")
+    assert js("label.scrollWidth <= label.clientWidth + 1")
+    assert js("document.querySelector('.models .field-hint').style.display") == ""
+
+
+def test_only_enabled_keeps_unaffected_rows_attached(model_list):
+    js = model_list
+    js("""
+        rows()[1].querySelector('.switch').click();
+        window.headCell = document.querySelector('.model-head-name');
+        window.observer = new MutationObserver(() => {});
+        observer.observe(beta.parentNode, {childList:true});
+    """)
+    assert js("""(() => {
+        toggle.click();
+        return observer.takeRecords().every(m => !Array.from(m.removedNodes).includes(beta));
+    })()""")
+    assert js("headCell.isConnected && names() === 'beta,gamma'")
+    js("toggle.click();headCell.click()")
+    assert js("headCell.isConnected && names() === 'alpha,beta,gamma'")
+    js("headCell.click()")
+    assert js("names() === 'gamma,beta,alpha' && headCell.dataset.order === 'desc'")
+    js("window.__setModels([])")
+    assert js("!headCell.isConnected && rows().length === 0")
+
+
+def test_filter_keeps_matching_model_and_header_attached(model_list, qtbot):
+    js = model_list
+    js("""
+        window.head = document.querySelector('.model-head');
+        window.unmounted = [];
+        window.watch = new MutationObserver(records => {
+            for (const record of records) unmounted.push(...record.removedNodes);
+        });
+        watch.observe(head.parentElement, {childList:true});
+        search.value = 'be';
+        search.dispatchEvent(new Event('input'));
+    """)
+    qtbot.waitUntil(lambda: js("names()") == "beta")
+    assert js("!unmounted.includes(beta) && !unmounted.includes(head)")
+    js("document.querySelector('.plugins-clear').click()")
+    assert js("names()") == "beta,alpha,gamma"
+    assert js("!unmounted.includes(beta) && !unmounted.includes(head)")
+    js("watch.disconnect(); head.querySelector('.model-head-name').click()")
+    assert js("names()") == "alpha,beta,gamma"
+    assert js("head.querySelector('.model-head-name').dataset.order") == "asc"
+    js("head.querySelector('.model-head-name').click()")
+    assert js("names()") == "gamma,beta,alpha"
+    assert js("head.querySelector('.model-head-name').dataset.order") == "desc"
+
+
+def test_sort_reuses_fitted_labels_without_forcing_layout(model_list):
+    js = model_list
+    js("""
+        window.__setModels(Array.from({length: 24}, (_, i) => ({
+            name: 'model-' + i + '-long-name'.repeat(14), enabled: true
+        })));
+        window.header = document.querySelector('.model-head-name');
+        window.label = rows()[0].querySelector('.model-name');
+        window.beforeText = label.textContent;
+        window.beforeHeight = label.closest('.models-list').offsetHeight;
+        header.focus();
+    """)
+    assert (
+        js("""(() => {
+        const fit = fitAll, report = reportHeight;
+        let calls = 0;
+        fitAll = (...args) => { calls++; return fit(...args); };
+        reportHeight = () => { calls++; return report(); };
+        try {
+            header.click();
+            header.click();
+            return calls;
+        } finally {
+            fitAll = fit;
+            reportHeight = report;
+        }
+    })()""")
+        == 0
+    )
+    assert js("document.activeElement === header && header.dataset.order === 'desc'")
+    assert js("label.isConnected && label.textContent === beforeText && label.scrollWidth <= label.clientWidth + 1")
+    assert js("beforeHeight === label.closest('.models-list').offsetHeight")

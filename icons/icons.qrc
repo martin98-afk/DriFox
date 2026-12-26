@@ -5,12 +5,14 @@
     <file>MCP.svg</file>
     <file>Search.svg</file>
     <file>Telegram.svg</file>
+    <file>arrow-down.svg</file>
     <file>arrow-left.svg</file>
     <file>arrow-up.svg</file>
     <file>badge-check.svg</file>
     <file>book-open.svg</file>
     <file>bookmark.svg</file>
     <file>brush-cleaning.svg</file>
+    <file>case-sensitive.svg</file>
     <file>chart.svg</file>
     <file>check.svg</file>
     <file>chevron-right.svg</file>
@@ -18,10 +20,12 @@
     <file>clipboard-paste.svg</file>
     <file>code.svg</file>
     <file>coffee.svg</file>
+    <file>columns-2.svg</file>
     <file>compass.svg</file>
     <file>discord.svg</file>
     <file>download.svg</file>
     <file>drifox.ico</file>
+    <file>external-link.svg</file>
     <file>eye.svg</file>
     <file>film.svg</file>
     <file>folder-plus.svg</file>
@@ -50,6 +54,7 @@
     <file>read.svg</file>
     <file>refresh-cw.svg</file>
     <file>rotate-cw.svg</file>
+    <file>rows-2.svg</file>
     <file>save.svg</file>
     <file>scan.svg</file>
     <file>scissors.svg</file>
@@ -63,6 +68,7 @@
     <file>sun.svg</file>
     <file>tab切换.svg</file>
     <file>tag.svg</file>
+    <file>text-wrap.svg</file>
     <file>todo.svg</file>
     <file>upload-file.svg</file>
     <file>video.svg</file>

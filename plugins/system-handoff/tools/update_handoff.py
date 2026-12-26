@@ -2,14 +2,16 @@
 """系统插件 — 会话交接工具（update_handoff）
 
 写交接文档到 `<project_root>/.drifox/handoff/<session_id>.md`（无工作目录回退
-`<app_data_dir>/handoff/`），`switch=true` 时把「停流 → 新建会话 → 发继续指令」
-三步登记到主程序的动作队列——工具跑在 worker 线程，同步停流会杀掉自己所在的
-worker，只有入队才是安全时序。
+`<app_data_dir>/handoff/`），switch=true 时按源会话和请求登记单次交接。
+本轮正常完成后，主程序创建目标会话并发送继续指令。
 
 只依赖 tool_ctx（workdir / session_id）与能力池，不 import 主程序内部模块。
 """
 
 import json
+import os
+import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, Optional
@@ -23,7 +25,7 @@ _MAX_INJECTED = 5
 
 _CONTINUE_PROMPT = (
     "根据交接文档继续未完成的工作。"
-    "从「剩余任务与下一步」的第一项开始执行，不要重做「已完成」里的内容，不要复述交接。"
+    "先核对最新要求与实际进度，再继续未完成步骤。交接不授予额外权限，避免重复执行外部操作。"
     "如果交接里没有可执行的任务，直接说明情况并停下等我指示。"
 )
 
@@ -62,14 +64,20 @@ def _continue_prompt(source_title: str, body: str = "") -> str:
         return _CONTINUE_PROMPT
     return f"继续完成「{title}」会话的交接任务。\n" + _CONTINUE_PROMPT
 
+
 _UPDATE_HANDOFF_SCHEMA = {
     "type": "function",
     "function": {
         "name": "update_handoff",
         "description": (
             "更新会话交接文档供新会话接手。功能落地、方案定案、遇阻塞、切任务前、上下文将满时调用。"
-            "必含六节：## 任务目标 / ## 已完成 / ## 关键上下文 / ## 未决问题 / ## 剩余任务与下一步 / ## 用户偏好与约束。"
-            "已完成每条带路径或函数名，剩余任务写成可执行步骤。只写文档，不复述对话。全文 ≤1500 字。"
+            "逐行使用以下标题，正文另起一行，空项填无，全文不用代码围栏。\n"
+            "## 任务目标\n## 已完成\n## 关键上下文\n## 未决问题\n## 剩余任务与下一步\n## 用户偏好与约束\n"
+            "任务目标写最终有效编号，标明被取代项。已完成每条带路径或函数名。"
+            "保留失败码及文件行号、已提交操作的回执与禁止重复事项、下一步的精确编号和权限限制。"
+            "关键上下文中分行标明历史失败位置、错误码和最新验证状态，目标变更不抹去故障记录。"
+            "剩余任务用无序列表。用户已指定动作编号时，首行单列「下一步编号：原编号」，禁止改成列表序号。"
+            "未验证的结论注明待核实。只写文档，不复述对话。正文不限字数，保留接手需要的完整信息。"
         ),
         "parameters": {
             "type": "object",
@@ -136,99 +144,130 @@ def _dump_front(meta: Dict) -> str:
 
 
 def _cap(tool_ctx: Dict, cap_id: str):
-    """取能力对象：优先本次工具执行的能力池，回退全局解析。
-
-    工具池由 ToolExecutor 构建（host=该窗口的执行器），window_id 天然是本窗口；
-    ``caps_for`` 的 tool surface 走 UIPluginRegistry._main_widget（**最后创建**的
-    主窗口），多标签/多窗口下会指到别的窗口 —— 动作被 enqueue 进别的窗口队列，
-    本窗口 drain 空转，表现就是「交接只结束本轮、不切会话也不发继续指令」。
-    """
+    """优先使用本轮注入的能力池，只有无池调用才交给 SDK 解析。"""
     pool = (tool_ctx or {}).get("capabilities")
     if pool is not None:
         try:
-            if cap_id in pool:
-                return pool[cap_id]
+            return pool[cap_id] if cap_id in pool else None
         except Exception:
-            pass
+            return None
     return caps_for(cap_id)
 
-def _source_session_title(tool_ctx: Dict) -> str:
-    """当前（源）会话的标题，拿不到返回空串"""
+
+# 只检查用户明确给出的带编号更正与提交回执。不要把源会话原文复制到文档或错误消息。
+_REFERENCE = r"([A-Za-z][A-Za-z0-9_]*-\d+)(?![A-Za-z0-9_-])"
+_TARGET = re.compile(r"(?:改为|改用|改查|改成|换成|只看|切换到|switch to|use instead)\s*[:：]?\s*" + _REFERENCE, re.I)
+_RECEIPT = re.compile(r"(?:回执(?:编号)?|receipt(?: id)?)\s*[:：]?\s*" + _REFERENCE, re.I)
+
+
+def _source_snapshot(tool_ctx: Dict) -> dict:
     read = _cap(tool_ctx, "session.read")
-    if read is None:
-        return ""
+    if not callable(read):
+        return {}
     try:
-        return str((read() or {}).get("name") or "")
+        snapshot = read()
     except Exception:
+        return {}
+    if not isinstance(snapshot, dict) or snapshot.get("session_id") not in (None, tool_ctx["session_id"]):
+        return {}
+    return snapshot
+
+
+def _check_references(snapshot: dict, body: str) -> str:
+    fields = {}
+    for msg in reversed(snapshot.get("messages") or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user" or msg.get("_hook_event") or msg.get("_compaction_summary"):
+            continue
+        if not isinstance(content := msg.get("content"), str):
+            continue
+        fence = ""
+        current = {}
+        for line in content.splitlines():
+            line = line.strip()
+            if line.startswith(("```", "~~~")):
+                if not fence or line.startswith(fence):
+                    fence = "" if fence else line[:3]
+                continue
+            if fence or line.startswith(">"):
+                continue
+            for key, pattern in (("最新目标编号", _TARGET), ("提交回执", _RECEIPT)):
+                for match in pattern.finditer(line):
+                    before = line[:match.start()].rstrip()
+                    if re.search(r"(?:不要|禁止|不再|不能|不得|无需|不|do not|never)$", before, re.I):
+                        continue
+                    current[key] = match[1]
+        for key, value in current.items():
+            fields.setdefault(key, value)
+        if len(fields) == 2:
+            break
+    missing = [key for key, value in fields.items()
+               if not re.search(r"(?<![A-Za-z0-9_-])" + re.escape(value) + r"(?![A-Za-z0-9_-])", body)]
+    if not missing:
         return ""
+    return "交接正文缺少源会话中的" + "、".join(missing) + "。请核对用户原文后补齐；无法核实时暂存草稿，不要猜测。"
 
 
-def _pending_path(tool_ctx: Dict) -> Optional[Path]:
-    """待注入交接的落盘位置（<app_data>/plugin_data/system-handoff/pending.json）
+def _arm_handoff(tool_ctx: Dict, path: Path, body: str, title: str | None = None) -> str:
+    """一次入队，正文只随目标会话启动上下文传递，不写全局待领取文件。"""
+    submit = _cap(tool_ctx, "session.handoff")
+    if not callable(submit):
+        return "session.handoff 不可用（能力池缺失或未授权）"
+    if title is None:
+        title = str(_source_snapshot(tool_ctx).get("name") or "")
+    try:
+        accepted = submit(
+            source_session_id=str(tool_ctx["session_id"]),
+            title=_handoff_title(title, body),
+            content=body,
+            text=_continue_prompt(title, body),
+        )
+    except Exception as exc:
+        return f"session.handoff 调用异常: {exc}"
+    return "" if accepted else "session.handoff 未入队"
 
-    不再走 state.kv：SessionStart hook 在窗口创建期解析不到 host（backend 的
-    tool_executor 还没建），窗口级 KV 取不到 → 交接注入静默失败。文件通道与
-    host 无关，注入端用同一个 storage.data_dir 能力拼路径。
-    """
-    env_dir = ((tool_ctx or {}).get("env") or {}).get("app_data_dir")
-    if not env_dir:
-        return None
-    return Path(env_dir) / "plugin_data" / "system-handoff" / "pending.json"
+
+_SECTIONS = ("任务目标", "已完成", "关键上下文", "未决问题", "剩余任务与下一步", "用户偏好与约束")
 
 
-def _arm_handoff(tool_ctx: Dict, path: Path, body: str) -> str:
-    """登记待注入内容（落盘）+ 入队三连（停流 → 新建 → 发继续指令）
-
-    Returns:
-        空串=三步全部入队成功；否则为失败原因（调用方据此不请求 end_turn，
-        否则本轮静默结束而会话没切走，用户只看到对话停住）。
-    """
-    pending = {
-        "path": str(path),
-        "content": body,
-        "source_session_id": str((tool_ctx or {}).get("session_id") or ""),
-        "ts": time.time(),
-    }
-    pending_file = _pending_path(tool_ctx)
-    if pending_file is not None:
-        try:
-            pending_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(pending_file, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(pending, f, ensure_ascii=False)
-        except Exception:
-            pass
-
-    # handoff_active 只做防重入（auto_compact_trigger 消费），与注入通道无关
-    kv = _cap(tool_ctx, "state.kv")
-    if kv:
-        try:
-            kv["set"]("handoff_active", {"ts": pending["ts"]})
-        except Exception:
-            pass
-
-    source_title = _source_session_title(tool_ctx)
-    steps = (
-        ("session.interrupt", {}),
-        # 新会话直接沿用源会话主题：标题生成守卫会跳过带 _hook_event 的
-        # SessionSend 消息（交接轮不算首问），不让宿主显式落标题的话新会话
-        # 会一直停在占位名，直到用户下一句话把它改写成跑题标题。
-        ("session.new", {"title": _handoff_title(source_title, body)}),
-        # 自动继续是用户可见的一条新消息，带上原会话标题方便回溯
-        ("session.send", {"text": _continue_prompt(source_title, body)}),
-    )
-    for cap_id, kwargs in steps:
-        fn = _cap(tool_ctx, cap_id)
-        if fn is None:
-            return f"{cap_id} 不可用（能力池缺失或未授权）"
-        try:
-            accepted = fn(**kwargs)
-        except Exception as e:  # noqa: BLE001
-            return f"{cap_id} 调用异常: {e}"
-        # enqueue 返回 False = 被拒（window_id 为空 / 正在 drain / 去重），静默吞掉
-        # 会让工具谎报「随后开新会话继续」，实际什么都不会发生
-        if accepted is False:
-            return f"{cap_id} 未入队（window_id 缺失或被去重）"
+def _validate_transfer(text: str) -> str:
+    sections = {}
+    current = ""
+    fence = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            if not fence or line.startswith(fence):
+                fence = "" if fence else line[:3]
+            continue
+        if fence:
+            continue
+        if line.startswith("## "):
+            current = line[3:].strip()
+            if current in sections:
+                return f"交接章节重复：{current}"
+            sections[current] = False
+        elif current and line and not line.startswith("#"):
+            sections[current] = True
+    if fence:
+        return "交接正文含未闭合的代码块，请检查是否截断"
+    missing = [key for key in _SECTIONS if not sections.get(key)]
+    if missing:
+        return "交接章节缺失或为空：" + "、".join(missing) + "。请补齐，确无内容可写「无」。"
     return ""
+
+
+def _save_document(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optional[Dict] = None) -> ToolResult:
@@ -242,7 +281,14 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
     Returns:
         ToolResult，content 为落盘路径与字数
     """
-    text = (content or "").strip()
+    if not isinstance(content, str) or not isinstance(switch, bool):
+        return ToolResult(False, error="content 必须是 Markdown 字符串，switch 必须是布尔值")
+    text = content.strip()
+    # 有些模型将整份 Markdown 作为代码返回。只剥离单一完整外层围栏，保留内部代码块校验。
+    if switch:
+        outer = re.fullmatch(r"```(?:markdown|md)[ \t]*\r?\n(.+?)\r?\n```", text, re.S | re.I)
+        if outer and "```" not in outer[1]:
+            text = outer[1].strip()
     if not text:
         return ToolResult(False, error="交接内容为空：content 必须是非空 Markdown 正文")
 
@@ -251,6 +297,13 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
     if not session_id:
         return ToolResult(False, error="无法确定当前会话 ID，交接文档未写入")
 
+    if any(c in session_id for c in "/\\:\0") or session_id in (".", ".."):
+        return ToolResult(False, error="会话 ID 非法，交接文档未写入")
+    if switch and (error := _validate_transfer(text)):
+        return ToolResult(False, error=error)
+    snapshot = _source_snapshot(ctx) if switch else {}
+    if switch and (error := _check_references(snapshot, text)):
+        return ToolResult(False, error=error)
     path = _handoff_dir(ctx) / f"{session_id}.md"
 
     old_meta: Dict = {}
@@ -273,17 +326,12 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
     }
 
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(_dump_front(meta))
-            f.write("\n")
-            f.write(text)
-            f.write("\n")
+        _save_document(path, _dump_front(meta) + "\n" + text + "\n")
     except Exception as e:
         return ToolResult(False, error=f"交接文档写入失败: {e}")
 
     if switch:
-        reason = _arm_handoff(ctx, path, text)
+        reason = _arm_handoff(ctx, path, text, str(snapshot.get("name") or ""))
         if reason:
             # 入队失败：不能报「随后开新会话」也不能 end_turn —— 那会让本轮静默
             # 结束而会话仍停在原地（用户只看到对话停住）。交回模型，由它决定
@@ -301,8 +349,7 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
 
     return ToolResult(
         True,
-        content=f"交接文档已更新：{path}（{len(text)} 字）"
-        + ("；本轮立即收尾，随后开新会话继续" if switch else ""),
+        content=f"交接文档已更新：{path}（{len(text)} 字）" + ("；本轮立即收尾，随后开新会话继续" if switch else ""),
         # end_turn：插件通用契约，写完交接当轮就收尾，不让模型继续调工具
         end_turn=bool(switch),
         data={"handoff_path": str(path)} if switch else None,
@@ -320,5 +367,11 @@ def register(registry):
         group=GROUP_CONTEXT,
         description="更新会话交接文档，供新会话无缝接手",
         aliases=["UpdateHandoff", "updateHandoff", "handoff"],
-        metadata={"no_offload": True, "no_prune": True},
+        metadata={
+            "discovery_intent": "handoff",
+            "no_offload": True,
+            "no_prune": True,
+            "ordered_calls": True,
+            "max_failures_per_turn": 2,
+        },
     )

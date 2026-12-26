@@ -7,7 +7,7 @@
    （key = ``subagent``），主程序与工具侧按 window_id 取用——子智能体字段不再落在主程序。
 2. **运行区**：``register_card_inline_panel`` 注册消息卡内嵌运行面板，由
    ``SubAgentRunBridge`` 把该窗口管理器的事件投影到最新 assistant 卡片上（迁卡语义同任务看板）。
-3. **会话卡**：``register_floating_card(container="full")`` 注册子智能体会话面板，
+3. **会话卡**：``register_floating_card(container="right")`` 注册子智能体会话面板，
    数据经 ``SubAgentSessionService`` 灌入（主程序只调服务，不持有卡片实例）。
 
 模块级 ``_host`` / ``_bridge`` 必须活到插件卸载：它们持有管理器与信号连接。
@@ -52,10 +52,10 @@ def register_ui(registry) -> None:
             plugin_name=_PLUGIN_NAME,
             card_id=CARD_ID,
             widget_class=SubAgentSessionCard,
-            container="full",
+            container="right",
             title="子代理会话",
             default_visible=False,
-            # 不进左侧边栏：仅经消息卡内嵌面板「进入会话」/ /subagents 命令唤出
+            # 不进左侧边栏：点击消息卡内的子代理行或使用 /subagents 命令唤出
             metadata={"hide_sidebar": True},
         )
     except Exception as e:  # noqa: BLE001
@@ -77,6 +77,12 @@ def register_ui(registry) -> None:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 运行面板桥接启动失败: {e}")
         _bridge = None
+    try:
+        from .profile_choices import register_profile_choices
+
+        register_profile_choices()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[system-subagent] 档案选项服务注册失败: {e}")
     try:
         registry.register_settings_card(
             _PLUGIN_NAME,

@@ -36,10 +36,9 @@ _TEST_PLUGIN = "watcher-test"
 
 
 @pytest.fixture(autouse=True)
-def fresh_registry():
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+def fresh_registry(monkeypatch):
+    # 保留进程原表，避免其它组件预热完毕后被换成空注册表。
+    monkeypatch.setattr(ToolRegistry, "_instance", ToolRegistry())
 
 
 @pytest.fixture(autouse=True)
@@ -378,3 +377,16 @@ class TestCrossRootRestoreGating:
             assert reg.get("user_only_tool") is not None, "目标插件自身工具应重新注册"
         finally:
             restore_enabled()
+
+
+def test_replacing_registry_rebinds_watcher(monkeypatch):
+    from app.plugins.loaders import plugin_tool_loader as loader
+
+    monkeypatch.setattr(loader, "_plugin_watcher", None)
+    first = loader.ensure_plugin_tool_watcher()
+    assert first._registry is ToolRegistry.get_instance()
+    second = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "_instance", second)
+    fresh = loader.ensure_plugin_tool_watcher()
+    assert fresh is not first and fresh._registry is second
+    assert loader.ensure_plugin_tool_watcher() is fresh

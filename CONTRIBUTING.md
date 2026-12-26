@@ -24,7 +24,7 @@ This project is a Python desktop AI assistant built with PyQt5. It has its own e
 - Skill system (installable AI workflow modules)
 - Long-term memory (SQLite-based)
 
-**Tech Stack:** Python 3.14+, PyQt5, PyQt-Fluent-Widgets, SQLite, Loguru
+**Tech Stack:** Python 3.14+, PyQt5, DriFox UI, SQLite, Loguru
 
 ## Architecture Quick Reference
 

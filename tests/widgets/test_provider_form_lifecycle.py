@@ -30,6 +30,7 @@ def _controller(form, shell):
     controller._provider_picker_card = shell
     controller._provider_edit_card = None
     controller._provider_view = "edit"
+    controller._return_to_settings_after_picker = True
     return controller
 
 

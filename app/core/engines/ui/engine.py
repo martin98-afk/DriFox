@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import threading
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
@@ -48,6 +49,35 @@ def _tools_schema_hash(tools: List[Dict]) -> str:
     except TypeError, ValueError:
         blob = repr(tools)
     return hashlib.md5(blob.encode("utf-8")).hexdigest()[:8]
+
+
+def _restore_tool_order(session, key: tuple, tools: list, pins: set | None) -> list:
+    """只持久化顺序指纹。定义、权限、固定项和按需提示始终取当前已过滤的目录。"""
+    sid = key[0]
+    meta = getattr(session, "metadata", None)
+    if not sid or getattr(session, "session_id", None) != sid or not isinstance(meta, dict):
+        return tools
+    if not tools or len(tools) > 512:
+        return tools
+    scope = [*key, sorted(pins) if pins is not None else None]
+    scope_id = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:24]
+    order = [hashlib.sha256(t["function"]["name"].encode()).hexdigest()[:24] for t in tools]
+    if len(set(order)) != len(order):
+        return tools
+    saved = meta.get("prompt_tool_order_v1")
+    if isinstance(saved, dict) and saved.get("scope") == scope_id:
+        previous = saved.get("order")
+        if (
+            isinstance(previous, list)
+            and len(previous) == len(order)
+            and all(isinstance(item, str) for item in previous)
+            and set(previous) == set(order)
+        ):
+            by_name = dict(zip(order, tools))
+            tools = [by_name[item] for item in previous]
+            order = previous
+    meta["prompt_tool_order_v1"] = {"scope": scope_id, "order": order}
+    return tools
 
 
 class UIEngine(BaseEngine):
@@ -120,6 +150,7 @@ class UIEngine(BaseEngine):
         # 注入 schema + tool_execute 中转调用，移除工具调用时返 Unknown tool。
         self._tools_snapshot: Optional[Dict[str, Any]] = None
         self._tools_snapshot_lock = threading.Lock()
+        self._recent_tool_snapshots = OrderedDict()
         # token 计算缓存（count_tools_tokens 要跑分词）：键 = (快照指纹, 模型, 校正比)
         self._tools_schema_cache: Dict[str, Any] = {
             "key": None,
@@ -147,6 +178,7 @@ class UIEngine(BaseEngine):
         self._adapter.retry_resolved.connect(lambda: self._emit("retry_resolved"))
         self._adapter.stream_started.connect(lambda: self._emit("stream_started"))
         self._adapter.context_updated.connect(lambda tc, lim, fa=False: self._emit("context_updated", tc, lim, fa))
+        self._adapter.context_activity.connect(lambda event: self._emit("context_activity", event))
         self._adapter.context_checkpoint.connect(lambda checkpoint: self._emit("context_checkpoint", checkpoint))
 
         # 调用父类构造
@@ -194,10 +226,13 @@ class UIEngine(BaseEngine):
 
     def cancel_streaming(self):
         self._invalidate_request()
+        # cancel_worker 会摘除 _current_worker，先落一次本轮缓存统计再取消
+        self._save_cache_stats()
         super().cancel_streaming()
 
     def stop(self, timeout_ms: Optional[int] = None) -> List[Dict]:
         self._invalidate_request()
+        self._save_cache_stats()
         return super().stop(timeout_ms)
 
     def cleanup(self):
@@ -498,18 +533,31 @@ class UIEngine(BaseEngine):
                     pass
         return (session_id, self._current_agent or "", bool(in_team))
 
-    def _aggregate_tools(self, session_id: str) -> List[Dict]:
+    def _aggregate_tools(self, session_id: str) -> tuple[List[Dict], dict]:
         """聚合工具 schema（含 MCP/LSP/subagent 动态注入 + schema 过滤器）"""
         builtin_tools = getattr(self._tool_executor, "_builtin_tools", None) if self._tool_executor else None
         agent_manager = self._get_agent_manager()
+        projection = {}
+        if self._current_agent and agent_manager is None:
+            return [], projection
         if self._current_agent:
-            return agent_manager.get_agent_tools_schema(
+            schemas = agent_manager.get_agent_tools_schema(
                 self._current_agent,
                 builtin_tools=builtin_tools,
                 session_id=session_id,
+                projection=projection,
             )
-        schemas = get_builtin_tools_schema(agent_manager, builtin_tools=builtin_tools, session_id=session_id)
-        return compact_tool_schemas(schemas)
+        else:
+            schemas = get_builtin_tools_schema(
+                agent_manager, builtin_tools=builtin_tools, session_id=session_id, projection=projection
+            )
+            if not self._tools_snapshot_key(session_id)[2]:
+                from app.tools.registry import ToolRegistry
+
+                team_only = ToolRegistry.get_instance().team_only_tools()
+                schemas = [s for s in schemas if s["function"]["name"] not in team_only]
+            schemas = compact_tool_schemas(schemas)
+        return schemas, projection
 
     def _get_tools_snapshot(self, session_id: str) -> Dict[str, Any]:
         """取（或建立）当前会话的工具 schema 快照，返回快照字典（调用方只读）"""
@@ -524,8 +572,35 @@ class UIEngine(BaseEngine):
             snap = getattr(self, "_tools_snapshot", None)
             if snap is not None and snap.get("key") == key:
                 return snap
-            tools = self._aggregate_tools(session_id)
-            snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools)}
+            # 每个会话仅保留一份，角色或团队变化时丢弃该会话旧版本。
+            # 未分配 ID 的临时对话不能跨切换复用。
+            recent = getattr(self, "_recent_tool_snapshots", None)
+            if recent is None:
+                self._recent_tool_snapshots = recent = OrderedDict()
+            cached = recent.pop(session_id, None)
+            if snap is not None and snap["key"][0] and snap["key"][0] != session_id:
+                recent[snap["key"][0]] = snap
+                if len(recent) > 7:
+                    recent.popitem(last=False)
+            if cached is not None and cached["key"] == key:
+                self._tools_snapshot = cached
+                return cached
+            from app.tools.tool_loading import conversation_tools, pinned_names
+            from app.utils.config import Settings
+
+            cfg = Settings.get_instance()
+            catalog = self._aggregate_tools(session_id)
+            schemas, projection = catalog if isinstance(catalog, tuple) else (catalog, {})
+            direct = projection.get("direct")
+            tools = conversation_tools(
+                schemas, settings=cfg, direct_names=direct, allow_mcp=projection.get("allow_mcp", True)
+            )
+            pins = pinned_names(cfg) if cfg.tool_loading.value == "auto" or direct is not None else None
+            manager = getattr(self, "_session_manager", None)
+            if manager is not None and session_id:
+                session = manager.get_current_session()
+                tools = _restore_tool_order(session, key, tools, pins)
+            snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools), "pins": pins}
             self._tools_snapshot = snap
             logger.info(
                 f"[ToolsSchema] 快照建立 snap={snap['hash']} tools={len(tools)} "
@@ -533,17 +608,26 @@ class UIEngine(BaseEngine):
             )
             return snap
 
-    def get_session_tools_schema(self, session_id: str = "") -> List[Dict]:
+    def _model_tools_snapshot(self, session_id: str, llm_config: Optional[Dict]) -> Dict[str, Any]:
+        from app.tools.tool_loading import fit_tool_budget
+
+        snap = self._get_tools_snapshot(session_id)
+        tools = fit_tool_budget(snap["tools"], llm_config or {}, snap.get("pins"))
+        if tools is snap["tools"]:
+            return snap
+        return {**snap, "tools": tools, "hash": _tools_schema_hash(tools)}
+
+    def get_session_tools_schema(self, session_id: str = "", llm_config: Optional[Dict] = None) -> List[Dict]:
         """本轮发送用工具 schema（会话内冻结）。
 
         冻结动机：tools 是请求前缀最外层，任何变动都会击穿服务端 prompt cache。
         插件工具增删改、热重载、MCP 启停均不影响快照——新工具经 PluginChanged
         hook 注入 schema 后用 tool_execute 中转调用，调用时按注入的最新 schema 传参。
-        唯一例外：切会话 / 切 agent / 进出团队（_tools_snapshot_key）。
+        同一窗口保留最近 8 个会话，切 agent / 进出团队时重新建立（_tools_snapshot_key）。
         角色裁剪（agent.permission/tools → denied）只读静态配置，同一 key 下
         结果确定，不会让同一会话的快照内容漂移。
         """
-        snap = self._get_tools_snapshot(session_id)
+        snap = self._model_tools_snapshot(session_id, llm_config)
         return copy.deepcopy(snap["tools"])
 
     # ========== 消息发送 ==========
@@ -656,7 +740,7 @@ class UIEngine(BaseEngine):
             window_workdir=_window_workdir,
             agent_manager=self._get_agent_manager(),
             tool_executor=self._tool_executor,
-            tools_provider=self.get_session_tools_schema,
+            tools_provider=lambda sid: self._model_tools_snapshot(sid, llm_config),
             hook_event=hook_event,
             delivery_id=delivery_id,
             hook_injected=hook_injected,
@@ -744,13 +828,15 @@ class UIEngine(BaseEngine):
         llm_config: Dict,
     ) -> List[Dict]:
         """委托给 ContextBudgetAllocator 构建消息"""
-        messages = self._conversation_core.context_builder.build_messages(
+        from app.tools.tool_loading import discovery_rule
+
+        snapshot = self._get_tools_snapshot(session.session_id)
+        return self._conversation_core.context_builder.build_messages(
             session=session,
             llm_config=llm_config,
             current_agent=self._current_agent,
+            tool_guidance=discovery_rule(snapshot),
         )
-
-        return messages
 
     def get_context_usage_snapshot(
         self,
@@ -833,6 +919,13 @@ class UIEngine(BaseEngine):
                             pass
             except Exception:
                 system_prompt = ""
+        from app.tools.tool_loading import discovery_rule
+
+        sid = str(getattr(session, "session_id", "") or "")
+        # 预算裁剪保留搜索和中转入口。统一缓存命中时无需重复对工具分词。
+        frozen = self._get_tools_snapshot(sid)
+        if rule := discovery_rule(frozen):
+            system_prompt = f"{system_prompt}\n\n{rule}" if system_prompt else rule
         model = str(llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
         # 本地估算校正系数（除数）：服务商能力 > app.config 覆盖 > 模型名兜底
         ratio = resolve_token_ratio(llm_config, model)
@@ -854,7 +947,7 @@ class UIEngine(BaseEngine):
         if api_message_count > len(session.messages):
             # 撤回或分支已越过上次请求的计量边界。
             api_prompt_tokens = 0
-        tools_key = self._tools_snapshot_key(str(getattr(session, "session_id", "") or ""))
+        tools_key = frozen["key"]
 
         # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示/预算，命中即返回拷贝。
         # 背景：下方 project_for_ui（全量消息过 8 层 tier）+ 逐条 token 估算 +
@@ -908,7 +1001,7 @@ class UIEngine(BaseEngine):
         # 快照本身冻结，故不再需要 TTL：指纹不变即内容不变。
         import time as _time
 
-        _tools_snap = self._get_tools_snapshot(str(getattr(session, "session_id", "") or ""))
+        _tools_snap = self._model_tools_snapshot(sid, llm_config)
         available_tools = _tools_snap["tools"]
         _cache = self._tools_schema_cache
         _token_key = (_tools_snap["hash"], model, ratio)
@@ -1053,7 +1146,7 @@ class UIEngine(BaseEngine):
         # 计算普通上下文和压缩上下文的 token 分解（供圆环绘制压缩段）
         compaction = dict(getattr(session, "compaction_state", {}) or {})
         if project_request:
-            compaction = dict(_ui_view.compaction_state)
+            compaction = dict(_ui_view.compaction_state or empty_compaction_state())
             checkpoint = _ui_view.compaction_cache
         elif checkpoint.get("prefix_digest"):
             compaction = empty_compaction_state()
@@ -1142,6 +1235,7 @@ class UIEngine(BaseEngine):
                 if name in (
                     "context_updated",
                     "context_checkpoint",
+                    "context_activity",
                     "content_received",
                     "reasoning_content_received",
                     "messages_updated",
@@ -1191,7 +1285,7 @@ class UIEngine(BaseEngine):
         self.cleanup()
 
     def _save_cache_stats(self):
-        """保存 Worker 的缓存统计到 Backend（Worker 被清理后仍可访问）"""
+        """保存 Worker 的缓存统计到 Backend（Worker 被清理后仍可访问；按会话归属隔离）"""
         from loguru import logger
 
         worker = getattr(self._conversation_executor, "_current_worker", None)
@@ -1207,16 +1301,36 @@ class UIEngine(BaseEngine):
                         stats_dict = stats
                     else:
                         stats_dict = stats.to_dict()
+                    if not isinstance(stats_dict, dict):
+                        logger.debug("[_save_cache_stats] stats_dict is not dict")
+                        return
                     hit_rate = stats_dict.get("hit_rate", 0.0)
                     cache_read = stats_dict.get("cache_read_tokens", 0)
                     logger.debug(f"[_save_cache_stats] hit_rate={hit_rate}, read={cache_read}")
-                    self._backend.set_last_cache_stats(stats_dict)
+                    session_id = self._cache_stats_session_id(worker)
+                    if session_id:
+                        self._backend.set_last_cache_stats(stats_dict, session_id)
+                    else:
+                        self._backend.set_last_cache_stats(stats_dict)
                 else:
                     logger.debug("[_save_cache_stats] stats is None")
             else:
                 logger.debug("[_save_cache_stats] worker has no get_cache_stats")
         except Exception as e:
             logger.debug(f"[_save_cache_stats] Error: {e}")
+
+    def _cache_stats_session_id(self, worker=None) -> str:
+        """统计归属的会话 id：worker 自身携带优先，回退引擎当前会话。"""
+        sid = getattr(worker, "session_id", "") if worker is not None else ""
+        if isinstance(sid, str) and sid:
+            return sid
+        try:
+            getter = getattr(self, "get_current_session", None)
+            session = getter() if callable(getter) else None
+            sid = getattr(session, "session_id", "") if session is not None else ""
+            return sid if isinstance(sid, str) else ""
+        except Exception:
+            return ""
 
     def _trigger_post_assistant_message(self, error: str):
         """在错误发起的会话中触发 PostAssistantMessage hook。"""
@@ -1264,6 +1378,12 @@ class UIEngine(BaseEngine):
         ).start()
 
     def _on_error(self, error: str):
+        # 错误结束不经过 _on_worker_finished：worker 被清理前先落一次缓存统计，
+        # 否则报错/中止时本轮 usage 丢失。
+        try:
+            self._save_cache_stats()
+        except Exception:
+            logger.debug("[ChatEngine] 错误路径缓存统计保存失败")
         try:
             self._trigger_post_assistant_message(error)
         except Exception:
@@ -1299,7 +1419,7 @@ class UIEngine(BaseEngine):
 class _PreSendWorker(QThread):
     """在后台线程执行消息预处理的 Worker。
 
-    负责：hook 触发 + session 注入 + build_messages + tool schema 获取。
+    负责：hook 触发、session 注入、工具快照获取和请求消息构建。
     所有操作不涉及 GUI，可以在非主线程安全执行。
 
     QEventLoop + QThread 模式：主线程通过 loop.exec() 等待，
@@ -1462,25 +1582,21 @@ class _PreSendWorker(QThread):
         if not self._hook_injected:
             _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
 
-        # ---- 5. build_messages ----
-        if self.isInterruptionRequested():
-            return
-        self._messages = self._adapter.build_messages(
-            self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
-            self._llm_config,
-            current_agent=self._current_agent,
-        )
-        if self._ephemeral and self._user_text:
-            # session 里没有这条消息（未写盘），但本轮请求需要一条 user 消息驱动生成
-            self._messages.append({"role": "user", "content": self._user_text})
-
-        # ---- 6. 获取 tool schema ----
+        # ---- 5. 获取 tool schema ----
         session_id = str(getattr(self._session, "session_id", "") or "")
         # 防御式取值：__new__ 构造的测试桩不经过 __init__
         _tools_provider = getattr(self, "_tools_provider", None)
+        rule = ""
         if _tools_provider is not None:
             # 引擎会话级快照：会话内冻结，保证 tools 前缀稳定（不随热重载漂移）
-            self._available_tools = _tools_provider(session_id)
+            snapshot = _tools_provider(session_id)
+            if isinstance(snapshot, dict):
+                from app.tools.tool_loading import discovery_rule
+
+                rule = discovery_rule(snapshot)
+                self._available_tools = copy.deepcopy(snapshot["tools"])
+            else:
+                self._available_tools = snapshot
         elif self._current_agent:
             self._available_tools = self._agent_manager.get_agent_tools_schema(
                 self._current_agent,
@@ -1494,3 +1610,16 @@ class _PreSendWorker(QThread):
                 session_id=session_id,
             )
             self._available_tools = compact_tool_schemas(schemas)
+
+        # ---- 6. build_messages ----
+        if self.isInterruptionRequested():
+            return
+        self._messages = self._adapter.build_messages(
+            self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
+            self._llm_config,
+            current_agent=self._current_agent,
+            **({"tool_guidance": rule} if rule else {}),
+        )
+        if self._ephemeral and self._user_text:
+            # session 里没有这条消息（未写盘），但本轮请求需要一条 user 消息驱动生成
+            self._messages.append({"role": "user", "content": self._user_text})

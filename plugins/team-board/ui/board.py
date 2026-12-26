@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from typing import cast
 
-from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import Colors, caps_for, font_size_css, global_font_family, scale_font_size
+from app.plugins.sdk import AppIcon, Colors, caps_for, font_size_css, global_font_family, scale_font_size
 
 from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView, ThinScrollBar
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
@@ -146,7 +146,8 @@ class TeamBoard(QWidget):
         self.detail.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, self.detail))
         self.detail.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, self.detail))
         self.detail.installEventFilter(self)
-        self.detail_close = QPushButton("×", self)
+        self.detail_close = QPushButton(AppIcon.CLOSE.qicon(), "", self)
+        self.detail_close.setIconSize(QSize(16, 16))
         self.detail_close.setObjectName("detailClose")
         self.detail_close.setAccessibleName("关闭详情")
         self.detail_close.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -242,7 +243,7 @@ class TeamBoard(QWidget):
         }
 
     _COLUMN_WIDTHS = (90, 64, 88, 88, 122)
-    _LANE_WIDTHS = (76, 200)
+    _LANE_WIDTHS = (84, 252)
     _LANE_MIN = 120  # 成员再多也不把泳道压到读不出名字，塞不下就横向滚动
 
     def _apply_font(self):
@@ -325,6 +326,11 @@ class TeamBoard(QWidget):
         palette.setColor(QPalette.Base, QColor(0, 0, 0, 0))
         palette.setColor(QPalette.Text, QColor(c.ink))
         self.setPalette(palette)
+        # 仅覆盖表格选区，保留详情内文本选择的系统高亮。
+        palette.setColor(QPalette.Highlight, QColor(0, 0, 0, 0))
+        palette.setColor(QPalette.HighlightedText, QColor(c.ink))
+        for view in (self.table, self.flow):
+            view.setPalette(palette)
         self._apply_font()
         self._apply_metrics()
         font = f"font-family: '{global_font_family()}';"
@@ -336,7 +342,7 @@ class TeamBoard(QWidget):
             f"padding: {scale_font_size(6)}px {scale_font_size(10)}px;"
             f"color: {c.muted}; background: transparent; }}"
             f"QPushButton:hover {{ background: {c.tint}; color: {c.ink}; }}"
-            f"QPushButton#nav:checked {{ background: {c.ink}; color: {c.surface}; font-weight: 600; }}"
+            f"QPushButton#nav:checked {{ background: {c.selected}; color: {c.roles[0]}; font-weight: 600; }}"
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
             f"QWidget#viewFrame {{ background: {c.surface_rgba}; border: 1px solid {c.line};"
             "border-radius: 10px; }"
@@ -375,7 +381,7 @@ class TeamBoard(QWidget):
     def set_return_action(self, action):
         self._return_action = action
         if action and self.return_button is None:
-            self.return_button = QPushButton("‹ 发起会话", self)
+            self.return_button = QPushButton(AppIcon.LEFT_ARROW.qicon(), "发起会话", self)
             self.return_button.setCursor(Qt.CursorShape.PointingHandCursor)
             self.return_button.clicked.connect(self._return_to_source)
             self.heading.insertWidget(0, self.return_button)

@@ -203,9 +203,13 @@ def test_cli_fallback_passes_source():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 专用探针")
-def test_lsp_setting_card_has_confirm_entry():
-    """源码级：LSP 设置卡必须有 confirm_by_key 调用（此前零命中 → 用户插件永远启不了）"""
-    src = (_REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "lsp_setting_card.py").read_text(encoding="utf-8")
+def test_lsp_actions_has_confirm_entry():
+    """源码级：LSP 能力动作必须有 confirm_by_key 调用（此前零命中 → 用户插件永远启不了）
+
+    LSP 列表页已迁能力管理（CapabilityActions，宿在 llm_settings_card.py），
+    原 lsp_setting_card.py 已删除。
+    """
+    src = (_REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "llm_settings_card.py").read_text(encoding="utf-8")
     assert "confirm_by_key" in src, "LSP 确认入口缺失"
 
 

@@ -75,6 +75,36 @@ def pool(qapp):
     p._cancel_idle_gc()
     p.clear()
 
+
+def test_chat_pool_releases_frame_and_renders_again_on_reuse(pool, qtbot):
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要 Servo 宿主")
+    from app.widgets.card_viewers import CodeWebViewer
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    viewer = CodeWebViewer(owner, _shared_chat_owner=owner)
+    owner.resize(500, 300)
+    viewer.resize(480, 260)
+    owner.show()
+    qtbot.waitUntil(lambda: viewer._is_js_ready and not viewer._image.isNull(), timeout=15000)
+    assert pool.release(viewer, chat_owner=owner)
+    assert viewer._frames_paused
+    assert viewer._frame_mapping is None
+    assert viewer._image.isNull()
+
+    assert pool.acquire(chat_owner=owner) is viewer
+    viewer.setParent(owner)
+    viewer.setUpdatesEnabled(True)
+    viewer.show()
+    assert not viewer._frames_paused
+    viewer.append_chunk("复用后的正文")
+    qtbot.waitUntil(lambda: not viewer._image.isNull(), timeout=10000)
+    qtbot.waitUntil(lambda: "复用后的正文" in (viewer._run_js_sync("document.body.innerText") or ""))
+
+
 class TestEnvSwitch:
     def test_enabled_by_default_releases_schedule_gc(self, pool):
         """默认开：release 成功入池后挂出单发 timer，间隔使用默认短窗口"""

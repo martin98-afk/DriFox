@@ -143,7 +143,7 @@ ctx 中的 `font_family` 和 `font_size` 必须应用到所有子控件，否则
 |----|------|-------------|
 | **第 1 层** | `self.setFont(QFont(family, size))` | 没有显式 QSS 字体的子控件获得级联 |
 | **第 2 层** | `re.sub` 替换 QSS 中 `font-size` | QSS 的 `font-size` 优先级高于 QFont 级联，会覆盖第 1 层 |
-| **第 3 层** | `FluentLabelBase.setFont()` 直接覆盖 | StrongBodyLabel 等内部有 `self.setFont(self.getFont())`，父级 QFont 无法级联 |
+| **第 3 层** | `TextLabel.setFont()` 直接覆盖 | StrongBodyLabel 等内部有 `self.setFont(self.getFont())`，父级 QFont 无法级联 |
 
 **标准实现（放在 `_apply_latest_theme` 中）：**
 
@@ -167,7 +167,7 @@ def _apply_latest_theme(self):
     self._retheme()
 
 def _retheme(self):
-    """替换所有 QLabel 的 color + font-size + 覆盖 FluentLabelBase"""
+    """替换所有 QLabel 的 color + font-size + 覆盖 TextLabel"""
     tc = getattr(self, "_cached_tc", "rgba(255,255,255,0.9)")
     ff = getattr(self, "_cached_font_family", "")
     fs = getattr(self, "_cached_font_size", 14)
@@ -175,7 +175,7 @@ def _retheme(self):
     for child in self.findChildren(QLabel):
         try:
             # 第 3 层：StrongBodyLabel 等强制覆盖
-            if isinstance(child, FluentLabelBase) and ff:
+            if isinstance(child, TextLabel) and ff:
                 child.setFont(QFont(ff, fs))
 
             # 第 2 层：替换 QSS 中的 color + font-size
@@ -220,7 +220,7 @@ def _make_style(color: str, font_family: str = "", font_size: int = 0, extra: st
 > **陷阱：**
 > 1. ❌ `QFont(family, 0)` → 字号极小； ✅ 必须用 `font_size if font_size else 14`
 > 2. ❌ 只改 QFont 不改 QSS → QSS 的 `font-size: 11px` 优先； ✅ 必须 `_retheme()` 也替换
-> 3. ❌ 漏掉 FluentLabelBase → StrongBodyLabel 内部 `setFont()` 覆盖父级； ✅ 必须第 3 层直接覆盖
+> 3. ❌ 漏掉 TextLabel → StrongBodyLabel 内部 `setFont()` 覆盖父级； ✅ 必须第 3 层直接覆盖
 > 4. ❌ 动态创建子控件后不刷新 → 新加的 QLabel 还是旧字号； ✅ 创建完调 `_retheme()`
 > 5. ❌ 按钮用 `_make_style` 覆盖 → 按钮的 background/border 丢失； ✅ 用专门的 `_xxx_btn_style(accent)`
 
@@ -460,8 +460,7 @@ class MyCard(QWidget):
 ### 7.1 为什么不用 QMessageBox
 
 - 原生 `QMessageBox.question()` 样式与 app 主题不统一（白底/系统默认）
-- qfluentwidgets 的 `MessageBox` 在插件闭包约束下不易获取主题色
-- **推荐方案**：使用 qfluentwidgets 的 `MaskDialogBase`（主程序 `ConfirmDialog` 也是用它）
+- **推荐方案**：使用 app.plugins.sdk 的 `MaskDialogBase`（主程序 `ConfirmDialog` 也是用它）
 
 ### 7.2 颜色从哪里来
 

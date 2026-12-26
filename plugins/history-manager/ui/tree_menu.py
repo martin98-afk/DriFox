@@ -45,6 +45,10 @@ _ICONS = {
     "compose": "新建会话",
     "hourglass": "临时会话",
     "pin": "置顶",
+    "unpin": "取消置顶",
+    "plus": "新建",
+    "setting": "setting",
+    "more-horizontal": "更多",
     "edit": "编辑",
     "sort": "arrow-up",
     "layout": "layout-grid",
@@ -78,6 +82,7 @@ def _menu_style() -> str:
             {get_font_family_css()} {font_size_css(13)}
         }}
         QMenu::icon {{ left: 12px; width: 16px; height: 16px; }}
+        QMenu::indicator {{ width: 16px; height: 16px; }}
         QMenu::item {{ padding: 8px 24px 8px 38px; border-radius: 8px; color: {Colors.TEXT_PRIMARY}; }}
         QMenu::item:selected {{ background: {Colors.TAB_HOVER_BG}; }}
         QMenu::item:disabled {{ color: {Colors.TEXT_MUTED}; }}
@@ -202,7 +207,7 @@ class PickerPopup(QWidget):
         self.empty.hide()
         lay.addWidget(self.empty)
 
-        for entry in entries or []:
+        for entry in _flatten_entries(entries or []):
             item = QListWidgetItem(str(entry.get("label") or ""))
             item.setSizeHint(QSize(0, self._row_height))
             if entry.get("kind") == "label":
@@ -553,7 +558,7 @@ def build_menu(parent: QWidget, items: list):
     """构建菜单：条目少用 QMenu；叶子超阈值改用 PickerPopup（独立 Qt.Tool 浮层）。"""
     Colors.refresh()
     if _leaf_count(items) > _PICKER_THRESHOLD:
-        popup = PickerPopup(_flatten_entries(items), parent)
+        popup = PickerPopup(items, parent)
         popup.pending_entries = None
         return popup
 

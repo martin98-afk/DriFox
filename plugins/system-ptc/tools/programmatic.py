@@ -7,11 +7,10 @@ import re
 import runpy
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from itertools import count
 from threading import Lock
 from pathlib import Path
-
-from loguru import logger
 
 from app.tools.result import ToolResult
 
@@ -29,7 +28,7 @@ _SCHEMA = {
         "name": "programmatic",
         "description": (
             "选择规则：单步直调；2+ 只读操作、先搜再读、跨文件汇总或连续翻页时，一次编排。"
-            "emit(value) 只保留最后一次并在返回 JSON 中附覆盖警告；超出默认 32 KiB 返回有效 JSON，preview 仅含头尾各最多 2 KiB。"
+            "emit(value) 可多次调用，按顺序追加为 JSON 数组（单次直接返回该值）；超出默认 32 KiB 返回有效 JSON，preview 仅含头尾各最多 2 KiB。"
             "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
             "tools.call(name,args) 返回 {ok,error,data,text,code?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
@@ -355,7 +354,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             details["start_index"] = start_index
         return failure(
             "call_limit",
-            f"本次脚本最多调用 {_MAX_CALLS} 次工具，已返回已完成结果",
+            f"本次脚本已达到 {_MAX_CALLS} 次工具调用上限，已返回已完成结果",
             **details,
         )
 
@@ -405,7 +404,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
         frame = pipe.recv_bytes(2 * 1024 * 1024 + 1)
         payload = frame[1:].decode()
         if frame.startswith(b"?"):
-            bridge_request_bytes += len(payload.encode())
+            bridge_request_bytes += len(frame) - 1
             progress["bridge_request_bytes"] = bridge_request_bytes
         if frame.startswith(b"~"):
             snapshot = json.loads(payload)
@@ -413,8 +412,6 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             progress["last_emit"] = snapshot
             progress["last_emit_original_bytes"] = snapshot.get("original_bytes", 0)
             progress["last_emit_truncated"] = snapshot.get("truncated", False)
-            if progress["emits"] > 1:
-                progress["warning"] = f"emit/text 调用了 {progress['emits']} 次，只返回最后一次"
             continue
         if frame.startswith(b"!"):
             raise ValueError(_with_hint(payload, lookup))
@@ -443,9 +440,6 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 "final_output_bytes": len(payload),
                 "estimated_bytes_reduced": max(0, bridge_response_bytes - len(payload)),
             }
-            if progress["emits"] > 1:
-                stats["warning"] = f"emit/text 调用了 {progress['emits']} 次，只返回最后一次"
-                logger.warning("[PTC] {}", stats["warning"])
             return ToolResult(
                 True,
                 content=payload,
@@ -478,7 +472,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             )
         elif op in ("names", "schema", "search"):
             if queries >= _MAX_QUERIES:
-                data = encode(failure("query_limit", f"本次脚本最多查询 {_MAX_QUERIES} 次工具目录"))
+                data = encode(failure("query_limit", f"本次脚本已达到 {_MAX_QUERIES} 次工具目录查询上限"))
             elif result_budget_exhausted:
                 data = encode(result_limit_reply())
             else:
@@ -566,13 +560,19 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             info = deferred.get(batch_id)
             if info is None:
                 data = encode(failure("tool_error", f"未知的批次：{batch_id}"))
-            elif info["future"] is not None and not info["future"].done():
-                data = b'{"ok":true,"value":false}'
             else:
-                if info["future"] is not None:
-                    info["future"].result()
-                data = info["data"]
-                del deferred[batch_id]
+                future = info["future"]
+                # 单批且无 JS 定时器时直接等完成通知，减少一次固定 10 ms 休眠。
+                if future is not None and not future.done() and args.get("wait") is True:
+                    wait([future], timeout=min(0.01, max(0, deadline - time.monotonic())))
+                    check()
+                if future is not None and not future.done():
+                    data = b'{"ok":true,"value":false}'
+                else:
+                    if future is not None:
+                        future.result()
+                    data = info["data"]
+                    del deferred[batch_id]
         elif op in ("call", "parallel"):
             jobs = args.get("jobs") if op == "parallel" and isinstance(args, dict) else None
             if op == "parallel" and (not isinstance(jobs, list) or not jobs):
@@ -664,6 +664,8 @@ def _trace_summary(dispatch, started, progress=None):
             {
                 key: progress[key]
                 for key in (
+                    "launcher",
+                    "launch_ms",
                     "bridge_request_bytes",
                     "bridge_response_bytes",
                     "call_budget_used",
@@ -673,7 +675,6 @@ def _trace_summary(dispatch, started, progress=None):
                     "emits",
                     "last_emit_original_bytes",
                     "last_emit_truncated",
-                    "warning",
                 )
                 if key in progress
             }
@@ -688,6 +689,160 @@ def _partial_emit_note(progress):
     serialized = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
     limit_kib = snapshot.get("limit_bytes", 8 * 1024) / 1024
     return f"\n失败前最后一次 emit 快照（预算 {limit_kib:g} KiB）：{serialized}"
+
+
+# 只复用未接触脚本的启动进程。每次执行都有独立的管道、进程和 QuickJS 上下文。
+# 不在运行 Qt 的宿主中 fork，也不改 multiprocessing 的全局启动方式。
+_LAUNCHER_IDLE = 60
+# macOS 连续 fork 实测启动器 RSS 每次约增加 16 KiB。即使持续繁忙也要定期回收。
+_LAUNCHER_MAX_RUNS = 128
+_launcher_lock = Lock()
+_launcher = None
+_retry_after = 0.0
+
+
+def _can_preload():
+    import socket
+    import sys
+
+    return (
+        os.name == "posix"
+        and hasattr(os, "fork")
+        and hasattr(socket, "send_fds")
+        and not getattr(sys, "frozen", False)
+        and bool(sys.executable)
+        and time.monotonic() >= _retry_after
+    )
+
+
+def _close_launcher():
+    """调用方持有 _launcher_lock。关闭控制管道也会通知启动进程回收其当前子进程。"""
+    from subprocess import TimeoutExpired
+
+    global _launcher
+    if _launcher is None:
+        return
+    proc, control, _, _ = _launcher
+    _launcher = None
+    control.close()
+    try:
+        proc.wait(timeout=0.5)
+    except TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _reap_launcher(proc, control):
+    proc.wait()
+    control.close()
+
+
+def _start_isolated(child):
+    import socket
+    import subprocess
+    import sys
+    from threading import Thread
+
+    global _launcher
+    stat = os.stat(_RUNTIME)
+    version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    if _launcher:
+        proc, _, previous, runs = _launcher
+        if previous != version or runs >= _LAUNCHER_MAX_RUNS or proc.poll() is not None:
+            _close_launcher()
+    warm = _launcher is not None
+    if not warm:
+        control, remote = socket.socketpair()
+        control.settimeout(1.0)
+        try:
+            # 只传控制端，代码、参数和会话数据均不进入命令行或启动进程。
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", _RUNTIME, str(remote.fileno()), str(_LAUNCHER_IDLE)],
+                pass_fds=(remote.fileno(),),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except BaseException:
+            control.close()
+            raise
+        finally:
+            remote.close()
+        _launcher = proc, control, version, 0
+        # 空闲退出后立即回收，不等下一次调用或应用退出。
+        Thread(target=_reap_launcher, args=(proc, control), daemon=True, name="ptc-launcher-reap").start()
+    proc, control, _, runs = _launcher
+    socket.send_fds(control, [b"+"], [child.fileno()])
+    if control.recv(1) != b"+":
+        raise OSError("PTC 启动器未就绪")
+    _launcher = proc, control, version, runs + 1
+    return "warm" if warm else "cold"
+
+
+@contextmanager
+def _script_pipe(code, output_limit, timeout, args, progress):
+    global _retry_after
+    ctx = multiprocessing.get_context("spawn")
+    if _can_preload() and _launcher_lock.acquire(blocking=False):
+        try:
+            payload = json.dumps([code, output_limit, timeout, args], ensure_ascii=False).encode()
+            if len(payload) <= 2 * 1024 * 1024:
+                parent, child = ctx.Pipe()
+                with parent, child:
+                    try:
+                        progress["launcher"] = _start_isolated(child)
+                    except (EOFError, OSError, ImportError, RuntimeError):
+                        # 仅在脚本交付前允许回退，交付后绝不重试有副作用的脚本。
+                        _close_launcher()
+                        # 例如依赖只能经 .pth 加载，避免每个脚本都支付一次失败启动。
+                        _retry_after = time.monotonic() + _LAUNCHER_IDLE
+                    else:
+                        child.close()
+                        try:
+                            parent.send_bytes(payload)
+                            yield parent
+                        finally:
+                            _finish_isolated()
+                        return
+        finally:
+            _launcher_lock.release()
+
+    parent, child = ctx.Pipe()
+    with parent, child:
+        # 打包、Windows、启动器忙或不可用时保留原始独立 spawn 路径。
+        progress["launcher"] = "spawn"
+        proc = ctx.Process(
+            target=runpy.run_path,
+            args=(
+                _RUNTIME,
+                {"pipe": child, "program": code, "output_limit": output_limit, "timeout": timeout, "args": args},
+                "__ptc__",
+            ),
+            daemon=True,
+        )
+        try:
+            proc.start()
+            child.close()
+            yield parent
+        finally:
+            parent.close()
+            if proc.pid is not None:
+                proc.join(0.1)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
+            proc.close()
+
+
+def _finish_isolated():
+    _, control, _, _ = _launcher
+    try:
+        control.sendall(b"-")
+        if control.recv(1) == b"-":
+            return
+    except (OSError, EOFError):
+        pass
+    _close_launcher()
 
 
 def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=None):
@@ -707,7 +862,12 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
             workdir = tool_ctx.get("workdir")
             path = Path(workdir) / path if workdir else path
         try:
-            code = path.read_text(encoding="utf-8")
+            # 先按字节限读，避免超大脚本在预算检查前被完整加载。
+            with path.open("rb") as stream:
+                raw = stream.read(131072 + 1)
+            if len(raw) > 131072:
+                return ToolResult(False, error="请提供不超过 128 KiB 的程序")
+            code = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except OSError as exc:
             return ToolResult(False, error=f"读取脚本失败：{exc}")
         except UnicodeDecodeError:
@@ -726,36 +886,26 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
     pool = tool_ctx.get("capabilities")
     api = pool["tool.read"]() if pool is not None and "tool.read" in pool else None
     lookup = api["get"] if api else None
-    ctx = multiprocessing.get_context("spawn")
-    parent, child = ctx.Pipe()
-    # 动态加载的插件模块不可按名称重新导入，用标准库入口加载固定的插件脚本。
-    proc = ctx.Process(
-        target=runpy.run_path,
-        args=(
-            _RUNTIME,
-            {"pipe": child, "program": code, "output_limit": output_limit, "timeout": timeout, "args": args},
-            "__ptc__",
-        ),
-        daemon=True,
-    )
     progress = {"emits": 0, "last_emit": None, "call_budget_used": 0, "queries": 0}
     started = time.monotonic()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ptc-defer")
     try:
-        proc.start()
-        child.close()
-        result = _serve(
-            parent,
-            dispatch,
-            tool_ctx["is_cancelled"],
-            time.monotonic() + timeout,
-            tool_ctx.get("describe_tools"),
-            lookup,
-            output_limit,
-            tool_ctx.get("workdir"),
-            progress,
-            executor,
-        )
+        if tool_ctx["is_cancelled"]():
+            raise InterruptedError("程序已取消")
+        with _script_pipe(code, output_limit, timeout, args, progress) as parent:
+            progress["launch_ms"] = round((time.monotonic() - started) * 1000, 2)
+            result = _serve(
+                parent,
+                dispatch,
+                tool_ctx["is_cancelled"],
+                time.monotonic() + timeout,
+                tool_ctx.get("describe_tools"),
+                lookup,
+                output_limit,
+                tool_ctx.get("workdir"),
+                progress,
+                executor,
+            )
         result.data.update(_trace_summary(dispatch, started, progress))
         return result
     except EOFError:
@@ -771,14 +921,6 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         return ToolResult(False, error=f"本地 PTC：{message}{note}", data=_trace_summary(dispatch, started, progress))
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
-        child.close()
-        parent.close()
-        if proc.pid is not None:
-            proc.join(0.1)
-            if proc.is_alive():
-                proc.kill()
-                proc.join()
-        proc.close()
 
 
 def register(registry):
@@ -793,8 +935,10 @@ def register(registry):
         description="按当前会话权限编排工具，每步分别检查权限",
         preview=lambda args: args.get("description", ""),
         metadata={
+            "discovery_intent": "orchestrate",
             "nested_tools": _LEGACY,
             "nested_mode": "session",
+            "legacy_services": (),
             "normalize_nested_args": _normalize,
             "nested_forwarder": "tool_execute",
             "ordered_calls": True,

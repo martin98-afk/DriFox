@@ -35,15 +35,21 @@ Thumbs.db
 !docs/perf/
 docs/perf/*
 !docs/perf/perf-ledger.md
+!docs/perf/session-storage.md
 docs/plugins/*
 !docs/plugins/gateway-platforms.md
 !docs/plugins/runtime-engines.md
 !docs/plugins/ui-modules.md
+!docs/plugins/startup-animation.md
 !docs/plugins/ui-slots.md
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md
 !docs/plugins/capabilities.md
+!docs/plugins/assistant-memory.md
+!docs/plugins/plugin-reload.md
 !docs/plugins/coding-tools.md
+!docs/plugins/capability-learning-benchmark.md
+!docs/plugins/capability-flow.html
 !docs/plugins/subagents.md
 
 # Build artifacts

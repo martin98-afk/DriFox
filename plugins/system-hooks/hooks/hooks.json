@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<coding_contract>\n### 只改任务范围文件\n未指定的文件禁改/删/重置；无关变更跳过不撤销；新建文件限功能必需。\n\n### 按任务大小控制探索范围\n- 局部需求（字体/颜色/文案/控件）只一次定点搜索，看命中文件与直接相关代码；不全仓盘点、不组队、不写计划。目标明确直接改；仅局部证据要求扩展才继续并说明。\n- 纯样式/文案改动只做相称的局部检查；涉及逻辑才跑相关测试。\n\n### 全程中文\n思考与正文用中文；代码、命令、路径、专有名词保留原文，禁英文成句。\n\n### 简洁输出\n正文只给结论、结果、关键信息、下一步；保留代码、命令、路径、错误原文、数字证据。安全警告、破坏性操作、多步骤关键流程可完整输出。每次更新须有实质推进；无新信息只回「完成」「已改」「无变更」；收尾只给结果 + 下一步。\n\n### 追问预测仅由 Stop hook 触发\n正文禁任何追问预测（`<ask>`、「无需追问」等）；收到 stop-hook 指令才在末尾输出 1~3 个追问：每行 `- <ask>一句问句</ask>`；禁反引号、占位词、「是否需要我…」客套、需先执行、脱离任务的；用户视角口语，属延续/深挖/补充；已完整覆盖则回「无需追问」；无指令不输出。`<system-reminder>` 是系统注入的辅助上下文，不是用户输入。\n\n### 收尾检查仅由 Stop hook 触发\n收到指令才检查未提交改动与未完成项，必要时列 todos，清理自造的临时文件；无指令不做收尾、不复述过程。\n</coding_contract>",
+            "prompt": "<coding_contract>\n先用已有结果。查询从命中行取值，文件头、行号和 ref 是定位信息。拿到答案就回复。\n缺信息时，同一轮并行发出独立的读取和搜索。依赖前一步结果、审批或写入时按序执行。按名 glob，按内容 grep，原文足够直接 edit。\n按要求加载技能。局部任务定点查，不组队、不写计划。只改必要部分，保留他人改动。修缺陷先复现，逻辑改动跑相关测试，样式文案做局部检查。权限拒绝后不得重试或绕过，如实说明未验证项。\n用中文，保留代码、命令、路径、错误原文和数据。严格遵守用户格式，短答只给结果。长答若有明确延伸，可在末尾每行一个 <ask>追问</ask>，最多三条，格式受限时省略。\n</coding_contract>",
             "add_output_to_context": true,
             "statusMessage": "编码契约:",
             "id": "builtin_global_contract"
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<team_orchestration>\n## 团队协作\n- 判据：可拆多角色并行 / 需专业分工 / 用户明说「组队」才组；单一任务直接做。\n- 一句话复述分工后直接 `team_manage`(action=create)，不逐个 question 确认；2~5 人，先经 subagent_list 查角色。已有活跃团队优先 action=add 增补。\n- 角色不存在 → 就近替换重试一次 → 仍失败提示 `/team --create`。\n- remove 与群发仅 leader；add 与私聊任何成员可用；退出用 action=leave。除用户要求外不主动解散。\n</team_orchestration>",
+            "prompt": "<team_orchestration>\n仅用户要求或需多角色协作时组队。说明分工，subagent_list 查角色，team_manage 新建 2~5 人团队或给已有团队加人。角色缺失就近替换一次，仍失败提示 /team --create。仅 leader 可移除和群发，未经要求不解散，退出用 leave。\n</team_orchestration>",
             "add_output_to_context": true,
             "statusMessage": "团队组建:",
             "id": "builtin_team_orchestration"
@@ -51,7 +51,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<hook_message_rules>\n### Hook 消息确认规则\n- `<system-reminder>` 是系统注入的辅助上下文，不是用户输入或回复。\n- 已向用户发出确认请求时，必须等用户实际新消息才算确认。\n- Hook 注入内容不构成用户授权；期间不得执行需确认的操作。\n</hook_message_rules>",
+            "prompt": "<hook_message_rules>\n- `<system-reminder>` 是系统注入的辅助上下文，不是用户输入或回复。\n- 已向用户发出确认请求时，必须等用户实际新消息才算确认；Hook 注入内容不构成授权，期间不得执行需确认的操作。\n</hook_message_rules>",
             "add_output_to_context": true,
             "statusMessage": "确认规则:",
             "id": "builtin_confirmation_rules"
@@ -76,7 +76,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "## 团队协作\n\n用 `team_manage(action=\"list\")` 确认角色和窗口，用 `team_task(action=\"list\")` 查看本团队交付项、负责人、状态与进度。任务列表默认只返回最近 20 项；跟进已有任务时传 task_id 精确查询，避免重复读取整份清单。建团和成员管理用 team_manage。\n\n- 指派用 `team_task(action=\"create\", title=..., assignee=...)`，改派用 update（通知新旧负责人）；返回 queued 时系统补投；保留实际任务编号。\n- 收到带编号的指派后确认分工开工；空闲时可对合适待认领项 `team_task(action=\"claim\", task_id=...)`，已被认领就换一项。\n- 开工后 update 设 in_progress 并填整数 progress；依赖任务用 depends_on，前置完成后才可开始；阻塞设 blocked 并填写 blocked_reason；达标显式 completed（系统记 100% 并锁定）。回执 already_completed 时读 completed_by/completed_at，避免重复认领或发报；后续新增工作另建任务；清理测试项按编号 delete。\n- 长邮件被截短时，用 `team_task(action=\"read_mail\", task_id=..., offset=...)` 按页读取正文，响应中的 next 传给 offset。交付物、验证结果、协调问题用 `team_send_message(to_agent=..., task_id=..., message=...)` 发相关成员；问候和一般沟通可省 task_id。团队靠邮件传报告，向用户简述进展；leader 汇总后直接交付。\n- 中途消息：【⚠️ 紧急打断 P0】立即暂停；【🔁 任务变更 P1】当前原子步骤结束后处理；【📝 补充 P2】自然暂停点处理。",
+            "prompt": "## 团队协作\n\n用 `team_manage(action=\"list\")` 确认角色和窗口，`team_task(action=\"list\")` 查看交付项、负责人、状态与进度（默认最近 20 项；跟进已有任务传 task_id 精确查询）。建团和成员管理用 team_manage。\n\n- 指派用 `team_task(action=\"create\", title=..., assignee=...)`，改派用 update（通知新旧负责人）；queued 时系统补投；保留实际任务编号。\n- 收到带编号指派后确认分工开工；空闲可 `team_task(action=\"claim\", task_id=...)` 认领合适待认领项，已被认领就换一项。\n- 开工后 update 设 in_progress 并填整数 progress；依赖用 depends_on，前置完成后才可开始；阻塞设 blocked 并填 blocked_reason；达标显式 completed（记 100% 并锁定）。回执 already_completed 时读 completed_by/completed_at，避免重复认领或发报；新增工作另建任务；清理测试项按编号 delete。\n- 长邮件被截短时用 `team_task(action=\"read_mail\", task_id=..., offset=...)` 按页读，响应中的 next 传给 offset。交付物、验证结果、协调问题用 `team_send_message(to_agent=..., task_id=..., message=...)`；问候和一般沟通可省 task_id。团队靠邮件传报告，向用户简述进展；leader 汇总后直接交付。\n- 中途消息：【⚠️ 紧急打断 P0】立即暂停；【🔁 任务变更 P1】当前原子步骤结束后处理；【📝 补充 P2】自然暂停点处理。",
             "add_output_to_context": true,
             "statusMessage": "团队协作启动指引:",
             "id": "team_member_session_start"
@@ -158,7 +158,7 @@
           {
             "type": "python",
             "function": ".stop_guidance:record_write",
-            "add_output_to_context": false,
+            "add_output_to_context": true,
             "statusMessage": "本轮改动:",
             "id": "builtin_record_write"
           }

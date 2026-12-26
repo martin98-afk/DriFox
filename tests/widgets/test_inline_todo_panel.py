@@ -18,8 +18,22 @@ from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QFrame, QLabel, QScrollArea, QWidget  # noqa: E402
 
 from app.utils.design_tokens import Colors  # noqa: E402
-from app.widgets.inline_todo_panel import InlineTodoPanel  # noqa: E402
 from app.widgets.status_dot import StatusDot  # noqa: E402
+
+
+def _load_todo_panel_cls():
+    """按文件路径加载插件面板类（plugins/system-core/ui/todo_panel.py）"""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "plugins" / "system-core" / "ui" / "todo_panel.py"
+    spec = importlib.util.spec_from_file_location("_test_system_core_todo_panel", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.InlineTodoPanel
+
+
+InlineTodoPanel = _load_todo_panel_cls()
 
 
 @pytest.fixture()
@@ -171,8 +185,8 @@ def test_item_single_line_elided_with_full_tooltip(panel):
     assert "优先级" in label.toolTip()
 
 
-def test_in_progress_emphasized_with_accent_bar(panel):
-    """仅置顶条带琥珀重点样式；列表条目一律普通行"""
+def test_in_progress_visible_once_without_accent_bar(panel):
+    """展开后只在常驻区显示进行中条目"""
     panel.update_todos(
         [
             {"content": "done", "status": "completed", "priority": "medium"},
@@ -181,14 +195,25 @@ def test_in_progress_emphasized_with_accent_bar(panel):
         ]
     )
     items = _items(panel)
-    assert [w.property("status") for w in items] == ["completed", "in_progress", "pending"]
+    panel._set_collapsed(False)
+    assert [w.property("status") for w in items] == ["completed", "pending"]
     run_items = _running_items(panel)
     assert len(run_items) == 1
     assert run_items[0].property("pinned")
-    assert "rgba(245, 158, 11, 0.10)" in panel._running_wrap.styleSheet()
-    assert "font-weight: 600" in run_items[0].findChild(QLabel, "taskContent").styleSheet()
-    list_run = next(w for w in items if w.property("status") == "in_progress")
-    assert "font-weight: 500" in list_run.findChild(QLabel, "taskContent").styleSheet()
+    assert "background: transparent" in panel._running_wrap.styleSheet()
+    assert "font-weight: normal" in run_items[0].findChild(QLabel, "taskContent").styleSheet()
+    assert "border-left" not in run_items[0].styleSheet()
+    assert run_items[0].findChild(QWidget, "taskSpinner")._tint == Colors.TEXT_ACCENT
+
+
+def test_completed_list_collapses_once_and_can_reopen(panel):
+    panel.update_todos([{"content": "todo", "status": "pending"}])
+    panel._set_collapsed(False)
+    panel.update_todos([{"content": "todo", "status": "completed"}])
+    assert panel.is_collapsed()
+    panel._on_collapse_clicked()
+    assert not panel.is_collapsed()
+    assert len(_items(panel)) == 1
 
 
 def test_pending_dot_status_dot_priority_color(panel):
@@ -245,4 +270,4 @@ def test_theme_refresh_keeps_running_style(panel):
     """主题刷新后置顶条样式仍在（QSS 重放）"""
     panel.update_todos([{"content": "doing", "status": "in_progress", "priority": "medium"}])
     panel.refresh_style()
-    assert "rgba(245, 158, 11, 0.10)" in panel._running_wrap.styleSheet()
+    assert "background: transparent" in panel._running_wrap.styleSheet()

@@ -1,27 +1,47 @@
 """Servo 内嵌网页视图。通过 QProcess 交换命令，按能力使用共享纹理或像素帧。"""
 
 import atexit
-from collections.abc import Callable
+from collections.abc import Buffer, Callable
 from functools import cache, partial
 import math
 import mmap
 import secrets
+import shutil
 import json
 import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
+from threading import Thread
 import time
-from weakref import ref
+from typing import cast
+from weakref import WeakSet, ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
-    QCoreApplication, QDir, QEvent, QLibraryInfo, QObject, QPoint, QPointF, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
-    pyqtSignal, pyqtSlot,
+    QCoreApplication,
+    QDir,
+    QEvent,
+    QFile,
+    QIODevice,
+    QLibraryInfo,
+    QObject,
+    QPoint,
+    QPointF,
+    QProcess,
+    QProcessEnvironment,
+    QRectF,
+    QTemporaryDir,
+    QTemporaryFile,
+    QTimer,
+    QUrl,
+    Qt,
+    pyqtSignal,
+    pyqtSlot,
 )
-from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QRegion, QTouchDevice, QTouchEvent
+from PyQt5.QtWidgets import QSplitter, QWidget
 
 from loguru import logger
 
@@ -123,24 +143,90 @@ def servo_host_path() -> Path | None:
     return next((path.resolve() for path in paths if path.is_file()), None)
 
 
+_COOKIE_FIELD_NAMES = {
+    "name": "name",
+    "value": "value",
+    "domain": "domain",
+    "path": "path",
+    "secure": "secure",
+    "http_only": "http_only",
+    "httpOnly": "http_only",
+    "same_site": "same_site",
+    "sameSite": "same_site",
+    "max_age": "max_age",
+    "maxAge": "max_age",
+    "expires": "expires",
+    "partitioned": "partitioned",
+}
+
+
 def _allow_shared_surfaces() -> bool:
-    return (
-        sys.platform in {"darwin", "win32", "linux"}
-        and (
-            (sys.platform == "darwin" and QGuiApplication.platformName() == "cocoa")
-            or (sys.platform == "win32" and QGuiApplication.platformName() in {"windows", "windowsdesktop"})
-            or (sys.platform == "linux" and QGuiApplication.platformName() in {"xcb", "wayland"})
-        )
-        and os.getenv("DRIFOX_SERVO_SHARED_TEXTURE", "auto").lower() not in {"0", "off", "false"}
-        and os.getenv("DRIFOX_SERVO_GRAPHICS", "").lower() not in {"software", "warp"}
-        and os.getenv("QT_OPENGL", "").lower() != "software"
-        and not QCoreApplication.testAttribute(Qt.AA_UseSoftwareOpenGL)
-    )
+    # 共享纹理路径暂不使用，所有平台统一走像素帧。
+    return False
 
 
 def _frame_buffer_capacity(size: int, maximum: int) -> int:
     """按所需像素字节分配共享映射，避免每页额外向上占满一个 MiB。"""
     return min(max(0, size), maximum)
+
+
+class _QtFrameMapping:
+    """macOS 共享帧。QFile 借用临时文件描述符，像素只能在归还宿主前读取。"""
+
+    def __init__(self, fd: int, size: int):
+        self._file = QFile()
+        if not self._file.open(fd, QIODevice.OpenModeFlag.ReadOnly):
+            raise OSError(self._file.errorString())
+        address = self._file.map(0, size)
+        if not address:
+            raise OSError(self._file.errorString())
+        address.setsize(size)
+        address.setwriteable(False)
+        self._address = address
+        self._readers = 0
+        self.closed = False
+
+    def __buffer__(self, flags: int) -> memoryview:
+        if self.closed:
+            raise ValueError("共享帧已释放")
+        view = memoryview(cast(Buffer, self._address))  # sip.voidptr 在 C 层导出缓冲区。
+        self._readers += 1
+        return view
+
+    def __release_buffer__(self, view: memoryview) -> None:
+        self._readers -= 1
+        if self.closed and not self._readers:
+            self._unmap()
+
+    def __len__(self):
+        return len(self._address)
+
+    def __getitem__(self, key):
+        # 角点标记必须和 mmap 切片一样是独立的 bytes，不能跨 presented 借用地址。
+        with memoryview(self) as pixels:
+            return bytes(pixels[key]) if isinstance(key, slice) else pixels[key]
+
+    def _unmap(self) -> None:
+        self._file.unmap(self._address)
+        self._file.close()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        # 尺寸变化可能发生在 framePresented 回调中，等最后一个 Qt 读取者退出。
+        if not self._readers:
+            self._unmap()
+
+
+def _map_frame_file(fd: int, capacity: int):
+    # 本机 macOS 上 Python 文件映射每次约 3–4 ms，一张消息从占位到落高可能换代三次。
+    if sys.platform == "darwin":
+        try:
+            return _QtFrameMapping(fd, capacity)
+        except OSError:
+            pass
+    return mmap.mmap(fd, capacity, access=mmap.ACCESS_READ)
 
 
 def _profile_root() -> Path:
@@ -340,6 +426,92 @@ class _PersistentProfile:
         return None
 
 
+class _SharedProfile:
+    """共享宿主的视图引用：目录归宿主进程所有，视图销毁不删。
+
+    共享视图不再各自创建 view-XXXXXX 目录，document 文件直接写进宿主
+    profile（chat-XXXXXX 或持久 profile），随视图销毁由 QTemporaryFile 清理；
+    目录本身由 _ChatServoProcess 退出时统一删除。
+    """
+
+    def __init__(self, profile):
+        self._profile = profile
+
+    def path(self):
+        return self._profile.path()
+
+    def isValid(self):
+        return self._profile.isValid()
+
+    def errorString(self):
+        return self._profile.errorString()
+
+    def remove(self):
+        return None
+
+
+_profiles_swept = False
+
+
+def _servo_host_running() -> bool | None:
+    """是否有其它 Servo 宿主进程在运行（排除本进程的子进程）；None 表示无法判定。"""
+    try:
+        import psutil
+
+        own = {child.pid for child in psutil.Process().children(recursive=True)}
+        for proc in psutil.process_iter(["name"]):
+            if proc.pid in own:
+                continue
+            name = (proc.info.get("name") or "").lower()
+            if name.removesuffix(".exe") == "drifox-servo-host":
+                return True
+        return False
+    except Exception:
+        return None
+
+
+def _sweep_stale_profiles_once() -> Thread | None:
+    """首次建页只调度一次。进程枚举和过期临时目录清扫都不占用 Qt 线程。"""
+    global _profiles_swept
+    if _profiles_swept:
+        return None
+    _profiles_swept = True
+    if os.environ.get("DRIFOX_SERVO_SWEEP", "").strip().lower() in {"0", "off", "false", "no"}:
+        return None
+    try:
+        # 固定清理边界，后台任务绝不接触窗口、QTemporaryDir 或新建的 profile。
+        worker = Thread(
+            target=_sweep_stale_profiles, args=(_profile_root(), time.time() - 3600),
+            name="servo-profile-sweep", daemon=True,
+        )
+        worker.start()
+        return worker
+    except (OSError, RuntimeError):
+        return None
+
+
+def _sweep_stale_profiles(root: Path, cutoff: float) -> None:
+    checked_hosts = False
+    try:
+        for entry in root.iterdir():
+            if not entry.name.startswith(("view-", "chat-")):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir() or entry.stat().st_mtime > cutoff:
+                    continue
+                if not checked_hosts:
+                    if _servo_host_running() is not False:
+                        return
+                    checked_hosts = True
+                # 枚举进程期间目录可能又被使用。
+                if entry.stat().st_mtime <= cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                continue
+    except OSError:
+        return
+
+
 class _ServoProcess(QProcess):
     """持有单个视图的临时文件，允许视图先于子进程销毁。"""
 
@@ -494,10 +666,41 @@ def _servo_diag_interval_ms() -> int:
         return 30_000
 
 
+def _canvas_options(platform, requested, portable=False):
+    """桌面端本地画布。未经原机验证的平台需要显式开启。"""
+    if platform == "darwin" and requested != "0":
+        return {"canvas": True, "native_rows": not portable}
+    if platform in ("win32", "linux") and requested == "1":
+        return {"canvas": True, "native_rows": False}
+    return {}
+
+
 def _apply_servo_process_defaults(environment: QProcessEnvironment, platform: str | None = None) -> None:
     """应用已测平台的 Servo 偏好，保留调用者显式配置。"""
-    if (platform or sys.platform) == "darwin" and not environment.contains("DRIFOX_SERVO_PREFS"):
+    if (platform or sys.platform) != "darwin":
+        return
+    # 仅对子进程启用 libmalloc 的节省空间策略，减少长会话切换后的常驻内存。
+    if not environment.contains("MallocSpaceEfficient"):
+        environment.insert("MallocSpaceEfficient", "1")
+    if not environment.contains("DRIFOX_SERVO_PREFS"):
         environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":2}')
+
+
+_FRAME_NOTICE = struct.Struct("<4sQQ8I")
+
+
+def _decode_frame_notice(payload):
+    if len(payload) != _FRAME_NOTICE.size:
+        raise ValueError("共享帧通知长度无效")
+    tag, generation, band, w, h, top, bottom, left, right, pixels, native = _FRAME_NOTICE.unpack(payload)
+    if (
+        tag != b"\0DF1" or native > 1 or not 0 < w <= 16000 or not 0 < h <= 16000
+        or not 0 <= top < bottom <= h or not 0 <= left < right <= w or not 0 < pixels <= w * h
+    ):
+        raise ValueError("共享帧通知范围无效")
+    return dict(event="frame", generation=generation, band_token=band, width=w, height=h,
+                first_row=top, end_row=bottom, first_col=left, end_col=right, read_pixels=pixels,
+                native_rows=bool(native), canvas=True)
 
 
 class _ChatServoProcess(_ServoProcess):
@@ -515,6 +718,10 @@ class _ChatServoProcess(_ServoProcess):
         self._idle_close = QTimer(self)
         self._idle_close.setSingleShot(True)
         self._idle_close.timeout.connect(self.close_view)
+        self._handoff = QTimer(self)
+        self._handoff.setSingleShot(True)
+        self._handoff.timeout.connect(self._publish_handoff)
+        self._publishing = False
         self.started.connect(self._start_views)
         self.readyReadStandardOutput.connect(self._route_packets)
         self.readyReadStandardError.connect(self._read_stderr)
@@ -532,15 +739,23 @@ class _ChatServoProcess(_ServoProcess):
         self.next_id += 1
         view_id = self.next_id
         self.views[view_id] = ref(view)
-        view.destroyed.connect(partial(self.detach, view_id, view._profile))
+        # Qt 可能在 Python 包装器回收后才连带析构子控件。用宿主的原生槽
+        # 接收 destroyed，编号保存在 Qt 对象上，不再依赖临时 Python 回调。
+        view.setProperty("_drifoxServoViewId", view_id)
+        view.destroyed.connect(self._view_destroyed)
         if self._diag_timer.interval() and not self._diag_timer.isActive():
             self._diag_timer.start()
         return view_id
 
-    def detach(self, view_id, profile, *_):
+    @pyqtSlot(QObject)
+    def _view_destroyed(self, view):
+        view_id = view.property("_drifoxServoViewId")
+        if view_id is not None:
+            self.detach(view_id)
+
+    def detach(self, view_id, *_):
         if self.views.pop(view_id, None) is None:
             return
-        profile.remove()
         if sip.isdeleted(self):
             return
         if not self.views and not self.remote:
@@ -582,7 +797,10 @@ class _ChatServoProcess(_ServoProcess):
 
     def _on_debug_stats(self, value):
         views = value.get("views") or []
-        readback = sum(int(v.get("readback_bytes") or 0) for v in views) / 1048576
+        # 共享画布的临时读回区由整个进程复用，独立视图仍按页统计。
+        readback = (
+            sum(int(v.get("readback_bytes") or 0) for v in views) + int(value.get("canvas_scratch_bytes") or 0)
+        ) / 1048576
         frame = sum(int(v.get("frame_buffer_bytes") or 0) for v in views) / 1048576
         pid = value.get("pid")
         private = ws = 0.0
@@ -617,11 +835,12 @@ class _ChatServoProcess(_ServoProcess):
             if len(document) > 80:
                 document = document[:40] + "…" + document[-36:]
             logger.info(
-                "[servo-diag] view={} paused={} awaiting={} rb={:.1f}MiB fb={:.1f}MiB "
+                "[servo-diag] view={} paused={} awaiting={} shared_texture={} rb={:.1f}MiB fb={:.1f}MiB "
                 "popups={} zoom={:.2f} doc={}".format(
                     item.get("view_id"),
                     bool(item.get("paused")),
                     bool(item.get("awaiting_frame")),
+                    item.get("shared_texture") or "-",
                     (item.get("readback_bytes") or 0) / 1048576,
                     (item.get("frame_buffer_bytes") or 0) / 1048576,
                     item.get("popups", 0),
@@ -629,6 +848,31 @@ class _ChatServoProcess(_ServoProcess):
                     document,
                 )
             )
+
+    def schedule_handoff(self):
+        # 多张卡的交接合并到同一个事件。当前调用栈可能还在搬移控件和释放帧映射。
+        if not self.retiring and not self._handoff.isActive():
+            self._handoff.start(0)
+
+    def _publish_handoff(self):
+        if self._publishing or self.retiring or self.state() != QProcess.Running:
+            return
+        self._publishing = True
+        try:
+            # QProcess 每次可写通知可能只提交一个块。只推进已入队的数据，管道满时
+            # 立刻交回原来的通知机制，不等待宿主，也不在 GUI 线程无限追赶新写入。
+            remaining = self.bytesToWrite()
+            for _ in range(12):
+                if remaining <= 0 or self.retiring or self.state() != QProcess.Running:
+                    break
+                if not self.waitForBytesWritten(0):
+                    break
+                pending = self.bytesToWrite()
+                if pending >= remaining:
+                    break
+                remaining = pending
+        finally:
+            self._publishing = False
 
     def _start_views(self):
         self.buffer.clear()
@@ -673,6 +917,9 @@ class _ChatServoProcess(_ServoProcess):
             try:
                 if width:
                     view._receive_pixels(payload, width, height)
+                elif payload and not payload[0] and view.__dict__.get("_frame_notice_requested"):
+                    # 仍走原来的换代、帧带、映射容量和回执检查，不能直接使用通知里的坐标。
+                    view._dispatch(_decode_frame_notice(payload))
                 else:
                     view._dispatch(json.loads(payload))
             except (ValueError, TypeError, KeyError) as exc:
@@ -681,6 +928,11 @@ class _ChatServoProcess(_ServoProcess):
 
 class ServoView(QWidget):
     _manage_hidden_frame_pause = True
+    _preview_splitter_resize = True
+    _pending_splitter_views: WeakSet["ServoView"] = WeakSet()
+    _resize_columns: tuple[tuple[int, int, int], ...] = ()
+    _resize_preview: QImage | None = None
+    _resize_guard: QTimer | None = None
 
     loadStarted = pyqtSignal()
     loadFinished = pyqtSignal(bool)
@@ -702,25 +954,30 @@ class ServoView(QWidget):
     _header = struct.Struct("<III")
     _max_bytes = 128 * 1024 * 1024
 
-    def __init__(self, parent=None, *, executable: Path | None = None, remote: bool = False, transparent: bool = False, chat_owner=None, storage_dir: Path | None = None):
+    def __init__(self, parent=None, *, executable: Path | None = None, remote: bool = False, transparent: bool = False, chat_owner=None, storage_dir: Path | None = None, user_zoom: bool = False):
         super().__init__(parent)
         self._executable = executable
         self._remote = remote
+        self._display_signals = []
+        self._shared_canvas = False
         self._transparent = transparent
         self._page_zoom = 1.0
+        # 系统内页面默认禁止用户缩放（捏合/Command 滚轮/多指触摸）；插件 WebView 传 True。
+        self._user_zoom = bool(user_zoom)
         self.can_go_back = False
         self.can_go_forward = False
         self._document: QTemporaryFile | None = None
-        if storage_dir is None:
-            profile_root = _profile_root()
-            profile_root.mkdir(parents=True, exist_ok=True)
-            self._profile = QTemporaryDir(str(profile_root / "view-XXXXXX"))
-        else:
-            self._profile = _PersistentProfile(storage_dir)
         self._closed = False
         self._page_created = False
         self._view_id = 0
         if chat_owner is None:
+            if storage_dir is None:
+                profile_root = _profile_root()
+                profile_root.mkdir(parents=True, exist_ok=True)
+                _sweep_stale_profiles_once()
+                self._profile = QTemporaryDir(str(profile_root / "view-XXXXXX"))
+            else:
+                self._profile = _PersistentProfile(storage_dir)
             self._process = _ServoProcess(self._profile, remote=remote)
             self.destroyed.connect(self._process.close_view)
             self._process.readyReadStandardOutput.connect(self._read)
@@ -739,16 +996,37 @@ class ServoView(QWidget):
                 else:
                     root = _profile_root()
                     root.mkdir(parents=True, exist_ok=True)
+                    _sweep_stale_profiles_once()
                     profile = QTemporaryDir(str(root / "chat-XXXXXX"))
                 process = chat_owner._chat_servo_process = _ChatServoProcess(profile, remote=remote)
                 chat_owner.destroyed.connect(process.close_view)
             elif process.remote != remote:
                 raise ValueError("共享宿主不接受与已建进程不同类型的页面")
             self._process = process
+            self._profile = (
+                _PersistentProfile(storage_dir) if storage_dir is not None else _SharedProfile(process.profile)
+            )
             self._view_id = process.attach(self)
         if self._process.state() == QProcess.NotRunning:
             environment = QProcessEnvironment.systemEnvironment()
             _apply_servo_process_defaults(environment)
+            # 仅本地共享进程默认接收预塑形提示，保留显式关闭开关。
+            if chat_owner is not None and not remote:
+                from app.widgets.servo_features import history_frames_enabled, scene_rows_enabled, session_rows_enabled
+
+                if not environment.contains("DRIFOX_STREAM_PLAN"):
+                    environment.insert("DRIFOX_STREAM_PLAN", "1")
+                if not environment.contains("DRIFOX_STAGE17") and history_frames_enabled():
+                    environment.insert("DRIFOX_STAGE17", "1")
+                if (
+                    not environment.contains("DRIFOX_STAGE18") and history_frames_enabled()
+                    and not os.getenv("DRIFOX_SERVO_HOST")
+                ):
+                    environment.insert("DRIFOX_STAGE18", "1")
+                if not environment.contains("DRIFOX_STAGE19") and scene_rows_enabled():
+                    environment.insert("DRIFOX_STAGE19", "1")
+                if not environment.contains("DRIFOX_STAGE20") and session_rows_enabled():
+                    environment.insert("DRIFOX_STAGE20", "1")
             # Windows 系统代理通常只保存在 Internet Settings 注册表中，
             # 不会出现在子进程环境里；Servo 通过 HTTP(S)_PROXY 读取代理。
             for key, value in _servo_proxy_environment().items():
@@ -802,10 +1080,12 @@ class ServoView(QWidget):
         self._ready = False
         self._dialogs = {}
         self._ime = None
+        self._hold_input_method = False
         self._composing = False
         self._user_content = ([], [])
         self._location_sources = {}
         self._touch_points = {}
+        self._ignore_multi_touch = False
         self._lock_anchor = None
         self._pointer_restore_position = None
         self._last_pointer = QPoint()
@@ -904,9 +1184,33 @@ class ServoView(QWidget):
             self.setUrl(QUrl("about:blank"))
         self._image = QImage()
         self._discard_surface_widget()
+        if self._resize_preview is not None:
+            self._cancel_resize_preview()
+            self._resize_page()
         self.update()
 
+    def _flush_history_scripts(self):
+        # 只跨同一次同步交接。异步回调、导航、尺寸和其他协议命令都是边界。
+        if scripts := self.__dict__.pop("_history_scripts", None):
+            self._send("evaluate_batch", scripts=scripts)
+            if self.__dict__.get("_retained_frontier") and self._view_id and not self._closed:
+                self._process.schedule_handoff()
+
+    def _finish_history_transfer(self):
+        self._flush_history_scripts()
+        if self.__dict__.pop("_history_palette_changed", False) and self._ready:
+            self._send_theme()
+
     def runJavaScript(self, script: str, callback: Callable | None = None):
+        if callback is None and self.__dict__.get("_frame_budget"):
+            if (scripts := self.__dict__.get("_history_scripts")) is not None:
+                scripts.append(script)
+                return
+            # 没有调用者等待时省去返回值。
+            self._send("evaluate", id=0, script=script, silent=True)
+            return
+        if "_history_scripts" in self.__dict__:
+            self._flush_history_scripts()
         self._request("evaluate", callback, script=script)
 
     def setUserContent(self, scripts, styles):
@@ -923,9 +1227,53 @@ class ServoView(QWidget):
     def exportSvg(self, svg: str, background: list[int], callback: Callable):
         self._request("export_svg", callback, svg=svg, background=background)
 
-    def getCookies(self, url: QUrl, callback: Callable):
-        """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。"""
-        self._request("get_cookies", callback, url=bytes(url.toEncoded()).decode("ascii"))
+    def getCookies(self, url: QUrl, callback: Callable, source: str = "http"):
+        """读取该地址的 cookie。回调收到列表或 None，每项含 name、value、domain、path、
+        secure、http_only、same_site、expires（Unix 秒）、max_age（秒）、partitioned。
+        source="http" 返回含 HttpOnly 的全部 cookie；"non_http" 按 document.cookie 语义过滤 HttpOnly。
+        """
+        fields = {"url": bytes(url.toEncoded()).decode("ascii")}
+        if source != "http":
+            fields["source"] = source
+        self._request("get_cookies", callback, **fields)
+
+    def setCookie(self, url: QUrl, cookie, callback: Callable | None = None):
+        """写入 cookie。回调收到 True（成功）或 False（参数无效）。
+
+        cookie 可以是 Set-Cookie 格式字符串（如 "MUSIC_U=xxx; Path=/; HttpOnly"），
+        也可以是字典：name、value 及可选 domain、path、secure、http_only、
+        same_site（"strict"/"lax"/"none"）、max_age（秒）、expires（Unix 秒）、partitioned。
+        同时接受 httpOnly、sameSite、maxAge 键名。
+        """
+        fields = {"url": bytes(url.toEncoded()).decode("ascii")}
+        if isinstance(cookie, str):
+            fields["cookie"] = cookie
+        elif isinstance(cookie, dict):
+            for key, value in cookie.items():
+                field = _COOKIE_FIELD_NAMES.get(key)
+                if field is None:
+                    raise ValueError(f"未知的 cookie 属性：{key}")
+                fields[field] = value
+        else:
+            raise TypeError("cookie 必须是字符串或字典")
+        self._request("set_cookie", callback, **fields)
+
+    def deleteCookie(self, url: QUrl, name: str, callback: Callable | None = None, *, domain: str | None = None, path: str | None = None):
+        """删除该地址下的指定 cookie。回调收到 True（成功）或 False（参数无效）。"""
+        fields = {"url": bytes(url.toEncoded()).decode("ascii"), "name": name}
+        if domain is not None:
+            fields["domain"] = domain
+        if path is not None:
+            fields["path"] = path
+        self._request("delete_cookie", callback, **fields)
+
+    def clearCookies(self, callback: Callable | None = None):
+        """清空当前进程中的全部 cookie。回调收到 True。"""
+        self._request("clear_cookies", callback)
+
+    def clearSessionCookies(self, callback: Callable | None = None):
+        """清空会话 cookie（无 Max-Age/Expires）。回调收到 True。"""
+        self._request("clear_session_cookies", callback)
 
     def requestDebugStats(self, callback: Callable):
         """向宿主查询视图与内存诊断（宿主 debug_stats 命令）。"""
@@ -941,17 +1289,61 @@ class ServoView(QWidget):
         self._send(command, id=self._request_id, **fields)
 
     def _send(self, command: str, **fields):
+        if "_history_scripts" in self.__dict__:
+            self._flush_history_scripts()
         if not self._closed and not sip.isdeleted(self._process) and not self._process.retiring and self._process.state() == QProcess.Running:
             if self._view_id:
                 fields["view_id"] = self._view_id
             self._process.write(json.dumps({"command": command, **fields}, ensure_ascii=False).encode() + b"\n")
 
+    def _activate_canvas(self):
+        """共享画布由实现绘制带的子类启用。"""
+
+    def _fit_canvas_to_viewport(self):
+        # 屏幕报告的可用高度可能比嵌入容器小。按实际视口选择能覆盖整屏的画布组，
+        # 避免长图表后的正文落到绘制带之外。只在建页时收紧能力，不改变卡片排版。
+        from PyQt5.QtWidgets import QAbstractScrollArea
+
+        area = self.parentWidget()
+        while area is not None and not isinstance(area, QAbstractScrollArea):
+            area = area.parentWidget()
+        viewport = area.viewport() if area is not None else self.window()
+        ratio = viewport.devicePixelRatioF()
+        height = math.ceil(viewport.height() * ratio)
+        if height > 3200 or math.ceil(viewport.width() * ratio) > 4000:
+            self._dense_canvas = False
+        if height > 1600 or not self._dense_canvas:
+            self._quad_requested = False
+        return self._dense_canvas
+
     def _open_shared_page(self):
         self._page_created = True
-        self._send("create_view")
+        # 仅本地助手卡片声明分区能力。旧宿主忽略附加字段，仍按独立视图收帧。
+        options = {}
+        if not self._remote and getattr(self, "_canvas_candidate", False):
+            options = _canvas_options(
+                sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS"), os.getenv("DRIFOX_CANVAS_GL_READ") == "1"
+            )
+        canvas = self._canvas_requested = bool(options)
+        if canvas and getattr(self, "_compact_canvas", False):
+            options["compact_canvas"] = True
+            if getattr(self, "_dense_canvas", False) and self._fit_canvas_to_viewport():
+                options["dense_canvas"] = True
+                if self.__dict__.get("_quad_requested"):
+                    options["quad_canvas"] = True
+                    self._quad_canvas = True
+        elif canvas and getattr(self, "_paired_canvas", False):
+            options["paired_canvas"] = True
+        from app.widgets.servo_features import scene_rows_enabled
+
+        self._frame_notice_requested = canvas and scene_rows_enabled()
+        if self._frame_notice_requested:
+            options["frame_notice"] = True
+        self._send("create_view", **options)
         self._started()
 
     def _started(self):
+        self._shared_canvas = False
         self._last_resize = None
         self._last_screen = None
         self._close_surface_stream()
@@ -980,6 +1372,7 @@ class ServoView(QWidget):
         self._reset_controls()
         self.can_go_back = self.can_go_forward = False
         self._error = error
+        self._cancel_resize_preview()
         self._close_surface_stream()
         self._image = QImage()
         callbacks, self._callbacks = self._callbacks, {}
@@ -1035,6 +1428,10 @@ class ServoView(QWidget):
                     self._early_ready = event
                     return
                 self._ready = True
+                self._shared_canvas = bool(event.get("canvas"))
+                self._canvas_requested = False
+                if self._shared_canvas:
+                    self._activate_canvas()
                 self._surface_capable = bool(event.get("shared_texture") or event.get("iosurface")) and _allow_shared_surfaces()
                 self._start_surface_stream()
                 self._send_theme()
@@ -1105,6 +1502,7 @@ class ServoView(QWidget):
                         raise ValueError("共享帧行区间无效")
                     if not 0 <= first_col <= end_col <= width:
                         raise ValueError("共享帧列区间无效")
+                    self._native_rows = bool(event.get("canvas") and event.get("native_rows"))
                     self._present_frame(
                         self._frame_mapping,
                         width,
@@ -1212,12 +1610,16 @@ class ServoView(QWidget):
 
         dialog.finished.connect(finished)
         dialog.open()
+        popup_pos = getattr(dialog, "_servo_popup_pos", None)
+        if popup_pos is not None:
+            dialog.move(*popup_pos)
 
     def _hide_control(self, key):
         if self._ime and self._ime["id"] == key:
             self._ime = None
             self._composing = False
-            self.setAttribute(Qt.WA_InputMethodEnabled, False)
+            if not getattr(self, "_hold_input_method", False):
+                self.setAttribute(Qt.WA_InputMethodEnabled, False)
             QGuiApplication.inputMethod().update(Qt.ImQueryAll)
         dialog = self._dialogs.pop(key, None)
         if dialog is not None:
@@ -1280,9 +1682,10 @@ class ServoView(QWidget):
         return super().inputMethodQuery(query)
 
     def inputMethodEvent(self, event):
-        if not self._ime:
-            event.ignore()
-            return
+        # Servo 对部分由脚本聚焦的 input / 弹窗文本框不会发 InputMethod
+        # control，self._ime 为空；但只要 Qt 输入法事件已到达，仍需把组合串
+        # 转发给 host（host 的 composition 直接送入 Servo 当前焦点元素），
+        # 否则这些输入框完全无法用中文输入法打字。
         commit = event.commitString()
         preedit = event.preeditString()
         if commit or (self._composing and not preedit):
@@ -1299,6 +1702,10 @@ class ServoView(QWidget):
         event.accept()
 
     def _send_theme(self):
+        if "_history_scripts" in self.__dict__:
+            # 入池和出池时父控件的调色板不同，只发布交接落定后的主题。
+            self._history_palette_changed = True
+            return
         dark = self.palette().color(QPalette.Window).lightness() < 128
         self._send("set_theme", dark=dark)
 
@@ -1436,9 +1843,13 @@ class ServoView(QWidget):
 
         全页视图（``_paint_y == 0``、无分段切带）把旧帧按当前尺寸缩放铺满，
         拖动中内容即时跟随（时间列等右侧列不再等新帧才回位）；长卡片分段视图
-        的帧高随宽度变化，拉伸会错位，仍丢弃等匹配帧。
+        的帧高随宽度变化，拉伸会错位，仍丢弃等匹配帧。Windows 的 Qt ANGLE 是
+        ES2 上下文，glBlitFramebufferANGLE 不接受缩放 blit（GL_INVALID_OPERATION），
+        同样丢弃旧帧等下一张匹配尺寸的帧。
         """
         if self._paint_y or self.__dict__.get("_band_pending") is not None:
+            return False
+        if sys.platform == "win32":
             return False
         return width >= 16 and height >= 16
 
@@ -1471,12 +1882,30 @@ class ServoView(QWidget):
             self.framePresented.emit()
             self._finish_frame_metrics(metrics_started, "iosurface_blit")
             return
+        # 第一次到达新尺寸的像素帧可能仍是旧排版。下一帧同尺寸才换掉预览，
+        # 并在退出当前回调、释放共享映射的临时引用之后提交最新尺寸。
+        if (
+            self._resize_preview is not None
+            and self._resize_guard is not None
+            and self._last_resize
+            and self._last_resize[:2] == (width, height)
+            and self._image.width() == width
+            and self._image.height() == height
+        ):
+            self._resize_guard.start(0)
         ratio = self.devicePixelRatioF()
+        # 管道、截图和旧宿主始终使用 RGBA。只有本次明确标记的 macOS 共享映射为 BGRA。
+        image_format = (
+            QImage.Format_ARGB32_Premultiplied
+            if self.__dict__.get("_native_rows") and pixels is self._frame_mapping
+            else QImage.Format_RGBA8888_Premultiplied
+        )
         stride = width * 4
         end_col = width if end_col is None else end_col
         if (
             end is None
             or generation != self._image_generation
+            or self._image.format() != image_format
             or self._image_y != self._paint_y
             or self._image.width() != width
             or self._image.height() != height
@@ -1488,7 +1917,6 @@ class ServoView(QWidget):
             self._finish_frame_metrics(None)
             return
         if first == 0 and end == height and first_col == 0 and end_col == width:
-            image_format = QImage.Format_RGBA8888_Premultiplied
             if (
                 self._image.isNull()
                 or self._image.width() != width
@@ -1502,7 +1930,9 @@ class ServoView(QWidget):
             image_bits.setsize(stride * height)
             image_bits[:] = memoryview(pixels)[: stride * height]
             self._image.setDevicePixelRatio(ratio)
-            self.update()
+            # 预览只在控件变动和交接时画，收到中间帧无需重复缩放同一张图。
+            if self._resize_preview is None:
+                self.update()
         else:
             column_width = end_col - first_col
             offset = first * stride + first_col * 4
@@ -1511,7 +1941,7 @@ class ServoView(QWidget):
                 column_width,
                 end - first,
                 stride,
-                QImage.Format_RGBA8888_Premultiplied,
+                image_format,
             )
             painter = QPainter(self._image)
             painter.scale(1 / ratio, 1 / ratio)
@@ -1539,12 +1969,14 @@ class ServoView(QWidget):
             return
         self._release_pointer()
         self._closed = True
+        self._cancel_resize_preview()
+        self._disconnect_display()
         self._reset_controls()
         self._callbacks.clear()
         self._close_surface_stream()
         self._release_frame_mapping()
         if self._view_id:
-            process.detach(self._view_id, self._profile)
+            process.detach(self._view_id)
             return
         if sip.isdeleted(process) or process.retiring:
             return
@@ -1554,6 +1986,69 @@ class ServoView(QWidget):
         process.errorOccurred.disconnect(self._process_error)
         process.finished.disconnect(self._finished)
         process.close_view()
+
+    def setResizeColumns(self, columns: tuple[tuple[int, int, int], ...]) -> None:
+        """整页列表可指定随右缘平移的区域，每项为逻辑像素 (上沿, 下沿, 距右边缘宽度)。"""
+        self._resize_columns = columns
+
+    def _begin_resize_preview(self, width: int, height: int, scale: float) -> None:
+        image = self._image
+        if (
+            image.isNull() or self._closed or not self.isVisible() or self._surface_receiver is not None
+            or image.devicePixelRatioF() != scale or (image.width(), image.height()) == (width, height)
+            or self._paint_y or self._image_y or height != round(self.height() * scale)
+            or self.__dict__.get("_band_pending") is not None
+        ):
+            return
+        columns = bool(self._resize_columns) and image.height() == height
+        if not columns:
+            # 只对分栏内的完整页面做临时预览。收起时的占位小图不能拿来放大。
+            if min(width, height, image.width(), image.height()) < 16 * scale:
+                return
+            parent = self.parentWidget()
+            while parent is not None and not isinstance(parent, QSplitter):
+                parent = parent.parentWidget()
+            if parent is None:
+                return
+        if self._resize_guard is None:
+            self._resize_guard = QTimer(self)
+            self._resize_guard.setSingleShot(True)
+            self._resize_guard.timeout.connect(self._finish_resize_preview)
+        # 隐式共享 Qt 已持有的成品帧，旧尺寸迟到的脏区不能改写这份预览。
+        if self._resize_preview is None:
+            self._resize_preview = QImage(image)
+        # 正常由第二张同尺寸帧交接。静态页可能只有一帧，超时也要提交最新尺寸。
+        self._resize_guard.start(90)
+        self.update()
+
+    @classmethod
+    def flush_splitter_resizes(cls, window: QWidget) -> None:
+        # 拖动中可以合并中间尺寸。松手不等下一帧或超时，直接下发末次视口。
+        # 只访问确实推迟过提交的视图，不遍历主窗口中的消息和后台插件。
+        for view in tuple(cls._pending_splitter_views):
+            if not sip.isdeleted(view) and view.window() is window and view.isVisible():
+                cls._pending_splitter_views.discard(view)
+                view._resize_page()
+
+    def _cancel_resize_preview(self):
+        self._pending_splitter_views.discard(self)
+        self._resize_preview = None
+        if self._resize_guard is not None:
+            self._resize_guard.stop()
+
+    def _finish_resize_preview(self):
+        self._pending_splitter_views.discard(self)
+        guard = self._resize_guard
+        if guard is not None and self.isVisible() and not self._closed and not self._frames_paused:
+            # 0 表示已收到第二张匹配帧，才可用它做下一次预览的底图。
+            # 超时且仍在拖动时只推进视口，避免把首帧的旧排版带入下一拍。
+            if guard.interval() == 0:
+                self._resize_preview = None
+            self._resize_page()
+            if guard.isActive():
+                return
+        self._resize_preview = None
+        self.update()
 
     def setResizeCoalescingInterval(self, interval_ms: int) -> None:
         # 连续尺寸变化合并处理，只向 Servo 提交最新视口。
@@ -1582,6 +2077,8 @@ class ServoView(QWidget):
         if paused == self._frames_paused:
             return
         self._frames_paused = paused
+        if paused:
+            self._cancel_resize_preview()
         if self._resize_coalesce_timer is not None:
             self._resize_coalesce_timer.stop()
         if not paused:
@@ -1596,12 +2093,32 @@ class ServoView(QWidget):
             self._image = QImage()
             self._discard_surface_widget()
 
+    def _disconnect_display(self):
+        for connection in self._display_signals:
+            QObject.disconnect(connection)
+        self._display_signals.clear()
+
+    @pyqtSlot()
+    def _watch_display(self):
+        """跟随当前窗口所在屏幕，切屏后解除旧屏幕的刷新率监听。"""
+        self._disconnect_display()
+        if self._closed or not self.isVisible():
+            return
+        window = self.window().windowHandle()
+        if window is not None:
+            self._display_signals.append(window.screenChanged.connect(self._watch_display))
+            screen = window.screen()
+            if screen is not None:
+                self._display_signals.append(screen.refreshRateChanged.connect(self._watch_display))
+        self._resize_page()
+
     def hideEvent(self, event):
         """隐藏即暂停帧。子类自带延迟冻结策略时用 ``_manage_hidden_frame_pause=False`` 接管。"""
         if self._lock_anchor is not None:
             self._send("focus", focused=False)
         self._release_pointer()
         super().hideEvent(event)
+        self._disconnect_display()
         if self._manage_hidden_frame_pause:
             self.setFramesPaused(True)
 
@@ -1610,6 +2127,8 @@ class ServoView(QWidget):
         if self._manage_hidden_frame_pause:
             self.setFramesPaused(False)
         self._start_surface_stream()
+        if self._remote or self.__dict__.get("_composite_band"):
+            self._watch_display()
         if self._remote and self.hasFocus():
             self._send("focus", focused=True)
 
@@ -1632,6 +2151,10 @@ class ServoView(QWidget):
         current = self._frame_capacity
         if needed == current:
             return
+        # 混排交接时只借用原页自己的映射，不复用别页字节。停滚归还多余容量。
+        reserved = self.__dict__.get("_sparse_canvas") and self.__dict__.get("_reserve_rows")
+        if reserved and 0 < needed < current <= 6 * 1024 * 1024:
+            return
         if needed > current:
             # 连续拖拽放大时，每 1px 宽度都会增加几 KB 像素字节；按精确容量重映射会让
             # 每一帧都重建临时文件/mmap 并通知 Servo host 重新映射（在途帧作废 → 画面发滞）。
@@ -1640,6 +2163,10 @@ class ServoView(QWidget):
             if current > 0:
                 headroom = max(64 * 1024, needed // 4)
                 capacity = min(self._max_bytes, needed + headroom)
+            if reserved and needed <= 6 * 1024 * 1024:
+                # 文件容量和实际发布高度分离，新增像素按需提交，映射只在跨段时更换。
+                quantum = 1024 * 1024
+                capacity = min(self._max_bytes, 6 * quantum, ((capacity + quantum - 1) // quantum) * quantum)
         elif current >= needed > current // 2:
             return  # 缩容不超过一半：沿用旧映射
         else:
@@ -1653,7 +2180,7 @@ class ServoView(QWidget):
                 try:
                     self._frame_file = tempfile.NamedTemporaryFile(prefix="DriFox-Servo-")
                     self._frame_file.truncate(capacity)
-                    self._frame_mapping = mmap.mmap(self._frame_file.fileno(), capacity, access=mmap.ACCESS_READ)
+                    self._frame_mapping = _map_frame_file(self._frame_file.fileno(), capacity)
                     name = self._frame_file.name
                 except OSError:
                     self._release_frame_mapping()
@@ -1666,7 +2193,7 @@ class ServoView(QWidget):
     def _surface_height(self):
         return self.height()
 
-    def _resize_page(self):
+    def _resize_page(self, *, band_height=None):
         if self._resize_coalesce_timer is not None and self._resize_coalesce_timer.isActive():
             self._resize_coalesce_timer.stop()
         # 暂停期（离屏/隐藏）不下发尺寸：宿主的 hide() 会跳过绘制，而 resize 会
@@ -1679,20 +2206,38 @@ class ServoView(QWidget):
         screen = self.screen()
         if screen:
             rect = self.window().frameGeometry()
-            dimensions = (screen.size().width(), screen.size().height(),
-                          screen.availableSize().width(), screen.availableSize().height(),
-                          rect.x(), rect.y(), rect.width(), rect.height())
-            pixels = tuple(round(v * scale) for v in dimensions)
-            if pixels != self._last_screen:
-                self._last_screen = pixels
-                self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:])
+            full, available = screen.size(), screen.availableSize()
+            follow_screen = self._remote or self.__dict__.get("_composite_band", False)
+            hz = screen.refreshRate() if follow_screen else 0.0
+            hz = hz if math.isfinite(hz) else 0.0
+            # 文字揭示和指针移动都会触发绘制带检查。窗口未动时复用物理像素坐标。
+            metrics = (rect, full, available, scale, hz)
+            if self._last_screen is None or metrics != self.__dict__.get("_screen_metrics"):
+                self._screen_metrics = metrics
+                dimensions = (full.width(), full.height(), available.width(), available.height(), *rect.getRect())
+                pixels = tuple(round(v * scale) for v in dimensions)
+                if (pixels, hz) != self._last_screen:
+                    self._last_screen = (pixels, hz)
+                    timing = {"refresh_hz": hz} if follow_screen else {}
+                    self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:], **timing)
         width = max(1, round(self.width() * scale))
-        height = max(1, round(self._surface_height() * scale))
-        if self._surface_receiver is None:
-            self._resize_frame_mapping(width * height * 4)
+        height = max(1, round((self._surface_height() if band_height is None else band_height) * scale))
+        if (
+            self.__dict__.get("_retained_frontier") and self.__dict__.get("_compact_canvas")
+            and (visibility := self.__dict__.get("_canvas_visibility")) is not None
+            and visibility.defer_growth(self, width, height)
+        ):
+            return
         size = (width, height, scale)
+        if self._surface_receiver is None:
+            # 相同尺寸也可能刚释放了映射，或停滚后需要归还预留空间。
+            needed = width * height * 4
+            if size != self._last_resize or not needed <= self._frame_capacity < 2 * needed:
+                self._resize_frame_mapping(needed)
         if size == self._last_resize:
             return
+        if self._last_resize is not None and self._preview_splitter_resize:
+            self._begin_resize_preview(width, height, scale)
         self._last_resize = size
         self._send(
             "resize",
@@ -1703,6 +2248,10 @@ class ServoView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self._resize_preview is not None and not self._frames_paused:
+            self._pending_splitter_views.add(self)
+            self.update()
+            return
         timer = self.__dict__.get("_resize_coalesce_timer")
         if timer is None or self._frames_paused or not self._resize_coalesce_interval_ms:
             self._resize_page()
@@ -1712,9 +2261,75 @@ class ServoView(QWidget):
         # 折叠框展开/收起会在同一帧改变卡片高度，旧绘制带继续显示就会把内容画到
         # 可视区域上方，并在下方留下空白。CodeWebViewer 提供的带同步需要等本次
         # resize 完成后再读 visibleRegion，延后一帧可避开旧尺寸布局。
-        sync_band = getattr(self, "_sync_visible_band", None)
-        if callable(sync_band) and self.__dict__.get("_is_js_ready", False):
-            QTimer.singleShot(0, sync_band)
+        if self.__dict__.get("_is_js_ready") and not self.__dict__.get("_band_sync_queued"):
+            self._band_sync_queued = True
+            QTimer.singleShot(0, self._flush_band_sync)
+
+    def _flush_band_sync(self):
+        # 同一轮布局可能多次改变尺寸，只用最终可见区域校正一次。
+        self._band_sync_queued = False
+        if self.__dict__.get("_is_js_ready") and not self.__dict__.get("_closed"):
+            sync_band = getattr(self, "_sync_visible_band", None)
+            if callable(sync_band):
+                sync_band()
+
+    def _frame_draw_y(self):
+        return self._image_y
+
+    def _draw_resize_preview(self, painter: QPainter, image: QImage) -> None:
+        ratio = image.devicePixelRatioF()
+        if self._resize_columns and image.height() == round(self.height() * ratio):
+            self._draw_resized_columns(painter, image)
+            return
+
+        # 通用页不知道 DOM 列边界。保留两端按钮、圆角和滚动条的原始比例，
+        # 只在发生变化的轴上伸缩中段。单轴拖动最多画 3 段，交点拖动最多 9 块。
+        def spans(pixels: int, target: int):
+            # 每段都列出源图物理起点、长度和目标逻辑起点、长度。
+            edge = min(64, round(pixels / ratio) // 4, target // 4)
+            if not edge or round(target * ratio) == pixels:
+                return ((0, pixels, 0, target),)
+            border = round(edge * ratio)
+            return (
+                (0, border, 0, edge),
+                (border, pixels - 2 * border, edge, target - 2 * edge),
+                (pixels - border, border, target - edge, edge),
+            )
+
+        columns = spans(image.width(), self.width())
+        # 高分屏直接采样，避免每拍给数百万像素做双线性插值。
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, ratio < 2)
+        for sy, sh, y, h in spans(image.height(), self.height()):
+            for sx, sw, x, w in columns:
+                painter.drawImage(QRectF(x, y, w, h), image, QRectF(sx, sy, sw, sh))
+
+    def _draw_resized_columns(self, painter: QPainter, image: QImage) -> None:
+        # 原图只裁切和平移。按行取标题与右栏之间的留白，拉宽时补齐选中行的底色。
+        ratio = image.devicePixelRatioF()
+        source = round(image.width() / ratio)
+        delta = self.width() - source
+        if not delta:
+            painter.drawImage(QPoint(), image)
+            return
+        left = QRegion(self.rect())
+        right = QRegion()
+        for top, bottom, inset in self._resize_columns:
+            split = source - inset
+            if split <= 0 or bottom <= top or top >= self.height():
+                continue
+            right |= QRegion(split + delta, top, inset, bottom - top)
+            left -= QRegion(min(split, split + delta), top, inset + abs(delta), bottom - top)
+            if delta > 0:
+                # 只复制间隙内的一列背景像素，保留搜索框上下边线和选中行底色。
+                painter.drawImage(
+                    QRectF(split, top, delta, bottom - top),
+                    image,
+                    QRectF(round(split * ratio), top * ratio, 1, (bottom - top) * ratio),
+                )
+        painter.setClipRegion(left)
+        painter.drawImage(QPoint(), image)
+        painter.setClipRegion(right)
+        painter.drawImage(QPoint(delta, 0), image)
 
     def paintEvent(self, event):
         metrics_started = time.perf_counter_ns() if self._frame_metrics_enabled else None
@@ -1724,7 +2339,10 @@ class ServoView(QWidget):
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
-            painter.drawImage(QPoint(0, self._image_y), self._image)
+            if self._resize_preview is not None:
+                self._draw_resize_preview(painter, self._resize_preview)
+            else:
+                painter.drawImage(QPoint(0, self._frame_draw_y()), self._image)
         painter.end()
         if metrics_started is not None:
             self._record_frame_metric("qt_paint", time.perf_counter_ns() - metrics_started)
@@ -1755,6 +2373,20 @@ class ServoView(QWidget):
                 event.accept()
                 return True
         if event.type() in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
+            if not self.__dict__.get("_user_zoom", False):
+                if event.type() == QEvent.TouchBegin:
+                    self._ignore_multi_touch = False
+                if len(event.touchPoints()) > 1 and not self._ignore_multi_touch:
+                    # 第二指加入时取消已发给 Servo 的按下并忽略整组触点，避免宿主按多点触摸捏合缩放。
+                    for key, pos in self._touch_points.items():
+                        self._send_pointer("touch", pos, phase="Cancel", id=key, pen=False)
+                    self._touch_points.clear()
+                    self._ignore_multi_touch = True
+                if self._ignore_multi_touch:
+                    if event.type() == QEvent.TouchEnd:
+                        self._ignore_multi_touch = False
+                    event.accept()
+                    return True
             phases = {Qt.TouchPointPressed: "Down", Qt.TouchPointMoved: "Move", Qt.TouchPointReleased: "Up"}
             for point in event.touchPoints():
                 phase = phases.get(point.state())
@@ -1767,6 +2399,7 @@ class ServoView(QWidget):
             event.accept()
             return True
         if event.type() == QEvent.TouchCancel:
+            self._ignore_multi_touch = False
             for key, pos in self._touch_points.items():
                 self._send_pointer("touch", pos, phase="Cancel", id=key, pen=False)
             self._touch_points.clear()
@@ -1777,7 +2410,7 @@ class ServoView(QWidget):
             if self.receivers(self.controlWheel):
                 pos = event.localPos()
                 self.controlWheel.emit(factor, pos.x(), pos.y())
-            else:
+            elif self.__dict__.get("_user_zoom", False):
                 self.setPageZoom(min(5.0, max(0.25, self._page_zoom * factor)))
             event.accept()
             return True
@@ -1875,7 +2508,8 @@ class ServoView(QWidget):
     def wheelEvent(self, event):
         # mac 默认把 Command 映射为 ControlModifier；若关闭交换则走 MetaModifier，两者都接。
         zoom_held = event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier)
-        if zoom_held and self.receivers(self.controlWheel):
+        zoom_receiver = bool(self.receivers(self.controlWheel))
+        if zoom_held and (zoom_receiver or self.__dict__.get("_user_zoom", False)):
             # 高精度设备（触控板）给出细粒度 pixelDelta，按 40px 一步；
             # 普通滚轮 pixelDelta 为空或 angleDelta 给出整格，用 angleDelta/120（一格 120）。
             pixel = event.pixelDelta().y()
@@ -1883,8 +2517,12 @@ class ServoView(QWidget):
             if pixel and abs(steps) < 0.1:
                 steps = pixel / 40.0
             if steps:
-                pos = event.posF()
-                self.controlWheel.emit(1.15 ** max(-8, min(8, steps)), pos.x(), pos.y())
+                factor = 1.15 ** max(-8, min(8, steps))
+                if zoom_receiver:
+                    pos = event.posF()
+                    self.controlWheel.emit(factor, pos.x(), pos.y())
+                else:
+                    self.setPageZoom(min(5.0, max(0.25, self._page_zoom * factor)))
                 event.accept()
                 return
         delta = event.pixelDelta()

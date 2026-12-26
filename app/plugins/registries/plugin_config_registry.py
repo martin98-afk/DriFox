@@ -21,6 +21,10 @@ class PluginConfigRegistry:
         self._schemas: Dict[str, PluginConfigSchema] = {}
         self._lock = threading.Lock()
 
+    @staticmethod
+    def get_instance() -> PluginConfigRegistry:
+        return get_instance()
+
     def register(self, schema: PluginConfigSchema) -> None:
         with self._lock:
             self._schemas[schema.plugin_name] = schema
@@ -51,6 +55,3 @@ def get_instance() -> PluginConfigRegistry:
 
 _instance: Optional[PluginConfigRegistry] = None
 _instance_lock = threading.Lock()
-
-# 类级访问器（调用方统一 PluginConfigRegistry.get_instance()）
-PluginConfigRegistry.get_instance = staticmethod(get_instance)

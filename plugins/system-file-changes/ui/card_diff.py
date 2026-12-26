@@ -3,7 +3,7 @@
 from typing import List
 
 from loguru import logger
-from qfluentwidgets import InfoBar, InfoBarPosition
+from app.plugins.sdk import InfoBar, InfoBarPosition
 
 from app.core.conversation.message_content import consolidate_messages, find_turn_index, get_user_round_ranges
 from app.plugins.sdk import TabManagerWindow

@@ -17,7 +17,7 @@
   ≥ 24h」既能抗漂移，又能让用户在睡眠唤醒后较快看到刷新。
 - **线程红线**：`QTimer` 与 `cfg.set/save` **只在主线程**。后台线程只做
   HTTP + 读写内存 + `emit` 信号；落盘在主线程槽 `_on_refresh_result` 内做。
-  qfluentwidgets / QConfig 均非线程安全，越界即随机崩溃（本模块最大翻车源）。
+  QConfig 需在主线程使用，越界即随机崩溃（本模块最大翻车源）。
 - **落盘不走 `provider_save_plan` / `apply_provider_save`**：那套是表单语义
   （用户显式编辑、冲突弹窗、config_id 重算）。这里是服务端静默更新，按
   config_id 原地更新即可，不重算 hash（避免无谓的条目搬迁）。
@@ -127,7 +127,7 @@ class ModelRefreshService(QObject):
         self._stopped = False
         # ⚠ 跨线程信号：后台线程 emit → Qt 队列投递 → 主线程槽执行落盘。
         # 默认 AutoConnection 在同线程时是直连（会变成后台线程里落盘），故显式声明
-        # QueuedConnection 保证落盘恒在主线程（QConfig/qfluentwidgets 非线程安全）。
+        # QueuedConnection 保证落盘恒在主线程（QConfig 非线程安全）。
         self.refresh_finished.connect(self._on_refresh_result, Qt.QueuedConnection)
         # 实时校准：chat_worker 后台线程回写请求结果（queued → 主线程落盘）
         self.health_reported.connect(self._on_health_reported, Qt.QueuedConnection)
@@ -330,22 +330,22 @@ class ModelRefreshService(QObject):
         网关路由缺失）会把整家误判红，故按价格升序多备几个候选，探测侧
         依次回退、命中即停。候选必须来自「模型列表」（网关按模型路由，
         列表外模型会 404 误报）。无价格数据 / 插件未声明 models_dev_id /
-        无列表 → 回退「模型名称」（行为不变）。只读 models.dev 本地缓存
-        （allow_network=False，毫秒级，任意线程安全）。
+        无列表 → 回退「模型名称」（行为不变）。所有服务商共用 models.dev 内存索引，
+        未预热时只读本地文件，不触发网络请求。
         """
         current = str(info.get("模型名称", "") or "").strip()
         models = info.get(KEY_MODELS)
         if not isinstance(models, list) or not models:
             return [current] if current else []
         try:
-            from app.core.modelmeta.models_dev_sync import load_dynamic_models
+            from app.core.modelmeta.models_dev_sync import get_dynamic_models
             from app.plugins.registries.provider_registry import ProviderRegistry
 
             p = ProviderRegistry.get_instance().get(str(info.get("provider_name", "") or ""))
             dev_id = str(getattr(p, "models_dev_id", "") or "") if p is not None else ""
             if not dev_id:
                 return [current] if current else []
-            result = load_dynamic_models(allow_network=False)
+            result = get_dynamic_models()
             partitioned = getattr(result, "model_capabilities_partitioned", None) or {}
             per_provider = partitioned.get(dev_id) or {}
             priced: List[Tuple[float, int, str]] = []

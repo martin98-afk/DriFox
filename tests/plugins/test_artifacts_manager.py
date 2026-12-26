@@ -415,7 +415,9 @@ def test_panel_collapsed_strip_gallery_slots_and_overflow(panel):
     assert summary is not None and summary.isHidden() and summary.text() == ""
     assert panel._thumb_strip.findChildren(_panel_mod._ClampedTextLabel) == [], "折叠态不显示说明文字"
     assert all(isinstance(w, _panel_mod._BorderedThumbLabel) for w in thumbs)
-    assert all(w._normal_color.alpha() > 0 for w in thumbs), "折叠大图应有明显边框"
+    for thumb in thumbs:
+        assert 0 < thumb._normal_color.alpha() < 255
+        assert thumb._hover_color == _panel_mod.parse_color(_panel_mod.Colors.BORDER_ACCENT)
     assert all(w._radius == int(_panel_mod.BorderRadius.MD.rstrip("px")) for w in thumbs)
 
 def test_missing_image_thumb_shows_kind_fallback(panel):
@@ -611,7 +613,7 @@ def test_row_height_no_overlap_after_width_shrink(qapp, monkeypatch):
 
 
 def test_collapsed_single_image_uses_full_size_after_layout(qapp):
-    """首次挂载宽度未就绪：单图也要在宽度确定后变成完整 112 方格，不留隐形上下空档"""
+    """首次挂载宽度未就绪：单图也要在宽度确定后变成完整方格，不留隐形上下空档"""
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
     host = QWidget()
@@ -957,13 +959,13 @@ def test_kind_meta_label_is_human_readable(qapp):
     assert _panel_mod._KIND_LABEL["file"] == "文件"
 
 def test_gallery_container_is_theme_styled(panel):
-    """卡片层级：alpha250 + 派生边框对合成底 ≥1.5（review #6 裁定）"""
+    """折叠时只有缩略图有边框，展开清单保留可辨识的底色和边框。"""
     from PyQt5.QtGui import QColor
 
     panel.update_artifacts(_img_items(2) + [{"path": "/tmp/report.md", "kind": "text"}])
     css = panel._thumb_strip.styleSheet()
-    assert "border-radius" in css, "画廊容器应有圆角"
-    assert ", 250)" in css, "内容容器 alpha 必须为 250（alpha110 会红）"
+    assert "background: transparent" in css
+    assert "border: none" in css
     assert "artifactSummary" in css or panel._summary_label.styleSheet(), "摘要行应有主题样式"
 
     derived = _panel_mod._derived_card_border()
@@ -974,7 +976,8 @@ def test_gallery_container_is_theme_styled(panel):
     panel.show()
     panel._on_collapse_clicked()  # 展开
     list_css = panel._list_wrap.styleSheet()
-    assert "border-radius" in list_css, "展开列表应包进同款圆角卡片"
+    assert "border-radius" in list_css, "展开列表保留圆角"
+    assert f"border: 1px solid {derived}" in list_css
     assert "artifactListCard" in list_css
     assert ", 250)" in list_css
 
@@ -1073,3 +1076,168 @@ def test_card_gallery_height_handoff(qapp, monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_joined_artifacts_restyle_existing_rows_and_adapt_to_width(panel, qapp):
+    """先到的成果加入共用面板后切换为轻量行，窄栏保留完整操作。"""
+    panel.resize(620, 340)
+    items = [{"path": "/tmp/game.html", "description": "检查资源路径" * 24}]
+    panel.update_artifacts(items)
+    panel.set_tabbed(True)
+    panel.show()
+    qapp.processEvents()
+    assert panel._header._options_btn.isHidden()
+    row = panel._list_layout.itemAt(0).widget()
+    assert row.findChild(_panel_mod.QLabel, "artifactFileIcon") is not None
+    assert [b.accessibleName() for b in row.findChildren(_panel_mod.QPushButton)] == ["打开成果", "打开所在文件夹"]
+    note = row.findChild(_panel_mod.QLabel, "artifactDescription")
+    assert note.isVisible() and "…" in note.text()
+    panel.resize(300, 340)
+    qapp.processEvents()
+    row = panel._list_layout.itemAt(0).widget()
+    buttons = row.findChildren(_panel_mod.QPushButton)
+    assert len(buttons) == 2 and all(not b.text() and not b.icon().isNull() for b in buttons)
+    assert all(b.geometry().right() < row.width() for b in buttons)
+    assert row.findChild(_panel_mod.QLabel, "artifactDescription") is None
+    assert "检查资源路径" in row.toolTip()
+    panel.resize(900, 340)
+    panel.update_artifacts(items + [{"path": "/tmp/code.zip", "size": 1536000}])
+    qapp.processEvents()
+    assert panel._list_cols == 1 and panel._header._options_btn.isHidden()
+    menu = _panel_mod.QMenu(panel)
+    panel._add_sort_actions(menu)
+    menu.actions()[1].trigger()
+    assert panel._list_layout.itemAt(0).widget().findChild(_panel_mod.QLabel, "artifactName").text() == "code.zip"
+
+
+@pytest.mark.parametrize("images_first", [False, True])
+def test_joined_gallery_keeps_large_images_and_file_actions(panel, qtbot, tmp_path, images_first):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+
+    panel.resize(620, 360)
+    path = str(tmp_path / "preview.png")
+    image = QImage(160, 90, QImage.Format_RGB32)
+    image.fill(Qt.blue)
+    assert image.save(path)
+    if images_first:
+        panel.restore_items([{"path": path}])
+    panel.set_tabbed(True)
+    if not images_first:
+        panel.update_items([{"path": path}])
+    assert panel.inline_tab()["open"]
+    assert panel._list_wrap.isHidden()
+    panel.update_items([{"path": "/tmp/index.html"}])
+    qtbot.waitUntil(lambda: bool(_strip_parts(panel)[0]) and _strip_parts(panel)[0][0].pixmap() is not None)
+    thumb = _strip_parts(panel)[0][0]
+    assert thumb.isVisible() and thumb.width() == thumb.height() == 84
+    assert panel._list_layout.count() == 1
+    assert panel._list_wrap.y() >= panel._thumb_strip.geometry().bottom()
+    assert panel._make_drag(path, thumb).mimeData().urls()[0].toLocalFile() == path
+    with qtbot.waitSignal(panel.previewImageRequested) as signal:
+        qtbot.mouseClick(thumb, Qt.LeftButton)
+    assert signal.args == [path]
+    panel.update_artifacts([{"path": "/tmp/index.html"}])
+    assert panel._thumb_strip.isHidden() and not panel.inline_tab()["open"]
+
+
+def test_joined_gallery_overflow_does_not_toggle_file_list(panel, qtbot):
+    from PyQt5.QtCore import Qt
+
+    panel.resize(420, 500)
+    panel.set_tabbed(True)
+    panel.update_items(_img_items(7) + [{"path": "/tmp/index.html"}])
+    qtbot.waitUntil(lambda: len(_strip_parts(panel)[0]) == 3)
+    thumbs, more = _strip_parts(panel)
+    assert more[0].text() == "+4"
+    height = panel._thumb_strip.height()
+    qtbot.mouseClick(more[0], Qt.LeftButton)
+    qtbot.waitUntil(lambda: len(_strip_parts(panel)[0]) == 7)
+    assert panel._list_wrap.isVisible() and panel._list_layout.count() == 1
+    assert not panel._collapsed and panel._header.isHidden()
+    assert panel._thumb_strip.height() > height
+    panel.resize(300, 500)
+    qtbot.waitUntil(lambda: panel._strip_slot_count == 3)
+    thumbs, more = _strip_parts(panel)
+    qtbot.waitUntil(lambda: thumbs[3].y() > thumbs[0].y())
+    assert more[0].text() == "收起"
+    qtbot.mouseClick(more[0], Qt.LeftButton)
+    assert panel._thumb_strip.height() == height
+    assert len(_strip_parts(panel)[0]) == 2
+    panel.resize(800, 500)
+    qtbot.waitUntil(lambda: len(_strip_parts(panel)[0]) == 7)
+    assert not _strip_parts(panel)[1]
+
+
+def test_joined_media_gallery_routes_preview_and_plays_gif_on_hover(panel, qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QEvent, Qt
+    from PyQt5.QtWidgets import QApplication
+
+    # 两帧 1×1 GIF。用本地数据验证动画，不依赖外部解码器。
+    gif = tmp_path / "demo.GIF"
+    gif.write_bytes(
+        bytes.fromhex(
+            "47494638396101000100800000000000ffffff"
+            "21f90400050000002c0000000001000100000202440100"
+            "21f90400050000002c00000000010001000002024c01003b"
+        )
+    )
+    svg = tmp_path / "icon.svg"
+    svg.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><circle r="8"/></svg>')
+    opened = []
+    monkeypatch.setattr(panel, "_open_with_opener_chain", opened.append)
+    monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", lambda: True)
+    panel.resize(620, 250)
+    panel.set_tabbed(True)
+    panel.restore_items([{"path": str(path)} for path in (gif, svg, tmp_path / "movie.mp4", tmp_path / "file.txt")])
+    thumbs, more = _strip_parts(panel)
+    assert len(thumbs) == 3 and not more and panel._list_layout.count() == 1
+    motion, vector, video = thumbs
+    qtbot.waitUntil(lambda: motion.pixmap() is not None and vector.pixmap() is not None)
+    QApplication.sendEvent(motion, QEvent(QEvent.Enter))
+    qtbot.waitUntil(lambda: motion._movie.currentFrameNumber() == 1)
+    QApplication.sendEvent(motion, QEvent(QEvent.Leave))
+    assert motion._movie is None
+    QApplication.sendEvent(motion, QEvent(QEvent.Enter))
+    panel.hide()
+    assert motion._movie is None
+    panel.show()
+    monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", lambda: False)
+    QApplication.sendEvent(motion, QEvent(QEvent.Enter))
+    assert motion._movie is None
+    with qtbot.waitSignal(panel.previewImageRequested) as signal:
+        qtbot.mouseClick(vector, Qt.LeftButton)
+    assert signal.args == [str(svg)]
+    qtbot.mouseClick(motion, Qt.LeftButton)
+    qtbot.mouseClick(video, Qt.LeftButton)
+    assert opened == [str(gif), str(tmp_path / "movie.mp4")]
+
+
+def test_video_poster_is_loaded_off_gui_thread_and_cached(panel, qtbot, monkeypatch):
+    from threading import get_ident
+
+    from PyQt5.QtCore import QBuffer, QIODevice, Qt
+    from PyQt5.QtGui import QImage
+
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    image = QImage(32, 24, QImage.Format_RGB32)
+    image.fill(Qt.blue)
+    assert image.save(buf, "PNG")
+    png = bytes(buf.data())
+    calls = []
+
+    def poster(path):
+        calls.append(get_ident())
+        return png
+
+    monkeypatch.setattr(_panel_mod, "video_poster", poster)
+    panel.resize(620, 250)
+    panel.update_items([{"path": "/tmp/test.webm"}])
+    thumb = _strip_parts(panel)[0][0]
+    qtbot.waitUntil(lambda: thumb.pixmap() is not None)
+    assert len(calls) == 1 and calls[0] != get_ident()
+    assert thumb.width() == thumb.height() == 84
+    panel.set_tabbed(True)
+    assert panel.inline_tab()["open"] and panel._list_wrap.isHidden()
+    assert _strip_parts(panel)[0][0].pixmap() is not None

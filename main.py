@@ -1,13 +1,63 @@
 # -*- coding: utf-8 -*-
 """
 LLM Chatter 主入口
-以独立弹窗模式启动，无需 FluentWindow 框架
+以独立弹窗模式启动
 """
 
 import os
 import sys
 import time
 import warnings
+
+
+def _configure_macos_allocator() -> None:
+    # libmalloc 早于 Python 初始化。应用包由 Launch Services 注入，源码直启只在
+    # 首次进入时替换当前进程，保留 PID、解释器选项和参数，不重跑调试器或外部启动器。
+    if os.environ.pop("DRIFOX_BUNDLE_MALLOC_DEFAULT", None) == "1":
+        if os.environ.get("MallocSpaceEfficient") == "1":
+            del os.environ["MallocSpaceEfficient"]
+        if os.environ.pop("DRIFOX_PYTHON_MALLOC_DEFAULT", None) == "1" and os.environ.get("PYTHONMALLOC") == "malloc":
+            del os.environ["PYTHONMALLOC"]
+        return
+    if (
+        "MallocSpaceEfficient" in os.environ
+        or getattr(sys, "frozen", False)
+        or hasattr(sys, "_MEIPASS")
+        or sys.argv[1:2] == ["--drifox-startup-animation"]
+        or sys.gettrace() is not None
+        or not sys.argv
+        or sys.orig_argv[-len(sys.argv) :] != sys.argv
+        or os.path.abspath(sys.argv[0]) != os.path.abspath(__file__)
+    ):
+        return
+    # runpy 可能将 sys.argv 临时换成应用参数，原命令中脚本前只允许解释器选项。
+    options = iter(sys.orig_argv[1 : -len(sys.argv)])
+    for option in options:
+        if option in ("-X", "-W", "--check-hash-based-pycs"):
+            next(options, None)
+        elif not option.startswith("-") or option.startswith(("-c", "-m")):
+            return
+    env = {**os.environ, "MallocSpaceEfficient": "1", "DRIFOX_BUNDLE_MALLOC_DEFAULT": "1"}
+    # 常规 CPython 的小对象也交由系统分配，避免两套分配器各自保留空闲页。
+    # 自由线程构建依赖 mimalloc，调试构建和开发模式保留解释器自己的检查。
+    if (
+        sys.implementation.name == "cpython"
+        and "t" not in getattr(sys, "abiflags", "")
+        and not hasattr(sys, "gettotalrefcount")
+        and not sys.flags.dev_mode
+        and not sys.flags.ignore_environment
+        and "PYTHONMALLOC" not in env
+    ):
+        env.update(PYTHONMALLOC="malloc", DRIFOX_PYTHON_MALLOC_DEFAULT="1")
+    try:
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], env)
+    except OSError as exc:
+        # 分配器策略是可选优化，解释器不可重新执行时仍可正常启动。
+        warnings.warn(f"无法启用 macOS 内存节约模式：{exc}", RuntimeWarning)
+
+
+if __name__ == "__main__" and sys.platform == "darwin":
+    _configure_macos_allocator()
 
 # Loguru 创建默认 stderr 输出时即读取此设置。异常栈局部变量可能含模型凭据。
 os.environ["LOGURU_DIAGNOSE"] = "NO"
@@ -43,32 +93,33 @@ def _startup_mark_stderr(label: str) -> None:
 
 _startup_mark_stderr("shell_core_import")
 
+# 试制首帧检查只使用一次性数据目录，不启动聊天和单实例服务。
+if __name__ == "__main__" and sys.argv[1:] == ["--drifox-trial-check"] and os.environ.pop("DRIFOX_TRIAL_PROBE", "") == "1":
+    from app.plugins.ui_trial import run_trial_check
+
+    sys.exit(run_trial_check())
+
+# 动画进程只运行独立 Qt 绘制循环，必须在数据迁移、单实例锁和服务初始化前分流。
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--drifox-startup-animation":
+    os.environ.pop("QT_PLUGIN_PATH", None)
+    from app.plugins.startup_animation import play
+
+    sys.exit(play(sys.argv[2]))
+
+
 # ========== 开机自启提权 helper（最早处理，不加载 Qt）==========
 # 拨动自启开关时主进程通过 runas 以管理员身份把本进程再次拉起，
 # 命令行携带 --configure-auto-start=on|off。helper 写完 HKLM 注册表
 # 立即退出，成败通过 --startup-error-file 回传（见 app/utils/startup_manager.py）。
-# 必须放在 qfluentwidgets/Qt 导入之前：helper 进程无需也不应加载 GUI 栈。
+# 必须放在 Qt 导入之前：helper 进程无需也不应加载 GUI 栈。
 if os.name == "nt" and any(arg.startswith("--configure-auto-start=") for arg in sys.argv[1:]):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from app.utils.startup_manager import maybe_handle_startup_helper
 
     sys.exit(maybe_handle_startup_helper(sys.argv[1:]) or 0)
 
-# Windows 版 Fluent 控件加载 NumPy 作图像处理。OpenBLAS 默认给每个工作线程
-# 提交约 32 MiB 工作区；聊天界面不做大矩阵乘法。只在宿主首次导入期间给出默认值，
-# 显式配置优先，外部工具和插件子进程仍继承用户原有环境。
-_blas_thread_options = ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS")
-_limit_ui_blas = sys.platform == "win32" and not any(key in os.environ for key in _blas_thread_options)
-if _limit_ui_blas:
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-try:
-    from qfluentwidgets import setFontFamilies
-finally:
-    if _limit_ui_blas:
-        del os.environ["OPENBLAS_NUM_THREADS"]
-
 warnings.filterwarnings("ignore")
-_startup_mark_stderr("shell_qfluentwidgets_import")
+
 
 # TLS 根证书兜底：打包环境默认 CA 路径可能失效，导致进程内所有 HTTPS/wss
 # 校验失败（飞书 WS 长连接即挂、urllib 报 self-signed certificate in chain）。
@@ -108,23 +159,6 @@ _FRESH_INSTALL = not os.path.isfile(default_config_path())
 for _env_key in ("QSG_RHI", "QSG_RHI_BACKEND"):
     os.environ.pop(_env_key, None)
 
-
-# ========== qfluentwidgets RoundMenu 缺陷补丁 ==========
-# 上游 removeAction 只清 item 属性、不断开 changed 信号，退出清理期偶发
-# AttributeError（menu.py:764 item 为 None）。必须早于任何菜单实例化，
-# 机理与调用时机见 app/core/infra/qfluentwidgets_compat.py。
-try:
-    from app.core.infra.qfluentwidgets_compat import (
-        patch_qfluentwidgets_icon_cache,
-        patch_qfluentwidgets_menu,
-    )
-
-    patch_qfluentwidgets_menu()
-    # 图标缓存：上游 icon(color=) 每次都 QDomDocument 解析 SVG 并新建
-    # SvgIconEngine，主题切换时每个彩色图标重走一遍（实测单次 52.6ms）。
-    patch_qfluentwidgets_icon_cache()
-except Exception:
-    pass
 
 # ========== qframelesswindow macOS 标题栏缺陷补丁 ==========
 # 上游 paintEvent 每帧都重跑 7 次 AppKit 调用设置幂等窗口属性；用户点最大化
@@ -351,10 +385,7 @@ def main():
         except Exception:  # noqa: BLE001 - 诊断设施绝不能阻断启动
             pass
 
-    # 🛡️ InfoBar 系统级守卫：死壳清洗 + notify 主线程投递桥预热。
-    # 只在 GUI 分支装（qfluentwidgets 仅 GUI 需要）；CLI 不加载。
-    # 背景：后台线程直弹 InfoBar 被析构后 manager 列表留死壳，新 InfoBar
-    # 弹出时 _pos 遍历死壳崩溃（2026-10-24，详见 app/utils/info_bar_guard.py）。
+    # 在主线程提前建立通知投递桥，后台任务通过排队信号显示通知。
     from app.utils.info_bar_guard import install_guard as _install_info_bar_guard
 
     _install_info_bar_guard()
@@ -400,10 +431,7 @@ def main():
 
     _install_wheel_guard(app)
 
-    # 🧯 qfluentwidgets 事件类型混淆守卫：底层事件可能出现「包装类型与
-    # type() 错位」的对象——Resize/Wheel 取错接口、DynamicPropertyChange
-    # 取 propertyName() 均会崩（2026-11-02、2026-12-13 复发）。详见
-    # app/utils/scrollbar_guard.py。
+    # 过滤误标为 Resize 的输入事件。
     from app.utils.scrollbar_guard import install_guard as _install_scrollbar_guard
 
     _install_scrollbar_guard()
@@ -420,14 +448,6 @@ def main():
     # 补齐 ⌘⌫/⌘⌦/⌃K/⌥⌦（按视觉行，软换行一致）。详见 app/utils/mac_text_keys.py。
     from app.utils.mac_text_keys import install_guard as _install_mac_text_keys
     _install_mac_text_keys(app)
-    # 🪟 MaskDialog 关闭兜底：qfluentwidgets 的 done() 把真正的关闭推迟到淡出
-    # 动画 finished；effect 被替换或 done 被重入打断时该信号永不发射，QDialog.done
-    # 不执行 → exec_ 不返回、窗口保持模态，表现为「按钮点不动、遮罩也点不掉」。
-    # 兜底保证 400ms 内一定收尾。详见 app/utils/mask_dialog_guard.py。
-    from app.utils.mask_dialog_guard import install_guard as _install_mask_dialog_guard
-
-    _install_mask_dialog_guard()
-
     # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
     # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%
     # （首窗就绪 1948ms → 1433ms）。现推迟到首窗就绪之后启动，见 _show_popup
@@ -521,6 +541,20 @@ def main():
         except Exception:
             logger.exception("[DeferredStartup] sync_auto_start_from_config 失败")
 
+        # 电源请求属于整个进程。重启恢复偏好，关单个会话窗口不解除其他会话的请求。
+        if sys.platform == "win32":
+            try:
+                from app.core.system.lock_screen_remote import get_lock_screen_remote_manager
+                from app.utils.config import Settings
+
+                remote = get_lock_screen_remote_manager()
+                app.aboutToQuit.connect(remote.disable)
+                cfg = Settings.get_instance()
+                if cfg.lock_screen_remote_enabled.value and not remote.enable(lock_now=False)["enabled"]:
+                    cfg.set(cfg.lock_screen_remote_enabled, False, save=True)
+            except Exception:
+                logger.exception("[DeferredStartup] 恢复锁屏远程失败")
+
         # 备份容量清理（EU-G6）：分治配额，两类备份互不挤占
         # - FileRecorder 备份（高频产物）：独立配额 = backup_limit_mb，排除 deleted/
         # - 删除保护快照（误删后唯一恢复手段）：独立配额 = 总配额 1/4，下限 100MB
@@ -574,23 +608,20 @@ def main():
             logger.exception("[DeferredStartup] prewarm_markdown_block_viewer 失败")
 
         # 后台同步 models.dev 最新模型元数据（不阻塞 UI）
-        def _sync_models_dev():
-            try:
-                from app.core.modelmeta.models_dev_sync import load_dynamic_models
-
-                result = load_dynamic_models()
-                dynamic_count = sum(len(v) for v in result.provider_models.values())
-                logger.info(
-                    f"[DeferredStartup] models.dev 同步完成: {dynamic_count} 个动态模型, "
-                    f"from_cache={result.from_cache}, fetched_at={result.fetched_at}"
-                )
-            except Exception:
-                logger.exception("[DeferredStartup] models.dev 同步失败")
+        def _log_models_dev(result):
+            if result is None:
+                return
+            dynamic_count = sum(len(v) for v in result.provider_models.values())
+            logger.info(
+                f"[DeferredStartup] models.dev 同步完成: {dynamic_count} 个动态模型, "
+                f"from_cache={result.from_cache}, fetched_at={result.fetched_at}"
+            )
 
         try:
-            import threading
+            from app.core.modelmeta.models_dev_sync import refresh_dynamic_models_async
 
-            threading.Thread(target=_sync_models_dev, daemon=True).start()
+            # 和窗口共用一次后台刷新，避免重复下载、解析和持有整份目录。
+            refresh_dynamic_models_async(on_done=_log_models_dev, join_if_busy=True)
         except Exception:
             logger.exception("[DeferredStartup] 启动 models.dev 后台同步线程失败")
 
@@ -692,6 +723,8 @@ def main():
 
             QTimer.singleShot(30000, _expire_pending)
             return
+        if animation is not None:
+            animation.reveal()
         _activate_window(win)
 
     # 离屏进程的 IPC 名称独立，避免把用户正在使用的窗口唤到前台。
@@ -706,8 +739,16 @@ def main():
     # [T24 R2] 锁就绪 → 立即接上 show 请求入口，覆盖后续 import 窗口期
     _guard.show_requested.connect(_on_show_requested)
 
+    animation = None
+    try:
+        from app.plugins.startup_animation import start_animation
+
+        animation = start_animation(app, Settings.get_instance())
+    except Exception:
+        logger.exception("[Startup] 启动动画不可用，继续显示原有占位")
+
     # 外观模式（自动跟随系统）对齐，必须在首次 setTheme 之前：
-    # qfluentwidgets 首帧深浅由当前主题决定，晚了对不上会先渲染一帧旧配色
+    # 界面控件首帧深浅由当前主题决定，晚了对不上会先渲染一帧旧配色
     try:
         from app.utils.theme_mode import reconcile_on_startup
 
@@ -715,8 +756,8 @@ def main():
     except Exception as exc:
         logger.warning(f"外观模式初始化失败: {exc}")
 
-    # 设置 qfluentwidgets 主题 — 跟随 DriFox 主题的 mode
-    from qfluentwidgets import Theme, setTheme
+    # 设置控件主题 — 跟随 DriFox 主题的 mode
+    from app.ui import Theme, setTheme, setFontFamilies
 
     _probe("p1a.before_setTheme")
     try:
@@ -819,7 +860,10 @@ def main():
         # 必须在 ensure_started 之后构造——若先构造首窗，其 _load_all_ui_plugins
         # 会因 pm 未就绪静默 return 且无人重试，主窗口插件内容（卡片/侧边栏/
         # 输入按钮）全部缺失。
-        tm.show()
+        if animation is None:
+            tm.show()
+        else:
+            animation.show_after_playback(tm.show)
         tm.show_boot_placeholder()
         # MCP 非内置源确认条：插件工具直连 MCPClientManager 触发 need_confirm 时
         # 不走设置卡，这里建立全局信号桥让确认条在任何来源下都能弹出。
@@ -848,7 +892,43 @@ def main():
         _smark("early_forensics")
         # [T29 C1] 关键分界点：壳可见 + 日志/崩溃捕获已就绪（import 盲窗已消除）。
         # info 级别：普通用户日志即可看到「壳可见 → 首窗就绪」的耗时分布。
-        _smark("shell_visible_after_logging", level="info")
+        _smark("shell_visible_after_logging" if tm.isVisible() else "shell_prepared_after_logging", level="info")
+        from app.utils.preheat import open_session_store_async
+
+        def _open_database():
+            tm._opening_database = True
+            tm.set_boot_status("正在打开会话数据库…")
+            open_session_store_async(tm, lambda: _finish_startup(tm), _database_error)
+
+        def _database_error():
+            from PyQt5.QtWidgets import QMessageBox
+
+            if not tm._opening_database:
+                return
+            if animation is not None:
+                animation.reveal()
+            tm.set_boot_status("会话数据库打开失败")
+            choice = QMessageBox.warning(
+                tm,
+                "无法打开会话数据库",
+                "请检查数据目录的读写权限、磁盘空间以及是否有其他程序占用数据库。",
+                QMessageBox.Retry | QMessageBox.Close,
+                QMessageBox.Retry,
+            )
+            if choice == QMessageBox.Retry:
+                _open_database()
+            else:
+                app.quit()
+
+        _open_database()
+
+    def _finish_startup(tm):
+        # 首窗和延迟任务都必须等数据库就绪。升级期间让 Qt 正常派发绘制与输入事件。
+        if not tm._opening_database:
+            return
+        tm._opening_database = False
+        _smark("session_store_ready", level="info")
+        tm.set_boot_status("正在准备会话…")
         from app.core.services.plugin_host_service import PluginHostService
 
         _smark("import_services", level="info")
@@ -867,7 +947,7 @@ def main():
         preheat_process_level()
         _smark("preheat_process")
         # [PERF T7] 巨型 import 后移：main_widget 级联 import（message_card/cards/
-        # tab_manager_window/qfluentwidgets，历史实测 ~3s）原在顶层，挡住启动壳；
+        # tab_manager_window/界面控件，历史实测 ~3s）原在顶层，挡住启动壳；
         # 现移到壳显示 + 应用级服务启动 + 进程级预热之后、首窗构造前。
         # 时序安全：WebEngine 已在启动早期预导入；首窗构造本就要求在
         # ensure_started/preheat 之后（见上方时序约束注释），import 与首窗
@@ -942,41 +1022,33 @@ def main():
         # （_on_show_requested 记了 pending），此处立即补激活，不再静默丢失。
         _show_window_state["window"] = tm
         if _show_window_state["wanted"]:
+            if animation is not None:
+                animation.reveal()
             _show_window_state["wanted"] = False
             _activate_window(tm)
         logger.info("DriFox 以 Tab 管理器模式启动（壳先行 + 进程级预热）")
 
         # 延迟检测上次原生崩溃 dump：主窗口就绪 8s 后逐条以 InfoBar 提示，不抢首帧。
         # 每条 InfoBar 创建成功即重命名 .reported（显示过就改状态），下次启动不再提示。
-        # 用户在系统设置 → 通知 → 「进入时崩溃通知」可关闭弹窗，但 dump 文件仍保留在日志目录。
         def _check_last_crash():
             try:
-                from app.core.infra.crash_handler import check_pending_crashes, prompt_crash_report
+                from app.core.infra.crash_handler import report_pending_crashes
                 from app.utils.config import Settings
                 from app.utils.utils import get_app_data_dir
 
-                dumps = check_pending_crashes(get_app_data_dir() / "logs")
-                if not dumps:
-                    return
-                # 用户关闭了「进入时崩溃通知」：扫描仍会跑、把 dump 标记已读
-                # （避免下次开启时历史崩溃全部冒头），但不弹横幅。
-                cfg = Settings.get_instance()
-                notify_enabled = bool(getattr(cfg.crash_notify_on_startup, "value", True))
-                for dump in dumps:
-                    logger.warning(f"[CrashHandler] 检测到上次崩溃报告: {dump}")
-                    if not notify_enabled:
-                        logger.info("[CrashHandler] 用户已关闭进入时崩溃通知，跳过 InfoBar")
-                        # 同样改名标记已读，否则下次开启开关会被旧 dump 淹没
-                        try:
-                            dump.rename(dump.with_name(dump.name + ".reported"))
-                        except Exception:
-                            pass
-                        continue
-                    prompt_crash_report(dump, parent=tm)
+                report_pending_crashes(
+                    get_app_data_dir() / "logs", enabled=Settings.get_instance().crash_notify_on_startup.value, parent=tm
+                )
             except Exception:
-                pass
+                logger.exception("[CrashHandler] 检查上次崩溃失败")
 
         QTimer.singleShot(8000, _check_last_crash)
+        from app.core.infra.startup_idle import StartupFreezeTimer
+
+        StartupFreezeTimer(tm, _freeze_startup_objects)
+        QTimer.singleShot(1500, _preheat_svg_icons)
+        QTimer.singleShot(8000, _auto_start_config_sync)
+        QTimer.singleShot(0, _deferred_startup)
 
     # 应用退出时清理
     app.aboutToQuit.connect(_guard.cleanup)
@@ -1030,7 +1102,6 @@ def main():
 
     # 调度：主窗口先创建 → 再弹窗 → 最后执行延迟启动
     QTimer.singleShot(0, _show_popup)
-    QTimer.singleShot(0, _deferred_startup)
 
     # 启动期常驻对象移入永久代（gc.freeze）：全代 GC 的成本与扫描对象数
     # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
@@ -1047,7 +1118,6 @@ def main():
         except Exception:
             logger.warning("[GC] freeze_startup_objects 失败", exc_info=True)
 
-    QTimer.singleShot(8000, _freeze_startup_objects)
 
     # SVG 图标预热：首次 AppIcon.paint 实测 50.8ms（QtSvg 首次加载 +
     # QSvgRenderer 首次解析 SVG），发生在用户第一次点发送/停止按钮时，
@@ -1070,7 +1140,6 @@ def main():
         except Exception:
             logger.debug("[Startup] SVG 图标预热失败（非致命）", exc_info=True)
 
-    QTimer.singleShot(1500, _preheat_svg_icons)
     # 首帧后恢复已连接的个人账户，和主窗口恢复路径共用幂等守卫。
     def _auto_start_config_sync():
         try:
@@ -1080,7 +1149,6 @@ def main():
         except Exception as e:
             logger.warning(f"[DeferredStartup] 自动启用配置同步失败（非致命）: {e}")
 
-    QTimer.singleShot(8000, _auto_start_config_sync)
 
     # ── UI 测试服务（默认关）：DRIFOX_UI_TEST_SERVER=host:port 开启（M2）──
     # 开启时 daemon 线程起 JSON-RPC 服务并置 ARM 总闸；打包产物无 tools/，

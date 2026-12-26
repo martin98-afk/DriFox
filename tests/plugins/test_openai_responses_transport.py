@@ -238,3 +238,165 @@ def test_create_stream_headers_timeout(transport):
     transport.create_stream(_cfg(), [{"type": "message"}], client=client)
     assert calls[0]["timeout"].read == 180.0
     assert calls[0]["timeout"].connect == 60.0
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"input_tokens_details": SimpleNamespace(cached_tokens=3072)}, 3072),
+        ({"input_tokens_details": {"cached_tokens": 0}, "prompt_cache_hit_tokens": 3072}, 0),
+        ({"input_tokens_details": {"cached_tokens": None}, "prompt_cache_hit_tokens": "3072"}, 3072),
+        ({"input_tokens_details": {}}, None),
+    ],
+)
+def test_responses_cache_usage_is_already_in_input(transport, extra, expected):
+    from app.core.workers.cache_tracker import CacheHitRateTracker
+
+    usage = SimpleNamespace(input_tokens=4096, output_tokens=20, **extra)
+    event = next(iter(transport.to_events([_ev("response.completed", response=SimpleNamespace(usage=usage))])))
+    stats = CacheHitRateTracker().record_usage_dict(event.usage)
+    assert stats.total_input_tokens == 4096
+    assert stats.cache_reported == (expected is not None)
+    assert stats.cache_read_tokens == (expected or 0)
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "prefix"),
+    [
+        ("gpt-6.2-sol", "https://chatgpt.com/backend-api/codex", True),
+        ("gpt-6.3-astra", "https://api.openai.com/v1", True),
+        ("gpt-6.10", "https://api.openai.com/v1", True),
+        ("gpt-6.1-sol", "https://chatgpt.com/backend-api/codex", False),
+        ("gpt-5.5", "https://api.openai.com/v1", False),
+        ("gpt-6.2-sol", "https://api.openai.com.example.com/v1", False),
+        ("other-gpt-6.2", "https://api.openai.com/v1", False),
+    ],
+)
+def test_responses_instruction_prefix(transport, model, url, prefix):
+    config = _cfg(模型名称=model, API_URL=url)
+    items = [{"role": "user", "content": "question"}]
+    sys = "stable rules\n\n工具调用规则"
+    kwargs = transport.build_request_kwargs(config, items, sys, None, None)
+    if prefix:
+        assert kwargs["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": sys}],
+        }
+        assert kwargs["input"][1:] == items
+        assert sys not in (kwargs.get("instructions") or "")
+        if "chatgpt.com" in url:
+            assert kwargs["instructions"] == "Follow the developer message."
+        else:
+            assert "instructions" not in kwargs
+    else:
+        assert kwargs["input"] == items
+        assert kwargs["instructions"] == sys
+    assert items == [{"role": "user", "content": "question"}]
+    assert transport.build_request_kwargs(config, items, None, None, None)["input"] == items
+
+
+def test_codex_tool_round_preserves_prefix_and_observed_body(transport):
+    from app.core.workers.prompt_prefix import snapshot
+
+    config = _cfg(模型名称="gpt-6.2-sol", API_URL="https://chatgpt.com/backend-api/codex")
+    messages = [{"role": "system", "content": "规则"}, {"role": "user", "content": "question"}]
+    observed, sent = [], []
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kw: sent.append(kw) or []))
+    tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+
+    def send():
+        transport.create_stream(config, messages, tools, client=client, request_observer=observed.append)
+        return snapshot("openai_responses", config, observed[-1])
+
+    first = send()
+    messages.extend(
+        [
+            {"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "ok"},
+        ]
+    )
+    second = send()
+    assert sent == observed and sent[0]["store"] is False
+    assert sent[0]["input"][0]["role"] == "developer"
+    assert sent[1]["input"][:2] == sent[0]["input"]
+    assert [item["type"] for item in sent[1]["input"][2:]] == ["function_call", "function_call_output"]
+    assert first.history == second.history[:1] and first.system == second.system and first.tools == second.tools
+    messages[0]["content"] = "新规则"
+    assert send().system != first.system
+
+
+def test_summary_boundaries_stream_without_duplicates(transport):
+    def delta(item, index, text):
+        return _ev("response.reasoning_summary_text.delta", item_id=item, summary_index=index, delta=text)
+
+    parts = [{"type": "summary_text", "text": title} for title in ("**Plan**", "**Check**")]
+    item = {"type": "reasoning", "id": "rs", "summary": parts}
+    events = list(
+        transport.to_events(
+            [
+                delta("rs", 0, "**Pl"),
+                delta("rs", 0, "an**"),
+                _ev("response.reasoning_summary_text.done", item_id="rs", summary_index=0, text="**Plan**"),
+                _ev("response.reasoning_summary_part.done", item_id="rs", summary_index=0, part=parts[0]),
+                delta("rs", 1, "**Check**"),
+                _ev("response.output_item.done", item=item),
+                delta("rs2", 0, "**下一步**"),
+                _ev("response.completed", response={"output": [item]}),
+            ]
+        )
+    )
+    assert "".join(e.text for e in events if e.type == "reasoning_delta") == "**Plan**\n\n**Check**\n\n**下一步**"
+    assert events[-1].type == "finish"
+
+
+def test_summary_done_only_and_partial_deltas(transport):
+    parts = [{"type": "summary_text", "text": t} for t in ("第一段", "第二段", "第三段", "第四段")]
+    item = {"type": "reasoning", "id": "rs", "summary": parts, "encrypted_content": "private"}
+    events = list(
+        transport.to_events(
+            [
+                {"type": "response.reasoning_summary_text.delta", "item_id": "rs", "summary_index": 0, "delta": "第一"},
+                {"type": "response.reasoning_summary_text.done", "item_id": "rs", "summary_index": 0, "text": "第一段"},
+                {"type": "response.reasoning_summary_part.done", "item_id": "rs", "summary_index": 1, "part": parts[1]},
+                {"type": "response.output_item.done", "item": {**item, "summary": parts[:3]}},
+                {"type": "response.completed", "response": {"output": [item]}},
+            ]
+        )
+    )
+    assert "".join(e.text for e in events if e.type == "reasoning_delta") == "第一段\n\n第二段\n\n第三段\n\n第四段"
+
+
+def test_unindexed_deltas_do_not_repeat_on_done(transport):
+    events = list(
+        transport.to_events(
+            [
+                _ev("response.reasoning_summary_text.delta", delta="**A"),
+                _ev("response.reasoning_summary_text.delta", delta="**"),
+                _ev(
+                    "response.output_item.done", item={"type": "reasoning", "id": "rs", "summary": [{"text": "**A**"}]}
+                ),
+            ]
+        )
+    )
+    assert "".join(e.text for e in events) == "**A**"
+
+
+@pytest.mark.parametrize("delta_fields", [{"output_index": 0}, {"item_id": "rs0"}, {}])
+def test_summary_recovers_missing_identifiers_once(transport, delta_fields):
+    def item(name, title):
+        return {"type": "reasoning", "id": name, "summary": [{"text": title}]}
+
+    first, second = item("rs0", "**A**"), item("rs1", "**B**")
+    events = list(
+        transport.to_events(
+            [
+                _ev("response.reasoning_summary_text.delta", delta="**A", **delta_fields),
+                _ev("response.reasoning_summary_text.done", item_id="rs0", output_index=0, text="**A**"),
+                _ev("response.output_item.done", item=first, output_index=0),
+                _ev("response.output_item.done", item=second, output_index=1),
+                _ev("response.completed", response={"output": [first, second]}),
+            ]
+        )
+    )
+    assert "".join(e.text for e in events) == "**A**\n\n**B**"

@@ -15,7 +15,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.plugins.capabilities.providers import model_meta, net_sync, process_core
+from loguru import logger
+
+from app.plugins.capabilities.providers import model_meta, net_sync, plugin_host, process_core
 from app.plugins.capabilities.providers._shared_policy import tool_policy_api as _tool_policy_api
 
 
@@ -38,6 +40,15 @@ def register(registry) -> None:
             "set": target.window_state_set,
             "delete": target.window_state_delete,
         }
+
+    def _manage_capabilities(host: Any, ctx: Any):
+        if ctx.plugin != "capability-manager":
+            return None
+        from functools import partial
+
+        from app.core.services.capability_management import manage
+
+        return partial(manage, executor=host) if host is not None else manage
 
     def _lsp(host: Any):
         bt = getattr(host, "_builtin_tools", None)
@@ -109,7 +120,7 @@ def register(registry) -> None:
         """通用数据库执行权限（与 ui_core 同一受限代理实现）。"""
         from app.plugins.capabilities.providers.db_guard import PluginDBProxy
 
-        return PluginDBProxy(getattr(ctx, "plugin", "") or "")
+        return PluginDBProxy(getattr(ctx, "plugin", "") or "", check_access=getattr(ctx, "check_access", None))
 
     def _artifacts_show(host: Any):
         """tool surface 的成果推送：host 是 ToolExecutor，无窗口引用。
@@ -362,6 +373,10 @@ def register(registry) -> None:
             if target_wid != wid or target_backend is None:
                 # 定时器只提供 window_id；判忙与 hook 注入都必须使用目标窗口 backend。
                 target_win = _resolve_window_by_id(target_wid)
+                if target_win is None and target_wid:
+                    from app.plugins.capabilities.providers.session_lifecycle import registered_windows
+
+                    target_win = registered_windows().get(target_wid)
                 if target_wid != wid and target_win is None:
                     return False
                 if target_wid != wid or target_backend is None:
@@ -430,11 +445,59 @@ def register(registry) -> None:
 
         return {"interrupt": interrupt, "new": new_session, "send": send}
 
+    def _session_handoff(host: Any):
+        from app.core.conversation.action_queue import get_action_queue
+
+        def submit(*, source_session_id: str, title: str, content: str, text: str) -> bool:
+            sid = _active_tool_session_id(host)
+            if not sid or sid != source_session_id or not content.strip() or not text.strip():
+                return False
+            backend = _backend(host)
+            wid = str(getattr(backend, "_window_id", "") or "")
+            if backend is None:
+                return False
+            rid = backend.session_snapshot(sid).get("request_id")
+            if not rid:
+                return False
+            queue = get_action_queue()
+            accepted = queue.enqueue(wid, "handoff", {
+                "expected_session_id": sid, "source_request_id": rid,
+                "title": title, "content": content, "text": text,
+            })
+            if accepted and backend.session_snapshot(sid).get("request_id") != rid:
+                # 在校验与入队之间用户已停止本轮，不能留下悬空交接。
+                queue.settle_handoff(wid, sid, rid, completed=False)
+                return False
+            return accepted
+
+        return submit
+
     def _session_interrupt(host: Any):
         return _session_control(host)["interrupt"]
 
     def _session_new(host: Any):
         return _session_control(host)["new"]
+
+    def _session_thread(host: Any):
+        from app.core.conversation import delegated_threads
+        from app.core.tools.execution_context import get_active_tool_context
+
+        def thread(action: str, **kwargs):
+            backend = _backend(host)
+            source_id = _active_tool_session_id(host)
+            if not backend or not source_id or not backend.owns_session(source_id):
+                raise RuntimeError("独立会话工具需要一个已绑定的来源会话")
+            if action == "create":
+                return delegated_threads.create(backend, source_id, **kwargs)
+            if action == "read":
+                return delegated_threads.read(backend, source_id, **kwargs)
+            if action == "wait":
+                return delegated_threads.wait(
+                    backend, source_id, cancelled=get_active_tool_context().get("cancelled"), **kwargs
+                )
+            raise ValueError(f"未知会话动作：{action}")
+
+        return thread
 
     def _session_send(host: Any):
         return _session_control(host)["send"]
@@ -475,6 +538,11 @@ def register(registry) -> None:
 
         return _impl(host, ctx)
 
+    def _task_compute(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _task_compute as _impl
+
+        return _impl(host, ctx)
+
     def _task_background(host: Any, ctx: Any):
         from app.plugins.capabilities.providers.ui_core import _task_background as _impl
 
@@ -507,8 +575,6 @@ def register(registry) -> None:
         记录名带 ``plugin.`` 前缀 → 路由进 plugins.log，不再混入 all.log。
         诊断信息用 ``.info()``：打包版 sink 级别是 INFO，``.debug()`` 会被过滤。
         """
-        from loguru import logger
-
         name = ctx.plugin or "(builtin)"
         return logger.bind(plugin=name).patch(lambda r: r.update(name=f"plugin.{name}"))
 
@@ -564,6 +630,14 @@ def register(registry) -> None:
         def _resolve_wid(window_id: str = "") -> str:
             return str(window_id or wid or "")
 
+        def _caller_session_id() -> str:
+            sid = _active_tool_session_id(host)
+            if sid:
+                return sid
+            session = getattr(backend, "get_current_session", lambda: None)()
+            sid = getattr(session, "session_id", None)
+            return sid if isinstance(sid, str) else ""
+
         def _builtin_tools():
             bt = getattr(host, "_builtin_tools", None)
             if bt is None:
@@ -612,9 +686,8 @@ def register(registry) -> None:
             }
             if leader_agent and keep_current_active and backend is not None:
                 # 在投递动作前锁定发起会话，防止后台开窗时用户已切换会话。
-                session = getattr(backend, "get_current_session", lambda: None)()
-                sid = getattr(session, "session_id", None)
-                if isinstance(sid, str) and sid:
+                sid = _caller_session_id()
+                if sid:
                     payload["origin_session"] = sid
             # 实时路径优先：主窗口注册了 team_spawn 实时处理器时，窗口在本轮
             # 对话进行中就开始创建（用户要求创建即生效，不等流结束）。
@@ -648,18 +721,16 @@ def register(registry) -> None:
             }
 
         def ensure_leader_watch(window_id: str = "", run_id: str = "", team_label: str = "", team_name: str = ""):
-            """入队 team_leader_watch：本轮结束后为 leader 窗口做 UI 分组 + 启动邮箱 watcher。
-
-            payload 携带 run_id/team_label/team_name——drain 侧据其设置窗口
-            三标记并调 refresh_capsule_for_window 把 leader 窗口移进团队框。
-            """
+            """按发起会话登记 leader 身份，窗口 ID 只用于投递。"""
             target = _resolve_wid(window_id)
-            if not target:
-                return {"ok": False, "error": "window_id 缺失"}
+            sid = _caller_session_id()
+            if not target or not sid or not run_id:
+                return {"ok": False, "error": "缺少窗口、发起会话或团队 ID"}
             ok = get_action_queue().enqueue(
                 target,
                 "team_leader_watch",
                 {
+                    "expected_session_id": sid,
                     "run_id": str(run_id or ""),
                     "team_label": str(team_label or ""),
                     "team_name": str(team_name or ""),
@@ -667,14 +738,13 @@ def register(registry) -> None:
             )
             if not ok:
                 return {"ok": False, "error": "入队被拒（窗口正忙），请重试"}
-            return {"ok": True, "note": "leader 窗口分组与邮箱监听将在本轮结束后完成"}
+            return {"ok": True, "note": "已登记 leader 会话与邮箱监听"}
 
         def sync_caller_context(agent_name: str = ""):
-            """回填调用窗口团队上下文（set_team_context），返回解析出的 window_id。
-
-            替代插件侧直碰 tool_ctx["builtin_tools"]（护栏禁止）；同时承担
-            create 场景的 window_id 解析降级链（bt._team_window_id → homepage._window_id）。
-            """
+            """执行中的工具按会话解析，只有旧版无会话调用使用窗口上下文。"""
+            sid = _active_tool_session_id(host)
+            if sid:
+                return {"ok": True, "window_id": sid, "session_id": sid}
             bt = _builtin_tools()
             if bt is None:
                 return {"ok": False, "error": "builtin_tools 不可用，窗口上下文未同步"}
@@ -698,7 +768,9 @@ def register(registry) -> None:
             return context
 
         def clear_caller_context():
-            """清空调用窗口团队上下文（leave 语义，对齐 backend 清空行为）。"""
+            """有会话时由定向 leave 动作清理，不重置共享工具宿主。"""
+            if _active_tool_session_id(host):
+                return {"ok": True}
             bt = _builtin_tools()
             if bt is None:
                 return {"ok": False, "error": "builtin_tools 不可用"}
@@ -724,6 +796,7 @@ def register(registry) -> None:
             reg = ToolRegistry.get_instance()
             return {
                 "names": reg.names,
+                "version": reg.version,
                 "list": reg.list,
                 "schemas": reg.schemas,
                 "get": reg.get,
@@ -734,21 +807,6 @@ def register(registry) -> None:
                 "is_danger": reg.get_danger,
                 "is_protected": reg.is_protected,
                 "policy": _tool_policy_api(),
-            }
-
-        return api
-
-    def _tool_inject(host: Any):
-        """schema 过滤器注册面。"""
-
-        def api() -> dict:
-            from app.tools.registry import ToolRegistry
-
-            reg = ToolRegistry.get_instance()
-            return {
-                "register_schema_filter": reg.register_schema_filter,
-                "unregister_schema_filter": reg.unregister_schema_filter,
-                "apply_schema_filters": reg.apply_schema_filters,
             }
 
         return api
@@ -767,7 +825,9 @@ def register(registry) -> None:
     registry.register("session.read", _session_read, surface="tool", owner="core:tool")
     registry.register("session.write", _session_write, surface="tool", owner="core:tool")
     registry.register("session.interrupt", _session_interrupt, surface="tool", owner="core:tool")
+    registry.register("session.handoff", _session_handoff, surface="tool", owner="core:tool")
     registry.register("session.new", _session_new, surface="tool", owner="core:tool")
+    registry.register("session.thread", _session_thread, surface="tool", owner="core:tool")
     registry.register("session.send", _session_send, surface="tool", owner="core:tool")
     registry.register("workdir.read", _workdir_read, surface="tool", owner="core:tool")
     registry.register("storage.data_dir", _storage_data_dir, surface="tool", owner="core:tool")
@@ -775,16 +835,18 @@ def register(registry) -> None:
     registry.register("secret.write", _secret_write, surface="tool", owner="core:tool")
     registry.register("net.http", _net_http, surface="tool", owner="core:tool")
     registry.register("task.background", _task_background, surface="tool", owner="core:tool")
+    registry.register("task.compute", _task_compute, surface="tool", owner="core:tool")
     registry.register("storage.db", _storage_db, surface="tool", owner="core:tool")
     registry.register("tool.execute", _tool_execute, surface="tool", owner="core:tool")
     registry.register("provider.list", model_meta.provider_list, surface="tool", owner="core:tool")
     registry.register("model.enumerate", model_meta.model_enumerate, surface="tool", owner="core:tool")
     registry.register("tool.read", _tool_read, surface="tool", owner="core:tool")
+    registry.register("capability.manage", _manage_capabilities, surface="tool", owner="core:tool")
     registry.register("tool.register", _tool_register, surface="tool", owner="core:tool")
     registry.register("tool.unregister", _tool_unregister, surface="tool", owner="core:tool")
     registry.register("plugin.deps", _plugin_deps, surface="tool", owner="core:tool")
     registry.register("plugin.config.read", _plugin_config_read, surface="tool", owner="core:tool")
-    registry.register("tool.inject", _tool_inject, surface="tool", owner="core:tool")
+    registry.register("tool.inject", plugin_host.tool_inject, surface="tool", owner="core:tool")
     registry.register("team.read", _team_read, surface="tool", owner="core:tool")
     registry.register("team.send", _team_send, surface="tool", owner="core:tool")
     registry.register("team.manage", _team_manage, surface="tool", owner="core:tool")

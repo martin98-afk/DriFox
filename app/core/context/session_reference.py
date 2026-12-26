@@ -5,11 +5,14 @@
 inject_session_reference（PreUserMessage hook，与命令注入同款
 metadata pending 机制）加载并注入上下文。
 
-提取规则（用户要求）：
-- 只保留「用户问题」与「大模型正式回答」；
-- 剔除工具调用/工具结果、思考（thinking/reasoning）内容、hook 注入消息。
+提取规则：
+- 保留「用户问题」与助手可见正文（带 tool_calls 消息里的文本也算）；
+- 工具轮（只调工具无正文）压成一行「[工具] 名称（要点）」摘要，
+  避免长任务会话（几乎全是工具循环、无最终回答）引用后只剩用户首问；
+- 工具结果明细、思考（thinking/reasoning）内容、hook 注入消息剔除。
 """
 
+import json
 from typing import Any, Dict, List
 
 from loguru import logger
@@ -44,16 +47,66 @@ def _content_to_text(content: Any) -> str:
     return ""
 
 
-def _looks_like_tool_payload(msg: Dict[str, Any]) -> bool:
-    """判断消息是否为工具调用/工具结果载体（整体剔除）"""
-    if msg.get("tool_calls") or msg.get("tool_call_id"):
-        return True
-    role = str(msg.get("role", ""))
-    return role in ("tool", "tool_result", "function")
+def _clip_text(text: str, limit: int) -> str:
+    """压成单行并截断到 limit 字符"""
+    flat = " ".join(str(text).split())
+    if len(flat) > limit:
+        return flat[:limit] + " …"
+    return flat
+
+
+_TOOL_ARG_HINT_KEYS = ("description", "command", "path", "pattern", "query", "category", "name")
+
+
+def _tool_args_hint(raw: Any) -> str:
+    """从 tool_call.arguments（JSON 字符串或 dict）提取一句要点"""
+    args = raw
+    if isinstance(raw, str):
+        try:
+            args = json.loads(raw)
+        except Exception:  # noqa: BLE001 — 非 JSON 参数按原文截断兜底
+            args = None
+    if isinstance(args, dict):
+        for key in _TOOL_ARG_HINT_KEYS:
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return _clip_text(val, 60)
+        return ""
+    if isinstance(raw, str) and raw.strip():
+        return _clip_text(raw, 60)
+    return ""
+
+
+def _summarize_tool_calls(msg: Dict[str, Any]) -> str:
+    """把一条 assistant 的 tool_calls 压成「[工具] 名称（要点）」一行摘要"""
+    calls = msg.get("tool_calls")
+    if not isinstance(calls, list):
+        return ""
+    parts: List[str] = []
+    for tc in calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or tc.get("name") or "").strip()
+        raw = fn.get("arguments")
+        if raw is None:
+            raw = tc.get("arguments")
+        hint = _tool_args_hint(raw)
+        if name and hint:
+            parts.append(f"{name}（{hint}）")
+        elif name or hint:
+            parts.append(name or hint)
+    return "[工具] " + "；".join(parts) if parts else ""
 
 
 def condense_history_session(session: Dict[str, Any]) -> str:
-    """把一个历史会话 dict 浓缩为「用户问题 + 助手正式回答」对话记录文本"""
+    """把一个历史会话 dict 浓缩为可注入的对话记录文本
+
+    - 用户问题与助手可见正文原样保留；
+    - 带 tool_calls 的轮次补一行工具调用摘要（不占对话轮数上限，
+      仍受整体字符预算约束）；
+    - 工具结果（role=tool 等）、思考内容与 hook 注入消息剔除。
+    """
     if not isinstance(session, dict):
         return ""
     messages = session.get("messages") or []
@@ -66,26 +119,34 @@ def condense_history_session(session: Dict[str, Any]) -> str:
         # hook 注入消息（含历史引用本身）不是真实对话，剔除
         if msg.get("_hook_event"):
             continue
-        if _looks_like_tool_payload(msg):
-            continue
         role = str(msg.get("role", ""))
         if role not in ("user", "assistant"):
             continue
-        text = _content_to_text(msg.get("content")).strip()
-        if not text:
-            continue
-        if rounds >= _MAX_ROUNDS:
-            lines.append("…（更早轮次已省略）")
-            break
-        rounds += 1
-        if len(text) > _MAX_ENTRY_CHARS:
-            text = text[:_MAX_ENTRY_CHARS] + " …"
         speaker = "用户" if role == "user" else "助手"
-        lines.append(f"{speaker}: {text}")
-        total += len(text)
-        if total >= _MAX_SESSION_CHARS:
-            lines.append("…（后续内容已省略）")
-            break
+
+        text = _content_to_text(msg.get("content")).strip()
+        if text:
+            if rounds >= _MAX_ROUNDS:
+                lines.append("…（后续轮次已省略）")
+                break
+            rounds += 1
+            if len(text) > _MAX_ENTRY_CHARS:
+                text = text[:_MAX_ENTRY_CHARS] + " …"
+            lines.append(f"{speaker}: {text}")
+            total += len(text)
+            if total >= _MAX_SESSION_CHARS:
+                lines.append("…（后续内容已省略）")
+                break
+
+        # 带 tool_calls 的轮次补一行摘要（有正文时跟在正文后）；
+        # 工具摘要不占对话轮数上限，仍受整体字符预算约束
+        tool_summary = _summarize_tool_calls(msg) if role == "assistant" else ""
+        if tool_summary:
+            lines.append(f"{speaker}: {tool_summary}")
+            total += len(tool_summary)
+            if total >= _MAX_SESSION_CHARS:
+                lines.append("…（后续内容已省略）")
+                break
     return "\n\n".join(lines)
 
 
@@ -143,7 +204,7 @@ def build_referenced_context(session_ids: List[str]) -> str:
         return ""
     header = (
         "<referenced_sessions>\n"
-        "以下是用户引用的历史会话记录（已剔除工具调用与思考过程，"
-        "仅保留用户问题与助手最终回答），供本次对话参考：\n\n"
+        "以下是用户引用的历史会话记录（已省略工具结果明细与思考过程，"
+        "保留用户问题、助手回复与工具调用摘要），供本次对话参考：\n\n"
     )
     return header + "\n\n---\n\n".join(blocks) + "\n</referenced_sessions>"

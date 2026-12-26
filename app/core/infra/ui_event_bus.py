@@ -59,23 +59,12 @@ _Callback = Callable[[Dict[str, Any]], None]
 
 
 def _resolve_callable(cb_ref):
-    """统一取当前可调用：WeakMethod 已死（宿主对象已销毁）返回 None。
-
-    输入为普通可调用（强持有形态）时原样返回（weakref 调用不可弱引用
-    对象会抛 TypeError，按原样返回兜底）。
-    """
-    try:
-        return cb_ref()
-    except TypeError:
-        return cb_ref
+    """只解引用 WeakMethod。探测普通回调会误执行无参函数或已撤销的订阅。"""
+    return cb_ref() if isinstance(cb_ref, weakref.WeakMethod) else cb_ref
 
 
 def _is_dead(cb_ref) -> bool:
-    """弱引用是否已死；非弱引用恒为存活。"""
-    try:
-        return cb_ref() is None
-    except TypeError:
-        return False
+    return _resolve_callable(cb_ref) is None
 
 
 def _same_callable(pair_cb, callback) -> bool:
@@ -90,6 +79,11 @@ def _same_callable(pair_cb, callback) -> bool:
         return True
     cb_self = getattr(callback, "__self__", None)
     if cb_self is None:
+        return False
+    # 内建方法没有 __func__。同一对象上的 append 和 extend 必须分别退订。
+    if inspect.isbuiltin(callback):
+        return inspect.isbuiltin(cur) and cur == callback
+    if not inspect.ismethod(callback):
         return False
     return (
         getattr(cur, "__self__", None) is cb_self
@@ -126,9 +120,8 @@ class UIEventBus:
         lambda / 闭包不可安全弱引用（会提前失效），维持强持有，生命周期仍由
         unsubscribe_plugin / unsubscribe 手动通道管理。
         """
-        if inspect.ismethod(callback):
-            callback = weakref.WeakMethod(callback)
-        self._subs.setdefault(event, []).append((plugin_name, callback))
+        target = weakref.WeakMethod(callback) if inspect.ismethod(callback) else callback
+        self._subs.setdefault(event, []).append((plugin_name, target))
 
     def unsubscribe(self, event: str, callback: _Callback) -> None:
         """按 callback 退订（主程序对象生命周期管理：widget 销毁时释放悬挂回调）
@@ -171,7 +164,7 @@ class UIEventBus:
             if cb is None:
                 continue  # 弱引用宿主已销毁：不投递，顺带惰性清理
             live.append(pair)
-            deliverable.append((pair[0], cb))
+            deliverable.append((pair, cb))
         if len(live) != len(pairs):
             # 死引用清出订阅表（纯列表维护，不改变投递/异常语义）
             if live:
@@ -179,7 +172,18 @@ class UIEventBus:
             else:
                 del self._subs[event]
 
-        for plugin_name, callback in deliverable:
+        # 回调内部可能卸载并立即重装另一个插件。退订会替换列表，只有这时才
+        # 核对原登记的身份。相同回调的新登记留到下一次发布，避免旧实例继续收消息。
+        active = self._subs.get(event)
+        retained = None
+        for pair, callback in deliverable:
+            current = self._subs.get(event)
+            if current is not active:
+                active = current
+                retained = {id(item) for item in current or ()}
+            if retained is not None and id(pair) not in retained:
+                continue
+            plugin_name = pair[0]
             _t0 = perf_counter()
             try:
                 callback(payload)

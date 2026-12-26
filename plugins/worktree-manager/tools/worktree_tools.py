@@ -130,30 +130,7 @@ def _resolve_main_repo(tool_ctx: dict, path: str = "") -> Tuple[Optional[str], s
 
 
 def _invalidate_info_cache(repo_root: str) -> None:
-    """清掉 get_repo_info/detect_git 等缓存（worktree 增删后必须调用）
-
-    `_info_cache` 用**全清**：键是 `(path, with_counts)` 元组，按 `info.root ==
-    repo_root` 精确匹配会漏两类条目——
-    1. 会话在子工作树里时，以子工作树路径为键探测得到的 `info.root` 是子工作树
-       自身（不是主仓库根），主仓库增删工作树后这条缓存不会失效；
-    2. None 哨兵条目没有 root 属性。
-    漏清的后果是 `get_repo_info` 在 30s TTL 内直接返回旧列表，新建的工作树
-    刷不出来。缓存条目数等于被探测过的路径数（个位数），全清代价可忽略。
-    """
-    GitWorktreeDetector._info_cache.clear()
-    for key in list(GitWorktreeDetector._detect_cache):
-        if os.path.abspath(key) == os.path.abspath(repo_root):
-            GitWorktreeDetector._detect_cache.pop(key, None)
-    # [PERF-close] list_worktrees/get_current_branch 的 30s 结果缓存：
-    # worktree 增删后列表与分支都可能变化，随本函数一并失效（缓存条目少，
-    # 全清后 30s 内自然重建）
-    GitWorktreeDetector._worktrees_cache.clear()
-    GitWorktreeDetector._branch_cache.clear()
-    # ⚠️ 必须清 is_worktree 缓存：它已改用 `_DETECT_CACHE_TTL`（300s），
-    # 若不清，删除 worktree 后 5 分钟内该路径仍被判为 worktree → 会话的
-    # `worktree_path` 落库错误（写进已删除的目录）。
-    # 缓存条目数等于被探测过的路径数（实践中个位数），全清代价可忽略。
-    GitWorktreeDetector._is_worktree_cache.clear()
+    GitWorktreeDetector.invalidate_worktree_caches(repo_root)
 
 
 def _load_get_bridge():
@@ -229,6 +206,16 @@ def _request_switch(
         raise
 
 
+def _switch_binding(ctx: dict, target: str, scope: str, additional: str = "") -> None:
+    session = ctx.get("session_id") or ""
+    window = ctx.get("window_id") or ""
+    project = ctx.get("project") or ""
+    if additional and scope != "session":
+        _load_get_bridge()().workspaceSwitchRequested.emit(project, additional, target, window, session)
+    else:
+        _request_switch(target, session, scope, window, project)
+
+
 def _find_registered_worktree(tool_ctx: dict, path: str) -> Tuple[Optional[str], Optional[WorktreeInfo], str]:
     """校验 path 是当前项目主仓库登记的工作树。
 
@@ -281,6 +268,7 @@ def _action_list(tool_ctx: dict, kwargs: dict) -> ToolResult:
     # 「当前会话」取最长前缀匹配：worktree 建在主仓库 .worktrees/ 下，
     # 用 startswith(wt.path) 会同时命中主仓库，把 worktree 里的 cwd 误标到主仓库上。
     current_workdir = _norm((tool_ctx or {}).get("workdir") or "")
+    extra = {_norm(path) for path in tool_ctx.get("additional_workspaces", ())}
     current_wt = None
     if current_workdir:
         longest = -1
@@ -296,6 +284,8 @@ def _action_list(tool_ctx: dict, kwargs: dict) -> ToolResult:
             tags.append("主仓库")
         if current_wt is wt:
             tags.append("当前会话")
+        if _norm(wt.path) in extra:
+            tags.append("附加工作区")
         desc = "" if wt.is_main else _read_worktree_description(wt.path)
         if desc:
             tags.append("AI 创建")
@@ -328,7 +318,13 @@ def _action_create(tool_ctx: dict, kwargs: dict) -> ToolResult:
     base_branch = str(kwargs.get("base_branch") or "").strip()
     dir_name = str(kwargs.get("dir_name") or "").strip() or branch_name.replace("/", "-")
 
-    repo_root, err = _resolve_main_repo(tool_ctx or {})
+    base = str(kwargs.get("path") or "").strip()
+    additional = ""
+    if base and _norm(base) != _norm(tool_ctx.get("workdir") or ""):
+        additional = next((p for p in tool_ctx.get("additional_workspaces", ()) if _norm(p) == _norm(base)), "")
+        if not additional:
+            return ToolResult(False, error="create 的 path 必须是当前会话工作目录或已绑定的附加工作区")
+    repo_root, err = _resolve_main_repo(tool_ctx or {}, path=base)
     if err or repo_root is None:
         return ToolResult(False, error=err or "无法定位主仓库")
     worktree_dir = os.path.join(repo_root, ".worktrees", dir_name.replace("/", "-"))
@@ -356,13 +352,7 @@ def _action_create(tool_ctx: dict, kwargs: dict) -> ToolResult:
     # 不切的话新工作树是个孤儿——模型还得再调一次才能进去干活。
     # 切换失败不回滚 create：工作树已建好，模型换 switch action 或手动切都行。
     try:
-        _request_switch(
-            worktree_dir,
-            (tool_ctx or {}).get("session_id") or "",
-            str(kwargs.get("scope") or "project"),
-            (tool_ctx or {}).get("window_id") or "",
-            (tool_ctx or {}).get("project") or "",
-        )
+        _switch_binding(tool_ctx, worktree_dir, kwargs.get("scope") or "project", additional)
     except Exception as e:  # noqa: BLE001 - UI 未就绪时切换请求可缺省
         logger.warning(f"[worktree_tools] 自动切换请求未送达: {e}")
     _notify_changed(f"created {worktree_dir}")
@@ -391,6 +381,9 @@ def _action_remove(tool_ctx: dict, kwargs: dict) -> ToolResult:
     if target.is_main:
         return ToolResult(False, error=f"{wt_path} 是主仓库，拒绝删除")
     current_workdir = _norm((tool_ctx or {}).get("workdir") or "")
+    if any(_norm(p) == _norm(wt_path) or _norm(p).startswith(_norm(wt_path) + os.sep)
+           for p in tool_ctx.get("additional_workspaces", ())):
+        return ToolResult(False, error=f"{wt_path} 仍绑定为附加工作区，请先切换该工作区")
     if current_workdir and current_workdir.startswith(_norm(wt_path)):
         return ToolResult(False, error=f"{wt_path} 是当前会话的工作目录，拒绝删除；请先切换工作目录或改用 UI 操作")
 
@@ -572,14 +565,23 @@ def _action_switch(tool_ctx: dict, kwargs: dict) -> ToolResult:
             pass
         return ToolResult(True, content=f"当前会话已在 {target_path}，无需切换")
 
+    scope = kwargs.get("scope") or "project"
+    extra = tool_ctx.get("additional_workspaces", ())
+    source = ""
+    if extra and scope != "session":
+        if any(_norm(p) == _norm(target_path) for p in extra):
+            return ToolResult(True, content=f"{target_path} 已绑定为附加工作区，无需切换")
+        # 同一仓库可绑定多个工作树，不能猜测要覆盖哪一个目录。
+        roots = [tool_ctx["workdir"], *extra]
+        matches = [p for p in roots if _norm(_resolve_main_repo(tool_ctx, p)[0] or "") == _norm(repo_root)]
+        if len(matches) != 1:
+            return ToolResult(False, error="无法唯一确定目标仓库的工作区，请在工作树页选择工作区后切换")
+        if matches[0] in extra:
+            source = matches[0]
     try:
-        _request_switch(
-            target_path,
-            (tool_ctx or {}).get("session_id") or "",
-            str(kwargs.get("scope") or "project"),
-            (tool_ctx or {}).get("window_id") or "",
-            (tool_ctx or {}).get("project") or "",
-        )
+        _switch_binding(tool_ctx, target_path, scope, source)
+        if source:
+            return ToolResult(True, content=f"已请求切换附加工作区 {source} → {target_path}，主目录保持不变")
     except Exception as e:
         return ToolResult(False, error=f"切换请求投递失败（宿主 UI 未就绪）: {e}")
     tag = "主仓库" if target.is_main else f"工作树（分支 {target.branch}）"
@@ -632,7 +634,7 @@ _WORKTREE_MANAGE_SCHEMA = {
                 },
                 "path": {
                     "type": "string",
-                    "description": "remove/merge/switch 必填；list 可用于工作目录失效时定位",
+                    "description": "remove/merge/switch 必填；list 可指定仓库；create 可指定已绑定的工作区目录，默认当前工作目录",
                 },
                 "branch_name": {"type": "string", "description": "create 必填，已存在则挂载"},
                 "description": {
@@ -701,4 +703,5 @@ def register(registry) -> None:
         description="工作树增删查、合并与切换（list/create/remove/merge/switch）",
         aliases=["ManageWorktree"],
         preview=_preview_manage,
+        metadata={"project_workspaces": True, "discovery_intent": "worktree"},
     )

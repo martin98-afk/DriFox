@@ -50,11 +50,11 @@ class _FakeBackend:
         self.chat_engine = SimpleNamespace(_compactor="COMPACTOR")
         self._session = _FakeSession()
 
-    def get_current_session(self):
-        return self._session
+    def get_current_session(self, session_id=None):
+        return self._session if session_id in (None, self._session.session_id) else None
 
-    def save_messages_to_session(self, messages, task_prompt=""):
-        return None
+    def save_messages_to_session(self, messages, task_prompt="", session_id=None):
+        return self.get_current_session(session_id) is not None
 
 
 def _make_executor():
@@ -71,6 +71,7 @@ def _make_executor():
     ex._builtin_tools._get_session_messages = lambda: [{"role": "user", "content": "hi"}]
     ex._backend = _FakeBackend()
     ex._workdir = "/tmp/wd"
+    ex._workdir_user_set = True
     ex._call_id = "call-1"
     ex._sub_agent_manager = SimpleNamespace(anything="probe")
     ex._window_state = {}
@@ -122,12 +123,7 @@ def test_every_both_capability_has_tool_provider():
 
 
 def test_no_ui_only_capability_leaks_into_tool_surface():
-    """ui-only 能力（window.* / session.list / ui.* 等）不得在 tool surface 取到。
-
-    注：``tool.inject`` 是存量特例——catalog 声明 surfaces=_UI，但 tool_core
-    早年也注册了它（工具插件要注册 schema 过滤器）。属登记与实现不一致的
-    历史遗留，不在本轮范围，显式排除。
-    """
+    """仅在 UI 声明的能力不得出现在工具池，工具过滤器由两端共同提供。"""
     from app.plugins.capabilities import bootstrap
     from app.plugins.capabilities.catalog import CATALOG
     from app.plugins.capabilities.registry import CapabilityRegistry
@@ -139,9 +135,10 @@ def test_no_ui_only_capability_leaks_into_tool_surface():
     leaked = [
         cid
         for cid, spec in CATALOG.items()
-        if spec.surfaces == frozenset({"ui"}) and reg.has(cid, "tool") and cid != "tool.inject"
+        if spec.surfaces == frozenset({"ui"}) and reg.has(cid, "tool")
     ]
     assert not leaked, f"ui-only 能力泄漏到 tool surface: {leaked}"
+    assert CATALOG["tool.inject"].surfaces == {"ui", "tool"}
 
 
 # ──────────────── 模型 ────────────────
@@ -192,6 +189,7 @@ def test_session_read_snapshot():
     assert snap["session_id"] == "sess-9"
     assert snap["messages"] == [{"role": "user", "content": "hi"}]
     assert snap["system_prompt"] == "SYS"
+    assert pool["session.read"]("other")["session_id"] == ""
 
 
 def test_session_read_empty_without_backend():
@@ -210,6 +208,7 @@ def test_session_read_empty_without_backend():
 def test_session_write_returns_count():
     pool = _pool({"session.write"})
     assert pool["session.write"]([{"role": "user"}]) == 1
+    assert pool["session.write"]([{"role": "user"}], session_id="other") == 0
 
 
 def test_session_write_zero_without_backend():

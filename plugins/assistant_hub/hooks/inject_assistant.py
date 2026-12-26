@@ -1,15 +1,8 @@
 # -*- coding: utf-8 -*-
 """inject_assistant.py — assistant_hub hooks（身份+记忆注入 + @提及）
 
-Hook 清单（hooks.json 对应）：
-1. BuildSystemPrompt（``hook``）：激活助手时输出 助手身份块 → 记忆体系块
-   （记忆说明书 + 全局记忆 + 项目记忆 + 日志索引，全部进系统提示词，
-   照抄 WorkBuddy 注入结构）。主链路 system prompt 不注入原智能体身份，
-   故无需依赖 hook 注册顺序做「替换注入」。
-2. SessionStart（``on_session_start``）：注入人工提示（pinned）到会话消息。
-   记忆内容不进会话消息（单一通道：系统提示词，写后失效缓存即可刷新）。
-3. PreUserMessage（``on_pre_user``）：@提及检测，切会话级临时助手。
-4. Stop（``on_stop``）：记录会话归属映射（供工具按会话解析记忆归属）。
+BuildSystemPrompt 只提供静态说明。SessionStart 注入人工提示与记忆快照，
+PreUserMessage 在处理 @ 提及后按本轮问题补充相关记录，Stop 保存会话归属。
 
 实现说明：
 - HookWorker 经 spec_from_file_location 独立加载本文件（无 package 上下文），
@@ -51,10 +44,14 @@ def _ensure_manager_module():
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
+    # 显式指定的助手目录也属于会话边界，热重载不能悄悄切回默认用户数据。
+    previous = getattr(getattr(mod, "AssistantManager", None), "_instance", None)
+    if previous is not None and getattr(previous, "_explicit_root", False):
+        setattr(module, "_inherited_data_root", str(previous.root.resolve()))
     sys.modules[_MANAGER_MODULE_NAME] = module
     try:
         spec.loader.exec_module(module)
-        module._source_mtime = mtime
+        setattr(module, "_source_mtime", mtime)
     except Exception as e:
         logger.error(f"[assistant_hub.hooks] 加载 assistant_manager 失败: {e}")
         return None
@@ -123,7 +120,9 @@ def on_session_start(event: str, context: Dict[str, Any]) -> str:
         if not aid:
             return ""
         workdir = str((context or {}).get("project_root") or "")
-        parts = [mgr.pinned_block(aid), mgr.memory_snapshot_block(aid, workdir)]
+        sid = str(context.get("session_id") or "")
+        options = {"session_id": sid} if hasattr(mgr, "recall_memory") else {}
+        parts = [mgr.pinned_block(aid), mgr.memory_snapshot_block(aid, workdir, **options)]
         return "\n\n".join(p for p in parts if p)
     except Exception as e:
         logger.warning(f"[assistant_hub.hooks] SessionStart 处理失败: {e}")
@@ -167,12 +166,7 @@ def _find_assistant_mention(mgr, message: str) -> str:
     return ""
 
 def on_pre_user(event: str, context: Dict[str, Any]) -> str:
-    """PreUserMessage hook：检测消息中的 @助手名 → 设置会话级临时助手。
-
-    恒返回空串（不向对话注入任何内容）。命中的变化是：
-    session override 更新 + 该会话 system_prompt 缓存失效，
-    使本轮 build_messages 即用新助手身份。
-    """
+    """先处理 @ 切换，再由当前助手补充相关记忆。"""
     try:
         if (context or {}).get("current_role") != "primary":
             return ""
@@ -183,18 +177,17 @@ def on_pre_user(event: str, context: Dict[str, Any]) -> str:
         mgr = _get_manager()
         if mgr is None:
             return ""
-        aid = _find_assistant_mention(mgr, message)
-        if not aid:
-            return ""
-        changed = mgr.set_session_override(sid, aid)
-        # 命中即失效缓存（不只 changed 时）：UI 上下文统计等旁路会把 system_prompt
-        # 重新填成主助手身份，override 数值未变也会出现陈旧身份，命中即重建最稳。
-        mgr._invalidate_session_prompt(sid)
-        if changed:
-            a = mgr.get(aid)
-            logger.info(f"[assistant_hub] 会话 {sid[:8]} 临时切换助手: {a.name if a else aid}")
+        mentioned = _find_assistant_mention(mgr, message)
+        if mentioned:
+            changed = mgr.set_session_override(sid, mentioned)
+            mgr._invalidate_session_prompt(sid)
+            if changed:
+                logger.info(f"[assistant_hub] 会话 {sid[:8]} 临时切换助手: {mentioned}")
+        aid = _resolve_aid(mgr, context)
+        if aid and hasattr(mgr, "recall_memory"):
+            return mgr.recall_memory(aid, str(context.get("project_root") or ""), message, session_id=sid)
     except Exception as e:
-        logger.debug(f"[assistant_hub.hooks] @提及检测失败: {e}")
+        logger.debug(f"[assistant_hub.hooks] 本轮记忆处理失败: {e}")
     return ""
 
 
@@ -213,6 +206,14 @@ def on_stop(event: str, context: Dict[str, Any]) -> str:
         aid = _resolve_aid(mgr, context or {})
         if sid and aid:
             mgr.record_session_aid(sid, aid)
+            if hasattr(mgr, "finish_memory_turn"):
+                mgr.finish_memory_turn(
+                    aid,
+                    str(context.get("project_root") or ""),
+                    sid,
+                    str(context.get("last_assistant_message") or ""),
+                    str(context.get("reason") or "completed"),
+                )
     except Exception as e:
         logger.debug(f"[assistant_hub.hooks] Stop 归属记录失败: {e}")
     return ""

@@ -4,9 +4,7 @@ description: Storages（会话存储引擎）开发指南——主契约 6 方�
 
 # Storages（会话存储引擎）组件开发
 
-替换主程序的会话持久化后端。默认实现是 `plugins/system-storages/storages/sqlite.py`（id=`sqlite`），它本身只是对 `SessionStore` 的薄包装。
-
-**这是所有组件里对齐成本最高的一类**。做不好不会报错，而是某条历史路径静默崩。动手前必须跑完本文末尾的自查脚本。
+替换会话持久化后端。默认引擎 id 为 sqlite。对照下方的接口清单和消费方方法逐项实现，缺少的方法可能在用户打开某条历史时才报错。
 
 ### 文件位置
 
@@ -58,9 +56,6 @@ def delete(self, session_id: str) -> bool: ...
 
 这一层不在任何 Protocol 里，是 `history_manager` / `memory_manager` / `session_handler` 实际调用的方法名。**缺一个就有一条历史路径炸**。
 
-来源：`plugins/system-storages/storages/sqlite.py`（`def` 全量，行号为该文件行号）
-
-**属性探测**（消费方 `hasattr` / `getattr` 判断，缺了走降级分支）
 | 名称 | 行 | 语义 |
 |---|---|---|
 | `store` | 32 | 底层 SessionStore，用于 db 签名、repo 构造等底层访问 |
@@ -113,22 +108,6 @@ def delete(self, session_id: str) -> bool: ...
 
 合计 **35 个成员**（`id` + 3 个探测属性 + 31 个方法）。
 
-### 自查脚本
-
-**别靠肉眼数方法**。技能包自带校验脚本：
-
-```bash
-python assets/check_storage_engine.py <引擎文件路径> <类名>
-
-# 例：验证内置 sqlite 引擎
-python assets/check_storage_engine.py \
-    plugins/system-storages/storages/sqlite.py SqliteStorageEngine
-```
-
-输出 `成员: 35/35` + `[全齐]` 才算齐。缺失时按层标注（主契约 / 可选能力 / 消费方），告诉你缺的那一项会导致什么后果。
-
-脚本源码在 `assets/check_storage_engine.py`，`REQUIRED` 列表就是完整成员清单。自己加成员时同步更新那份列表。
-
 ### 激活方式
 
 注册只是让引擎进候选表，**不会自动生效**。两种激活：
@@ -148,15 +127,7 @@ python assets/check_storage_engine.py \
 
 ### 实现建议
 
-**别从零写**。最低成本路线：
-
-1. 读 `plugins/system-storages/storages/sqlite.py`（166 行，全是委托）
-2. 读 `drifox-plugins2` 仓库 `plugins/jsonl-storage/`（约 588 行，真正的独立实现）
-3. 按上面自查脚本的 35 项逐个实现，缺一项立刻补
-
-**为什么 588 行是正常体量**：这不是「存个 JSON」的活。会话主 blob、message_extras 分离存储、文件操作记录、团队运行索引、输入历史，四套数据各有各的查询模式。省环节就是省功能。
-
-**并发**：宿主可能有多个线程调你的引擎（后台任务、网关、UI）。默认 sqlite 实现内部有连接池与锁。你的实现要么保证线程安全，要么显式声明约束——但宿主不会替你把调用串行化。
+按上面的成员清单逐项验证会话、消息、文件操作、团队运行索引和输入历史的读写。只用测试数据，不能拿用户真实会话试写。安装版可用 plugin_workspace 检查入口，实际存储行为需要在启用后另行核实。
 
 ### 排障
 

@@ -50,6 +50,22 @@ def _ui_driver_armed():
     setArmed(False)
 
 
+@pytest.fixture
+def ui_capture(qtbot):
+    """仅后台自测在关键操作后保留离屏截图，普通 UI 测试不额外等待或写盘。"""
+
+    def capture(widget, name, delay=300):
+        if directory := os.environ.get("DRIFOX_SELFTEST_OUTPUT"):
+            from tools.ui_driver import screenshot
+
+            qtbot.wait(delay)
+            data = screenshot(widget)
+            assert data, "没有获得截图"
+            (Path(directory) / f"{name}.png").write_bytes(data)
+
+    return capture
+
+
 @pytest.fixture(scope="session")
 def ui_app(request):
     """session 级：完整主窗口（含插件栈），不 exec_，由 qtbot 泵事件。
@@ -58,6 +74,8 @@ def ui_app(request):
     OpenAIChatToolWindow → add_window。数据目录已被顶部 DRIFOX_DATA_DIR
     隔离，网关无配置自动跳过（S2 P7 验证）。
     """
+    from unittest.mock import patch
+
     from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 
     # AA 属性必须在 QApplication 创建前设置（main.py 同款双属性）
@@ -75,11 +93,16 @@ def ui_app(request):
     assert app is not None
 
     from app.utils.config import Settings
-    from qfluentwidgets import setFontFamilies, setTheme, Theme
+    from app.ui import setFontFamilies, setTheme, Theme
 
     settings = Settings.get_instance()
     try:
-        setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)
+        # 与 main.py 相同，先解析自动外观，再决定 Fluent 图标的明暗。
+        from app.utils.theme_manager import theme_manager
+        from app.utils.theme_mode import reconcile_on_startup
+
+        reconcile_on_startup()
+        setTheme(Theme.LIGHT if theme_manager.is_light_theme() else Theme.DARK)
     except Exception:  # noqa: BLE001 — 主题失败不阻断
         setTheme(Theme.DARK)
     setFontFamilies([settings.llm_font_family.value])
@@ -125,7 +148,9 @@ def ui_app(request):
     page = _FakePage()
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()
-    chat_window = OpenAIChatToolWindow(page)
+    # 隔离窗口不启动联网更新检查，短测试退出时该 QThread 可能仍在请求中。
+    with patch.object(OpenAIChatToolWindow, "_global_auto_update_checked", True):
+        chat_window = OpenAIChatToolWindow(page)
     tm.add_window(chat_window)
     tm.show()
 

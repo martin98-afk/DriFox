@@ -121,17 +121,19 @@ class TestLoaderScansGatewayPlugins:
 
 
 class TestReloaderRegistered:
-    def test_reload_gateways_registered_in_builtin(self):
+    def test_reload_gateways_registered_in_builtin(self, monkeypatch):
         """builtin_reloaders 注册的 mapping 含 gateways（与 kernel 对齐）"""
         from app.plugins import builtin_reloaders as br
         from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext
 
         reg = ComponentReloaderRegistry()
-        # 重建以绕过幂等保护
-        br._BUILTIN_REGISTERED.discard(id(reg))
+        # 使用独立注册表并验证真实分派，避免触碰其他测试的网关实例。
+        monkeypatch.setattr(br, "_BUILTIN_REGISTERED", [])
+        seen = []
+        monkeypatch.setattr(br, "_reload_gateways", lambda ctx: seen.append(ctx) or True)
         br.register_builtin_reloaders(reg)
+        assert "gateways" in reg.known_components()
         # 构造 ctx 触发
         ctx = ReloadContext(plugin_name="p", plugin=None, component="gateways", is_new_plugin=False)
-        result = reg.reload(ctx)
-        # 删除路径扫描结果为 False（无 watcher 时）/True（有 watcher 时）；不强求 bool，仅确保不抛
-        assert result is not None
+        assert reg.reload(ctx) is True
+        assert seen == [ctx]

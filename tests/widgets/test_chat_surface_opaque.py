@@ -169,7 +169,7 @@ def test_appearance_refresh_reapplies_chat_surface():
 
 
 def test_chat_scrollbar_refreshes_on_flat_and_wallpaper_themes(qapp, monkeypatch):
-    from qfluentwidgets import SingleDirectionScrollArea
+    from app.ui import SingleDirectionScrollArea
 
     from app.utils import design_tokens
     from app.utils.scroll_tuning import install_fast_wheel

@@ -195,7 +195,7 @@ class Group:
         self.view = WebView()
         self.view.setMinimumSize(vw, vh)  # 常态满幅；B 滚动阶段缩视口时保住 webview 高度
         if use_scroll:
-            from qfluentwidgets import ScrollArea
+            from app.ui import ScrollArea
 
             sa = ScrollArea(self.win)
             sa.setWidgetResizable(True)

@@ -283,6 +283,8 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
     # 设置面板会将本机开关写回插件目录。仅在离屏测试客户端启用，不改磁盘配置。
     config = {**config, "enabled": True}
     client = MCPClientManager.get_instance()
+    # 客户端会在实际派发前重新读取开关，隔离配置要同时覆盖连接与调用两个阶段。
+    monkeypatch.setattr(client, "_configured_servers", lambda: [config])
     ready = []
     if "browser" not in client.get_tool_schemas_by_server():
         client.connect_server_background("browser", config, lambda *args: ready.append(args))
@@ -307,6 +309,8 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
         assert card.manual and not call("snapshot").success
         card.resume()
         assert call("snapshot").success
+        monkeypatch.setattr(client, "_configured_servers", lambda: [{**config, "enabled": False}])
+        assert not call("click", selector="#run").success
 
 
 def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):

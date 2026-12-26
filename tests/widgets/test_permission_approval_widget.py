@@ -407,7 +407,7 @@ def test_digit_shortcuts_removed(qapp):
 def test_remember_menu_is_round_menu(qapp):
     """记住菜单必须跟随 qfluentwidgets 主题，不得回归原生 QMenu（已由
     test_remember_menu_is_checkable_menu 覆盖类型与时序，此处保留主题继承断言）"""
-    from qfluentwidgets import RoundMenu
+    from app.widgets.rounded_menu import RoundedMenu as RoundMenu
 
     card = _make_card()
     menu = card._build_remember_menu()
@@ -421,13 +421,14 @@ def test_remember_menu_is_checkable_menu(qapp):
     原生 QMenu 不跟随主题（深色下白底割裂）；RoundMenu 跟随主题但其
     delegate 无勾选指示器，setChecked 渲染零像素差异（选中态不可见）。
     """
-    from qfluentwidgets import CheckableMenu
+    from app.ui.menus import CheckableMenu
 
     card = _make_card()
     menu = card._build_remember_menu()
     assert isinstance(menu, CheckableMenu), f"菜单类型应为 CheckableMenu，实际 {type(menu).__name__}"
-    # 勾选指示器由 CheckableMenu 的 delegate 提供（RoundMenu 不具备）
-    assert type(menu.view.itemDelegate()).__name__ == "CheckIndicatorMenuItemDelegate"
+    assert menu.actions()[0].isChecked()
+    assert all(a.isCheckable() for a in menu.actions()[:3])
+    assert "QMenu::item" in menu.styleSheet()
 
 
 def test_click_menu_item_updates_scope(qapp):
@@ -457,8 +458,8 @@ def test_click_menu_item_updates_scope(qapp):
     menu = menus[0]
 
     # 点第二项「当前轮次」（索引 1，索引 3 是 separator）
-    rect = menu.view.visualItemRect(menu.view.item(1))
-    QTest.mouseClick(menu.view.viewport(), Qt.LeftButton, Qt.NoModifier, rect.center())
+    rect = menu.actionGeometry(menu.actions()[1])
+    QTest.mouseClick(menu, Qt.LeftButton, Qt.NoModifier, rect.center())
     qapp.processEvents()
 
     assert card._remember_scope == "round", "点击菜单项后作用域必须更新（原实现点了没反应）"
@@ -490,8 +491,8 @@ def test_click_disabled_session_item_is_noop(qapp):
     menu = [m for m in card.findChildren(QMenu) if m.isVisible()][0]
     assert menu._act_session.isEnabled() is False
 
-    rect = menu.view.visualItemRect(menu.view.item(2))
-    QTest.mouseClick(menu.view.viewport(), Qt.LeftButton, Qt.NoModifier, rect.center())
+    rect = menu.actionGeometry(menu.actions()[2])
+    QTest.mouseClick(menu, Qt.LeftButton, Qt.NoModifier, rect.center())
     qapp.processEvents()
 
     assert card._remember_scope == "tool", "danger 档位点会话级不得改变作用域"
@@ -552,7 +553,7 @@ def test_remember_menu_items_present(qapp):
     menu = card._build_remember_menu()
     labels = [a.text() for a in menu.actions() if not a.isSeparator()]
     assert labels == ["当前工具", "当前轮次", "当前会话"], "非 danger 档不得出现说明行"
-    assert menu.view.count() == 3, "非 danger 档不得出现分隔线"
+    assert len(menu.actions()) == 3, "非 danger 档不得出现分隔线"
     assert menu._act_session.isEnabled() is True
     # 勾选态跟随当前作用域（默认 tool）
     assert menu._act_tool.isChecked() is True

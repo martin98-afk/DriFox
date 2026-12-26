@@ -70,3 +70,42 @@ def test_global_switch_key_routes_to_global_switch():
     card._write_mcp_value("mcp_global", "false")
 
     bridge._on_global_switch.assert_called_once_with(False)
+
+
+def test_mode_routes_without_flipping_the_resident_switch():
+    card, bridge = _make_card()
+    card._write_mcp_value("mcp_mode:wiki", "auto")
+    bridge._on_mode_changed.assert_called_once_with("wiki", "auto")
+    bridge._on_enabled_changed.assert_not_called()
+
+
+def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, monkeypatch):
+    import json
+
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+
+    pm = PluginManager()
+    path = tmp_path / ".mcp.json"
+    original = {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/wiki.js"], "enabled": True}
+    path.write_text(json.dumps({"mcpServers": {"wiki": original}}), encoding="utf-8")
+    monkeypatch.setattr(pm, "get_mcp_configs", lambda: [path])
+    monkeypatch.setattr(pm, "_trigger_plugin_changed_hook", MagicMock())
+    bridge = _McpListBridge.__new__(_McpListBridge)
+    bridge.cfg = MagicMock()
+    bridge._get_pm = lambda: pm
+    bridge._get_servers = pm.get_mcp_servers
+    bridge._hot_connect = MagicMock()
+    bridge._hot_disconnect = MagicMock()
+    bridge._refresh_status_dots = MagicMock()
+    bridge._update_mcp_token_count = MagicMock()
+    for mode in ("auto", "off", "always"):
+        bridge._pending_server_switches = {"wiki": mode}
+        bridge._do_debounced_switch()
+        assert bridge._connection_mode(pm.get_mcp_servers()[0]) == mode
+        if mode != "always":
+            bridge._hot_connect.assert_not_called()
+        saved = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["wiki"]
+        assert saved == {**original, "enabled": mode == "always", "onDemand": mode == "auto"}
+    bridge._hot_connect.assert_called_once()
+    assert bridge._hot_disconnect.call_count == 2

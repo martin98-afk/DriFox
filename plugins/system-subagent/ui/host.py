@@ -423,7 +423,7 @@ def _notify(window_id: str, bindings: Dict[str, _WindowBinding], title: str, con
     if binding is None:
         return
     try:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.plugins.sdk import InfoBar, InfoBarPosition
 
         InfoBar.info(
             title=title,

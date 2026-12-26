@@ -7,7 +7,7 @@ Phase B 扩展：可选能力接口（消费方 isinstance 探测使用；引擎
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -27,6 +27,49 @@ class SessionStorageEngine(Protocol):
     def get_projects(self) -> List[str]: ...
 
     def delete(self, session_id: str) -> bool: ...
+
+
+@runtime_checkable
+class SessionFullReadCapability(Protocol):
+    """在一次读取中返回包含扩展字段的会话。"""
+
+    def get_full_session(self, session_id: str) -> dict | None: ...
+
+
+@runtime_checkable
+class SessionWindowCapability(Protocol):
+    """按绝对下标或消息标识读取历史窗口。"""
+
+    def get_message_window(
+        self,
+        session_id: str,
+        *,
+        before_index: int | None = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
+    ) -> dict: ...
+
+
+@runtime_checkable
+class SessionSearchCapability(Protocol):
+    """返回每个会话最新的正文命中。None 表示索引不可用，调用方降级扫描。"""
+
+    def search_session_content(
+        self,
+        query: str,
+        *,
+        session_ids: list[str],
+        limit: int,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> list[dict] | None: ...
+
+
+@runtime_checkable
+class SessionChangeCapability(Protocol):
+    """同一引擎内比较会话列表是否变化。"""
+
+    def session_change_token(self) -> tuple | None: ...
 
 
 @runtime_checkable

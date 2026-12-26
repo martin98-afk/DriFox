@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     CardWidget,
     ConfigItem,
     ConfigValidator,
@@ -190,7 +190,7 @@ class SkillItem(CardWidget):
         )
 
     def _setup_ui(self, name: str, description: str, is_enabled: bool):
-        from qfluentwidgets import SwitchButton
+        from app.ui import SwitchButton
 
         from app.utils.design_tokens import SwitchStyles
 
@@ -539,7 +539,7 @@ class SkillListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def _sync_skill_states(self):
         """轻量同步：只更新 enabled_skills 和现有开关状态，不重建列表"""
-        from qfluentwidgets import qconfig
+        from app.ui import qconfig
 
         self.enabled_skills = qconfig.get(self.configItem).copy() if qconfig.get(self.configItem) else []
         # blockSignals：同步外部变更时 setChecked 会同步触发 checkedChanged →
@@ -560,7 +560,7 @@ class SkillListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         折叠态下只刷新 all_skills 与计数，行留给展开时构建；
         已展开则立刻重建分组与行（分批）。
         """
-        from qfluentwidgets import qconfig
+        from app.ui import qconfig
 
         self.enabled_skills = qconfig.get(self.configItem).copy() if qconfig.get(self.configItem) else []
         self._items_built = False

@@ -107,7 +107,7 @@ def browser_cards():
     return cards
 
 
-def open_browser_tab(url="", provider=None):
+def open_browser_tab(url="", provider=None, *, opener_tab_id=""):
     """打开一个新的独立浏览器页签（工作台动态页签，不复用现有页签）；失败返回 None"""
     wb = _workbench_api()
     if wb is None:
@@ -117,7 +117,7 @@ def open_browser_tab(url="", provider=None):
     if provider is not None:
         card.set_context_provider(provider)
     try:
-        ok = bool(wb["open_tab"](tab_id, card.tab_title(), card, activate=True))
+        ok = bool(wb["open_tab"](tab_id, card.tab_title(), card, activate=True, opener_tab_id=opener_tab_id))
     except Exception:
         ok = False
     if not ok:
@@ -363,8 +363,10 @@ class BrowserWindowCard(QWidget):
 
     def _new_tab(self, url=""):
         """新建浏览器标签页：在工作台开一个独立页签（无工作台/隐身窗口时当前页打开）"""
-        if not self.private and open_browser_tab(url or "", provider=self._context_provider) is not None:
-            return True
+        if not self.private:
+            child = open_browser_tab(url or "", provider=self._context_provider, opener_tab_id=self._wb_tab_id)
+            if child is not None:
+                return True
         return self._open_in_place(url)
 
     def _open_in_place(self, url=""):

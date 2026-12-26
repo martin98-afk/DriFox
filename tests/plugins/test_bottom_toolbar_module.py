@@ -5,11 +5,6 @@ r"""BottomToolbarModule：工具栏条/模型按钮/capsule/光晕——属性�
 python -X utf8 -c "import re; lines=open('app/main_widget.py',encoding='utf-8').read().split(chr(10)); pat=re.compile(r'self\.([\w]+)\s*(?::[\w\[\], ]+)?\s*='); attrs=[pat.match(l.strip()).group(1) for l in lines[3416:3450] if pat.match(l.strip())]; print(chr(10).join(sorted(set(attrs))))"
 """
 
-import pytest
-
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-
 
 def test_bottom_toolbar_module_id():
     from app.widgets.modules.bottom_toolbar_module import BottomToolbarModule
@@ -18,7 +13,8 @@ def test_bottom_toolbar_module_id():
 
 
 def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
-    from PyQt5.QtWidgets import QVBoxLayout, QWidget
+    from PyQt5.QtWidgets import QToolButton, QVBoxLayout, QWidget
+
     from app.widgets.modules.bottom_toolbar_module import BottomToolbarModule
     from app.widgets.ui_composition import compose
 
@@ -38,20 +34,18 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
     host.context_usage_ring = QWidget(host)
     # host 方法桩（build 尾调用 / lambda 连接，真实 MainWidget 提供）
     for _m in (
-        "_toggle_model_selector_card",
-        "_toggle_model_config_card",
         "_get_model_btn_text_style",
-        "_cycle_effort_level",
-        "_get_settings_effort_style",
         "_show_soul_memory",
         "_toggle_history_card",
-        "_create_new_session",
         "_build_plugin_input_buttons",
         "_apply_bottom_input_stack_style",
         "_position_bottom_toolbar",
     ):
         setattr(host, _m, lambda *a, **k: "")
 
+    clicks = []
+    host._toggle_model_selector_card = lambda: clicks.append("model")
+    host._cycle_effort_level = lambda: clicks.append("effort")
     report = compose(host, ["bottom_toolbar"], root_layout_factory=lambda h: None)
 
     assert report["bottom_toolbar"] == "system"
@@ -59,7 +53,6 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
         "_bottom_toolbar_strip",
         "_model_btn_container",
         "current_model_btn",
-        "settings_btn",
         "effort_btn",
         "_toolbar_capsule",
         "memory_btn",
@@ -70,7 +63,6 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
         "_model_btn_text",
         "_model_sep_name",
         "_model_sep_usage",
-        "_settings_btn_icon",
         "_settings_effort_label",
         "_bottom_toolbar_shadow",
         "_input_card_primary_shadow",
@@ -87,3 +79,37 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
 
     for removed in ("_tool_toggle_btn", "_tool_count_label", "_tool_restore_btn"):
         assert not hasattr(host, removed)
+
+    assert isinstance(host.current_model_btn, QToolButton)
+    assert host.new_session_btn is None
+    assert host._toolbar_capsule.findChild(QToolButton, "new_session") is None
+    host.current_model_btn.click()
+    host.effort_btn.click()
+    assert clicks == ["model", "effort"]
+
+
+def test_composer_hover_reverses_and_respects_reduced_motion(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtWidgets import QApplication
+
+    from app.utils.design_tokens import Animations
+    from app.widgets.composer_buttons import ComposerButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    button = ComposerButton(None)
+    qtbot.addWidget(button)
+    motion = button._hover
+    QApplication.sendEvent(button, QEvent(QEvent.Enter))
+    motion.setCurrentTime(motion.duration() // 3)
+    progress = motion.progress
+    assert 0 < progress < 1
+    QApplication.sendEvent(button, QEvent(QEvent.Leave))
+    assert motion.progress == progress
+    motion.setCurrentTime(motion.duration() // 2)
+    assert 0 < motion.progress < progress
+    QApplication.sendEvent(button, QEvent(QEvent.Hide))
+    assert motion.progress == 0 and motion.state() == motion.Stopped
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    QApplication.sendEvent(button, QEvent(QEvent.Enter))
+    assert motion.progress == 1 and motion.state() == motion.Stopped

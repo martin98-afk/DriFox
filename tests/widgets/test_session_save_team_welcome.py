@@ -87,33 +87,7 @@ def _calls_with_arg(method: ast.FunctionDef, attr: str, arg: str) -> bool:
 
 
 class TestWelcomeCardTeamFilter:
-    """欢迎卡片推荐列表必须过滤团队会话"""
-
-    def test_get_or_create_welcome_card_filters_team(self):
-        """欢迎卡片推荐列表构造路径必须过滤 team_run_id（_collect_welcome_sessions）"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        # 过滤逻辑已抽取到 _collect_welcome_sessions（_get_or_create_welcome_card
-        # 与 _refresh_welcome_card_data 软更新共用同一数据口径）
-        collector = _get_method(cls, "_collect_welcome_sessions")
-        assert _source_contains(collector, "team_run_id"), (
-            "_collect_welcome_sessions 必须过滤 team_run_id 非空的团队会话，否则团队会话逐条混入欢迎卡片推荐列表。"
-        )
-        # 过滤必须发生在 recent_sessions 构造之前
-        src = ast.unparse(collector)
-        filter_pos = src.find("team_run_id")
-        recent_pos = src.find("recent_sessions = []")
-        assert filter_pos != -1 and recent_pos != -1
-        assert filter_pos < recent_pos, "团队会话过滤必须在 recent_sessions 构造之前"
-        # 构建与软更新两条路径都必须走该 helper，防止绕过过滤
-        method = _get_method(cls, "_get_or_create_welcome_card")
-        assert _source_contains(method, "_collect_welcome_sessions"), (
-            "_get_or_create_welcome_card 必须经 _collect_welcome_sessions 收集推荐列表。"
-        )
-        refresher = _get_method(cls, "_refresh_welcome_card_data")
-        assert _source_contains(refresher, "_collect_welcome_sessions"), (
-            "_refresh_welcome_card_data 必须经 _collect_welcome_sessions 收集推荐列表。"
-        )
+    """团队会话的保存和切换"""
 
     def test_team_leave_saves_before_clearing_markers(self):
         """_handle_team_leave 必须先保存会话再清团队标记
@@ -172,24 +146,15 @@ class TestWelcomeCardTeamFilter:
         assert method is not None, "缺少 _sync_team_markers_from_record 公共方法"
 
 
-class TestLoadSessionFromRecordInterrupt:
-    """_load_session_from_record 打断流式必须同步应用中断消息"""
-
-    def test_sync_finalize_after_stop_clicked(self):
-        """_on_stop_clicked() 后必须同步 finalize_stop 应用中断消息"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
+class TestLoadSessionFromRecord:
+    def test_history_switch_does_not_finalize_source_session(self):
+        """历史面板切换只保存旧会话，流式任务留在后台。"""
+        cls = _get_class(_load_module_ast(), "OpenAIChatToolWindow")
         method = _get_method(cls, "_load_session_from_record")
-        assert _source_contains(method, "self.backend.finalize_stop("), (
-            "_load_session_from_record 打断流式时必须同步 finalize_stop() 拿中断消息，"
-            "否则 deferred finalize 被 _session_switched 哨兵拦截 → partial 丢失。"
-        )
-        # 顺序：同步 finalize 在 _session_switched = True 之前
+        for call in ("self.backend.finalize_stop(", "self.backend.stop_streaming(", "self._on_stop_clicked("):
+            assert not _source_contains(method, call)
         src = ast.unparse(method)
-        fin_pos = src.find("self.backend.finalize_stop(")
-        sentinel_pos = src.find("self._session_switched = True")
-        assert fin_pos != -1 and sentinel_pos != -1
-        assert fin_pos < sentinel_pos, "同步 finalize 必须在哨兵置位之前"
+        assert 0 <= src.find("self._auto_save_current_session(") < src.find("self._session_switched = True")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -198,11 +163,11 @@ class TestLoadSessionFromRecordInterrupt:
 
 
 class TestWelcomeCardBehavior:
-    """行为验证：欢迎卡片推荐列表过滤团队会话"""
+    """行为验证：首页不查询历史列表"""
 
     @patch("PyQt5.sip.isdeleted", return_value=False)
     def test_recent_sessions_exclude_team(self, _mock_isdeleted):
-        """recent_sessions 不应包含 team_run_id 非空的会话"""
+        """首页不再读取普通或团队会话"""
         from app.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -216,59 +181,14 @@ class TestWelcomeCardBehavior:
         agent.description = "desc"
         inst.backend.get_agent.return_value = agent
 
-        # 3 条普通 + 3 条团队会话（团队会话 last_time 更新 → 若未过滤会占位）
         inst.history_manager = MagicMock()
-        inst.history_manager.get_history_list.return_value = [
-            {
-                "session_id": "t1",
-                "title": "团队1",
-                "last_time": "2026-08-04 12:00",
-                "message_count": 50,
-                "team_run_id": "run1",
-            },
-            {
-                "session_id": "t2",
-                "title": "团队2",
-                "last_time": "2026-08-04 11:00",
-                "message_count": 40,
-                "team_run_id": "run2",
-            },
-            {
-                "session_id": "t3",
-                "title": "团队3",
-                "last_time": "2026-08-04 10:00",
-                "message_count": 30,
-                "team_run_id": "run3",
-            },
-            {"session_id": "n1", "title": "普通1", "last_time": "2026-08-04 09:00", "message_count": 10},
-            {"session_id": "n2", "title": "普通2", "last_time": "2026-08-04 08:00", "message_count": 5},
-        ]
-
-        from app.widgets.message_card import create_welcome_card
-        from unittest.mock import patch as _patch
-
-        # stub create_welcome_card 捕获传入的 recent_sessions
-        captured = {}
-
-        def _fake_create_welcome_card(parent, agent_name, agent_desc, recent, top, **kwargs):
-            captured["recent"] = recent
-            captured["top"] = top
-            card = MagicMock()
-            card._is_welcome = True
-            return card
-
-        with _patch("app.main_widget.create_welcome_card", side_effect=_fake_create_welcome_card):
+        with patch("app.main_widget.create_welcome_card") as create:
             inst._get_or_create_welcome_card()
-
-        assert captured["recent"], "应构造 recent_sessions"
-        recent_ids = [s["session_id"] for s in captured["recent"]]
-        assert "t1" not in recent_ids and "t2" not in recent_ids and "t3" not in recent_ids, (
-            f"欢迎卡片 recent_sessions 不应包含团队会话: {recent_ids}"
-        )
-        assert recent_ids == ["n1", "n2"], f"普通会话应保留（按时间排序）: {recent_ids}"
-        top_ids = [s["session_id"] for s in captured["top"]]
-        assert "t1" not in top_ids, f"欢迎卡片 top_by_count 不应包含团队会话: {top_ids}"
-        assert "n1" in top_ids, "普通会话应进入 top_by_count"
+        inst.history_manager.get_history_list.assert_not_called()
+        inst.history_manager.get_recent_lightweight.assert_not_called()
+        assert len(create.call_args.args) == 3
+        assert "recent_sessions" not in create.call_args.kwargs
+        assert "top_by_count" not in create.call_args.kwargs
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -347,7 +267,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst._team_run_id = "run_1"
         inst._team_name = "t"
         inst._team_agent_name = "build"
-        inst._get_team_members_snapshot_json = lambda: ""
+        inst._get_team_members_snapshot_json = lambda run_id: ""
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
         inst._window_id = "test-window"
@@ -380,7 +300,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst._team_run_id = ""
         inst._team_name = ""
         inst._team_agent_name = ""
-        inst._get_team_members_snapshot_json = lambda: ""
+        inst._get_team_members_snapshot_json = lambda run_id: ""
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
         inst._window_id = "test-window"
@@ -418,7 +338,8 @@ class TestTeamDisbandBlankSessionGuard:
         inst._session_dirty = True
         inst._current_session_id = "mail_2"
         inst._current_project = "默认项目"
-        inst._team_run_id = "run_2"
+        session.metadata["team"] = {"run_id": "run_2", "name": "team", "agent": "build"}
+        inst._team_run_id = "other"
         inst._team_name = "team"
         inst._team_agent_name = "build"
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
@@ -427,7 +348,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst._notify_history_data_changed = MagicMock()
         inst._update_node_preview = MagicMock()
         # 模拟快照生成：含本团队全部成员（含没对话的 review）
-        inst._get_team_members_snapshot_json = lambda: (
+        inst._get_team_members_snapshot_json = lambda run_id: (
             '[{"agent_name": "build", "window_id": "win_1"}, {"agent_name": "review", "window_id": "win_2"}]'
         )
 
@@ -435,6 +356,7 @@ class TestTeamDisbandBlankSessionGuard:
 
         inst.history_manager.save_session.assert_called_once()
         _, kwargs = inst.history_manager.save_session.call_args
+        assert kwargs["team_run_id"] == "run_2"
         assert kwargs.get("team_members") == (
             '[{"agent_name": "build", "window_id": "win_1"}, {"agent_name": "review", "window_id": "win_2"}]'
         ), f"高频保存必须携带 team_members 快照，实际 {kwargs.get('team_members')!r}"
@@ -461,10 +383,11 @@ class TestTeamDisbandBlankSessionGuard:
         inst._session_dirty = True
         inst._current_session_id = "auto_1"
         inst._current_project = "默认项目"
-        inst._team_run_id = "run_3"
+        session.metadata["team"] = {"run_id": "run_3", "name": "team", "agent": "plan"}
+        inst._team_run_id = "other"
         inst._team_name = "team"
         inst._team_agent_name = "plan"
-        inst._get_team_members_snapshot_json = lambda: '[{"agent_name": "plan", "window_id": "win_1"}]'
+        inst._get_team_members_snapshot_json = lambda run_id: '[{"agent_name": "plan", "window_id": "win_1"}]'
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
         inst._window_id = "test-window"
@@ -479,6 +402,7 @@ class TestTeamDisbandBlankSessionGuard:
 
         inst.history_manager.update_session_by_id.assert_called_once()
         _, kwargs = inst.history_manager.update_session_by_id.call_args
+        assert kwargs["team_run_id"] == "run_3"
         assert kwargs.get("team_members") == '[{"agent_name": "plan", "window_id": "win_1"}]', (
             f"_auto_save 必须携带 team_members 快照，实际 {kwargs.get('team_members')!r}"
         )

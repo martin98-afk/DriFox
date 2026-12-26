@@ -326,3 +326,7 @@ def test_create_tool_publishes_difficulty_for_dispatch(tmp_path, monkeypatch):
     assert agent.display_name == "审查"
     assert not tool._create_impl({}, name="无效档", description="检查", model_tier="invalid").success
     assert manager.subagent_store()[0].find("无效档") is None
+    created = tool._create_impl({}, name="指定档案", description="检查", model_profile="fast-review", model_tier="high")
+    assert created.success
+    saved = manager.subagent_store()[0].find("指定档案")
+    assert saved.model_profile == "fast-review" and not saved.model_tier

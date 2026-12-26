@@ -6,8 +6,9 @@ description: Web 页面应用模式——把插件界面用 HTML/CSS/JS 写，�
 > 资源包：`assets/webui/`（6 个文件，约 60KB）。**复制到你插件的 `ui/webui/`**，
 > 之后它就是你的代码，随便改。
 >
-> 只依赖 `app.plugins.sdk` 的稳定契约面（`WebView` + 设计令牌），不 import 主程序
-> 内部模块 —— 主程序重构不会波及你的插件。
+> 只依赖 PyQt5 和公开 `app.plugins.sdk`。`WebView` 属临时接口，发布前需在目标版本验证。
+
+长列表可直接生成 `web-list` 模板，普通页面保留 `web`。参见[混合插件性能指南](webview-performance.md)，覆盖首开、同轮更新、快滚与文档恢复。
 
 ## 0. 什么时候选这条路线
 
@@ -44,6 +45,11 @@ cp -r <skills>/ui-plugin-creator/assets/webui plugins/<你的插件>/ui/webui
 
 **必须用相对导入**（`from .webui import WebUIPage`）：宿主把 `ui/` 当包加载，相对
 导入正常；`ui/` 内所有模块按前缀一起清理，热重载不会留旧代码。
+
+**复制来的 `webui/page.py` 就是你的代码**：它的 `_CSP` 默认只放 `img-src data:`，
+要显示 `https://` 远程截图改成 `img-src data: https:`。页面里 `fetch`/`import()`
+跨源会被 CORS 拦（`setHtml` 文档是不透明源）——远端数据一律走 Python 侧
+`net.http` 再 RPC 下发，见 pitfalls §49/§53。
 
 ## 2. 最小可运行
 
@@ -219,8 +225,7 @@ def rpc_list(self, keyword="") -> dict: ...   # drifox.rpc('list', {...}) 的落
 self.emit("data", payload)                    # 推给页面
 ```
 
-**事件名必须是固定词表**，不要拼 `item:123` 这种动态名 —— 桥接按名字去重、同轮次
-只保留最后一份 payload。动态数据合并成一个列表 payload 批量给。
+使用固定事件名。`emit` 同轮同名只保留最后一份快照。新模板可调用 `self.emit_rows("edits", base=old, rev=new, rows={row_id: row})` 按 ID 合并连续版本，单个 ID 发送完整行。客户端先检查版本和来源，再应用变更，详见[性能指南](webview-performance.md)。
 
 ## 4. 长列表：必须用 `kit.list`
 
@@ -234,7 +239,8 @@ const list = kit.list(host, {
     },
     virtualThreshold: 200,            // 超过自动转虚拟滚动
 });
-list.update(rows);                    // 数据更新
+list.update(rows);                    // 首次、排序、筛选、增删。行高变化可传第二个参数
+// 单行原位替换时用 list.patch(index, nextRow)，换键或越界返回 false
 list.isVirtual();                     // 当前是否虚拟
 list.scrollToIndex(50);
 ```
@@ -245,6 +251,9 @@ list.scrollToIndex(50);
    资源包的 `.list-item.virtual` 已经设了 `overflow: hidden` 与文字 `nowrap`。
 2. **不要**给虚拟行加 `margin`、`border`（改用 `box-shadow: inset`）。
 3. 行内元素不要用百分比高度。
+4. **宿主自己要是定高滚动容器**：`flex:1; min-height:0; overflow:auto`（父级 `.app-body` 要改成 `display:flex; flex-direction:column; overflow:hidden`，默认的 `overflow:auto` 会让宿主 `scrollTop` 恒 0、虚拟滚动失效）。
+5. **非虚拟行要 `flex:none`**：定高 flex 容器里的 `.list-item` 默认 `flex-shrink:1` 会被压扁成行重叠 → `.list > .list-item { flex: none; }`；同理筛选胶囊 `.chips .chip { flex: none; }`。
+6. **行高按用户字号算**：body 字号来自主题（可能远大于 13px，例如字号档 7 时是 19px）。固定 px 行高在 19px 下三行会溢出，收紧 `line-height`（1.25~1.35）+ `overflow:hidden`，实测 `row.scrollHeight <= row.offsetHeight` 再交付。
 
 ## 4.1 keyed 列表刷新与图标稳定性
 
@@ -260,6 +269,8 @@ const list = kit.list(host, {
 ```
 
 若筛选词变化影响高亮或截断，应更新可见 ``[data-fit]`` 节点的 query，或使用独立展示修订号。不要让 `revision` 在普通数据刷新时变化。头部、工具栏和页脚应复用节点。
+
+同结构行可选用 `recycleKey(item, node)`。新建行只传 item，回收候选还会传 node。实现时检查焦点等交互状态，禁止按钮闭包捕获旧行。完整示例见 `assets/web_list/view.js`。已有插件要核对其自带的 `kit.list` 版本。
 
 ## 4.2 浮动卡、主题图标与宿主关闭状态
 
@@ -315,7 +326,7 @@ Qt 菜单图标用 SDK 的 `get_icon(name)`，不要直接构造固定 `:/icons/
 
 ```bash
 # 端到端验证资源包本身（不依赖宿主主窗口）
-python tools/verify_webui_assets.py
+QT_QPA_PLATFORM=offscreen python -m pytest -q tests/plugins/test_webui_list_template.py
 ```
 
 页面 JS 的 `console.log` 会走宿主日志。卡住时先确认：

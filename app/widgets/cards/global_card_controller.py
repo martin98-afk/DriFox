@@ -57,6 +57,8 @@ class GlobalCardController:
         # QCoreApplication.processEvents()，事件重入可能再次进入 ensure_settings_popup。
         # 若不加保护，会在 _settings_popup 赋值前递归构建多张设置卡（P024：重叠显示）。
         self._settings_popup_building = False
+        self._settings_request_timer = None
+        self._settings_request = None
         self._provider_edit_card = None
         self._return_to_settings_after_picker = True
         self._provider_picker_card = None
@@ -82,6 +84,10 @@ class GlobalCardController:
         self._hook_edit_card = None
         self._mcp_edit_card = None
         self._provider_edit_popup = None
+        # 供应商页内编辑态（设置页一页式流程；与全局 provider_picker 卡互不影响）
+        self._inline_provider_mode = ""
+        self._inline_provider_is_new = False
+        self._inline_provider_origin = ""
         self._hook_edit_popup = None
         self._mcp_edit_popup = None
         self._diff_viewer_card = None
@@ -221,6 +227,13 @@ class GlobalCardController:
     # 懒构建：系统设置大卡
     # ───────────────────────────────────────────────────────────
 
+    def prepare_settings(self):
+        """只准备首次可见的页面。悬停后未点击也要回收网页。"""
+        self.ensure_settings_popup()
+        card = self._settings_popup
+        if card is not None and card.isHidden() and card._current_tab == "personal":
+            card.personalInfoPage.prepare_view()
+
     def ensure_settings_popup(self):
         """性能优化：懒构建设置弹窗（重型，隐藏构件），仅构建一次
 
@@ -248,40 +261,27 @@ class GlobalCardController:
         try:
             from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
-            self._settings_popup = LLMSettingsCard(self._tab_manager)
+            # 直接在整窗宿主中构建，避免首次显示先后挂到主窗、覆盖层和整窗宿主。
+            host = getattr(self._tab_manager, "_settings_fullwindow_host", None)
+            self._settings_popup = LLMSettingsCard(host if host is not None else self._tab_manager)
             self._settings_popup.setVisible(False)
             self._settings_popup.configChanged.connect(self.on_settings_config_changed)
             self._settings_popup.closed.connect(lambda: self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID))
+            self._settings_popup.closed.connect(self._close_inline_provider_view)
 
-            # ★ 原实现在这里注入 HookManager 并全量重渲染一次（实测 ~0.7s，
-            # 其中 _refresh 内的 processEvents 会把构造期积压的事件一并泵走）。
-            # Hooks 页并非首屏，改为延迟到该页首次进入时做（LLMSettingsCard
-            # ._ensure_page_ready("hooks")），首开设置卡不再为它垫付。
-
-            # 连接服务商添加/编辑信号
-            self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_card)
-            self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_card)
-            # 连接 Hook 添加/编辑信号（#39b）：hooks 页懒构造（主卡构造期
-            # hookListCard=None），改连主卡转发信号（永存在）；卡片在
-            # _build_hooks_page 构建时把自身信号转发到主卡——懒态不炸 + 进页后链路接通
-            self._settings_popup.showAddHookCard.connect(self._show_hook_add_card)
-            self._settings_popup.showEditHookCard.connect(self._show_hook_edit_card)
-            self._settings_popup.hooksChanged.connect(self._on_hook_toggled)
-            self._settings_popup.hookToggled.connect(self._on_hook_toggled_light)
-            # 连接 MCP 添加/编辑信号（#35）：MCP 页懒构造（主卡构造期 mcpListCard=None），
-            # 改连主卡转发信号（永存在）；卡片在 _build_mcp_page 构建时把自身信号
-            # 转发到主卡——懒态不炸 + 进 MCP 页后信号链接通（点「添加/编辑」可达）
-            self._settings_popup.showAddCard.connect(self._show_mcp_add_card)
-            self._settings_popup.showEditCard.connect(self._show_mcp_edit_card)
-            # 注意：MCP 服务器开关/增删改均在各操作点（MCPListSettingCard）内自行完成 UI
-            # 更新（开关=行级更新，增删改=局部 _refresh），此处不再把 serversChanged 接到
-            # _on_mcp_servers_toggled 做全量重建，否则开关 MCP 时整卡闪烁/列表重建。
-            # 跨窗口同步由 .mcp.json 热重载广播负责（见 main_widget HotReload 的 mcp 分支）。
-
+            # 连接服务商添加/编辑信号：设置页内切换，不弹全局卡（对齐 codefox 一页式）
+            self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_inline)
+            self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_inline)
+            self._settings_popup.llmProviderCard.presetPicked.connect(self._inline_provider_wall_pick)
+            self._settings_popup.providerInlineLeaveRequested.connect(self._close_inline_provider_view)
+            self._settings_popup.providerInlineBackRequested.connect(self._provider_inline_back)
             # 注册到 CardManager 与全局容器（system_card=True 仅做全局互斥，不隐藏输入区）
             mgr = self._card_manager
             mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "settings", self._settings_popup, system_card=True)
-            self._global_card_container.add_card("settings", self._settings_popup)
+            if host is None:
+                self._global_card_container.add_card("settings", self._settings_popup)
+            else:
+                self._global_card_container.add_card("settings", self._settings_popup, host_layout=host.layout())
             # Phase D：构建插件设置分区（无注册卡片时整体隐藏，存量布局零变化）
             try:
                 self._settings_popup.rebuild_plugin_cards()
@@ -294,14 +294,46 @@ class GlobalCardController:
     # 显示入口
     # ───────────────────────────────────────────────────────────
 
+    def _defer_settings_request(self, action) -> bool:
+        """拖动或重入时保留最后一次显式打开意图，预热完成不能代替显示。"""
+        from app.utils import window_drag_state
+
+        if self._settings_popup is not None or not (
+            window_drag_state.any_window_dragging or self._settings_popup_building
+        ):
+            if self._settings_request_timer is not None:
+                self._settings_request_timer.stop()
+                self._settings_request = None
+            return False
+        if self._settings_request_timer is None:
+            timer = self._settings_request_timer = QTimer(self._tab_manager)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._resume_settings_request)
+        self._settings_request = action
+        self._settings_request_timer.start(50)
+        return True
+
+    def _resume_settings_request(self):
+        action, self._settings_request = self._settings_request, None
+        if action is not None:
+            action()
+
     def toggle_settings(self):
         """切换设置卡片的显示"""
-        self.ensure_settings_popup()
-        # Phase D：每次打开重建插件分区（插件增删/热重载后内容最新）
-        try:
-            self._settings_popup.rebuild_plugin_cards()
-        except Exception as e:
-            logger.warning(f"[GlobalCard] 插件设置分区重建失败: {e}")
+        if self._defer_settings_request(self.toggle_settings):
+            return
+        host = getattr(self._tab_manager, "_settings_fullwindow_host", None)
+        if host is not None and host.isVisible() and self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
+            host.animate(opening=host.closing)
+            return
+        # 首建已同步插件导航，关闭也不需要刷新列表。
+        if self._settings_popup is None:
+            self.ensure_settings_popup()
+        elif self._settings_popup.isHidden():
+            try:
+                self._settings_popup.rebuild_plugin_cards()
+            except Exception as e:
+                logger.warning(f"[GlobalCard] 插件设置分区重建失败: {e}")
         self._card_manager.toggle_card("settings", GLOBAL_WINDOW_ID)
 
     def open_settings(self, initial_tab: "str | None" = None):
@@ -311,11 +343,16 @@ class GlobalCardController:
             initial_tab: 打开后切换到的导航页 tab_id（如 "appearance"/"plugins"），
                 None 保持上次停留页；未知 tab_id 由 _set_active_page 内部守卫静默忽略
         """
+        if self._defer_settings_request(lambda: self.open_settings(initial_tab)):
+            return
         self.ensure_settings_popup()
         # 先切页再显示：已打开时切 tab 不闪；show_card 只开不关（原 toggle_card 语义
         # 会在「设置卡已打开」时把跳转点击吞成关闭，用户被迫点两次）
         if initial_tab:
             self._settings_popup._set_active_page(initial_tab)
+        host = getattr(self._tab_manager, "_settings_fullwindow_host", None)
+        if host is not None and host.closing:
+            host.animate(True)
         self._card_manager.show_card("settings", GLOBAL_WINDOW_ID)
         if self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
             tm = self._tab_manager
@@ -326,11 +363,48 @@ class GlobalCardController:
             self._settings_popup.raise_()
             self._settings_popup.activateWindow()
 
+    def open_plugin_settings(self, plugin: str, *, tab: str = "", section: str = "", check_access=None) -> bool:
+        """只接受插件内的页面名，独立页与插件详情互斥。拖动期间沿用设置卡的延迟队列。"""
+        if not plugin or ":" in plugin or ":" in tab or (tab and section):
+            return False
+        if section not in ("", "auto", "config", "perms", "about"):
+            return False
+        def resume():
+            try:
+                if check_access is not None:
+                    check_access()
+            except PermissionError:
+                return
+            self.open_plugin_settings(plugin, tab=tab, section=section, check_access=check_access)
+
+        if self._defer_settings_request(resume):
+            return True
+        self.ensure_settings_popup()
+        popup = self._settings_popup
+        if popup is None or not popup.select_plugin_settings(plugin, tab=tab, section=section):
+            return False
+        self.open_settings()
+        return self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID)
+
+    def close_plugin_settings(self, plugin: str) -> bool:
+        """只允许关闭当前属于调用方的设置页，走设置卡原有的关闭链。"""
+        popup = self._settings_popup
+        if not plugin or popup is None or not popup.showing_plugin_settings(plugin):
+            return False
+        if not self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
+            return False
+        popup.closed.emit()
+        return True
+
     def open_personal_settings(self):
+        if self._defer_settings_request(self.open_personal_settings):
+            return
         self.open_settings("personal")
         self._settings_popup.personalInfoPage.setFocus()
 
     def open_secret_settings(self):
+        if self._defer_settings_request(self.open_secret_settings):
+            return
         self.open_settings("personal")
         page = self._settings_popup.personalInfoPage
         page.call_js("openEncryption")
@@ -563,8 +637,12 @@ class GlobalCardController:
             is_new=False,
         )
 
-    def _on_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool = False):
-        """服务商编辑保存后的回调（全局配置落盘 + 广播所有窗口刷新）"""
+    def _persist_provider_edit(self, provider_name: str, provider_info: dict, is_new: bool) -> tuple[bool, str]:
+        """供应商保存落盘与 config_id 迁移（全局卡与页内编辑共用）。
+
+        返回 (是否保存成功, 新 config_id)。配置冲突时弹窗并返回 False，
+        调用方保持当前编辑态不关闭。
+        """
         saved_providers = copy.deepcopy(self.cfg.llm_saved_providers.value) or {}
         from app.core.modelmeta.provider_profile import ProviderConfigCollision, apply_provider_save
 
@@ -589,7 +667,7 @@ class GlobalCardController:
                 parent=self._tab_manager,
             )
             _dialog.exec_()
-            return
+            return False, ""
 
         self.cfg.set(self.cfg.llm_saved_providers, saved_providers, save=True)
 
@@ -606,18 +684,17 @@ class GlobalCardController:
                         win._current_provider_name = new_config_id
                 except Exception:
                     pass
+        return True, str(new_config_id or "")
 
-        # 隐藏服务商卡（同步移除 replace tab），显示设置卡
-        self._close_edit_card("provider_picker")
-
-        # 模型选择卡片数据将在下次打开时自动刷新
+    def _refresh_after_provider_save(self, provider_name: str) -> None:
+        """模型选择卡片数据将在下次打开时自动刷新，并提示保存成功。"""
         for win in self._all_windows():
             try:
                 win._load_model_configs()
             except Exception:
                 pass
 
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         InfoBar.success(
             "已保存",
@@ -626,6 +703,156 @@ class GlobalCardController:
             duration=2000,
             position=InfoBarPosition.BOTTOM,
         )
+
+    def _on_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool = False):
+        """服务商编辑保存后的回调（全局卡路径）。"""
+        ok, _new_id = self._persist_provider_edit(provider_name, provider_info, is_new)
+        if not ok:
+            return
+        # 隐藏服务商卡（同步移除 replace tab），显示设置卡
+        self._close_edit_card("provider_picker")
+        self._refresh_after_provider_save(provider_name)
+
+    # ── 设置页内供应商配置（单页切换，对齐 codefox）──────────────
+
+    def _provider_inline_card(self):
+        card = self.__dict__.get("_settings_popup")
+        if card is None or not hasattr(card, "show_provider_wall"):
+            return None
+        return card
+
+    def open_provider_workspace(self, view: str = "list", config_id: str = "", provider_info: dict = None):
+        """从模型选择卡片/引导页跳到设置 › 供应商页对应视图（同一个 Web 页）。"""
+        self.open_settings("provider")
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        if view == "wall":
+            self._show_provider_add_inline()
+        elif view == "edit" and config_id and provider_info is not None:
+            self._show_provider_edit_inline(config_id, provider_info)
+        else:
+            self._close_inline_provider_view()
+
+    def _close_inline_provider_view(self, *, refresh: bool = False) -> None:
+        """关闭页内添加/编辑视图，回到供应商列表（丢弃未保存修改）。"""
+        self._inline_provider_mode = ""
+        self._inline_provider_is_new = False
+        self._inline_provider_origin = ""
+        card = self._provider_inline_card()
+        if card is not None:
+            card.end_provider_inline(refresh=bool(refresh))
+
+    def _provider_inline_back(self) -> None:
+        """表单/供应商墙内返回：添加表单回供应商墙，编辑表单回列表。"""
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        if self._inline_provider_mode == "edit" and self._inline_provider_origin == "wall":
+            card.close_provider_form()
+            self._inline_provider_mode = "picker"
+            self._inline_provider_is_new = True
+            self._inline_provider_origin = "wall"
+            card.show_provider_wall()
+            return
+        self._close_inline_provider_view()
+
+    def _show_provider_add_inline(self):
+        """供应商页内添加：列表直接切供应商墙（搜索框保持不变）。"""
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        self._inline_provider_mode = "picker"
+        self._inline_provider_is_new = True
+        self._inline_provider_origin = "wall"
+        card.show_provider_wall()
+
+    def _inline_provider_wall_pick(self, provider_name: str):
+        name = str(provider_name or "")
+        if name in ("__custom__", "__CUSTOM__") or not name:
+            self._inline_provider_choose_custom()
+            return
+        self._inline_provider_choose_preset(name)
+
+    def _inline_provider_choose_preset(self, provider_name: str):
+        self._enter_inline_provider_edit(
+            title=f"添加: {provider_name}",
+            provider_name="",
+            provider_info={},
+            is_new=True,
+            preset_provider=provider_name,
+            origin="wall",
+        )
+
+    def _inline_provider_choose_custom(self):
+        self._enter_inline_provider_edit(
+            title="添加供应商",
+            provider_name="",
+            provider_info={},
+            is_new=True,
+            preset_provider="",
+            origin="wall",
+        )
+
+    def _show_provider_edit_inline(self, config_id: str, provider_info: dict):
+        """供应商页内编辑：直接进入页内编辑表单（含模型表）。"""
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        info = dict(provider_info or {})
+        display_name = info.get("name", "") or info.get("provider_name", config_id)
+        if "provider_name" not in info:
+            info["provider_name"] = display_name
+        if config_id and "config_id" not in info:
+            info["config_id"] = str(config_id)
+        self._enter_inline_provider_edit(
+            title=f"编辑: {display_name}",
+            provider_name=info["provider_name"],
+            provider_info=info,
+            is_new=False,
+            origin="list",
+        )
+
+    def _enter_inline_provider_edit(
+        self,
+        *,
+        title: str,
+        provider_name: str,
+        provider_info: dict,
+        is_new: bool,
+        preset_provider: str = "",
+        origin: str = "wall",
+    ):
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        from app.widgets.cards.settings.provider_edit_web_card import ProviderEditWebCard
+
+        web_page = card.provider_web_page() if hasattr(card, "provider_web_page") else None
+        form = ProviderEditWebCard(
+            provider_name=provider_name,
+            provider_info=provider_info,
+            is_new=is_new,
+            parent=card,
+            preset_provider=preset_provider,
+            embedded_page=web_page,
+        )
+        form.saved.connect(
+            lambda name, info, _is_new=is_new: self._on_inline_provider_edit_saved(name, info, _is_new)
+        )
+        form.closed.connect(self._provider_inline_back)
+        self._inline_provider_mode = "edit"
+        self._inline_provider_is_new = bool(is_new)
+        self._inline_provider_origin = origin if origin in ("wall", "list") else "list"
+        card.open_provider_form(form)
+
+    def _on_inline_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool):
+        ok, _new_id = self._persist_provider_edit(provider_name, provider_info, is_new)
+        if not ok:
+            return
+        # 保存后回到供应商列表并刷新
+        self._close_inline_provider_view(refresh=True)
+        self._refresh_after_provider_save(provider_name)
 
     def _on_provider_edit_closed(self):
         """服务商表单取消后的回调（表单内「取消」钮 → 关整张卡回设置卡）"""
@@ -639,77 +866,57 @@ class GlobalCardController:
     # Hook 编辑卡片
     # ───────────────────────────────────────────────────────────
 
-    def _ensure_hook_edit_card(self):
-        """确保 Hook 编辑卡片已创建并注册到全局作用域"""
-        if self._hook_edit_card is not None:
-            return
-        from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-        from app.widgets.cards.settings.hook_setting_card import HookEditCard
+    def _open_capability_hook_editor(self, hook_id: str = "", hook_data: dict | None = None) -> bool:
+        """Hook 新增/编辑统一走能力管理页的网页内嵌表单（Qt HookEditCard 已在 9c5545ce8 移除）"""
+        owner = None
+        bound = self._ability_owner()
+        if bound is not None and hasattr(bound, "open_hook_editor"):
+            owner = bound
+        else:
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-        self._hook_edit_card = BaseSettingsCard("Hook 配置", icon_svg="hooks", parent=self._tab_manager)
-        self._hook_edit_card.setMinimumHeight(200)
-        self._hook_edit_card.set_height_mode("proportional")
-        self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card)
-        self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
-        self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
-        self._hook_edit_card.content_layout.addWidget(self._hook_edit_popup)
-        self._hook_edit_card.set_save_button_handler(self._hook_edit_popup._on_save)
-        self._hook_edit_card.setVisible(False)
-        self._hook_edit_card.closed.connect(self._on_hook_edit_card_closed)
-        mgr = self._card_manager
-        mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "hook_edit", self._hook_edit_card, system_card=True)
-        self._global_card_container.add_card("hook_edit", self._hook_edit_card)
+                reg = UIPluginRegistry.get_instance()
+                for inst_map in list(getattr(reg, "_card_widget_instances", {}).values()):
+                    w = (inst_map or {}).get("capability-manager")
+                    if w is not None and hasattr(w, "open_hook_editor"):
+                        from PyQt5 import sip
+
+                        if not sip.isdeleted(w):
+                            owner = w
+                            break
+            except Exception:
+                pass
+        if owner is None:
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                reg = UIPluginRegistry.get_instance()
+                reg.reveal_floating_card("capability-manager")
+                for inst_map in list(getattr(reg, "_card_widget_instances", {}).values()):
+                    w = (inst_map or {}).get("capability-manager")
+                    if w is not None and hasattr(w, "open_hook_editor"):
+                        owner = w
+                        break
+            except Exception as e:
+                logger.warning(f"[GlobalCard] 打开能力管理失败: {e}")
+        if owner is not None and hasattr(owner, "open_hook_editor"):
+            owner.open_hook_editor(hook_id, dict(hook_data or {}) if hook_data else {})
+            return True
+        logger.warning("[GlobalCard] 未能找到承载 Hook 编辑表单的能力管理视图")
+        return False
+
+    def _ensure_hook_edit_card(self):
+        """保留签名兼容历史调用；Qt HookEditCard 已移除，不再创建"""
+        return
 
     def _show_hook_add_card(self):
-        """显示添加 Hook 卡片"""
-        self._ensure_hook_edit_card()
-        from app.widgets.cards.settings.hook_setting_card import HookEditCard
-
-        self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._hook_edit_card.set_title("添加 Hook", icon_svg="hooks")
-        hm = None
-        if self._ability_owner() is not None:
-            # [懒态守卫 #39b] hooks 页未进入时 hookListCard=None，此时编辑卡无
-            # hook_manager 可用（HookEditCard 自带空管理器降级）
-            hook_card = self._ability_owner().hookListCard
-            if hook_card is not None:
-                hm = hook_card._hook_manager
-        self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card, hook_manager=hm)
-        self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
-        self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
-        while self._hook_edit_card.content_layout.count():
-            item = self._hook_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._hook_edit_card.content_layout.addWidget(self._hook_edit_popup)
-        self._hook_edit_card.set_save_button_handler(lambda: self._hook_edit_popup._on_save())
-        self._hook_edit_card.set_header_sticky("")
-        self._card_manager.show_card("hook_edit", GLOBAL_WINDOW_ID)
+        """显示新增 Hook 编辑器（跳转到能力管理页内嵌表单）"""
+        self._open_capability_hook_editor("", {})
 
     def _show_hook_edit_card(self, hook_id: str, hook_data: dict):
-        """显示编辑 Hook 卡片"""
-        self._ensure_hook_edit_card()
-        from app.widgets.cards.settings.hook_setting_card import HookEditCard
-
-        self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._hook_edit_card.set_title("编辑 Hook", icon_svg="hooks")
-        hm = None
-        if self._ability_owner() is not None:
-            # [懒态守卫 #39b] 同添加编辑路径
-            hook_card = self._ability_owner().hookListCard
-            if hook_card is not None:
-                hm = hook_card._hook_manager
-        self._hook_edit_popup = HookEditCard(hook_data=hook_data, parent=self._hook_edit_card, hook_manager=hm)
-        self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
-        self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
-        while self._hook_edit_card.content_layout.count():
-            item = self._hook_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._hook_edit_card.content_layout.addWidget(self._hook_edit_popup)
-        self._hook_edit_card.set_save_button_handler(lambda: self._hook_edit_popup._on_save())
-        self._hook_edit_card.set_header_sticky(self._hook_edit_popup.get_source_display())
-        self._card_manager.show_card("hook_edit", GLOBAL_WINDOW_ID)
+        """显示编辑 Hook 编辑器（跳转到能力管理页内嵌表单）"""
+        self._open_capability_hook_editor(hook_id, hook_data or {})
 
     def _on_hook_edit_saved(self, values: dict):
         """Hook 保存回调（全局生效 + 广播所有窗口后端重载）"""
@@ -717,10 +924,12 @@ class GlobalCardController:
 
         if self._ability_owner() is None:
             return
-        hook_card = self._ability_owner().hookListCard
+        hook_card = getattr(self._ability_owner(), "hookListCard", None)
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
             self._close_edit_card("hook_edit")
+            return
+        if self._hook_edit_popup is None or not hasattr(self._hook_edit_popup, "get_original_data"):
             return
         original = self._hook_edit_popup.get_original_data()
         hook_id = original.get("id", "") if original else ""
@@ -875,7 +1084,7 @@ class GlobalCardController:
         self._close_edit_card("mcp_edit")
         if self._ability_owner() is None:
             return
-        mcp_card = self._ability_owner().mcpListCard
+        mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
             # 无从触发；防御时序（进页前收到残留回调）不炸
@@ -902,7 +1111,7 @@ class GlobalCardController:
         self._close_edit_card("mcp_edit")
         if self._ability_owner() is None:
             return
-        mcp_card = self._ability_owner().mcpListCard
+        mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：同 _on_mcp_edit_saved
             return
@@ -1013,7 +1222,7 @@ class GlobalCardController:
         """Hook 开关/增删 → 刷新全局列表 + 各窗口后端重载"""
         if self._ability_owner() is None:
             return
-        hook_card = self._ability_owner().hookListCard
+        hook_card = getattr(self._ability_owner(), "hookListCard", None)
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无列表可刷新，安全早退
             return
@@ -1033,7 +1242,7 @@ class GlobalCardController:
         """Hook 单项开关同步 → 仅更新全局列表 Switch 状态"""
         if self._ability_owner() is None:
             return
-        hook_card = self._ability_owner().hookListCard
+        hook_card = getattr(self._ability_owner(), "hookListCard", None)
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无 Switch 可同步，安全早退
             return

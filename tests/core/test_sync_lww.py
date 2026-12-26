@@ -284,7 +284,7 @@ def test_collection_keys_cover_real_collections():
 
 def test_sync_meta_item_exists_and_roundtrips():
     from app.utils.config import Settings
-    from qfluentwidgets.common.config import ConfigItem
+    from app.ui.config import ConfigItem
 
     item = getattr(Settings, "sync_meta", None)
     assert isinstance(item, ConfigItem)

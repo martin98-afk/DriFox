@@ -85,7 +85,7 @@ def run_inner() -> dict:
 
     # 主题
     try:
-        from qfluentwidgets import Theme, setTheme
+        from app.ui import Theme, setTheme
 
         setTheme(Theme.DARK)
     except Exception:

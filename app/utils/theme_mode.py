@@ -286,7 +286,7 @@ def sync_watcher() -> None:
 def reconcile_on_startup() -> None:
     """启动期对齐：auto 解析系统深浅并让主题归位。
 
-    必须在首次 ``setTheme`` 之前调用 —— qfluentwidgets 首帧深浅由当前主题
+    必须在首次 ``setTheme`` 之前调用 —— 界面控件首帧深浅由当前主题
     决定，晚了会先按旧主题渲染一帧再翻色。
     """
     cfg = _settings()

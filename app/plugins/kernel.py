@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from time import perf_counter_ns
 from typing import Any, Callable, Dict, Optional, Set
 
 from loguru import logger
@@ -42,6 +43,7 @@ KNOWN_COMPONENTS: Set[str] = {
     "engines",
     "context_tiers",
     "budget_resolvers",
+    "startup_animation",
 }
 
 # 组件优先级元组（用于多组件批处理中决定先后顺序，与旧 backend._COMPONENT_ORDER dict 数值一致）
@@ -70,6 +72,7 @@ COMPONENT_ORDER: tuple = (
     "engines",
     "context_tiers",
     "budget_resolvers",
+    "startup_animation",
 )
 
 # 插件根目录的关键文件 → 组件类型（.mcp.json/.lsp.json 位于插件根而非子目录）
@@ -80,7 +83,13 @@ ROOT_FILE_COMPONENTS: Dict[str, str] = {
     # → 映射到 sentinel "__manifest__"，触发 backend 遍历该插件全部已声明 components 全量重载
     # （不在 KNOWN_COMPONENTS 内，registry 无对应 reloader — 特殊值由 _reload_single_plugin 拦截处理）
     ".drifox-plugin": "__manifest__",
+    ".claude-plugin": "__manifest__",
 }
+
+
+def plugin_inactive(plugin: Any) -> bool:
+    """比较两次发现的实际可用性，停用和兼容性拦截在清理时具有相同语义。"""
+    return getattr(plugin, "load_blocked", False) is True or getattr(plugin, "disabled_by_user", False) is True
 
 
 def validate_component(name: str) -> bool:
@@ -127,11 +136,21 @@ class ComponentReloaderRegistry:
             reloader = self._reloaders.get(ctx.component)
         if reloader is None:
             return False
+        from app.plugins.capabilities.metrics import record
+
+        start = perf_counter_ns()
+        state = "ok"
         try:
-            return reloader(ctx)
-        except Exception as e:
+            result = reloader(ctx)
+            if result is False:
+                state = "error"
+            return result
+        except (Exception, SystemExit) as e:
+            state = "error"
             logger.error(f"[kernel] reloader '{ctx.component}' 执行失败 ({ctx.plugin_name}): {e}")
             return False
+        finally:
+            record(ctx.plugin_name, f"reload.{ctx.component}", perf_counter_ns() - start, state)
 
     def known_components(self) -> Set[str]:
         with self._lock:

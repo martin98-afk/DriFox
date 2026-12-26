@@ -18,7 +18,7 @@
 屏幕上「零位移」，条高每变 ``d``，滚动值必须同步变 ``d``（双向对称补偿，
 见 ``_apply_height``），否则判据漂移会自激成抖动。滚轮与滚动条拖拽的
 输入路径不同，处理方式也不同：
-- 滚轮（SmoothScroll 引擎逐帧投递增量）：补偿照做，双方叠加后视觉位移
+- 滚轮：补偿照做，双方叠加后视觉位移
   等于用户真实滚动量。
 - 拖拽滚动条（绝对定位，value 由鼠标位置映射）：补偿一改 value，下一帧
   鼠标移动就把它推翻 → 高频拉扯。所以拖拽期间**冻结刷新**，松手后一次性
@@ -33,9 +33,9 @@
 import time
 from typing import Dict, List, Optional
 
-from PyQt5.QtCore import QEvent, QModelIndex, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QModelIndex, QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygon
-from PyQt5.QtWidgets import QAbstractItemView, QApplication, QScrollBar, QTreeView, QWidget
+from PyQt5.QtWidgets import QAbstractItemView, QApplication, QTreeView, QWidget
 
 from .tree_widget import FileTreeModel
 
@@ -74,7 +74,6 @@ class StickyScrollOverlay(QWidget):
         # 拖拽滚动条期间冻结刷新（见 _is_dragging）
         self._drag = False
         self._drag_tick = 0.0
-        self._smooth_bar = None
         self._owed = 0  # 滚动范围未更新时欠下的补偿量（见 _apply_height）
 
         self.setMinimumHeight(0)
@@ -104,31 +103,10 @@ class StickyScrollOverlay(QWidget):
         self.hide()
 
     def _bind_drag_signals(self, tree: QTreeView) -> None:
-        """接滚动条的拖拽信号（原生 QScrollBar + qfluentwidgets 自绘条）
-
-        ★ 拖拽是**绝对定位**：value 由鼠标位置映射。高度变化一改 max、补偿
-          一改 value，下一次鼠标移动就会把它们推翻，形成高频拉扯（用户实测
-          「选中滚轮上下拖拽明显抖动」）。所以拖拽期间冻结刷新，松手后一次性
-          重算。
-        ★ 只靠 duck typing 找条，不 import qfluentwidgets：SmoothScrollDelegate
-          会用自绘条接管交互，原生条只被动跟随，两者都要接。
-        """
-        try:
-            children = tree.findChildren(QObject)
-        except RuntimeError:
-            return
-        for obj in children:
-            if not hasattr(obj, "sliderPressed"):
-                continue
-            try:
-                if obj.orientation() != Qt.Vertical:
-                    continue
-                obj.sliderPressed.connect(self._on_slider_pressed)
-                obj.sliderReleased.connect(self._on_slider_released)
-            except (TypeError, RuntimeError, AttributeError):
-                continue
-            if not isinstance(obj, QScrollBar):
-                self._smooth_bar = obj  # 自绘条（真正的交互对象）
+        """拖动滑块时冻结吸顶补偿，避免鼠标绝对定位与视口补偿相互拉扯。"""
+        bar = tree.verticalScrollBar()
+        bar.sliderPressed.connect(self._on_slider_pressed)
+        bar.sliderReleased.connect(self._on_slider_released)
 
     def _on_slider_pressed(self) -> None:
         self._drag = True
@@ -149,9 +127,6 @@ class StickyScrollOverlay(QWidget):
     def _is_dragging(self) -> bool:
         """拖拽中？状态位 + 事件续期，**不用** ``isSliderDown()``
 
-        ★ qfluentwidgets 的 ``ScrollBar.setSliderDown(False)`` 内部把
-          ``_isPressed`` 恒置 True（源码如此），``isSliderDown()`` 永远返回
-          True → 拿它做判据会让刷新永久冻结。
         ★ 拖拽中持续有 valueChanged 进来，据此续期；2 秒无事件自动解除，
           漏收 sliderReleased（窗口失焦 / 热重载）时也能自愈。
         """

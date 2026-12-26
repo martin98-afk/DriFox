@@ -5,6 +5,7 @@
 本文件只验证插件外壳：清单契约、设置卡对 ``get_status()`` 的呈现、
 ``register_ui`` 把服务挂进 WindowServiceRegistry 并注册设置卡。
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -154,7 +155,7 @@ def test_register_ui_registers_service_and_settings_card(monkeypatch):
     assert get_window_services().get("im_gateway") is None
 
 
-def test_settings_card_refresh_reflects_service_status(monkeypatch):
+def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
     """卡片刷新：总开关随 running 同步，平台行数量与注册表一致。"""
     card_mod = _load_card_module()
     from app.plugins.contracts.gateway_platform import GatewayPlatformDef
@@ -163,9 +164,7 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch):
     reg = GatewayPlatformRegistry.get_instance()
     for pid, name in (("wecom", "企业微信"), ("feishu", "飞书")):
         reg.register(
-            GatewayPlatformDef(
-                platform_id=pid, display_name=name, adapter_factory=lambda cfg: None, source="test:im"
-            )
+            GatewayPlatformDef(platform_id=pid, display_name=name, adapter_factory=lambda cfg: None, source="test:im")
         )
     fake = _FakeService(
         {
@@ -184,10 +183,17 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch):
 
         assert QApplication.instance() is not None
         card = card_mod.ImGatewaySettingsCard()
-        card._timer.stop()
-        assert card._height_mode == "content", "详情页内嵌需要内容自然高度"
-        # 设置页里的配置卡不可关闭（没有 CardManager 能再唤回）
-        assert card.close_btn.isHidden(), "设置详情页里的 IM 配置卡不应出现关闭按钮"
+        qtbot.addWidget(card)
+        assert not card._timer.isActive()
+        card.show()
+        assert card._timer.isActive()
+        # 设置页已改为原生 QWidget，实际布局应随平台数量收缩，不能提供可见的关闭按钮。
+        from PyQt5.QtWidgets import QAbstractButton
+
+        assert not any(
+            not btn.isHidden() and (btn.text() == "关闭" or btn.toolTip() == "关闭")
+            for btn in card.findChildren(QAbstractButton)
+        )
         card._rebuild_platform_rows()
         card._refresh()
         assert card._service_switch.isChecked() is True
@@ -195,6 +201,19 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch):
         assert set(card._rows) >= {"wecom", "feishu"}
         assert card._rows["wecom"].state_label.text() == "在线"
         assert card._rows["feishu"].state_label.text() == "连接中"
+        current = card._rows["wecom"]
+        before = card.sizeHint().height()
+        reg.unregister_source("test:im")
+        reg.register(
+            GatewayPlatformDef(
+                platform_id="wecom", display_name="企微", adapter_factory=lambda cfg: None, source="test:im"
+            )
+        )
+        card._refresh()
+        assert "feishu" not in card._rows
+        assert card._rows["wecom"] is current and current.name_label.text() == "企微"
+        qtbot.waitUntil(lambda: card.sizeHint().height() < before, timeout=1000)
         card.close()
+        assert not card._timer.isActive()
     finally:
         reg.unregister_source("test:im")

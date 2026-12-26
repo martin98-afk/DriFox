@@ -27,11 +27,7 @@ class CardContainer(QWidget):
     # 停靠区展开后的轴向最小尺寸：
     # 展开动画结束后释放轴向 max 并锁定此最小尺寸，
     # 使外层 QSplitter 可自由拖拽调整占比，且不会被拖成 1px 细条。
-    # 横向停靠区（LEFT/RIGHT）用 300 而非依赖 minimumSizeHint：
-    # Qt 对复杂卡片的 minimumSizeHint 常返回远小于内容实际需求的宽度
-    # （实测 file-tree=206、context=260），且 file-tree 在 dock 内 sizeHint=300、
-    # context-usage-stats 硬编码 setMinimumWidth(300)，固定下限 300 对齐
-    # 这些真实卡片的内容下限，避免窗口缩小时卡片被压扁/裁切。
+    # 保留拖窄后的尺寸，卡片硬下限由 _visible_cards_min_axis 另行计算。
     _DOCK_MIN_H = 40  # 横向停靠区（LEFT/RIGHT）最小宽（每张卡片自身 minimumWidth 仍受尊重）
     _DOCK_MIN_V = 80  # 纵向停靠区（TOP/BOTTOM in splitter）最小高
     # 横向停靠区（LEFT/RIGHT）无记忆首开的默认宽下限：首开时卡片内容常未
@@ -250,6 +246,9 @@ class CardContainer(QWidget):
         4. 重新展开 → show() 后动画展开，完成时按当前可见卡片的记忆恢复占比。
         """
         self._dock_splitter = splitter
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._ensure_splitter_fits)
         # 用户拖拽把手时实时记忆到可见卡片（记忆时机不依赖折叠——折叠时
         # 卡片已 hidden 拿不到归属；拖拽即记忆，重开按卡片恢复）
         splitter.splitterMoved.connect(self._on_dock_splitter_moved)
@@ -286,6 +285,20 @@ class CardContainer(QWidget):
             # 仅作用于非横向容器：横向（LEFT/RIGHT）一般不进入 overlay_mode
             if not self._horizontal:
                 self._layout.setAlignment(Qt.AlignHCenter)
+
+    def set_overlay_content_centered(self, centered: bool) -> None:
+        """覆盖层卡片在容器内的水平对齐：True=按自身宽度居中，False=铺满容器宽度。
+
+        布局级 AlignHCenter 会让卡片宽度按自身 sizeHint 收缩：配置类卡片靠它
+        限宽居中；内容型 full 卡片（如整页 WebView，sizeHint 为 0）会被压成 0 宽。
+        """
+        if self._horizontal or not self._overlay_mode:
+            return
+        alignment = Qt.AlignHCenter if centered else Qt.Alignment()
+        if self._layout.alignment() != alignment:
+            self._layout.setAlignment(alignment)
+            self._layout.invalidate()
+            self._layout.activate()
 
     def _dock_min(self) -> int:
         return self._DOCK_MIN_H if self._horizontal else self._DOCK_MIN_V
@@ -472,6 +485,14 @@ class CardContainer(QWidget):
                     best = m
         return best
 
+    def prepare_dock_drag(self, splitter):
+        """按下手柄时完成展开，避免动画的临时最大高度把手柄推离鼠标。"""
+        if splitter is not self._dock_splitter:
+            return
+        anim = self._expand_animation
+        if anim is not None and anim.state() == QPropertyAnimation.Running and anim.endValue() > 0:
+            anim.setCurrentTime(anim.duration())
+
     def _on_dock_splitter_moved(self, *_args):
         """splitter 手动拖拽：把当前轴向尺寸实时记忆到可见卡片
 
@@ -571,7 +592,7 @@ class CardContainer(QWidget):
         super().resizeEvent(event)
         if self._dock_splitter is not None and not self._overlay_mode:
             # 延迟到 resize 传播链结束（self 尺寸已更新）再检查，避免重入
-            QTimer.singleShot(0, self._ensure_splitter_fits)
+            self._fit_timer.start(0)
 
     def _ensure_splitter_fits(self):
         """splitter 总尺寸溢出可视区时，把 dock 分项压回各自最小尺寸
@@ -581,7 +602,11 @@ class CardContainer(QWidget):
         QSplitter.sizes() 不包含 handle 宽度，可视区 = width - handle 总宽。
         """
         sp = self._dock_splitter
-        if sp is None or sp.width() <= 0:
+        if sp is None:
+            return
+        horizontal = sp.orientation() == Qt.Horizontal
+        extent = sp.width() if horizontal else sp.height()
+        if extent <= 0:
             return
         sizes = sp.sizes()
         # QSplitter 对 hidden 子项（如默认收起的 _DockSideWrapper）不显示
@@ -591,7 +616,7 @@ class CardContainer(QWidget):
         # 最小宽度的根因）。
         visible_count = sum(1 for i in range(sp.count()) if sp.widget(i) is not None and not sp.widget(i).isHidden())
         handle_total = sp.handleWidth() * max(0, visible_count - 1)
-        avail = sp.width() - handle_total
+        avail = extent - handle_total
         total = sum(sizes)
         if total <= avail:
             # 无溢出：空间富余（窗口变大 / 对话区让位吸收）。把展开中的 dock
@@ -601,7 +626,6 @@ class CardContainer(QWidget):
             return
         overflow = total - avail
 
-        horizontal = sp.orientation() == Qt.Horizontal
         new_sizes = list(sizes)
 
         # 1) 先压非 dock 窗格（对话区）到其最小轴
@@ -690,7 +714,7 @@ class CardContainer(QWidget):
         # not isHidden()：容器自身隐藏期间被 setVisible(True) 的卡片
         # isVisible()/WA_WState_Visible 均为 False，但 isHidden() 能正确反映意图
         if any(not w.isHidden() for w in self._cards.values()):
-            QTimer.singleShot(0, self._schedule_expand)
+            self._schedule_expand(source="resize")
 
     def _is_expanded(self) -> bool:
         """容器是否已展开"""
@@ -726,6 +750,15 @@ class CardContainer(QWidget):
             return
         self._schedule_expand()
 
+    def _on_card_height_changed(self, *_args):
+        # 插件可能在 resizeEvent 内同步报告高度。此时 QSplitter 已分配新高度，
+        # 但 splitterMoved 还没更新记忆，立即展开会把手柄拉回上一次的位置。
+        # 普通停靠卡与 Resize 共用一次布局检查，内容定高卡仍即时响应。
+        if self._dock_splitter is not None and not self._visible_cards_follow_content():
+            self._schedule_expand(source="resize")
+        else:
+            self._schedule_expand()
+
     def _schedule_expand(self, source: str = ""):
         """防抖调度：有可见卡片则展开，否则折叠
 
@@ -738,11 +771,12 @@ class CardContainer(QWidget):
         连续触发 _do_expand（每次都会 activate 布局 → 级联 Resize → 再触发）。
         卡片 show/hide 事件仍立即展开，防止父容器高度为 0 时卡片不可见。
         """
-        # 窗口拖拽过程中跳过容器展开/折叠，防止布局级联干扰
+        # 拖拽期间仍须处理覆盖层显隐，否则首次打开全页卡会只切换左栏。
+        # 覆盖层不调整 splitter，只有 resize 重算需要节流。
         try:
             from app.utils.window_drag_state import any_window_dragging
 
-            if any_window_dragging:
+            if any_window_dragging and (not self._overlay_mode or source == "resize"):
                 return
         except ImportError:
             pass
@@ -755,7 +789,7 @@ class CardContainer(QWidget):
             self._expand_timer = QTimer(self)
             self._expand_timer.setSingleShot(True)
             self._expand_timer.setInterval(0)
-            self._expand_timer.timeout.connect(self._do_expand)
+            self._expand_timer.timeout.connect(self._flush_expand)
 
         if has_visible:
             if source == "resize":
@@ -777,6 +811,16 @@ class CardContainer(QWidget):
         else:
             # 无可见卡片：通过 timer 折叠（延迟一点没关系）
             self._expand_timer.start()
+
+    def _flush_expand(self):
+        # setSizes 会同步触发 Resize，排队时动画可能尚未 start。
+        # 到期时复查方向，否则每次都在第 0 帧重启动画，拖窄后重开会一直停在宽度 0。
+        anim = self._expand_animation
+        if anim is not None and anim.state() == QPropertyAnimation.Running:
+            visible = any(not w.isHidden() for w in self._cards.values())
+            if visible == (anim.endValue() > 0):
+                return
+        self._do_expand()
 
     def _do_expand(self):
         """执行展开/折叠动画（200ms 缓动，OutCubic）
@@ -827,9 +871,6 @@ class CardContainer(QWidget):
             except (TypeError, RuntimeError):
                 pass
 
-        # 解除轴向最小尺寸限制，确保折叠动画能跑到 0
-        self._set_axis_min(0)
-
         if has_visible:
             # ── 停靠区已展开（轴向 max 已释放、尺寸由外层 QSplitter 控制）──
             # 卡片内容变化：仅恢复一个较小的绝对最小锁，保证不缩成 1px 细条，
@@ -852,7 +893,8 @@ class CardContainer(QWidget):
                 self._apply_visible_card_dock_size()
                 return
 
-
+            # 仅重新测量时解锁，拖动已展开的停靠区无需每帧清零再恢复下限。
+            self._set_axis_min(0)
             # ── 展开：snap 或动画到 layout 算出的自然尺寸（轴向） ──
             # 先放开轴向 max，让 layout 算出"展开后该有多大"
             self._set_axis_max(self._EXPAND_MAX)
@@ -868,6 +910,10 @@ class CardContainer(QWidget):
             # 高估影响，见 _follow_content_natural_h 注释）。
             if follow_content:
                 natural_h = self._follow_content_natural_h()
+            elif self._dock_splitter is not None and natural_h <= 0:
+                # 纯 Web 页面没有天然尺寸。继续走下方的停靠比例/记忆尺寸分配，
+                # 避免等待 sizeHint 的重试提前返回，留下可见但高度为零的槽位。
+                natural_h = self._dock_min()
             if natural_h <= 0:
                 # 兜底：layout 没算出高度，尝试强制子控件 adjustSize + 父级布局激活后重测
                 for w in self._cards.values():
@@ -1004,6 +1050,7 @@ class CardContainer(QWidget):
             self._animate_height(current_h, natural_h, on_finished=on_expand_done)
         else:
             # ── 折叠：snap 或动画到 0，结束后锁定轴向 max=0 ──
+            self._set_axis_min(0)
             # 停靠模式：折叠前记忆当前占比（重开时恢复）
             if self._dock_splitter is not None:
                 self._remember_dock_size()
@@ -1089,8 +1136,10 @@ class CardContainer(QWidget):
             anim.finished.connect(_on_done)
         anim.start()
 
-    def add_card(self, card_id: str, card_widget: QWidget):
+    def add_card(self, card_id: str, card_widget: QWidget, *, host_layout=None):
         """添加卡片到容器，并注册专属回调
+
+        整窗卡可直接挂到专用布局，仍由本容器统一处理注册、互斥和可见性。
 
         停靠区（LEFT/RIGHT）分流：堆叠声明卡（widget 属性 stackInDock 或注册
         元数据）转交同侧 CardStackContainer 托管，本容器只承载非堆叠互斥卡。
@@ -1100,7 +1149,8 @@ class CardContainer(QWidget):
             self._horizontal
             and self._stack_sibling is not None
             and self._card_manager is not None
-            and self._card_manager.is_card_stackable(card_id, self._window_id or "")
+            # 插件先 add_card 后 register_card，此时管理器还查不到控件。
+            and card_widget.property("stackInDock") is True
         ):
             self._stack_sibling.attach_card(card_id, card_widget)
             return
@@ -1108,12 +1158,14 @@ class CardContainer(QWidget):
         # 快速关页时，CardManager 可能先释放补全卡，再销毁容器。
         # 已排队的高度刷新不能继续遍历已失效的 C++ 对象。
         card_widget.destroyed.connect(self._forget_deleted_cards)
-        self._layout.addWidget(card_widget)
+        layout = self._layout if host_layout is None else host_layout
+        layout.addWidget(card_widget)
         # 纵向停靠区（TOP/BOTTOM）：让卡片纵向填满槽位，使"可见卡片高度 = 槽位高度"。
         # 否则 Fixed/Preferred 的卡片在放大后的槽位里只占天然高度，视觉上仍是"细条"。
         # 横向停靠区保持卡片自带策略。
         if not self._horizontal:
             sp = card_widget.sizePolicy()
+            card_widget.setProperty("_dockVerticalPolicy", int(sp.verticalPolicy()))
             card_widget.setSizePolicy(sp.horizontalPolicy(), QSizePolicy.Minimum)
         card_widget.setVisible(False)
         card_widget.installEventFilter(self)
@@ -1125,7 +1177,7 @@ class CardContainer(QWidget):
 
         # 连接卡片内部高度变化信号 → 容器重新展开（支持拖拽、自适应等动态高度）
         if hasattr(card_widget, "heightChanged"):
-            card_widget.heightChanged.connect(self._schedule_expand)
+            card_widget.heightChanged.connect(self._on_card_height_changed)
 
     def _forget_deleted_cards(self):
         from PyQt5 import sip
@@ -1137,11 +1189,22 @@ class CardContainer(QWidget):
     def remove_card(self, card_id: str):
         """从容器移除卡片"""
         if card_id not in self._cards:
+            if self._stack_sibling is not None:
+                self._stack_sibling.detach_card(card_id)
             return
 
         widget = self._cards[card_id]
+        # 补全卡切回或插件换位后会重新 add_card，旧容器不再监听同一控件。
+        widget.destroyed.disconnect(self._forget_deleted_cards)
+        if hasattr(widget, "heightChanged"):
+            widget.heightChanged.disconnect(self._on_card_height_changed)
         widget.removeEventFilter(self)
         self._layout.removeWidget(widget)
+        if not self._horizontal:
+            policy = widget.property("_dockVerticalPolicy")
+            if policy is not None:
+                widget.setSizePolicy(widget.sizePolicy().horizontalPolicy(), QSizePolicy.Policy(policy))
+                widget.setProperty("_dockVerticalPolicy", None)
         del self._cards[card_id]
 
         # 移除后重算：无可见卡片则折叠（解锁 min 锁），仍有可见卡片则按新内容展开。
@@ -1157,7 +1220,7 @@ class CardContainer(QWidget):
             # 宿主 splitter 几何变化（窗口缩放 / 对话区变化）。容器自身尺寸可能未
             # 变（空间被对话区吸收）故其 resizeEvent 不触发；此处对齐驱动
             # _ensure_splitter_fits：溢出压缩 + 空间富余时恢复 dock 记忆尺寸。
-            QTimer.singleShot(0, self._ensure_splitter_fits)
+            self._fit_timer.start(0)
             return False
         if obj in getattr(self, "_cards", {}).values():
             if event.type() == QEvent.Hide:
@@ -1210,6 +1273,157 @@ class CompletionCardContainer(CardContainer):
         # 与 BottomCardContainer 一致的左右留白：保证两层卡片的左右边缘对齐
         self._layout.setContentsMargins(8, 6, 8, 6)
         self._layout.setSpacing(6)
+        self._home_view = None
+        self._composer = None
+        self._open = False
+        self._progress = 0.0
+        self._fade = None
+        self._motion = None
+        self._plugin_id = None
+
+    def anchor_home(self, composer, viewer):
+        """首页悬在输入区上方，退出首页后归还布局，让状态卡照常堆叠。"""
+        if viewer is self._home_view:
+            return
+        from PyQt5.QtCore import QVariantAnimation
+
+        layout = self.parentWidget().layout()
+        if self._home_view is not None:
+            self._motion.stop()
+            self._step(0.0)
+            self._open = False
+            self._composer.removeEventFilter(self)
+            self._home_view = None
+            for card in self._cards.values():
+                if hasattr(card, "set_completion_budget"):
+                    card.set_completion_budget(None)
+            self._layout.setContentsMargins(8, 6, 8, 6)
+            layout.insertWidget(self._index, self)
+            self.setMaximumHeight(0)
+            self.show()
+        if viewer is not None:
+            self._index = layout.indexOf(self)
+            layout.removeWidget(self)
+            if self._expand_animation is not None:
+                self._expand_animation.stop()
+            self._layout.setContentsMargins(0, 0, 0, 0)
+            self._composer = composer
+            composer.installEventFilter(self)
+            self._home_view = viewer
+            for card in self._cards.values():
+                if hasattr(card, "set_completion_budget"):
+                    card.set_completion_budget(max(0, composer.y() - 24))
+            if self._motion is None:
+                self._motion = QVariantAnimation(self)
+                self._motion.valueChanged.connect(self._step)
+        self._do_expand()
+
+    def _step(self, progress):
+        from PyQt5 import sip
+        from PyQt5.QtWidgets import QGraphicsOpacityEffect
+
+        self._progress = progress
+        viewer = self._home_view
+        if viewer is not None and not sip.isdeleted(viewer):
+            if progress > 0 and viewer.graphicsEffect() is None:
+                self._fade = QGraphicsOpacityEffect(viewer)
+                viewer.setGraphicsEffect(self._fade)
+            if self._fade is not None and viewer.graphicsEffect() is self._fade:
+                self._fade.setOpacity(max(0.0, 1.0 - 1.5 * progress))
+                if progress == 0:
+                    viewer.setGraphicsEffect(None)
+                    self._fade = None
+        if self._open:
+            self.move(self.x(), self._composer.y() - self.height() - round(8 * progress))
+
+    def _do_expand(self):
+        if self._home_view is None:
+            return super()._do_expand()
+        from app.utils.motion import retarget
+
+        card = next((w for w in self._cards.values() if not w.isHidden()), None)
+        if card is not None:
+            self._position(card)
+        opened = card is not None and self.height() > 0
+        self.setVisible(opened)
+        if opened:
+            self.raise_()
+        if self._open != opened:
+            self._open = opened
+            target = float(opened)
+            if not retarget(self._motion, self._progress, target, epsilon=0.005, duration=155):
+                self._step(target)
+
+    def _plugin_height(self, card):
+        # 工作台和纯 Web 页面常常没有 sizeHint，换到输入框上方后也要留出可操作的高度。
+        height = max(card.minimumHeight(), card.sizeHint().height())
+        if height <= 0 and self._plugin_id:
+            height = min(240, max(self._DOCK_MIN_V, self.parentWidget().height() // 3))
+        return min(height, card.maximumHeight())
+
+    def _axis_natural(self):
+        height = super()._axis_natural()
+        card = self._cards.get(self._plugin_id)
+        if card is None or card.isHidden():
+            return height
+        margins = self._layout.contentsMargins()
+        return max(height, self._plugin_height(card) + margins.top() + margins.bottom())
+
+    def _position(self, card):
+        composer = self._composer
+        rect = composer.contentsRect().marginsRemoved(composer.layout().contentsMargins())
+        budget = max(0, composer.y() - 24)
+        if hasattr(card, "set_completion_budget"):
+            card.set_completion_budget(budget)
+        height = min(budget, self._plugin_height(card))
+        self.setMaximumHeight(budget)
+        self.setGeometry(
+            composer.x() + rect.x(), composer.y() - height - round(8 * self._progress), rect.width(), height
+        )
+
+    def eventFilter(self, obj, event):
+        if (
+            event.type() == QEvent.KeyPress
+            and event.key() == Qt.Key_Escape
+            and self._plugin_id
+            and obj is self.parentWidget().input_area
+        ):
+            self._close_plugin()
+            return True
+        if obj is getattr(self, "_composer", None) and event.type() in (QEvent.Move, QEvent.Resize):
+            if self._open or any(not card.isHidden() for card in self._cards.values()):
+                self._do_expand()
+        return super().eventFilter(obj, event)
+
+    def _on_card_shown(self, card_id):
+        if card_id not in ("command", "file_mention"):
+            self._plugin_id = card_id
+            self.parentWidget().input_area.installEventFilter(self)
+        super()._on_card_shown(card_id)
+
+    def _on_card_hidden(self, card_id):
+        if self._plugin_id == card_id:
+            self._plugin_id = None
+            self.parentWidget().input_area.removeEventFilter(self)
+        super()._on_card_hidden(card_id)
+
+    def keyPressEvent(self, event):
+        # 插件编辑器、下拉框优先处理自己的 Esc，未消费时再收起整张卡片。
+        if self._plugin_id and event.key() == Qt.Key_Escape:
+            self._close_plugin()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _close_plugin(self):
+        if self._plugin_id and self._card_manager:
+            self._card_manager.hide_card(self._plugin_id, self._window_id)
+            self.parentWidget().input_area.setFocus()
+
+    def remove_card(self, card_id):
+        if self._plugin_id == card_id:
+            self._on_card_hidden(card_id)
+        super().remove_card(card_id)
 
     def _apply_background_style(self):
         """透明承托：面板表面由卡片自绘（见类 docstring）
@@ -1222,6 +1436,8 @@ class CompletionCardContainer(CardContainer):
     def add_card(self, card_id: str, card_widget: QWidget):
         """添加入容器（不做 bottomCard 圆角修正：补全卡自带完整圆角）"""
         CardContainer.add_card(self, card_id, card_widget)
+        if hasattr(card_widget, "set_completion_budget"):
+            card_widget.set_completion_budget(max(0, self._composer.y() - 24) if self._home_view is not None else None)
 
 
 class BottomCardContainer(CardContainer):

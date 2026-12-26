@@ -363,7 +363,7 @@ class CommandManager:
         """从文本中提取 --key=value 参数的实际值
 
         Args:
-            text: 输入文本（如 "/lsp-install --language=python --list"）
+            text: 参数字符串（如 "--language=python --list"）
             param_name: 参数名（如 "--language="）
 
         Returns:

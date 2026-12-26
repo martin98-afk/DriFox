@@ -28,6 +28,7 @@ from app.core.context.tool_prune import (  # noqa: F401  向后兼容 re-export�
 from app.core.context.budget import resolve_context_budget
 from app.core.conversation.message_content import consolidate_messages
 from app.core.infra.token_estimator import count_messages_tokens
+from app.core.modelmeta.model_capabilities import resolve_max_output_tokens
 
 # 预算分配常量
 SYSTEM_PROMPT_RESERVE_RATIO = 0.15  # 预留 15% 给系统提示（含技能、记忆等）
@@ -89,6 +90,8 @@ class ContextBudgetAllocator:
         session,
         llm_config: Dict,
         current_agent: Optional[str] = None,
+        *,
+        tool_guidance: str = "",
     ) -> List[Dict]:
         """
         构建发送给 LLM 的消息列表。
@@ -150,6 +153,10 @@ class ContextBudgetAllocator:
             session._system_prompt_workdir = workdir
             session._system_prompt_agent = current_agent
 
+        # 保持会话中缓存的基础提示原样，仅在请求投影和预算计算时拼入冻结的规则。
+        if tool_guidance:
+            full_system_content = f"{full_system_content}\n\n{tool_guidance}" if full_system_content else tool_guidance
+
         messages.append(
             {
                 "role": "system",
@@ -202,7 +209,11 @@ class ContextBudgetAllocator:
             history_messages[0].get("timestamp", "") if history_messages else "",
             history_messages[-1].get("timestamp", "") if history_messages else "",
             budget,
-            llm_config.get("model", "") if isinstance(llm_config, dict) else "",
+            # 投影插件可使用完整窗口，导致不同输出预留得到同一个预算值。
+            # 仍需区分协议实际使用的模型、输出上限及传给投影的系统指令。
+            (llm_config or {}).get("模型名称") or (llm_config or {}).get("model", ""),
+            resolve_max_output_tokens(llm_config),
+            full_system_content,
             tool_result_max_len,
         )
         cached_prep = getattr(session, "_send_prep_cache", None)

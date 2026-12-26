@@ -36,6 +36,7 @@ from typing import Callable, Optional
 
 from PyQt5.QtCore import (
     QEasingCurve,
+    QEvent,
     QObject,
     QPropertyAnimation,
     QSignalBlocker,
@@ -44,6 +45,7 @@ from PyQt5.QtCore import (
     pyqtProperty,
     pyqtSignal,
 )
+from PyQt5.QtWidgets import QWidget
 
 from app.utils.design_tokens import Animations
 
@@ -346,8 +348,8 @@ class LoopTimer(QObject):
     子代理旋转图标…），窗口最小化、控件隐藏、或系统开启「减少动态效果」时
     仍在跑 → 白烧 CPU，流式输出期间还会跟渲染抢主线程。
 
-    ``LoopTimer`` 在**每一拍**检查门控，不通过就直接跳过回调（定时器本身的
-    开销可忽略）。默认门控 = 宿主可见 + 系统未开启减少动效。
+    隐藏时停掉底层定时器，显示时只恢复仍请求播放的动画。运行期间逐拍检查
+    减少动效和自定义门控，允许偏好或任务状态随时变化。
 
     用法::
 
@@ -370,6 +372,17 @@ class LoopTimer(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(max(1, int(interval_ms)))
         self._timer.timeout.connect(self._handle_timeout)
+        self._requested = False
+        if isinstance(parent, QWidget):
+            parent.installEventFilter(self)
+
+    def eventFilter(self, a0, a1):
+        if a0 is self._host and self._requested and a1 is not None:
+            if a1.type() == QEvent.Type.Hide:
+                self._timer.stop()
+            elif a1.type() == QEvent.Type.Show and not self.running:
+                self._timer.start()
+        return False
 
     @property
     def timer(self) -> QTimer:
@@ -405,9 +418,12 @@ class LoopTimer(QObject):
     def start(self, interval_ms: Optional[int] = None) -> None:
         if interval_ms is not None:
             self._timer.setInterval(max(1, int(interval_ms)))
-        self._timer.start()
+        self._requested = True
+        if not isinstance(self._host, QWidget) or self._host.isVisible():
+            self._timer.start()
 
     def stop(self) -> None:
+        self._requested = False
         self._timer.stop()
 
     def _handle_timeout(self) -> None:

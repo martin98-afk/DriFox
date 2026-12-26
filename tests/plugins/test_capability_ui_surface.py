@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """UI 面：ctx["capabilities"] 注入 / window.* / 未声明时全量 / 声明后按清单裁 / 卸载释放。"""
+
 from types import SimpleNamespace
 
 import pytest
@@ -107,11 +108,20 @@ def test_ui_context_injects_capabilities():
     assert '"capabilities"' in src
 
 
-def test_unload_releases_capability_subs():
-    """unload_plugin 必须调用 release_plugin（源码级守卫）。"""
-    import inspect
-
+def test_unload_releases_capability_subs(monkeypatch):
+    """从真实 UI 卸载入口检查物理断连和旧池失效。"""
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-    src = inspect.getsource(UIPluginRegistry.unload_plugin)
-    assert "release_plugin" in src
+    registry = UIPluginRegistry()
+    registry.register_input_button("demo", "probe")
+    tm = _Tm()
+    pool, _ = _build(monkeypatch, {"window.events"}, tm)
+    got = []
+    pool["window.events"](got.append)
+    tm.activeTabChanged.emit(1)
+    assert got == [1] and tm.activeTabChanged.slots
+    assert registry.unload_plugin("demo")
+    assert not tm.activeTabChanged.slots
+    assert pool.status("window.events") == "disposed"
+    tm.activeTabChanged.emit(2)
+    assert got == [1]

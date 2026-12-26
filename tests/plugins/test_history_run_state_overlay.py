@@ -109,17 +109,74 @@ def test_overlay_paint_draws_pre_rendered_dot(overlay_mod, qapp, monkeypatch):
         overlay.hide()
         overlay.deleteLater()
 
+def test_overlay_clips_paint_to_scroll_viewport(overlay_mod, qapp, monkeypatch):
+    """圆点部分滚出滚动容器时，覆盖层只画裁剪框内部分，不压到页脚。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
+    overlay = overlay_mod.RunStateOverlay()
+    overlay.resize(80, 80)
+    overlay.show()
+    try:
+        overlay.set_items(
+            [{"kind": "waiting", "x": 20, "y": 50, "w": 14, "h": 14}],
+            {"x": 0, "y": 0, "w": 80, "h": 56},
+        )
+        image = QImage(80, 80, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        overlay.render(image)
+        assert image.pixelColor(27, 53).alpha() > 0
+        assert image.pixelColor(27, 60).alpha() == 0
+        # 放开裁剪后同一点有像素：确认是裁剪生效而非圆点未画
+        overlay.set_items(
+            [{"kind": "waiting", "x": 20, "y": 50, "w": 14, "h": 14}],
+            {"x": 0, "y": 0, "w": 80, "h": 80},
+        )
+        overlay.render(image)
+        assert image.pixelColor(27, 60).alpha() > 0
+    finally:
+        overlay.hide()
+        overlay.deleteLater()
+
+def test_resize_anchors_only_right_column_and_keeps_clip_in_sync(overlay_mod, qtbot):
+    overlay = overlay_mod.RunStateOverlay()
+    qtbot.addWidget(overlay)
+    overlay.resize(320, 100)
+    overlay.show()
+    items = [
+        {"kind": "running", "right": 18.5, "y": 5, "w": 14, "h": 14},
+        {"kind": "waiting", "x": 42, "y": 32, "w": 14, "h": 14},
+    ]
+    clip = {"x": 6, "y": 0, "right": 2, "h": 64}
+    overlay.set_items(items, clip)
+    for width in (410, 208, 344):
+        overlay.resize(width, 100)
+        assert overlay._items[0][1].right() == width - 18.5
+        assert overlay._items[1][1].left() == 42
+        assert overlay._clip.right() == width - 2
+        # 延迟到达的同一批坐标不能撤销本地跟随。
+        overlay.set_items(items, clip)
+        assert overlay._items[0][1].right() == width - 18.5
+    overlay.clear()
+    overlay.resize(400, 100)
+    assert not overlay._items and overlay._clip is None
+
+
 def test_rpc_run_state_rects_forwards_to_overlay(web_mod):
     seen = []
+    clip = {"x": 0, "y": 40, "w": 200, "h": 300}
     page = SimpleNamespace(
-        _run_state_overlay=SimpleNamespace(set_items=seen.append),
+        _run_state_overlay=SimpleNamespace(
+            set_items=lambda items, clip=None: seen.append((items, clip))
+        ),
         _result=lambda ok: {"ok": bool(ok)},
     )
-    result = web_mod.HistoryPage.rpc_run_state_rects(
-        page, [{"kind": "waiting", "x": 1, "y": 2, "w": 14, "h": 14}]
-    )
+    items = [{"kind": "waiting", "x": 1, "y": 2, "w": 14, "h": 14}]
+    result = web_mod.HistoryPage.rpc_run_state_rects(page, items, clip)
     assert result == {"ok": True}
-    assert seen and seen[0][0]["kind"] == "waiting"
+    assert seen and seen[0][0][0]["kind"] == "waiting"
+    assert seen[0][1] == clip
 
 def test_css_js_wire_overlay_and_drop_web_animations():
     """Web 侧不再跑无限动画；等待回答固定橙色；JS 上报 run_state_rects。"""
@@ -137,3 +194,45 @@ def test_css_js_wire_overlay_and_drop_web_animations():
     assert "run-state-scrolling" in js
     assert "pointerover" in js
     assert "__drifoxResyncRunState" in js
+
+    # 上报圆点时带滚动容器裁剪框，覆盖层不越过 host 画到页头/页脚
+    assert "host.getBoundingClientRect()" in js
+    assert "clip:" in js
+
+
+def test_recent_section_default_limit_and_expand_more():
+    """「最近」默认显示 10 条，超出部分由「展开更多」逐页追加（可收起）。"""
+    ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    assert "const RECENT_LIMIT = 10;" in js
+    assert "const RECENT_STEP = 10;" in js
+    assert "let recentLimit = RECENT_LIMIT;" in js
+    assert "const limit = Math.max(RECENT_LIMIT, recentLimit);" in js
+    assert "if (total > RECENT_LIMIT) {" in js
+    assert "count: visible.length, step: RECENT_STEP});" in js
+    assert "recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);" in js
+
+
+def test_row_motion_only_on_fold_toggle():
+    """高度展开/收起动画只给用户折叠/展开动作：expanding 行从 0 高展开、data-folding 行收到 0
+    （限非虚拟列表）；新增行（新会话等）不做透明度淡入（Servo 下 CSS 动画停在起始帧会让
+    新行标题持续发灰），只做高度展开。
+    高度过渡期间回退 Web 静态点，结束后重报坐标。"""
+    ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
+    css = (ui_dir / "view.css").read_text(encoding="utf-8")
+    assert "tree-row-reveal" not in css
+    assert "list-item.entering" not in css
+    assert "#root .tree-body:not(.list-virtual) .list-item.expanding" in css
+    assert "animation: tree-row-expand" in css
+    assert ".list-item[data-folding]" in css and "height: var(--fold-height)" in css
+    assert "html.run-state-overlay .tree-body.run-state-animating .run-state.running" in css
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    assert "ROW_ANIM_MS" in js
+    assert "beginRunStateAnimate" in js
+    assert "run-state-animating" in js
+    assert "run-state-scrolling" in js
+    assert "entering" not in js
+    assert "expanding: true" in js
+    assert "folds.size || shown.some(item => item.expanding)" in js
+    assert "folds.get(key)?.value" in js and "requestAnimationFrame(stepFolds)" in js
+    assert "item.expanding ? ' expanding' : ''" in js

@@ -160,6 +160,19 @@ class WebViewPool:
     def _bucket(self, kind: str, light: bool) -> List:
         return self._idle.setdefault((kind, bool(light)), [])
 
+    @staticmethod
+    def _matches_owner(viewer, chat_owner):
+        if not getattr(viewer, "_view_id", 0):
+            return chat_owner is None
+        process = getattr(chat_owner, "_chat_servo_process", None)
+        return process is not None and getattr(viewer, "_process", None) is process
+
+    def can_reuse_chat(self, chat_owner):
+        return any(
+            self._matches_owner(viewer, chat_owner) and self._is_usable(viewer)
+            for viewer in self._bucket("chat", False)
+        )
+
     # ── 借出 / 归还 ─────────────────────────────────────────────────
 
     def acquire(self, light: bool = False, *, chat_owner=None, kind: str = "chat"):
@@ -169,12 +182,8 @@ class WebViewPool:
         self._ensure_stats_timer()
         self._stats["acquire"] += 1
         bucket = self._bucket(kind, light)
-        process = getattr(chat_owner, "_chat_servo_process", None)
         for viewer in list(bucket):
-            shared = getattr(viewer, "_view_id", 0)
-            if shared and getattr(viewer, "_process", None) is not process:
-                continue
-            if not shared and chat_owner is not None:
+            if not self._matches_owner(viewer, chat_owner):
                 continue
             bucket.remove(viewer)
             if not self._is_usable(viewer):
@@ -186,6 +195,7 @@ class WebViewPool:
             # perf(memory): 取用即复位回收抑制标志（兜底）——正常时序中置位后
             # kill 成功的实例走上方 evict 分支销毁、kill 失败的已回滚，此处覆盖
             # 未来新增置位路径遗漏回滚的情况，保证复用行为与未回收实例一致
+            viewer.__dict__.pop("_transfer_in_pool", None)
             viewer._heal_suppressed = False
             # [R2 #13] 新卡接管时通道开关重评（同 reset_for_reuse 归还路径，此处
             # 兜底覆盖池外遗留置 False 的情况）。惰性 import：本模块被启动链
@@ -231,6 +241,23 @@ class WebViewPool:
             viewer._pool_idle_since = time.time()
             # 复位为"干净实例"：清空文档与卡片相关状态，避免复用时残留旧内容
             viewer.reset_for_reuse()
+            # 入池后旧帧已无用途。立即释放共享映射，避免迟到的帧重新填满图像缓存。
+            # 复用时 CodeWebViewer.showEvent 会恢复视口并重新接收帧。
+            if kind == "chat" and hasattr(viewer, "setFramesPaused"):
+                if viewer.__dict__.get("_history_transfer"):
+                    # 仅同一事件内有明确接收方的交接可保留映射。未取走时按正常路径冻结。
+                    ticket = viewer._transfer_in_pool = object()
+
+                    def expire():
+                        if viewer.__dict__.get("_transfer_in_pool") is not ticket:
+                            return
+                        del viewer._transfer_in_pool
+                        if self._is_alive(viewer):
+                            viewer.setFramesPaused(True)
+
+                    QTimer.singleShot(0, expire)
+                else:
+                    viewer.setFramesPaused(True)
         except RuntimeError:
             self._note_failure()
             self._stats["rejected"] += 1

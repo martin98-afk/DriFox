@@ -111,6 +111,42 @@ def test_barrier_task_excluded_from_critical_gate(qapp):
     assert set(ran) == {"crit", "late_barrier", "idle_barrier"}, f"任务未全执行：{ran}"
 
 
+def test_register_after_drain_runs_first_show_tasks_once(qtbot):
+    """启动动画结束才触发首窗 showEvent，此时预热任务可能已全部完成。"""
+    q = DeferredTaskQueue()
+    ran = []
+    q.register("warmup", lambda: ran.append("warmup"))
+    q.start()
+    qtbot.waitUntil(lambda: q._finished, timeout=1000)
+    started_at = q._start_monotonic
+
+    q.register("warmup", lambda: ran.append("duplicate"))
+    q.register("load_model_configs", lambda: ran.append("models"))
+    q.add_order_constraint("warmup", "load_model_configs")
+    q.register("create_new_session", lambda: ran.append("session"), priority="critical")
+    q.start()
+    assert ran == ["warmup"]
+    qtbot.waitUntil(lambda: q._finished and len(ran) >= 3, timeout=1000)
+    assert ran == ["warmup", "session", "models"]
+    assert q._start_monotonic == started_at
+
+
+def test_register_async_after_drain_respects_pause_and_stop(qtbot):
+    q = DeferredTaskQueue()
+    ran = []
+    q.start()
+    qtbot.waitUntil(lambda: q._finished, timeout=1000)
+    q.pause()
+    q.register_async("bg", lambda: ran.append("bg"))
+    assert not q._pump_scheduled
+    q.resume()
+    qtbot.waitUntil(lambda: q._finished and q._tasks["bg"].ran, timeout=1000)
+    q.stop()
+    q.register("ignored", lambda: ran.append("ignored"))
+    assert "ignored" not in q._tasks
+    assert ran == ["bg"]
+
+
 def test_stop_discards_pending_critical(qapp):
     """stop 后未执行任务全部丢弃（critical 不再执行）"""
     q = DeferredTaskQueue()

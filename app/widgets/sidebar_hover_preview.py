@@ -101,16 +101,21 @@ class HoverPreviewOverlay(QWidget):
         if self.isVisible():
             self._place_at_width(self._current_w)
 
-    def set_content(self, widget: QWidget) -> None:
+    def set_content(self, widget: QWidget, *, target_width: int | None = None) -> None:
         """把侧栏外层 frame 挂入浮层（reveal 手动定位，见 _layout_content）。"""
         if self._content is widget:
             return
         self.clear_content()
         widget.setParent(self)
         widget.setMouseTracking(True)
-        widget.show()
         self._content = widget
-        self._layout_content(self.height())
+        if target_width is None:
+            self._layout_content(self.height())
+        else:
+            # 显示前先给出最终尺寸，避免首次挂载从 1px 重排。
+            self._target_w = target_width
+            self._place_at_width(self._current_w)
+        widget.show()
 
     def clear_content(self) -> None:
         """从浮层摘出内容 widget。
@@ -146,7 +151,7 @@ class HoverPreviewOverlay(QWidget):
         return anim
 
     def slide_in(self, target_w: int, on_done=None) -> None:
-        """滑入到 target_w（ENTER_MS + EASE_OUT），**从当前宽度续接**
+        """滑入到 target_w（ENTER_MS + EASE_ENTER），**从当前宽度续接**
 
         ★ 不能先 ``_place_at_width(0)`` 再启动动画：上一次滑出未跑完时（宽度
         还剩一截）会先跳到 0 再滑入 —— 肉眼可见的回抽。起点统一取实测的
@@ -161,7 +166,7 @@ class HoverPreviewOverlay(QWidget):
             float(self._current_w),
             float(self._target_w),
             duration=Animations.ENTER_MS,
-            curve=Animations.EASE_OUT,
+            curve=Animations.EASE_ENTER,
             on_finished=on_done,
         ):
             self._place_at_width(self._target_w)
@@ -169,7 +174,7 @@ class HoverPreviewOverlay(QWidget):
                 on_done()
 
     def slide_out(self, on_done=None) -> None:
-        """滑回贴边外缘（EXIT_MS + EASE_IN），结束调 on_done（交宿主 reparent 回挂）
+        """滑回贴边外缘（EXIT_MS + EASE_EXIT），结束调 on_done（交宿主 reparent 回挂）
 
         退出比进入短一档是刻意的：收起阶段用户注意力已经移开，拖长了显得黏。
         """
@@ -178,7 +183,7 @@ class HoverPreviewOverlay(QWidget):
             float(self._current_w),
             0.0,
             duration=Animations.EXIT_MS,
-            curve=Animations.EASE_IN,
+            curve=Animations.EASE_EXIT,
             on_finished=on_done,
         ):
             self._place_at_width(0)

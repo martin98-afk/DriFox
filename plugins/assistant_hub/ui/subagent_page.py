@@ -37,9 +37,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
+from app.plugins.sdk import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
 
-from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
+from app.plugins.contracts.subagent import MODEL_TIERS
 from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css
 
@@ -73,18 +73,18 @@ def _store():
 
 
 def _model_profile_choices() -> List[tuple[str, str]]:
-    """从 system-subagent 的能力池读取模型档案，助手中心不直接读配置文件。"""
-    try:
-        from app.plugins.capabilities.resolve import caps_for
+    """服务不可用时保留内置档位，已保存的自定义 ID 由编辑器单独保留。"""
+    from app.plugins.sdk import caps_for
 
-        read = caps_for("plugin.config.read", plugin="system-subagent", surface="ui")
-        if not callable(read):
-            return [("", "使用默认设置")]
-        legacy = {tier: read(f"model_{tier}", "") for tier in MODEL_TIERS}
-        profiles = normalize_model_profiles(read("model_profiles", ""), legacy)
-        return [("", "使用默认设置"), *[(p["id"], p["label"]) for p in profiles]]
-    except Exception:
-        return [("", "使用默认设置")]
+    choices = caps_for("service.system-subagent:profile_choices", surface="ui")
+    if callable(choices):
+        try:
+            return [("", "使用默认设置"), *[(key, label) for key, label in choices()]]
+        except Exception as exc:
+            logger.debug(f"[subagent_page] 模型档案选项不可用: {exc}")
+    return [("", "使用默认设置"), *MODEL_TIERS.items()]
+
+
 def _persona_choices() -> List[str]:
     """可用人格 id（内置 + 用户自建）。
 
@@ -144,7 +144,6 @@ class _Row(QFrame):
 
     editRequested = pyqtSignal(str)
     deleteRequested = pyqtSignal(str)
-    runRequested = pyqtSignal(str)
 
     def __init__(self, store, core, sa, parent=None):
         super().__init__(parent)
@@ -481,6 +480,7 @@ class _Editor(MaskDialogBase):
             steps = self.ed_steps.text().strip()
             if steps and (not steps.isdecimal() or int(steps) < 1):
                 raise ValueError("最大轮数须为正整数")
+            profile = self.cb_tier.currentData() or ""
             fields = dict(
                 name=name,
                 description=desc,
@@ -489,7 +489,8 @@ class _Editor(MaskDialogBase):
                 permission=permission,
                 steps=int(steps) if steps else None,
                 executor=executor,
-                model_profile=self.cb_tier.currentData() or "",
+                model_profile="" if profile in MODEL_TIERS else profile,
+                model_tier=profile if profile in MODEL_TIERS else "",
                 avatar=(self._avatar_bytes, self._avatar_ext) if self._avatar_bytes is not None else None,
             )
             if self._existing is None:
@@ -532,14 +533,15 @@ class SubAgentPage(QWidget):
 
         head = QHBoxLayout()
         self.hint = QLabel(
-            "子代理可以被反复派发、续聊、关闭；这里建好的会出现在模型的可用清单里。"
+            "可重复派发任务、继续对话或关闭子代理。"
         )
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
             f"{get_font_family_css()} {font_size_css(12)};"
         )
-        head.addWidget(self.hint, 1)
+        head.addWidget(self.hint)
+        head.addStretch(1)
 
         self.btn_new = QPushButton("+ 新建")
         self.btn_new.setFixedHeight(30)
@@ -560,7 +562,7 @@ class SubAgentPage(QWidget):
         self.list_box.setSpacing(8)
         v.addLayout(self.list_box)
 
-        self.empty = QLabel("还没有子代理。点「+ 新建」建一个，或让主代理在对话里用 subagent_create 建。")
+        self.empty = QLabel()
         self.empty.setWordWrap(True)
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setStyleSheet(
@@ -581,6 +583,7 @@ class SubAgentPage(QWidget):
             item = self.list_box.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
 
         store, core = _store()
@@ -590,6 +593,9 @@ class SubAgentPage(QWidget):
             return
 
         items = store.list()
+        self.hint.setVisible(bool(items))
+        if not items:
+            self.empty.setText("点击右上角「新建」，或在对话中让助手创建子代理。")
         self.empty.setVisible(not items)
         for sa in items:
             row = _Row(store, core, sa, self)

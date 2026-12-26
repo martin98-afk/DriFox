@@ -27,12 +27,16 @@ class CodexBudgetResolver:
             self.id,
             config.get_int("codex_effective_percent", 95),
             config.get_int("codex_auto_compact_limit", 0),
+            config.get_int("codex_tool_history_tokens", 0),
             config.get("codex_compact_unit", "auto"),
             config.get_int("codex_compact_reserve_percent", 25),
             config.get_int("codex_recent_tokens", 24000),
             config.get_int("codex_user_tokens", 20000),
             config.get_int("codex_summary_tokens", 2048),
             config.get_int("codex_summary_parts", 3),
+            config.get("codex_summary_model", ""),
+            config.get("codex_summary_backup_model", ""),
+            str(config.get("codex_model_summary", False)).lower() in ("1", "true", "yes", "on"),
         )
 
     def resolve(self, llm_config: dict[str, Any], system_content: str = "") -> BudgetResult:

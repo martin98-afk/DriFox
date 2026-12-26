@@ -104,7 +104,7 @@ class _Tree:
         self.proxy = None  # 无代理（直接挂 source model）
         self.view = QTreeView()
         self.view.setModel(self.model)
-        # ★ 复刻真实接线：qfluentwidgets.SmoothScrollDelegate 会把树切成逐像素
+        # ★ 复刻真实接线：app.ui.install_fast_wheel 会把树切成逐像素
         #   滚动。默认的 ScrollPerItem 下滚动条单位是「行」，max 是行数而不是
         #   像素，逐像素测试全部失真。
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -499,7 +499,7 @@ class TestWheelForwarding:
             False,
         )
         tree.overlay.wheelEvent(ev)
-        assert received, "滚轮事件必须投递到 viewport（SmoothScrollDelegate 装在那里）"
+        assert received, "滚轮事件必须投递到 viewport（install_fast_wheel 装在那里）"
 
     def test_wheel_not_swallowed_when_no_viewport(self, tree):
         """viewport 缺失时不能崩，且事件要放行"""

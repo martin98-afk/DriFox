@@ -44,7 +44,7 @@ def _make_host(initial_sid: str = "sid-a"):
     host._restore_input_draft_for_session = MethodType(
         OpenAIChatToolWindow._restore_input_draft_for_session, host
     )
-    host.input_area.textChanged.connect(host._on_input_draft_text_changed)
+    host.input_area.draftTextChanged.connect(host._on_input_draft_text_changed)
     return host
 
 class _FakeSessionManager:
@@ -185,20 +185,20 @@ def test_draft_wiring_in_session_switch_paths():
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "connect"
             and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "textChanged"
+            and node.func.value.attr == "draftTextChanged"
             and node.args
             and isinstance(node.args[0], ast.Attribute)
             and node.args[0].attr == "_on_input_draft_text_changed"
         ):
             connected = True
             break
-    assert connected, "setup_ui 必须把 input_area.textChanged 接到 _on_input_draft_text_changed"
+    assert connected, "setup_ui 必须把 input_area.draftTextChanged 接到 _on_input_draft_text_changed"
 
+    assert _calls_attr(_get_method(cls, "_on_team_archive_requested"), "_reset_after_chat_removal")
     for name in (
         "_display_current_session",
         "_create_new_session",
         "_reset_after_chat_removal",
-        "_on_team_archive_requested",
     ):
         method = _get_method(cls, name)
         assert _calls_attr(method, "_restore_input_draft_for_session"), (

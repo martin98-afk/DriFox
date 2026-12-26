@@ -1,6 +1,8 @@
 ---
 name: brainstorming
 description: "You MUST use this before any creative work - creating features, building components, adding functionality, or modifying behavior. Explores user intent, requirements and design before implementation."
+metadata:
+  short-description: "通过讨论澄清需求和设计取舍。"
 ---
 # Brainstorming Ideas Into Designs
 Help turn ideas into fully formed designs and specs through natural collaborative dialogue.

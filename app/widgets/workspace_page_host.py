@@ -231,6 +231,11 @@ class WorkspacePageHost:
             widget = info.widget_class(parent=self._tab_window._content_area, context=context)
             self._tab_window._content_area.addWidget(widget)
             self._loaded[page_id] = (info, widget, context)
+            UIPluginRegistry.get_instance().bind_plugin_handle(widget, "workspace", page_id, title=info.title)
+        else:
+            widget = self._loaded[page_id][1]
+            if UIPluginRegistry.get_instance().take_docked_widget(widget):
+                self._tab_window._content_area.addWidget(widget)
         if team_only:
             self.sync_return_action()
         self._tab_window._content_area.setCurrentWidget(self._loaded[page_id][1])
@@ -244,6 +249,26 @@ class WorkspacePageHost:
             ensure_theme_fresh(self._loaded[page_id][1])
         except RuntimeError:
             pass
+
+    def destroy_page(self, page_id: str) -> bool:
+        """销毁已加载的页面实例（下次打开重建）；未加载时返回 False。"""
+        destroyed = False
+        for key in [k for k in self._parked if k[0] == page_id]:
+            self._discard_widget(self._parked.pop(key)[1])
+            destroyed = True
+        pair = self._loaded.get(page_id)
+        if pair is not None:
+            widget = pair[1]
+            self._team_views = {k: v for k, v in self._team_views.items() if v[0] != page_id}
+            if self._tab_window is not None:
+                try:
+                    if self._tab_window._content_area.currentWidget() is widget:
+                        self._tab_window._show_conversation_view()
+                except Exception:
+                    pass
+            self._destroy_page(page_id)
+            destroyed = True
+        return destroyed
 
     def refresh_theme(self) -> None:
         """保留页面创建时的会话上下文，仅更新外观字段和已加载的控件。"""
@@ -305,6 +330,9 @@ class WorkspacePageHost:
 
     def _discard_widget(self, widget):
         try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            UIPluginRegistry.get_instance().take_docked_widget(widget)
             self._tab_window._content_area.removeWidget(widget)
             widget.deleteLater()
         except Exception:

@@ -4,7 +4,7 @@
 现有 worker 行为 → DefaultLoopPolicy 语义对照：
 - tool_calls_found → 续循环执行工具（chat_worker.run while 自然继续）
 - stop_hook_injected → 续命一轮（_stop_hook_active 单次放行机制）
-- repetitive_loop_detected → 静默清理后继续（_detect_repetitive_tool_loop 路径）
+- repetitive_loop_detected → 默认策略结合本轮工具结果是否变化判定
 - 全否 → 自然完成退出
 max_rounds 返回 None 表示不限（与现状一致），插件可返回小值实现极简模式。
 max_rounds 计的是 while 迭代次数（含流式 pending/续命 continue），N 实际允许 N 次 API 调用。
@@ -41,6 +41,7 @@ class LoopState:
     tool_calls_found: bool = False
     stop_hook_injected: bool = False
     repetitive_loop_detected: bool = False
+    unchanged_tool_rounds: int = 0  # 本次运行内相同调用和结果的连续轮数
 
 
 @runtime_checkable

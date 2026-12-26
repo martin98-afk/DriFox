@@ -21,8 +21,8 @@ PR3 扩展（多区域主题插件基础设施）：
 
 import os
 
-from PyQt5.QtCore import QEvent
-from PyQt5.QtWidgets import QApplication, QVBoxLayout
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtWidgets import QApplication, QScrollBar, QVBoxLayout
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.scroll_tuning import install_fast_wheel
@@ -132,13 +132,44 @@ def overlay_session_bar(host) -> None:
         session_bar.mount_on(host.chat_scroll_area, host.chat_layout)
 
 
+class _ChatScrollBar(QScrollBar):
+    """单屏时留下透明的滚动条位置，避免首个溢出帧压窄正文和重画图表。"""
+
+    def paintEvent(self, event):
+        if self.maximum() > self.minimum():
+            super().paintEvent(event)
+
+
+def install_chat_scrolling(area):
+    # 必须在连接滚动信号前完成。原生条保留握点拖动、按页滚动与主题适配。
+    area.setVerticalScrollBar(_ChatScrollBar(Qt.Vertical, area))
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    install_fast_wheel(area, native_scrollbar=True, smooth_ms=0)
+
+
 class ChatMessageLayout(QVBoxLayout):
     """消息增长时先同步滚动区高度，避免在旧容器尺寸里把屏内卡片临时压矮。"""
 
     def __init__(self, container, area):
         self._area = area
         self._resizing_area = False
+        self._members = None
+        # 聊天正文始终位于独立标题行下方。挂入滚动区之前就标出边界。
+        container._exclude_title_drag = True
         super().__init__(container)
+
+    def invalidate(self):
+        # remove/insert 等量替换、销毁子控件也会触发失效，不能只比较 count。
+        self._members = None
+        super().invalidate()
+
+    def message_widgets(self):
+        """仅复用布局成员，滚动每一拍仍读控件的最新几何。"""
+        if self._members is None:
+            self._members = tuple(
+                widget for i in range(self.count()) if (widget := self.itemAt(i).widget()) is not None
+            )
+        return self._members
 
     def setGeometry(self, rect):
         if not self._resizing_area and rect.height() < self.minimumSize().height():
@@ -162,7 +193,7 @@ class ChatAreaModule(UIModule):
         from PyQt5.QtCore import Qt, QTimer
         from PyQt5.QtGui import QKeySequence
         from PyQt5.QtWidgets import QShortcut, QSizePolicy, QWidget
-        from qfluentwidgets import SingleDirectionScrollArea
+        from app.ui import SingleDirectionScrollArea
 
         # CHAT_SCROLL_STYLE 单一数据源在 ui_helpers（2026-09-29 断反向 import）
         from app.widgets.ui_helpers import CHAT_SCROLL_STYLE
@@ -181,7 +212,7 @@ class ChatAreaModule(UIModule):
         host.chat_scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         host.chat_scroll_area.setStyleSheet(CHAT_SCROLL_STYLE)
         host.chat_scroll_area.setWidgetResizable(True)
-        # 右保留 6 = qfluent 浮层滚动条等宽（原 10 使文字区右缘比左缘宽 8px，
+        # 右保留 6 = 滚动条等宽（原 10 使文字区右缘比左缘宽 8px，
         # 用户反馈「右侧多一点」后收敛）
         # 顶部不留 viewport 空白：标题条已经是独立的实心一行，再留 2px
         # 会透出窗口底色，在标题条下方形成一条白线。消息距标题条的 8px
@@ -208,7 +239,7 @@ class ChatAreaModule(UIModule):
         host.chat_scroll_area.setWidget(host.chat_container)
         # 聊天区同样关掉平滑动画：流式期每帧逐帧滚动会把整视口重绘叠加到
         # 渲染负载上；接管器保留连续滚轮加速，一次 setValue 到位。
-        install_fast_wheel(host.chat_scroll_area, native_scrollbar=True, smooth_ms=0)
+        install_chat_scrolling(host.chat_scroll_area)
         # [PERF #I2] 纯色主题刷等价实底启用滚动 blit（壁纸主题保持透明，见函数 docstring）
         apply_chat_surface_opaque(host)
 
@@ -263,6 +294,13 @@ class ChatAreaModule(UIModule):
         host._decoration_layer.refresh_theme = host._apply_decorations
         theme_manager.register_refresh_target(host._decoration_layer)
 
+        # 轻量插件宿主可以单独使用对话布局，主窗才提供自动贴底行为。
+        wire_range = getattr(host, "_wire_scroll_range_changed", None)
+        if callable(wire_range):
+            wire_range()
+
+        # rangeChanged 的槽按连接顺序执行。先完成贴底/阅读锚点补偿，
+        # 再判断浮钮是否需要出现，避免同一拍用新上界和旧位置先显示再隐藏。
         # ── 「回到底部」浮动胶囊 ──
         # 必须在 _decoration_layer.raise_() 之后创建，否则会被装饰层盖住。
         # 滚动守卫变强后用户上滚不会被拽回，靠它补上「新内容到了」的感知与一键归位。
@@ -274,14 +312,7 @@ class ChatAreaModule(UIModule):
             host._scroll_to_bottom_button = ScrollToBottomButton(
                 host, anchor=host.chat_scroll_area, on_click=on_click
             )
-            bar = host.chat_scroll_area.verticalScrollBar()
-            bar.valueChanged.connect(lambda *_: update_button())
-            bar.rangeChanged.connect(lambda *_: update_button())
-
-        # 轻量插件宿主可以单独使用对话布局，主窗才提供自动贴底行为。
-        wire_range = getattr(host, "_wire_scroll_range_changed", None)
-        if callable(wire_range):
-            wire_range()
+            host._scroll_to_bottom_button.watch_scrollbar(update_button)
 
         # 视口尺寸/滚动变化 → 重算装饰件
         # 装饰件现在按滚动区 viewport 定位（不随内容高度跳动），但视口本身的

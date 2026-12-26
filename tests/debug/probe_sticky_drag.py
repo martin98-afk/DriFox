@@ -51,7 +51,7 @@ sticky_mod = _load("file_tree_sticky_ui.sticky_scroll", _PLUGIN_UI / "sticky_scr
 StickyScrollOverlay = sticky_mod.StickyScrollOverlay
 FileTreeModel = tree_widget_mod.FileTreeModel
 
-from qfluentwidgets import SmoothScrollDelegate  # noqa: E402
+from app.ui import install_fast_wheel  # noqa: E402
 
 
 def _node(name, path, is_dir):
@@ -75,7 +75,7 @@ class Tree:
             base = d
         self.view = QTreeView()
         self.view.setModel(self.model)
-        self.delegate = SmoothScrollDelegate(self.view)
+        install_fast_wheel(self.view)
         self.host = QWidget()
         lay = QVBoxLayout(self.host)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -105,7 +105,7 @@ class Tree:
 
 def run_drag(t, start, end, label):
     bar = t.view.verticalScrollBar()
-    sb = t.delegate.vScrollBar  # qfluentwidgets 自绘条（真实交互对象）
+    sb = bar
     bar.setValue(start)
     pump(40)
     heights = []

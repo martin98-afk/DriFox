@@ -1,0 +1,436 @@
+"""左右两区共用一个控制器，所有持久化和 Qt 操作都在主线程执行。"""
+
+import time
+from copy import deepcopy
+from queue import Empty
+from threading import Thread
+
+from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from PyQt5.QtWidgets import QApplication
+
+from . import model
+from . import skills as host_skills
+from .api import Api
+from .memory import memory_for, suggestion
+from .presets import fixed_steps
+from .store import Store, close_pending, line, lines, next_due, now, uid
+from .turn import Turn
+
+
+class Controller(QObject):
+    changed = pyqtSignal()
+    progress = pyqtSignal(str, object)
+    aside_progress = pyqtSignal(dict)
+    error = pyqtSignal(str)
+    action = pyqtSignal(dict)
+    compact_changed = pyqtSignal(bool)
+    compact = False
+
+    def __init__(self, base=None):
+        super().__init__()
+        from app.plugins.sdk import get_app_data_dir
+
+        self.active = {}
+        self.sides = {}
+        self.reviews = {}
+        self.pending = {}
+        self.tool_previews = {}
+        self.reading = False
+        self.fault = ""
+        self.closed = False
+        self.pump = QTimer(self)
+        self.pump.timeout.connect(self.drain)
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self.due)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown)
+        try:
+            self.store = Store(base or get_app_data_dir() / "plugin_data")
+        except Exception as exc:
+            self.fault = f"Bot 数据读取失败，原文件已保留。\n{exc}"
+            return
+        self.data = self.store.data
+        self.current = next(
+            (t for t in self.store.targets if t["id"] == self.data.get("selected")), self.data["bots"][0]
+        )
+        self.api = Api(self)
+        self.clock.start(5000)
+
+    def save(self):
+        if self.fault or self.closed:
+            return False
+        try:
+            self.store.save()
+            return True
+        except (OSError, ValueError, TypeError) as exc:
+            self.fault = f"保存失败，已暂停发送。{exc}"
+            self.error.emit(self.fault)
+            return False
+
+    def refresh(self):
+        self.save()
+        self.changed.emit()
+
+    def select(self, target):
+        self.current = target
+        self.data["selected"] = target["id"]
+        self.mark_read(target)
+        self.refresh()
+
+    def mark_read(self, target):
+        target["unread"] = False
+        for job in self.data["jobs"]:
+            if job.get("targetId") == target["id"] and job.get("unread"):
+                job["unread"] = False
+
+    def members(self, target):
+        if "members" in target:
+            return [self.store.get(key) for key in target["members"]]
+        group = [target]
+        if target.get("role") == "Administrator" and target.get("agentMode") == "planner":
+            group.extend(b for b in self.data["bots"] if b != target and not b.get("private"))
+        return group
+
+    def start(self, target, text, files=None, refs=None, aside=False, task=None, client_message_id="", recovery=None):
+        key = target["id"]
+        busy = key in (self.sides if aside else self.active)
+        if self.closed or self.fault or busy or not (text.strip() or files):
+            if self.fault:
+                self.error.emit(self.fault)
+            return False
+        members = self.members(target)
+        if not members:
+            self.error.emit("请先添加群成员")
+            return False
+        if not aside and not recovery and "members" in target and text.split(maxsplit=1)[:1] == ["/team"]:
+            fixed_steps(target, members)
+            if len(text.split(maxsplit=1)) == 1 and not files:
+                raise ValueError("请在 /team 后补充任务内容。")
+        if aside:
+            members = [next((b for b in members if b["id"] == target.get("adminId")), members[0])]
+        configs = {}
+        participants = []
+        workspace = self.api._workspaces_locked().get("current") or ""
+        room_folder = target.get("workDir") if "members" in target else ""
+        skill_cache = {}
+        for bot in members:
+            profile = {k: v for k, v in bot.items() if k not in ("sessions", "chat")}
+            profile["defaultWorkspace"] = workspace or str(self.store.workspace)
+            memory = memory_for(self.data, bot, target if "members" in target else None, text)
+            assigned = dict.fromkeys(bot.get("capabilities") or [])
+            for item in self.data["capabilities"]:
+                if item.get("kind") == "pack" and item.get("name") in assigned:
+                    assigned.update(dict.fromkeys(item.get("items") or []))
+            skills = [
+                s.get("content") or s.get("instructions") or s.get("description", "")
+                for s in self.data["capabilities"]
+                if s.get("name") in assigned and s.get("kind") != "pack"
+            ]
+            folder = room_folder or bot.get("workDir") or profile["defaultWorkspace"]
+            profile["skillFolders"] = {}
+            skills.extend(host_skills.instructions(assigned, folder, skill_cache, profile["skillFolders"]))
+            profile["context"] = "\n".join(
+                filter(
+                    None, [("长期记忆（以用户最新要求为准，不能替代操作授权）\n" + memory) if memory else "", *skills]
+                )
+            )
+            participants.append(deepcopy(profile))
+            try:
+                configs[bot["id"]] = model.resolve(bot)
+            except Exception:
+                configs[bot["id"]] = ValueError(f"请为 {bot['name']} 选择可用的聊天模型")
+        user = line(
+            "User",
+            text.strip(),
+            attachments=files or [],
+            references=refs or [],
+            clientMessageId=client_message_id,
+        )
+        if client_message_id:
+            user["id"] = client_message_id
+        log = lines(target)
+        snapshot = {k: v for k, v in target.items() if k not in ("chat", "log", "sessions")}
+        context = recovery["context"] if recovery else log
+        history = [m for m in context if not m.get("aside")]
+        history.append(user)
+        if aside:
+            card = dict(
+                id=uid(),
+                at=now(),
+                targetId=key,
+                botId=members[0]["id"],
+                roomId=key if "members" in target else None,
+                clientMessageId=client_message_id,
+                question=text,
+                answer="",
+                status="answering",
+            )
+            self.data["asides"].append(card)
+            if not self.save():
+                self.data["asides"].pop()
+                return False
+            turn = Turn(self.store.home, deepcopy(snapshot), deepcopy(history), participants, configs, card, True)
+            self.sides[key] = turn
+            return self.launch(turn)
+        log.append(user)
+        job: dict = dict(
+            id=uid(),
+            targetId=key,
+            botId=target.get("adminId") if "members" in target else key,
+            roomId=key if "members" in target else None,
+            persisted=True,
+            at=now(),
+            status="running",
+            task=text,
+            userId=user["id"],
+            toolCalls=0,
+            scheduleId=task["id"] if task else "",
+        )
+        if recovery:
+            user["recoveryRootId"] = recovery["root"]
+            job.update(recoveryOf=recovery["id"], rootUserId=recovery["root"], task=recovery["task"])
+            recovery["job"]["dismissed"] = True
+        self.data["jobs"].append(job)
+        if task:
+            task.update(lastRun=now(), status="running", jobId=job["id"])
+        if not self.save():
+            log.pop()
+            self.data["jobs"].pop()
+            if recovery:
+                recovery["job"].pop("dismissed", None)
+            return False
+        turn = Turn(self.store.home, deepcopy(snapshot), deepcopy(history), participants, configs, job, aside)
+        if recovery:
+            turn.resume = deepcopy(recovery.get("plan"))
+        self.active[key] = turn
+        self.pending[key] = []
+        return self.launch(turn)
+
+    def launch(self, turn):
+        if not self.pump.isActive():
+            self.pump.start(35)
+        self.changed.emit()
+        Thread(target=turn.run, daemon=True, name="bot-" + turn.job["id"][:8]).start()
+        return True
+
+    def stop_aside(self, card, action):
+        key = card["targetId"]
+        turn = self.sides.get(key)
+        if turn and turn.job is card:
+            self.sides.pop(key)
+            turn.token.stop()
+            card["status"] = "cancelled"
+        if action in ("delete", "dismiss"):
+            self.data["asides"].remove(card)
+        self.refresh()
+
+    def drain_background(self, key, turn, reviewing):
+        card = turn.job
+        before = len(card["answer"])
+        for _ in range(1024):
+            try:
+                event, *args = turn.events.get_nowait()
+            except Empty:
+                break
+            if event == "finish":
+                if reviewing:
+                    self.reviews.pop(key)
+                    self.api.finish_review(card, args[1])
+                    return
+                self.sides.pop(key)
+                card.update(status="error" if args[0] == "error" else "answered", error=args[1])
+                target = self.store.get(key)
+                if self.current != target or not self.reading:
+                    target["unread"] = True
+                self.refresh()
+                return
+            if event == "usage":
+                self.data["completions"].append(args[0])
+            elif event == "delta":
+                card["answer"] += args[1]
+        if not reviewing and len(card["answer"]) != before:
+            self.aside_progress.emit(card)
+
+    def add_request(self, key, request):
+        name = request["name"]
+        if name in ("ask_user", "ask_form"):
+            card = dict(
+                id=request["id"],
+                targetId=key,
+                botId=request["botId"],
+                roomId=self.active[key].job["roomId"],
+                at=now(),
+                status="pending",
+            )
+            if name == "ask_user":
+                card["text"] = request["detail"]
+                self.data["questions"].append(card)
+            else:
+                card.update(request["detail"])
+                self.data["views"].append(card)
+            request["card"] = card
+        self.pending[key].append(request)
+        self.changed.emit()
+
+    def drain(self):
+        for key, turn in list(self.sides.items()):
+            if self.sides.get(key) is turn:
+                self.drain_background(key, turn, False)
+        for key, turn in list(self.reviews.items()):
+            if self.reviews.get(key) is turn:
+                self.drain_background(key, turn, True)
+        for key, turn in list(self.active.items()):
+            if self.active.get(key) is not turn:
+                continue
+            log = lines(self.store.get(key))
+            changed_rows = {}
+            checkpoint = False
+            for _ in range(1024):
+                try:
+                    event, *args = turn.events.get_nowait()
+                except Empty:
+                    break
+                if event == "finish":
+                    self.finish(key, *args)
+                    break
+                if event == "begin":
+                    log.append(args[0])
+                    changed_rows[args[0]["id"]] = None
+                elif event == "usage":
+                    self.data["completions"].append(args[0])
+                elif event == "ask":
+                    self.add_request(key, args[0])
+                else:
+                    rid, value = args
+                    row = next(m for m in reversed(log) if m["id"] == rid)
+                    if event in ("delta", "thinking"):
+                        # 纯追加只发本批新增的后缀。其余事件需要替换整条消息结构。
+                        if rid not in changed_rows:
+                            changed_rows[rid] = (len(row["text"]), len(row.get("thinking", "")))
+                    else:
+                        changed_rows[rid] = None
+                    if event == "assignments":
+                        row.update(coordinator=True, assignments=value, assignedBotIds=[s["botId"] for s in value])
+                    elif event == "settled":
+                        row["durationMs"] = value
+                    elif event == "delta":
+                        row["text"] += value
+                    elif event == "replace":
+                        row["text"] = value
+                    elif event == "thinking":
+                        row["thinking"] = row.get("thinking", "") + value
+                    elif event == "tool_stop":
+                        row["toolStop"] = value
+                    elif event == "tool_end":
+                        preview = value.pop("preview", None)
+                        # 只缓存上下文管线处理过的近期输出。大结果不再复制到网页或写进团队快照。
+                        if isinstance(preview, str) and len(preview) <= 64 * 1024:
+                            ref = uid()
+                            value["previewId"] = ref
+                            self.tool_previews[ref] = preview
+                            if len(self.tool_previews) > 24:
+                                self.tool_previews.pop(next(iter(self.tool_previews)))
+                        row["toolEvents"][-1].update(value)
+                    elif event == "tool":
+                        row.setdefault("toolEvents", []).append(dict(name=value, status="running", at=now()))
+                        row.setdefault("tools", []).append(value)
+                        turn.job["toolCalls"] += 1
+                if event in ("usage", "ask", "tool", "tool_end", "assignments", "settled"):
+                    checkpoint = True
+            if self.active.get(key) is turn:
+                # 同一批事件只写一次原子快照。finish 已经写入最终状态。
+                if checkpoint:
+                    self.save()
+                if changed_rows:
+                    self.progress.emit(key, changed_rows)
+        if not self.active and not self.sides and not self.reviews:
+            self.pump.stop()
+
+    def answer(self, key, request, value):
+        if request in self.pending.get(key, []):
+            self.pending[key].remove(request)
+            request["answer"] = value
+            request["done"].set()
+            self.refresh()
+
+    def finish(self, key, status, detail):
+        turn = self.active.pop(key)
+        for request in self.pending.pop(key, []):
+            if "card" in request:
+                request["card"]["status"] = "dismissed"
+        target = self.store.get(key)
+        turn.job.update(status=status, endedAt=now(), error=detail, unread=self.current != target or not self.reading)
+        for msg in reversed(lines(target)):
+            if msg["id"] == turn.job["userId"]:
+                if status == "completed" and not turn.job.get("scheduleId") and not turn.job.get("recoveryOf"):
+                    if candidate := suggestion(self.data, target, msg):
+                        # 更新同一主题时，不再提示用户保存较早的说法。
+                        for old in lines(target):
+                            if old.get("suggestMemory") and (prior := suggestion(self.data, target, old)):
+                                if prior == candidate or (candidate["topic"] and prior["topic"] == candidate["topic"]):
+                                    old.pop("suggestMemory")
+                        msg["suggestMemory"] = True
+                break
+            close_pending(msg, status)
+        log = lines(target)
+        log[:] = [m for m in log if m["text"] or m.get("attachments") or m.get("tools")]
+        if detail:
+            log.append(line("System", detail, recoveryId=turn.job["id"]))
+        if self.current != target or not self.reading:
+            target["unread"] = True
+        for task in self.data["schedules"]:
+            if task["id"] == turn.job.get("scheduleId"):
+                task.update(status=status, error=detail)
+                task.setdefault("runs", []).append(dict(at=now(), status=status, error=detail))
+        self.refresh()
+
+    def stop(self, key):
+        if key in self.active:
+            self.active[key].token.stop()
+            self.drain()
+            if key in self.active:
+                self.finish(key, "stopped", "已停止生成")
+
+    def shutdown(self):
+        if self.closed:
+            return
+        self.clock.stop()
+        self.pump.stop()
+        for turn in self.reviews.values():
+            turn.token.stop()
+        self.reviews.clear()
+        for turn in list(self.sides.values()):
+            self.stop_aside(turn.job, "cancel")
+        for key in list(self.active):
+            self.stop(key)
+        self.tool_previews.clear()
+        self.closed = True
+
+    def due(self):
+        if self.fault or self.closed:
+            return
+        for task in self.data["schedules"]:
+            key = task.get("targetId")
+            if not task.get("enabled") or key in self.active:
+                continue
+            try:
+                when = task["when"]
+                target = self.store.get(key)
+                if when["kind"] == "file":
+                    if when.get("expiresAt", float("inf")) <= time.time() * 1000:
+                        task.update(enabled=False, status="expired")
+                        self.refresh()
+                        continue
+                    stamp = model.file_stamp(model.workspace_path(target.get("workDir"), when["path"]))
+                    if not stamp or (when.get("condition") == "changed" and stamp == when.get("baseline")):
+                        continue
+                elif (task.get("nextAt") or float("inf")) > time.time() * 1000:
+                    continue
+                repeat = when["kind"] in ("every", "daily", "weekly")
+                task.update(enabled=repeat, nextAt=next_due(when) if repeat else None)
+                if not self.start(target, task["prompt"], task=task):
+                    raise ValueError("任务目标或内容无效")
+            except (ValueError, TypeError, KeyError, StopIteration, OSError) as exc:
+                task.update(enabled=False, status="error", error=str(exc) or "目标不存在")
+                self.refresh()

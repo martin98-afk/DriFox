@@ -501,7 +501,7 @@ def test_top_row_drag_filter_covers_sidebar_project_and_branch_buttons(qapp):
         assert clicks == ["sidebar"]
         clicks.clear()
 
-        for name, button in buttons.items():
+        for drag_count, button in enumerate(buttons.values(), start=1):
             center = button.rect().center()
             press = QMouseEvent(
                 QEvent.MouseButtonPress,
@@ -531,7 +531,7 @@ def test_top_row_drag_filter_covers_sidebar_project_and_branch_buttons(qapp):
                 Qt.NoModifier,
             )
             QApplication.sendEvent(button, release)
-            assert len(moves) == len(clicks) + 1
+            assert len(moves) == drag_count
         assert clicks == []
         assert len(moves) == len(buttons)
 

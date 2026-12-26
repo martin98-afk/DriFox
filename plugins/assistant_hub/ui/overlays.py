@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import MaskDialogBase, SmoothScrollDelegate
+from app.plugins.sdk import MaskDialogBase, install_fast_wheel
 
 from app.plugins.sdk import Colors, font_size_css, readable_text_on
 from app.plugins.sdk import get_font_family_css
@@ -113,7 +113,7 @@ class TextViewOverlay(OverlayBase):
         self._on_save = on_save
         self._edit = QPlainTextEdit(text)
         self._edit.setReadOnly(not editable)
-        SmoothScrollDelegate(self._edit)  # 平滑滚动（与主程序同款引擎）
+        install_fast_wheel(self._edit)  # 平滑滚动（与主程序同款引擎）
         self._edit.setStyleSheet(
             f"""
             QPlainTextEdit {{

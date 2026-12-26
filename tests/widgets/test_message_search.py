@@ -2,6 +2,7 @@
 """消息列表内搜索的纯逻辑与交互回归。"""
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from PyQt5.QtCore import QPoint, Qt
@@ -286,3 +287,281 @@ def test_search_bar_is_owned_tool_window_for_gl_overlay(qapp):
     OpenAIChatToolWindow._position_message_search_bar(win)
     assert bar.geometry().topLeft() == area.mapToGlobal(QPoint(10, 6))
     assert bar.width() == 480
+
+
+def test_dense_results_preserve_tool_and_batch_offsets():
+    hits = collect_message_search_hits(
+        [
+            [
+                {"role": "assistant", "content": "a" * 10000},
+                {"role": "tool", "content": "AA"},
+                {"role": "assistant", "content": "a"},
+            ],
+            [{"role": "user", "content": "A"}],
+        ],
+        "a",
+    )
+    assert len(hits) == 10004
+    assert hits[9999] == (0, 0, 9999)
+    assert hits[10001] == (0, 1, 1)
+    assert hits[10002] == (0, 2, 10000)
+    assert hits[-1] == (1, 0, 0)
+    with pytest.raises(IndexError):
+        _ = hits[len(hits)]
+
+
+def test_search_cancels_older_pages_when_cleared_or_hidden(qtbot):
+    from app.main_widget import OpenAIChatToolWindow
+
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.show_search()
+    calls = []
+    host: Any = SimpleNamespace(
+        _message_search_bar=bar,
+        _history_window_active=True,
+        _history_has_more_before=True,
+        _history_loaded_start=360,
+        _message_batch=[],
+        _apply_message_search_highlight=calls.append,
+    )
+
+    def read_page():
+        calls.append(host._history_loaded_start)
+        host._history_loaded_start -= 120
+        host._history_has_more_before = host._history_loaded_start > 0
+
+    host._load_more_history_window = read_page
+    host._load_all_history_for_search = lambda: OpenAIChatToolWindow._load_all_history_for_search(host)
+    bar.queryChanged.connect(lambda text: OpenAIChatToolWindow._on_message_search_query(host, text))
+    bar.input.setText("旧查询")
+    bar.next_button.click()
+    assert calls == [360]
+    bar.input.clear()
+    qtbot.wait(20)
+    assert calls == [360, ""]
+    bar.input.setText("新查询")
+    bar.previous_button.click()
+    bar.hide()
+    qtbot.wait(20)
+    assert calls == [360, "", 240]
+    assert not bar._work_timer.isActive()
+
+
+def test_user_search_does_not_leave_selected_text(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText("a a")
+    card: Any = SimpleNamespace(role="user", viewer=SimpleNamespace(text_edit=edit))
+    MessageCard.apply_search_highlight(card, "a", scroll=True, occurrence_index=1)
+    first, active = edit.extraSelections()
+    assert first.format.background() != active.format.background()
+    MessageCard.apply_search_highlight(card, "")
+    assert not edit.extraSelections() and not edit.textCursor().hasSelection()
+
+
+def test_dense_user_highlights_jump_after_emoji(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText("🐾 a " * 10000)
+    card: Any = SimpleNamespace(role="user", viewer=SimpleNamespace(text_edit=edit))
+    assert MessageCard.apply_search_highlight(card, "A", scroll=True, occurrence_index=9999) == 10000
+    assert 0 < len(edit.extraSelections()) <= 256
+    assert edit.extraSelections()[-1].cursor.selectedText() == "a"
+    assert edit.textCursor().position() == 49999
+
+
+def test_dense_web_highlights_preserve_text_and_reach_final_match(search_page):
+    from app.widgets.message_card import MessageCard
+
+    load, evaluate = search_page
+    view = load("<p>" + "ab " * 10000 + "</p>")
+    card: Any = SimpleNamespace(role="assistant", viewer=view)
+    MessageCard.apply_search_highlight(card, "ab")
+    assert evaluate("document.querySelectorAll('mark').length") == 256
+    MessageCard.apply_search_highlight(card, "ab", scroll=True, occurrence_index=9999)
+    assert evaluate("document.querySelector('[data-dfx-find-active]').nextSibling.textContent") == " "
+    MessageCard.apply_search_highlight(card, "")
+    assert evaluate("document.querySelector('p').textContent === 'ab '.repeat(10000)") is True
+
+
+def test_dense_plain_search_keeps_changes_made_before_observer_callback(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>" + "🐾 log " * 480 + "</p>")
+    assert js(search_highlight_script("log", 470)) is not None
+    assert js("document.body._dfxFindWindow.plain === document.querySelector('p')")
+    assert js(search_highlight_script("log", 2)) is not None
+    # 与清除高亮处于同一个 JS 任务，变更记录还没有投递给 MutationObserver。
+    clear = search_highlight_script("", -1)
+    js("document.querySelector('p').insertAdjacentHTML('beforeend', '<b>新内容</b>');" + clear)
+    assert js("document.querySelector('p').textContent === '🐾 log '.repeat(480) + '新内容'")
+    assert js("document.querySelector('p b').textContent") == "新内容"
+    assert js("document.querySelectorAll('mark').length") == 0
+
+
+def test_find_skips_dense_prefix_without_losing_split_match(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>" + "abc " * 450 + "a<b>bc</b> abc</p>")
+    assert js(search_highlight_script("abc", 450)) is not None
+    assert js("Array.from(document.querySelectorAll('[data-dfx-find-active]'),m=>m.textContent).join('')") == "abc"
+    js(search_highlight_script("", -1))
+    assert js("document.querySelector('p').innerHTML === 'abc '.repeat(450) + 'a<b>bc</b> abc'")
+
+
+def test_find_next_reuses_complete_inline_hits_and_invalidates_on_mutation(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>a<b>bc</b> a<i>bc</i> abc</p>")
+    assert js(search_highlight_script("abc", 0)) is not None
+    js("window.firstPart=document.querySelector('mark');window.secondPart=document.querySelector('i mark')")
+    assert js(search_highlight_script("abc", 1)) is not None
+    assert js("firstPart.isConnected && secondPart.isConnected")
+    assert js("!firstPart.hasAttribute('data-dfx-find-active')")
+    assert js("document.querySelectorAll('mark[data-dfx-find-active]').length") == 2
+    assert js("secondPart.hasAttribute('data-dfx-find-active')")
+    js("document.querySelector('p').prepend('abc ');")
+    assert js(search_highlight_script("abc", 1)) is not None
+    assert js("document.querySelector('b mark').hasAttribute('data-dfx-find-active')")
+    js(search_highlight_script("", -1))
+    assert js("document.querySelector('p').innerHTML") == "abc a<b>bc</b> a<i>bc</i> abc"
+
+
+def test_dense_next_handles_partial_hit_at_paint_limit(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>" + "ab " * 255 + "a<b>b</b> ab</p>")
+    js(search_highlight_script("ab", 0))
+    js(search_highlight_script("ab", 255))
+    assert js("Array.from(document.querySelectorAll('mark[data-dfx-find-active]'),m=>m.textContent).join('')") == "ab"
+    js(search_highlight_script("ab", 256))
+    assert js("document.querySelectorAll('mark[data-dfx-find-active]').length") == 1
+
+
+def test_user_find_reuses_current_window_and_refreshes_after_edit(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText("🐾 a " * 600)
+    card: Any = SimpleNamespace(role="user", viewer=SimpleNamespace(text_edit=edit))
+
+    def locate(i):
+        return MessageCard.apply_search_highlight(card, "a", occurrence_index=i, scroll=True)
+
+    assert locate(389) == 600
+    cached = edit._dfx_find_matches
+    assert locate(390) == 600
+    assert edit._dfx_find_matches is cached
+    assert edit.textCursor().position() == 390 * 5 + 4
+    assert locate(10) == 600 and edit._dfx_find_matches is not cached
+    assert edit.textCursor().position() == 54
+    edit.setPlainText("abc a")
+    assert locate(1) == 2 and edit.textCursor().position() == 5
+    assert not edit.textCursor().hasSelection()
+    MessageCard.apply_search_highlight(card, "")
+    assert not edit.extraSelections() and edit._dfx_find_matches is None
+
+
+def test_find_excludes_hidden_labels_and_tool_metadata(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load(
+        '<div aria-hidden="true"><em>needle</em></div><button>needle</button>'
+        '<div class="tool-block"><span>needle</span><div class="result-row"><b>needle</b></div></div>'
+        "<p><i>needle</i></p>"
+    )
+    js(search_highlight_script("needle", 0))
+    assert js("document.querySelectorAll('mark').length") == 2
+    assert js("document.querySelector('p i mark').hasAttribute('data-dfx-find-active')")
+    js(search_highlight_script("needle", 0, 0))
+    assert js("document.querySelector('.result-row b mark').hasAttribute('data-dfx-find-active')")
+
+
+def test_search_at_minimum_width_keeps_navigation_and_exposes_count(qtbot):
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.resize(180, 42)
+    bar.show_search()
+    assert not bar.next_button.isEnabled() and not bar.previous_button.isEnabled()
+    bar.input.setText("代码审查")
+    assert bar.next_button.isEnabled() and bar.previous_button.isEnabled()
+    bar.set_result_count(17030, 17000)
+    assert bar.width() == 180 and bar.input.width() >= 78
+    assert bar.result_label.isHidden() and not bar._lens.isVisible()
+    assert bar.input.accessibleDescription() == bar.input.toolTip() == "17000/17030"
+    assert bar.close_button.geometry().right() < bar.width()
+    bar.resize(510, 42)
+    assert bar.result_label.isVisible() and bar._lens.isVisible()
+    assert bar.input.toolTip() == "" and bar.result_label.text() == "17000/17030"
+    bar.set_result_count(0)
+    assert not bar.next_button.isEnabled() and not bar.previous_button.isEnabled()
+    assert bar.close_button.isEnabled()
+    bar.input.clear()
+    assert bar.input.accessibleDescription() == ""
+
+
+def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.resize(482, 42)
+    bar.show_search("fox")
+    width = bar.input.width()
+    label = bar.result_label
+    bar.set_result_count(60, 59)
+    label._slide.setCurrentTime(label._slide.duration() // 3)
+    frame = label._progress
+    assert 0 < frame < 59 / 60
+    bar.set_result_count(60, 1)
+    assert label._progress == frame
+    label._slide.setCurrentTime(label._slide.duration())
+    assert label._progress == pytest.approx(1 / 60) and bar.input.width() == width
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    bar.set_result_count(60, 45)
+    assert not label._slide.state() and label._progress == 0.75
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    bar.set_result_count(10000, 1)
+    bar.resize(210, 42)
+    assert not label._slide.state() and label._progress == pytest.approx(0.0001)
+    bar.resize(482, 42)
+    bar.layout().activate()
+    wide_count = bar.input.width()
+    bar.set_result_count(10000, 10000)
+    bar.layout().activate()
+    assert bar.input.width() == wide_count
+    bar.reset_search()
+    assert not label._slide.state() and label._progress == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "query", "total"),
+    [
+        ("🐾 结论 " * 1200, "结论", 1200),
+        ("AbA" * 1501, "aba", 1501),
+        ("a" * 1025, "Aa", 512),
+        ("İ ı i I " * 300, "i", 1200),
+    ],
+)
+def test_user_search_counts_beyond_highlight_limit(qtbot, text, query, total):
+    from app.widgets.message_search import highlight_user_text
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText(text)
+    for position in (0, 257, total - 1):
+        assert highlight_user_text(edit, query, position) == total
+        assert 0 < len(edit.extraSelections()) <= 256
+        assert edit._dfx_find_matches.active >= 0

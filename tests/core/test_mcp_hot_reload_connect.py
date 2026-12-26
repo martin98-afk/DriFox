@@ -7,7 +7,7 @@ _on_plugin_hot_reload）只刷新服务器列表 + 断开孤儿连接（disconne
 应用启动时调用一次。表现为插件热重载安装（带 .mcp.json）后配置显示开启
 但 MCP 实际未启动。
 
-修复：热重载刷新列表后调用 MCPListSettingCard.refresh_connections()
+修复：热重载刷新列表后调用 _McpListBridge.refresh_connections()（原 MCPListSettingCard 迁入能力管理逻辑桥）
 补连所有「已启用但未连接」的服务器。本测试锁定该方法的补连语义：
 - 全局开关关闭 → 不连接
 - 已启用且未连接 → 触发 connect_server_background
@@ -18,7 +18,7 @@ _on_plugin_hot_reload）只刷新服务器列表 + 断开孤儿连接（disconne
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
+from app.widgets.cards.settings.llm_settings_card import _McpListBridge
 
 
 class _FakeCfg:
@@ -41,8 +41,8 @@ class _FakeMgr:
 
 
 def _make_card(enabled=True, servers=None, status_list=None):
-    """构造不初始化 Qt 的 MCPListSettingCard，仅替换 refresh_connections 依赖"""
-    card = MCPListSettingCard.__new__(MCPListSettingCard)
+    """构造不初始化 Qt 的 _McpListBridge，仅替换 refresh_connections 依赖"""
+    card = _McpListBridge.__new__(_McpListBridge)
     card.cfg = _FakeCfg(enabled)
     card._get_servers = lambda: list(servers or [])
     mgr = _FakeMgr(status_list or [])

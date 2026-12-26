@@ -259,6 +259,7 @@ def test_tool_call_without_id_gets_synthetic_id(capture_create):
         [
             _chunk(tool_calls=[_tool_call_delta(0, name="bash")]),
             _chunk(tool_calls=[_tool_call_delta(0, arguments="{}")]),
+            _chunk(finish_reason="tool_calls"),
         ]
     )
     ex = _build_executor()

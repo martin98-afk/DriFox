@@ -55,6 +55,8 @@ def _stub_display_deps(inst, sid="s_team"):
     inst._clear_undo_store_for_session_switch = MagicMock()
     inst._sync_dialog_title = MagicMock()
     inst.title_edit = MagicMock()
+    inst._team_run_id = ""
+    inst._queue_message_card = None
     inst._current_session_id = None
     inst._restore_cached_session_cards = MagicMock(return_value=False)
     inst._restore_kept_session = MagicMock(return_value=False)
@@ -64,7 +66,6 @@ def _stub_display_deps(inst, sid="s_team"):
     inst._initial_visible_batch_count = 10
     inst._sync_batch_structures = MagicMock()
     inst._push_workbench_updates = MagicMock()
-    inst._sync_todo_panel = MagicMock()
 
     def _fake_load(initial=False):
         cur = inst.session_manager.get_current_session()

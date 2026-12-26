@@ -62,6 +62,30 @@ def _make_load_stub(provider, model, valid, saved=None, selected="", anchor=None
     return inst
 
 
+def test_open_picker_refreshes_when_initial_configs_arrive(qtbot, monkeypatch):
+    """用户在启动加载完成前打开模型列表，配置就绪后无需关闭再打开。"""
+    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+
+    def unexpected_load():
+        pytest.fail("配置未就绪时不应在点击栈里同步扫描供应商")
+
+    monkeypatch.setattr("app.main_widget.get_merged_provider_models", unexpected_load)
+    stub = _make_load_stub("", "", {}, selected="cid-a")
+    picker = ModelSelectorCardContent()
+    qtbot.addWidget(picker)
+    stub._model_selector_card_content = picker
+    stub._model_selector_card = types.SimpleNamespace(isVisible=lambda: True)
+    stub._load_model_selector_to_card()
+    assert not picker._choices
+    assert picker._loading
+
+    monkeypatch.setattr("app.main_widget.get_merged_provider_models", lambda: {})
+    stub._load_model_configs()
+    assert not picker._loading
+    assert ("Alpha", "model-a2") in picker._choices
+    assert ("Beta", "model-b") in picker._choices
+
+
 def test_empty_view_keeps_own_selection():
     """配置视图未就绪时收到广播 → 保留本窗口选择，不回退全局 SelectedModel"""
     stub = _make_load_stub("cid-b", "model-b", {}, selected="cid-a")

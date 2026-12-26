@@ -55,6 +55,7 @@ def _make_viewer(monkeypatch, blocks: Any, streaming: bool = True):
     v._is_js_ready = True
     v._streaming = streaming
     v._light_skeleton = False
+    v._is_history = False
     v._dock_sync_requested = True
     v._render_v2 = True
     v._block_cache = BlockCache()

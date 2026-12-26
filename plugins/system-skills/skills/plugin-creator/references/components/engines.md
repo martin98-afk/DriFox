@@ -19,7 +19,7 @@ your-plugin/
 
 ### 契约
 
-来源 `app/plugins/contracts/dialogue_engine.py`：
+以下为公开的引擎契约。
 
 ```python
 ENGINE_SLOT_UI = "ui"            # 主窗口对话引擎
@@ -31,7 +31,7 @@ class EngineFactory(Protocol):
         """创建引擎实例（kwargs 与内置 UIEngine.__init__ 完全一致）"""
 ```
 
-### 硬约束：必须继承内置引擎
+### 内置引擎的历史继承形式（仅供宿主维护者识别，用户插件禁止复制内部导入）
 
 ```python
 from app.core.engines.ui import UIEngine
@@ -142,7 +142,7 @@ UIEngine 共 1313 行、约 40 个方法。想改行为就覆写这些，**别�
 
 ### 与 ConversationStack 的关系
 
-`app/plugins/contracts/conversation_stack.py` 定义了 `ConversationStackFactory`，声明「对话执行栈的构建面」：
+公开契约包含 `ConversationStackFactory`，声明「对话执行栈的构建面」：
 
 ```python
 @runtime_checkable
@@ -155,7 +155,7 @@ class ConversationStackFactory(Protocol):
 > 本版：声明 + 签名漂移守卫（tests 对比真实 create 参数集）
 > 下版：services 增加 conversation_stack() 入口，插件撤销 deep import
 
-所以插件现在想改执行栈，只能 `from app.core.conversation.core import ConversationCore` deep import——主程序重构即断。**这不是推荐做法，是当前的唯一做法**。如果你要做这类插件，把主程序版本钉死在 `min_host_version`，并在 README 里写明。
+此处涉及宿主内部实现，历史继承示例仅用于识别旧代码。用户插件先检查公开的 `engine.stack` 与 `engine.session` 是否满足需求。缺少公开接口时说明限制，禁止通过内部导入绕过。
 
 ### 什么时候不该用 Engines
 
@@ -168,7 +168,7 @@ class ConversationStackFactory(Protocol):
 | 接新消息平台 | `gateways/` |
 | 改会话存储 | `storages/` |
 | 加个子代理 | `agents/` |
-| 加循环自动化 | 参考 `plugins/autoloop/`（它用的是 hook + loop policy，不是引擎替换） |
+| 加循环自动化 | 可组合 hook 和 loop policy |
 
 **引擎替换的真实用途**：换掉「一轮对话的驱动逻辑」本身，比如换成完全不同的 agent loop 范式、或接入外部 agent runtime。这类需求一年可能遇到一次。
 

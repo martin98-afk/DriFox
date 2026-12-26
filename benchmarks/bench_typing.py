@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -62,6 +63,7 @@ class JankMonitor:
     def stop(self) -> None:
         self._stop = True
         self._timer.stop()
+        self._thread.join(timeout=1)
 
     def reset(self) -> None:
         self._gaps.clear()
@@ -141,11 +143,12 @@ def main() -> int:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     os.environ["DRIFOX_PAINT_PROFILE"] = "0"
 
+    from PyQt5.QtCore import QCoreApplication, QEvent
     from PyQt5.QtWidgets import QApplication, QWidget
 
     app = QApplication.instance() or QApplication(["typing"])
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
 
     from app.utils.config import Settings
 
@@ -193,9 +196,24 @@ def main() -> int:
 
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()
-    win = OpenAIChatToolWindow(_FakePage())
-    tm.add_window(win)
-    tm.show()
+    page = _FakePage()
+    try:
+        # 和整窗 UI 测试隔离策略一致。短探针不要启动退出时可能仍在联网的更新线程。
+        with patch.object(OpenAIChatToolWindow, "_global_auto_update_checked", True):
+            win = OpenAIChatToolWindow(page)
+        tm.add_window(win)
+        tm.show()
+        return _measure(app, win, args)
+    finally:
+        try:
+            tm.cleanup()
+        finally:
+            # 在 QApplication 存活时完成窗口及池化页面的延迟销毁。
+            tm.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def _measure(app, win, args) -> int:
     _pump(900)
 
     edit = getattr(win, "input_area", None)
@@ -292,10 +310,6 @@ def main() -> int:
             "verdict": verdict,
         },
     )
-    try:
-        tm.close()
-    except Exception:  # noqa: BLE001
-        pass
     return 0 if verdict["pass"] else 1
 
 

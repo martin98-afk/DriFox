@@ -1,9 +1,8 @@
-from PyQt5.QtCore import QStringListModel, Qt
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QCompleter
-from qfluentwidgets import EditableComboBox
 
-from app.utils.design_tokens import Colors, font_size_css, readable_text_on
-from app.utils.utils import get_font_family_css
+from app.ui import EditableComboBox
+from app.utils.design_tokens import Colors, set_style_sheet_if_changed
 
 MAX_COMBO_VISIBLE_ITEMS = 15  # 下拉框最大同时显示数量
 
@@ -25,157 +24,51 @@ class SearchableEditableComboBox(EditableComboBox):
         # 2. 使用标准的 setCompleter 方法注册
         self.setCompleter(self._search_completer)
 
-        # 3. 应用主题感知样式（含 QLineEdit、下拉列表、补全弹窗）
-        self._apply_theme_style()
+        # 补全列表是独立窗口，单独复用下拉菜单样式。
+        self._search_completer.popup().setUniformItemSizes(True)
+        self._search_completer.popup().setStyleSheet(self._popup_style(Colors))
 
-        # 内部维护一个纯文本列表用于同步
+        # 顺序以 Qt 模型为准，另存集合供增量去重
         self._item_texts = []
+        self._seen_texts = set()
+        # 补全器直接读下拉列表，避免每插入一项都复制并重置整份候选。
+        self._search_completer.setModel(self.model())
 
         # 限制下拉列表同时显示的最大项数
         try:
-            self.view().setMaxVisibleItems(self._max_visible_items)
+            self.setMaxVisibleItems(self._max_visible_items)
         except Exception:
             pass
 
-    def _combo_lineedit_style(self) -> str:
-        """主题感知的 QLineEdit 内嵌输入框样式"""
-        Colors.refresh()
-        return f"""
-            QLineEdit {{
-                background-color: {Colors.CONTENT_BG};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 4px;
-                padding: 4px 8px;
-                selection-background-color: {Colors.TEXT_ACCENT};
-                {font_size_css(12)}
-                {get_font_family_css()}
-            }}
-            QLineEdit:focus {{
-                border-color: {Colors.INPUT_FOCUS_BORDER};
-            }}
-            QLineEdit::placeholder {{
-                color: {Colors.INPUT_PLACEHOLDER};
-            }}
-        """
-
-    def _dropdown_style(self) -> str:
-        """主题感知的下拉列表样式"""
-        Colors.refresh()
-        selected_fg = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)
-        return f"""
-            QListWidget#comboListWidget {{
-                background-color: {Colors.CONTENT_BG};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px;
-                outline: none;
-            }}
-            QListWidget#comboListWidget::item {{
-                padding: 6px 14px 6px 12px;
-                min-height: 36px;
-                border-radius: 3px;
-                color: {Colors.TEXT_PRIMARY};
-            }}
-            QListWidget#comboListWidget::item:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-            QListWidget#comboListWidget::item:selected {{
-                background-color: {Colors.TEXT_ACCENT};
-                color: {selected_fg};
-            }}
-        """
-
-    def _completer_popup_style(self) -> str:
-        """主题感知的补全弹窗样式"""
-        Colors.refresh()
-        selected_fg = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)
-        return f"""
-            QAbstractItemView {{
-                background-color: {Colors.CONTENT_BG};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 4px;
-                padding: 4px;
-                outline: none;
-            }}
-            QAbstractItemView::item {{
-                padding: 6px 14px 6px 12px;
-                min-height: 36px;
-                border-radius: 3px;
-                color: {Colors.TEXT_PRIMARY};
-            }}
-            QAbstractItemView::item:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-            QAbstractItemView::item:selected {{
-                background-color: {Colors.TEXT_ACCENT};
-                color: {selected_fg};
-            }}
-        """
-
-    def _apply_theme_style(self):
-        """应用主题感知样式（QLineEdit + 下拉 + 补全弹窗）"""
-        self.setStyleSheet(self._combo_lineedit_style())
-        self._style_completer_popup()
-        # 刷新已存在的下拉菜单样式
-        try:
-            if hasattr(self, "_combo_menu") and self._combo_menu:
-                self._combo_menu.view.setStyleSheet(self._dropdown_style())
-        except Exception:
-            pass
+    def _sync_style(self):
+        super()._sync_style()
+        if hasattr(self, "_search_completer"):
+            set_style_sheet_if_changed(self._search_completer.popup(), self._popup_style(Colors))
 
     def refresh_style(self):
-        """主题变更时刷新所有子控件样式"""
-        self._apply_theme_style()
-
-    def _style_completer_popup(self):
-        """给补全弹出列表设置主题感知样式"""
-        try:
-            popup = self._search_completer.popup()
-            popup.setStyleSheet(self._completer_popup_style())
-        except Exception:
-            pass
+        self._sync_style()
 
     def addItem(self, text: str, icon=None, userData=None):
         """重写单条添加：去重（基类 addItem 不查重，重复调用会产生重复菜单项）"""
-        if text in self._item_texts:
+        if text in self._seen_texts:
             return
         super().addItem(text, icon, userData)
         self._item_texts.append(text)
-        self._update_completer_model()
-        # 刷新最大显示项数
-        self._apply_max_visible()
+        self._seen_texts.add(text)
 
     def addItems(self, texts):
-        """重写批量添加：逐条走 addItem 保序去重。
-
-        历史实现用 set 合并 _item_texts，顺序随机化——编辑器里拖拽排好的
-        模型顺序写回后被打乱；且基类 addItems 不去重，菜单可能出现重复项。
-        """
-        for t in texts:
-            self.addItem(t)
-
-    def _apply_max_visible(self):
-        """应用最大显示项数限制"""
-        try:
-            self.view().setMaxVisibleItems(self._max_visible_items)
-        except Exception:
-            pass
-
-    def _update_completer_model(self):
-        """更新补全器的数据源"""
-        model = QStringListModel(self._item_texts, self._search_completer)
-        self._search_completer.setModel(model)
+        """保留首次出现顺序，批量插入只触发一次模型通知。"""
+        new = [text for text in dict.fromkeys(texts) if text not in self._seen_texts]
+        if new:
+            super().addItems(new)
+            self._item_texts.extend(new)
+            self._seen_texts.update(new)
 
     def clear(self):
         """重写清空方法"""
-        # 注意：qfluentwidgets 的 EditableComboBox.clear()
-        # 内部可能只清空了菜单，我们也需要清空 LineEdit 内容和补全器
         super().clear()
-        self._item_texts = []
-        self._update_completer_model()
+        self._item_texts.clear()
+        self._seen_texts.clear()
         self.setText("")
 
     def get_all_models(self):
@@ -186,14 +79,3 @@ class SearchableEditableComboBox(EditableComboBox):
             if text:
                 models.append(text)
         return models
-
-    # ── 下拉菜单 ───────────────────────────────────────────
-
-    def _createComboMenu(self):
-        """重写：创建下拉菜单时注入主题感知样式"""
-        menu = super()._createComboMenu()
-        try:
-            menu.view.setStyleSheet(self._dropdown_style())
-        except Exception:
-            pass
-        return menu

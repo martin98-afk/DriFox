@@ -28,7 +28,7 @@ def test_tool_text_cache_retained_heap(tier):
             text = '{"value":"' + str(i) + "x" * (128 * 1024) + '"}   \n'
             result = transform(text)
             assert str(i) in result and result != text
-        del text, result
+        text = result = None
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0]
         print(f"{tier} retained {retained / MIB:.3f} MiB")
@@ -47,7 +47,7 @@ def test_estimator_after_session_cleanup(qapp):
         for i in range(4):
             messages = [{"role": "tool", "content": str(i) + "x" * (2 * MIB)}]
             assert token_estimator.count_messages_tokens(messages) > 0
-        del messages
+        messages = None
         memory_governor._cleanup_global_lru_caches()
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0]
@@ -58,21 +58,24 @@ def test_estimator_after_session_cleanup(qapp):
 
 
 def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
-    from app.core.store.serde import serialize
     from app.core.store.session_store import SessionStore
     from app.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
     store = SessionStore(str(tmp_path))
-    repo = store._session_repo
+    repo = store.session_repo
+    assert repo is not None
     rng = random.Random(9)
+    # 末三条保留完整字段，索引 0 走真实的不可变扩展字段存储。
+    tail = [{"role": "user", "content": str(i)} for i in range(3)]
     tracemalloc.start()
     try:
         for i in range(32):
-            value = serialize(rng.randbytes(256 * 1024).hex())
-            repo._write_extras(str(i), {0: {"diff": value}})
-        del value
+            value = {"role": "assistant", "content": "done", "diff": rng.randbytes(256 * 1024).hex()}
+            assert repo.save({"session_id": str(i), "messages": [value, *tail]})
+        value = None
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0]
         print(f"saved extras retained {retained / MIB:.3f} MiB")
@@ -91,8 +94,9 @@ def test_tool_history_process_rss(tmp_path, monkeypatch):
     from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
     monkeypatch.setattr(PluginConfigStore, "_path", lambda self, name: tmp_path / name / "config.json")
+    monkeypatch.setattr("app.core.tools.tool_result_persister.get_app_data_dir", lambda: tmp_path)
     registry = ContextPolicyRegistry()
-    for name in ("tool_normalize", "tool_offload", "tool_shape", "tool_prune"):
+    for name in ("tool_normalize", "tool_offload", "tool_shape"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
     pipeline = ContextPipeline(registry)
 

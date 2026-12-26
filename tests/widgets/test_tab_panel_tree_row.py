@@ -3,8 +3,8 @@
 
 覆盖：
 - 树模式重建：行高 44 / 无图标 / 标题 12px / 副行可见 / margins (8,5,6,5)
-- 切回列表：完整复位（行高 40 / 图标恢复 / 13px / 副行隐藏 / margins 还原）
-- 选中渲染：淡靛蓝（深色主题采样中心像素）
+- 切回列表：完整复位（恢复平台行高 / 图标恢复 / 13px / 副行隐藏 / margins 还原）
+- 选中渲染：主题色背景及左侧标记
 - 关闭钮 / 图钉：hover 显 → 移出隐（置顶态常显）
 - set_tree_row 幂等
 """
@@ -85,29 +85,36 @@ def test_tree_mode_syncs_subtitle(panel):
 def test_switch_back_to_list_resets_tree_row(panel):
     """切回列表：完整复位（行高/图标/字号/副行/margins）"""
     item = _add_tab(panel)
+    height = item.minimumHeight()
+    margins = item.layout().getContentsMargins()
     _switch_to_tree(panel, item)
     panel.set_mode(PANEL_MODE_LIST, persist=False)
     assert item._tree_row is False
-    assert item.minimumHeight() == 40 and item.maximumHeight() == 40
+    assert item.minimumHeight() == item.maximumHeight() == height
     assert item._icon_widget.isHidden() is False
     assert f"font-size: {scale_font_size(13)}px" in item._title_label.styleSheet()
-    assert item.layout().getContentsMargins() == (8, 4, 4, 4)
+    assert item.layout().getContentsMargins() == margins
     assert item._sub_row.isHidden() is True
 
 
 def test_tree_row_selected_paints_tint(panel, monkeypatch):
-    """树行选中：淡靛蓝底色（深色主题采样中心像素）"""
-    monkeypatch.setattr("app.widgets.tab_panel.isDarkTheme", lambda: True)
+    """验证主题色、12% 选中背景与左侧实色标记。"""
+    from PyQt5.QtGui import QColor
+
+    accent = QColor(16, 136, 204)
+    monkeypatch.setattr("app.widgets.tab_panel._ACCENT_TINT", accent)
     item = _add_tab(panel)
     item.set_tree_row(True)
     item.set_selected(True)
     item.resize(240, 44)
     img = item.grab().toImage()
-    center = img.pixelColor(120, 22)
-    assert center.alpha() > 0, "树行选中应有底色"
-    # 淡靛蓝 rgba(99,102,241,56)，预乘往返误差容差
-    assert abs(center.red() - 99) <= 12 and abs(center.green() - 102) <= 12 and abs(center.blue() - 241) <= 12
-    assert abs(center.alpha() - 56) <= 8
+    scale = img.devicePixelRatio()
+    center = img.pixelColor(round(120 * scale), round(22 * scale))
+    marker = img.pixelColor(round(3 * scale), round(22 * scale))
+    assert marker == accent
+    # 半透明色预乘往返有量化误差。
+    assert abs(center.alphaF() - 0.12) < 0.005
+    assert all(abs(a - b) <= 9 for a, b in zip(center.getRgb()[:3], accent.getRgb()[:3]))
 
 
 def test_tree_row_close_button_hover_only(panel):
@@ -154,9 +161,10 @@ def test_list_mode_hides_pin_button(panel):
 def test_set_tree_row_idempotent(panel):
     """set_tree_row 幂等：重复调用无副作用"""
     item = _add_tab(panel)
+    height = item.minimumHeight()
     item.set_tree_row(True)
     item.set_tree_row(True)
     assert item.minimumHeight() == 44
     item.set_tree_row(False)
     item.set_tree_row(False)
-    assert item.minimumHeight() == 40
+    assert item.minimumHeight() == height

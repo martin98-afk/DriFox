@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -17,20 +18,23 @@ from loguru import logger
 from PyQt5.QtCore import QPoint, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
-from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
+from app.plugins.sdk import caps_for, format_relative_time, get_message_preview, pool_for
 
-from .run_state_overlay import RunStateOverlay
+from .run_state_overlay import RunStateOverlay, _motion_enabled
 from .webui import WebUIPage
 
 
 _FILTER_ALL = "__all__"
 _PLUGIN_NAME = "history-manager"
 _PREF_KEY = "preferences"
-_PREF_KEYS = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed"}
+_PREF_KEYS = {
+    "pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed", "pinSort", "pinOrder",
+    "sections", "sectionOrder", "orders",
+}
 # 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
 _STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
 # 相对时间按分钟桶缓存：一次刷新遍历全部行，同一分钟内的重复刷新不再逐行解析时间
-_RELATIVE_TIME_CACHE: dict[tuple[str, int], str] = {}
+_RELATIVE_TIME_CACHE: OrderedDict[tuple[str, int], str] = OrderedDict()
 # 归档文件元数据缓存：path → (mtime_ns, size, meta)，避免每次刷新重读整个归档 JSON
 _ARCHIVE_META_CACHE: dict[str, tuple[int, int, dict]] = {}
 
@@ -44,14 +48,7 @@ def _api(capability: str):
 
 def _known_session_ids(page) -> set[str]:
     """当前行缓存里出现的所有会话 id（行 + 团队成员）。"""
-    cached = page.__dict__.get("_rows_cache")
-    if not cached:
-        return set()
-    rows, row_sids, member_sids, _times = cached
-    known = {sid for sid in row_sids if sid}
-    for sids in member_sids:
-        known.update(sid for sid in sids if sid)
-    return known
+    return page.__dict__.get("_known_ids", set())
 
 
 def _apply_unread_transitions(page, states: dict[str, str], known: set[str] | None = None,
@@ -77,7 +74,10 @@ def _apply_unread_transitions(page, states: dict[str, str], known: set[str] | No
             if sid != current_id and sid in known and sid not in unread:
                 unread.add(sid)
                 changed = True
-    if current_id and current_id in unread:
+    # 用户手动把当前会话标为未读时，等到重新打开它才清除。
+    if current_id != box.get("_manual_unread_current"):
+        box.pop("_manual_unread_current", None)
+    if current_id and current_id in unread and not box.get("_manual_unread_current"):
         unread.discard(current_id)
         changed = True
     if known:
@@ -93,23 +93,144 @@ def _mark_rows_changed(page) -> None:
     page._rows_version = int(page.__dict__.get("_rows_version", 0)) + 1
 
 
-def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedded: bool) -> int:
-    """页面可见数据版本号：元信息或 rows 变化时递增，供前端跳过重复 apply。"""
+def _mark_pushed_state(page) -> None:
+    """全量 data 已下发前端：把当前状态/未读记为推送基线（增量 patch 的比较基准）。"""
+    box = page.__dict__
+    box["_pushed_states"] = dict(box.get("_last_states") or {})
+    box["_pushed_unread"] = set(box.get("_unread") or set())
+    box.pop("_state_dirty", None)
+
+
+def _sync_activity(page, states: dict[str, str], current_id: str | None = None, *, publish: bool = False) -> None:
+    """只访问变化的会话及其团队。行缓存与前端可能各停在不同的状态。"""
+    box = page.__dict__
+    previous = box.get("_last_states", {})
+    old_unread = box.get("_cached_unread", set())
+    pushed = box.get("_pushed_states", previous)
+    pushed_unread = box.get("_pushed_unread", old_unread)
+    _apply_unread_transitions(page, states, current_id=current_id)
+    unread = box["_unread"]
+    changed = old_unread ^ unread
+    if previous != states:
+        changed.update(sid for sid in previous.keys() | states.keys() if previous.get(sid) != states.get(sid))
+    if publish:
+        changed.update(pushed_unread ^ unread)
+        if pushed != states:
+            changed.update(sid for sid in pushed.keys() | states.keys() if pushed.get(sid) != states.get(sid))
+    if old_unread != unread:
+        box["_cached_unread"] = set(unread)
+    if not changed:
+        if publish:
+            box.pop("_state_dirty", None)
+        return
+
+    rows, row_sids, member_sids, _ = page._rows_cache
+    row_states, member_states, row_unread, member_unread = {}, {}, {}, {}
+    for index in {page._row_index[sid] for sid in changed if sid in page._row_index}:
+        row, sid, sids = rows[index], row_sids[index], member_sids[index]
+        value, before = states.get(sid, ""), pushed.get(sid, "")
+        if row["team"]:
+            value = page._dominant_state(states.get(key, "") for key in sids if key) or value
+            before = page._dominant_state(pushed.get(key, "") for key in sids if key) or before
+        row["state"] = value
+        if before != value:
+            row_states[row["id"]] = value
+        now_unread, was_unread = sid in unread, sid in pushed_unread
+        for member, key in zip(row["members"], sids):
+            member["state"] = states.get(key, "") if key else ""
+            member["unread"] = key in unread
+            if member["state"] != pushed.get(key, ""):
+                member_states[member["id"]] = member["state"]
+            if member["unread"] != (key in pushed_unread):
+                member_unread[member["id"]] = member["unread"]
+            now_unread |= member["unread"]
+            was_unread |= key in pushed_unread
+        row["unread"] = now_unread
+        if now_unread != was_unread:
+            row_unread[row["id"]] = now_unread
+    if publish:
+        _mark_pushed_state(page)
+        if row_states or member_states or row_unread or member_unread:
+            patch = {"rows": row_states, "members": member_states}
+            if row_unread:
+                patch["unreadRows"] = row_unread
+            if member_unread:
+                patch["unreadMembers"] = member_unread
+            page.emit("state", patch)
+
+
+def _text_edits(page, records: list[dict]) -> dict[int, dict] | None:
+    """只允许原位置普通会话的展示字段变更。结构变化或大批更新回退到完整快照。"""
+    previous = page._rows_cache_records
+    if previous is None or len(previous) != len(records):
+        return None
+    if previous == records:
+        return {}
+    edits = {}
+    for before, after in zip(previous, records):
+        if before is after or before == after:
+            continue
+        sid = after.get("session_id")
+        if (
+            not sid or sid != before.get("session_id") or sid not in page._row_index
+            or before.get("team_run_id") or after.get("team_run_id")
+            or before.get("members") or after.get("members")
+            or before.get("project") != after.get("project")
+            or before.get("pinned") != after.get("pinned")
+            or before.get("worktree_path") != after.get("worktree_path")
+            or len(edits) >= 128
+        ):
+            return None
+        edits[page._row_index[sid]] = after
+    return edits
+
+
+def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedded: bool, motion: bool) -> int:
+    """结构版本只在需要整表同步时改变。切换窗口和选中行共用轻量补丁。"""
     box = page.__dict__
     meta_key = (
-        page._tab, page._filter, window_id, tuple(projects), finder, embedded,
+        page._tab, page._filter, tuple(projects), finder, embedded, motion, box.get("_rows_version", 0),
         json.dumps(page._preferences, sort_keys=True, ensure_ascii=False, default=str),
     )
-    rev = int(box.get("_ui_rev", 0))
+    selection = (window_id, box.get("_selected_row", ""))
+    rev = box.get("_ui_rev", 0)
     if meta_key != box.get("_last_meta_key"):
+        rev += 1
         box["_last_meta_key"] = meta_key
+        box["_structure_rev"] = rev
+    elif selection != box.get("_selection_key"):
         rev += 1
-    rows_version = int(box.get("_rows_version", 0))
-    if rows_version != box.get("_rev_rows_version"):
-        box["_rev_rows_version"] = rows_version
-        rev += 1
+    box["_selection_key"] = selection
     box["_ui_rev"] = rev
     return rev
+
+
+def _history_update(page, data: dict, previous: int | None) -> tuple[str, dict] | None:
+    """推送与点击回包走同一条版本判断。绝对选中 ID 可安全合并连续切换。"""
+    rev = data.get("rev")
+    box = page.__dict__
+    box["_last_emitted_rev"] = rev
+    edits = box.pop("_pending_edits", None)
+    if (
+        page._tab == "history"
+        and box.get("_rows_cache_key") is not None
+        and previous is not None
+        and rev is not None
+        and box.get("_structure_rev", rev) <= previous <= rev
+    ):
+        _sync_activity(page, box["_last_states"], box["_rows_cache_key"][0], publish=True)
+        if previous == rev:
+            return None
+        delta = {"id": box["_selected_row"], "windowId": data["windowId"], "rev": rev, "base": box["_structure_rev"]}
+        if edits:
+            delta["edits"] = edits
+            # 文字补丁只留一轮，持有更早版本的调用方须取新快照。
+            box["_structure_rev"] = rev
+        return "delta", delta
+    if rev is not None and previous == rev:
+        return None
+    _mark_pushed_state(page)
+    return "data", data
 
 
 class HistoryPage(WebUIPage):
@@ -142,7 +263,6 @@ class HistoryPage(WebUIPage):
         self._callback_states: dict[str, str] = {}
         # 数据版本：rows 或页面元信息变化时递增，前端按 rev 跳过重复 apply。
         self._rows_version = 0
-        self._rev_rows_version: int | None = None
         self._ui_rev = 0
         self._last_meta_key = None
         self._last_emitted_rev = None
@@ -150,11 +270,20 @@ class HistoryPage(WebUIPage):
         self._states_subscribed = False
         self._state_timer = None
         super().__init__(parent)
+        # 页面销毁时解绑活动/活动表订阅（句柄由 conversation.activity 能力返回）
+        try:
+            self.destroyed.connect(self._release_activity_subscriptions)
+        except Exception:
+            pass
         # QTimer 必须在 QObject 基类构造之后创建（PyQt 子对象 parent 校验）
         self._state_timer = QTimer(self)
         self._state_timer.setSingleShot(True)
         self._state_timer.setInterval(120)
         self._state_timer.timeout.connect(self._emit_state_refresh)
+        # 低频对账：状态/未读事件偶发丢失时按推送基线补发（不可见页不取数）
+        self._state_reconcile_timer = QTimer(self)
+        self._state_reconcile_timer.setInterval(30_000)
+        self._state_reconcile_timer.timeout.connect(self._reconcile_state_patch)
         # 运行状态圆点的呼吸/旋转动画：Qt 透明覆盖层播放预渲染帧（见 run_state_overlay.py）
         self._run_state_overlay = RunStateOverlay(self)
         self._sync_run_state_overlay()
@@ -174,29 +303,66 @@ class HistoryPage(WebUIPage):
         self.refresh()
 
     def _subscribe_activity(self) -> None:
-        """订阅跨窗口对话活动与活动表状态：运行状态变化时刷新行上的状态标识（节流）。"""
+        """订阅跨窗口对话活动与活动表状态：运行状态变化时刷新行上的状态标识（节流）。
+
+        能力返回退订句柄（callable，truthy），存下来供页面销毁时解绑。
+        """
         api = _api("conversation.activity")
         if not api:
             return
+        box = self.__dict__
         if not self._activity_subscribed:
             subscribe = api.get("subscribe")
             if callable(subscribe):
                 try:
-                    self._activity_subscribed = bool(subscribe(self._on_activity))
+                    handle = subscribe(self._on_activity)
                 except Exception:
-                    self._activity_subscribed = False
+                    handle = None
+                self._activity_subscribed = bool(handle)
+                if callable(handle):
+                    box["_unsub_activity"] = handle
         if not self._states_subscribed:
             subscribe_states = api.get("subscribe_states")
             if callable(subscribe_states):
                 try:
-                    self._states_subscribed = bool(subscribe_states(self._on_activity))
+                    handle = subscribe_states(self._on_activity)
                 except Exception:
-                    self._states_subscribed = False
+                    handle = None
+                self._states_subscribed = bool(handle)
+                if callable(handle):
+                    box["_unsub_states"] = handle
+
+    def _release_activity_subscriptions(self, *_args) -> None:
+        """页面销毁时解绑活动监听（防已销毁实例继续收事件空跑）。"""
+        box = self.__dict__
+        for key in ("_unsub_activity", "_unsub_states"):
+            handle = box.pop(key, None)
+            if callable(handle):
+                try:
+                    handle()
+                except Exception:
+                    pass
+        self._activity_subscribed = False
+        self._states_subscribed = False
+
+    def _reconcile_state_patch(self) -> None:
+        """低频对账：状态增量事件偶发丢失时按推送基线补发（不可见页不取数）。"""
+        if not getattr(self, "_ready", False):
+            return
+        self._emit_state_refresh()
 
     def _on_activity(self, payload=None) -> None:
         # 活动表状态回调（subscribe_states）带 {session_id, state}；从运行态转为
         # state=""（结束/移出活动表）时登记 pending，等 _emit_state_refresh 统一
         # 校验并标未读（当前会话 / 不存在于历史列表的临时会话不标）。
+        # 回调可能来自 worker 线程（post_to_main 降级路径）：统一回主线程——跨线程
+        # 操作 QTimer 会失败被吞，这次事件就丢了。
+        if threading.current_thread() is not threading.main_thread():
+            from app.utils.info_bar_guard import post_to_main
+
+            if post_to_main(lambda p=payload: self._on_activity(p)):
+                return
+        ended_now = False
         if isinstance(payload, dict) and "state" in payload and "event_type" not in payload:
             sid = str(payload.get("session_id") or "")
             state = str(payload.get("state") or "")
@@ -206,10 +372,28 @@ class HistoryPage(WebUIPage):
                 prev = callback_states.get(sid, "")
                 if state:
                     callback_states[sid] = state
+                    box.setdefault("_ended_sids", set()).discard(sid)
                 else:
                     callback_states.pop(sid, None)
+                    # 活动表已移出该会话：窗口级 _ai_state 可能还没复位（收尾忙时
+                    # 晚于 120ms 刷新），记下已结束让 _runtime_states 忽略残留。
+                    box.setdefault("_ended_sids", set()).add(sid)
+                    ended_now = True
                 if prev and not state:
                     box.setdefault("_pending_finished", set()).add(sid)
+        # 不可见（两实例并存时的隐藏页）不跑定时器：记脏，showEvent 的 refresh 补刷
+        visible = getattr(self, "isVisible", None)
+        if callable(visible):
+            try:
+                if not visible():
+                    self.__dict__["_state_dirty"] = True
+                    return
+            except RuntimeError:
+                return
+        if ended_now:
+            # 结束是最敏感时刻：不等 120ms 节流窗口，立即按推送基线补发差异
+            self._emit_state_refresh()
+            return
         # 活动事件高频（每次工具调用一对）：节流合并——首个事件启动定时器，
         # 后续事件不重置。debounce 会被连续事件无限推迟，状态标识迟迟不刷新。
         timer = self._state_timer
@@ -224,55 +408,22 @@ class HistoryPage(WebUIPage):
     def _emit_state_refresh(self) -> None:
         if self._tab != "history":
             return
-        states = self._runtime_states()
-        state_changed = states != self._last_states
-        unread_changed = _apply_unread_transitions(self, states)
-        if not state_changed and not unread_changed:
-            return
-        cached = self._rows_cache
-        if cached is None or self._rows_cache_key is None:
+        # 不可见页不跑状态刷新（两实例并存时隐藏页空转）；记脏，showEvent 的 refresh 补刷
+        visible = getattr(self, "isVisible", None)
+        if callable(visible):
+            try:
+                if not visible():
+                    self.__dict__["_state_dirty"] = True
+                    return
+            except RuntimeError:
+                return
+        if self._rows_cache is None or self._rows_cache_key is None:
             self.emit("data", self._data())
+            _mark_pushed_state(self)
             return
-        # 增量推送：只发状态/未读变化的行/成员，不再每次状态变化都重传全量 rows（200KB+）
-        rows, row_sids, member_sids, _times = cached
-        unread = self.__dict__.get("_unread") or set()
-        row_states: dict[str, str] = {}
-        member_states: dict[str, str] = {}
-        row_unread: dict[str, bool] = {}
-        member_unread: dict[str, bool] = {}
-        for index, row in enumerate(rows):
-            sid = row_sids[index]
-            sids = member_sids[index]
-            m_states = [states.get(msid, "") for msid in sids if msid]
-            row_state = states.get(sid, "")
-            if row["team"]:
-                row_state = self._dominant_state(m_states) or row_state
-            if row["state"] != row_state:
-                row["state"] = row_state
-                row_states[row["id"]] = row_state
-            row_unread_flag = bool(sid and sid in unread)
-            members = row["members"]
-            for m_index, member in enumerate(members):
-                msid = sids[m_index] if m_index < len(sids) else ""
-                m_state = states.get(msid, "") if msid else ""
-                if member["state"] != m_state:
-                    member["state"] = m_state
-                    member_states[member["id"]] = m_state
-                m_unread = bool(msid and msid in unread)
-                if bool(member.get("unread")) != m_unread:
-                    member["unread"] = m_unread
-                    member_unread[member["id"]] = m_unread
-                row_unread_flag = row_unread_flag or m_unread
-            if bool(row.get("unread")) != row_unread_flag:
-                row["unread"] = row_unread_flag
-                row_unread[row["id"]] = row_unread_flag
-        if row_states or member_states or row_unread or member_unread:
-            payload: dict[str, Any] = {"rows": row_states, "members": member_states}
-            if row_unread:
-                payload["unreadRows"] = row_unread
-            if member_unread:
-                payload["unreadMembers"] = member_unread
-            self.emit("state", payload)
+        ended = self.__dict__.get("_ended_sids")
+        states = self._runtime_states(ended) if ended else self._runtime_states()
+        _sync_activity(self, states, publish=True)
 
     def _sync_run_state_overlay(self, raise_top: bool = True) -> None:
         """覆盖层与页面同尺寸；raise_top=False 用于 resize 逐帧同步（不重复抬升）。"""
@@ -286,6 +437,11 @@ class HistoryPage(WebUIPage):
     def _create_view(self) -> None:
         # view 重建会重新 addWidget 到布局尾部，须把覆盖层再抬到最上
         super()._create_view()
+        view = self._view
+        if view is not None:
+            # 关闭缩放：接住 controlWheel 后 WebView 不再自行 setZoomFactor，
+            # Ctrl/Cmd+滚轮与触控板捏合都不再改页面倍率。
+            view.controlWheel.connect(lambda *_: None)
         self._sync_run_state_overlay()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt 回调
@@ -304,11 +460,17 @@ class HistoryPage(WebUIPage):
         self.run_js("window.__drifoxResyncRunState && window.__drifoxResyncRunState()")
         if self._ready:
             self.refresh()
+        timer = getattr(self, "_state_reconcile_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
         overlay = getattr(self, "_run_state_overlay", None)
         if overlay is not None:
             overlay.pause()
+        timer = getattr(self, "_state_reconcile_timer", None)
+        if timer is not None:
+            timer.stop()
         super().hideEvent(event)
 
     def refresh_style(self) -> None:
@@ -318,17 +480,20 @@ class HistoryPage(WebUIPage):
             overlay.refresh_theme()
 
     @staticmethod
-    def _runtime_states() -> dict[str, str]:
+    def _runtime_states(ended=None) -> dict[str, str]:
         """当前各会话的运行状态：session_id → streaming/thinking/question/error。
 
         数据源 conversation.activity.sessions()（存活窗口当前会话）与
         states()（ConversationService 活动表，含已切走后仍在后台运行的会话）；
-        idle 不收录（无标识）。
+        idle 不收录（无标识）。ended：活动表已移出（刚结束）的会话，
+        sessions() 里窗口 _ai_state 尚未复位的残留不采信；活动表 states()
+        非空时仍照常覆盖（重新开始的权威来源）。
         """
         api = _api("conversation.activity")
         if not api:
             return {}
         out: dict[str, str] = {}
+        ended = ended or ()
         sessions = api.get("sessions")
         if callable(sessions):
             try:
@@ -338,7 +503,7 @@ class HistoryPage(WebUIPage):
             for row in rows:
                 sid = str(row.get("session_id") or "")
                 state = str(row.get("state") or "")
-                if sid and state and state != "idle":
+                if sid and state and state != "idle" and sid not in ended:
                     out[sid] = state
         states = api.get("states")
         if callable(states):
@@ -362,12 +527,12 @@ class HistoryPage(WebUIPage):
         return best
 
     def refresh(self) -> None:
-        data = self._data()
-        rev = data.get("rev")
-        if rev is not None and rev == self.__dict__.get("_last_emitted_rev"):
+        # select 内部可能连续触发多次宿主广播，调用结束后统一回复最新状态。
+        if self.__dict__.get("_selecting"):
             return
-        self.__dict__["_last_emitted_rev"] = rev
-        self.emit("data", data)
+        update = _history_update(self, self._data(), self.__dict__.get("_last_emitted_rev"))
+        if update:
+            self.emit(*update)
 
     def refresh_data(self) -> None:
         self.refresh()
@@ -382,7 +547,17 @@ class HistoryPage(WebUIPage):
         except (RuntimeError, TypeError, ValueError):
             pass
 
+    def open_search(self) -> None:
+        """侧栏更多菜单唤起搜索，键盘输入直接交给历史页。"""
+        if self.isVisible() and self.view is not None:
+            self.view.setFocus()
+            self.emit("open-search", True)
+
     def open_project_selector(self) -> None:
+        # 隐藏页面（侧栏收起 / 浮动卡未显示）不得弹菜单：DOM 布局是旧的，
+        # host rect 映射出的屏幕坐标已错位，还会和可见页的菜单双弹。
+        if not self.isVisible():
+            return
         self.emit("project-panel", True)
 
     def collapse_project_selector(self) -> None:
@@ -444,9 +619,9 @@ class HistoryPage(WebUIPage):
             out = str(format_relative_time(value) or "")
         except Exception:
             out = str(value)
-        if len(_RELATIVE_TIME_CACHE) >= 4096:
-            # 只淘汰最旧一条（dict 保持插入序）：清空全表会让下一次刷新全量重算
-            _RELATIVE_TIME_CACHE.pop(next(iter(_RELATIVE_TIME_CACHE)), None)
+        if len(_RELATIVE_TIME_CACHE) >= 5000:
+            # 覆盖默认历史上限。连续淘汰时避免每次从头跳过已删除的键。
+            _RELATIVE_TIME_CACHE.popitem(last=False)
         _RELATIVE_TIME_CACHE[key] = out
         return out
 
@@ -464,7 +639,8 @@ class HistoryPage(WebUIPage):
             return []
 
         current_id = str(self._snapshot().get("session_id") or "")
-        states = self._runtime_states()
+        ended = self.__dict__.get("_ended_sids")
+        states = self._runtime_states(ended) if ended else self._runtime_states()
         # 当前窗口的临时会话（不落盘、不属于任何项目）：只进「最近」分组
         temp_api = api.get("temp_sessions") if isinstance(api, dict) else None
         try:
@@ -481,61 +657,64 @@ class HistoryPage(WebUIPage):
             for item in temp_records
         )
         cache_key = (current_id, temp_sig)
-        # 骨架缓存：records 未变（同一批轻量 dict 对象）且当前会话/临时会话未变时复用 rows，
-        # 只就地更新 state/selected/meta/unread，省掉每次刷新重建 700+ 行 dict 的开销。
-        # 契约：HistoryManager 任何字段变更都会 _mark_cache_dirty 清空轻量缓存，
-        # 下次 get_history_list 重建新 dict（身份必变）；若上游改成原地改字段，
-        # 这里会误命中旧骨架——改上游时必须同步改成内容指纹判定。
-        prev_records = self._rows_cache_records
-        same_records = (
-            prev_records is not None
-            and len(prev_records) == len(records)
-            and all(a is b for a, b in zip(prev_records, records))
-        )
+        # 轻量记录由 HistoryManager 在写入时整批失效。相同对象的列表比较由
+        # Python 在 C 层完成；重建后内容相同也无需推送。
         cached = self._rows_cache
-        if cached is not None and same_records and self._rows_cache_key == cache_key:
+        bucket = int(time.time() // 60)
+        edits = None
+        if cached is not None and self._rows_cache_key is not None and self._rows_cache_key[1] == temp_sig:
+            edits = _text_edits(self, records)
+        if edits is not None:
             rows, row_sids, member_sids, times = cached
-            changed = _apply_unread_transitions(self, states, _known_session_ids(self), current_id)
-            unread = self.__dict__.get("_unread") or set()
-            for index, row in enumerate(rows):
-                sid = row_sids[index]
-                sids = member_sids[index]
-                m_states = [states.get(msid, "") for msid in sids if msid]
-                row_state = states.get(sid, "")
-                if row["team"]:
-                    row_state = self._dominant_state(m_states) or row_state
-                if row["state"] != row_state:
-                    row["state"] = row_state
-                    changed = True
-                row_unread_flag = bool(sid and sid in unread)
-                members = row["members"]
-                for m_index, member in enumerate(members):
-                    msid = sids[m_index] if m_index < len(sids) else ""
-                    m_state = states.get(msid, "") if msid else ""
-                    if member["state"] != m_state:
-                        member["state"] = m_state
-                        changed = True
-                    m_unread = bool(msid and msid in unread)
-                    if bool(member.get("unread")) != m_unread:
-                        member["unread"] = m_unread
-                        changed = True
-                    row_unread_flag = row_unread_flag or m_unread
-                if bool(row.get("unread")) != row_unread_flag:
-                    row["unread"] = row_unread_flag
-                    changed = True
-                meta = self._relative_time(times[index])
-                if row["meta"] != meta:
-                    row["meta"] = meta
-                    changed = True
+            previous = self._rows_cache_key[0]
+            if previous != current_id or edits:
+                # 尚在队列中的旧快照保持它自己的选中态，其他会话沿用原对象。
+                rows = rows.copy()
+                self._rows_cache = (rows, row_sids, member_sids, times)
+                self._rows_cache_key = cache_key
+            if previous != current_id:
+                old = self._row_index.get(previous)
+                new = self._row_index.get(current_id)
+                if old is not None:
+                    rows[old] = dict(rows[old], selected=False)
+                if new is not None:
+                    rows[new] = dict(rows[new], selected=True)
+                self._selected_row = rows[new]["id"] if new is not None else ""
+            _sync_activity(self, states, current_id)
+            changed = {}
+            if edits:
+                self._rows_cache_records = list(records)
+                for index, record in edits.items():
+                    row = rows[index]
+                    times[index] = str(record.get("last_time") or "")
+                    fields = {
+                        "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
+                        "desc": str(record.get("preview") or ""),
+                        "meta": self._relative_time(times[index]),
+                    }
+                    diff = {k: v for k, v in fields.items() if row[k] != v}
+                    if diff:
+                        rows[index] = {**row, **diff}
+                        changed[row["id"]] = diff
+            if bucket != self._time_bucket:
+                self._time_bucket = bucket
+                for row, stamp in zip(rows, times):
+                    meta = self._relative_time(stamp)
+                    if row["meta"] != meta:
+                        row["meta"] = meta
+                        changed.setdefault(row["id"], {})["meta"] = meta
             if changed:
-                _mark_rows_changed(self)
+                pending = self.__dict__.setdefault("_pending_edits", {})
+                for sid, fields in changed.items():
+                    pending.setdefault(sid, {}).update(fields)
+                self._ui_rev = self.__dict__.get("_ui_rev", 0) + 1
             return rows
         self._member_lookup.clear()
         rows = []
         row_sids = []
         member_sids = []
         times = []
-        all_sids: set[str] = set()
+        row_index: dict[str, int] = {}
         # 临时会话行（当前窗口内存，不落盘）：project 留空 = 不属于任何项目，
         # 前端只把它们放进「最近」分组，不进项目分组/全部会话
         for item in temp_records:
@@ -546,7 +725,7 @@ class HistoryPage(WebUIPage):
             row_sids.append(sid)
             member_sids.append([])
             times.append(last_time)
-            all_sids.add(sid)
+            row_index[sid] = len(rows)
             rows.append({
                 "id": sid,
                 "session_id": sid,
@@ -576,12 +755,14 @@ class HistoryPage(WebUIPage):
                 key = sid or "team-member:" + ":".join(
                     (run_id, str(member.get("window_id") or ""), name)
                 )
-                self._member_lookup[key] = dict(member)
+                entry = dict(member)
+                entry["team_run_id"] = run_id
+                self._member_lookup[key] = entry
                 state = states.get(sid, "") if sid else ""
                 member_states.append(state)
                 sids.append(sid)
                 if sid:
-                    all_sids.add(sid)
+                    row_index[sid] = len(rows)
                 members.append({"id": key, "session_id": sid, "name": name, "title": str(member.get("title") or ""),
                                 "state": state, "unread": False})
                 selected = selected or bool(sid and sid == current_id)
@@ -590,7 +771,7 @@ class HistoryPage(WebUIPage):
                 row_state = self._dominant_state(member_states) or row_state
             row_sid = str(record.get("session_id") or "")
             if row_sid:
-                all_sids.add(row_sid)
+                row_index[row_sid] = len(rows)
             row_sids.append(row_sid)
             member_sids.append(sids)
             last_time = str(record.get("last_time") or "")
@@ -598,7 +779,7 @@ class HistoryPage(WebUIPage):
             rows.append({
                 "id": f"{run_id}:{project}" if run_id else row_sid,
                 "session_id": row_sid,
-                "title": str(record.get("team_name") or record.get("title") or "未命名会话"),
+                "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
                 "desc": str(record.get("preview") or ""),
                 "project": project,
                 "branch": self._branch(str(record.get("worktree_path") or "")),
@@ -610,9 +791,14 @@ class HistoryPage(WebUIPage):
                 "unread": False,
                 "meta": self._relative_time(last_time),
             })
-        known = all_sids | _known_session_ids(self)
-        _apply_unread_transitions(self, states, known, current_id)
+        self._row_index = row_index
+        self._known_ids = set(row_index)
+        self._selected_row = rows[row_index[current_id]]["id"] if current_id in row_index else ""
+        self._time_bucket = bucket
+        self._row_projects = {row["project"] for row in rows if row["project"]}
+        _apply_unread_transitions(self, states, current_id=current_id)
         unread = self.__dict__.get("_unread") or set()
+        self._cached_unread = set(unread)
         for index, row in enumerate(rows):
             row_unread_flag = bool(row_sids[index] and row_sids[index] in unread)
             for m_index, member in enumerate(row["members"]):
@@ -696,12 +882,12 @@ class HistoryPage(WebUIPage):
 
     def _data(self) -> dict:
         rows = self._archived_rows() if self._tab == "archived" else self._history_rows()
-        projects = self._project_names()
-        projects.extend(
-            str(row.get("project") or "") for row in rows
-            if row.get("project") and row.get("project") not in projects
-        )
-        projects = sorted(set(projects))
+        projects = set(self._project_names())
+        if self._tab == "history" and rows:
+            projects.update(self._row_projects)
+        else:
+            projects.update(str(row["project"]) for row in rows if row.get("project"))
+        projects = sorted(projects)
         snapshot = self._snapshot()
         project_api = _api("project.read")
         if project_api:
@@ -714,7 +900,19 @@ class HistoryPage(WebUIPage):
         window_id = str(snapshot.get("window_id") or "")
         finder = sys.platform == "darwin"
         embedded = bool(self.context.get("embedded"))
+        motion = _motion_enabled()
+        history = _api("session.history") if self._tab == "history" else None
+        draft_reader = history.get("pinned_draft") if history else None
+        draft = draft_reader() if callable(draft_reader) else ""
+        if draft != self.__dict__.get("_last_pin_draft", ""):
+            self._last_pin_draft = draft
+            _mark_rows_changed(self)
+        section_draft = {}
+        if history and callable(history.get("section_draft")):
+            section_draft = self._sync_section_draft(history["section_draft"](), rows)
         return {
+            "sectionDraft": section_draft,
+            "pinnedDraft": draft,
             "tab": self._tab,
             "rows": rows,
             "projects": projects,
@@ -724,35 +922,66 @@ class HistoryPage(WebUIPage):
             "filterAll": _FILTER_ALL,
             "finder": finder,
             "embedded": embedded,
-            "rev": _current_rev(self, projects, window_id, finder, embedded),
+            "motion": motion,
+            "rev": _current_rev(self, projects, window_id, finder, embedded, motion),
         }
 
     @staticmethod
     def _result(ok: bool) -> dict:
         return {"ok": bool(ok)}
 
-    def rpc_run_state_rects(self, items: list | None = None) -> dict:
-        """JS 上报的可见运行状态圆点矩形（视口 CSS px）：交覆盖层播放预渲染帧。"""
+    def rpc_resize_columns(self, rows: list) -> dict:
+        """由页面提供可见时间、按钮组和搜索栏与左侧内容的分界。"""
+        setter = getattr(self._servo_view, "setResizeColumns", None)
+        if callable(setter):
+            width, height = self.width(), self.height()
+            columns = []
+            for row in rows:
+                if not isinstance(row, list) or len(row) != 3 or not all(isinstance(n, int) for n in row):
+                    continue
+                top, bottom, inset = row
+                if 0 <= top < bottom <= height and 0 < inset < width:
+                    columns.append((top, bottom, inset))
+            setter(tuple(columns))
+        return self._result(True)
+
+    def rpc_run_state_rects(self, items: list | None = None, clip: dict | None = None) -> dict:
+        """JS 上报的可见运行状态圆点矩形与滚动视口裁剪框（CSS px）：交覆盖层播放预渲染帧。"""
         overlay = getattr(self, "_run_state_overlay", None)
         if overlay is not None:
-            overlay.set_items(items or [])
+            overlay.set_items(items or [], clip)
         return self._result(True)
 
     def rpc_data(self) -> dict:
         data = self._data()
         # JS 侧立即 apply 这份快照，同样记作已下发，避免随后的 refresh 重复推送
         self.__dict__["_last_emitted_rev"] = data.get("rev")
+        if self.__dict__.pop("_pending_edits", None):
+            self._structure_rev = data["rev"]
+        _mark_pushed_state(self)
+        # 队列里可能还排着更早入队的 data（refresh 的 0ms flush 尚未执行）：
+        # 本次返回值已是最新快照，丢弃旧排队项，避免旧 rev 事件随后到达把列表顺序冲回去。
+        bridge = getattr(self, "_bridge", None)
+        if bridge is not None:
+            try:
+                bridge.discard("data")
+            except Exception:
+                pass
         return data
 
     def rpc_switch_tab(self, tab: str = "history") -> dict:
         if tab not in {"history", "archived"}:
             raise ValueError("未知的历史会话页签")
         self._tab = tab
-        return self._data()
+        data = self._data()
+        _mark_pushed_state(self)
+        return data
 
     def rpc_filter_project(self, value: str = _FILTER_ALL) -> dict:
         self._filter = str(value or _FILTER_ALL)
-        return self._data()
+        data = self._data()
+        _mark_pushed_state(self)
+        return data
 
     @staticmethod
     def _load_preferences() -> dict:
@@ -786,14 +1015,100 @@ class HistoryPage(WebUIPage):
             logger.warning(f"[history-manager] 保存侧栏偏好失败: {e}")
             return False
 
+    def _sync_section_draft(self, draft: dict, rows: list[dict]) -> dict:
+        # 新建复用同一空白页。只在首条历史出现后写分区，切走时也检查上一份草稿。
+        previous = self.__dict__.get("_last_section_draft", {})
+        pending = previous or draft
+        if pending and any(r["id"] == pending["id"] for r in rows):
+            sections = copy.deepcopy(self._preferences.get("sections", []))
+            target = next((v for v in sections if v["id"] == pending["section"]), None)
+            if target and pending["id"] not in target["items"]:
+                target["items"].insert(0, pending["id"])
+                if not self.rpc_preferences({"sections": sections})["ok"]:
+                    return previous
+            if draft == pending:
+                self.rpc_clear_section_draft(draft["id"])
+                draft = {}
+        if draft != previous:
+            self._last_section_draft = draft
+            _mark_rows_changed(self)
+        return draft
+
+    def rpc_new_in_section(self, section: str) -> dict:
+        target = next((v for v in self._preferences.get("sections", []) if v["id"] == section), None)
+        if not target:
+            return self._result(False)
+        projects = [key.removeprefix("project:") for key in target["items"] if key.startswith("project:")]
+        project = self._filter if self._filter != _FILTER_ALL else projects[0] if len(projects) == 1 else ""
+        api = _api("session.manage")
+        create = api.get("new_in_section") if api else None
+        return self._result(bool(callable(create) and create(project, section)))
+
+    def rpc_clear_section_draft(self, session_id: str) -> dict:
+        api = _api("session.manage")
+        clear = api.get("clear_section_draft") if api else None
+        return self._result(bool(callable(clear) and clear(session_id)))
+
+    def rpc_section_name(self, name: str = "") -> dict:
+        from app.plugins.sdk import SingleInputDialog
+
+        dialog = SingleInputDialog(
+            title="编辑分区" if name else "新建分区", default_text=name,
+            confirm_text="保存" if name else "创建", parent=self.window(),
+        )
+        names = []
+        dialog.confirmed.connect(names.append)
+        dialog.exec_()
+        dialog.deleteLater()
+        return {"name": names[0].strip() if names else "", "id": "custom:" + uuid.uuid4().hex}
+
     def rpc_preferences(self, values: dict | None = None) -> dict:
         if not isinstance(values, dict):
             return self._result(False)
+        previous = self._preferences.copy()
         self._preferences.update({key: value for key, value in values.items() if key in _PREF_KEYS})
         ok = self._save_preferences()
         if not ok:
-            logger.warning(f"[history-manager] 侧栏偏好保存失败: {self._preferences}")
+            self._preferences = previous
+            logger.warning("[history-manager] 侧栏偏好保存失败")
         return self._result(ok)
+
+    def rpc_place(self, session_ids: list[str], pinned: bool, project: str, values: dict) -> dict:
+        """先验证整批会话，再更新真实项目/置顶状态和侧栏顺序。失败时逆序恢复。"""
+        rows = {r["id"]: r for r in self._history_rows() if not r.get("team") and not r.get("temp")}
+        if not session_ids or any(sid not in rows for sid in session_ids):
+            return self._result(False)
+        api = _api("session.history.write") or {}
+        undo = []
+        try:
+            for sid in dict.fromkeys(session_ids):
+                row = rows[sid]
+                for method, old, new in (
+                    ("move_to_project", row["project"], project or row["project"]),
+                    ("set_pinned", bool(row.get("pinned")), pinned),
+                ):
+                    if old == new:
+                        continue
+                    if not api[method](sid, new):
+                        raise RuntimeError(method)
+                    undo.append((method, sid, old))
+            if not self.rpc_preferences(values)["ok"]:
+                raise RuntimeError("preferences")
+        except Exception as exc:
+            logger.warning(f"[history-manager] 移动会话失败: {exc}")
+            for method, sid, old in reversed(undo):
+                try:
+                    if not api[method](sid, old):
+                        logger.error(f"[history-manager] 恢复 {method} 失败")
+                except Exception:
+                    logger.exception("[history-manager] 无法恢复会话位置")
+            return self._result(False)
+        finally:
+            if undo:
+                self._rows_cache_key = None
+        if project and self._filter != _FILTER_ALL:
+            self._filter = project
+        return self._result(True)
 
     def rpc_new_session(self, project: str = "") -> dict:
         """新建会话：非当前项目先切项目再新建，当前项目直接走纯新建。
@@ -819,18 +1134,54 @@ class HistoryPage(WebUIPage):
         api = _api("session.manage")
         return self._result(bool(api and api["new"]()))
 
+    def rpc_new_pinned(self) -> dict:
+        api = _api("session.manage")
+        create = api.get("new_pinned") if api else None
+        project = "" if self._filter == _FILTER_ALL else self._filter
+        return self._result(bool(callable(create) and create(project)))
+
+    def rpc_cancel_draft_pin(self, session_id: str = "") -> dict:
+        api = _api("session.manage")
+        cancel = api.get("cancel_draft_pin") if api else None
+        return self._result(bool(callable(cancel) and cancel(session_id)))
+
     def rpc_new_temp_session(self) -> dict:
         """新建临时会话：进入空白草稿并切到临时态（不落盘、不进历史）。"""
         api = _api("session.manage")
         fn = api.get("new_temp") if api else None
         return self._result(bool(callable(fn) and fn()))
 
-    def rpc_select(self, session_id: str = "", message_id: str = "") -> dict:
+    def rpc_close_temp(self, session_id: str = "") -> dict:
+        """关闭临时会话（不落盘）：从窗口内存移除；当前会话则回到空白临时页。"""
+        api = _api("session.manage")
+        fn = api.get("close_temp") if api else None
+        return self._result(bool(callable(fn) and fn(session_id)))
+
+    def rpc_select(self, session_id: str = "", message_id: str = "", rev: int | None = None) -> dict:
+        if rev is None:
+            return HistoryPage._select(self, session_id, message_id)
+        was_selecting = self.__dict__.get("_selecting", False)
+        self._selecting = True
+        try:
+            result = self._select(session_id, message_id)
+        finally:
+            self._selecting = was_selecting
+        if result["ok"]:
+            update = _history_update(self, self._data(), rev)
+            if update:
+                event, payload = update
+                result[event] = payload
+        else:
+            self.refresh()
+        return result
+
+    def _select(self, session_id: str, message_id: str) -> dict:
         if not session_id:
             return self._result(False)
         # 点击阅读即已读：清掉该会话（含团队成员对应会话）的未读标记
         unread = self.__dict__.setdefault("_unread", set())
         unread.discard(session_id)
+        self.__dict__.pop("_manual_unread_current", None)
         member = self._member_lookup.get(session_id)
         if member is not None:
             member_sid = str(member.get("session_id") or "")
@@ -867,14 +1218,20 @@ class HistoryPage(WebUIPage):
                 job = jobs.get(request_id)
                 if job is None:
                     return {"done": True, "results": []}
+                if job["task"].cancelled():
+                    jobs.pop(request_id, None)
+                    return {"done": True, "results": []}
                 if not job["done"]:
                     return {"done": False, "request_id": request_id}
                 jobs.pop(request_id, None)
-                return {"done": True, "results": job["results"]}
+                response = {"done": True, "results": job["results"]}
+                if job.get("failed"):
+                    response["failed"] = True
+                return response
         with lock:
             for job in jobs.values():
                 if not job["done"]:
-                    job["cancel"].set()
+                    job["task"].cancel()
             jobs.clear()
         term = str(query or "").strip()
         if len(term) < 3 or self._tab != "history":
@@ -883,9 +1240,14 @@ class HistoryPage(WebUIPage):
         search = api.get("search_content") if api else None
         if not callable(search):
             return {"done": True, "results": []}
+        # 与侧栏可见范围一致，避免隐藏项目占满前 100 个正文命中名额。
+        hidden = set(self._preferences.get("hidden") or [])
         session_ids = []
         for row in self._history_rows():
-            if self._filter not in (_FILTER_ALL, str(row.get("project") or "")):
+            project = str(row.get("project") or "")
+            if row.get("temp") or self._filter not in (_FILTER_ALL, project):
+                continue
+            if self._filter == _FILTER_ALL and project in hidden:
                 continue
             session_id = str(row.get("session_id") or "")
             if session_id:
@@ -895,25 +1257,75 @@ class HistoryPage(WebUIPage):
                 for member in row.get("members") or []
                 if member.get("session_id")
             )
-        with lock:
-            token = uuid.uuid4().hex
-            cancel = threading.Event()
-            jobs[token] = {"done": False, "results": [], "cancel": cancel}
+        token = uuid.uuid4().hex
 
-        def run_search() -> None:
+        def run_search(handle) -> None:
+            failed = False
             try:
-                results = search(term, session_ids=session_ids, limit=100, is_cancelled=cancel.is_set) or []
+                results = search(term, session_ids=session_ids, limit=100, is_cancelled=handle.cancelled) or []
             except Exception as exc:  # noqa: BLE001 - content search must not break the history pane
                 logger.warning(f"[history-manager] 正文搜索失败: {exc}")
+                failed = True
                 results = []
             with lock:
                 current = jobs.get(token)
                 if current is not None:
+                    current["failed"] = failed
                     current["results"] = results
                     current["done"] = True
 
-        threading.Thread(target=run_search, name="DriFoxHistorySearch", daemon=True).start()
+        try:
+            tasks = self.__dict__.get("_content_search_pool")
+            if tasks is None:
+                pool = pool_for(_PLUGIN_NAME, surface="ui")
+                if pool is None:
+                    raise RuntimeError("能力池未就绪")
+                tasks = self._content_search_pool = pool.branch("task.background", owner=self)
+            with lock:
+                task = tasks["task.background"](run_search, name="DriFoxHistorySearch", key="content")
+                jobs[token] = {"done": False, "results": [], "task": task}
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.warning(f"[history-manager] 无法启动正文搜索: {exc}")
+            return {"done": True, "results": [], "failed": True}
         return {"done": False, "request_id": token}
+
+    def rpc_mark_read(self, session_ids: list, read: bool = True) -> dict:
+        """只更新本页已有会话，与后台任务完成产生的未读点共用一份状态。"""
+        ids = _known_session_ids(self).intersection(session_ids)
+        if not ids:
+            return self._result(False)
+        if read:
+            self._unread.difference_update(ids)
+            self._pending_finished.difference_update(ids)
+            if self.__dict__.get("_manual_unread_current") in ids:
+                self.__dict__.pop("_manual_unread_current", None)
+        else:
+            self._unread.update(ids)
+            current = self._snapshot().get("session_id")
+            if current in ids:
+                self._manual_unread_current = current
+        self._emit_state_refresh()
+        return self._result(True)
+
+    def rpc_rename(self, session_id: str = "") -> dict:
+        from app.plugins.sdk import SingleInputDialog
+
+        row = next((r for r in self._history_rows() if r["id"] == session_id), None)
+        if not row or row.get("team") or row.get("temp"):
+            return self._result(False)
+        dialog = SingleInputDialog(
+            title="重命名会话", default_text=row["title"], confirm_text="保存", parent=self.window()
+        )
+        titles = []
+        dialog.confirmed.connect(titles.append)
+        dialog.exec_()
+        dialog.deleteLater()
+        title = titles[0].strip() if titles else ""
+        if not title or title == row["title"]:
+            return self._result(True)
+        api = _api("session.history.write")
+        rename = api.get("rename") if api else None
+        return self._result(bool(callable(rename) and rename(session_id, title)))
 
     def rpc_pin(self, session_id: str = "", pinned: bool = False) -> dict:
         api = _api("session.history.write")
@@ -928,6 +1340,49 @@ class HistoryPage(WebUIPage):
     def rpc_move(self, session_id: str = "", project: str = "") -> dict:
         api = _api("session.history.write")
         return self._result(bool(api and api["move_to_project"](session_id, project)))
+
+    def rpc_archive_section(self, section: str) -> dict:
+        """只归档当前范围内、归属此分区的普通空闲会话，不跨入其他分区。"""
+        sections = self._preferences.get("sections", [])
+        target = next((v for v in sections if v["id"] == section), None)
+        api = _api("session.history.write")
+        if not target or not api:
+            return self._result(False)
+        direct = {key: v["id"] for v in sections for key in v["items"]}
+        hidden = set(self._preferences["hidden"])
+        pinned = set(self._preferences["pinned"])
+
+        def eligible():
+            for row in self._history_rows():
+                project = row["project"]
+                if self._filter != _FILTER_ALL and self._filter != project:
+                    continue
+                if self._filter == _FILTER_ALL and project in hidden:
+                    continue
+                if row["pinned"] or row["team"] or row.get("temp") or row["state"] not in ("", "error"):
+                    continue
+                parent = None if project in pinned else direct.get("project:" + project)
+                if direct.get(row["id"], parent) == section:
+                    yield row["id"]
+
+        ids = list(eligible())
+        if not ids:
+            QMessageBox.information(self, "归档聊天", "当前分区没有可归档的普通会话。")
+            return self._result(True)
+        answer = QMessageBox.question(
+            self, "归档聊天",
+            f"归档“{target['name']}”中当前筛选范围内的 {len(ids)} 条普通会话？包含分区内项目的会话，"
+            "跳过运行中、等待回答和团队会话。可在已归档中恢复。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return self._result(True)
+        # 确认期间状态可能变化，不能把刚开始执行的会话纳入归档。
+        allowed = set(eligible())
+        failed = sum(1 for sid in ids if sid in allowed and not api["archive"](sid))
+        if failed:
+            QMessageBox.warning(self, "归档聊天", f"有 {failed} 条会话归档失败。")
+        return self._result(True)
 
     def rpc_archive(self, session_id: str = "") -> dict:
         api = _api("session.history.write")
@@ -955,33 +1410,28 @@ class HistoryPage(WebUIPage):
         )
         return self._result(all(bool(api["import"](path)) for path in paths) if paths else True)
 
+    def _update_project_placement(self, project: str, new_name: str = "") -> None:
+        key = "project:" + project
+        replacement = "project:" + new_name
+        orders = self._preferences.get("orders", {})
+        order = orders.pop(key, None)
+        if new_name and order is not None:
+            orders[replacement] = order
+        for group, field in [(self._preferences, "pinOrder")] + [
+            (section, "items") for section in self._preferences.get("sections", [])
+        ]:
+            if key in group.get(field, []):
+                group[field] = [replacement if k == key else k for k in group[field] if new_name or k != key]
+
     def rpc_project(self, action: str = "", project: str = "") -> dict:
-        if action == "alias":
-            from app.plugins.sdk import SingleInputDialog
-
-            value = ""
-
-            def _on_confirmed(text: str):
-                nonlocal value
-                value = text
-
-            dialog = SingleInputDialog(
-                title="重命名项目",
-                hint="输入新的项目名称",
-                placeholder="项目名称",
-                default_text=project,
-                confirm_text="重命名",
-                cancel_text="取消",
-                parent=self.window(),
-            )
-            dialog.confirmed.connect(_on_confirmed)
-            dialog.exec_()
-            new_name = value.strip()
-            if new_name and new_name != project:
-                api = _api("project.write")
-                rename = api.get("rename") if api else None
-                if not callable(rename) or not rename(project, new_name):
-                    return self._result(False)
+        if action == "edit":
+            api = _api("project.write")
+            edit = api.get("edit") if api else None
+            new_name = edit(project) if callable(edit) else None
+            if not new_name:
+                return self._result(False)
+            if new_name != project:
+                self._update_project_placement(project, new_name)
                 for key in ("pinned", "folded", "hidden", "order"):
                     self._preferences[key] = [new_name if item == project else item for item in self._preferences[key]]
                 aliases = dict(self._preferences.get("aliases") or {})
@@ -1062,6 +1512,7 @@ class HistoryPage(WebUIPage):
         delete = api.get("delete") if api else None
         if not callable(delete) or not delete(project):
             return self._result(False)
+        self._update_project_placement(project)
         for key in ("pinned", "folded", "hidden", "order"):
             self._preferences[key] = [item for item in self._preferences[key] if item != project]
         aliases = dict(self._preferences.get("aliases") or {})

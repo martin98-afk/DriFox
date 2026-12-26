@@ -13,11 +13,13 @@
 - 项目笔记已交由 BuildSystemPrompt hook (read_project_notes) 从 AGENTS.md 读取注入。
 """
 
-from typing import Any, Dict, List, Optional
+import os
+from typing import Any, Dict, Optional
 
 from loguru import logger
 
 from app.core.store import ProjectWorkdirRepository
+
 
 class MemoryManagerCore:
     """项目工作目录管理器核心类（全局单例，跨窗口共享）"""
@@ -47,9 +49,10 @@ class MemoryManagerCore:
 
             engine = get_session_storage()
             # hasattr 降级：引擎无 is_initialized / store（第三方实现）→ 视为未初始化
-            if getattr(engine, "is_initialized", False) and getattr(engine, "store", None) is not None:
+            store = getattr(engine, "store", None)
+            if getattr(engine, "is_initialized", False) and store is not None:
                 self._session_store = engine
-                self._db_manager = engine.store._db
+                self._db_manager = store._db
                 logger.info("[MemoryManager] SQLite 存储已启用")
 
                 self._workdir_repo = ProjectWorkdirRepository(self._db_manager)
@@ -64,6 +67,27 @@ class MemoryManagerCore:
         return self._workdir_repo
 
     # ==================== 项目工作目录 API ====================
+
+    def get_project_workspaces(self, project: str) -> list[str]:
+        """读取项目绑定，第一项为默认工作目录。"""
+        if not self._workdir_repo:
+            raise RuntimeError("工作区存储不可用")
+        return self._workdir_repo.get_workspaces(project)
+
+    def additional_workspaces(self, project: str, workdir: str) -> list[str]:
+        """仅当会话在主工作区中时补充绑定，独立工作树保持隔离。"""
+        if not project or not workdir or not self._workdir_repo:
+            return []
+        try:
+            roots = self.get_project_workspaces(project)
+            if roots and os.path.normcase(os.path.normpath(roots[0])) == os.path.normcase(os.path.normpath(workdir)):
+                return roots[1:]
+        except Exception as e:
+            logger.warning(f"[MemoryManager] 读取附加工作区失败: {e}")
+        return []
+
+    def set_project_workspaces(self, project: str, paths: list[str]) -> bool:
+        return bool(self._workdir_repo and self._workdir_repo.set_workspaces(project, paths))
 
     def get_working_directory(self, project: str) -> Optional[str]:
         """获取项目工作目录；未设置返回 None"""

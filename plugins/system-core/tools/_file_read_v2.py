@@ -1,5 +1,6 @@
 """文件符号大纲和快照行读取。"""
 import ast
+import io
 
 def symbols(content: str, suffix: str):
     if suffix.lower() != ".py":
@@ -19,22 +20,28 @@ def symbols(content: str, suffix: str):
     visit(root)
     return out
 
-def outline(content: str, suffix: str) -> str:
-    items = symbols(content, suffix)
+def outline(content: str, suffix: str, *, spans=None) -> str:
+    items = symbols(content, suffix) if spans is None else spans
     return "\n".join(f"{a}-{b} {name}" for a, b, name in items) or "无可定位的函数或类"
 
 def read_range(content: str, start: int, end: int) -> str:
-    lines = content.splitlines(keepends=True)
+    lines = io.StringIO(content, newline="").readlines()
     if start < 1 or end < start or start > len(lines) + 1:
         raise ValueError(f"行区间无效：{start}-{end}")
     return "".join(lines[start - 1:end])
 
-def read_symbols(content: str, suffix: str, names: list[str]):
-    entries = {name: (a, b) for a, b, name in symbols(content, suffix)}
+def read_symbols(content: str, suffix: str, names: list[str], *, spans=None):
+    """整次调用只建一次符号表、切一次行，重复定义不能默选最后一处。"""
+    entries = {}
+    for a, b, name in symbols(content, suffix) if spans is None else spans:
+        entries[name] = None if name in entries else (a, b)
+    rows = io.StringIO(content, newline="").readlines()
     blocks = []
     for name in names:
-        if name not in entries:
-            raise ValueError(f"符号未找到或不唯一：{name}")
-        a, b = entries[name]
-        blocks.append(f"[{name} · {a}-{b}]\n{read_range(content, a, b).rstrip()}")
+        span = entries.get(name)
+        if not span:
+            raise ValueError(f"符号未找到或不唯一：{name}，请按行号读取")
+        a, b = span
+        body = "".join(rows[a - 1:b]).rstrip()
+        blocks.append(f"[{name} · {a}-{b}]\n{body}")
     return "\n\n".join(blocks)

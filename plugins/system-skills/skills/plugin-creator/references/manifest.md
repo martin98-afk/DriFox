@@ -18,18 +18,9 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 
 ---
 
-## Schema 校验
+## 清单检查
 
-所有合法 manifest 必须通过 [schemas/plugin.schema.json](https://github.com/martin98-afk/drifox-plugins/blob/main/schemas/plugin.schema.json) 校验：
-
-```bash
-# 在 drifox-plugins 的本地 clone 中执行
-python tools/validate_plugins.py
-```
-
-> 没有本地 clone？先 `git clone https://github.com/martin98-afk/drifox-plugins.git`
-
----
+安装版用 plugin_workspace 的 check 检查草稿结构。外部市场有单独的发布规范，仅发布时参考 publishing.md。
 
 ## 字段总表
 
@@ -59,9 +50,14 @@ python tools/validate_plugins.py
 | `dependencies` | object | 无 | 插件间依赖 + 第三方 pip 依赖声明（见下节） |
 | `icon` | object | 无 | `{"light": "icon.svg", "dark": "icon_dark.svg"}` |
 | `config_schema` | object | 无 | E1 配置契约，见下节 |
+| `config_keys` | string[] | 无 | 自绘设置页的自管配置键，使用非空名称，不生成自动表单 |
 | `api_version` | int | `1` | 插件 API 契约版本。`>= 2` 时 `capabilities` 缺失按空清单处理（从严） |
 | `capabilities` | string[] | 无 | 能力池声明，见下节 |
+| `task_limits` | object | 宿主上限 | 各通道按插件收紧并发 `max_concurrency`、未交付总数 `max_outstanding`、时限 `timeout_ms`（最多一天）和计算输入输出 `max_compute_bytes`，均为正整数 |
+| `ptc_parallel` | bool | 未声明 | 宿主识别此清单字段，但当前加载器未自动继承。仅对可并行的安全工具显式传 `metadata={"ptc_parallel": True}`，以实际注册结果为准。 |
 | `module_prefixes` | string[] | 无（默认用目录名） | 热重载/卸载时要摘除的模块前缀。插件自己往 `sys.modules` 塞过与目录名不同名的一级包时才需声明 |
+| `reload_paths` | object | 无 | 把插件根下共享 Python 源码的相对路径映射到需重载的组件列表，例如 `{"shared": ["ui", "tools"]}`。按最长路径匹配，不能包含通配符、上级目录或覆盖标准组件路由 |
+| `independent_providers` | bool | false | 仅当各服务商入口互不依赖时开启。只改独立入口可保留其它服务商实例。清单、辅助文件或文件集合变化时完整重载本插件的服务商 |
 
 ### `components` 子字段
 
@@ -88,11 +84,12 @@ python tools/validate_plugins.py
   "transports": true,
   "stream_sinks": true,
   "context_tiers": true,
-  "budget_resolvers": true
+  "budget_resolvers": true,
+  "startup_animation": true
 }
 ```
 
-全部 22 个 flag。每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
+宿主按目录和入口文件实际探测组件，覆盖清单中的 `components`。每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
 
 `context_tiers` 与 `budget_resolvers` 对应的目录是 `context_tiers/` 和 `budget_resolvers/`，由 `ContextPolicyRegistry` 消费（`register_tier` / `register_budget_resolver`），不走 `ui/`。
 
@@ -112,22 +109,7 @@ python tools/validate_plugins.py
 
 判据是「**这个插件用到的最晚引入的那条宿主能力，从哪个版本开始有**」，不是「我开发时的宿主版本」，也不是「随手填个保守值」。填高了白丢用户，填低了装完静默缺能力。
 
-定位步骤（在 DriFox 主仓库执行）：
-
-```bash
-# 1. 对每条声明的能力，找它进入源码的提交
-git log -S'"session.history"' --oneline -- app/plugins/capabilities | tail -1
-
-# 2. 把提交锚到版本号（锚点可能是 -beta）
-git describe --tags <commit> --always
-
-# 3. 用 CHANGELOG 的人工描述交叉验证
-awk 'NR<=<行号> && /^## /{h=$0} END{print h}' CHANGELOG.md
-```
-
-取所有能力的**上界**：一条 0.6.13 才有、另一条 0.6.9 就有，写 `0.6.13`。可复查口径：`session.history` 自 v0.6.13 起，`ui.card.hide` 自 v0.6.9 起，`api_version: 2` 契约自 v0.6.10 起。
-
-`api_version: 2` 的插件几乎都有下限，漏写 `min_host_version` 会让老宿主装上注定静默缺能力的插件。
+按目标版本公开的能力表和已验证的最低版本填写。无法验证版本时明确说明兼容范围未核实，不推测版本号。
 
 ### `platforms` 与 pip 平台键是两套
 
@@ -196,7 +178,7 @@ API Set 虚拟名须当系统库排除。
 
 ## 能力声明（capabilities + api_version）
 
-新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化等）统一走 `from app.plugins.sdk import caps_for`，不要直连主程序内部模块。
+新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化 / 浮动卡壳 / 桥 / 后台线程等）统一走 `from app.plugins.sdk import caps_for`，并显式传 `plugin=PLUGIN_NAME, surface="ui"`（缺省按调用栈文件名推断，包装函数/线程入口会推断失败），不要直连主程序内部模块。
 
 ```json
 {
@@ -211,9 +193,10 @@ API Set 虚拟名须当系统库排除。
 
 | 状态 | 行为 |
 |---|---|
-| 有 `capabilities` | 按清单裁剪（支持 `"tool.*"` 与 `"*"`） |
+| `capabilities` 为数组 | 按清单裁剪，宿主能力支持 `"tool.*"` 与 `"*"` |
+| 字段值为 `null` 或其他非数组值 | 宿主按空清单处理，离线测试直接报错 |
 | `"capabilities": []` | 只剩 `state.kv` / `plugin.log` |
-| 无该字段且 `api_version <= 1` | 兼容期全量放行 + warning |
+| 无该字段且 `api_version <= 1` | 放行当前入口的宿主能力，排除跨插件服务并记录警告 |
 | 无该字段且 `api_version >= 2` | 等同 `[]` |
 
 ⚠ **静默失效陷阱**：`api_version >= 2` 但漏写某项能力 → 该能力直接消失，无
@@ -221,20 +204,21 @@ API Set 虚拟名须当系统库排除。
 manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 排查手法：
 `plugins.log` 搜 `[CapabilityAudit] plugin=<name>`，看是「全量注入」还是按清单。
 
-**加载期校验**：声明了 CATALOG 不存在的 ID（typo、已删除能力）→ 插件加载即产
-`[CapabilityManifest] 未知能力 ID` warning（manifest_warnings，随 PluginInfo
-可见），不必等运行期撞 `CapabilityDenied`。
+**加载期校验**会把未识别的 ID 写入 `PluginInfo.manifest_warnings`。对照下方公开目录逐项核实宿主能力，只保留实际需要的声明。
 
-**差集审计**（在 DriFox 主仓库跑，读本机日志）：`python tools/capability_report.py`
-（`--since 日期` 排除兼容期全量放行时期的历史使用污染，`--json` 机器可读）报
-四类差集：兼容期插件的建议声明清单（可直接照抄进 manifest）/ 已声明但从未用
-（可从清单删）/ 用到声明外能力（异常 = 存在绕过路径）/ 孤儿插件。升
-`api_version: 2` 前跑一次校准清单。
+### 插件间共享服务
+
+双方须显式声明同一个 `service.<提供方清单名>:<操作名>`，例如 `service.data-store:read`。操作名以小写字母开头，只含小写字母、数字和下划线，最多 64 个字符。服务按高风险操作审核。`*`、`service.*` 及旧版兼容清单均不授予服务。UI 和工具入口各自独立。
+
+- 提供方通过 `app.plugins.sdk.pool_for()` 取得能力池，在自己的命名空间调用 `caps.provide(id, fn)` 发布函数。返回值可提前撤销服务，重复调用安全。只返回使用方所需的数据。
+- 使用方调用 `handle = caps.inject(id, setup)`。`setup(ready)` 中的 `ready[id]` 是当前函数。每轮资源用 `ready.on_dispose(close)` 登记。组合服务用 `ready.provide(id, fn)` 在初始化成功后一起发布。
+- `handle.snapshot()` 显示当前状态及缺少的必需项。`handle.retry()` 只重试失败的绑定，`handle()` 停止本次登记。服务撤销后请勿复用旧函数。
+- 离线测试可把服务函数放进 `make_context(..., values={id: fn})`，也可以从 `plugin_testkit` 导入 `CapabilityRegistry`，将同一个实例通过 `registry=` 传给两个插件的 `make_context`，验证晚加载、撤销和恢复。
 
 ### 能力目录全集
 
-唯一真相是能力目录 `CATALOG`（`from app.plugins.capabilities.catalog import CATALOG` 可读）。快照
-（2026-12-05 对齐 101 条；新增能力以主程序为准）：
+下表列出宿主的静态能力目录 `CATALOG`。跨插件服务按精确 ID 动态解析。快照
+随技能分发，新增能力以目标版本公开目录为准。会话操作见 [会话生命周期](session-lifecycle.md)。
 
 > **能替代直连的三条优先用**：读自己的配置走 `plugin.config.read`（别 import
 > `PluginConfigStore`）、要一段模型输出走 `model.complete`（别自建 openai
@@ -253,11 +237,14 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.list` | 窗口内存会话列表（`host.session_manager.sessions`） | ui |
 | `session.history` / `session.history.write` | **持久化**历史会话只读面 / 改写（置顶·移动·归档·恢复·删除·导入） | ui |
 | `session.manage` / `session.invalidate` | 切换·新建当前会话 / 失效 system_prompt 缓存 | ui |
-| `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 定向） | ui, tool |
+| `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 与 `expected_session_id` 定向） | ui, tool |
+| `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
+| `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
 | `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |
 | `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
 | `input.read` | 输入框文本与附件列表 | **ui** |
+| `input.subscribe` | 订阅输入框编辑和补全事件 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
 | `agent.read` | agent 列表/提示词/管理器 | ui, tool |
 | `subagent.run` | 派生子智能体 | tool |
@@ -268,9 +255,11 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
 | `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
-| `tool.inject` | 向 LLM 注入工具（改变模型可见行为） | **ui** |
+| `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
 | `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
-| `ui.icons` | 主题图标集（Fluent 图标接口） | ui |
+| `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
+| `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
+| `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |
 | `ui.widgets.edge_navigator` | 在插件视口创建带预览和书签的刻度导航控件 | ui |
 | `engine.session` / `engine.stack` | 创建引擎会话（消耗 token）/ 执行栈工厂 | ui |
 | `engine.session.resume` | 按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用） | ui |
@@ -279,19 +268,25 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `mcp.call` / `mcp.register` / `lsp.query` | MCP 调用 / 注册进程内 MCP server（gateway，接入方式见 components/mcp.md）/ LSP 查询 | tool / **ui** |
 | `net.http` | 通用 HTTP(S) 请求（数据外发）：宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体限 10MB；自带代理或镜像重试的请求不要用它 | ui, tool |
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
+| `ui.clipboard.write` | 写入系统剪贴板文本 | ui |
+| `ui.url.open` | 用系统浏览器打开 HTTP 或 HTTPS 链接 | ui |
+| `ui.settings.open` `ui.settings.close` | 打开本插件设置或关闭当前显示的本插件设置 | ui |
 | `ui.artifacts.show` | 向消息卡片成果栏推成果条目（image/video/html/text/file）；工具侧常规通道是 `ToolResult.artifacts` 免声明字段 | ui, tool |
 | `ui.exclusive` `ui.dialog` `ui.events` | 独占 UI 模式 / 文件与确认对话框 / UI 事件总线；`ui.events` 含全局对话报错 `conversation_error` 事件（payload: window_id/session_id/provider/model/message/error_type/timestamp），全局监听插件用它收所有窗口的事件 | ui |
-| `conversation.activity` | 跨窗口对话活动通知栈，提供 `subscribe(callback)` 与 `snapshot(limit)`，事件包含流、工具、提问、授权、完成、错误和会话切换 | ui |
+| `conversation.activity` | 跨窗口对话活动通知栈，提供 `subscribe(callback)` 与 `snapshot(limit)`，以及 `states()`、`subscribe_states(callback)`，事件包含流、工具、提问、授权、完成、错误和会话切换 | ui |
 | `permission.control` | 读取并提交指定窗口当前工具授权决定 | ui |
 | `question.control` | 提问卡控制：订阅提问生命周期 / 读当前题目与已答 / 驱动倒计时 / 代用户提交答案 | ui |
 | `stream.subscribe` | 订阅对话流事件（工具/流/错误/上下文/会话切换） | ui |
 | `stream.errors` | 订阅**宿主窗口**对话报错（结构化：window_id/服务商/模型/error_type）；全局监听全部窗口走 `ui.events` 的 `conversation_error` | ui |
 | `window.active` `window.current` `window.host` | 活跃窗口 / 窗口语义快照 / 宿主顶层窗口 | ui |
-| `window.list` `window.events` `window.workbench` | 窗口 id 集 / tab 切换事件 / 右侧工作台页 | ui |
+| `window.list` `window.events` `window.workbench` | 窗口 id 集 / tab 切换事件 / 右侧工作台页（`open_tab/close_tab/update_tab` 只管理本插件动态页签） | ui |
 | `window.focus_main` | 恢复主程序窗口并请求前台焦点 | ui |
+| `plugin.trial` | 插件扩展专用的 UI 试制与确认安装 | ui |
 | `plugin.read` / `plugin.control` | 已安装插件列表 / 重载启停其他插件 | ui |
+| `plugin.entries` | 侧栏分组、激活、方位与固定状态 | ui |
+| `plugin.enable` | 启停其他插件并刷新界面，高权限，拒绝禁用自身 | ui |
 | `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |
-| `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 仅 `config_schema` 已声明字段） | ui, tool |
+| `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 限 `config_schema` 字段或 `config_keys` 声明的自管键） | ui, tool / **ui** |
 | `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |
@@ -302,6 +297,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `process.start` | 启动后台进程（argv 数组、无 shell，独立于宿主生命周期） | ui, tool |
 | `process.policy` | 按宿主策略准备命令、沙箱和进程配额。`value_style=value` | ui, tool |
 | `app.restart` | 重启宿主程序（拉起新进程并退出当前实例；**销毁性，会丢弃未保存的界面状态**） | ui |
+| `task.compute` | 共享进程独立解释器（打包版用工作线程），纯 Python 无闭包同步函数，入参和返回均为最多 4 MiB 的 bytes，不传窗口和宿主对象 | ui, tool |
 | `task.background` | 宿主线程池跑插件后台任务，返回句柄（`cancelled()` / `progress()` / `cancel()`）；`on_done` / `on_error` 由宿主派回主线程 | ui, tool |
 | `storage.data_dir` / `storage.db` | 插件数据根目录 / 通用数据库执行（受限代理：表名须 `plugin_<name>_` 前缀，禁 ATTACH/PRAGMA） | ui, tool |
 | `secret.read` / `secret.write` | 本插件凭据读写（系统密钥库；account 自动带 `plugin:<name>:` 前缀，跨插件不可读；write 传空串 = 删除，密钥库不可用时返回空/False，不落明文盘） | ui, tool |
@@ -311,17 +307,22 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 
 支持 `"tool.*"` 与 `"*"` 通配；`state.kv`、`plugin.log` 是 UNGATED，不声明也有。
 
+### 按依赖启停功能
+
+`caps = ctx["capabilities"]`。可通过 `caps.inject(["session.read", "session.lifecycle"], setup)` 在两项实现都可用时启动局部功能。`setup` 接收以能力 ID 为键的字典，可返回无参清理函数。实现被替换时先清理再启动。卸载、撤权或主动调用返回的停止函数后，旧订阅不会复活。UI 功能须在主线程登记。
+
 ### 取能力的两条路
 
 | 场景 | 入口 |
 |---|---|
 | 有 `ctx`（浮动卡 / 工作台页 / 输入按钮回调） | `ctx["capabilities"][cap_id]`，或 `ctx["services"][legacy_key]` |
-| **无 ctx（独立弹窗 / 后台线程 / 模块级）** | `from app.plugins.sdk import caps_for; caps_for(cap_id)` |
+| **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from app.plugins.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
 
 ⚠ **独立弹窗（`register_window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
 注入 `context_provider`，不注入 `services` / `capabilities`。弹窗内一律走
-`caps_for(cap_id)`（host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测
-`caps_for("input.write")` 在弹窗内可取到。
+`caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")`（显式传参，别依赖调用栈推断；
+host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for("input.write")` 在弹窗内可取到。
+取回 `None` 先查日志 `[caps_for] plugin=… cap=… 不可用（declared=…, catalog=…）`。
 
 ⚠ `legacy_key` 只覆盖部分能力（见 catalog 的 `LEGACY_MAP`）。`input.write`、
 `theme.read`、`ui.dialog` 等**没有 legacy 键**，`ctx["services"]` 里查不到，

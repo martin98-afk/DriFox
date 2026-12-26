@@ -1,6 +1,6 @@
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QButtonGroup, QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CaptionLabel, RadioButton, StrongBodyLabel
+from app.plugins.sdk import BodyLabel, CaptionLabel, RadioButton, StrongBodyLabel
 
 
 class _Choice(QPushButton):

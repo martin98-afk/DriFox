@@ -42,8 +42,8 @@
 
 | 来源 | 内容 | 特点 |
 |------|------|------|
-| `ctx["capabilities"]` | 101 个能力 ID（读会话、弹通知、发 HTTP…） | 按 manifest 声明裁剪，有审计，**优先用** |
-| `ctx["services"]` | 19 个宿主服务函数 | 恒注入不裁剪，贴内部实现，能力不够时才用 |
+| `ctx["capabilities"]` | 能力池（读会话、弹通知、发 HTTP…） | 按 manifest 声明裁剪，有审计，**优先用** |
+| `ctx["services"]` | 旧服务接口 | 仅维护旧契约，新功能通过声明能力实现，禁止绕过授权 |
 
 ```python
 def my_context_provider():
@@ -200,7 +200,7 @@ UIPluginRegistry 为每个插件卡片创建 context_provider 闭包
 def _ctx_provider():
     ctx = {}
     try:
-        from app.utils.design_tokens import Colors
+        from app.plugins.sdk import Colors
         Colors.refresh()
         ctx["colors"] = {"text_primary": Colors.TEXT_PRIMARY, ...}
     except Exception:

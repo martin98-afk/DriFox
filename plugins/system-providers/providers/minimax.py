@@ -116,6 +116,11 @@ def register(registry):
             name="MiniMax",
             icon="MiniMax",
             api_url="https://api.minimax.chat/v1",
+            preset_urls=[
+                "https://api.minimax.chat/v1",
+                "https://api.minimaxi.com/v1",
+                "https://api.minimax.cn/v1",
+            ],
             auth_type="bearer",
             default_model="MiniMax-M2.5",
             default_params={

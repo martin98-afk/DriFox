@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.infra.token_estimator import count_messages_tokens, per_message_tokens
-from app.plugins.contracts.context_policy import SummaryRequest, user_text
+from app.plugins.contracts.context_policy import SummaryCandidates, SummaryRequest, user_text
 
 def _msg_fingerprint(msg: Any) -> Tuple:
     """单条消息的轻量内容指纹：仅覆盖 token 计算消费的字段。
@@ -97,7 +97,7 @@ class ContextView:
     replay_only: bool = field(default=False, kw_only=True)
     history_pending: bool = field(default=False, kw_only=True)
     history_before_compaction: list[dict[str, Any]] | None = field(default=None, kw_only=True, repr=False)
-    summary_request: SummaryRequest | None = None
+    summary_request: SummaryRequest | SummaryCandidates | None = None
     summary_text: str = ""
     # 服务端上一次计量值加上尚未计量的消息，扣除系统和工具定义后的历史口径。
     reported_tokens: int | None = None

@@ -65,18 +65,21 @@ def tmp_path_fixture():
     return Path(d)
 
 
-def test_enable_plugin_loads_ui(tmp_path):
+def test_enable_plugin_loads_ui(tmp_path, plugin_reload_host, monkeypatch):
     """启用插件时触发 UI 加载
 
     说明：``UIPluginRegistry.reset()`` 会把单例置 ``None``，所以 reset 之后
     必须重新 ``get_instance()``，否则后续断言查询的不是 enable_plugin 内部
     引用到的那个实例。
     """
-    from app.plugins.managers.plugin_manager import PluginManager
+    from app.core.services.plugin_host_service import PluginHostService
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-    pm = PluginManager.get_instance()
-    pm.reset()
+    pm, svc = plugin_reload_host
+    monkeypatch.setattr(PluginHostService, "_instance", svc)
+    monkeypatch.setattr(pm, "_get_enabled_set", lambda: set())
+    monkeypatch.setattr(pm, "_save_enabled_set", lambda names: None)
+    monkeypatch.setattr(pm, "_trigger_plugin_changed_hook", lambda *args: None)
     reg = UIPluginRegistry.get_instance()
     reg.reset()
     # reset() 会重置单例本身，重新拿一次保证后续查询命中正确实例
@@ -116,6 +119,7 @@ def register_ui(r: UIPluginRegistry):
     pm._plugins[info.name] = info
 
     # 启用插件
+    assert pm.is_initialized()
     pm.enable_plugin("plug-ui-load")
     # UI 应已加载：必须再拿一次以确保命中 enable 内部引用的实例
     reg = UIPluginRegistry.get_instance()

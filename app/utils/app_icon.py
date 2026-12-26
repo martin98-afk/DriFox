@@ -1,17 +1,18 @@
-"""供 Fluent 控件使用的 DriFox 主题图标，共享 get_icon 的 Qt 资源。"""
+""" DriFox 主题图标，共享 get_icon 的 Qt 资源。"""
 
 from enum import Enum
 
-from qfluentwidgets import FluentIconBase, Theme, getIconColor
+from app.ui.icon import ThemeIcon, Theme, getIconColor
 
 from app.utils import icons_light_rc, icons_rc  # noqa: F401
 
 
-class AppIcon(FluentIconBase, Enum):
+class AppIcon(ThemeIcon, Enum):
     ACCEPT = "check"
     ADD = "新建"
     APPLICATION = "新建窗口"
     BOOK = "book-open"
+    BRANCH = "分支"
     BRIGHTNESS = "sun"
     BROOM = "brush-cleaning"
     BRUSH = "paintbrush"
@@ -21,6 +22,7 @@ class AppIcon(FluentIconBase, Enum):
     CHAT = "message-square"
     CHEVRON_DOWN_MED = "展开"
     CHEVRON_RIGHT_MED = "chevron-right"
+    CHEVRON_UP_MED = "折叠"
     CLOSE = "关闭"
     CLOUD = "云通信"
     CODE = "code"
@@ -30,6 +32,7 @@ class AppIcon(FluentIconBase, Enum):
     CUT = "scissors"
     DELETE = "删除"
     DEVELOPER_TOOLS = "hammer"
+    DIFF = "差异对比"
     DOCUMENT = "read"
     DOWNLOAD = "download"
     EDIT = "编辑"
@@ -50,6 +53,9 @@ class AppIcon(FluentIconBase, Enum):
     LEFT_ARROW = "arrow-left"
     LIBRARY = "library-big"
     LINK = "link"
+    MESSAGE = "message-square"
+    MORE = "更多"
+    WARNING = "惊叹号"
     MOVIE = "film"
     MUSIC = "music-2"
     PALETTE = "主题风格"
@@ -78,6 +84,7 @@ class AppIcon(FluentIconBase, Enum):
     VIDEO = "video"
     VIEW = "eye"
     VPN = "shield-check"
+    WRAP_TEXT = "text-wrap"
     ZIP_FOLDER = "归档"
     ZOOM_IN = "zoom-in"
     ZOOM_OUT = "zoom-out"

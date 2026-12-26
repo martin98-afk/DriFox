@@ -48,6 +48,23 @@ def _notify(host: Any) -> None:
 # ──────────────────── 历史会话（读） ────────────────────
 
 
+def _pinned_draft_id(host: Any) -> str:
+    manager = getattr(host, "session_manager", None)
+    session = manager.get_current_session() if manager else None
+    if getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False):
+        return str(session.session_id)
+    return ""
+
+
+def _section_draft(host: Any) -> dict[str, str]:
+    manager = getattr(host, "session_manager", None)
+    session = manager.get_current_session() if manager else None
+    section = getattr(session, "sidebar_section_draft", "")
+    if isinstance(section, str) and section and not getattr(session, "is_temp", False):
+        return {"id": session.session_id, "section": section}
+    return {}
+
+
 def _session_history(host: Any):
     """历史会话只读面。
 
@@ -125,6 +142,8 @@ def _session_history(host: Any):
         "search_content": search_content,
         "team_sessions": team_sessions,
         "temp_sessions": temp_sessions,
+        "pinned_draft": lambda: _pinned_draft_id(host),
+        "section_draft": lambda: _section_draft(host),
     }
 
 
@@ -143,6 +162,10 @@ def _session_history_write(host: Any):
         if ok:
             _notify(host)
         return ok
+
+    def rename(session_id: str, title: str) -> bool:
+        fn = getattr(host, "_rename_history_session_by_id", None)
+        return bool(callable(fn) and fn(session_id, title))
 
     def move_to_project(session_id: str, project: str) -> bool:
         """按 session_id 移动会话到项目（按 id 定位，避免 index 竞态）。"""
@@ -222,6 +245,7 @@ def _session_history_write(host: Any):
 
     return {
         "set_pinned": set_pinned,
+        "rename": rename,
         "move_to_project": move_to_project,
         "archive": archive,
         "restore": restore,
@@ -298,6 +322,15 @@ def _session_manage(host: Any):
         return True
 
     def new() -> bool:
+        # 新建会话是普通会话：窗口处于临时态时先退出（项目抽屉回到当前项目），
+        # 否则新建会话继续继承临时态（历史面板同项目/无项目新建即此路径）。
+        # 临时会话新建走 new_temp()（不经过这里）。
+        setter = getattr(host, "set_temp_scope", None)
+        if callable(setter):
+            try:
+                setter(False)
+            except Exception as e:
+                logger.warning(f"[Capability] 退出临时态失败: {e}")
         # 唯一新建页草稿：新建对话进入草稿（发消息前不占标签页）
         fn = getattr(host, "_new_chat_action", None)
         if not callable(fn):
@@ -309,6 +342,42 @@ def _session_manage(host: Any):
         except Exception as e:
             logger.warning(f"[Capability] 新建会话失败: {e}")
             return False
+        return True
+
+    def new_placed(project: str = "", section: str = "") -> bool:
+        """复用正常新建流程，只给目标空白草稿打标，不预写空历史。"""
+        from app.widgets.ui_helpers import is_session_empty
+
+        manager = getattr(host, "session_manager", None)
+        if manager is None:
+            return False
+        if project and project != getattr(host, "_current_project", ""):
+            setter = getattr(host, "set_temp_scope", None)
+            if callable(setter):
+                setter(False)
+            if not _project_write(host)["switch"](project) or project != getattr(host, "_current_project", ""):
+                return False
+        elif not new():
+            return False
+        draft = manager.get_current_session()
+        if not draft or getattr(draft, "is_temp", False) or not is_session_empty(draft):
+            return False
+        draft.pin_on_first_save = not section
+        draft.sidebar_section_draft = section
+        _notify(host)
+        return True
+
+    def clear_section_draft(session_id: str) -> bool:
+        if not session_id or _section_draft(host).get("id") != session_id:
+            return False
+        host.session_manager.get_current_session().sidebar_section_draft = ""
+        return True
+
+    def cancel_draft_pin(session_id: str) -> bool:
+        if not session_id or _pinned_draft_id(host) != session_id:
+            return False
+        host.session_manager.get_current_session().pin_on_first_save = False
+        _notify(host)
         return True
 
     def new_temp() -> bool:
@@ -331,7 +400,26 @@ def _session_manage(host: Any):
             logger.warning(f"[Capability] 新建临时会话失败: {e}")
             return False
         return True
-    return {"select": select, "new": new, "new_temp": new_temp}
+    def close_temp(session_id: str = "") -> bool:
+        # 关闭（丢弃）窗口内存里的临时会话；不落盘、不归档
+        fn = getattr(host, "_close_temp_session", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(session_id))
+        except Exception as e:
+            logger.warning(f"[Capability] 关闭临时会话失败: {e}")
+            return False
+    return {
+        "select": select,
+        "new": new,
+        "new_pinned": lambda project="": new_placed(project),
+        "new_in_section": new_placed,
+        "clear_section_draft": clear_section_draft,
+        "cancel_draft_pin": cancel_draft_pin,
+        "new_temp": new_temp,
+        "close_temp": close_temp,
+    }
 
 
 # ──────────────────── 项目（读 / 写） ────────────────────
@@ -456,6 +544,11 @@ def _project_write(host: Any):
     def pick_folder() -> bool:
         return _call("_on_project_open_folder_btn")
 
+    def edit(project: str) -> str | None:
+        """弹出项目设置，返回最终项目名，供历史页迁移偏好。"""
+        fn = getattr(host, "_on_edit_project", None)
+        return fn(project) if project and callable(fn) else None
+
     def rename(old_name: str, new_name: str) -> bool:
         """更新 SQLite 项目归属和工作目录键，并刷新项目树数据。"""
         history = _history()
@@ -482,6 +575,7 @@ def _project_write(host: Any):
         "drop_file": drop_file,
         "drop_folder": drop_folder,
         "pick_folder": pick_folder,
+        "edit": edit,
         "rename": rename,
     }
 

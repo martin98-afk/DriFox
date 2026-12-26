@@ -97,7 +97,8 @@ def run_oneshot(backend, args):
             print(f"\n工具 {name}", file=sys.stderr)
 
     def tool_finished(call_id, name, arguments, result):
-        event("tool.finished", call_id=call_id, name=name, success=getattr(result, "success", True))
+        success = result.get("success", True) if isinstance(result, dict) else getattr(result, "success", True)
+        event("tool.finished", call_id=call_id, name=name, success=success)
 
     def done(response):
         nonlocal finished, final
@@ -109,7 +110,7 @@ def run_oneshot(backend, args):
     def failed(message):
         nonlocal error
         if not finished:
-            error = str(message)
+            error = error or str(message) or "引擎未返回错误详情"
             done("")
 
     backend.set_all_callbacks({
@@ -135,13 +136,19 @@ def run_oneshot(backend, args):
         except Exception as exc:
             error = f"最终输出不符合 JSON Schema：{exc}"
     persist()
+    failure = {}
     if error:
-        event("turn.failed", error=error)
+        # Qt 的错误信号沿用 str 契约，结构化原因仅识别引擎保留的前缀。
+        for code in ("timeout", "budget_exhausted", "loop_stalled"):
+            if error.startswith(f"[{code}] "):
+                failure["reason"] = code
+                break
+        event("turn.failed", error=error, **failure)
     else:
         event("turn.completed", content=final)
     if args.json:
         print(json.dumps({"content": "".join(chunks) or final, "tool_calls": calls, "error": error,
-                          "session_id": sid}, ensure_ascii=False, indent=2), file=args.output)
+                          "session_id": sid, **failure}, ensure_ascii=False, indent=2), file=args.output)
     elif not machine:
         print(file=args.output)
     if error:

@@ -39,6 +39,10 @@ os.environ.setdefault(
     "DRIFOX_DATA_DIR", str(Path(__file__).resolve().parent.parent / ".drifox-test")
 )
 
+# Servo 临时 profile 清扫只在真实启动时进行；测试默认关闭，避免清到本机真实
+# LocalAppDataLow/DriFox/Servo 下的目录（专项测试自行打开并隔离 _profile_root）。
+os.environ.setdefault("DRIFOX_SERVO_SWEEP", "0")
+
 
 def _bootstrap_system_im_modules() -> None:
     """system-im 插件模块预注册（收集期生效）。
@@ -135,7 +139,7 @@ def _disable_codebuddy_refresh_loop():
 
 @pytest.fixture(scope="session", autouse=True)
 def _setup_qt_attributes():
-    """qfluentwidgets SingleDirectionScrollArea 需在 QApplication 创建前设置 Qt::AA_ShareOpenGLContexts"""
+    """在测试 QApplication 创建前统一设置 Qt::AA_ShareOpenGLContexts"""
     from PyQt5.QtCore import QCoreApplication, Qt
 
     QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)

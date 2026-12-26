@@ -38,13 +38,13 @@ def _make_backend(hook_mgr):
         hook_manager=hook_mgr,
         tool_executor=SimpleNamespace(get_workdir=lambda: "/tmp/proj"),
         get_current_session=lambda: SimpleNamespace(session_id="sess-1", is_temp=False),
-        _build_worktree_context_dict=lambda: {"worktree_hint": "w"},
+        _build_worktree_context_dict=lambda sid: {"worktree_hint": "w"},
     )
 
 
 def _make_worker(backend):
     worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    worker.session_id = None
+    worker.session_id = "sess-1"
     worker._current_session_messages = []
     worker.tool_executor = SimpleNamespace(_backend=backend)
     worker.appended = []

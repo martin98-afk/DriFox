@@ -289,6 +289,7 @@ def test_delete_history_by_id_preserves_other_sessions_and_pending_on_failure(mo
     assert manager.get_pin_state("a") is None
     assert manager.get_pin_state("b") is False
     assert not list(manager.archive_dir.glob("*.json"))
+    assert not list(manager.archive_dir.glob("*.jsonl.zst"))
 
 
 def test_get_project_list_sqlite_includes_projects_without_sessions(monkeypatch, tmp_path):

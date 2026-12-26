@@ -1,0 +1,198 @@
+"""工作台开始页在真实 Servo 文档内的键盘导航、主题与列表刷新。"""
+
+import pytest
+
+from app.widgets.servo_view import servo_host_path
+from app.widgets.workbench_start_page import WorkbenchStartPage
+
+pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+
+
+@pytest.fixture
+def start_page(qtbot):
+    page = WorkbenchStartPage()
+    qtbot.addWidget(page)
+    page.resize(420, 470)
+    entries = [
+        dict(key=f"workbench:{i}", kind="workbench", id=str(i), title=f"工具 {i}", hidden=i == 1) for i in range(120)
+    ]
+    page.set_entries(entries)
+    page.show()
+    qtbot.waitUntil(lambda: page._ready and not page._push_pending, timeout=10000)
+
+    def js(script):
+        results = []
+        page._view.page().runJavaScript(script, results.append)
+        qtbot.waitUntil(lambda: bool(results), timeout=5000)
+        return results[0]
+
+    assert js("document.querySelectorAll('.pcard').length") == 119
+    js("""window.box=document.getElementById('q');window.panel=document.getElementById('pop');
+        window.key=(k,ime=false)=>box.dispatchEvent(new KeyboardEvent('keydown',{key:k,isComposing:ime,bubbles:true}));
+        box.focus(); box.value='工具'; box.dispatchEvent(new Event('input'));
+        window.first=panel.querySelector('.pop-item');window.tile=document.querySelector('.pcard');""")
+    yield page, entries, js
+    page.hide()
+    page._release_view()
+
+
+def test_arrows_keep_results_and_scroll_to_active_row(start_page, qtbot):
+    page, _, js = start_page
+    js("for(let i=0;i<32;i++) key('ArrowDown')")
+    assert js("panel.querySelector('.pop-item')===window.first")
+    assert js("panel.querySelector('.pop-results').scrollTop>0 && panel.querySelector('.sel').dataset.pick==='32'")
+    assert js("""(() => {
+        const selected = panel.querySelector('.sel'), r=selected.getBoundingClientRect();
+        const view = panel.querySelector('.pop-results').getBoundingClientRect();
+        const foot = panel.querySelector('.pop-foot').getBoundingClientRect();
+        return r.top >= view.top && r.bottom <= view.bottom && foot.bottom <= innerHeight && foot.top >= view.bottom &&
+            document.getElementById(box.getAttribute('aria-activedescendant')) === selected;
+    })()""")
+    with qtbot.waitSignal(page.pluginRequested, timeout=3000) as signal:
+        js("key('Enter')")
+    assert signal.args == ["workbench", "33"]
+    js("key('Escape')")
+    assert js("!panel.classList.contains('open') && !box.hasAttribute('aria-activedescendant')")
+
+
+def test_refresh_preserves_grid_and_ime_selection(start_page, qtbot):
+    page, entries, js = start_page
+    page.set_entries(entries)
+    page.refresh_data()
+    page.refresh_theme()
+    qtbot.waitUntil(lambda: not page._push_pending)
+    assert js("window.tile===document.querySelector('.pcard') && !document.querySelector('.mrow')")
+    with qtbot.assertNotEmitted(page.pluginRequested, wait=80):
+        js("key('ArrowDown',true);key('Enter',true)")
+    assert js("panel.querySelector('.sel')===first")
+    js("key('ArrowUp')")
+    assert js("panel.querySelector('.sel').dataset.pick==='119'")
+    page.set_entries(entries[:3])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    assert js("panel.querySelectorAll('.sel').length===1 && panel.querySelectorAll('.pop-item').length===3")
+    js("document.getElementById('manageBtn').click()")
+    assert js("document.querySelectorAll('.mrow').length===3")
+    js("document.getElementById('mgrDone').click()")
+    assert js("document.querySelectorAll('.pcard').length===2")
+
+
+def test_theme_and_view_release_preserve_current_catalog(start_page, qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    page, _, js = start_page
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    page.refresh_theme()
+    qtbot.waitUntil(lambda: not page._push_pending)
+    assert js("getComputedStyle(document.documentElement).getPropertyValue('--feedback').trim()==='0ms'")
+    assert js("document.querySelector('.pcard')===tile && panel.querySelectorAll('.pop-item').length===120")
+    page.hide()
+    page._release_view()
+    page.show()
+    qtbot.waitUntil(lambda: page._ready and not page._push_pending, timeout=10000)
+    assert js("document.querySelectorAll('.pcard').length===119 && !document.querySelector('.mrow')")
+
+
+def test_empty_search_recent_pages_and_plugins(start_page, qtbot, monkeypatch, tmp_path):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets import workbench_start_page as start
+
+    page, entries, js = start_page
+    data = import_module("plugins.system-browser.ui.data")
+    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    browser = SimpleNamespace(metadata={"recent_web_pages": data.load_recent_web_pages})
+    monkeypatch.setattr(UIPluginRegistry, "get_floating_cards", lambda self: {"browser": browser})
+    recent = ["workbench:1", "removed", "workbench:4", "workbench:0", "card:browser", "workbench:2"]
+    monkeypatch.setattr(start, "_recent_plugins", lambda: recent)
+    for i in range(4):
+        data.record_history(f"https://example.org/{i}?test=hidden", f"文档 <img src=x> {i}" + "长标题" * 30)
+    for url in ["file:///tmp/hidden", "https://name:password@host.test", "javascript:void(0)", "data:text/html,test"]:
+        data.record_history(url, "应当过滤")
+    page.resize(320, 470)
+    page.set_entries(entries + [dict(key="card:browser", kind="card", id="browser", title="浏览器")])
+    qtbot.waitUntil(lambda: len(page._web_pages) == 3 and not page._push_pending)
+    assert js("!panel.classList.contains('recents') && panel.querySelectorAll('.pop-item').length===120")
+    js("box.value='  '; box.dispatchEvent(new Event('input'))")
+    assert js("panel.classList.contains('recents') && panel.querySelectorAll('.pop-item').length===6")
+    assert js(
+        "!panel.querySelector('img') && !panel.innerHTML.includes('test=hidden') && !panel.innerHTML.includes('应当过滤')"
+    )
+    assert js("panel.querySelector('.pop-sub').textContent") == "example.org"
+    assert js("Array.from(panel.querySelectorAll('button'), b=>b.title).slice(3)") == ["工具 4", "工具 0", "浏览器"]
+    assert js("document.getElementById('view').scrollWidth <= innerWidth")
+    with qtbot.waitSignal(page.webSearchRequested, timeout=3000) as opened:
+        js("panel.querySelector('.pop-item').click()")
+    assert opened.args == ["https://example.org/3?test=hidden"]
+    assert js("!panel.classList.contains('open')")
+    js("box.click()")
+    with qtbot.waitSignal(page.pluginRequested, timeout=3000) as plugin:
+        js("key('ArrowUp'); key('Enter')")
+    assert plugin.args == ["card", "browser"]
+    js("box.click()")
+    data.clear_history()
+    page.refresh_data()
+    qtbot.waitUntil(lambda: not page._web_pages and not page._push_pending)
+    assert js("!panel.querySelector('.pop-sub') && panel.querySelectorAll('.pop-item').length===3")
+    js("box.value='网页查询'; box.dispatchEvent(new Event('input'))")
+    with qtbot.waitSignal(page.webSearchRequested, timeout=3000) as search:
+        js("key('Enter')")
+    assert search.args == ["网页查询"]
+    assert js("!panel.classList.contains('open')")
+
+
+def test_only_focused_empty_search_shows_recent_dropdown(start_page, qtbot, monkeypatch):
+    from app.widgets import workbench_start_page as start
+
+    page, entries, js = start_page
+    monkeypatch.setattr(start, "_recent_plugins", lambda: ["workbench:0"])
+    page.resize(480, 740)
+    page.set_entries(entries[:2])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    js("key('Escape'); box.blur()")
+    assert js("!panel.childElementCount && box.getAttribute('aria-expanded')==='false'")
+    before = js("box.getBoundingClientRect().top")
+    grid_top = js("document.getElementById('grid').getBoundingClientRect().top")
+    js("box.focus()")
+    assert js("panel.classList.contains('recents') && getComputedStyle(panel).position==='absolute'")
+    assert js("panel.getBoundingClientRect().top > box.getBoundingClientRect().bottom")
+    assert js("document.getElementById('grid').getBoundingClientRect().top") == grid_top
+    js("box.value='工';box.dispatchEvent(new Event('input'))")
+    assert js("box.getBoundingClientRect().top") == pytest.approx(before, abs=1)
+    assert js("!panel.classList.contains('recents')")
+    js("box.value='';box.dispatchEvent(new Event('input'))")
+    assert js("panel.classList.contains('recents')")
+    js("key('Escape')")
+    assert js("!panel.childElementCount && !panel.classList.contains('open')")
+    assert js("box.getBoundingClientRect().top") == pytest.approx(before, abs=1)
+    js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'k',metaKey:true,bubbles:true}))")
+    assert js("panel.classList.contains('recents')")
+    js("box.blur()")
+    assert js("!panel.childElementCount && !panel.classList.contains('open')")
+
+
+@pytest.mark.parametrize(
+    "dismiss", ["key('Escape')", "box.blur()", "tile.dispatchEvent(new MouseEvent('mousedown', {bubbles:true}))"]
+)
+def test_late_history_does_not_reopen_dismissed_dropdown(start_page, qtbot, monkeypatch, dismiss):
+    from types import SimpleNamespace
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets import workbench_start_page as start
+
+    page, _, js = start_page
+    pending = []
+    browser = SimpleNamespace(metadata={"recent_web_pages": lambda owner, done: pending.append(done)})
+    monkeypatch.setattr(UIPluginRegistry, "get_floating_cards", lambda self: {"browser": browser})
+    monkeypatch.setattr(start, "_recent_plugins", lambda: [])
+    page.set_entries([dict(key="card:browser", kind="card", id="browser", title="浏览器")])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    js("box.value='';box.dispatchEvent(new Event('input'));window.tile=document.querySelector('.pcard')")
+    assert js("!panel.childElementCount")
+    js(dismiss)
+    pending.pop()([{"url": "https://example.org", "title": "迟到的历史"}])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    assert js("!panel.childElementCount && box.getAttribute('aria-expanded')==='false'")
+    js("box.blur(); box.focus()")
+    assert js("panel.classList.contains('recents') && panel.querySelector('.pop-item').title==='迟到的历史'")

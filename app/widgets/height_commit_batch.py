@@ -81,12 +81,14 @@ class HeightCommitBatch:
         container: QWidget,
         follow_bottom_fn: Callable[[], bool],
         programmatic_scroll_fn: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+        reading_card_fn: Callable[[], QWidget | None] | None = None,
     ):
         self._sa = scroll_area
         self._container = container
         self._follow_bottom = follow_bottom_fn
         # T9 away-set 死锁修复：程序滚动豁免上下文工厂（None 兼容测试桩）
         self._prog_ctx = programmatic_scroll_fn
+        self._reading_card = reading_card_fn
         self._pending: dict[int, tuple["MessageCard", QWidget | None, int]] = {}
         self._scheduled = False
         self._active = False
@@ -136,10 +138,10 @@ class HeightCommitBatch:
         self._pending.pop(id(card), None)
         card._queued_height_batch = None
 
-    def flush(self) -> None:
+    def flush(self, *, panel: QWidget | None = None) -> None:
         """应用缓冲中的所有高度，并在末尾做**一次**锚定修正。"""
         self._scheduled = False
-        if not self._pending:
+        if not self._pending and panel is None:
             return
         keys = list(self._pending)
 
@@ -172,7 +174,19 @@ class HeightCommitBatch:
                         # viewer 真实高度到达 → 解除 T42 起步高度钉死（幂等）：
                         # 不解除的话卡片 min=max=占位高度，与内容的差被布局压给
                         # 气泡 + 页脚（页脚模型胶囊拉伸成竖条的画面畸变）
+                        confirmed = viewer.__dict__.get("_confirmed_toggle_height") == height
+                        previous_height = viewer.height() if confirmed and follow else None
                         write_viewer_height(card, height)
+                        # 换行或折叠后子控件已变矮，父卡若仍占旧高度，视口会落在正文下方。
+                        # 和混排首帧一样，先从内到外传播，再统一激活列表并恢复阅读位置。
+                        reserved = viewer.__dict__.get("_frame_budget") and viewer.__dict__.get("_reserve_rows")
+                        if confirmed or reserved or viewer.__dict__.get("_reflow_frame") is not None:
+                            self._activate_card_layouts(viewer.parentWidget())
+                        if confirmed and follow:
+                            viewer.align_fold_frame_to_bottom(previous_height)
+                if panel is not None:
+                    # 面板已改变最大高度，绘制前同步传播到气泡、卡片和外层滚动区。
+                    self._activate_card_layouts(panel)
             finally:
                 # T9 away-set 死锁修复：follow 置底与锚定修正都是程序行为，必须包进
                 # 程序滚动豁免上下文，否则这些 setValue 参与 away 判定 → resize 恢复期
@@ -183,7 +197,13 @@ class HeightCommitBatch:
                     layout = self._container.layout()
                     if layout is not None:
                         layout.activate()
+                        alignment = layout.alignment()
                         QApplication.sendEvent(self._sa, QEvent(QEvent.LayoutRequest))
+                        # 卡片或面板收回一屏时 rangeChanged 会把顶对齐切回底对齐。
+                        # 同帧按新对齐重排，避免页脚先随滚动条归零、下一帧才归位。
+                        if layout.alignment() != alignment:
+                            layout.invalidate()
+                            layout.activate()
                     if follow:
                         sb.setValue(sb.maximum())
                     elif anchor is not None:
@@ -196,6 +216,12 @@ class HeightCommitBatch:
 
     # ── 内部 ────────────────────────────────────────────────────────
 
+    def _activate_card_layouts(self, widget: QWidget | None) -> None:
+        while widget is not None and widget is not self._container:
+            if (layout := widget.layout()) is not None:
+                layout.activate()
+            widget = widget.parentWidget()
+
     def _capture_anchor(self) -> tuple[QWidget, int] | None:
         """记录锚点：视口顶部所在的那张卡 + 它相对视口顶部的偏移。
 
@@ -204,6 +230,10 @@ class HeightCommitBatch:
         """
         try:
             top = self._sa.verticalScrollBar().value()
+            if self._reading_card and (card := self._reading_card()) is not None:
+                # 使用当拍实际偏移，避免顶部估高卡覆盖滚动期间的真实阅读点。
+                if card.y() + card.height() > top and card.y() < top + self._sa.viewport().height():
+                    return card, card.y() - top
             layout = self._container.layout()
             if layout is None:
                 return

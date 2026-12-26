@@ -337,3 +337,16 @@ def test_event_driven_switch_off_keeps_legacy_behaviour():
         win._ensure_ab_active_until = clock.monotonic() + 2.4
         bar.setMaximum(9000)
     assert bar.value() == 1000, "开关关闭时不应由 rangeChanged 贴底"
+
+
+def test_stream_updates_do_not_postpone_pending_bottom_scroll():
+    """连续高度更新只能延长跟随期，不得把首次贴底推迟到流结束。"""
+    win, bar = _make_window()
+    bar.setValue(500)
+    win._scroll_to_bottom()
+    win._scroll_to_bottom(sticky_ms=900)
+    win._scroll_to_bottom()
+    win._scroll_bottom_timer.start.assert_called_once()
+    win._do_scroll_to_bottom()
+    assert bar.value() == bar.maximum()
+    win._bottom_anchor_timer.start.assert_called_once()

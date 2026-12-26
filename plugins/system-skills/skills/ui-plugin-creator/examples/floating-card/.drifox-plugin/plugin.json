@@ -1,0 +1,10 @@
+{
+  "name": "floating-card-example",
+  "description": "浮动卡片示例",
+  "version": "0.1.0",
+  "components": {
+    "ui": true
+  },
+  "api_version": 2,
+  "capabilities": []
+}

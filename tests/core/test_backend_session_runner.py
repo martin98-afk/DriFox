@@ -5,7 +5,11 @@ ConversationService.send(session_id, …) → SessionRuntime.runner.start → �
 引擎事件经服务桥按本会话 session_id 发布（订阅者 + 活动表）；切当前会话不停背景会话流，
 stop/forget/冷却释放都落在对应会话的 runner/引擎上。
 """
+
 from __future__ import annotations
+
+import threading
+import time
 
 import pytest
 
@@ -218,6 +222,36 @@ def test_cleanup_forgets_runners_and_unhooks_service(qapp):
     assert backend._on_service_release_runtime not in svc._release_hooks
 
 
+def test_tool_location_uses_live_index_without_loading_streamed_messages(qapp, tmp_path):
+    backend, _, _, _, _ = _make_backend()
+    full_reads = []
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    index = {"sess-a": {"project": "A", "worktree_path": str(first), "messages": []}}
+
+    class History:
+        def peek_session_record(self, sid):
+            return index.get(sid)
+
+        def get_session_by_session_id(self, sid, *, cache_messages):
+            full_reads.append((sid, cache_messages))
+            return {"project": "B", "workdir": str(second)}
+
+    backend._history_manager = History()
+    assert backend.get_session_workdir("sess-a") == str(first)
+    assert backend.get_session_project("sess-a") == "A"
+    # 工作树切换立即生效，不按轮次缓存目录。未接管的会话不能走历史兜底。
+    index["sess-a"] = {"worktree_path": str(second), "project": "A2", "messages": []}
+    assert backend.get_session_workdir("sess-a") == str(second)
+    assert backend.get_session_project("sess-a") == "A2"
+    assert backend.get_session_project("foreign") == "默认项目"
+    assert not full_reads
+    assert backend.get_session_project("sess-b") == "B"
+    assert backend.get_session_workdir("sess-b") == str(second)
+    assert full_reads == [("sess-b", False), ("sess-b", False)]
+
+
 class _FakeHistory:
     def __init__(self) -> None:
         self.updated: list = []
@@ -230,6 +264,19 @@ class _FakeHistory:
     def save_session(self, messages, **kwargs):
         self.saved.append((list(messages), kwargs))
         return True
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    from PyQt5.QtWidgets import QApplication
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    QApplication.processEvents()
+    return predicate()
 
 
 def test_runner_messages_updated_merges_and_persists_session(qapp):
@@ -272,6 +319,50 @@ def test_runner_persist_falls_back_to_save_session(qapp):
     assert hm.saved and hm.saved[-1][1].get("session_id") == "sess-a"
 
 
+def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+
+    class _BlockingHistory(_FakeHistory):
+        writes_message_log = True
+
+        def __init__(self):
+            super().__init__()
+            self.first_write_started = threading.Event()
+            self.release_first_write = threading.Event()
+            self.write_threads: list[int] = []
+
+        def update_session_by_id(self, sid, messages, **kwargs):
+            self.write_threads.append(threading.get_ident())
+            if not self.first_write_started.is_set():
+                self.first_write_started.set()
+                self.release_first_write.wait(timeout=2)
+            return super().update_session_by_id(sid, messages, **kwargs)
+
+    hm = _BlockingHistory()
+    setattr(backend, "_history_manager", hm)
+    backend.send_to_session("sess-a", "hi", session=sa)
+    engine = engines["sess-a"]
+    terminal_events: list[tuple[str, str]] = []
+    backend.set_session_terminal_hook(lambda sid, event: terminal_events.append((sid, event)))
+
+    ui_thread_id = threading.get_ident()
+    started = time.monotonic()
+    engine.emit("messages_updated", [{"role": "assistant", "content": "first"}])
+    assert time.monotonic() - started < 0.2, "runner callback must return without waiting for SQLite"
+    assert hm.first_write_started.wait(timeout=1)
+
+    engine.emit("messages_updated", [{"role": "assistant", "content": "intermediate"}])
+    engine.emit("messages_updated", [{"role": "assistant", "content": "latest"}])
+    engine.emit("stream_finished", "latest")
+    assert terminal_events == [], "terminal callback must wait for the final snapshot to persist"
+
+    hm.release_first_write.set()
+    assert _wait_until(lambda: terminal_events == [("sess-a", "stream_finished")])
+    assert [thread_id for thread_id in hm.write_threads if thread_id == ui_thread_id] == []
+    assert len(hm.updated) == 2, "queued intermediate snapshots should collapse to the newest session state"
+    assert hm.updated[-1][1][-1]["content"] == "latest"
+
+
 def test_send_to_session_reloads_background_session_from_history(qapp):
     """统一会话：后台会话切走且 runner 已回收，定向发送从历史重建会话。"""
     backend, svc, sa, sb, engines = _make_backend()
@@ -289,6 +380,7 @@ def test_send_to_session_reloads_background_session_from_history(qapp):
             }
 
     backend._history_manager = _History()
+    backend._owned_session_ids.add("sess-gone")
     assert backend._session_by_id("sess-gone") is None
 
     rid = backend.send_to_session("sess-gone", "定时提醒")
@@ -299,3 +391,142 @@ def test_send_to_session_reloads_background_session_from_history(qapp):
     runner = backend.session_runner("sess-gone")
     assert runner is not None and runner.session.name == "后台会话"
     assert runner.session.originating_project == "项目X"
+
+
+def test_background_session_emits_session_scoped_callback_event(qapp):
+    """后台会话（非 UI 绑定）的引擎回调也要发带 session_id 的事件信号。
+
+    system-timer 的事件任务靠该信号判定 watch=agent/会话，原 trace 信号只在
+    UI 绑定会话发出且不带 session_id，后台团队成员的事件任务收不到。
+    """
+    backend, svc, sa, sb, engines = _make_backend()
+    backend.bind_ui_session("sess-a", sa)
+    backend.send_to_session("sess-b", "做题", session=sb)
+    engine_b = engines["sess-b"]
+    assert engine_b is not None
+
+    events = []
+    backend.session_event.connect(lambda sid, name, payload: events.append((sid, name, payload)))
+
+    engine_b.emit("stream_started")
+    engine_b.emit("stream_finished", "完成")
+
+    got = [(sid, name) for sid, name, _payload in events if sid == "sess-b"]
+    assert ("sess-b", "stream_started") in got, events
+    assert ("sess-b", "stream_finished") in got, events
+    fin = next(p for sid, name, p in events if sid == "sess-b" and name == "stream_finished")
+    assert fin.get("response") == "完成"
+
+
+def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qapp, tmp_path, monkeypatch):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
+    from app.plugins.capabilities.bootstrap import ensure_registered
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from app.tools.registry import ToolRegistry
+    from app.utils.history_manager import HistoryManager
+
+    monkeypatch.setattr("app.utils.history_manager.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    backend, service, source, other, engines = _make_backend()
+    backend._history_manager = HistoryManager()
+    backend.set_current_session(source)
+    assert backend.send_to_session(source.session_id, "父会话", session=source)
+
+    host = SimpleNamespace(_backend=backend)
+    ensure_registered("tool")
+    capabilities = CapabilityRegistry.get_instance().build_pool(
+        surface="tool", host=host, plugin="system-subagent", declared={"session.thread"}
+    )
+    registry = ToolRegistry()
+    tools = import_module("plugins.system-subagent.tools.session_tools")
+    tools.register(_PluginRegistryProxy(registry, "system-subagent"))
+
+    def invoke(name, owner=source, **kwargs):
+        tool = registry.get(name)
+        assert tool is not None and tool.group == "子代理"
+        token = activate_tool_context({"tool_executor": host, "session_id": owner.session_id})
+        try:
+            return tool.impl({"capabilities": capabilities}, **kwargs)
+        finally:
+            reset_tool_context(token)
+
+    created = invoke("create_thread", title="独立验证", prompt="检查日志")
+    assert created.success
+    target = created.content["thread_id"]
+    assert created.content["status"] == "submitted"
+    assert backend.history_manager.peek_session_record(target)["title"] == "独立验证"
+    assert invoke("wait_threads", thread_ids=[target], timeout=0).content["status"] == "timeout"
+    qapp.processEvents()
+
+    assert backend.get_current_session() is source
+    assert engines[source.session_id].is_streaming
+    assert engines[target].sent == [("检查日志", {})]
+    assert not invoke("read_thread", owner=other, thread_id=target).success
+    with service._lock:
+        assert not service._runtimes[target].subscriptions
+
+    subscribed = threading.Event()
+    original_subscribe = service.subscribe
+
+    def subscribe(sid, sink):
+        subscription = original_subscribe(sid, sink)
+        subscribed.set()
+        return subscription
+
+    monkeypatch.setattr(service, "subscribe", subscribe)
+    result = []
+    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[target])))
+    waiter.start()
+    assert subscribed.wait(2)
+    service.publish(target, ev.QUESTION_REQUESTED, {"question": "验证？"})
+    waiter.join(timeout=2)
+    assert not waiter.is_alive()
+    assert result[0].content["status"] == "needs_attention"
+    engines[target].emit(
+        "stream_finished", "通过", [{"role": "user", "content": "检查日志"}, {"role": "assistant", "content": "通过"}]
+    )
+    finished = invoke("wait_threads", thread_ids=[target])
+    assert finished.content["status"] == "idle"
+    page = invoke("read_thread", thread_id=target, offset=1)
+    assert page.content["messages"] == [{"role": "assistant", "content": "通过"}]
+    service.release_runtime(target)
+    assert invoke("read_thread", thread_id=target, offset=1).content["messages"] == page.content["messages"]
+
+
+def test_independent_worktree_uses_source_head_and_leaves_source_changes(tmp_path):
+    import subprocess
+
+    from app.core.conversation.delegated_threads import _create_worktree
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "--quiet")
+    source_file = tmp_path / "input.txt"
+    source_file.write_bytes(b"committed")
+    git("add", "input.txt")
+    git(
+        "-c",
+        "user.name=DriFox",
+        "-c",
+        "user.email=tests@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "base",
+    )
+    source_file.write_bytes(b"unsaved")
+    source_branch = git("branch", "--show-current")
+
+    from pathlib import Path
+
+    worktree_path = Path(_create_worktree(str(tmp_path), "fixture"))
+    assert (worktree_path / "input.txt").read_bytes() == b"committed"
+    assert source_file.read_bytes() == b"unsaved"
+    assert git("branch", "--show-current") == source_branch
+    assert git("rev-parse", "drifox/session-fixture") == git("rev-parse", "HEAD")

@@ -95,7 +95,7 @@ def test_sync_batch_structures_clamps_stale_window(qapp):
     win._visible_batch_start = 92
     win._visible_batch_end = 100
     win.session_manager = MagicMock()
-    session = MagicMock()
+    session = MagicMock(compaction_cache=None)
     # 重新分组后只剩 5 批（截断/合并场景）：交替角色避免被合并成单批
     session.messages = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(5)]
     win.session_manager.get_current_session.return_value = session

@@ -309,7 +309,7 @@ def test_reload_plugin_subsystems_diff_precise(kernel_env, monkeypatch):
         seen.append((name, comp))
         return {}
 
-    def _fake_cleanup(name, comps, res, keys, manifest=None):
+    def _fake_cleanup(name, comps, res, keys, manifest=None, plugin_dir=None):
         cleanup_calls.append((name, dict(comps)))
         return res
 

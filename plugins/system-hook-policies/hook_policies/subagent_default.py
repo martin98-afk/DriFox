@@ -21,9 +21,7 @@ from app.plugins.contracts.hook_policy import (
     HookEvent,
     PluginChangedEvent,
     PostToolUseEvent,
-    PostUserMessageEvent,
-    PreUserMessageEvent,
-    SessionStartEvent,
+    PreToolUseEvent,
     StopEvent,
 )
 
@@ -35,9 +33,9 @@ class SubagentDefaultHookPolicy:
     scope = "subagent"
 
     def should_trigger(self, event: HookEvent) -> HookDecision:
-        if isinstance(event, (SessionStartEvent, PreUserMessageEvent, PostUserMessageEvent, PostToolUseEvent, StopEvent, PluginChangedEvent)):
-            return HookDecision.SKIP
-        return HookDecision.TRIGGER
+        if isinstance(event, (PreToolUseEvent, PostToolUseEvent, StopEvent, PluginChangedEvent)):
+            return HookDecision.TRIGGER
+        return HookDecision.SKIP
 
 
 def register(registry):

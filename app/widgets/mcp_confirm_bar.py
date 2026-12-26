@@ -6,21 +6,85 @@ import json
 from concurrent.futures import Future, InvalidStateError
 
 from loguru import logger
-from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt5 import sip
+from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QWidget
-from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
+from app.ui import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
 
 
 class _ConfirmBridge(QObject):
     requested = pyqtSignal(str, object, str, object)
     dismissed = pyqtSignal(object)
+    failed = pyqtSignal(str, str, object)
 
     def __init__(self, parent):
         super().__init__(parent)
         self._bars = {}
+        self._failures = {}
+        self.failed.connect(self._show_failure, Qt.QueuedConnection)
         self.requested.connect(self._show, Qt.QueuedConnection)
         self.dismissed.connect(self._close, Qt.QueuedConnection)
         parent.aboutToQuit.connect(self._cancel_all)
+
+    @pyqtSlot()
+    def _retire_bar(self):
+        # 闭包会在 Qt 延迟销毁通知时回调已析构的桥。使用绑定槽，桥销毁时由 Qt 自动断开。
+        source = self.sender()
+        for name, bar in list(self._failures.items()):
+            if bar is source or sip.isdeleted(bar):
+                self._failures.pop(name, None)
+        for reply, bar in list(self._bars.items()):
+            if bar is source or sip.isdeleted(bar):
+                self._bars.pop(reply, None)
+                try:
+                    reply.set_result(None)
+                except InvalidStateError:
+                    pass  # 已经答复或请求已撤销
+
+    def _show_failure(self, name, hint, recovery):
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        parent = TabManagerWindow.get_instance() or QApplication.activeWindow()
+        if parent is None or name in self._failures:
+            return
+
+        bar = InfoBar(
+            icon=InfoBarIcon.WARNING,
+            title=f"MCP「{name}」连接失败",
+            content=hint,
+            orient=Qt.Vertical,
+            isClosable=True,
+            duration=15000,
+            position=InfoBarPosition.BOTTOM,
+            parent=parent,
+        )
+        bar.titleLabel.setTextFormat(Qt.PlainText)
+        bar.contentLabel.setTextFormat(Qt.PlainText)
+        self._failures[name] = bar
+        bar.closedSignal.connect(self._retire_bar)
+        bar.destroyed.connect(self._retire_bar)
+
+        def inspect():
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            try:
+                registry = UIPluginRegistry.get_instance()
+                registry.reveal_floating_card("capability-manager")
+                page = registry.get_floating_card_widget("capability-manager")
+                if page is not None:
+                    page.open_mcp_server(name)
+                    if recovery:
+                        page.start_mcp_recovery(name, recovery)
+                    bar.close()
+            except Exception:
+                logger.exception("[MCP] 无法打开服务设置")
+                bar.contentLabel.setText("请在能力管理 → MCP 中检查该服务。")
+
+        labels = {"oauth": "去授权", "key": "获取 API Key", "input": "填写 API Key"}
+        button = PushButton(labels[recovery.action] if recovery else "检查设置", bar)
+        button.clicked.connect(inspect)
+        bar.widgetLayout.addWidget(button, 0, Qt.AlignRight)
+        bar.show()
 
     def _cancel_all(self):
         for reply in list(self._bars):
@@ -59,11 +123,8 @@ class _ConfirmBridge(QObject):
             bar.contentLabel.setTextFormat(Qt.PlainText)
             self._bars[reply] = bar
 
-            def destroyed():
-                self._bars.pop(reply, None)
-                answer(None)
-
-            bar.destroyed.connect(destroyed)
+            bar.closedSignal.connect(self._retire_bar)
+            bar.destroyed.connect(self._retire_bar)
             buttons = QWidget(bar)
             layout = QHBoxLayout(buttons)
             layout.setContentsMargins(0, 0, 0, 0)
@@ -89,6 +150,12 @@ def install() -> bool:
     if _bridge is None:
         _bridge = _ConfirmBridge(app)
     return True
+
+
+def notify_connection_failure(name: str, hint: str, recovery=None) -> None:
+    """提示用户自行检查，不阻塞工具线程，也不代替启动授权。"""
+    if _bridge is not None:
+        _bridge.failed.emit(name, hint, recovery)
 
 
 async def ask_mcp_launch(name: str, argv: list, source: str | None) -> str | None:

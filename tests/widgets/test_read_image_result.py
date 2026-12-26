@@ -99,7 +99,7 @@ def test_qt_preview_original(image_result, qtbot, monkeypatch):
     assert button.iconSize().width() == 176
     assert button.iconSize().height() == 99
     actual = []
-    monkeypatch.setattr(card_viewers, "_show_image_preview", lambda pix, parent: actual.append(pix.size()))
+    monkeypatch.setattr(card_viewers, "_show_image_preview", lambda pix, parent, **kw: actual.append(pix.size()))
     qtbot.mouseClick(button, Qt.LeftButton)
     assert [(s.width(), s.height()) for s in actual] == [(640, 360)]
     snapshot = widget.grab().toImage()
@@ -163,6 +163,59 @@ def test_servo_image_card(image_result, qtbot, grouped, request):
     assert Path(QUrl(hits[0]).toLocalFile()) == path
     chat.cleanup()
     owner.close()
+
+
+def test_read_preview_below_fold_and_rewritten_path(image_result, qtbot):
+    """离屏长回复和同一路径覆盖后，读取新一代图片并保留原图入口。"""
+    import json
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.card_viewers import CodeWebViewer
+    from app.widgets.render_helpers import _result_items_html
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要 drifox-servo-host")
+    block, host, path = image_result
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    owner.resize(540, 300)
+    chat = CodeWebViewer(owner)
+    chat.resize(520, 280)
+    owner.show()
+    js = chat._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
+        for width, color in [(640, Qt.red), (320, Qt.blue)]:
+            if width == 320:
+                image = QImage(width, 180, QImage.Format_RGB32)
+                image.fill(color)
+                assert image.save(str(path))
+            prepare_result_view(block, host)
+            html = _result_items_html(block["_result_view"])
+            js("""
+                document.getElementById('content-placeholder').innerHTML =
+                    '<div style="height:6000px"></div>' + %s;
+                window.thumb = document.querySelector('.tool-image-preview img');
+            """ % json.dumps(html))
+            qtbot.waitUntil(lambda: js("window.thumb.complete") is True, timeout=3000)
+            assert js("window.thumb.naturalWidth") == width
+            js("window.thumb.closest('.tool-result-view').previousElementSibling.remove()")
+            qtbot.waitUntil(lambda: js("window.thumb.width") == 176)
+            assert js("window.thumb.height") == 99
+            center = js("""(() => {
+                const r = window.thumb.getBoundingClientRect();
+                return [r.x + r.width / 2, r.y + r.height / 2];
+            })()""")
+            x, y = (round(v * chat.devicePixelRatioF()) for v in center)
+            frames = []
+            chat.captureFrame(frames.append)
+            qtbot.waitUntil(lambda: bool(frames))
+            assert frames[0].pixelColor(x, y).getRgb()[:3] == (
+                (255, 0, 0) if color == Qt.red else (0, 0, 255)
+            )
+    finally:
+        chat.cleanup()
+        owner.close()
 
 
 def test_focus_result_and_history(image_result, qtbot):

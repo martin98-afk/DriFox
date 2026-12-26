@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from qfluentwidgets import ScrollArea, TransparentToolButton
+from app.ui import ScrollArea, TransparentToolButton
 from app.core.commands.command_manager import CommandManager, CommandParameter, CommandType
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.utils import app_state as _app_state
@@ -32,6 +32,7 @@ from app.utils.design_tokens import CardStyles, Colors, font_size_css, get_unifi
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_local_skills, get_skill_by_name
 from app.widgets.cards.card_container import CardContainer
+from app.widgets.cards.floating.completion_row import CompletionKey, CompletionRow
 from app.widgets.elided_label import _ElidedLabel
 
 ITEM_HEIGHT = 36  # 每个 item 高度
@@ -140,7 +141,12 @@ def _get_value_options(
     """
     provider_key = _DYNAMIC_VALUE_PROVIDERS.get(param_name)
     if provider_key is not None:
-        return data_provider.get(provider_key, []) or []
+        options = data_provider.get(provider_key)
+        if callable(options):
+            # 每次打开命令详情创建独立的候选快照，后续输入只筛选本次结果。
+            options = options()
+            data_provider[provider_key] = options
+        return options or []
     if param_widgets is not None:
         for w in param_widgets:
             if w.param_name == param_name:
@@ -189,7 +195,23 @@ class _DescTooltipBubble(QLabel):
         super().paintEvent(event)
 
 
-class CommandItemWidget(QWidget):
+class _CommandTag(QLabel):
+    """以类型色区分来源。背景只占文字附近，不改变行高和点击范围。"""
+
+    def paintEvent(self, a0):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        tint = self.palette().color(self.foregroundRole())
+        tint.setAlpha(23)
+        painter.setBrush(tint)
+        painter.setPen(Qt.PenStyle.NoPen)
+        height = min(self.height(), self.fontMetrics().height() + 4)
+        painter.drawRoundedRect(0, (self.height() - height) // 2, self.width(), height, 6, 6)
+        painter.end()
+        super().paintEvent(a0)
+
+
+class CommandItemWidget(CompletionRow):
     """命令/技能列表单项"""
 
     clicked = pyqtSignal()
@@ -200,8 +222,6 @@ class CommandItemWidget(QWidget):
         super().__init__(parent)
         self._data = item_data
         self._query = query
-        self._hovered = False
-        self._selected = False
         self.setFixedHeight(ITEM_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self._setup_ui()
@@ -212,6 +232,10 @@ class CommandItemWidget(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(8)
+
+        self._icon = QLabel(self)
+        self._icon.setFixedWidth(18)
+        layout.addWidget(self._icon)
 
         # 名称标签（不压缩，显示完整名称）
         self._name_label = QLabel()
@@ -239,6 +263,9 @@ class CommandItemWidget(QWidget):
         self._pinned = False
         self._pin_btn = TransparentToolButton(get_icon("置顶"), self)
         self._pin_btn.setFixedSize(20, 20)
+        policy = self._pin_btn.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._pin_btn.setSizePolicy(policy)
         self._pin_btn.setIconSize(self._pin_btn.size() * 0.62)
         self._pin_btn.clicked.connect(self._on_pin_clicked)
         layout.addWidget(self._pin_btn)
@@ -250,8 +277,13 @@ class CommandItemWidget(QWidget):
         self._shortcut_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         layout.addWidget(self._shortcut_label)
 
+        self._enter = CompletionKey(self, 26)
+        layout.addWidget(self._enter)
+
         # 类型标签（始终创建，根据 item 类型动态显示/隐藏）
-        self._tag_label = QLabel()
+        self._tag_label = _CommandTag()
+        self._tag_label.setContentsMargins(6, 0, 6, 0)
+        self._tag_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._tag_label.setObjectName("tagLabel")
         self._tag_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._tag_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
@@ -277,7 +309,7 @@ class CommandItemWidget(QWidget):
         """按当前数据 + AppState 同步置顶状态与按钮显隐
 
         显隐策略（与历史会话卡同范式）：已置顶常显；未置顶仅 hover 浮现。
-        未置顶且非 hover 时 hide()（不占布局空间，desc 恢复全宽）。
+        未置顶且非 hover 时隐藏按钮，保留占位以免描述在鼠标经过时反复缩放。
         """
         self._pinned = _pin_key(self._data) in get_pinned_keys()
         # 已置顶显示带右下划线的「取消置顶」图标，直观表达「点击=取消」
@@ -288,25 +320,8 @@ class CommandItemWidget(QWidget):
     def _on_pin_clicked(self):
         self.pinToggled.emit(self)
 
-    def _apply_style(self):
-        """应用当前状态的样式 — 单次 setStyleSheet 合并所有子标签样式
-
-        性能优化：所有子标签的样式通过对象选择器级联，统一写在父级样式表中。
-        避免每次 hover/selected 切换时对 4~5 个子标签分别调用 setStyleSheet
-        （每个 setStyleSheet 触发完整的样式重算和布局刷新）。
-        """
-        # Colors.refresh() 不在此处调用——颜色在 show_card 时刷新一次即可
-        # 避免每次导航/悬停都读配置文件
-
-        if self._selected:
-            bg = Colors.REALTIME_TAG_BG
-        elif self._hovered:
-            bg = Colors.HOVER_BG
-        else:
-            bg = "transparent"
-
-        desc_fg = Colors.TEXT_PRIMARY if self._selected else Colors.TEXT_SECONDARY
-
+    def _sync_hint(self):
+        self._enter.set_action()
         item_type = self._data["type"]
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
 
@@ -320,42 +335,39 @@ class CommandItemWidget(QWidget):
         elif item_type == "prompt":
             tag_fg = Colors.TAG_ORANGE if not self._selected else Colors.TAG_ORANGE_TEXT
         else:
-            tag_fg = "transparent"
+            return
+        palette = self._tag_label.palette()
+        palette.setColor(self._tag_label.foregroundRole(), _qcolor_from_rgba(tag_fg))
+        self._tag_label.setPalette(palette)
 
+    def _apply_style(self):
+        """主题和字号更新时才改样式。导航只改标签前景和浮层底色。"""
         ff = get_font_family_css()
-
-        # 单次 setStyleSheet：父级背景 + 所有子标签样式通过 #objectName 级联
-        self.setStyleSheet(f"""
-            CommandItemWidget {{
-                background-color: {bg};
-                border: none;
-                border-radius: 4px;
-            }}
+        sheet = f"""
             CommandItemWidget QLabel#nameLabel {{
                 color: {Colors.TEXT_PRIMARY};
                 {ff} {font_size_css(13)};
                 background: transparent;
             }}
             CommandItemWidget QLabel#descLabel {{
-                color: {desc_fg};
+                color: {Colors.TEXT_SECONDARY};
                 {ff} {font_size_css(11)};
                 background: transparent;
             }}
             CommandItemWidget QLabel#shortcutLabel {{
                 color: {Colors.TEXT_SECONDARY};
                 {ff} {font_size_css(10)};
-                background: rgba(128,128,128,0.1);
-                border-radius: 3px;
-                padding: 1px 5px;
-                font-weight: bold;
+                background: transparent;
             }}
             CommandItemWidget QLabel#tagLabel {{
-                color: {tag_fg};
                 {ff} {font_size_css(11)};
                 font-weight: bold;
                 background: transparent;
             }}
-        """)
+        """
+        if self.styleSheet() != sheet:
+            self.setStyleSheet(sheet)
+        self._sync_hint()
 
     @staticmethod
     def _all_highlight_queries(text: str, query: str) -> List[str]:
@@ -376,13 +388,27 @@ class CommandItemWidget(QWidget):
                     found.append(and_part)
         return found
 
-    def _update_display(self):
+    def _update_display(self, *, update_icon=True):
         """更新名称显示（含多关键字查询高亮）
 
         注意：display_text 中的 & < > " 等字符须 html.escape，
         否则混入 HTML 会破坏渲染导致卡片消失。
         """
         name = self._data["name"]
+        icon = {
+            "branch": "分支",
+            "clear": "brush-cleaning",
+            "diff": "差异对比",
+            "goal": "compass",
+            "history": "历史对话",
+            "model_selector": "大模型",
+            "new": "临时会话",
+            "project_selector": "folder",
+            "settings": "setting",
+            "share": "share-2",
+        }.get(name, "plug" if self._data.get("subtype") == "ui_plugin" else "shell")
+        if update_icon:
+            self._icon.setPixmap(get_icon(icon).pixmap(16, 16))
         display_name = self._data.get("display_name", name)
         item_type = self._data["type"]
         display_text = f"/{display_name}" if item_type == "command" else display_name
@@ -434,40 +460,38 @@ class CommandItemWidget(QWidget):
 
         # 描述标签也应用多关键字搜索高亮
         desc = self._data.get("description", "")
-        self._desc_label.setText(desc)
-        if query:
-            hls = self._all_highlight_queries(desc, query)
-            if hls:
-                self._desc_label.setHighlights(hls, Colors.SEARCH_HIGHLIGHT)
+        hls = self._all_highlight_queries(desc, query)
+        self._desc_label.set_highlighted_text(desc, hls, Colors.SEARCH_HIGHLIGHT if hls else "")
 
     def _update_tag_visibility(self):
         """根据 item 类型和 subtype 更新标签文本和可见性"""
         item_type = self._data["type"]
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
         if is_ui_plugin:
-            self._tag_label.setText("【UI】")
+            self._tag_label.setText("UI")
             self._tag_label.setVisible(True)
         elif item_type == "skill":
-            self._tag_label.setText("【技能】")
+            self._tag_label.setText("技能")
             self._tag_label.setVisible(True)
         elif item_type == "agent":
-            self._tag_label.setText("【智能体】")
+            self._tag_label.setText("智能体")
             self._tag_label.setVisible(True)
         elif item_type == "prompt":
-            self._tag_label.setText("【提示词】")
+            self._tag_label.setText("提示词")
             self._tag_label.setVisible(True)
         else:
             self._tag_label.setVisible(False)
 
-    def set_selected(self, selected: bool):
-        """设置选中状态
+    def set_selected(self, selected: bool, *, animate=True):
+        if self._selected != selected:
+            super().set_selected(selected, animate=animate)
+            self._sync_hint()
 
-        鼠标 hover 时 _selected 与 _hovered 同时为 True（hover 即选中）。
-        leaveEvent 只清 _hovered，保持 _selected，确保鼠标离开后键盘仍可继续导航。
-        """
-        self._selected = selected
-        # 不再在 selected 时清空 _hovered —— hover 即选中，两者共存
-        self._apply_style()
+    def update_query(self, query: str):
+        """同一条目只更新高亮，保留图标、快捷键和置顶按钮。"""
+        if query != self._query:
+            self._query = query
+            self._update_display(update_icon=False)
 
     def reuse(self, item_data: dict, query: str):
         """复用 widget，重置状态并更新数据
@@ -478,6 +502,7 @@ class CommandItemWidget(QWidget):
         self._query = query
         self._hovered = False
         self._selected = False
+        self._sync_selection()
         self._update_display()
         # 刷新标签可见性
         self._update_tag_visibility()
@@ -501,24 +526,14 @@ class CommandItemWidget(QWidget):
         super().enterEvent(event)
 
     def showEvent(self, event):
-        """widget 首次显示时补一次样式应用
-
-        新建 widget 在 _setup_ui 调用 _apply_style 时尚未挂载到可见布局，
-        Qt 的 QStyleSheetStyle::repolish 对不可见 widget 跳过，级联 QSS
-        （QLabel#tagLabel / #shortcutLabel 等子标签样式）不会应用，导致新项
-        右侧类型标签/快捷键胶囊使用默认样式（黑字、无背景），hover 后才恢复。
-        首次显示（showEvent）时在此补一次 _apply_style，保证级联样式落地；
-        复用路径不经过此处（widget 保持可见），不会重复触发。
-        """
         super().showEvent(event)
-        self._apply_style()
+        # 首次 polish 可能重置标签调色板。
+        self._sync_hint()
 
     def leaveEvent(self, event):
         self._hovered = False
         if not self._pinned:
             self._pin_btn.hide()  # 未置顶时离开隐藏按钮（置顶常显）
-        if not self._selected:
-            self._apply_style()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -531,7 +546,7 @@ class CommandItemWidget(QWidget):
         return self._data
 
 
-class ParameterItemWidget(QWidget):
+class ParameterItemWidget(CompletionRow):
     """detail 模式参数列表单项
 
     样式与 CommandItemWidget 一致，但更简洁（无类型标签，固定显示名称+描述）
@@ -543,8 +558,6 @@ class ParameterItemWidget(QWidget):
     def __init__(self, param: CommandParameter, parent=None):
         super().__init__(parent)
         self._param = param
-        self._hovered = False
-        self._selected = False
         self._active = False
         self.setFixedHeight(ITEM_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
@@ -634,16 +647,6 @@ class ParameterItemWidget(QWidget):
     def param_type(self) -> str:
         return self._param.param_type
 
-    def set_selected(self, selected: bool):
-        """设置选中状态
-
-        鼠标 hover 时 _selected 与 _hovered 同时为 True（hover 即选中）。
-        leaveEvent 只清 _hovered，保持 _selected，确保鼠标离开后键盘仍可继续导航。
-        """
-        self._selected = selected
-        # 不再在 selected 时清空 _hovered —— hover 即选中，两者共存
-        self._apply_style()
-
     def set_active(self, active: bool):
         """设置激活状态：参数已在输入文本中出现时标记为已激活
 
@@ -652,7 +655,6 @@ class ParameterItemWidget(QWidget):
         """
         self._active = active
         self._apply_subwidget_styles()
-        self._apply_style()
 
     @property
     def is_active(self) -> bool:
@@ -661,19 +663,7 @@ class ParameterItemWidget(QWidget):
     def refresh_style(self):
         """响应主题切换：刷新子标签样式 + 自身 hover/selected 背景"""
         self._apply_subwidget_styles()
-        self._apply_style()
-
-    def _apply_style(self):
-        Colors.refresh()
-        if self._selected:
-            bg = Colors.REALTIME_TAG_BG
-        elif self._hovered:
-            bg = Colors.HOVER_BG
-        else:
-            bg = "transparent"
-        self.setStyleSheet(f"""
-            QWidget {{ background: {bg}; border-radius: 4px; }}
-        """)
+        self.update()
 
     def enterEvent(self, event):
         self._hovered = True
@@ -683,8 +673,6 @@ class ParameterItemWidget(QWidget):
 
     def leaveEvent(self, event):
         self._hovered = False
-        # selected 仍可能为 True（hover 即选中），此时背景仍为 REALTIME_TAG_BG
-        self._apply_style()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -693,7 +681,7 @@ class ParameterItemWidget(QWidget):
         super().mousePressEvent(event)
 
 
-class ValueItemWidget(QWidget):
+class ValueItemWidget(CompletionRow):
     """值选择列表（枚举列表）单项
 
     与 CommandItemWidget 一致：hover 即选中，leaveEvent 只清 _hovered 保持 _selected。
@@ -709,8 +697,6 @@ class ValueItemWidget(QWidget):
         super().__init__(parent)
         self._value = value
         self._description = description or ""
-        self._hovered = False
-        self._selected = False
         self.setFixedHeight(ITEM_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self._setup_ui()
@@ -723,48 +709,23 @@ class ValueItemWidget(QWidget):
 
         self._text_label = QLabel(self._value)
         self._text_label.setObjectName("valueLabel")
+        self._text_label.setTextFormat(Qt.PlainText)
         self._text_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._text_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         layout.addWidget(self._text_label)
 
         self._apply_style()
 
-    def _apply_style(self):
-        """应用当前状态的样式 — 单次 setStyleSheet
-
-        性能优化：文本标签样式（固定 PRIMARY）合并到父级样式表中，
-        避免每次 hover/selected 时对子标签单独调用 setStyleSheet。
-        """
-        if self._selected:
-            bg = Colors.REALTIME_TAG_BG
-        elif self._hovered:
-            bg = Colors.HOVER_BG
-        else:
-            bg = "transparent"
-
-        ff = get_font_family_css()
-        self.setStyleSheet(f"""
-            ValueItemWidget {{
-                background-color: {bg};
-                border: none;
-                border-radius: 4px;
-            }}
-            ValueItemWidget QLabel#valueLabel {{
-                color: {Colors.TEXT_PRIMARY};
-                background: transparent;
-                {ff} {font_size_css(12)};
-            }}
-        """)
-
-    def set_selected(self, selected: bool):
-        """设置选中状态
-
-        鼠标 hover 时 _selected 与 _hovered 同时为 True（hover 即选中）。
-        leaveEvent 只清 _hovered，保持 _selected，确保鼠标离开后键盘仍可继续导航。
-        """
+    def bind(self, entry, selected: bool):
+        self._value, self._description = _split_value_entry(entry)
+        self._text_label.setText(self._value)
         self._selected = selected
-        # 不再在 selected 时清空 _hovered —— hover 即选中，两者共存
-        self._apply_style()
+        self._sync_selection()
+
+    def _apply_style(self):
+        self._text_label.setStyleSheet(
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(12)};"
+        )
 
     def enterEvent(self, event):
         self._hovered = True
@@ -774,19 +735,7 @@ class ValueItemWidget(QWidget):
 
     def leaveEvent(self, event):
         self._hovered = False
-        # selected 仍可能为 True（hover 即选中），此时背景仍为 REALTIME_TAG_BG
-        self._apply_style()
         super().leaveEvent(event)
-
-    def showEvent(self, event):
-        """widget 首次显示时补一次样式应用（同 CommandItemWidget）
-
-        新建 ValueItemWidget 在 _setup_ui 调用 _apply_style 时尚未可见，
-        级联 QSS（ValueItemWidget QLabel#valueLabel）不会应用；首次显示时补一次，
-        保证文字颜色/字体正确。
-        """
-        super().showEvent(event)
-        self._apply_style()
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:
@@ -841,13 +790,16 @@ class CommandCard(QWidget):
         self._virtual_slot_ys: List[int] = []  # 每个槽的 y 偏移（bisect 快速定位可见范围）
         self._virtual_total_height: int = 0  # 虚拟内容总高度（含分隔线）
         self._divider_count: int = 0  # 分区分隔线数量
-        self._last_render_keys: Optional[List[tuple]] = None  # 上次渲染的 (name,type,subtype) 列表
+        self._group_starts: list[int] = []
+        self._rendered_pins: frozenset[str] = frozenset()
+        self._rendered_items = None  # 上次排布的条目引用，目录刷新后重新绑定
         self._dummy_item: Dict[str, str] = {"name": "", "description": "", "type": "command"}
         self._bound_content_width: int = -1  # 上次同步给池 widget 的内容宽度（宽度变化时全量同步）
         self._visible = False
         self._current_query = ""
         self._current_text_query = ""  # 去除类别过滤器后的纯文本 query，用于 widget 高亮
-        self._last_query = ""  # 上次过滤的 query，用于增量剪枝
+        self._last_query = ""  # 置顶切换时复用完整查询
+        self._search_index = None
         self._current_selected_type: str = ""  # 当前选中项的 display_type（用于 detail 模式）
 
         # Detail mode：匹配到完整命令 + 空格后显示参数提示
@@ -860,9 +812,11 @@ class CommandCard(QWidget):
         self._value_selection_mode: bool = False  # 是否处于值选择模式
         self._value_selection_param: str = ""  # 值选择对应的参数名（如 "--model="）
         self._value_just_selected_param: str = ""  # 刚通过枚举选中退出的参数名（防抖回声抑制标记）
-        self._value_widgets: List[QWidget] = []  # 值选择列表项
+        self._value_entries: list = []
+        self._value_pool: list[ValueItemWidget] = []
+        self._value_widgets: list[ValueItemWidget] = []  # 当前已绑定的行
+        self._value_window_start = 0
         self._selected_value_index: int = -1  # 值列表选中索引
-        self._last_selected_value_index: int = -1  # 上次值列表选中索引，用于增量更新
         self._data_provider: dict = {}  # 外部数据源（如 model_options）
         # 跳过容器展开/折叠动画，消除命令卡片弹出时的延迟感
         self.setProperty(CardContainer.NO_ANIMATION_PROP, True)
@@ -870,6 +824,7 @@ class CommandCard(QWidget):
         # 否则过滤后卡片变矮、容器保持旧高度 → 最后一行下方留白（同 Question 卡片）。
         self.setProperty(CardContainer.FOLLOW_CONTENT_PROP, True)
         # 卡片当前目标高度（heightForWidth 供容器 follow_content 分支锁定高度用）
+        self._completion_budget = None
         self._card_target_height = 0
         self.setVisible(False)
         self._setup_ui()
@@ -964,7 +919,8 @@ class CommandCard(QWidget):
         抽出为独立方法以便主题切换时重新调用。
         """
         Colors.refresh()
-        self.setStyleSheet(CardStyles.floating("CommandCard"))
+        style = CardStyles.floating("CommandCard", alpha=255, border="rgba(128,128,128,0.32)")
+        self.setStyleSheet(style + "CommandCard {border-radius: 16px;}")
 
     def _apply_content_surface(self):
         """主列表内容层不透明实底（滚动 blit 前置条件，视觉等价）
@@ -1036,6 +992,8 @@ class CommandCard(QWidget):
                 continue
             try:
                 w._apply_style()
+                w._update_display()  # 图标和富文本高亮也跟随主题
+                w.update()
             except RuntimeError:
                 continue
         # 5. 参数列表 widget（背景 + 子标签）
@@ -1045,9 +1003,10 @@ class CommandCard(QWidget):
             except RuntimeError:
                 continue
         # 6. 值选择列表项（按当前选中状态）
-        for i, w in enumerate(self._value_widgets):
+        for w in self._value_pool:
             try:
-                w.set_selected(i == self._selected_value_index)
+                w._apply_style()
+                w.update()
             except RuntimeError:
                 continue
         # 7. 分隔线列表（虚拟化：遍历已绑定槽中的 QFrame）
@@ -1115,6 +1074,7 @@ class CommandCard(QWidget):
         self._detail_value_layout.setContentsMargins(0, 0, 0, 0)
         self._detail_value_layout.setSpacing(0)
         self._detail_value_scroll.setWidget(self._detail_value_content)
+        self._detail_value_scroll.verticalScrollBar().valueChanged.connect(self._bind_value_window)
         make_scroll_content_opaque(
             self._detail_value_content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG
         )
@@ -1295,6 +1255,11 @@ class CommandCard(QWidget):
         Args:
             item: 可选的选中项数据；为 None 时从 _filtered_items 与 _selected_index 推导
         """
+        if self._completion_budget is not None and not self._detail_mode:
+            if self._desc_tooltip_label is not None:
+                self._desc_tooltip_label.hide()
+            self._has_tooltip_text = False
+            return
         # 延迟创建悬浮气泡（需要顶层窗口）
         self._ensure_desc_tooltip()
         lbl = getattr(self, "_desc_tooltip_label", None)
@@ -1377,10 +1342,7 @@ class CommandCard(QWidget):
         lbl = getattr(self, "_desc_tooltip_label", None)
         if lbl is None:
             return
-        desc = ""
-        if 0 <= self._selected_value_index < len(self._value_widgets):
-            w = self._value_widgets[self._selected_value_index]
-            desc = getattr(w, "description", "") or ""
+        _, desc = self._selected_value_entry()
         desc = (desc or "").strip()
         if not desc:
             self._has_tooltip_text = False
@@ -1399,6 +1361,18 @@ class CommandCard(QWidget):
             return
         self._position_desc_tooltip()
         lbl.setVisible(True)
+
+    def set_completion_budget(self, budget):
+        if self._completion_budget == budget:
+            return
+        self._completion_budget = budget
+        inset = 7 if budget is not None else 0
+        self.layout().setContentsMargins(inset, inset, inset, inset)
+        if self._detail_mode:
+            self._adjust_detail_height()
+        elif self._filtered_items and not self.isHidden():
+            self._apply_list_height()
+            self._update_desc_tooltip()
 
     def _apply_list_height(self):
         """统一刷新卡片总高度：仅命令列表高度（含分区分隔线）
@@ -1434,6 +1408,14 @@ class CommandCard(QWidget):
         if self._detail_mode:
             return
 
+        if self._completion_budget is not None:
+            rows = min(item_count, 8)
+            while rows > 1 and self._natural_height_for(rows) + 14 > self._completion_budget:
+                rows -= 1
+            self._card_target_height = min(self._completion_budget, self._natural_height_for(rows) + 14)
+            self.setFixedHeight(self._card_target_height)
+            self._sync_visible_slots()
+            return
         visible = min(item_count, MAX_VISIBLE_ITEMS)
         natural = self._natural_height_for(visible)
 
@@ -1683,7 +1665,7 @@ class CommandCard(QWidget):
             cursor_pos: 光标位置（供自动检测 --model= 值选择模式用）
         """
         cmd_mgr = CommandManager.get_instance()
-        self._data_provider = data_provider or {}
+        self._data_provider = dict(data_provider or {})
 
         # 确定使用哪个类型：优先传入参数，其次当前选中项类型
         use_type = selected_type or self._current_selected_type or ""
@@ -1716,7 +1698,7 @@ class CommandCard(QWidget):
 
         # 已在此命令的 detail 模式，跳过 UI 重新渲染
         # （data_provider 已在本方法开头更新，不影响值选择列表的实时性）
-        if self._detail_mode and self._detail_cmd_name == cmd_name:
+        if self._visible and self._detail_mode and self._detail_cmd_name == cmd_name:
             return
 
         self._detail_mode = True
@@ -1859,7 +1841,7 @@ class CommandCard(QWidget):
                 pos_hint_height = pos_line_height * pos_line_count + 4  # padding 2+2
         elif self._value_selection_mode:
             # 值选择列表高度
-            value_count = len(self._value_widgets)
+            value_count = len(self._value_entries)
             content_height = min(value_count * ITEM_HEIGHT, 7 * ITEM_HEIGHT)
             self._detail_value_scroll.setFixedHeight(content_height)
             hint_height = 0
@@ -1881,6 +1863,12 @@ class CommandCard(QWidget):
             content_height = 0
 
         total_height = v_margin + desc_height + spacing + hint_height + content_height + pos_hint_height
+        if self._completion_budget is not None:
+            total_height += 14
+            if content_height:
+                scroll = self._detail_value_scroll if self._value_selection_mode else self._detail_params_scroll
+                scroll.setFixedHeight(max(0, content_height - max(0, total_height - self._completion_budget)))
+            total_height = min(total_height, self._completion_budget)
         self._card_target_height = total_height
         self.setFixedHeight(total_height)
 
@@ -1958,7 +1946,7 @@ class CommandCard(QWidget):
         param_name = widget.param_name
 
         # 获取可选值列表（统一查表：动态源 → data_provider；否则 → 静态 value_options）
-        options = _get_value_options(param_name, self._data_provider)
+        options = _get_value_options(param_name, self._data_provider, [widget])
 
         if not options:
             # 无可选值：--name= 已在 _execute_param_selection 中插入，无需再操作
@@ -1967,24 +1955,8 @@ class CommandCard(QWidget):
 
         filtered = self._filter_value_options(options, query)
 
-        # 清空旧 value widget
-        for w in self._value_widgets:
-            try:
-                self._detail_value_layout.removeWidget(w)
-                w.deleteLater()
-            except RuntimeError:
-                pass
-        self._value_widgets.clear()
-        self._selected_value_index = -1
-
-        # 构建值列表（条目兼容 str / {"value","description"} 两种格式）
-        for entry in filtered:
-            val, desc = _split_value_entry(entry)
-            item = ValueItemWidget(val, desc)
-            item.clicked.connect(self._on_value_clicked)
-            item.hovered.connect(self._on_value_hovered)
-            self._detail_value_layout.addWidget(item)
-            self._value_widgets.append(item)
+        self._selected_value_index = 0 if filtered else -1
+        self._set_value_entries(filtered)
 
         # 切换显示
         self._value_selection_mode = True
@@ -1997,8 +1969,6 @@ class CommandCard(QWidget):
         # 卡片随后变矮时气泡悬在旧位置（枚举描述悬浮窗位置不更新 bug）
         self._adjust_detail_height()
 
-        # 选中第一项
-        self._selected_value_index = 0 if self._value_widgets else -1
         self._update_value_selection()
 
     # ---- 自动检测 --model 触发值选择 / 实时搜索 ----
@@ -2130,30 +2100,50 @@ class CommandCard(QWidget):
 
         filtered = self._filter_value_options(options, query)
 
-        # 重建 widget
-        for w in self._value_widgets:
-            try:
-                self._detail_value_layout.removeWidget(w)
-                w.deleteLater()
-            except RuntimeError:
-                pass
-        self._value_widgets.clear()
-
-        for entry in filtered:
-            val, desc = _split_value_entry(entry)
-            item = ValueItemWidget(val, desc)
-            item.clicked.connect(self._on_value_clicked)
-            item.hovered.connect(self._on_value_hovered)
-            self._detail_value_layout.addWidget(item)
-            self._value_widgets.append(item)
-
-        # 保持选中索引在有效范围
-        if self._value_widgets:
-            self._selected_value_index = min(max(self._selected_value_index, 0), len(self._value_widgets) - 1)
-        else:
-            self._selected_value_index = -1
-        self._update_value_selection()
+        self._selected_value_index = min(max(self._selected_value_index, 0), len(filtered) - 1)
+        self._set_value_entries(filtered)
         self._adjust_detail_height()
+        self._update_value_selection()
+
+    def _set_value_entries(self, entries):
+        """选项总数只决定滚动范围。七行视口与命令列表使用同样的缓冲区。"""
+        self._value_entries = entries
+        count = min(len(entries), VIRTUAL_POOL_SIZE)
+        while len(self._value_pool) < count:
+            row = ValueItemWidget("", parent=self._detail_value_content)
+            row.clicked.connect(self._on_value_clicked)
+            row.hovered.connect(self._on_value_hovered)
+            self._detail_value_layout.addWidget(row)
+            self._value_pool.append(row)
+        for row in self._value_widgets[count:]:
+            row.hide()
+        self._value_widgets = self._value_pool[:count]
+        self._detail_value_content.setFixedHeight(max(1, len(entries) * ITEM_HEIGHT))
+        self._bind_value_window(self._detail_value_scroll.verticalScrollBar().value(), force=True)
+
+    def _bind_value_window(self, offset, *, force=False):
+        count = len(self._value_widgets)
+        remaining = len(self._value_entries) - count
+        first = max(0, min(remaining, offset // ITEM_HEIGHT - VIRTUAL_BUFFER_SLOTS))
+        if not force and first == self._value_window_start:
+            return
+        self._value_window_start = first
+        self._detail_value_layout.setContentsMargins(0, first * ITEM_HEIGHT, 0, (remaining - first) * ITEM_HEIGHT)
+        for index, row in enumerate(self._value_widgets, first):
+            row.bind(self._value_entries[index], index == self._selected_value_index)
+            row.show()
+        self._detail_value_layout.activate()
+
+    def _selected_value_entry(self):
+        index = self._selected_value_index
+        local = index - self._value_window_start
+        if 0 <= local < len(self._value_widgets):
+            row = self._value_widgets[local]
+            return row.value, row.description
+        # 用户单独滚动列表并不改变键盘选中项。
+        if 0 <= index < len(self._value_entries):
+            return _split_value_entry(self._value_entries[index])
+        return "", ""
 
     def _on_value_clicked(self):
         """值选择项被点击"""
@@ -2401,24 +2391,17 @@ class CommandCard(QWidget):
         if 0 <= self._selected_param_index < len(self._param_widgets):
             self._detail_params_scroll.ensureWidgetVisible(self._param_widgets[self._selected_param_index], 0, 0)
 
-    def _update_value_selection(self):
-        """更新值列表选中高亮，滚动到可见"""
-        old_idx = self._last_selected_value_index if hasattr(self, "_last_selected_value_index") else -1
-        new_idx = self._selected_value_index
-        self._last_selected_value_index = new_idx
-
-        # 只更新变化的项
-        if old_idx != new_idx:
-            if 0 <= old_idx < len(self._value_widgets):
-                self._value_widgets[old_idx].set_selected(False)
-            if 0 <= new_idx < len(self._value_widgets):
-                self._value_widgets[new_idx].set_selected(True)
-        elif 0 <= new_idx < len(self._value_widgets):
-            self._value_widgets[new_idx].set_selected(True)
-
-        # 滚动到可见
-        if 0 <= self._selected_value_index < len(self._value_widgets):
-            self._detail_value_scroll.ensureWidgetVisible(self._value_widgets[self._selected_value_index], 0, 0)
+    def _update_value_selection(self, *, scroll_into_view=True):
+        """按逻辑索引导航，滚动触发重绑后再更新行内选中反馈。"""
+        index = self._selected_value_index
+        if scroll_into_view and 0 <= index < len(self._value_entries):
+            scroll = self._detail_value_scroll
+            bar = scroll.verticalScrollBar()
+            top = index * ITEM_HEIGHT
+            height = max(ITEM_HEIGHT, scroll.viewport().height())
+            bar.setValue(min(top, max(bar.value(), top + ITEM_HEIGHT - height)))
+        for i, row in enumerate(self._value_widgets, self._value_window_start):
+            row.set_selected(i == index)
 
         # 刷新最上方 tooltip：显示当前选中枚举值的描述（_update_desc_tooltip
         # 内部检测 _value_selection_mode 分支，仅值选择模式更新）
@@ -2435,12 +2418,13 @@ class CommandCard(QWidget):
         self._detail_mode = False
         self._detail_cmd_name = ""
         self._detail_has_params = False
+        self._data_provider.clear()
+        self._set_value_entries([])
         self._value_selection_mode = False
         self._value_selection_param = ""
         self._value_just_selected_param = ""
         self._selected_param_index = -1
         self._selected_value_index = -1
-        self._last_selected_value_index = -1
         self._detail_positional_hint.setVisible(False)
         self._detail_container.setVisible(False)
         self._detail_params_scroll.setVisible(False)
@@ -2526,33 +2510,53 @@ class CommandCard(QWidget):
             else:
                 item["display_name"] = item["name"]
 
-        self._all_items_cache = list(self._all_items)
+        # 插件重载、工作目录切换都可能带来同一查询的新结果。
+        self._last_query = ""
+        self._all_items_cache = self._all_items
+        self._search_index = None
         self._cache_dirty = False
 
+    def _search_catalog(self):
+        """目录或置顶集合变更时才排序、合并搜索字段。插件重载和切项目会更换目录。"""
+        items = self._all_items
+        cached = self._search_index
+        if cached is not None:
+            source, size, pins, rows = cached
+            if source is items and size == len(items) and pins == self._pinned_keys:
+                return rows
+
+        order = {"command": 0, "skill": 2, "agent": 3}
+
+        def sort_key(item):
+            rank = 1 if item.get("subtype") == "ui_plugin" else order.get(item["type"], 99)
+            return (-1 if _pin_key(item) in self._pinned_keys else rank, item["name"])
+
+        rows = [
+            (item, (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower())
+            for item in sorted(items, key=sort_key)
+        ]
+        self._search_index = (items, len(items), frozenset(self._pinned_keys), rows)
+        return rows
+
     @staticmethod
-    def _matches_multi(item: Dict[str, str], query: str) -> bool:
-        """多关键字匹配：| = OR, & = AND
-
-        例如 query="find|search&replace" 表示匹配包含 "find"
-        或同时包含 "search" 与 "replace" 的项。
-        空 query 返回 True（无过滤）。
-        尾部 &（如 "find&"）自动忽略空 AND 部分，不会导致全不匹配。
-        """
+    def _filter_text(rows, query):
+        """每个查询只拆分一次。空的与条件可忽略，空的或分支不能匹配全部。"""
         if not query:
-            return True
-        text = (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower()
-
-        for or_term in query.split("|"):
-            or_term = or_term.strip()
-            if not or_term:
-                continue
-            # 过滤空 AND 部分：让 "find&" 等价于 "find"（用户还在打字中）
-            and_parts = [p.strip() for p in or_term.split("&") if p.strip()]
-            if not and_parts:
-                continue
-            if all(part in text for part in and_parts):
-                return True
-        return False
+            return [item for item, _ in rows]
+        if "&" not in query and "|" not in query:
+            return [item for item, text in rows if query in text]
+        terms = [tuple(s.strip() for s in group.split("&") if s.strip()) for group in query.split("|")]
+        groups = [parts for parts in terms if parts]
+        matches = []
+        for item, text in rows:
+            for parts in groups:
+                for part in parts:
+                    if part not in text:
+                        break
+                else:
+                    matches.append(item)
+                    break
+        return matches
 
     @staticmethod
     def _matches_type_filter(item: Dict[str, Any], type_filter: Optional[set]) -> bool:
@@ -2632,7 +2636,7 @@ class CommandCard(QWidget):
         return type_set if type_set else None, " ".join(clean_tokens)
 
     def load_items(self, query: str = "", incremental: bool = False):
-        """根据 query 筛选并渲染列表（多关键字 + 类别过滤 + 增量剪枝）
+        """根据 query 筛选并渲染列表（多关键字 + 类别过滤）
 
         支持多关键字语法：
           key1|key2  → OR（含 key1 或 key2）
@@ -2652,62 +2656,28 @@ class CommandCard(QWidget):
             query: 搜索查询
             incremental: 是否增量更新
 
-        增量剪枝：连续追加字符时在上次结果上继续过滤。
-        含 | 时不剪枝（OR 可能扩大结果集）。
+        追加字符可能把普通词补齐成类别，或扩大类别集合，不能只在上次命中里查找。
         """
         query = query.strip().lower()
-
-        # 提取类别过滤器
         type_filter, text_query = self._parse_type_filter(query)
-
-        if not text_query:
-            # 纯类别过滤（无文本搜索）
-            if type_filter:
-                self._filtered_items = [
-                    item for item in self._all_items if self._matches_type_filter(item, type_filter)
-                ]
-            else:
-                self._filtered_items = list(self._all_items)
-            self._last_query = ""
-        else:
-            # 增量剪枝：仅当新 query 是上次的扩展且不含 |
-            can_prune = self._last_query and query.startswith(self._last_query) and "|" not in query
-            source = self._filtered_items if can_prune else self._all_items
-            self._filtered_items = [item for item in source if self._matches_multi(item, text_query)]
-            # 文本匹配后再按类别过滤
-            if type_filter:
-                self._filtered_items = [
-                    item for item in self._filtered_items if self._matches_type_filter(item, type_filter)
-                ]
-
-        # 排序：置顶 → 内置命令→UI 插件命令→技能→智能体，同类型按名称
-        # 置顶集合随每次 load_items 读取（AppState 进程内缓存，开销可忽略），
-        # 多窗口/插件热重载后无需手动失效
-        sort_order = {"command": 0, "skill": 2, "agent": 3}
         self._pinned_keys = get_pinned_keys()
-
-        def _sort_key(item):
-            base = sort_order.get(item["type"], 99)
-            if item.get("subtype") == "ui_plugin":
-                base = 1  # UI 插件命令排在内置命令之后、技能之前
-            if _pin_key(item) in self._pinned_keys:
-                base = -1  # 置顶恒排最前，置顶区内部保持原有类型/名称序
-            return (base, item["name"])
-
-        self._filtered_items.sort(key=_sort_key)
+        self._filtered_items = self._filter_text(self._search_catalog(), text_query)
+        if type_filter:
+            self._filtered_items = [
+                item for item in self._filtered_items if self._matches_type_filter(item, type_filter)
+            ]
 
         self._last_query = query
         # 存储去除类别过滤器后的纯文本 query，供 _render 传给 widget 用于高亮
         # 避免 #agent 等类别标签干扰 & 和 | 的解析
         self._current_text_query = text_query
 
+        # 绑定复用行前确定新选中项，避免旧位置先点亮再淡出。
+        self._last_selected_index = -1
+        self._selected_index = 0
         self._render(incremental=incremental)
 
-        if len(self._filtered_items) > 0:
-            # 强制重置 _last_selected_index，确保新渲染的列表始终正确选中第一项
-            # 防止上次会话残留的选中索引导致 _update_selection 守卫条件异常
-            self._last_selected_index = -1
-            self._selected_index = 0
+        if self._filtered_items:
             self._update_selection()
 
     def _render(self, incremental: bool = False):
@@ -2720,21 +2690,26 @@ class CommandCard(QWidget):
         按滚动位置绑定到可见槽（含上下缓冲），滚动时仅移动/显隐 widget，
         不随内容总数增长，彻底消除内容多时全量重建卡顿。
 
-        快速路径：新旧 items 完全相同（name+type+subtype 一致）时跳过
+        快速路径：新旧条目完全相同时跳过
         虚拟布局重建，仅刷新已绑定 widget 的 query 高亮。
         """
         new_items = self._filtered_items
-        cur_keys = [(it["name"], it["type"], it.get("subtype", "")) for it in new_items]
 
         # ---- 快速路径：新旧 items 完全一致，仅更新已绑定 widget 高亮 ----
-        if cur_keys == self._last_render_keys:
+        # 首项置顶时排序可能没变，分隔线和后续行的偏移仍然会变化。
+        # 同一目录的筛选结果共享字典对象，列表比较不必逐行创建三元组。
+        if new_items == self._rendered_items and self._rendered_pins == self._pinned_keys:
             for slot, w in list(self._slot_widgets.items()):
                 if not isinstance(w, CommandItemWidget):
                     continue
                 kind, item_idx, _y = self._virtual_slots[slot]
                 if kind == "item":
                     try:
-                        w.reuse(new_items[item_idx], self._current_text_query)
+                        if w.item_data is new_items[item_idx]:
+                            w.update_query(self._current_text_query)
+                        else:
+                            w.reuse(new_items[item_idx], self._current_text_query)
+                        w.set_selected(item_idx == self._selected_index, animate=False)
                     except RuntimeError:
                         continue
             # 快速路径仍需重新设置固定高度：
@@ -2758,7 +2733,8 @@ class CommandCard(QWidget):
 
         self._build_virtual_layout()
         self._sync_visible_slots()
-        self._last_render_keys = cur_keys
+        self._rendered_items = list(new_items)
+        self._rendered_pins = frozenset(self._pinned_keys)
 
         # 计算卡片高度（列表部分 + 顶部描述 tooltip）
         self._apply_list_height()
@@ -2768,6 +2744,41 @@ class CommandCard(QWidget):
 
     # ── 虚拟化渲染辅助 ──
 
+    def _item_section(self, item: Dict[str, str]) -> int:
+        """条目所属分区编号（与列表分隔线一致）
+
+        -1=置顶区, 0=内置命令, 1=UI 插件, 2=技能, 3=智能体/提示词
+        （置顶项跨类型集中成独立分区，与下方区域之间自动出分隔线）
+        """
+        if _pin_key(item) in self._pinned_keys:
+            return -1
+        t = item["type"]
+        if t == "command" and item.get("subtype") == "ui_plugin":
+            return 1
+        if t == "command":
+            return 0
+        if t == "skill":
+            return 2
+        return 3  # agent/prompt
+
+    def _collect_group_starts(self) -> list[int]:
+        starts = []
+        previous = None
+        for index, item in enumerate(self._filtered_items):
+            section = self._item_section(item)
+            if section != previous:
+                starts.append(index)
+                previous = section
+        return starts
+
+    def _item_y(self, index: int) -> Optional[int]:
+        # 每个非首分区恰好多一个分隔槽。键盘逐行移动时只查分区，无需遍历全部槽。
+        dividers = max(0, bisect.bisect_right(self._group_starts, index) - 1)
+        slot = index + dividers
+        if 0 <= slot < len(self._virtual_slots):
+            return self._virtual_slots[slot][2]
+        return None
+
     def _build_virtual_layout(self):
         """构建虚拟布局：items + 分隔线 → 槽列表（kind, item_idx, y）
 
@@ -2776,26 +2787,8 @@ class CommandCard(QWidget):
         """
         items = self._filtered_items
 
-        # 计算每个 item 所属的分区编号
-        # -1=置顶区, 0=内置命令, 1=UI 插件, 2=技能, 3=智能体/提示词
-        # （置顶项跨类型集中成独立分区，与下方区域之间自动出分隔线）
-        def _section(item):
-            if _pin_key(item) in self._pinned_keys:
-                return -1
-            t = item["type"]
-            if t == "command" and item.get("subtype") == "ui_plugin":
-                return 1
-            if t == "command":
-                return 0
-            if t == "skill":
-                return 2
-            return 3  # agent/prompt
-
-        # 计算需要在索引 i 前插入分隔线的位置列表
-        divider_positions = []
-        for i in range(1, len(items)):
-            if _section(items[i]) != _section(items[i - 1]):
-                divider_positions.append(i)
+        self._group_starts = self._collect_group_starts()
+        divider_positions = self._group_starts[1:]
 
         slots: List[tuple] = []
         ys: List[int] = []
@@ -2898,6 +2891,7 @@ class CommandCard(QWidget):
                 self._slot_widgets[slot] = w
                 try:
                     w.reuse(self._filtered_items[item_idx], self._current_text_query)
+                    w.set_selected(item_idx == self._selected_index, animate=False)
                 except RuntimeError:
                     continue
                 w.show()
@@ -2909,11 +2903,7 @@ class CommandCard(QWidget):
         """
         if item_idx < 0 or item_idx >= len(self._filtered_items):
             return
-        target_y = None
-        for kind, idx, y in self._virtual_slots:
-            if kind == "item" and idx == item_idx:
-                target_y = y
-                break
+        target_y = self._item_y(item_idx)
         if target_y is None:
             return
         sb = self._scroll_area.verticalScrollBar()
@@ -2975,7 +2965,7 @@ class CommandCard(QWidget):
         if item_idx == self._selected_index:
             return
         self._selected_index = item_idx
-        self._update_selection()
+        self._update_selection(scroll_into_view=False)
 
     def _on_param_hovered(self, widget):
         """鼠标悬停到参数项 → 同步选中索引（仅在 detail 模式 + 参数列表可见时生效）
@@ -2999,13 +2989,13 @@ class CommandCard(QWidget):
         if not self._value_selection_mode:
             return
         try:
-            idx = self._value_widgets.index(widget)
+            idx = self._value_window_start + self._value_widgets.index(widget)
         except ValueError:
             return
         if idx == self._selected_value_index:
             return
         self._selected_value_index = idx
-        self._update_value_selection()
+        self._update_value_selection(scroll_into_view=False)
 
     def _on_detail_clicked(self, event):
         """detail 模式点击 → 选中当前命令（携带 detail 选中类型）
@@ -3017,7 +3007,7 @@ class CommandCard(QWidget):
         self.commandSelected.emit(self._detail_cmd_name, self._detail_selected_type)
         self.dismiss()
 
-    def _update_selection(self):
+    def _update_selection(self, *, scroll_into_view=True):
         """更新选中高亮，并记录当前选中项类型供 detail 模式使用
 
         虚拟化下池 widget 与槽绑定：遍历已绑定槽，按槽对应的 item 索引
@@ -3051,13 +3041,13 @@ class CommandCard(QWidget):
             self._update_desc_tooltip()
 
         # 滚动到可见区域（虚拟化：按 item 的 y 偏移滚动，等效 ensureWidgetVisible）
-        if old_idx != new_idx:
+        if scroll_into_view and old_idx != new_idx:
             self._scroll_to_item(new_idx)
 
     def select_next(self) -> bool:
         """选择下一项。返回 True 表示已处理，False 表示未处理（让按键透传）。"""
         if self._value_selection_mode:
-            if self._value_widgets and self._selected_value_index < len(self._value_widgets) - 1:
+            if self._selected_value_index < len(self._value_entries) - 1:
                 self._selected_value_index += 1
                 self._update_value_selection()
             return True
@@ -3110,15 +3100,48 @@ class CommandCard(QWidget):
             self._update_selection()
         return True
 
+    def select_group(self, delta: int) -> bool:
+        """PageUp/PageDown：跳到上/下一个类型分区首项
+
+        分区与列表分隔线一致（置顶/内置命令/UI 插件/技能/智能体）。
+        当前已在该分区首项时继续跳相邻分区；在分区中间时先回本分区首项。
+        """
+        if self._detail_mode:
+            return False
+        items = self._filtered_items
+        if not items:
+            return False
+        starts = self._group_starts or self._collect_group_starts()
+        cur = self._selected_index
+        if delta > 0:
+            target = next((s for s in starts if s > cur), None)
+        else:
+            target = next((s for s in reversed(starts) if s < cur), None)
+        if target is None:
+            return False
+        self._selected_index = target
+        # 直接置顶，避免先滚到视口末行、再置顶造成两轮复用和闪跳。
+        self._scroll_to_item_top(target)
+        self._update_selection(scroll_into_view=False)
+        return True
+
+    def _scroll_to_item_top(self, item_idx: int):
+        """滚动列表使指定 item 顶部对齐视口（类型分区跳转用）"""
+        if item_idx < 0 or item_idx >= len(self._filtered_items):
+            return
+        target_y = self._item_y(item_idx)
+        if target_y is None:
+            return
+        self._scroll_area.verticalScrollBar().setValue(target_y)
+
     def select_current(self):
         """确认选中当前项"""
         if self._value_selection_mode:
             # 值选择模式：选中当前高亮的值
-            if 0 <= self._selected_value_index < len(self._value_widgets):
-                widget = self._value_widgets[self._selected_value_index]
-                if widget.value:
-                    self.parameterValueSelected.emit(widget.value)
-                    self._exit_value_selection(mark_selected=True)
+            value, _ = self._selected_value_entry()
+            if value:
+                self.parameterValueSelected.emit(value)
+                self._exit_value_selection(mark_selected=True)
             return
         if self._detail_mode and self._detail_has_params:
             # 参数列表模式：选中当前高亮的参数（仅当可见时）
@@ -3160,13 +3183,12 @@ class CommandCard(QWidget):
             self._desc_tooltip_label.setText("")
         self.dismissed.emit()
 
-    def show_card(self, query: str = "", incremental: bool = True):
-        """加载数据并显示（显示由 CardManager 控制，此方法只准备数据）
-
-        Args:
-            query: 搜索查询
-            incremental: 是否增量更新（默认开启，可提升流畅性）
-        """
+    def show_card(self, query: Optional[str] = None, incremental: bool = True):
+        """按输入查询加载列表。容器无参激活时沿用刚完成的筛选和高度。"""
+        if query is None:
+            if self._visible and not self.isHidden():
+                return
+            query = ""
         # 在入口刷新一次颜色，避免每个 widget 的 _apply_style 都读配置文件
         Colors.refresh()
         was_detail = self._reset_detail_mode()  # 回到列表模式

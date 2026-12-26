@@ -6,7 +6,7 @@
 
 ```
 floating-card/
-├── plugin.json            # components: { "ui": true }
+├── .drifox-plugin/plugin.json            # components: { "ui": true }
 └── ui/
     ├── __init__.py        # register_ui(registry)：热重载清理 + register_floating_card
     └── example_card.py    # 卡片类：QWidget 子类 + parent=None 约定 + destroyed 清理

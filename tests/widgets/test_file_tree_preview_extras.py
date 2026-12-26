@@ -13,8 +13,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication, QWidget
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
 
@@ -36,6 +38,7 @@ _load_package()
 import file_tree_extras_ui.highlight as highlight_mod  # noqa: E402
 import file_tree_extras_ui.openwith as openwith_mod  # noqa: E402
 import file_tree_extras_ui.preview as preview_mod  # noqa: E402
+from app.widgets.servo_view import servo_host_path  # noqa: E402
 
 _HAS_PYGMENTS = importlib.util.find_spec("pygments") is not None
 
@@ -166,12 +169,14 @@ class TestPreviewControls:
         )
         return page
 
-    def test_repeated_markdown_load_releases_old_documents(self, tmp_path):
+    def test_repeated_markdown_load_releases_old_documents(self, tmp_path, monkeypatch):
         from PyQt5.QtCore import QCoreApplication, QEvent
         from PyQt5.QtGui import QTextDocument
 
         path = tmp_path / "note.md"
         page = self._page()
+        # 强制 Qt 回退路径：验证 QTextDocument 重复加载不泄漏旧文档
+        monkeypatch.setattr(page, "_ensure_md_web", lambda: None)
         try:
             for i in range(8):
                 path.write_bytes(f"# Revision {i}".encode())
@@ -182,6 +187,16 @@ class TestPreviewControls:
                 assert len(page._md_view.findChildren(QTextDocument)) == 1
         finally:
             page.deleteLater()
+
+    def test_preview_toolbar_icons_are_painted(self, qtbot):
+        page = self._page()
+        qtbot.addWidget(page)
+        bar = page._find_bar
+        for button in (page._wrap_btn, page._diff_btn, bar._prev_btn, bar._next_btn, bar._close_btn):
+            assert not button.text()
+            image = button.icon().pixmap(16, 16).toImage()
+            assert not image.isNull()
+            assert any(image.pixelColor(x, y).alpha() for x in range(image.width()) for y in range(image.height()))
 
     def test_text_shows_view_controls(self, tmp_path):
         p = tmp_path / "c.txt"
@@ -292,4 +307,440 @@ class TestWebMediaPreview:
         assert preview_mod.detect_kind(str(video)) == "video"
         assert preview_mod.detect_kind(str(model)) == "model"
         assert preview_mod.detect_kind(str(glb)) == "model"
+
+
+# ── markdown / HTML 渲染态（插件 WebView）──
+
+class _FakeWebPage:
+    def __init__(self, view):
+        self._view = view
+        self.channel = None
+
+    def setWebChannel(self, channel):
+        self.channel = channel
+
+
+class _FakeWebView(QWidget):
+    loadFinished = pyqtSignal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.html = None
+        self.base_url = None
+        self._page = _FakeWebPage(self)
+
+    def page(self):
+        return self._page
+
+    def setHtml(self, html, baseUrl=None):
+        self.html = html
+        self.base_url = baseUrl
+
+
+class TestRichPreviewWebView:
+    def _page(self):
+        page = preview_mod.FilePreviewPage()
+        page.set_colors(
+            {
+                "text": QColor(230, 230, 230),
+                "text_secondary": QColor(150, 150, 150),
+                "accent": QColor(80, 150, 220),
+                "border": QColor(255, 255, 255, 40),
+                "is_dark": True,
+                "font_family": "Microsoft YaHei",
+                "font_size": 14,
+            }
+        )
+        return page
+
+    def test_markdown_renders_via_webview(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+        from PyQt5.QtCore import QUrl
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        p = tmp_path / "note.md"
+        p.write_text(
+            "# 标题\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |\n\n```python\nprint(1)\n```\n\n[链接](https://example.com)\n",
+            encoding="utf-8",
+        )
+        page = self._page()
+        try:
+            assert page.load(str(p))
+            QApplication.processEvents()
+            web = page._md_web
+            assert isinstance(web, _FakeWebView)
+            assert "<h1>标题</h1>" in web.html
+            assert "<table>" in web.html
+            assert "codehilite" in web.html
+            assert "openLink" in web.html
+            assert "--drifox-scrollbar-size: 6px" in web.html
+            assert web.base_url == QUrl.fromLocalFile(str(tmp_path) + os.sep)
+            # 主题切换：重新生成 HTML（浅色滚动条 thumb）
+            old = web.html
+            page.set_colors(
+                {
+                    "text": QColor(20, 20, 20),
+                    "text_secondary": QColor(100, 100, 100),
+                    "accent": QColor(30, 100, 200),
+                    "border": QColor(0, 0, 0, 40),
+                    "is_dark": False,
+                    "font_family": "Microsoft YaHei",
+                    "font_size": 14,
+                }
+            )
+            assert web.html != old
+            assert "rgba(0,0,0,0.22)" in web.html
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    def test_html_renders_via_webview_with_utf8_and_scripts(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        p = tmp_path / "page.html"
+        p.write_text(
+            '<html><head><meta charset="gbk"><title>t</title></head><body><h1>你好</h1></body></html>',
+            encoding="utf-8",
+        )
+        page = self._page()
+        try:
+            assert page.load(str(p))
+            QApplication.processEvents()
+            web = page._md_web
+            assert isinstance(web, _FakeWebView)
+            assert "<h1>你好</h1>" in web.html
+            assert '<meta charset="utf-8">' in web.html
+            assert "gbk" not in web.html
+            assert "openLink" in web.html
+            assert "--drifox-scrollbar-size:6px" in web.html
+            # 三态循环：渲染 → 源码高亮 → 纯文本 → 渲染
+            page._on_code_button()
+            assert page._md_mode == "source_hl"
+            page._on_code_button()
+            assert page._md_mode == "source_plain"
+            page._on_code_button()
+            assert page._md_mode == "render"
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    @pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")
+    def test_html_preview_renders_in_servo(self, tmp_path):
+        import time
+
+        p = tmp_path / "page.html"
+        p.write_text("<html><body><h1>Servo HTML 预览</h1></body></html>", encoding="utf-8")
+        page = self._page()
+        page.resize(600, 400)
+        page.show()
+        try:
+            assert page.load(str(p))
+            deadline = time.monotonic() + 15
+            texts = []
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                web = page._md_web
+                if web is not None:
+                    web.page().toPlainText(texts.append)
+                for _ in range(5):
+                    QApplication.processEvents()
+                    time.sleep(0.01)
+                if any(t and "Servo HTML 预览" in t for t in texts):
+                    break
+            assert any(t and "Servo HTML 预览" in t for t in texts)
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+
+def _minimal_glb() -> bytes:
+    import json as _json
+    import struct as _struct
+
+    positions = _struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    indices = _struct.pack("<3H", 0, 1, 2)
+    bin_data = positions + indices
+    doc = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+        ],
+        "buffers": [{"byteLength": len(bin_data)}],
+    }
+    js = _json.dumps(doc).encode("utf-8")
+    js += b" " * ((4 - len(js) % 4) % 4)
+    bin_data += b"\x00" * ((4 - len(bin_data) % 4) % 4)
+    total = 12 + 8 + len(js) + 8 + len(bin_data)
+    return (
+        _struct.pack("<4sII", b"glTF", 2, total)
+        + _struct.pack("<II", len(js), 0x4E4F534A)
+        + js
+        + _struct.pack("<II", len(bin_data), 0x004E4942)
+        + bin_data
+    )
+
+
+class TestMediaAndRichKinds:
+    def _page(self):
+        page = preview_mod.FilePreviewPage()
+        page.set_colors(
+            {
+                "text": QColor(230, 230, 230),
+                "text_secondary": QColor(150, 150, 150),
+                "accent": QColor(80, 150, 220),
+                "border": QColor(255, 255, 255, 40),
+                "is_dark": True,
+                "font_family": "Microsoft YaHei",
+                "font_size": 14,
+            }
+        )
+        return page
+
+    def test_audio_document(self, tmp_path):
+        p = tmp_path / "tone.wav"
+        p.write_bytes(b"RIFF")
+        doc, kind = preview_mod.build_media_document(str(p))
+        assert kind == "audio"
+        assert '<audio controls preload="metadata"' in doc
+        assert "file:///" in doc
+        assert "此音频格式无法由当前运行环境播放" in doc
+
+    def test_stl_and_glb_models(self, tmp_path):
+        stl = tmp_path / "tri.stl"
+        stl.write_text(
+            "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n",
+            encoding="utf-8",
+        )
+        doc, kind = preview_mod.build_media_document(str(stl))
+        assert kind == "model"
+        assert "<canvas>" in doc and "data-model" in doc
+        assert "拖动旋转 · 滚轮缩放" in doc
+        assert "data-positions=" in doc
+        glb = tmp_path / "tri.glb"
+        glb.write_bytes(_minimal_glb())
+        doc2, kind2 = preview_mod.build_media_document(str(glb))
+        assert kind2 == "model"
+        assert 'data-model="glb"' in doc2
+
+    def test_mindmap_formats(self, tmp_path):
+        import json as _json
+        import zipfile as _zipfile
+
+        mm = tmp_path / "plan.mm"
+        mm.write_text(
+            '<map version="1.0.1"><node TEXT="根"><node TEXT="分支A"><node TEXT="叶子"/></node><node TEXT="分支B"/></node></map>',
+            encoding="utf-8",
+        )
+        doc, kind = preview_mod.build_media_document(str(mm))
+        assert kind == "mindmap"
+        assert "根" in doc and "叶子" in doc and "mm-tree" in doc
+        opml = tmp_path / "plan.opml"
+        opml.write_text('<opml><body><outline text="Root"><outline text="Child"/></outline></body></opml>', encoding="utf-8")
+        doc2, kind2 = preview_mod.build_media_document(str(opml))
+        assert kind2 == "mindmap" and "Child" in doc2
+        xmind = tmp_path / "plan.xmind"
+        with _zipfile.ZipFile(xmind, "w") as zf:
+            zf.writestr(
+                "content.json",
+                _json.dumps([{"rootTopic": {"title": "X根", "children": {"attached": [{"title": "X子"}]}}}]),
+            )
+        doc3, kind3 = preview_mod.build_media_document(str(xmind))
+        assert kind3 == "mindmap" and "X根" in doc3 and "X子" in doc3
+
+    def test_web_media_kind_renders_via_webview_and_hides_text_controls(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        p = tmp_path / "tri.obj"
+        p.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+        page = self._page()
+        try:
+            assert page.load(str(p))
+            QApplication.processEvents()
+            web = page._md_web
+            assert isinstance(web, _FakeWebView)
+            assert "<canvas>" in web.html
+            assert page._edit_btn.isHidden()
+            assert page._highlight_btn.isHidden()
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    def test_video_and_audio_use_qt_player(self, tmp_path):
+        video = tmp_path / "clip.mp4"
+        video.write_bytes(b"\x00" * 64)
+        audio = tmp_path / "tone.wav"
+        audio.write_bytes(b"RIFF" + b"\x00" * 64)
+        page = self._page()
+        try:
+            assert page.load(str(video))
+            assert page._content.currentIndex() == preview_mod._PAGE_PLAYER
+            assert page._media_view._kind == "video"
+            assert page._media_view.is_stopped() is False
+            assert page._edit_btn.isHidden()
+            assert page._highlight_btn.isHidden()
+            assert page.load(str(audio))
+            assert page._media_view._kind == "audio"
+            assert page._media_view._audio_card.isHidden() is False
+            assert page._media_view._video_host.isHidden() is True
+            # 错误提示：InvalidMedia / error 时隐藏控件显示提示
+            page._media_view._on_error(preview_mod.QMediaPlayer.InvalidMedia)
+            assert page._media_view._error_label.isHidden() is False
+            assert page._media_view._controls.isHidden() is True
+            # 隐藏释放：停止并卸下媒体（未显示过的控件 hide 不触发 hideEvent）
+            page.resize(400, 300)
+            page.show()
+            QApplication.processEvents()
+            page._media_view.load(str(audio), "audio")
+            page.hide()
+            QApplication.processEvents()
+            assert page._media_view.is_stopped() is True
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 原生视频输出回归")
+    def test_media_playback_keeps_macos_video_in_qt_scene(self, tmp_path, monkeypatch):
+        from PyQt5.QtMultimediaWidgets import QGraphicsVideoItem
+
+        active_outputs = []
+        plays = []
+        real_player = preview_mod.QMediaPlayer
+
+        class Player(real_player):
+            def setVideoOutput(self, output):  # noqa: N802
+                active_outputs.append(output)
+                super().setVideoOutput(output)
+
+            def setMedia(self, _media):  # noqa: N802
+                pass
+
+            def play(self):
+                plays.append(active_outputs[-1] if active_outputs else None)
+
+        monkeypatch.setattr(preview_mod, "QMediaPlayer", Player)
+        page = self._page()
+        page.resize(480, 360)
+        page.show()
+        try:
+            player_view = page._media_view
+            a = tmp_path / "sample.wav"
+            v = tmp_path / "sample.mp4"
+            for path in (a, v):
+                path.touch()
+            for path in (a, v, a):
+                assert page.load(str(path))
+                QApplication.processEvents()
+                assert player_view._play_btn.isVisible()
+                QTest.mouseClick(player_view._play_btn, Qt.LeftButton)
+            assert len(plays) == 3
+            assert plays[0] is None
+            assert isinstance(plays[1], QGraphicsVideoItem)
+            assert plays[2] is None
+            assert active_outputs == [plays[1], None]
+            assert page.load(str(v))
+            QApplication.processEvents()
+            QTest.mouseClick(player_view._video.viewport(), Qt.LeftButton)
+            assert plays[-1] is plays[1] and len(plays) == 4
+        finally:
+            page.hide()
+            page.deleteLater()
+            QApplication.processEvents()
+
+    def test_svg_csv_json_render_via_webview(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        page = self._page()
+        try:
+            svg = tmp_path / "icon.svg"
+            svg.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>',
+                encoding="utf-8",
+            )
+            assert page.load(str(svg))
+            QApplication.processEvents()
+            assert "<circle" in page._md_web.html
+            csv_path = tmp_path / "data.csv"
+            csv_path.write_text("name,value\nalpha,1\nbeta,2\n", encoding="utf-8")
+            assert page.load(str(csv_path))
+            QApplication.processEvents()
+            assert "<table>" in page._md_web.html and "<th>name</th>" in page._md_web.html
+            json_path = tmp_path / "data.json"
+            json_path.write_text('{"a": [1, true, null], "b": "x"}', encoding="utf-8")
+            assert page.load(str(json_path))
+            QApplication.processEvents()
+            html = page._md_web.html
+            assert "<details open>" in html and "j-key" in html
+            page._on_code_button()
+            assert page._md_mode == "source_hl"
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    def test_hide_releases_webview_and_show_rerenders(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        p = tmp_path / "note.md"
+        p.write_text("# 标题\n", encoding="utf-8")
+        page = self._page()
+        try:
+            page.resize(400, 300)
+            page.show()
+            assert page.load(str(p))
+            QApplication.processEvents()
+            first = page._md_web
+            assert isinstance(first, _FakeWebView)
+            page.hide()
+            QApplication.processEvents()
+            assert page._md_web is None
+            assert page._md_web_released is True
+            page.show()
+            QApplication.processEvents()
+            assert isinstance(page._md_web, _FakeWebView)
+            assert page._md_web is not first
+            assert "<h1>标题</h1>" in page._md_web.html
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    def test_switch_to_text_releases_webview(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        md = tmp_path / "note.md"
+        md.write_text("# 标题\n", encoding="utf-8")
+        txt = tmp_path / "a.py"
+        txt.write_text("print(1)\n", encoding="utf-8")
+        page = self._page()
+        try:
+            assert page.load(str(md))
+            QApplication.processEvents()
+            assert page._md_web is not None
+            assert page.load(str(txt))
+            QApplication.processEvents()
+            assert page._md_web is None
+            assert page._md_web_released is False
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    def test_oversized_model_shows_error(self, tmp_path, monkeypatch):
+        p = tmp_path / "big.obj"
+        p.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+        monkeypatch.setattr(preview_mod, "_MODEL_MAX_BYTES", 8)
+        doc, kind = preview_mod.build_media_document(str(p))
+        assert kind == "model"
+        assert "模型文件过大" in doc
 

@@ -21,7 +21,7 @@ box._initializing = False
 box.show()
 app.processEvents()
 
-vf = box.scrollDelegate.vScrollBar
+vf = box.verticalScrollBar()
 vsb = box.verticalScrollBar()
 
 
@@ -30,7 +30,7 @@ def state(label):
     print(
         f"[{label}] h={box.height()} doc={box.document().size().height():.0f} "
         f"viewport={box.viewport().height()} vsb_max={vsb.maximum()} "
-        f"fluent_visible={vf.isVisible()} vsb_value={vsb.value()}"
+        f"native_visible={vf.isVisible()} vsb_value={vsb.value()}"
     )
 
 
@@ -40,7 +40,7 @@ box._adjust_height_to_content()
 state("超长内容")
 
 assert box.height() == 300, "应被 300 上限压住"
-assert vf.isVisible(), "超长内容应显示 Fluent 滚动条"
+assert vf.isVisible(), "超长内容应显示 原生滚动条"
 assert vsb.maximum() > 2, "内容应真的可滚"
 
 # 滚轮向下：原生 scrollbar 值应增加

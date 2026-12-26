@@ -37,7 +37,7 @@ description: 无源码环境下的插件开发与自测——热重载反馈通�
 | `commands/*.md` | 自动生效 | 1~3 秒 |
 | `skills/*/SKILL.md` | 自动生效 | 1~3 秒 |
 | `agents/*.md` | 自动生效 | 1~3 秒 |
-| `themes/*.yaml` | 需 `/theme <name>` 重切 | 即时 |
+| `themes/*.yaml` | 在「设置 → 外观 → 主题风格」重选切换 | 即时 |
 | `hooks/*.py` | **需重启软件** | — |
 | `.mcp.json` / `.lsp.json` | **需重启软件** | — |
 | `plugin.json` | **需重启软件** | — |

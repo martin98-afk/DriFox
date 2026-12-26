@@ -43,6 +43,24 @@ from app.widgets.conversation.constants import (
 )
 
 
+def _schedule_bottom_recheck(host, delay_ms, retries=None):
+    """只允许最近一次置底的补偿回调生效，旧会话的延迟检查不得重启跟随。"""
+    token = host._bottom_recheck = object()
+    following = host.__dict__.get("_ensure_ab_active", False)
+
+    def check():
+        if host.__dict__.get("_bottom_recheck") is not token:
+            return
+        host._bottom_recheck = None
+        # 排队后已停止跟随时，旧的高度补偿不能再把阅读位置拉到底部。
+        # 尚未开启跟随的首次校准仍需执行。
+        if following and not host.__dict__.get("_ensure_ab_active", False):
+            return
+        host._ensure_at_bottom(retries=retries)
+
+    QTimer.singleShot(delay_ms, check)
+
+
 class ScrollFollowMixin:
 
     def _on_chat_scrolled(self, value):
@@ -59,7 +77,11 @@ class ScrollFollowMixin:
                     scroll_bar.setValue(held)
             return
         # 滑块拖动、平滑滚动的后续拍、外部直接定位均应释放前一次重建的阅读位置。
-        if self.__dict__.get("_viewport_reading_anchor") and self._programmatic_scroll_depth <= 0:
+        if (
+            self.__dict__.get("_viewport_reading_anchor")
+            and self._programmatic_scroll_depth <= 0
+            and not self._has_recent_user_scroll_input()
+        ):
             self._forget_reading_offset()
         # 跳转锁**不**在 valueChanged 里解锁。
         #
@@ -89,6 +111,8 @@ class ScrollFollowMixin:
         # 加载中同样尊重真实上滚。布局补偿由程序滚动深度和输入标记区分。
         if self._is_view_at_bottom() and not self.__dict__.get("_history_wheel_up"):
             self._user_intentionally_away_from_bottom = False
+            if self.__dict__.get("_viewport_reading_anchor"):
+                self._forget_reading_offset()
             # 用户真滚到（含保位垫高的）底端 → 释放收缩保位，回到真实底。
             # 仅限用户本人输入 / 非程序滚动：程序置底路径由 _do_scroll_to_bottom
             # 自行释放，避免每次贴底都重算。
@@ -107,6 +131,7 @@ class ScrollFollowMixin:
             #   且贴底」时复位，后台标签页里这两种事件都可能不再发生 → 标志
             #   永久卡死，切回后校准被 `_should_follow_bottom()` 静默拦下。
             self._user_intentionally_away_from_bottom = True
+            self._bottom_recheck = None
             # [T29 B1] 用户已明确滚离 → 取消挂起的程序置底请求。否则「点击发送 /
             # 切会话」排入的 _scroll_bottom_timer（50ms）仍会在用户上滚后触发
             # _do_scroll_to_bottom，把视口从阅读位置强行拽回底部（T26 已论证
@@ -123,11 +148,43 @@ class ScrollFollowMixin:
         if self.__dict__.get("_thumb_dragging"):
             # 拖动滑块可能直接跨过数百轮，松手时优先加载落点。
             self._scroll_sync_timer.start(90)
-        elif not self._scroll_sync_timer.isActive():
-            # [PERF] 滚动中同步拍从 32ms 收敛到 100ms：该拍只做「新进视口卡片
-            # 恢复/宽度同步」，非逐帧绘制，滚动本身由 Qt 原生滚动条即时跟手；
-            # 100ms 单次单发（singleShot）在停手后仍保证一次收尾同步，不留残态。
-            self._scroll_sync_timer.start(100)
+        elif (
+            self._programmatic_scroll_depth <= 0 and self.__dict__.get("_history_motion")
+            and self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
+            and self.chat_container.__dict__.get("_scene_replay")
+            and abs(self._history_motion[1]) * 0.24 > 2 * self.chat_scroll_area.viewport().height()
+        ):
+            # 真实输入抢占低频布局同步。同一个输入只提交一次，让本轮绘制前拿到回复。
+            motion = self._history_motion
+            if self.__dict__.get("_scheduled_motion") is not motion:
+                self._scheduled_motion = motion
+                self._scroll_sync_timer.start(0)
+                if (idle := self.chat_container.__dict__.get("_scene_idle")) is not None and idle.isActive():
+                    idle.start()
+        else:
+            # 布局可能已预约了 100ms 后的同步。滚进占位区时只提前截止时间，
+            # 不推迟正在等待的滚轮帧、松手定位或首屏交接。
+            timer = self._scroll_sync_timer
+            restore = self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
+            if not timer.isActive():
+                timer.start(16 if restore else 100)
+            elif restore and timer.remainingTime() > 16:
+                timer.start(16)
+        # 用户刚移动视口后，把当前可见消息的位置记为锚点。后续 WebEngine
+        # 高度回报、懒加载重建或列表回收改变布局时，按这条消息复位视口，避免
+        # 用「距底距离」猜测收缩发生在哪一侧。输入钩子先于 setValue 调用，
+        # 因此此处读取的是本次滚动已经落地的位置。
+        if (
+            self._user_intentionally_away_from_bottom
+            and self._programmatic_scroll_depth <= 0
+            and self._has_recent_user_scroll_input()
+            and not self.__dict__.get("_thumb_dragging")
+        ):
+            try:
+                self._capture_scroll_reading_anchor(prefer_bottom=self._is_view_at_bottom())
+            except (AttributeError, RuntimeError):
+                # 精简测试桩没有真实消息布局，不参与阅读锚点维护。
+                pass
         self._scroll_diag("scroll-changed", throttle=0.2)
 
     def _restore_scroll_value(self, value: int):
@@ -419,6 +476,7 @@ class ScrollFollowMixin:
         """
         self._unlock_scroll_after_jump()
         self._jump_token = object()
+        self._bottom_recheck = None
         self._jump_scroll_lock_until = time.monotonic() + JUMP_SCROLL_LOCK_TAIL_MS / 1000.0
         # 撤销进行中的置底请求与 sticky 锚定：它们会在窗口内反复把视口往下拉
         self._pending_scroll_to_bottom = False
@@ -458,6 +516,7 @@ class ScrollFollowMixin:
         同时解除跳转置底压制：这些都是「主动要求看最新」的语义，与跳转后
         停留阅读位置的意图相反。跳转锁只该拦「跳转后自发触发的自动置底」。
         """
+        self._bottom_recheck = None
         self._user_scroll_input_until = 0.0
         self._history_wheel_up = False
         self._user_intentionally_away_from_bottom = False
@@ -478,7 +537,9 @@ class ScrollFollowMixin:
             return
         try:
             scroll_bar = self.chat_scroll_area.verticalScrollBar()
-            away = scroll_bar.maximum() - scroll_bar.value() > SCROLL_JUMP_SHOW_THRESHOLD
+            # 跟随逻辑按已经排版的内容底对齐。滚动条预留的下一帧高度尚不可读，
+            # 若按 maximum 判定，会在仍然贴底时交替触发淡入和淡出。
+            away = self._landed_bottom_value() - scroll_bar.value() > SCROLL_JUMP_SHOW_THRESHOLD
             btn.set_visible_pref(away)
         except RuntimeError:
             pass
@@ -497,16 +558,23 @@ class ScrollFollowMixin:
         self._scroll_to_bottom(sticky_ms=900)
 
     def _scroll_to_bottom(self, sticky_ms: int = 0):
-        self._pending_scroll_to_bottom = True
         if sticky_ms > 0:
             self._bottom_anchor_deadline = max(
                 self._bottom_anchor_deadline,
                 time.monotonic() + sticky_ms / 1000.0,
             )
-        self._scroll_bottom_timer.start()
+        # 合并到已经排队的这一拍。连续高度回报不能反复重置 50ms 倒计时。
+        if not self._pending_scroll_to_bottom:
+            self._bottom_recheck = None
+            self._pending_scroll_to_bottom = True
+            self._scroll_bottom_timer.start()
 
     def _calibrate_scroll_on_reshow(self):
         """切回标签页时的滚动校准（由 ``showEvent`` 延迟一拍调用）。
+
+        驻留会话切回（`_restore_kept_session`）无离底阅读位置时也复用：
+        滚动条 value 还是上一个会话的残留值，后台静默时又没有高度事件
+        兜底贴底。
 
         背景（离屏 Qt 探针实测）：QStackedWidget 隐藏页里 Qt 完全停更滚动条
         —— ``maximum()`` 冻结在切走时的值、``setValue()`` 被静默钳制
@@ -558,6 +626,11 @@ class ScrollFollowMixin:
             scroll_bar.setValue(self._landed_bottom_value())
             # 再次设置确保卡片高度变化后仍在底部
             scroll_bar.setValue(self._landed_bottom_value())
+        # 立即让 rangeChanged / 容器 Resize 接管已落地的高度。等到 150ms
+        # 兜底回调再开启，会在锚定结束与回调之间漏掉一帧屏外消息的增高。
+        if STREAM_BOTTOM_EVENT_DRIVEN:
+            self._ensure_ab_active = True
+            self._ensure_ab_active_until = time.monotonic() + 2.4
         self._scroll_diag("do-scroll-to-bottom")
         self._pending_scroll_to_bottom = False
         # 🐛 原此处无条件 `self._user_intentionally_away_from_bottom = False`：
@@ -572,7 +645,7 @@ class ScrollFollowMixin:
         else:
             # 即使anchor到期，也再延迟多次检查，防止多批懒渲染卡片撑开高度导致没到底
             # [P1 步骤6] 盲重试 8 改 2，剩余高度变化由 rangeChanged 事件即时贴底
-            QTimer.singleShot(150, lambda: self._ensure_at_bottom(retries=2))
+            _schedule_bottom_recheck(self, 150, retries=2)
 
     def _ensure_at_bottom(self, retries: int = None):
         """确保滚动条在底部，用于懒渲染卡片高度变化后的二次修正
@@ -609,9 +682,9 @@ class ScrollFollowMixin:
             # 懒渲染可能需要更长时间，延迟再次检查
             # 如果还有重试次数，即使 bottom anchor 过期也继续重试
             if retries > 0:
-                QTimer.singleShot(300, lambda: self._ensure_at_bottom(retries - 1))
+                _schedule_bottom_recheck(self, 300, retries - 1)
             elif self._bottom_anchor_deadline > time.monotonic():
-                QTimer.singleShot(300, self._ensure_at_bottom)
+                _schedule_bottom_recheck(self, 300)
 
     def _wire_scroll_range_changed(self):
         """[P0 修复] rangeChanged 事件驱动贴底接线：必须在 chat_scroll_area 创建后调用。
@@ -629,8 +702,7 @@ class ScrollFollowMixin:
         """把「真实用户滚动输入」接入 away 状态机（幂等）。
 
         away 置位只认这条链（见 `_on_scroll_changed`）：
-        - 滚轮 / 触控板：Wheel 事件。qfw 平滑滚动把一次滚轮拆成 400ms 内
-          逐拍发给**内置条**的合成 Wheel；
+        - 滚轮 / 触控板：捕获视口和滚动条的 Wheel 事件。
         - 卡片转发的滚轮：viewer / MessageCard 到边界后直接调
           ``scroll_wheel_to`` 滚外层，**不经过** viewport 过滤器 —— 靠接管器
           上的输入回调补上（漏掉这一条时，鼠标停在卡片上滚轮永远不算用户
@@ -653,17 +725,7 @@ class ScrollFollowMixin:
             bar.actionTriggered.connect(self._on_scroll_action_triggered)
             bar.sliderPressed.connect(self._on_scroll_slider_pressed)
             bar.sliderReleased.connect(self._on_scroll_slider_released)
-            # viewport 也要装：高精度滚轮（触控板 / delta 非 120 倍数）在 qfw
-            # 里走 QAbstractScrollArea.wheelEvent 直接落到内置条，**不经**内置条
-            # 的事件过滤器（探针实测 filter 命中 0），只有发给 viewport 的那次
-            # Wheel 能被过滤到。
             self.chat_scroll_area.viewport().installEventFilter(self)
-            vbar = getattr(self.chat_scroll_area, "vScrollBar", None)
-            if vbar is not None:
-                vbar.installEventFilter(self)
-                # qfluentwidgets 的 ScrollBar 是 QWidget，只提供滑块信号。
-                vbar.sliderPressed.connect(self._on_scroll_slider_pressed)
-                vbar.sliderReleased.connect(self._on_scroll_slider_released)
             self._user_scroll_input_wired = True
         except (AttributeError, RuntimeError):
             # 装配期对象未就绪 / 桩实例：留待下次调用重试
@@ -678,7 +740,6 @@ class ScrollFollowMixin:
         try:
             if (
                 obj is area.verticalScrollBar()
-                or obj is getattr(area, "vScrollBar", None)
                 or (include_viewport and obj is area.viewport())
             ):
                 self._mark_user_scroll_input()
@@ -691,10 +752,12 @@ class ScrollFollowMixin:
         600ms 覆盖平滑滚动的 400ms 尾段；连续滚轮会逐拍续期。
         """
         self.__dict__.pop("_thumb_release_position", None)
-        if self.__dict__.get("_viewport_reading_anchor"):
-            self._forget_reading_offset()
         if self.__dict__.get("_jump_token") is not None:
             self._unlock_scroll_after_jump()
+        # 用户接管视口后立即让开，滚动时不在新消息上叠着旧画面。
+        gate = self.__dict__.get("_history_first_paint_controller")
+        if gate is not None:
+            gate.cancel()
         self._user_scroll_input_until = time.monotonic() + hold_ms / 1000.0
 
     def _has_recent_user_scroll_input(self) -> bool:
@@ -756,35 +819,59 @@ class ScrollFollowMixin:
                 return
             over = value - _mx
             wheel_up = self.__dict__.get("_history_wheel_up", False)
-            if over > 0 or (over == 0 and wheel_up):
+            reading = self.__dict__.get("_viewport_reading_anchor")
+            if over > 0 or (over == 0 and wheel_up) or reading is not None:
                 try:
                     viewport = self.chat_scroll_area.viewport()
                     viewport_h = viewport.height() if viewport is not None else 0
                 except (AttributeError, RuntimeError):
                     viewport_h = 0
                 follow = self._should_follow_bottom()
-                # Qt 即将把越界的旧 value 钳到新底。用户刚上滚、又没有卡片锚点时，
-                # 按收缩前的距底距离落位。其余阅读场景沿用小幅收缩垫高。
+                reading_target = None
+                if reading is not None:
+                    try:
+                        card, offset = reading
+                        if self._is_widget_alive(card) and card.parentWidget() is self.chat_container:
+                            if -offset >= card.height():
+                                offset = -max(0, card.height() - viewport_h)
+                                self._viewport_reading_anchor = (card, offset)
+                            reading_target = max(0, int(card.y()) - int(offset))
+                        else:
+                            self._forget_reading_offset()
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        reading_target = None
+
+                # Qt 即将把越界的旧 value 钳到新底。存在消息锚点时，先确保锚点
+                # 仍落在有效滚动范围内，后续统一由 _restore_reading_offset 对齐。
+                # 只有没有可见卡片锚点时，才退回到距底补偿或收缩垫高策略。
                 gap = prev_range[1] - value
-                keep_gap = (
-                    wheel_up
-                    and not self.__dict__.get("_viewport_reading_anchor")
-                    and not self.__dict__.get("_thumb_dragging")
-                    and self.__dict__.get("_jump_token") is None
-                    and 0 < gap <= _mx - _mn
-                )
-                hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
-                if keep_gap:
-                    with self._programmatic_scroll():
-                        bar_now.setValue(_mx - gap)
-                elif hold:
-                    self._hold_viewport_on_shrink(over, value)
-                elif (
-                    follow
-                    and not self.__dict__.get("_thumb_dragging")
-                    and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
-                ):
-                    self._release_viewport_hold()
+                keep_gap = False
+                hold = False
+                if reading_target is not None:
+                    anchor_over = max(0, reading_target - _mx)
+                    hold = anchor_over > 0 and not follow
+                    if hold:
+                        self._hold_viewport_on_shrink(anchor_over, reading_target)
+                else:
+                    keep_gap = (
+                        wheel_up
+                        and not self.__dict__.get("_viewport_reading_anchor")
+                        and not self.__dict__.get("_thumb_dragging")
+                        and self.__dict__.get("_jump_token") is None
+                        and 0 < gap <= _mx - _mn
+                    )
+                    hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
+                    if keep_gap:
+                        with self._programmatic_scroll():
+                            bar_now.setValue(_mx - gap)
+                    elif hold:
+                        self._hold_viewport_on_shrink(over, value)
+                    elif (
+                        follow
+                        and not self.__dict__.get("_thumb_dragging")
+                        and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
+                    ):
+                        self._release_viewport_hold()
                 # 惰性格式化：loguru 只在记录真正落盘时才 format，关闭 DEBUG 时
                 # 连 f-string 的拼接与 5 次 dict.get 都不发生。滚动是高频路径，
                 # 每次 range 收缩都走这里。
@@ -867,7 +954,7 @@ class ScrollFollowMixin:
             # 追平 → 「加载历史会话偶尔停在消息列表中间」。到期接力与非
             # sticky 路径（_do_scroll_to_bottom else 分支）同款的
             # _ensure_at_bottom 兜底窗口；away 守卫保证不打扰用户主动阅读。
-            QTimer.singleShot(150, lambda: self._ensure_at_bottom(retries=8))
+            _schedule_bottom_recheck(self, 150, retries=8)
             self._scroll_diag("anchor-expired", throttle=1.0)
             return
         scroll_bar = self.chat_scroll_area.verticalScrollBar()

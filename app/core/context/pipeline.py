@@ -127,6 +127,7 @@ class ContextPipeline:
 
     def run(self, view: ContextView, chain: list[ContextTier] | None = None) -> ContextView:
         target_reached = False
+        previous_checkpoint = view.compaction_cache
         if chain is None:
             chain = self._chain(view.stage)
         last_history = max((i for i, t in enumerate(chain) if getattr(t, "manages_history", False)), default=-1)
@@ -224,7 +225,8 @@ class ContextPipeline:
             else:
                 view.clear_failure(tier.id)
         view.history_pending = False
-        if view.compaction_cache.get("active") and view.stats:
+        # 重放旧检查点不要改写首次压缩的审计信息，否则续轮会误判投影变化、丢弃 API 计量。
+        if view.compaction_cache is not previous_checkpoint and view.compaction_cache.get("active") and view.stats:
             # 仅保存可读审计信息，不保存消息正文。这样消息卡片可以解释本次
             # 压缩由哪些 tier 完成，同时不会把原始工具输出重复写入会话。
             checkpoint = dict(view.compaction_cache)
@@ -248,9 +250,9 @@ class ContextPipeline:
 
     @staticmethod
     def _allow(tier: ContextTier, view: ContextView) -> bool:
-        """缓存门控：破坏前缀的层只在真的超预算时放行。
+        """缓存门控：破坏前缀的层按预算或历史策略声明的压缩线放行。
 
-        常态（used <= budget）只跑前缀安全层（cache_impact != invalidate），
+        除管理历史的策略外，常态（used <= budget）只跑前缀安全层，
         prompt cache 不被无谓打掉；超预算（used > budget）才允许有损层介入，
         此时不压就发不出去。紧急层可自行读 view.hard_limit（模型窗口）做更强判定。
         """
@@ -259,7 +261,17 @@ class ContextPipeline:
         # 声明自动压缩的策略有独立触发线。已有检查点必须在每次请求中重放，避免旧前缀复活。
         if getattr(tier, "manages_history", False):
             used = view.reported_tokens if view.reported_tokens is not None else view.used_tokens
-            return bool(view.compaction_cache.get("active")) or used >= view.target_tokens or view.used_tokens >= view.budget
+            if view.compaction_cache.get("active") or used >= view.target_tokens or view.used_tokens >= view.budget:
+                return True
+            # 允许历史策略另设工具迭代预算。预览重放只展示已生效的检查点。
+            early = getattr(tier, "should_compact_early", None)
+            if view.replay_only or not callable(early):
+                return False
+            try:
+                return bool(early(view))
+            except Exception:
+                logger.exception(f"[Context] tier '{tier.id}' 提前压缩检查失败，保留原触发线")
+                return False
         return view.used_tokens > view.budget
 
     def _fallback_budget(self, llm_config: Dict[str, Any]) -> Tuple[int, int]:

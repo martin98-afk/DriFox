@@ -64,8 +64,7 @@ def _make_window(team_manager, **overrides):
         _team_processing=False,
         _is_streaming=False,
         _auto_compact_in_progress=False,
-        _last_stop_time=0.0,
-        _pending_recheck_scheduled=False,
+        _team_stop_times={},
         _known_mail_ids=set(),
         _window_id="win_02",
         _team_agent_name="bob",
@@ -132,7 +131,7 @@ class TestCooldownRecheck:
         """冷却 return 前安排 singleShot 重试（不真实等待 1.15s，拦截回调）"""
         win = _make_window(team_manager)
         _drop_mail(team_manager, "win_02", mail_id="mail_1", status="pending")
-        win._last_stop_time = time.monotonic()  # 刚停止，冷却中
+        win._team_stop_times[win._window_id] = time.monotonic()  # 刚停止，冷却中
 
         from PyQt5.QtCore import QTimer
 
@@ -148,8 +147,7 @@ class TestCooldownRecheck:
         assert ms >= 1000, f"重试延迟必须超过冷却期 1s，实际 {ms}ms"
 
         # 模拟冷却过期后重试触发
-        win._last_stop_time = time.monotonic() - 5.0
-        win._pending_recheck_scheduled = False
+        win._team_stop_times[win._window_id] = time.monotonic() - 5.0
         cb()
         assert win._processed == ["mail_1"], f"重试触发后应拉起 pending 邮件，实际 {win._processed}"
 
@@ -157,7 +155,7 @@ class TestCooldownRecheck:
         """重试排程防重入：冷却期内多次到达只排一次"""
         win = _make_window(team_manager)
         _drop_mail(team_manager, "win_02", mail_id="mail_1", status="pending")
-        win._last_stop_time = time.monotonic()
+        win._team_stop_times[win._window_id] = time.monotonic()
 
         from PyQt5.QtCore import QTimer
 

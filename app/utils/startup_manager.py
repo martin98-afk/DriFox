@@ -109,8 +109,9 @@ def get_registered_command() -> str | None:
     except FileNotFoundError:
         return None
     except Exception:
+        # 未能读取与确实没有自启项含义不同，不能把读取失败回写成关闭。
         logger.exception("[AutoStart] 读取 HKLM 注册表失败")
-        return None
+        raise
 
 
 # ── 提权 helper 通道 ─────────────────────────────────────────
@@ -271,7 +272,7 @@ def sync_auto_start_from_config():
     - 注册表命令过期（exe 挪位置 / 开发↔打包切换）：
       保持配置 False，日志提示需在设置中重新开启（重开会触发 UAC 重写）
     - 注册表无项：
-      配置为 True 时仅日志提示（可能云端覆盖或提权未完成），不自动提权补写
+      配置为 True 时回写 False，不自动提权补写
     """
     if not _is_windows():
         return
@@ -290,7 +291,8 @@ def sync_auto_start_from_config():
 
         if reg_cmd is None:
             if config_enabled:
-                logger.warning("[AutoStart] 配置为开但注册表无项（云端覆盖或提权未完成），请在设置中重新开启")
+                logger.warning("[AutoStart] 注册表无自启项，已按本机状态关闭开关")
+                cfg.set(cfg.auto_start, False, save=True)
             return
 
         expected_cmd = build_startup_command()

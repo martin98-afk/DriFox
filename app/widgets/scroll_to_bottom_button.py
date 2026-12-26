@@ -23,13 +23,15 @@ from typing import Optional
 import weakref
 from pathlib import Path
 
-from PyQt5.QtCore import QByteArray, QEasingCurve, QEvent, QFile, QPropertyAnimation, QSize, Qt
-from PyQt5.QtGui import QIcon, QPainter, QPixmap
+from PyQt5.QtCore import QByteArray, QEvent, QFile, QPropertyAnimation, QRectF, QSize, Qt, QTimer
+from PyQt5.QtGui import QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QPushButton
 
-from app.utils.design_tokens import Animations, Colors
+from app.utils.design_tokens import Animations, Colors, qcolor_from_token
+from app.utils.motion import retarget
 from app.utils.theme_manager import theme_manager
+from app.widgets.composer_buttons import HoverMotion
 
 # qrc 编译产物：**导入即注册资源**。主程序链路只 import 了深色 icons_rc，
 # 浅色 icons_light_rc 从未被引入（见 markdown_block_viewer.py 的同款补齐），
@@ -104,7 +106,7 @@ def _build_icon(color: str, size: int = _ICON_SIZE) -> QIcon:
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.transparent)
+    pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     try:
         renderer.render(painter)
@@ -155,6 +157,7 @@ class ScrollToBottomButton(QPushButton):
 
     def __init__(self, parent=None, anchor=None, on_click=None):
         super().__init__(parent)
+        self._hover = HoverMotion(self)
         self._anchor = anchor
         self._on_click_cb = on_click
         self._visible_pref = False  # 宿主要求的显示状态（实际显示还要看有无可滚内容）
@@ -163,8 +166,8 @@ class ScrollToBottomButton(QPushButton):
         self._fade_effect: Optional[QGraphicsOpacityEffect] = None
         self._fade_target = 0.0
 
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setObjectName("scrollToBottomButton")
         self.setToolTip("回到底部")
         self.setAccessibleName("回到底部")
@@ -203,44 +206,38 @@ class ScrollToBottomButton(QPushButton):
             light,
             Colors.CARD_BG,
             Colors.BORDER,
-            Colors.HOVER_BG,
             Colors.TEXT_PRIMARY,
         )
         if not force and sig == self._style_sig:
             return
         self._style_sig = sig
 
-        # Colors.CARD_BG 是带 {alpha} 占位符的模板，这里给足不透明度当作实心底
-        try:
-            bg = Colors.CARD_BG.format(alpha=0.92)
-        except Exception:
-            bg = "rgba(33, 33, 38, 0.92)"
-        border = Colors.BORDER
-        # 浅色主题下 HOVER_BG 是白色半透明，叠在按钮上太淡，改用中性灰
-        hover = "rgba(0, 0, 0, 0.06)" if light else Colors.HOVER_BG
-
+        # 鼠标经过时仍保留实底，否则背后的文字会透过按钮干扰箭头。
         self.setStyleSheet(
-            f"""
-            QPushButton#scrollToBottomButton {{
-                background-color: {bg};
-                border: 1px solid {border};
-                border-radius: {_BUTTON_SIZE // 2}px;
-                padding: 0px;
-            }}
-            QPushButton#scrollToBottomButton:hover {{
-                background-color: {hover};
-            }}
-            QPushButton#scrollToBottomButton:pressed {{
-                background-color: {hover};
-            }}
-            """
+            f"QPushButton#scrollToBottomButton {{ background-color: {Colors.CARD_BG.format(alpha=255)}; "
+            f"border: 1px solid {Colors.BORDER}; border-radius: {_BUTTON_SIZE // 2}px; padding: 0px; }}"
         )
         # 图标走 icons/ + icons/light/ 两套资源，按主题选（内部还有两级回退）
         self.setIcon(_load_theme_icon(light))
 
+    def paintEvent(self, a0):
+        super().paintEvent(a0)
+        progress = self._hover.progress
+        if progress <= 0 and not self.isDown():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        tint = qcolor_from_token(Colors.TEXT_ACCENT)
+        tint.setAlpha(round(24 * progress) + (18 if self.isDown() else 0))
+        painter.setBrush(tint)
+        tint.setAlpha(round(108 * progress) + (36 if self.isDown() else 0))
+        painter.setPen(QPen(tint, 1))
+        painter.drawEllipse(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+        painter.end()
+
     # ── 定位 ──────────────────────────────────────────────────
-    def eventFilter(self, obj, event):
-        if not self.isHidden() and event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
+    def eventFilter(self, a0, a1):
+        if not self.isHidden() and a1 is not None and a1.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show):
             self._reposition()
         return False  # 不消费事件，宿主自身的 eventFilter 照常工作
 
@@ -259,14 +256,32 @@ class ScrollToBottomButton(QPushButton):
             pass
 
     # ── 显隐 ──────────────────────────────────────────────────
-    def showEvent(self, event):
+    def showEvent(self, a0):
         """浮出前按当前主题校准样式（第二道保险）
 
         按钮大部分时间是隐藏的（只在离底时浮出），主题切换事件虽然也会刷，
         但这里再补一道：签名未变时 `_apply_style` 直接 return，几乎零成本。
         """
         self._apply_style()
-        super().showEvent(event)
+        super().showEvent(a0)
+
+    def watch_scrollbar(self, refresh):
+        """手动滚动立即反馈。仅高度变化时，给贴底补偿留一帧再读最终位置。"""
+        if self._anchor is None:
+            return
+        bar = self._anchor.verticalScrollBar()
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.setInterval(24)
+        self._settle.timeout.connect(refresh)
+        bar.valueChanged.connect(self._settle.stop)
+        bar.valueChanged.connect(refresh)
+        bar.rangeChanged.connect(self._queue_range_refresh)
+
+    def _queue_range_refresh(self):
+        # 连续上报不能反复重置期限，否则真正离底时按钮可能一直不出现。
+        if not self._settle.isActive():
+            self._settle.start()
 
     def set_visible_pref(self, visible: bool):
         """宿主调用：请求显示/隐藏
@@ -306,14 +321,18 @@ class ScrollToBottomButton(QPushButton):
             self.setGraphicsEffect(self._fade_effect)
         if self._fade_anim is None:
             self._fade_anim = QPropertyAnimation(self._fade_effect, b"opacity", self)
-            self._fade_anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
-            self._fade_anim.finished.connect(self._on_fade_done)
-        anim = self._fade_anim
         start = self._fade_effect.opacity()
-        anim.setDuration(max(1, round(duration * abs(target - start))))
-        anim.setStartValue(start)
-        anim.setEndValue(target)
-        anim.start()
+        if not retarget(
+            self._fade_anim,
+            start,
+            target,
+            duration=round(duration * abs(target - start)),
+            curve=Animations.EASE_ENTER if target else Animations.EASE_EXIT,
+            epsilon=1 / 255,
+            on_finished=self._on_fade_done,
+        ):
+            self._fade_effect.setOpacity(target)
+            self._on_fade_done()
 
     def _on_fade_done(self):
         # 淡出完成才真正隐藏；若动画期间宿主又请求显示（_fade_target 反向），跳过

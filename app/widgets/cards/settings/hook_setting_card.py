@@ -1,12 +1,7 @@
 # -*- coding: utf-8 -*-
 """Hook 管理设置卡片"""
 
-import json
-from pathlib import Path
-from uuid import uuid4
-
 from PyQt5.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QIcon
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QFrame,
@@ -19,33 +14,23 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
-    ExpandSettingCard,
-    isDarkTheme,
-    PushButton,
     SwitchButton,
-    ToolButton,
 )
-from app.utils.app_icon import AppIcon
-
-from typing import Dict
 
 from app.tools.tool_name_mapper import ToolNameMapper
 from app.utils.design_tokens import (
-    ButtonStyles,
     CardStyles,
     Colors,
-    Sizes,
     SwitchStyles,
     scale_font_size,
 )
-from app.utils.utils import get_app_data_dir, get_font_family_css
+from app.utils.utils import get_font_family_css
 # [PERF L3/#34] 顶层 import 曾指向 mcp_setting_card（NoWheelComboBox/_make_row 的旧居所）
 # → 构造 hooks 卡连带拉起 mcp_setting_card → app.tools.mcp_tools = mcp SDK 全家桶
 # （cum ~600ms + mcp-eventloop 常驻线程），主卡构造期即付。改引公共控件模块解耦。
 from app.widgets.cards.settings.settings_form_widgets import NoWheelComboBox, _make_row
-from app.widgets.elided_label import _ElidedLabel
 
 # 事件顺序定义（按实际会话触发先后排列）
 # 正确顺序: BuildSystemPrompt → SessionStart → UserPromptSubmit
@@ -200,23 +185,6 @@ class _FlowLayout(QLayout):
         return y - rect.y()
 
 
-def _hook_group_header_style() -> str:
-    """事件分组标题样式：深色主题深底浅字，浅色主题浅底深字
-
-    原实现硬编码 #F0F0F0/#333，深色主题下是刺眼浅色横条
-    （mcp_setting_card._group_header_style 同款问题同款修法）。
-    """
-    if isDarkTheme():
-        return (
-            f"background-color: #2b2b2b; color: #ddd; font-weight: bold; "
-            f"{get_font_family_css()} font-size: {scale_font_size(12)}px; padding: 6px 8px;"
-        )
-    return (
-        f"background-color: #F0F0F0; color: #333; font-weight: bold; "
-        f"{get_font_family_css()} font-size: {scale_font_size(12)}px; padding: 6px 8px;"
-    )
-
-
 def hook_effective_command(hook_data: dict) -> str:
     """按 type 取用于预览的字段（Qt 行与网页列表共用同一口径）"""
     t = hook_data.get("type", "command")
@@ -246,134 +214,6 @@ class HookItem(QWidget):
         """主题变更时刷新命令文本颜色
 
         原实现 QSS 只有字体无 color，颜色落到调色板（恒黑），深色主题下
-        命令文本暗淡。来源/类型等徽章是固定语义色，不随主题，不在刷新范围。
-        """
-        Colors.refresh()
-        self.commandLabel.setStyleSheet(
-            f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()}"
-            f" font-size: {scale_font_size(13)}px;"
-        )
-
-    def _setup_ui(self):
-        self.setStyleSheet("background-color: transparent;")
-        self.hBoxLayout = QHBoxLayout(self)
-
-        # 预计算共享 CSS 值（避免重复调用 get_font_family_css / scale_font_size）
-        ff = get_font_family_css()
-        fs10 = f"font-size: {scale_font_size(10)}px;"
-        fs9 = f"font-size: {scale_font_size(9)}px;"
-        fs13 = f"font-size: {scale_font_size(13)}px;"
-        tag_bold = "font-weight: bold; padding: 1px 2px; border-radius: 4px;"
-        tag_sm = "font-weight: bold; padding: 1px 2px; border-radius: 3px;"
-
-        # 来源标签（彩色小 tag）
-        source_type = self._hook_data.get("_source_type", "user")
-        display_name = self._hook_data.get("_display_name", "自定义")
-        source_color = {"plugin": "#e74c3c", "skill": "#3498db", "user": "#2ecc71"}.get(source_type, "#888")
-        if source_type == "user":
-            source_text = "自定义"
-        else:
-            source_text = display_name[:12] + ("…" if len(display_name) > 12 else "")
-        self.sourceLabel = QLabel(source_text, self)
-        self.sourceLabel.setStyleSheet(f"background-color: {source_color}; color: white; {ff} {fs10} {tag_bold}")
-        self.sourceLabel.setFixedHeight(18)
-
-        # 类型标签
-        hook_type = self._hook_data.get("type", "command")
-        type_colors = {"command": "#4CAF50", "http": "#FF9800", "python": "#2196F3", "prompt": "#9C27B0"}
-        type_color = type_colors.get(hook_type, "#888")
-        type_labels = {"command": "CMD", "http": "HTTP", "python": "PY", "prompt": "PROMPT"}
-        self.typeLabel = QLabel(type_labels.get(hook_type, hook_type.upper()), self)
-        self.typeLabel.setStyleSheet(f"background-color: {type_color}; color: white; {ff} {fs10} {tag_bold}")
-        self.typeLabel.setFixedHeight(18)
-
-        # Matcher 标签（仅在非空时显示，如 #team_member）
-        self._matcherLabel = None
-        matcher = self._hook_data.get("matcher", "") or ""
-        if matcher:
-            display_matcher = matcher[:18] + ("…" if len(matcher) > 18 else "")
-            self._matcherLabel = QLabel(display_matcher, self)
-            self._matcherLabel.setStyleSheet(f"background-color: #8E44AD; color: white; {ff} {fs9} {tag_sm}")
-            self._matcherLabel.setFixedHeight(16)
-
-        # 命令文本
-        display_cmd = self._get_effective_command()
-        self.commandLabel = _ElidedLabel(display_cmd, self)
-        self.commandLabel.setObjectName("titleLabel")
-        self.commandLabel.setStyleSheet(f"{ff} {fs13}")
-        self.commandLabel.setMinimumWidth(40)
-
-        # Windows 标签（仅在 commandWindows 存在时显示）
-        self._winLabel = None
-        if self._hook_data.get("commandWindows"):
-            self._winLabel = QLabel("Win", self)
-            self._winLabel.setStyleSheet(f"background-color: #FF8C00; color: white; {ff} {fs9} {tag_sm}")
-            self._winLabel.setFixedHeight(16)
-
-        # 开关
-        self.switch = SwitchButton(self)
-        SwitchStyles.configure(self.switch)
-        self.switch.setChecked(self._hook_data.get("enabled", True))
-
-        # 编辑/删除按钮（所有来源都可用）
-        self.editBtn = ToolButton(AppIcon.EDIT)
-        self.editBtn.setFixedSize(Sizes.TOOL_BUTTON_SZ)
-        self.editBtn.setStyleSheet(ButtonStyles.tool_button())
-        self.editBtn.clicked.connect(lambda: self.edited.emit(self.hook_id))
-
-        self.delBtn = ToolButton(AppIcon.CLOSE)
-        self.delBtn.setFixedSize(Sizes.TOOL_BUTTON_SZ)
-        self.delBtn.setStyleSheet(ButtonStyles.tool_button())
-        self.delBtn.clicked.connect(lambda: self.removed.emit(self.hook_id))
-
-        # 系统级 hook（来自 plugins/ 内置 system 族插件）禁止删除
-        is_system_plugin = self._hook_data.get("_is_system_plugin", False)
-        if is_system_plugin:
-            self.delBtn.setEnabled(False)
-            self.delBtn.setToolTip("系统级 Hook 不可删除")
-
-        self.setFixedHeight(40)
-        self.hBoxLayout.setContentsMargins(8, 0, 4, 0)  # ponytail: 左 padding 从 48 缩到 8
-        self.hBoxLayout.addWidget(self.sourceLabel, 0)
-        self.hBoxLayout.addSpacing(3)
-        self.hBoxLayout.addWidget(self.typeLabel, 0)
-        self.hBoxLayout.addSpacing(3)
-        if self._matcherLabel:
-            self.hBoxLayout.addWidget(self._matcherLabel, 0)
-            self.hBoxLayout.addSpacing(3)
-        self.hBoxLayout.addWidget(self.commandLabel, 1)
-        if self._winLabel:
-            self.hBoxLayout.addSpacing(2)
-            self.hBoxLayout.addWidget(self._winLabel, 0)
-        self.hBoxLayout.addSpacing(6)
-        self.hBoxLayout.addWidget(self.switch, 0)
-        self.hBoxLayout.addWidget(self.editBtn, 0)
-        self.hBoxLayout.addWidget(self.delBtn, 0)
-        self.hBoxLayout.setAlignment(Qt.AlignVCenter)
-
-        self.switch.checkedChanged.connect(lambda checked: self.toggled.emit(self.hook_id, checked))
-
-    def _get_effective_command(self) -> str:
-        """根据 type 取正确字段用于预览"""
-        return hook_effective_command(self._hook_data)
-
-
-# ── 为 inject_agent_identity hook 准备的智能体下拉框 ──
-# 设计说明：放弃自定义 QStyledItemDelegate 的双行 item 渲染（与 EDIT_CARD_STYLE
-# 主题冲突导致下拉视图黑屏）。改为：下拉项只显示名称，描述存到 tooltip。
-# 用 NoWheelComboBox（与事件下拉框完全一致），只通过 stylesheet 调整背景色。
-
-
-class _AgentComboBox(NoWheelComboBox):
-    """智能体选择下拉框：复用现有 NoWheelComboBox + tooltip 显示描述
-
-    设计：保持与事件下拉框完全一致（无自定义样式），避免黑屏。
-    - 名称作为显示文本（默认 Qt 样式渲染）
-    - 描述存到 itemData(Qt.ToolTipRole)，鼠标悬停时显示
-    """
-
-class HookEditCard(QWidget):
-    """
     Hook 编辑卡片（卡片形态）
     类似 MCPEditCard，放在 BaseSettingsCard 中使用
 
@@ -536,7 +376,7 @@ class HookEditCard(QWidget):
             agent_names = [a.name for a in agents]
             if agent_names:
                 combo.addItems(agent_names)
-                # 逐个设置 tooltip（qfluentwidgets.ComboBox.setItemData 只支持 2 参数，
+                # 逐个设置 tooltip（app.ui.ComboBox.setItemData 只支持 2 参数，
                 # 需要用 setItemData(i, value) + 默认 role，或直接用 item(i).setData）
                 for i, a in enumerate(agents):
                     desc = a.description if isinstance(a.description, str) else ""
@@ -1095,341 +935,3 @@ class HookEditCard(QWidget):
             return
         self.saved.emit(values)
 
-class HookListSettingCard(ExpandSettingCard):
-    """Hook 管理设置卡片"""
-
-    hooksChanged = pyqtSignal()
-    hookToggled = pyqtSignal(str, bool)  # (hook_id, enabled) 轻量信号，避免全量刷新
-    showAddHookCard = pyqtSignal()  # 显示添加 Hook 卡片
-    showEditHookCard = pyqtSignal(str, dict)  # 显示编辑 Hook 卡片: (hook_id, hook_data)
-
-    def __init__(self, icon: QIcon, title: str, content: str = None, parent=None, home=None, hook_manager=None):
-        self.home = home
-        self._hook_manager = hook_manager
-        super().__init__(icon, title, content, parent)
-        self.title = title
-        self.grouped_hooks = {"plugin": {}, "skill": {}, "user": {}}
-        self._hooks_config_file = self._get_global_hooks_file()
-        # hook_id -> HookItem 映射，用于轻量级状态更新（不触发全量 _refresh）
-        self._hook_items: Dict[str, HookItem] = {}
-        # 事件分组标题引用（随 _refresh 重建，旧引用必然失效）
-        self._group_headers = []
-        self._setup_ui()
-        self._refresh()
-
-    def _get_global_hooks_file(self) -> Path:
-        """获取全局 hooks 文件路径"""
-        try:
-            from app.plugins.managers.plugin_manager import PluginManager
-
-            pm = PluginManager.get_instance()
-            if pm.is_initialized():
-                return pm.get_global_hooks_file()
-        except Exception:
-            pass
-        return get_app_data_dir() / "plugins" / "user-custom" / "hooks" / "hooks.json"
-
-    def _setup_ui(self):
-        self.viewLayout.setSpacing(0)
-        self.viewLayout.setAlignment(Qt.AlignTop)
-        self.viewLayout.setContentsMargins(8, 0, 8, 0)
-
-        self.addButton = PushButton("添加", self, AppIcon.ADD)
-        self.addButton.setObjectName("_hook_add_btn")
-        self.addButton.clicked.connect(self.showAddHookCard.emit)
-
-        self.addWidget(self.addButton)
-        self._update_button_position()
-
-    def _update_button_position(self):
-        """将 addButton 移到卡片头部 expandButton 左侧"""
-        card = self.card
-        if not hasattr(card, "hBoxLayout"):
-            return
-        card.hBoxLayout.removeWidget(self.addButton)
-        for i in range(card.hBoxLayout.count()):
-            item = card.hBoxLayout.itemAt(i)
-            if item.widget() == card.expandButton:
-                card.hBoxLayout.removeItem(card.hBoxLayout.itemAt(i - 1))
-                card.hBoxLayout.insertWidget(i - 1, self.addButton, 0, Qt.AlignRight)
-                card.hBoxLayout.insertSpacing(i - 1, 4)
-                break
-
-    # ── 核心刷新 ──
-
-    def _refresh(self, reload=True):
-        """刷新 hook 列表"""
-        was_expanded = self.isExpand
-        if reload:
-            self._load_hooks()
-
-        # 清空 viewLayout
-        while self.viewLayout.count():
-            item = self.viewLayout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.deleteLater()
-
-        self._hook_items.clear()
-        self._group_headers.clear()
-        self._render_hooks()
-
-        # ★ 原实现在这里 QCoreApplication.processEvents()：它会把当时事件队列里
-        # 积压的**全部**事件一并泵走，于是本函数的耗时变成"那一刻队列里有什么"
-        # ——实测把 HookManager 注入从 ~170ms 顶到 778ms，LSP 首建从 ~58ms 顶到
-        # 691ms（都是替别人还债）。它还可能事件重入 ensure_settings_popup 构造出
-        # 第二张设置卡（P024）。
-        # 布局尺寸本就不需要泵事件：takeAt 已把 item 摘出布局，sizeHint 不会再
-        # 计入；hide() 保证残留 widget 在真正被 delete 之前不会重绘出来。
-        # 布局尺寸本就不需要泵事件：takeAt 已把 item 摘出布局，sizeHint 不会再
-        # 计入；hide() 保证残留 widget 在真正被 delete 之前不会重绘出来。
-        self.viewLayout.activate()
-        self.view.updateGeometry()
-
-        self._adjustViewSize()
-        if was_expanded:
-            h = self.viewLayout.sizeHint().height()
-            if h > 0:
-                self.setFixedHeight(self.card.height() + h)
-
-    def refresh_style(self):
-        """主题变更时刷新分组标题与各 Hook 行文字颜色
-
-        原卡无此方法：分组头硬编码浅色横条、行命令文本落调色板黑字，
-        深色主题下前者刺眼后者暗淡（mcpListCard 同款问题同款修法）。
-        """
-        Colors.refresh()
-        for header in self._group_headers:
-            try:
-                header.setStyleSheet(_hook_group_header_style())
-            except RuntimeError:
-                pass  # 已随列表重建销毁
-        for item in self._hook_items.values():
-            if item is None:
-                continue
-            try:
-                item.refresh_style()
-            except RuntimeError:
-                pass
-
-    def _load_hooks(self):
-        """从 HookManager 加载分组后的 hooks"""
-        self.grouped_hooks = {"plugin": {}, "skill": {}, "user": {}}
-        if self._hook_manager:
-            self.grouped_hooks = self._hook_manager.get_all_hooks_grouped()
-
-    def _render_hooks(self):
-        """按事件分组渲染 hooks"""
-        # 收集所有有 hook 的事件
-        has_any = False
-        for source in ("plugin", "skill", "user"):
-            source_hooks = self.grouped_hooks.get(source, {})
-            for event in HOOK_EVENT_ORDER:
-                if source_hooks.get(event):
-                    has_any = True
-                    break
-
-        if not has_any:
-            empty_label = QLabel("暂无 Hooks，点击「+ 添加」创建", self.view)
-            empty_label.setStyleSheet(
-                f"color: #888; {get_font_family_css()} font-size: {scale_font_size(12)}px; padding: 16px;"
-            )
-            empty_label.setAlignment(Qt.AlignCenter)
-            self.viewLayout.addWidget(empty_label)
-            empty_label.show()
-            return
-
-        # 按事件顺序渲染
-        for event in HOOK_EVENT_ORDER:
-            event_hooks = []
-            for source in ("plugin", "skill", "user"):
-                hooks = self.grouped_hooks.get(source, {}).get(event, [])
-                for h in hooks:
-                    h = dict(h)  # 深拷贝避免修改原数据
-                    event_hooks.append(h)
-
-            if not event_hooks:
-                continue
-
-            # 事件标题（含中文描述）
-            cn_name = HOOK_EVENT_DISPLAY_NAMES.get(event, "")
-            header_text = f"Event: {event}  ·  {cn_name}" if cn_name else f"Event: {event}"
-            header = QLabel(header_text, self.view)
-            header.setStyleSheet(_hook_group_header_style())
-            self.viewLayout.addWidget(header)
-            self._group_headers.append(header)
-            header.show()
-
-            # Hook 条目
-            for hook_data in event_hooks:
-                hook_id = hook_data.get("id", "")
-                item = HookItem(hook_data, self.view)
-                item.removed.connect(lambda hid: self._delete_hook_by_id(hid))
-                item.edited.connect(lambda hid: self._edit_hook_by_id(hid))
-                item.toggled.connect(lambda hid, enabled: self._toggle_hook_by_id(hid, enabled))
-                self.viewLayout.addWidget(item)
-                item.show()  # 可见 parent 下新建的 widget 不 show 会被布局 isEmpty 跳过 → sizeHint=0 → 卡片高度塌成 header
-                self._hook_items[hook_id] = item
-
-    def _edit_hook_by_id(self, hook_id: str):
-        """在所有分组中查找 hook 数据并发出编辑信号"""
-        for source in ("plugin", "skill", "user"):
-            for event, hooks in list(self.grouped_hooks.get(source, {}).items()):
-                for h in hooks:
-                    if h.get("id") == hook_id:
-                        hook_with_event = dict(h)
-                        hook_with_event["_event"] = event
-                        hook_with_event["_source_type"] = source
-                        self.showEditHookCard.emit(hook_id, hook_with_event)
-                        return
-
-    def _delete_hook_by_id(self, hook_id: str):
-        """删除 hook（先弹出确认对话框）"""
-        if not self._hook_manager:
-            return
-
-        # 查找 hook 信息用于确认文案
-        hook_event = ""
-        hook_command = ""
-        is_system = False
-        for source in ("plugin", "skill", "user"):
-            for event, hooks in list(self.grouped_hooks.get(source, {}).items()):
-                for h in hooks:
-                    if h.get("id") == hook_id:
-                        hook_event = event
-                        hook_command = (
-                            h.get("command", "")
-                            or h.get("url", "")
-                            or h.get("prompt", "")
-                            or h.get("function", "")
-                            or ""
-                        )
-                        is_system = h.get("_is_system_plugin", False)
-                        break
-
-        if is_system:
-            from app.widgets.simple_hover_tooltip import show_immediate_tooltip
-            from PyQt5.QtGui import QCursor
-
-            show_immediate_tooltip(self, "系统级 Hook 不可删除", QCursor.pos(), duration_ms=1800)
-            return
-
-        # 构建确认文案
-        event_cn = HOOK_EVENT_DISPLAY_NAMES.get(hook_event, hook_event)
-        cmd_display = hook_command[:60] + ("…" if len(hook_command) > 60 else "")
-        content = "确定要删除此 Hook 吗？"
-        if event_cn:
-            content += f"\n触发事件: {event_cn}"
-        if cmd_display:
-            content += f"\n命令: {cmd_display}"
-
-        from app.widgets.common_dialogs import ConfirmDialog
-
-        _confirmed: list[bool] = [False]
-
-        def _on_confirm():
-            _confirmed[0] = True
-
-        dialog = ConfirmDialog(
-            title="删除 Hook",
-            content=content,
-            confirm_text="删除",
-            cancel_text="取消",
-            parent=self.window(),
-        )
-        dialog.confirmed.connect(_on_confirm)
-        dialog.exec_()
-        if not _confirmed[0]:
-            return
-
-        success = self._hook_manager.delete_hook_by_id(hook_id)
-        if not success:
-            from app.widgets.simple_hover_tooltip import show_immediate_tooltip
-            from PyQt5.QtGui import QCursor
-
-            show_immediate_tooltip(self, "删除失败", QCursor.pos(), duration_ms=1800)
-            return
-        self._refresh(reload=True)
-        self.hooksChanged.emit()
-
-    def _toggle_hook_by_id(self, hook_id: str, enabled: bool):
-        """切换 hook 启用状态（仅更新内存+持久化，不触发全量刷新）
-
-        toggle_hook_by_id 已更新内存和持久化状态，HookItem 的 Switch 控件
-        已由用户点击自动更新，无需全量 _refresh 重绘整个列表。
-        通过 hookToggled 轻量信号同步到其他窗口，避免 reload_global_hooks + 全量渲染。
-        """
-        if self._hook_manager:
-            self._hook_manager.toggle_hook_by_id(hook_id, enabled)
-            self.hookToggled.emit(hook_id, enabled)
-
-    def update_toggle_state(self, hook_id: str, enabled: bool):
-        """轻量更新单个 hook 的开关状态（跨窗口同步用，不触发全量 _refresh）"""
-        item = self._hook_items.get(hook_id)
-        if item is not None:
-            # 阻塞信号避免 setChecked 触发 checkedChanged → _toggle_hook_by_id 死循环
-            item.switch.blockSignals(True)
-            try:
-                item.switch.setChecked(enabled)
-            finally:
-                item.switch.blockSignals(False)
-            item._hook_data["enabled"] = enabled
-
-    def _add_hook(
-        self,
-        event: str,
-        command: str,
-        matcher: str = "",
-        hook_type: str = "command",
-        enabled: bool = True,
-        commandWindows: str = "",
-        statusMessage: str = "",
-    ):
-        """添加新 hook（写入 user-custom hooks 文件）"""
-        hook_id = uuid4().hex
-        hook_entry = {
-            "id": hook_id,
-            "type": hook_type,
-            "command": command,
-            "matcher": matcher or "",
-            "enabled": enabled,
-        }
-        if commandWindows:
-            hook_entry["commandWindows"] = commandWindows
-        if statusMessage:
-            hook_entry["statusMessage"] = statusMessage
-        if hook_type == "python":
-            hook_entry["function"] = command
-        elif hook_type == "http":
-            hook_entry["url"] = command
-        elif hook_type == "prompt":
-            hook_entry["prompt"] = command
-
-        config_file = self._hooks_config_file
-        config_file.parent.mkdir(parents=True, exist_ok=True)
-
-        if config_file.exists():
-            try:
-                with open(config_file, "r", encoding="utf-8") as f:
-                    config = json.load(f)
-            except Exception:
-                config = {}
-        else:
-            config = {"hooks": {}}
-
-        raw_hooks = config.get("hooks", config)
-
-        if event not in raw_hooks:
-            raw_hooks[event] = []
-
-        raw_hooks[event].append({"matcher": matcher or "", "hooks": [hook_entry]})
-
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
-
-        if self._hook_manager:
-            self._hook_manager.reload_global_hooks(str(config_file))
-
-        self._refresh(reload=True)
-        self.hooksChanged.emit()

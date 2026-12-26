@@ -2,8 +2,8 @@
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QImage
-from qfluentwidgets import InfoBarIcon
-from qfluentwidgets.components.widgets import info_bar
+from app.ui import InfoBarIcon
+from app.ui import info_bar
 
 from app.widgets.cards import reminder_icon
 
@@ -17,13 +17,13 @@ def test_reminder_icon_pixels_and_svg_reuse(qapp, monkeypatch):
     monkeypatch.setattr(info_bar, "themeColor", lambda: accent)
     monkeypatch.setattr(reminder_icon, "themeColor", lambda: accent)
     calls = []
-    write_svg = reminder_icon.fluent_icons.writeSvg
+    write_svg = reminder_icon.svg_icons.writeSvg
 
     def track(*args, **kwargs):
         calls.append(True)
         return write_svg(*args, **kwargs)
 
-    monkeypatch.setattr(reminder_icon.fluent_icons, "writeSvg", track)
+    monkeypatch.setattr(reminder_icon.svg_icons, "writeSvg", track)
 
     def pixels(widget, scale):
         image = QImage(
@@ -50,13 +50,13 @@ def test_reminder_icon_pixels_and_svg_reuse(qapp, monkeypatch):
 
         # 插件热加载后可替换实际绘制函数；已缓存的图标也应立即走新后端。
         draws = []
-        draw_svg = reminder_icon.fluent_icons.drawSvgIcon
+        draw_svg = reminder_icon.svg_icons.drawSvgIcon
 
         def plugin_draw(source, painter, rect):
             draws.append(source)
             draw_svg(source, painter, rect)
 
-        monkeypatch.setattr(reminder_icon.fluent_icons, "drawSvgIcon", plugin_draw)
+        monkeypatch.setattr(reminder_icon.svg_icons, "drawSvgIcon", plugin_draw)
         assert pixels(original, 2) == pixels(cached, 2)
         assert len(draws) == 2 and draws[0] == draws[1]
     finally:

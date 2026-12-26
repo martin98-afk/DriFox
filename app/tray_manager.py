@@ -11,7 +11,6 @@ import time
 import uuid
 from pathlib import Path
 
-import keyboard
 from loguru import logger
 from PyQt5.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QIcon
@@ -94,8 +93,6 @@ _TRAY_TOGGLE_DEBOUNCE_MS = 500
 class TrayManager(QObject):
     """全局唯一托盘图标管理器，管理所有聊天窗口的托盘行为"""
 
-    # 信号：当窗口数量变为0时发出
-    allWindowsClosed = pyqtSignal()
     _chat_notification_activated = pyqtSignal(str, str, object)
 
     _instance = None
@@ -249,7 +246,7 @@ class TrayManager(QObject):
         裸 QListWidgetItem，反复重建会累积分隔线。详见
         app/widgets/modules/tray_menu.py 模块注释。
         """
-        # 延迟导入：qfluentwidgets 较重，不占用启动关键路径
+        # 延迟导入：界面控件较重，不占用启动关键路径
         from app.utils.app_icon import AppIcon
 
         from app.widgets.modules.tray_menu import TrayContextMenu
@@ -584,7 +581,9 @@ class TrayManager(QObject):
             self._update_selection_visuals()
         logger.debug(f"窗口已从 TrayManager 注销: {window.windowTitle()}")
 
-    def notify_chat_completion(self, title: str, message: str, chat, session_id: str) -> bool:
+    def notify_chat_completion(
+        self, title: str, message: str, chat, session_id: str, *, allow_reply: bool = True
+    ) -> bool:
         """原生快捷回复不可用时，交由调用方发送普通托盘通知。"""
         if platform.system() != "Windows" or not self._tray_icon.isVisible():
             return False
@@ -593,7 +592,7 @@ class TrayManager(QObject):
                 from app.utils.windows_reply_toast import WindowsReplyToaster
 
                 self._reply_toaster = WindowsReplyToaster(self._chat_notification_activated.emit)
-            self._reply_toaster.show(title, message, chat._window_id, session_id)
+            self._reply_toaster.show(title, message, chat._window_id, session_id, allow_reply=allow_reply)
             return True
         except Exception as exc:
             logger.warning(f"快捷回复通知不可用，回退到托盘通知: {exc}")
@@ -994,6 +993,8 @@ class TrayManager(QObject):
             return
         self._kbd_release()
         try:
+            import keyboard
+
             handle = keyboard.add_hotkey(
                 hotkey_str,
                 self._hotkey_bridge.toggle_all_windows.emit,
@@ -1010,6 +1011,8 @@ class TrayManager(QObject):
         """释放 keyboard 库兜底热键（幂等安全）"""
         if getattr(self, "_hotkey_handle", None) is not None:
             try:
+                import keyboard
+
                 keyboard.remove_hotkey(self._hotkey_handle)
             except Exception:
                 pass
@@ -1266,6 +1269,8 @@ class TrayManager(QObject):
         if getattr(self, "_hotkey_mode", None) != "kbd":
             return
         try:
+            import keyboard
+
             listener = keyboard._listener
             thread = getattr(listener, "listening_thread", None)
             if thread is not None and not thread.is_alive():
@@ -1313,6 +1318,8 @@ class TrayManager(QObject):
             if self._hotkey_retrying:
                 logger.debug("[TrayManager] 热键异步重试进行中，跳过本轮健康检查")
                 return
+
+            import keyboard
 
             old_handle = self._hotkey_handle
             old_hotkey = self._registered_hotkey

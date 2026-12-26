@@ -78,6 +78,9 @@ def _make_controller(monkeypatch, instances):
             self.showEditHookCard = _SignalStub()
             self.hooksChanged = _SignalStub()
             self.hookToggled = _SignalStub()
+            self.providerInlineLeaveRequested = _SignalStub()
+            self.providerInlineBackRequested = _SignalStub()
+            self.modelCatalogRefreshDone = _SignalStub()
 
         def setVisible(self, v):
             pass

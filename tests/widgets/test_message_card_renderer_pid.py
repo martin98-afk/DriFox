@@ -118,6 +118,8 @@ def test_auto_save_returns_flushed_id_for_async():
 
     class _FakeWin:
         _session_has_history_to_save = OpenAIChatToolWindow._session_has_history_to_save
+        _persistable_session_metadata = staticmethod(OpenAIChatToolWindow._persistable_session_metadata)
+        _team_kwargs_for_session = OpenAIChatToolWindow._team_kwargs_for_session
 
         """最小窗口桩：只覆盖 _auto_save_current_session 的执行路径。"""
 
@@ -188,6 +190,8 @@ def test_auto_save_stale_read_gap_regression():
 
     class _FakeWin:
         _session_has_history_to_save = OpenAIChatToolWindow._session_has_history_to_save
+        _persistable_session_metadata = staticmethod(OpenAIChatToolWindow._persistable_session_metadata)
+        _team_kwargs_for_session = OpenAIChatToolWindow._team_kwargs_for_session
 
         def __init__(self, hm):
             self._session_obj = types.SimpleNamespace(

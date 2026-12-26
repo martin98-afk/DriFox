@@ -70,6 +70,18 @@ class SqliteStorageEngine:
         """message_extras 懒读（UI 渲染 / agent_trace Thinking 回看）。"""
         return self._store.load_msg_extras(session_id, idxs)
 
+    def get_full_session(self, session_id: str) -> dict | None:
+        return self._repo.get_full_session(session_id) if self._repo is not None else None
+
+    def get_message_window(self, session_id: str, **kwargs) -> dict:
+        return self._store.get_message_window(session_id, **kwargs)
+
+    def search_session_content(self, query: str, **kwargs) -> list[dict] | None:
+        return self._store.search_session_content(query, **kwargs)
+
+    def session_change_token(self) -> tuple | None:
+        return self._store.session_change_token()
+
     def get_full_messages(self, session_id: str) -> List[Dict]:
         """主 blob + extras 合并的全量消息（导出用）。"""
         return self._store.get_full_messages(session_id)
@@ -112,8 +124,8 @@ class SqliteStorageEngine:
     def update_session_project(self, session_id: str, project: str) -> bool:
         return self._store.update_session_project(session_id, project)
 
-    def rename_project(self, old_name: str, new_name: str) -> bool:
-        return self._store.rename_project(old_name, new_name)
+    def rename_project(self, old_name: str, new_name: str, *, workspaces: list[str] | None = None) -> bool:
+        return self._store.rename_project(old_name, new_name, workspaces=workspaces)
 
     def update_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """更新会话置顶标记（历史会话置顶分组）

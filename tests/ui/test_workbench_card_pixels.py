@@ -10,8 +10,12 @@ from PyQt5.QtWidgets import QApplication
 @pytest.mark.parametrize("action", ["open", "close", "drag"])
 def test_workbench_keeps_painted_text(ui_app, qtbot, action):
     from app.widgets.message_card import MessageCard
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     tm, mw = ui_app['tm'], ui_app['chat_window']
+    # 窗口由整组测试共用。历史虚拟列表可能把第一张卡挤到视口外并暂停分帧。
+    _reset_to_empty_session(mw)
+    viewport = mw.chat_scroll_area.viewport()
     tm.resize(1200, 700)
     tm.set_workbench_visible(action != 'open', animate=False)
     qtbot.wait(500)
@@ -49,7 +53,8 @@ def test_workbench_keeps_painted_text(ui_app, qtbot, action):
             pixel_counts.append(count_body_pixels(card))
             frames.append(
                 (
-                    card.viewer.isVisible(),
+                    card.viewer.isVisible()
+                    and viewport.rect().intersects(card.viewer.rect().translated(card.viewer.mapTo(viewport, QPoint()))),
                     not card.resize_placeholder.isVisible(),
                     tm._content_area.updatesEnabled(),
                 )

@@ -23,7 +23,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from qfluentwidgets import ScrollArea
+from app.ui import ScrollArea
+from app.ui import IconWidget
 from app.utils.design_tokens import CardStyles, Colors, readable_text_on
 from app.utils.motion import LoopTimer
 from app.utils.scroll_tuning import install_fast_wheel
@@ -128,7 +129,7 @@ class _AgentTaskRow(QFrame):
 
         原先 8 处独立 setStyleSheet（header/detail 容器透明 + 5 个 label
         文字色/背景）合并为一条；硬纪律：容器级一律 objectName 选择器。
-        主题敏感的动态项（agent_label 标签底色、_expand_indicator 强调色、
+        主题敏感的动态项（agent_label 标签底色、
         两个按钮）仍由各自 setStyleSheet 单控件重设。
         """
         return f"""
@@ -189,12 +190,9 @@ class _AgentTaskRow(QFrame):
         header_layout.setSpacing(6)
 
         # 【展开指示器 → 放到最前面】
-        self._expand_indicator = QLabel("▾", self._header_widget)
-        self._expand_indicator.setFont(get_unified_font(10))
-        self._expand_indicator.setFixedWidth(14)
+        self._expand_indicator = IconWidget(get_icon("展开"), self._header_widget)
+        self._expand_indicator.setFixedSize(14, 14)
         Colors.refresh()
-        self._expand_indicator.setStyleSheet(f"color: {Colors.REALTIME_ACCENT}; background: transparent;")
-        self._expand_indicator.setAlignment(Qt.AlignCenter)
         header_layout.addWidget(self._expand_indicator)
 
         # 旋转图标
@@ -353,7 +351,7 @@ class _AgentTaskRow(QFrame):
         """切换展开/收起"""
         self._is_expanded = not self._is_expanded
         self._detail_panel.setVisible(self._is_expanded)
-        self._expand_indicator.setText("▴" if self._is_expanded else "▾")
+        self._expand_indicator.setIcon(get_icon("折叠" if self._is_expanded else "展开"))
         self.toggled.emit(self.task_id)
 
         # 通知父组件重新计算尺寸
@@ -369,7 +367,7 @@ class _AgentTaskRow(QFrame):
         if self._is_expanded:
             self._is_expanded = False
             self._detail_panel.setVisible(False)
-            self._expand_indicator.setText("▾")
+            self._expand_indicator.setIcon(get_icon("展开"))
 
     def _on_enter_session_clicked(self):
         """进入会话按钮点击 - 发出信号由父组件处理弹出"""
@@ -474,7 +472,7 @@ class _AgentTaskRow(QFrame):
         self.desc_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self.tool_count_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self.time_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        self._expand_indicator.setStyleSheet(f"color: {Colors.REALTIME_ACCENT}; background: transparent;")
+        self._expand_indicator.update()
         self._model_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self._tool_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         self._ctx_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")

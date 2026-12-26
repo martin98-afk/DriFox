@@ -64,7 +64,11 @@ def _make_conn(name, state=MCPState.CONNECTED, config=None):
 
 
 class TestResolvePluginPaths:
-    _SOURCE = "D:/work/DriFox/.drifox/plugins/browser/.mcp.json"
+    @pytest.fixture(autouse=True)
+    def plugin_root(self, tmp_path):
+        # 实际解析器仅在来源目录存在时展开占位符，使用跨平台的真实临时目录。
+        self._SOURCE = str(tmp_path / ".mcp.json")
+        self.root = tmp_path.as_posix()
 
     def test_expands_root_placeholder(self):
         cfg = {
@@ -76,12 +80,12 @@ class TestResolvePluginPaths:
             "_source": self._SOURCE,
         }
         out = _resolve_plugin_paths(cfg)
-        assert out["args"][1] == "D:/work/DriFox/.drifox/plugins/browser/mcp/server.py"
+        assert out["args"][1] == f"{self.root}/mcp/server.py"
 
     def test_expands_data_placeholder(self):
         cfg = {"args": [], "env": {"X": "${CLAUDE_PLUGIN_ROOT}/data"}, "_source": self._SOURCE}
         out = _resolve_plugin_paths(cfg)
-        assert out["env"]["X"] == "D:/work/DriFox/.drifox/plugins/browser/data"
+        assert out["env"]["X"] == f"{self.root}/data"
 
     def test_idempotent_on_already_expanded(self):
         cfg = {"args": ["D:/work/DriFox/.drifox/plugins/browser/mcp/server.py"], "_source": self._SOURCE}

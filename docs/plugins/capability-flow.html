@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriFox · 能力控制流程</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#132f43;background:#f3f6fa;font:15px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:1180px;padding:32px 38px;margin:auto}
+header,nav,.line,footer{display:flex;align-items:center}
+header{justify-content:space-between;gap:14px;flex-wrap:wrap}
+small{font-size:12px;letter-spacing:2px;color:#516b81;font-weight:650}
+h1{font-size:30px;letter-spacing:.5px;margin:3px 0 0}
+nav{padding:4px;gap:2px;background:#e4eaf1;border-radius:12px;flex-wrap:wrap}
+button{color:#40566a;border:0;border-radius:9px;font:inherit;font-weight:550;padding:8px 16px;cursor:pointer;background:transparent}
+button[aria-pressed=true]{color:white;background:#14384e}
+button:focus-visible{outline:3px solid #5997eb}
+#summary{margin:13px 0 22px;color:#465c71}
+.line{gap:28px;position:relative}
+.node{position:relative;flex:1}
+.node+.node:before{content:"→";position:absolute;top:50%;left:-24px;transform:translateY(-55%);color:var(--accent,#567890);font-size:19px}
+.start{align-items:stretch}
+.start .node{border:1px solid #cedbe6;border-radius:11px;background:white;padding:15px 16px}
+strong{font-size:16px;display:block;margin-bottom:4px}
+p{margin:0;font-size:14px;color:#4b6173}
+b{color:#426984;font-size:13px;margin-right:8px}
+.gate{color:white;background:#163b51;border-radius:12px;padding:14px 20px;gap:30px;display:flex;align-items:center;justify-content:space-between}
+.gate p{color:#dfecf3}
+.gate strong{margin:0}
+.gate b{color:#b1ebd9}
+.link{text-align:center;color:#58738a;font-size:13px;margin:6px 0}
+.link i{font-style:normal;font-size:18px;margin:0 10px;vertical-align:middle}
+.route{border:1px solid #d5e0e9;border-left:5px solid var(--accent);border-radius:11px;background:white;padding:17px 18px;margin-bottom:10px;transition:opacity .15s}
+.route h2{flex:0 0 123px;color:var(--accent);font-size:18px;margin:0}
+.route h2 span{display:block;font-size:11px;letter-spacing:1.5px;margin-bottom:3px}
+.route .node{padding:0 5px}
+.route .node strong{color:var(--accent)}
+.route.muted{opacity:.42}
+.tools{--accent:#176699}.hook{--accent:#157767}.mcp{--accent:#955112}
+.feedback{--accent:#625397;background:#efeefa;border:1px solid #d6d3ed;border-radius:11px;padding:17px 19px}
+.feedback strong{color:var(--accent)}
+footer{margin:14px 0 0;justify-content:center;gap:12px;text-align:center;color:#605183;font-size:14px;font-weight:550}
+@media(max-width:850px){
+ main{padding:18px}.line,.gate{flex-direction:column;align-items:stretch}.route h2{flex-basis:auto}.node+.node:before{content:"↓";left:16px;top:-16px}.gate{gap:8px}.route{gap:14px}.route .node+.node{margin-top:14px}.route .node+.node:before{left:6px}.gate p{font-size:13px}button{padding:7px 10px}
+}
+</style>
+<main>
+<header>
+<div><small>DRIFOX　/　能力管理</small><h1>从任务到能力调用</h1></div>
+<nav aria-label="查看流程分支"><button aria-pressed="true">全流程</button><button>工具与技能</button><button>钩子</button><button>MCP</button></nav>
+</header>
+<p id="summary" aria-live="polite">新对话只带常驻定义和有限目录。按需查找详情，执行时复核权限，后续根据结果调整。</p>
+<div class="line start">
+<div class="node"><strong><b>01</b>收到任务</strong><p>检查角色、用户开关和可用范围</p></div>
+<div class="node"><strong><b>02</b>读取会话快照</strong><p>复用常驻工具与按需目录</p></div>
+<div class="node"><strong><b>03</b>选择能力</strong><p>常驻直接用，按需搜索或翻页</p></div>
+<div class="node"><strong><b>04</b>请求执行</strong><p>按目标工具和参数检查审批</p></div>
+</div>
+<div class="link"><i>↓</i>拒绝或无权时停止该操作</div>
+<div class="gate">
+<strong>AI 接管开关</strong><p><b>关</b>保留普通调用，不注册管理工具</p><p><b>开</b>提供管理工具和连接恢复，写入时复核授权</p>
+</div>
+<div class="link"><i>↓</i>按任务进入对应分支</div>
+<section class="route line tools">
+<h2><span>分支 A</span>工具与技能</h2>
+<div class="node"><strong>按需发现</strong><p>按关键词或分组缩小范围<br>选中后读取参数或技能正文</p></div>
+<div class="node"><strong>调用并观察结果</strong><p>按需工具通过中转执行<br>接管开启后记录近期成败</p></div>
+<div class="node"><strong>调整常用项</strong><p>反复有用再收藏，新对话生效<br>保留用户手动选择</p></div>
+</section>
+<section class="route line hook">
+<h2><span>分支 B</span>提示钩子</h2>
+<div class="node"><strong>直接保存提醒</strong><p>结束提醒选 Stop · completed<br>自动创建全局配置并热加载</p></div>
+<div class="node"><strong>检查实际匹配条件</strong><p>check 只试匹配，不执行脚本<br>复杂规则或用户规则交给人确认</p></div>
+<div class="node"><strong>事件匹配后注入提示</strong><p>正常结束时可追加一轮回复<br>取消、报错跳过该提醒</p></div>
+</section>
+<section class="route line mcp">
+<h2><span>分支 C</span>MCP 服务</h2>
+<div class="node"><strong>按需连接</strong><p>连接成功后查询并调用工具<br>已关闭或拒绝的服务保持关闭</p></div>
+<div class="node"><strong>连接失败时分类处理</strong><p>临时网络错误最多重试一次<br>缺少凭据则提示授权或获取密钥</p></div>
+<div class="node"><strong>用户确认后重连</strong><p>用户点击并在本机完成授权<br>只恢复连接，不重放原操作</p></div>
+</section>
+<div class="link"><i>↓</i>接管开启时，可在任务中按需复盘</div>
+<div class="feedback line">
+<div class="node"><strong>回顾 · review</strong><p>只看本会话近期工具及技能结果</p></div>
+<div class="node"><strong>选择一项改进</strong><p>收藏、移出常用或修改自有提示</p></div>
+<div class="node"><strong>验证效果</strong><p>试匹配或观察下次真实调用</p></div>
+<div class="node"><strong>保留或回退</strong><p>无新证据就停止，等待新任务</p></div>
+</div>
+<footer>↳　下一次任务再评估　·　AI 最多常驻 4 个工具，收藏 8 个技能，启用 6 条提示共 2,400 字</footer>
+</main>
+<script>
+const labels = [document.querySelector('#summary').textContent,
+'目录可翻页，精确查询才展开大型定义。设置的常驻项越多，首轮开销越大。',
+'给我加一个结束时提醒写日记的钩子 → save 保存全局提示 → check 验证 → 正常完成时触发。',
+'自动重试仅限无需启动本地命令的远程连接。授权页面由宿主打开，密钥不进入对话。']
+const tabs = document.querySelectorAll('button')
+tabs.forEach((button,index)=>button.onclick=()=>{
+ tabs.forEach(b=>b.setAttribute('aria-pressed',String(b===button)))
+ document.querySelectorAll('.route').forEach((row,i)=>row.classList.toggle('muted',index>0 && index!==i+1))
+ document.querySelector('#summary').textContent=labels[index]
+})
+</script>
+</html>

@@ -125,6 +125,21 @@ class TestWorkerTriggerHookKeepsInterject:
         w._api_messages_cache = None
         return w
 
+    @pytest.mark.parametrize("event", ["PreAssistantMessage", "PostAssistantMessage"])
+    def test_empty_assistant_hook_skips_usage_until_registered(self, hm, event):
+        w = self._make_worker(hm, queue.Queue())
+        snapshots = []
+        w._hook_context_usage = lambda *_: snapshots.append(event) or (50, 100)
+        messages, history = [], []
+        w._trigger_worker_hook(event, messages, history)
+        assert not snapshots and not history
+        _add_prompt_hook(hm, event, "临时注入")
+        w._trigger_worker_hook(event, messages, history)
+        assert snapshots == [event] and "临时注入" in str(history)
+        hm._hooks[event].clear()
+        w._trigger_worker_hook(event, messages, history)
+        assert snapshots == [event] and len(history) == 1
+
     def test_stop_hook_no_longer_swallows_interject(self, hm, monkeypatch):
         from app.core.workers import chat_worker as cw
 

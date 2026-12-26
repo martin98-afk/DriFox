@@ -16,11 +16,11 @@ from app.core.infra import ui_callback_watchdog as wd
 
 @pytest.fixture(autouse=True)
 def _no_infobar(monkeypatch):
-    """qfluentwidgets.InfoBar 在无 QApplication 时不挂起：仅 InfoBar 挂假（触发降级日志），
+    """app.ui.InfoBar 在无 QApplication 时不挂起：仅 InfoBar 挂假（触发降级日志），
     其余符号透传真模块（config.py 的 ConfigItem/BoolValidator 等不受影响）。"""
-    import qfluentwidgets as _real
+    import app.ui as _real
 
-    class _FakeQfw(types.ModuleType):
+    class _FakeUI(types.ModuleType):
         def __getattr__(self, name):
             if name == "InfoBar":
                 def _boom(*a, **k):
@@ -29,7 +29,7 @@ def _no_infobar(monkeypatch):
                 return _boom
             return getattr(_real, name)
 
-    monkeypatch.setitem(sys.modules, "qfluentwidgets", _FakeQfw("qfluentwidgets"))
+    monkeypatch.setitem(sys.modules, "app.ui", _FakeUI("app.ui"))
 
 
 class _FakeClock:

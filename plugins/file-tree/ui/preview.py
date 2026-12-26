@@ -9,25 +9,49 @@
 
 设计约束（闭包）：
 - 不导入 app.core / app.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
-- 纯 PyQt5 + qfluentwidgets，文件读写走 stdlib
+- 纯 PyQt5 + 插件 SDK，文件读写走 stdlib
 """
 
+import base64
+import csv
+import json
+import math
 import os
+import re
+import struct
 import sys
+import zipfile
+from html import escape as _html_escape
 from typing import Callable, Optional, Tuple
+from urllib.parse import quote
+from xml.etree import ElementTree as _ET
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    QSizeF,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt5.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
     QIcon,
     QImageReader,
     QKeySequence,
     QPainter,
     QPalette,
-    QPen,
     QPixmap,
     QTextBlockFormat,
     QTextCursor,
@@ -35,6 +59,8 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QFrame,
+    QGraphicsScene,
+    QGraphicsView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -43,15 +69,30 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QShortcut,
     QSizePolicy,
+    QSlider,
     QStackedWidget,
+    QStyle,
     QTextBrowser,
     QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import TransparentToolButton
-from qfluentwidgets import FluentIcon
+try:  # QtMultimedia 缺失时降级提示（不阻断插件导入）
+    from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
+
+    _HAS_MULTIMEDIA = True
+except Exception:  # pragma: no cover
+    QMediaContent = None
+    QMediaPlayer = None
+    _HAS_MULTIMEDIA = False
+try:
+    from PyQt5.QtMultimediaWidgets import QGraphicsVideoItem, QVideoWidget
+except Exception:  # pragma: no cover
+    QGraphicsVideoItem = None
+    QVideoWidget = None
+from app.plugins.sdk import TransparentToolButton
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import caps_for
 
 from .diffview import (
@@ -65,7 +106,7 @@ from .diffview import (
 )
 from .highlight import CodeHighlighter, analyze
 
-icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 
 # ── 限流阈值 ──────────────────────────────────────────────
 
@@ -111,13 +152,29 @@ _TEXT_NAMES = {
 }
 
 
-# markdown：渲染态 + 三态循环（渲染 / 源码高亮 / 源码纯文本）
+# markdown / HTML / SVG / CSV / JSON：渲染态 + 三态循环（渲染 / 源码高亮 / 源码纯文本）
 _MD_EXTS = {".md", ".markdown"}
+_HTML_EXTS = {".html", ".htm"}
+_SVG_EXTS = {".svg"}
+_CSV_EXTS = {".csv", ".tsv"}
+_JSON_EXTS = {".json"}
+# 媒体 / 模型 / 思维导图：WebView 只读渲染（无源码态）
+_VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mov", ".ogv", ".mkv", ".avi"}
+_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".aiff", ".aif"}
+_MODEL_EXTS = {".obj", ".stl", ".glb", ".gltf"}
+_MINDMAP_EXTS = {".mm", ".opml", ".xmind"}
 _MD_CYCLE = {"render": "source_hl", "source_hl": "source_plain", "source_plain": "render"}
+# 渲染态走插件 WebView 的类型；媒体只读渲染类型；文本类（可读/可编辑）类型
+_RICH_KINDS = ("markdown", "html", "svg", "csv", "json")
+_MEDIA_KINDS = ("video", "audio", "model", "mindmap", "gif")
+_PLAYER_KINDS = ("video", "audio")  # QtMultimedia 播放（Servo 无媒体后端）
+_WEB_MEDIA_KINDS = ("model", "mindmap", "gif")  # WebView 渲染的媒体类型
+_TEXT_KINDS = ("text", "markdown", "html", "svg", "csv", "json")
 
 # 预览页 _content 页索引
 _PAGE_TEXT = 1
 _PAGE_MD = 3
+_PAGE_PLAYER = 4
 
 def _image_exts() -> frozenset:
     """Qt 实际支持的图片后缀（不硬编码，平台差异自动跟随）"""
@@ -142,10 +199,12 @@ def _image_exts() -> frozenset:
 
 
 _IMAGE_EXTS = _image_exts()
+# GIF 走 WebView 保动画（QImage 只出首帧）
+_GIF_EXTS = {".gif"}
 
 
 def detect_kind(path: str) -> str:
-    """判定预览类型：``"image"`` / ``"markdown"`` / ``"text"`` / ``""``（不支持）"""
+    """判定预览类型：``"image"`` / ``"markdown"`` / ``"html"`` / ``"text"`` / ``""``（不支持）"""
     try:
         if not path or not os.path.isfile(path):
             return ""
@@ -153,10 +212,30 @@ def detect_kind(path: str) -> str:
         return ""
     name = os.path.basename(path).lower()
     ext = os.path.splitext(name)[1].lower()
+    # SVG 优先于图片：Qt 图片渲染不支持完整 SVG（滤镜/文字/脚本），走 WebView
+    if ext in _SVG_EXTS:
+        return "svg"
+    # GIF 走 WebView：QImage 只能出首帧，WebView 保留多帧动画
+    if ext in _GIF_EXTS:
+        return "gif"
     if ext in _IMAGE_EXTS:
         return "image"
     if ext in _MD_EXTS:
         return "markdown"
+    if ext in _HTML_EXTS:
+        return "html"
+    if ext in _CSV_EXTS:
+        return "csv"
+    if ext in _JSON_EXTS:
+        return "json"
+    if ext in _VIDEO_EXTS:
+        return "video"
+    if ext in _AUDIO_EXTS:
+        return "audio"
+    if ext in _MODEL_EXTS:
+        return "model"
+    if ext in _MINDMAP_EXTS:
+        return "mindmap"
     if ext in _TEXT_EXTS or name in _TEXT_NAMES:
         return "text"
     return ""
@@ -268,28 +347,6 @@ def _mono_font(pixel_size: int) -> QFont:
     font.setPixelSize(max(11, int(pixel_size)))
     return font
 
-def _wrap_icon(color: QColor) -> QIcon:
-    """自绘「自动换行」图标（折返箭头）—— AppIcon 里没有对应资源"""
-    pixmap = QPixmap(32, 32)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    pen = QPen(color)
-    pen.setWidthF(2.0)
-    pen.setCapStyle(Qt.RoundCap)
-    pen.setJoinStyle(Qt.RoundJoin)
-    painter.setPen(pen)
-    painter.scale(2.0, 2.0)  # 以 16×16 逻辑坐标绘制，物理 2 倍更清晰
-    painter.drawLine(QPointF(2.5, 4.0), QPointF(13.0, 4.0))
-    painter.drawLine(QPointF(2.5, 7.5), QPointF(11.0, 7.5))
-    painter.drawLine(QPointF(11.0, 7.5), QPointF(11.0, 11.5))
-    painter.drawLine(QPointF(11.0, 11.5), QPointF(6.0, 11.5))
-    painter.drawLine(QPointF(6.0, 11.5), QPointF(8.0, 9.6))
-    painter.drawLine(QPointF(6.0, 11.5), QPointF(8.0, 13.4))
-    painter.end()
-    pixmap.setDevicePixelRatio(2.0)
-    return QIcon(pixmap)
-
 
 class _SplitButton(QWidget):
     """「默认程序图标 + 下拉箭头」分裂按钮（两个独立按钮拼成）
@@ -392,6 +449,7 @@ class _ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self.elide_mode = Qt.ElideMiddle
         self._full_text = text or ""
         # Ignored 宽度策略：省略后的文本不参与布局宽度计算，否则名字短时
         # 标签自己先缩窄，省略结果来回跳（stretch 区由布局分配后 resizeEvent 重算）
@@ -412,7 +470,7 @@ class _ElidedLabel(QLabel):
 
     def _update_elide(self):
         avail = max(0, self.width() - 2)
-        elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideMiddle, avail)
+        elided = self.fontMetrics().elidedText(self._full_text, self.elide_mode, avail)
         super().setText(elided)
 
 
@@ -432,24 +490,6 @@ class _LineNumberArea(QWidget):
 
     def mousePressEvent(self, event):  # noqa: N802
         self._editor.gutter_clicked(event)
-
-def _diff_mark_icon(color: QColor) -> QIcon:
-    """自绘「差异」图标（加减两横）—— AppIcon 里没有对应资源"""
-    pixmap = QPixmap(32, 32)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    pen = QPen(color)
-    pen.setWidthF(2.0)
-    pen.setCapStyle(Qt.RoundCap)
-    painter.setPen(pen)
-    painter.scale(2.0, 2.0)  # 以 16×16 逻辑坐标绘制，物理 2 倍更清晰
-    painter.drawLine(QPointF(3.0, 5.0), QPointF(13.0, 5.0))   # 减号
-    painter.drawLine(QPointF(3.0, 11.0), QPointF(13.0, 11.0))  # 加号横
-    painter.drawLine(QPointF(8.0, 8.0), QPointF(8.0, 14.0))   # 加号竖
-    painter.end()
-    pixmap.setDevicePixelRatio(2.0)
-    return QIcon(pixmap)
 
 
 class _CodeView(QPlainTextEdit):
@@ -1197,13 +1237,13 @@ class _FindBar(QFrame):
 
         self._prev_btn = TransparentToolButton(self)
         self._prev_btn.setFixedSize(24, 24)
-        self._prev_btn.setText("↑")
+        self._prev_btn.setAccessibleName("上一个匹配项")
         self._prev_btn.setToolTip("上一个（Shift+Enter）")
         self._prev_btn.clicked.connect(lambda *_: self.step_requested.emit(-1))
 
         self._next_btn = TransparentToolButton(self)
         self._next_btn.setFixedSize(24, 24)
-        self._next_btn.setText("↓")
+        self._next_btn.setAccessibleName("下一个匹配项")
         self._next_btn.setToolTip("下一个（Enter）")
         self._next_btn.clicked.connect(lambda *_: self.step_requested.emit(1))
 
@@ -1267,7 +1307,1413 @@ class _FindBar(QFrame):
             f"#file-preview-findbar QToolButton {{ color: {secondary.name()}; background: transparent;"
             f"  border: none; }}"
         )
-        self._close_btn.setIcon(icons.CLOSE.icon(color=secondary))
+        for btn, icon in (
+            (self._prev_btn, icons.CHEVRON_UP_MED),
+            (self._next_btn, icons.CHEVRON_DOWN_MED),
+            (self._close_btn, icons.CLOSE),
+        ):
+            btn.setIconSize(QSize(16, 16))
+            btn.setIcon(icon.icon(color=secondary))
+
+
+# ── markdown 渲染态（插件 WebView / Servo）────────────────
+
+# 页面内滚动条变量：与主程序统一视觉语言对齐（6px 细圆角半透明条，无轨道）
+_MD_CSS = """
+:root {
+  --drifox-scrollbar-size: 6px;
+  --drifox-scrollbar-thumb-inset: 0px;
+  --drifox-scrollbar-thumb-border-width: 0px;
+  --drifox-scrollbar-radius: 3px;
+  --drifox-scrollbar-opacity: 1;
+  --drifox-scrollbar-track: transparent;
+  --drifox-scrollbar-thumb: @SCROLL_THUMB@;
+  --drifox-scrollbar-thumb-border-color: transparent;
+}
+html, body { margin: 0; padding: 0; background: transparent; }
+body {
+  color: @TEXT@;
+  font-family: @FONT_FAMILY@;
+  font-size: @FONT_SIZE@px;
+  line-height: 1.65;
+  padding: 14px 18px 28px;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+article.md > :first-child { margin-top: 0; }
+article.md > :last-child { margin-bottom: 0; }
+h1, h2, h3, h4, h5, h6 { color: @TEXT@; font-weight: 600; line-height: 1.3; margin: 1.1em 0 0.55em; }
+h1 { font-size: 1.55em; padding-bottom: 0.3em; border-bottom: 1px solid @BORDER@; }
+h2 { font-size: 1.32em; padding-bottom: 0.25em; border-bottom: 1px solid @BORDER@; }
+h3 { font-size: 1.15em; }
+h4 { font-size: 1.02em; }
+h5, h6 { font-size: 0.95em; color: @SECONDARY@; }
+p { margin: 0.65em 0; }
+a { color: @ACCENT@; text-decoration: none; }
+a:hover { text-decoration: underline; }
+ul, ol { margin: 0.65em 0; padding-left: 1.7em; }
+li { margin: 0.22em 0; }
+li > p { margin: 0.25em 0; }
+blockquote { margin: 0.7em 0; padding: 2px 0 2px 12px; border-left: 3px solid @ACCENT@; color: @SECONDARY@; }
+blockquote > :first-child { margin-top: 0; }
+blockquote > :last-child { margin-bottom: 0; }
+hr { border: none; border-top: 1px solid @BORDER@; margin: 1.1em 0; }
+img { max-width: 100%; height: auto; border-radius: 4px; }
+table { border-collapse: collapse; border-spacing: 0; width: 100%; margin: 0.75em 0; }
+th, td { border: 1px solid @BORDER@; padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { background: @TABLE_HEAD_BG@; font-weight: 600; }
+tr:nth-child(even) td { background: @TABLE_STRIPE@; }
+code { font-family: @MONO_FAMILY@; font-size: 0.92em; background: @CODE_BG@; padding: 1px 5px; border-radius: 4px; }
+pre { margin: 0.75em 0; padding: 10px 12px; background: @CODE_BG@; border-radius: 6px; overflow-x: auto; line-height: 1.5; }
+pre code { background: transparent; padding: 0; border-radius: 0; font-size: 0.92em; }
+.codehilite { background: transparent !important; margin: 0.75em 0; }
+.codehilite pre { margin: 0; }
+.codehilite span { background: transparent !important; }
+"""
+
+# 链接拦截：本地文档不允许直接导航到外部地址，统一交给宿主用默认程序打开
+_MD_JS = """
+(function () {
+  function intercept(channel) {
+    document.addEventListener('click', function (e) {
+      var el = e.target;
+      while (el && el !== document && !(el.tagName === 'A' && el.getAttribute('href'))) el = el.parentElement;
+      if (!el || el === document) return;
+      var href = el.getAttribute('href') || '';
+      if (!href || href.charAt(0) === '#') return;
+      e.preventDefault();
+      try { channel.objects.preview.openLink(href); } catch (err) {}
+    }, true);
+  }
+  if (window.qt && qt.webChannelTransport && window.QWebChannel) {
+    new QWebChannel(qt.webChannelTransport, intercept);
+  }
+})();
+"""
+
+
+def _markdown_html(
+    text: str,
+    *,
+    is_dark: bool,
+    text_color: QColor,
+    secondary: QColor,
+    accent: QColor,
+    border: QColor,
+    font_family: str,
+    font_size: int,
+) -> Optional[str]:
+    """markdown → 完整 HTML 文档（供插件 WebView 渲染）；markdown 库不可用/失败返回 None"""
+    try:
+        import markdown
+    except Exception:
+        return None
+    try:
+        md = markdown.Markdown(
+            extensions=["fenced_code", "codehilite", "tables"],
+            extension_configs={
+                "codehilite": {
+                    "noclasses": True,
+                    "pygments_style": "friendly" if not is_dark else "dracula",
+                    "guess_lang": False,
+                }
+            },
+            output_format="html5",
+        )
+        body = md.convert(text or "")
+    except Exception:
+        return None
+    border_rgba = f"rgba({border.red()},{border.green()},{border.blue()},90)"
+    family = (font_family or "Microsoft YaHei").replace("'", "")
+    css = (
+        _MD_CSS.replace("@TEXT@", text_color.name())
+        .replace("@SECONDARY@", secondary.name())
+        .replace("@ACCENT@", accent.name())
+        .replace("@BORDER@", border_rgba)
+        .replace("@CODE_BG@", "rgba(255,255,255,0.07)" if is_dark else "rgba(0,0,0,0.05)")
+        .replace("@TABLE_HEAD_BG@", "rgba(255,255,255,0.08)" if is_dark else "rgba(0,0,0,0.045)")
+        .replace("@TABLE_STRIPE@", "rgba(255,255,255,0.03)" if is_dark else "rgba(0,0,0,0.02)")
+        .replace("@SCROLL_THUMB@", "rgba(255,255,255,0.20)" if is_dark else "rgba(0,0,0,0.22)")
+        .replace("@FONT_FAMILY@", f"'{family}', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif")
+        .replace("@MONO_FAMILY@", "'SF Mono', 'Cascadia Mono', Menlo, Consolas, 'Courier New', monospace")
+        .replace("@FONT_SIZE@", str(int(font_size)))
+    )
+    return (
+        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        f"<style>{css}</style></head><body><article class=\"md\">{body}</article>"
+        "<script src=\"qrc:///qtwebchannel/qwebchannel.js\"></script>"
+        f"<script>{_MD_JS}</script></body></html>"
+    )
+
+
+def _html_preview_document(text: str, *, is_dark: bool) -> str:
+    """用户 HTML 文件 → 可预览文档：统一 utf-8 / 滚动条变量，并注入链接拦截脚本"""
+    html = text or "<!doctype html><html><body></body></html>"
+    thumb = "rgba(255,255,255,0.20)" if is_dark else "rgba(0,0,0,0.22)"
+    style = (
+        "<style>:root{--drifox-scrollbar-size:6px;--drifox-scrollbar-thumb-inset:0px;"
+        "--drifox-scrollbar-thumb-border-width:0px;--drifox-scrollbar-radius:3px;"
+        f"--drifox-scrollbar-track:transparent;--drifox-scrollbar-thumb:{thumb};"
+        "--drifox-scrollbar-thumb-border-color:transparent;}</style>"
+    )
+    scripts = (
+        '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>'
+        f"<script>{_MD_JS}</script>"
+    )
+    # read_text_full 已解码为 str，setHtml 写入临时文件是 utf-8；已有 charset 声明改成 utf-8
+    html, replaced = re.subn(
+        r"<meta[^>]+charset\s*=[^>]*>",
+        '<meta charset="utf-8">',
+        html,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    prefix = ("" if replaced else '<meta charset="utf-8">') + style
+    head = re.search(r"<head(?:\s[^>]*)?>", html, flags=re.IGNORECASE)
+    if head:
+        html = html[: head.end()] + prefix + html[head.end() :]
+    else:
+        html = prefix + html
+    body_end = re.search(r"</body\s*>", html, flags=re.IGNORECASE)
+    if body_end:
+        html = html[: body_end.start()] + scripts + html[body_end.start() :]
+    else:
+        html = html + scripts
+    return html
+
+
+# ── 媒体 / 3D 模型 / 思维导图（WebView 只读渲染）──────────────
+
+_MODEL_MAX_TRIS = 200_000
+_MODEL_MAX_BYTES = 20 * 1024 * 1024  # 模型文件过大不内嵌渲染（读入 + base64 膨胀占内存）
+_MINDMAP_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _scrollbar_vars_css(is_dark: bool) -> str:
+    thumb = "rgba(255,255,255,0.20)" if is_dark else "rgba(0,0,0,0.22)"
+    return (
+        ":root{--drifox-scrollbar-size:6px;--drifox-scrollbar-thumb-inset:0px;"
+        "--drifox-scrollbar-thumb-border-width:0px;--drifox-scrollbar-radius:3px;"
+        f"--drifox-scrollbar-track:transparent;--drifox-scrollbar-thumb:{thumb};"
+        "--drifox-scrollbar-thumb-border-color:transparent;}"
+    )
+
+
+def _default_theme_colors(is_dark: bool, text_color=None, secondary=None):
+    text = text_color or (QColor(228, 228, 232) if is_dark else QColor(28, 28, 32))
+    sec = secondary or (QColor(160, 160, 168) if is_dark else QColor(110, 110, 118))
+    return text, sec
+
+
+def _media_page(body: str, *, is_dark: bool, text_color=None, secondary=None, extra_css: str = "", script: str = "") -> str:
+    text, _sec = _default_theme_colors(is_dark, text_color, secondary)
+    css = (
+        _scrollbar_vars_css(is_dark)
+        + "html,body{margin:0;padding:0;background:transparent;height:100%;}"
+        + f"body{{color:{text.name()};font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;}}"
+        + extra_css
+    )
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<style>{css}</style></head><body>{body}"
+        + (f"<script>{script}</script>" if script else "")
+        + "</body></html>"
+    )
+
+
+def _gif_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> str:
+    """GIF 动图 → HTML（WebView 渲染，保留多帧动画，居中自适应）"""
+    _, sec = _default_theme_colors(is_dark, text_color, secondary)
+    err_css = "body{display:flex;align-items:center;justify-content:center;}"
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        return _media_page(
+            f'<div class="gif-error">无法读取图片：{_html_escape(str(e))}</div>',
+            is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=err_css,
+        )
+    if size > IMAGE_MAX_BYTES:
+        msg = f"图片过大（{size / 1024 / 1024:.1f} MB），请用默认程序打开"
+        return _media_page(
+            f'<div class="gif-error">{_html_escape(msg)}</div>',
+            is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=err_css,
+        )
+    # 相对路径经 setHtml 注入的 <base href> 解析到文件所在目录
+    src = _html_escape(quote(os.path.basename(path)), quote=True)
+    body = (
+        '<div class="gif-stage">'
+        f'<img src="{src}" alt="">'
+        '<div class="gif-error" hidden>无法显示该 GIF，请用默认程序打开</div>'
+        "</div>"
+    )
+    css = (
+        "body{display:flex;align-items:center;justify-content:center;}"
+        ".gif-stage{display:flex;align-items:center;justify-content:center;"
+        "max-width:100%;max-height:100%;padding:12px;box-sizing:border-box;}"
+        "img{display:block;max-width:100%;max-height:calc(100vh - 24px);object-fit:contain;}"
+        "img[hidden]{display:none;}"
+        f".gif-error{{color:{sec.name()};font-size:13px;}}"
+        ".gif-error[hidden]{display:none;}"
+    )
+    script = (
+        "(function(){var i=document.querySelector('img'),e=document.querySelector('.gif-error');"
+        "if(!i||!e)return;i.addEventListener('error',function(){i.hidden=true;e.hidden=false;});})();"
+    )
+    return _media_page(
+        body, is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=css, script=script
+    )
+
+
+def _video_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> str:
+    text, sec = _default_theme_colors(is_dark, text_color, secondary)
+    url = _html_escape(QUrl.fromLocalFile(path).toString(), quote=True)
+    border = f"rgba({sec.red()},{sec.green()},{sec.blue()},70)"
+    card_bg = "rgba(255,255,255,0.06)" if is_dark else "rgba(0,0,0,0.04)"
+    body = (
+        '<div class="stage"><div class="player">'
+        f'<video controls preload="metadata" src="{url}"></video>'
+        '<div class="media-error" id="media-error" hidden>'
+        "<strong>此视频格式无法由当前运行环境播放</strong><span>请用默认程序打开</span></div>"
+        "</div></div>"
+    )
+    css = (
+        "body{display:flex;align-items:center;justify-content:center;}"
+        ".stage{max-width:100%;max-height:100%;padding:16px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;}"
+        ".player{max-width:100%;max-height:100%;display:flex;align-items:center;justify-content:center;"
+        f"border-radius:12px;border:1px solid {border};background:{card_bg};overflow:hidden;}}"
+        ".player.is-error{background:transparent;border-color:transparent;}"
+        "video{display:block;max-width:100%;max-height:calc(100vh - 32px);border-radius:12px;outline:none;background:transparent;}"
+        "video[hidden]{display:none;}"
+        ".media-error{display:flex;flex-direction:column;align-items:center;gap:6px;padding:26px 30px;"
+        f"border-radius:12px;border:1px solid {border};background:{card_bg};color:{sec.name()};font-size:13px;text-align:center;}}"
+        ".media-error[hidden]{display:none;}"
+        f".media-error strong{{color:{text.name()};font-size:14px;font-weight:600;}}"
+    )
+    script = (
+        "(function(){var v=document.querySelector('video'),e=document.getElementById('media-error'),p=document.querySelector('.player');"
+        "if(!v||!e)return;var failed=false;"
+        "function fail(){if(failed)return;failed=true;v.hidden=true;e.hidden=false;if(p)p.classList.add('is-error');}"
+        "function ok(){failed=false;v.hidden=false;e.hidden=true;if(p)p.classList.remove('is-error');}"
+        "v.addEventListener('error',fail);v.addEventListener('loadedmetadata',ok);v.addEventListener('canplay',ok);"
+        "setTimeout(function(){if(!failed&&v.readyState===0)fail();},2000);})();"
+    )
+    return _media_page(body, is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=css, script=script)
+
+
+def _audio_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> str:
+    text, sec = _default_theme_colors(is_dark, text_color, secondary)
+    url = _html_escape(QUrl.fromLocalFile(path).toString(), quote=True)
+    border = f"rgba({sec.red()},{sec.green()},{sec.blue()},70)"
+    card_bg = "rgba(255,255,255,0.06)" if is_dark else "rgba(0,0,0,0.04)"
+    body = (
+        '<div class="stage"><div class="audio-card">'
+        f'<audio controls preload="metadata" src="{url}"></audio>'
+        '<div class="media-error" id="media-error" hidden>'
+        "<strong>此音频格式无法由当前运行环境播放</strong><span>请用默认程序打开</span></div>"
+        "</div></div>"
+    )
+    css = (
+        "body{display:flex;align-items:center;justify-content:center;}"
+        ".stage{padding:16px;box-sizing:border-box;max-width:100%;display:flex;align-items:center;justify-content:center;}"
+        ".audio-card{display:flex;flex-direction:column;align-items:center;gap:10px;padding:18px 20px;"
+        f"border-radius:12px;border:1px solid {border};background:{card_bg};box-sizing:border-box;width:min(560px,calc(100vw - 32px));}}"
+        ".audio-card.is-error{background:transparent;border-color:transparent;padding:0;}"
+        "audio{width:100%;outline:none;}"
+        "audio[hidden]{display:none;}"
+        ".media-error{display:flex;flex-direction:column;align-items:center;gap:6px;padding:26px 30px;"
+        f"border-radius:12px;border:1px solid {border};background:{card_bg};color:{sec.name()};font-size:13px;text-align:center;}}"
+        ".media-error[hidden]{display:none;}"
+        f".media-error strong{{color:{text.name()};font-size:14px;font-weight:600;}}"
+    )
+    script = (
+        "(function(){var a=document.querySelector('audio'),e=document.getElementById('media-error'),c=document.querySelector('.audio-card');"
+        "if(!a||!e)return;var failed=false;"
+        "function fail(){if(failed)return;failed=true;a.hidden=true;e.hidden=false;if(c)c.classList.add('is-error');}"
+        "function ok(){failed=false;a.hidden=false;e.hidden=true;if(c)c.classList.remove('is-error');}"
+        "a.addEventListener('error',fail);a.addEventListener('loadedmetadata',ok);a.addEventListener('canplay',ok);"
+        "setTimeout(function(){if(!failed&&a.readyState===0)fail();},2000);})();"
+    )
+    return _media_page(body, is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=css, script=script)
+
+
+# 3D 模型 WebGL 渲染器（无第三方依赖）：拖动旋转 / 滚轮缩放
+_MODEL_JS = r"""
+(function () {
+  var canvas = document.querySelector('canvas');
+  var dataEl = document.getElementById('model-data');
+  var hint = document.querySelector('.model-hint');
+  if (!canvas || !dataEl) return;
+  function decode(b64, Type) {
+    var bin = atob(b64 || '');
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Type(bytes.buffer);
+  }
+  var positions = decode(dataEl.dataset.positions, Float32Array);
+  var normals = decode(dataEl.dataset.normals, Float32Array);
+  var indices = decode(dataEl.dataset.indices, Uint32Array);
+  var gl = canvas.getContext('webgl2', {antialias: true, alpha: true});
+  var isWebGL2 = !!gl;
+  if (!gl) gl = canvas.getContext('webgl', {antialias: true, alpha: true}) || canvas.getContext('experimental-webgl', {antialias: true, alpha: true});
+  if (!gl) { if (hint) hint.textContent = '当前环境不支持 WebGL，无法渲染 3D 模型'; return; }
+  var uintOK = isWebGL2 || !!gl.getExtension('OES_element_index_uint');
+  if (!uintOK && positions.length / 3 > 65535) { if (hint) hint.textContent = '模型顶点过多，当前环境无法渲染'; return; }
+  var min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (var i = 0; i < positions.length; i += 3) {
+    for (var k = 0; k < 3; k++) {
+      var v = positions[i + k];
+      if (v < min[k]) min[k] = v;
+      if (v > max[k]) max[k] = v;
+    }
+  }
+  var center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+  var radius = 0.5 * Math.sqrt(Math.pow(max[0] - min[0], 2) + Math.pow(max[1] - min[1], 2) + Math.pow(max[2] - min[2], 2)) || 1;
+  function compile(type, src) {
+    var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+  }
+  var vs = compile(gl.VERTEX_SHADER, 'attribute vec3 aPos; attribute vec3 aNormal; uniform mat4 uMVP; uniform mat4 uModel; varying vec3 vNormal; void main(){ vNormal = mat3(uModel) * aNormal; gl_Position = uMVP * vec4(aPos, 1.0); }');
+  var fs = compile(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec3 vNormal; uniform vec3 uColor; void main(){ vec3 n = normalize(vNormal); float d = abs(dot(n, normalize(vec3(0.35, 0.6, 0.72)))); float l = 0.32 + 0.68 * d; gl_FragColor = vec4(uColor * l, 1.0); }');
+  if (!vs || !fs) { if (hint) hint.textContent = '着色器编译失败'; return; }
+  var prog = gl.createProgram(); gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { if (hint) hint.textContent = '着色器链接失败'; return; }
+  gl.useProgram(prog);
+  function buffer(data, target) {
+    var b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b;
+  }
+  var posBuf = buffer(positions, gl.ARRAY_BUFFER);
+  var nrmBuf = buffer(normals, gl.ARRAY_BUFFER);
+  var idxBuf = buffer(indices, gl.ELEMENT_ARRAY_BUFFER);
+  var aPos = gl.getAttribLocation(prog, 'aPos');
+  var aNormal = gl.getAttribLocation(prog, 'aNormal');
+  gl.enableVertexAttribArray(aPos); gl.enableVertexAttribArray(aNormal);
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, nrmBuf); gl.vertexAttribPointer(aNormal, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  gl.uniform3f(gl.getUniformLocation(prog, 'uColor'), @ACCENT_R@, @ACCENT_G@, @ACCENT_B@);
+  var uMVP = gl.getUniformLocation(prog, 'uMVP');
+  var uModel = gl.getUniformLocation(prog, 'uModel');
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.CULL_FACE);
+  gl.clearColor(0, 0, 0, 0);
+  function mul(a, b) {
+    var o = new Array(16);
+    for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) {
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    }
+    return o;
+  }
+  function perspective(fovy, aspect, near, far) {
+    var f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+  }
+  function lookAt(eye, target, up) {
+    var zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    var zl = Math.sqrt(zx * zx + zy * zy + zz * zz) || 1; zx /= zl; zy /= zl; zz /= zl;
+    var xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+    var xl = Math.sqrt(xx * xx + xy * xy + xz * xz) || 1; xx /= xl; xy /= xl; xz /= xl;
+    var yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return [xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]), -(yx * eye[0] + yy * eye[1] + yz * eye[2]), -(zx * eye[0] + zy * eye[1] + zz * eye[2]), 1];
+  }
+  var theta = 0.7, phi = 0.35, dist = 2.8;
+  var scale = 1 / radius;
+  var model = [scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, -center[0] * scale, -center[1] * scale, -center[2] * scale, 1];
+  function render() {
+    var dpr = window.devicePixelRatio || 1;
+    var w = canvas.clientWidth || 1, h = canvas.clientHeight || 1;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    }
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    var proj = perspective(0.9, w / h, 0.01, 100);
+    var eye = [dist * Math.cos(phi) * Math.sin(theta), dist * Math.sin(phi), dist * Math.cos(phi) * Math.cos(theta)];
+    var mvp = mul(mul(proj, lookAt(eye, [0, 0, 0], [0, 1, 0])), model);
+    gl.uniformMatrix4fv(uMVP, false, new Float32Array(mvp));
+    gl.uniformMatrix4fv(uModel, false, new Float32Array(model));
+    gl.drawElements(gl.TRIANGLES, indices.length, uintOK ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, 0);
+  }
+  var dragging = false, lastX = 0, lastY = 0;
+  canvas.addEventListener('mousedown', function (e) { dragging = true; lastX = e.clientX; lastY = e.clientY; e.preventDefault(); });
+  window.addEventListener('mousemove', function (e) {
+    if (!dragging) return;
+    theta -= (e.clientX - lastX) * 0.01;
+    phi = Math.max(-1.45, Math.min(1.45, phi + (e.clientY - lastY) * 0.01));
+    lastX = e.clientX; lastY = e.clientY;
+    render();
+  });
+  window.addEventListener('mouseup', function () { dragging = false; });
+  canvas.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    dist = Math.max(0.4, Math.min(20, dist * Math.exp(e.deltaY * 0.0012)));
+    render();
+  }, {passive: false});
+  var touch = null;
+  canvas.addEventListener('touchstart', function (e) {
+    touch = e.touches.length === 1 ? {x: e.touches[0].clientX, y: e.touches[0].clientY} : null;
+  }, {passive: true});
+  canvas.addEventListener('touchmove', function (e) {
+    if (!touch || e.touches.length !== 1) return;
+    e.preventDefault();
+    theta -= (e.touches[0].clientX - touch.x) * 0.01;
+    phi = Math.max(-1.45, Math.min(1.45, phi + (e.touches[0].clientY - touch.y) * 0.01));
+    touch = {x: e.touches[0].clientX, y: e.touches[0].clientY};
+    render();
+  }, {passive: false});
+  window.addEventListener('resize', render);
+  render();
+})();
+"""
+
+
+def _obj_mesh(text: str):
+    verts = []
+    faces = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if parts[0] == "v" and len(parts) >= 4:
+            try:
+                verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            except ValueError:
+                continue
+        elif parts[0] == "f" and len(parts) >= 4:
+            idx = []
+            for tok in parts[1:]:
+                head = tok.split("/")[0]
+                try:
+                    i = int(head)
+                except ValueError:
+                    continue
+                i = i - 1 if i > 0 else len(verts) + i
+                if 0 <= i < len(verts):
+                    idx.append(i)
+            for k in range(1, len(idx) - 1):
+                faces.append((idx[0], idx[k], idx[k + 1]))
+                if len(faces) >= _MODEL_MAX_TRIS:
+                    break
+        if len(faces) >= _MODEL_MAX_TRIS:
+            break
+    return verts, faces, None
+
+
+def _stl_mesh(data: bytes):
+    if len(data) >= 84:
+        n = struct.unpack_from("<I", data, 80)[0]
+        if n > 0 and 84 + n * 50 == len(data):
+            verts = []
+            faces = []
+            normals = []
+            off = 84
+            for _ in range(min(n, _MODEL_MAX_TRIS)):
+                nx, ny, nz, ax, ay, az, bx, by, bz, cx, cy, cz = struct.unpack_from("<12f", data, off)
+                off += 50
+                base = len(verts)
+                verts.extend(((ax, ay, az), (bx, by, bz), (cx, cy, cz)))
+                faces.append((base, base + 1, base + 2))
+                normals.extend(((nx, ny, nz), (nx, ny, nz), (nx, ny, nz)))
+            return verts, faces, normals
+    text = data.decode("utf-8", "ignore")
+    verts = []
+    faces = []
+    normals = []
+    cur = []
+    cur_n = (0.0, 0.0, 1.0)
+    for raw in text.splitlines():
+        parts = raw.strip().split()
+        if not parts:
+            continue
+        if parts[0] == "facet" and len(parts) >= 5 and parts[1] == "normal":
+            try:
+                cur_n = (float(parts[2]), float(parts[3]), float(parts[4]))
+            except ValueError:
+                cur_n = (0.0, 0.0, 1.0)
+        elif parts[0] == "vertex" and len(parts) >= 4:
+            try:
+                cur.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            except ValueError:
+                cur = []
+            if len(cur) == 3:
+                base = len(verts)
+                verts.extend(cur)
+                faces.append((base, base + 1, base + 2))
+                normals.extend((cur_n, cur_n, cur_n))
+                cur = []
+                if len(faces) >= _MODEL_MAX_TRIS:
+                    break
+    return verts, faces, normals
+
+
+def _mat_mul(a, b):
+    return [sum(a[r * 4 + k] * b[k * 4 + c] for k in range(4)) for r in range(4) for c in range(4)]
+
+
+def _node_matrix(node: dict):
+    if "matrix" in node:
+        m = node["matrix"]
+        return [m[c * 4 + r] for r in range(4) for c in range(4)]
+    tx, ty, tz = node.get("translation", [0.0, 0.0, 0.0])
+    qx, qy, qz, qw = node.get("rotation", [0.0, 0.0, 0.0, 1.0])
+    sx, sy, sz = node.get("scale", [1.0, 1.0, 1.0])
+    xx, yy, zz = qx * qx, qy * qy, qz * qz
+    xy, xz, yz = qx * qy, qx * qz, qy * qz
+    wx, wy, wz = qw * qx, qw * qy, qw * qz
+    return [
+        (1 - 2 * (yy + zz)) * sx, (2 * (xy + wz)) * sx, (2 * (xz - wy)) * sx, 0.0,
+        (2 * (xy - wz)) * sy, (1 - 2 * (xx + zz)) * sy, (2 * (yz + wx)) * sy, 0.0,
+        (2 * (xz + wy)) * sz, (2 * (yz - wx)) * sz, (1 - 2 * (xx + yy)) * sz, 0.0,
+        tx, ty, tz, 1.0,
+    ]
+
+
+def _apply_matrix(m, p):
+    x, y, z = p
+    return (
+        m[0] * x + m[1] * y + m[2] * z + m[3],
+        m[4] * x + m[5] * y + m[6] * z + m[7],
+        m[8] * x + m[9] * y + m[10] * z + m[11],
+    )
+
+
+def _apply_dir(m, n):
+    x, y, z = n
+    return (m[0] * x + m[1] * y + m[2] * z, m[4] * x + m[5] * y + m[6] * z, m[8] * x + m[9] * y + m[10] * z)
+
+
+def _accessor_data(doc: dict, buffers: list, idx: int):
+    acc = doc["accessors"][idx]
+    bv = doc["bufferViews"][acc["bufferView"]]
+    buf = buffers[bv.get("buffer", 0)]
+    ncomp = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}.get(acc["type"], 1)
+    fmt = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}[acc["componentType"]]
+    size = struct.calcsize(fmt)
+    stride = bv.get("byteStride") or size * ncomp
+    start = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+    out = []
+    for i in range(acc["count"]):
+        vals = struct.unpack_from("<" + fmt * ncomp, buf, start + i * stride)
+        out.append(vals if ncomp > 1 else vals[0])
+    return out
+
+
+def _gltf_mesh(doc: dict, base_dir: str, bin_chunk: Optional[bytes] = None):
+    buffers = []
+    for b in doc.get("buffers", []):
+        uri = b.get("uri")
+        if uri is None and bin_chunk is not None:
+            buffers.append(bin_chunk)
+        elif uri and uri.startswith("data:"):
+            buffers.append(base64.b64decode(uri.split(",", 1)[1]))
+        elif uri:
+            from urllib.parse import unquote
+
+            with open(os.path.join(base_dir, unquote(uri)), "rb") as f:
+                buffers.append(f.read())
+        else:
+            buffers.append(b"")
+    verts = []
+    faces = []
+    normals = []
+
+    def add_primitive(prim, m):
+        attrs = prim.get("attributes", {})
+        if "POSITION" not in attrs or prim.get("mode", 4) != 4:
+            return
+        pos = _accessor_data(doc, buffers, attrs["POSITION"])
+        nor = _accessor_data(doc, buffers, attrs["NORMAL"]) if "NORMAL" in attrs else None
+        idx = _accessor_data(doc, buffers, prim["indices"]) if "indices" in prim else list(range(len(pos)))
+        base = len(verts)
+        for i, p in enumerate(pos):
+            verts.append(_apply_matrix(m, p))
+            if nor is not None:
+                n = _apply_dir(m, nor[i])
+                ln = math.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2) or 1.0
+                normals.append((n[0] / ln, n[1] / ln, n[2] / ln))
+        for k in range(0, len(idx) - 2, 3):
+            faces.append((base + idx[k], base + idx[k + 1], base + idx[k + 2]))
+            if len(faces) >= _MODEL_MAX_TRIS:
+                break
+
+    def walk(node_idx, parent_m):
+        node = doc["nodes"][node_idx]
+        m = _mat_mul(parent_m, _node_matrix(node))
+        if "mesh" in node:
+            for prim in doc["meshes"][node["mesh"]].get("primitives", []):
+                add_primitive(prim, m)
+        for c in node.get("children", []):
+            walk(c, m)
+
+    ident = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    scenes = doc.get("scenes") or []
+    if scenes:
+        for n in scenes[doc.get("scene", 0)].get("nodes", []):
+            walk(n, ident)
+    else:
+        for i in range(len(doc.get("nodes", []))):
+            walk(i, ident)
+    return verts, faces, (normals if normals else None)
+
+
+def _glb_mesh(data: bytes):
+    if len(data) < 12 or data[:4] != b"glTF":
+        return None
+    off = 12
+    doc = None
+    bin_chunk = None
+    while off + 8 <= len(data):
+        clen, ctype = struct.unpack_from("<II", data, off)
+        chunk = data[off + 8 : off + 8 + clen]
+        if ctype == 0x4E4F534A:
+            doc = json.loads(chunk.decode("utf-8"))
+        elif ctype == 0x004E4942:
+            bin_chunk = chunk
+        off += 8 + clen
+    if doc is None:
+        return None
+    return _gltf_mesh(doc, "", bin_chunk)
+
+
+def _compute_normals(verts, faces):
+    normals = [[0.0, 0.0, 0.0] for _ in verts]
+    for a, b, c in faces:
+        ax, ay, az = verts[a]
+        bx, by, bz = verts[b]
+        cx, cy, cz = verts[c]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        for i in (a, b, c):
+            normals[i][0] += nx
+            normals[i][1] += ny
+            normals[i][2] += nz
+    out = []
+    for nx, ny, nz in normals:
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+        out.append((nx / ln, ny / ln, nz / ln))
+    return out
+
+
+def _b64_floats(values) -> str:
+    import array
+
+    return base64.b64encode(array.array("f", values).tobytes()).decode("ascii")
+
+
+def _b64_uints(values) -> str:
+    import array
+
+    return base64.b64encode(array.array("I", values).tobytes()).decode("ascii")
+
+
+def _model_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if os.path.getsize(path) > _MODEL_MAX_BYTES:
+            raise ValueError(f"模型文件过大（>{_MODEL_MAX_BYTES // (1024 * 1024)}MB），请用默认程序打开")
+        with open(path, "rb") as f:
+            data = f.read()
+        if ext == ".obj":
+            verts, faces, normals = _obj_mesh(_decode_bytes(data))
+        elif ext == ".stl":
+            verts, faces, normals = _stl_mesh(data)
+        elif ext == ".glb":
+            res = _glb_mesh(data)
+            if not res:
+                raise ValueError("GLB 解析失败")
+            verts, faces, normals = res
+        else:
+            res = _gltf_mesh(json.loads(_decode_bytes(data)), os.path.dirname(path))
+            verts, faces, normals = res
+        if not verts or not faces:
+            raise ValueError("模型为空或格式不受支持")
+        if normals is None or len(normals) != len(verts):
+            normals = _compute_normals(verts, faces)
+        positions = []
+        for x, y, z in verts:
+            positions.extend((x, y, z))
+        nrm = []
+        for nx, ny, nz in normals:
+            nrm.extend((nx, ny, nz))
+        indices = []
+        for a, b, c in faces[:_MODEL_MAX_TRIS]:
+            indices.extend((a, b, c))
+    except Exception as e:  # noqa: BLE001 — 模型解析失败统一提示
+        return _media_page(
+            f'<div class="model-error">无法渲染 3D 模型：{_html_escape(str(e))}</div>',
+            is_dark=is_dark,
+            text_color=text_color,
+            secondary=secondary,
+            extra_css="body{display:flex;align-items:center;justify-content:center;}.model-error{opacity:.75;}",
+        )
+    accent = QColor(122, 162, 247) if is_dark else QColor(40, 100, 200)
+    js = (
+        _MODEL_JS.replace("@ACCENT_R@", f"{accent.red() / 255:.4f}")
+        .replace("@ACCENT_G@", f"{accent.green() / 255:.4f}")
+        .replace("@ACCENT_B@", f"{accent.blue() / 255:.4f}")
+    )
+    body = (
+        "<canvas></canvas>"
+        '<div class="model-hint">拖动旋转 · 滚轮缩放</div>'
+        f'<script id="model-data" data-model="{ext.lstrip(".")}" '
+        f'data-positions="{_b64_floats(positions)}" data-normals="{_b64_floats(nrm)}" '
+        f'data-indices="{_b64_uints(indices)}"></script>'
+    )
+    css = (
+        "html,body{overflow:hidden;}"
+        "canvas{width:100vw;height:100vh;display:block;touch-action:none;cursor:grab;}"
+        ".model-hint{position:fixed;left:0;right:0;bottom:10px;text-align:center;font-size:12px;"
+        "opacity:.55;pointer-events:none;}"
+    )
+    return _media_page(body, is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=css, script=js)
+
+
+# ── 思维导图（.mm / .opml / .xmind，无第三方依赖）──
+
+def _mindmap_from_mm(text: str):
+    root = _ET.fromstring(text)
+    node = root.find("node")
+    if node is None:
+        return None
+
+    def walk(el):
+        return {
+            "text": el.get("TEXT") or el.get("text") or "",
+            "children": [walk(c) for c in el.findall("node")],
+        }
+
+    return walk(node)
+
+
+def _mindmap_from_opml(text: str):
+    root = _ET.fromstring(text)
+    body = root.find("body")
+    if body is None:
+        return None
+    outline = body.find("outline")
+    if outline is None:
+        return None
+
+    def walk(el):
+        return {
+            "text": el.get("text") or "",
+            "children": [walk(c) for c in el.findall("outline")],
+        }
+
+    return walk(outline)
+
+
+def _mindmap_from_xmind(path: str):
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        if "content.json" in names:
+            if zf.getinfo("content.json").file_size > _MINDMAP_MAX_BYTES:
+                raise ValueError("思维导图内容过大，请用默认程序打开")
+            sheets = json.loads(zf.read("content.json").decode("utf-8"))
+            if not sheets:
+                return None
+            root_topic = sheets[0].get("rootTopic") or {}
+
+            def walk(topic):
+                children = topic.get("children") or {}
+                kids = list(children.get("attached") or []) + list(children.get("detached") or [])
+                return {"text": topic.get("title") or "", "children": [walk(c) for c in kids]}
+
+            return walk(root_topic)
+        if "content.xml" in names:
+            root = _ET.fromstring(zf.read("content.xml"))
+            topic = root.find(".//sheet/topic")
+            if topic is None:
+                return None
+
+            def walk(el):
+                title = el.findtext("title") or ""
+                kids = el.findall("children/topics/topic")
+                return {"text": title, "children": [walk(c) for c in kids]}
+
+            return walk(topic)
+    return None
+
+
+def _mindmap_tree_html(node: dict, depth: int = 0, counter: Optional[list] = None) -> str:
+    if counter is None:
+        counter = [0]
+    counter[0] += 1
+    if counter[0] > 3000:
+        return ""
+    cls = "mm-node mm-root" if depth == 0 else "mm-node"
+    text = _html_escape(str(node.get("text") or ""))
+    children = node.get("children") or []
+    inner = "".join(_mindmap_tree_html(c, depth + 1, counter) for c in children)
+    sub = f"<ul>{inner}</ul>" if inner else ""
+    return f'<li><span class="{cls}">{text}</span>{sub}</li>'
+
+
+def _mindmap_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext != ".xmind" and os.path.getsize(path) > _MINDMAP_MAX_BYTES:
+            raise ValueError(f"思维导图文件过大（>{_MINDMAP_MAX_BYTES // (1024 * 1024)}MB），请用默认程序打开")
+        if ext == ".xmind":
+            tree = _mindmap_from_xmind(path)
+        else:
+            with open(path, "rb") as f:
+                text = _decode_bytes(f.read())
+            tree = _mindmap_from_opml(text) if ext == ".opml" else _mindmap_from_mm(text)
+        if not tree:
+            raise ValueError("思维导图内容为空或格式不受支持")
+        body = f'<div class="mindmap"><ul class="mm-tree">{_mindmap_tree_html(tree)}</ul></div>'
+    except Exception as e:  # noqa: BLE001
+        return _media_page(
+            f'<div class="model-error">无法渲染思维导图：{_html_escape(str(e))}</div>',
+            is_dark=is_dark,
+            text_color=text_color,
+            secondary=secondary,
+            extra_css="body{display:flex;align-items:center;justify-content:center;}.model-error{opacity:.75;}",
+        )
+    _text, sec = _default_theme_colors(is_dark, text_color, secondary)
+    line = "rgba(255,255,255,0.20)" if is_dark else "rgba(0,0,0,0.18)"
+    node_bg = "rgba(255,255,255,0.06)" if is_dark else "rgba(0,0,0,0.04)"
+    css = (
+        ".mindmap{padding:20px 28px;display:flex;align-items:center;min-height:100vh;box-sizing:border-box;}"
+        ".mm-tree,.mm-tree ul{list-style:none;margin:0;padding:0;}"
+        ".mm-tree{display:flex;flex-direction:column;justify-content:center;}"
+        ".mm-tree li{position:relative;display:flex;align-items:center;padding:4px 0 4px 28px;}"
+        ".mm-tree > li{padding-left:0;}"
+        ".mm-tree li::before{content:'';position:absolute;left:0;top:50%;width:28px;border-top:1px solid " + line + ";}"
+        ".mm-tree > li::before{display:none;}"
+        ".mm-tree li::after{content:'';position:absolute;left:0;top:0;bottom:0;border-left:1px solid " + line + ";}"
+        ".mm-tree > li::after{display:none;}"
+        ".mm-tree li:first-child::after{top:50%;}"
+        ".mm-tree li:last-child::after{bottom:50%;}"
+        ".mm-tree li:only-child::after{display:none;}"
+        ".mm-tree li > ul{margin-left:28px;display:flex;flex-direction:column;justify-content:center;position:relative;}"
+        ".mm-tree li > ul::before{content:'';position:absolute;left:-28px;top:50%;width:28px;border-top:1px solid " + line + ";}"
+        ".mm-node{display:inline-block;padding:4px 10px;border-radius:8px;border:1px solid " + line + ";background:" + node_bg + ";white-space:nowrap;}"
+        ".mm-root{border-color:transparent;font-weight:600;}"
+    )
+    return _media_page(body, is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=css)
+
+
+def build_media_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> Tuple[str, str]:
+    """媒体类文件 → (完整 HTML 文档, kind)；不支持的返回 ("", "")"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _GIF_EXTS:
+        return _gif_document(path, is_dark=is_dark, text_color=text_color, secondary=secondary), "gif"
+    if ext in _VIDEO_EXTS:
+        return _video_document(path, is_dark=is_dark, text_color=text_color, secondary=secondary), "video"
+    if ext in _AUDIO_EXTS:
+        return _audio_document(path, is_dark=is_dark, text_color=text_color, secondary=secondary), "audio"
+    if ext in _MODEL_EXTS:
+        return _model_document(path, is_dark=is_dark, text_color=text_color, secondary=secondary), "model"
+    if ext in _MINDMAP_EXTS:
+        return _mindmap_document(path, is_dark=is_dark, text_color=text_color, secondary=secondary), "mindmap"
+    return "", ""
+
+
+# ── SVG / CSV / JSON 渲染文档（三态渲染态）──
+
+def _svg_document(text: str, *, is_dark: bool = True) -> str:
+    """SVG 文本 → 可预览 HTML（居中自适应 + 统一滚动条变量 + 链接拦截）"""
+    body = (text or "").strip()
+    body = re.sub(r"^\s*<\?xml[^>]*\?>\s*", "", body)
+    body = re.sub(r"^\s*<!DOCTYPE[^>]*>\s*", "", body, flags=re.IGNORECASE)
+    css = (
+        _scrollbar_vars_css(is_dark)
+        + "html,body{margin:0;padding:0;background:transparent;}"
+        "body{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:12px;box-sizing:border-box;}"
+        "svg{max-width:100%;max-height:calc(100vh - 24px);height:auto;}"
+    )
+    scripts = (
+        '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>'
+        f"<script>{_MD_JS}</script>"
+    )
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<style>{css}</style></head><body>{body}{scripts}</body></html>"
+    )
+
+
+def _csv_document(
+    text: str,
+    *,
+    is_dark: bool,
+    text_color: QColor,
+    secondary: QColor,
+    accent: QColor,
+    border: QColor,
+    font_family: str,
+    font_size: int,
+    delimiter: str = ",",
+) -> Optional[str]:
+    """CSV/TSV → HTML 表格（首行表头，限 1000 行 × 60 列）"""
+    try:
+        rows = list(csv.reader(text.splitlines(), delimiter=delimiter))
+    except Exception:
+        return None
+    rows = [r for r in rows if r]
+    if not rows:
+        return None
+    truncated = len(rows) > 1000
+    if truncated:
+        rows = rows[:1000]
+    max_cols = max(len(r) for r in rows)
+    if max_cols > 60:
+        rows = [r[:60] for r in rows]
+        max_cols = 60
+    border_rgba = f"rgba({border.red()},{border.green()},{border.blue()},90)"
+    family = (font_family or "Microsoft YaHei").replace("'", "")
+    head = "".join(f"<th>{_html_escape(c)}</th>" for c in rows[0])
+    body_rows = []
+    for row in rows[1:]:
+        cells = list(row) + [""] * (max_cols - len(row))
+        body_rows.append("<tr>" + "".join(f"<td>{_html_escape(c)}</td>" for c in cells) + "</tr>")
+    note = '<div class="csv-note">仅显示前 1000 行</div>' if truncated else ""
+    body = f'<div class="csv-wrap"><table><thead><tr>{head}</tr></thead><tbody>{"".join(body_rows)}</tbody></table>{note}</div>'
+    th_bg = "rgba(255,255,255,0.08)" if is_dark else "rgba(0,0,0,0.045)"
+    stripe = "rgba(255,255,255,0.03)" if is_dark else "rgba(0,0,0,0.02)"
+    css = (
+        _scrollbar_vars_css(is_dark)
+        + "html,body{margin:0;padding:0;background:transparent;}"
+        + f"body{{color:{text_color.name()};font-family:'{family}',-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;font-size:{int(font_size)}px;}}"
+        + ".csv-wrap{padding:12px 14px 24px;}"
+        + "table{border-collapse:collapse;width:100%;}"
+        + f"th,td{{border:1px solid {border_rgba};padding:6px 10px;text-align:left;vertical-align:top;overflow-wrap:anywhere;white-space:pre-wrap;}}"
+        + f"th{{background:{th_bg};font-weight:600;position:sticky;top:0;}}"
+        + f"tr:nth-child(even) td{{background:{stripe};}}"
+        + f".csv-note{{margin-top:8px;color:{secondary.name()};font-size:12px;}}"
+    )
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<style>{css}</style></head><body>{body}</body></html>"
+    )
+
+
+def _json_document(
+    text: str,
+    *,
+    is_dark: bool,
+    text_color: QColor,
+    secondary: QColor,
+    accent: QColor,
+    border: QColor,
+    font_family: str,
+    font_size: int,
+) -> Optional[str]:
+    """JSON → 可折叠 HTML 树（details/summary，无 JS；限 5000 节点）"""
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    colors = {
+        "str": "#98c379" if is_dark else "#2e7d32",
+        "num": "#d19a66" if is_dark else "#b35c00",
+        "bool": "#c678dd" if is_dark else "#8e24aa",
+    }
+    counter = [0]
+    max_nodes = 5000
+
+    def render(value) -> str:
+        counter[0] += 1
+        if counter[0] > max_nodes:
+            return '<span class="j-null">…</span>'
+        if isinstance(value, dict):
+            if not value:
+                return '<span class="j-punct">{}</span>'
+            items = []
+            for k, v in value.items():
+                if counter[0] > max_nodes:
+                    items.append('<div class="j-row"><span class="j-null">…</span></div>')
+                    break
+                items.append(
+                    f'<div class="j-row"><span class="j-key">{_html_escape(str(k))}</span>'
+                    f'<span class="j-punct">: </span>{render(v)}</div>'
+                )
+            return (
+                '<details open><summary><span class="j-punct">{</span></summary>'
+                f'<div class="j-children">{"".join(items)}</div></details>'
+            )
+        if isinstance(value, list):
+            if not value:
+                return '<span class="j-punct">[]</span>'
+            items = []
+            for v in value:
+                if counter[0] > max_nodes:
+                    items.append('<div class="j-row"><span class="j-null">…</span></div>')
+                    break
+                items.append(f'<div class="j-row">{render(v)}</div>')
+            return (
+                '<details open><summary><span class="j-punct">[</span></summary>'
+                f'<div class="j-children">{"".join(items)}</div></details>'
+            )
+        if isinstance(value, bool):
+            return f'<span class="j-bool">{"true" if value else "false"}</span>'
+        if value is None:
+            return '<span class="j-null">null</span>'
+        if isinstance(value, (int, float)):
+            return f'<span class="j-num">{_html_escape(str(value))}</span>'
+        return f'<span class="j-str">&quot;{_html_escape(str(value))}&quot;</span>'
+
+    body = f'<div class="json-tree">{render(data)}</div>'
+    border_rgba = f"rgba({border.red()},{border.green()},{border.blue()},70)"
+    css = (
+        _scrollbar_vars_css(is_dark)
+        + "html,body{margin:0;padding:0;background:transparent;}"
+        + f"body{{color:{text_color.name()};}}"
+        + ".json-tree{padding:12px 16px 24px;font-family:'SF Mono','Cascadia Mono',Menlo,Consolas,monospace;"
+        + f"font-size:{max(11, int(font_size) - 1)}px;line-height:1.55;}}"
+        + ".j-children{margin-left:14px;padding-left:10px;border-left:1px solid " + border_rgba + ";}"
+        + "summary{cursor:pointer;list-style:none;outline:none;}"
+        + "summary::-webkit-details-marker{display:none;}"
+        + ".j-row{white-space:pre-wrap;overflow-wrap:anywhere;}"
+        + f".j-key{{color:{accent.name()};}}"
+        + f".j-punct{{color:{secondary.name()};}}"
+        + f".j-str{{color:{colors['str']};}}"
+        + f".j-num{{color:{colors['num']};}}"
+        + f".j-bool{{color:{colors['bool']};}}"
+        + f".j-null{{color:{secondary.name()};}}"
+    )
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<style>{css}</style></head><body>{body}</body></html>"
+    )
+
+
+class _MdLinkBridge(QObject):
+    """markdown 渲染页的链接桥：JS 拦截 <a> 点击后交给宿主打开"""
+
+    def __init__(self, page, parent=None):
+        super().__init__(parent)
+        self._page = page
+
+    @pyqtSlot(str)
+    def openLink(self, href: str) -> None:
+        self._page._open_md_link(href)
+
+
+class _SceneVideoView(QGraphicsView):
+    """在普通 Qt 视口绘制视频，不创建原生视频子窗口。"""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        scene = QGraphicsScene(self)
+        self.setScene(scene)
+        self.output = QGraphicsVideoItem()
+        scene.addItem(self.output)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setBackgroundBrush(QBrush(Qt.black))
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt 命名)
+        super().resizeEvent(event)
+        size = self.viewport().size()
+        self.setSceneRect(0, 0, size.width(), size.height())
+        self.output.setSize(QSizeF(size))
+
+
+class _MediaPlayerView(QWidget):
+    """视频/音频播放器（QtMultimedia）：播放/暂停、进度、时间、音量、错误提示
+
+    Servo 宿主未链接 GStreamer，本地文档的 <video>/<audio> 无法加载媒体；
+    改用系统媒体后端（macOS AVFoundation）直接播放本地文件。
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._path = ""
+        self._kind = ""
+        self._stopped = True
+        self._duration = 0
+        self._seeking = False
+        self._player = None
+        self._video_attached = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self._video_host = QWidget(self)
+        vh = QVBoxLayout(self._video_host)
+        vh.setContentsMargins(0, 0, 0, 0)
+        self._video = None
+        self._video_output = None
+        try:
+            if sys.platform == "darwin":
+                # AVFoundation 的 QVideoWidget 播放时会把祖先和兄弟控件转成原生 NSView。
+                if QGraphicsVideoItem is not None:
+                    self._video = _SceneVideoView(self._video_host)
+                    self._video_output = self._video.output
+            elif QVideoWidget is not None:
+                self._video = self._video_output = QVideoWidget(self._video_host)
+        except Exception:
+            self._video = self._video_output = None
+        self._video_click_target = self._video.viewport() if isinstance(self._video, _SceneVideoView) else self._video
+        if self._video is not None:
+            self._video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            self._video_click_target.installEventFilter(self)
+            vh.addWidget(self._video)
+
+        self._audio_card = QFrame(self)
+        self._audio_card.setObjectName("media-audio-card")
+        ac = QVBoxLayout(self._audio_card)
+        ac.setContentsMargins(20, 18, 20, 18)
+        ac.setSpacing(8)
+        self._audio_title = QLabel("", self._audio_card)
+        self._audio_title.setAlignment(Qt.AlignCenter)
+        ac.addWidget(self._audio_title)
+
+        self._error_label = QLabel("", self)
+        self._error_label.setAlignment(Qt.AlignCenter)
+        self._error_label.setWordWrap(True)
+
+        self._controls = QFrame(self)
+        self._controls.setObjectName("media-controls")
+        row = QHBoxLayout(self._controls)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(8)
+        self._play_btn = QToolButton(self._controls)
+        self._play_btn.setAutoRaise(True)
+        self._play_btn.setFixedSize(28, 28)
+        self._play_btn.clicked.connect(self._toggle_play)
+        self._slider = QSlider(Qt.Horizontal, self._controls)
+        self._slider.setRange(0, 0)
+        self._slider.sliderPressed.connect(self._on_slider_pressed)
+        self._slider.sliderMoved.connect(self._on_slider_moved)
+        self._slider.sliderReleased.connect(self._on_slider_released)
+        self._time_label = QLabel("00:00 / 00:00", self._controls)
+        self._time_label.setObjectName("media-time")
+        self._mute_btn = QToolButton(self._controls)
+        self._mute_btn.setAutoRaise(True)
+        self._mute_btn.setFixedSize(26, 26)
+        self._mute_btn.clicked.connect(self._toggle_mute)
+        self._volume = QSlider(Qt.Horizontal, self._controls)
+        self._volume.setRange(0, 100)
+        self._volume.setValue(80)
+        self._volume.setFixedWidth(80)
+        self._volume.valueChanged.connect(self._on_volume)
+        row.addWidget(self._play_btn)
+        row.addWidget(self._slider, 1)
+        row.addWidget(self._time_label)
+        row.addWidget(self._mute_btn)
+        row.addWidget(self._volume)
+
+        layout.addWidget(self._video_host, 1)
+        layout.addWidget(self._audio_card, 1)
+        layout.addWidget(self._error_label, 1)
+        layout.addWidget(self._controls)
+
+        self._video_host.setVisible(False)
+        self._audio_card.setVisible(False)
+        self._error_label.setVisible(False)
+        self._controls.setVisible(False)
+        self._set_icons()
+
+    # ── 公开接口 ──
+
+    def load(self, path: str, kind: str) -> None:
+        self._path = path
+        self._kind = kind
+        self._stopped = False
+        self._error_label.setVisible(False)
+        video_mode = kind == "video"
+        self._video_host.setVisible(video_mode and self._video is not None)
+        self._audio_card.setVisible(not video_mode)
+        self._controls.setVisible(True)
+        self._audio_title.setText(os.path.basename(path) or path)
+        self._slider.setRange(0, 0)
+        self._slider.setValue(0)
+        self._duration = 0
+        self._time_label.setText("00:00 / 00:00")
+        player = self._ensure_player()
+        if player is None or (video_mode and self._video is None):
+            self._show_error("当前环境不支持媒体播放，请用默认程序打开")
+            return
+        try:
+            player.stop()
+            # 同一个页面可从视频切到音频；音频不能继承旧的视频输出。
+            if self._video_attached != video_mode:
+                player.setVideoOutput(self._video_output if video_mode else None)
+                self._video_attached = video_mode
+            player.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
+        except Exception as e:  # noqa: BLE001
+            self._show_error(f"媒体加载失败：{e}")
+            return
+        self._set_icons()
+
+    def stop(self) -> None:
+        """停止并卸下媒体（释放解码器/音频缓冲）；再次显示时重新 setMedia"""
+        if self._player is not None:
+            try:
+                self._player.stop()
+                self._player.setMedia(QMediaContent())
+            except Exception:
+                pass
+        self._stopped = True
+
+    def is_stopped(self) -> bool:
+        return self._stopped
+
+    def apply_theme(self, colors: dict) -> None:
+        colors = colors or {}
+        text = colors.get("text", QColor(220, 220, 220))
+        sec = colors.get("text_secondary", QColor(150, 150, 150))
+        accent = colors.get("accent", QColor(80, 150, 220))
+        border = colors.get("border", QColor(255, 255, 255, 30))
+        is_dark = bool(colors.get("is_dark", True))
+        border_css = f"rgba({border.red()},{border.green()},{border.blue()},90)"
+        card_bg = "rgba(255,255,255,0.06)" if is_dark else "rgba(0,0,0,0.04)"
+        self.setStyleSheet(
+            f"#media-controls {{ background: transparent; border-top: 1px solid {border_css}; }}"
+            f"#media-audio-card {{ background: {card_bg}; border: 1px solid {border_css}; border-radius: 12px; }}"
+            f"QLabel {{ color: {text.name()}; background: transparent; }}"
+            f"#media-time {{ color: {sec.name()}; }}"
+            "QToolButton { background: transparent; border: none; }"
+            "QSlider::groove:horizontal { height: 4px; background: rgba(128,128,128,0.35); border-radius: 2px; }"
+            f"QSlider::sub-page:horizontal {{ background: {accent.name()}; border-radius: 2px; }}"
+            f"QSlider::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; background: {accent.name()}; }}"
+        )
+
+    # ── 播放器内部 ──
+
+    def _ensure_player(self):
+        if self._player is not None:
+            return self._player
+        if not _HAS_MULTIMEDIA:
+            return None
+        try:
+            if isinstance(self._video, _SceneVideoView):
+                player = QMediaPlayer(self, QMediaPlayer.VideoSurface)
+            else:
+                player = QMediaPlayer(self)
+        except Exception:
+            return None
+        player.positionChanged.connect(self._on_position)
+        player.durationChanged.connect(self._on_duration)
+        player.mediaStatusChanged.connect(self._on_status)
+        player.error.connect(self._on_error)
+        player.stateChanged.connect(self._on_state)
+        player.setVolume(self._volume.value())
+        self._player = player
+        return player
+
+    def _error_text(self) -> str:
+        if self._kind == "audio":
+            return "此音频格式无法由当前运行环境播放，请用默认程序打开"
+        return "此视频格式无法由当前运行环境播放，请用默认程序打开"
+
+    def _show_error(self, message: str) -> None:
+        if not message:
+            return
+        self._error_label.setText(message)
+        self._error_label.setVisible(True)
+        self._video_host.setVisible(False)
+        self._audio_card.setVisible(False)
+        self._controls.setVisible(False)
+
+    def _hide_error(self) -> None:
+        if not self._error_label.isVisible():
+            return
+        self._error_label.setVisible(False)
+        video_mode = self._kind == "video"
+        self._video_host.setVisible(video_mode and self._video is not None)
+        self._audio_card.setVisible(not video_mode)
+        self._controls.setVisible(True)
+
+    @staticmethod
+    def _format_time(ms: int) -> str:
+        total = max(0, int(ms)) // 1000
+        return f"{total // 60:02d}:{total % 60:02d}"
+
+    def _update_time(self, pos: int, dur: int) -> None:
+        self._time_label.setText(f"{self._format_time(pos)} / {self._format_time(dur)}")
+
+    def _set_icons(self) -> None:
+        st = self.style()
+        playing = self._player is not None and self._player.state() == QMediaPlayer.PlayingState
+        self._play_btn.setIcon(st.standardIcon(QStyle.SP_MediaPause if playing else QStyle.SP_MediaPlay))
+        muted = self._player is not None and self._player.isMuted()
+        self._mute_btn.setIcon(st.standardIcon(QStyle.SP_MediaVolumeMuted if muted else QStyle.SP_MediaVolume))
+
+    def _toggle_play(self) -> None:
+        player = self._player
+        if player is None:
+            return
+        if player.state() == QMediaPlayer.PlayingState:
+            player.pause()
+        else:
+            player.play()
+
+    def _toggle_mute(self) -> None:
+        player = self._player
+        if player is None:
+            return
+        player.setMuted(not player.isMuted())
+        self._set_icons()
+
+    def _on_volume(self, value: int) -> None:
+        if self._player is not None:
+            self._player.setVolume(int(value))
+
+    def _on_position(self, ms: int) -> None:
+        if not self._seeking:
+            self._slider.setValue(int(ms))
+        self._update_time(ms, self._duration)
+
+    def _on_duration(self, ms: int) -> None:
+        self._duration = int(ms)
+        self._slider.setRange(0, max(0, self._duration))
+        pos = self._player.position() if self._player is not None else 0
+        self._update_time(pos, self._duration)
+
+    def _on_slider_pressed(self) -> None:
+        self._seeking = True
+
+    def _on_slider_moved(self, ms: int) -> None:
+        self._update_time(ms, self._duration)
+
+    def _on_slider_released(self) -> None:
+        self._seeking = False
+        if self._player is not None:
+            self._player.setPosition(self._slider.value())
+
+    def _on_state(self, _state) -> None:
+        self._set_icons()
+
+    def _on_status(self, status) -> None:
+        if status == QMediaPlayer.InvalidMedia:
+            self._show_error(self._error_text())
+        elif status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia, QMediaPlayer.BufferingMedia):
+            self._hide_error()
+        elif status == QMediaPlayer.EndOfMedia:
+            self._slider.setValue(0)
+            self._update_time(0, self._duration)
+            self._set_icons()
+
+    def _on_error(self, err) -> None:
+        try:
+            if int(err) == int(QMediaPlayer.NoError):
+                return
+        except Exception:
+            pass
+        self._show_error(self._error_text())
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
+        if obj is self._video_click_target and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            self._toggle_play()
+            return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):  # noqa: N802 (Qt 命名)
+        if event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+            self._toggle_play()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class FilePreviewPage(QWidget):
@@ -1288,10 +2734,19 @@ class FilePreviewPage(QWidget):
         self._md_source_loaded = False
         self._md_render_key: Tuple = ()
         self._md_token = 0
+        # markdown 渲染态：插件 WebView（Servo）优先，加载失败/不可用时回退 QTextBrowser
+        self._md_web = None
+        self._md_web_ok = False
+        self._md_web_disabled = False
+        self._md_web_released = False  # 隐藏时已释放 WebView，再次显示需重渲染
+        self._md_channel = None
+        self._md_bridge = None
+        self._font_family = "Microsoft YaHei"
         self._font_size = 14
         self._text_color = QColor(220, 220, 220)
         self._secondary_color = QColor(150, 150, 150)
         self._accent_color = QColor(80, 150, 220)
+        self._border_color = QColor(255, 255, 255, 30)
         self._is_dark = True
         self._has_opener_icon = False
         self._zoom_label_enabled = False  # 卡片内页默认不显示百分比（窄栏让给文件名）
@@ -1324,9 +2779,17 @@ class FilePreviewPage(QWidget):
 
     def focus_content(self) -> None:
         """把键盘焦点交给当前内容视图，让 ⌘F/⌘E/⌘S 立即可用（快捷预览不调用，保住树上的方向键导航）"""
-        if self._kind == "markdown" and self._content.currentIndex() == _PAGE_MD:
-            self._md_view.setFocus()
-        elif self._kind in ("text", "markdown"):
+        if self._kind in _RICH_KINDS and self._content.currentIndex() == _PAGE_MD:
+            if self._md_web_ok and self._md_web is not None:
+                self._md_web.setFocus()
+            else:
+                self._md_view.setFocus()
+        elif self._kind in _WEB_MEDIA_KINDS:
+            if self._md_web_ok and self._md_web is not None:
+                self._md_web.setFocus()
+        elif self._kind in _PLAYER_KINDS:
+            self._media_view.setFocus()
+        elif self._kind in _TEXT_KINDS:
             self._code_view.setFocus()
 
     # ── 差异 / 跳行（工具卡编辑类工具投递）──
@@ -1339,7 +2802,7 @@ class FilePreviewPage(QWidget):
             prefer_diff_view: True = 直接进差异视图（带 +/- 底色与新旧行号），
                 False = 留源码视图，只给变更行加底色并跳行
         """
-        if self._kind not in ("text", "markdown") or not diff_text:
+        if self._kind not in _TEXT_KINDS or not diff_text:
             return False
         model = diff_for_path(diff_text, self._path)
         if not model:
@@ -1353,9 +2816,9 @@ class FilePreviewPage(QWidget):
 
     def jump_to_line(self, line: int) -> bool:
         """跳到指定行（1 起）；当前不是文本视图时返回 False"""
-        if self._kind not in ("text", "markdown") or line <= 0:
+        if self._kind not in _TEXT_KINDS or line <= 0:
             return False
-        if self._kind == "markdown" and self._md_mode == "render":
+        if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
         elif self._content.currentIndex() != _PAGE_TEXT:
@@ -1371,12 +2834,12 @@ class FilePreviewPage(QWidget):
         btn = getattr(self, "_diff_btn", None)
         if btn is None:
             return
-        available = self._code_view.has_diff() and self._kind in ("text", "markdown")
+        available = self._code_view.has_diff() and self._kind in _TEXT_KINDS
         btn.setVisible(available)
         if not available:
             return
         on = self._code_view.diff_mode()
-        btn.setIcon(_diff_mark_icon(self._accent_color if on else self._secondary_color))
+        btn.setIcon(icons.DIFF.icon(color=self._accent_color if on else self._secondary_color))
         btn.setToolTip("差异视图：开（点击回源码）" if on else "差异视图：关（点击看差异）")
 
     def load(self, path: str) -> bool:
@@ -1384,6 +2847,7 @@ class FilePreviewPage(QWidget):
         self.release_image()
         self._reset_edit_state()
         self.close_find(focus=False)
+        self._media_view.stop()
         self._text_meta = {}
         self._path = path
         self._kind = detect_kind(path)
@@ -1391,10 +2855,14 @@ class FilePreviewPage(QWidget):
         self._md_text = ""
         self._md_skipped = ""
         self._md_source_loaded = False
+        # 切到不需要 WebView 的文件：释放旧 WebView（关闭共享 Servo 视图，释放页面内存）
+        if self._kind not in _RICH_KINDS and self._kind not in _MEDIA_KINDS:
+            self._release_md_web()
+            self._md_web_released = False
         # 新文件：旧差异一律作废（差异属于上一个文件），由调用方随后投递
         self._code_view.set_diff(None)
         self._sync_diff_button()
-        text_like = self._kind in ("text", "markdown")
+        text_like = self._kind in _TEXT_KINDS
         name = os.path.basename(path) or path
         self._name_label.setText(name)
         self._name_label.setToolTip(path)
@@ -1410,6 +2878,13 @@ class FilePreviewPage(QWidget):
         # 默认程序图标延迟到下一拍：读注册表 + 取 exe 图标不能堵在首帧渲染上
         QTimer.singleShot(0, lambda p=path: self._refresh_opener_icon(p))
 
+        if self._kind in _PLAYER_KINDS:
+            # 视频/音频：QtMultimedia 播放（Servo 无媒体后端）
+            self._release_md_web()
+            self._md_web_released = False
+            self._media_view.load(path, self._kind)
+            self._content.setCurrentIndex(_PAGE_PLAYER)
+            return True
         if self._kind == "image":
             try:
                 pixmap, hint = read_image(path)
@@ -1420,7 +2895,19 @@ class FilePreviewPage(QWidget):
             self._content.setCurrentIndex(0)
             self._set_hint(hint)
             return True
-        if self._kind in ("text", "markdown"):
+        if self._kind in _WEB_MEDIA_KINDS:
+            # 模型 / 导图：下一拍生成 HTML 交给 WebView（解析大模型不阻塞点击）
+            self._content.setCurrentIndex(_PAGE_MD)
+            self._wrap_btn.setVisible(False)
+            current = self._md_view.document()
+            if current is not None and not current.isEmpty():
+                self._replace_md_document(QTextDocument(self._md_view))
+            self._clear_md_web()
+            self._refresh_control_icons()
+            self._md_token += 1
+            QTimer.singleShot(0, lambda t=self._md_token: self._render_media_async(t))
+            return True
+        if self._kind in _TEXT_KINDS:
             try:
                 text, hint, meta = read_text_full(path)
             except Exception as e:  # noqa: BLE001
@@ -1429,7 +2916,7 @@ class FilePreviewPage(QWidget):
             self._base_hint = hint
             self._text_meta = meta
             self._sync_edit_available()
-            if self._kind == "markdown":
+            if self._kind in _RICH_KINDS:
                 # 渲染放下一拍：布局 18k 字符的文档要 ~120ms，先让点击有响应。
                 # 源码态内容懒加载（切到源码才跑语法分析）。
                 self._md_text = text
@@ -1438,6 +2925,8 @@ class FilePreviewPage(QWidget):
                 current = self._md_view.document()
                 if current is not None and not current.isEmpty():
                     self._replace_md_document(QTextDocument(self._md_view))
+                # WebView 也清掉上一份文档，避免下一拍渲染前闪现旧文件内容
+                self._clear_md_web()
                 self._refresh_control_icons()
                 self._md_token += 1
                 QTimer.singleShot(0, lambda t=self._md_token: self._render_md_async(t))
@@ -1502,8 +2991,10 @@ class FilePreviewPage(QWidget):
         path = self._path
         if not path or not self._kind:
             return "", 0, 0, ""
-        if self._kind in ("text", "markdown"):
+        if self._kind in _TEXT_KINDS:
             source_mode = self._content.currentIndex() == _PAGE_TEXT
+            if not source_mode and self._md_web_ok and self._md_web is not None:
+                return path, 0, 0, ""  # WebView 渲染态无法同步取选区
             view = self._code_view if source_mode else self._md_view
             cursor = view.textCursor()
             if not cursor.hasSelection():
@@ -1546,7 +3037,7 @@ class FilePreviewPage(QWidget):
         btn = getattr(self, "_edit_btn", None)
         if btn is None:
             return
-        text_like = self._kind in ("text", "markdown")
+        text_like = self._kind in _TEXT_KINDS
         btn.setVisible(text_like and self._edit_allowed)
         btn.setEnabled(text_like and self._edit_allowed and not self._text_meta.get("truncated"))
         if self._text_meta.get("truncated"):
@@ -1577,14 +3068,14 @@ class FilePreviewPage(QWidget):
             self._edit_btn.setChecked(False)
 
     def _enter_edit(self) -> bool:
-        if self._kind not in ("text", "markdown") or not self._edit_allowed:
+        if self._kind not in _TEXT_KINDS or not self._edit_allowed:
             return False
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
             return False
         if self._content.currentIndex() == 2:
             return False
-        if self._kind == "markdown" and self._md_mode == "render":
+        if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
         if self._code_view.has_diff():
@@ -1690,7 +3181,7 @@ class FilePreviewPage(QWidget):
 
     def save_current(self) -> bool:
         """把编辑内容按原编码/原行尾写回磁盘；成功返回 True"""
-        if not self._edit_mode or not self._path or self._kind not in ("text", "markdown"):
+        if not self._edit_mode or not self._path or self._kind not in _TEXT_KINDS:
             return False
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
@@ -1725,7 +3216,7 @@ class FilePreviewPage(QWidget):
             pass
         self._source_text = text
         self._code_view.document().setModified(False)
-        if self._kind == "markdown":
+        if self._kind in _RICH_KINDS:
             self._md_text = text
             self._md_source_loaded = True
         self._save_btn.setEnabled(False)
@@ -1755,11 +3246,11 @@ class FilePreviewPage(QWidget):
             self.close_find()
 
     def open_find(self) -> None:
-        if self._kind not in ("text", "markdown"):
+        if self._kind not in _TEXT_KINDS:
             return
         if self._content.currentIndex() == 2:
             return  # 错误提示页
-        if self._kind == "markdown" and self._md_mode == "render":
+        if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
         if self._content.currentIndex() != _PAGE_TEXT:
@@ -1901,6 +3392,7 @@ class FilePreviewPage(QWidget):
         """应用卡片主题色（字体 / 边框 / 行号 / 选区 / 提示条）"""
         colors = colors or {}
         family = font_family or colors.get("font_family", "Microsoft YaHei")
+        self._font_family = family
         self._font_size = int(font_size or colors.get("font_size", 14))
         text_color = colors.get("text", QColor(220, 220, 220))
         secondary = colors.get("text_secondary", QColor(150, 150, 150))
@@ -1910,6 +3402,7 @@ class FilePreviewPage(QWidget):
         self._text_color = text_color
         self._secondary_color = secondary
         self._accent_color = accent
+        self._border_color = border
         self._is_dark = bool(is_dark)
 
         selection = QColor(accent)
@@ -1973,8 +3466,11 @@ class FilePreviewPage(QWidget):
         self._md_view.document().setDefaultFont(md_font)
         # 只有主题/字体真的变了才重渲染：打开新预览时 set_colors 也会走这里，
         # 不加这道判据会把上一个文件白渲染一遍（实测 240ms）
-        if self._kind == "markdown" and self._md_text and self._md_render_key != self._theme_key():
-            self._render_markdown(self._path, self._md_text)
+        if self._kind in _RICH_KINDS and self._md_text and self._md_render_key != self._theme_key():
+            self._render_rich(self._kind, self._path, self._md_text)
+        elif self._kind in _WEB_MEDIA_KINDS and self._path and self._md_render_key != self._theme_key():
+            self._render_media(self._path)
+        self._media_view.apply_theme(colors)
         self._refresh_control_icons()
 
     def _refresh_control_icons(self) -> None:
@@ -1982,17 +3478,18 @@ class FilePreviewPage(QWidget):
         accent = self._accent_color
         inactive = self._secondary_color
         try:
-            self._wrap_btn.setIcon(_wrap_icon(accent if self._code_view.wrap_enabled() else inactive))
+            self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=accent if self._code_view.wrap_enabled() else inactive))
         except Exception:
             pass
         try:
-            if self._kind == "markdown":
+            if self._kind in _RICH_KINDS:
                 mode = self._md_mode
                 icon = icons.VIEW if mode == "render" else icons.CODE
                 self._highlight_btn.setIcon(icon.icon(color=inactive if mode == "source_plain" else accent))
+                label = {"html": "HTML", "svg": "SVG", "csv": "CSV", "json": "JSON"}.get(self._kind, "Markdown")
                 self._highlight_btn.setToolTip(
                     {
-                        "render": "Markdown 渲染（点击看源码）",
+                        "render": f"{label} 渲染（点击看源码）",
                         "source_hl": "源码 · 高亮开（点击切纯文本）",
                         "source_plain": "源码 · 纯文本（点击回渲染）",
                     }[mode]
@@ -2064,7 +3561,7 @@ class FilePreviewPage(QWidget):
         # ── 文本视图控件（图片态隐藏）──
         self._wrap_btn = TransparentToolButton(self._header)
         self._wrap_btn.setFixedSize(26, 26)
-        self._wrap_btn.setIcon(_wrap_icon(QColor(150, 150, 150)))
+        self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=QColor(150, 150, 150)))
         self._wrap_btn.setToolTip("自动换行：关（点击切换）")
         self._wrap_btn.clicked.connect(self._on_toggle_wrap)
 
@@ -2076,7 +3573,7 @@ class FilePreviewPage(QWidget):
         # 差异视图开关：仅在当前文件有差异（编辑类工具投递）时出现
         self._diff_btn = TransparentToolButton(self._header)
         self._diff_btn.setFixedSize(26, 26)
-        self._diff_btn.setIcon(_diff_mark_icon(QColor(150, 150, 150)))
+        self._diff_btn.setIcon(icons.DIFF.icon(color=QColor(150, 150, 150)))
         self._diff_btn.setToolTip("差异视图：关（点击看差异）")
         self._diff_btn.clicked.connect(self._on_toggle_diff)
         self._diff_btn.setVisible(False)
@@ -2148,13 +3645,16 @@ class FilePreviewPage(QWidget):
         self._edit_sc.setContext(Qt.WidgetWithChildrenShortcut)
         self._edit_sc.activated.connect(self._on_toggle_edit)
 
-        # markdown 渲染视图：QTextBrowser（只读、无边框、背景交给主题）
+        # markdown 渲染视图：QTextBrowser（回退路径，只读、无边框、背景交给主题）
         self._md_view = QTextBrowser(self)
         self._md_view.setObjectName("file-preview-md")
         self._md_view.setFrameShape(QFrame.NoFrame)
         self._md_view.setOpenExternalLinks(True)
         self._md_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._md_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        # 渲染态容器：0=QTextBrowser（回退），1=插件 WebView（懒创建）
+        self._md_stack = QStackedWidget(self)
+        self._md_stack.addWidget(self._md_view)
 
         self._msg_label = QLabel("", self)
         self._msg_label.setAlignment(Qt.AlignCenter)
@@ -2168,7 +3668,9 @@ class FilePreviewPage(QWidget):
         self._content.addWidget(self._image_view)  # 0: 图片
         self._content.addWidget(self._code_view)  # 1: 文本
         self._content.addWidget(self._msg_page)  # 2: 提示
-        self._content.addWidget(self._md_view)  # 3: markdown 渲染
+        self._content.addWidget(self._md_stack)  # 3: markdown 渲染
+        self._media_view = _MediaPlayerView(self)
+        self._content.addWidget(self._media_view)  # 4: 视频/音频播放器
 
         layout.addWidget(self._header)
         layout.addWidget(self._find_bar)
@@ -2252,7 +3754,7 @@ class FilePreviewPage(QWidget):
 
     def _on_code_button(self) -> None:
         """顶栏 CODE 按钮：markdown 循环三态，其余文件仍是高亮开关"""
-        if self._kind == "markdown":
+        if self._kind in _RICH_KINDS:
             self._md_mode = _MD_CYCLE[self._md_mode]
             self._apply_md_mode()
             return
@@ -2260,7 +3762,7 @@ class FilePreviewPage(QWidget):
 
     def _apply_md_mode(self) -> None:
         """按三态切换内容页：渲染 / 源码高亮 / 源码纯文本"""
-        if self._kind != "markdown":
+        if self._kind not in _RICH_KINDS:
             return
         if self._md_mode == "render":
             self._content.setCurrentIndex(_PAGE_MD)
@@ -2283,10 +3785,96 @@ class FilePreviewPage(QWidget):
 
     def _render_md_async(self, token: int) -> None:
         """下一拍执行的实际渲染（token 防快速切文件时旧任务覆盖新内容）"""
-        if token != self._md_token or self._kind != "markdown" or not self._md_text:
+        if token != self._md_token or self._kind not in _RICH_KINDS or not self._md_text:
             return
-        self._render_markdown(self._path, self._md_text)
+        self._render_rich(self._kind, self._path, self._md_text)
         self._apply_md_mode()
+
+    def _clear_md_web(self) -> None:
+        """清掉 WebView 上一份文档，避免下一拍渲染前闪现旧内容"""
+        if self._md_web is not None and self._md_web_ok:
+            self._md_web_ok = False
+            try:
+                self._md_web.setHtml("")
+            except Exception:
+                pass
+
+    def _release_md_web(self) -> None:
+        """销毁 WebView（关闭共享 Servo 视图并释放页面内存）；下次显示时重建"""
+        web = self._md_web
+        if web is None:
+            return
+        self._md_web = None
+        self._md_web_ok = False
+        self._md_web_released = True
+        self._md_channel = None
+        self._md_bridge = None
+        try:
+            self._md_stack.removeWidget(web)
+            web.hide()
+            web.deleteLater()
+        except Exception:
+            pass
+
+    def hideEvent(self, event):  # noqa: N802 (Qt 命名)
+        super().hideEvent(event)
+        # 预览页隐藏（返回树页 / 切走页签 / 快捷预览关闭）：释放 Servo 页面内存与媒体解码器
+        self._media_view.stop()
+        self._release_md_web()
+
+    def showEvent(self, event):  # noqa: N802 (Qt 命名)
+        super().showEvent(event)
+        if self._kind in _PLAYER_KINDS and self._path and self._media_view.is_stopped():
+            self._media_view.load(self._path, self._kind)
+        if not self._md_web_released or self._md_web is not None or self._md_web_disabled:
+            return
+        self._md_web_released = False
+        if self._kind in _RICH_KINDS and self._md_text:
+            self._render_rich(self._kind, self._path, self._md_text)
+        elif self._kind in _WEB_MEDIA_KINDS and self._path:
+            self._render_media(self._path)
+
+    def _render_media_async(self, token: int) -> None:
+        """下一拍渲染模型/导图（token 防快速切文件）"""
+        if token != self._md_token or self._kind not in _WEB_MEDIA_KINDS or not self._path:
+            return
+        self._render_media(self._path)
+
+    def _render_media(self, path: str) -> None:
+        """媒体/模型/思维导图：生成 HTML 交给插件 WebView（无 Qt 回退）"""
+        html, _kind = build_media_document(
+            path,
+            is_dark=bool(self._is_dark),
+            text_color=self._text_color,
+            secondary=self._secondary_color,
+        )
+        if not html:
+            self._show_message("该文件类型不支持预览，请用默认程序打开")
+            return
+        web = self._ensure_md_web()
+        if web is None:
+            if self._kind == "gif":
+                self._render_gif_static()
+                return
+            self._show_message("⚠️ 该文件需要 Servo 渲染（当前环境不可用），请用默认程序打开")
+            return
+        self._md_stack.setCurrentWidget(web)
+        self._md_web_ok = True
+        self._md_web_released = False
+        self._md_render_key = self._theme_key()
+        web.setHtml(html, QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
+
+    def _render_gif_static(self) -> None:
+        """GIF 兑底：Servo 不可用/渲染失败时用 QImage 显示静态首帧"""
+        try:
+            pixmap, hint = read_image(self._path)
+        except Exception as e:  # noqa: BLE001
+            self._show_message(f"⚠️ {e}")
+            return
+        self._image_view.set_pixmap(pixmap)
+        self._content.setCurrentIndex(0)
+        self._set_zoom_visible(True)
+        self._set_hint(hint)
 
     def _theme_key(self) -> Tuple:
         """影响渲染产出外观的主题要素（判断是否需要重渲染）"""
@@ -2294,11 +3882,154 @@ class FilePreviewPage(QWidget):
             bool(self._is_dark),
             self._text_color.name(),
             self._font_size,
-            self._md_view.font().family(),
+            self._font_family,
         )
 
-    def _render_markdown(self, path: str, text: str) -> None:
-        """setMarkdown 渲染，并补 Qt 不生成的代码块/引用底色
+    def _ensure_md_web(self):
+        """懒创建渲染 WebView（插件 WebView → Servo）；不可用返回 None"""
+        if self._md_web is not None:
+            return self._md_web
+        if self._md_web_disabled:
+            return None
+        try:
+            from PyQt5.QtWebChannel import QWebChannel
+
+            from app.plugins.sdk import WebView
+
+            web = WebView(self._md_stack)
+            web.setAttribute(Qt.WA_TranslucentBackground, True)
+            channel = QWebChannel(web)
+            bridge = _MdLinkBridge(self, web)
+            channel.registerObject("preview", bridge)
+            web.page().setWebChannel(channel)
+            web.loadFinished.connect(self._on_md_web_load_finished)
+            self._md_channel = channel
+            self._md_bridge = bridge
+            self._md_web = web
+            self._md_stack.addWidget(web)
+        except Exception as e:  # noqa: BLE001 — 缺 Servo 宿主/接口变化时回退 Qt
+            logger.warning(f"[FilePreview] markdown WebView 不可用，回退 Qt 渲染: {e}")
+            self._md_web_disabled = True
+            return None
+        return self._md_web
+
+    def _on_md_web_load_finished(self, ok: bool) -> None:
+        """WebView 加载失败（缺 Servo 宿主/进程启动失败）→ 回退 Qt 或提示"""
+        if ok or not self._md_web_ok:
+            return
+        self._md_web_ok = False
+        self._md_web_disabled = True
+        if self._kind == "gif":
+            self._render_gif_static()
+            return
+        if self._kind in _WEB_MEDIA_KINDS:
+            self._show_message("⚠️ 当前环境无法用 Servo 渲染该文件，请用默认程序打开")
+            return
+        if self._kind not in _RICH_KINDS or not self._md_text:
+            return
+        if self._md_web is not None and self._md_stack.currentWidget() is self._md_web:
+            self._render_rich_qt(self._kind, self._path, self._md_text)
+
+    def _open_md_link(self, href: str) -> None:
+        """markdown 渲染页链接点击：外部地址/相对文件交给系统默认程序打开"""
+        href = (href or "").strip()
+        if not href or href.startswith("#"):
+            return
+        url = QUrl(href)
+        if url.scheme() in ("http", "https", "mailto", "file"):
+            QDesktopServices.openUrl(url)
+            return
+        base = os.path.dirname(self._path)
+        target = os.path.normpath(os.path.join(base, href.split("#", 1)[0]))
+        if os.path.exists(target):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    def _render_rich(self, kind: str, path: str, text: str) -> None:
+        """渲染 markdown/HTML/SVG/CSV/JSON：优先插件 WebView，失败回退 QTextBrowser"""
+        self._md_text = text
+        web = self._ensure_md_web()
+        if web is not None:
+            html = self._build_rich_html(kind, path, text)
+            if html:
+                self._md_stack.setCurrentWidget(web)
+                self._md_web_ok = True
+                self._md_web_released = False
+                web.setHtml(html, QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
+                self._md_render_key = self._theme_key()
+                return
+        self._render_rich_qt(kind, path, text)
+
+    def _build_rich_html(self, kind: str, path: str, text: str) -> Optional[str]:
+        """三态渲染类型的 HTML 生成分发"""
+        if kind == "html":
+            return _html_preview_document(text, is_dark=bool(self._is_dark))
+        if kind == "svg":
+            return _svg_document(text, is_dark=bool(self._is_dark))
+        if kind == "csv":
+            return _csv_document(
+                text,
+                is_dark=bool(self._is_dark),
+                text_color=self._text_color,
+                secondary=self._secondary_color,
+                accent=self._accent_color,
+                border=self._border_color,
+                font_family=self._font_family,
+                font_size=self._font_size,
+                delimiter="\t" if path.lower().endswith(".tsv") else ",",
+            )
+        if kind == "json":
+            return _json_document(
+                text,
+                is_dark=bool(self._is_dark),
+                text_color=self._text_color,
+                secondary=self._secondary_color,
+                accent=self._accent_color,
+                border=self._border_color,
+                font_family=self._font_family,
+                font_size=self._font_size,
+            )
+        return _markdown_html(
+            text,
+            is_dark=bool(self._is_dark),
+            text_color=self._text_color,
+            secondary=self._secondary_color,
+            accent=self._accent_color,
+            border=self._border_color,
+            font_family=self._font_family,
+            font_size=self._font_size,
+        )
+
+    def _render_rich_qt(self, kind: str, path: str, text: str) -> None:
+        """QTextBrowser 回退分发"""
+        if kind == "markdown":
+            self._render_markdown_qt(path, text)
+            return
+        if kind == "html":
+            self._render_html_qt(path, text)
+            return
+        if kind == "svg":
+            url = QUrl.fromLocalFile(path).toString()
+            self._render_html_qt(path, f'<img src="{url}">')
+            return
+        html = self._build_rich_html(kind, path, text)
+        if html:
+            self._render_html_qt(path, html)
+        else:
+            self._render_html_qt(path, f"<pre>{_html_escape(text)}</pre>")
+
+    def _render_html_qt(self, path: str, text: str) -> None:
+        """QTextBrowser 回退渲染 HTML"""
+        self._md_text = text
+        self._md_stack.setCurrentWidget(self._md_view)
+        doc = QTextDocument(self._md_view)
+        doc.setDefaultFont(self._md_view.font())
+        doc.setBaseUrl(QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
+        doc.setHtml(text)
+        self._replace_md_document(doc)
+        self._md_render_key = self._theme_key()
+
+    def _render_markdown_qt(self, path: str, text: str) -> None:
+        """QTextBrowser 回退渲染：setMarkdown，并补 Qt 不生成的代码块/引用底色
 
         ★ 先在未挂到视图上的 QTextDocument 里渲染完、改完块格式，最后
         setDocument 一次挂载。直接在 QTextBrowser.document() 上逐块
@@ -2306,6 +4037,7 @@ class FilePreviewPage(QWidget):
         文档 3.7ms → 243ms），差了两个量级。
         """
         self._md_text = text
+        self._md_stack.setCurrentWidget(self._md_view)
         doc = QTextDocument(self._md_view)
         doc.setDefaultFont(self._md_view.font())
         # 相对路径图片靠 baseUrl 解析（QTextBrowser 的资源查找起点）
@@ -2367,7 +4099,7 @@ class FilePreviewPage(QWidget):
 
     def _on_highlight_ready(self, language: str, skipped: str) -> None:
         """异步上色完成：补上语言名与降级提示（markdown 渲染态不抢提示位）"""
-        if self._kind == "markdown":
+        if self._kind in _RICH_KINDS:
             self._md_skipped = skipped
             if self._md_mode != "render":
                 self._set_hint(self._compose_hint(getattr(self, "_base_hint", ""), skipped))

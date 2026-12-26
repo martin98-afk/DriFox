@@ -5,7 +5,9 @@ description: "DriFox 仓库开发与调试。用于主程序、插件、真实�
 
 # DriFox 开发技能（drifox-dev · 有状态 · 渐进式披露）
 
-要启动独立测试窗口、复现鼠标操作、保存截图、录制或回放，直接从[真实窗口调试手册](references/window-debugging.md)选一个 pytest 节点。每次运行由夹具创建临时数据目录。手测用 `main.py`，回归用例由 pytest 构建真实窗口。
+源码版验证草稿和附件、临时会话、设置搜索或侧栏会话搜索时，优先调用 `ui_selftest` 一次运行全部场景，或指定 `case` 为 `draft`、`temporary`、`settings`、`history`。读取返回的 `status` 和 `cases` 判断结果，失败时查看 `directory` 下的截图和日志。工具不可用时可在待测仓库运行 `python -m tools.ui_selftest`。工具测试的是宿主源码目录，验证其他工作树时在对应目录运行命令行。
+
+其他场景要启动独立测试窗口、复现鼠标操作、保存截图、录制或回放，直接从[真实窗口调试手册](references/window-debugging.md)选一个 pytest 节点。每次运行由夹具创建临时数据目录。手测用 `main.py`，回归用例由 pytest 构建真实窗口。
 
 ## 0. 工作区状态
 
@@ -50,7 +52,7 @@ $devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
 
 1. **只改任务范围文件**。不顺手重构相邻代码、不顺手改格式、不顺手删死代码。每行变更要能追溯到请求。
 2. **写文件保行尾**。Windows 下裸 `open(p,"w")` 会把 `\n` 转成 `\r\n`，一次误写 = 整文件行尾翻转 = 真实 diff 被淹没。用 `tools/eol_guard.py` 的 `write_text_keep_eol`；提交前 `python tools/eol_guard.py check`。
-3. **UI 只在主线程动**。后台线程一律走 Qt signal → 主线程 slot；不要在工作线程直接 `widget.xxx()`。
+3. **禁止使用 QFW（QFluentWidgets）及其变体**，包括安装、内嵌和兼容回退。宿主用 PyQt5 与 DriFox UI，插件从 `app.plugins.sdk` 取控件。**UI 只在主线程动**。后台线程一律走 Qt signal → 主线程 slot；不要在工作线程直接 `widget.xxx()`。
 4. **QObject 生命周期**：跨线程析构会 0xC0000005。线程退出用协作式取消 + `quit()` + `wait()` 真正结束后再丢引用，`deleteLater` 挂在 `finished` 上。
 5. **中文输出**：注释 / 文档 / 日志 / 提交 summary 用中文；代码符号英文。
 6. **文档同步**：功能 / 配置 / 目录 / 命令变化必须同步 README / CHANGELOG / 相关 docs，否则视为不完整提交。
@@ -82,7 +84,7 @@ $devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
 | 项目 | 值 |
 |------|-----|
 | 项目 | DriFox（飘狐） · github.com/martin98-afk/DriFox |
-| 技术栈 | Python 3.14+ / PyQt5 + PyQt-Fluent-Widgets / QWebEngine |
+| 技术栈 | Python 3.14+ / PyQt5 + DriFox UI / Servo WebView |
 | 包管理 | uv（`uv sync --all-groups`）；也有 pyproject + pip 兜底 |
 | 入口 | `main.py`（GUI）/ `cli.py` |
 | 主分支 | `dev`（发布分支 `main`） |

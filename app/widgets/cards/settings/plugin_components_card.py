@@ -38,7 +38,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     CardWidget,
     ExpandSettingCard,
     PushButton,
@@ -94,6 +94,7 @@ _COMPONENT_CN = {
     "engines": "存储引擎",
     "context_tiers": "上下文层",
     "budget_resolvers": "预算解析",
+    "startup_animation": "启动动画",
 }
 
 # 组件来源标签样式（对齐 tool_control_card：system 红 / user 绿）

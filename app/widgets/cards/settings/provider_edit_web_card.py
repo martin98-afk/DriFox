@@ -23,7 +23,7 @@ _PROVIDER_ICON_CACHE: dict = {}
 def _provider_icon_uri(provider_name: str) -> str:
     """服务商图标 → PNG data URI（取不到返回空，网页不渲染图标）"""
     try:
-        from qfluentwidgets import isDarkTheme
+        from app.ui import isDarkTheme
 
         key = (provider_name, bool(isDarkTheme()))
     except Exception:  # noqa: BLE001
@@ -53,6 +53,65 @@ def _provider_icon_uri(provider_name: str) -> str:
     return uri
 
 
+class _EmbeddedProviderSection:
+    """嵌入供应商网页时的表单宿主代理（不再创建独立 WebView/页面）。
+
+    统一供应商页把列表、供应商墙与添加/编辑表单放进同一个 SettingsWebPage；
+    本代理把表单 schema/值推给该页的 __setProviderForm，其余 JS 推送直接转发。
+    """
+
+    def __init__(self, page, form) -> None:
+        self._page = page
+        self._form = form
+        self.schema = None
+
+    @property
+    def _view(self):
+        return getattr(self._page, "_view", None)
+
+    @property
+    def _loading(self) -> bool:
+        return bool(getattr(self._page, "_loading", False))
+
+    @property
+    def _suspended(self) -> bool:
+        return bool(getattr(self._page, "_suspended", False))
+
+    def call_js(self, fn: str, *args) -> None:
+        self._page.call_js(fn, *args)
+
+    def push_value(self, key: str, value) -> None:
+        self._page.push_value(key, value)
+
+    def refresh_style(self) -> None:
+        pass
+
+    def set_schema(self, schema: dict) -> None:
+        self.schema = schema
+        self._page.call_js("__setProviderForm", self._payload(schema))
+
+    def _payload(self, schema: dict) -> dict:
+        form = self._form
+        if form.is_new:
+            title = f"添加: {form.preset_provider}" if form.preset_provider else "添加供应商"
+            back_to = "wall"
+        else:
+            display = (
+                form.provider_info.get("name")
+                or form.provider_name
+                or form._provider_def_name()
+            )
+            title = f"编辑: {display}"
+            back_to = "list"
+        return {
+            "title": title,
+            "back_to": back_to,
+            "back_label": "返回供应商墙" if back_to == "wall" else "返回供应商",
+            "sections": schema.get("sections", []),
+            "values": form._values(),
+        }
+
+
 class ProviderEditWebCard(QWidget):
     """服务商编辑卡片（WebView 版）"""
 
@@ -70,9 +129,11 @@ class ProviderEditWebCard(QWidget):
         is_new: bool = True,
         parent=None,
         preset_provider: str = "",
+        embedded_page=None,
     ):
         super().__init__(parent)
         self._disposed = False
+        self._embedded_page = embedded_page
         self.provider_name = provider_name
         self.provider_info = (provider_info or {}).copy()
         self.is_new = is_new
@@ -85,25 +146,33 @@ class ProviderEditWebCard(QWidget):
         self._login_running = False
         self._login_cancel = None
         self._caps_cache = {}
-
         self._init_state()
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        self._section = SettingsWebPage(
-            self._schema(),
-            values_provider=self._values,
-            writers={"*": self._write_value},
-            actions={"*": self._dispatch},
-            parent=self,
-        )
-        layout.addWidget(self._section)
+        if embedded_page is not None:
+            self._section = _EmbeddedProviderSection(embedded_page, self)
+        else:
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+            self._section = SettingsWebPage(
+                self._schema(),
+                values_provider=self._values,
+                writers={"*": self._write_value},
+                actions={"*": self._dispatch},
+                parent=self,
+            )
+            layout.addWidget(self._section)
 
         self.fetchSuccess.connect(self._on_fetch_success)
         self.fetchFailed.connect(self._on_fetch_failed)
         self.loginSuccess.connect(self._on_login_success)
         self.loginFailed.connect(self._on_login_failed)
+
+    def activate_embedded(self) -> None:
+        """内嵌到统一供应商页后：推送当前表单。"""
+        if self._embedded_page is None or self._disposed:
+            return
+        self._section.set_schema(self._schema())
 
     # ── 初始状态 ────────────────────────────────────
 
@@ -222,14 +291,16 @@ class ProviderEditWebCard(QWidget):
                 "placeholder": "用于区分同服务商的多个配置",
             }
         )
+        preset_urls = get_preset_urls(self._provider_type)
         rows.append(
             {
                 "type": "input",
                 "key": "pe:field:api_url",
                 "title": "API URL",
-                "placeholder": (get_preset_urls(self._provider_type) or [""])[0],
+                "placeholder": (preset_urls or [""])[0],
                 "mono": True,
-                "readonly": bool(self.is_new and self.preset_provider),
+                # 多端点（国内/国际/编码套餐）从下拉直接切换；单端点或无声明仍是普通输入框
+                "suggestions": preset_urls if len(preset_urls) > 1 else [],
             }
         )
         key_buttons = []
@@ -559,7 +630,7 @@ class ProviderEditWebCard(QWidget):
     # ── 获取模型 ────────────────────────────────────
 
     def _on_fetch_models(self) -> None:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -644,7 +715,7 @@ class ProviderEditWebCard(QWidget):
                 self._models.insert(0, name)
                 added += 1
         self._refresh_models_js()
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -662,7 +733,7 @@ class ProviderEditWebCard(QWidget):
         from app.core.modelmeta.model_refresh_service import STATUS_UNREACHABLE, now_ts_str
 
         self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_UNREACHABLE}
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -702,7 +773,7 @@ class ProviderEditWebCard(QWidget):
         cancel_event = threading.Event()
         self._login_cancel = cancel_event
         self._section.call_js("__setLoginState", True)
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -724,7 +795,7 @@ class ProviderEditWebCard(QWidget):
             self._login_cancel.set()
             self._login_cancel = None
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -780,7 +851,7 @@ class ProviderEditWebCard(QWidget):
         self._reset_login_btn()
         self._form["api_key"] = api_key
         self._section.push_value("pe:field:api_key", api_key)
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -793,7 +864,7 @@ class ProviderEditWebCard(QWidget):
         if self._disposed:
             return
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -848,6 +919,13 @@ class ProviderEditWebCard(QWidget):
 
         self.provider_info = plan["payload"]
         self.saved.emit(self._provider_type, self.provider_info)
+
+    def refresh_after_catalog_update(self) -> None:
+        """模型目录缓存更新：清能力缓存并刷新行内模型能力展示。"""
+        if self._disposed:
+            return
+        self._caps_cache.clear()
+        self._refresh_models_js()
 
     def get_original_data(self) -> dict:
         return dict(self._original_info)

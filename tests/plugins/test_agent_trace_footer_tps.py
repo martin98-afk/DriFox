@@ -308,18 +308,12 @@ def test_no_records_returns_none(ui_mod):
 # ──────────────────── 配色 ────────────────────
 
 
-def test_color_thresholds(ui_mod, monkeypatch):
-    """<30 红 / <60 黄 / 其余绿。"""
-
-    def _one(sid: str, tokens: int, gen_s: float):
-        # ttft 固定 1s：_aggregate_records 只接受有 TTFT 的样本（缺=跳过）
-        records = [_asst_rec(ui_mod, tokens, (gen_s + 1.0) * 1000.0, 1000.0)]
-        monkeypatch.setattr(ui_mod, "_FOOTER_HUB", _FakeHub(sid, records))
-        return ui_mod._footer_avg_throughput(_ctx(main_widget=_Host(sid)))
-
-    assert _one("c1", 10, 2.0)["text"] == "5 tok/s"
-    assert _one("c1", 10, 2.0)["color"] == "#f85149"
-    assert _one("c2", 90, 2.0)["text"] == "45 tok/s"
-    assert _one("c2", 90, 2.0)["color"] == "#d29922"
-    assert _one("c3", 200, 2.0)["text"] == "100 tok/s"
-    assert _one("c3", 200, 2.0)["color"] == "#2ea043"
+@pytest.mark.parametrize(("tokens", "speed"), [(10, "5"), (90, "45"), (200, "100")])
+def test_footer_speed_uses_theme_color(ui_mod, monkeypatch, tokens, speed):
+    """速度使用宿主页脚的次级文字色，保留插件统计口径。"""
+    records = [_asst_rec(ui_mod, tokens, 3000.0, 1000.0)]
+    monkeypatch.setattr(ui_mod, "_FOOTER_HUB", _FakeHub("c1", records))
+    result = ui_mod._footer_avg_throughput(_ctx(main_widget=_Host("c1")))
+    assert result["text"] == f"{speed} tok/s"
+    assert "color" not in result
+    assert "会话" in result["tooltip"]

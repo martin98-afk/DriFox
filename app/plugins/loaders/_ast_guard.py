@@ -27,8 +27,6 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
-from loguru import logger
-
 
 def contains_sys_modules_mutation(
     source: str,
@@ -54,29 +52,6 @@ def contains_sys_modules_mutation(
     return False
 
 
-def _is_sys_modules_mutation(node: "ast.AST") -> bool:
-    """单节点判定：是否为 sys.modules 直接写操作（update 或下标赋值）。"""
-    # sys.modules.update(...)
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        val = node.func.value
-        if (
-            isinstance(val, ast.Attribute)
-            and val.attr == "modules"
-            and isinstance(val.value, ast.Name)
-            and val.value.id == "sys"
-            and node.func.attr == "update"
-        ):
-            return True
-    # sys.modules[...] = ...
-    if isinstance(node, ast.Assign):
-        for target in node.targets:
-            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute):
-                val = target.value
-                if val.attr == "modules" and isinstance(val.value, ast.Name) and val.value.id == "sys":
-                    return True
-    return False
-
-
 # ── 写入落点解析（声明式放行的基础） ──────────────────────────────
 # 背景：2026-09-06 ui loader 接上本安全网后，assistant_hub 这类"插件按文件路径
 # 注册自有共享模块（sys.modules['assistant_hub_manager'] = module）"的存量写法
@@ -94,18 +69,8 @@ class SysModulesWrite(NamedTuple):
     """
 
     lineno: int
-    kind: str  # "update" | "subscript"
+    kind: str  # 下标、方法名或整个模块表替换
     keys: Optional[Tuple[str, ...]]
-
-
-def _is_sys_modules_attr(node: "ast.AST") -> bool:
-    """节点是否为 sys.modules 表达式。"""
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == "modules"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "sys"
-    )
 
 
 def _module_level_str_constants(tree: "ast.Module") -> dict:
@@ -161,27 +126,66 @@ def _find_sys_modules_writes_in_tree(tree: "ast.Module") -> List[SysModulesWrite
     return writes
 
 
-def _scan_module_tree(tree: ast.Module, entry_names: Set[str]) -> Tuple[List[SysModulesWrite], bool]:
-    """同一遍遍历覆盖所有嵌套作用域，记录入口及写入，保留原先的广度优先顺序。"""
+def _scan_module_tree(
+    tree: ast.Module, entry_names: Set[str], source: str | None = None
+) -> Tuple[List[SysModulesWrite], bool]:
+    """入口只看模块作用域。模块表写入检查覆盖所有函数和显式导入别名。"""
+    has_register = _has_register_in_tree(tree, entry_names)
+    # ASCII 标识符无需 Unicode 规范化。没有 modules 这个词时，不可能出现下方检查的
+    # 属性访问或 from sys import modules。非 ASCII 源码保留完整遍历，避免漏掉等价标识符。
+    if source is not None and source.isascii() and "modules" not in source:
+        return [], has_register
+
+    sys_names = {"sys"}
+    tables = set()
+    candidates = []
     consts = _module_level_str_constants(tree)
-    writes: List[SysModulesWrite] = []
-    has_register = False
+    assigned = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in entry_names:
-            has_register = True
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "update" and _is_sys_modules_attr(node.func.value):
-                writes.append(
-                    SysModulesWrite(getattr(node, "lineno", 0), "update", _dict_literal_keys(node, consts))
-                )
-                continue
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
-                    key = _resolve_str_key(target.slice, consts)
-                    writes.append(
-                        SysModulesWrite(getattr(node, "lineno", 0), "subscript", None if key is None else (key,))
-                    )
+        # 同名参数、局部遮蔽或二次赋值会让字符串常量推断失效，不能拿后面的值授权前面的写入。
+        if consts and isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if node.id in assigned:
+                consts.pop(node.id, None)
+            elif node.id in consts:
+                assigned.add(node.id)
+        elif consts and isinstance(node, ast.arg):
+            consts.pop(node.arg, None)
+        if isinstance(node, ast.Import):
+            sys_names.update(alias.asname or "sys" for alias in node.names if alias.name == "sys")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "sys":
+            tables.update(alias.asname or "modules" for alias in node.names if alias.name == "modules")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"update", "setdefault", "__setitem__", "clear", "popitem", "__ior__"}:
+                candidates.append(node)
+        elif isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, ast.Store):
+            candidates.append(node)
+
+    def is_table(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in tables
+        return (
+            isinstance(expr, ast.Attribute)
+            and expr.attr == "modules"
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in sys_names
+        )
+
+    writes: List[SysModulesWrite] = []
+    for node in candidates:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and is_table(node.func.value):
+            method = node.func.attr
+            keys = None
+            if method == "update":
+                keys = _dict_literal_keys(node, consts)
+            elif method in ("setdefault", "__setitem__") and node.args:
+                key = _resolve_str_key(node.args[0], consts)
+                keys = None if key is None else (key,)
+            writes.append(SysModulesWrite(node.lineno, method, keys))
+        elif isinstance(node, ast.Subscript) and is_table(node.value):
+            key = _resolve_str_key(node.slice, consts)
+            writes.append(SysModulesWrite(node.lineno, "subscript", None if key is None else (key,)))
+        elif isinstance(node, ast.Attribute) and is_table(node):
+            writes.append(SysModulesWrite(node.lineno, "replace", None))
     return writes, has_register
 
 
@@ -238,6 +242,8 @@ def _write_rejection_reason(
         if not any(key == p or key.startswith(p) for p in declared):
             return f"模块名 {key!r} 不在声明前缀 {list(declared)} 内"
         root = key.split(".")[0]
+        if root != key and key in sys.modules and not _origin_under_plugin(sys.modules.get(key), plugin_dir):
+            return f"子模块 {key!r} 已被其他来源占用"
         if _shadows_real_module(root, plugin_dir):
             return f"模块名 {key!r} 会遮蔽真实模块（根 {root!r} 已存在或可导入）"
     return None
@@ -259,9 +265,22 @@ def has_register_function(source: str, names: Iterable[str] = ("register",)) -> 
 
 def _has_register_in_tree(tree: "ast.Module", wanted: Set[str]) -> bool:
     """has_register_function 的 tree 内核（parse-once 聚合门复用）。"""
-    for node in ast.walk(tree):
+    if not wanted:
+        return False
+    # 模块级条件分支可以定义入口，类方法、局部函数则不会成为模块属性。
+    pending = list(tree.body)
+    while pending:
+        node = pending.pop()
         if isinstance(node, ast.FunctionDef) and node.name in wanted:
             return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, (ast.If, ast.For, ast.While, ast.Try, ast.TryStar, ast.With, ast.Match)):
+            pending.extend(getattr(node, "body", ()))
+            pending.extend(getattr(node, "orelse", ()))
+            pending.extend(getattr(node, "finalbody", ()))
+            for branch in (*getattr(node, "handlers", ()), *getattr(node, "cases", ())):
+                pending.extend(branch.body)
     return False
 
 
@@ -426,32 +445,29 @@ def guard_plugin_module(
     Returns:
         True → 允许加载；False → 拒绝并已 logger.warning
     """
-    tag = f"[{component}] " if component else ""
-    if plugin_dir is None:
+    # UI 入口只复用本进程解析出的内容。每次仍按当前清单、模块归属和运行时环境判定。
+    names = tuple(entry_names)
+    key = ("live", *_guard_cache_key(source, ",".join(sorted(set(names)))))
+    analysis = _guard_cache.get(key)
+    if analysis is None:
         try:
-            plugin_dir = Path(path).parent.parent
-        except Exception:
-            plugin_dir = None
-    # 1) sys.modules 写入：声明内且非遮蔽 → 放行（留 info 便于事后审计）；否则拒载
-    for write in find_sys_modules_writes(source):
-        reason = _write_rejection_reason(write.keys, allowed_sys_modules, plugin_dir)
-        if reason is None:
-            logger.info(
-                f"{tag}[ASTGuard] 按 plugin.json module_prefixes 放行模块注册 "
-                f"{list(write.keys or ())}（line {write.lineno}）: {path}"
-            )
-            continue
-        logger.warning(
-            f"{tag}[ASTGuard] 拒绝加载疑似污染 sys.modules 的文件: {path}"
-            f"（line {write.lineno}，{reason}）"
-        )
-        return False
-    # 2) 入口函数检查（按需）
-    if require_register and not has_register_function(source, names=entry_names):
-        # 与原 tool loader 行为一致：缺 register 直接 return False（不警告，
-        # 调试日志，让 plugin_tool_loader 自己的 logger.debug 提示）
-        return False
-    return True
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError:
+            return False
+        writes, has_register = _scan_module_tree(tree, set(names), source)
+        analysis = _SourceAnalysis(writes, has_register, [], False)
+        if len(_guard_cache) >= _GUARD_CACHE_MAX:
+            _guard_cache.clear()
+        _guard_cache[key] = analysis
+    return _evaluate_analysis(
+        analysis,
+        path,
+        f"[{component}] " if component else "",
+        require_register=require_register,
+        entry_names=names,
+        allowed_sys_modules=allowed_sys_modules,
+        plugin_dir=plugin_dir if plugin_dir is not None else Path(path).parent.parent,
+    ).ok
 
 
 class GuardResult(NamedTuple):
@@ -520,7 +536,7 @@ def _guard_cache_key(source: str, names_key: str) -> tuple:
 # 不含 require_register / allowed_sys_modules / plugin_dir：这三者只影响
 # 最终放行判定（每次都现场跑 _write_rejection_reason），不影响分析产物。
 # 把它们塞进键只会制造无谓失效，也会诱导后来者误以为可以缓存 ok。
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 3
 _DISK_CACHE_FILENAME = "ast_guard_cache.json"
 # 调试/A-B 用：AST_GUARD_DISK_CACHE=0 关闭跨进程缓存（只走进程内），
 # 便于对照量化缓存收益。与 builtin_commands._cache_disabled 同款约定。
@@ -614,6 +630,8 @@ def _disk_cache_load() -> Dict[str, Any]:
     except FileNotFoundError:
         pass
     except Exception as e:  # 缓存损坏/权限问题：不能影响门禁，安静退化
+        from loguru import logger
+
         logger.debug(f"[ASTGuard] 磁盘缓存读取失败，回落重新解析: {e}")
     return st["entries"]
 
@@ -646,11 +664,34 @@ def flush_disk_cache() -> None:
         os.replace(tmp, path)
         st["dirty"] = False
     except Exception as e:
+        from loguru import logger
+
         logger.debug(f"[ASTGuard] 磁盘缓存写入失败（不影响门禁）: {e}")
         try:
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def analyze_tree(tree: ast.Module, wanted: Set[str], source: str | None = None) -> _SourceAnalysis:
+    """纯语法树分析，供监听预编译和同步加载共用。"""
+    writes, has_register = _scan_module_tree(tree, wanted, source)
+    return _SourceAnalysis(
+        writes=writes,
+        has_register=has_register,
+        dangerous_imports=_audit_dangerous_imports_in_tree(tree),
+        syntax_error=False,
+    )
+
+
+def remember_analysis(
+    source: str, entry_names: tuple[str, ...], analysis: _SourceAnalysis, *, live: bool = False
+) -> None:
+    """仅缓存源码分析，仍按当前清单和 sys.modules 做最终判断。"""
+    if len(_guard_cache) >= _GUARD_CACHE_MAX:
+        _guard_cache.clear()
+    key = _guard_cache_key(source, ",".join(sorted(set(entry_names))))
+    _guard_cache[("live", *key) if live else key] = analysis
 
 
 def _analyze_source(source: str, entry_names: Iterable[str]) -> Tuple[str | ast.Module, "_SourceAnalysis"]:
@@ -670,13 +711,7 @@ def _analyze_source(source: str, entry_names: Iterable[str]) -> Tuple[str | ast.
         analysis = _SourceAnalysis([], False, [], True)
         _disk_cache_store(disk_key, analysis)
         return source, analysis
-    writes, has_register = _scan_module_tree(tree, wanted)
-    analysis = _SourceAnalysis(
-        writes=writes,
-        has_register=has_register,
-        dangerous_imports=_audit_dangerous_imports_in_tree(tree),
-        syntax_error=False,
-    )
+    analysis = analyze_tree(tree, wanted, source)
     _disk_cache_store(disk_key, analysis)
     return tree, analysis
 
@@ -798,6 +833,9 @@ def _evaluate_analysis(
     同声明下它是重复输出（缓存的存在价值之一就是消除这条噪声）；拒载
     warning 无条件输出，安全审计痕迹不因缓存而丢失。
     """
+    # 独立编译解释器只分析源码，无需初始化日志系统。
+    from loguru import logger
+
     if analysis.syntax_error:
         return GuardResult(
             ok=False, has_register=False, rejected_writes=[], dangerous_imports=[], syntax_error=True

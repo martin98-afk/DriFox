@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""更新下载代理设置卡：写入必须落盘（回归测试）
+"""更新下载代理设置写入：写入必须落盘（回归测试）
 
-背景（2026-10-14）：卡片三处写入曾用 `item.value = x` 直接赋值。qfluentwidgets
-的 ConfigItem.value setter 只 emit valueChanged 信号、从不写盘；项目覆写的
-`Settings.set` 又把 save 默认改成 False。结果内存生效、磁盘不变，重启后代理
-方式回退。本测试锁住「卡片交互必须走 cfg.set(save=True) 落盘」。
+背景（2026-10-14）：历史上旧 Qt 卡片曾用 `item.value = x` 直接赋值导致“内存生效、磁盘不变、
+重启回退”。现设置页已由 `llm_settings_card.py` 的 SettingsWebPage schema + writers
+（`_write_proxy_mode` / `_write_proxy_addr`）驱动，本测试改为直接绑定并验证这些真实生产 writer：
+- 切换模式 / 写入合法地址 / 清空地址 → `cfg.set(..., save=True)` 落盘
+- 非法地址 → 不写入磁盘
 
 隔离：conftest 全局 DRIFOX_DATA_DIR 已指向 tests/.drifox-test，Settings 落盘
 文件即该目录下 app.config，无需额外隔离。
@@ -15,19 +16,39 @@ from pathlib import Path
 
 import pytest
 
+from app.ui import InfoBar
 from app.utils import update_proxy
 from app.utils.config import Settings
-from app.widgets.cards.settings.update_proxy_card import UpdateProxyCard
 
 
 @pytest.fixture
-def card(qapp):
-    """干净的设置卡：预重置三个配置项并强制落盘，避免前序状态串扰"""
+def proxy_writer(qapp, monkeypatch):
+    """绑定生产 LLMSettingsCard 的代理 writer 到轻量 host（不构造重型设置弹窗）。"""
+    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
     cfg = Settings.get_instance()
     cfg.set(cfg.update_proxy_mode, update_proxy.MODE_DIRECT, save=True)
     cfg.set(cfg.update_proxy_prefix, "https://ghfast.top/", save=True)
     cfg.set(cfg.update_proxy_url, "", save=True)
-    return UpdateProxyCard()
+
+    errors = []
+
+    class _Toast:
+        def show(self):
+            return None
+
+    def _fake_error(**kw):
+        errors.append(kw)
+        return _Toast()
+
+    monkeypatch.setattr(InfoBar, "error", _fake_error)
+
+    host = type("ProxyWriterHost", (), {})()
+    host.cfg = cfg
+    host.window = lambda: None
+    host._write_proxy_mode = LLMSettingsCard._write_proxy_mode.__get__(host)
+    host._write_proxy_addr = LLMSettingsCard._write_proxy_addr.__get__(host)
+    return host, errors
 
 
 def _disk_update_section() -> dict:
@@ -36,38 +57,36 @@ def _disk_update_section() -> dict:
     return data.get("Update", {})
 
 
-def test_mode_selection_persists(card):
-    """点选模式行后 ProxyMode 必须出现在磁盘配置里"""
-    card._on_row_selected(update_proxy.MODE_HTTP)
-    assert card.cfg.update_proxy_mode.value == update_proxy.MODE_HTTP
+def test_mode_selection_persists(proxy_writer):
+    """选择代理方式后 ProxyMode 必须出现在磁盘配置里"""
+    host, _errors = proxy_writer
+    host._write_proxy_mode(update_proxy.MODE_HTTP)
+    assert host.cfg.update_proxy_mode.value == update_proxy.MODE_HTTP
     assert _disk_update_section()["ProxyMode"] == update_proxy.MODE_HTTP
 
-    card._on_row_selected(update_proxy.MODE_SYSTEM)
+    host._write_proxy_mode(update_proxy.MODE_SYSTEM)
     assert _disk_update_section()["ProxyMode"] == update_proxy.MODE_SYSTEM
 
 
-def test_http_addr_commit_persists(card):
+def test_http_addr_commit_persists(proxy_writer):
     """手动代理地址提交后 ProxyUrl 必须落盘"""
-    row = card._rows[update_proxy.MODE_HTTP]
-    row.edit.setText("http://127.0.0.1:7890")
-    card._on_addr_committed(update_proxy.MODE_HTTP)
+    host, _errors = proxy_writer
+    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
     assert _disk_update_section()["ProxyUrl"] == "http://127.0.0.1:7890"
 
 
-def test_addr_clear_persists_empty(card):
+def test_addr_clear_persists_empty(proxy_writer):
     """清空地址提交后 ProxyUrl 必须落盘为空串（同样不允许只改内存）"""
-    row = card._rows[update_proxy.MODE_HTTP]
-    row.edit.setText("http://127.0.0.1:7890")
-    card._on_addr_committed(update_proxy.MODE_HTTP)
-
-    row.edit.setText("")
-    card._on_addr_committed(update_proxy.MODE_HTTP)
+    host, _errors = proxy_writer
+    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
+    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "")
     assert _disk_update_section()["ProxyUrl"] == ""
 
 
-def test_invalid_addr_not_persisted(card):
-    """非法地址被拦截：磁盘保持旧值"""
-    row = card._rows[update_proxy.MODE_HTTP]
-    row.edit.setText("http://127.0.0.1")  # 缺端口，校验必拒
-    card._on_addr_committed(update_proxy.MODE_HTTP)
-    assert _disk_update_section().get("ProxyUrl", "") != "http://127.0.0.1"
+def test_invalid_addr_not_persisted(proxy_writer):
+    """非法地址被拦截并弹错误提示：磁盘保持旧值"""
+    host, errors = proxy_writer
+    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
+    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1")  # 缺端口
+    assert _disk_update_section()["ProxyUrl"] == "http://127.0.0.1:7890"
+    assert len(errors) == 1, "非法地址必须拦截并弹出提示"

@@ -5,19 +5,18 @@
 口径
 ----
 全部走**真实链路**：ToolRegistry 真实插件注册 → ToolExecutor → OpenAIChatWorker
-审批回调 → programmatic 的 QuickJS 子进程（multiprocessing spawn）→ 子工具真实实现。
+审批回调 → programmatic 的 隔离 QuickJS 子进程→ 子工具真实实现。
 不复制算法、不 mock 工具，测量设施只负责发调用、计时、汇总。
 
 - 直调基线 = 同一 worker 上逐次调用 read（每回合 1 个 tool_call），与 PTC 唯一的
   差别是少了「JS 子进程 + 管道 IPC」这一层，因此差值即 PTC 的净开销。
 - 每项预热 2 次丢弃，再跑 --rounds 次（默认 5），报告 n / 中位 / min / max / stdev。
-- 冷启动单列：进程内第一次 PTC 调用（含 quickjs 首次 import 与首次 spawn）。
+- 冷启动单列：进程内第一次 PTC 调用（含宿主惰性加载与启动器初始化）。
 
 已知口径限制（结论必须带着看）
 ----
-1) 宿主主模块不同，spawn 成本不同：Windows spawn 会重新 import 主模块。本基准跑在
-   python 脚本宿主下，主模块是 bench 脚本本身（顶层只 import 标准库）；桌面宿主主模块
-   会重新 import 整个 app 依赖树，单次 PTC 的固定开销高于本处数字。meta.host_main 记录实际主模块。
+1) meta.launcher 记录首次实际启动路径。POSIX 源码环境可预加载独立解释器，
+   Windows / 打包或不可用时 spawn 会重新导入宿主主模块。PTC_BENCH_HEAVY_MAIN=1 模拟桌面导入。
 2) 无 GUI、无模型推理延迟；这里量的是工具层耗时，不含 LLM 生成时间。
 3) 全部文件已进页缓存，属热缓存 IO；冷盘会放大并行收益。
 
@@ -48,7 +47,7 @@ if HEAVY_MAIN:
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
     try:
-        from qfluentwidgets import setFontFamilies  # noqa: F401
+        from app.ui import setFontFamilies  # noqa: F401
 
         from app.core.workers.chat_worker import OpenAIChatWorker  # noqa: F401
     except Exception as exc:  # 装不上 GUI 栈时降级为轻宿主，并在 meta 里标出来
@@ -297,7 +296,8 @@ def js_greps(mode: str) -> str:
 def bench_engine(worker, rounds: int) -> dict:
     out = {}
     stat, row = measure(lambda: ptc(worker, "emit(1)")[1], rounds)
-    stat["extra"] = {"phases": _phases(row)}
+    trace = row.get("ptc_trace") or {}
+    stat["extra"] = {"phases": _phases(row), "launcher": trace.get("launcher"), "launch_ms": trace.get("launch_ms")}
     out["ptc.empty"] = stat
 
     schema_code = "const n=[];for(let i=0;i<20;i++){n.push(tools.schema('read').name);}emit(n.length);"
@@ -329,7 +329,7 @@ def bench_batch(worker, rounds: int, paths: list[str], lines: int) -> dict:
 def bench_parallel(worker, rounds: int, paths: list[str], lines: int) -> dict:
     out = {}
     stat, row = measure(lambda: ptc(worker, js_serial_reads(paths, lines))[1], rounds)
-    stat["extra"] = {"reads": len(paths), "mode": "serial"}
+    stat["extra"] = {"reads": len(paths), "mode": "serial", "emitted": _json(row)}
     out["ptc.read20_serial"] = stat
 
     stat, row = measure(lambda: ptc(worker, js_parallel_reads(paths, lines))[1], rounds)
@@ -484,14 +484,17 @@ def main() -> int:
 
     results: dict = {}
     # 冷启动：进程内第一次 PTC 调用，单列
-    cold_ms, _ = ptc(worker, "emit(1)")
+    cold_ms, cold = ptc(worker, "emit(1)")
+    if not cold.get("success") or cold.get("content") != "1":
+        raise RuntimeError(f"PTC 冷启动失败：{str(cold.get('content'))[:160]}")
+    meta["launcher"] = (cold.get("ptc_trace") or {}).get("launcher", "unknown")
     results["ptc.empty_cold"] = {
         "n": 1,
         "median_ms": round(cold_ms, 2),
         "min_ms": round(cold_ms, 2),
         "max_ms": round(cold_ms, 2),
         "stdev_ms": 0.0,
-        "extra": {"note": "含 quickjs 首次 import 与首次 spawn"},
+        "extra": {"note": "含宿主惰性加载与启动器初始化"},
     }
 
     if "engine" in chosen:
@@ -507,6 +510,15 @@ def main() -> int:
         results["volume.ab_20read"] = bench_volume(worker, paths, args.lines)
     if "fail" in chosen:
         results.update(bench_fail(worker))
+
+    # 不能把拒绝、超时或空结果误计成加速。失败场景单独由 bench_fail 汇报。
+    for key, stat in results.items():
+        extra = stat.get("extra", {})
+        emitted = extra.get("emitted")
+        if emitted is not None:
+            n = extra.get("reads", extra.get("greps"))
+            if emitted.get("n") != n or emitted.get("ok", n) != n or not emitted.get("chars"):
+                raise RuntimeError(f"{key} 未取得预期完整结果：{emitted}")
 
     payload = {"schema": SCHEMA, "meta": meta, "results": results, "derived": derive(results)}
     if args.out:

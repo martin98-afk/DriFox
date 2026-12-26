@@ -54,18 +54,19 @@ def test_undeclared_capability_denied(registry):
         _ = pool["storage.db"]
 
 
-def test_ui_subagent_run_returns_window_manager(registry):
-    """ui 面 subagent.run 给的是该窗口的 manager 实例（编排层迁移的接口面）。"""
+def test_ui_subagent_run_returns_window_manager(registry, monkeypatch):
+    """子代理插件按宿主注册管理器，不能取到另一宿主的服务。"""
+    from types import SimpleNamespace
+
+    from app.plugins.registries import window_services
+
+    services = window_services.WindowServiceRegistry()
+    monkeypatch.setattr(window_services, "get_window_services", lambda: services)
     manager = object()
-
-    class _Host:
-        class backend:  # noqa: N801 - 模拟 MainWidget.backend
-            sub_agent_manager = manager
-
-    pool = registry.build_pool(
-        surface="ui", host=_Host(), plugin="demo", declared=frozenset({"subagent.run"})
-    )
-
+    services.register("subagent", manager, scope="host")
+    services.register("subagent", object(), scope="other")
+    host = SimpleNamespace(_window_id="host")
+    pool = registry.build_pool(surface="ui", host=host, plugin="demo", declared={"subagent.run"})
     assert pool["subagent.run"] is manager
 
 

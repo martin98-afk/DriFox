@@ -78,7 +78,7 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
         panel.deleteLater()
 
 
-def test_close_and_reload(qtbot, monkeypatch):
+def test_close_and_reload(qtbot, monkeypatch, tmp_path):
     from PyQt5.QtCore import QObject, pyqtSignal
 
     class Host(QObject):
@@ -90,6 +90,13 @@ def test_close_and_reload(qtbot, monkeypatch):
     with patch("app.core.services.plugin_host_service.PluginHostService.get_instance", return_value=host):
         panel = page.CapabilityPage()
     qtbot.addWidget(panel)
+    from app.core.services import capability_learning
+    from app.widgets.cards.settings.web_settings_page import SettingsPageBridge
+
+    monkeypatch.setattr(capability_learning, "get_app_data_dir", lambda: tmp_path)
+    bridge = SettingsPageBridge(panel)
+    assert '"total": 0' in bridge.detail("learning", "{}")
+    assert not capability_learning._db_path().exists()
     with qtbot.waitSignal(panel.closed, timeout=500):
         panel.run_action("capability:close")
     notify = MagicMock()
@@ -104,3 +111,235 @@ def test_close_and_reload(qtbot, monkeypatch):
     host.plugin_changed.emit({})
     assert panel._skills_cache is None
     assert not panel._reload.isActive()
+
+
+def test_hook_editor_routes_to_inline_form_without_qt_hook_edit_card(monkeypatch):
+    """回归：HookEditCard 类已被删除，编辑/添加不得再 import 它抛 ImportError"""
+    from app.widgets.cards.global_card_controller import GlobalCardController
+
+    class FakeOwner:
+        def __init__(self):
+            self.calls = []
+
+        def open_hook_editor(self, hook_id="", hook_data=None):
+            self.calls.append((hook_id, hook_data))
+
+    owner = FakeOwner()
+    ctrl = GlobalCardController.__new__(GlobalCardController)
+    ctrl._hook_edit_card = None
+    ctrl._hook_edit_popup = None
+    monkeypatch.setattr(ctrl, "_ability_owner", lambda: owner)
+
+    ctrl._show_hook_edit_card("h_1", {"id": "h_1"})
+    ctrl._show_hook_add_card()
+
+    assert owner.calls == [("h_1", {"id": "h_1"}), ("", {})]
+
+
+def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
+    """保存内嵌表单后能被 HookManager 落盘，并且再次打开读到最新内容"""
+    import json
+
+    hm_file = tmp_path / "hooks.json"
+    hm_file.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {
+                                    "id": "hk_unit_1",
+                                    "type": "command",
+                                    "command": "echo initial-val",
+                                    "enabled": True,
+                                    "statusMessage": "初始名称",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    from app.core.hooks.hook_manager import HookManager
+
+    hm = HookManager()
+    hm.reload_global_hooks(str(hm_file))
+    pm = import_module("plugins.capability-manager.ui.page")
+
+    fake_ctrl = MagicMock()
+    fake_ctrl._all_windows.return_value = []
+    fake_ctrl._tab_manager = None
+
+    with (
+        patch.object(page.CapabilityPage, "_create_view"),
+        patch.object(page.CapabilityPage, "load"),
+        patch("app.core.services.plugin_host_service.PluginHostService.get_instance"),
+        patch.object(page.CapabilityPage, "refresh"),
+        patch.object(pm, "get_global_card_controller", return_value=fake_ctrl),
+    ):
+        panel = page.CapabilityPage()
+        bridge = pm._HookListBridge(panel, hm)
+        bridge._hooks_config_file = hm_file
+        panel.hookListCard = bridge
+
+        raw_before = panel._hook_form(json.dumps({"mode": "load", "id": "hk_unit_1"}))
+        assert raw_before["body"] == "echo initial-val"
+        assert raw_before["statusMessage"] == "初始名称"
+        assert isinstance(raw_before.get("tools"), list)
+
+        saved = panel._hook_form(
+            json.dumps(
+                {
+                    "mode": "save",
+                    "id": "hk_unit_1",
+                    "event": "PostToolUse",
+                    "type": "command",
+                    "body": "echo updated-val",
+                    "matcher": "Bash|Edit",
+                    "statusMessage": "更新后名称",
+                    "commandWindows": "",
+                    "enabled": True,
+                }
+            )
+        )
+        assert saved.get("ok") is True, saved
+
+        raw_after = panel._hook_form(json.dumps({"mode": "load", "id": "hk_unit_1"}))
+        assert raw_after["body"] == "echo updated-val"
+        assert raw_after["event"] == "PostToolUse"
+        assert raw_after["matcher"] == "Bash|Edit"
+        assert raw_after["statusMessage"] == "更新后名称"
+
+        created = panel._hook_form(
+            json.dumps(
+                {
+                    "mode": "save", "id": "", "event": "BuildSystemPrompt", "type": "prompt",
+                    "body": "提示词正文 <custom_tag>", "matcher": "", "statusMessage": "新建提示",
+                }
+            )
+        )
+        assert created.get("ok") is True and created["id"]
+        loaded_new = panel._hook_form(json.dumps({"mode": "load", "id": created["id"]}))
+        assert loaded_new["type"] == "prompt"
+        assert loaded_new["body"] == "提示词正文 <custom_tag>"
+
+        panel._reload.stop()
+        panel.deleteLater()
+
+
+def test_hook_matcher_tools_use_claude_style_and_skip_mcp(monkeypatch):
+    """匹配条件多选候选：Claude 风格工具名（与 hook 上下文 tool_name 一致），MCP 工具不进候选"""
+    from app.tools.registry import ToolRegistry
+    from app.tools.tool_name_mapper import ToolNameMapper
+
+    fake_regs = [SimpleNamespace(name=n) for n in ("bash", "multi_edit", "mcp__fs__read")]
+    fake_registry = SimpleNamespace(list=lambda: fake_regs)
+    monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: fake_registry))
+    claude_names = {"bash": "Bash", "multi_edit": "MultiEdit"}
+    monkeypatch.setattr(
+        ToolNameMapper,
+        "to_claude_style",
+        classmethod(lambda cls, name: claude_names.get(name, name)),
+    )
+
+    assert page.CapabilityPage._hook_matcher_tools() == ["Bash", "MultiEdit"]
+
+
+def test_hook_form_js_uses_matcher_chips_and_puts_exec_first_in_detail():
+    """静态回归：匹配条件为 chips+自定义正则；详情执行内容排在事件元信息之前"""
+    ui_dir = ROOT / "capability-manager" / "ui"
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    css = (ui_dir / "view.css").read_text(encoding="utf-8")
+
+    assert "hookMatcherPresets" in js and "ca-he-chip" in js
+    assert "ca-he-segbtn" in js, "类型切换应为分段按钮，避免 Servo 下拉遮挡"
+    assert "ca-he-foot" not in js, "底部重复按钮组已移除，保存固定在页头"
+
+    build = js[js.index("function buildHookDetail") : js.index("function stringType")]
+    assert build.index("execCard=el(") < build.index("const ctx=el('section','ca-ctx')")
+    assert build.index("dbody.append(execCard)") < build.index("dbody.append(ctx)")
+    assert ".ca-exec-top" in css and ".ca-he-chips" in css
+
+
+def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
+    cfg = SimpleNamespace(
+        tool_loading=SimpleNamespace(value="auto"),
+        pinned_tools=SimpleNamespace(value=[]),
+        ai_capability_state=SimpleNamespace(value={}),
+        set=lambda item, value, save: setattr(item, "value", value),
+    )
+    panel = SimpleNamespace(cfg=cfg, _reload=MagicMock(), _plugin_manager=MagicMock())
+    registry = SimpleNamespace(has=lambda name: name == "wiki")
+    monkeypatch.setattr("app.tools.registry.ToolRegistry.get_instance", lambda: registry)
+    update = page.CapabilityPage.write_value
+    update(panel, "tool_loading", "false")
+    assert cfg.tool_loading.value == "full"
+    update(panel, "tool_loading", "true")
+    update(panel, "pin_tool:wiki", "true")
+    update(panel, "pin_tool:unknown", "true")
+    assert cfg.tool_loading.value == "auto" and cfg.pinned_tools.value == ["wiki"]
+    update(panel, "pin_tool:wiki", "false")
+    assert cfg.pinned_tools.value == []
+    panel._plugin_manager.assert_not_called()
+
+
+def test_mcp_deep_link_waits_for_document():
+    panel = SimpleNamespace(_view=None, _loading=True, call_js=MagicMock())
+    panel._send_pending_mcp_server = lambda: page.CapabilityPage._send_pending_mcp_server(panel)
+    page.CapabilityPage.open_mcp_server(panel, "wiki")
+    panel.call_js.assert_not_called()
+    panel._view, panel._loading = object(), False
+    panel._send_pending_mcp_server()
+    panel._send_pending_mcp_server()
+    panel.call_js.assert_called_once_with("openCapabilityMcp", "wiki")
+
+
+def test_hide_runtime_plugins_without_tools(tmp_path, monkeypatch):
+    pm = MagicMock()
+    pm.list_plugins.return_value = [
+        SimpleNamespace(name=name, path=tmp_path / name, version="1", is_system=True, description="", components={"tools": True})
+        for name in ("python-runtime", "node-runtime", "real")
+    ]
+    pm.disabled_items.side_effect = lambda name, tab: ["docs"] if name == "real" else []
+    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("app.tools.registry.ToolRegistry.get_instance", MagicMock())
+    panel = SimpleNamespace(cfg=page.Settings.get_instance(), _plugin_manager=lambda: pm, catalog=page.ToolCatalog(tmp_path))
+    result = page.CapabilityPage._components(panel, "tools")
+    assert [g["id"] for g in result["groups"]] == ["real"]
+    assert result["groups"][0]["items"][0]["checked"] is False
+
+
+def test_overview_keeps_learning_off_the_two_switches():
+    script = (ROOT / "capability-manager/ui/view.js").read_text(encoding="utf-8")
+    quick = script.split("function loadingBar(info){", 1)[1].split("function openLearning()", 1)[0]
+    assert quick.index("control('AI 接管','ai_capability_management'") < quick.index("control('按需调用','tool_loading'")
+    assert all(token not in quick for token in ("ca-note", "readHistory", "info.last", "学习记录"))
+    assert "button('',openLearning,'ca-tile')" in script
+    assert "results:'学习成果',process:'学习过程',records:'执行记录'" in script
+
+
+def test_selection_strategy_and_model_writes_are_validated():
+    cfg = SimpleNamespace(
+        tool_selection=SimpleNamespace(value="auto"),
+        tool_selection_model=SimpleNamespace(value=""),
+        llm_saved_providers=SimpleNamespace(value={"p": {"模型名称": "small", "API_KEY": "private"}}),
+        set=lambda item, value, save: setattr(item, "value", value),
+    )
+    panel = SimpleNamespace(cfg=cfg, _reload=MagicMock())
+    update = page.CapabilityPage.write_value
+    for mode in ("fast", "auto", "precise", "deep"):
+        update(panel, "tool_selection", mode)
+        assert cfg.tool_selection.value == mode
+    update(panel, "tool_selection", "invalid")
+    assert cfg.tool_selection.value == "deep"
+    update(panel, "tool_selection_model", "p||small")
+    update(panel, "tool_selection_model", "other||unknown")
+    assert cfg.tool_selection_model.value == "p||small"
+    update(panel, "tool_selection_model", "")
+    assert not cfg.tool_selection_model.value

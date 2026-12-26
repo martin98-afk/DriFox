@@ -205,3 +205,22 @@ class TestMailContainsTeamName:
         assert len(members) == n_threads, f"并发 join 后成员数应={n_threads}，实际 {len(members)}"
         names = {m["agent_name"] for m in members}
         assert names == {f"agent_{i}" for i in range(n_threads)}, "并发 join 不应丢失成员（lost update）"
+
+
+class TestLeaveSnapshotIsolation:
+    """回归：全员离队只清本 run 快照，不误清其他团队（已落盘未恢复）的记录。"""
+
+    def test_leave_all_members_keeps_other_run_snapshot(self, team_manager):
+        tm = team_manager
+        run_a = tm.start_team_run(force=True)
+        tm.join_team("a1", "leader", run_id=run_a, team_label="A")
+        tm.join_team("a2", "build", run_id=run_a, team_label="A")
+        run_b = tm.start_team_run(force=True)
+        tm.join_team("b1", "leader", run_id=run_b, team_label="B")
+        # 模拟 B 团队已落盘未恢复：B 成员不在活跃 members，仅快照残留
+        tm._get_team_data("default")["members"].pop("b1", None)
+        tm.leave_team("a1")
+        tm.leave_team("a2")
+        snap = tm._get_team_data("default").get("team_members") or {}
+        assert "a1" not in snap and "a2" not in snap, "A 团队快照应清空"
+        assert "b1" in snap and snap["b1"].get("run_id") == run_b, "B 团队快照不应被清空"

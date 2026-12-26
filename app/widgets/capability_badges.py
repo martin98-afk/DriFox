@@ -19,7 +19,7 @@ from typing import Any, Dict, FrozenSet, List, Tuple
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QWidget
 
-from app.utils.design_tokens import Colors, font_size_css
+from app.utils.design_tokens import Colors, font_size_css, set_style_sheet_if_changed
 from app.utils.utils import get_font_family_css
 
 # 徽章类别标识（供 show 掩码筛选）
@@ -125,31 +125,36 @@ class ModelCapabilityBadges(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        think_text, think_bg, vision_text, vision_bg, effort_text_c, effort_bg = cap_badge_colors()
-
         if BADGE_THINKING in self._show and self._caps.get("supports_thinking"):
-            self.think_label = self._make_badge("开关思考", think_text, think_bg, "支持思考开关", layout)
+            self.think_label = self._make_badge("开关思考", "支持思考开关", layout)
 
         effort_values = effort_values_of(self._caps)
         if BADGE_EFFORT in self._show and effort_values:
             effort_text = "/".join(effort_values)
-            self.effort_label = self._make_badge(
-                "思考强度", effort_text_c, effort_bg, f"支持的思考强度: {effort_text}", layout
-            )
+            self.effort_label = self._make_badge("思考强度", f"支持的思考强度: {effort_text}", layout)
 
         if BADGE_VISION in self._show and self._caps.get("supports_vision"):
-            self.vision_label = self._make_badge("多模态", vision_text, vision_bg, "支持多模态输入", layout)
+            self.vision_label = self._make_badge("多模态", "支持多模态输入", layout)
+        self.refresh_style()
 
-    def _make_badge(self, text: str, text_color: str, bg_color: str, tip: str, layout: QHBoxLayout) -> QLabel:
+    def refresh_style(self):
+        """主题和字号变化时只更新现有徽章，保留行内编辑和提示设置。"""
+        if not self.has_any_badge():
+            return
+        colors = cap_badge_colors()
+        for index, name in enumerate(("think_label", "vision_label", "effort_label")):
+            label = getattr(self, name, None)
+            if label is not None:
+                fg, bg = colors[index * 2 : index * 2 + 2]
+                set_style_sheet_if_changed(
+                    label,
+                    f"color: {fg}; background-color: {bg}; border-radius: 4px; padding: 0 6px;"
+                    f"font-weight: 600; {get_font_family_css()} {font_size_css(10)};",
+                )
+
+    def _make_badge(self, text: str, tip: str, layout: QHBoxLayout) -> QLabel:
         """构造能力徽章（文字胶囊，替换 emoji）"""
         lbl = QLabel(text, self)
-        lbl.setStyleSheet(
-            f"color: {text_color};"
-            f"background-color: {bg_color};"
-            f"border-radius: 4px; padding: 0 6px 0 6px;"
-            f"font-weight: 600;"
-            f"{get_font_family_css()} {font_size_css(10)};"
-        )
         lbl.setFixedHeight(18)
         lbl.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         lbl.setToolTip(tip)

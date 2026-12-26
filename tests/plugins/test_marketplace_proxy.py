@@ -187,6 +187,7 @@ def test_detect_system_proxy_env_fallback(monkeypatch):
     import pm_ui.proxy as pm_proxy
 
     monkeypatch.setattr(pm_proxy, "_win_registry_proxy", lambda: None)
+    monkeypatch.setattr(pm_proxy, "_mac_scutil_proxy", lambda: None)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
     monkeypatch.delenv("https_proxy", raising=False)
     monkeypatch.delenv("HTTP_PROXY", raising=False)
@@ -199,6 +200,7 @@ def test_detect_system_proxy_none(monkeypatch):
     import pm_ui.proxy as pm_proxy
 
     monkeypatch.setattr(pm_proxy, "_win_registry_proxy", lambda: None)
+    monkeypatch.setattr(pm_proxy, "_mac_scutil_proxy", lambda: None)
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
     assert detect_system_proxy() is None

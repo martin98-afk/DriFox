@@ -2,6 +2,38 @@
 
 同一题单、同一 prompt、同一判分器，只换 harness，用来回答「同一模型下，不同 agent harness 的完成率差多少」。
 
+[文件任务实测与逐题用量](FILE_TASKS.md)记录两个模型、七项文件任务的耗时、回复验收及工具基准。
+
+同一模型在不同 DriFox 版本上的真实耗时、用量和严格完成率见[单任务配对测试](TASK_SPEED.md)。长期运行、压缩质量与交接验收见[可靠性测试说明](RELIABILITY.md)。
+
+两个 MiniMax 模型的小文件任务逐题数据见[冷启动实测](EXPLICIT_READS.md)，包含格式错误、请求上限和变慢的样本。
+
+## 固定题的请求次数和用量
+
+`efficiency.py` 在隔离的工作目录跑一次完整的 `run_oneshot`，计时不含初始化 Qt 与后端。默认使用本机回放模型，根据实际收到的工具结果推进，验证回答、工具调用配对、关键证据和文件内容。回放不访问模型供应商，token 数保持为空。用以下命令复测。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/perf/test_harness_efficiency.py
+.venv/bin/python -m benchmarks.harness.efficiency search
+```
+
+可选题目为 `answer`、`read`、`parallel`、`search`、`edit`。提供 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY` 后，显式加 `--live --model 模型名` 才会产生模型费用。只在受信任的源码和内置插件下运行。默认不发送工作目录原路径，目录中只有合成文件和应用自动生成的项目配置。拒绝命令与题目以外的写入。
+
+实测模式通过本机回环服务把工具和消息转换为非流式 Anthropic Messages 请求。每轮的 `system` 和 `tools` 为字符数，`input` 和 `output` 为接口用量，`cached` 已计入输入。按所有轮次输入和输出之和统计用量，不按价格折算。`passed` 去除界面的计划和追问标签后核对答案，`strict_passed` 同时要求原始回答符合格式。两版都通过同一判分标准才比较成功任务耗时。请将回放、付费回环和原生流式三类数据分开报告。
+
+## 长工具任务的请求量与耗时
+
+运行以下命令可在临时工作区对照关闭和开启提前摘要的两次 CLI 任务。运行第二条时需在测试环境提供 tiktoken。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m benchmarks.harness.tool_history --rounds 128 --limits 0 65536
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m benchmarks.harness.tool_history --rounds 128 --limits 65536 0 --encoding o200k_base
+```
+
+两组都实际读取 128 个文件、持久化会话、发送 129 次主请求，另计摘要请求。每轮检查首个文件的证据、当前任务、最新结果和工具调用配对，最后检查完整的工具执行序列。模型和摘要由本机回环服务模拟。计时包含 CLI 启动，不能据此估算线上推理时长。指定编码时只统计请求及模型回答的紧凑 JSON，包含摘要开销，省略 SSE 封装，不代表供应商计费量。真实模型应另外核对结果正确性、请求次数、累计输入输出和端到端时间。
+
+系统上下文插件的 `codex_tool_history_tokens` 默认为 0，按窗口预算压缩。基准显式传入 65536 时启用提前摘要，统计当前任务尚未摘要的工具调用组。至少留下最近三个完整组，并按 `codex_recent_tokens` 尽量保留更多。可替换部分达到半个预算后才更新摘要，保留当前输入和固定规则。提前摘要会重建部分缓存前缀，也可能遗漏早期细节。开启模型摘要时沿用原有模型和备用模型配置，会增加请求。改回 0 后停止新的提前摘要，既有检查点仍会重放。
+
 ## 数据与判分
 
 - 题源：Exercism `exercises/practice`（本地 `tmp/exercism-python`，143 题，筛出有测试、无第三方依赖、测试数 ≥3 的 55 题）

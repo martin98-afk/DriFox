@@ -19,6 +19,12 @@ def _card_font_px() -> int:
 
 
 def theme() -> str:
+    from app.utils.design_tokens import Animations
+
+    motion = "1" if Animations.motion_enabled() else "0"
+    transitions = "" if motion == "1" else (
+        "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
+    )
     palette = (
         "--paper:var(--surface);--band:var(--sunken);--line:var(--border);--ink:var(--text);"
         "--muted:var(--text-secondary);--blue:var(--accent);--picked:var(--selected);--over:var(--hover);"
@@ -28,7 +34,10 @@ def theme() -> str:
         "--blue:#154fc5;--picked:#e4efff;--over:#f0f5fc;--field:#fff;--stroke:#becfe4;color-scheme:light"
     )
     # 追加在 _font_css 之后：同选择器后写生效，只影响本卡片
-    return _theme_css() + _font_css() + f"body{{font-size:{_card_font_px()}px}}" + ":root{" + palette + "}"
+    return (
+        _theme_css() + _font_css() + f"body{{font-size:{_card_font_px()}px;--picker-motion:{motion}}}"
+        + ":root{" + palette + "}" + transitions
+    )
 
 
 def document() -> str:
@@ -50,8 +59,11 @@ body::before { content:''; position:fixed; inset:0; z-index:-1; background:var(-
 body { display:flex; flex-direction:column; color:var(--ink); line-height:1.3;
   --cost:54px; --features:96px; --pad:14px; --indent:20px; --tail:32px }
 button,input { font:inherit; color:inherit; background:transparent; padding:0; border:0; min-width:0 }
-button { cursor:pointer; border-radius:8px }
-button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2px }
+button { cursor:pointer; border-radius:var(--r-control) }
+.action, .gedit, .textbtn, #close, #clear, #pclose, footer > label {
+  transition:background-color .12s ease-out, border-color .12s ease-out, color .12s ease-out }
+.action:active, .gedit:active, .textbtn:active { background:var(--picked); color:var(--blue) }
+button:focus-visible { outline:2px solid var(--blue); outline-offset:-2px }
 button:hover { background:var(--over) }
 svg { flex:none; width:1.25em; height:1.25em; pointer-events:none }
 header, footer, label, .group, .model, .name, .caps, .badge, #title, #pinned, .action,
@@ -76,21 +88,35 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
   /* --band 深色下是半透明的，单铺会透出下面滚动的模型行；先用纸色打底再叠 band */
   background-color:var(--paper); background-image:linear-gradient(var(--band),var(--band)) }
 .group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
-.group img,#pinned img { width:24px; height:24px; object-fit:contain; border-radius:5px; padding:3px; background:rgba(108,77,252,.1) }
+.group img,#pinned img { width:24px; height:24px; object-fit:contain; border-radius:5px; padding:3px; background:var(--picked) }
 .group .picon,#pinned .picon { width:24px; height:24px; flex:none; border-radius:5px; display:flex;
   align-items:center; justify-content:center; font-size:.72em; font-weight:650;
-  background:rgba(108,77,252,.14); color:#7c6cf0 }
+  background:var(--picked); color:var(--blue) }
 .group b,#pinned b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600 }
-.arrow { font-size:.83em; color:var(--muted) }
+.arrow { font-size:.83em; color:var(--muted); transition:transform .12s ease-out }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
 #pinned { padding-left:6px; color:var(--blue) }
 .count { margin-left:0 }
 .rows { padding:2px 0 4px }
+.windowed .rows { position:relative; padding:0 }
+.windowed .model { position:absolute; left:0; height:2.1em }
+.windowed .price { line-height:1.12; max-height:2.24em; overflow:hidden }
 .model { width:100%; min-height:2.1em; padding:0 var(--pad); text-align:left;
-  display:grid; align-items:center;
+  display:grid; align-items:center; transition:background-color .12s ease-out;
   grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) }
-.model[aria-selected=true] { background:var(--picked); color:var(--blue) }
+/* 搜索框保留输入焦点。短线表示键盘目标，勾选始终表示已生效的模型。 */
+.model.pointed {
+  background:linear-gradient(var(--blue),var(--blue)) 4px center / 3px 1.15em no-repeat var(--over);
+  animation:point-row .12s ease-out }
+@keyframes point-row { from { background-size:3px .55em } to { background-size:3px 1.15em } }
+.model:active { background-color:var(--picked) }
+.model[aria-selected=true] { background-color:var(--picked); color:var(--blue) }
+@media (prefers-reduced-motion:reduce) {
+  .model { transition:none }
+  .model.pointed { animation:none }
+}
 .model[aria-selected=true] .name { font-weight:650 }
+.model .price.missing { opacity:.58; }
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
 .name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
@@ -110,12 +136,13 @@ header > .caps { text-align:right; padding-right:6px }
 #close,#clear { height:22px }
 #close svg { width:11px; height:11px }
 #clear { width:22px }
-#empty { text-align:center; padding:24px 4px; color:var(--muted) }
+#empty { text-align:center; padding:16px 4px; color:var(--muted) }
+#empty button { display:block; margin:6px auto 0; padding:4px 10px; color:var(--blue) }
 /* margin-top:auto：列表为空或内容比卡片矮时，footer 贴到卡片底部，
    而不是紧跟 header 悬在中间 */
 footer { border-top:1px solid var(--line); background:var(--band); padding:8px var(--pad);
   gap:6px; margin-top:auto }
-.action, footer > label { height:2.1em; border:1px solid var(--stroke); border-radius:7px; padding:0 7px;
+.action, footer > label { height:2.1em; border:1px solid var(--stroke); border-radius:var(--r-control); padding:0 7px;
   gap:5px; background:var(--field); font-size:.92em }
 .action { flex:none; width:2.1em; padding:0; justify-content:center; font-weight:500 }
 .action span { display:none }
@@ -137,23 +164,22 @@ kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid v
 .small .action em { display:none }
 .narrow { --cost:30px; --features:0px }
 .narrow .caps,.narrow header > .caps { display:none }
-@media(max-height:150px) { header { height:2.2em } footer { padding:3px } .action, footer > label { height:1.8em } }
+/* 浮层最低 160px。暂停时 Servo 短暂缩至 1px，表头和页脚必须保持原高度。 */
 /* ── 二级页：模型参数 ─────────────────────────────────────────────
    与列表页同一套变量与密度：字段行 2.3em、分组标题 .78em，
    不另起一套视觉，切页时字号和间距不跳。 */
-/* 二级页盖在列表之上：列表只淡出+左移，不移除 DOM，切换才有过渡可看。
+/* 参数页在完整列表上方过渡。Servo 的首次动画帧可能延后，底页先淡出会闪白。
    注意容器 id 必须是 #ppage——叫 #params 会和 footer 那个 id="params"
    的按钮撞车，把它 flex:1 拉成整条。 */
 body { position:relative }
-body > header, body > footer, #list { transition:opacity .16s ease-out, transform .16s ease-out }
 body.in-params > header,
 body.in-params > footer,
-body.in-params > #list { opacity:0; transform:translateX(-16px); pointer-events:none }
+body.in-params > #list { pointer-events:none }
 #ppage { position:absolute; inset:0; z-index:2; display:flex; flex-direction:column;
   background:var(--paper); border-radius:10px; overflow:hidden;
   transition:opacity .18s ease-out, transform .18s ease-out }
 #ppage[hidden] { display:none }
-#ppage.enter { opacity:0; transform:translateX(20px); pointer-events:none }
+#ppage.enter { opacity:0; transform:translateX(12px); pointer-events:none }
 #phead { flex:none; display:flex; align-items:center; gap:6px; height:2.6em;
   padding:0 10px 0 var(--pad); border-bottom:1px solid var(--line) }
 #ptitle { flex:1; min-width:0; display:flex; align-items:baseline; gap:8px; overflow:hidden }
@@ -174,7 +200,7 @@ body.in-params > #list { opacity:0; transform:translateX(-16px); pointer-events:
   overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 .pfield input[type=text], .pfield input[type=password], .pfield input[type=number], .pfield select {
   flex:1; min-width:0; height:2em; padding:0 8px; border:1px solid var(--stroke);
-  border-radius:7px; background:var(--field); color:var(--ink); font:inherit; font-size:.94em;
+  border-radius:var(--r-control); background:var(--field); color:var(--ink); font:inherit; font-size:.94em;
   outline:none; transition:border-color .12s, box-shadow .12s }
 .pfield input:focus, .pfield select:focus {
   border-color:var(--blue); box-shadow:0 0 0 3px rgba(49,104,219,.13) }
@@ -187,7 +213,7 @@ body.in-params > #list { opacity:0; transform:translateX(-16px); pointer-events:
   border-right:1.6px solid var(--muted); border-bottom:1.6px solid var(--muted);
   transform:translateY(-70%) rotate(45deg); pointer-events:none }
 .pchoose { flex:1; width:100%; height:2em; padding:0 24px 0 8px; border:1px solid var(--stroke);
-  border-radius:7px; background:var(--field); color:var(--ink); font:inherit; font-size:.94em;
+  border-radius:var(--r-control); background:var(--field); color:var(--ink); font:inherit; font-size:.94em;
   text-align:left; cursor:pointer; position:relative; overflow:hidden; white-space:nowrap;
   text-overflow:ellipsis; transition:border-color .12s, box-shadow .12s }
 .pchoose:focus, .pchoose[aria-expanded="true"] { border-color:var(--blue);
@@ -213,21 +239,27 @@ body.in-params > #list { opacity:0; transform:translateX(-16px); pointer-events:
   color:var(--ink); font:inherit; font-size:.94em; cursor:pointer; text-align:left }
 .pmenu button:hover, .pmenu button.on { background:var(--picked); color:var(--blue) }
 .pmenu em { font-style:normal; font-size:.9em; color:var(--muted); font-variant-numeric:tabular-nums }
-.pswitch { flex:none; width:2.25em; height:1.28em; border-radius:.64em; background:var(--stroke);
-  position:relative; cursor:pointer; transition:background .15s; border:0; padding:0 }
-.pswitch::after { content:''; position:absolute; top:.14em; left:.14em; width:1em; height:1em;
-  border-radius:50%; background:#fff; box-shadow:0 1px 2px rgba(16,32,54,.28);
-  transition:transform .15s ease-out }
-.pswitch[aria-checked=true] { background:var(--blue) }
-.pswitch[aria-checked=true]::after { transform:translateX(.97em) }
+.pswitch { flex:none; width:var(--switch-w); height:var(--switch-h); border-radius:var(--switch-h);
+  position:relative; cursor:pointer; transition:background-color .12s ease-out; border:0; padding:0;
+  background:rgba(119,127,141,.46) }
+.pswitch::after { content:''; position:absolute; top:3px; left:3px; width:calc(var(--switch-h) - 6px);
+  height:calc(var(--switch-h) - 6px); border-radius:50%; background:#fff;
+  transition:transform .12s ease-out, background-color .12s ease-out }
+.pswitch[aria-checked=true] { background:var(--accent) }
+.pswitch[aria-checked=true]::after {
+  transform:translateX(calc(var(--switch-w) - var(--switch-h))); background:var(--switch-knob) }
 .pswitch:focus-visible { outline:2px solid var(--blue); outline-offset:2px }
 .prange { flex:1; min-width:0; display:flex; align-items:center; gap:9px }
-.prange input[type=range] { flex:1; min-width:0; -webkit-appearance:none; appearance:none;
-  height:.3em; border-radius:.15em; background:var(--line); outline:none }
-.prange input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:1em; height:1em;
-  border-radius:50%; background:var(--blue); border:2px solid var(--field);
-  box-shadow:0 1px 3px rgba(21,79,197,.35); cursor:pointer }
-.prange input[type=range]:focus-visible { box-shadow:0 0 0 3px rgba(49,104,219,.13) }
+/* 保留原生范围输入的键盘与指针事件。Servo 的原生拇指不支持 WebKit 伪元素。 */
+.pslider { flex:1; min-width:0; position:relative; height:26px; display:flex; align-items:center }
+.pslider input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer }
+.ptrack { position:relative; height:4px; margin:0 8px; flex:1; border-radius:2px; pointer-events:none;
+  background:linear-gradient(to right, var(--accent) var(--value), var(--stroke) var(--value)) }
+.ptrack::after { content:''; position:absolute; left:var(--value); top:50%; width:14px; height:14px;
+  transform:translate(-50%,-50%); border-radius:50%; background:var(--accent); border:2px solid var(--paper);
+  box-shadow:0 1px 3px rgba(0,0,0,.24); transition:box-shadow .12s ease-out }
+.pslider:hover .ptrack::after, .pslider:focus-within .ptrack::after {
+  box-shadow:0 0 0 2px var(--accent) }
 .prange b { flex:none; width:2.7em; text-align:right; font-size:.9em; font-weight:500; color:var(--muted) }
 #pfoot { flex:none; display:flex; align-items:center; gap:8px; padding:8px var(--pad);
   border-top:1px solid var(--line); background:var(--band) }
@@ -235,7 +267,7 @@ body.in-params > #list { opacity:0; transform:translateX(-16px); pointer-events:
   overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 .textbtn { flex:none; display:inline-flex; align-items:center; justify-content:center;
   height:2.1em; padding:0 9px; border:1px solid var(--stroke);
-  border-radius:7px; background:var(--field); color:var(--ink); font:inherit;
+  border-radius:var(--r-control); background:var(--field); color:var(--ink); font:inherit;
   font-size:.9em; font-weight:500 }
 .textbtn:hover { background:var(--picked); color:var(--blue) }
 """
@@ -284,7 +316,13 @@ const paths = {
   back:'M15 5l-7 7 7 7',
   image:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M3 17l5-5 4 4 4-6 5 6M9 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0'
 };
+const icons = new Map();
 function icon(node, key) {
+  const shapeNode = icons.get(key);
+  if (shapeNode) {
+    node.prepend(shapeNode.cloneNode(true));
+    return;
+  }
   // SVG 内 stroke 不跟随 CSS color（Servo 下会落成近黑，深色主题整个看不见），
   // 所以这里一个都不能留给 currentColor；浅深色共用一套中性灰，两边都能读
   const color = {
@@ -298,6 +336,7 @@ function icon(node, key) {
   const shape = [].concat(paths[key]).map(d => `<path d="${d}"/>`).join('');
   node.insertAdjacentHTML('afterbegin', `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="${color}"
     stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`);
+  icons.set(key, node.firstElementChild.cloneNode(true));
 }
 icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
 icon(byId('clear'),'close'); icon(byId('close'),'close');
@@ -310,12 +349,14 @@ function add(parent, tag, cls, text) {
   return node;
 }
 // 量 header + list + footer 的实际高度上报 Qt，卡片按此收缩（列表自带 max-height）。
-let reportedH = 0;
+let reportedH = 0, showEpoch = 0;
 // 滚动条出现/消失会让行内容区变窄，表头按同一宽度补偿，列头才与数字对齐。
 function syncColumns() {
   const pad = parseFloat(getComputedStyle(document.body).getPropertyValue('--pad')) || 12;
   const scrollbar = list.offsetWidth - list.clientWidth;
-  document.querySelector('header').style.paddingRight = (pad + scrollbar) + 'px';
+  const style = document.querySelector('header').style;
+  const right = (pad + scrollbar) + 'px';
+  if (style.paddingRight !== right) style.paddingRight = right;
 }
 function reportHeight() {
   // 暂停帧时 Servo 将视口缩到 1×1，此时紧凑样式量出的高度不能留给下次展开。
@@ -335,7 +376,7 @@ function reportHeight() {
   h = Math.ceil(h);
   if (h === reportedH) return;
   reportedH = h;
-  if (api) api.height(h);
+  if (api) api.height(showEpoch, h);
 }
 function layout(measure = true) {
   const width = document.body.clientWidth;
@@ -345,55 +386,135 @@ function layout(measure = true) {
   document.body.classList.toggle('small', width < 300);
   document.body.classList.toggle('narrow', width < 240);
   syncHeader();
-  if (measure) reportHeight();
+  if (measure) { mountRows(); reportHeight(); }
 }
 // 分组头用 position:sticky 自己吸顶，标题栏固定显示「选择模型」。
 // 原「克隆分组头去替换标题」隐藏了原分组头，Servo 下折叠箭头会整块消失。
 function syncHeader() {
-  tip.hidden = true;
+  if (!tip.hidden) tip.hidden = true;
 }
-function point(row) {
-  if (active) active.classList.remove('pointed');
-  active = row;
-  if (row) {
-    row.classList.add('pointed');
-    input.setAttribute('aria-activedescendant', row.id);
-    const bounds = list.getBoundingClientRect(), rect = row.getBoundingClientRect();
-    if (rect.top < bounds.top) list.scrollTop -= bounds.top - rect.top;
-    else if (rect.bottom > bounds.bottom) list.scrollTop += rect.bottom - bounds.bottom;
+// 大清单只挂载可视行和两端的缓冲。分组头仍在正常文档流内，
+// 折叠、高度回报与吸顶继续由浏览器处理。键盘始终遍历完整匹配集。
+let windowed = false;
+// 搜索退格、反向滚动常回到刚离开的几屏。只复用同一目录、同一模型的节点，
+// 避免图标和价格重复解析。池内节点不参与布局，也不持有键盘焦点。
+const recentRows = new Map();
+function unmountRow(item) {
+  const row = item.node;
+  row.remove();
+  item.group.mounted.delete(item);
+  item.node = null;
+  recentRows.set(item, row);
+  if (recentRows.size > 96) recentRows.delete(recentRows.keys().next().value);
+}
+function mountRows() {
+  if (!windowed || window.innerWidth <= 1) return;
+  const area = list.getBoundingClientRect();
+  const ranges = [];
+  for (const g of groups) {
+    if (g.section.hidden || g.body.hidden || !g.matches.length) continue;
+    const box = g.body.getBoundingClientRect();
+    const step = box.height / g.matches.length;
+    if (!step) continue;
+    // 各多留约半屏。位移不超过两行时保持挂载，连续滚动按步补齐，避免攒成大批。
+    const first = Math.floor((area.top - box.top) / step);
+    const last = Math.ceil((area.bottom - box.top) / step);
+    const count = g.matches.length;
+    const pad = Math.max(5, Math.ceil(area.height / (2 * step)));
+    let start = Math.min(count, Math.max(0, first - pad));
+    let end = Math.max(0, Math.min(count, last + pad));
+    if (g.range && g.range.start <= Math.max(0, first - pad + 2) && g.range.end >= Math.min(count, last + pad - 2)
+        && end > start && g.range.end - g.range.start <= last - first + 2 * pad + 1) {
+      ({start, end} = g.range);
+    } else g.range = {start, end};
+    ranges.push({g, start, end});
+  }
+  for (const {g, start, end} of ranges) {
+    for (const item of g.mounted) {
+      // 保留键盘焦点行，手动滚动后 aria-activedescendant 仍有目标。
+      if (item === active || (item.index >= start && item.index < end)) continue;
+      unmountRow(item);
+    }
+    for (let i = start; i < end; i++) {
+      const item = g.matches[i];
+      if (item.node) continue;
+      const row = buildRow(item);
+      row.style.top = (i * 2.1) + 'em';
+      row.classList.toggle('pointed', item === active);
+      g.mounted.add(item);
+    }
+  }
+}
+function reveal(item, center) {
+  const g = item.group;
+  if (g.body.hidden || g.section.hidden || item.index < 0) return;
+  const area = list.getBoundingClientRect(), box = g.body.getBoundingClientRect();
+  const row = windowed ? null : item.node.getBoundingClientRect();
+  const height = row ? row.height : box.height / g.matches.length;
+  const top = row ? row.top : box.top + item.index * height;
+  const inset = area.top + g.head.offsetHeight;
+  if (center) list.scrollTop += Math.round(top - inset - (area.bottom - inset - height) / 2);
+  else if (top < inset) list.scrollTop -= Math.ceil(inset - top);
+  else if (top + height > area.bottom) list.scrollTop += Math.ceil(top + height - area.bottom);
+  else return false;
+  return true;
+}
+function point(item, ensureVisible = true) {
+  // 方向键移动到同一屏内已挂载的行时，只改新旧两处焦点。筛选和跨屏仍同步挂载。
+  const moved = item && ensureVisible && reveal(item, false);
+  const previous = active;
+  active = item;
+  if (!ensureVisible || !item?.node || moved) mountRows();
+  if (previous && previous.node && previous !== item) previous.node.classList.remove('pointed');
+  if (item) {
+    if (item.node) item.node.classList.add('pointed');
+    input.setAttribute('aria-activedescendant', 'row-' + item.model.id);
   } else input.removeAttribute('aria-activedescendant');
 }
-function filter(reset) {
+function filter(reset, center = false) {
   const query = input.value.trim().toLowerCase();
   byId('clear').hidden = !input.value;
   visible = [];
   let total = 0;
   for (const g of groups) {
-    if (reset) g.body.hidden = false;
+    if (reset && g.body.hidden) g.body.hidden = false;
     g.head.setAttribute('aria-expanded', String(!g.body.hidden));
     const all = g.name.includes(query);
-    let count = 0;
-    for (const row of g.rows) {
-      row.hidden = !all && !row.key.includes(query);
-      if (!row.hidden) {
-        count++;
-        if (!g.body.hidden) visible.push(row);
-      }
+    const matches = [];
+    for (const item of g.rows) {
+      const show = all || item.key.includes(query);
+      const index = show ? matches.length : -1;
+      if (windowed && item.node && index >= 0 && item.index !== index) item.node.style.top = (index * 2.1) + 'em';
+      item.index = index;
+      if (show) matches.push(item);
+      if (!windowed && item.node.hidden === show) item.node.hidden = !show;
     }
-    g.section.hidden = !count;
-    g.count.textContent = count;
-    total += count;
+    if (windowed) {
+      for (const item of g.mounted) {
+        if (item.index < 0 || g.body.hidden) {
+          unmountRow(item);
+        }
+      }
+      if (!g.matches || g.matches.length !== matches.length) g.body.style.height = (matches.length * 2.1) + 'em';
+    }
+    g.matches = matches;
+    g.range = null;
+    if (!g.body.hidden) for (const item of matches) visible.push(item);
+    g.section.hidden = !matches.length;
+    if (g.count.textContent !== String(matches.length)) g.count.textContent = matches.length;
+    total += matches.length;
   }
   byId('count').textContent = total;
   byId('empty').hidden = total > 0;
   if (reset) list.scrollTop = 0;
-  point(query && reset ? visible[0] : null);
+  if (center && selected) reveal(selected, true);
+  // 搜索已回到列表起点，首条命中无需再测一轮位置。
+  point(query && reset ? visible[0] : null, false);
   syncHeader();
   reportHeight();
 }
 function fold(group) {
   if (!group) return;
-  if (group === stuck) list.scrollTop += group.head.getBoundingClientRect().top - list.getBoundingClientRect().top;
   group.body.hidden = !group.body.hidden;
   filter(false);
 }
@@ -424,63 +545,115 @@ function build(provider) {
   edit.setAttribute('aria-label', '编辑供应商 ' + provider.name);
   icon(edit, 'edit');
   edit.onclick = e => { e.stopPropagation(); api.edit(provider.name); };
-  const g = {section,head,count,body,name:provider.name.toLowerCase(),rows:[]};
+  const g = {section,head,count,body,name:provider.name.toLowerCase(),rows:[],mounted:new Set()};
   head.onclick = () => fold(g);
-  for (const m of provider.models) {
-    const row = add(body, 'button', 'model');
-    row.id = 'row-' + m.id;
-    row.tabIndex = -1;
-    row.key = m.name.toLowerCase();
-    row.setAttribute('aria-selected', String(m.selected));
-    row.onclick = () => api.choose(version, m.id);
-    if (m.selected) selected = row;
-    const name = add(row, 'span', 'name');
-    const tick = add(name, 'span', 'tick');
-    if (m.selected) icon(tick,'check');
-    add(name, 'span', 'text', m.name);
-    m.prices.forEach((price,i) => {
-      add(row, 'span', 'price', price).dataset.label = ['入','出','读'][i];
-    });
-    const caps = add(row, 'span', 'caps');
-    ['思考','强度','多模态'].forEach((text,i) => {
-      if (!m.flags[i]) return;
-      const badge = add(caps, 'span', 'badge ' + ['think','level','image'][i]);
-      icon(badge, ['think','level','image'][i]);
-      add(badge, 'span', '', text);
-      badge.setAttribute('aria-label', text);
-      badge.title = text;
-    });
-    const info = add(row, 'span', 'info');
-    if (m.note) {
-      const help = add(info, 'span', 'help');
-      icon(help, 'info');
-      help.dataset.tip = m.tip;
-    }
-    g.rows.push(row);
+  for (const model of provider.models) {
+    const item = {model, group:g, key:model.name.toLowerCase(), node:null, revision:version};
+    g.rows.push(item);
+    if (model.selected) selected = item;
+    if (!windowed) buildRow(item);
   }
   return g;
 }
-window.renderPicker = function(revision, providers, reset) {
+function buildRow(item) {
+  const cached = recentRows.get(item);
+  if (cached) {
+    recentRows.delete(item);
+    item.node = cached;
+    item.group.body.appendChild(cached);
+    return cached;
+  }
+  const m = item.model;
+  const row = item.node = document.createElement('button');
+  row.className = 'model';
+  row.id = 'row-' + m.id;
+  row.tabIndex = -1;
+  row.setAttribute('aria-selected', String(m.selected));
+  row.onclick = () => api.choose(item.revision, m.id);
+  const name = add(row, 'span', 'name');
+  const tick = add(name, 'span', 'tick');
+  if (m.selected) icon(tick,'check');
+  add(name, 'span', 'text', m.name);
+  m.prices.forEach((price,i) => {
+    const cell = add(row, 'span', price === '—' ? 'price missing' : 'price', price);
+    cell.dataset.label = ['入','出','读'][i];
+    cell.title = price;
+  });
+  const caps = add(row, 'span', 'caps');
+  ['思考','强度','多模态'].forEach((text,i) => {
+    if (!m.flags[i]) return;
+    const badge = add(caps, 'span', 'badge ' + ['think','level','image'][i]);
+    icon(badge, ['think','level','image'][i]);
+    add(badge, 'span', '', text);
+    badge.setAttribute('aria-label', text);
+    badge.title = text;
+  });
+  const info = add(row, 'span', 'info');
+  if (m.note) {
+    const help = add(info, 'span', 'help');
+    icon(help, 'info');
+    help.dataset.tip = m.tip;
+  }
+  item.group.body.appendChild(row);
+  return row;
+}
+// 沿用当前目录和控件。旧目录中已摘下的行保留旧版本号，不能误选新列表里的同一序号。
+function updateSelection(revision, ids) {
+  const checked = new Set(ids);
+  version = revision;
+  selected = null;
+  for (const group of groups) {
+    for (const item of group.rows) {
+      item.revision = revision;
+      const on = checked.has(item.model.id);
+      if (on) selected = item;
+      if (on === item.model.selected) continue;
+      item.model.selected = on;
+      const row = item.node || recentRows.get(item);
+      if (!row) continue;
+      row.setAttribute('aria-selected', String(on));
+      const tick = row.querySelector('.tick');
+      tick.replaceChildren();
+      if (on) icon(tick, 'check');
+    }
+  }
+}
+window.renderPicker = function(revision, providers, reset, emptyProvider, epoch, selection, loading) {
+  showEpoch = epoch;
+  if (selection) {
+    updateSelection(revision, selection);
+    if (!reset) return;
+  }
   if (reset) input.value = '';
   if (providers) {
     selected = null;
+    version = revision;
+    windowed = providers.reduce((n, p) => n + p.models.length, 0) > 96;
+    list.classList.toggle('windowed', windowed);
+    recentRows.clear();
+    active = null;
     list.replaceChildren();
     groups = providers.map(build);
-    add(list,'div','', '未找到匹配的模型').id = 'empty';
-    version = revision;
+    const empty = add(list, 'div', '');
+    empty.id = 'empty';
+    if (groups.length) {
+      empty.textContent = '未找到匹配的模型';
+      add(empty, 'button', '', '清空搜索').onclick = () => byId('clear').click();
+    } else if (loading) {
+      empty.textContent = '正在加载模型…';
+    } else if (emptyProvider) {
+      empty.textContent = '暂无可用的聊天模型';
+      add(empty, 'button', '', '配置供应商').onclick = () => api.edit(emptyProvider);
+    } else {
+      empty.textContent = '添加供应商后即可选择聊天模型';
+      add(empty, 'button', '', '添加供应商').onclick = () => api.create();
+    }
   }
   // 先恢复搜索和折叠状态，再让 filter 一次性上报本次展开的最终高度。
   if (reset) reportedH = 0;
   layout(false);
-  filter(reset || !!providers);
-  if (reset) {
-    input.focus();
-    if (selected) {
-      const pos = selected.getBoundingClientRect(), area = list.getBoundingClientRect();
-      list.scrollTop = Math.round(list.scrollTop + pos.top - area.top - (area.height - pos.height) / 2);
-      syncHeader();
-    }
-  }
+  filter(reset || !!providers, reset);
+  if (reset) input.focus();
 };
 input.oninput = () => filter(true);
 byId('clear').onclick = () => {input.value = ''; filter(true); input.focus()};
@@ -488,7 +661,7 @@ byId('close').onclick = () => api.dismiss();
 byId('add').onclick = () => api.create();
 byId('params').onclick = () => api.params();
 pinned.onclick = () => fold(stuck);
-list.onscroll = syncHeader;
+list.onscroll = () => {syncHeader(); mountRows()};
 window.onresize = layout;
 list.onmouseover = e => {
   const help = e.target.closest('.help');
@@ -502,17 +675,37 @@ list.onmouseover = e => {
 list.onmouseout = () => { tip.hidden = true };
 document.onkeydown = e => {
   if (e.isComposing || !api) return;
+  // 参数页的方向键、回车和斜杠归当前控件。Esc 先收起菜单，再返回原搜索。
+  if (document.body.classList.contains('in-params')) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      const menu = pbody.querySelector('.pmenu:not([hidden])');
+      if (menu) {
+        pcloseMenus();
+        menu.parentNode.querySelector('.pcaret, .pchoose').focus();
+      } else byId('pback').click();
+    }
+    return;
+  }
   if (e.key === 'Escape') {
     e.preventDefault();
     if (input.value) byId('clear').click(); else api.dismiss();
-  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+  } else if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp'].includes(e.key)) {
     e.preventDefault();
     if (!visible.length) return;
-    input.focus();
-    const i = visible.indexOf(active || selected), step = e.key === 'ArrowDown' ? 1 : -1;
-    point(visible[i < 0 ? (step > 0 ? 0 : visible.length - 1) : (i + step + visible.length) % visible.length]);
+    if (document.activeElement !== input) input.focus();
+    const current = active || selected, i = visible.indexOf(current);
+    const step = e.key.endsWith('Down') ? 1 : -1;
+    if (i < 0) point(visible[step > 0 ? 0 : visible.length - 1]);
+    else if (e.key.startsWith('Page')) {
+      // 翻页留出吸顶标题和一行上下文，首尾停止。方向键仍可循环，Home/End 留给输入框。
+      const group = current.group;
+      const height = group.body.getBoundingClientRect().height / group.matches.length;
+      const size = Math.max(1, Math.floor((list.clientHeight - group.head.offsetHeight) / (height || 1)) - 1);
+      point(visible[Math.max(0, Math.min(visible.length - 1, i + step * size))]);
+    } else point(visible[(i + step + visible.length) % visible.length]);
   } else if (e.key === 'Enter' && e.target === input && active) {
-    e.preventDefault(); active.click();
+    e.preventDefault(); api.choose(active.revision, active.model.id);
   } else if (e.key === '/' && e.target !== input) {
     e.preventDefault(); input.focus();
   }
@@ -533,12 +726,15 @@ function pnum(text) {
   return v > 0 ? v : null;
 }
 function pfmt(n) { return Number(n).toLocaleString('en-US'); }
+function flushParams() {
+  if (!ppushTimer) return;
+  clearTimeout(ppushTimer);
+  ppushTimer = 0;
+  if (api) api.paramsChanged(JSON.stringify(pvalues));
+}
 function ppush() {
   if (ppushTimer) clearTimeout(ppushTimer);
-  ppushTimer = setTimeout(() => {
-    ppushTimer = 0;
-    if (api) api.paramsChanged(JSON.stringify(pvalues));
-  }, 220);
+  ppushTimer = setTimeout(flushParams, 220);
 }
 function pset(key, value) { pvalues[key] = value; ppush(); }
 function pcloseMenus(except) {
@@ -561,6 +757,27 @@ function pmark(menu, inp) {
   Array.prototype.forEach.call(menu.querySelectorAll('button'), b => {
     b.className = (v && Number(b.getAttribute('data-v')) === v) ? 'on' : '';
   });
+}
+function placePmenu(anchor, menu) {
+  const gap = 4, limit = 210, pad = 6;
+  const bodyRect = pbody ? pbody.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  const topBound = Math.max(0, bodyRect.top) + pad;
+  const botBound = Math.min(window.innerHeight || 600, bodyRect.bottom) - pad;
+  const r = anchor.getBoundingClientRect();
+  const host = menu.offsetParent || menu.parentElement;
+  const hr = host ? host.getBoundingClientRect() : r;
+  const above = r.top - topBound - gap;
+  const below = botBound - r.bottom - gap;
+  const need = Math.min(limit, menu.scrollHeight || menu.offsetHeight || 120);
+  const up = below < need && (above >= need || above > below);
+  menu.style.maxHeight = Math.max(60, Math.min(limit, up ? above : below)) + 'px';
+  if (up) {
+    menu.style.top = 'auto';
+    menu.style.bottom = Math.round((host ? hr.bottom : r.top) - r.top + gap) + 'px';
+  } else {
+    menu.style.bottom = 'auto';
+    menu.style.top = Math.round((host ? (r.bottom - hr.top) : r.height) + gap) + 'px';
+  }
 }
 function presetLabel(v) {
   // 整百万先说 M：1000000 按 1024 除会变成 976.5625K
@@ -599,12 +816,20 @@ function pfield(f) {
     r.min = f.min; r.max = f.max; r.step = f.step; r.value = f.value;
     const out = document.createElement('b');
     const show = v => (f['float'] ? Number(v).toFixed(2) : String(Math.round(Number(v))));
-    out.textContent = show(f.value);
-    r.oninput = () => {
+    const slider = add(box, 'span', 'pslider');
+    const track = add(slider, 'span', 'ptrack');
+    slider.appendChild(r);
+    const sync = () => {
+      const ratio = (Number(r.value) - f.min) / (f.max - f.min || 1);
+      track.style.setProperty('--value', (100 * ratio) + '%');
       out.textContent = show(r.value);
+    };
+    sync();
+    r.oninput = () => {
+      sync();
       pset(f.key, f['float'] ? Number(r.value) : Math.round(Number(r.value)));
     };
-    box.appendChild(r); box.appendChild(out);
+    box.appendChild(out);
     row.appendChild(box);
     return row;
   }
@@ -644,7 +869,7 @@ function pfield(f) {
       pcloseMenus(menu);
       menu.hidden = !open;
       cur.setAttribute('aria-expanded', open ? 'true' : 'false');
-      if (open) pscrollToOn(menu);
+      if (open) { placePmenu(cur, menu); pscrollToOn(menu); }
     };
     wrap.appendChild(cur);
     wrap.appendChild(menu);
@@ -695,7 +920,7 @@ function pfield(f) {
       pcloseMenus(menu);
       menu.hidden = !open;
       btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-      if (open) { pmark(menu, inp); pscrollToOn(menu); }
+      if (open) { placePmenu(btn, menu); pmark(menu, inp); pscrollToOn(menu); }
     };
     // 支持 "128K" / "1M" 简写，失焦换算成数字
     inp.onblur = () => {
@@ -710,34 +935,40 @@ function pfield(f) {
   return row;
 }
 
-function toggleParams(open) {
+// 复用高度测量时的同步布局建立过渡起点，不在首帧合成之前额外等一帧。
+function toggleParams(open, immediate = false) {
+  const animate = !immediate && getComputedStyle(document.body).getPropertyValue('--picker-motion').trim() === '1';
+  if (pcloseTimer) { clearTimeout(pcloseTimer); pcloseTimer = 0; }
+  for (const child of document.querySelectorAll('body > header, #list, body > footer')) child.inert = open;
+  ppage.inert = !open;
+  document.body.classList.toggle('in-params', open);
   if (open) {
-    if (pcloseTimer) { clearTimeout(pcloseTimer); pcloseTimer = 0; }
+    const entering = animate && ppage.hidden;
     ppage.hidden = false;
-    ppage.classList.add('enter');
-    document.body.classList.add('in-params');
-    // 上一次的滚动位置会留着，顶部字段被裁掉会像换了一张卡
+    ppage.classList.toggle('enter', entering);
+    tip.hidden = true;
     pbody.scrollTop = 0;
-    // 双帧：先让 enter 态落到画面上，再摘类，过渡才会真的跑
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (!ppage.hidden) ppage.classList.remove('enter');
-      layout();
-    }));
-    layout();
+    byId('pback').focus();
+    reportHeight();
+    if (entering) ppage.classList.remove('enter');
     return;
   }
-  ppage.classList.add('enter');
-  document.body.classList.remove('in-params');
-  if (pcloseTimer) clearTimeout(pcloseTimer);
-  pcloseTimer = setTimeout(() => {
+  pcloseMenus();
+  input.focus();
+  flushParams();
+  const finish = () => {
     pcloseTimer = 0;
     ppage.hidden = true;
     ppage.classList.remove('enter');
-    layout();
-  }, 190);
-  layout();
+    reportHeight();
+  };
+  if (animate && !ppage.hidden) {
+    ppage.classList.add('enter');
+    pcloseTimer = setTimeout(finish, 180);
+  } else finish();
 }
 window.renderParams = payload => {
+  flushParams();
   pvalues = {};
   pbody.innerHTML = '';
   psub.textContent = payload.subtitle || '';
@@ -753,17 +984,12 @@ window.renderParams = payload => {
   });
   toggleParams(true);
 };
-window.showList = () => toggleParams(false);
+window.showList = immediate => toggleParams(false, immediate);
 byId('pback').onclick = () => { toggleParams(false); if (api) api.paramsBack(); };
-byId('pclose').onclick = () => api.dismiss();
+byId('pclose').onclick = () => { flushParams(); api.dismiss(); };
 document.addEventListener('click', e => {
   if (e.target.closest && e.target.closest('.pcombo')) return;
-  Array.prototype.forEach.call(document.querySelectorAll('.pmenu'), m => {
-    if (m.hidden) return;
-    m.hidden = true;
-    const caret = m.parentNode.querySelector('.pcaret');
-    if (caret) caret.setAttribute('aria-expanded', 'false');
-  });
+  pcloseMenus();
 });
 
 window.connectPicker = transport => new QWebChannel(transport, channel => {

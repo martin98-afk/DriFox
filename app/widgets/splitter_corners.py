@@ -23,7 +23,7 @@
 
 from typing import Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QSplitterHandle, QWidget
 
@@ -81,6 +81,10 @@ def _has_splitter_ancestor(widget: QWidget, depth: int = 8) -> bool:
 class SplitterCornerController(QObject):
     """全局角点拖动 + handle 延迟高亮控制器（每进程一个）"""
 
+    dragStarted = pyqtSignal(QSplitter)
+    dragFinished = pyqtSignal(object)  # 所属窗口，覆盖单轴和交点拖动
+    cornerDragChanged = pyqtSignal(object, bool)  # 横向分栏，是否正在联动
+
     HOVER_DELAY_MS = 140
     HIT_PAD = 5  # 角点命中方块的外扩（像素）
     EDGE_PAD = 10  # 两条线端点相距多远仍算「相邻」（容器留白）
@@ -124,6 +128,9 @@ class SplitterCornerController(QObject):
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
         et = event.type()
         if et not in _CORNER_EVENTS:
+            if self._drag is not None and et in (QEvent.UngrabMouse, QEvent.WindowDeactivate, QEvent.Hide):
+                if obj is self._drag["grab"] or obj is self._drag["window"]:
+                    self._end_drag()
             return False
 
         # 拖动中：全局接管鼠标（grabMouse 保证事件都落到抓取控件上）
@@ -158,7 +165,9 @@ class SplitterCornerController(QObject):
             self._sync_cursor(obj, event.globalPos())
             return False
 
-        if et == QEvent.Enter and isinstance(obj, QSplitterHandle):
+        if et == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton and isinstance(obj, QSplitterHandle):
+            self.dragFinished.emit(obj.window())
+        elif et == QEvent.Enter and isinstance(obj, QSplitterHandle):
             self._pending_handle = obj
             self._timer.start()
         elif et == QEvent.Leave and isinstance(obj, QSplitterHandle):
@@ -170,9 +179,11 @@ class SplitterCornerController(QObject):
                 if is_handle:
                     self._ensure_pending(obj)
                 self._sync_cursor(obj, event.globalPos())
-        elif et == QEvent.MouseButtonPress:
-            if event.button() == Qt.LeftButton and self._begin_drag(obj, event.globalPos()):
+        elif et == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            if self._begin_drag(obj, event.globalPos()):
                 return True
+            if isinstance(obj, QSplitterHandle):
+                self.dragStarted.emit(obj.splitter())
         return False
 
     # ── 延迟高亮 ──
@@ -389,8 +400,12 @@ class SplitterCornerController(QObject):
             else:
                 horizontal, h_idx = splitter_b, idx_b
                 vertical, v_idx = splitter_a, idx_a
+            # 先让停靠区完成展开，再记录双轴拖动的基准尺寸。
+            self.dragStarted.emit(horizontal)
+            self.dragStarted.emit(vertical)
             self._drag = {
                 "grab": obj,
+                "window": obj.window(),
                 "handle_a": handle_a,
                 "handle_b": handle_b,
                 "origin": global_pos,
@@ -405,6 +420,7 @@ class SplitterCornerController(QObject):
         except RuntimeError:
             self._drag = None
             return False
+        self.cornerDragChanged.emit(horizontal, True)
         # 拖动期间两条分割线一起点亮（用户能看到正在联动哪两条）
         self._set_hot(handle_a, True)
         self._set_hot(handle_b, True)
@@ -435,7 +451,12 @@ class SplitterCornerController(QObject):
         min2 = _min_extent(splitter.widget(index), orientation)
         upper = max(min1, total - min2)
         target = min(max(base_sizes[index - 1] + delta, min1), upper)
-        if target == base_sizes[index - 1]:
+        if target == splitter.sizes()[index - 1]:
+            return
+        if orientation == Qt.Vertical and splitter.count() == 2:
+            # 下槽位与普通拖动共用 Qt 的 splitterMoved 记忆路径。setSizes 不发
+            # 该信号，下一轮布局会按交点拖动前的记忆高度回弹。
+            splitter.moveSplitter(splitter.contentsRect().top() + target, index)
             return
         sizes = list(base_sizes)
         sizes[index - 1] = target
@@ -447,6 +468,8 @@ class SplitterCornerController(QObject):
         if drag is None:
             return
         self._drag = None
+        self.cornerDragChanged.emit(drag["h_sp"], False)
+        self.dragFinished.emit(drag["window"])
         grab = drag.get("grab")
         try:
             if grab is not None:

@@ -1,0 +1,23 @@
+"""启动期间写入模型目录时，已有内容仍可供选模和计价使用。"""
+
+import math
+
+from app.core.modelmeta import models_dev_sync as sync
+
+
+def test_cache_published_only_after_encoding(tmp_path):
+    path = tmp_path / "models.json"
+    previous = {"provider_models": {"原始": ["模型"]}}
+    sync._save_cache(previous, path)
+    sync._save_cache({"provider_models": {"新": [object()]}}, path)
+    assert sync._load_cache(path) == previous
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_catalog_write_retains_legacy_numeric_values_and_unicode(tmp_path):
+    path = tmp_path / "models.json"
+    sync._save_cache({"description": "中文🦊\ud800", "prices": [0.0, float("inf"), float("nan")]}, path)
+    loaded = sync._load_cache(path)
+    assert loaded["description"] == "中文🦊\ud800"
+    assert loaded["prices"][:2] == [0.0, float("inf")]
+    assert math.isnan(loaded["prices"][2])

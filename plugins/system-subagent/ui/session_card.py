@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""子智能体会话卡（插件侧实现，full 容器浮动卡）
+"""子智能体会话卡（插件侧实现，右侧工作台）
 
 原 ``app/widgets/cards/settings/sub_agent_session_card.py``：自系统的 TOP 覆盖层
-迁到插件浮动卡槽位（``container="full"``），行为不变，覆盖对话区展示单个子智能体
-的完整运行日志（左导览 + 右消息流，运行中按 logs_provider 轮询刷新）。
+迁到插件浮动卡槽位（右侧工作台），展示单个子智能体
+的完整运行日志（运行中按 logs_provider 轮询刷新）。
 
 宿主差异点：
 - 关闭走 ``closed`` 信号 → 注册表隐藏卡片（不再由 GlobalCardController 接管）；
@@ -15,14 +15,97 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QSizePolicy, QWidget
-from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton
+from PyQt5.QtCore import QPointF, Qt, QTimer
+from PyQt5.QtGui import QPainter, QPen, QPolygonF
+from PyQt5.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListView,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
+from app.plugins.sdk import ComboBox, ElidedLabel, LineEdit, PrimaryPushButton, WebView, is_light_theme, qcolor_from_token
 from app.utils.design_tokens import Colors, scale_font_size
-from app.plugins.sdk import WebView
-from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+from app.widgets.composer_buttons import HoverMotion
+
+try:
+    from .session_render import (
+        RENDER_CSS,
+        highlight_css,
+        render_js_literal,
+        render_log_block,
+    )
+except ImportError:  # pragma: no cover - 测试按单文件加载本模块
+    from app.utils.theme_manager import theme_manager
+    from app.widgets.card_render_core import get_pygments_css
+    from app.widgets.render.blocks import RenderCtx
+    from app.widgets.render.message_render import render_message
+
+    def _log_to_block(log_type, content, log):
+        if log_type == "ai_response":
+            return {"type": "text", "text": str(content or "")}
+        if log_type == "thinking":
+            return {"type": "reasoning", "content": str(content or "")}
+        if log_type in ("tool_call", "tool_result", "tool_error"):
+            name = str(content or "工具")
+            if log_type == "tool_call":
+                return {"type": "tool_result", "name": name, "arguments": log.get("args") or {}, "result": "", "success": True}
+            return {
+                "type": "tool_result",
+                "name": name,
+                "arguments": {},
+                "result": str(log.get("result", "") or content or ""),
+                "success": bool(log.get("success", True)) and log_type != "tool_error",
+            }
+        return None
+
+    def render_log_block(log_type, content, log):
+        block = _log_to_block(log_type, content, log)
+        if block is None:
+            return "", False
+        res = render_message([block], RenderCtx(streaming=False, compact=False))
+        return "".join(it.html for it in (*res.content, *res.tool)), True
+
+    def highlight_css():
+        try:
+            return get_pygments_css("friendly" if theme_manager.is_light_theme() else "dracula")
+        except Exception:
+            return ""
+
+    def render_js_literal():
+        import json
+
+        return json.dumps("""
+(function() {
+    'use strict';
+    document.addEventListener('click', function(e) {
+        var summary = e.target.closest && e.target.closest('.cm-collapsible__summary');
+        if (summary) {
+            var block = summary.closest('.cm-collapsible');
+            if (block) {
+                var expanded = block.getAttribute('data-expanded') !== 'true';
+                block.setAttribute('data-expanded', String(expanded));
+                summary.setAttribute('aria-expanded', String(expanded));
+            }
+        }
+        var copyBtn = e.target.closest && e.target.closest('.code-btn[data-copy]');
+        if (copyBtn && navigator.clipboard) {
+            try {
+                navigator.clipboard.writeText(decodeURIComponent(escape(atob(copyBtn.getAttribute('data-copy')))));
+            } catch (_) {}
+        }
+    });
+})();
+""")
+
+    RENDER_CSS = ""
 
 # 日志类型到图标名的映射（统一使用 设置-subagent.svg）
 LOG_ICON_NAMES = {
@@ -77,8 +160,8 @@ LOG_TYPE_LABELS = {
 # 终态里属于「失败」的 DB status
 _ACTIVE_STATUSES = {"running", "paused", "stopping"}
 _STATUS_LABELS = {
-    "running": "⏳ 执行中",
-    "finished": "✅ 已完成",
+    "running": "执行中",
+    "finished": "已完成",
     "paused": "已暂停",
     "stopping": "正在停止",
     "cancelled": "已停止",
@@ -91,6 +174,9 @@ _FAILED_STATUSES = frozenset({"error", "failed", "cancelled", "stalled", "timeou
 # 历史数据兼容：旧版 worker 把执行异常降级成结果字符串（result="执行出错: xxx"），
 # DB 状态仍是 finished、error 为空，只靠状态判不出来，必须看正文前缀。
 _FAILED_RESULT_PREFIXES = ("执行出错:", "执行失败:", "SubAgent execution error:")
+_LOG_EVENT_TYPES = frozenset(
+    {"progress", "thinking", "ai_response", "tool_call", "tool_result", "tool_error", "finish"}
+)
 
 def _result_is_failure(result: Any, error: Any, status: str = "") -> bool:
     """结果区是否按失败渲染：error 非空 / 终态为失败 / 正文是历史错误字符串。"""
@@ -121,8 +207,55 @@ def _current_facade():
         return None, ""
 
 
+class _ThreadActionBox(ComboBox):
+    """保留原生键盘选择与动作数据，外观跟随主输入栏。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._hover = HoverMotion(self)
+        self.setView(QListView(self))
+        popup = self.view().window()
+        if popup.windowType() == Qt.Popup:
+            popup.setAttribute(Qt.WA_TranslucentBackground)
+        self.currentTextChanged.connect(self._fit_label)
+
+    def _fit_label(self):
+        self.setFixedWidth(max(72, self.fontMetrics().horizontalAdvance(self.currentText()) + 40))
+
+    def refresh_style(self, surface):
+        size = scale_font_size(12)
+        self.setFixedHeight(max(30, size + 12))
+        self.setStyleSheet(f"""
+            QComboBox {{ combobox-popup: 0; color: {Colors.TEXT_PRIMARY}; font-size: {size}px;
+                background: {Colors.HOVER_BG}; border: 1px solid {Colors.BORDER};
+                border-radius: 9px; padding: 0 24px 0 11px; }}
+            QComboBox:hover {{ background: {Colors.HOVER_BG_STRONG}; border-color: {Colors.TEXT_MUTED}; }}
+            QComboBox:focus, QComboBox:on {{ border-color: {Colors.TEXT_ACCENT}; }}
+            QComboBox::drop-down {{ width: 0; border: none; }}
+            QComboBox::down-arrow {{ image: none; }}
+            QListView {{ color: {Colors.TEXT_PRIMARY}; background: {surface}; outline: none;
+                border: 1px solid {Colors.BORDER}; border-radius: 10px; padding: 4px; font-size: {size}px; }}
+            QListView::item {{ height: {max(30, size + 14)}px; padding: 0 10px; border-radius: 6px; }}
+            QListView::item:selected {{ background: {Colors.HOVER_BG_STRONG}; color: {Colors.TEXT_ACCENT}; }}
+        """)
+        width = max(self.fontMetrics().horizontalAdvance(self.itemText(i)) for i in range(self.count()))
+        self.view().setMinimumWidth(max(136, width + 48))
+        self._fit_label()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        opened = self.view().isVisible()
+        x, y = self.width() - 14, self.height() / 2 + self._hover.progress
+        dy = -1.75 if opened else 1.75
+        ink = Colors.TEXT_ACCENT if opened or self.underMouse() else Colors.REALTIME_TEXT_SECONDARY
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(qcolor_from_token(ink), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawPolyline(QPolygonF([QPointF(x - 3.5, y - dy), QPointF(x, y + dy), QPointF(x + 3.5, y - dy)]))
+
+
 class SubAgentSessionCard(BaseSettingsCard):
-    """内嵌子智能体会话卡片 - 左侧导览栏 + 右侧详细消息布局"""
+    """内嵌子智能体会话卡片 - 消息滚动区和底部操作框"""
 
     def __init__(self, parent=None):
         super().__init__("子代理会话", "", parent=parent)
@@ -141,28 +274,61 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._bound_session_id = ""
         self._last_log_count = 0
         self._result_appended = False
-        # 当前页面是空态页（无 #mainContent / 无 window._appendLogs）：
-        # 后续日志到齐只能全量重建，增量 JS 在空态页上静默失败。
+        # 当前页面是空态页（无日志内容）：
+        # 后续日志到齐只能全量重建（增量路径在空态页上无目标容器）。
         self._empty_page = False
         self._poll_timer: Optional[QTimer] = None
         # 懒创建：构造不建 WebView（隐藏互斥后硬释放，renderer 是进程级开销）
         self._web_view: Optional[WebView] = None
+        self._message_card = None
 
         self._setup_ui()
 
     def _setup_ui(self):
         """初始化内容区：摘要信息栏 + 日志内容 WebView"""
         Colors.refresh()
+        # 短日志也从顶部开始排列。
+        self.scroll_area.setAlignment(Qt.AlignTop)
 
-        # ── 摘要信息栏 ──
-        summary_bar = self._build_summary_bar()
-        self.content_layout.addWidget(summary_bar)
+        self.layout().setContentsMargins(10, 8, 10, 7)
+        self._header_layout.setContentsMargins(5, 0, 0, 0)
+        self._header_layout.setSpacing(8)
+        self.title_label.setMinimumWidth(1)
+        self.content_layout.setAlignment(Qt.AlignTop)
+        self._summary_bar = self._build_summary_bar()
+        self.layout().insertWidget(self.layout().indexOf(self.scroll_area), self._summary_bar)
+        self._assignment = QFrame(self.content_widget)
+        self._assignment.setObjectName("assignment")
+        assignment = QHBoxLayout(self._assignment)
+        assignment.setContentsMargins(10, 7, 8, 7)
+        self._brief = ElidedLabel("", self._assignment, elide_mode=Qt.ElideRight)
+        self._brief.setTextFormat(Qt.PlainText)
+        self._full_task = QLabel(self._assignment)
+        self._full_task.setTextFormat(Qt.PlainText)
+        self._full_task.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._full_task.setWordWrap(True)
+        self._full_task.setMinimumWidth(1)
+        self._full_task.hide()
+        self._read_task = QPushButton("全文", self._assignment)
+        self._read_task.setCheckable(True)
+        self._read_task.setCursor(Qt.PointingHandCursor)
+        self._read_task.toggled.connect(self._show_full_task)
+        assignment.addWidget(self._brief, 1)
+        assignment.addWidget(self._full_task, 1)
+        assignment.addWidget(self._read_task, 0, Qt.AlignTop)
+        self._assignment.hide()
+        self.content_layout.addWidget(self._assignment)
 
-        self._thread_controls = QWidget(self)
-        layout = QHBoxLayout(self._thread_controls)
-        layout.setContentsMargins(0, 6, 0, 6)
+        # 操作区与消息滚动区平级，行数、滚动、切换动作均不会挪动底边。
+        self._thread_controls = QFrame(self)
+        self._thread_controls.setObjectName("threadComposer")
+        self._thread_controls.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        composer = QVBoxLayout(self._thread_controls)
+        composer.setContentsMargins(10, 7, 10, 9)
+        composer.setSpacing(7)
+        layout = QHBoxLayout()
         layout.setSpacing(8)
-        self._action = ComboBox(self._thread_controls)
+        self._action = _ThreadActionBox(self._thread_controls)
         for label, action in (
             ("追问", "send"),
             ("答复问题", "answer"),
@@ -178,21 +344,45 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._action.currentIndexChanged.connect(self._update_input)
         self._message.returnPressed.connect(self._control_thread)
         apply_button = PrimaryPushButton("执行", self._thread_controls)
+        self._apply_button = apply_button
         apply_button.clicked.connect(self._control_thread)
+        self._message.setAccessibleName("给子代理的消息")
+        self._action.setAccessibleName("子代理操作")
+        apply_button.setFixedSize(58, 31)
+        self._message.setMinimumWidth(0)
+        composer.addWidget(self._message)
+        composer.addStretch()
+        composer.addLayout(layout)
         layout.addWidget(self._action)
-        layout.addWidget(self._message, 1)
+        layout.addStretch()
         layout.addWidget(apply_button)
         self._thread_feedback = QLabel()
+        self._thread_feedback.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._thread_feedback.setWordWrap(True)
-        self.content_layout.addWidget(self._thread_controls)
-        self.content_layout.addWidget(self._thread_feedback)
+        self._thread_feedback.setTextFormat(Qt.PlainText)
+        self.layout().addWidget(self._thread_feedback)
+        self.layout().addWidget(self._thread_controls)
+        self._style_session()
         self._thread_controls.hide()
         self._thread_feedback.hide()
 
         # ── 日志内容 WebView：懒创建（首次 load 时 _ensure_web_view）──
 
+    def _show_full_task(self, expanded):
+        self._read_task.setText("收起" if expanded else "全文")
+        self._brief.setVisible(not expanded)
+        self._full_task.setVisible(expanded)
+
     def _update_input(self):
-        self._message.setEnabled(self._action.currentData() in {"send", "fork", "answer"})
+        action = self._action.currentData()
+        self._message.setEnabled(action in {"send", "fork", "answer"})
+        self._message.setPlaceholderText(
+            {
+                "send": "给子代理的消息",
+                "fork": "从当前轮次开始新分支",
+                "answer": "输入答复，执行时选择问题",
+            }.get(action, f"对当前子代理执行「{self._action.currentText()}」")
+        )
 
     def _control_thread(self):
         facade, session_id = _current_facade()
@@ -233,15 +423,197 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._thread_feedback.setVisible(bool(feedback))
 
     def _ensure_web_view(self):
-        """懒创建日志 WebView（幂等）：首次 load 才建，隐藏硬释放后重建。"""
-        if self._web_view is not None:
+        """懒创建正常会话消息卡片（幂等）：首次 load 时建，隐藏时释放。"""
+        if self._message_card is not None:
             return
-        self._web_view = WebView(self)
-        self._web_view.setMinimumHeight(200)
-        self._web_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        Colors.refresh()
-        self._web_view.setStyleSheet(f"background-color: {Colors.REALTIME_BG}; border: none;")
-        self.content_layout.addWidget(self._web_view, 1)
+        from app.widgets.message_card import MessageCard
+
+        self._message_card = MessageCard(
+            role="assistant",
+            model_name=self._agent_name or "",
+            parent=self.content_widget,
+            animate_entry=False,
+            chat_host=self,
+            show_footer=False,
+        )
+        self._message_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._message_card.hide()
+        # 让消息卡片按正文自然高度参与外层滚动。加入 stretch 会把卡片拉满
+        # 整个视口，MessageCard 的正文 viewer 只有自然高度时就会垂直居中，
+        # 产生截图中顶部的大段空白。
+        self.content_layout.addWidget(self._message_card, 0, Qt.AlignTop)
+        # 兼容旧字段。实际正文由 MessageCard 自己管理 viewer 生命周期。
+        self._web_view = self._message_card  # type: ignore[assignment]
+
+    def _logs_to_message_blocks(self) -> List[Dict[str, Any]]:
+        """把子智能体日志转换为正常 MessageCard 的内容块。
+
+        tool_call 与随后的 tool_result 合并成一个工具块：分开渲染会让每次
+        工具调用多出一个无参数的空框（inline 工具预览为空）。
+        """
+        blocks: List[Dict[str, Any]] = []
+        pending_tool: Optional[Dict[str, Any]] = None
+
+        def flush_pending() -> None:
+            nonlocal pending_tool
+            if pending_tool is not None:
+                blocks.append(pending_tool)
+                pending_tool = None
+
+        for log in self._logs:
+            log_type = str(log.get("type", "progress") or "progress")
+            content = str(log.get("content", "") or "")
+            if log_type in ("ai_response", "thinking") and not content.strip():
+                continue
+            if log_type == "thinking":
+                flush_pending()
+                blocks.append({"type": "reasoning", "content": content})
+            elif log_type == "tool_call":
+                flush_pending()
+                pending_tool = {
+                    "type": "tool_result",
+                    "name": str(content or log.get("tool_name") or "工具"),
+                    "arguments": log.get("args") or {},
+                    "result": "",
+                    "success": True,
+                }
+            elif log_type in ("tool_result", "tool_error"):
+                name = str(content or log.get("tool_name") or "工具")
+                success = bool(log.get("success", True)) and log_type != "tool_error"
+                result = str(log.get("result", "") or content)
+                if pending_tool is not None and pending_tool["name"] == name:
+                    pending_tool["result"] = result
+                    pending_tool["success"] = success
+                    blocks.append(pending_tool)
+                    pending_tool = None
+                else:
+                    flush_pending()
+                    blocks.append(
+                        {
+                            "type": "tool_result",
+                            "name": name,
+                            "arguments": {},
+                            "result": result,
+                            "success": success,
+                        }
+                    )
+            elif content:
+                flush_pending()
+                blocks.append({"type": "text", "text": content})
+        flush_pending()
+
+        result = str(self._summary.get("result", "") or "")
+        error = str(self._summary.get("error", "") or "")
+
+        def is_already_logged(value: str) -> bool:
+            normalized = value.strip()
+            if not normalized:
+                return False
+            candidates = [normalized]
+            if "</think>" in normalized:
+                candidates.append(normalized.rsplit("</think>", 1)[-1].strip())
+            return any(
+                candidate and candidate == str(log.get(field, "") or "").strip()
+                for log in self._logs
+                for candidate in candidates
+                for field in ("content", "result")
+            )
+
+        result_seen = is_already_logged(result)
+        error_seen = is_already_logged(error)
+        fallback = error if error and not error_seen else result if result and not result_seen else ""
+        if fallback:
+            failed = _result_is_failure(result, error, self._summary.get("status", ""))
+            title = "❌ 执行失败" if failed else "✅ 执行结果"
+            blocks.append({"type": "text", "text": f"{title}\n\n{fallback}"})
+        if not blocks:
+            blocks.append({"type": "text", "text": "暂无会话日志"})
+        return blocks
+
+    def _sync_message_card(self) -> None:
+        """把日志快照灌入 MessageCard，并保持普通会话的历史折叠语义。"""
+        card = self._message_card
+        if card is None:
+            return
+        status = str(self._summary.get("status", "") or "")
+        active = status in _ACTIVE_STATUSES
+        card._streaming = active
+        card._streaming_finished = not active
+        card.set_content(self._logs_to_message_blocks())
+        card.show()
+        card.ensure_rendered()
+        if getattr(card, "_render_deferred", False):
+            # 卡片刚显示时父链可能还没切到覆盖层页，ensure_rendered 被可见性守卫
+            # 推迟后不会再收到 showEvent（卡片已 show 过）→ 永久空白。下一拍补一次。
+            def _retry() -> None:
+                try:
+                    if card is self._message_card:
+                        card.ensure_rendered()
+                except RuntimeError:
+                    pass
+
+            QTimer.singleShot(0, _retry)
+
+    @staticmethod
+    def _log_key(log: Dict[str, Any]) -> tuple:
+        """返回日志去重键，允许任务表日志与 thread_store 事件合并。"""
+        return (
+            str(log.get("type", "") or ""),
+            str(log.get("timestamp", "") or ""),
+            str(log.get("content", "") or ""),
+            str(log.get("tool_call_id", "") or ""),
+            str(log.get("result", "") or ""),
+        )
+
+    def _merge_thread_logs(
+        self,
+        facade: Any,
+        session_id: str,
+        thread_id: str,
+        logs: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """读取同一子线程的全部轮次，避免追问后只显示新轮次。"""
+        store = getattr(facade, "thread_store", None)
+        history = getattr(store, "history", None)
+        if not callable(history) or not thread_id:
+            return list(logs or [])
+        history_logs: List[Dict[str, Any]] = []
+        after = 0
+        # manager 对单页查询有 200 条上限，翻页读取，直到事件耗尽。
+        for _ in range(50):
+            try:
+                events = history(session_id, thread_id, after, 200)
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                break
+            if not events:
+                break
+            page_max = after
+            for event in events:
+                page_max = max(page_max, int(event.get("seq", 0) or 0))
+                if event.get("kind") not in _LOG_EVENT_TYPES:
+                    continue
+                payload = event.get("payload")
+                if isinstance(payload, dict):
+                    history_logs.append(dict(payload))
+            if page_max <= after:
+                break
+            after = page_max
+            if len(events) < 200:
+                break
+
+        if not history_logs:
+            return list(logs or [])
+        merged: List[Dict[str, Any]] = []
+        seen: set[tuple] = set()
+        for log in (*history_logs, *(logs or [])):
+            if not isinstance(log, dict):
+                continue
+            key = self._log_key(log)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(log)
+        return merged
 
     # ───────────────────────────────────────────────────────────
     # 对外接口
@@ -267,8 +639,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         """
         # 重置状态（卡片复用：可能切换到另一个任务）
         self._stop_polling()
-        self._ensure_web_view()
         self._task_id = task_id
+        self._read_task.setChecked(False)
         facade, self._bound_session_id = _current_facade()
         store = getattr(facade, "thread_store", None)
         try:
@@ -279,15 +651,19 @@ class SubAgentSessionCard(BaseSettingsCard):
         except RuntimeError as exc:
             logger.warning(f"[system-subagent] 读取子线程失败: {exc}")
             self._thread_id = ""
+        self._align_composer()
         self._thread_controls.setVisible(bool(self._thread_id))
         self._action.setCurrentIndex(0)
         self._message.clear()
         self._thread_feedback.hide()
         self._agent_name = (summary or {}).get("display_name") or agent_name
-        self._logs = logs
+        self._ensure_web_view()
+        if self._message_card is not None:
+            self._message_card.set_model_name(self._agent_name)
+        self._logs = self._merge_thread_logs(facade, self._bound_session_id, self._thread_id, logs)
         self._summary = summary or {}
         self._logs_provider = logs_provider
-        self._last_log_count = len(logs)
+        self._last_log_count = len(self._logs)
         self._result_appended = bool(self._summary.get("result") or self._summary.get("error"))
 
         self._update_summary_bar()
@@ -299,12 +675,13 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._start_polling()
 
     def _start_polling(self):
-        """启动定时轮询（幂等）：任务运行中且已提供 logs_provider 时生效"""
+        """启动定时轮询（幂等）：任务未到终态且已提供 logs_provider 时生效"""
         if self._poll_timer is not None:
             return
         if self._logs_provider is None:
             return
-        if self._summary.get("status") not in _ACTIVE_STATUSES:
+        status = str(self._summary.get("status", "") or "")
+        if status and status not in _ACTIVE_STATUSES:
             return
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3000)  # 3 秒轮询（减少卡顿）
@@ -320,13 +697,18 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._thread_feedback.hide()
         self._logs = []
         self._summary = {}
+        self._assignment.hide()
+        self._summary_bar.hide()
+        self.set_title_text("子代理会话")
+        self._message.clear()
         self._logs_provider = None
         self._last_log_count = 0
         self._result_appended = False
         self._empty_page = False
-        if self._web_view is not None:
+        if self._message_card is not None:
             try:
-                self._web_view.setHtml("")
+                self._message_card.set_content([])
+                self._message_card.hide()
             except RuntimeError:
                 pass
 
@@ -345,9 +727,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         全量重灌不依赖内存态，runJavaScript 三处消费点均有 None 早退守卫。
         """
         self._stop_polling()
-        if self._web_view is not None:
-            self._web_view.deleteLater()
-            self._web_view = None
+        if self._message_card is not None:
+            self._message_card.deleteLater()
+            self._message_card = None
+        self._web_view = None
         super().hideEvent(event)
 
     def showEvent(self, event):
@@ -385,11 +768,13 @@ class SubAgentSessionCard(BaseSettingsCard):
             return
         task_id = data.get("task_id", "")
         self._bound_session_id = session_id
+        summary = dict(data.get("summary") or {})
+        summary.setdefault("status", data.get("status", ""))
         self.load(
             task_id,
             data.get("agent_name", ""),
             data.get("logs", []),
-            data.get("summary", {}),
+            summary,
             lambda: facade.get_task_logs(task_id),
         )
 
@@ -418,12 +803,16 @@ class SubAgentSessionCard(BaseSettingsCard):
                 return
 
             logs = data.get("logs", [])
-            summary = data.get("summary", {})
+            summary = dict(data.get("summary") or {})
             status = data.get("status", summary.get("status", "running"))
+            summary["status"] = status
+            summary.setdefault("task_description", self._summary.get("task_description", ""))
+            facade, _ = _current_facade()
+            logs = self._merge_thread_logs(facade, self._bound_session_id, self._thread_id, logs)
 
             if self._empty_page:
                 # 追问新轮次刚派发时日志为空 → 空态页；轮询首次拿到日志/终态必须
-                # 全量重建（空态页无 _appendLogs），否则页面永远停在「暂无会话日志」。
+                # 全量重建，否则页面永远停在「暂无会话日志」。
                 self._summary = summary
                 self._update_summary_bar()
                 if logs or status not in _ACTIVE_STATUSES:
@@ -455,78 +844,36 @@ class SubAgentSessionCard(BaseSettingsCard):
             logging.warning(f"[SubAgentSessionCard] 轮询更新失败: {e}")
 
     def _check_and_update(self, logs, summary, status):
-        """检查用户滚动位置后执行更新"""
-        # 先用 JS 检查用户是否在底部区域
-        if self._web_view is None:
+        """检查用户滚动位置后执行更新。"""
+        if self._message_card is None:
             return
         try:
-            self._web_view.page().runJavaScript(
-                """(function() {
-                    var m = document.getElementById('mainContent');
-                    if (!m) return true;
-                    return (m.scrollHeight - m.scrollTop - m.clientHeight) < 120;
-                })()""",
-                lambda near_bottom: self._apply_update(logs, summary, status, bool(near_bottom)),
-            )
+            scrollbar = self.scroll_area.verticalScrollBar()
+            near_bottom = scrollbar.maximum() - scrollbar.value() < 120
         except RuntimeError:
-            pass  # 页面已销毁
+            near_bottom = True
+        self._apply_update(logs, summary, status, near_bottom)
 
     def _apply_update(self, logs, summary, status, near_bottom: bool):
         """增量更新 — 只追加新增日志，不重建页面，导航和滚动位置不变"""
         new_logs = logs[self._last_log_count :]
         has_new_logs = len(new_logs) > 0
 
-        # 生成新增日志的 HTML
-        nav_items_html = ""
-        content_sections_html = ""
-        if has_new_logs:
-            start_idx = self._last_log_count
-            for i, log in enumerate(new_logs):
-                log_type = log.get("type", "progress")
-                content = log.get("content", "")
-                # 跳过无内容的 ai_response/thinking（纯工具调用轮次无文本或仅有空白）
-                if log_type in ("ai_response", "thinking") and not (content or "").strip():
-                    continue
-                idx = start_idx + i
-                nav_items_html += self._build_nav_item(log_type, content, log, idx)
-                content_sections_html += self._build_content_section(log_type, content, log, idx)
-
         # 检查是否有结果需要追加（任务刚完成）
         result = summary.get("result", "")
         error = summary.get("error", "")
         just_finished = status not in _ACTIVE_STATUSES and not self._result_appended
-        result_nav = ""
-        result_content = ""
         if just_finished and (bool(result) or bool(error)):
             self._result_appended = True
-            failed = _result_is_failure(result, error, status)
-            title = "❌ 执行失败" if failed else "✅ 执行结果"
-            body = (error or result) if failed else result
-            color = "#F44336" if failed else "#4CAF50"
-            result_nav = self._build_result_nav_item(title, len(logs))
-            result_content = self._build_result_section(title, body, color, len(logs))
 
         # 更新内存状态
         self._logs = logs
         self._summary = summary
         self._last_log_count = len(logs)
 
-        # 通过 JS 增量追加
-        total_count = len(logs) + (1 if self._result_appended and just_finished else 0)
-        combined_nav = nav_items_html + result_nav
-        combined_content = content_sections_html + result_content
-        if combined_nav or combined_content:
-            import json as _json
-
-            nav_json = _json.dumps(combined_nav)
-            content_json = _json.dumps(combined_content)
-            js = f"window._appendLogs({nav_json}, {content_json}, {total_count});"
-            if self._web_view is None:
-                return
-            try:
-                self._web_view.page().runJavaScript(js)
-            except RuntimeError:
-                pass  # 页面已销毁
+        # 正文由 MessageCard 统一重渲染。它会沿用普通会话的工具块、思考块、
+        # Markdown 和主题样式，不再向独立日志页注入另一套 HTML。
+        self._sync_message_card()
 
         # 更新摘要栏
         self._update_summary_bar()
@@ -540,98 +887,111 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._stop_polling()
 
     def _auto_scroll_latest(self):
-        """增量更新后自动滚动到最底部（最新日志）"""
-        if self._web_view is None:
+        """增量更新后自动滚动到最底部（最新日志）。"""
+        if self._message_card is None:
             return
-        QTimer.singleShot(
-            100,
-            lambda: self._web_view and self._web_view.page().runJavaScript(
-                """(function() {
-                var m = document.getElementById('mainContent');
-                if (m) m.scrollTop = m.scrollHeight;
-            })()""",
-            ),
-        )
+
+        def _scroll() -> None:
+            try:
+                bar = self.scroll_area.verticalScrollBar()
+                bar.setValue(bar.maximum())
+            except RuntimeError:
+                pass  # 卡片已销毁，延迟回调直接跳过
+
+        QTimer.singleShot(100, _scroll)
 
     def _update_summary_bar(self):
-        """更新摘要栏的状态显示（任务结束时刷新）"""
-        # 在 Qt Widget 层面更新摘要栏中的状态标签
-        if not hasattr(self, "_status_lbl"):
-            return
-        status = self._summary.get("status", "finished")
-        status_text = _STATUS_LABELS.get(status, status)
-        self._status_lbl.setText(status_text)
+        self._summary_bar.show()
+        status = self._summary.get("status", "running" if self._logs_provider else "finished")
+        self._status_lbl.setText(_STATUS_LABELS.get(status, status))
+        self._status_lbl.setProperty("state", status)
+        model = self._summary.get("model_name", "")
+        self._model_lbl.setText(str(model or ""))
+        self._model_lbl.setToolTip("")
+        self._model_lbl.setVisible(bool(model))
+        self._style_status()
+        count = self._summary.get("tool_call_count", 0)
+        self._tool_count_lbl.setText(f"{count} 次工具调用")
+        mins, secs = divmod(int(self._summary.get("elapsed_seconds") or 0), 60)
+        self._elapsed_lbl.setText(f"{mins:02d}:{secs:02d}")
+        desc = str(self._summary.get("task_description") or "").strip()
+        if desc != self._full_task.text():
+            self._brief.setText(" ".join(desc.splitlines()))
+            self._brief.setToolTip("")
+            self._full_task.setText(desc)
+        self._assignment.setVisible(bool(desc))
 
-        # 更新工具调用次数
-        tool_count = self._summary.get("tool_call_count", 0)
-        if hasattr(self, "_tool_count_lbl"):
-            self._tool_count_lbl.setText(f"🔧 {tool_count} 次工具调用")
-
-        # 更新耗时
-        elapsed = self._summary.get("elapsed_seconds", 0)
-        mins = elapsed // 60
-        secs = elapsed % 60
-        if hasattr(self, "_elapsed_lbl"):
-            self._elapsed_lbl.setText(f"⏱ {mins:02d}:{secs:02d}")
-
-    # ───────────────────────────────────────────────────────────
-    # UI 构建
-    # ───────────────────────────────────────────────────────────
-
-    def _build_summary_bar(self) -> QWidget:
-        """构建摘要信息栏"""
+    def _build_summary_bar(self) -> QFrame:
         bar = QFrame(self)
         bar.setObjectName("SessionSummary")
-        bar.setAutoFillBackground(True)
-        Colors.refresh()
-        bar.setStyleSheet(f"""
-            #SessionSummary {{
-                background-color: {Colors.CONTENT_BG};
-                border-bottom: 1px solid {Colors.REALTIME_BORDER};
-            }}
-        """)
-
+        bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(16, 6, 16, 6)
-        layout.setSpacing(16)
-
-        # 状态（存引用供 _update_summary_bar 实时更新）
-        status = self._summary.get("status", "finished")
-        status_text = _STATUS_LABELS.get(status, status)
-        self._status_lbl = QLabel(status_text, bar)
-        self._status_lbl.setFont(get_unified_font(9))
-        self._status_lbl.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
+        layout.setContentsMargins(6, 2, 6, 9)
+        layout.setSpacing(14)
+        self._status_lbl = QLabel(bar)
+        self._tool_count_lbl = QLabel(bar)
+        self._elapsed_lbl = QLabel(bar)
         layout.addWidget(self._status_lbl)
-
-        # 工具调用次数
-        tool_count = self._summary.get("tool_call_count", 0)
-        self._tool_count_lbl = QLabel(f"🔧 {tool_count} 次工具调用", bar)
-        self._tool_count_lbl.setFont(get_unified_font(9))
-        self._tool_count_lbl.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         layout.addWidget(self._tool_count_lbl)
-
-        # 耗时
-        elapsed = self._summary.get("elapsed_seconds", 0)
-        mins = elapsed // 60
-        secs = elapsed % 60
-        self._elapsed_lbl = QLabel(f"⏱ {mins:02d}:{secs:02d}", bar)
-        self._elapsed_lbl.setFont(get_unified_font(9))
-        self._elapsed_lbl.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
+        self._model_lbl = ElidedLabel("", bar, elide_mode=Qt.ElideLeft)
+        layout.addWidget(self._model_lbl, 1)
         layout.addWidget(self._elapsed_lbl)
-
-        # 任务描述
-        desc = self._summary.get("task_description", "")
-        if desc:
-            if len(desc) > 40:
-                desc = desc[:40] + "..."
-            desc_lbl = QLabel(f"📋 {desc}", bar)
-            desc_lbl.setFont(get_unified_font(9))
-            desc_lbl.setStyleSheet(f"color: {Colors.TEXT_MUTED}; background: transparent;")
-            layout.addWidget(desc_lbl, 1)
-
-        layout.addStretch()
-
+        bar.hide()
         return bar
+
+    def _style_status(self):
+        status = self._status_lbl.property("state")
+        color = Colors.TEXT_ACCENT if status in _ACTIVE_STATUSES else Colors.REALTIME_TEXT_SECONDARY
+        if status in _FAILED_STATUSES:
+            color = Colors.SYNTAX_ERROR
+        style = f"color: {color}; font-weight: 500;"
+        if self._status_lbl.styleSheet() != style:
+            self._status_lbl.setStyleSheet(style)
+
+    def _align_composer(self):
+        # 主输入卡上下各 8px 内边距，底部工具栏 44px。只跟随单行高度，避免草稿撑高右侧。
+        from app.plugins.capabilities.resolve import active_main_widget
+
+        editor = getattr(active_main_widget(), "input_area", None)
+        measure = getattr(editor, "single_line_height", None)
+        self._thread_controls.setMinimumHeight((measure() if callable(measure) else 44) + 16 + 44)
+
+    def _style_session(self):
+        self._align_composer()
+        self.title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;")
+        secondary = f"color: {Colors.REALTIME_TEXT_SECONDARY}; font-size: {scale_font_size(11)}px;"
+        self._summary_bar.setStyleSheet(f"""
+            QFrame#SessionSummary {{ border: none; border-bottom: 1px solid {Colors.BORDER}; }}
+            QLabel {{ {secondary} background: transparent; border: none; }}
+        """)
+        self._style_status()
+        self._assignment.setStyleSheet(f"""
+            QFrame#assignment {{ background: {Colors.HOVER_BG}; border-radius: 9px; }}
+            QLabel {{ background: transparent; color: {Colors.TEXT_PRIMARY}; font-size: {scale_font_size(12)}px; }}
+            QPushButton {{ {secondary} background: transparent; padding: 2px 3px; border: none; }}
+            QPushButton:hover, QPushButton:focus {{ color: {Colors.TEXT_ACCENT}; }}
+        """)
+        surface = qcolor_from_token(Colors.INPUT_BG_START if is_light_theme() else Colors.INPUT_BG_END).name()
+        self._thread_controls.setStyleSheet(f"""
+            QFrame#threadComposer {{ background: {surface}; border: 1px solid {Colors.INPUT_BORDER};
+                                    border-radius: 18px; }}
+        """)
+        self._action.refresh_style(surface)
+        self._apply_button.setStyleSheet(f"""
+            QPushButton {{ background: {Colors.TEXT_PRIMARY}; color: {surface}; border: none;
+                font-size: {scale_font_size(12)}px; font-weight: 500; border-radius: 14px; }}
+            QPushButton:hover, QPushButton:focus {{ background: {Colors.TEXT_ACCENT}; }}
+        """)
+        self._message.setStyleSheet(f"""
+            QLineEdit {{ background: transparent; border: none; padding: 2px 4px; color: {Colors.TEXT_PRIMARY};
+                         font-size: {scale_font_size(13)}px; }}
+        """)
+        self._thread_feedback.setStyleSheet(f"{secondary} padding: 4px;")
+
+    def refresh_style(self):
+        super().refresh_style()
+        if hasattr(self, "_thread_feedback"):
+            self._style_session()
 
     # ───────────────────────────────────────────────────────────
     # 日志渲染
@@ -647,14 +1007,18 @@ class SubAgentSessionCard(BaseSettingsCard):
                 self._load_html(self._build_empty_html(msg="该任务已完成，但日志记录为空（可能是旧数据）。"))
             else:
                 self._load_html(self._build_empty_html())
+            self._sync_message_card()
             return
 
         self._empty_page = False
-        html = self._build_html()
-        self._load_html(html)
+        # 保留 HTML 生成入口供旧调试探针读取，但实际页面只使用 MessageCard。
+        self._load_html(self._build_html())
+        self._sync_message_card()
 
     def _load_html(self, html: str):
-        if self._web_view is not None:
+        # ``_load_html`` 是旧独立 WebView 的兼容入口。MessageCard 不接受外部
+        # HTML，正文统一从 _sync_message_card 进入标准渲染链。
+        if self._web_view is not None and hasattr(self._web_view, "setHtml"):
             self._web_view.setHtml(html)
 
     def _build_empty_html(self, msg: str = "") -> str:
@@ -688,7 +1052,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 </html>"""
 
     def _build_html(self) -> str:
-        """构建完整的日志 HTML — 左侧导览栏 + 右侧详细消息布局"""
+        """构建完整的日志 HTML — 消息滚动区和底部操作框"""
         Colors.refresh()
 
         task_desc = self._summary.get("task_description", "")
@@ -722,7 +1086,9 @@ class SubAgentSessionCard(BaseSettingsCard):
             content_sections_html += self._build_result_section(title, body, color, log_count)
 
         # ── 主题色变量 ──
-        bg_color = Colors.REALTIME_BG
+        from app.widgets.modules.message_bubble import ensure_bubble_contrast
+
+        bg_color = ensure_bubble_contrast(Colors.ASSISTANT_CARD_BG, Colors.CONTENT_BG, "assistant")
         border_color = Colors.REALTIME_BORDER
         text_primary = Colors.TEXT_PRIMARY
         text_secondary = Colors.TEXT_SECONDARY
@@ -750,6 +1116,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         --font: '{_font_name}', -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
         --mono-font: "Cascadia Code", "Fira Code", "Consolas", "SFMono-Regular", monospace;
         --font-size: {scale_font_size(14)}px;
+        --code-font-size: {scale_font_size(12)}px;
     }}
     * {{ margin: 0; padding: 0; box-sizing: border-box; }}
     html {{ scroll-behavior: smooth; }}
@@ -764,22 +1131,16 @@ class SubAgentSessionCard(BaseSettingsCard):
         overflow: hidden;
     }}
 
-    /* ── 整体双栏布局 ── */
+    /* ── 普通会话式连续消息流 ── */
     .layout {{
-        display: flex;
+        display: block;
         height: 100vh;
-        align-items: stretch;
+        background: var(--bg);
     }}
 
     /* ── 左侧导览栏 ── */
     .sidebar {{
-        width: 248px;
-        flex-shrink: 0;
-        background: rgba(0,0,0,0.12);
-        border-right: 1px solid var(--border);
-        display: flex;
-        flex-direction: column;
-        overflow: hidden;
+        display: none;
     }}
     .sidebar-header {{
         padding: 10px 12px 6px;
@@ -809,6 +1170,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         display: flex;
         align-items: center;
         gap: 8px;
+        flex-shrink: 0;
         padding: 6px 10px;
         margin-bottom: 2px;
         border-radius: 6px;
@@ -853,6 +1215,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         min-width: 0;
         line-height: 1.2;
         flex: 1;
+        min-height: 46px;
+        justify-content: center;
     }}
     .nav-role {{
         font-size: {scale_font_size(12)}px;
@@ -877,30 +1241,33 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     /* ── 右侧主内容区 ── */
     .main {{
-        flex: 1;
+        display: block;
+        width: 100%;
+        height: 100%;
         min-width: 0;
         overflow-y: auto;
-        padding: 16px 20px 32px;
+        padding: 8px 14px 20px;
         scrollbar-width: thin;
     }}
     .main::-webkit-scrollbar {{ width: 6px; }}
     .main::-webkit-scrollbar-thumb {{ background: var(--border); border-radius: 3px; }}
 
     .task-description {{
-        margin-bottom: 16px;
-        padding: 8px 14px;
-        background: rgba(255,255,255,0.03);
-        border-radius: 6px;
+        margin: 0 0 8px;
+        padding: 2px 0 8px;
+        background: transparent;
+        border-radius: 0;
         font-size: {scale_font_size(12)}px;
-        color: var(--text-secondary);
-        border: 1px solid var(--border);
+        color: var(--text-muted);
+        border: none;
+        border-bottom: 1px solid var(--border);
     }}
 
     /* ── 内容区 — 全部可见，导航点击滚动定位 ── */
     .content-section {{
         display: block;
-        margin-bottom: 12px;
-        scroll-margin-top: 16px;
+        margin: 0;
+        scroll-margin-top: 8px;
         transition: background 0.3s ease;
     }}
     .content-section.highlight {{
@@ -908,22 +1275,17 @@ class SubAgentSessionCard(BaseSettingsCard):
         border-radius: 8px;
     }}
     .log-entry {{
-        padding: 10px 14px;
-        border-radius: 8px;
-        background: rgba(255,255,255,0.02);
-        border-left: 3px solid #888;
-        transition: background 0.15s;
+        padding: 0;
+        border-radius: 0;
+        background: transparent;
+        border: none;
+        transition: none;
     }}
     .log-entry:hover {{
-        background: rgba(255,255,255,0.04);
+        background: transparent;
     }}
     .log-header {{
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin-bottom: 6px;
-        font-size: {scale_font_size(12)}px;
-        font-weight: 600;
+        display: none;
     }}
     .log-time {{
         color: var(--text-muted);
@@ -932,8 +1294,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         margin-left: auto;
     }}
     .log-content {{
-        font-size: {scale_font_size(13)}px;
-        line-height: 1.6;
+        font-size: {scale_font_size(14)}px;
+        line-height: 1.7;
         white-space: pre-wrap;
         word-wrap: break-word;
     }}
@@ -958,6 +1320,8 @@ class SubAgentSessionCard(BaseSettingsCard):
     .log-content p {{
         margin: 6px 0;
     }}
+    {RENDER_CSS}
+    {highlight_css()}
     .log-content .content-text {{
         white-space: pre-wrap;
         word-wrap: break-word;
@@ -968,11 +1332,12 @@ class SubAgentSessionCard(BaseSettingsCard):
     }}
     .result-section {{
         display: block;
-        margin-top: 4px;
-        padding: 12px 16px;
-        border-radius: 8px;
-        border: 1px solid currentColor;
-        background: rgba(255,255,255,0.03);
+        margin-top: 8px;
+        padding: 10px 0 0;
+        border-radius: 0;
+        border: none;
+        border-top: 1px solid currentColor;
+        background: transparent;
         scroll-margin-top: 16px;
     }}
     .result-title {{
@@ -1110,26 +1475,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         }});
     }});
 
-    // ── 增量追加日志（供 Python 端 _apply_update 调用）──
-    window._appendLogs = function(navHtml, contentHtml, totalCount) {{
-        // 追加导览项
-        document.querySelector('.sidebar-nav').insertAdjacentHTML('beforeend', navHtml);
-        // 追加内容区
-        document.getElementById('mainContent').insertAdjacentHTML('beforeend', contentHtml);
-        // 更新计数
-        var countEl = document.querySelector('.sidebar-title .count');
-        if (countEl) countEl.textContent = totalCount;
-        // 新导航项绑定点击事件
-        document.querySelectorAll('.nav-item:not([data-bound])').forEach(function(item) {{
-            item.dataset.bound = '1';
-            item.addEventListener('click', function(e) {{
-                e.preventDefault();
-                var tid = this.getAttribute('data-target');
-                if (tid) window._scrollTo(tid);
-            }});
-        }});
-    }};
-
     function scrollTo(targetId) {{
         var target = document.getElementById(targetId);
         if (target) {{
@@ -1140,7 +1485,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         }}
         setActive(targetId);
     }}
-    window._scrollTo = scrollTo;  // 暴露给 _appendLogs 新追加的导航项
 
     // 点击导览项 → 滚动到对应内容区
     navItems.forEach(function(item) {{
@@ -1150,6 +1494,9 @@ class SubAgentSessionCard(BaseSettingsCard):
             if (targetId) scrollTo(targetId);
         }});
     }});
+
+    // 块渲染折叠/复制交互（与正常会话同款）
+    {render_js_literal()}
 
     // 初始激活
     setTimeout(refreshHighlight, 100);
@@ -1221,8 +1568,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             local_t = time.localtime(ts)
             time_str = f"{local_t.tm_hour:02d}:{local_t.tm_min:02d}:{local_t.tm_sec:02d}"
 
-        # 格式化内容（完整显示，不截断）
-        content_html = self._format_content_full(log_type, content, log)
+        # 格式化内容（ai_response/thinking/工具走正常会话块渲染，进度类保留纯文本）
+        content_html, is_block = self._format_content_full(log_type, content, log)
 
         target_id = f"section-{index}"
         return f"""<div class="content-section" id="{target_id}">
@@ -1232,16 +1579,18 @@ class SubAgentSessionCard(BaseSettingsCard):
             <span>{label}</span>
             <span class="log-time">{time_str}</span>
         </div>
-        <div class="log-content">{content_html}</div>
+        <div class="log-content{' log-block' if is_block else ''}">{content_html}</div>
     </div>
 </div>"""
 
     def _build_result_section(self, title: str, content: str, color: str, index: int) -> str:
         """构建最终结果内容区"""
-        escaped = self._escape_html(content)
+        body_html, _ = render_log_block("ai_response", content, {})
+        if not body_html:
+            body_html = f'<div class="content-text">{self._escape_html(content)}</div>'
         return f"""<div class="result-section" id="section-result">
     <div class="result-title" style="color: {color};">{title}</div>
-    <div class="result-content"><div class="content-text">{escaped}</div></div>
+    <div class="result-content">{body_html}</div>
 </div>"""
 
     def _make_snippet(self, log_type: str, content: str, log: Dict, max_len: int = 40) -> str:
@@ -1269,26 +1618,35 @@ class SubAgentSessionCard(BaseSettingsCard):
             text = text[:max_len] + "…"
         return text.strip()
 
-    def _format_content_full(self, log_type: str, content: str, log: Dict) -> str:
-        """格式化日志内容（完整显示，供右侧内容区使用）"""
-        # 无内容时显示占位，而非完全空白
+    def _format_content_full(self, log_type: str, content: str, log: Dict) -> tuple[str, bool]:
+        """格式化日志内容（ai_response/thinking/工具走正常会话块渲染）。
+
+        Returns:
+            (html, is_block)：``is_block`` 标记是否用了块渲染器，供内容区加作用域类名。
+        """
+        if log_type in ("ai_response", "thinking", "tool_call", "tool_result", "tool_error"):
+            html, is_block = render_log_block(log_type, content, log)
+            if is_block:
+                return html, True
+
+        # 进度/完成/空内容：保持原有纯文本渲染
         if not content:
             if log_type in ("thinking", "ai_response"):
-                return '<p style="color: var(--text-muted); font-style: italic;">（无文本内容）</p>'
-            return '<p style="color: var(--text-muted); font-style: italic;">（空）</p>'
+                return '<p style="color: var(--text-muted); font-style: italic;">（无文本内容）</p>', False
+            return '<p style="color: var(--text-muted); font-style: italic;">（空）</p>', False
 
         # 限制超长内容的显示，防止 DOM 过大导致卡顿
         if log_type in ("thinking", "ai_response") and len(content) > 10000:
             escaped = self._escape_html(content[:10000])
-            return f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>'
+            return f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>', False
 
         escaped = self._escape_html(content)
 
         if log_type == "thinking":
-            return f'<div class="content-text">{escaped}</div>'
+            return f'<div class="content-text">{escaped}</div>', False
 
         elif log_type == "ai_response":
-            return f'<div class="content-text">{escaped}</div>'
+            return f'<div class="content-text">{escaped}</div>', False
 
         elif log_type == "tool_call":
             args = log.get("args")
@@ -1303,7 +1661,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     args_html = f"<pre>{self._escape_html(args_str)}</pre>"
                 except Exception:
                     args_html = f"<pre>{self._escape_html(str(args)[:3000])}</pre>"
-            return f"<p><strong>工具：</strong>{escaped}</p>{args_html}"
+            return f"<p><strong>工具：</strong>{escaped}</p>{args_html}", False
 
         elif log_type == "tool_result":
             success = log.get("success", True)
@@ -1316,15 +1674,15 @@ class SubAgentSessionCard(BaseSettingsCard):
             html = f'<p>{icon} <strong>{escaped}</strong></p><div class="content-text">{self._escape_html(result_text)}</div>'
             if truncated:
                 html += '<p style="color: var(--text-muted); font-size: 11px;">（结果过长，仅显示前 2000 字符）</p>'
-            return html
+            return html, False
 
         elif log_type == "progress":
-            return f"<p>{escaped}</p>"
+            return f"<p>{escaped}</p>", False
 
         elif log_type == "finish":
-            return f"<p>{escaped}</p>"
+            return f"<p>{escaped}</p>", False
 
-        return f"<p>{escaped}</p>"
+        return f"<p>{escaped}</p>", False
 
     @staticmethod
     def _escape_html(text: str) -> str:

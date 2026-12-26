@@ -52,6 +52,7 @@ def _make_scan_window(scroll_value=0, viewport_h=200):
     scroll_area.resize(400, viewport_h)
     scroll_area.show()
     win.chat_scroll_area = scroll_area
+    win.chat_container = container
     win.chat_layout = layout
     win._virtual_scroll_timer = MagicMock()
     return win, layout, container
@@ -256,3 +257,23 @@ def test_degenerate_layout_dispatches_nothing(qapp):
     win._sync_visible_cards_on_scroll()
     assert restored == []
     win._virtual_scroll_timer.start.assert_not_called()
+
+
+def test_live_tail_does_not_restore_the_entire_loaded_history(qapp):
+    from app.widgets.message_card import MessageCard
+
+    win, layout, container = _make_scan_window()
+    win._visible_batch_start, win._visible_batch_end = 0, 120
+    win._batch_cards = [None] * 120
+    history = _add_card(layout, container, message_index=119)
+    tail = MessageCard(role="assistant", parent=container)
+    tail.setFixedHeight(1200)
+    layout.addWidget(tail)
+    _flush(container, win.chat_scroll_area, 480)
+    assert tail._message_index is None
+    assert win._viewport_batch_range() is None
+    assert win._resolve_viewport_range() == (119, 119)
+    tail.hide()
+    history.hide()
+    _flush(container, win.chat_scroll_area, 480)
+    assert win._resolve_viewport_range() == (0, 119)

@@ -30,6 +30,53 @@ html, body { overflow: hidden; }
 .tree-head { gap: 6px; padding: 6px 0 4px; }
 .tree-foot { height: 1.8em; min-height: 24px; }
 .archive-link { flex: 1; font-weight: 500; }
+#root .tree-foot .caption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tree-foot svg { width: 15px; height: 15px; }
+@media (max-width: 220px) {
+    #root .tree-head { gap: 2px; }
+    #root .tree-head .search input { padding-left: 22px; padding-right: 21px; }
+    #root .tree-head .search svg { left: 5px; }
+    #root .tree-head .search .hint { left: 22px; right: 4px; }
+    #root .tree-head .search .clear { right: 1px; }
+}
+.search-info {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 6px;
+    min-height: 24px;
+    padding: 1px 5px 4px;
+    font-size: .82em;
+    color: var(--text-secondary);
+}
+.search-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#root .clear-status, #root .tree-head .filtered {
+    flex: none;
+    color: var(--accent);
+    background: var(--hover);
+}
+#root .clear-status:hover { background: var(--selected); }
+#root .tree-body .key-active {
+    background-color: var(--hover);
+    box-shadow: inset 0 0 0 1px var(--accent);
+}
+.result-lines {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    line-height: 1.4;
+    gap: 2px;
+    overflow: hidden;
+}
+.result-detail {
+    font-size: .87em;
+    color: var(--text-secondary);
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 #root .tool {
     justify-content: center;
     flex: none;
@@ -43,14 +90,19 @@ html, body { overflow: hidden; }
 #root button.tool:active { background: var(--selected); }
 #root .search { flex: none; margin: 1px 0 4px; max-width: none; }
 #root .tree-head .search { flex: 1; min-width: 0; margin: 0; }
+#root .tree-head .search input { height: 28px; padding-block: 2px; border-radius: 7px; }
 #root .search .clear { height: 20px; padding: 0; }
-/* 滚动条走宿主默认（与能力管理同款 10px 覆盖式），右侧留出 12px 让位 */
+/* 滚动条贴面板右缘（10px）：内容留 12px（间隙 2px）让位；淡色滑块、无轨道背景 */
 .tree-body {
     min-height: 0;
     flex: 1;
     overflow: auto;
     overscroll-behavior: contain;
-    padding: 2px 8px 4px 2px;
+    margin-right: -6px;
+    padding: 0 12px 4px 2px;
+    --drifox-scrollbar-track: transparent;
+    --drifox-scrollbar-thumb: var(--scroll-thumb);
+    --drifox-scrollbar-thumb-border-width: 0px;
 }
 .tree-body .list-item {
     flex: none;
@@ -60,15 +112,27 @@ html, body { overflow: hidden; }
     gap: 0;
     border: none;
     box-shadow: none;
-    border-radius: var(--r-md);
+    border-radius: 8px;
     overflow: hidden;
     user-select: none;
     -webkit-user-select: none;
+    cursor: default;
     transition: none;
 }
 .tree-body .list-item + .list-item { border-top: none; }
-.tree-body .current { background: var(--selected); font-weight: 500; }
-.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 6px; font-weight: 500; }
+/* 导航和项目名为第一层，会话标题降半档。高亮绝不改变行高和命中范围。 */
+#root .tree-body .pick { font-size: .94em; font-weight: 400; }
+/* 当前会话只用柔和底色区分，不改变标题字重或缩进。 */
+#root .tree-body .current {
+    background: var(--hover);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+#root .tree-body .project-name { font-weight: 600; }
+.tree-body .draft { font-size: .94em; }
+.tree-body .draft-note { color: var(--text-secondary); font-size: .85em; padding-right: 4px; }
+#root .tree-body .more button { color: inherit; }
+.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .84em; padding-left: 6px; font-weight: 500; }
+.tree-body .empty-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
 /* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，CSS 箭头指示展开态 */
@@ -102,12 +166,21 @@ html, body { overflow: hidden; }
     align-items: center;
     gap: 1px;
 }
+#root .tree-body .label button[aria-label="新建项目"] {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+}
+#root .tree-body .label button[aria-label="新建项目"] svg {
+    width: 20px;
+    height: 20px;
+}
 #root .tree-body .label:hover .label-actions,
+#root .tree-body .label.pointer-hover .label-actions,
 #root .tree-body .label:focus-within .label-actions {
     display: flex;
 }
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
-.tree-body .project-name { font-weight: 500; }
 .folder-glyph {
     position: relative;
     box-sizing: border-box;
@@ -140,10 +213,11 @@ html, body { overflow: hidden; }
 }
 #root .tree-body .project > .tool {
     /* hover 前不占位（opacity 隐藏仍占宽度，会挤压项目名）；
-       display 切换与 chat-actions 同款，Servo 下重绘正常。 */
+       项目名优先使用整行，移入后才显示项目工具。 */
     display: none;
 }
 #root .tree-body .project:hover > .tool,
+#root .tree-body .project.pointer-hover > .tool,
 #root .tree-body .project:focus-within > .tool {
     display: flex;
 }
@@ -151,6 +225,24 @@ html, body { overflow: hidden; }
 #root .tree-body .project > .tool.pin-toggle {
     display: flex;
 }
+/* 新增会话行不做透明度淡入：Servo 下 CSS 动画逐帧整幅重绘，停在起始帧还会让标题持续发灰。
+   加载更多行可展开；分区及项目开合由同一动画帧驱动。 */
+#root .tree-body:not(.list-virtual) .list-item.expanding {
+    animation: tree-row-expand 160ms ease-out both;
+    overflow: hidden;
+}
+#root .tree-body:not(.list-virtual) .list-item[data-folding] {
+    animation: none;
+    height: var(--fold-height);
+    opacity: var(--fold-opacity);
+    pointer-events: none;
+}
+.tree-body.motion .section-caret { transition: transform 140ms ease-out; }
+@keyframes tree-row-expand {
+    from { height: 0; opacity: 0; }
+    to { height: var(--row-height); opacity: 1; }
+}
+
 /* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
    符号为静态小号（不挂 .run-state，避免被 Qt 覆盖层按 14px 帧重画）；
    hover/聚焦时摘要让位给置顶/更多/新建按钮，与 .project > .tool 显隐联动。 */
@@ -181,13 +273,13 @@ html, body { overflow: hidden; }
 #root .tree-body .state-count.waiting .state-dot { background: #f59e0b; }
 #root .tree-body .state-count.error .state-dot { background: var(--danger); }
 #root .tree-body .project:hover > .project-state-counts,
+#root .tree-body .project.pointer-hover > .project-state-counts,
 #root .tree-body .project:focus-within > .project-state-counts { display: none; }
-/* 行入场/退场动画去掉：Servo 无合成器，高度/透明度动画逐帧整幅重绘，
-   且折叠时多行同时高0→高行使列表偶发残影/错位。折叠即时生效更稳。 */
+/* 折叠/展开的几何动画只在非虚拟行生效（见上）；虚拟列表只做透明度淡入。 */
 #root .tree-body .indent { padding-left: 24px; }
-.tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
+.tree-body .more { color: var(--text-muted); font-size: .82em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
-.tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: clip; }
+.tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* 会话/项目标题：右侧渐隐代替省略号（mask 贴在裁切盒上，任何底色都成立）；
    hover 时取消渐隐，内层文本按超出量来回平移展示全文（见 view.js startCaptionSlide） */
 .tree-body .history .caption, .tree-body .archived .caption, .tree-body .project .caption {
@@ -198,6 +290,9 @@ html, body { overflow: hidden; }
 .tree-body .list-item.history:hover .caption,
 .tree-body .list-item.archived:hover .caption,
 .tree-body .list-item.project:hover .caption,
+.tree-body .list-item.history.pointer-hover .caption,
+.tree-body .list-item.archived.pointer-hover .caption,
+.tree-body .list-item.project.pointer-hover .caption,
 .tree-body .list-item.history:focus-within .caption,
 .tree-body .list-item.archived:focus-within .caption,
 .tree-body .list-item.project:focus-within .caption {
@@ -205,8 +300,17 @@ html, body { overflow: hidden; }
     mask-image: none;
 }
 .tree-body .caption-text { display: inline-block; }
-#root .tree-body .chat-side { flex: none; display: flex; align-items: center; justify-content: flex-end; min-width: 0; height: 100%; }
-#root .tree-body .chat-side .time { font-size: .82em; color: var(--text-secondary); font-variant-numeric: tabular-nums; padding-right: 2px; }
+/* 时间和按钮叠在同一格，由较宽者决定列宽。状态点在右侧独立列，移入时不挪动 Qt 覆盖层。 */
+#root .tree-body .chat-side {
+    flex: none;
+    display: grid;
+    grid-template-columns: auto auto auto;
+    align-items: center;
+    height: 100%;
+}
+#root .tree-body .chat-side .time, #root .tree-body .chat-actions { grid-area: 1 / 1; justify-self: end; }
+#root .tree-body .chat-side .run-state, #root .tree-body .chat-side .unread-dot { margin-left: 3px; }
+#root .tree-body .chat-side .time { font-size: .78em; color: var(--text-secondary); font-variant-numeric: tabular-nums; padding: 0 4px 0 6px; }
 /* 未读蓝点：对话结束但用户未点击阅读时显示，选中/点击后由 Python 清标记 */
 .tree-body .unread-dot {
     flex: none;
@@ -217,18 +321,31 @@ html, body { overflow: hidden; }
     background: #3b82f6;
 }
 #root .tree-body .member-row .unread-dot { margin: 0 4px 0 0; }
-#root .tree-body .chat-actions { display: none; align-items: center; gap: 1px; flex: none; }
-#root .tree-body .list-item:hover .chat-side .time { display: none; }
+#root .tree-body .chat-actions { display: flex; align-items: center; gap: 1px; visibility: hidden; }
+#root .tree-body .list-item:not(.member):hover .chat-side .time,
+#root .tree-body .list-item:not(.member).pointer-hover .chat-side .time { visibility: hidden; }
 #root .tree-body .chat-side.has-state .time { display: none; }
+#root .tree-body .chat-side.has-unread .time { display: none; }
 #root .tree-body .chat-side.has-state .archive-action { display: none; }
+/* 报错态 run 已结束、可归档：恢复归档按钮（仅运行中/待回答隐藏） */
+#root .tree-body .chat-side.has-state.state-error .archive-action { display: flex; }
 /* 置顶/归档按钮只在 hover 时显示：选中行点击后 button 获焦会命中 :focus-within，
    曾导致选中态常显按钮（去掉 focus-within 规则） */
-#root .tree-body .list-item:hover .chat-actions { display: flex; }
+#root .tree-body .list-item:hover .chat-actions,
+#root .tree-body .list-item.pointer-hover .chat-actions { visibility: visible; }
+/* Servo 对 visibility:hidden 的 SVG 仍逐帧光栅化：每行两个 hover 才显示的
+   按钮图标让滚动帧从 21ms 涨到 45ms+。默认 display:none 不参与绘制，
+   hover 时才恢复（布局占位仍由 .chat-actions 的 flex 盒子保持，列宽不变）。 */
+#root .tree-body .chat-actions svg { display: none; }
+#root .tree-body .list-item:hover .chat-actions svg,
+#root .tree-body .list-item.pointer-hover .chat-actions svg { display: inline; }
+#root .tree-body.dragging .list-item .chat-actions svg { display: none; }
 #root .row-action { width: 22px; height: 22px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
-/* 当前项目筛选态：可点的胶囊（✕ 全部项目），与分组标题拉开层级 */
+/* 当前项目名可点击清除，给分组标题和悬停按钮留出空间。 */
 #root .reset-filter {
-    flex: none;
+    flex: 0 1 auto;
+    max-width: 46%;
     gap: 4px;
     height: 22px;
     padding: 0 8px 0 6px;
@@ -254,7 +371,7 @@ html, body { overflow: hidden; }
 #root .member-row .caption { flex: 1; }
 
 /* 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点 / 出错红点
-   位置在右侧 chat-side（时间左侧）；成员行 append 在行尾。
+   位置在右侧 chat-side 末尾；成员行 append 在行尾。
    running / waiting 的动画由 Qt 覆盖层（run_state_overlay.py）用预渲染帧播放：
    Servo 无合成器，CSS 动画每帧整幅重绘回读（实测 ~65 次/秒拖垮主线程），
    steps 低频又只有 2.5~5 帧/秒。Web 侧只留 14×14 占位 + 静态兜底（覆盖层
@@ -280,14 +397,25 @@ html.run-state-overlay .tree-body .run-state.waiting {
     background: transparent;
     border-color: transparent;
 }
-/* 滚动期间：状态点回退成 Web 静态绘制，随内容一起滚（Qt 覆盖层坐标追不上滚动帧） */
-html.run-state-overlay .tree-body.run-state-scrolling .run-state.running {
+/* 滚动 / 行高度动画期间：状态点回退成 Web 静态绘制，随内容一起走（滚动帧
+   追不上；高度过渡中 getBoundingClientRect 是中间帧，Qt 覆盖层会停在偏上处） */
+html.run-state-overlay .tree-body.run-state-scrolling .run-state.running,
+html.run-state-overlay .tree-body.run-state-animating .run-state.running {
     border: 2px solid var(--border);
     border-top-color: var(--accent);
 }
-html.run-state-overlay .tree-body.run-state-scrolling .run-state.waiting { background: #f59e0b; }
+html.run-state-overlay .tree-body.run-state-scrolling .run-state.waiting,
+html.run-state-overlay .tree-body.run-state-animating .run-state.waiting { background: #f59e0b; }
 
 /* 项目拖拽排序：浮动行 + 插入指示线（挂 body，样式自包含） */
+#root .tree-body .marked { background: var(--selected); }
+#root .tree-body.dragging, #root .tree-body.dragging button { cursor: grabbing; }
+#root .tree-body.dragging .list-item .chat-actions { visibility: hidden; }
+#root .tree-body.dragging .label-actions { display: none; }
+#root .tree-body.dragging .drop-inside {
+    background: var(--selected);
+    box-shadow: inset 0 0 0 1px var(--accent);
+}
 .tree-body .list-item.drag-source { opacity: .35; }
 .drag-ghost {
     position: fixed;
@@ -295,8 +423,10 @@ html.run-state-overlay .tree-body.run-state-scrolling .run-state.waiting { backg
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 0;
+    height: 30px;
+    max-width: min(60vw, 155px);
     padding: 0 8px;
+    font-size: .88em;
     box-sizing: border-box;
     pointer-events: none;
     background: var(--surface);
@@ -306,25 +436,8 @@ html.run-state-overlay .tree-body.run-state-scrolling .run-state.waiting { backg
     color: var(--text);
     overflow: hidden;
 }
-.drag-ghost .project-name {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    padding: 0;
-    background: transparent;
-    border: 0;
-    color: inherit;
-    font-family: inherit;
-    font-size: inherit;
-    font-weight: 500;
-    text-align: left;
-    white-space: nowrap;
-}
+.drag-count { font-weight: 600; color: var(--accent); }
 .drag-ghost .caption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.drag-ghost .tool { display: none; }
 .drag-indicator {
     position: fixed;
     z-index: 9999;

@@ -199,3 +199,17 @@ class _FakeTimer:
 
     def elapsed(self):
         return self._ms
+
+
+@pytest.mark.parametrize("stage", ["_process_sync_width_batch", "_process_restore_batch"])
+def test_delayed_batch_ignores_deleted_scroll_area(qapp, stage):
+    """关闭窗口后到期的 singleShot 回调不能再驱动布局或启动恢复宽限期。"""
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QScrollArea
+
+    win = _make_window([])
+    win.chat_scroll_area = QScrollArea()
+    sip.delete(win.chat_scroll_area)
+    getattr(win, stage)(0)
+    win._end_resize_cycle.assert_not_called()
+    win.chat_layout.count.assert_not_called()

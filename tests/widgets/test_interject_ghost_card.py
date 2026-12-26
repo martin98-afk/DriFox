@@ -51,6 +51,8 @@ def test_m1_interject_entry_marks_pending_card():
 def test_m2_finalize_recovery_removes_ghost_card():
     """M2：_on_finalize_complete 回收回填插话时必须清理幽灵卡片"""
     src = inspect.getsource(mw.OpenAIChatToolWindow._on_finalize_complete)
+    assert "_restore_recovered_interjects()" in src
+    src = inspect.getsource(mw.OpenAIChatToolWindow._restore_recovered_interjects)
     assert "_remove_interject_ghost_card" in src, "回收插话回填输入框时必须同步删除幽灵用户卡片（session 无对应消息）"
 
 

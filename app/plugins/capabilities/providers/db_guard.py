@@ -17,6 +17,7 @@ import sqlite3 自己开库——所以这里的目标是让正常插件写不�
 """
 
 import re
+from collections.abc import Callable
 from typing import Any, Dict, List, Tuple
 
 _ALLOWED_VERBS = frozenset(
@@ -55,7 +56,8 @@ def normalize_plugin_name(name: str) -> str:
 class PluginDBProxy:
     """插件侧数据库入口：语句白名单 + 表名前缀约束。"""
 
-    def __init__(self, plugin_name: str):
+    def __init__(self, plugin_name: str, *, check_access: Callable[[], None] | None = None):
+        self._check_access = check_access
         self.plugin_name = plugin_name or "plugin"
         self.table_prefix = f"plugin_{normalize_plugin_name(plugin_name)}_"
 
@@ -70,6 +72,8 @@ class PluginDBProxy:
         reason = self.check_sql(sql)
         if reason:
             return False, reason
+        if self._check_access is not None:
+            self._check_access()
         from app.utils.db_manager import DatabaseManager
 
         return DatabaseManager().execute_sql(sql, tuple(params or ()))
@@ -79,6 +83,8 @@ class PluginDBProxy:
         reason = self.check_sql(sql)
         if reason:
             return False, reason
+        if self._check_access is not None:
+            self._check_access()
         from app.utils.db_manager import DatabaseManager
 
         return DatabaseManager().execute_sql_immediate(sql, tuple(params or ()))
@@ -90,6 +96,8 @@ class PluginDBProxy:
             reason = self.check_sql(sql)
             if reason:
                 return False, reason
+        if self._check_access is not None:
+            self._check_access()
         from app.utils.db_manager import DatabaseManager
 
         return DatabaseManager().execute_sql_batch_immediate(normalized)

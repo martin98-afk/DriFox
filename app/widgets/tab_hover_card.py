@@ -30,6 +30,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from app.utils.app_icon import AppIcon
 from app.utils.color_parse import parse_color
 from app.utils.design_tokens import Colors, current_theme, scale_font_size
 from app.utils.utils import get_unified_font
@@ -64,44 +65,6 @@ def _card_font(size: int, bold: bool = False) -> QFont:
     font.setPixelSize(scale_font_size(size))
     font.setBold(bold)
     return font
-
-
-def _branch_icon(painter: QPainter, rect: QRectF, color: QColor) -> None:
-    """Lucide git-branch 轮廓（项目没有 branch 图标资源，按同一套线条自绘）"""
-    s = rect.width() / 24.0
-
-    def pt(x: float, y: float) -> QPointF:
-        return QPointF(rect.left() + x * s, rect.top() + y * s)
-
-    pen = QPen(color, max(1.2, 1.6 * s), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.NoBrush)
-    painter.drawLine(pt(6, 3), pt(6, 15))
-    painter.drawEllipse(pt(18, 6), 3 * s, 3 * s)
-    painter.drawEllipse(pt(6, 18), 3 * s, 3 * s)
-    path = QPainterPath(pt(18, 9))
-    path.cubicTo(pt(18, 13.5), pt(13.5, 18), pt(9, 18))
-    painter.drawPath(path)
-
-
-def _folder_icon(painter: QPainter, rect: QRectF, color: QColor) -> None:
-    """简化文件夹轮廓（工作树所在目录）"""
-    s = rect.width() / 24.0
-
-    def pt(x: float, y: float) -> QPointF:
-        return QPointF(rect.left() + x * s, rect.top() + y * s)
-
-    pen = QPen(color, max(1.2, 1.6 * s), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.NoBrush)
-    path = QPainterPath(pt(3, 19))
-    path.lineTo(pt(3, 5))
-    path.lineTo(pt(9, 5))
-    path.lineTo(pt(11, 8))
-    path.lineTo(pt(21, 8))
-    path.lineTo(pt(21, 19))
-    path.closeSubpath()
-    painter.drawPath(path)
 
 
 class TabHoverCard(QWidget):
@@ -407,7 +370,7 @@ class TabHoverCard(QWidget):
         # ── 分支 / 工作树 ──
         branch = str(payload.get("branch") or "").strip()
         icon_rect = QRectF(x0, y + 2.5, 13, 13)
-        _branch_icon(painter, icon_rect, self._c_muted)
+        AppIcon.BRANCH.icon(color=self._c_muted).paint(painter, icon_rect.toRect())
         value_x = icon_rect.right() + 7
         painter.setFont(self._f_body)
         if branch:
@@ -426,7 +389,7 @@ class TabHoverCard(QWidget):
         if worktree:
             y += _GAP_INFO
             icon_rect = QRectF(x0, y + 2.5, 13, 13)
-            _folder_icon(painter, icon_rect, self._c_muted)
+            AppIcon.FOLDER.icon(color=self._c_muted).paint(painter, icon_rect.toRect())
             value_x = icon_rect.right() + 7
             painter.setPen(self._c_secondary)
             painter.drawText(

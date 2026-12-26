@@ -1,0 +1,10 @@
+{
+  "name": "tool-plugin-example",
+  "description": "统计文本字符数和行数",
+  "version": "0.1.0",
+  "components": {
+    "tools": true
+  },
+  "api_version": 2,
+  "capabilities": []
+}

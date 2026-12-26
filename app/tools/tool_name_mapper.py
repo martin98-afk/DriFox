@@ -37,13 +37,13 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
 
     # 运行时补充别名（register_alias 写入，叠加在 registry 之上）
     _extra_aliases: Dict[str, List[str]] = {}
-    # 正向映射缓存（PERF T32）：缓存键 = (registry version, extra 版本)，两者任一变化即重建
+    # 正向映射缓存（PERF T32）：注册表实例、注册版本或额外别名变动时重建
     _alias_map_cache: Optional[Dict[str, List[str]]] = None
-    _alias_map_version: Optional[tuple] = None  # (registry version, extra_alias_version)
+    _alias_map_version: Optional[tuple] = None
     _extra_alias_version: int = 0  # register_alias 自增（不经过 registry version）
     # 反向映射缓存（registry 版本变化时失效）
     _reverse_map: Optional[Dict[str, str]] = None
-    _reverse_version: int = -1
+    _reverse_version: Optional[tuple] = None
 
     @classmethod
     def _alias_map_cached(cls) -> Dict[str, List[str]]:
@@ -51,27 +51,24 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
 
         [PERF T32] 旧 _build_alias_map() 每次调用都全量重建（遍历 registry +
         重建 dict），to_native/is_known 每次调用各触发一次 → 别名解析 O(N²)。
-        现按 (registry version, extra 版本) 惰性重建一次，后续调用 O(1) 命中。
+        现按注册表实例、注册版本和额外别名版本 惰性重建一次，后续调用 O(1) 命中。
         """
         try:
             from app.tools import _ensure_plugin_tools_loaded
             from app.tools.registry import ToolRegistry
 
             _ensure_plugin_tools_loaded()  # [PERF] 首读前确保插件工具已加载（幂等）
-            version = ToolRegistry.get_instance().version()
+            registry = ToolRegistry.get_instance()
+            version = registry.version()
         except Exception:
-            version = -1
-        key = (version, cls._extra_alias_version)
+            registry, version = None, -1
+        key = (registry, version, cls._extra_alias_version)
         cache = cls._alias_map_cache
         if cache is not None and cls._alias_map_version == key:
             return cache
         try:
-            from app.tools import _ensure_plugin_tools_loaded
-            from app.tools.registry import ToolRegistry
-
-            _ensure_plugin_tools_loaded()
             result: Dict[str, List[str]] = {}
-            for reg in ToolRegistry.get_instance().list():
+            for reg in registry.list() if registry is not None else ():
                 aliases = list(reg.aliases)
                 if aliases:
                     result[reg.name] = aliases
@@ -98,18 +95,15 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
     @classmethod
     def _reverse(cls) -> Dict[str, str]:
         """构建反向映射（带 registry 版本缓存）"""
-        try:
-            from app.tools.registry import ToolRegistry
-
-            version = ToolRegistry.get_instance().version()
-        except Exception:
-            version = -1
+        aliases_by_tool = cls._alias_map_cached()
+        version = cls._alias_map_version
         if cls._reverse_map is not None and cls._reverse_version == version:
             return cls._reverse_map
         reverse: Dict[str, str] = {}
-        for native, aliases in cls._alias_map_cached().items():
+        for native, aliases in aliases_by_tool.items():
             for alias in aliases:
                 reverse[alias] = native
+                reverse.setdefault(alias.lower(), native)
         cls._reverse_map = reverse
         cls._reverse_version = version
         return reverse

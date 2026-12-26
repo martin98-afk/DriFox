@@ -209,6 +209,8 @@ def test_remote_servo_uses_explicit_connect_proxy(qtbot, monkeypatch):
     try:
         monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy.server_port}")
         monkeypatch.setenv("no_proxy", "")
+        # 代理配置由子进程启动时继承，不能复用上个用例创建的远程宿主。
+        monkeypatch.setattr("app.widgets.servo_view._global_plugin_servo_owner", None)
         view = WebView()
         qtbot.addWidget(view)
         view.setUrl(QUrl("http://proxy-test.invalid/page"))

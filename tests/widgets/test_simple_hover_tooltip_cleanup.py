@@ -168,7 +168,8 @@ def test_scenario_f_quit_app_subprocess(qapp):
 
 def test_scenario_g_timer_fires_during_destruction(qapp):
     """Tooltip timer fires after parent starts destroying."""
-    from PyQt5.QtCore import QTimer
+    from PyQt5 import sip
+    from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QWidget
 
     from app.widgets.simple_hover_tooltip import install_hover_tooltip
@@ -184,18 +185,13 @@ def test_scenario_g_timer_fires_during_destruction(qapp):
     install_hover_tooltip(child)
     f = sht_mod._filters.get(id(child))
 
-    # Don't show tooltip yet — let timer fire AFTER deleteLater
-    # First, queue deleteLater with 0 delay
-    QTimer.singleShot(0, child.deleteLater)
-    # B2 修复后语义：child 销毁 → parent.destroyed → _cleanup 显式断连，
-    # filter/QTimer 的 C++ 对象随之析构。迟到 50ms 的 start() 预期抛
-    # RuntimeError（wrapped C/C++ object deleted），正确行为是不崩溃——
-    # 防御性吞掉，断言进程存活即可。
-    def _late_start():
-        try:
-            f._timer.start()
-        except RuntimeError:
-            pass
-
-    QTimer.singleShot(50, _late_start)
-    _flush_events(500)
+    # 悬停计时器按需创建，先走一次真实的控件进入事件，确保销毁的是活动计时器。
+    qapp.sendEvent(child, QEvent(QEvent.Type.Enter))
+    timer = f._timer
+    assert timer is not None and timer.isActive()
+    child.deleteLater()
+    qapp.sendPostedEvents(child, QEvent.Type.DeferredDelete)
+    # 不依赖机器负载下的计时顺序，确认目标销毁后迟到的启动请求无法复活计时器。
+    assert sip.isdeleted(timer)
+    with pytest.raises(RuntimeError):
+        timer.start()

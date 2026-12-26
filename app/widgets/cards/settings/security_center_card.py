@@ -15,26 +15,16 @@ from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_font_family_css
 from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
 
-try:
-    from qfluentwidgets import (
-        BodyLabel,
-        ComboBox,
-        ExpandGroupSettingCard,
-        PushSettingCard,
-        Pivot,
-        RadioButton,
-        SpinBox,
-        SwitchSettingCard,
-    )
-    from app.utils.app_icon import AppIcon as FIF
-except ImportError:  # 兜底：qfluentwidgets 缺失时用 Qt 原生，保功能不保观感
-    from PyQt5.QtWidgets import QCheckBox as SwitchSettingCard  # type: ignore
-    from PyQt5.QtWidgets import QSpinBox  # type: ignore
-
-    BodyLabel = PushSettingCard = ExpandGroupSettingCard = None  # type: ignore
-    SpinBox = QSpinBox  # type: ignore
-    ComboBox = None  # type: ignore
-    FIF = None
+from app.ui import (
+    ComboBox,
+    ExpandGroupSettingCard,
+    PushSettingCard,
+    Pivot,
+    RadioButton,
+    SpinBox,
+    SwitchSettingCard,
+)
+from app.utils.app_icon import AppIcon as FIF
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -991,7 +981,7 @@ class SecurityCenterCard(QWidget):
         try:
             from app.utils.file_operation_recorder import cleanup_backups_partitioned
             from app.utils.utils import get_app_data_dir
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
 
             result = cleanup_backups_partitioned(get_app_data_dir() / "backups", limit)
             removed = len(result.get("file_backups_removed") or [])

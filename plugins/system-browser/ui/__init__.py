@@ -5,6 +5,7 @@ from pathlib import Path
 from app.plugins.sdk import caps_for
 
 from .browser_window import BrowserWindowCard
+from .data import load_recent_web_pages
 from .external_open import install_redirect, uninstall_redirect
 from .mcp_handler import MCP_TOOLS, mcp_handle
 
@@ -51,6 +52,7 @@ def register_ui(registry):
             "primary_entry": {"kind": "sidebar", "icon_path": str(Path(__file__).parents[1] / "icon.svg")},
             # 入口（开始页网格 / 侧栏）不是常驻主卡片：每次点击都开一个独立浏览器页签
             "launcher_command": "browser",
+            "recent_web_pages": load_recent_web_pages,
         },
     )
     install_redirect()

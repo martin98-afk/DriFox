@@ -124,8 +124,7 @@ class TestSwitchNotInExtraFields:
     def test_switches_never_enter_extra_fields(self, card):
         """红线反向断言：extra_fields 只含 extra_quota_fields 的键，绝不含双开关
 
-        collect_extra_fields 对编辑器调 .text()；SwitchButton 无该方法
-        （若开关被误当额外字段，这条会 AttributeError 炸）。
+        collect_extra_fields 读取文字，双开关的配置只取 isChecked()。
         """
         from app.core.modelmeta.provider_save_plan import collect_extra_fields
 
@@ -142,15 +141,14 @@ class TestSwitchNotInExtraFields:
         # 且调用本身不抛（编辑器都是 LineEdit，有 .text()）
         assert isinstance(extra, dict)
 
-    def test_switch_widgets_have_no_callable_text(self, card):
-        """前提核实：SwitchButton 的 ``.text`` 不是可调用方法（红线成立的原因）
-
-        实测：``hasattr(sw, "text")`` 为 True（QWidget 上是字符串属性），但
-        ``sw.text()`` 抛 ``TypeError: 'str' object is not callable`` ——
-        `collect_extra_fields` 统一调 ``.text()`` 会炸，故开关绝不能进 extra_fields。
-        """
-        c = card({"provider_name": "测试服务商"})
-        sw = c.autoRefreshSwitch
-        assert not callable(getattr(sw, "text", None)), "SwitchButton.text 不该是可调用方法"
-        with pytest.raises(TypeError):
-            sw.text()  # type: ignore[operator]
+    def test_switch_click_saves_state_independent_of_label(self, card):
+        """原生 QAbstractButton 允许读取文字。保存值只应由交互状态决定。"""
+        c = card({"provider_name": "测试服务商", "API_URL": "https://api.example.com/v1"})
+        c.autoRefreshSwitch.setText("false")
+        c.healthCheckSwitch.setText("true")
+        c.autoRefreshSwitch.click()
+        saved = {}
+        c.saved.connect(lambda name, info: saved.update(info))
+        c._on_save()
+        assert saved["自动刷新模型"] is True
+        assert saved["健康检查"] is False

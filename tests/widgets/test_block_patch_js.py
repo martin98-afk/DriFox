@@ -118,7 +118,17 @@ _JS_HARNESS = r"""
 function makeNode(key, kind) {
   return {
     _key: key, _kind: kind, _attrs: {}, _kids: [],
-    setAttribute(k, v) { this._attrs[k] = String(v); },
+    classList: { contains() { return false; } },
+    get dataset() { return {blockKind: this._attrs['data-block-kind']}; },
+    get firstChild() { return this._kids[0] || null; },
+    get nextSibling() { const kids = this._parent._kids; return kids[kids.indexOf(this) + 1] || null; },
+    querySelectorAll() { return []; },
+    remove() { this.parentNode.removeChild(this); },
+    _indexWrites: 0,
+    setAttribute(k, v) {
+      if (k === 'data-block-index') this._indexWrites++;
+      this._attrs[k] = String(v);
+    },
     getAttribute(k) { return this._attrs[k]; },
     hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
     get children() { return this._kids; },
@@ -153,6 +163,7 @@ global.document = {
   createDocumentFragment() { return makeFragment(); },
 };
 global.window = {};
+global.freezeCollapseTransitions = function () {};
 global.reportHeightDebounced = function () {};
 
 __PATCH_JS__
@@ -160,9 +171,10 @@ __PATCH_JS__
 function build(id, keys) {
   const root = makeNode('root', '');
   _containers[id] = root;
-  keys.forEach(k => {
+  keys.forEach((k, index) => {
     const el = makeNode(k, k.split(':')[0]);
-    el.setAttribute('data-block-key', k);
+    el.setAttribute('data-block-wrapper', '1');
+    _applyBlockMeta(el, {key:k, kind:k.split(':')[0]}, index);
     root.appendChild(el);
   });
   return root;
@@ -171,6 +183,7 @@ function snapshot(id) {
   return window._blockNodes(_containers[id]).map(n => ({
     key: n.getAttribute('data-block-key'),
     idx: n.getAttribute('data-block-index'),
+    writes: n._indexWrites,
   }));
 }
 
@@ -249,3 +262,7 @@ def test_js_patchblocks_matches_model(tmp_path):
     assert keys("mixed") == ["text:a", "text:b2"]
     assert out["mixedHasSkeleton"] is True
     assert keys("overflow") == ["text:a", "text:z"]
+    assert idx("overflow") == ["0", "1"]
+    # 前缀不改序号，只有中插后的旧后缀需要多写一次。
+    assert [row["writes"] for row in out["append"]] == [1, 1, 1]
+    assert [row["writes"] for row in out["insert"]] == [1, 1, 2]

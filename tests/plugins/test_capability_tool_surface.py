@@ -38,6 +38,7 @@ def _run(executor, source, captured):
     reg = SimpleNamespace(
         impl=impl,
         source=source,
+        metadata={},
         schema={"function": {"name": "cap_tool", "parameters": {"type": "object", "properties": {}}}},
     )
     return ToolExecutor._execute_registered_tool(executor, reg, {}, "sess-1")()

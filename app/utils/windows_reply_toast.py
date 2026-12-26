@@ -23,14 +23,14 @@ class WindowsReplyToaster:
         self._activated = activated
         self._toaster.on_activated = self._on_activated
 
-    def show(self, title: str, message: str, window_id: str, session_id: str) -> None:
+    def show(self, title: str, message: str, window_id: str, session_id: str, *, allow_reply: bool = True) -> None:
         field = ToastInputTextBox("message", placeholder="回复 DriFox")
         toast = Toast(
             [title, message],
             group=window_id,
             tag=session_id,
-            inputs=[field],
-            actions=[ToastButton("回复", "reply", relatedInput=field, background=True)],
+            inputs=[field] if allow_reply else [],
+            actions=[ToastButton("回复", "reply", relatedInput=field, background=True)] if allow_reply else [],
             audio=ToastAudio(silent=True),  # 提示音由主窗口按用户设置播放
             expires_on_reboot=True,
         )

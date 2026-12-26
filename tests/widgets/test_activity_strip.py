@@ -7,6 +7,7 @@
 - 状态迁移只更新同一行，不重复添加；
 - 用户点条上的会话 → 激活对应 session。
 """
+
 from __future__ import annotations
 
 from app.core.conversation.activity import ActivityRow, ActivityState
@@ -22,7 +23,14 @@ class FakePanel:
 
     def add_tab(self, title="", **kwargs):
         self.tabs.append(
-            {"title": title, "streaming": False, "error": False, "question": False, "project_icon": None}
+            {
+                "title": title,
+                "streaming": False,
+                "error": False,
+                "question": False,
+                "unread": False,
+                "project_icon": None,
+            }
         )
         return len(self.tabs) - 1
 
@@ -41,6 +49,9 @@ class FakePanel:
 
     def update_tab_question(self, index: int, question: bool):
         self.tabs[index]["question"] = question
+
+    def update_tab_unread(self, index: int, unread: bool):
+        self.tabs[index]["unread"] = unread
 
     def set_active_index(self, index: int):
         self.active_index = index
@@ -83,11 +94,85 @@ def test_running_row_adds_tab_with_streaming_marker():
     assert panel.tabs[0]["question"] is False
 
 
-def test_removed_row_disappears_from_strip():
+def test_active_session_finish_disappears_from_strip():
     strip, panel, _ = _strip()
+    strip.set_active_session("s1")
     strip.apply("s1", _row("s1", ActivityState.RUNNING))
     strip.apply("s1", None)
     assert panel.tabs == []
+
+
+def test_background_run_finish_keeps_unread_row():
+    strip, panel, _ = _strip()
+    strip.set_active_session("other")
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s1", None)
+    assert strip.session_ids() == ["s1"]
+    assert len(panel.tabs) == 1
+    assert panel.tabs[0]["unread"] is True
+    assert panel.tabs[0]["streaming"] is False
+    assert strip.is_unread("s1") is True
+
+
+def test_background_waiting_answer_stop_becomes_unread():
+    strip, panel, _ = _strip()
+    strip.set_active_session("other")
+    strip.apply("s1", _row("s1", ActivityState.WAITING_ANSWER))
+    strip.apply("s1", None)
+    assert panel.tabs[0]["unread"] is True
+    assert panel.tabs[0]["question"] is False
+
+
+def test_mark_read_by_switching_session_removes_unread_row():
+    strip, panel, _ = _strip()
+    strip.set_active_session("other")
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s1", None)
+    strip.set_active_session("s1")
+    assert panel.tabs == []
+    assert strip.session_ids() == []
+    assert strip.is_unread("s1") is False
+
+
+def test_activate_index_marks_unread_read():
+    strip, panel, activated = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s1", None)
+    assert strip.activate_index(0) == "s1"
+    assert strip.session_ids() == []
+    assert panel.tabs == []
+    assert activated == ["s1"]
+
+
+def test_unread_row_revives_streaming_when_run_restarts():
+    strip, panel, _ = _strip()
+    strip.set_active_session("other")
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s1", None)
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    assert len(panel.tabs) == 1
+    assert panel.tabs[0]["unread"] is False
+    assert panel.tabs[0]["streaming"] is True
+    assert strip.is_unread("s1") is False
+
+
+def test_error_dismiss_removes_row_without_unread():
+    strip, panel, _ = _strip()
+    strip.set_active_session("other")
+    strip.apply("s1", _row("s1", ActivityState.ERROR))
+    strip.apply("s1", None)
+    assert panel.tabs == []
+    assert strip.is_unread("s1") is False
+
+
+def test_discard_drops_unread_row():
+    strip, panel, _ = _strip()
+    strip.set_active_session("other")
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s1", None)
+    strip.discard("s1")
+    assert panel.tabs == []
+    assert strip.is_unread("s1") is False
 
 
 def test_waiting_answer_shows_question_marker():
@@ -118,6 +203,8 @@ def test_index_mapping_stays_correct_after_removal():
     strip, panel, _ = _strip()
     strip.apply("s1", _row("s1", ActivityState.RUNNING))
     strip.apply("s2", _row("s2", ActivityState.RUNNING))
+    # 报错行 dismiss（非运行结束）直接移出，不转未读
+    strip.apply("s1", _row("s1", ActivityState.ERROR))
     strip.apply("s1", None)
     assert len(panel.tabs) == 1
     strip.apply("s2", _row("s2", ActivityState.WAITING_ANSWER, "改了名"))
@@ -173,3 +260,48 @@ def test_apply_mutes_panel_events_during_projection():
     assert strip.muted is False
     strip.apply("s1", None)
     assert strip.muted is False
+
+
+def test_sync_batches_are_muted_and_metadata_only_updates_skip_render():
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    strip, panel, activated = _strip()
+    calls = []
+
+    def boundary(action):
+        def record():
+            assert strip.muted
+            calls.append(action)
+
+        return record
+
+    for name in ("begin_batch_add", "end_batch_add", "begin_batch_remove", "end_batch_remove"):
+        setattr(panel, name, boundary(name))
+    panel.update_tab_title = Mock(wraps=panel.update_tab_title)
+    rows = [_row(sid, ActivityState.RUNNING, title=sid) for sid in ("a", "b", "c")]
+    strip.sync(rows)
+    strip.sync([replace(row, seq=42, updated_at=12.3) for row in rows])
+    assert panel.update_tab_title.call_count == 3 and strip._rows["a"].seq == 42
+    strip.apply("b", None)
+    strip.sync([])
+    assert strip.is_unread("b") and strip.session_ids() == ["b"]
+    assert calls == ["begin_batch_add", "end_batch_add", "begin_batch_remove", "end_batch_remove"]
+    assert not strip.muted and not activated
+    strip.apply("b", replace(rows[1], state=ActivityState.WAITING_ANSWER, title="新任务"))
+    assert not strip.is_unread("b")
+    assert panel.tabs[0]["question"] and panel.tabs[0]["title"] == "新任务"
+
+
+def test_failed_add_can_retry_same_snapshot():
+    from unittest.mock import patch
+
+    import pytest
+
+    strip, panel, _ = _strip()
+    row = _row("a", ActivityState.RUNNING)
+    with patch.object(panel, "add_tab", side_effect=RuntimeError), pytest.raises(RuntimeError):
+        strip.apply("a", row)
+    assert not strip.muted
+    strip.sync([row])
+    assert strip.session_ids() == ["a"] and panel.tabs[0]["streaming"]

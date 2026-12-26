@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import re
+from functools import lru_cache
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set
 
 from app.plugins.contracts.capabilities import CapabilityLevel, CapabilitySpec
@@ -124,7 +126,10 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _UI,
         ),
         _spec("session.interrupt", _M, "停止当前流式输出（入队，本轮结束后执行）", _BOTH),
+        _spec("session.lifecycle", _M, "按会话查询所属窗口与忙闲状态，订阅前后台会话事件和移除通知", _UI),
+        _spec("session.handoff", _M, "将当前工具会话的文档和继续指令一次性交给新会话", _TOOL),
         _spec("session.new", _M, "新建会话（入队，停流后执行）", _BOTH),
+        _spec("session.thread", _H, "创建独立会话并等待或读取本会话派发的任务", _TOOL),
         _spec("session.send", _M, "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）", _BOTH),
         _spec("session.focus", _M, "激活指定聊天窗口并切换到指定会话", _UI, value_style="factory"),
         _spec("session.persist", _M, "把会话快照落库（不依赖窗口，headless 会话用）", _UI),
@@ -136,6 +141,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         ),
         # ── 输入框 ──
         _spec("input.read", _M, "输入框文本与附件列表", _UI),
+        _spec("input.subscribe", _M, "订阅输入框编辑和补全事件", _UI),
         _spec("input.write", _M, "写入输入框文本", _UI),
         # ── 智能体 ──
         _spec("agent.read", _L, "agent 列表/提示词/管理器", _BOTH, ["get_agent_manager", "get_agent_prompt"]),
@@ -189,9 +195,10 @@ CATALOG: Dict[str, CapabilitySpec] = {
         ),
         # ── 外观 ──
         _spec("theme.read", _L, "主题 id/名称/配色/字体/字号", _UI),
-        _spec("ui.icons", _L, "主题图标集（Fluent 图标接口）", _UI),
+        _spec("ui.icons", _L, "主题图标集（AppIcon 接口）", _UI),
         # ── 工具 ──
         _spec("tool.read", _L, "工具注册表元数据查询", _BOTH),
+        _spec("capability.manage", _H, "按用户授权管理常用工具、技能和钩子", _TOOL),
         _spec(
             "tool.register",
             _H,
@@ -204,7 +211,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             "注销本插件注册的工具（仅限 source 为自己的工具）",
             _BOTH,
         ),
-        _spec("tool.inject", _H, "向 LLM 注入工具（改变模型可见行为）", _UI),
+        _spec("tool.inject", _H, "为本插件注册工具 schema 过滤器（改变模型可见行为）", _BOTH),
         _spec("tool.execute", _H, "执行任意工具", _BOTH, ["get_tool_executor"], value_style="value"),
         # ── 对话引擎 ──
         _spec("engine.session", _H, "创建对话引擎会话（消耗 token）", _UI, ["create_engine_session"]),
@@ -234,9 +241,12 @@ CATALOG: Dict[str, CapabilitySpec] = {
             "通用 HTTP(S) 请求（数据外发）：宿主统一超时/代理/证书/UA，仅 http(s) 协议，响应体限 10MB",
             _BOTH,
         ),
-
         # ── 界面 ──
         _spec("ui.notify", _L, "弹 InfoBar 通知（kind=success/warning/error/info，duration 毫秒）", _UI, ["notify"]),
+        _spec("ui.clipboard.write", _M, "写入系统剪贴板文本", _UI),
+        _spec("ui.url.open", _M, "使用系统浏览器打开 HTTP 或 HTTPS 链接", _UI),
+        _spec("ui.settings.open", _L, "打开本插件的独立设置页或插件设置详情页签", _UI),
+        _spec("ui.settings.close", _L, "关闭当前显示本插件的设置页", _UI),
         _spec("ui.card.show", _L, "显示浮动卡", _UI),
         _spec("ui.card.hide", _L, "隐藏浮动卡", _UI, ["hide_card"]),
         _spec("ui.exclusive", _M, "独占 UI 模式", _UI, ["enter_exclusive_ui_mode", "exit_exclusive_ui_mode"]),
@@ -298,21 +308,22 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "plugin.entries",
             _L,
-            "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 固定标记读写",
+            "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 弹出独立窗口 + 固定标记读写",
             _UI,
         ),
         _spec(
             "plugin.config.read",
             _L,
-            "读本插件自己的配置项（manifest config_schema 声明值；不传 key 返回全部）",
+            "读本插件自己的配置项，省略键名返回全部生效值",
             _BOTH,
         ),
         _spec(
             "plugin.config.write",
             _M,
-            "写本插件自己的配置项（仅 config_schema 已声明字段，容器重建由宿主广播）",
+            "写本插件自己的配置项（仅 config_schema 字段或 config_keys 声明的自管键）",
             _UI,
         ),
+        _spec("plugin.trial", _H, "插件扩展专用的 UI 试制区和确认安装", _UI),
         _spec("plugin.control", _H, "重载/启停其他插件", _UI),
         _spec(
             "plugin.enable",
@@ -379,6 +390,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("state.kv", _N, "窗口级 KV 存储（无系统权限）", _BOTH, ["window_state"]),
         # ── 进程级 ──
         _spec("cache.purge", _L, "清理主程序进程内 LRU 缓存（内存释放）", _UI),
+        _spec("task.compute", _M, "受信任的纯 Python 计算，收发字节串，源码版使用独立解释器，打包版使用线程", _BOTH),
         _spec(
             "task.background",
             _M,
@@ -418,8 +430,27 @@ for _sid, _s in CATALOG.items():
     for _legacy in _s.legacy_keys:
         LEGACY_MAP[_legacy] = _sid
 
+# 服务使用冒号隔开插件名与操作名，避免 a 与 a.b 相互占用命名空间。
+_SERVICE = re.compile(r"service\.([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):([a-z][a-z0-9_]{0,63})")
+
+
+def service_owner(cap_id: str) -> str:
+    match = _SERVICE.fullmatch(cap_id)
+    return match[1] if match else ""
+
+
+@lru_cache(maxsize=256)
+def _service_spec(cap_id: str) -> Optional[CapabilitySpec]:
+    owner = service_owner(cap_id)
+    if not owner:
+        return None
+    return _spec(cap_id, _H, f"插件 {owner} 的服务操作，参数和返回值由插件约定", _BOTH)
+
+
 def get(cap_id: str) -> Optional[CapabilitySpec]:
-    """按 ID 取能力定义；未登记返回 None。"""
+    """服务按精确 ID 审查，始终不进入宿主目录和通配集合。"""
+    if cap_id.startswith("service."):
+        return _service_spec(cap_id)
     return CATALOG.get(cap_id)
 
 
@@ -458,7 +489,7 @@ def unknown_declared(raw: object) -> List[str]:
     这类声明在加载期挑出来，由 PluginManager 记入 manifest_warnings。
 
     判定口径与 expand 严格一致：``*`` 合法；``group.*`` 检查 group 存在；
-    其余 token 必须命中 CATALOG。
+    其余 token 必须命中 CATALOG 或符合跨插件服务的精确 ID 格式。
     """
     if not isinstance(raw, list):
         return []
@@ -470,6 +501,6 @@ def unknown_declared(raw: object) -> List[str]:
         if token.endswith(".*"):
             if token[:-2] not in groups():
                 out.append(token)
-        elif token not in CATALOG:
+        elif get(token) is None:
             out.append(token)
     return out

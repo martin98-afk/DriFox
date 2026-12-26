@@ -20,11 +20,10 @@
 
 修复：会话消息改为单向同步（初始化读 state，之后以 worker 实例为准）。
 
-本测试用 ``__new__`` 桩装配真实 state 与方法（不启动线程、不发请求）。
+本测试使用真实构造器装配状态和模型元数据（不启动线程、不发请求）。
 """
 
 from app.core.workers.chat_worker import OpenAIChatWorker
-from app.core.workers.chat_worker_state import ChatWorkerState
 
 _TOOL_CALL_ASSISTANT = {
     "role": "assistant",
@@ -37,26 +36,11 @@ _TOOL_RESULT = {"role": "tool", "tool_call_id": "call_1", "name": "bash", "conte
 
 
 def _make_worker(session_messages):
-    """装配 __new__ 桩：真实 ChatWorkerState + 最小运行时字段"""
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    w._state = ChatWorkerState.from_constructor_args(
+    return OpenAIChatWorker(
         messages=list(session_messages),
         session_messages=list(session_messages),
-        llm_config={},
-        tools=[],
-        permission_cache=None,
-        event_bus=None,
-        tool_executor=None,
-        initial_compaction_cache=None,
+        llm_config={"模型名称": "test-model"},
     )
-    w.session_messages = list(session_messages)
-    w.messages = list(session_messages)
-    w._current_session_messages = list(session_messages)
-    w._sync_state_from_state()
-    # _build_response_message_sequence 直接读的属性（真实构造由 __init__ 写入）
-    w._cached_model_name = "test-model"
-    w._last_context_token_count = 0
-    return w
 
 
 def test_clear_pending_state_keeps_iterated_messages():

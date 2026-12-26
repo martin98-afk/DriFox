@@ -275,3 +275,15 @@ def test_inline_tag_name_does_not_swallow_followups():
     assert "<ask>" not in out, out
     assert out.count('data-type="ask"') == 1
     assert "这轮改动可以提交了吗？" in out
+
+
+def test_plain_stream_skips_protocol_scans(monkeypatch):
+    from app.widgets import card_render_core as render
+
+    def unexpected_scan():
+        raise AssertionError("没有完整追问时不扫描代码示例和插件协议区间")
+
+    monkeypatch.setattr(render, "_ask_proto_block_pattern", unexpected_scan)
+    for text in ("普通段落。", "未闭合 <ask>追问", "参考 [链接](https://example.org)"):
+        assert render._inject_context_links(text) == text
+    assert 'data-action="jump"' in render._inject_context_links("[继续](jump)")

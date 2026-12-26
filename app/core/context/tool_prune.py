@@ -130,6 +130,9 @@ def _prune_read_result(content: str, head_keep: int, tail_keep: int) -> Optional
     if not m:
         return None
     display = m.group(1)
+    # 新版 read 头部在路径与 ref 之间附有短指纹；补查必须使用实际文件名。
+    if " [ref=" in m.group(0):
+        display = re.sub(r"#[0-9a-f]{4}$", "", display)
     start_line, end_line, total_lines = int(m.group(2)), int(m.group(3)), m.group(4)
     dropped = len(content) - head_keep - tail_keep
     if dropped <= 0:

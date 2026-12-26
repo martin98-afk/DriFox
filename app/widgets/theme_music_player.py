@@ -20,17 +20,21 @@
 QtMultimedia 限制：QMediaPlayer 后端读不到 Qt 资源系统，
 `:qrc` 路径的音频会 ResourceError，音乐只支持文件路径。
 """
+
 import logging
 import os
-from typing import Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 from PyQt5.QtCore import QObject, QUrl, pyqtSignal
-from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer, QMediaPlaylist
+
+if TYPE_CHECKING:
+    from PyQt5.QtMultimedia import QMediaPlayer, QMediaPlaylist
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_VOLUME = 0.6
 _DEFAULT_FADE_MS = 300
+
 
 class ThemeMusicPlayer(QObject):
     """主题背景音乐播放器（主窗口级单例）"""
@@ -52,7 +56,8 @@ class ThemeMusicPlayer(QObject):
         super().__init__(parent)
         self._player: Optional[QMediaPlayer] = None
         self._playlist: Optional[QMediaPlaylist] = None
-        self._playback_mode = QMediaPlaylist.Sequential
+        # 焦点和主题回调发生在首屏。保留模式名称，真正播放时再加载多媒体库。
+        self._playback_mode = "Sequential"
         self._tracks: tuple = ()  # 主题全量曲目（列表身份）
         self._enabled: tuple = ()  # 实际进 playlist 的启用曲目
         self._disabled: frozenset = frozenset()  # 用户关掉的曲目绝对路径
@@ -67,6 +72,8 @@ class ThemeMusicPlayer(QObject):
         """首次有启用曲目时才创建多媒体后端；设置卡和焦点事件只需访问播放状态。"""
         if self._player is not None:
             return
+        from PyQt5.QtMultimedia import QMediaPlayer, QMediaPlaylist
+
         self._player = QMediaPlayer(self)
         self._playlist = QMediaPlaylist(self)
         self._player.setPlaylist(self._playlist)
@@ -97,7 +104,7 @@ class ThemeMusicPlayer(QObject):
             return
 
         fade_ms = max(0, int(cfg.get("fade_ms", _DEFAULT_FADE_MS)))
-        self._playback_mode = QMediaPlaylist.Loop if cfg.get("loop", True) else QMediaPlaylist.CurrentItemOnce
+        self._playback_mode = "Loop" if cfg.get("loop", True) else "CurrentItemOnce"
         self._theme_volume = max(0.0, min(float(cfg.get("volume", _DEFAULT_VOLUME)), 1.0))
         new_disabled = frozenset(str(p) for p in (disabled or ())) & set(tracks)
 
@@ -178,10 +185,12 @@ class ThemeMusicPlayer(QObject):
         return self._tracks
 
     def playlist_mode_name(self) -> str:
-        mode = self._playlist.playbackMode() if self._playlist is not None else self._playback_mode
-        if mode == QMediaPlaylist.Loop:
+        if self._playlist is None:
+            return self._playback_mode
+        mode = self._playlist.playbackMode()
+        if mode == self._playlist.Loop:
             return "Loop"
-        if mode == QMediaPlaylist.CurrentItemOnce:
+        if mode == self._playlist.CurrentItemOnce:
             return "CurrentItemOnce"
         return str(mode)
 
@@ -258,6 +267,8 @@ class ThemeMusicPlayer(QObject):
         self._playlist_set_loop()
         self._enabled = enabled
         if enabled:
+            from PyQt5.QtMultimedia import QMediaContent
+
             self._playlist.addMedia([QMediaContent(QUrl.fromLocalFile(p)) for p in enabled])
             index = enabled.index(previous) if previous in enabled else 0
             if index == self._playlist.currentIndex():
@@ -281,7 +292,7 @@ class ThemeMusicPlayer(QObject):
 
     def _playlist_set_loop(self) -> None:
         if self._playlist is not None:
-            self._playlist.setPlaybackMode(self._playback_mode)
+            self._playlist.setPlaybackMode(getattr(self._playlist, self._playback_mode))
 
     def _effective_volume(self) -> int:
         """有效音量（0~100 int，QMediaPlayer 只收 int）"""
@@ -311,7 +322,7 @@ class ThemeMusicPlayer(QObject):
 
     def _on_media_status(self, status) -> None:
         """失效曲跳过；列表播完由 playlist 模式决定，无需干预"""
-        if status != QMediaPlayer.InvalidMedia:
+        if self._player is None or status != self._player.MediaStatus.InvalidMedia:
             return
         # 全禁用态（有列表身份但无启用曲目）不属于「播放失败」：clear() 期间
         # 后端同步上报 InvalidMedia 时直接早退，保留身份供重新勾选恢复。

@@ -25,6 +25,7 @@ class MarketplacePage(WebUIPage):
         self._ctl.toast.connect(self._on_toast)
         self._ctl.proxy_status.connect(self._on_proxy_status)
         self._ctl.detail_changed.connect(self._on_detail_changed)
+        self._ctl.install_review.connect(self._on_install_review)
         try:
             from . import _remember_page
 
@@ -61,6 +62,9 @@ class MarketplacePage(WebUIPage):
     def _on_detail_changed(self, payload) -> None:
         self.emit("detail", payload)
 
+    def _on_install_review(self, payload) -> None:
+        self.emit("install_review", payload)
+
     # ── RPC：视图状态 ───────────────────────────────────────
 
     def rpc_set_view(self, **kwargs) -> dict:
@@ -82,6 +86,9 @@ class MarketplacePage(WebUIPage):
 
     def rpc_install(self, name: str = "") -> dict:
         return self._ctl.install(name)
+
+    def rpc_confirm_install(self, name: str = "") -> dict:
+        return self._ctl.confirm_install(name)
 
     def rpc_update(self, name: str = "") -> dict:
         return self._ctl.update(name)

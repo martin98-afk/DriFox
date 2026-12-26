@@ -87,7 +87,7 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication(["gc-cost"])
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
 
     from app.utils.config import Settings
 

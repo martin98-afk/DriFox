@@ -2,7 +2,13 @@
   "name": "meeting-notes-example",
   "description": "Example plugin that mounts a custom meeting-notes list under a persistent titlebar tab",
   "version": "0.1.0",
-  "author": { "name": "DriFox Contributors" },
+  "author": {
+    "name": "DriFox Contributors"
+  },
   "license": "GPL-3.0-or-later",
-  "components": { "ui": true }
+  "components": {
+    "ui": true
+  },
+  "api_version": 2,
+  "capabilities": []
 }

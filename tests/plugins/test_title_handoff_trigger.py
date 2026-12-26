@@ -93,7 +93,7 @@ def test_context_hook_does_not_count_as_user_message(monkeypatch):
 
 
 # ═══════════════════════════════════════════════════════════════
-# 交接侧：session.new 携带标题
+# 交接侧：session.handoff 携带标题
 # ═══════════════════════════════════════════════════════════════
 
 
@@ -122,9 +122,7 @@ def _run_arm(mod, monkeypatch, tmp_path, *, source_title, body):
     pool = {
         "state.kv": {"get": lambda k, d=None: None, "set": lambda k, v: None, "delete": lambda k: None},
         "session.read": lambda: {"name": source_title},
-        "session.interrupt": _accept("session.interrupt"),
-        "session.new": _accept("session.new"),
-        "session.send": _accept("session.send"),
+        "session.handoff": _accept("session.handoff"),
     }
     monkeypatch.setattr(mod, "_cap", lambda ctx, cap_id: pool.get(cap_id))
     mod._arm_handoff(
@@ -147,8 +145,8 @@ def test_new_session_carries_source_title(tmp_path, monkeypatch):
         mod, monkeypatch, tmp_path, source_title="排查标题生成链路", body="## 任务目标\nX"
     )
     by_cap = {c[0]: c[1] for c in calls}
-    assert by_cap["session.new"]["title"] == "排查标题生成链路"
-    assert "继续完成「排查标题生成链路」" in by_cap["session.send"]["text"]
+    assert by_cap["session.handoff"]["title"] == "排查标题生成链路"
+    assert "继续完成「排查标题生成链路」" in by_cap["session.handoff"]["text"]
 
 
 @pytest.mark.parametrize("placeholder", ["", "新对话", "对话 11-15 15:14"])
@@ -158,7 +156,7 @@ def test_new_session_title_falls_back_to_goal_headline(tmp_path, monkeypatch, pl
     body = "## 任务目标\n发布 DriFox v0.6.11（GitHub Release + CI）\n\n## 已完成\n- x"
     calls = _run_arm(mod, monkeypatch, tmp_path, source_title=placeholder, body=body)
     by_cap = {c[0]: c[1] for c in calls}
-    assert by_cap["session.new"]["title"] == "发布 DriFox v0.6.11（GitHub Release + CI）"[:40]
+    assert by_cap["session.handoff"]["title"] == "发布 DriFox v0.6.11（GitHub Release + CI）"[:40]
 
 
 def test_new_session_title_empty_when_nothing_available(tmp_path, monkeypatch):
@@ -166,4 +164,4 @@ def test_new_session_title_empty_when_nothing_available(tmp_path, monkeypatch):
     mod = _load_handoff_tool()
     calls = _run_arm(mod, monkeypatch, tmp_path, source_title="", body="## 已完成\n- x")
     by_cap = {c[0]: c[1] for c in calls}
-    assert by_cap["session.new"]["title"] == ""
+    assert by_cap["session.handoff"]["title"] == ""

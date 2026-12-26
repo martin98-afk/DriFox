@@ -1,388 +1,303 @@
 # -*- coding: utf-8 -*-
-"""子智能体任务行（插件侧实现）
-
-自 ``app/widgets/cards/floating/sub_agent_compact_widget.py`` 的 ``_RotatingIcon`` /
-``_AgentTaskRow`` 移植：行 UI、旋转图标与三路信号（toggled / enter_session_requested /
-stop_requested）原样保留，供消息卡内嵌运行面板复用。主程序对应的浮动卡已停用，
-本文件是该实现的唯一使用方。
-"""
+"""子代理任务行。整行进入当前轮次会话，停止操作单独命中。"""
 
 import time
 
-from PyQt5.QtCore import QRectF, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPixmap
-from PyQt5.QtSvg import QSvgRenderer
-from PyQt5.QtWidgets import (
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QFontDatabase, QPainter, QPen
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+
+from app.plugins.sdk import (
+    Colors,
+    scale_font_size,
+    InlinePanelStyle as Style,
+    qcolor_from_token,
 )
 
-from qfluentwidgets import IconWidget, isDarkTheme
 
-from app.plugins.sdk import Colors, get_font_family_css, get_icon, get_unified_font, readable_text_on
-from qfluentwidgets import FluentIcon
-from app.plugins.sdk import caps_for
+def _clean_single_line(text: str) -> str:
+    return (text or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
-icons = caps_for("ui.icons", plugin="system-subagent", surface="ui") or FluentIcon
 
-class RotatingIcon(QWidget):
-    """用 QPainter 原地旋转 SVG，消除 QPixmap.transform 的 bounding-box 抖动"""
+class _RowElidedLabel(QLabel):
+    """子代理行单行省略标签：self.text() 恒为原文，绘制时按可用宽度省略。
 
-    def __init__(self, svg_path: str, size: int = 16, parent=None):
+    1. 普通 QLabel 的 minimumSizeHint 等于全文宽，行区 QScrollArea 禁用横向滚动
+       时会被长状态提示撑到上千像素宽，挤掉工具数和停止按钮；这里最小宽恒为 0。
+    2. 不把省略结果写回 QLabel 文本，展示层才截断，.text() 与测试始终能读到原文。
+    """
+
+    def __init__(self, text: str = "", parent=None, hint_width: int = 0, elide_mode=Qt.TextElideMode.ElideRight):
+        super().__init__(_clean_single_line(text), parent)
+        self._hint_width = hint_width
+        self._elide_mode = elide_mode
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+
+    def setText(self, a0: str | None):
+        clean = _clean_single_line(a0 or "")
+        super().setText(clean)
+        self.updateGeometry()
+        self.update()
+
+    def minimumSizeHint(self):
+        fm = self.fontMetrics()
+        return QSize(0, max(1, fm.height() + 2))
+
+    def sizeHint(self):
+        fm = self.fontMetrics()
+        full_w = fm.horizontalAdvance(self.text()) + 8
+        w = min(full_w, self._hint_width) if self._hint_width > 0 else int(full_w)
+        return QSize(max(w, 4), max(1, fm.height() + 2))
+
+    def paintEvent(self, a0):
+        text = self.text()
+        if not text:
+            return
+        rect = self.contentsRect()
+        fm = self.fontMetrics()
+        shown = fm.elidedText(text, self._elide_mode, max(1, rect.width()))
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.TextAntialiasing, True)
+            painter.setFont(self.font())
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            painter.drawText(rect, self.alignment(), shown)
+        finally:
+            painter.end()
+
+
+def type_size(base: int) -> int:
+    """次级信息随全局字号缩放，大字号下与正文保持层次。"""
+    delta = scale_font_size(14) - 14
+    return max(9, base + round(delta * 0.6))
+
+
+def running_color():
+    return qcolor_from_token(Colors.TEXT_ACCENT)
+
+
+class _StateNode(QWidget):
+    """所有状态共用同一圆心和描边，避免依赖字体内的特殊符号。"""
+
+    def __init__(self, parent, state="running"):
         super().__init__(parent)
-        self._svg_path = svg_path
-        self._renderer = QSvgRenderer(svg_path)
-        self._size = size
+        self.setFixedSize(Style.LEADING, Style.LEADING)
+        self.state = state
         self._angle = 0
-        self._tint = None  # 浅色主题叠加色 (None=不叠加)
-        self.setFixedSize(size, size)
-        self._last_pixmap = QPixmap(size, size)
-        self._last_pixmap.fill(Qt.transparent)
+        self.setAccessibleName({"running": "执行中", "done": "已完成", "error": "失败或中止"}[state])
 
     def set_angle(self, degrees: float):
         self._angle = degrees
         self.update()
-        self._redraw()
 
-    def set_tint(self, color: str = None):
-        """设置主题叠加色（用于浅色主题下加深图标）"""
-        self._tint = color
-        self._redraw()
-        self.update()
-
-    def _redraw(self):
-        self._last_pixmap.fill(Qt.transparent)
-        p = QPainter(self._last_pixmap)
-        try:
-            p.setRenderHint(QPainter.SmoothPixmapTransform)
-            cx, cy = self._size / 2, self._size / 2
-            p.translate(cx, cy)
-            p.rotate(self._angle)
-            p.translate(-cx, -cy)
-            self._renderer.render(p, QRectF(0, 0, self._size, self._size))
-        finally:
-            p.end()
-        # 浅色主题叠加：在 SVG 形状上叠加半透明黑色，使浅色图标在亮背景下可见
-        if self._tint is not None:
-            tp = QPainter(self._last_pixmap)
-            try:
-                tp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
-                tp.fillRect(self._last_pixmap.rect(), QColor(self._tint))
-            finally:
-                tp.end()
-
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         p = QPainter(self)
-        p.drawPixmap(0, 0, self._last_pixmap)
-        p.end()
+        p.setRenderHint(QPainter.Antialiasing)
+        side = Style.ICON if self.state != "running" else Style.ICON + 4
+        p.translate((self.width() - side) / 2, (self.height() - side) / 2)
+        p.scale(side / 32, side / 32)
+        ink = running_color()
+        if self.state != "running":
+            ink = qcolor_from_token(Colors.REALTIME_SUCCESS if self.state == "done" else Colors.REALTIME_ERROR)
+        track = qcolor_from_token(ink.name())
+        track.setAlpha(110 if self.state == "error" else 60)
+        ring = QRectF(1, 1, 30, 30)
+        pen = QPen(track, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawEllipse(ring)
+        pen.setColor(ink)
+        p.setPen(pen)
+        if self.state == "running":
+            p.drawArc(ring, int(-16 * self._angle), 16 * 140)
+            p.drawRoundedRect(QRectF(9, 11.5, 14, 11), 3, 3)
+            for x in (13.5, 18.5):
+                p.drawLine(QPointF(x, 16), QPointF(x, 17.5))
+            p.drawLine(QPointF(16, 11), QPointF(16, 8))
+            p.drawLine(QPointF(13.5, 8), QPointF(16, 8))
+            for x in (7, 25):
+                p.drawLine(QPointF(x, 16), QPointF(x, 18))
+        elif self.state == "done":
+            p.drawLine(QPointF(10, 16), QPointF(14, 20))
+            p.drawLine(QPointF(14, 20), QPointF(22, 12))
+        else:
+            p.drawLine(QPointF(16, 9), QPointF(16, 17))
+            p.drawPoint(QPointF(16, 22))
+
+
+class _StopButton(QPushButton):
+    """次要操作，悬停或聚焦时强调停止语义。"""
+
+    def paintEvent(self, a0):
+        super().paintEvent(a0)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = Colors.SYNTAX_ERROR if self.underMouse() or self.hasFocus() else Colors.TEXT_SECONDARY
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor_from_token(color))
+        painter.drawRoundedRect(QRectF(self.width() / 2 - 4.5, self.height() / 2 - 4.5, 9, 9), 1.5, 1.5)
+
+
+class _TaskHeader(QFrame):
+    clicked = pyqtSignal()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            if not event.isAutoRepeat():
+                self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mouseReleaseEvent(self, a0):
+        if a0 is not None and a0.button() == Qt.MouseButton.LeftButton and self.rect().contains(a0.pos()):
+            self.clicked.emit()
+            a0.accept()
+            return
+        super().mouseReleaseEvent(a0)
 
 
 class AgentTaskRow(QFrame):
-    """单行子智能体任务 - 点击可展开显示详情"""
+    """任务名称与描述共用会话入口，停止按钮独立。"""
 
-    toggled = pyqtSignal(str)  # task_id, 当展开/收起时发出
     enter_session_requested = pyqtSignal(str)  # task_id, 当用户点击"进入会话"时发出
     stop_requested = pyqtSignal(str)  # task_id, 当用户点击停止按钮时发出
 
-    def __init__(self, task_id: str, agent_name: str, task_desc: str, model_name: str = "", parent=None):
+    def __init__(
+        self,
+        task_id: str,
+        agent_name: str,
+        task_desc: str,
+        model_name: str = "",
+        parent=None,
+        current_task_id: str = "",
+        *,
+        inline: bool = False,
+    ):
         super().__init__(parent)
         self.task_id = task_id
+        # 行身份是子线程（thread_id）；current_task_id 是本轮 turn 的 task_id，
+        # 追问/重试/恢复换 turn 不换行，「进入会话」「停止」按它定位。
+        self.current_task_id = current_task_id or task_id
         self.agent_name = agent_name
         self.task_desc = task_desc
         self.model_name = model_name
+        self._inline: bool | None = None
         self.is_running = True
         self._tool_count = 0
         self._start_time = time.time()
         self._is_finished = False
-        self._is_expanded = False
         self._context_info = ""  # 上下文用量信息（如 token 数）
         self._delivery_status = ""
+        self._status_text = ""
+        self._warning = False
 
-        # 旋转图标（浅色主题时叠加半透明黑色以适配亮背景）
-        self._rotating_icon = RotatingIcon(":/icons/执行中.svg", size=16, parent=self)
-        if not isDarkTheme():
-            self._rotating_icon.set_tint("#88000000")
-        # 成功后显示的静态图标（走 get_icon：浅色主题自动取 :/icons_light；
-        # 硬编码 :/icons/成功.svg 是 #ffffff 描边，浅底上整片看不见）
+        self._rotating_icon = _StateNode(self)
         self._success_label = None
+        self._error_label = None
+        self._setup_ui(inline)
 
-        # 详情面板
-        self._detail_panel = None
+    @property
+    def failed(self) -> bool:
+        return self._error_label is not None
 
-        self._setup_ui()
-        self.setCursor(Qt.PointingHandCursor)
-
-    # ── UI 构建 ──────────────────────────────────────
-
-    def _build_row_qss(self) -> str:
-        """[PERF T35] Row 级聚合 QSS（构建与主题刷新两处共用）。
-
-        原先 8 处独立 setStyleSheet（header/detail 容器透明 + 5 个 label
-        文字色/背景）合并为一条；硬纪律：容器级一律 objectName 选择器。
-        主题敏感的动态项（agent_label 标签底色、_expand_indicator 强调色、
-        两个按钮）仍由各自 setStyleSheet 单控件重设。
-        """
-        return f"""
-            #AgentTaskRow {{
-                background: {Colors.HOVER_BG};
-                border: none;
-                border-radius: 6px;
-            }}
-            #AgentTaskRow:hover {{
-                background: {Colors.HOVER_BG_STRONG};
-            }}
-            QFrame#AgentTaskHeader {{
-                background: transparent;
-                border: none;
-            }}
-            QFrame#AgentTaskDetail {{
-                background: transparent;
-                border: none;
-            }}
-            QLabel#agentRotatingIcon {{
-                background: transparent;
-                border: none;
-            }}
-            QLabel#agentDescLabel, QLabel#agentToolCountLabel, QLabel#agentTimeLabel,
-            QLabel#agentDetailLabel {{
-                color: {Colors.REALTIME_TEXT_SECONDARY};
-                background: transparent;
-            }}
-            QLabel#agentStatusHint {{
-                color: {Colors.REALTIME_ACCENT_WARM};
-                background: transparent;
-            }}
-            QLabel#agentTaskSuccessLabel {{
-                background: transparent;
-                border: none;
-            }}
-            QLabel#agentTaskErrorLabel {{
-                font-size: 14px;
-                background: transparent;
-                border: none;
-            }}
-        """
-
-    def _setup_ui(self):
-        self.setObjectName("AgentTaskRow")
-        # 自定义 QWidget 子类不设 WA_StyledBackground 时，QSS 的 background 一行
-        # 都不绘制（见 CardStyles.floating 说明）；原先还写成 {{ 双花括号，
-        # 非 f-string 下是字面量，选择器本身也不合法。两处一起修。
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        Colors.refresh()
-        self.setStyleSheet(self._build_row_qss())
-
-        self._main_layout = QVBoxLayout(self)
-        self._main_layout.setContentsMargins(0, 0, 0, 0)
-        self._main_layout.setSpacing(0)
-
-        # ── 顶栏行 ──
-        self._header_widget = QFrame(self)
+    def _setup_ui(self, inline):
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._header_widget = _TaskHeader(self)
+        outer.addWidget(self._header_widget)
         self._header_widget.setObjectName("AgentTaskHeader")
-        self._header_widget.setStyleSheet("QFrame#AgentTaskHeader { background: transparent; border: none; }")
-        header_layout = QHBoxLayout(self._header_widget)
-        header_layout.setContentsMargins(3, 5, 6, 5)
-        header_layout.setSpacing(6)
-
-        # 【展开指示器 → 放到最前面】
-        self._expand_indicator = QLabel("▾", self._header_widget)
-        self._expand_indicator.setFont(get_unified_font(10))
-        self._expand_indicator.setFixedWidth(14)
-        Colors.refresh()
-        self._expand_indicator.setStyleSheet(f"color: {Colors.REALTIME_ACCENT}; background: transparent;")
-        self._expand_indicator.setAlignment(Qt.AlignCenter)
-        header_layout.addWidget(self._expand_indicator)
-
-        # 旋转图标
-        self._rotating_icon.setObjectName("agentRotatingIcon")
-        self._rotating_icon.setFixedSize(16, 16)
-        header_layout.addWidget(self._rotating_icon)
-
-        # Agent 名称标签
-        self.agent_label = QLabel(f" {self.agent_name} ", self._header_widget)
-        self.agent_label.setTextFormat(Qt.PlainText)
-        self.agent_label.setFont(get_unified_font(9))
-        Colors.refresh()
-        self.agent_label.setStyleSheet(
-            f"color: {Colors.REALTIME_ACCENT}; background-color: {Colors.REALTIME_TAG_BG}; "
-            f"padding: 1px 4px; border-radius: 4px;"
-        )
-        header_layout.addWidget(self.agent_label)
-
-        # 任务描述
-        # 清洗描述：换行符替换为空格，截断过长文本
-        desc = self.task_desc.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-        self._full_desc = desc
-        if len(desc) > 55:
-            desc = desc[:55] + "..."
-        self.desc_label = QLabel(desc, self._header_widget)
+        self._header_widget.setFocusPolicy(Qt.StrongFocus)
+        self._header_widget.setAccessibleName(f"打开 {self.agent_name} 会话")
+        self._header_widget.setCursor(Qt.PointingHandCursor)
+        self._header_widget.clicked.connect(self._on_enter_session_clicked)
+        self._header_layout = header = QHBoxLayout(self._header_widget)
+        header.addWidget(self._rotating_icon)
+        self._text_layout = text = QVBoxLayout()
+        identity = QHBoxLayout()
+        identity.setSpacing(8)
+        text.addLayout(identity)
+        self.agent_label = _RowElidedLabel(self.agent_name, self._header_widget)
+        self.agent_label.setObjectName("agentName")
+        identity.addWidget(self.agent_label)
+        self.model_label = _RowElidedLabel(self.model_name, self._header_widget, elide_mode=Qt.ElideLeft)
+        self.model_label.setObjectName("agentDetailLabel")
+        identity.addWidget(self.model_label, 1)
+        identity.setAlignment(Qt.AlignLeft)
+        self.desc_label = _RowElidedLabel(self.task_desc, self._header_widget, hint_width=320)
         self.desc_label.setObjectName("agentDescLabel")
-        self.desc_label.setFont(get_unified_font(9))
-        self.desc_label.setWordWrap(False)
-        self.desc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.desc_label.setMinimumWidth(20)
-        header_layout.addWidget(self.desc_label, 1)
-        # 运行期提示（API 重试等异常进度；默认隐藏，不让常规任务多占宽度）
-        self.status_label = QLabel("", self._header_widget)
+        self.desc_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        details = QHBoxLayout()
+        details.setContentsMargins(0, 0, 0, 0)
+        details.setSpacing(8)
+        details.addWidget(self.desc_label, 1)
+        self.metrics_label = _RowElidedLabel("", self._header_widget, hint_width=260)
+        self.metrics_label.setObjectName("agentDetailLabel")
+        self.metrics_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        details.addWidget(self.metrics_label)
+        text.insertLayout(0, details, 1)
+        header.addLayout(text, 1)
+        self.status_label = _RowElidedLabel("", self._header_widget, hint_width=126)
         self.status_label.setObjectName("agentStatusHint")
-        self.status_label.setFont(get_unified_font(9))
-        self.status_label.setWordWrap(False)
-        self.status_label.setVisible(False)
-        header_layout.addWidget(self.status_label)
+        self.status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        header.addWidget(self.status_label)
+        self.time_label = QLabel("00:00", self._header_widget)
+        self.time_label.setObjectName("agentDetailLabel")
+        self.time_label.setProperty("elapsed", True)
+        self.time_label.setAccessibleName("已用时间")
+        self.time_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        header.addWidget(self.time_label)
+        self._stop_btn = _StopButton(self._header_widget)
+        self._stop_btn.setFixedSize(24, 24)
+        self._stop_btn.setFocusPolicy(Qt.StrongFocus)
+        self._stop_btn.setCursor(Qt.PointingHandCursor)
+        self._stop_btn.setAccessibleName(f"停止 {self.agent_name}")
+        self._stop_btn.clicked.connect(self._on_stop_clicked)
+        header.addWidget(self._stop_btn)
+        self.set_inline(inline)
+        self._update_status("")
+        self._sync_accessibility()
 
-        # 工具调用次数
-        self.tool_count_label = QLabel("🔧0", self._header_widget)
-        self.tool_count_label.setObjectName("agentToolCountLabel")
-        self.tool_count_label.setFont(get_unified_font(9))
-        header_layout.addWidget(self.tool_count_label)
+    def set_inline(self, inline):
+        """共用面板按任务描述浏览，代理名和用时放在末尾。"""
+        if self._inline == inline:
+            return
+        self._inline = inline
+        text = self._text_layout
+        text.setDirection(text.LeftToRight if inline else text.BottomToTop)
+        text.setSpacing(Style.GAP * 2 if inline else 2)
+        Style.layout_row(self._header_layout, Style.LEADING, detail=not inline)
+        policy = self._stop_btn.sizePolicy()
+        policy.setRetainSizeWhenHidden(not inline)
+        self._stop_btn.setSizePolicy(policy)
+        self.refresh_row_style()
 
-        # 耗时
-        self.time_label = QLabel("⏱00:00", self._header_widget)
-        self.time_label.setObjectName("agentTimeLabel")
-        self.time_label.setFont(get_unified_font(9))
-        header_layout.addWidget(self.time_label)
+    def _sync_accessibility(self):
+        stats = "  ·  ".join(s for s in (self.model_name, self._context_info, f"{self._tool_count} 次工具调用") if s)
+        self._header_widget.setAccessibleDescription(stats)
+        if hasattr(self, "metrics_label"):
+            visible_stats = " · ".join(s for s in (self._context_info, f"工具 {self._tool_count}") if s)
+            self.metrics_label.setText(visible_stats)
+            self.metrics_label.setVisible(bool(visible_stats))
 
-        self._main_layout.addWidget(self._header_widget)
+    def _sync_metrics(self):
+        unit = max(10, self.agent_label.fontMetrics().horizontalAdvance("字"))
+        self.desc_label.setVisible(not self._inline or bool(self.task_desc))
+        self.agent_label.setVisible(not self._inline or not self.task_desc or self.width() >= 22 * unit)
+        self.model_label.setVisible(bool(self.model_name) and self.width() >= (22 if self._inline else 28) * unit)
+        show_status = not self._inline or bool(self._status_text)
+        self.status_label.setVisible((show_status and self.width() >= 30 * unit) or self._warning)
+        self.status_label.setMaximumWidth(max(50, self.width() // 4))
+        self.time_label.setVisible(self.width() >= (25 if self._warning else 18) * unit)
+        self.agent_label.setMaximumWidth(max(46, self.width() // 3))
 
-        # ── 详情面板（默认隐藏） ──
-        self._detail_panel = QFrame(self)
-        self._detail_panel.setObjectName("AgentTaskDetail")
-        self._detail_panel.setStyleSheet("QFrame#AgentTaskDetail { background: transparent; border: none; }")
-        self._detail_panel.setVisible(False)
-        self._setup_detail_panel()
-        self._main_layout.addWidget(self._detail_panel)
-
-    def _setup_detail_panel(self):
-        """构建详情面板内容 - 横向网格布局，宽度不够自动换行"""
-        Colors.refresh()
-        # 使用 2 列网格布局，每个格子内含 icon+label
-        detail_layout = QGridLayout(self._detail_panel)
-        detail_layout.setContentsMargins(28, 4, 8, 4)
-        detail_layout.setSpacing(6)
-
-        def _make_item(glyph, text: str, text_color: str = None) -> tuple:
-            """返回 (icon_widget, label_widget)"""
-            icon = IconWidget(glyph, self._detail_panel)
-            icon.setFixedSize(14, 14)
-            label = QLabel(text, self._detail_panel)
-            label.setFont(get_unified_font(8))
-            # 默认色路径必须挂 objectName，Row 级聚合 QSS 才能命中文字色规则；
-            # 没有 objectName 的 QLabel 只能落到应用调色板（深色主题下是黑字）。
-            label.setObjectName("agentDetailLabel")
-            c = text_color if text_color else f"{Colors.REALTIME_TEXT_SECONDARY}"
-            # [PERF T35] 动态色（调用方可传 text_color）整表保留；默认色路径
-            # 走 Row 级聚合 QSS 的 QLabel 文字色规则（此处仅当显式传色时才设）
-            if text_color:
-                label.setStyleSheet(f"color: {c}; background: transparent;")
-            label.setWordWrap(True)
-            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-            return icon, label
-
-        # Row 0: 🧠 模型      | 🔧 工具调用
-        # Row 1: 📊 上下文    | ⏱ 耗时
-        # Row 2: 🔗 进入会话  | ⏹ 停止
-
-        mdl_icon, self._model_label_detail = _make_item(icons.ROBOT, self.model_name or "未指定")
-        detail_layout.addWidget(mdl_icon, 0, 0)
-        detail_layout.addWidget(self._model_label_detail, 0, 1)
-
-        tool_icon, self._tool_label_detail = _make_item(icons.DEVELOPER_TOOLS, "0 次调用")
-        detail_layout.addWidget(tool_icon, 0, 2)
-        detail_layout.addWidget(self._tool_label_detail, 0, 3)
-
-        ctx_icon, self._ctx_label_detail = _make_item(icons.LAYOUT, "—")
-        detail_layout.addWidget(ctx_icon, 1, 0)
-        detail_layout.addWidget(self._ctx_label_detail, 1, 1)
-
-        elp_icon, self._elapsed_label_detail = _make_item(icons.HISTORY, "00:00")
-        detail_layout.addWidget(elp_icon, 1, 2)
-        detail_layout.addWidget(self._elapsed_label_detail, 1, 3)
-
-        # 进入会话按钮
-        self._enter_session_btn = QPushButton(icons.LINK.qicon(), "进入会话", self._detail_panel)
-        self._enter_session_btn.setFont(get_unified_font(8))
-        self._enter_session_btn.setFixedHeight(22)
-        Colors.refresh()
-        self._enter_session_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {Colors.REALTIME_ACCENT};
-                color: {readable_text_on(Colors.REALTIME_ACCENT)};
-                border: none;
-                border-radius: 4px;
-                padding: 0 8px;
-                {get_font_family_css()}
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.REALTIME_ACCENT_WARM};
-            }}
-            QPushButton:pressed {{
-                background-color: {Colors.REALTIME_ACCENT};
-            }}
-        """)
-        self._enter_session_btn.setCursor(Qt.PointingHandCursor)
-        self._enter_session_btn.clicked.connect(self._on_enter_session_clicked)
-        detail_layout.addWidget(self._enter_session_btn, 2, 0, 1, 2)
-
-        # 停止按钮（运行中可见）
-        self._stop_btn_detail = QPushButton(icons.PAUSE.qicon(), "停止", self._detail_panel)
-        self._stop_btn_detail.setFont(get_unified_font(8))
-        self._stop_btn_detail.setFixedHeight(22)
-        Colors.refresh()
-        self._stop_btn_detail.setStyleSheet(f"""
-            QPushButton {{
-                background-color: transparent;
-                color: {Colors.SYNTAX_ERROR};
-                border: 1px solid {Colors.SYNTAX_ERROR};
-                border-radius: 4px;
-                padding: 0 8px;
-                {get_font_family_css()}
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.SYNTAX_ERROR}33;
-                color: {Colors.SYNTAX_ERROR};
-            }}
-            QPushButton:pressed {{
-                background-color: {Colors.SYNTAX_ERROR}55;
-            }}
-        """)
-        self._stop_btn_detail.setCursor(Qt.PointingHandCursor)
-        self._stop_btn_detail.clicked.connect(self._on_stop_clicked)
-        detail_layout.addWidget(self._stop_btn_detail, 2, 2, 1, 2)
-
-    # ── 交互 ──────────────────────────────────────────
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._toggle_expand()
-        super().mousePressEvent(event)
-
-    def _toggle_expand(self):
-        """切换展开/收起"""
-        self._is_expanded = not self._is_expanded
-        self._detail_panel.setVisible(self._is_expanded)
-        self._expand_indicator.setText("▴" if self._is_expanded else "▾")
-        self.toggled.emit(self.task_id)
-
-        # 通知父组件重新计算尺寸
-        parent_widget = self.parentWidget()
-        while parent_widget:
-            if hasattr(parent_widget, "_on_row_toggled"):
-                parent_widget._on_row_toggled()
-                break
-            parent_widget = parent_widget.parentWidget()
-
-    def collapse(self):
-        """收起详情"""
-        if self._is_expanded:
-            self._is_expanded = False
-            self._detail_panel.setVisible(False)
-            self._expand_indicator.setText("▾")
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_metrics()
 
     def _on_enter_session_clicked(self):
         """进入会话按钮点击 - 发出信号由父组件处理弹出"""
@@ -394,12 +309,56 @@ class AgentTaskRow(QFrame):
 
     # ── 公共方法 ──────────────────────────────────────
 
-    def sizeHint(self):
-        """只返回可见部分的高度：header + 展开后的详情面板"""
-        h = self._header_widget.sizeHint().height()
-        if self._is_expanded:
-            h += self._detail_panel.sizeHint().height()
-        return QSize(self._main_layout.sizeHint().width(), h)
+    def set_description(self, task_desc: str):
+        """更新任务描述（续聊复用行时替换为本轮追问内容，显示宽度由控件按像素省略）。"""
+        desc = _clean_single_line(task_desc)
+        changed = bool(desc) != bool(self.task_desc)
+        self.task_desc = desc
+        self.desc_label.setText(desc)
+        if changed and self._inline:
+            self.refresh_row_style()
+
+    def reopen(self, task_description: str = "", model_name: str = "", current_task_id: str = ""):
+        """同一子代理续聊：已完成的点击行切回运行中并重置本轮统计。
+
+        行身份 task_id 是 thread_id，续聊只换 current_task_id；同一 turn
+        重复投影时保持已有统计不重置。
+        """
+        turn_id = current_task_id or self.task_id
+        if task_description:
+            self.set_description(task_description)
+        if model_name:
+            self.set_model_name(model_name)
+        if self.is_running and not self._is_finished and self.current_task_id == turn_id:
+            return
+        self.current_task_id = turn_id
+        self.is_running = True
+        self._is_finished = False
+        self._start_time = time.time()
+        self.set_tool_count(0)
+        self.set_context_info("")
+        self._delivery_status = ""
+        self._update_status("")
+        self.time_label.setText("00:00")
+        self._restore_running_icon()
+        self._stop_btn.show()
+
+    def _restore_running_icon(self):
+        """把完成/错误图标换回旋转图标（finish 的反向操作）。"""
+        layout = self._header_layout
+        anchor = self._error_label or self._success_label
+        pos = layout.indexOf(anchor) if anchor is not None else layout.indexOf(self._rotating_icon)
+        if anchor is not None:
+            layout.removeWidget(anchor)
+            anchor.setParent(None)
+            anchor.deleteLater()
+            self._error_label = None
+            self._success_label = None
+        if layout.indexOf(self._rotating_icon) < 0:
+            if pos < 0:
+                pos = 0
+            layout.insertWidget(pos, self._rotating_icon)
+        self._rotating_icon.setVisible(True)
 
     def set_rotation_angle(self, angle: float):
         if self.is_running:
@@ -408,74 +367,70 @@ class AgentTaskRow(QFrame):
     def set_model_name(self, model_name: str):
         """设置模型名称（运行时更新）"""
         self.model_name = model_name
-        if self._model_label_detail:
-            self._model_label_detail.setText(model_name or "未指定")
+        self.model_label.setText(model_name)
+        self._sync_metrics()
+        self._sync_accessibility()
 
     def set_context_info(self, info: str):
-        """设置上下文用量信息"""
         self._context_info = info
-        if self._ctx_label_detail:
-            self._ctx_label_detail.setText(info)
+        self._sync_accessibility()
+
+    def _update_status(self, text: str):
+        self._status_text = text
+        fallback = "运行中" if self.is_running else "异常" if self.failed else "已完成"
+        self.status_label.setText(text or fallback)
+        warning = "重试" in text or "失败" in text
+        if warning != self._warning:
+            self._warning = warning
+            self.status_label.setProperty("warning", warning)
+            style = self.status_label.style()
+            if style:
+                style.unpolish(self.status_label)
+                style.polish(self.status_label)
+        self._sync_metrics()
 
     def set_status_hint(self, text: str):
         """设置运行期提示文案（如 API 重试进度）；空串隐藏。"""
         if self._is_finished:
             return
-        text = (text or "").replace("\r", " ").replace("\n", " ").strip()
-        if len(text) > 42:
-            text = text[:42] + "..."
-        self.status_label.setText(text)
-        self.status_label.setVisible(bool(text))
+        text = _clean_single_line(text).strip()
+        self._update_status(text)
 
     def status_hint(self) -> str:
-        """返回当前阶段或重试提示，供桥接迁移和测试读取。"""
-        return self.status_label.text()
+        """返回当前阶段或重试提示原文（不受像素省略影响），供桥接迁移和测试读取。"""
+        return self._status_text
 
     def set_delivery_status(self, text: str):
         """设置完成后的投递状态，完成行也允许更新。"""
-        text = (text or "").replace("\r", " ").replace("\n", " ").strip()
+        text = _clean_single_line(text).strip()
         self._delivery_status = text
-        self.status_label.setText(text)
-        self.status_label.setVisible(bool(text))
+        self._update_status(text)
 
     def finish(self, success: bool = True):
         """标记任务完成（正常完成或中止）"""
         if self._is_finished:
             return
+        self.update_elapsed()
         self.is_running = False
         self._is_finished = True
-        self.status_label.setText(self._delivery_status)
-        self.status_label.setVisible(bool(self._delivery_status))
-        self.update_elapsed()
         self._rotating_icon.setVisible(False)
 
-        # 隐藏详情面板中的停止按钮
-        if hasattr(self, "_stop_btn_detail"):
-            self._stop_btn_detail.setVisible(False)
+        self._stop_btn.hide()
 
-        # 替换旋转图标为完成状态图标
+        result = _StateNode(self._header_widget, "done" if success else "error")
         if success:
-            self._success_label = QLabel(self._header_widget)
-            self._success_label.setObjectName("agentTaskSuccessLabel")
-            self._success_label.setFixedSize(16, 16)
-            self._success_label.setPixmap(get_icon("成功").pixmap(16, 16))
-            idx = self._header_widget.layout().indexOf(self._rotating_icon)
-            self._header_widget.layout().removeWidget(self._rotating_icon)
-            self._header_widget.layout().insertWidget(idx, self._success_label)
+            self._success_label = result
         else:
-            self._error_label = IconWidget(icons.INFO, self._header_widget)
-            self._error_label.setObjectName("agentTaskErrorLabel")
-            self._error_label.setFixedSize(16, 16)
-            idx = self._header_widget.layout().indexOf(self._rotating_icon)
-            self._header_widget.layout().removeWidget(self._rotating_icon)
-            self._header_widget.layout().insertWidget(idx, self._error_label)
+            self._error_label = result
+        header = self._header_layout
+        idx = header.indexOf(self._rotating_icon)
+        header.removeWidget(self._rotating_icon)
+        header.insertWidget(idx, result)
+        result.show()
+        self._update_status(self._delivery_status)
 
     def increment_tool_count(self):
-        """工具调用次数 +1"""
-        self._tool_count += 1
-        self.tool_count_label.setText(f"🔧{self._tool_count}")
-        if self._tool_label_detail:
-            self._tool_label_detail.setText(f"{self._tool_count} 次调用")
+        self.set_tool_count(self._tool_count + 1)
 
     def set_tool_count(self, count: int):
         """直接设定工具调用次数（迁卡对齐用，不做增量）
@@ -484,9 +439,7 @@ class AgentTaskRow(QFrame):
         桥里的记录一次写回，逐次 +1 会把历史计数重复累加。
         """
         self._tool_count = max(0, int(count))
-        self.tool_count_label.setText(f"🔧{self._tool_count}")
-        if self._tool_label_detail:
-            self._tool_label_detail.setText(f"{self._tool_count} 次调用")
+        self._sync_accessibility()
 
     def update_elapsed(self):
         """更新已用时间显示（每秒由父组件定时器驱动）"""
@@ -496,68 +449,24 @@ class AgentTaskRow(QFrame):
         mins = elapsed // 60
         secs = elapsed % 60
         time_str = f"{mins:02d}:{secs:02d}"
-        self.time_label.setText(f"⏱{time_str}")
-        if self._elapsed_label_detail:
-            self._elapsed_label_detail.setText(time_str)
+        self.time_label.setText(time_str)
 
     # ── 样式刷新 ──────────────────────────────────────
 
     def refresh_row_style(self):
         """响应主题切换，刷新所有标签颜色"""
         Colors.refresh()
-        # 更新旋转图标叠加色（浅色主题下加深图标）
-        if self.is_running and hasattr(self, "_rotating_icon"):
-            self._rotating_icon.set_tint("#88000000" if not isDarkTheme() else None)
-        elif getattr(self, "_success_label", None) is not None:
-            # 已成功：先前写入的 pixmap 不随主题变，重取一次
-            self._success_label.setPixmap(get_icon("成功").pixmap(16, 16))
-        # [PERF T35] 保留：动态项单控件重设（作用域限自身，不影响聚合表）；
-        # Row 级聚合规则必须随主题重建 → 复用 _build_row_qss()。
-        self.setStyleSheet(self._build_row_qss())
-        self.agent_label.setStyleSheet(
-            f"color: {Colors.REALTIME_ACCENT}; background-color: {Colors.REALTIME_TAG_BG}; "
-            f"padding: 1px 4px; border-radius: 4px;"
-        )
-        self.desc_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        self.tool_count_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        self.time_label.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        self._expand_indicator.setStyleSheet(f"color: {Colors.REALTIME_ACCENT}; background: transparent;")
-        self._model_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        self._tool_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        self._ctx_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        self._elapsed_label_detail.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
-        if hasattr(self, "_enter_session_btn"):
-            self._enter_session_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {Colors.REALTIME_ACCENT};
-                    color: {readable_text_on(Colors.REALTIME_ACCENT)};
-                    border: none;
-                    border-radius: 4px;
-                    padding: 0 8px;
-                    {get_font_family_css()}
-                }}
-                QPushButton:hover {{
-                    background-color: {Colors.REALTIME_ACCENT_WARM};
-                }}
-                QPushButton:pressed {{
-                    background-color: {Colors.REALTIME_ACCENT};
-                }}
-            """)
-        if hasattr(self, "_stop_btn_detail"):
-            self._stop_btn_detail.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: transparent;
-                    color: {Colors.SYNTAX_ERROR};
-                    border: 1px solid {Colors.SYNTAX_ERROR};
-                    border-radius: 4px;
-                    padding: 0 8px;
-                    {get_font_family_css()}
-                }}
-                QPushButton:hover {{
-                    background-color: {Colors.SYNTAX_ERROR}33;
-                    color: {Colors.SYNTAX_ERROR};
-                }}
-                QPushButton:pressed {{
-                    background-color: {Colors.SYNTAX_ERROR}55;
-                }}
-            """)
+        self.setStyleSheet(f"""
+            {Style.row_css("AgentTaskHeader")}
+            QLabel {{ {Style.text_css()} border: none; }}
+            QLabel#agentName {{ {Style.text_css(secondary=self._inline and bool(self.task_desc))} }}
+            QLabel#agentDescLabel {{ {Style.text_css(secondary=not self._inline)} }}
+            QLabel#agentDetailLabel, QLabel#agentStatusHint {{ {Style.text_css(secondary=True)} }}
+            QLabel#agentStatusHint[warning="true"] {{ color: {Colors.SYNTAX_ERROR}; }}
+            QLabel#agentDetailLabel[elapsed="true"] {{
+                font-family: "{QFontDatabase.systemFont(QFontDatabase.FixedFont).family()}"; }}
+            {Style.action_css("QPushButton")}
+            QPushButton:hover, QPushButton:focus {{ border-color: {Colors.SYNTAX_ERROR}; }}
+        """)
+        self._sync_metrics()
+        self._rotating_icon.update()

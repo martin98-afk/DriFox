@@ -164,12 +164,19 @@ def theme_css() -> str:
 def font_css() -> str:
     """用户字号 + 字体家族 → body 文字基准（与 QWidget 侧同源）。
 
-    `get_font_family_css()` 必须一起给：只写 font-size 的话页面用的是
-    Servo 默认字体，用户在外观里换字体完全不生效。
+    Qt 的系统字体名可能是 Web 引擎无法解析的内部别名。保留用户首选字体，
+    依次回退到系统界面和中文无衬线字体，避免标题与时间回退到衬线体。
     """
-    from app.plugins.sdk import get_font_family_css
+    import json
 
-    return f"body {{ {get_font_family_css()} font-size: {scale_font_size(13)}px; }}"
+    from app.plugins.sdk import global_font_family
+
+    preferred = json.dumps(global_font_family(), ensure_ascii=False)
+    families = (
+        f'{preferred}, -apple-system, system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif'
+    )
+    return f"body {{ font-family: {families}; font-size: {scale_font_size(13)}px; }}"
+
 
 def theme_block() -> str:
     """完整主题样式块（首帧注入与热刷新共用同一份）"""

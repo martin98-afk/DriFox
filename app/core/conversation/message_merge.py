@@ -72,14 +72,26 @@ def worker_message_key(message: Dict[str, Any]):
     return None
 
 
+def _is_internal_hook(message: Dict[str, Any]) -> bool:
+    return message.get("role") == "user" and bool(message.get("_hook_event")) and _is_hook_message(message)
+
+
 def worker_message_fingerprint(message: Dict[str, Any]):
-    """为没有稳定 ID 的消息生成可比较指纹。"""
+    """为没有稳定 ID 的消息生成可比较指纹。
+
+    前台会补写助手耗时，以及助手和内部钩子的身份。切到后台后 worker
+    快照可能没有这些字段，匹配时忽略，合并时再保留会话侧的值。
+    """
     try:
         # ChatSession.normalize_message 会为普通 user 补上 params={}，
         # worker 快照可能没有该键。比较时只忽略这个规范化无关差异。
         comparable = dict(message)
         if comparable.get("role") == "user" and comparable.get("params") == {}:
             comparable.pop("params", None)
+        if comparable.get("role") == "assistant":
+            comparable.pop("elapsed", None)
+        if comparable.get("role") == "assistant" or _is_internal_hook(comparable):
+            comparable.pop("_identity", None)
         return orjson.dumps(comparable, option=orjson.OPT_SORT_KEYS)
     except Exception:
         return repr(message)
@@ -91,8 +103,11 @@ def merge_worker_messages(
     """合并 worker 快照与快照期间已写入会话的消息。
 
     worker 快照负责本轮 assistant / tool 结果。并发期间新增的用户消息、
-    可靠内部投递和未消费插话必须保留。带 ``_partial`` 的旧流式占位仅在
+    可靠内部投递和未消费插话必须保留。带 _partial 的旧流式占位仅在
     worker 没有更新到更晚 assistant 结果时保留。
+
+    匹配到同一条助手或内部钩子消息时，保留会话侧已记录的身份，补回助手缺失的
+    整轮耗时，避免续轮或后台落盘覆盖历史页脚。
     """
     incoming = list(worker_messages or [])
     current = list(current_messages or [])
@@ -100,7 +115,11 @@ def merge_worker_messages(
         return current
 
     incoming_keys = {key for key in (worker_message_key(message) for message in incoming) if key is not None}
-    incoming_fingerprints = collections.Counter(worker_message_fingerprint(message) for message in incoming)
+    # fingerprint -> 尚未被 current 认领的 incoming 下标（按顺序消费，重复消息各自独立）
+    incoming_slots: Dict[Any, collections.deque] = collections.defaultdict(collections.deque)
+    for index, message in enumerate(incoming):
+        if isinstance(message, dict):
+            incoming_slots[worker_message_fingerprint(message)].append(index)
     incoming_max_ts = max_message_ts_ms(incoming)
     worker_has_reply = _worker_has_reply_after_latest_user(incoming)
     merged = list(incoming)
@@ -116,10 +135,24 @@ def merge_worker_messages(
             continue
 
         fingerprint = worker_message_fingerprint(message)
-        if incoming_fingerprints[fingerprint]:
+        slots = incoming_slots.get(fingerprint)
+        if slots:
             # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
             # 的独立用户消息不会因为同一个 fallback key 被吞掉。
-            incoming_fingerprints[fingerprint] -= 1
+            matched_index = slots.popleft()
+            is_assistant = message.get("role") == "assistant"
+            if is_assistant or _is_internal_hook(message):
+                matched = incoming[matched_index]
+                meta = {}
+                elapsed = message.get("elapsed") if is_assistant else None
+                if elapsed is not None and matched.get("elapsed") is None:
+                    meta["elapsed"] = elapsed
+                identity = message.get("_identity")
+                if identity and identity != matched.get("_identity"):
+                    meta["_identity"] = identity
+                if meta:
+                    # 不就地改 worker 线程持有的快照 dict。
+                    merged[matched_index] = {**matched, **meta}
             continue
 
         role = message.get("role")
@@ -142,4 +175,5 @@ def merge_worker_messages(
         merged.append(message)
         if key is not None:
             appended_keys.add(key)
+
     return merged

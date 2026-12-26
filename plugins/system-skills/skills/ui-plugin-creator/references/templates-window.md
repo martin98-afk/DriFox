@@ -79,7 +79,7 @@ class MyToolPage(QWidget):
 ```python
 def _ctx_colors(ctx) -> dict:
     colors = (ctx or {}).get("colors", {}) or {}
-    dark = isDarkTheme()   # from qfluentwidgets
+    dark = isDarkTheme()   # from app.plugins.sdk
     return {
         "text_primary": colors.get("text_primary") or ("rgba(255,255,255,0.9)" if dark else "rgba(0,0,0,0.85)"),
         "text_secondary": colors.get("text_secondary") or ("rgba(255,255,255,0.55)" if dark else "rgba(0,0,0,0.45)"),
@@ -117,7 +117,7 @@ def _ctx_provider() -> dict:
     """窗口上下文（每次调用返回最新值；取色走主程序主题 token）"""
     ctx: dict = {}
     try:
-        from app.utils.design_tokens import Colors
+        from app.plugins.sdk import Colors
 
         Colors.refresh()
         ctx["colors"] = {

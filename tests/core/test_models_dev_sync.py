@@ -238,6 +238,47 @@ def test_invalid_remote_catalog_uses_next_source(monkeypatch, bad_catalog):
     assert catalog[0] == {"Custom": ["m"]}
 
 
+def test_catalog_transforms_each_provider_before_decoding_the_next(monkeypatch):
+    import msgspec
+
+    # 按插件顺序合并，同名模型的能力不能因响应中的服务商顺序变化而漂移。
+    mapping = {"First": "a", "Second": "b", "Alias": "a"}
+    monkeypatch.setattr(sync, "_get_models_dev_map", lambda: mapping)
+    raw = b'{"b":{"models":{"m":{"limit":{"context":16}}}},"a":{"models":{"m":{"limit":{"context":32}},"second":{"limit":{"context":8}}}}}'
+    expected = sync._parse_models_dev_data(json.loads(raw))
+    steps = []
+    decode = msgspec.json.decode
+    transform = sync._transform_model
+
+    def track_decode(value, **kwargs):
+        result = decode(value, **kwargs)
+        if isinstance(result, dict) and "limit" in result:
+            steps.append("decode")
+        return result
+
+    def track_transform(provider, model, info):
+        steps.append(provider)
+        return transform(provider, model, info)
+
+    monkeypatch.setattr(msgspec.json, "decode", track_decode)
+    monkeypatch.setattr(sync, "_transform_model", track_transform)
+    assert sync._parse_models_dev_data(raw) == expected
+    assert steps[:4] == ["decode", "a", "decode", "a"]
+
+
+def test_catalog_skips_invalid_providers_and_preserves_empty_partitions(monkeypatch):
+    monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"A": "a", "B": "b", "C": "c", "D": "d"})
+    raw = b'{"a":false,"b":{"models":["bad"]},"c":{"models":null},"d":{"models":{}}}'
+    for data in (raw, json.loads(raw)):
+        assert sync._parse_models_dev_data(data)[2] == {"c": {}, "d": {}}
+
+
+def test_catalog_deferred_decode_keeps_legacy_values(monkeypatch):
+    monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"Test": "p"})
+    raw = br'{"p":{"models":{"m":{"description":"\ud800","limit":{"context":128}}}}}'
+    assert sync._parse_models_dev_data(raw) == sync._parse_models_dev_data(json.loads(raw))
+
+
 def test_parse_models_dev_data_filters_whitelist(monkeypatch):
     # 白名单来自 providers 插件（运行时变化），mock 固定映射避免依赖插件环境
     monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"OpenAI": "openai", "OpenCode Zen": "opencode"})
@@ -917,3 +958,67 @@ def test_refresh_dynamic_models_async_singleton_dedup(monkeypatch, tmp_path: Pat
     assert started3 is True
     # 等第三次完成，避免后台线程在 teardown 清理状态时仍在运行
     time.sleep(0.8)
+
+
+def test_window_joins_startup_refresh_and_receives_same_catalog(monkeypatch):
+    started, resume, done = threading.Event(), threading.Event(), threading.Event()
+    result = sync.DynamicModelsResult({"provider": ["test"]}, {})
+    received = []
+
+    def load(**kwargs):
+        started.set()
+        assert resume.wait(5)
+        return result
+
+    def broken_callback(data):
+        raise RuntimeError("window closed")
+
+    def notify(data):
+        received.append(data)
+        done.set()
+
+    monkeypatch.setattr(sync, "load_dynamic_models", load)
+    assert not sync.join_pending_refresh(notify)
+    assert sync.refresh_dynamic_models_async(on_done=broken_callback)
+    try:
+        assert started.wait(5)
+        assert not sync.refresh_dynamic_models_async(force=True, on_done=received.append)
+        assert sync.join_pending_refresh(received.append)
+        assert not sync.refresh_dynamic_models_async(on_done=notify, join_if_busy=True)
+    finally:
+        resume.set()
+    assert done.wait(5)
+    assert received == [result, result]
+    assert sync.get_dynamic_models() is received[0] is received[1] is result
+    assert sync._REFRESH_INFLIGHT is None
+
+
+def test_failed_thread_start_permits_retry(monkeypatch):
+    def fail(_thread):
+        raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(threading.Thread, "start", fail)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        sync.refresh_dynamic_models_async()
+    assert sync._REFRESH_INFLIGHT is None
+
+
+def test_cache_sharing_keeps_provider_overrides_independent(tmp_path):
+    path = tmp_path / "cache.json"
+    shared = {"context_limit": 1024, "cost": {"input": 1.0}}
+    other = {"context_limit": 512}
+    cache = {
+        "model_capabilities": {"one": shared, "both": shared, "different": other},
+        "model_capabilities_partitioned": {
+            "first": {"one": shared, "both": shared, "different": shared},
+            "second": {"both": other},
+        },
+    }
+    sync._save_cache(cache, path)
+    loaded = sync._load_cache(path)
+    assert loaded == cache
+    flat = loaded["model_capabilities"]
+    first = loaded["model_capabilities_partitioned"]["first"]
+    assert flat["one"] is first["one"]
+    assert flat["both"] is not first["both"]
+    assert flat["different"] == other

@@ -25,15 +25,15 @@ from app.widgets.bottom_input_area import SendableTextEdit, _SCROLLBAR_MIN_MARGI
 def dump(box, label):
     vsb = box.verticalScrollBar()
     doc = box.document()
-    vf = box.scrollDelegate.vScrollBar
+    vf = box.verticalScrollBar()
     print(f"===== {label} =====")
     print("text repr:", repr(box.toPlainText()[:60]), "len:", len(box.toPlainText()))
     print("height:", box.height(), "min/max:", box.minimumHeight(), box.maximumHeight())
     print("viewport h:", box.viewport().height(), "doc h:", doc.size().height())
     print("vsb min/max/page/value:", vsb.minimum(), vsb.maximum(), vsb.pageStep(), vsb.value())
     print("余量 (max-pageStep):", vsb.maximum() - vsb.pageStep(), "阈值:", _SCROLLBAR_MIN_MARGIN)
-    print("_needs_input_scrollbar:", box._needs_input_scrollbar())
-    print("fluent visible:", vf.isVisible(), "forceHidden:", vf._isForceHidden)
+    print("needs_scrollbar:", box.verticalScrollBar().maximum() > box.verticalScrollBar().minimum())
+    print("native visible:", vf.isVisible())
     print("hbar policy (1=AlwaysOff):", box.verticalScrollBarPolicy())
 
 

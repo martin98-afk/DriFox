@@ -31,6 +31,7 @@ from typing import Dict, List, Optional
 
 from PyQt5.QtCore import (
     QEasingCurve,
+    QEvent,
     QPropertyAnimation,
     QRectF,
     Qt,
@@ -38,15 +39,16 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 from PyQt5.QtGui import QColor, QPainter, QPainterPath
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QSpacerItem, QVBoxLayout, QWidget
 from app.utils.app_icon import AppIcon as FIF
-from qfluentwidgets import TransparentToolButton, isDarkTheme
+from app.ui import TransparentToolButton, isDarkTheme
 
 from app.utils.color_parse import parse_color as _parse_color_shared
-from app.utils.design_tokens import Animations, Colors, font_size_css, scale_icon_size
+from app.utils.design_tokens import Animations, Colors, ControlMetrics, font_size_css, scale_icon_size
 from app.utils.motion import retarget
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.utils import icons_light_rc as _icons_light_rc  # noqa: F401
+from app.widgets.composer_buttons import HoverMotion
 from app.widgets.elided_label import _ElidedLabel
 
 # 节点种类
@@ -67,7 +69,7 @@ _SESSION_ROW_HEIGHT = 44  # 会话行（两行式：标题 / 预览·时间）
 # 各自整行画同一 x 的竖线，相邻行自然拼成一整条；内容左缘 = 竖线 + 12px
 _GUIDE_X = 18
 _CONTENT_GAP = 12
-# 右缘避让：qfluentwidgets 浮层滚动条（ScrollBarGroove）贴右缘占 12px，
+# 右缘避让：滚动条贴右缘占 12px，
 # 不从内容里让出空间就会压住副行右侧的时间文字（history_page 同口径 14px）
 _SCROLLBAR_RESERVE = 14
 _GUIDE_COLOR_CACHE: dict = {}
@@ -115,6 +117,18 @@ def tree_guide_badge_bottom(row_height: int) -> int:
 # 公开导出：tab_panel 的树行化复用同一组色值（单一数据源）
 HOVER_DARK = QColor(99, 102, 241, 32)
 HOVER_LIGHT = QColor(120, 130, 160, 30)
+
+
+def _draw_hover(painter: QPainter, rect: QRectF, progress: float):
+    if progress <= 0:
+        return
+    painter.save()
+    painter.setOpacity(progress)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(HOVER_DARK if isDarkTheme() else HOVER_LIGHT)
+    painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), ControlMetrics.RADIUS, ControlMetrics.RADIUS)
+    painter.restore()
+
 
 # ── 样式纪元 ───────────────────────────────────────────────────────
 # 树每次 rebuild 都会对**所有**行调用 apply_spec，而 apply_spec 末尾的
@@ -266,9 +280,11 @@ class _TreeArrow(QWidget):
         ``stop()`` 后以当前实测角度为新起点，进度不丢、方向立刻跟上。
         """
         target = 90.0 if expanded else 0.0
-        if not animate:
+        if not animate or not self.isVisible() or not Animations.motion_enabled():
             self._anim.stop()
             self.set_angle(target)
+            return
+        if self._anim.state() == QPropertyAnimation.Running and self._anim.endValue() == target:
             return
         if not retarget(
             self._anim,
@@ -309,6 +325,7 @@ class _NodeHeader(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._key = ""
+        self._hover_motion = HoverMotion(self)
         self._hovered = False
         self._expanded = True
         self._indent = 0
@@ -319,7 +336,6 @@ class _NodeHeader(QFrame):
         self._spec_bold = False
         self._is_project = False
         self._has_children = False  # 项目头：展开且有子行时画引导线下段
-        self._active_count = 0
         self._active_count = 0
         self._icon_px = scale_icon_size(14)
         # ── 项目头像色块（initials 非空时顶替 _icon_label）──
@@ -634,20 +650,10 @@ class _NodeHeader(QFrame):
             return
         super().mousePressEvent(event)
 
-    def mousePressEvent(self, event):  # noqa: N802 - Qt 约定
-        if event.button() == Qt.LeftButton:
-            self.toggled.emit(self._key)
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
     def paintEvent(self, event):  # noqa: N802 - Qt 约定
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        if self._hovered:
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(2, 2, self.width() - 4, self.height() - 4), 6, 6)
-            painter.fillPath(path, HOVER_DARK if isDarkTheme() else HOVER_LIGHT)
+        _draw_hover(painter, QRectF(self.rect()), self._hover_motion.progress)
         if self._is_project and self._has_children:
             # 引导线下段：从项目头像底部垂到行底，与子行首段接线
             draw_tree_guide(painter, tree_guide_badge_bottom(self.height()), self.height())
@@ -666,13 +672,13 @@ class _SessionRow(QFrame):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._hover_motion = HoverMotion(self)
         self._hovered = False
         self._record: dict = {}
         self._pinned = False
         self._compact = False
         self._guide = True  # 左侧从属引导线（项目下的会话行恒画）
         # 样式纪元收敛（见 _STYLE_EPOCH）
-        self._spec_sig = None
         self._style_epoch = -1
         self._theme_sig = None
 
@@ -712,6 +718,10 @@ class _SessionRow(QFrame):
         # 图钉：hover 才显、置顶后常显（金色）
         self._pin_btn = TransparentToolButton(self)
         self._pin_btn.setFixedSize(20, 20)
+        # 预留图钉槽位，鼠标划过时摘要与时间不再横跳。
+        policy = self._pin_btn.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._pin_btn.setSizePolicy(policy)
         self._pin_btn.setIconSize(self._pin_btn.size())
         self._pin_btn.setCursor(Qt.PointingHandCursor)
         self._pin_btn.setVisible(False)
@@ -719,19 +729,19 @@ class _SessionRow(QFrame):
         self._pin_btn.clicked.connect(self._on_pin_clicked)
         layout.addWidget(self._pin_btn)
 
-        self._apply_appearance()
+        self._pin_icon = None
 
     def apply_spec(self, spec: "TreeNodeSpec"):
         record = spec.record or {}
         self._record = record
         title = spec.title or "未命名会话"
-        if self._title.text() != title:
+        if self._title._full_text != title:
             self._title.setText(title)
         tip = spec.tooltip or title
         self.setToolTip(tip)
         self._title.setToolTip(tip)
         sub = str(spec.subtitle or "")
-        if self._sub.text() != sub:
+        if self._sub._full_text != sub:
             self._sub.setText(sub)
         when = str(spec.subtitle_time or "")
         if self._sub_time.text() != when:
@@ -739,27 +749,26 @@ class _SessionRow(QFrame):
         self._sub_time.setVisible(bool(when))
         self._pinned = bool(record.get("pinned", False))
         self._sync_pin()
-        self._sync_appearance(spec)
+        self._sync_appearance()
 
     def _sync_pin(self):
         """图钉态同步：置顶常显金色，未置顶 hover 才显"""
-        self._pin_btn.setIcon(get_icon("取消置顶" if self._pinned else "置顶"))
-        self._pin_btn.setToolTip("取消置顶" if self._pinned else "置顶")
+        icon = ("取消置顶" if self._pinned else "置顶", _STYLE_EPOCH, isDarkTheme())
+        if self._pin_icon != icon:
+            self._pin_icon = icon
+            self._pin_btn.setIcon(get_icon(icon[0]))
+            self._pin_btn.setToolTip(icon[0])
         self._pin_btn.setVisible(self._pinned or self._hovered)
 
     def _on_pin_clicked(self):
         if self._record:
             self.pinToggled.emit(self._record, not self._pinned)
 
-    def _sync_appearance(self, spec: "TreeNodeSpec"):
-        """内容签名 + 样式纪元双条件下才真正重刷 QSS（见 _STYLE_EPOCH 注释）"""
-        sig = (spec.key, spec.title, spec.tooltip, self._sub.text(), self._pinned)
-        if sig == self._spec_sig and self._style_epoch == _STYLE_EPOCH and _theme_sig() == self._theme_sig:
-            return
-        self._spec_sig = sig
-        self._style_epoch = _STYLE_EPOCH
-        self._theme_sig = _theme_sig()
-        self._apply_appearance()
+    def _sync_appearance(self):
+        # 同一行复用到新会话只需更换内容，字体和色板仅在外观改变时重设。
+        sig = _theme_sig()
+        if self._style_epoch != _STYLE_EPOCH or self._theme_sig != sig:
+            self.refresh_style()
 
     def set_compact(self, compact: bool):
         if self._compact == compact:
@@ -799,6 +808,8 @@ class _SessionRow(QFrame):
     def refresh_style(self):
         self._style_epoch = _STYLE_EPOCH
         self._apply_appearance()
+        self._theme_sig = _theme_sig()
+        self._sync_pin()
         self._pin_btn.setIconSize(self._pin_btn.size())
 
     def _refresh_indent(self):
@@ -829,10 +840,7 @@ class _SessionRow(QFrame):
     def paintEvent(self, event):  # noqa: N802 - Qt 约定
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        if self._hovered:
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(2, 2, self.width() - 4, self.height() - 4), 6, 6)
-            painter.fillPath(path, HOVER_DARK if isDarkTheme() else HOVER_LIGHT)
+        _draw_hover(painter, QRectF(self.rect()), self._hover_motion.progress)
         # 引导竖线最后画：hover 背景从 x=2 起铺，先画线会被盖住
         if self._guide:
             draw_tree_guide(painter, 0, self.height())
@@ -864,6 +872,10 @@ class WorkspaceTree(QWidget):
 
         self._headers: Dict[str, _NodeHeader] = {}
         self._rows: Dict[str, _SessionRow] = {}
+        self._spans: list[tuple[QSpacerItem, list[TreeNodeSpec]]] = []
+        self._spare_rows: list[_SessionRow] = []
+        self._syncing_rows = False
+        self._row_windows = []
         self._expanded: Dict[str, bool] = {}
         self._compact = False
         self._specs: List[TreeNodeSpec] = []
@@ -888,14 +900,90 @@ class WorkspaceTree(QWidget):
             r.setVisible(not compact)
 
     # ── 构建 ─────────────────────────────────────────────────────
-    def _layout_widgets(self) -> List[QWidget]:
-        out: List[QWidget] = []
-        for i in range(self._layout.count()):
-            item = self._layout.itemAt(i)
-            w = item.widget() if item is not None else None
-            if w is not None and w not in out:
-                out.append(w)
-        return out
+    def showEvent(self, event):
+        super().showEvent(event)
+        viewport = self.parentWidget()
+        if viewport is not None:
+            viewport.installEventFilter(self)
+        self._sync_rows()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.parentWidget():
+            self._sync_rows()
+        return False
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.LayoutRequest and self._spans:
+            # 外部 Tab 行可独立改变高度，树的总高度可能仍由视口决定。
+            self._sync_rows()
+        return handled
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._sync_rows()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_rows()
+
+    def _sync_rows(self, *, refresh=False):
+        """连续历史行用等高占位，屏内与前后各两行复用原会话控件。"""
+        if self._syncing_rows or (not refresh and not self._spans and not self._rows):
+            return
+        self._syncing_rows = True
+        try:
+            self._layout.activate()
+            viewport = self.parentWidget()
+            top = -self.y() if viewport is not None else 0
+            bottom = top + (viewport.height() if viewport is not None else self.height())
+            h = _SESSION_ROW_HEIGHT
+            windows = []
+            for index, (spacer, items) in enumerate(self._spans):
+                rect = spacer.geometry()
+                first = max(0, (top - rect.y()) // h - 2)
+                end = min(len(items), (bottom - rect.y() + h - 1) // h + 2)
+                if first < end:
+                    windows.append((index, rect, first, end))
+            if not refresh and windows == self._row_windows:
+                return
+            self._row_windows = windows
+            wanted = {}
+            for index, rect, first, end in windows:
+                items = self._spans[index][1]
+                for i in range(first, end):
+                    spec = items[i]
+                    wanted[spec.key] = (spec, rect.x(), rect.y() + i * h, rect.width())
+
+            for key in self._rows.keys() - wanted.keys():
+                row = self._rows.pop(key)
+                row.hide()
+                row._hovered = False
+                row._record = {}
+                self._spare_rows.append(row)
+
+            for key, (spec, x, y, width) in wanted.items():
+                row = self._rows.get(key)
+                if row is None:
+                    if self._spare_rows:
+                        row = self._spare_rows.pop()
+                    else:
+                        row = _SessionRow(self)
+                        row.openRequested.connect(self.openSessionRequested)
+                        row.pinToggled.connect(self.pinSessionRequested)
+                    self._rows[key] = row
+                    row.set_compact(False)
+                    row.apply_spec(spec)
+                elif refresh:
+                    row.apply_spec(spec)
+                row.setGeometry(x, y, width, h)
+                row.setVisible(not self._compact)
+
+            # 折叠后保留一屏供反向展开使用，清空树时一并释放。
+            while len(self._spare_rows) > (24 if self._specs else 0):
+                self._spare_rows.pop().deleteLater()
+        finally:
+            self._syncing_rows = False
 
     def rebuild(self, specs: List[TreeNodeSpec]):
         """按节点描述重建树。
@@ -908,21 +996,21 @@ class WorkspaceTree(QWidget):
         继续绘制，形成「残影」。
         """
         self._specs = list(specs or [])
-        previous = self._layout_widgets()
-
-        # 取出末尾 stretch（不假设它恒在最末，扫描找到第一个 spacer）
-        stretch_item = None
-        for i in range(self._layout.count()):
-            item = self._layout.itemAt(i)
-            if item is not None and item.widget() is None:
-                stretch_item = self._layout.takeAt(i)
-                break
-        # 清空布局（widget 不销毁，仅脱绑；key 缓存保证复用）
-        while self._layout.count() > 0:
-            self._layout.takeAt(0)
-
+        previous = set()
+        self._spans.clear()
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            if item.widget() is not None:
+                previous.add(item.widget())
         used_headers: set = set()
-        used_rows: set = set()
+        pending = []
+
+        def flush_rows():
+            if pending:
+                spacer = QSpacerItem(0, len(pending) * _SESSION_ROW_HEIGHT, QSizePolicy.Expanding, QSizePolicy.Fixed)
+                self._spans.append((spacer, pending.copy()))
+                self._layout.addItem(spacer)
+                pending.clear()
 
         # 当前「进行中的项目」：子行实际进布局时给它打 has_children（引导线开关）
         # 折叠的项目其子行被跳过 → 不打标 → 不画引导线（视觉与真实状态一致）
@@ -937,6 +1025,8 @@ class WorkspaceTree(QWidget):
                 else:
                     continue
 
+            if spec.kind != KIND_SESSION:
+                flush_rows()
             if spec.kind in _HEADER_KINDS:
                 header = self._headers.get(spec.key)
                 if header is None:
@@ -956,25 +1046,16 @@ class WorkspaceTree(QWidget):
                     active_project_indent = spec.indent
                 elif active_project is not None and spec.indent <= active_project_indent:
                     active_project = None
+                previous.discard(header)
                 self._layout.addWidget(header)
                 header.setVisible(True)
                 used_headers.add(spec.key)
             elif spec.kind == KIND_SESSION:
                 if self._compact:
                     continue  # 紧凑态不渲染会话行
-                row = self._rows.get(spec.key)
-                if row is None:
-                    row = _SessionRow(self)
-                    row.openRequested.connect(self.openSessionRequested)
-                    row.pinToggled.connect(self.pinSessionRequested)
-                    self._rows[spec.key] = row
-                row.apply_spec(spec)
-                row.set_compact(False)
                 if active_project is not None and spec.indent > active_project_indent:
                     active_project.set_has_children(True)
-                self._layout.addWidget(row)
-                row.setVisible(True)
-                used_rows.add(spec.key)
+                pending.append(spec)
             else:
                 widget = spec.widget
                 if widget is None:
@@ -983,6 +1064,7 @@ class WorkspaceTree(QWidget):
                     widget.setParent(self)
                 if active_project is not None and spec.indent > active_project_indent:
                     active_project.set_has_children(True)
+                previous.discard(widget)
                 self._layout.addWidget(widget)
                 widget.setVisible(True)
 
@@ -991,21 +1073,11 @@ class WorkspaceTree(QWidget):
             w = self._headers.pop(key)
             w.hide()
             w.deleteLater()
-        for key in [k for k in self._rows if k not in used_rows]:
-            w = self._rows.pop(key)
-            w.hide()
-            w.deleteLater()
-
-        if stretch_item is not None:
-            self._layout.addItem(stretch_item)
-        else:
-            self._layout.addStretch()
-
-        # ── 残影防线：本轮没进布局的旧 widget 一律隐藏 ──
-        current = {id(w) for w in self._layout_widgets()}
-        for w in previous:
-            if id(w) not in current:
-                w.hide()
+        flush_rows()
+        self._layout.addStretch()
+        for widget in previous:
+            widget.hide()
+        self._sync_rows(refresh=True)
 
     # ── 交互 ─────────────────────────────────────────────────────
     def _on_header_toggled(self, key: str):
@@ -1038,6 +1110,7 @@ class WorkspaceTree(QWidget):
             h.refresh_style()
         for r in self._rows.values():
             r.refresh_style()
+
     def clear(self):
         """清空所有内部缓存（模式切换/重建宿主时调用）"""
         self.rebuild([])

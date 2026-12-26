@@ -239,3 +239,47 @@ def test_implicit_multi_edit_combines_read_and_grep_ranges(tmp_path):
     followup = ft._edit_impl(ctx, path=path.name, ref=ref, oldString="end", newString="done")
     assert followup.success, followup.error
     assert path.read_bytes() == b"one\nhidden\ndone\n"
+
+
+@pytest.mark.parametrize("op", ["write", "edit", "multi_edit", "reference"])
+def test_small_changes_report_disk_verification(tmp_path, op):
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\r\n")
+    ctx = _ctx(tmp_path)
+    change = {"oldString": "old", "newString": "new"}
+    if op == "write":
+        result = ft._write_impl(ctx, path=target.name, content="new\n")
+    elif op == "multi_edit":
+        result = ft._multi_edit_impl(ctx, path=target.name, edits=[change])
+    else:
+        if op == "reference":
+            _read(ctx, path=target.name)
+        result = ft._edit_impl(ctx, path=target.name, **change)
+    assert result.success and result.data["write_verified"] is True
+    assert "回读字节一致" in result.content
+    assert target.read_bytes() == b"new\r\n"
+
+
+def test_verification_does_not_replace_an_external_change(tmp_path, monkeypatch):
+    save = ft._edit_engine._write
+
+    def change_after_save(path, expected, data):
+        save(path, expected, data)
+        path.write_bytes(b"changed by another process")
+
+    monkeypatch.setattr(ft._edit_engine, "_write", change_after_save)
+    result = ft._write_impl(_ctx(tmp_path), path="note.txt", content="requested")
+    assert result.data["write_verified"] is False
+    assert "回读不一致" in result.content and "回读字节一致" not in result.content
+    assert (tmp_path / "note.txt").read_bytes() == b"changed by another process"
+
+
+def test_auto_readback_is_bounded_and_never_uses_stale_proof(tmp_path):
+    ctx = _ctx(tmp_path)
+    assert ft._write_impl(ctx, path="a.txt", content="").data["write_verified"]
+    large = "a" * 300_000
+    result = ft._write_impl(ctx, path="b.txt", content=large)
+    assert result.success and "回读" not in result.content and "write_verified" not in (result.data or {})
+    ctx["verify_write"] = True
+    verified = ft._write_impl(ctx, path="c.txt", content=large)
+    assert verified.data["write_verified"] is True

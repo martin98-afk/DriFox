@@ -1,6 +1,6 @@
 [project]
 name = "drifox"
-version = "0.8.0b4"
+version = "0.8.0"
 description = "DriFox - AI Chat Desktop Application"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -23,7 +23,7 @@ classifiers = [
 # 核心运行时依赖
 dependencies = [
     "PyQt5>=5.15.0,<5.15.16",
-    "PyQt-Fluent-Widgets",
+    "PyQt5-Frameless-Window>=0.8.1",
     "loguru>=0.7.0",
     "openai>=1.0.0",
     "httpx>=0.25.0",

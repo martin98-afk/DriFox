@@ -1,24 +1,7 @@
-# -*- coding: utf-8 -*-
-"""回归测试：diff_viewer 默认进入统一直列（unified）视图。
+"""差异报告直接生成审阅布局，保持默认视图、跨文件选择和快照语义。"""
 
-根因
-----
-`generate_html_report(default_view="unified")` 默认参数已是 unified，但
-预加载文件块由 Python 端 `_file_block` 直接渲染，unified 写死
-`display:none`、split 恒显示；而 `applyView` 只在 JS 懒加载路径
-（loadFile）调用 → 预加载块从未被纠正 → 默认进去显示并排（split），
-需手动切到统一直列。
-
-修复
-----
-- `_file_block` 按 default_view 控制 unified/split 初始 display（静态正确）
-- 初始化 JS 对所有 .file-block 兜底 applyView
-- 懒加载 `genBlock` 按 window._cv 控制首帧 display（防闪帧）
-
-测试说明
--------
-生成 HTML 后断言字符串（无需真实 WebEngine 渲染）。
-"""
+from html import unescape
+import re
 
 from app.utils.diff_html import DiffHtmlGenerator
 
@@ -58,18 +41,43 @@ def test_default_view_split_explicit():
     _assert_view(html, "split", "unified")
 
 
-def test_js_initial_apply_view_bootstrap():
-    """初始化 JS 必须对所有 .file-block 兜底 applyView（覆盖预加载块）。"""
-    html = DiffHtmlGenerator.generate_html_report(_DIFF, "")
-    assert "querySelectorAll('.file-block').forEach(function(b){applyView(b);})" in html, (
-        "初始化必须对预加载块兜底应用默认视图"
-    )
+def test_review_layout_is_present_before_any_script_runs():
+    html = DiffHtmlGenerator.generate_html_report(_DIFF + _DIFF.replace("a.py", "b.py"))
+    head, body = html.split("</head>")
+    assert ".path-picker" in head and ".file-menu {display:none" in head
+    markup = body.split("<script", 1)[0]
+    assert markup.count('class="view-bar"') == 1
+    assert '<span class="path-file">a.py</span>' in markup
+    assert 'class="pill change-nav"' in markup
+    assert "<output>1</output>" in markup
+    for legacy in ('class="sidebar"', "sidebar-toggle", "file-hdr", "foldFile(", "autoSidebar", "review-summary"):
+        assert legacy not in html
+    assert 'id="ld-file-0"' not in html
+    assert 'id="ld-file-1"' in html
+    assert markup.count('class="diff-unified"') == 1
+    assert markup.count('class="diff-split"') == 1
 
 
-def test_js_gen_block_uses_current_view():
-    """懒加载 genBlock 首帧 display 按 window._cv 控制（防闪帧）。"""
-    html = DiffHtmlGenerator.generate_html_report(_DIFF, "")
-    assert "window._cv==='unified'?'':'none'" in html, "genBlock 首帧 display 必须按当前视图控制"
+def test_word_highlighting_is_shared_between_layouts(monkeypatch):
+    pairs = []
+
+    def highlight(old, new, lexer):
+        pairs.append((old, new))
+        return "highlight-old", "highlight-new"
+
+    monkeypatch.setattr(DiffHtmlGenerator, "_pyg_word_diff", staticmethod(highlight))
+    html = DiffHtmlGenerator.generate_html_report(_DIFF)
+    assert pairs == [("    return 1", "    return 2")]
+    assert html.count("highlight-old") == html.count("highlight-new") == 2
+
+
+def test_large_report_defers_rows_and_keeps_requested_layout():
+    patch = "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1,2000 @@\n" + "+print(123)\n" * 2000
+    html = DiffHtmlGenerator.generate_html_report(patch, default_view="split")
+    assert 'id="ld-file-0"' in html
+    markup = html.split("<script", 1)[0]
+    assert 'class="du-row"' not in markup and 'class="ds-pair add"' not in markup
+    assert 'id="btn-split" class="active"' in html
 
 
 def test_review_anchors_preserve_file_and_hunk_coordinates():
@@ -99,6 +107,13 @@ diff --git a/data.txt b/data.txt
         assert f'<span class="du-num">{line}</span>' in html
 
 
+def _unified_lines(html):
+    # 验证实际显示的首文件内容，包括词级高亮内的文本。
+    first = html.split('<div class="diff-split"', 1)[0]
+    cells = re.findall(r'<span class="du-code">(.*?)</span></div>', first)
+    return [unescape(re.sub("<[^>]+>", "", cell)) for cell in cells]
+
+
 def test_round_review_compares_first_and_last_snapshot(tmp_path):
     from app.widgets.ui_helpers import generate_multi_file_diff_html
     from tools.eol_guard import write_text_keep_eol
@@ -112,13 +127,7 @@ def test_round_review_compares_first_and_last_snapshot(tmp_path):
     html = generate_multi_file_diff_html(ops)
     assert html.count('class="file-block" id=') == 1
     assert 'data-tip="src/target.txt"' in html
-    import json
-    import re
-
-    data = re.search(r'id="ld-file-0">([^<]+)</script>', html)
-    assert data
-    lines = json.loads(data[1])
-    assert lines[1:] == ["-first", "+final"]
+    assert _unified_lines(html) == ["first", "final"]
 
 
 def test_session_review_uses_live_file_and_exact_backup(tmp_path):
@@ -136,5 +145,5 @@ def test_session_review_uses_live_file_and_exact_backup(tmp_path):
             write_text_keep_eol(target, "on_disk")
         operations.append({"backup_path": str(backup), "file_path": str(target)})
     html = generate_multi_file_diff_html(operations, working_tree=True)
-    assert '"-before_one","+on_disk"' in html
+    assert _unified_lines(html) == ["before_one", "on_disk"]
     assert '"-before_two"' in html and '"status":"deleted"' in html

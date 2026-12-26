@@ -50,7 +50,7 @@ def test_gate_marks_dirty_and_skips_popup_block():
 
 def test_gate_does_not_block_downstream_refresh():
     """d') 门控只包弹窗段：窗口内 BaseSettingsCard 循环在门控块之外（缩进 12，
-    无条件执行）——_share_card/_history_questions_card/_model_config_card/
+    无条件执行）——_share_card/_model_config_card/
     _model_selector_card 是窗口可见卡，不随弹窗可见性跳过"""
 
     src = _gate_source()

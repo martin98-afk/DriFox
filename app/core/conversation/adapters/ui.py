@@ -34,6 +34,7 @@ class UIConversationAdapter(QObject):
     retry_resolved = pyqtSignal()
     context_updated = pyqtSignal(int, int, bool)  # token_count, limit, from_api
     context_checkpoint = pyqtSignal(dict)
+    context_activity = pyqtSignal(dict)
 
     def __init__(self, core: ConversationCore, executor: ConversationExecutor):
         super().__init__()
@@ -42,12 +43,13 @@ class UIConversationAdapter(QObject):
         # 组合 BaseConversationAdapter（用于 get_callbacks）
         self._adapter = BaseConversationAdapter(core, executor)
 
-    def build_messages(self, session, llm_config, current_agent=None):
+    def build_messages(self, session, llm_config, current_agent=None, *, tool_guidance=""):
         """委托 ContextBudgetAllocator 构建消息"""
         return self._core.context_builder.build_messages(
             session=session,
             llm_config=llm_config,
             current_agent=current_agent,
+            tool_guidance=tool_guidance,
         )
 
     def on_content_received(self, piece: str):
@@ -126,4 +128,5 @@ class UIConversationAdapter(QObject):
             "stream_started": self.on_stream_started,
             "context_updated": self.on_context_updated,
             "context_checkpoint": self.on_context_checkpoint,
+            "context_activity": self.context_activity.emit,
         }

@@ -32,7 +32,7 @@ def run(model_count: int, baseline: bool):
         from loguru import logger
         from PyQt5.QtCore import QCoreApplication, QEvent
         from PyQt5.QtWidgets import QApplication, QWidget
-        from qfluentwidgets.common.style_sheet import styleSheetManager
+        from app.ui import styleSheetManager
 
         app = QApplication([])
         logger.remove()

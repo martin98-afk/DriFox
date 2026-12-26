@@ -1,0 +1,10 @@
+{
+  "name": "welcome-tab-example",
+  "description": "欢迎页异步统计示例",
+  "version": "0.1.0",
+  "components": {
+    "ui": true
+  },
+  "api_version": 2,
+  "capabilities": []
+}

@@ -31,10 +31,11 @@ class InputCardModule(UIModule):
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
-        from qfluentwidgets import setFont
+        from app.ui import setFont
 
         from app.utils.design_tokens import scale_font_size
         from app.widgets.bottom_input_area import SendableTextEdit
+        from app.widgets.composer_surface import ComposerSurface
         from app.widgets.cards import ContainerType
         from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
         from app.widgets.cards.floating.undo_delete_store import UndoDeleteStore
@@ -42,7 +43,7 @@ class InputCardModule(UIModule):
 
         # ===== 底部输入区域（输入卡 + 工具栏紧贴拼接）=====
         # 视觉目标：输入框 + toolbar 等宽，无间距，无外 padding，紧贴 chat 区。
-        #          上半圆角（输入卡） + 下半圆角（toolbar），中间一条边框线作分隔。
+        #          输入卡和工具栏共同绘制一圈圆角边框，中间不留接缝。
         # 抖动修复：spacing 永久固定 0，不再随 collapsed 切换；toolbar y 位置
         #          只取决于 _input_card 高度的单调变化，无"先下后上"中间帧。
         host._bottom_input_container = QWidget(host)
@@ -60,7 +61,7 @@ class InputCardModule(UIModule):
         bottom_layout.setSpacing(0)
 
         # ===== 输入卡片（上方圆角 + 渐变 + 边框，border-bottom: none）=====
-        host._input_card = QWidget(host._bottom_input_container)
+        host._input_card = ComposerSurface(host._bottom_input_container)
         host._input_card.setObjectName("_input_card")
         host._input_card.setAcceptDrops(True)
         host._input_card.installEventFilter(host)

@@ -119,7 +119,10 @@ def _make_stub(streaming: bool):
     inst._refresh_project_branch_style = MagicMock()
     inst._update_branch = MagicMock()
     inst._sync_working_directory = MagicMock()
-    inst._history_popup_card = MagicMock()
+    inst._is_temp_scope = False
+    inst._history_service = MagicMock(return_value=None)
+    inst._collapse_project_selector_panel = MagicMock()
+    inst._history_page_follow_window_project = MagicMock()
     inst._create_new_session = MagicMock()
     inst._broadcast_team_project = MagicMock()
     inst._card_manager = MagicMock()

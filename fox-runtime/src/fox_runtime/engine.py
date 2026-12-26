@@ -121,7 +121,7 @@ class AgentEngine:
         request_messages = list(messages or [])
         if user is not None:
             request_messages.append(Message(role="user", content=user))
-        if not request_messages:
+        if not request_messages and not bool((metadata or {}).get("continue_existing")):
             raise ValueError("run() requires user or messages")
         run_metadata = dict(metadata or {})
         run_metadata.update({"session_id": session.session_id, "run_id": run_id, "agent_id": self.agent_id})
@@ -224,13 +224,19 @@ class AgentEngine:
             if after_context.blocked:
                 return RunResult(run_id, RunStatus.BLOCKED, error=after_context.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
             projected = list(after_context.patch.get("messages", projected))
-            await self._emit(on_event, EventType.CONTEXT_PROJECTED, session, run_id, {"stage": "send", "message_count": len(projected)})
             tool_schemas = [tool.schema() for tool in self.tools.list()]
             self._add_tool_schema_audit(ledger, tool_schemas, metadata)
             audit = ledger.to_dict()
             audit["steps"] = [step.to_dict() for step in step_ledgers]
             audits.append(audit)
             metadata["context_audit"] = audit
+            await self._emit(
+                on_event,
+                EventType.CONTEXT_PROJECTED,
+                session,
+                run_id,
+                {"stage": "send", "message_count": len(projected), "audit": audit},
+            )
             request = ModelRequest(messages=list(projected), tools=tool_schemas, metadata=metadata)
             model_dispatch = await self._dispatch_hook(
                 HookEventName.BEFORE_MODEL,
@@ -277,7 +283,7 @@ class AgentEngine:
                 EventType.CONTEXT_PROJECTED,
                 session,
                 run_id,
-                {"stage": "ingest", "message_count": len(ingested)},
+                {"stage": "ingest", "message_count": len(ingested), "audit": audit},
             )
             session.messages.extend(ingested)
             await resolve(self.store.append(session.session_id, ingested, metadata=metadata))
@@ -395,7 +401,13 @@ class AgentEngine:
         tool = self.tools.get(call.name)
         if tool is None:
             return ToolResult(call.id, call.name, f"unknown tool: {call.name}", is_error=True)
-        await self._emit(on_event, EventType.TOOL_STARTED, session, run_id, {"tool": call.name, "call_id": call.id})
+        await self._emit(
+            on_event,
+            EventType.TOOL_STARTED,
+            session,
+            run_id,
+            {"tool": call.name, "call_id": call.id, "arguments": dict(call.arguments), "step": step},
+        )
         try:
             execute = tool.execute
             if execute is None:
@@ -404,7 +416,19 @@ class AgentEngine:
             result = ToolResult(call.id, call.name, value)
         except Exception as exc:
             result = ToolResult(call.id, call.name, str(exc), is_error=True)
-        await self._emit(on_event, EventType.TOOL_COMPLETED, session, run_id, {"tool": call.name, "call_id": call.id, "is_error": result.is_error})
+        await self._emit(
+            on_event,
+            EventType.TOOL_COMPLETED,
+            session,
+            run_id,
+            {
+                "tool": call.name,
+                "call_id": call.id,
+                "is_error": result.is_error,
+                "content": result.content,
+                "arguments": dict(call.arguments),
+            },
+        )
         await self._dispatch_hook(
             HookEventName.AFTER_TOOL,
             session,

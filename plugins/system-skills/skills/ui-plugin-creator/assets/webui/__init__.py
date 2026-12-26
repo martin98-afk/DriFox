@@ -19,8 +19,7 @@
     function load(keyword) { drifox.rpc('list', {keyword}).then(...); }
 
 **这份代码属于你的插件**，可以任意修改：颜色、间距、组件、交互全在你手里。
-它不 import 主程序内部模块，只用 `app.plugins.sdk` 的稳定契约面，所以主程序
-重构不会波及你的插件。
+它不 import 主程序内部模块，通过 `app.plugins.sdk` 访问控件和令牌。WebView 属临时接口，发布前需在目标版本验证。
 """
 
 from . import kit_css as kit_css

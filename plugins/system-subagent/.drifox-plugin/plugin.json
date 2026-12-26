@@ -28,11 +28,13 @@
         "model.config",
         "model.config_for",
         "plugin.config.read",
+        "service.system-subagent:profile_choices",
         "plugin.config.write",
         "provider.list",
         "model.enumerate",
         "session.read",
         "session.send",
+        "session.thread",
         "storage.db",
         "subagent.run",
         "ui.notify",
@@ -96,6 +98,9 @@
                 "description": "摘要、提取、格式整理"
             }
         ]
+    },
+    "reload_paths": {
+        "manager.py": ["ui"]
     },
     "module_prefixes": [
         "system_subagent_manager"

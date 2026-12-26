@@ -18,87 +18,45 @@
   "api_version": 2,
   "capabilities": [
     "tool.read",
-    "plugin.config.read"
+    "plugin.config.read",
+    "provider.list",
+    "model.enumerate",
+    "model.config_for"
   ],
   "components": {
     "context_tiers": true,
     "budget_resolvers": true
   },
   "config_schema": {
-    "title": "上下文管理阈值",
+    "title": "上下文管理",
     "fields": [
       {
-        "key": "repeat_min_chars",
-        "label": "重复结果折叠起点（字符）",
-        "type": "number",
-        "default": "256",
-        "min": 1,
-        "max": 1000000,
-        "description": "加入重复工具结果折叠后，保留第一份全文，后续相同结果引用首次调用。"
-      },
-      {
-        "key": "excerpt_min_chars",
-        "label": "日志与搜索结果提取起点（字符）",
-        "type": "number",
-        "default": "3000",
-        "min": 100,
-        "max": 1000000,
-        "description": "加入日志与搜索提取后，达到此长度时保存原文并选取重点。"
-      },
-      {
-        "key": "excerpt_lines",
-        "label": "重点摘录行数",
-        "type": "number",
-        "default": "16",
-        "min": 3,
-        "max": 100,
-        "description": "优先保留报错、警告和匹配位置，再补相邻行。"
-      },
-      {
-        "key": "context_pipeline_layout",
-        "label": "上下文流水线布局",
-        "type": "text",
+        "key": "codex_summary_model",
+        "compact": true,
+        "label": "压缩模型",
+        "type": "model",
         "default": "",
-        "description": "由上下文工作台保存的预算策略、处理层顺序和停用项。请勿手动编辑。"
+        "description": "待压缩的历史会发送给所选服务商，聊天模型不变。"
       },
       {
-        "key": "single_result_threshold",
-        "label": "落盘阈值（字符）",
-        "type": "number",
-        "default": "50000",
-        "min": 1000,
-        "max": 10000000,
-        "description": "单个工具结果超过此长度写入磁盘，上下文内替换为预览块"
+        "key": "codex_summary_backup_model",
+        "compact": true,
+        "label": "备用压缩模型",
+        "type": "model",
+        "default": "",
+        "placeholder": "不使用备用模型",
+        "description": "压缩失败时，交给备用模型重新生成。仍失败则使用本地摘录。"
       },
       {
-        "key": "command_error_threshold",
-        "label": "命令失败日志落盘阈值（字符）",
-        "type": "number",
-        "default": "4000",
-        "min": 3000,
-        "max": 1000000,
-        "description": "长失败日志保留退出码、诊断片段和可读取的完整日志路径"
-      },
-      {
-        "key": "message_total_threshold",
-        "label": "消息级落盘阈值（字符）",
-        "type": "number",
-        "default": "200000",
-        "min": 1000,
-        "max": 100000000,
-        "description": "单条消息内工具结果合计超过此长度时，按大小排序落盘最大的几个"
-      },
-      {
-        "key": "json_shape_max_chars",
-        "label": "JSON 内长字符串落盘阈值（字符）",
-        "type": "number",
-        "default": "8000",
-        "min": 1000,
-        "max": 100000,
-        "description": "JSON 内字符串值超过此长度时保留前缀并将其余部分落盘；容器总长度和大量短字段不触发本层"
+        "key": "codex_model_summary",
+        "label": "使用模型生成摘要",
+        "type": "bool",
+        "default": true,
+        "description": "关闭后仅使用本地摘录，不调用压缩模型或备用模型。"
       },
       {
         "key": "codex_effective_percent",
+        "collapsed_group": "压缩时机与窗口",
         "label": "有效窗口（%）",
         "type": "number",
         "default": "95",
@@ -109,6 +67,7 @@
       },
       {
         "key": "codex_compact_unit",
+        "collapsed_group": "压缩时机与窗口",
         "label": "压缩线单位",
         "type": "select",
         "default": "auto",
@@ -118,6 +77,7 @@
       },
       {
         "key": "codex_auto_compact_limit",
+        "collapsed_group": "压缩时机与窗口",
         "label": "自动压缩线",
         "type": "number",
         "default": "60",
@@ -127,7 +87,18 @@
         "pipeline": {"group": "上下文窗口", "role": "line", "style": "compact", "scale": "auto", "of": "window", "unit_field": "codex_compact_unit"}
       },
       {
+        "key": "codex_tool_history_tokens",
+        "collapsed_group": "压缩时机与窗口",
+        "label": "长任务工具历史压缩线（Token）",
+        "type": "number",
+        "default": "0",
+        "min": 0,
+        "max": 10000000,
+        "description": "默认 0，仅按窗口压缩。填正数后，单次任务累积的工具调用和结果达到该值时可提前摘要，保留当前输入和近期完整调用组。开启后可能增加摘要请求。"
+      },
+      {
         "key": "codex_compact_reserve_percent",
+        "collapsed_group": "压缩时机与窗口",
         "label": "压缩后为续轮留空（%）",
         "type": "number",
         "default": "25",
@@ -136,16 +107,38 @@
         "description": "给摘要和后续追问预留空间。"
       },
       {
-        "key": "codex_tool_tokens",
-        "label": "单条工具结果（估算 Token）",
+        "key": "codex_summary_tokens",
+        "collapsed_group": "摘要与原文保留",
+        "label": "摘要上限（Token）",
         "type": "number",
-        "default": "10000",
+        "default": "2048",
+        "min": 64,
+        "max": 64000,
+        "description": "控制保留的摘要总长度，含原文证据。窗口不足时自动缩小。"
+      },
+      {
+        "key": "codex_summary_reasoning_tokens",
+        "collapsed_group": "摘要与原文保留",
+        "label": "摘要思考预留（Token/段）",
+        "type": "number",
+        "default": "4096",
+        "min": 0,
+        "max": 64000,
+        "description": "摘要模型启用思考时，每段额外允许的生成量，受模型输出上限和剩余窗口限制。可能增加用量，不改变保留的摘要长度。填 0 关闭。"
+      },
+      {
+        "key": "codex_summary_parts",
+        "collapsed_group": "摘要与原文保留",
+        "label": "每个压缩模型最多摘要分段数",
+        "type": "number",
+        "default": "3",
         "min": 1,
-        "max": 1000000,
-        "description": "单条结果上限按模型窗口动态收缩，配置值作为上限；截断时把完整原文落盘并在标记中写回路径。"
+        "max": 8,
+        "description": "历史过长时按顺序分段摘要。启用备用模型后，失败时会按备用模型的窗口重新分段。"
       },
       {
         "key": "codex_recent_tokens",
+        "collapsed_group": "摘要与原文保留",
         "label": "保留近期完整回合（Token）",
         "type": "number",
         "default": "24000",
@@ -154,16 +147,8 @@
         "description": "从近到远保留完整回合。"
       },
       {
-        "key": "codex_summary_parts",
-        "label": "单次压缩最多摘要请求数",
-        "type": "number",
-        "default": "3",
-        "min": 1,
-        "max": 8,
-        "description": "历史过长时按顺序分段摘要。"
-      },
-      {
         "key": "codex_user_tokens",
+        "collapsed_group": "摘要与原文保留",
         "label": "保留历史用户原文（Token）",
         "type": "number",
         "default": "20000",
@@ -172,20 +157,102 @@
         "description": "从近到远保留用户输入。"
       },
       {
-        "key": "codex_summary_tokens",
-        "label": "摘要上限（Token）",
+        "key": "codex_tool_tokens",
+        "collapsed_group": "工具结果处理",
+        "label": "单条工具结果（估算 Token）",
         "type": "number",
-        "default": "2048",
-        "min": 64,
-        "max": 64000,
-        "description": "按剩余窗口自动缩小摘要长度。"
+        "default": "10000",
+        "min": 1,
+        "max": 1000000,
+        "description": "单条结果上限按模型窗口动态收缩，配置值作为上限；截断时把完整原文落盘并在标记中写回路径。"
       },
       {
-        "key": "codex_model_summary",
-        "label": "使用当前模型生成摘要",
-        "type": "bool",
-        "default": true,
-        "description": "关闭后使用本地摘录，不额外调用模型。"
+        "key": "codex_diagnostic_percent",
+        "collapsed_group": "工具结果处理",
+        "label": "长工具结果中间诊断行预算（%）",
+        "type": "number",
+        "default": "25",
+        "min": 0,
+        "max": 50,
+        "description": "从原有单条限额中分配给中间的错误行，保留行号与回读路径。0 关闭。"
+      },
+      {
+        "key": "single_result_threshold",
+        "collapsed_group": "工具结果处理",
+        "label": "落盘阈值（字符）",
+        "type": "number",
+        "default": "50000",
+        "min": 1000,
+        "max": 10000000,
+        "description": "单个工具结果超过此长度写入磁盘，上下文内替换为预览块"
+      },
+      {
+        "key": "command_error_threshold",
+        "collapsed_group": "工具结果处理",
+        "label": "命令失败日志落盘阈值（字符）",
+        "type": "number",
+        "default": "4000",
+        "min": 3000,
+        "max": 1000000,
+        "description": "长失败日志保留退出码、诊断片段和可读取的完整日志路径"
+      },
+      {
+        "key": "message_total_threshold",
+        "collapsed_group": "工具结果处理",
+        "label": "消息级落盘阈值（字符）",
+        "type": "number",
+        "default": "200000",
+        "min": 1000,
+        "max": 100000000,
+        "description": "单条消息内工具结果合计超过此长度时，按大小排序落盘最大的几个"
+      },
+      {
+        "key": "json_shape_max_chars",
+        "collapsed_group": "工具结果处理",
+        "label": "JSON 内长字符串落盘阈值（字符）",
+        "type": "number",
+        "default": "8000",
+        "min": 1000,
+        "max": 100000,
+        "description": "JSON 内字符串值超过此长度时保留前缀并将其余部分落盘；容器总长度和大量短字段不触发本层"
+      },
+      {
+        "key": "repeat_min_chars",
+        "collapsed_group": "工具结果处理",
+        "label": "重复结果折叠起点（字符）",
+        "type": "number",
+        "default": "256",
+        "min": 1,
+        "max": 1000000,
+        "description": "加入重复工具结果折叠后，保留第一份全文，后续相同结果引用首次调用。"
+      },
+      {
+        "key": "excerpt_min_chars",
+        "collapsed_group": "工具结果处理",
+        "label": "日志与搜索结果提取起点（字符）",
+        "type": "number",
+        "default": "3000",
+        "min": 100,
+        "max": 1000000,
+        "description": "加入日志与搜索提取后，达到此长度时保存原文并选取重点。"
+      },
+      {
+        "key": "excerpt_lines",
+        "collapsed_group": "工具结果处理",
+        "label": "重点摘录行数",
+        "type": "number",
+        "default": "16",
+        "min": 3,
+        "max": 100,
+        "description": "优先保留报错、警告和匹配位置，再补相邻行。"
+      },
+      {
+        "key": "context_pipeline_layout",
+        "hidden": true,
+        "label": "上下文流水线布局",
+        "type": "text",
+        "default": "",
+        "description": "由上下文工作台保存的预算策略、处理层顺序和停用项。请勿手动编辑。"
       }
     ]
   }

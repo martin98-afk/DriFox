@@ -16,6 +16,13 @@ GROUP_CSS = """
 }
 #tool-section #tool-content[data-fold-motion] { max-height:none !important; opacity:1; }
 .dfx-group-body[data-group-hidden] { display:none !important; }
+/* 流式文本换成段落前后，标题与正文都保留普通段落的 8px 间距。
+   只靠首段的外边距折叠，首次排版可能只留下标题的 2px 下边距。 */
+#content-placeholder > .dfx-group-body[data-group-hidden] + [data-block-kind="text"] { margin-top:8px; }
+/* 在分组标题插入前就保留同一个可折叠外边距。流式重排时，不能等相邻选择器下一拍才生效。 */
+#content-placeholder > .dfx-group-button[data-prose-after][aria-expanded="false"] { margin-bottom:8px; }
+/* 前文还处于流式尾态时没有下边距。标题先保留正式段落的间距，避免图表完成后整体下移。 */
+#content-placeholder > .dfx-group-button[data-prose-before] { margin-top:8px; }
 body.dfx-grouped #tool-section { display:none !important; }
 """
 
@@ -81,8 +88,47 @@ document.addEventListener('mousedown', function() { document.body.classList.remo
 const foldFrames = new Map();
 let foldFrame = 0;
 let groupReportFrame = 0;
+// 画布尺寸和实际合成的 DOM 可能相差一拍。仅开合期间用角点携带正文高度，
+// 让 Qt 能区分「新画布上的旧排版」和已完成的帧，分段长卡仍由绘制带处理。
+let foldStamp = null;
+let stampTimeout = 0;
+let pendingFoldHeight = 0;
+function paintFoldStamp(height) {
+    foldStamp.style.backgroundColor = 'rgb(213,' + (192 + (height >> 6)) + ',' + (192 + (height & 63)) + ')';
+}
+// Servo 扩大画布时可先合成旧视口裁剪过的正文，再局部补齐下沿。
+// 等页面观察到新视口才发出有效标记；此前高度 0 代表此帧尚未画全。
+window.addEventListener('resize', function() {
+    if (pendingFoldHeight && window.innerHeight >= pendingFoldHeight) {
+        paintFoldStamp(pendingFoldHeight);
+        pendingFoldHeight = 0;
+    }
+});
+function clearFoldStamp() {
+    clearTimeout(stampTimeout);
+    pendingFoldHeight = 0;
+    foldStamp?.remove();
+    foldStamp = null;
+}
+function stampFoldHeight(height, tailBand) {
+    // 原生长卡在新末带的左上角确认排版。完整高度由 Qt 校验，像素只携带低 12 位。
+    const top = tailBand ? Math.max(0, height - tailBand) : 0;
+    if (window._dfxBandMarker || (!top && height > 4095)) return clearFoldStamp();
+    if (!foldStamp) {
+        foldStamp = document.createElement('div');
+        foldStamp.setAttribute('aria-hidden', 'true');
+        foldStamp.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;z-index:2147483647';
+        document.documentElement.appendChild(foldStamp);
+    }
+    foldStamp.style.top = top + 'px';
+    pendingFoldHeight = !top && window.innerHeight < height ? height : 0;
+    paintFoldStamp(pendingFoldHeight ? 0 : (height & 4095));
+    clearTimeout(stampTimeout);
+    stampTimeout = setTimeout(clearFoldStamp, 180);
+}
 // 复用时旧动画的完成回调不能再修改新卡片或上报开合高度。
 window._dfxCancelGroupMotion = function() {
+    clearFoldStamp();
     if (foldFrame) cancelAnimationFrame(foldFrame);
     if (groupReportFrame) cancelAnimationFrame(groupReportFrame);
     foldFrames.clear();
@@ -109,6 +155,13 @@ function cancelFold(node) {
 }
 function stepFolds(now) {
     foldFrame = 0;
+    const fullCard = document.documentElement.classList.contains('dfx-full-card');
+    // Servo 的动画回调可能快于宿主合成。整卡最多每 16ms 改一次样式，
+    // 跳帧时保留上次的 DOM 和 Qt 高度，由时间进度决定下一帧的位置。
+    if (fullCard && now - lastFoldReportAt < 16) {
+        foldFrame = requestAnimationFrame(stepFolds);
+        return;
+    }
     let finished = false;
     for (const [node, motion] of foldFrames) {
         const t = Math.min(1, Math.max(0, (now - motion.start) / 120));
@@ -121,18 +174,17 @@ function stepFolds(now) {
             node.style.setProperty('--dfx-fold-height', height + 'px');
         }
     }
-    // 只在向 Qt 提交的节拍读取几何，避免每次写动画样式后强制整页排版。
-    if (finished && !foldFrames.size) {
-        reportGroupHeightAfterLayout();
-    } else if (now - lastFoldReportAt >= 50) {
+    // 整卡的滚动由 Qt 负责。正文逐帧移动时，外层若每 50ms 才跟一次，
+    // 折叠框下方的内容就会先移走再弹回。独立查看页仍按原频率复测。
+    if (fullCard || now - lastFoldReportAt >= 50) {
         lastFoldReportAt = now;
-        const height = document.documentElement.classList.contains('dfx-full-card')
-            ? document.body.offsetHeight : document.body.scrollHeight;
+        const height = fullCard ? document.body.offsetHeight : document.body.scrollHeight;
         if (height !== lastFoldHeight) {
             lastFoldHeight = height;
             reportHeight(true);
         }
     }
+    if (finished && !foldFrames.size) reportGroupHeightAfterLayout();
     if (foldFrames.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 let lastFoldHeight = -1;
@@ -142,6 +194,7 @@ function startFold(node, from, to, opened, finish) {
     if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||
         matchMedia('(prefers-reduced-motion: reduce)').matches) {
         finish();
+        if (document.documentElement.classList.contains('dfx-full-card')) reportHeight(true);
         reportGroupHeightAfterLayout();
         return;
     }
@@ -169,7 +222,7 @@ function _setGroupVisibility(node, hidden, animate) {
         node.toggleAttribute('data-group-hidden', hidden);
     });
 }
-window._applyMessageGroups = function(groups, streaming, layoutKey) {
+window._applyMessageGroups = function(groups, streaming, layoutKey, interrupted) {
     // 完成态布局（含历史回放）已定型，让外层采用本批实测高度。
     if (streaming === false && groups.length) _groupHeightSync = true;
     var root = document.getElementById('content-placeholder');
@@ -220,7 +273,9 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
             }
         }
         panel.toggleAttribute('data-live', !!streaming);
+        var toolCount = 0;
         for (var i=g[0]; i<g[1]; i++) {
+            if (nodes[i] && nodes[i].dataset.blockKind === 'tool') toolCount++;
             assigned.add(i);
             if (nodes[i] && nodes[i].parentNode !== items) items.insertBefore(nodes[i], items.children[i-g[0]] || null);
         }
@@ -240,28 +295,42 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
         }
         var opened = manual.has(key) ? manual.get(key) : g[2];
         var label = g[3], failed = g[4] || '';
-        // 失败文案自带前导标点（describe_group 返回 "，1 次失败"）。整串塞进
-        // .dfx-group-fail 会把逗号一起染红，读起来像"逗号也是失败信息"。
-        // 标点归摘要、数字与「失败」留红字。
-        var lead = '';
-        if (failed && '，,、· '.indexOf(failed.charAt(0)) >= 0) {
-            lead = failed.charAt(0);
-            failed = failed.slice(1);
-            label += lead;
-        }
-        if (b.textContent !== label + failed) {
+        // 摘要由排版插件提供；紧凑时间线可用计数标题，分类详情仍可悬停查看。
+        var detail = label + failed;
+        var overview = toolCount ? '执行过程 · ' + toolCount + ' 次操作' : '';
+        if (b._description !== detail || b._overview !== overview) {
+            b._description = detail;
+            b._overview = overview;
+            b.title = detail;
+            b.textContent = '';
+            if (overview) {
+                var count = document.createElement('span');
+                count.className = 'dfx-group-overview';
+                count.style.display = 'none';
+                count.textContent = overview;
+                b.appendChild(count);
+            }
             var summary = document.createElement('span'); summary.className = 'dfx-group-label';
-            summary.textContent = label; b.textContent = ''; b.appendChild(summary);
+            summary.textContent = label;
+            b.appendChild(summary);
             if (failed) {
                 var badge = document.createElement('span'); badge.className = 'dfx-group-fail';
-                badge.textContent = failed; b.appendChild(badge);
+                badge.textContent = failed.replace(/^[，,、· ]+/, '');
+                b.appendChild(badge);
             }
         }
         var last = b.getAttribute('aria-expanded');
         if (last !== String(opened)) b.setAttribute('aria-expanded', String(opened));
         // 流式正文接在已完成的工具组之后，先落实收起高度，避免首行随工具组上移。
-        const proseFollows = streaming && !opened && nodes[g[1]]?.dataset.blockKind === 'text';
-        _setGroupVisibility(panel, !opened, !proseFollows && last !== null && last !== String(opened));
+        const preceding = nodes[g[0] - 1];
+        const endsInProse = preceding?.dataset.blockKind === 'text' &&
+            preceding.lastElementChild?.matches('p, .v2-live-text:not(.think-compact), .v2-live-part');
+        b.toggleAttribute('data-prose-before', !!endsInProse);
+        const hasProse = nodes[g[1]]?.dataset.blockKind === 'text';
+        b.toggleAttribute('data-prose-after', hasProse);
+        const proseFollows = streaming && !opened && hasProse;
+        // 中断只改变本次自动归组，之后用户点击仍沿用正常开合动效。
+        _setGroupVisibility(panel, !opened, !interrupted && !proseFollows && last !== null && last !== String(opened));
     });
     // 从尾向前仅校正变动项。已稳定的正文/图表保持挂载。
     // 流式提示挂在正文末尾；将它作为锚点，避免把含 iframe 的正文移到提示后面。

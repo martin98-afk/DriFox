@@ -80,7 +80,12 @@ class TestSourceGuards:
         method = _find_method(tree, "OpenAIChatToolWindow", "_notify_history_data_changed")
         assert method is not None
         method_src = ast.unparse(method)
-        # ast.unparse 默认输出单引号字符串
+        assert "self._refresh_history_page_if_active()" in method_src
+        refresh = _find_method(tree, "OpenAIChatToolWindow", "_refresh_history_page_if_active")
+        assert refresh is not None
+        method_src = ast.unparse(refresh)
+        assert "self._history_card" not in method_src
+        # 历史页刷新已委托给该方法，缺少页面时必须允许继续刷新欢迎卡。
         assert "getattr(self, '_history_card'" in method_src or 'getattr(self, "_history_card"' in method_src, (
             "_notify_history_data_changed 必须用 getattr(self, '_history_card', ...) 防御契约属性缺失"
         )

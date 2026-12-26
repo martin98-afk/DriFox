@@ -7,7 +7,7 @@ from typing import Any
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
-from qfluentwidgets import isDarkTheme
+from app.plugins.sdk import isDarkTheme
 
 _SAMPLE_NOTES = (
     ("Product planning", "Today · 10:30", "Roadmap, release scope, and owners"),

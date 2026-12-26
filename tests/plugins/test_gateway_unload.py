@@ -8,7 +8,6 @@
 4. builtin_reloaders._purge_gateway_plugin_modules 清理 sys.modules 模块引用
 """
 
-import asyncio
 import sys
 import time
 
@@ -145,8 +144,9 @@ def test_rebuild_plugin_platforms_uses_new_factory(fake_manager, clean_registry)
 
     # 热更新后 registry 持有新 adapter_factory
     calls = []
-    def new_factory(cfg):
-        calls.append(cfg)
+
+    def new_factory():
+        calls.append("gw1")
         return _FakeAdapter("gw1_NEW")
 
     clean_registry.register(_make_def("gw1", "plugin:gwplug", new_factory), source="plugin:gwplug")
@@ -159,14 +159,14 @@ def test_rebuild_plugin_platforms_uses_new_factory(fake_manager, clean_registry)
     assert rebuilt is not old_adapter
     assert isinstance(rebuilt, _FakeAdapter)
     assert rebuilt.pid == "gw1_NEW"
-    assert calls == [None]  # config_builder 为 None → factory 收到 None
+    assert calls == ["gw1"]  # GatewayPlatformDef 的工厂无参，适配器自行读取配置
 
 
 def test_rebuild_plugin_platforms_skips_when_not_running(fake_manager, clean_registry):
     old_adapter = _FakeAdapter("gw1")
     fake_manager._adapters["gw1"] = old_adapter
 
-    def new_factory(cfg):
+    def new_factory():
         return _FakeAdapter("gw1_NEW")
 
     clean_registry.register(_make_def("gw1", "plugin:gwplug", new_factory), source="plugin:gwplug")

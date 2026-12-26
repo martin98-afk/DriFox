@@ -32,7 +32,7 @@ def _wheel(widget, delta=-120):
 
 
 def test_spinbox_ignores_wheel(qapp):
-    from qfluentwidgets import SpinBox
+    from app.ui import SpinBox
 
     wheel_guard.install_guard(qapp)
     spin = SpinBox()
@@ -58,7 +58,7 @@ def test_spinbox_ignores_wheel(qapp):
 
 
 def test_wheel_forwards_to_scroll_area(qapp):
-    from qfluentwidgets import SpinBox
+    from app.ui import SpinBox
 
     wheel_guard.install_guard(qapp)
     area = QScrollArea()

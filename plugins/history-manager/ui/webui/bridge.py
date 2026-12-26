@@ -63,10 +63,40 @@ class WebUIBridge(QObject):
     # ── Python → JS ───────────────────────────────────────
 
     def emit(self, event: str, payload: Any = None) -> None:
-        """推一条事件；同轮次内同名事件只保留最后一份"""
+        """推一条事件；同轮次内同名事件只保留最后一份。
+
+        state（增量补丁）例外：按子字典（rows/members/unreadRows/…）合并，
+        同轮多条 patch 不会互相覆盖丢更新。
+        """
+        # 同一拍的切换只取最后一次选中，但先到的不同会话标题、时间也要保留。
+        if event == "data":
+            self._queue.pop("delta", None)
+        elif event == "delta":
+            previous = self._queue.get("delta", {})
+            if previous.get("edits"):
+                merged = dict(previous["edits"])
+                for sid, fields in payload.get("edits", {}).items():
+                    merged[sid] = {**merged.get(sid, {}), **fields}
+                payload = {**payload, "edits": merged}
+                if "base" in previous:
+                    payload["base"] = previous["base"]
+        if event == "state" and isinstance(payload, dict):
+            prev = self._queue.get("state")
+            if isinstance(prev, dict):
+                merged: dict[str, Any] = {**prev}
+                for key, value in payload.items():
+                    if isinstance(value, dict) and isinstance(prev.get(key), dict):
+                        merged[key] = {**prev[key], **value}
+                    else:
+                        merged[key] = value
+                payload = merged
         self._queue[event] = payload
         if self._ready:
             self._flush.start()
+
+    def discard(self, event: str) -> None:
+        """丢弃尚未下发的排队事件（调用方已用更新数据直接同步过 JS）"""
+        self._queue.pop(event, None)
 
     def reset(self) -> None:
         """view 重建后调用：握手状态作废，排队事件等新页面 ready 再发"""

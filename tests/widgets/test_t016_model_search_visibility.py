@@ -44,7 +44,7 @@ def test_reveal_uses_final_height_once(popup, qtbot, count):
         pytest.skip("需要本地 Servo 宿主")
     card = popup.content
     card.set_providers_data([("A", [f"model-{i}" for i in range(count)], True)], "A", "model-0")
-    picker.QApplication.sendEvent(popup._anchor, picker.QEvent(picker.QEvent.Enter))
+    popup.prepare_view()
     qtbot.waitUntil(lambda: card._ready, timeout=15000)
     assert not popup.isVisible() and card._sent == -1
     adjustments = []

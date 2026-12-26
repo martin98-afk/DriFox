@@ -65,6 +65,7 @@ def _make_viewer(monkeypatch, blocks: Any, streaming: bool = True, ctx: Optional
     _ensure_qapp()
     v = CodeWebViewer.__new__(CodeWebViewer)
     v._is_js_ready = True
+    v._is_history = False
     v._streaming = streaming
     v._light_skeleton = False
     v._dock_sync_requested = True  # 跳过坞态分支

@@ -395,3 +395,38 @@ cc.flush()
     payload = json.loads(cache_file.read_text(encoding="utf-8"))  # 损坏即抛 = 测试失败
     assert isinstance(payload.get("entries"), dict)
     assert len(payload["entries"]) >= 1
+
+
+def test_batch_releases_after_write_and_after_disk_hit(isolated_cache):
+    args = "VALUE = 42", str(isolated_cache / "tool.py")
+    assert not cc.get_code(*args)[1]
+    for _ in range(2):
+        cc._finish_batch()
+        assert not cc._state["loaded"] and not cc._state["entries"]
+        code, hit = cc.get_code(*args)
+        assert hit and _exec_value(code)["VALUE"] == 42
+
+
+def test_batch_retains_dirty_entries_on_failure_or_reload(isolated_cache, monkeypatch):
+    first = "VALUE = 42", str(isolated_cache / "tool.py")
+    second = "VALUE = 43", first[1]
+    cc.get_code(*first)
+    with monkeypatch.context() as patch:
+        patch.setattr(cc, "_write_entries", lambda entries: False)
+        cc._finish_batch()
+    assert cc._state["dirty"] and cc.get_code(*first)[1]
+
+    write = cc._write_entries
+
+    def reload_during_write(entries):
+        assert not cc._lock.locked()
+        cc.get_code(*second)
+        return write(entries)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cc, "_write_entries", reload_during_write)
+        cc._finish_batch()
+    assert cc._state["dirty"] and cc.get_code(*second)[1]
+    cc._finish_batch()
+    assert not cc._state["entries"]
+    assert cc.get_code(*first)[1] and cc.get_code(*second)[1]

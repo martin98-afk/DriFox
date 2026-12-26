@@ -116,8 +116,12 @@ class IsolatedChatContext:
             if self._tool_executor:
                 self._tool_executor._session_id = None
                 self._tool_executor._call_id = None
-                if self._tool_executor._builtin_tools:
-                    self._tool_executor.clear_todo_list()
+                # 隔离上下文销毁：清空本上下文的窗口级工具状态（含插件按会话写入的待办）
+                try:
+                    with self._tool_executor._window_state_lock:
+                        self._tool_executor._window_state.clear()
+                except Exception:  # noqa: BLE001 - 测试桩可能不带锁/容器
+                    pass
             logger.debug(f"[GatewayLocal] 上下文已清理: {self.context_id}")
 
 

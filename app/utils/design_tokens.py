@@ -8,12 +8,11 @@
 
 import ctypes
 import sys
-from typing import TYPE_CHECKING, Optional
+from functools import lru_cache
+from typing import Optional
 
-from PyQt5.QtCore import QEasingCurve, QSize
-
-if TYPE_CHECKING:
-    from PyQt5.QtGui import QColor
+from PyQt5.QtCore import QEasingCurve, QPropertyAnimation, QSize, pyqtSlot
+from PyQt5.QtGui import QColor
 
 
 # ─── 字体/字号缓存 ──────────────────────────────────────────
@@ -41,20 +40,16 @@ def invalidate_font_cache() -> None:
     _cached_font_size_base = 14
     # markdown 渲染结果缓存：工具块的 <pre> 内联了全局字体（render_helpers）
     # 与字号，缓存 key 不含这两项 → 不清则切字体后工具输出仍是旧字体。
-    try:
-        from app.widgets.card_render_core import _render_markdown_to_html_cached_impl
-
-        _render_markdown_to_html_cached_impl.cache_clear()
-    except Exception:
-        pass
-    try:
-        from app.widgets.markdown_block_viewer import _HTML_PREFIX_CACHE, _TEXT_BLOCK_CACHE
-
-        _HTML_PREFIX_CACHE.clear()
-        _TEXT_BLOCK_CACHE.clear()
-    except Exception:
-        # 渲染器尚未导入（早期启动）或环境无 Qt：静默跳过，不影响字体缓存语义
-        pass
+    # 尚未加载的渲染器没有缓存。不要为了清空缓存而初始化另一套渲染器。
+    core = sys.modules.get("app.widgets.card_render_core")
+    render = getattr(core, "_render_markdown_to_html_cached_impl", None)
+    if render is not None:
+        render.cache_clear()
+    viewer = sys.modules.get("app.widgets.markdown_block_viewer")
+    for name in ("_HTML_PREFIX_CACHE", "_TEXT_BLOCK_CACHE"):
+        cache = getattr(viewer, name, None)
+        if cache is not None:
+            cache.clear()
 
 
 def system_font_family() -> str:
@@ -202,10 +197,6 @@ def set_style_sheet_if_changed(widget, css: str) -> None:
 def apply_font_size_to_widget(widget, base_size: int = 14):
     """递归设置 widget 及其所有子控件的字体像素大小
 
-    用于解决 qfluentwidgets 组件字体不随配置变化的问题。
-    qfluentwidgets 的 QSS 使用硬编码字体大小（如 font: 14px），
-    setFont() 无法覆盖，必须通过 stylesheet 强制覆盖。
-
     Args:
         widget: 要设置字体的 widget
         base_size: 基础字体大小（会经过 scale_font_size 缩放）
@@ -218,16 +209,10 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
 
     # ── 单次遍历，同时完成：setFont + 按类型分类 ──
     # 替代之前 4 次独立 findChildren（QWidget / SettingCard / ExpandSettingCard / SwitchButton）
-    from qfluentwidgets.components.settings.setting_card import SettingCard
-    from qfluentwidgets.components.settings.expand_setting_card import ExpandSettingCard
-    from qfluentwidgets.components.widgets.switch_button import SwitchButton
-    from qfluentwidgets.components.widgets.info_badge import InfoBadge
+    from app.ui import InfoBadge, SettingCard, SwitchButton
 
     setting_cards = []
     switches = []
-    expand_cards = []
-    # findChildren 不含 widget 自身；若 widget 自身就是 ExpandSettingCard（如直接对一张 OptionsSettingCard 调），
-    # 仍需进 expand_cards 处理链，所以候选集合里把 widget 自身也带上
     _seen: set = set()
     candidates = [widget]
     candidates.extend(widget.findChildren(QWidget))
@@ -236,7 +221,7 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
         if id(child) in _seen:
             continue
         _seen.add(id(child))
-        # 角标不跟随正文字号：InfoBadge 是图标级微排版，qfluentwidgets 构造时固定
+        # 角标不跟随正文字号：InfoBadge 是图标级微排版，构造时固定
         # setFont(11)，其 qss 只有 padding/color（无 font-size），一旦被下面统一
         # setFont 覆盖，胶囊会按正文字号撑大（UI.FontSize=5 时 11px→19px，宽度
         # 44px 挂到 28px 按钮上盖住相邻图标）。这里钉回 11px，幂等。
@@ -263,65 +248,14 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
             setting_cards.append(child)
         if isinstance(child, SwitchButton):
             switches.append(child)
-        if isinstance(child, ExpandSettingCard):
-            expand_cards.append(child)
 
-    # ── SettingCard / ExpandSettingCard ──
-    # ExpandSettingCard 继承 SettingCard，已被 setting_cards 包含
+    # 展开卡片的标题栏也是 SettingCard，已在遍历中收集。
     for card in setting_cards:
         set_style_sheet_if_changed(card.titleLabel, f"QLabel {{ font-size: {scaled}px; font-family: '{font_family}'; }}")
         set_style_sheet_if_changed(
             card.contentLabel,
             f"QLabel#contentLabel {{ font-size: {content_scaled}px; font-family: '{font_family}'; }}",
         )
-
-        # ExpandSettingCard 内部的 HeaderSettingCard 需额外覆盖
-        if isinstance(card, ExpandSettingCard):
-            if hasattr(card, "card") and hasattr(card.card, "titleLabel"):
-                set_style_sheet_if_changed(
-                    card.card.titleLabel,
-                    f"QLabel#titleLabel {{ font-size: {scaled}px; font-family: '{font_family}'; }}",
-                )
-            if hasattr(card, "card") and hasattr(card.card, "contentLabel"):
-                set_style_sheet_if_changed(
-                    card.card.contentLabel,
-                    f"QLabel#contentLabel {{ font-size: {content_scaled}px; font-family: '{font_family}'; }}",
-                )
-
-    # ── ExpandSettingCard / OptionsSettingCard QSS 硬编码覆盖 ──
-    # qfluentwidgets 的 EXPAND_SETTING_CARD QSS 硬编码：
-    #   QLabel#titleLabel   { font: 14px --FontFamilies; ... }
-    #   QLabel#contentLabel { font: 11px --FontFamilies; ... }
-    # specificity (1,0,1) 压过 setFont；与同 specificity 规则 cascade 时
-    # `font:` shorthand 会胜出我们的 `font-size:` 单属性。
-    # 唯一可靠修复：在内层 widget 自身的 stylesheet 末尾追加带 `!important` 的规则，
-    # 并用 marker 防重入。
-    # 范围：
-    #   - inner HeaderSettingCard：覆盖 inner.titleLabel / inner.contentLabel（卡片头）
-    #   - ExpandSettingCard 自身：覆盖 OptionsSettingCard.choiceLabel
-    #     （choiceLabel.parent 是 OptionsSettingCard，不走 inner.card 的 cascade，
-    #      必须在自身追加规则才能命中）
-    override_marker = "/* drifox_font_override */"
-    inner_title_rule = (
-        f"QLabel#titleLabel {{ font-size: {scaled}px !important; font-family: '{font_family}' !important; }}"
-    )
-    inner_content_rule = (
-        f"QLabel#contentLabel {{ font-size: {content_scaled}px !important; font-family: '{font_family}' !important; }}"
-    )
-    for ec in expand_cards:
-        # 1) inner HeaderSettingCard 的 QSS 覆盖（影响 inner.titleLabel / inner.contentLabel）
-        inner = getattr(ec, "card", None)
-        if inner is not None:
-            old_inner = inner.styleSheet() or ""
-            if override_marker not in old_inner:
-                inner.setStyleSheet(
-                    old_inner.rstrip() + "\n" + override_marker + "\n" + inner_title_rule + "\n" + inner_content_rule
-                )
-
-        # 2) ExpandSettingCard 自身的 QSS 覆盖（命中 choiceLabel）
-        old_self = ec.styleSheet() or ""
-        if override_marker not in old_self:
-            ec.setStyleSheet(old_self.rstrip() + "\n" + override_marker + "\n" + inner_title_rule)
 
     # ── SwitchButton ──
     for switch in switches:
@@ -396,7 +330,7 @@ class Colors:
 
     # 缓存：记录上一次实际刷新的主题条目，避免 100+ 次冗余调用
     # 同一个主题文件加载期内，Colors.refresh() 只执行一次有效刷新
-    _cached_theme_items: Optional[frozenset] = None
+    _cached_theme_items: Optional[dict] = None
 
     # 默认值（fallback，用于主题未加载时）
     CARD_BG = "rgba(33, 33, 38, {alpha})"
@@ -627,10 +561,10 @@ class Colors:
             return
 
         # 幂等检查：主题 dict 未变化时跳过刷新
-        current_items = frozenset(theme.items())
-        if cls._cached_theme_items == current_items:
+        if cls._cached_theme_items == theme:
             return
-        cls._cached_theme_items = current_items
+        # 只在切换时复制快照，同时识别同一字典内的颜色更新。
+        cls._cached_theme_items = theme.copy()
 
         # YAML 的可选项未声明时使用类定义的默认值，避免沿用上一个主题的覆盖值。
         for attr, default in _THEME_TOKEN_DEFAULTS.items():
@@ -862,11 +796,16 @@ class Animations:
                 return False
         if sys.platform == "darwin":
             try:
-                # macOS「减少动态效果」辅助功能偏好。AppKit（pyobjc）缺失
-                # 或查询失败按「开启动画」处理（与旧 Windows 失败分支同口径）。
-                from AppKit import NSWorkspace
+                # Qt 已载入原生 AppKit 时，直接取 NSWorkspace。首次动效无需初始化
+                # 整个 PyObjC AppKit 模块。未加载框架的工具进程沿用原来的查询方式。
+                try:
+                    import objc
 
-                return bool(NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion())
+                    workspace = objc.lookUpClass("NSWorkspace")
+                except Exception:  # 未注册时 PyObjC 抛 nosuchclass_error
+                    from AppKit import NSWorkspace as workspace
+
+                return bool(workspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion())
             except Exception:
                 return False
         return False
@@ -941,6 +880,19 @@ class Shadows:
 #
 # 统一节奏：4 / 6 / 10 / 14 / 18 —— 相邻档位比值接近 1.5，视觉层级可辨且不跳。
 # 旧代码的圆角值散落在 3/4/5/6/8/9/10/18/999 之间，缺乏节奏感，正逐步收敛到本表。
+class ControlMetrics:
+    """Qt 与嵌入页共享的控件几何，均为逻辑像素。"""
+
+    RADIUS = 8
+    HEIGHT = 32
+    SWITCH_W = 38
+    SWITCH_H = 22
+    CSS_VARS = (
+        f"--r-control: {RADIUS}px; --control-h: {HEIGHT}px; "
+        f"--switch-w: {SWITCH_W}px; --switch-h: {SWITCH_H}px;"
+    )
+
+
 class BorderRadius:
     """圆角 Token"""
 
@@ -958,7 +910,7 @@ class BorderRadius:
 
     # CSS 变量声明串：供 QWebEngine 正文样式注入，保证 Web 侧与 Qt 侧同源。
     # 用法：在 :root 中插入 BORDER_RADIUS_CSS_VARS，正文 CSS 用 var(--r-md) 引用。
-    CSS_VARS = "--r-xs: 4px; --r-sm: 6px; --r-md: 10px; --r-lg: 14px; --r-xl: 18px; --r-pill: 999px;"
+    CSS_VARS = "--r-xs: 4px; --r-sm: 6px; --r-md: 10px; --r-lg: 14px; --r-xl: 18px; --r-pill: 999px;" + ControlMetrics.CSS_VARS
 
 
 # ============ 间距系统 ============
@@ -1482,36 +1434,44 @@ def get_unified_scrollbar_style(width: int = 6) -> str:
 
 
 
-def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
-    """为 widget 添加淡入动画（透明度 0→1），简洁克制"""
-    if not Animations.motion_enabled():
-        return  # reduced-motion：跳过淡入（控件默认 opacity 即 1）
-    from PyQt5.QtCore import QPropertyAnimation
-    from PyQt5.QtWidgets import QGraphicsOpacityEffect
+class _EntryFade(QPropertyAnimation):
+    """让 Qt 管理完成回调的生命周期，避免闭包跨卡片回收持有 widget。"""
 
-    effect = QGraphicsOpacityEffect(widget)
-    widget.setGraphicsEffect(effect)
-    anim = QPropertyAnimation(effect, b"opacity", widget)
-    anim.setDuration(duration)
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-
-    def _drop_effect():
+    @pyqtSlot()
+    def drop_effect(self) -> None:
+        widget = self.parent()
+        if widget is None or getattr(widget, "_fade_anim", None) is not self:
+            return
         # 动画结束立即摘除 effect：带 effect 的 widget 走 Qt 离屏合成路径，
         # macOS 上后台标签页期间积累的绘制欠账在重新可见时不被补画
         # （表现为气泡底色缺失、露出场景背景图，resize 才恢复）。
         # 摘除后卡片回到常规绘制路径，也消除「父级常驻 effect + 子级 effect
         # 合成不可靠」这一历史坑的前提（2026-09-16「先显示随后消失」同因）。
-        try:
-            widget.setGraphicsEffect(None)
-        except RuntimeError:
-            return
         widget._fade_anim = None
+        widget._fade_effect = None
+        if widget.graphicsEffect() is self.targetObject():
+            widget.setGraphicsEffect(None)
+        self.deleteLater()
 
-    anim.finished.connect(_drop_effect)
-    anim.start()
-    # 保持引用防止被回收
+
+def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
+    """为 widget 添加淡入动画（透明度 0→1），简洁克制"""
+    if not Animations.motion_enabled():
+        return  # reduced-motion：跳过淡入（控件默认 opacity 即 1）
+    from PyQt5.QtWidgets import QGraphicsOpacityEffect
+
+    effect = QGraphicsOpacityEffect(widget)
+    widget.setGraphicsEffect(effect)
+    anim = _EntryFade(effect, b"opacity", widget)
+    anim.setEasingCurve(Animations.EASE_ENTER)
+    anim.setDuration(duration)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+
+    widget._fade_effect = effect
     widget._fade_anim = anim
+    anim.finished.connect(anim.drop_effect)
+    anim.start()
 
 
 
@@ -1525,13 +1485,17 @@ def _rgba_to_qcolor(value: str) -> "QColor":
     QColor 构造函数不认 CSS rgba()/rgb() 写法，主题 YAML 中大量使用
     rgba(r,g,b,a)，直接丢给 QColor 会退化为黑色。此处手动解析。
     """
-    from PyQt5.QtGui import QColor
-
     s = str(value or "").strip()
+    if s.startswith("#"):
+        return QColor(s)
+    # 调用端常对返回值 setAlpha，不能把缓存对象本身交给绘制代码。
+    return QColor(_parsed_token(s))
+
+
+@lru_cache(maxsize=256)
+def _parsed_token(s: str) -> QColor:
     try:
-        if s.startswith("#"):
-            return QColor(s)
-        elif s.lower().startswith(("rgba(", "rgb(")):
+        if s.lower().startswith(("rgba(", "rgb(")):
             inner = s[s.index("(") + 1 : s.rindex(")")]
             parts = [p.strip() for p in inner.split(",")]
             if len(parts) >= 3:
@@ -1625,11 +1589,6 @@ def readable_text_on(bg_spec: str, preferred: str | None = None, min_ratio: floa
     return _ON_COLOR_DARK if _contrast_ratio(dark, bg) >= _contrast_ratio(light, bg) else _ON_COLOR_LIGHT
 
 
-# 模块级状态：供 monkey-patched qfluentwidgets ToolTip.showEvent 读取当前主题色
-_tooltip_theme: dict = {}
-_tooltip_qf_patched: bool = False
-
-
 def _apply_tooltip_style() -> None:
     """用当前主题色设置全局 tooltip 样式
 
@@ -1639,14 +1598,7 @@ def _apply_tooltip_style() -> None:
     - 边框：主题 divider_color 细线 + 6px 圆角，悬浮感克制
     - 内边距：4px 8px，文字不贴边
 
-    覆盖两种 tooltip 系统：
-    1) 原生 QToolTip（widget.setToolTip() → 无 ToolTipFilter）
-       → QToolTip.setPalette() 设色 + QToolTip.setFont() 设字体。
-         故意不设 qapp.setStyleSheet()：stylesheet 会将 Qt 拖入 "stylesheet mode"，
-         导致 palette 被 QStyleSheetStyle 忽略，亮/暗主题下颜色错乱。
-    2) qfluentwidgets 自定义 ToolTip（经 ToolTipFilter → ToolTip widget）
-       → monkey-patch ToolTip.showEvent，每次显示前用 self.setStyleSheet()
-         完全替换 FluentStyleSheet.TOOL_TIP
+    原生 QToolTip 使用 palette 和 font，避免全局样式表干扰控件主题。
 
     以下特殊 tooltip 不受此全局样式影响（各自独立绘制）：
     - ContextBreakdownTooltip（上下文占比条）
@@ -1668,23 +1620,11 @@ def _apply_tooltip_style() -> None:
         theme = current_theme()
         bg = theme.get("card_bg_solid", "rgba(30, 30, 32, 240)")
         tc = theme.get("text_primary", "#ffffff")
-        border_c = theme.get("divider_color", "rgba(128,128,128,0.15)")
         ff = _get_global_font()
         fs = scale_font_size(11)
 
         _log.debug(f"[tooltip] apply: bg={bg[:40]} tc={tc} fs={fs} ff={ff}")
 
-        # ── 1) 更新模块级主题字典（供 monkey-patch 读取） ──
-        global _tooltip_theme
-        _tooltip_theme = {
-            "bg": bg,
-            "tc": tc,
-            "border_c": border_c,
-            "ff": ff,
-            "fs": fs,
-        }
-
-        # ── 2) 原生 QToolTip —— 用主题色样式化（备选兜底）──
         # 此处用主题色配置 QToolTip palette 和 font，
         # 确保直接调用 QToolTip.showText() 的组件（如图表）显示正确主题色，
         # 也作为任何未安装自绘 tooltip 的 widget 的兜底样式。
@@ -1697,64 +1637,8 @@ def _apply_tooltip_style() -> None:
         _QToolTip.setPalette(_pal)
         _QToolTip.setFont(_QFont(ff, fs))
 
-        # ── 3) qfluentwidgets ToolTip：monkey-patch showEvent ──
-        _ensure_qfluentwidgets_tooltip_patch()
     except Exception:
         pass
-
-
-def _ensure_qfluentwidgets_tooltip_patch() -> None:
-    """对 qfluentwidgets ToolTip.showEvent 做一次性 monkey-patch。
-
-    qfluentwidgets 的 ToolTip 在 __init__ 中通过 FluentStyleSheet.TOOL_TIP.apply()
-    给自己设置了 widget 级样式表（ToolTip / ToolTip>#container / QLabel），
-    导致 qapp.setStyleSheet() 对它无效。
-
-    此处 monkey-patch showEvent，每次显示前直接替换 ToolTip 自身的整个样式表
-    （self.setStyleSheet），用 DriFox 主题色覆盖 FluentStyleSheet 的默认值。
-    样式结构保持与 FluentStyleSheet 一致（ToolTip / ToolTip>#container / QLabel），
-    仅颜色/字号/圆角替换为主题感知值。
-    """
-    global _tooltip_qf_patched
-    if _tooltip_qf_patched:
-        return
-    _tooltip_qf_patched = True
-
-    try:
-        from qfluentwidgets.components.widgets.tool_tip import ToolTip
-
-        _original_show = ToolTip.showEvent
-
-        def _patched_show_event(self, event):
-            tt = _tooltip_theme  # 模块级 dict，主题切换时由 _apply_tooltip_style 更新
-            if tt:
-                # 完全替换 ToolTip 的样式表（覆盖 FluentStyleSheet.TOOL_TIP）
-                self.setStyleSheet(f"""
-                    ToolTip {{ border-radius: {BorderRadius.SM}; }}
-                    ToolTip>#container {{
-                        background-color: {tt["bg"]};
-                        border: 1px solid {tt["border_c"]};
-                        border-radius: {BorderRadius.SM};
-                    }}
-                    ToolTip>#container[transparent=true] {{
-                        background-color: transparent;
-                    }}
-                    QLabel {{
-                        color: {tt["tc"]};
-                        background-color: transparent;
-                        font-size: {tt["fs"]}px;
-                        font-family: '{tt["ff"]}';
-                        border: none;
-                    }}
-                """)
-            _original_show(self, event)
-
-        ToolTip.showEvent = _patched_show_event
-    except Exception:
-        pass
-
-
-# 从 utils 导入字体家族 CSS 函数供复用
 
 
 # ── 滚动性能：不透明内容层底色 ──────────────────────────

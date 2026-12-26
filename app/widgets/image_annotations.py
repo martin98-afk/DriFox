@@ -2,8 +2,7 @@
 """普通图片预览层上的草稿标注工具。所有笔迹均使用原图像素坐标。
 
 工具栏是贴在预览底部的浮动胶囊：左侧工具组（画笔/矩形/箭头/文字/平移），
-中间色板与线宽，右侧撤销与「完成 / 取消」。图标全部矢量自绘，避免主题
-着色随 qconfig 翻转后在深色胶囊上失去对比。
+中间色板与线宽，右侧撤销与「完成 / 取消」。深色胶囊固定使用共用图标的白色版本。
 """
 
 import math
@@ -11,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt5.QtCore import QPointF, QRectF, QTemporaryFile, Qt, QTimer
+from PyQt5.QtCore import QObject, QPointF, QRectF, QTemporaryFile, QThreadPool, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QBrush, QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -24,7 +23,13 @@ from PyQt5.QtWidgets import (
     QShortcut,
     QSizePolicy,
     QToolButton,
+    QVBoxLayout,
 )
+
+from app.ui.config import Theme
+from app.utils.app_icon import AppIcon
+from app.utils.design_tokens import ControlMetrics
+from app.widgets.composer_buttons import HoverMotion
 
 if TYPE_CHECKING:
     from app.widgets.image_lightbox import ImageLightbox
@@ -57,112 +62,57 @@ QToolButton#imageAnnotateCancel:hover { background: rgba(255, 255, 255, 0.20); }
 """
 
 
-def _glyph_pen(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    s = min(w, h)
-    ux, uy = 0.707, -0.707
-    vx, vy = 0.707, 0.707
-    ax, ay = x + w * 0.20, y + h * 0.80
-    bx, by = ax + ux * s * 0.13 + vx * s * 0.074, ay + uy * s * 0.13 + vy * s * 0.074
-    cx, cy = ax + ux * s * 0.13 - vx * s * 0.074, ay + uy * s * 0.13 - vy * s * 0.074
-    dx, dy = bx + ux * s * 0.43, by + uy * s * 0.43
-    ex, ey = cx + ux * s * 0.43, cy + uy * s * 0.43
-    nub = QPainterPath(QPointF(ax, ay))
-    nub.lineTo(bx, by)
-    nub.lineTo(cx, cy)
-    nub.closeSubpath()
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(color)
-    painter.drawPath(nub)
-    painter.setPen(QPen(color, max(1.3, s * 0.055), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    body = QPainterPath(QPointF(bx, by))
-    body.lineTo(dx, dy)
-    body.lineTo(ex, ey)
-    body.lineTo(cx, cy)
-    body.closeSubpath()
-    painter.drawPath(body)
+def _tool_icon(icon: AppIcon, size: int = 20):
+    """胶囊始终是深色，沿用主界面图标的白色资源。"""
+    image = icon.icon(Theme.DARK)
+
+    def glyph(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
+        painter.setOpacity(color.alphaF())
+        x, y = rect.center().x() - size / 2, rect.center().y() - size / 2
+        image.paint(painter, round(x), round(y), size, size)
+
+    return glyph
 
 
-def _glyph_rect(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.5, w * 0.08), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    painter.drawRoundedRect(QRectF(x + w * 0.24, y + h * 0.27, w * 0.52, h * 0.46), w * 0.08, w * 0.08)
+def _outline(path: QPainterPath):
+    """标注专用图形沿用 Lucide 的 24 格坐标、2 格描边和圆头。"""
+
+    def glyph(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
+        painter.translate(rect.center() - QPointF(10, 10))
+        painter.scale(20 / 24, 20 / 24)
+        painter.setPen(QPen(color, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+
+    return glyph
 
 
-def _glyph_arrow(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.5, w * 0.08), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    start = QPointF(x + w * 0.30, y + h * 0.70)
-    tip = QPointF(x + w * 0.72, y + h * 0.28)
-    painter.drawLine(start, tip)
-    painter.drawLine(tip, QPointF(x + w * 0.50, y + h * 0.28))
-    painter.drawLine(tip, QPointF(x + w * 0.72, y + h * 0.50))
+def _rectangle_icon():
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(2.5, 4, 19, 16), 2.5, 2.5)
+    return _outline(path)
 
 
-def _glyph_text(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    font = QFont(painter.font())
-    font.setPixelSize(max(8, round(rect.height() * 0.62)))
-    font.setBold(True)
-    painter.setFont(font)
-    painter.setPen(color)
-    painter.drawText(rect, Qt.AlignCenter, "T")
+def _arrow_icon():
+    path = QPainterPath(QPointF(4, 20))
+    path.lineTo(20, 4)
+    path.moveTo(8, 4)
+    path.lineTo(20, 4)
+    path.lineTo(20, 16)
+    return _outline(path)
 
 
-def _glyph_pan(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    center = rect.center()
-    arm = min(rect.width(), rect.height()) * 0.31
-    painter.setPen(QPen(color, max(1.4, rect.width() * 0.07), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        end = QPointF(center.x() + dx * arm, center.y() + dy * arm)
-        painter.drawLine(center, end)
-        if dx:
-            painter.drawLine(end, QPointF(end.x() - dx * arm * 0.34, end.y() - arm * 0.24))
-            painter.drawLine(end, QPointF(end.x() - dx * arm * 0.34, end.y() + arm * 0.24))
-        else:
-            painter.drawLine(end, QPointF(end.x() - arm * 0.24, end.y() - dy * arm * 0.34))
-            painter.drawLine(end, QPointF(end.x() + arm * 0.24, end.y() - dy * arm * 0.34))
-
-
-def _glyph_undo(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    s = min(w, h)
-    path = QPainterPath(QPointF(x + w * 0.70, y + h * 0.24))
-    path.lineTo(x + w * 0.70, y + h * 0.44)
-    path.quadTo(x + w * 0.70, y + h * 0.64, x + w * 0.50, y + h * 0.64)
-    path.lineTo(x + w * 0.44, y + h * 0.64)
-    painter.setPen(QPen(color, max(1.6, s * 0.085), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    painter.drawPath(path)
-    head = QPainterPath(QPointF(x + w * 0.24, y + h * 0.64))
-    head.lineTo(x + w * 0.44, y + h * 0.53)
-    head.lineTo(x + w * 0.44, y + h * 0.75)
-    head.closeSubpath()
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(color)
-    painter.drawPath(head)
-
-
-def _glyph_copy(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.4, w * 0.07), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    back = QPainterPath(QPointF(x + w * 0.28, y + h * 0.62))
-    back.lineTo(x + w * 0.28, y + h * 0.26)
-    back.lineTo(x + w * 0.62, y + h * 0.26)
-    back.lineTo(x + w * 0.62, y + h * 0.34)
-    painter.drawPath(back)
-    painter.drawRoundedRect(QRectF(x + w * 0.38, y + h * 0.36, w * 0.34, h * 0.40), w * 0.05, w * 0.05)
-
-
-def _glyph_check(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.7, w * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    path = QPainterPath(QPointF(x + w * 0.28, y + h * 0.52))
-    path.lineTo(x + w * 0.44, y + h * 0.68)
-    path.lineTo(x + w * 0.72, y + h * 0.34)
-    painter.drawPath(path)
+def _pan_icon():
+    path = QPainterPath()
+    for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+        path.moveTo(12 + 6.5 * x - 3.5 * y, 12 + 6.5 * y + 3.5 * x)
+        path.lineTo(12 + 10 * x, 12 + 10 * y)
+        path.lineTo(12 + 6.5 * x + 3.5 * y, 12 + 6.5 * y - 3.5 * x)
+    path.moveTo(2, 12)
+    path.lineTo(22, 12)
+    path.moveTo(12, 2)
+    path.lineTo(12, 22)
+    return _outline(path)
 
 
 def _swatch_glyph(value: str):
@@ -181,14 +131,9 @@ def _swatch_glyph(value: str):
 
 def _width_glyph(width: float):
     def glyph(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-        radius = max(2.0, width * 1.4)
-        if checked:
-            painter.setPen(QPen(QColor(255, 255, 255, 232), 1.6))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawEllipse(rect.center(), radius + 3.4, radius + 3.4)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 236))
-        painter.drawEllipse(rect.center(), radius, radius)
+        center = rect.center()
+        painter.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(center - QPointF(6, 0), center + QPointF(6, 0))
 
     return glyph
 
@@ -200,39 +145,31 @@ class _GlyphButton(QToolButton):
         super().__init__(parent)
         self._glyph = glyph
         self._chip = chip
-        self._hovered = False
+        self._hover = HoverMotion(self)
         self.setFixedSize(size, size)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
         self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
 
     def set_glyph(self, glyph):
         self._glyph = glyph
         self.update()
 
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        return super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        return super().leaveEvent(event)
-
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        radius = ControlMetrics.RADIUS
         if self.isChecked() and self._chip:
-            painter.setPen(QPen(QColor(255, 255, 255, 72), 1))
-            painter.setBrush(QColor(255, 255, 255, 44))
-            painter.drawRoundedRect(rect, 8, 8)
-        elif self._hovered and self.isEnabled():
+            painter.setPen(QPen(QColor(110, 179, 255, 108), 1))
+            painter.setBrush(QColor(10, 132, 255, 58))
+            painter.drawRoundedRect(rect, radius, radius)
+        elif self._hover.progress and self.isEnabled():
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(255, 255, 255, 22))
-            painter.drawRoundedRect(rect, 8, 8)
-        color = QColor(255, 255, 255, 236 if self.isEnabled() else 88)
+            painter.setBrush(QColor(255, 255, 255, round(26 * self._hover.progress)))
+            painter.drawRoundedRect(rect, radius, radius)
+        color = QColor(255, 255, 255, 244 if self.isEnabled() else 88)
         self._glyph(painter, rect, color, self.isChecked())
 
 
@@ -241,6 +178,56 @@ class Mark:
     path: QPainterPath
     pen: QPen
     brush: QBrush
+
+
+def _draw_marks(painter, marks):
+    painter.setRenderHint(QPainter.Antialiasing)
+    for mark in marks:
+        painter.setPen(mark.pen)
+        painter.setBrush(mark.brush)
+        painter.drawPath(mark.path)
+
+
+def _compose_image(image, marks, keep_pixel_ratio=False):
+    # 不透明原图保留 RGB，避免在 PNG 编码时逐像素还原无用的透明通道。
+    fmt = QImage.Format_ARGB32_Premultiplied if image.hasAlphaChannel() else QImage.Format_RGB32
+    result = image.convertToFormat(fmt)
+    # 画笔始终使用原始像素坐标，画完再恢复剪贴板显示比例。
+    ratio = result.devicePixelRatio()
+    result.setDevicePixelRatio(1)
+    painter = QPainter(result)
+    try:
+        _draw_marks(painter, marks)
+    finally:
+        painter.end()
+    if keep_pixel_ratio:
+        result.setDevicePixelRatio(ratio)
+    return result
+
+
+class _SaveAnnotations(QObject):
+    finished = pyqtSignal(object, str)
+
+    def __init__(self, directory, image, marks):
+        super().__init__()
+        self.directory = directory
+        self.image = image
+        self.marks = [Mark(QPainterPath(m.path), QPen(m.pen), QBrush(m.brush)) for m in marks]
+
+    def run(self):
+        try:
+            image = _compose_image(self.image, self.marks)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            file = QTemporaryFile(str(self.directory / "标注_XXXXXX.png"))
+            if not file.open() or not image.save(file, "PNG") or not file.flush():
+                raise OSError(file.errorString())
+            file.close()
+            # 接收者仍显示时才保留文件。关闭、取消或窗口销毁均由临时文件自动清理。
+            file.moveToThread(self.thread())
+        except Exception as exc:
+            self.finished.emit(None, str(exc))
+            return
+        self.finished.emit(file, "")
 
 
 class ImageAnnotations(QFrame):
@@ -252,6 +239,7 @@ class ImageAnnotations(QFrame):
         self.output_dir = output_dir
         self.on_inject = on_inject
         self.output_path = ""
+        self._save_job = None
         self.tool = ""
         self.marks: list[Mark] = []
         self.stroke: Mark | None = None
@@ -273,27 +261,27 @@ class ImageAnnotations(QFrame):
 
     # ---- 工具栏构建 -------------------------------------------------
     def _build_toolbar(self):
-        row = QHBoxLayout(self)
-        row.setContentsMargins(12, 9, 12, 9)
-        row.setSpacing(8)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(12, 9, 12, 9)
+        self._layout.setSpacing(6)
+        self._lines = []
 
         self.toggle = QToolButton(self)
         self.toggle.setObjectName("imageAnnotateToggle")
         self.toggle.setText("标注")
         self.toggle.setCheckable(True)
         self.toggle.setCursor(Qt.PointingHandCursor)
-        self.toggle.setFixedHeight(32)
+        self.toggle.setFixedHeight(ControlMetrics.HEIGHT)
         self.toggle.setToolTip("进入圈画模式（也可直接复制或注入输入框）")
-        row.addWidget(self.toggle)
 
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         for mode, glyph, tip in (
-            ("pen", _glyph_pen, "画笔：拖动自由绘制"),
-            ("rect", _glyph_rect, "矩形：拖出选框"),
-            ("arrow", _glyph_arrow, "箭头：从起点拖向目标"),
-            ("text", _glyph_text, "文字：点击图片输入注释"),
-            ("pan", _glyph_pan, "平移：拖动查看图片"),
+            ("pen", _tool_icon(AppIcon.EDIT, 18), "画笔：拖动自由绘制"),
+            ("rect", _rectangle_icon(), "矩形：拖出选框"),
+            ("arrow", _arrow_icon(), "箭头：从起点拖向目标"),
+            ("text", _tool_icon(AppIcon.FONT), "文字：点击图片输入注释"),
+            ("pan", _pan_icon(), "平移：拖动查看图片"),
         ):
             button = _GlyphButton(self, glyph, size=34, tooltip=tip)
             button.setCheckable(True)
@@ -302,9 +290,8 @@ class ImageAnnotations(QFrame):
             )
             self.group.addButton(button)
             self.tool_buttons[mode] = button
-            row.addWidget(button)
 
-        self._sep_tools = self._add_separator(row)
+        self._sep_tools = self._add_separator()
 
         self.color_group = QButtonGroup(self)
         self.color_group.setExclusive(True)
@@ -314,65 +301,58 @@ class ImageAnnotations(QFrame):
             button.clicked.connect(lambda _=False, value=value: self.select_color(value))
             self.color_group.addButton(button)
             self.color_buttons.append(button)
-            row.addWidget(button)
 
-        self._sep_colors = self._add_separator(row)
+        self._sep_colors = self._add_separator()
 
         self.width_group = QButtonGroup(self)
         self.width_group.setExclusive(True)
         for width in PEN_WIDTHS:
             button = _GlyphButton(
-                self, _width_glyph(width), size=30, tooltip=f"线宽 {width:g}", chip=False
+                self, _width_glyph(width), size=30, tooltip=f"线宽 {width:g}"
             )
             button.setCheckable(True)
             button.clicked.connect(lambda _=False, width=width: self.select_width(width))
             self.width_group.addButton(button)
             self.width_buttons.append(button)
-            row.addWidget(button)
 
-        self._sep_widths = self._add_separator(row)
+        self._sep_widths = self._add_separator()
 
-        self.undo_button = _GlyphButton(self, _glyph_undo, size=34, tooltip="撤销（Cmd/Ctrl+Z）")
+        self.undo_button = _GlyphButton(self, _tool_icon(AppIcon.RETURN), size=34, tooltip="撤销（Cmd/Ctrl+Z）")
         self.undo_button.setShortcut(QKeySequence.Undo)
         self.undo_button.clicked.connect(self.undo)
-        row.addWidget(self.undo_button)
 
         self.copy_button = _GlyphButton(
-            self, _glyph_copy, size=34, tooltip="复制图片到剪贴板（含标注；未标注则复制原图）"
+            self, _tool_icon(AppIcon.COPY, 18), size=34, tooltip="复制图片到剪贴板（含标注；未标注则复制原图）"
         )
         self.copy_button.clicked.connect(self.copy_to_clipboard)
-        row.addWidget(self.copy_button)
 
         self.apply_button = QToolButton(self)
         self.apply_button.setObjectName("imageAnnotateApply")
         self.apply_button.setText("注入输入框" if self.on_inject is not None else "应用到输入框")
         self.apply_button.setCursor(Qt.PointingHandCursor)
         self.apply_button.setFocusPolicy(Qt.NoFocus)
-        self.apply_button.setFixedHeight(32)
+        self.apply_button.setFixedHeight(ControlMetrics.HEIGHT)
         self.apply_button.setMinimumWidth(76)
         if self.on_inject is not None:
             self.apply_button.setToolTip("把图片作为附件注入当前会话输入框")
         self.apply_button.clicked.connect(self.apply)
-        row.addWidget(self.apply_button)
 
         self.cancel_button = QToolButton(self)
         self.cancel_button.setObjectName("imageAnnotateCancel")
         self.cancel_button.setText("取消")
         self.cancel_button.setCursor(Qt.PointingHandCursor)
         self.cancel_button.setFocusPolicy(Qt.NoFocus)
-        self.cancel_button.setFixedHeight(32)
+        self.cancel_button.setFixedHeight(ControlMetrics.HEIGHT)
         self.cancel_button.setToolTip("退出圈画模式，已画的笔迹保留")
         self.cancel_button.clicked.connect(lambda: self.toggle.setChecked(False))
-        row.addWidget(self.cancel_button)
 
         self._select_defaults()
 
-    def _add_separator(self, row: QHBoxLayout) -> QFrame:
+    def _add_separator(self) -> QFrame:
         line = QFrame(self)
         line.setFixedSize(1, 20)
         line.setAttribute(Qt.WA_StyledBackground, True)
         line.setStyleSheet("background: rgba(255, 255, 255, 0.18); border: none;")
-        row.addWidget(line)
         return line
 
     def _select_defaults(self):
@@ -435,8 +415,6 @@ class ImageAnnotations(QFrame):
             button.setVisible(editing)
         for button in (*self.color_buttons, *self.width_buttons):
             button.setVisible(editing)
-        for separator in (self._sep_tools, self._sep_colors, self._sep_widths):
-            separator.setVisible(editing)
         self.undo_button.setVisible(editing)
         self.cancel_button.setVisible(editing)
         self.toggle.setVisible(not editing)
@@ -458,6 +436,8 @@ class ImageAnnotations(QFrame):
             self.tool = ""
             self.view.unsetCursor()
         self._refresh()
+        if self.view.annotations is self and self.view.fitted:
+            self.view.fit()
 
     def select_tool(self, tool: str):
         self.finish_text()
@@ -466,23 +446,67 @@ class ImageAnnotations(QFrame):
         for mode, button in self.tool_buttons.items():
             button.setChecked(mode == current)
         self.view.unsetCursor()
-        self.view.update()
+        self.view.update(0, 0, self.view.width(), 60)
 
     def select_color(self, value: str):
         self.color = QColor(value)
         for button, item in zip(self.color_buttons, PALETTE):
             button.setChecked(item == value)
-        self.view.update()
 
     def select_width(self, width: float):
         self.pen_width = width
         for button, item in zip(self.width_buttons, PEN_WIDTHS):
             button.setChecked(item == width)
 
+    def _wrap_tools(self):
+        # 整组换行，避免窄窗口裁掉完成和取消。仅跨越换行点时移动现有控件。
+        groups = (
+            (None, tuple(self.tool_buttons.values())),
+            (self._sep_tools, self.color_buttons),
+            (self._sep_colors, self.width_buttons),
+            (self._sep_widths, (self.undo_button, self.apply_button, self.cancel_button)),
+        )
+        spacing = self._layout.spacing()
+        lines = [[]]
+        if self.toggle.isChecked():
+            frame = self.contentsMargins()
+            padding = self._layout.contentsMargins()
+            available = self.view.width() - 24 - frame.left() - frame.right() - padding.left() - padding.right()
+            used = 0
+            for separator, buttons in groups:
+                widths = (b.sizeHint().expandedTo(b.minimumSize()).boundedTo(b.maximumSize()).width() for b in buttons)
+                width = sum(widths) + spacing * (len(buttons) - 1)
+                gap = separator.width() + spacing * 2 if separator is not None else 0
+                if used and used + gap + width > available:
+                    lines.append([])
+                    used = 0
+                if used:
+                    lines[-1].append(separator)
+                    used += gap
+                lines[-1].extend(buttons)
+                used += width
+        else:
+            lines = [[self.toggle, self.copy_button, self.apply_button]]
+        if lines == self._lines:
+            return
+        self._lines = lines
+        for separator in (self._sep_tools, self._sep_colors, self._sep_widths):
+            separator.setVisible(any(separator in line for line in lines))
+        while self._layout.count():
+            row = self._layout.takeAt(0).layout()
+            while row.count():
+                row.takeAt(0)
+        for buttons in lines:
+            row = QHBoxLayout()
+            row.setSpacing(spacing)
+            row.setAlignment(Qt.AlignCenter)
+            self._layout.addLayout(row)
+            for button in buttons:
+                row.addWidget(button)
+
     def place_toolbar(self):
-        layout = self.layout()
-        if layout is not None:
-            layout.activate()
+        self._wrap_tools()
+        self._layout.activate()
         self.adjustSize()
         x = max(12, (self.view.width() - self.width()) // 2)
         y = max(12, self.view.height() - self.height() - 28)
@@ -501,6 +525,21 @@ class ImageAnnotations(QFrame):
         self.undo_button.setEnabled(bool(self.marks))
         self.place_toolbar()
         self.view.update()
+
+    def reset_for_image(self):
+        """切换预览图片时清空当前图片的草稿笔迹并退出圈画模式。"""
+        if not self.entry.isHidden():
+            self.entry.clear()
+            self.entry.hide()
+        self.marks.clear()
+        self.stroke = None
+        self.start = QPointF()
+        self.output_path = ""
+        if self.toggle.isChecked():
+            self.toggle.setChecked(False)
+        else:
+            self.tool = ""
+            self._refresh()
 
     # ---- 绘制 -------------------------------------------------------
     def _image_point(self, pos: QPointF):
@@ -564,15 +603,20 @@ class ImageAnnotations(QFrame):
     def move_to(self, pos: QPointF):
         mark = self.stroke
         if mark is None:
-            self.view.setCursor(Qt.CursorShape.IBeamCursor if self.tool == "text" else Qt.CursorShape.CrossCursor)
+            cursor = Qt.CursorShape.IBeamCursor if self.tool == "text" else Qt.CursorShape.CrossCursor
+            if self.view.cursor().shape() != cursor:
+                self.view.setCursor(cursor)
             return
         end = self._image_point(pos)
         if self.tool == "pen":
+            dirty = QRectF(mark.path.currentPosition(), end).normalized()
             mark.path.lineTo(end)
-        elif self.tool == "rect":
+        else:
+            dirty = mark.path.controlPointRect()
+        if self.tool == "rect":
             mark.path = QPainterPath()
             mark.path.addRect(QRectF(self.start, end).normalized())
-        else:
+        elif self.tool == "arrow":
             mark.path = QPainterPath(self.start)
             mark.path.lineTo(end)
             delta = end - self.start
@@ -581,7 +625,14 @@ class ImageAnnotations(QFrame):
             for side in (-0.55, 0.55):
                 mark.path.moveTo(end)
                 mark.path.lineTo(end - QPointF(math.cos(angle + side), math.sin(angle + side)) * length)
-        self.view.update()
+        # 画笔只追加一段。可回缩的矩形和箭头须同时擦掉旧边线与箭头尖。
+        if self.tool != "pen":
+            dirty = dirty.united(mark.path.controlPointRect())
+        scale = self.view.scale
+        area = QRectF(self.view.origin + dirty.topLeft() * scale, dirty.size() * scale)
+        pad = mark.pen.widthF() * scale / 2 + 3
+        area.adjust(-pad, -pad, pad, pad)
+        self.view.update(area.intersected(QRectF(self.view.rect())).toAlignedRect())
 
     def release_at(self, pos: QPointF):
         if self.stroke is not None:
@@ -589,7 +640,7 @@ class ImageAnnotations(QFrame):
             if not self.stroke.path.isEmpty():
                 self.marks.append(self.stroke)
             self.stroke = None
-            self._refresh()
+            self.undo_button.setEnabled(bool(self.marks))
 
     def undo(self):
         if self.marks:
@@ -597,41 +648,13 @@ class ImageAnnotations(QFrame):
             self._refresh()
 
     def draw(self, painter: QPainter):
-        painter.setRenderHint(QPainter.Antialiasing)
-        for mark in self.marks:
-            painter.setPen(mark.pen)
-            painter.setBrush(mark.brush)
-            painter.drawPath(mark.path)
+        _draw_marks(painter, self.marks)
         if self.stroke:
-            painter.setPen(self.stroke.pen)
-            painter.setBrush(self.stroke.brush)
-            painter.drawPath(self.stroke.path)
+            _draw_marks(painter, (self.stroke,))
 
     def _compose(self, keep_pixel_ratio: bool = False) -> QImage:
-        """原图 + 笔迹合成。保存 PNG 时把 DPR 归 1，复制到剪贴板时保留，
-        否则高分屏粘贴出来的图会缩成一半。"""
-        result = self.view.image.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
-        if not keep_pixel_ratio:
-            result.setDevicePixelRatio(1)
-        painter = QPainter(result)
-        try:
-            self.draw(painter)
-        finally:
-            painter.end()
-        return result
-
-    def _write_png(self, image: QImage) -> str | None:
-        try:
-            self.output_dir.mkdir(parents=True, exist_ok=True)
-            file = QTemporaryFile(str(self.output_dir / "标注_XXXXXX.png"))
-            if not file.open() or not image.save(file, "PNG") or not file.flush():
-                raise OSError(file.errorString())
-            file.close()
-            file.setAutoRemove(False)
-            return file.fileName()
-        except OSError as exc:
-            QMessageBox.warning(self.view, "无法保存标注图片", str(exc))
-            return None
+        marks = [*self.marks, self.stroke] if self.stroke else self.marks
+        return _compose_image(self.view.image.toImage(), marks, keep_pixel_ratio)
 
     def copy_to_clipboard(self):
         self.finish_text()
@@ -639,21 +662,47 @@ class ImageAnnotations(QFrame):
         if clipboard is None:
             return
         clipboard.setPixmap(QPixmap.fromImage(self._compose(keep_pixel_ratio=True)))
-        self.copy_button.set_glyph(_glyph_check)
+        self.copy_button.set_glyph(_tool_icon(AppIcon.ACCEPT))
         QTimer.singleShot(1200, self._reset_copy_glyph)
 
     def _reset_copy_glyph(self):
         try:
-            self.copy_button.set_glyph(_glyph_copy)
+            self.copy_button.set_glyph(_tool_icon(AppIcon.COPY, 18))
         except RuntimeError:
             pass  # 预览已关闭，控件随之销毁
 
+    @property
+    def saving(self):
+        return self._save_job is not None
+
     def apply(self):
-        self.finish_text()
-        path = self._write_png(self._compose())
-        if not path:
+        if self.saving or not self.isEnabled():
             return
-        self.output_path = path
+        self.finish_text()
+        job = self._save_job = _SaveAnnotations(self.output_dir, self.view.image.toImage(), self.marks)
+        self.setEnabled(False)
+        self.view.update(0, 0, self.view.width(), 60)
+        job.finished.connect(self._saved, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(job.run)
+
+    def hideEvent(self, event):
+        if self.saving:
+            self._save_job = None
+            self.setEnabled(True)
+        super().hideEvent(event)
+
+    @pyqtSlot(object, str)
+    def _saved(self, file, error):
+        if self._save_job is None or self.sender() is not self._save_job:
+            return
+        self._save_job = None
+        self.setEnabled(True)
+        self.view.update(0, 0, self.view.width(), 60)
+        if file is None:
+            QMessageBox.warning(self.view, "无法保存标注图片", error)
+            return
+        file.setAutoRemove(False)
+        self.output_path = file.fileName()
         if self.on_inject is not None:
-            self.on_inject(path)
+            self.on_inject(self.output_path)
         self.view.accept()

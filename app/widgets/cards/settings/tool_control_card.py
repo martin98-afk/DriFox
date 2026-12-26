@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ComboBox, SwitchButton
+from app.ui import ComboBox, SwitchButton
 
 from app.tools.registry import DANGER_DANGEROUS, ToolRegistry
 from app.tools.tool_classifier import get_all_tools, get_default_toggles
@@ -306,8 +306,7 @@ class ToolControlCardContent(QWidget):
 
         # ★ 幽灵窗口防护：清空旧行前先关闭所有行内 ComboBox 下拉菜单，
         # 并隐藏正在显示的原生 tooltip。
-        # 1) ComboBox 菜单：qfluentwidgets ComboBoxMenu 是半透明顶层窗口，
-        #    fade-in 动画中父 combo 被 deleteLater 销毁会残留孤儿窗口。
+        # 1) 销毁行之前隐藏下拉列表。
         # 2) 原生 QToolTip（行内 label/switch 均 setToolTip）：悬停中的
         #    tooltip 是 Windows 无边框原生窗口，rebuild 销毁其宿主控件时
         #    tooltip 被强制中断，Windows 为其创建的 SysShadow 系统阴影
@@ -630,18 +629,12 @@ class ToolControlCardContent(QWidget):
         return policy_combo
 
     def _close_all_combo_menus(self):
-        """关闭所有行内 ComboBox 下拉菜单（幽灵窗口防护）
-
-        qfluentwidgets ComboBox 的 ComboBoxMenu 是半透明顶层窗口（Qt.Popup），
-        父 combo 隐藏/销毁时若菜单处于动画中会残留「空白小窗口一闪即逝」。
-        在 rebuild 清空旧行前 / hide_content 卡片隐藏时调用：先关菜单再动
-        widget，避免菜单变孤儿顶层窗口。
-        """
+        """重建或隐藏卡片前关闭仍在显示的下拉列表。"""
         for combo in self._policy_combos.values():
             try:
-                combo._closeComboMenu()
-            except Exception:
-                pass
+                combo.hidePopup()
+            except RuntimeError:
+                continue  # 旧行已经销毁
 
     def _on_tool_toggled(self, tool_name: str, enabled: bool):
         """用户编辑单个开关
@@ -964,7 +957,7 @@ class ToolControlCardFrame(SystemCardFrame):
         name = self._template_combo.itemData(idx)
         if not name:
             return
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         try:
             from loguru import logger

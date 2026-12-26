@@ -17,6 +17,7 @@ import subprocess
 import sys
 
 from loguru import logger
+from PyQt5 import sip
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
 from PyQt5.QtGui import QPaintEvent
 from PyQt5.QtWidgets import (
@@ -28,7 +29,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ComboBox
+from app.plugins.sdk import ComboBox
 
 from app.plugins.sdk import Colors, font_size_css, readable_text_on
 from app.plugins.sdk import GitWorktreeDetector
@@ -124,18 +125,24 @@ def write_worktree_description(wt_path: str, text: str) -> bool:
 
 
 def list_local_branches(repo_root: str) -> list:
-    """列出本地分支（当前分支排最前）"""
+    """列出本地分支（当前分支排最前）。
+
+    只枚举 refs/heads，去掉固定的两级前缀，避免同名标签令简称变成
+    heads/xxx，或把 detached HEAD 的描述当成分支。%(HEAD) 同时标出当前分支。
+    """
     try:
-        r = _git(["branch", "--format=%(refname:short)"], repo_root, timeout=8)
+        r = _git(["for-each-ref", "--format=%(HEAD) %(refname:lstrip=2)", "refs/heads/"], repo_root, timeout=8)
         if r.returncode != 0:
             return []
-        branches = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        branches = []
         current = ""
-        try:
-            cur = _git(["branch", "--show-current"], repo_root, timeout=5)
-            current = (cur.stdout or "").strip()
-        except Exception:
-            pass
+        for raw in (r.stdout or "").splitlines():
+            name = raw[1:].strip()  # 首字符是 HEAD 标记（'*' 或空格），其后是分支名
+            if not name:
+                continue
+            if raw[:1] == "*":
+                current = name
+            branches.append(name)
         if current and current in branches:
             branches.remove(current)
             branches.insert(0, current)
@@ -159,7 +166,7 @@ def _show_infobar(widget, text: str, success: bool = True, tip: str = "", durati
     失败时把 git 原始错误塞进 tooltip，正文只留一行摘要。
     """
     try:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.plugins.sdk import InfoBar, InfoBarPosition
 
         parent = None
         try:
@@ -254,9 +261,20 @@ class _WorktreeTaskWorker(QRunnable):
         try:
             result = self._fn(*self._args, **self._kwargs)
         except Exception as e:  # noqa: BLE001 - 后台任务兜底，失败信息回主线程
-            self.signals.failed.emit(str(e))
+            self._deliver(str(e), failed=True)
             return
-        self.signals.finished.emit(result)
+        self._deliver(result)
+
+    def _deliver(self, payload, *, failed=False):
+        # 退出和重载时 Qt 可能先销毁信号对象。跨线程检查与 emit 之间仍有销毁窗口。
+        if sip.isdeleted(self.signals):
+            return
+        try:
+            signal = self.signals.failed if failed else self.signals.finished
+            signal.emit(payload)
+        except RuntimeError:
+            if not sip.isdeleted(self.signals):
+                logger.exception("[Worktree] 无法交付后台任务结果")
 
 
 # worktree 面板专用线程池（单线程串行：保证 git 写操作不并发交叉）
@@ -350,10 +368,12 @@ def _create_worktree_job(repo_root: str, branch: str, worktree_dir: str, base: s
 
 def _switch_branch_job(repo_root: str, branch: str) -> tuple:
     """后台线程：主仓库切分支（git switch）"""
-    r = _git(["switch", branch], repo_root, timeout=30)
-    if r.returncode != 0:
-        # switch 不被老 git 支持时回退 checkout
-        r = _git(["checkout", branch], repo_root, timeout=30)
+    if not branch or branch.startswith("-"):
+        raise ValueError("无效的本地分支名")
+    r = _git(["switch", "--no-guess", "--", branch], repo_root, timeout=30)
+    if r.returncode != 0 and "git --help" in (r.stderr or ""):
+        # 仅旧 Git 不识别 switch 时回退。末尾 -- 避免分支已删除时覆盖同名文件。
+        r = _git(["checkout", branch, "--"], repo_root, timeout=30)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout or "git switch 失败").strip())
     return repo_root, branch
@@ -931,20 +951,33 @@ class WorktreeSectionWidget(QWidget):
             if os.path.isdir(target):
                 self._on_switch(target)
 
+    def apply_worktree_meta(self, descriptions: dict, creators: dict) -> None:
+        """补填工作树说明/创建者标记（首屏行已渲染后再后台读，一次重建）"""
+        if not self._repo_info:
+            return
+        changed = False
+        for wt in self._repo_info.worktrees:
+            if wt.is_main:
+                continue
+            name = os.path.basename(wt.path)
+            desc = descriptions.get(name, "")
+            creator = creators.get(name, "")
+            if getattr(wt, "description", "") != desc or getattr(wt, "creator", "") != creator:
+                wt.description = desc
+                wt.creator = creator
+                changed = True
+        if changed:
+            self._populate_rows()
+
     def _on_repo_info_load_failed(self, msg: str):
         self._fetch_worker = None
         logger.warning(f"[Worktree] 仓库信息拉取失败: {msg}")
         self._clear_rows()
 
     def _restore_workdir(self, original_path: str):
-        """工作目录回退到主仓库根（被删路径恰是当前 workdir 时）"""
-        try:
-            workdir = _caps("project.workdir")
-            if self._project and workdir and workdir["set_only"](self._project, original_path):
-                self._current_workdir = original_path
-                self.workingDirRestored.emit(original_path)
-        except Exception:
-            pass
+        """由页面按所选工作区回退，避免覆盖项目主目录。"""
+        self._current_workdir = original_path
+        self.workingDirRestored.emit(original_path)
 
     def _clear_rows(self):
         """清空所有子控件（先 hide 再 deleteLater，避免一帧叠影）"""

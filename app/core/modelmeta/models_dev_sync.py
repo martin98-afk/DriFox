@@ -14,12 +14,14 @@ models.dev 模型元数据同步模块。
 
 import codecs
 import json
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import msgspec
 from loguru import logger
 
 # ============================================================
@@ -77,16 +79,36 @@ def _get_cache_path() -> Path:
     return _default_cache_path()
 
 
+def _share_cached_capabilities(cache: dict) -> None:
+    """恢复在线解析时的共享关系。跨服务商同名模型的合并结果必须保持独立。"""
+    flat = cache.get("model_capabilities")
+    providers = cache.get("model_capabilities_partitioned")
+    if not isinstance(flat, dict) or not isinstance(providers, dict):
+        return
+    unique = {}
+    for partition in providers.values():
+        if isinstance(partition, dict):
+            for name, caps in partition.items():
+                unique[name] = caps if name not in unique else None
+    for name, caps in unique.items():
+        if isinstance(caps, dict) and flat.get(name) == caps:
+            flat[name] = caps
+
+
 def _load_cache(cache_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """读取本地缓存。不存在或解析失败返回 None。"""
     path = cache_path or _get_cache_path()
     if not path.exists():
         return None
     try:
-        with path.open("r", encoding="utf-8") as f:
-            cache = json.load(f)
+        raw = path.read_bytes()
+        try:
+            cache = msgspec.json.decode(raw)
+        except msgspec.DecodeError:
+            cache = json.loads(raw.decode("utf-8"))
         if not isinstance(cache, dict):
             return None
+        _share_cached_capabilities(cache)
         return cache
     except Exception as e:
         logger.warning(f"[models.dev] 读取缓存失败: {e}")
@@ -98,8 +120,13 @@ def _save_cache(data: Dict[str, Any], cache_path: Optional[Path] = None) -> None
     path = cache_path or _get_cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        # 批量编码，避免缩进输出时逐字段占用解释器。保留旧目录允许的非有限数与代理码点。
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+        # 启动同步和前台读取可重叠。关闭文件后再原子替换，失败时仍可使用旧目录。
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as pending:
+            pending.write(payload)
+            pending.close()
+            Path(pending.name).replace(path)
     except Exception as e:
         logger.warning(f"[models.dev] 保存缓存失败: {e}")
 
@@ -141,10 +168,8 @@ def _is_content_version_stale(cache: Optional[Dict[str, Any]]) -> bool:
 _Catalog = Tuple[Dict[str, List[str]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Dict[str, Any]]]]
 
 
-def _decode_provider_catalog(raw: bytes, provider_ids: set[str]) -> dict[str, Any]:
-    """只展开已启用服务商的值。未启用条目以原始响应中的字节区间表示。"""
-    import msgspec
-
+def _decode_provider_catalog(raw: bytes, provider_ids: set[str], *, defer: bool = False) -> dict[str, Any]:
+    """仅保留启用的服务商。批量转换时先保留字节区间，遍历到该服务商再展开。"""
     if json.detect_encoding(raw) == "utf-8":
         # Raw 跳过的字符串不会验证 UTF-8。仍须拒绝坏响应，避免用残缺目录覆盖缓存。
         if not raw.isascii():
@@ -155,6 +180,8 @@ def _decode_provider_catalog(raw: bytes, provider_ids: set[str]) -> dict[str, An
             validate.decode(b"", final=True)
         try:
             parts = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+            if defer:
+                return {key: value for key, value in parts.items() if key in provider_ids}
             return {key: msgspec.json.decode(value) for key, value in parts.items() if key in provider_ids}
         except msgspec.DecodeError:
             # 兼容标准库支持的旧值，例如单独的代理码点、NaN 或溢出的浮点数。
@@ -357,6 +384,24 @@ def _get_models_dev_map() -> Dict[str, str]:
         return {}
 
 
+class _ProviderSlice(msgspec.Struct):
+    # 单个服务商也可能包含上千条记录。先保留原文区间，避免同时创建所有临时容器。
+    models: dict[str, msgspec.Raw] = msgspec.field(default_factory=dict)
+
+
+def _provider_models(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, msgspec.Raw):
+        try:
+            return msgspec.json.decode(value, type=_ProviderSlice).models
+        except msgspec.DecodeError:
+            # 兼容旧源的 null、非对象等值，沿用字典入口的校验。
+            value = json.loads(bytes(value))
+    if not isinstance(value, dict):
+        return None
+    models = value.get("models") or {}
+    return models if isinstance(models, dict) else None
+
+
 def _parse_models_dev_data(
     data: bytes | Dict[str, Any],
 ) -> _Catalog:
@@ -371,21 +416,23 @@ def _parse_models_dev_data(
     """
     provider_map = _get_models_dev_map()
     if isinstance(data, bytes):
-        data = _decode_provider_catalog(data, set(provider_map.values()))
+        data = _decode_provider_catalog(data, set(provider_map.values()), defer=True)
     provider_models: Dict[str, List[str]] = {name: [] for name in provider_map}
     model_capabilities: Dict[str, Dict[str, Any]] = {}
     model_capabilities_partitioned: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
     for dfox_name, provider_id in provider_map.items():
-        provider_info = data.get(provider_id)
-        if not isinstance(provider_info, dict):
+        models = _provider_models(data.get(provider_id))
+        if models is None:
             continue
-        models = provider_info.get("models") or {}
-        if not isinstance(models, dict):
-            continue
-
         partition = model_capabilities_partitioned.setdefault(provider_id, {})
         for model_id, model_info in models.items():
+            if isinstance(model_info, msgspec.Raw):
+                try:
+                    model_info = msgspec.json.decode(model_info)
+                except msgspec.DecodeError:
+                    # 直到展开单个模型时才能发现孤立代理码点、溢出的浮点数等旧格式。
+                    model_info = json.loads(bytes(model_info))
             transformed = _transform_model(provider_id, model_id, model_info)
             if transformed is None:
                 continue
@@ -399,6 +446,8 @@ def _parse_models_dev_data(
                 # 同名模型跨 provider 出现多次（如 kimi-k2.5 在 moonshotai / opencode-go）：
                 # 取"更支持"的合并结果，防止某 provider 数据不全把能力降级。
                 model_capabilities[model_id] = _merge_model_caps(existing, transformed)
+        # 先释放这一家的临时字典，再展开下一家，降低流式输出期间的 GC 压力。
+        del models
 
     return provider_models, model_capabilities, model_capabilities_partitioned
 
@@ -550,13 +599,25 @@ def get_dynamic_models(force: bool = False) -> DynamicModelsResult:
 # 后台异步刷新（单飞去重）
 # ----------------------------
 _REFRESH_LOCK = threading.Lock()
-# in-flight 标记：None=无在途刷新；Event 对象=已有刷新在途（忽略新请求）
-_REFRESH_INFLIGHT: Optional[threading.Event] = None
+# 仅显式要求合并的调用方订阅同一轮结果，手动强制刷新仍保留忙时返回 False 的语义。
+_RefreshCallback = Callable[[Optional[DynamicModelsResult]], None]
+_REFRESH_INFLIGHT: Optional[list[_RefreshCallback]] = None
+
+
+def join_pending_refresh(on_done: _RefreshCallback) -> bool:
+    """订阅已启动的目录刷新，避免窗口在此期间重读即将过期的文件。"""
+    with _REFRESH_LOCK:
+        if _REFRESH_INFLIGHT is None:
+            return False
+        _REFRESH_INFLIGHT.append(on_done)
+        return True
 
 
 def refresh_dynamic_models_async(
     force: bool = False,
-    on_done: Optional[Callable[[Optional[DynamicModelsResult]], None]] = None,
+    on_done: Optional[_RefreshCallback] = None,
+    *,
+    join_if_busy: bool = False,
 ) -> bool:
     """后台线程刷新 models.dev 动态数据，完成后回调。
 
@@ -564,6 +625,7 @@ def refresh_dynamic_models_async(
       无效/过期才网络拉取——适合启动预热，冷启动不浪费一次网络。
     - force=True：总是向 models.dev 网络拉取——适合手动"立即刷新"。
     - 单飞去重：已有刷新在途时忽略新请求（多窗口/多触发点安全，只发一路网络）。
+    - join_if_busy=True 时挂接当前刷新结果，未新建线程仍返回 False。
     - on_done 在后台线程回调；UI 调用方需自行转回主线程（如 Qt 跨线程信号）。
     - 刷新成功后自动填充 get_dynamic_models 的内存缓存。
     - 网络失败不外抛：按 load_dynamic_models 语义回退到过期缓存/空数据。
@@ -571,10 +633,6 @@ def refresh_dynamic_models_async(
     返回 True 表示本次实际启动了刷新线程，False 表示已有在途刷新被忽略。
     """
     global _REFRESH_INFLIGHT
-    with _REFRESH_LOCK:
-        if _REFRESH_INFLIGHT is not None:
-            return False
-        _REFRESH_INFLIGHT = threading.Event()
 
     def _worker() -> None:
         global _dynamic_models_cache, _REFRESH_INFLIGHT
@@ -588,13 +646,25 @@ def refresh_dynamic_models_async(
         finally:
             with _REFRESH_LOCK:
                 _REFRESH_INFLIGHT = None
-        if on_done is not None:
+        for callback in callbacks:
             try:
-                on_done(result)
+                callback(result)
             except Exception:
                 logger.exception("[models.dev] 刷新完成回调异常")
 
-    threading.Thread(target=_worker, daemon=True).start()
+    with _REFRESH_LOCK:
+        if _REFRESH_INFLIGHT is not None:
+            if join_if_busy and on_done is not None:
+                _REFRESH_INFLIGHT.append(on_done)
+            return False
+        callbacks = [on_done] if on_done is not None else []
+        _REFRESH_INFLIGHT = callbacks
+        # 线程成功启动后再放行订阅者，避免启动失败时丢掉其他窗口的回调。
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
+            _REFRESH_INFLIGHT = None
+            raise
     return True
 
 

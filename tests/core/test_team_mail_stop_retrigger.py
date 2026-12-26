@@ -48,7 +48,7 @@ class TestWatcherNoRetriggerOnStatusWriteback:
         fake = SimpleNamespace(
             _is_destroyed=False,
             _known_mail_ids=set(),
-            _last_stop_time=0.0,
+            _team_stop_times={},
             _window_id="win_02",
             _team_agent_name="bob",
             _team_watch_paths=set(),
@@ -126,6 +126,7 @@ class TestCancelDrainsHookQueue:
         tool_executor = SimpleNamespace(_backend=backend)
 
         worker = SimpleNamespace(tool_executor=tool_executor)
+        worker._hook_message_for_other_session = MethodType(OpenAIChatWorker._hook_message_for_other_session, worker)
         worker._cancel_with_stop_hook = MethodType(OpenAIChatWorker._cancel_with_stop_hook, worker)
         worker._reclaim_pending_interjects_on_exit = MethodType(
             OpenAIChatWorker._reclaim_pending_interjects_on_exit, worker
@@ -149,6 +150,7 @@ class TestCancelDrainsHookQueue:
         tool_executor = SimpleNamespace(_backend=backend)
 
         worker = SimpleNamespace(tool_executor=tool_executor)
+        worker._hook_message_for_other_session = MethodType(OpenAIChatWorker._hook_message_for_other_session, worker)
         worker._cancel_with_stop_hook = MethodType(OpenAIChatWorker._cancel_with_stop_hook, worker)
         worker._reclaim_pending_interjects_on_exit = MethodType(
             OpenAIChatWorker._reclaim_pending_interjects_on_exit, worker
@@ -168,7 +170,7 @@ class TestStopCooldown:
         fake = SimpleNamespace(
             _team_processing=False,
             _is_streaming=False,
-            _last_stop_time=0.0,
+            _team_stop_times={},
             _window_id="win_02",
         )
         fake._get_team_manager = lambda: team_manager
@@ -181,7 +183,7 @@ class TestStopCooldown:
         """用例4：停止后 1s 冷却期内不自动拉起 pending 邮件"""
         win = self._make_window(team_manager)
         _drop_mail(team_manager, "win_02", mail_id="mail_1")
-        win._last_stop_time = time.monotonic()  # 刚停止
+        win._team_stop_times[win._window_id] = time.monotonic()  # 刚停止
 
         processed = []
         win._process_team_task = lambda mail, *_a: processed.append(mail["id"])
@@ -194,7 +196,7 @@ class TestStopCooldown:
         """用例4b：冷却过期后恢复处理（用户后续对话仍能正常接手）"""
         win = self._make_window(team_manager)
         mail_id = _drop_mail(team_manager, "win_02", mail_id="mail_1")
-        win._last_stop_time = time.monotonic() - 5.0  # 5s 前停止，已过期
+        win._team_stop_times[win._window_id] = time.monotonic() - 5.0  # 5s 前停止，已过期
 
         processed = []
         win._process_team_task = lambda mail, *_a: processed.append(mail["id"])

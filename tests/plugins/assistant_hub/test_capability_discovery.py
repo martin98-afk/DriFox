@@ -1,0 +1,256 @@
+"""跨来源的能力检索、排序、隔离和渐进披露。"""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app.plugins import sdk
+from app.tools.registry import ToolRegistry
+from plugins.assistant_hub.tools import tool_search_tools as search
+
+
+def schema(name, description):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": {"private_schema": {"enum": ["x"] * 4000}}},
+        },
+    }
+
+
+@pytest.fixture
+def catalog(monkeypatch):
+    reg = ToolRegistry()
+    read = Mock(wraps=reg.list)
+    api = {"get": reg.get, "version": reg.version, "list": read}
+    monkeypatch.setattr(search, "_tool_api", lambda kind: api)
+    monkeypatch.setattr(search, "normalize_tool_name", lambda s: s)
+    monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir: [])
+    search._local_index.cache_clear()
+    search._dynamic_index.cache_clear()
+
+    def add(name, desc="", detail="", **options):
+        assert reg.register(
+            name, schema(name, detail or desc), source="plugin:test", danger="safe", description=desc, **options
+        )
+
+    yield SimpleNamespace(add=add, read=read, reg=reg)
+    search._local_index.cache_clear()
+    search._dynamic_index.cache_clear()
+
+
+def discover(task, ctx=None, **kw):
+    result = search._search_impl(ctx, mode="discover", queries=task, **kw)
+    assert result.success, result.error
+    return result.content
+
+
+def test_combine_across_sources_in_task_order(catalog, monkeypatch):
+    catalog.add("skill")
+    catalog.add("websearch", "查询网络")
+    catalog.add("team_send", "发送给团队")
+    catalog.add("read", "读取报告")
+    monkeypatch.setattr(
+        sdk,
+        "get_local_skills",
+        lambda project_dir: [
+            dict(name="report", qualified_name="office:report", description="生成销售报告", path="secret/path")
+        ],
+    )
+    mcp = Mock()
+    mcp.get_tool_schemas.return_value = [schema("mcp__crm__sales", "查询销售数据")]
+    mcp.get_discovery_status.return_value = []
+    ctx = {"services": {"mcp": mcp}}
+    result = discover("帮我查询销售数据，然后生成销售报告，并发送给团队", ctx, top_k=3)
+    assert result.index("mcp__crm__sales") < result.index('skill(name="office:report")') < result.index("team_send")
+    assert result.count("步骤 ") == 3
+    assert "private_schema" not in result and "secret/path" not in result
+    assert len(result) < 400
+    mcp.get_tool_schemas.assert_called_once_with(include_ephemeral=True)
+    mcp.connect.assert_not_called()
+    assert "office:report" in search._search_impl(ctx, queries=["生成销售报告"], top_k=1).content
+    mcp.get_tool_schemas.return_value = []
+    assert "mcp__crm__sales" not in discover("查询销售数据", ctx)
+
+
+def test_weighted_relevance_and_language(catalog):
+    catalog.add("generic", "查询数据 " * 80)
+    catalog.add("invoiceLookup", "find invoice data", aliases=["BillFinder"])
+    catalog.add("BillFinder", "无关")
+    catalog.add("shell", "执行命令", detail="执行构建、测试、git 和环境探测命令。其他场景用不同工具。")
+    catalog.add("test_guide", "如何编写测试")
+    catalog.add("manage", "管理技能", cn_name="每轮结束时提醒")
+    for query, name in [
+        ("请帮我查询发票数据", "invoiceLookup"),
+        ("ｉｎｖｏｉｃｅＬｏｏｋｕｐ", "invoiceLookup"),
+        ("invoice lookup", "invoiceLookup"),
+        ("billfinder", "BillFinder"),
+        ("帮我运行测试", "shell"),
+        ("请在每轮结束时提醒我写日记", "manage"),
+    ]:
+        assert f"[工具] {name}" in discover(query, top_k=1), query
+    catalog.reg.unregister("BillFinder")
+    assert "invoiceLookup" in discover("billfinder", top_k=1)
+
+
+def test_index_reuse_reload_and_role_filter_before_paging(catalog):
+    catalog.add("private", "稀有矿物", team_only=True)
+    catalog.add("hidden", "稀有矿物")
+    catalog.add("public", "稀有矿物")
+    ctx = {"denied_tools": ["hidden"]}
+    assert "public" in discover("稀有矿物", ctx, top_k=1)
+    assert "private" in discover("稀有矿物", {"team_window_id": "id"}, top_k=1)
+    assert "hidden" in discover("稀有矿物")
+    catalog.read.assert_called_once()
+    catalog.reg.unregister("public")
+    assert "未找到" in discover("稀有矿物", ctx)
+    catalog.add("public", "天文观测")
+    assert "public" in discover("天文观测", ctx)
+    assert "未找到" in discover("稀有矿物", ctx)
+    assert catalog.read.call_count == 3
+
+
+def test_agent_and_skill_visibility_are_live(catalog, monkeypatch):
+    catalog.add("skill")
+    catalog.add("subagent")
+    manager = Mock()
+    manager.list_subagents.return_value = [
+        SimpleNamespace(name="auditor", display_name="账本审查", description="审查凭证", prompt="private_prompt")
+    ]
+    skills = Mock(side_effect=lambda project_dir: [dict(name=project_dir, description="账本审查")])
+    monkeypatch.setattr(sdk, "get_local_skills", skills)
+    ctx = {"capabilities": {"agent.read": manager}, "workdir": "alpha"}
+    result = discover("账本审查", ctx)
+    assert 'subagent(agent="auditor"' in result and 'skill(name="alpha")' in result
+    assert "private_prompt" not in result
+    manager.list_subagents.assert_called_once_with(include_hidden=False)
+    ctx.update(workdir="beta", denied_tools=["subagent"])
+    result = discover("账本审查", ctx)
+    assert "beta" in result and "alpha" not in result and "auditor" not in result
+    ctx.update(denied_tools=["skill", "subagent_list"])
+    assert "未找到" in discover("账本审查", ctx)
+    assert skills.call_count == 2 and manager.list_subagents.call_count == 1
+
+
+def test_offline_metadata_is_only_a_hint(catalog):
+    catalog.add("mcp_manage")
+    mcp = Mock()
+    mcp.get_tool_schemas.return_value = []
+    mcp.get_discovery_status.return_value = [
+        dict(name="acct", onDemand=True, search_terms=[("mcp__acct__invoices", "发票归档 private_summary")])
+    ]
+    ctx = {"services": {"mcp": mcp}}
+    result = discover("我要归档发票", ctx)
+    assert 'mcp_manage(action="enable", name="acct")' in result
+    assert "private_summary" not in result and "mcp__acct__invoices" not in result
+    for denied in ("mcp", "mcp_manage", "mcp__acct__invoices"):
+        assert "acct" not in discover("发票归档", {**ctx, "denied_tools": [denied]})
+    mcp.connect.assert_not_called()
+    mcp.get_discovery_status.return_value[0].update(state="auth_expired")
+    assert 'action="list"' in discover("发票归档", ctx)
+    mcp.get_discovery_status.return_value = []
+    assert "acct" not in discover("发票归档", ctx)
+
+
+def test_bounded_unique_pages_and_missing_steps(catalog):
+    for i in range(17):
+        catalog.add(f"book{i:02}", "书目摘要" * 250)
+    result = discover(["书目", "无关短语", "摘要"], top_k=100)
+    assert result.count("[工具]") == 8 and len(result) <= 2400
+    assert "步骤 2 无关短语（本页无独立候选）" in result
+    assert "page=2" in result
+    pages = [result] + [discover(["书目", "无关短语", "摘要"], top_k=100, page=i) for i in (2, 3)]
+    for i in range(17):
+        assert "".join(pages).count(f"book{i:02}") == 1
+    assert "page=4" not in pages[-1]
+    assert not search._search_impl(mode="discover", tool_names=["book01"]).success
+
+
+def test_unavailable_catalog_does_not_block_local_tools(catalog, monkeypatch):
+    catalog.add("skill")
+    catalog.add("local", "天文观测")
+    monkeypatch.setattr(sdk, "get_local_skills", Mock(side_effect=RuntimeError("unavailable")))
+    mcp = Mock()
+    mcp.get_tool_schemas.side_effect = TimeoutError
+    assert "local" in discover("天文观测", {"services": {"mcp": mcp}})
+
+
+def test_discovery_avoids_generic_action_only_hits(catalog):
+    catalog.add("websearch", "查询网络")
+    catalog.add("create_user", "创建用户")
+    catalog.add("write_report", "生成报告")
+    result = discover("查找发票，然后生成报告")
+    assert "本页无独立候选" in result and "write_report" in result
+    assert "websearch" not in result and "create_user" not in result
+    assert "websearch" in discover("查询")
+    catalog.add("billing", "发票归档")
+    assert "billing" in discover("查询发票")
+    assert "websearch" not in discover("查询发票")
+
+
+def test_step_limit_and_english_compound_query(catalog):
+    catalog.add("invoiceLookup", "find invoices")
+    catalog.add("notify", "send email")
+    result = discover("find invoices and send email", top_k=2)
+    assert result.index("invoiceLookup") < result.index("步骤 2") < result.index("notify")
+    for queries in (["x" * 513], ["x"] * 9, ["、".join(map(str, range(9)))]):
+        assert not search._search_impl(mode="discover", queries=queries).success
+
+
+def test_discovery_to_forwarded_execution(monkeypatch, catalog):
+    """用宿主中转解析和执行器串联两步，不连接模型或网络。"""
+    import json
+    import re
+
+    import app.tools
+    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from tests.core.test_tool_executor_plugin_dispatch import _new_executor
+
+    monkeypatch.setattr(ToolRegistry, "_instance", catalog.reg)
+    monkeypatch.setattr(app.tools, "_plugin_tools_loaded", True)
+    search.register(_PluginRegistryProxy(catalog.reg, "assistant_hub"))
+    calls = []
+
+    def fetch(tool_ctx):
+        calls.append("fetch")
+        return sdk.ToolResult(True, content="173")
+
+    def render(tool_ctx, amount):
+        calls.append("render")
+        return sdk.ToolResult(True, content=f"合计 {amount}")
+
+    for name, description, impl, properties in [
+        ("find_sales", "查询销售额", fetch, {}),
+        ("sales_report", "生成销售报告", render, {"amount": {"type": "string"}}),
+    ]:
+        definition = schema(name, description)
+        definition["function"]["parameters"] = {"type": "object", "properties": properties}
+        assert catalog.reg.register(name, definition, impl=impl, danger="safe", source="plugin:test")
+    executor = _new_executor()
+    result = executor.execute(
+        "tool_search", {"mode": "discover", "queries": ["查询销售额，然后生成销售报告"], "top_k": 2}
+    )
+    assert result.success, result.error
+    names = re.findall(r"\[工具\] (\w+)", result.content)
+    assert names == ["find_sales", "sales_report"]
+    assert calls == []
+    arguments = {}
+    for name in names:
+        definition = executor.execute("tool_search", {"tool_names": [name]})
+        assert definition.success and "Parameters" in definition.content
+        target = catalog.reg.resolve_forwarded_call(
+            {
+                "function": {
+                    "name": "tool_execute",
+                    "arguments": {"tool_name": name, "arguments": arguments},
+                }
+            }
+        )["function"]
+        output = executor.execute(target["name"], json.loads(target["arguments"]))
+        assert output.success, output.error
+        arguments = {"amount": output.content}
+    assert calls == ["fetch", "render"]
+    assert arguments["amount"] == "合计 173"

@@ -85,3 +85,49 @@ def test_session_start_has_no_agent_inventory():
 
     hooks = json.loads((_HOOKS_DIR / "hooks.json").read_text(encoding="utf-8"))["hooks"]
     assert "inject_subagent" not in json.dumps(hooks)
+
+
+def test_large_skill_inventory_and_changes_have_bounded_previews(skills_hook, patch_sdk):
+    entries = _skills(*[(f"skill{i}", "d" * 400, True) for i in range(500)])
+    patch_sdk(entries, enabled=["skill499"])
+    preview = skills_hook.hook("SessionStart", {})
+    assert len(preview) < 1900 and "skill499" in preview and "manage_skill" in preview
+    changes = _load("format_tool_changes").hook("PluginChanged", {"diff": {"tools_added": ["tool"] * 5000}})
+    assert len(changes) < 300 and "5000" in changes and "tool_search" in changes
+
+
+def test_skill_and_mcp_paging(patch_sdk, monkeypatch, tmp_path):
+    from importlib import import_module
+
+    import app.plugins.sdk as sdk
+
+    interaction = import_module("plugins.system-interact.tools.interaction_tools")
+    entries = _skills(*[(f"skill{i}", "d" * 400, True) for i in range(50)])
+    for item in entries:
+        item["path"] = str(tmp_path)
+    patch_sdk(entries)
+    monkeypatch.setattr(sdk, "get_app_data_dir", lambda: tmp_path)
+    assert "page=2" in interaction._skill_inventory()
+    assert "skill49" in interaction._skill_inventory(page=4)
+    servers = [{"name":f"server{i}"} for i in range(25)]
+    assert "server24" not in interaction._mcp_render_list(servers)
+    assert "server24" in interaction._mcp_render_list(servers, page=3)
+
+
+def test_short_inventory_preserves_full_skill_description(skills_hook, patch_sdk, tmp_path):
+    from app.utils.utils import _parse_skill_dir
+    from tools.eol_guard import write_text_keep_eol
+
+    file = tmp_path / "SKILL.md"
+    write_text_keep_eol(
+        file,
+        "---\nname: query\ndescription: 详细的使用条件和说明\nmetadata:\n  short-description: 查询记录\n---\n# 操作步骤",
+    )
+    skill = _parse_skill_dir(tmp_path, "builtin")
+    patch_sdk([skill], enabled=["query"])
+    for event in ("SessionStart", "BuildSystemPrompt"):
+        preview = skills_hook.hook(event, {})
+        assert "查询记录" in preview and "使用条件" not in preview and "操作步骤" not in preview
+    assert skill["description"] == "详细的使用条件和说明"
+    skill["short_description"] = " "
+    assert "详细的使用条件和说明" in skills_hook.hook("SessionStart", {})

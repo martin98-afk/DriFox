@@ -37,19 +37,21 @@
 
 ### 支持通配
 
-- `"tool.*"`：`tool` 组全部能力
-- `"*"`：全部能力（审核时一眼看出"这插件要一切"，慎用）
+- `"tool.*"` 包含 `tool` 组的全部宿主能力。
+- `"*"` 包含宿主静态目录中的全部能力，请谨慎使用。
+- [跨插件服务](#plugin-services)要求精确 ID。任何通配符都不会授予服务。
 
 ### 裁剪规则
 
 | manifest 状态 | 行为 |
 |---|---|
-| 有 `capabilities` 字段 | 按清单 + 通配裁剪 |
+| `capabilities` 是数组 | 按清单和通配符裁剪 |
+| `capabilities` 存在但不是数组，含 `null` | 记录警告，按空清单处理 |
 | `"capabilities": []` | 只剩 `state.kv` 与 `plugin.log` |
-| 无该字段，`api_version <= 1`（含缺省） | 兼容期：全量放行 + 一行 warning |
+| 无该字段，`api_version <= 1`（含缺省） | 放行当前入口的宿主能力，排除跨插件服务并记录警告 |
 | 无该字段，`api_version >= 2` | 等同 `[]` |
 
-新插件一律写 `"api_version": 2` 并显式声明清单。存量插件（`api_version` 缺省 = 1）继续全量放行，不受影响。
+新插件使用 `"api_version": 2` 并显式声明能力。旧版全量兼容仅适用于省略清单的旧插件。插件索引就绪后，未知、已停用或被门禁拦截的插件按空清单处理。宿主查询异常时优先沿用上次有效结果，没有缓存时按空清单处理。
 
 > **⚠️ 升 `api_version` 前先确认宿主门槛**：`app/plugins/version_gate.py` 的
 > `HOST_PLUGIN_API_VERSION` 是硬闸，插件声明值高于它会被 `VersionGate` 拒载
@@ -59,9 +61,15 @@
 > 回归守卫：`tests/core/test_api_version_contract.py::test_shipped_plugins_declare_supported_api_version`
 > 会扫仓库内全部 manifest，声明值高于宿主的直接测试失败。
 
-### 扁平名兼容
+### 市场安装前的能力审查
 
-历史 manifest 可能写 `["lsp", "mcp", "subagent", "window_state"]`，这些会被映射到命名空间 ID（`lsp.query` / `mcp.call` / `net.upload` / `subagent.run` / `state.kv`）。
+安装与安装失败后的重试使用当前市场条目。确认只对本次审查的来源、版本、下载信息和清单有效，切换来源后迟到的审查结果会被丢弃。市场条目自报的 `type=system` 也要经过审查。市场索引顶层的 `capabilities: null` 表示原清单省略字段，真实插件清单显式写 `null` 按空清单处理。
+
+主插件下载到临时目录后、切换安装目录前，安装器复核插件名和实际能力。有限授权不能扩大、追加未审查的未知项或变成旧版兼容模式。旧版兼容或无法取得清单时的确认仍可能涵盖当前入口全部宿主能力，跨插件服务需显式声明。该检查不涵盖自动安装的前置插件和独立更新，也无法隔离同进程代码。
+
+### 能力名与旧服务键
+
+清单请写完整 ID，例如 `lsp.query`。旧扁平名 `lsp` 不会自动展开。旧服务接口按注册时绑定的能力 ID 查验权限，不能用另一个已授权 ID 读取同一缓存键。通过 SDK 指定插件名时，宿主还会核对识别到的调用来源。
 
 ---
 
@@ -94,6 +102,216 @@ def _on_click(ctx):
     models = caps.group("model")
 ```
 
+### 同时申请能力并登记清理动作
+
+`ScopedCapabilityPoolView` 在原有 `CapabilityPoolView` 上增加 `status`、`require` 和 `on_dispose`。下面的回调需要声明 `session.read` 和 `session.lifecycle`。
+
+```python
+def watch_session(ctx, on_session_event):
+    caps = ctx["capabilities"]
+    ready = caps.require("session.read", "session.lifecycle")
+    snapshot = ready["session.read"]()
+    handle = ready["session.lifecycle"]()["subscribe"](on_session_event)
+    stop = caps.on_dispose(handle["close"])
+    return snapshot, stop
+```
+
+`require` 先检查所有 ID，再按需构造实现。缺任一权限时抛出 `CapabilityDenied`，不会先执行前面几个实现的构造函数。构造函数自身抛错时，已发生的外部副作用仍由插件处理。
+
+`on_dispose` 接受同步无参回调。可在页面关闭时主动调用返回的 `stop()`，重复调用安全。宿主在释放该插件的对应能力池时，按登记的逆序执行尚未释放的回调。单个回调报错会记录日志，其余回调继续执行。回调应快速返回，避免在 UI 线程等待网络或进程。UI 和工具分别管理资源，重载 UI 不会关闭工具池。
+
+`caps.on_dispose` 的清理动作跟随插件加载实例，`ready.on_dispose` 的清理动作只跟随本轮依赖。提前调用返回的停止函数会立即执行清理，后续卸载不会重复调用。异步清理函数在登记时会被拒绝，普通函数误返回的协程会被关闭并报告错误。清理抛出异常或 `SystemExit` 时，卸载仍会继续执行其余动作。
+
+通过能力池订阅 `ui.events`、`conversation.activity`、`question.control` 或 `window.events` 时，宿主按每次登记的连接清理。不同插件传入同一回调时，停用一个插件不会摘除另一个插件的连接。已排入主线程的会话活动通知在交付前会复核订阅和权限。插件直接发起的独立任务和连接仍需自行登记清理。
+
+### 按依赖启动和停止功能
+
+`InjectableCapabilityPoolView` 在上述接口上增加 `inject(required, setup, *, optional=())`。适合需要保持订阅的功能。下面的 UI 示例要求在插件清单中声明 `session.read` 和 `session.lifecycle`。
+
+```python
+def bind_session(ctx, render_snapshot, on_event):
+    def start(ready):
+        render_snapshot(ready["session.read"]())
+        subscription = ready["session.lifecycle"]()["subscribe"](on_event)
+        return subscription["close"]
+
+    return ctx["capabilities"].inject(["session.read", "session.lifecycle"], start)
+```
+
+- 两个提供者均可用才调用 `start`。任一提供者下线时先清理，依赖重新齐备后再启动。更换无关能力、另一个入口的同名能力或旧服务别名不会触发重建。
+- 必需项未授权、能力名无效或入口不支持时抛出 `CapabilityDenied`。等待只适用于已授权且尚无实现的能力。撤权、卸载或调用返回的停止函数后，本次登记永久结束。重新授权需要新池和新登记。
+- 在 UI 主线程登记。后台连续更换提供者时，主线程合并处理，以执行时的有效绑定为准。初始化函数返回同步清理函数或 `None`。每拿到一项资源即可调用 `ready.on_dispose(close)`。本轮初始化抛错、依赖重新绑定或插件卸载时，已登记的清理函数按逆序执行。未登记的资源仍由插件自行清理。
+- `optional` 可列出增强功能使用的能力。未授权的可选项会被忽略，已声明的可选项上线或下线会重新绑定。用 `ready.get(id)` 读取。返回的句柄可直接调用以停止功能，`handle.snapshot()` 查看状态，`handle.retry()` 仅重试失败的绑定。直接登记时同步抛出的异常仍由调用方处理。
+- 在 UI 加载或工具定向试载期间，宿主延后执行依赖初始化。UI 注册完成并退出加载锁，或新工具表发布且旧资源释放后，仍然有效的登记才会启动。直接写在模块顶层或注册函数内的插件代码仍会立即执行。
+- 只需要一次性取值时用 `require`。只需要随卸载释放资源时用 `on_dispose`。一次取多个值时，如果后一个提供者替换了前一个，宿主会拒绝返回这组值。
+
+### 可选依赖与跨插件服务
+
+插件可在自己的命名空间发布可调用操作。双端清单、组合服务、依赖诊断和局部重试见[跨插件服务指南](#plugin-services)。
+
+若会话事件只用于实时刷新，可以先展示快照，再等事件能力上线。
+
+```python
+def bind_preview(ctx, render_snapshot, on_event):
+    def start(ready):
+        render_snapshot(ready["session.read"]())
+        if "session.lifecycle" in ready:
+            subscription = ready["session.lifecycle"]()["subscribe"](on_event)
+            ready.on_dispose(subscription["close"])
+
+    return ctx["capabilities"].inject("session.read", start, optional=("session.lifecycle",))
+```
+
+- 必需项全部就绪后启动。可选项未声明、被子视图裁剪或当前缺少实现时，快照省略该键。未知 ID 和错误入口仍会报错。只声明可选项时允许 `required=()`，此时首次启动可能收到空字典。
+- 已获授权的可选项上线、替换或下线会触发清理，再按新的可用集合启动。判断依据是能力 ID 和实现身份，返回值为 `None` 的实现也算已注册。可选项和必需项重复时以必需项为准。
+- 返回的句柄可直接调用以停止本功能。`handle.snapshot()` 可查看等待中的必需项与失败类型。延迟初始化失败时可用 `handle.retry()` 重试。同步首次初始化抛错时，调用方会直接收到异常。
+- 工具入口请求 UI 能力，或 UI 入口请求工具能力时，目标入口决定可见的实现，发起调用的加载实例决定池和资源的寿命。UI 相关的依赖仍要在主线程登记。
+
+内置示例见 [子代理档案选项](../../plugins/system-subagent/ui/profile_choices.py) 和 [助手中心](../../plugins/assistant_hub/ui/subagent_page.py)。双方在清单中精确声明 `service.system-subagent:profile_choices`。子代理用自己的 `plugin.config.read` 读取档案，通过 `ready.provide` 共享只返回 ID 和显示名的函数。助手中心打开编辑器时用 `caps_for` 取当前服务。服务缺席时保留内置档位及已保存的自定义 ID，不必向助手中心开放子代理的配置。
+
+<a id="plugin-services"></a>
+
+### 跨插件服务的发布、重绑与排障
+
+一个插件可以发布一个可调用操作，另一个插件用现有的能力池接入。服务可以晚于使用方加载。上游退出时，使用方只停止依赖它的功能。若整个插件都必须等待另一个插件安装且版本合适，仍应使用清单的 `dependencies.plugins`。
+
+#### 从两个插件开始
+
+提供方的 `.drifox-plugin/plugin.json` 如下。
+
+```json
+{
+  "name": "data-store",
+  "api_version": 2,
+  "capabilities": ["service.data-store:read"]
+}
+```
+
+在 `ui/__init__.py` 中发布。返回的撤销函数允许提前停用，重复调用安全。只需随插件卸载时自动撤销的服务可以忽略它。
+
+```python
+from app.plugins.sdk import pool_for
+
+
+def register_ui(registry):
+    caps = pool_for()
+    if caps is not None:
+        caps.provide("service.data-store:read", lambda: "DriFox")
+```
+
+使用方同样在 `capabilities` 数组中声明 `"service.data-store:read"`。下面是使用方的完整 UI 入口，提供方到达时打印一次读取结果。用于页面时，可以在创建页面时登记，再在页面关闭时调用返回的句柄。
+
+```python
+from app.plugins.sdk import pool_for
+
+
+def register_ui(registry):
+    caps = pool_for()
+    if caps is None:
+        return
+
+    def start(ready):
+        read = ready["service.data-store:read"]
+        print(read())
+        return lambda: print("已停止读取")
+
+    caps.inject("service.data-store:read", start)
+```
+
+- ID 格式为 `service.<清单名>:<操作名>`。操作名以小写字母开头，后接小写字母、数字或下划线，总长不超过 64 个字符。带点的插件名以冒号为界。相同入口中同一个 ID 只能有一个生效的实现。子作用域与父级共用本次试载的名称登记，提前关闭子作用域后即可再次发布同名服务。
+- 只有清单名匹配的插件可以发布。双方都要写精确 ID。`*`、`service.*`、旧版省略清单均不授予插件服务。安装审查把服务列为高风险，审查时应核对发布者、接收者和具体数据。
+- UI 和工具入口分开解析。服务按当前进程和入口共享，不按会话自动分区。调用不会自动传递消费方的窗口、授权或执行器，也不会切换调用线程。访问 Qt 对象时须在其所属线程执行。
+- 同一进程内只加载可信插件。优先返回必要的数据，避免返回宿主对象、原始配置或可继续执行的嵌套函数。已经返回的数据和已经开始的操作无法统一撤回。
+
+#### 服务依赖另一个服务
+
+中间插件 `renderer` 声明 `service.data-store:read` 和 `service.renderer:format`。在 `register_ui` 取得能力池后调用下面的函数。
+
+```python
+def bind_renderer(caps):
+    def start(ready):
+        read = ready["service.data-store:read"]
+        ready.provide("service.renderer:format", lambda: read().upper())
+
+    return caps.inject("service.data-store:read", start)
+```
+
+`ready.provide` 只在本轮同步初始化中有效。一次初始化声明的多个操作在回调成功返回后一起发布。若有名称冲突或初始化失败，整组不发布。上游失效时先撤回该组，再清理本轮通过 `ready.on_dispose` 或返回值登记的资源。需要随依赖重建的服务应使用 `ready.provide`。直接调用 `caps.provide` 则跟随整个入口的生命周期。
+
+服务通知在发布锁外执行。同步链按层合并新增依赖，撤销时先处理下游，再恢复上游清理。UI 加载锁内的通知和后台发往 UI 的任务会延后，同步返回时主线程回调可能还未执行。程序对反复改变自身依赖的功能设置了保护，触发后停止该功能并写入日志。两个插件若相互等待必需服务，均会保持等待，需去掉其中一条硬依赖或把独立部分先发布。
+
+试载与切换遵循[插件热重载](plugin-reload.md)的规则。工具试载失败不会替换原服务。UI 入口执行失败后恢复旧模块时会重新登记，旧函数引用已失效。调用方请在每次 `setup` 中重新读取服务。
+
+#### 查明功能为何没有启动
+
+`handle = caps.inject(...)` 返回可调用句柄。`handle()` 停止本次登记。`handle.snapshot()` 返回独立的状态字典，包含状态、必需项、可选项、缺失的必需项和异常类型。已销毁的句柄只返回 `{"status": "disposed"}`。
+
+| 状态 | 含义和操作 |
+|---|---|
+| `pending` | 等待入口注册或试载提交 |
+| `waiting` | 查看 `missing`，检查提供方的清单名、启用状态和入口 |
+| `updating` | 更新中，或等待主线程执行 |
+| `active` | 当前这一轮已经启动 |
+| `failed` | 根据 `error_type` 检查日志。修复临时故障后可调用 `handle.retry()` |
+| `disposed` | 登记已结束，重试不会复活它 |
+
+`retry()` 返回是否接受重试。执行完成后通过快照查看结果。直接登记时首次同步初始化抛错会原样传给调用方，并释放该次登记。延迟初始化或后续重绑失败时保留句柄，允许重试，其他功能继续运行。
+
+已有 `plugin.control` 权限的管理界面可用 `caps["plugin.control"]()["dependencies"]("renderer")` 检查该插件的发布项和绑定。省略插件名可查看全局快照。结果不包含服务对象、调用参数、异常消息或回溯。普通插件检查自身句柄无需申请管理权限。
+
+可运行[真实入口回归](../../tests/plugins/test_service_reload.py)、[依赖与资源回归](../../tests/plugins/test_plugin_services.py)和[三级服务基准](../perf/perf-ledger.md#service-chain-20261226)。
+
+### 给子功能传递最少能力
+
+只想让预览读取会话时，可以把子视图交给它。插件清单需声明 `session.read`。
+
+```python
+def bind_preview(ctx, render):
+    preview = ctx["capabilities"].restrict("session.read")
+    assert preview.status("session.write") == "restricted"
+
+    def start(ready):
+        render(ready["session.read"]())
+
+    return preview.inject("session.read", start)
+```
+
+`RestrictableCapabilityPoolView.restrict(*ids)` 接受精确 ID，创建时不初始化提供者。可以等待已声明但暂时下线的实现。空参数得到空视图，`state.kv` 和 `plugin.log` 也要显式传入。子视图的查询、旧服务键、必需和可选依赖都受该范围约束，继续派生只能缩小范围。
+
+子视图与父池共享插件本次加载的生命周期和撤权记录。卸载、试载失败或撤权后，重新授权也不会恢复已失效的函数。普通父池中的写操作、密钥访问和模型调用等也会复核授权。部分只读能力保留原函数身份，已交出的数据和任意嵌套对象无法统一撤回。
+
+### 查询能力为何不可用
+
+`caps.status("ui.notify")` 只检查当前池，不构造实现，也不会记录首次使用。可以在构建可选菜单时查询，再决定是否显示操作。真正取值时仍会核对当前授权。
+
+| 返回值 | 含义 | 调用方处理 |
+|---|---|---|
+| `available` | 当前池允许取用 | 按需取值，构造时仍可能失败 |
+| `undeclared` | 当前池未获得该能力 | 检查清单与启用状态，按需重新取池 |
+| `restricted` | 当前子视图未包含该能力 | 由创建视图的调用方决定传入范围 |
+| `unsupported_surface` | 能力目录未列出当前 UI 或工具入口 | 在支持该能力的入口调用 |
+| `unavailable` | 已声明，当前没有注册实现 | 检查提供者加载情况，暂时关闭可选功能 |
+| `unknown` | 能力目录中没有这个 ID，当前池也没有可用实现 | 检查拼写和宿主版本 |
+| `disposed` | 当前插件实例的作用域已关闭 | 停止使用旧引用 |
+
+通过 `caps[cap_id]` 或 `require` 取值失败时，可读取 `CapabilityDenied.reason`。提供者在构造期间被替换会返回 `replaced`，本次旧结果不会写入新缓存。无关能力的变化不会打断本次构造。
+
+### 热重载后的权限与引用
+
+相同入口和声明集合的池可共享只读的提供者索引。插件身份、窗口、有效授权、已构造的值和释放回调仍归各自的池或作用域。提供者变化时，宿主仅让相关索引失效，旧池下次访问时更新。即使索引被移出 512 项常用缓存，只要有池引用它，仍会收到更新。无声明的兼容池不会因需要显式授权的跨插件服务变动而刷新。
+
+宿主可用 `with registry.registration_batch() as batch` 连续调用 `batch.register(...)`。主实现和旧键一起提交。准备抛错、注册表清空或待写条目被并发替换时整批取消。一次提交只通知同一依赖一次，通知在注册表锁外执行。清空或替换注册表后，UI 和工具入口首次取用会分别重新注册内置提供者。相关测量见[能力重绑实测](../perf/perf-ledger.md#plugin-reload-scope-20261226)。
+
+- 宿主按插件作用域跟踪依赖和托管资源。复核一份清单时，只通知相关作用域内的登记。清理一条订阅失败会记录异常，其余资源继续释放。旧服务键重新指向别的实现时，通过旧键建立的托管订阅会失效，使用未变主实现的功能继续运行。
+- 清单收紧后，旧池下次访问会重新检查权限。新增权限需从宿主重新取池。替换能力实现后，受影响的池会在访问时更新，未变的实例继续复用。
+- 卸载使旧池失效。同名重装会拿到新的作用域。工具候选版本注册失败时只释放本次试载的资源，成功发布后才释放旧版资源。
+- 高风险能力的函数、绑定方法、内建函数和 `functools.partial` 在调用时检查作用域、授权与实现。检查还覆盖直接返回的操作字典、`tool.inject` 与 `plugin.control` 工厂返回的操作、`team.manage` 白名单方法和 `storage.db` 数据库读写。保存旧函数后即使经历一次撤权再授权，旧函数也不能恢复权限。
+- 插件与宿主共享进程。已返回的数据、任意嵌套对象、已启动任务和插件自建资源无法统一撤回。只加载可信插件，并为自建资源登记清理函数。
+
+循环策略、序列化器等运行时入口使用 `pool_for`、`caps_for`、`tool_registry_api` 时，宿主按真实清单名和本次加载的模块确定资源归属。显式选择 `surface="tool"` 只改变可访问的能力集合。该入口换代后，旧回调无法重新取池，旧的高风险操作也会失效。同一插件的工具和 UI 仍按自己的生命周期运行。
+
+重载触发、依赖顺序和测试方法见[插件热重载](plugin-reload.md)。
+
 ### 未声明时抛异常
 
 ```python
@@ -114,7 +332,7 @@ app.plugins.capabilities.pool.CapabilityDenied:
 
 ## 4. 能力清单
 
-`level` 用于审核分级，不参与运行时裁剪（运行时只看声明）。
+`level` 标记审核等级。可用能力由清单与注册面决定，`high` 级的直接函数还会在调用时复核授权。
 
 ### 模型
 
@@ -181,14 +399,16 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `session.list` | medium | 窗口内存会话列表与元数据（`host.session_manager.sessions`） |
 | `session.history` | medium | **持久化**历史会话只读面（列表 / 归档 / 项目聚合 / 有界消息窗口与稳定消息定位 / 团队会话查询 / 当前窗口临时会话列表） |
 | `session.history.write` | **high** | 改写持久化历史（置顶 / 移动项目 / 归档 / 恢复 / 删除 / 导入） |
-| `session.manage` | **high** | 切换 / 新建当前会话（加载历史会话、清空开新会话），其中 `select(session_id, message_id="")` 可在打开会话后按稳定消息 ID 定位 |
+| `session.manage` | **high** | 切换 / 新建 / 关闭当前会话（加载历史会话、清空开新会话、关闭临时会话），其中 `select(session_id, message_id="")` 可在打开会话后按稳定消息 ID 定位 |
 | `session.interrupt` | medium | 停止当前流式输出（入队，本轮结束后执行） |
+| `session.lifecycle` | medium | UI 侧按会话查询所属窗口与忙闲状态，订阅前后台事件与永久移除通知 |
+| `session.handoff` | medium | 工具专用，按来源会话和当前请求登记一次交接 |
 | `session.new` | medium | 新建会话（入队，停流后执行） |
 | `session.send` | medium | 发消息驱动一轮对话，支持 queue 排队、skip 在目标会话忙或已有待处理请求时拒绝、hook 在目标会话流式中注入当前轮，ephemeral 不写会话且不渲染气泡，window_id 可定向到指定窗口 |
 
 > `session.list` 与 `session.history` 不是一回事：前者是**当前窗口内存里的活跃会话对象**（`host.session_manager.sessions`），后者是 `HistoryManager` 的**跨会话落库记录**（含归档、项目归属、团队 run_id）。取历史面板数据必须用 `session.history`。
 
-> `session.history.temp_sessions()` 返回当前窗口内存里的临时会话（不落盘、不属于任何项目），供历史列表「最近」分组显示；切走时宿主保留会话对象，点击仍走 `session.manage.select(session_id)` 切回。
+> `session.history.temp_sessions()` 返回当前窗口内存里的临时会话（不落盘、不属于任何项目），供历史列表「最近」分组显示；切走时宿主保留会话对象，点击仍走 `session.manage.select(session_id)` 切回；列表行「关闭」走 `session.manage.close_temp(session_id)`（前后台均须空闲才能关闭，只有关闭当前会话时才重置视图）。
 
 > `session.history.message_window(session_id, limit=..., before_index=...)` 返回带绝对索引和稳定 `message_id` 的有限窗口。传入 `message_around_id` 会按该 ID 居中读取；ID 内含位置与消息摘要，旧消息改写或删除后会返回 `found=false`，避免跳到相同内容的其他消息。
 
@@ -196,9 +416,26 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 
 > `session.history.write` 的写动作**内部已含宿主联动通知**（历史页刷新 + 欢迎卡片失效 + 跨窗口广播）。插件调完不必再自己调窗口方法。
 
-> `session.interrupt` / `session.new` / `session.send` 从工具线程调用时先登记到按 `window_id` 隔离的动作队列，避免工具在自己的 worker 中同步停流。前台会话的动作等当前 worker 安全收尾后执行；定向到后台会话的发送由主线程转交给该会话 runner，不切换前台视图。缺少有效窗口 ID 时拒绝写入。
+> `window_id` 定位宿主，`expected_session_id` 指定动作所属会话。工具线程调用 `session.interrupt`、`session.new` 和 `session.send` 时先入队。去重、失败回滚和停止按会话隔离。旧式 `new` 仅改写同批已入队的第一条同源继续指令。
 >
-> 同一队列中 `session.new` 执行后，链上尚未执行且 `expected_session_id` 仍指向被替换源会话的动作（典型：交接三连 `interrupt → new → send` 的继续指令）自动重定基到新会话，按当前会话发送路径落到新会话。
+工具执行期间，SDK 在 tool 面解析能力时优先使用当前执行器，与工具上下文中注入的能力池一致。UI 面仍按插件绑定和活跃窗口解析。
+
+通过 SDK 获取会话生命周期接口和订阅句柄。
+
+~~~python
+api = caps_for("session.lifecycle", surface="ui")()
+status = api["status"](session_id, window_id)
+handle = api["subscribe"](on_session_event)
+handle["refresh"]()
+# 停止监听时调用
+handle["close"]()
+~~~
+
+查询返回所属窗口 ID 和忙闲状态，找不到目标时返回空字典。首次订阅和窗口变化时刷新连接。撤销 `session.lifecycle`、替换提供者或卸载插件时，宿主停止向旧订阅交付事件。后台线程撤权时先阻止回调，再将窗口信号的断开操作交给 Qt 主线程。回调参数依次是事件名、窗口 ID、会话 ID 和事件数据。收到 session_removed 时只清理对应会话。订阅不授予发送权限，发送仍需单独声明 session.send。
+
+> 交接工具调用 `session.handoff(source_session_id=..., title=..., content=..., text=...)`。来源必须与当前工具执行上下文一致。返回 True 表示已入队，当前请求成功结束后才创建目标并发送继续指令。停止或失败会丢弃动作。目标的 `SessionStart` 上下文携带 `handoff` 字典，包括 `source_session_id`、`target_session_id` 和 `content`。插件核对目标后注入正文，不再读取旧的共享 `pending.json`。
+>
+> 成功切换后插件收到一次 `session_bound`。归档、删除或丢弃临时会话后，`session_removed` 携带 `window_id` 和 `session_id`，插件可据此取消该会话的定时任务等资源。确认报错或切换前台不触发移除。
 >
 > `session.send` 的 `mode` 按目标会话执行。queue 默认进入该会话的请求队列。skip 在调用时目标会话正在运行或已有待处理请求时返回 False，并在动作执行前再次检查，避免并发入队后重复派发。hook 在目标会话流式中经 `_hook_message_queue` 静默注入当前轮，worker 后续消费且不建卡、不打断。目标会话空闲时 hook 降级为普通发送。忙状态读取目标 runner 和 ConversationService 的运行及排队快照。
 
@@ -212,6 +449,12 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 |---|---|---|
 | `input.read` | medium | 输入框文本与附件列表 |
 | `input.write` | medium | 写入输入框文本 |
+| `input.subscribe` | medium | 订阅当前输入框的编辑和补全事件 |
+
+- `read()` 保留 `text` 和 `attachments`。`read(with_scope=True)` 额外返回 `available`、`window_id` 和 `session_id`，异步写回前应重新读取，核对原会话和草稿。
+- `write(text, append=False, focus=True, preserve_mentions=True)` 把替换或追加合并为一次可撤销操作，保留原始附件引用。`write("", focus_only=True)` 只恢复焦点。两种写法都只操作绑定的输入框，缺失时抛出 `RuntimeError`。原有的普通写入行为保持不变。
+- `sub = pool["input.subscribe"](changed=on_edit, completion=on_hint)` 的两个回调都不带参数。内容由单独的 `input.read` 获取。面板隐藏时调用 `sub.close()`，卸载或撤权时宿主也会解绑。
+- 工具栏按钮的左右键回调都能从 `ctx["capabilities"]` 取当前窗口的授权能力。没有上下文的 UI 命令可用 SDK `pool_for(plugin=PLUGIN_NAME, surface="ui", active=True)` 在调用时绑定当前对话窗口。没有可用窗口时返回 `None`。此选项不能与显式 `host` 同用。
 
 ### 智能体
 
@@ -277,8 +520,10 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `tool.read` | low | 工具注册表元数据查询 |
 | `tool.register` | **high** | 运行时注册插件工具（source 强制 `plugin:<name>`，卸载时按来源清理） |
 | `tool.unregister` | medium | 注销本插件注册的工具（仅限 source 为自己的） |
-| `tool.inject` | **high** | 向 LLM 注入工具（改变模型可见行为） |
+| `tool.inject` | **high** | UI 和工具入口均可登记、撤销本插件的工具 schema 过滤器，影响模型看到的工具列表 |
 | `tool.execute` | **high** | 执行任意工具 |
+
+`caps["tool.inject"]()` 提供 `register_schema_filter(owner, fn)`、`unregister_schema_filter(owner)` 和 `apply_schema_filters(schemas, ctx)`。前两项的 `owner` 必须与插件清单名相同。同一插件只保留一个过滤器。工具重载试运行失败时保留旧过滤器，成功后再切换。UI 经 `tool_registry_api("inject")` 注册的过滤器随 UI 卸载。宿主清理旧回调时核对对象身份，避免误删同名新版本。
 
 ### 对话引擎
 
@@ -302,7 +547,10 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `mcp.register` | medium | 注册进程内 MCP server 工具处理器（见下） |
 | `lsp.query` | medium | LSP 查询 |
 | `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10MB |
-| `task.background` | medium | 在宿主线程池跑插件后台任务，返回 handle（`cancelled()` / `progress()`），`on_done`/`on_error` 词回主线程 |
+| `task.compute` | medium | 受信任的纯 Python 计算，收发字节串。源码版使用同进程独立解释器，打包版使用工作线程 |
+| `task.background` | medium | 在宿主线程池运行任务，返回提供 `cancelled()` 和 `progress()` 的句柄。完成和异常回调派回主线程 |
+
+`task.background` 的任务属于创建它的 UI 或工具作用域。作用域关闭、能力撤销或提供者换代时，宿主尝试取消排队任务，向运行中任务发出协作取消请求，并在主线程执行前丢弃失效回调。同名插件重装后请重新获取能力。计算循环、分段读写等长任务应定期检查 `handle.cancelled()`，及时结束并释放自己的资源。已经执行的外部操作不会自动回滚。
 
 `mcp.register` 是注册型能力，池值是一个注册函数，插件经 `caps_for("mcp.register", surface="ui")` 取来调用，把工具 handler 登记进宿主进程内的 `LocalMcpGateway`：
 
@@ -314,12 +562,78 @@ register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 
 配套 `.mcp.json` 用 `type: http` + `url: ${LOCAL_MCP}/browser`，宿主连接前把占位符替换成 gateway 的运行时地址（端口 `:0` 由 OS 分配），走现成的 `streamablehttp_client`。这样 MCP server 不需要外部 python 子进程，打包版也不依赖系统解释器装了 `mcp`/`httpx`。handler 只需返回 `{"text": str}`，gateway 负责包成 `CallToolResult`。插件卸载时宿主按 plugin 自动注销 handler。
 
+### 按面板管理任务和资源
+
+插件继续通过 `app.plugins.sdk.pool_for()` 取池。下面的例子假定清单声明了 `task.compute` 和 `session.read`，并在 Qt 主线程创建面板。
+
+```python
+from app.plugins.sdk import pool_for
+
+
+def count_lines(data):
+    return str(len(data.splitlines())).encode()
+
+
+def bind_panel(panel, session_id):
+    pool = pool_for()
+    if pool is None:
+        return
+    scope = pool.branch("task.compute", "session.read", owner=panel)
+    read_title = scope.session_reader(session_id, "name")
+    panel.setWindowTitle(read_title()["name"])
+
+    def update(text):
+        scope["task.compute"](
+            count_lines, text.encode(), "line-count", key="lines", timeout=5,
+            on_done=lambda data: panel.count.setText(data.decode()),
+            on_error=lambda exc: panel.count.setText("计算失败"),
+        )
+
+    scope.connect(panel.input.textChanged, update, latest=True)
+    return scope.close
+```
+
+- `restrict(*ids)` 只裁剪权限，`branch(*ids, owner=...)` 还创建独立的资源作用域。省略 ID 得到空能力集。二者都不能扩大上级授权。主动调用 `close()`、销毁 owner 或卸载插件时，子作用域按登记逆序释放。隐藏控件不会销毁它，想在隐藏时停掉任务可调用返回的关闭函数。
+- `activate(setup)` 在注册提交后调用同步的 `setup()`，允许返回同步清理函数。`timer(ms, callback)` 和 `connect(signal, callback, latest=False)` 用于 Qt 主线程，都会返回提前停止函数。需要每条消息时保留默认设置。只关心最后一次更新时使用 `latest=True`。单个定时器或信号回调连续失败 3 次就被断开，其它连接继续工作。
+- `session_reader(sid, *fields)` 生成一个无参数读取函数。仅可选 `session_id`、`name`、`messages`、`system_prompt`，返回所选字段的深拷贝。调用时复核授权和实际会话 ID，不传递 `extras` 加载器。长对话按需取消息，避免反复复制。
+- 两条任务通道保留 `name`、`on_done`、`on_error`、`cancel()` 和 `snapshot()`。同一作用域、同一通道的非空 `key` 表示新请求取代旧请求。超额提交抛出 `RuntimeError`，界面应允许稍后重试。超时和取消都会丢弃结果，不调用完成或错误回调。需要恢复按钮时可结合界面的关闭动作和任务状态。
+- `timeout` 单位为秒，涵盖试载、排队、运行和交付等待。普通任务默认不设时限，计算默认 30 秒。超期时在任务检查、执行和交付边界生效，无法强杀线程。在长循环中定期判断普通任务的 `handle.cancelled()`。计算函数没有句柄，宜拆成短小、无副作用的单元。
+- 计算函数只接收一个 `bytes`，返回 `bytes`。输入、输出和编译后的函数代码各限 4 MiB。使用无闭包、无默认参数的同步 Python 函数。只依赖内置函数或函数内部导入的纯 Python 模块。禁止依赖宿主全局变量、Qt、原生扩展或插件对象。解释器仅在同一作用域内复用，空闲约 1.5 秒后关闭。打包环境在执行前选择线程路径，不重试已执行的代码。
+
+#### 任务配额和诊断
+
+| 通道 | 全局工作线程 | 每插件并发 | 每插件未释放 | 全局未释放 |
+|---|---:|---:|---:|---:|
+| `task.background` | 4 | 3 | 64 | 256 |
+| `task.compute` | 2 | 1 | 8 | 24 |
+
+UI 和工具入口共享同一插件的额度，多个插件按轮次调度。试载、排队、执行、等待主线程交付均计入未释放数量。相邻完成回调共用约 4 ms，达到预算时让 Qt 先处理其它事件。单个回调仍需控制耗时。清单可通过可选的 `task_limits` 收紧各通道的上限。各字段为正整数，`timeout_ms` 最大为一天，`max_compute_bytes` 只限制计算输入输出。示例配置如下。
+
+```json
+{
+  "task_limits": {
+    "max_concurrency": 1,
+    "max_outstanding": 4,
+    "timeout_ms": 15000,
+    "max_compute_bytes": 1048576
+  }
+}
+```
+
+插件市场诊断报告列出活动作用域、任务压力、慢操作和断开次数。已有 `plugin.control` 授权的管理界面可调用 `pool["plugin.control"]["runtime"]("插件名")`，省略插件名查全部。聚合计数最多保留 512 个插件与操作组合，不保存任务内容和异常栈。详见[实测方法和限制](../perf/perf-ledger.md#shared-plugin-runtime-20261226)。
+
+共享进程适用于可信插件。能力授权和数据边界约束经宿主发放的操作，无法防御任意 Python 代码直接访问系统、无限循环、耗尽内存或通过原生代码导致进程崩溃。插件自行启动的线程和外部操作需自行登记清理，涉及不受信任的实现仍需进程及系统权限隔离。
+
 ### 界面
 
 | ID | level | 说明 |
 |---|---|---|
 | `ui.notify` | low | 弹 InfoBar 通知 |
-| `ui.card.show` | low | 显示浮动卡 |
+| `ui.card.show` | low | 切换浮动卡，可指定只展开自己的卡 |
+| `ui.settings.open` | low | 打开本插件独立设置页或插件详情页签 |
+| `ui.settings.close` | low | 关闭正在显示本插件的设置页 |
+| `ui.clipboard.write` | medium | 在 UI 线程写入剪贴板纯文本，无读取接口 |
+| `ui.url.open` | medium | 在 UI 线程通过系统浏览器打开有效的 HTTP 或 HTTPS 地址 |
 | `ui.card.hide` | low | 隐藏浮动卡 |
 | `ui.artifacts.show` | medium | 向消息卡片成果栏推送成果条目（image/video/html/text/file 五类分控件；`show(items, target="latest", call_id="")`，返回投递条目数；多次调用按 `path` 累积不覆盖；`ToolResult.artifacts` 字段是工具插件的免声明通道，随消息落库可在重开会话后恢复） |
 | `ui.exclusive` | medium | 独占 UI 模式 |
@@ -328,6 +642,26 @@ register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 | `ui.dialog` | low | 文件 / 目录选择、确认框、单行输入（跟随主题） |
 | `ui.events` | low | 订阅 / 发布 UI 事件总线（主题切换 / 欢迎页刷新 / 全局对话报错 `conversation_error` 等） |
 
+
+**打开插件自己的设置**
+
+在清单中声明 `ui.settings.open`。返回浮动卡时如需关闭设置，再声明 `ui.settings.close` 和 `ui.card.show`。下面是互相独立的调用示例。
+
+```python
+jump = ctx["capabilities"]["ui.settings.open"]
+jump(tab="workshop")      # register_settings_tab 注册的局部 ID
+jump(section="config")    # 插件设置 → 本插件 → 配置
+jump(section="perms")     # 权限
+jump(section="about")     # 关于
+jump(section="auto")      # 优先配置，其次权限，最后关于
+jump()                    # 优先独立页中优先级最高的一页，否则同 auto
+```
+
+没有回调上下文时从 `app.plugins.sdk` 导入 `caps_for`，用 `caps_for("ui.settings.open", plugin=PLUGIN_NAME, surface="ui")` 获取同一能力。调用前检查它是否可调用。插件身份由能力池绑定。`tab` 和 `section` 只能选一个，不能传宿主内部路由、其他插件名或系统页面。不存在的目标、不可用的宿主和非 UI 线程调用会返回 `False`。首次创建设置页遇到窗口拖动时，`True` 表示请求已排队，宿主恢复时会复查授权。重复打开保持页面可见。`pool["ui.settings.close"]()` 仅在本插件的设置页正显示时生效。
+
+`pool["ui.card.show"](card_id)` 保持原来的开关行为。`pool["ui.card.show"](card_id, reveal=True, payload={"angle_id": angle_id})` 只展开调用方的卡，传入字典时调用页面的 `on_card_revealed(payload)`。返回成功后再关闭设置，避免跳转失败丢失当前位置。
+
+独立页注册时传 `metadata={"fill_height": True}` 可占满可用高度。普通表单仍贴顶。使用 SDK `refresh_field_styles(widget)` 更新字段样式，`WebView.setSelectPopupStyle(combo)` 让单选菜单沿用指定组合框，传 `None` 恢复默认。
 
 **复用历史消息刻度**
 
@@ -426,16 +760,32 @@ caps["stream.subscribe"]({
 })
 ```
 
-连接登记到能力注册表，插件卸载时由 `UIPluginRegistry.unload_plugin` → `release_plugin` 统一断开。**插件不需要自己 disconnect。**
+#### 流订阅的生命周期
+
+`stream.subscribe` 返回已连接的名称列表。调用列表的 `.close()` 可提前断开本次连接，重复调用安全。其他视图用同一个回调建立的连接保持有效。能力提供者被替换或移除、权限被撤销、插件卸载时，宿主也会清理连接。`stream.errors` 继续返回布尔值，连接遵循相同的回收规则。已经进入 Qt 队列的事件仍可能送达。
+
+需要在提供者重新上线后自动订阅时，可在 UI 主线程使用 `inject`。清单仍须声明 `stream.subscribe`。
+
+```python
+def bind_stream(ready):
+    connection = ready["stream.subscribe"]("stream_finished", on_finished)
+    return connection.close
+
+
+stop = caps.inject(["stream.subscribe"], bind_stream)
+# 视图提前关闭或改绑其他后端时调用 stop()
+```
+
+`inject` 等到该组能力全部可用时调用一次初始化函数。提供者下线时先调用清理函数，依赖重新就绪后再次初始化。撤权或卸载结束这次登记，重新授权后要从新实例的能力池重新登记。初始化和清理都应快速、同步地返回。实际用法见 `plugins/agent_trace/ui/trace_collector.py`。
 
 ### 插件管理 / 命令
 
 | ID | level | 说明 |
 |---|---|---|
 | `plugin.read` | low | 已安装插件列表 / 元数据 |
-| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记）、按条目激活、卡片方位迁移（仅 `card` 类）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
+| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记和卡片当前方位 `container`）、按条目激活、卡片方位迁移（仅 `card` 类）、`popout(kind, key)` 弹出卡片或前置独立窗口（`card` / `window`，成功返回 `True`）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
-| `plugin.config.write` | medium | 写本插件自己的配置（仅 `config_schema` 已声明字段） |
+| `plugin.config.write` | medium | 写本插件 `config_schema` 字段或 `config_keys` 声明的自管键 |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |
 | `plugin.control` | **high** | 按插件名重载组件、在主线程卸载 UI、停止网关及配对暂停和恢复文件监听 |
 | `plugin.enable` | **high** | 启用 / 禁用其他插件：写启停配置 → 主线程全组件补载或清理 → `plugin_changed` 广播 → 刷新侧栏。返回 `{ok, name, enabled, reason}`，`reason` 区分 `missing` / `self`（拒绝对自身禁用）/ `protected`（核心插件不可禁用）/ `no_change` / `timeout` / `unavailable` / `error`（`detail` 带原始消息） |
@@ -445,6 +795,10 @@ caps["stream.subscribe"]({
 | `team.read` | low | 团队成员 / 角色 / 运行状态（只读门面，写操作不可见） |
 | `team.send` | medium | 向团队成员派发任务邮件（写对方邮箱） |
 | `team.session` | **high** | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） |
+
+自绘设置页可在清单顶层声明 `"config_keys": ["provider", "state"]`。这些键不生成自动配置卡。`write(key, value)` 与 `write({"provider": "one", "state": {}})` 都会先校验全部键，再合并保存一次，成功后逐键发布 `plugin.config.changed`。`read(key, default)` 读取单项，`read()` 可同时读取表单生效值和已保存的自管键。读写仍需分别声明对应的配置能力。
+
+`caps["plugin.control"]()` 的 `suppress_watcher(duration=180.0)` 接受有限的非负秒数。安装流程应在 `finally` 里配对调用 `resume_watcher()`。每次恢复只释放当前插件实例的一次暂停，不能结束其它插件的安装或宿主配置同步。实例释放时宿主清理其持有的暂停，监听器也会检查超时和撤权。
 
 ### 存储
 
@@ -718,6 +1072,6 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 
 `session.focus(window_id, session_id)` 校验身份后激活原标签。显式传入 `reopen=True` 时会按会话 ID 查找其现有窗口，或在新标签中打开已保存的会话。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
 
-`question.control.snapshot(window_id, session_id)` 和 `answer(text, window_id=..., session_id=..., call_id=...)` 用于就地提问。`permission.control` 是高权限 UI 能力，`snapshot(window_id, session_id, call_id)` 返回当前人工请求，`answer(window_id, session_id, call_id, decision)` 提交一次 allow 或 deny。原审批卡与伙伴共用同一决策入口。
+`question.control.subscribe(callback)` 按会话广播提问生命周期（`asked` / `page` / `closed` / `focus`，payload 带 `session_id` 与提问发生时刻的 `asked_at`），后台会话（未弹提问卡）同样通知；`focus` 的 `active`（bool）表示用户焦点进入/离开当前提问卡（宿主自动聚焦不计，插件可据此暂停/恢复倒计时）；`snapshot(session_id=...)` 读取该会话挂起提问，`answer(text, window_id=..., session_id=..., call_id=...)` 按会话提交答案（后台会话需 `call_id` 与服务挂起载荷一致）；`countdown(seconds, session_id=...)` 只驱动当前窗口正在显示该会话的提问卡倒计时。`permission.control` 是高权限 UI 能力，`snapshot(window_id, session_id, call_id)` 返回当前人工请求，`answer(window_id, session_id, call_id, decision)` 提交一次 allow 或 deny。原审批卡与伙伴共用同一决策入口。
 
 自动配置表单或 `plugin.config.write` 保存成功后在 `ui.events` 发布 `plugin.config.changed`，载荷为 plugin_name 和 key，可用 `plugin.config.read` 读取自己的生效值。

@@ -230,7 +230,7 @@ def main() -> int:
         QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(["mention-open"])
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
 
     from app.utils.config import Settings
     from app.widgets.cards.floating.file_mention_card import FileMentionCard

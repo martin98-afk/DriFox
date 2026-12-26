@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import sys
 import time
 from pathlib import Path
 from typing import Dict, List
@@ -123,7 +122,6 @@ def _footer_avg_throughput(ctx) -> dict | None:
             tps = tokens / gen_s
             return {
                 "text": f"{_fmt_tps(tps)} tok/s",
-                "color": _tps_color(tps),
                 "tooltip": "当前这条回复的实时吞吐量（估算 token ÷ 累计出字秒数，已排除工具执行空档）",
             }
 
@@ -134,7 +132,6 @@ def _footer_avg_throughput(ctx) -> dict | None:
         tps = total_tokens / total_gen_s
         return {
             "text": f"{_fmt_tps(tps)} tok/s",
-            "color": _tps_color(tps),
             "tooltip": f"本会话 {rounds} 次调用平均吞吐量（Σ输出 token ÷ Σ生成秒）",
         }
     except Exception as e:  # noqa: BLE001 — 页脚回调异常不能影响消息渲染
@@ -168,13 +165,18 @@ def _aggregate_records(ctx):
     均值从 40+ 拉到个位数；纯工具调用尤其容易命中（模型不吐正文/思考，
     sink 曾只在 content/reasoning 打 TTFT）。少一个样本好过贡献错误数值。
     """
-    from .trace_collector import TraceCollectorHub
-    from .trace_models import EntryKind
+    global _ENTRY_KIND_CLS
+    if _ENTRY_KIND_CLS is None:
+        import importlib as _il
+        _EK = _il.import_module(__name__ + ".trace_models").EntryKind
+
+        _ENTRY_KIND_CLS = _EK
+    EntryKind = _ENTRY_KIND_CLS
 
     mw = ctx.get("main_widget")
     if mw is None:
         return None
-    collector = _footer_hub(TraceCollectorHub).collector_for(mw)
+    collector = (_FOOTER_HUB or _get_footer_hub()).collector_for(mw)
     if collector is None:
         return None
     # 投影未跟上会话切换时不聚合：加载历史会话瞬间 collector.records 可能还
@@ -260,51 +262,31 @@ def _fmt_tps(tps: float) -> str:
     return f"{tps / 1000:.1f}K" if tps >= 1000 else str(round(tps))
 
 
-# 页脚吞吐量配色阈值（tok/s）：慢 = 红，一般 = 黄，其余 = 绿
-_TPS_SLOW = 30
-_TPS_OK = 60
-_COLOR_SLOW = "#f85149"
-_COLOR_OK = "#d29922"
-_COLOR_FAST = "#2ea043"
-
-
-def _tps_color(tps: float) -> str:
-    """吞吐量配色：<30 红 / <60 黄 / 其余绿（红绿语义对齐差异徽章的 +/-）。"""
-    if tps < _TPS_SLOW:
-        return _COLOR_SLOW
-    if tps < _TPS_OK:
-        return _COLOR_OK
-    return _COLOR_FAST
-
-
 # 页脚与轨迹卡共享的窗口采集器 hub（模块级单例；
 # 轨迹卡未打开也能对任意窗口惰性建 collector 并重投影落盘消息）
 _FOOTER_HUB = None
+_ENTRY_KIND_CLS = None
+
+
+def _get_footer_hub():
+    """进程级共享 hub（与轨迹卡片同一份；跨热重载保留 collector 的订阅与计时）。"""
+    import importlib
+
+    tc_mod = importlib.import_module(__name__ + ".trace_collector")
+    return tc_mod.get_process_shared_hub()
 
 
 def _footer_hub(hub_cls):
-    global _FOOTER_HUB
-    if _FOOTER_HUB is None:
-        from PyQt5.QtCore import QCoreApplication
-
-        _FOOTER_HUB = hub_cls(QCoreApplication.instance())
-    return _FOOTER_HUB
+    return _FOOTER_HUB if _FOOTER_HUB is not None else _get_footer_hub()
 
 
 def register_ui(registry) -> None:
     """注册 agent_trace 的 UI 组件。"""
-    # 热重载兼容：清理旧子模块缓存（避免 Python 用旧 sys.modules 引用）
     global _FOOTER_HUB
-    if _FOOTER_HUB is not None:
-        _FOOTER_HUB.dispose()
-        _FOOTER_HUB.deleteLater()
-        _FOOTER_HUB = None
-    prefix = "ui_plugin_agent_trace."
-    stale = [k for k in sys.modules if k.startswith(prefix)]
-    for k in stale:
-        del sys.modules[k]
-
-    # 延迟 import — card widget 依赖 qfluentwidgets / PyQt5，注册期不必即时加载
+    # 热重载不销毁共享 hub：collector 后台持续收集，重开卡片或切回页签只是重绑显示。
+    # 仅丢弃本模块缓存的 hub 弱引用占位（重新从进程级单例拿）。
+    _FOOTER_HUB = None
+    # 延迟 import — card widget 依赖 PyQt5，注册期不必即时加载
     from .trace_card import TraceCardWidget
 
     icons_dir = _plugin_icons_dir()

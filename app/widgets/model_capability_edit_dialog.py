@@ -23,7 +23,7 @@ from typing import Any, Dict, Tuple
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, ComboBox, LineEdit, MaskDialogBase, PrimaryPushButton, PushButton
+from app.ui import BodyLabel, ComboBox, LineEdit, MaskDialogBase, PrimaryPushButton, PushButton
 
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_font_family_css

@@ -1,0 +1,142 @@
+"""一次模型请求的发送上限、单调时钟截止点及取消信号。上下文只绑定在请求线程上。"""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
+
+MAX_SENDS = 3
+REQUEST_TIMEOUT = 600.0
+_active: ContextVar[RequestControl | None] = ContextVar("model_request_control", default=None)
+
+
+class RequestCancelled(Exception):
+    """调用方已停止请求。"""
+
+
+class RequestDeadline(TimeoutError):
+    """本次调用（含等待重发）的时间已用尽。"""
+
+
+class ResponseTimeout(TimeoutError):
+    """请求已交付网络，等待响应头超时，无法确认服务端是否已经执行。"""
+
+
+class UploadTimeout(TimeoutError):
+    """传输器确认在写入阶段超时。"""
+
+
+class TransportHTTPError(RuntimeError):
+    """保留非 SDK 通道的状态码和响应头供重试、鉴权刷新及健康上报使用。"""
+
+    def __init__(self, message: str, response: Any):
+        super().__init__(message)
+        self.response = response
+        self.status_code = response.status_code
+
+
+def current_request() -> RequestControl | None:
+    return _active.get()
+
+
+def network_cause(error: BaseException) -> BaseException:
+    """OpenAI SDK 把写入、连接、读取超时都包装为同一种异常，保留具体阶段。"""
+    import httpx
+
+    cause = error.__cause__
+    return cause if isinstance(cause, httpx.TransportError) else error
+
+
+class RequestControl:
+    def __init__(self, cancelled: Callable[[], bool], timeout: float = REQUEST_TIMEOUT, attempts: int = MAX_SENDS):
+        self.cancelled = cancelled
+        self.deadline = time.monotonic() + timeout
+        parent = current_request()
+        if parent:
+            self.deadline = min(self.deadline, parent.deadline)
+        self.limit = min(MAX_SENDS, attempts)
+        self.sent = 0
+        # 本请求已经明确被拒的可选字段。重建请求体时保留降级结果。
+        self.unsupported: set[str] = set()
+        self.response_started = False
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._socket: socket.socket | None = None
+        self._watcher: threading.Thread | None = None
+
+    @contextmanager
+    def activate(self) -> Iterator[RequestControl]:
+        token = _active.set(self)
+        try:
+            yield self
+        finally:
+            _active.reset(token)
+            self._stop.set()
+            with self._lock:
+                self._socket = None
+
+    def remaining(self) -> float:
+        if self.cancelled():
+            raise RequestCancelled("已停止模型请求")
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise RequestDeadline("模型请求已达到总时间上限")
+        return left
+
+    def claim(self) -> None:
+        self.remaining()
+        if self.sent >= self.limit:
+            raise RequestDeadline("模型请求已达到发送次数上限")
+        self.sent += 1
+        self.response_started = False
+
+    def can_retry(self, error: Exception) -> bool:
+        import httpx
+
+        if self.cancelled() or self.sent >= self.limit or time.monotonic() >= self.deadline:
+            return False
+        if isinstance(error, (RequestCancelled, RequestDeadline, ResponseTimeout)):
+            return False
+        cause = network_cause(error)
+        if isinstance(cause, (UploadTimeout, httpx.WriteTimeout)):
+            return self.sent - len(self.unsupported) < 2
+        # SDK 包装的响应头超时、已收到 2xx 后的读取超时都可能重复触发模型推理。
+        if isinstance(cause, httpx.ReadTimeout) and (cause is not error or self.response_started):
+            return False
+        return not (self.response_started and isinstance(cause, (httpx.ReadError, httpx.RemoteProtocolError)))
+
+    @contextmanager
+    def blocking_io(self, sock: socket.socket | None, timeout: float | None) -> Iterator[float]:
+        """仅在当前同步读写期间持有 socket，不能中断已经归还池的连接。"""
+        left = self.remaining()
+        if sock is not None:
+            with self._lock:
+                self._socket = sock
+            if self._watcher is None:
+                self._watcher = threading.Thread(target=self._watch, name="ModelRequestGuard", daemon=True)
+                self._watcher.start()
+        try:
+            yield min(timeout, left) if timeout is not None else left
+        finally:
+            if sock is not None:
+                with self._lock:
+                    self._socket = None
+            self.remaining()
+
+    def _watch(self) -> None:
+        while not self._stop.wait(0.1):
+            if time.monotonic() < self.deadline and not self.cancelled():
+                continue
+            with self._lock:
+                if self._socket is not None:
+                    try:
+                        # 只唤醒阻塞读写，socket 的 close 始终由网络线程负责。
+                        self._socket.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            return

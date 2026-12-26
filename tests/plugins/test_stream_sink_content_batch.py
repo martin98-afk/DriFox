@@ -205,3 +205,40 @@ def test_slow_stream_80ms_flush_independent(mod):
     batches = _content_batches(ctx)
     assert "".join(batches) == "短句一。"
     assert batches[0] == "短句一。", f"80ms 保底应发射首批: {batches}"
+
+
+def test_edit_progress_updates_before_2000_chars_and_across_parallel_calls(mod, monkeypatch):
+    ctx = _Ctx()
+    monkeypatch.setattr(mod, "should_emit_progress", lambda *args: True)
+    events = [
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="a", name="write", index=0),
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="b", name="edit", index=1),
+    ]
+    for index, chunk in [
+        (0, '{"path":"x",'),
+        (1, '{"edits":[{"start_line":10,"end_line":12,'),
+        (0, r'"content":"a\n'),
+        (1, r'"text":"a\nb'),
+        (0, r"b\nc"),
+        (1, '"}]}'),
+        (0, '"}'),
+    ]:
+        events.append(mod.StreamEvent(type="tool_args_delta", index=index, text=chunk))
+    mod.OpenAIChatStreamSink().consume(events, ctx)
+    updates = [
+        (args[0], args[-1].get("_add_lines"), args[-1].get("_del_lines"))
+        for event, args in ctx.emitted
+        if event == "tool_args_updated" and args[-1].get("_status")
+    ]
+    assert updates == [("a", None, None), ("b", 0, 3), ("a", 1, 0), ("b", 2, 3), ("a", 3, 0)]
+
+
+def test_long_write_flushes_throttled_tail(mod, monkeypatch):
+    ctx = _Ctx()
+    monkeypatch.setattr(mod, "should_emit_progress", lambda prev, *args: not prev)
+    events = [mod.StreamEvent(type="tool_call_begin", tool_call_id="w", name="write")]
+    for chunk in ['{"content":"' + "a" * 2048, r"\nb\n", r'c\n"}']:
+        events.append(mod.StreamEvent(type="tool_args_delta", tool_call_id="w", text=chunk))
+    mod.OpenAIChatStreamSink().consume(events, ctx)
+    updates = [args[-1] for event, args in ctx.emitted if event == "tool_args_updated"]
+    assert [p["_add_lines"] for p in updates] == [1, 3]

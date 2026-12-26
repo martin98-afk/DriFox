@@ -20,8 +20,9 @@ import sys
 import threading
 import time
 import urllib.request
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 
@@ -38,6 +39,10 @@ from .archive_downloader import (
 from .data import compare_versions
 from .deps_installer import DepsInstaller
 from .proxy import get_proxy_config
+
+
+# 仅审核当前安装目标，备用下载源沿用同一授权。并行任务和前置插件互不借用确认。
+_verify_download: ContextVar[Callable[[dict | None], None] | None] = ContextVar("verify_download", default=None)
 
 
 def plugin_control():
@@ -797,7 +802,7 @@ class PluginInstaller:
             return None
         return f"{name} 被 {joined} 依赖，禁用后这些插件会因前置缺失而停止加载。确认要禁用请加 force"
 
-    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None) -> bool:
+    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None, verify_manifest=None) -> bool:
         """安装插件并先装其前置插件（按拓扑序，前置先落位）。
 
         失败语义：任一前置装不上即中止，``last_error`` 写明缺谁；已装成功的前置
@@ -843,7 +848,8 @@ class PluginInstaller:
 
         if plan:
             cancel.report(None, f"安装 {name}")
-        return self.install(plugin_meta)
+        with _verify_download.set(verify_manifest):
+            return self.install(plugin_meta)
 
     def install(self, plugin_meta: dict) -> bool:
         """安装插件（自动识别 source 类型）
@@ -1335,6 +1341,11 @@ class PluginInstaller:
                 shutil.rmtree(cache_tmp, ignore_errors=True)
                 raise
 
+            # 在移走旧目录、安装依赖和触发宿主加载之前核对实际清单。
+            verify = _verify_download.get()
+            if verify is not None:
+                verify(self._read_manifest_at(sub_src))
+
             # 解压阶段也允许取消：seal 之前再 check 一次，否则解压期间点的取消
             # 会被 seal 静默吞掉（用户看到「取消中…」却装成功了）
             cancel.check()
@@ -1777,98 +1788,65 @@ class PluginInstaller:
 
     @staticmethod
     def _purge_plugin_module_cache(name: str):
-        """删除/移动插件目录前，清理该插件的模块缓存（线程安全，无 GUI 操作）
+        """移动目录前按真实来源摘除纯 Python 模块。UI 注册及资源由主线程卸载。"""
+        import importlib
+        from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader
+        from types import ModuleType
 
-        UI 插件（含 ui/ 组件的插件）被加载后，其模块（ui_plugin_xxx）会常驻
-        sys.modules，模块对象可能持有 .pyc 句柄，导致插件目录在 Windows 上
-        无法 rmtree 或 move（WinError 32）。
+        if not name or name in (".", "..") or any(c in name for c in ("/", "\\", ":", "\x00")):
+            return
 
-        注意：本方法只做纯数据清理，不触碰任何 Qt 控件 —— UI 插件注册表
-        的卸载（含显示中卡片的自动关闭、widget 销毁）必须在主线程完成，
-        由调用方（marketplace 卡片）在启动后台线程前先执行
-        UIPluginRegistry.unload_plugin(name)。
-
-        本方法执行：
-        1. 从 sys.modules 移除 ui_plugin_{name} 及其子模块 —— 解除 .pyc 句柄
-        2. importlib.invalidate_caches() + gc.collect() —— 失效字节码缓存并回收残留引用
-        3. 删除残留的 ui/__pycache__ —— 兜底清理可能被句柄占用的 .pyc 文件
-
-        任何一步失败都不阻塞删除流程（宁可删除失败后重试，也不因清理失败中断）。
-        """
-        try:
-            import gc
-            import importlib
-            import sys
-
-            from importlib.machinery import ExtensionFileLoader
-
-            safe = name.replace("-", "_").replace(":", "_")
-            head = f"ui_plugin_{safe}"
-            for mod_name in list(sys.modules.keys()):
-                if mod_name == head or mod_name.startswith(head + "."):
-                    del sys.modules[mod_name]
-
-            # runtime 组件 loader 模块（model_adapters / loop_policies / storages /
-            # serializers / gateways）：命名规则 drifox_rt_{comp}_{plugin}_{stem}，
-            # 用原始插件名（可能含 -），与 ui_plugin 不同，必须单独清理。
-            # 不清理会导致第三方依赖（如 gateway 平台的 SDK）残留在 sys.modules，
-            # Windows 上还可能因 .pyc 句柄占用导致 rmtree 失败（WinError 32）。
-            _RT_COMPS = (
-                "model_adapters",
-                "loop_policies",
-                "storages",
-                "serializers",
-                "gateways",
-            )
-            for comp in _RT_COMPS:
-                for token in (name, safe):
-                    head = f"drifox_rt_{comp}_{token}"
-                    for mod_name in list(sys.modules.keys()):
-                        if mod_name == head or mod_name.startswith(head + "_") or mod_name.startswith(head + "."):
-                            del sys.modules[mod_name]
-
-            # 兜底：按 __file__ 落在插件目录内清理（含 deps/ 顶层模块）。
-            # gateway 等插件把 SDK vendor 到 deps/ 并 sys.path.insert 后以顶层名
-            # import（如 lark_oapi），上述前缀匹配清不掉；模块常驻 sys.modules
-            # 会持有 .pyd/.pyc 句柄，Windows 上 rmtree 失败 → 卸载残留 deps 目录。
-            #
-            # ★ native 扩展（.pyd/.so/.dylib）豁免清理：DLL 一旦加载即常驻进程，
-            #   删 sys.modules 条目不会释放文件句柄（对 rmtree 无帮助），反而导致
-            #   重载时二次初始化崩溃——PyO3 编译的扩展（cryptography._rust 等）
-            #   在同一进程内只允许初始化一次，删后 re-import 直接抛
-            #   "PyO3 modules ... may only be initialized once per interpreter process"。
-            #   实测 2026-10-16 ssh-toolkit（deps 内 vendor cryptography/paramiko）更新后
-            #   工具加载全失败。纯 Python 模块照常清理（其 .pyc 句柄才是 rmtree 障碍）。
-            for base in (_drifox_dir() / "plugins", _drifox_dir() / "plugins-disabled"):
-                plugin_dir = base / name
-                if not plugin_dir.is_dir():
+        data = _drifox_dir()
+        roots = {}
+        for folder in ("plugins", "plugins-disabled"):
+            base = data / folder
+            plugin_dir = base / name
+            try:
+                if not plugin_dir.is_dir() or plugin_dir.is_symlink() or plugin_dir.is_junction():
                     continue
-                try:
-                    plugin_dir_str = str(plugin_dir.resolve()).lower()
-                except OSError:
+                resolved = plugin_dir.resolve(strict=True)
+                if resolved.parent != base.resolve(strict=True):
                     continue
-                for mod_name, mod in list(sys.modules.items()):
-                    mod_file = getattr(mod, "__file__", None)
-                    if not mod_file:
-                        continue
-                    try:
-                        if plugin_dir_str not in str(Path(mod_file).resolve()).lower():
-                            continue
-                        if isinstance(getattr(mod, "__loader__", None), ExtensionFileLoader):
-                            continue  # native 扩展豁免（见上方注释）
-                        del sys.modules[mod_name]
-                    except (OSError, ValueError):
-                        continue
-            importlib.invalidate_caches()
-            gc.collect()
-        except Exception as e:
-            logger.debug(f"[Installer] 清理 sys.modules 失败（忽略）: {e}")
+                for path in (plugin_dir, resolved):
+                    roots[os.path.normcase(os.path.abspath(path)) + os.sep] = resolved
+            except OSError:
+                continue
+        if not roots:
+            return
 
-        # 兜底：删除插件可能的 __pycache__ 残留（句柄释放后再删一般能成功）
-        for base in (_drifox_dir() / "plugins", _drifox_dir() / "plugins-disabled"):
-            pc = base / name / "ui" / "__pycache__"
-            if pc.exists():
-                _rmtree_readonly(pc)
+        # 不按 ui_plugin_ 或 drifox_rt_ 前缀猜测归属。连字符折叠和同名前缀都可能命中别的插件。
+        # 先按完整目录段筛选，仅对候选做真实路径解析，避免对整个解释器逐文件访问磁盘。
+        prefixes = tuple(roots)
+        directories = set(roots.values())
+        native_suffixes = tuple(EXTENSION_SUFFIXES)
+        for key, module in sys.modules.copy().items():
+            if not isinstance(module, ModuleType):
+                continue
+            attrs = vars(module)
+            source = attrs.get("__file__")
+            if not isinstance(source, str) or not source:
+                continue
+            if not os.path.normcase(os.path.abspath(source)).startswith(prefixes):
+                continue
+            # 原生扩展驻留进程，删除缓存既不能解锁动态库，又可能导致二次初始化崩溃。
+            if isinstance(attrs.get("__loader__"), ExtensionFileLoader) or source.endswith(native_suffixes):
+                continue
+            try:
+                real = Path(source).resolve()
+            except OSError, ValueError:
+                continue
+            if any(real.is_relative_to(root) for root in directories) and sys.modules.get(key) is module:
+                sys.modules.pop(key, None)
+
+        # 正常更新不在后台线程触发全进程 GC。落位失败时仍由安装路径负责重试。
+        importlib.invalidate_caches()
+        for root in directories:
+            cache = root / "ui" / "__pycache__"
+            try:
+                if cache.is_dir() and cache.resolve(strict=True) == cache:
+                    _rmtree_readonly(cache)
+            except OSError as exc:
+                logger.debug(f"[Installer] 无法清理 {cache}: {exc}")
 
     # ── 卸载残留兜底（pending-delete） ────────────────────
     # Windows 上被进程加载的 .pyd/.dll（gateway 插件 deps 的 Crypto 等）无法

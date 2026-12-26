@@ -87,3 +87,9 @@ uv run python benchmarks/bench_report.py
   1. `str(QColor)` 返回 `<QColor object at 0x...>` 对象地址而非颜色值。地址会被回收复用 → 红/绿拿到同一个 QIcon（像素完全相同）。必须用 `rgba()` 整数。
   2. `Theme.AUTO` 的 SVG 路径由 `getIconColor → isDarkTheme()` 动态决定（深色 `:/icons` 白图标 / 浅色 `:/icons_light` 黑图标）。缓存键若只有 `Theme.AUTO` 这个固定值，主题切换后仍返回旧主题的图标 —— 实测胶囊图标在深色主题下隐形。键里必须带 `isDarkTheme()` 的当前值。
 - **主题切换是低频操作，不能混进稳态卡顿率**：首次切到某主题必然要渲染该配色的全部图标 + 加载该主题背景图（一次性）。`bench_soak` 按场景拆分统计，theme 单列
+
+## 本地工具交替对照
+
+单独运行 `QT_QPA_PLATFORM=offscreen .venv/bin/python benchmarks/bench_tool_hotpaths.py --baseline e555966a4`。仅指定可信的本地提交，脚本会加载该提交的文件工具和执行器模块。样本均在临时目录创建，直接在终端输出耗时，不生成结果 JSON。
+
+同一进程交替测量基线和工作区，每侧预热 2 次后取 11 次中位数，日志摘要取 101 次。包括大纲与符号读取、分页、目录遍历、密集搜索、无引用批量替换 500 处和嵌套参数日志。使用相同宿主依赖，结果限于本地工具实现。脚本编排及子进程开销另用 `bench_ptc.py` 测量。

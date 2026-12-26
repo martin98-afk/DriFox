@@ -47,7 +47,7 @@ N = 14
 
 
 def build_window():
-    from qfluentwidgets import SingleDirectionScrollArea
+    from app.ui import SingleDirectionScrollArea
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     for key, value in {

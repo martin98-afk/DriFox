@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPlainTextEdit, QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
-from qfluentwidgets import CheckBox, ComboBox, FluentIcon, PushButton
+from app.plugins.sdk import CheckBox, ComboBox, AppIcon, PushButton
 
 from app.plugins.sdk import Colors, TurnSnapshots, get_font_family_css
 
@@ -232,7 +232,7 @@ class TurnChangesPage(QWidget):
         self.files.blockSignals(True)
         self.files.clear()
         for path in paths:
-            item = QListWidgetItem(FluentIcon.DOCUMENT.icon(), path)
+            item = QListWidgetItem(AppIcon.DOCUMENT.icon(), path)
             item.setToolTip(path)
             item.setSizeHint(QSize(0, 32))
             self.files.addItem(item)

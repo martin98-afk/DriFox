@@ -8,10 +8,15 @@ from app.plugins.sdk import ToolResult, caps_for
 
 # UI 与工具由宿主分别加载，通过插件私有包共享同一进程表。
 _plugin_dir = str(Path(__file__).resolve().parents[1])
-if _plugin_dir not in sys.path:
+_added_path = _plugin_dir not in sys.path
+if _added_path:
     sys.path.insert(0, _plugin_dir)
-
-from drifox_terminal.tasks import manager
+try:
+    from drifox_terminal.tasks import manager
+finally:
+    # 私有包已持有自身的搜索路径，不能让终端目录下的 ui 遮蔽其它插件。
+    if _added_path and _plugin_dir in sys.path:
+        sys.path.remove(_plugin_dir)
 
 
 def _background_task_impl(tool_ctx, **kwargs):
@@ -162,6 +167,7 @@ def register(registry):
         summarize=_summarize,
         metadata={
             "permission_arg": "command",
+            "discovery_intent": "background_process",
             "preview_target": _preview_target,
             "open_preview": _open_preview,
             "on_plugin_unload": manager.shutdown,

@@ -7,6 +7,7 @@
 - backend.deliver_internal_message 支持后台（非当前）会话，忙判断按目标会话 runner；
 - ui_core._live_session 能解析窗口内后台会话（不再只认当前会话）。
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -110,6 +111,31 @@ def test_deliver_internal_message_to_background_session_idle():
     assert ok, "后台会话（非当前）必须能收内部投递"
     assert any(m.get("_delivery_id") == "e1" for m in bg.messages)
     assert not any(m.get("_delivery_id") == "e1" for m in cur.messages), "不得串投到当前会话"
+
+
+def test_background_internal_delivery_uses_history_fallback_when_ui_persistor_only_saves_current():
+    b, cur, bg = _make_backend()
+    b._ui_session_id = cur.session_id
+    saved = []
+
+    class _History:
+        def get_session_by_session_id(self, session_id, **kwargs):
+            return {"session_id": session_id}
+
+        def update_session_by_id(self, session_id, messages):
+            saved.append((session_id, list(messages)))
+            return True
+
+    b._history_manager = _History()
+    b._internal_delivery_persistor = lambda session: False
+
+    ok = b.deliver_internal_message(
+        "后台子代理结果", event_id="e-bg", hook_event="SubAgentMessage", expected_session_id=bg.session_id
+    )
+
+    assert ok, "后台父会话不能受限于只保存当前 UI 会话的 callback"
+    assert saved and saved[0][0] == bg.session_id
+    assert any(m.get("_delivery_id") == "e-bg" for m in saved[0][1])
 
 
 def test_deliver_internal_message_background_busy_uses_its_own_runner():

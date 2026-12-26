@@ -1,0 +1,387 @@
+"""插件制作技能的可复制示例和宿主契约。"""
+
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tools.eol_guard import write_text_keep_eol
+
+SKILLS = Path(__file__).resolve().parents[2] / "plugins/system-skills/skills"
+PLUGIN = SKILLS / "plugin-creator"
+UI = SKILLS / "ui-plugin-creator"
+SCRIPTS = PLUGIN / "scripts"
+
+
+def _run(script, *args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / script), *map(str, args)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("ui/a.py", "from qfluentwidgets import PushButton"),
+        ("ui/a.py", "def old():\n    import qfluentwidgets.components as controls"),
+        ("ui/a.py", 'importlib.import_module("qfluentwidgets")'),
+        ("requirements.txt", "PyQt-Fluent-Widgets>=1"),
+        ("ui/compat.py", 'mod = __import__("qfluentwidgetspro")'),
+        ("deps/common/bridge.py", "import qfluentwidgets as fw"),
+        ("pyproject.toml", 'dependencies = ["PySide6_Fluent_Widgets"]'),
+        (".drifox-plugin/plugin.json", '{"dependencies":{"pip":["PyQt6-Fluent-Widgets"]}}'),
+        ("deps/darwin/qfluentwidgets/__init__.py", ""),
+        ("ui/_vendor/PyQt_Fluent_Widgets-1.0-py3-none-any.whl", ""),
+        ("install.ps1", "pip install PySide2-Fluent-Widgets"),
+    ],
+)
+def test_reject_legacy_ui_dependency(tmp_path, path, source):
+    file = tmp_path / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    write_text_keep_eol(file, source)
+    result = _run("check_plugin_imports.py", tmp_path)
+    assert result.returncode == 1 and "UI" in result.stdout, result.stderr
+
+
+def test_reject_legacy_template(tmp_path):
+    copy = tmp_path / "ui-plugin-creator"
+    shutil.copytree(UI, copy)
+    write_text_keep_eol(copy / "references/bad.md", "```python\nfrom qfluentwidgets import Action\n```\n")
+    result = _run("check_skill_package.py", copy)
+    assert result.returncode == 1 and "bad.md" in result.stdout, result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("check_skill_package.py", PLUGIN),
+        ("check_skill_package.py", UI),
+        ("check_skill_package.py", SKILLS / "ui-plugin-studio"),
+        ("check_manifest_fields.py",),
+        ("sync_offline_testkit.py", "--check"),
+        ("check_plugin_imports.py", UI / "assets/webui"),
+    ],
+)
+def test_skill_checks(args):
+    result = _run(*args)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_offline_capabilities_can_bind_and_dispose_without_host(tmp_path):
+    """隔离 Python 搜索路径，仓库里缺失的打包文件不能由宿主代为补齐。"""
+    kit = PLUGIN / "assets/offline_testkit"
+    path = tmp_path / ".drifox-plugin/plugin.json"
+    path.parent.mkdir()
+    write_text_keep_eol(path, '{"name":"probe","api_version":2,"capabilities":["tool.inject"]}')
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from plugin_testkit import make_context
+from PyQt5.QtWidgets import QApplication
+
+app = QApplication([])
+for surface in ("ui", "tool"):
+    actions = []
+    def setup(values):
+        values["tool.inject"]()["probe"]()
+        return lambda: actions.append("close")
+
+    ctx = make_context(".", surface=surface, values={"tool.inject": lambda: {"probe": lambda: actions.append("ok")}})
+    stop = ctx["capabilities"].inject(["tool.inject"], setup)
+    stop()
+    stop()
+    assert actions == ["ok", "close"]
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(kit)], cwd=tmp_path, capture_output=True, text=True, timeout=20
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_reference_contracts():
+    from app.plugins import sdk
+    from app.plugins.capabilities.catalog import CATALOG
+    from app.plugins.kernel import KNOWN_COMPONENTS
+
+    routes = (PLUGIN / "SKILL.md").read_text(encoding="utf-8")
+    assert set(re.findall(r"`(\w+): true`", routes)) == KNOWN_COMPONENTS
+    manifest = (PLUGIN / "references/manifest.md").read_text(encoding="utf-8")
+    catalog = manifest.split("### 能力目录全集")[1].split("### 取能力")[0]
+    documented = set()
+    for row in catalog.splitlines():
+        if row.startswith("| `"):
+            documented.update(re.findall(r"`([\w.]+)`", row.split("|")[1]))
+    assert documented == set(CATALOG)
+    stable = (PLUGIN / "references/sdk-api.md").read_text(encoding="utf-8")
+    assert set(re.findall(r"^\| `(\w+)` \|", stable, re.M)) == {
+        name for name in sdk.__all__ if sdk.sdk_stability(name) == "stable"
+    }
+
+
+EXAMPLES = sorted((PLUGIN / "examples").iterdir()) + sorted((UI / "examples").iterdir())
+
+
+@pytest.mark.parametrize("example", [d for d in EXAMPLES if d.is_dir()], ids=lambda path: path.name)
+def test_example_in_host(tmp_path, example, qapp, monkeypatch):
+    from app.plugins.capabilities import catalog
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    manifest = json.loads((example / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
+    name = manifest["name"]
+    root = tmp_path / name
+    shutil.copytree(example, root, ignore=shutil.ignore_patterns("__pycache__"))
+    result = _run("check_plugin_imports.py", root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    info = PluginManager.get_instance()._scan_one_plugin_dir(root, "user", activate=False)
+    assert info and not info.load_blocked and not info.manifest_warnings
+    assert info.manifest["components"] == manifest["components"]
+    assert manifest["api_version"] == 2 and not catalog.unknown_declared(manifest["capabilities"])
+    if info.has_component("tools"):
+        from app.plugins.contracts.tool_result_view import prepare_result_view
+        from app.plugins.loaders.plugin_tool_loader import _run_register
+        from app.tools.registry import ToolRegistry
+
+        registry = ToolRegistry()
+        monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
+        registered = _run_register(registry, name, root / "tools/example_tool.py", tmp_path, {})
+        assert registered == {"example_text_stats"}
+        tool = registry.get("example_text_stats")
+        assert tool and tool.impl
+        result = tool.impl(text="甲\n乙")
+        assert result.success and result.content == "字符数 3，行数 2"
+        block = {"type": "tool_result", "name": tool.name, "success": True, "result": result.content}
+        prepare_result_view(block, None)
+        assert block["_result_view"].items[0].text == result.content
+    elif info.has_component("gateways"):
+        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+
+        gateway = GatewayPlatformRegistry()
+        runpy.run_path(str(root / "gateways/example_gateway.py"))["register"](gateway)
+        registered_gateway = gateway.get("example")
+        assert registered_gateway and not registered_gateway.is_enabled()
+    else:
+        ui = UIPluginRegistry()
+        try:
+            assert ui.load_plugin(name, root)
+            if example.name == "welcome-tab":
+                assert "example" in ui.get_welcome_tabs()
+            elif example.name == "titlebar-list":
+                widget = ui.get_titlebar_lists()[0].widget_factory(None, {})
+                widget.deleteLater()
+            elif example.name == "plugin-window":
+                window = ui.get_window_info(f"{name}:tool")
+                assert window is not None
+                widget = window.widget_class()
+                widget.refresh_theme()
+                widget.deleteLater()
+            else:
+                widget = ui.get_floating_cards()[name].widget_class()
+                widget.deleteLater()
+        finally:
+            ui.unload_plugin(name)
+
+
+def test_native_card_templates(qapp, qtbot):
+    from PyQt5.QtCore import QEvent, QTimer
+    from PyQt5.QtWidgets import QWidget
+
+    from app.plugins.sdk import FormDialog, LineEdit
+
+    card = runpy.run_path(str(UI / "assets/card_template.py"))["CardTemplate"]()
+    assert isinstance(card, QWidget)
+    card.deleteLater()
+    guide = (UI / "references/native-controls.md").read_text(encoding="utf-8")
+    scope = {}
+    exec(compile(guide.split("```python\n", 1)[1].split("```")[0], "native-controls.md", "exec"), scope)
+    host = QWidget()
+    host.resize(640, 480)
+    alias = scope["AliasCard"](host)
+    host.show()
+    qapp.processEvents()
+    collapsed = alias.height()
+    alias.setExpand(True)
+    qtbot.waitUntil(lambda: alias.height() > collapsed, timeout=1500)
+    assert alias.isExpand and not alias.view.isHidden()
+    initial_values = []
+
+    def edit(text, action):
+        def respond():
+            dialog = host.findChildren(FormDialog)[-1]
+            field = dialog.findChild(LineEdit)
+            initial_values.append(field.text())
+            field.setText(text)
+            if action == "return":
+                field.returnPressed.emit()
+            else:
+                getattr(dialog, action).click()
+
+        QTimer.singleShot(10, respond)
+        alias.edit_alias()
+
+    edit("未设置", "yesButton")
+    edit("忽略", "cancelButton")
+    assert alias.label.text() == "未设置"
+    edit("  新名称  ", "return")
+    assert initial_values == ["", "未设置", "未设置"]
+    assert alias.label.text() == "新名称"
+    alias.setExpand(False)
+    # 收起动画结束后再释放 Python 引用，避免下一用例处理遗留的 Qt 动画回调。
+    qtbot.waitUntil(lambda: alias.view.isHidden() and alias.height() == collapsed, timeout=1500)
+    assert not alias.isExpand
+    host.close()
+    host.deleteLater()
+    qapp.sendPostedEvents(host, QEvent.Type.DeferredDelete)
+
+
+def test_startup_sample_renders_offscreen(qapp):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage, QPainter
+
+    guide = (PLUGIN / "references/components/startup-animation.md").read_text(encoding="utf-8")
+    scope = {}
+    exec(compile(guide.split("```python\n", 1)[1].split("```")[0], "startup-animation.md", "exec"), scope)
+    duration = scope["DURATION_MS"]
+    assert 1 <= duration <= 6000 and all(1 <= dim <= 1024 for dim in scope["SIZE"])
+    frames = []
+    for ms in (0, duration // 2, duration):
+        width, height = scope["SIZE"]
+        frame = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        frame.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(frame)
+        try:
+            scope["paint"](painter, ms)
+        finally:
+            painter.end()
+        frames.append(frame)
+    assert frames[0] == frames[-1]
+    assert frames[0] != frames[1]
+
+
+@pytest.mark.parametrize("position", ["left", "right", "bottom", "full", "completion", "window"])
+@pytest.mark.parametrize("mode", ["native", "web"])
+def test_scaffold_registers_at_requested_location(qapp, tmp_path, position, mode):
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    name = f"note-{mode}-{position}"
+    root = tmp_path / name
+    title = """随手记 "试试" <b> '"""
+    result = _run(UI / "scripts/scaffold_ui.py", root, "--title", title, "--ui", mode, "--position", position)
+    assert result.returncode == 0, result.stderr
+    check = _run(UI / "scripts/preview_ui.py", root, "--check-only")
+    assert check.returncode == 0 and "静态检查" in check.stdout, check.stderr
+    info = PluginManager.get_instance()._scan_one_plugin_dir(root, "user", activate=False)
+    assert info and not info.load_blocked and not info.manifest_warnings
+    assert info.manifest["capabilities"] == []
+    registry = UIPluginRegistry()
+    try:
+        assert registry.load_plugin(name, root)
+        if position == "window":
+            entry = registry.get_window_info(name)
+        else:
+            entry = registry.get_floating_cards()[name]
+            assert entry.container == position
+        assert entry is not None
+        assert entry.plugin_name == name and entry.title == title
+    finally:
+        registry.unload_plugin(name)
+
+
+def test_scaffold_protects_existing_code_and_checker_never_executes(tmp_path):
+    script = UI / "scripts/scaffold_ui.py"
+    args = ["--title", "我的插件", "--position", "left"]
+    for name in ("system-test", "Bad Name", "command"):
+        assert _run(script, tmp_path / name, *args).returncode != 0
+        assert not (tmp_path / name).exists()
+    root = tmp_path / "example-custom"
+    assert _run(script, root, *args).returncode == 0
+    source = root / "ui/__init__.py"
+    code = "TITLE = 'test'\nraise RuntimeError('不能执行')\n\ndef register_ui(registry):\n    pass\n"
+    write_text_keep_eol(source, code)
+    assert _run(script, root, *args).returncode != 0
+    assert source.read_text(encoding="utf-8") == code
+    preview = UI / "scripts/preview_ui.py"
+    assert _run(preview, root, "--check-only").returncode == 0
+    assert _run(preview, root, "--out", root / "ui").returncode != 0
+    write_text_keep_eol(source, "from . import bad_import\n")
+    result = _run(preview, root, "--check-only")
+    assert result.returncode != 0 and "bad_import" in result.stderr
+
+
+@pytest.mark.parametrize(("mode", "position"), [("native", "completion"), ("web", "window")])
+def test_preview_cli_real_render_and_revision_history(tmp_path, mode, position):
+    from PyQt5.QtGui import QImage
+
+    from app.widgets.servo_view import servo_host_path
+
+    if mode == "web" and servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    root = tmp_path / "example-ui"
+    out = tmp_path / "images"
+    result = _run(UI / "scripts/scaffold_ui.py", root, "--title", "灵感", "--ui", mode, "--position", position)
+    assert result.returncode == 0, result.stderr
+    for _ in range(2):
+        result = _run(UI / "scripts/preview_ui.py", root, "--out", out)
+        assert result.returncode == 0, result.stderr
+    versions = sorted(out.glob("rev-*"))
+    assert len(versions) == 2
+    for folder in versions:
+        assert json.loads((folder / "preview.json").read_bytes()) == {
+            "plugin": root.name,
+            "position": position,
+            "key": root.name,
+            "title": "灵感",
+        }
+        for size, w in (("wide", 760), ("narrow", 300)):
+            image = QImage(str(folder / f"{size}.png"))
+            assert image.width() == w
+            assert image.height() == (220 if position == "completion" else 480)
+            assert len({image.pixel(x, y) for x in range(0, 100, 2) for y in range(0, 80, 2)}) > 5
+
+
+def test_offline_service_publish_consume_and_mock(tmp_path):
+    kit = PLUGIN / "assets/offline_testkit"
+    for plugin in ("data-store", "reader"):
+        path = tmp_path / plugin / ".drifox-plugin/plugin.json"
+        path.parent.mkdir(parents=True)
+        write_text_keep_eol(
+            path,
+            json.dumps({"name": plugin, "api_version": 2, "capabilities": ["service.data-store:read"]}),
+        )
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from plugin_testkit import CapabilityRegistry, make_context
+
+cid = "service.data-store:read"
+standalone = make_context("reader", surface="tool", values={cid: lambda: "mock"})
+assert standalone["capabilities"][cid]() == "mock"
+registry = CapabilityRegistry()
+def pool(plugin):
+    return make_context(plugin, surface="tool", values={}, registry=registry)["capabilities"]
+events = []
+handle = pool("reader").inject(cid, lambda ready: events.append(ready[cid]()))
+assert handle.snapshot()["status"] == "waiting"
+pool("data-store").provide(cid, lambda: "published")
+assert events == ["published"]
+registry.release_plugin("data-store")
+assert handle.snapshot()["status"] == "waiting"
+registry.clear()
+assert handle.snapshot()["status"] == "disposed"
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(kit)], cwd=tmp_path, capture_output=True, text=True, timeout=20
+    )
+    assert result.returncode == 0, result.stderr

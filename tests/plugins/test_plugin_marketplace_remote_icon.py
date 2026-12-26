@@ -10,6 +10,10 @@
 import sys
 from pathlib import Path
 
+import pytest
+
+from tools.eol_guard import write_text_keep_eol
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 PLUGIN_MARKETPLACE = ROOT / "plugins" / "plugin-marketplace"
 if str(PLUGIN_MARKETPLACE) not in sys.path:
@@ -165,13 +169,38 @@ def test_resolve_remote_icon_urls_dict_with_only_light():
 # ── PluginIconWidget 集成测试 ──────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _isolated_icon_cache(tmp_path, monkeypatch):
+    from ui import _squircle_avatar as icons
+
+    monkeypatch.setattr(icons, "_icon_cache_dir", lambda: tmp_path / "icons")
+    monkeypatch.setattr(icons, "isDarkTheme", lambda: False)
+
+
+def _red_svg(path):
+    write_text_keep_eol(
+        path,
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>',
+    )
+
+
+def _rendered_icon(widget):
+    label = widget._bitmap_label
+    assert label is not None
+    image = label.pixmap().toImage()
+    assert not image.isNull()
+    assert image.pixelColor(image.width() // 2, image.height() // 2).name() == "#ff0000"
+    assert not widget._inflight
+    return label
+
+
 def test_plugin_icon_widget_local_priority(tmp_path):
     """本地 plugin_dir 有 icon.svg → 立即渲染本地，不走远程"""
-    from ui._squircle_avatar import PluginIconWidget, resolve_remote_icon_urls
+    from ui._squircle_avatar import PluginIconWidget
 
     plugin_dir = tmp_path / "demo"
     plugin_dir.mkdir()
-    (plugin_dir / "icon.svg").write_text("<svg/>")
+    _red_svg(plugin_dir / "icon.svg")
     remote_urls = {"light": "https://example.com/icon.svg", "dark": "https://example.com/icon.svg"}
 
     w = PluginIconWidget(
@@ -179,8 +208,7 @@ def test_plugin_icon_widget_local_priority(tmp_path):
         manifest={"name": "demo", "icon": "icon.svg"},
         remote_urls=remote_urls,
     )
-    # 本地优先：应该有 svg_widget，无 avatar
-    assert w._svg_widget is not None, "本地 SVG 必须被加载"
+    _rendered_icon(w)
     assert w._avatar is None, "有本地 SVG 时不应渲染 avatar"
 
 
@@ -192,7 +220,7 @@ def test_plugin_icon_widget_remote_cache_hit(tmp_path, monkeypatch):
     name = "cached-plugin"
     cache = _squircle_avatar._icon_cache_dir() / f"{name}__light.svg"
     cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text("<svg/>")
+    _red_svg(cache)
 
     remote_urls = {
         "light": "https://raw.githubusercontent.com/foo/bar/main/plugins/x/icon.svg",
@@ -203,8 +231,7 @@ def test_plugin_icon_widget_remote_cache_hit(tmp_path, monkeypatch):
         remote_urls=remote_urls,
     )
     # 缓存命中：应直接渲染缓存 SVG（无需网络）
-    assert w._svg_widget is not None, "缓存命中时必须立即渲染"
-    assert w._inflight == {}, "缓存命中时不应发起网络请求"
+    _rendered_icon(w)
 
 
 def test_plugin_icon_widget_no_source_shows_avatar():
@@ -247,8 +274,6 @@ def test_resolve_remote_icon_urls_with_real_drifox_cache():
 
     cache_path = ROOT / ".drifox" / "cache" / "marketplaces" / "drifox-official.json"
     if not cache_path.exists():
-        import pytest
-
         pytest.skip("marketplace cache not present, skipping integration check")
     import json
 
@@ -256,8 +281,8 @@ def test_resolve_remote_icon_urls_with_real_drifox_cache():
     breakout = next(p for p in data["plugins"] if p["name"] == "breakout")
     urls = resolve_remote_icon_urls(breakout)
     assert urls is not None
-    assert "icon.svg" in urls["light"]
-    assert "icon_dark.svg" in urls["dark"]
+    for theme in ("light", "dark"):
+        assert urls[theme].endswith(f"/plugins/breakout/{breakout['icon'][theme]}")
     assert urls["light"].startswith("https://raw.githubusercontent.com/martin98-afk/drifox-plugins/main/")
 
 
@@ -310,7 +335,7 @@ def test_plugin_icon_widget_avatar_size_matches_svg_size(tmp_path):
     name = "consistency-test"
     cache = _sa_mod._icon_cache_dir() / f"{name}__light.svg"
     cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text("<svg/>")
+    _red_svg(cache)
 
     w2 = PluginIconWidget(
         manifest={"name": name, "icon": {"light": "icon.svg", "dark": "icon_dark.svg"}},
@@ -320,12 +345,11 @@ def test_plugin_icon_widget_avatar_size_matches_svg_size(tmp_path):
         },
         icon_size=42,
     )
-    assert w2._svg_widget is not None
-    assert w2._svg_widget.size().width() == 42
-    assert w2._svg_widget.size().height() == 42
+    icon = _rendered_icon(w2)
+    assert icon.width() == icon.height() == 42
 
     # 两者尺寸必须完全一致
-    assert w1._avatar.size() == w2._svg_widget.size(), "占位符与 SVG 尺寸不一致"
+    assert w1._avatar.size() == icon.size(), "占位符与 SVG 尺寸不一致"
 
 
 # ── claudecode 兼容测试 ──────────────────────────────────
@@ -419,10 +443,12 @@ def test_plugin_icon_widget_remote_urls_candidates_format():
     assert w._remote_urls["dark"] == ["https://raw.githubusercontent.com/foo/bar/main/assets/icon_dark.svg"]
 
 
-def test_plugin_icon_widget_cache_hit_png(tmp_path):
+@pytest.mark.parametrize("dark", [False, True])
+def test_plugin_icon_widget_cache_hit_png(tmp_path, monkeypatch, dark):
     """位图缓存命中 → 渲染 bitmap label（assets/logo.png 场景）"""
     from ui import _squircle_avatar
 
+    monkeypatch.setattr(_squircle_avatar, "isDarkTheme", lambda: dark)
     name = "png-plugin"
     cache = _squircle_avatar._icon_cache_dir() / f"{name}__light.png"
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -447,17 +473,38 @@ def test_plugin_icon_widget_cache_hit_png(tmp_path):
     assert w._inflight == {}, "缓存命中时不应发起网络请求"
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_remote_cache_respects_distinct_themes(monkeypatch, shared):
+    from ui import _squircle_avatar as icons
+
+    directory = icons._icon_cache_dir()
+    directory.mkdir()
+    _red_svg(directory / "shared__light.svg")
+    monkeypatch.setattr(icons, "isDarkTheme", lambda: True)
+    downloads = []
+    monkeypatch.setattr(icons.PluginIconWidget, "_kick_off_remote_download", lambda widget: downloads.append(widget))
+    light = "https://example.invalid/icon.svg"
+    dark = light if shared else "https://example.invalid/dark.svg"
+    widget = icons.PluginIconWidget(manifest={"name": "shared"}, remote_urls={"light": light, "dark": dark})
+    if shared:
+        _rendered_icon(widget)
+        assert not downloads
+    else:
+        assert widget._bitmap_label is None
+        assert downloads == [widget]
+
+
 def test_plugin_icon_widget_local_assets_resolution(tmp_path):
     """已安装 claudecode 插件：本地 assets/icon.svg（无 manifest.icon）→ 直接渲染"""
     from ui._squircle_avatar import PluginIconWidget
 
     plugin_dir = tmp_path / "airtable"
     (plugin_dir / "assets").mkdir(parents=True)
-    (plugin_dir / "assets" / "icon.svg").write_text("<svg/>")
+    _red_svg(plugin_dir / "assets" / "icon.svg")
 
     w = PluginIconWidget(
         plugin_dir=plugin_dir,
         manifest={"name": "airtable"},  # claudecode plugin.json 无 icon 字段
     )
-    assert w._svg_widget is not None, "本地 assets/icon.svg 必须被加载"
+    _rendered_icon(w)
     assert w._avatar is None, "有本地图标时不应显示 avatar 兜底"

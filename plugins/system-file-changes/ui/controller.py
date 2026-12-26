@@ -112,7 +112,7 @@ class ChangesController(QObject):
         host, card = host_ref(), card_ref()
         if rows is not None and card is not None and not sip.isdeleted(card) and self._current(host, sid):
             if rows:
-                panel = card.ensure_inline_panel("file-changes", collapsed=history)
+                panel = card.ensure_inline_panel("file-changes", collapsed=history or getattr(card, "_studio_flow", False))
                 if panel is not None:
                     self.cards.add(card)
                     panel.set_changes(rows, host, sid)

@@ -249,6 +249,100 @@ def test_away_flag_set_when_scroll_up_then_cleared_at_bottom():
     assert win._user_intentionally_away_from_bottom is False
 
 
+def test_history_lookahead_counts_input_distance_only_for_same_direction():
+    from time import monotonic
+
+    body = MagicMock()
+    body._retained_handoff = True
+    body._servo_scroll_watch._frame_cost = 0.02
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(monotonic(), 16000),
+        _history_travel=(420, 460, 450, 470),
+    )
+    assert win._history_lookahead(600, -1) == 2400
+    assert win._history_lookahead(600, 1) == 1200
+    win._history_motion = (monotonic() - 0.5, 16000)
+    assert win._history_lookahead(600, -1) == 1200
+
+
+@pytest.mark.parametrize("cancel", ["none", "reverse", "session", "hidden"])
+def test_history_drain_rechecks_gesture_and_container(qtbot, cancel):
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.history_prefetch import continue_input
+
+    chat = QWidget()
+    qtbot.addWidget(chat)
+    chat.chat_container = QWidget(chat)
+    chat.chat_container._retained_handoff = True
+    chat._history_drag_full = True
+    chat._is_virtual_recycling = False
+    chat._history_motion = object()
+    chat._pending_lazy_cards = [object()]
+    chat._has_recent_user_scroll_input = lambda: True
+    chat._is_jump_in_flight = lambda: False
+    chat._is_lazy_render_page_active = lambda: True
+    chat._restore_placeholders_in_viewport = MagicMock()
+    continue_input(chat, -1, chat._history_motion)
+    qtbot.waitUntil(lambda: "_after_history_drain" in chat.__dict__)
+    chat._pending_lazy_cards.clear()
+    if cancel == "session":
+        chat.chat_container = QWidget(chat)
+    elif cancel == "reverse":
+        chat._history_motion = object()
+    elif cancel == "hidden":
+        chat._is_lazy_render_page_active = lambda: False
+    chat.__dict__.pop("_after_history_drain")()
+    if cancel == "none":
+        chat._restore_placeholders_in_viewport.assert_called_once_with(ahead=-1)
+    else:
+        chat._restore_placeholders_in_viewport.assert_not_called()
+
+
+def test_mixed_scroll_pins_settled_visible_reply_instead_of_estimate():
+    """新上沿仍在估高，保留已经显示的正文位置。"""
+    body = MagicMock()
+    body._frame_budget = True
+    body._servo_scroll_watch = MagicMock(_mixed_rows=385)
+    pending, visible = MagicMock(), MagicMock()
+    for item, y in ((pending, 300), (visible, 595)):
+        item.parentWidget.return_value = body
+        item.y.return_value = y
+        item.height.return_value = 295
+        item.role = "assistant"
+        item._streaming = False
+        item.viewer._frame_budget = True
+        item.viewer._image.isNull.return_value = False
+        item.viewer.visibleRegion().isEmpty.return_value = False
+    pending.is_layout_height_settled.return_value = False
+    visible.is_layout_height_settled.return_value = True
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(1, 15000),
+        _scroll_anchor_candidates=[pending, visible],
+        _viewport_reading_anchor=(pending, -100),
+    )
+    win.chat_scroll_area.verticalScrollBar().value.return_value = 400
+    win.chat_scroll_area.viewport().height.return_value = 600
+    win._capture_scroll_reading_anchor()
+    assert win._viewport_reading_anchor == (visible, 195)
+    pending.removeEventFilter.assert_called_once_with(win)
+    visible.installEventFilter.assert_called_once_with(win)
+
+
+def test_user_scroll_refreshes_reading_anchor():
+    """实际滚动值落地后记录当前可见消息，供后续异步布局变化保位。"""
+    capture = MagicMock()
+    win = _make_window(_capture_scroll_reading_anchor=capture)
+    bar = win.chat_scroll_area.verticalScrollBar()
+    bar.value.return_value = 400
+
+    win._mark_user_scroll_input()
+    win._on_scroll_changed(400)
+
+    capture.assert_called_once_with(prefer_bottom=False)
+
+
 # ─── 统一守卫：AT_BOTTOM_TOLERANCE / _should_follow_bottom ───────
 # 背景：同一语义曾散落 5 套阈值（20/30/50/80），且 4 处滚底入口绕过 away 守卫，
 # 导致「流式输出时无法自由阅读」。以下用例锁定收敛后的单点裁决语义。
@@ -712,6 +806,41 @@ def _drive_sticky_lifecycle(win, clock):
     assert win._bottom_anchor_deadline == 0.0
 
 
+@pytest.mark.parametrize("sticky_ms", [0, 900])
+def test_bottom_follows_landed_height_before_retry(qapp, monkeypatch, sticky_ms):
+    """150ms 兜底回调尚未执行时，首屏屏外回复增长也不能顶走可见消息。"""
+    import app.main_widget as mw
+
+    clock = _FakeClock()
+    win = _make_sticky_window()
+    win._ensure_ab_active = False
+    win._ensure_ab_active_until = 0.0
+    bar = win.chat_scroll_area.verticalScrollBar()
+    container = win.chat_scroll_area.widget()
+    container.height.return_value = 1200
+    monkeypatch.setattr(mw, "time", clock)
+    monkeypatch.setattr(mw.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+    if sticky_ms:
+        _drive_sticky_lifecycle(win, clock)
+    else:
+        win._scroll_to_bottom()
+        win._do_scroll_to_bottom()
+    clock.advance(0.016)
+    bar._max = 1064
+    win._on_scroll_range_changed(0, 1064)
+    assert bar.value() == 1000  # 仅预抬上限，消息还没变高。
+    container.height.return_value = 1264
+    win._follow_landed_bottom()
+    assert bar.value() == 1064
+
+    win._user_intentionally_away_from_bottom = True
+    bar._val = 700
+    container.height.return_value = 1328
+    bar._max = 1128
+    win._on_scroll_range_changed(0, 1128)
+    assert bar.value() == 700
+
+
 def test_sticky_anchor_expiry_relays_bottom_guard(qapp):
     """sticky 900ms 到期后晚到的高度上报必须仍被追平（加载不置底根因）
 
@@ -738,6 +867,26 @@ def test_sticky_anchor_expiry_relays_bottom_guard(qapp):
         for _ms, cb in list(singles):
             cb()
     assert bar.value() == 1400  # 修复前停 1000（红），修复后追平（绿）
+
+
+def test_old_bottom_recheck_cannot_move_a_new_session(qapp, monkeypatch):
+    from app.widgets.conversation import scroll_follow_mixin as follow
+
+    win = _make_sticky_window()
+    calls = []
+    monkeypatch.setattr(follow.QTimer, "singleShot", lambda delay, cb: calls.append(cb))
+    follow._schedule_bottom_recheck(win, 150, retries=8)
+    win._reset_bottom_follow()
+    bar = win.chat_scroll_area.verticalScrollBar()
+    bar._max = 1400
+    calls.pop()()
+    assert bar.value() == 1000
+    follow._schedule_bottom_recheck(win, 150, retries=2)
+    follow._schedule_bottom_recheck(win, 150, retries=8)
+    calls[0]()
+    assert bar.value() == 1000
+    calls[1]()
+    assert bar.value() == 1400
 
 
 def test_sticky_anchor_expiry_relay_respects_away(qapp):
@@ -1269,3 +1418,98 @@ def test_reading_offset_stays_in_reply_after_estimated_height_shrinks(qtbot):
     layout.activate()
     win._restore_reading_offset()
     assert bar.value() == card.y()
+
+
+def test_scroll_button_hover_keeps_solid_surface_and_reverses(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtWidgets import QApplication, QWidget
+    from app.utils.design_tokens import Animations
+    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host = QWidget()
+    qtbot.addWidget(host)
+    button = ScrollToBottomButton(host)
+    host.show()
+    button.show()
+    QApplication.sendEvent(button, QEvent(QEvent.Enter))
+    motion = button._hover
+    image = button.grab().toImage()
+    assert image.pixelColor(image.width() // 2, image.height() // 6).alpha() == 255
+    motion.setCurrentTime(motion.duration() // 2)
+    mid = motion.progress
+    assert 0 < mid < 1
+    QApplication.sendEvent(button, QEvent(QEvent.Leave))
+    assert motion.progress == mid
+    button.hide()
+    assert motion.progress == 0
+    assert motion.state() == motion.Stopped
+
+
+def test_wheel_brings_forward_pending_layout_but_preserves_earlier_deadline(qtbot):
+    from PyQt5.QtCore import QTimer
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    win = _make_window(_scroll_sync_timer=timer, _batch_placeholders={2: object()})
+    win._capture_scroll_reading_anchor = MagicMock()
+    win._on_scroll_changed(400)
+    assert timer.isActive() and timer.interval() == 100
+    win._mark_user_scroll_input()
+    win._on_scroll_changed(350)
+    assert timer.interval() == 16
+    timer.start(0)
+    win._on_scroll_changed(310)
+    assert timer.interval() == 0
+    win._thumb_dragging = True
+    win._on_scroll_changed(280)
+    assert timer.interval() == 90
+    timer.stop()
+
+
+def test_scroll_button_ignores_transient_gap_but_responds_to_user(qtbot):
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    scroll = QScrollArea(host)
+    button = ScrollToBottomButton(host, anchor=scroll)
+    host.show()
+    bar = scroll.verticalScrollBar()
+    bar.setRange(0, 100)
+    bar.setValue(100)
+    button.watch_scrollbar(lambda: button.set_visible_pref(bar.maximum() - bar.value() > 40))
+
+    # 流式排版撑高，视口在下一步贴底，中间不应闪现按钮或创建动画。
+    for end in range(200, 2000, 100):
+        bar.setMaximum(end)
+        assert button.isHidden()
+        bar.setValue(end)
+    assert button.graphicsEffect() is None and not button._settle.isActive()
+    # 手动上滚、回底立即反馈，只有内容变高且没有跟随时才等待一次确认。
+    bar.setValue(100)
+    assert button._fade_target == 1
+    bar.setValue(bar.maximum())
+    assert button._fade_target == 0
+    bar.setMaximum(2400)
+    qtbot.waitUntil(lambda: button._fade_target == 1)
+    assert not button._settle.isActive()
+
+
+def test_scroll_button_uses_the_same_visible_bottom_as_follow():
+    button = MagicMock()
+    win = _make_window(_scroll_to_bottom_button=button)
+    area = win.chat_scroll_area
+    area.widget().height.side_effect = None
+    area.widget().height.return_value = 1200
+    area.viewport().height.return_value = 400
+    bar = area.verticalScrollBar()
+    bar.setRange(0, 1000)
+    bar.value.return_value = 800
+    win._update_scroll_to_bottom_button()
+    button.set_visible_pref.assert_called_once_with(False)
+    area.widget().height.return_value = 1400
+    win._update_scroll_to_bottom_button()
+    button.set_visible_pref.assert_called_with(True)

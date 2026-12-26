@@ -283,17 +283,13 @@ colors:
   input_glow_preset: subtle  # 输入框聚焦发光风格：subtle / breath / platinum / ember
 ```
 
-完整 token 列表（数十项，含骨架屏、工具条、时间轴、状态环等）以 `plugins/system-themes/themes/` 下 11 个内置主题为参考。缺 token 时渲染层用默认色兜底，不会报错，但主题会显得不统一。
+优先覆盖上表中与当前界面有关的颜色。缺 token 时渲染层用默认色兜底，不会报错，但主题会显得不统一。
 
 颜色格式：`#rrggbb`、`#rgb`、`rgba(r, g, b, a)`。`rgb()` 不带 alpha 的写法不保证被接受，统一带 alpha 更稳。
 
 ## 使用
 
-```bash
-/theme amber
-```
-
-或在外观设置里点主题缩略图。默认主题写在 `~/.drifox/config.json` 的 `ui.theme`。
+在「设置 → 外观 → 主题风格」列表中点选该主题缩略图即可生效，用户当前主题 id 保存在应用数据目录的 `app.config` 中（`ui.theme`）。
 
 ## 校验
 

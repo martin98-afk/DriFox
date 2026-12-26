@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import pytest
 from app.core.services.plugin_host_service import PluginHostService
 from PyQt5.QtCore import QObject
 
@@ -161,14 +160,14 @@ def test_reload_new_plugin_skips_components_when_absent(monkeypatch):
     assert result["team_templates"] is False
 
 
-def test_reload_new_plugin_does_not_log_missing_lsp_key():
+def test_reload_new_plugin_does_not_log_missing_lsp_key(monkeypatch):
     """_reload_new_plugin 日志字段补全 tools/providers/team_templates（防 KeyError 回归）
 
     Task 7 之前 result dict 已迁移至 KNOWN_COMPONENTS 动态生成；但日志拼接使用 result['xxx']
     会 KeyError。模拟一次含 providers 的调用，确认不抛 KeyError。
     """
     backend = _build_backend()
-    _install_pm(monkeypatch := pytest.MonkeyPatch(), {"providers": True})
+    _install_pm(monkeypatch, {"providers": True})
 
     fake_watcher = MagicMock()
     fake_watcher.scan_now = lambda: None
@@ -218,7 +217,7 @@ def test_identify_components_recognizes_manifest_change(tmp_path):
     assert "__manifest__" in comps, f"manifest 变更应被识别为 __manifest__，实际 comps={comps}"
 
 
-def test_identify_components_fallback_recognizes_manifest_change(tmp_path):
+def test_identify_components_fallback_recognizes_manifest_change(tmp_path, monkeypatch):
     """fallback 路径（plugin_prefixes 索引过期）也能识别 .drifox-plugin 变更"""
     from pathlib import Path
 
@@ -238,8 +237,7 @@ def test_identify_components_fallback_recognizes_manifest_change(tmp_path):
     fake_pm.get_plugin.return_value = real_plugin
     fake_pm.is_initialized.return_value = True
 
-    monkey = pytest.MonkeyPatch()
-    monkey.setattr(
+    monkeypatch.setattr(
         "app.plugins.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
@@ -249,7 +247,6 @@ def test_identify_components_fallback_recognizes_manifest_change(tmp_path):
     comps = backend._identify_components_from_changes_fallback("my-plugin", changes)
 
     assert "__manifest__" in comps, f"fallback 也应识别 manifest 变更为 __manifest__，实际 {comps}"
-    monkey.undo()
 
 
 def test_reload_single_plugin_manifest_triggers_all_components(monkeypatch, tmp_path):

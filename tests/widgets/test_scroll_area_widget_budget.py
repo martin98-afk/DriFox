@@ -1,18 +1,18 @@
-"""原生滚动区避免每个列表重复创建 qfluent 平滑滚动条子树。"""
+"""原生滚动区避免每个列表重复创建 悬浮滚动条子树。"""
 
 from PyQt5.QtWidgets import QScrollArea, QWidget
 
 
-def test_native_scroll_area_has_smaller_widget_tree(qapp):
-    from qfluentwidgets import ScrollArea
+def test_scroll_area_has_native_widget_budget(qapp):
+    from app.ui import ScrollArea
 
     native = QScrollArea()
     native.setWidget(QWidget())
-    fluent = ScrollArea()
-    fluent.setWidget(QWidget())
+    styled = ScrollArea()
+    styled.setWidget(QWidget())
 
     assert len(native.findChildren(QWidget)) == 6
-    assert len(fluent.findChildren(QWidget)) >= 16
+    assert len(styled.findChildren(QWidget)) == len(native.findChildren(QWidget))
 
 
 def test_settings_pages_use_native_scroll_areas(qapp):

@@ -349,3 +349,19 @@ def test_same_session_rebuilds_prompt_on_workdir_change(tmp_path):
     cwd = str(tmp_path / "second")
     assert alloc.build_messages(session, config)[0]["content"] == f"rules for {cwd}"
     assert calls == [str(tmp_path / "first"), cwd]
+
+
+def test_same_window_different_model_or_guidance_reprojects(monkeypatch):
+    compactor = _CountingCompactor()
+    alloc = _allocator(compactor)
+    session = _session_with(_history())
+    monkeypatch.setattr(alloc, "_allocate_history_budget", lambda *args: 32000)
+    for model, guidance, output, expected in (
+        ("A", "first", 128, 1),
+        ("A", "first", 128, 1),
+        ("B", "first", 128, 2),
+        ("B", "other", 128, 3),
+        ("B", "other", 256, 4),
+    ):
+        alloc.build_messages(session, {"模型名称": model, "最大输出": output}, tool_guidance=guidance)
+        assert compactor.compact_calls == expected

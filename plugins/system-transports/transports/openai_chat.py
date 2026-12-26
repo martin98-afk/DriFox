@@ -19,7 +19,10 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 
+from app.plugins.contracts.cache_usage import cache_read_tokens, field_value
+from app.plugins.contracts.request_control import current_request
 from app.plugins.contracts.stream_sink import StreamEvent
+from app.plugins.contracts.stream_validation import require_stream_finish
 from app.plugins.sdk import (
     PARAM_SCHEMA,
     extract_reasoning_delta,
@@ -409,14 +412,21 @@ class OpenAIChatTransport:
             req_kwargs["extra_headers"] = dict(auth_headers)
         if tools:
             req_kwargs["tools"] = tools
-        if req_kwargs["stream"]:
-            req_kwargs["timeout"] = httpx.Timeout(
-                _STREAM_HEADERS_READ_TIMEOUT, connect=60.0
-            )
+        control = current_request()
+        if control:
+            control.claim()
+        if req_kwargs["stream"] or control:
+            limit = _STREAM_HEADERS_READ_TIMEOUT if req_kwargs["stream"] else 600.0
+            if control:
+                limit = min(limit, control.remaining())
+            req_kwargs["timeout"] = httpx.Timeout(limit, connect=min(60.0, limit))
         if request_observer is not None:
             request_observer(req_kwargs)
         response = client.chat.completions.create(**req_kwargs)
-        return _EventStream(self.to_events(response), response)
+        events = self.to_events(response)
+        if req_kwargs["stream"]:
+            events = iter(require_stream_finish(events))
+        return _EventStream(events, response)
 
     # ---------- 响应归一（纯形状转换，零 worker 状态） ----------
 
@@ -543,17 +553,10 @@ class OpenAIChatTransport:
     @staticmethod
     def _usage_event(usage: Any) -> StreamEvent:
         usage_dict: Dict[str, Any] = {
-            "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
-            "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
-            "total_tokens": getattr(usage, "total_tokens", 0) or 0,
+            key: field_value(usage, key, 0) or 0 for key in ("prompt_tokens", "completion_tokens", "total_tokens")
         }
-        # 缓存命中明细必须透传：CacheTracker 的 OpenAI 语义只认
-        # prompt_tokens_details.cached_tokens，缺失即命中率恒 0（2026-09-24 回归修复）
-        details = getattr(usage, "prompt_tokens_details", None)
-        if details is not None:
-            usage_dict["prompt_tokens_details"] = {
-                "cached_tokens": getattr(details, "cached_tokens", 0) or 0,
-            }
+        if (cached := cache_read_tokens(usage)) is not None:
+            usage_dict["prompt_tokens_details"] = {"cached_tokens": cached}
         return StreamEvent(type="usage", usage=usage_dict)
 
     # ---------- 错误映射（自愈 kind，修复动作由 worker 执行） ----------

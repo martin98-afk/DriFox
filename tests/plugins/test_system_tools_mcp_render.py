@@ -119,3 +119,10 @@ def test_skill_preview_shows_reference_path():
         assert m._preview_skill({"name": "ui-plugin-creator", "reference": ref}) == (
             f'加载技能 "ui-plugin-creator" · {ref}'
         )
+
+
+def test_failed_server_does_not_expose_stderr_or_encourage_retries():
+    out = m._mcp_render_list(
+        [{"name": "docs", "onDemand": True, "state": "failed", "error": "secret-output"}]
+    )
+    assert "检查" in out and "secret-output" not in out and "enable" not in out

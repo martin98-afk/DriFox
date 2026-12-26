@@ -60,14 +60,53 @@ def question_identity(msg):
     return f"{stamp}/{digest}", text
 
 
-def locate_question_batch(batches, key):
+class QuestionBatchIndex:
+    """一次遍历同时建立批次到轮号的前缀表和提问到批次的反向索引。"""
+
+    def __init__(self, batches):
+        self.batch_id = id(batches)
+        self.size = len(batches)
+        prefix = [0]
+        count = 0
+        turns: dict[str, int | None] = {}
+        stamps: dict[str, int | None] = {}
+        for i, batch in enumerate(batches):
+            if batch and batch[0].get("role") == "user":
+                count += 1
+                msg = batch[0]
+                uid = msg.get("_turn_id")
+                if uid and isinstance(uid, str):
+                    # 带轮次 ID 的用户消息只有繁忙态注入不展示，与 _is_hook_message 一致。
+                    if msg.get("_hook_injected") is not True:
+                        turns[uid] = None if uid in turns else i
+                elif stamp := msg.get("ts_ms") or msg.get("timestamp"):
+                    # 旧会话只登记时间戳，不在建表时哈希整段正文。相同时间戳回退到原匹配逻辑。
+                    stamp = str(stamp)
+                    stamps[stamp] = None if stamp in stamps else i
+            prefix.append(count)
+        self.prefix = prefix
+        self.turns = turns
+        self.stamps = stamps
+
+
+def locate_question_batch(batches, key, *, batch_index: QuestionBatchIndex | None = None):
     """按刻度行 key 在展示批次里定位 user 批次下标；找不到返回 None。
 
     计数口径与 ``question_previews`` 完全一致（跳过 hook 消息、按
     ``指纹/出现序号`` 区分重复提问），但不依赖两条序列的序号对齐。
     """
+    if batch_index and (batch_index.batch_id != id(batches) or batch_index.size != len(batches)):
+        batch_index = None
     if key.startswith("turn:"):
         turn_id = key[5:]
+        if batch_index:
+            index = batch_index.turns.get(turn_id)
+            if index is None:
+                return None
+            batch = batches[index]
+            if batch and user_turn_id(batch[0]) == turn_id and not _is_hook_message(batch[0]):
+                return index
+        # 未建前缀表或批次已替换时，仍按消息身份找，绝不按旧位置跳转。
         found = None
         for i, batch in enumerate(batches):
             if batch and user_turn_id(batch[0]) == turn_id and not _is_hook_message(batch[0]):
@@ -75,15 +114,24 @@ def locate_question_batch(batches, key):
                     return None
                 found = i
         return found
+    if batch_index and key.endswith("/1"):
+        stamp = key.rsplit("/", 2)[0]
+        index = batch_index.stamps.get(stamp)
+        if index is not None and (batch := batches[index]):
+            msg = batch[0]
+            if msg.get("role") == "user" and not user_turn_id(msg) and not _is_hook_message(msg):
+                identity, _ = question_identity(msg)
+                if f"{identity}/1" == key:
+                    return index
     occurrences = Counter()
     for index, batch in enumerate(batches):
         if not batch or batch[0].get("role") != "user":
             continue
         message = batch[0]
-        if user_turn_id(message) or _is_hook_message(message):
-            continue
-        # 指纹带时间戳前缀：先按前缀排除，避免为整段历史重算内容哈希。
+        # 先按时间戳排除，避免为整段历史检查内容标签和重算哈希。
         if not key.startswith(f"{message.get('ts_ms') or message.get('timestamp', '')}/"):
+            continue
+        if user_turn_id(message) or _is_hook_message(message):
             continue
         identity, _ = question_identity(message)
         occurrences[identity] += 1

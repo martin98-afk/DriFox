@@ -5,10 +5,98 @@
 """
 from __future__ import annotations
 
+import time
+
 from app.widgets.message_card import MessageCard
 
 
 class ReadingPositionMixin:
+
+    def _mixed_scroll_body(self):
+        body = self.__dict__.get("chat_container")
+        motion = self.__dict__.get("_history_motion")
+        if (
+            motion and motion[1] > 0 and body is not None and body.__dict__.get("_frame_budget")
+            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
+            and not self.__dict__.get("_jump_token") and not self.__dict__.get("_thumb_dragging")
+        ):
+            return body
+
+    def _mixed_height_anchor(self):
+        """落高和滚动共用已经选定的锚点，过期或已回收的卡交回默认算法。"""
+        reading = self.__dict__.get("_viewport_reading_anchor")
+        if reading and (body := self._mixed_scroll_body()) is not None:
+            card = reading[0]
+            if self._is_widget_alive(card) and card.parentWidget() is body and card.isVisible():
+                return card
+
+    def _capture_scroll_reading_anchor(self, *, prefer_bottom: bool = False) -> None:
+        """按当前滚动值维护锚点，优先复用视口卡片避免滚轮热路径全表扫描。"""
+        bar = self.chat_scroll_area.verticalScrollBar()
+        top = bar.value()
+        bottom = top + self.chat_scroll_area.viewport().height()
+        reading = self.__dict__.get("_viewport_reading_anchor")
+        # 混排上滚优先稳住已经排完、仍在视口里的回复。刚进入上沿的
+        # 估高卡可能继续缩短，不能把它的高度误差传给下面的可读文字。
+        if not prefer_bottom and top > 0 and (body := self._mixed_scroll_body()) is not None:
+            for card in reversed(self.__dict__.get("_scroll_anchor_candidates") or ()):
+                if (
+                    not self._is_widget_alive(card) or card.parentWidget() is not body
+                    or card.role != "assistant" or not card.isVisible()
+                    or card.y() >= bottom or card.y() + card.height() <= top
+                    or not card.is_layout_height_settled() or card._streaming
+                ):
+                    continue
+                view = card.viewer
+                if (
+                    view is None or not view.__dict__.get("_frame_budget")
+                    or view.page().__dict__.get("_history_cover") is not None
+                    or view._image.isNull() or view.visibleRegion().isEmpty()
+                ):
+                    continue
+                if reading is None or reading[0] is not card:
+                    self._forget_reading_offset()
+                    card.installEventFilter(self)
+                self._viewport_reading_anchor = (card, card.y() - top)
+                return
+        if reading is not None:
+            card = reading[0]
+            try:
+                if (
+                    self._is_widget_alive(card)
+                    and card.parentWidget() is self.chat_container
+                    and card.y() + card.height() > top
+                    and card.y() < bottom
+                ):
+                    self._viewport_reading_anchor = (card, card.y() - top)
+                    return
+            except RuntimeError:
+                pass
+            self._forget_reading_offset()
+
+        candidates = self.__dict__.get("_scroll_anchor_candidates", ()) or ()
+        ordered = reversed(candidates) if prefer_bottom else candidates
+        for card in ordered:
+            try:
+                if (
+                    self._is_widget_alive(card)
+                    and card.parentWidget() is self.chat_container
+                    and card.isVisible()
+                    and card.y() + card.height() > top
+                    and card.y() < bottom
+                ):
+                    self._viewport_reading_anchor = (card, card.y() - top)
+                    card.installEventFilter(self)
+                    return
+            except RuntimeError:
+                continue
+
+        # 首次进入视口或快速跨过缓存候选时，偶尔全量找一次。后续输入会复用
+        # 当前锚点，滚动同步拍再刷新候选列表。
+        now = time.monotonic()
+        if now - self.__dict__.get("_scroll_anchor_full_scan_at", 0.0) >= 0.1:
+            self._scroll_anchor_full_scan_at = now
+            self._remember_reading_offset(None, prefer_bottom=prefer_bottom)
 
     def _save_session_reading_position(self):
         sid = self.__dict__.get("_displayed_session_id")
@@ -67,12 +155,21 @@ class ReadingPositionMixin:
             return None
         return idx, offset
 
-    def _restore_session_reading_position(self, position):
+    def _restore_session_reading_position(self, position) -> bool:
+        """恢复离底阅读位置；成功恢复返回 True。"""
         if position is None:
-            return
+            return False
         idx, offset = position
         self._restore_batch_ui(idx)
         cards = self._batch_cards[idx]
         if cards and self._is_widget_alive(cards[0]):
+            # 恢复的是离底阅读位置：同步恢复「用户在看历史」的意图。切走时
+            # _reset_bottom_follow 会清掉 away；不恢复的话跳转锁收起或目标卡
+            # 解锁后，后台流式新内容会立刻把视口拽回底部（切回后台运行中
+            # 会话时阅读位置被拉走）。
+            self._history_wheel_up = True
+            self._user_intentionally_away_from_bottom = True
             self.chat_layout.activate()
             self._start_question_card_jump(cards[0], offset)
+            return True
+        return False

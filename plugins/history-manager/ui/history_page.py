@@ -52,8 +52,8 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ScrollArea, TransparentToolButton
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import ScrollArea, TransparentToolButton
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import caps_for
 
 from loguru import logger
@@ -70,7 +70,7 @@ from app.plugins.sdk import SquareAvatar as _SquareAvatar
 
 from .project_selector_card import ProjectItem, ProjectSelectorCardContent
 
-icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or AppIcon
 
 
 # 项目过滤器哨兵值（「当前项目」跟随活跃窗口；「全部项目」混合视图）
@@ -510,8 +510,6 @@ class HistoryPage(QWidget):
         self._content_widget = QWidget()
         self._content_widget.setStyleSheet("background: transparent;")
         self._content_layout = QVBoxLayout(self._content_widget)
-        # 右 margin 14：qfluentwidgets ScrollArea 的滚动条是 overlay 浮层
-        # （原生条被 SmoothScrollDelegate 强制隐藏），占右缘 13px，须留位避让
         self._content_layout.setContentsMargins(4, 2, 14, 2)
         self._content_layout.setSpacing(4)
         self._scroll_area.setWidget(self._content_widget)

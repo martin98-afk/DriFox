@@ -1,6 +1,8 @@
 """文件搜索与按行读取使用同一套行号，预览截断时仍统计全部命中文件。"""
 
+import hashlib
 from importlib import import_module
+from io import StringIO
 
 import pytest
 
@@ -45,7 +47,8 @@ def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
 def test_grep_context_merges_overlaps_and_marks_matches(tmp_path):
     (tmp_path / "a.py").write_bytes(b"one\r\nhit\r\nthree\r\nhit\r\nfive")
     found = ft._grep_impl({"workdir": str(tmp_path)}, path="a.py", pattern="^hit$", context=1)
-    assert found.content.splitlines() == [f"匹配文件: a.py [ref={found.data['refs']['a.py']}]", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
+    fingerprint = hashlib.blake2s((tmp_path / "a.py").read_bytes(), digest_size=2).hexdigest()
+    assert found.content.splitlines() == [f"匹配文件: a.py#{fingerprint} [ref={found.data['refs']['a.py']}]", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
 
 
 @pytest.mark.parametrize("files_only", [False, True])
@@ -63,7 +66,8 @@ def test_grep_global_limit_probes_one_more_hit(tmp_path, monkeypatch, files_only
     monkeypatch.setattr(ft, "_grep_file", record)
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=1)
     assert visited == ["a", "b"] and "结果未全部展示" in result.content
-    assert result.content.splitlines()[0] == ("a" if files_only else f"匹配文件: a [ref={result.data['refs']['a']}]")
+    fingerprint = hashlib.blake2s(b"hit\n", digest_size=2).hexdigest()
+    assert result.content.splitlines()[0] == ("a" if files_only else f"匹配文件: a#{fingerprint} [ref={result.data['refs']['a']}]")
     assert ("1:hit" in result.content) is not files_only
 
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=3)
@@ -137,12 +141,206 @@ def test_regex_is_not_a_literal(pattern):
     assert ft._grep_literal(ft._compile_grep_pattern(pattern)) is None
 
 
-def test_grep_scan_limit_survives_match_limit(tmp_path):
-    """命中数先达 max_matches 时主循环提前结束，候选扫描上限仍须生效。"""
+def test_grep_max_files_soft_truncates_with_notice(tmp_path):
+    """候选文件超过 max_files 时只扫描前 N 个并显式标注不完整。"""
     for index in range(6):
         (tmp_path / f"f{index}.py").write_bytes(b"hit\n")
     ctx = {"workdir": str(tmp_path)}
-    blocked = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3, max_matches=1)
-    assert not blocked.success and "[scan_limit]" in blocked.error
-    allowed = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=6, max_matches=1)
-    assert allowed.success
+    partial = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3)
+    assert partial.success and "结果不完整" in partial.content
+    assert partial.content.startswith("搜索到 3 个文件:") and "f3.py" not in partial.content
+    assert "候选文件超过 max_files=3" in partial.content
+    assert partial.data["truncated"] is True
+
+    exact = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=6)
+    assert exact.success and "结果不完整" not in exact.content
+    assert not (exact.data or {}).get("truncated")
+
+    capped = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3, max_matches=1)
+    assert capped.success and "结果未全部展示" in capped.content
+
+
+def test_grep_max_files_zero_hits_is_not_no_match(tmp_path):
+    """截断且零命中时不能返回「无匹配」让人当成已搜完。"""
+    for index in range(4):
+        (tmp_path / f"f{index}.py").write_bytes(b"x\n")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hit", include="*.py", max_files=2)
+    assert result.success and not result.content.startswith("无匹配")
+    assert "结果不完整" in result.content and result.data["truncated"] is True
+
+
+def test_symbols_parse_once_and_reject_ambiguous_names(tmp_path, monkeypatch):
+    file = tmp_path / "symbols.py"
+    file.write_bytes(b"def a(): pass\ndef b(): pass\ndef a(): pass\n")
+    parse = ft._read_engine.ast.parse
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(ft._read_engine.ast, "parse", counted)
+    ctx = {"workdir": str(tmp_path)}
+    assert ft._read_impl(ctx, path=file.name, mode="outline").success
+    assert ft._read_impl(ctx, path=file.name, mode="symbols", symbols=["b"]).success
+    assert len(calls) == 2
+    ambiguous = ft._read_impl(ctx, path=file.name, mode="symbols", symbols=["a"])
+    assert not ambiguous.success and "不唯一" in ambiguous.error
+
+
+def test_read_and_grep_share_fingerprint_and_ref_bytes(tmp_path, monkeypatch):
+    path = tmp_path / "a.py"
+    original = b"before\n"
+    ctx = {"workdir": str(tmp_path)}
+    snapshot = ft._snapshot_bytes
+
+    def change_after_read(target):
+        raw = snapshot(target)
+        path.write_bytes(b"after\n")
+        return raw
+
+    monkeypatch.setattr(ft, "_snapshot_bytes", change_after_read)
+    for mode in ("read", "grep"):
+        path.write_bytes(original)
+        if mode == "read":
+            result = ft._read_impl(ctx, path=path.name)
+            ref = result.data["ref"]
+        else:
+            result = ft._grep_impl(ctx, path=path.name, pattern="before")
+            ref = result.data["refs"][path.name]
+        store, owner = ft._edit_engine.state(ctx)
+        assert store.find(owner, path, ref).raw == original
+        assert "before" in result.content and hashlib.blake2s(original, digest_size=2).hexdigest() in result.content
+
+
+def test_grep_skips_snapshot_reads_once_preview_full(tmp_path, monkeypatch):
+    monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 40)
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_bytes(b"match " * 400)
+    seen = []
+    original = ft._snapshot_bytes
+
+    def track(path):
+        seen.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(ft, "_snapshot_bytes", track)
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="match")
+    assert result.content.startswith("搜索到 3 个文件:")
+    assert seen == ["a.py"]
+
+
+def test_webp_needs_both_signatures():
+    assert not ft._looks_like_image(b"RIFF1234WAVE", ".webp")
+    assert not ft._looks_like_image(b"invalid WEBP", ".webp")
+    assert ft._looks_like_image(b"RIFF1234WEBP", ".webp")
+
+
+@pytest.mark.parametrize("options", [{}, {"context": 1}, {"files_only": True}])
+@pytest.mark.parametrize("term", ["\ufeffstart", "中文", "\ufffd", "start", "end"])
+def test_grep_byte_filter_respects_decoding_and_chunk_boundaries(tmp_path, monkeypatch, term, options):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 9)
+    ctx = {"workdir": str(tmp_path)}
+    (tmp_path / "log.txt").write_bytes("\ufeffstart中文\r\nnext\r".encode() + b"\xffend")
+    fast = ft._grep_impl(ctx, pattern=term, **options)
+    monkeypatch.setattr(ft, "_grep_literal", lambda _: None)
+    slow = ft._grep_impl(ctx, pattern=term, **options)
+    assert fast.success and slow.success and fast.content == slow.content
+
+
+def test_grep_bom_first_line_matches_read(tmp_path):
+    path = tmp_path / "bom.py"
+    path.write_bytes(b"\xef\xbb\xbfvalue = 1\r\n")
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._grep_impl(ctx, path=path.name, pattern="^value")
+    assert result.success and result.data["refs"][path.name]
+    assert result.content.splitlines()[1] == "1:value = 1"
+
+
+@pytest.mark.parametrize("size", [1, 7, 61, 1024, 65536])
+def test_literal_chunks_preserve_rows_and_cross_chunk_matches(monkeypatch, size):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", size)
+    lines = ["", "中文needle", "needle" + " " * 330 + "needle", *(["miss"] * 400), "end needle"]
+    text = "\n".join(lines)
+    expected = [(n, line) for n, line in enumerate(lines, 1) if "needle" in line]
+    assert list(ft._literal_rows(StringIO(text), "needle")) == expected
+    for needle in ["needle", "中文", "文", "end needle", "missend", " " * 330 + "needle", "Z"]:
+        assert ft._contains_literal(StringIO(text), needle) == (needle in text)
+
+
+def test_literal_files_only_does_not_read_to_end_of_long_line(monkeypatch):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 8)
+    stream = StringIO("needle" + "x" * 10000)
+    assert ft._contains_literal(stream, "needle")
+    assert stream.tell() == 8
+
+
+def test_grep_recursion_is_opt_out(tmp_path):
+    ctx = {"workdir": str(tmp_path)}
+    (tmp_path / "top.py").write_bytes(b"hello")
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "other.py").write_bytes(b"hello")
+    assert "other.py" in ft._grep_impl(ctx, pattern="hello").content
+    result = ft._grep_impl(ctx, pattern="hello", recursive=False)
+    assert result.success and "top.py" in result.content and "other.py" not in result.content
+    assert not ft._grep_impl(ctx, pattern="hello", recursive="false").success
+
+
+@pytest.mark.parametrize("link", ["symlink_to", "hardlink_to"])
+def test_nonrecursive_grep_skips_file_links(tmp_path, link):
+    child = tmp_path / "child"
+    child.mkdir()
+    target = child / "source.py"
+    target.write_bytes(b"hello")
+    try:
+        getattr(tmp_path / "mirror.py", link)(target)
+    except OSError:
+        pytest.skip("当前环境不支持创建该链接")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hello", recursive=False)
+    assert result.success and "无匹配" in result.content
+    (tmp_path / "ordinary.py").write_bytes(b"hello")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hello", recursive=False)
+    assert "ordinary.py" in result.content and "已查完" not in result.content
+
+
+def test_missing_subdirectory_does_not_redirect_read(tmp_path):
+    (tmp_path / "module.py").write_bytes(b"other file")
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._read_impl(ctx, path="src/module.py")
+    assert not result.success and "glob" in result.error and "other file" not in result.error
+    result = ft._read_impl({**ctx, "structured_result": True}, path="src/module.py")
+    assert not result.success and result.error == "File not found: src/module.py"
+
+
+def test_scoped_grep_confirms_coverage_without_guessing_on_truncation(tmp_path):
+    ctx = {"workdir": str(tmp_path)}
+    for index in range(3):
+        (tmp_path / f"demo{index}.cfg").write_bytes(b"status=on\n" if index == 1 else b"status=off\n")
+    (tmp_path / "irrelevant.py").write_bytes(b"status=on\n")
+    options = dict(include="*.cfg", recursive=False, max_matches=8, max_files=128)
+    result = ft._grep_impl(ctx, pattern="status=on", **options)
+    assert "本层已查完 3 个文本文件" in result.content and "命中 1 行" in result.content
+    assert result.content.splitlines()[-1] == "1:status=on"
+    result = ft._grep_impl(ctx, pattern="status=", **{**options, "max_matches": 1})
+    assert "已查完" not in result.content and "结果未全部展示" in result.content
+    result = ft._grep_impl(ctx, pattern="status=on", **{**options, "max_files": 2})
+    assert "已查完" not in result.content and "结果不完整" in result.content
+
+
+def test_scoped_grep_does_not_claim_complete_read_for_skipped_files(tmp_path, monkeypatch):
+    (tmp_path / "one.py").write_bytes(b"hello\n")
+    (tmp_path / "two.py").write_bytes(b"hello\n")
+    monkeypatch.setattr(ft, "_is_binary", lambda path: path.name == "two.py")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hello", recursive=False)
+    assert "1:hello" in result.content and "已查完" not in result.content
+
+
+def test_outline_without_symbols_does_not_imply_empty_file(tmp_path):
+    (tmp_path / "settings.py").write_bytes(b"TIMEOUT = 90\n")
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._read_impl(ctx, path="settings.py", mode="outline")
+    assert result.success and "仍有正文" in result.content and "grep" in result.content
+    assert "TIMEOUT" not in result.content
+    raw = ft._read_impl({**ctx, "structured_result": True}, path="settings.py", mode="outline")
+    assert raw.data["text"] == "无可定位的函数或类"

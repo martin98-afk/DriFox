@@ -375,7 +375,7 @@ class TestProbeModelPick:
             model_capabilities={},
             model_capabilities_partitioned={"devprov": per_provider},
         )
-        monkeypatch.setattr(mds, "load_dynamic_models", lambda **k: result)
+        monkeypatch.setattr(mds, "get_dynamic_models", lambda: result)
         return mds
 
     def _stub_registry(self, monkeypatch, dev_id="devprov"):

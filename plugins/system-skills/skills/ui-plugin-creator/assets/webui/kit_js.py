@@ -51,18 +51,29 @@ const ICONS = {
     star: '<path d="M8 2.2l1.8 3.7 4 .5-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4L2.2 6.4l4-.5z"/>',
 };
 /* Servo 的 SVG 内 stroke 不跟随 CSS color（会落成近黑，深色主题下完全看不见），
-   所以图标必须显式给具体色值。取主题变量解析后的实际颜色，跟着换肤走。 */
+   所以图标必须显式给具体色值。取主题变量解析后的实际颜色，跟着换肤走。
+   解析结果按变量名缓存（getComputedStyle 每次都要样式解析，行重渲染时每行
+   2~3 个图标；换肤时 __applyTheme 清空）。 */
+const themeColorCache = new Map();
 function themeColor(name, fallback) {
+    if (themeColorCache.has(name)) return themeColorCache.get(name);
     try {
         const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+        if (value && themeColorCache.size < 256) themeColorCache.set(name, value);
         return value || fallback;
     } catch (e) {
         return fallback;
     }
 }
+/* 图标模板缓存：滚动时每帧新建行会创建 2~3 个 SVG，克隆模板比
+   createElementNS + 逐个 setAttribute + innerHTML 便宜；换肤时清空。 */
+const iconTemplates = new Map();
 function icon(name, size, color, fallback) {
     const themeVar = /^--/.test(color || '') ? color : (color ? '' : '--text-secondary');
     const colorFallback = fallback || '#b9b3c2';
+    const key = (name || '') + '|' + (size || 16) + '|' + (themeVar || color || '') + '|' + colorFallback;
+    const cached = iconTemplates.get(key);
+    if (cached) return cached.cloneNode(true);
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('data-kit-icon', name || '');
     svg.setAttribute('viewBox', '0 0 16 16');
@@ -81,7 +92,9 @@ function icon(name, size, color, fallback) {
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     svg.innerHTML = ICONS[name] || '';
-    return svg;
+    if (iconTemplates.size >= 512) return svg;
+    iconTemplates.set(key, svg);
+    return svg.cloneNode(true);
 }
 /* Servo 不会因已渲染 SVG 的 stroke 变化而重绘（改属性/CSS 变量都只更新
    computed style）；换肤时按当前主题色重建克隆节点并替换以强制重绘。 */
@@ -118,11 +131,23 @@ function highlightInto(node, text, query) {
         pos = idx + q.length;
     }
 }
-function fitText(node, query) {
+function fitText(node, query, width) {
     if (!node.hasAttribute('data-full')) node.setAttribute('data-full', node.textContent || '');
     const full = node.getAttribute('data-full') || '';
     const q = query != null ? query : node.getAttribute('data-query') || '';
+    const fade = node.hasAttribute('data-fade');
+    const w = width != null ? width : (fade ? 0 : node.clientWidth);
+    // fade 节点不截断也不量宽度：文本/查询词没变就跳过（resize 时零 DOM 写入）
+    const sig = full + '\u0001' + q + (fade ? '' : '\u0001' + w);
+    if (node._fitSig === sig) return;
+    node._fitSig = sig;
     node.setAttribute('data-query', q);
+    if (fade) {
+        // data-fade：不截断不加省略号，右侧由 CSS 渐隐遮罩处理（hover 时滑动显示全文）
+        if (q) highlightInto(node, full, q);
+        else if (node.firstElementChild || node.textContent !== full) node.textContent = full;
+        return;
+    }
     let text = full;
     let lead = '';
     if (q) {
@@ -131,26 +156,38 @@ function fitText(node, query) {
     }
     const shown = lead + text;
     node.textContent = shown;
-    if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1) {
+    // 非 fade（普通数据列表）按实测宽度二分截断，尾部补省略号
+    if (w > 0 && node.scrollWidth > w + 1) {
         let lo = 0;
         let hi = Math.min(shown.length, 240);
         while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
             node.textContent = shown.slice(0, mid).trimEnd() + '…';
-            if (node.scrollWidth <= node.clientWidth + 1) lo = mid;
+            if (node.scrollWidth <= w + 1) lo = mid;
             else hi = mid - 1;
         }
         node.textContent = shown.slice(0, lo).trimEnd() + '…';
     }
-    highlightInto(node, node.textContent, q);
+    if (q) highlightInto(node, node.textContent, q);
 }
 function fitAll(root) {
-    for (const node of (root || document).querySelectorAll('[data-fit]')) fitText(node);
+    const nodes = (root || document).querySelectorAll('[data-fit]');
+    // 先批量读宽度再逐个写：读写交替会让每个节点各触发一次强制布局
+    const widths = new Array(nodes.length);
+    for (let i = 0; i < nodes.length; i += 1) widths[i] = nodes[i].hasAttribute('data-fade') ? 0 : nodes[i].clientWidth;
+    for (let i = 0; i < nodes.length; i += 1) fitText(nodes[i], undefined, widths[i]);
 }
+// 同一页面的多个列表独立排队，持续小更新时也会完成截断。
+const fitRoots = new Set();
 let fitTimer = null;
 function scheduleFit(root) {
-    if (fitTimer) clearTimeout(fitTimer);
-    fitTimer = setTimeout(() => fitAll(root), 90);
+    fitRoots.add(root);
+    if (fitTimer !== null) return;
+    fitTimer = setTimeout(() => {
+        fitTimer = null;
+        for (const target of fitRoots) if (target.isConnected) fitAll(target);
+        fitRoots.clear();
+    }, 90);
 }
 
 /* ── 桥接客户端 ───────────────────────────────────── */
@@ -202,6 +239,9 @@ window.__drifoxEvents = function (batch) {
 window.__applyTheme = function (css) {
     const style = document.getElementById('theme');
     if (style) style.textContent = css;
+    themeColorCache.clear();
+    iconTemplates.clear();
+    for (const node of document.querySelectorAll('[data-fit]')) delete node._fitSig;
     refreshIcons(document);
     fitAll();
 };
@@ -456,7 +496,7 @@ kit.pager = function (opts) {
 kit.list = function (host, opts) {
     const o = opts || {};
     const threshold = o.virtualThreshold != null ? o.virtualThreshold : 200;
-    const rowHeight = o.rowHeight || 50;
+    let rowHeight = o.rowHeight || 50;
     const overscan = o.overscan != null ? o.overscan : 6;
     const keyOf = o.key || ((item) => (item.id != null ? item.id : item.key));
     let items = [];
@@ -465,8 +505,11 @@ kit.list = function (host, opts) {
     let spacer = null;
     let viewport = null;
     let scheduled = false;
+    let fitDirty = false;
     let emptyNode = null;
     let adopted = false;
+    let mountedStart = 0, mountedEnd = 0;
+    let patchPending = false;
 
     function teardown() {
         for (const node of nodes.values()) node.remove();
@@ -497,15 +540,19 @@ kit.list = function (host, opts) {
             host.appendChild(emptyNode);
         }
     }
-    function range() {
+    function range(scrolling) {
         if (!virtual) return [0, items.length];
-        const top = host.scrollTop;
         const height = host.clientHeight || 600;
-        const start = Math.max(0, Math.floor(top / rowHeight) - overscan);
-        const end = Math.min(items.length, Math.ceil((top + height) / rowHeight) + overscan);
-        return [start, end];
+        const top = Math.min(host.scrollTop, Math.max(0, items.length * rowHeight - height));
+        const first = Math.floor(top / rowHeight);
+        const last = Math.ceil((top + height) / rowHeight);
+        // 小幅滚动先消耗预留行，距离边缘不足半个缓冲区时再补齐。
+        const guard = Math.floor(overscan / 2);
+        if (scrolling && (mountedStart === 0 || first >= mountedStart + guard) &&
+            (mountedEnd === items.length || last <= mountedEnd - guard)) return null;
+        return [Math.max(0, first - overscan), Math.min(items.length, last + overscan)];
     }
-    function render() {
+    function render(scrolling = false) {
         scheduled = false;
         // 自愈：外部若清空过宿主（如空态用 textContent='' 抹掉内容），
         // spacer/viewport 会一起被删。此时 virtual 标志仍是 true，不重建
@@ -515,6 +562,7 @@ kit.list = function (host, opts) {
             teardown();
             virtual = null;
             if (keep) setup(true);
+            scrolling = false;
         }
         if (o.empty && (!emptyNode || !host.contains(emptyNode))) {
             emptyNode = o.empty();
@@ -525,6 +573,7 @@ kit.list = function (host, opts) {
             nodes.clear();
             if (spacer) spacer.style.height = '0px';
             if (emptyNode) emptyNode.hidden = false;
+            if (o.onRender) o.onRender();
             return;
         }
         const wantVirtual = items.length > threshold;
@@ -538,33 +587,54 @@ kit.list = function (host, opts) {
                 child.remove();
             }
         }
-        const [start, end] = range();
+        const nextRange = range(scrolling && !fitDirty);
+        if (!nextRange) return;
+        const [start, end] = nextRange;
+        mountedStart = start;
+        mountedEnd = end;
         const wanted = new Map();
         for (let i = start; i < end; i += 1) wanted.set(String(keyOf(items[i])), i);
-        for (const [key, node] of Array.from(nodes)) {
-            if (!wanted.has(key)) { node.remove(); nodes.delete(key); }
+        // 仅本帧滚出视口、结构相同的行可复用，不常驻额外 DOM。
+        const spare = new Map();
+        for (const [key, node] of nodes) {
+            if (wanted.has(key)) continue;
+            const kind = scrolling && o.recycleKey && o.recycleKey(node._item, node);
+            if (kind) {
+                if (!spare.has(kind)) spare.set(kind, []);
+                spare.get(kind).push(node);
+            }
+            node.remove();
+            nodes.delete(key);
         }
         const ordered = [];
+        let rendered = false;
+        const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
         for (const [key, index] of wanted) {
             let node = nodes.get(key);
+            const needsBinding = !node;
             if (!node) {
-                node = el('div', 'list-item');
+                const kind = spare.size && o.recycleKey(items[index]);
+                node = (kind && spare.get(kind)?.pop()) || el('div', 'list-item');
                 node.dataset.key = key;
                 nodes.set(key, node);
             }
-            node.classList.toggle('virtual', !!virtual);
+            if (node._virtual !== !!virtual) {
+                node._virtual = !!virtual;
+                node.classList.toggle('virtual', !!virtual);
+            }
             if (virtual) {
-                node.style.height = rowHeight + 'px';
-                node.style.transform = 'translateY(' + (index * rowHeight) + 'px)';
-            } else {
+                if (node.style.height !== rowHeight + 'px') node.style.height = rowHeight + 'px';
+                const tf = 'translateY(' + (index * rowHeight) + 'px)';
+                if (node.style.transform !== tf) node.style.transform = tf;
+            } else if (node.style.height || node.style.transform) {
                 node.style.height = '';
                 node.style.transform = '';
             }
-            // 仅在数据或显式展示修订号变化时重绘，保持行内图标与焦点稳定。
-            const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
+            // 只重绘内容变化的行，维持图标节点和按钮状态，避免列表轻刷新时整栏闪动。
             const equal = typeof o.equal === 'function' ? o.equal(node._item, items[index]) : node._item === items[index];
-            if (o.render && (node._item == null || !equal || node._renderRevision !== revision)) {
+            if (o.render && (needsBinding || !equal || node._renderRevision !== revision)) {
                 o.render(node, items[index], index);
+                rendered = true;
             }
             node._item = items[index];
             node._renderRevision = revision;
@@ -574,21 +644,49 @@ kit.list = function (host, opts) {
         for (let i = 0; i < ordered.length; i += 1) {
             if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i], parent.children[i] || null);
         }
-        if (virtual) spacer.style.height = (items.length * rowHeight) + 'px';
+        if (virtual && !scrolling) spacer.style.height = (items.length * rowHeight) + 'px';
+        if (o.onRender) o.onRender();
         if (emptyNode) emptyNode.hidden = items.length > 0;
-        scheduleFit(parent);
+        if (rendered || fitDirty) {
+            fitDirty = false;
+            scheduleFit(parent);
+        }
     }
     function schedule() {
         if (scheduled) return;
         scheduled = true;
-        requestAnimationFrame(render);
+        requestAnimationFrame(() => { if (scheduled) render(true); });
     }
-    host.addEventListener('scroll', schedule, { passive: true });
-    if (window.ResizeObserver) new ResizeObserver(schedule).observe(host);
+    // 非虚拟模式滚动不改变可见集合，不需要重排（虚拟模式才按 range 增删行）
+    host.addEventListener('scroll', () => { if (virtual) schedule(); }, { passive: true });
+    if (window.ResizeObserver) {
+        new ResizeObserver(() => { fitDirty = true; schedule(); }).observe(host);
+    }
 
     return {
         node: host,
-        update(next) { items = next || []; render(); },
+        update(next, height) {
+            items = next || [];
+            if (height) rowHeight = height;
+            render();
+        },
+        // 键和位置不变的单行更新。未挂载的虚拟行只改数据，滚入视口后才绘制。
+        patch(index, item) {
+            if (!Number.isInteger(index) || index < 0 || index >= items.length) return false;
+            const key = String(keyOf(item));
+            if (String(keyOf(items[index])) !== key) return false;
+            items[index] = item;
+            const node = nodes.get(key);
+            if (!node) return true;
+            if (o.render) o.render(node, item, index);
+            node._item = item;
+            if (node.querySelector('[data-fit]')) scheduleFit(node);
+            if (o.onRender && !patchPending) {
+                patchPending = true;
+                Promise.resolve().then(() => { patchPending = false; o.onRender(); });
+            }
+            return true;
+        },
         get items() { return items; },
         scrollToIndex(index) {
             if (!virtual) return;

@@ -305,6 +305,17 @@ def test_settings_search_opens_matching_page(env, qapp):
     from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard()
+    for query, target in (
+        ("界面字体", "appearance"),
+        ("对话字体", "appearance"),
+        ("回车", "common"),
+        ("发送", "common"),
+        ("ENTER 排队", "common"),
+        ("缓存", "provider"),
+        ("刷新 模型缓存", "provider"),
+    ):
+        card._nav_search.setText(query)
+        assert not card._nav_buttons[target].isHidden(), query
     card._nav_search.setText("提示音")
     assert [key for key, btn in card._nav_buttons.items() if not btn.isHidden()] == ["common"]
     card._nav_search.returnPressed.emit()
@@ -356,7 +367,7 @@ def test_detail_shows_config_form_for_schema_plugin(env, qapp):
     assert detail._form is not None
     assert detail._form._rows["api_key"] is not None
     # 必填缺失在配置页顶部提示
-    from qfluentwidgets import CaptionLabel
+    from app.ui import CaptionLabel
 
     texts = [w.text() for w in detail._pages["config"].widget().findChildren(CaptionLabel)]
     assert any("在线 Key" in t for t in texts)
@@ -545,7 +556,7 @@ def test_row_and_detail_font_scaled(env, qapp):
 
 def test_about_page_sections(env, qapp):
     """关于页按分组组织：描述独立成段 + 四组标题 + 目录可复制按钮"""
-    from qfluentwidgets import PushButton
+    from app.ui import PushButton
 
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)
@@ -656,3 +667,319 @@ def test_detail_frame_bg_refreshes_on_theme_toggle(env, qapp, monkeypatch):
     new_css = page._detail_frame.styleSheet()
     assert new_css != old_css
     assert "rgba(9, 8, 7, 140)" in new_css and "#010203" in new_css
+
+
+def test_form_recolors_in_place_and_preserves_plugin_styles(env, qtbot, monkeypatch):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload(force=True)
+    page._select("voice-reply")
+    form = page._detail._form
+    assert not page._list_area.widget().autoFillBackground()
+    assert not page._detail.current_scroll().widget().autoFillBackground()
+    editor = form._rows["engine"]
+    editor.setText("未保存的输入")
+    password = form._rows["api_key"]
+    custom = "QLineEdit { color: #123456; }"
+    password.setStyleSheet(custom)
+    # 同一深浅模式下更换配色，不触发 themeChanged。
+    monkeypatch.setattr(page_mod.Colors, "INPUT_FOCUS_BORDER", "#dc6843")
+    page.refresh_style()
+    assert page._detail._form is form
+    assert editor.text() == "未保存的输入"
+    for field in (editor, page._search, page._status_combo, page._type_combo):
+        assert "#dc6843" in field.styleSheet()
+    assert password.styleSheet() == custom
+
+
+def test_context_model_first_and_searchable_collapsed_groups(env, qapp, tmp_path, monkeypatch):
+    import json
+
+    from PyQt5.QtWidgets import QSpinBox
+
+    from app.plugins.managers.plugin_config_store import PluginConfigStore
+    from app.widgets.cards.settings.model_picker import ModelPickerRow
+
+    name = "system-context"
+    manifest = json.loads((Path(__file__).parents[2] / "plugins" / name / ".drifox-plugin/plugin.json").read_text())
+    registry = PluginConfigRegistry()
+    schema = parse_config_schema(name, manifest["config_schema"])
+    assert schema is not None
+    registry.register(schema)
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: registry))
+    monkeypatch.setattr(PluginConfigStore, "_path", lambda self, plugin: tmp_path / plugin / "config.json")
+    monkeypatch.setattr(page_mod.PluginConfigForm, "_load_model_tree", lambda self: [("本地", [("small", True)])])
+    env._plugins = [PluginInfo(name=name, manifest=manifest, path=tmp_path / name, plugin_type="system")]
+    env._enabled.add(name)
+    store = PluginConfigStore()
+    assert page_mod.evaluate_config_status(name) == ("ok", [])
+    assert store.set_values(name, {"context_pipeline_layout": "saved-layout", "codex_summary_tokens": 3072})
+    page = page_mod.PluginSettingsPage()
+    page.resize(1024, 600)
+    page.reload(force=True)
+    page.show()
+    _pump(qapp)
+    form = page._detail._form
+    assert form is not None
+    assert [key for key, control in form._rows.items() if control.isVisible()] == [
+        "codex_summary_model",
+        "codex_summary_backup_model",
+        "codex_model_summary",
+    ]
+    picker = form._rows["codex_summary_model"]
+    backup = form._rows["codex_summary_backup_model"]
+    assert isinstance(picker, ModelPickerRow) and isinstance(backup, ModelPickerRow)
+    assert not picker.model_combo.isVisible() and not backup.model_combo.isVisible()
+    picker.provider_combo.setCurrentIndex(1)
+    _pump(qapp)
+    assert picker.model_combo.isVisible() and picker.currentData() == "本地:small"
+    picker.provider_combo.setCurrentIndex(0)
+    _pump(qapp)
+    assert not picker.model_combo.isVisible() and picker.currentData() == ""
+    first = form._layout.itemAt(0)
+    block = first.widget() if first else None
+    assert block is not None and block.isAncestorOf(picker)
+    assert "context_pipeline_layout" not in form._rows
+    assert not page._entries[0].matches("context_pipeline_layout")
+    assert not form.matches("context_pipeline_layout")
+
+    def search(keyword):
+        page._search.setText(keyword)
+        page._apply_filter()
+        _pump(qapp)
+
+    form._groups["压缩时机与窗口"][0].click()
+    search("摘要上限")
+    tokens = form._rows["codex_summary_tokens"]
+    assert isinstance(tokens, QSpinBox) and tokens.isVisible() and tokens.value() == 3072
+    assert not form._rows["single_result_threshold"].isVisible()
+    tokens.setValue(4096)
+    search("工具结果处理")
+    assert not tokens.isVisible() and form._rows["single_result_threshold"].isVisible()
+    search("")
+    assert form._rows["codex_effective_percent"].isVisible()
+    assert not form._rows["single_result_threshold"].isVisible()
+    assert int(store.get(name, "codex_summary_tokens")) == 4096
+    assert store.get(name, "context_pipeline_layout") == "saved-layout"
+    page.close()
+
+
+def test_save_reorders_existing_rows_during_batch_and_afterwards(env, qapp, tmp_path, qtbot):
+    env._plugins.extend(_info(tmp_path, f"extra-{i}") for i in range(10))
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(960, 600)
+    page.show()
+    page.reload(force=True)
+    page._append_rows()
+    original_rows = {row._entry.info.name: row for row in page._rows}
+    field = page._detail._form._rows["api_key"]
+    field.setFocus()
+    entry = page._entries[0]
+    entry.state = "ok"
+    page.refresh_entry_state(entry)
+    assert page._rows and field is page._detail._form._rows["api_key"]
+    _pump(qapp)
+    assert all(original_rows.get(row._entry.info.name, row) is row for row in page._rows)
+    assert [row._entry for row in page._rows] == page._entries
+    assert field.hasFocus()
+    before = set(page._rows)
+    entry.state = "missing"
+    page.refresh_entry_state(entry)
+    assert set(page._rows) == before and not page._row_timer.isActive()
+    assert page._rows[0]._entry is entry
+    assert [page._list_layout.itemAt(i).widget() for i in range(len(page._rows))] == page._rows
+
+
+def test_filter_reset_only_selects_once_and_cancels_pending_search(env, qtbot, monkeypatch):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload()
+    page._type_combo.setCurrentIndex(page._type_keys.index("tools"))
+    page._search.setText("not-a-plugin")
+    calls = []
+    original = page._apply_filter
+
+    def counted():
+        calls.append(True)
+        original()
+
+    monkeypatch.setattr(page, "_apply_filter", counted)
+    page._reset_filters()
+    assert len(calls) == 1 and not page._search_timer.isActive()
+    assert page._filter == "all" and page._type_filter is None and not page._keyword
+
+
+def test_selected_row_follows_layout_and_respects_motion(env, qtbot, qapp, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(980, 600)
+    page.show()
+    page.reload()
+    _pump(qapp)
+    mark = page._selection
+    assert mark.indicator.isVisible() and mark.indicator.geometry() == page._rows[0].geometry()
+    page._select("git-panel")
+    assert mark.running
+    page._select("voice-reply")
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    page._select("git-panel")
+    assert not mark.running and mark.indicator.geometry() == page._rows[1].geometry()
+    page._search.setText("not-a-plugin")
+    page._apply_filter()
+    _pump(qapp)
+    assert mark.indicator.isHidden()
+
+
+def test_keyboard_navigation_skips_hidden_plugins(env, qapp, qtbot):
+    from PyQt5.QtCore import Qt
+
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(900, 560)
+    page.reload()
+    page.show()
+    _pump(qapp)
+    first, second, hidden = page._rows
+    assert hidden.isHidden()
+    first.setFocus()
+    qtbot.keyClick(first, Qt.Key_Down)
+    assert second.hasFocus() and page._current == second._entry.info.name
+    qtbot.keyClick(second, Qt.Key_Down)
+    assert second.hasFocus() and page._current == second._entry.info.name
+    qtbot.keyClick(second, Qt.Key_Home)
+    assert first.hasFocus() and page._current == first._entry.info.name
+
+
+def test_late_save_cannot_modify_a_reloaded_plugin(env, qapp, qtbot):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload()
+    first = page._entries[0]
+    page.reload(force=True)
+    _pump(qapp)
+    first.state = "ok"
+    page.refresh_entry_state(first)
+    assert page._rows[0]._entry is not first
+    assert page._rows[0]._entry.state == "missing"
+
+
+def test_plugin_link_reveals_late_row_and_selects_section(env, qapp, tmp_path):
+    """默认筛选/搜索冲突、长列表异步挂载、重复跳转与错误目标。"""
+    env._plugins.extend(_info(tmp_path, f"z{i:02}") for i in range(50))
+    page = page_mod.PluginSettingsPage()
+    page.resize(900, 410)
+    page.show()
+    try:
+        page.reload(force=True)
+        page._search.setText("不存在的筛选")
+        assert page.select_plugin("z49")
+        assert page.selected_plugin() == "z49"
+        assert not page._search.text()
+        assert page._detail.current_scroll() is page._detail._pages["about"]
+        _pump(qapp, times=40)
+        target = next(row for row in page._rows if row._entry.info.name == "z49")
+        assert not target.visibleRegion().isEmpty()
+        assert page.select_plugin("browser", "perms")
+        assert page._detail.current_scroll() is page._detail._pages["perms"]
+        assert not page.select_plugin("browser", "config")
+        assert not page.select_plugin("unknown")
+        assert page.selected_plugin() == "browser"
+        assert page.select_plugin("voice-reply", "config")
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+        original = page._detail._form
+        assert original is not None
+        assert page.select_plugin("voice-reply", "about")
+        assert page._detail.current_scroll() is page._detail._pages["about"]
+        assert page.select_plugin("voice-reply")
+        assert page._detail._form is original
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+    finally:
+        page.close()
+        page.deleteLater()
+
+
+def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_path):
+    """同一插件有多个独立页，也能显式跳回设置列表的小页签。"""
+    from app.plugins.capabilities.bootstrap import ensure_registered
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets.cards import global_card_controller as controllers
+    from app.widgets.cards.card_container import TopCardContainer
+    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    monkeypatch.setattr(env, "get_plugin", lambda name: next((p for p in env._plugins if p.name == name), None), raising=False)
+    ensure_registered("ui")
+    caps = {"ui.settings.open", "ui.settings.close"}
+
+    def pool(name):
+        return CapabilityRegistry.get_instance().build_pool(surface="ui", host=None, plugin=name, declared=caps)
+
+    own, other = pool("voice-reply"), pool("browser")
+    shell = QWidget()
+    top = TopCardContainer()
+    top.setParent(shell)
+    controller = controllers.GlobalCardController(shell, top)
+    monkeypatch.setattr(controllers, "_controller", controller)
+    settings = LLMSettingsCard()
+    controller._settings_popup = settings
+    monkeypatch.setattr(controller, "open_settings", settings.show)
+    monkeypatch.setattr(controller._card_manager, "is_card_visible", lambda *args: settings.isVisible())
+    settings.closed.connect(settings.hide)
+    try:
+        settings.set_fullwindow_mode(True)
+        settings.resize(1050, 718)
+        settings._nav_search.setText("隐藏所有页")
+        registry.register_settings_tab("voice-reply", "first", "语音", QWidget, priority=5)
+        registry.register_settings_tab("voice-reply", "second", "偏好", QWidget, priority=10)
+        registry.register_settings_tab("browser", "private", "另一个插件", QWidget)
+        jump = own["ui.settings.open"]
+        assert jump()
+        assert settings._current_tab == "tab:voice-reply:second"
+        assert not settings._nav_search.text()
+        assert not settings._plugin_cards_built
+        assert jump(tab="first")
+        assert settings._current_tab == "tab:voice-reply:first"
+        first_key = "tab:voice-reply:first"
+        old = settings._plugin_tab_pages[first_key]
+
+        class ReloadedPage(QWidget):
+            pass
+
+        registry.register_settings_tab("voice-reply", "first", "语音新版", ReloadedPage, priority=6)
+        assert jump(tab="first")
+        assert settings._plugin_tab_pages[first_key] is not old
+        assert isinstance(settings._plugin_tab_pages[first_key], ReloadedPage)
+        assert not jump(tab="private")
+        assert not jump(tab="tab:browser:private")
+        assert not jump(tab="first", section="config")
+        assert not jump(section="unknown")
+        assert not other["ui.settings.close"]()
+        assert settings._current_tab == "tab:voice-reply:first"
+        assert jump(section="config")
+        assert settings._current_tab == "plugins"
+        page = settings.pluginSettingsPage
+        assert page.selected_plugin() == "voice-reply"
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+        assert other["ui.settings.open"](section="perms")
+        assert page.selected_plugin() == "browser"
+        assert page._detail.current_scroll() is page._detail._pages["perms"]
+        assert not own["ui.settings.close"]()
+        assert other["ui.settings.close"]()
+        assert not settings.isVisible()
+        assert not other["ui.settings.close"]()
+        assert pool("git-panel")["ui.settings.open"]()
+        assert page.selected_plugin() == "git-panel"
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+        assert not pool("missing")["ui.settings.open"]()
+        assert page.selected_plugin() == "git-panel"
+    finally:
+        settings.close()
+        settings.deleteLater()
+        shell.deleteLater()
+        _pump(qapp)

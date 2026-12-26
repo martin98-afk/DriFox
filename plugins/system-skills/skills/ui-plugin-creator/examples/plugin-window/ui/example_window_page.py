@@ -11,7 +11,7 @@
 """
 
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
-from qfluentwidgets import isDarkTheme
+from app.plugins.sdk import isDarkTheme
 
 
 def _ctx_colors(ctx) -> dict:

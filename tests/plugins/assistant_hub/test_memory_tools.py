@@ -578,14 +578,14 @@ def test_register_registers_both(monkeypatch):
 
 def test_write_global_snapshots_before_write(monkeypatch, tmp_path):
     mgr = _patch(monkeypatch, tmp_path)
-    r = m._write_impl(_ctx(), scope="global", content="新全局记忆")
+    r = m._write_impl(_ctx(), scope="global", mode="replace", content="新全局记忆")
     assert r.success
     assert ("build", "global") in mgr.snapshots
 
 
 def test_write_project_snapshots_before_write(monkeypatch, tmp_path):
     mgr = _patch(monkeypatch, tmp_path)
-    r = m._write_impl(_ctx("/proj"), scope="project", content="新项目记忆")
+    r = m._write_impl(_ctx("/proj"), scope="project", mode="replace", content="新项目记忆")
     assert r.success
     assert ("build", "project") in mgr.snapshots
 
@@ -626,7 +626,7 @@ def test_write_replace_conflict(monkeypatch, tmp_path):
 def test_write_replace_shrink_requires_consolidate(monkeypatch, tmp_path):
     _patch(monkeypatch, tmp_path)
     m._write_impl(_ctx("/proj"), scope="global", content="- 条目若干内容填充\n" * 40)
-    r = m._write_impl(_ctx("/proj"), scope="global", content="短条目")
+    r = m._write_impl(_ctx("/proj"), scope="global", mode="replace", content="短条目")
     assert not r.success
     assert "consolidate=true" in r.error and "mode=append" in r.error
     r2 = m._write_impl(_ctx("/proj"), scope="global", content="精简版", consolidate=True)
@@ -684,7 +684,7 @@ def test_write_append_lands_in_section(monkeypatch, tmp_path):
 def test_write_replace_rejects_unknown_title(monkeypatch, tmp_path):
     mgr = _patch(monkeypatch, tmp_path)
     mgr.sections = _SECTIONS
-    r = m._write_impl(_ctx("/proj"), scope="global", content="## 工程方法论\n- A\n\n## 缓存策略\n- B\n")
+    r = m._write_impl(_ctx("/proj"), scope="global", mode="replace", content="## 工程方法论\n- A\n\n## 缓存策略\n- B\n")
     assert not r.success
     assert "清单外标题" in r.error and "缓存策略" in r.error
     assert "dry_run=true" in r.error
@@ -693,7 +693,7 @@ def test_write_replace_rejects_unknown_title(monkeypatch, tmp_path):
 def test_write_replace_accepts_wellformed(monkeypatch, tmp_path):
     mgr = _patch(monkeypatch, tmp_path)
     mgr.sections = _SECTIONS
-    r = m._write_impl(_ctx("/proj"), scope="global", content="## 工程方法论\n- A\n\n## 用户偏好\n- B\n")
+    r = m._write_impl(_ctx("/proj"), scope="global", mode="replace", content="## 工程方法论\n- A\n\n## 用户偏好\n- B\n")
     assert r.success, r.error
 
 
@@ -719,5 +719,5 @@ def test_write_freeform_when_schema_empty(monkeypatch, tmp_path):
     # 空 schema：自由格式，append 不需 section、replace 不做标题校验
     r = m._write_impl(_ctx("/proj"), scope="global", content="随便一段", mode="append")
     assert r.success
-    r2 = m._write_impl(_ctx("/proj"), scope="global", content="## 任意标题\n- X\n")
+    r2 = m._write_impl(_ctx("/proj"), scope="global", mode="replace", content="## 任意标题\n- X\n")
     assert r2.success

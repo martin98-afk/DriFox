@@ -477,3 +477,25 @@ def test_idle_timeout_retry_backs_up_partial_content(monkeypatch):
     assert seen_backups[0].get("response_chunks") == ["半截回复"], (
         f"空闲超时重试前必须把半截内容存进 _partial_content_backup，否则重试失败时内容丢失；实际 {seen_backups[0]!r}"
     )
+
+
+def test_summary_deadline_wakes_blocked_socket_even_when_idle_watchdog_disabled():
+    from types import SimpleNamespace
+
+    from app.core.context.request import collect_summary
+    from app.plugins.contracts.context_policy import SummaryRequest
+
+    worker = _make_worker_stub(first=0, streaming=0)
+    worker.MAX_WORKER_LIFETIME_S = 0.4
+    sock, peer = _real_socketpair()
+    with sock, peer:
+        events = _WakeOnPeer([SimpleNamespace(type="content_delta", text="partial")], peer)
+        stream = FakeEventStream(events, _sdk_like_response(sock))
+        transport = SimpleNamespace(create_stream=lambda *a, **kw: stream)
+        worker._run_started_at = time.monotonic()
+        result = collect_summary(
+            SummaryRequest([], 30), {}, transport, worker._lifetime_expired, stream_guard=worker._guard_summary_stream
+        )
+        assert result == "" and worker._lifetime_expired()
+        assert time.monotonic() - worker._run_started_at < 5
+        assert worker._current_response is None and worker._stream_watchdog_thread is None

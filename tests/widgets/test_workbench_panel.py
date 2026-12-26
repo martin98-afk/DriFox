@@ -236,6 +236,70 @@ def test_close_plugin_tab_selects_neighbor(panel):
     assert panel.current_tab_id() == "a"
 
 
+def test_close_child_returns_to_opener_after_switch_and_reorder(panel):
+    _open_ab(panel)
+    panel._on_tab_clicked("a")
+    panel.open_card_tab("child", "链接", QWidget())
+    assert panel._tab_ids == ["a", "b", "child"]
+    panel._on_tab_clicked("b")
+    panel._on_tab_clicked("child")
+    panel._reorder_tab("child", 0)
+    panel._reorder_tab("a", 2)
+    assert panel._tab_ids == ["child", "b", "a"]
+    changed = []
+    panel.current_tab_changed.connect(changed.append)
+    panel.close_card_tab("child", user=True)
+    assert panel.current_tab_id() == "a"
+    assert panel._stack.currentWidget() is panel.get_plugin_page("a")
+    assert changed == [1]
+
+
+@pytest.mark.parametrize("kind", ["start", "workbench", "card"])
+def test_new_start_and_its_replacement_keep_opener(panel, kind):
+    _open_ab(panel)
+    panel.sync_plugin_pages([_info(pid, pid) for pid in "abc"])
+    panel._on_tab_clicked("a")
+    panel._on_new_tab_button()
+    if kind == "workbench":
+        panel.open_plugin_page("c")
+    elif kind == "card":
+        panel.open_card_tab("c", "网页", QWidget())
+    if kind == "card":
+        panel.close_card_tab("c", user=True)
+    else:
+        panel._on_tab_close_requested(panel.current_tab_id())
+    assert panel.current_tab_id() == "a"
+
+
+def test_closing_background_opener_keeps_child_and_skips_closed_parent(panel):
+    _open_ab(panel)
+    panel._on_tab_clicked("a")
+    panel.open_card_tab("parent", "父页", QWidget())
+    panel.open_card_tab("child", "子页", QWidget())
+    panel.close_card_tab("parent", user=True)
+    assert panel.current_tab_id() == "child"
+    panel.open_card_tab("parent", "同名新页", QWidget())
+    panel._on_tab_clicked("child")
+    panel.close_card_tab("child", user=True)
+    assert panel.current_tab_id() == "a"
+
+
+def test_opener_belongs_to_conversation(panel):
+    panel.switch_scope("one")
+    _open_ab(panel)
+    panel._on_tab_clicked("a")
+    panel.open_start_tab()
+    panel.switch_scope("two")
+    _open_ab(panel)
+    panel.open_start_tab()
+    panel._on_tab_close_requested(panel.start_tab_id())
+    assert panel.current_tab_id() == "b"
+    panel.switch_scope("one")
+    panel._on_tab_clicked(panel.start_tab_id())
+    panel._on_tab_close_requested(panel.start_tab_id())
+    assert panel.current_tab_id() == "a"
+
+
 def test_close_last_tab_creates_new_start_page(panel):
     panel.sync_plugin_pages([_info("a", "A页")])
     panel.open_plugin_page("a")
@@ -280,6 +344,24 @@ def test_close_start_tab_then_plus_creates_new(panel):
     panel._on_new_tab_button()  # 关闭后才能再建
     assert panel._tab_ids == ["a", "start-3"]
     assert panel.current_tab_id() == "start-3"
+
+
+def test_close_only_start_tab_emits_close_requested_without_removing_tab(panel):
+    requested: list = []
+    panel.close_requested.connect(lambda: requested.append(True))
+    assert panel._tab_ids == ["start-1"]
+
+    panel._on_tab_close_requested("start-1")
+    assert requested == [True]
+    assert panel._tab_ids == ["start-1"]
+    assert panel.start_tab_id() == "start-1"
+    assert panel.current_tab_id() == "start-1"
+
+    # 非用户路径（作用域收敛等）保持在只有开始页时的兜底行为
+    requested.clear()
+    panel._close_start_tab("start-1", user=False)
+    assert requested == []
+    assert panel._tab_ids[0].startswith("start-")
 
 
 def test_unregister_closes_open_plugin_tab(panel):
@@ -553,8 +635,11 @@ def test_start_entries_include_right_container_cards(panel, monkeypatch):
     class _FakeReg:
         def get_floating_cards(self):
             return {
-                "browser": SimpleNamespace(container="right", title="浏览器", plugin_name="system-browser"),
-                "leftcard": SimpleNamespace(container="left", title="左侧", plugin_name="x"),
+                "browser": SimpleNamespace(container="right", title="浏览器", plugin_name="system-browser", metadata={}),
+                "leftcard": SimpleNamespace(container="left", title="左侧", plugin_name="x", metadata={}),
+                "subagent": SimpleNamespace(
+                    container="right", title="子代理会话", plugin_name="system-subagent", metadata={"hide_sidebar": True}
+                ),
             }
 
         def get_region_entries(self, _region):
@@ -566,6 +651,30 @@ def test_start_entries_include_right_container_cards(panel, monkeypatch):
     assert [e["key"] for e in entries] == ["workbench:a", "card:browser"]
     assert entries[0]["kind"] == "workbench" and entries[1]["kind"] == "card"
     assert entries[1]["title"] == "浏览器"
+
+
+def test_recent_plugins_remember_real_entries_only(panel, monkeypatch, tmp_path):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.utils import app_state
+    from app.widgets.workbench_start_page import _recent_plugins
+
+    monkeypatch.setattr(app_state, "_cache", {})
+    monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "state.json")
+    cards = {
+        "tool": SimpleNamespace(container="right", plugin_name="tool", metadata={}),
+        "browser": SimpleNamespace(container="right", plugin_name="web", metadata={"launcher_command": "browser"}),
+        "internal": SimpleNamespace(container="right", plugin_name="tool", metadata={"hide_sidebar": True}),
+    }
+    monkeypatch.setattr(UIPluginRegistry, "get_floating_cards", lambda self: cards)
+    _open_ab(panel)
+    panel.open_card_tab("tool", "工具", QWidget())
+    panel.open_card_tab("plugin-tab:web:dynamic", "临时网页", QWidget(), plugin_name="web")
+    panel.open_card_tab("internal", "内部卡片", QWidget())
+    panel.open_card_tab("background", "后台恢复", QWidget(), activate=False)
+    panel._on_tab_clicked("a")
+    panel._on_tab_close_requested("a")
+    monkeypatch.setattr(app_state, "_cache", None)
+    assert _recent_plugins() == ["workbench:a", "card:browser", "card:tool", "workbench:b"]
 
 
 def test_start_entries_apply_saved_prefs(panel, monkeypatch):
@@ -635,13 +744,13 @@ def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_i
 # ── 其他契约 ──
 
 def test_no_tasks_page_attribute(panel):
-    """工作台不再持有任务区（任务看板归消息卡片 inline_todo_panel）"""
+    """工作台不再持有任务区（任务列表归 system-core 插件的卡片内嵌面板）"""
     assert not hasattr(panel, "tasks_page")
     assert not hasattr(panel, "_body_splitter")
 
 
 def test_panel_has_no_todo_api(panel):
-    """工作台不再暴露 update_todos（宿主改推 _sync_todo_panel）"""
+    """工作台不再暴露 update_todos（任务列表由 system-core 插件投影到消息卡片）"""
     assert not hasattr(panel, "update_todos")
 
 

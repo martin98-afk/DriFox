@@ -18,14 +18,17 @@ _NORM = re.compile(r"\s+")
 # 重写时会把它们原样抄回正文，必须在写入口剥掉，否则每轮重写都在正文里堆 id。
 _LEAD_IDS = re.compile(r"^(\[\s*m[0-9a-z]{6}\s*\]\s*)+")
 
+def as_data(text: str) -> str:
+    """快照作为资料注入，项目文件中的标签不得闭合宿主的消息边界。"""
+    return text.replace("<", "＜").replace(">", "＞")
+
+
 def strip_entry_ids(text: str) -> str:
     """剥掉正文开头的 [id] 标签（可连续多个），其余原样保留。"""
     return _LEAD_IDS.sub("", str(text or "")).strip()
 
-# 注入成本口径：条目正文 + "- " + "[id] "（id 固定 7 位）。配额、预检、
-# 健康统计一律用这一套，别再混用文件字符数：文件里的 id、分区标题、空行
-# 都不是模型真正要读的内容，按文件算会让预算与注入量对不上。
-ENTRY_OVERHEAD = 11
+# 正文前的 "- [m123456] " 为 12 字，另计标题、条目和分区间的换行。
+ENTRY_OVERHEAD = 12
 SECTION_OVERHEAD = 4  # "## " + 换行
 
 
@@ -78,16 +81,23 @@ def entry_cost(entry: Dict[str, Any]) -> int:
     return len(str(entry.get("text") or "")) + ENTRY_OVERHEAD
 
 def state_cost(state: Dict[str, Any]) -> int:
-    """全部 active 条目的注入总成本（与 pack_injection 的 used 同口径）。"""
-    return sum(entry_cost(e) for items in _active_by_section(state).values() for e in items)
+    """所有生效条目完整装入时的实际字符数。"""
+    costs = section_costs(state)
+    return sum(costs.values()) + max(0, len(costs) - 1)
+
 
 def section_costs(state: Dict[str, Any]) -> Dict[str, int]:
-    """按分区的注入成本（未分区的区名照实返回）。"""
-    return {name: sum(entry_cost(e) for e in items) for name, items in _active_by_section(state).items()}
+    return {
+        name: len(name) + SECTION_OVERHEAD + sum(entry_cost(e) for e in items) + len(items) - 1
+        for name, items in _active_by_section(state).items()
+    }
+
 
 def parsed_cost(items: List[Dict[str, Any]]) -> int:
-    """待写入条目的注入成本（replace 预检用）。"""
-    return sum(len(str(i.get("text") or "")) + ENTRY_OVERHEAD for i in (items or []))
+    """每个分区标题只出现一次，所有条目和分区间各有一个换行。"""
+    names = {str(item.get("section") or "未分区") for item in items}
+    headers = sum(len(name) + SECTION_OVERHEAD for name in names)
+    return headers + sum(entry_cost(item) for item in items) + max(0, len(items) - 1)
 
 
 def _injection_priority(entry: dict) -> tuple:
@@ -133,8 +143,8 @@ def pack_injection(
         picked: List[Dict[str, Any]] = []
         local = 0
         for e in items:
-            cost = entry_cost(e)
-            extra = (len(name) + SECTION_OVERHEAD) if not picked else 0
+            cost = entry_cost(e) + int(bool(picked))
+            extra = (len(name) + SECTION_OVERHEAD + int(bool(grouped))) if not picked else 0
             if used + cost + extra <= budget and local + cost + extra <= quota:
                 picked.append(e)
                 used += cost + extra
@@ -155,13 +165,13 @@ def pack_injection(
     for name, picked in grouped:
         tone = tone_by_name.get(name, "rational")
         side_used[tone] = side_used.get(tone, 0) + len(name) + SECTION_OVERHEAD
-        side_used[tone] += sum(entry_cost(e) for e in picked)
+        side_used[tone] += sum(entry_cost(e) for e in picked) + len(picked) - 1
     remaining: List[Dict[str, Any]] = []
     for item in omitted:
         e, name = item["entry"], item["section"]
         tone = tone_by_name.get(name, "rational")
         target = next((g for g in grouped if g[0] == name), None)
-        cost = entry_cost(e) + (len(name) + SECTION_OVERHEAD if target is None else 0)
+        cost = entry_cost(e) + (len(name) + SECTION_OVERHEAD + int(bool(grouped)) if target is None else 1)
         if used + cost <= budget and side_used.get(tone, 0) + cost <= side_total.get(tone, 0):
             if target is None:
                 target = [name, []]
@@ -179,11 +189,17 @@ def pack_injection(
             lines.append(f"- [{e['id']}] {e['text']}")
     text = "\n".join(lines)
     if omitted:
-        refs = "；".join(f"{o['id']} ｜ {o['preview']}" for o in omitted[:10])
-        text += f"\n\n未注入条目（预算不足，可按 id 展开）：{refs}"
-        if len(omitted) > 10:
-            text += f"；另有 {len(omitted) - 10} 条"
-    return {"text": text, "omitted": omitted, "used": used, "budget": budget}
+        # 未注入内容不能经预览越过预算，也不能绕过感性/理性配额。
+        prefix = "\n\n" if text else ""
+        note = f"{prefix}未注入条目 {len(omitted)} 条，可按需检索"
+        if len(text) + len(note) <= budget:
+            text += note
+            for item in omitted[:10]:
+                ref = " " + item["id"]
+                if len(text) + len(ref) > budget:
+                    break
+                text += ref
+    return {"text": text, "omitted": omitted, "used": len(text), "budget": budget}
 
 
 def pack_project(text: str, budget: int) -> Dict[str, Any]:
@@ -248,38 +264,61 @@ def norm_text(text: str) -> str:
 def diff_replace(
     state: Dict[str, Any], new_text: str, sections: List[Dict[str, str]]
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """把整篇文本与现有条目做文本匹配：保留/新增/软删。不做隐式删除。"""
+    """显式 id 优先匹配，其次匹配同文。改写、搬区保留身份，重复行只留一次。"""
     parsed = _parse_plain(new_text, sections)
-    existing = _active_by_section(state)
-    flat: List[Dict[str, Any]] = [e for items in existing.values() for e in items]
-    by_norm: Dict[str, Dict[str, Any]] = {_norm(e["text"]): e for e in flat}
-    kept: List[Dict[str, Any]] = []
-    added: List[Dict[str, Any]] = []
-    seen: set = set()
+    existing = {e["id"]: e for group in _active_by_section(state).values() for e in group}
+    reserved = [item["id"] for item in parsed if item.get("id")]
+    if len(set(reserved)) != len(reserved) or any(i not in existing for i in reserved):
+        raise ValueError("条目 id 重复或已失效，请重新读取全局记忆")
+    by_text = {}
+    for entry_id, entry in existing.items():
+        if entry_id not in reserved:
+            by_text.setdefault(entry["text"], []).append(entry)
+    kept, added, updated = [], [], []
+    seen = set()
     for item in parsed:
-        key = _norm(item["text"])
-        hit = by_norm.get(key)
-        if hit is not None and key not in seen:
-            kept.append(hit)
-            seen.add(key)
-        else:
+        key = (item["section"], item["text"])
+        if key in seen:
+            if item.get("id"):
+                raise ValueError("多条记忆指向相同正文，请用 merge 明确合并")
+            continue
+        seen.add(key)
+        hit = existing.get(item.get("id"))
+        if hit is None and (matches := by_text.get(item["text"])):
+            hit = next((e for e in matches if e["section"] == item["section"]), matches[0])
+            matches.remove(hit)
+        if hit is None:
             added.append(item)
-    removed = [e for k, e in by_norm.items() if k not in seen]
-    return {"kept": kept, "added": added, "removed": removed}
+        elif hit["section"] == item["section"] and hit["text"] == item["text"]:
+            kept.append(hit)
+        else:
+            updated.append(dict(hit, section=item["section"], text=item["text"]))
+    retained = {e["id"] for e in kept + updated}
+    removed = [e for i, e in existing.items() if i not in retained]
+    return {"kept": kept, "updated": updated, "added": added, "removed": removed}
 
 
 def _parse_plain(text: str, sections: List[Dict[str, str]]) -> List[Dict[str, Any]]:
-    names = [str(s.get("name") or "") for s in sections or []]
-    out: List[Dict[str, Any]] = []
-    current = names[0] if names else ""
+    names = {s["name"] for s in sections or []}
+    out = []
+    current = "" if names else "未分区"
     for raw in str(text or "").splitlines():
         line = raw.strip()
-        if line.startswith("## "):
-            title = line[3:].strip()
-            current = title if title in names else (names[0] if names else "")
+        if not line or line == HEADER:
             continue
-        if line.startswith("-") and current:
-            body = strip_entry_ids(line.lstrip("-").strip())
-            if body:
-                out.append({"section": current, "text": body})
+        if line.startswith("## "):
+            current = line[3:].strip()
+            if names and current not in names:
+                raise ValueError(f"未知分区 {current}")
+            continue
+        if names and (not current or not line.startswith("- ")):
+            raise ValueError("全局记忆需按 ## 分区名 和 - 条目 组织，存在无法解析的行")
+        raw_body = line.removeprefix("- ").strip()
+        body = strip_entry_ids(raw_body)
+        if not body:
+            raise ValueError("条目正文不能为空")
+        item = {"section": current, "text": body}
+        if match := re.match(r"^\[\s*(m[0-9a-z]{6})\s*\]", raw_body):
+            item["id"] = match[1]
+        out.append(item)
     return out

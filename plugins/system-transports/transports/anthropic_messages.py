@@ -8,12 +8,12 @@ chat/completions，claude 系只认 /v1/messages，打错端点报 403）。
 分层（对齐 app.plugins.contracts.protocol_transport）：
 - 请求组装：OpenAI 形态 api_messages → Anthropic Messages 形态（含角色合并、
   tool_calls ↔ tool_use、tool role ↔ tool_result、多模态 image_url → image）
-- 请求发出：requests POST + SSE 行读
+- 请求发出：httpx POST + SSE 行读
 - 响应归一：SSE 事件 → StreamEvent（协议形状 → 归一化事件）
 - 错误映射：Anthropic 错误串 → worker 自愈 kind（当前无匹配项，恒 None）
 
 无状态纪律：注册表实例全进程共享，本类不持有任何 per-request 状态
-（HTTP 连接随每次 create_stream 建立、随流关闭释放）。
+（连接池由 worker 按任务持有，独立调用时随流释放）。
 
 Auth：worker 传入的 auth_headers 只管 bce 与服务商伪装头，Bearer 不在其中
 （OpenAI 路径由 SDK 自己加）。因此本 transport 自己组装双头：
@@ -26,10 +26,22 @@ import json
 import logging
 import re
 import socket
+import time
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import urlsplit
 
-from app.plugins.contracts.stream_sink import StreamEvent
+import httpx
+
+from app.plugins.contracts.cache_usage import cache_read_tokens
+from app.plugins.contracts.request_control import ResponseTimeout, TransportHTTPError, UploadTimeout, current_request
+from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
 from app.plugins.sdk import normalize_reasoning_effort, resolve_model_capabilities
+
+try:
+    from app.plugins.sdk import build_model_http_client
+except ImportError:
+    # 已启动的宿主可能仍持有更新前的 SDK 导出表，系统插件热重载时复用同一实现。
+    from app.utils.model_http import build_model_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +49,7 @@ ANTHROPIC_VERSION = "2023-06-01"
 
 # 提示缓存断点（Anthropic 前缀缓存是 opt-in：不发 cache_control，服务端既不写
 # 也不读，命中率恒 0；新版 automatic caching 仍需顶层一个 cache_control 字段）。
-# 官方上限 4 个断点，本通道只用 2 个，见 create_stream 的断点放置注释。
+# 官方最多 4 个断点，分别留给工具、系统指令、稳定历史和当前输入。
 CACHE_CONTROL_MARKER: Dict[str, str] = {"type": "ephemeral"}
 
 # llm_config["提示缓存"] 显式为假时关闭；未声明默认开启（不支持断点的中转会被
@@ -377,6 +389,35 @@ def mark_last_message_cacheable(messages: List[Dict[str, Any]]) -> bool:
             return True
     return False
 
+
+def _mark_history_cacheable(merged: list[dict], original: list[dict]) -> bool:
+    """在本轮临时提示之前再写一个断点，否则保留上一轮 user（含工具结果）的末块。"""
+    # 序列化会丢弃 _turn_steering、过滤空消息，同角色还会并入同一条消息。
+    # 用宿主标记定位第一条临时提示，只在实际发送的 user 文本块中匹配。
+    note = next(
+        (
+            m.get("content")
+            for m in original or ()
+            if isinstance(m, dict) and m.get("role") == "user" and m.get("_turn_steering") is True
+        ),
+        None,
+    )
+    if isinstance(note, str) and note:
+        previous = None
+        for message in merged:
+            for block in message["content"]:
+                if message["role"] == "user" and block.get("text") == note and previous is not None:
+                    previous["cache_control"] = dict(CACHE_CONTROL_MARKER)
+                    return True
+                previous = block
+
+    # 一次追加 ≥20 个位置时，仅靠末块回看已够不到上次写入的断点。
+    for message in reversed(merged):
+        if message["role"] == "user" and "cache_control" not in message["content"][-1]:
+            return mark_last_message_cacheable([message])
+    return False
+
+
 def strip_cache_markers(body: Dict[str, Any]) -> int:
     """剥除请求体里所有 cache_control（原地），返回剥除个数。
 
@@ -419,7 +460,8 @@ class AnthropicMessagesStream:
     - get_extra_info("socket")：供 worker 取消时定位 socket 做半关闭（不释放对象）
     """
 
-    def __init__(self, resp: Any, supports_thinking: bool = True) -> None:
+    def __init__(self, resp: httpx.Response, client: httpx.Client | None, supports_thinking: bool = True) -> None:
+        self._client = client
         self._resp = resp
         self._supports_thinking = supports_thinking
         self._closed = False
@@ -430,8 +472,8 @@ class AnthropicMessagesStream:
         if name != "socket":
             return default
         try:
-            conn = getattr(getattr(self._resp, "raw", None), "_connection", None)
-            sock = getattr(conn, "sock", None)
+            stream = self._resp.extensions.get("network_stream")
+            sock = stream.get_extra_info("socket") if stream else None
             return sock if isinstance(sock, socket.socket) else default
         except Exception:
             return default
@@ -442,8 +484,9 @@ class AnthropicMessagesStream:
         self._closed = True
         try:
             self._resp.close()
-        except Exception:
-            pass
+        finally:
+            if self._client is not None:
+                self._client.close()
 
     def __iter__(self) -> Iterator[StreamEvent]:
         return self._events
@@ -456,27 +499,24 @@ class AnthropicMessagesStream:
             self.close()
 
     def _parse_sse(self) -> Iterator[StreamEvent]:
-        pending_usage: Dict[str, Any] = {}
+        raw_usage: Dict[str, Any] = {}
         stop_reason: Optional[str] = None
         saw_output = False
+        completed = False
         # block index → tool_use id 映射：input_json_delta 只带 index，不带 id
         index_to_tool_id: Dict[int, str] = {}
 
-        for raw in self._resp.iter_lines(decode_unicode=False):
+        lines = iter(self._resp.iter_lines())
+        for line in lines:
             if self._closed:
                 return
-            if not raw:
-                continue
-            try:
-                line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-            except Exception:
-                continue
             if not line.startswith("data:"):
                 # 只消费 data 行；event: 行只是类型标签，正文里已含 type
                 continue
             payload = line[5:].strip()
             if not payload or payload == "[DONE]":
                 if payload == "[DONE]":
+                    completed = True
                     break
                 continue
             try:
@@ -489,7 +529,8 @@ class AnthropicMessagesStream:
 
             if etype == "message_start":
                 usage = ((data.get("message") or {}).get("usage")) or {}
-                pending_usage.update(_usage_from_anthropic(usage, output_key="output_tokens"))
+                if isinstance(usage, dict):
+                    raw_usage.update(usage)
                 continue
 
             if etype == "content_block_start":
@@ -543,23 +584,42 @@ class AnthropicMessagesStream:
                 if delta.get("stop_reason"):
                     stop_reason = str(delta.get("stop_reason"))
                 usage = data.get("usage") or {}
-                pending_usage.update(_usage_from_anthropic(usage, output_key="output_tokens"))
+                if isinstance(usage, dict):
+                    # 增量可只给输出量，空值不能抹掉首包的输入和缓存计数。显式 0 仍有效。
+                    raw_usage.update((key, value) for key, value in usage.items() if value is not None)
                 continue
 
             if etype == "error":
                 err = data.get("error") or {}
-                raise RuntimeError(f"服务端流式错误: {err.get('message') or data}")
+                raise StreamInterruptedError(
+                    f"[服务端流式错误] {err.get('message') or err.get('type') or '模型响应失败'}",
+                    retryable=not saw_output and err.get("type") in ("overloaded_error", "rate_limit_error", "api_error"),
+                )
 
             if etype == "message_stop":
+                completed = True
                 break
 
-        if pending_usage:
+        if self._closed:
+            return
+        if not completed:
+            raise StreamInterruptedError("[连接中断] Anthropic 响应缺少结束标记，已收到的内容可能不完整。")
+        # 提前 break 会让 httpcore 丢弃尚未读到 EndOfMessage 的 TCP 连接。
+        # 仅在宿主连接池能限制尾段等待时尝试复用，独立请求仍按原行为关闭。
+        if self._client is None:
+            network = self._resp.extensions.get("network_stream")
+            drain = getattr(network, "drain_response_tail", None)
+            if callable(drain):
+                drain(lines)
+        if raw_usage:
+            # message_delta 常只给累计输出。先合并原始字段，以免把首包输入和缓存量重置成零。
+            pending_usage = _usage_from_anthropic(raw_usage)
             # 打点用于验证渠道是否透传断点：read/write 全 0 且 breaks>0 说明
             # 中转把 cache_control 吞了（或前缀不足最小可缓存长度）
             details = pending_usage.get("prompt_tokens_details") or {}
             logger.debug(
                 f"[AnthropicCache] usage prompt={pending_usage.get('prompt_tokens', 0)} "
-                f"read={details.get('cached_tokens', 0)} "
+                f"read={details.get('cached_tokens', 'unknown')} "
                 f"write={pending_usage.get('cache_creation_tokens', 0)} "
                 f"out={pending_usage.get('completion_tokens', 0)}"
             )
@@ -587,21 +647,73 @@ def _usage_from_anthropic(usage: Dict[str, Any], output_key: str = "output_token
     if not isinstance(usage, dict):
         return {}
     base_input = _int_or(usage.get("input_tokens"), 0)
-    cache_read = _int_or(usage.get("cache_read_input_tokens"), 0)
+    cache_read = cache_read_tokens(usage)
     cache_creation = _int_or(usage.get("cache_creation_input_tokens"), 0)
     cc = usage.get("cache_creation")
     if isinstance(cc, dict):
         cache_creation = max(cache_creation, sum(_int_or(v, 0) for v in cc.values()))
     output = _int_or(usage.get(output_key), 0)
-    prompt = base_input + cache_read + cache_creation
+    prompt = base_input + (cache_read or 0) + cache_creation
     return {
         "prompt_tokens": prompt,
         "completion_tokens": output,
         "total_tokens": prompt + output,
-        "prompt_tokens_details": {"cached_tokens": cache_read},
-        # 非 OpenAI 字段：只供 [AnthropicCache] 打点，sink 与 tracker 不消费
+        **({"prompt_tokens_details": {"cached_tokens": cache_read}} if cache_read is not None else {}),
+        # prompt 已包含这部分输入，保留写入分档供 tracker 展示和计费估算。
         "cache_creation_tokens": cache_creation,
+        **({"cache_creation": cc} if isinstance(cc, dict) else {}),
     }
+
+
+def _post_messages(client: httpx.Client, url: str, headers: Dict[str, str], body: Dict[str, Any], request_observer):
+    """缓存兼容重发和网络重试共用调用方的发送额度。独立调用时只补发一次写超时。"""
+    control = current_request()
+    retried = False
+    if control and "cache_control" in control.unsupported:
+        strip_cache_markers(body)
+    while True:
+        if control:
+            control.claim()
+        if request_observer is not None:
+            request_observer(body)
+        payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        write_limit = 60.0 if retried or (control and control.sent > 1) else 30.0
+        timeout = httpx.Timeout(180.0, connect=30.0, write=write_limit)
+        request = client.build_request("POST", url, headers=headers, content=payload, timeout=timeout)
+        try:
+            resp = client.send(request, stream=True)
+        except httpx.WriteTimeout as exc:
+            if not control and not retried:
+                retried = True
+                time.sleep(1.0)
+                continue
+            raise UploadTimeout(
+                f"Anthropic 通道上传超时（请求体 {len(payload) / 1024:.1f} KiB）。请检查网络或代理连接。"
+            ) from exc
+        except httpx.ReadTimeout as exc:
+            raise ResponseTimeout("Anthropic 等待响应头超时，服务端可能已收到请求，未自动重发。") from exc
+
+        if resp.status_code == 200:
+            return resp
+        try:
+            resp.read()
+            detail = resp.text[:500]
+        except httpx.TransportError:
+            # 失败响应本身也可能断流，保留已经拿到的 401/429 等状态和 Retry-After。
+            detail = "未能完整读取错误详情"
+        finally:
+            resp.close()
+        if (
+            resp.status_code == 400
+            and "cache_control" in detail
+            and (not control or control.sent < control.limit)
+            and strip_cache_markers(body)
+        ):
+            if control:
+                control.unsupported.add("cache_control")
+            logger.warning("[AnthropicCache] 端点拒绝 cache_control，去掉缓存断点重试")
+            continue
+        raise TransportHTTPError(f"Anthropic 通道 HTTP {resp.status_code}: {detail}", resp)
 
 
 class AnthropicMessagesTransport:
@@ -609,6 +721,7 @@ class AnthropicMessagesTransport:
 
     id = "anthropic_messages"
     supports_input_capture = True
+    native_http_client = True
     supports_streaming = True
 
     # ---------- 组装 ----------
@@ -678,11 +791,8 @@ class AnthropicMessagesTransport:
     ) -> Any:
         """发请求并返回产出 StreamEvent 的流（惰性迭代，调用即发请求）。
 
-        client 入参（worker 的 OpenAI 客户端）本协议用不上——Anthropic 形态
-        与 OpenAI SDK 的请求体不兼容，这里自建 requests 连接。
+        worker 借出任务独占的 httpx 连接池。旧宿主传 OpenAI 客户端或独立调用时自行建连。
         """
-        import requests
-
         cfg = llm_config or {}
         model = str(cfg.get("模型名称", "") or "").strip()
         if not model:
@@ -706,23 +816,17 @@ class AnthropicMessagesTransport:
             body["tools"] = anth_tools
         body["stream"] = True
 
-        # 缓存断点：① tools 末项 → 覆盖整段工具定义（system 每轮变动时仍命中）；
-        # ② 最后一条消息末块 → 覆盖 tools+system+历史，多轮对话逐轮累积。
-        # 无 tools 有 system 时退化为 system 单块断点（块数组才能挂 cache_control）。
+        # API Key 和订阅共用官方端点。兼容端点沿用原策略，有工具时保持 system 字符串形态。
         breakpoints = 0
         if cache_on:
-            if anth_tools:
-                breakpoints += 1
+            official = urlsplit(url).hostname == "api.anthropic.com"
+            breakpoints = 1 if anth_tools else 0
             if mark_last_message_cacheable(anth_messages):
                 breakpoints += 1
-            if not anth_tools and system_prompt:
-                body["system"] = [
-                    {
-                        "type": "text",
-                        "text": system_prompt,
-                        "cache_control": dict(CACHE_CONTROL_MARKER),
-                    }
-                ]
+            if system_prompt and (official or not anth_tools):
+                body["system"] = [{"type": "text", "text": system_prompt, "cache_control": dict(CACHE_CONTROL_MARKER)}]
+                breakpoints += 1
+            if official and _mark_history_cacheable(anth_messages, messages):
                 breakpoints += 1
         logger.debug(
             f"[AnthropicCache] model={model} enabled={cache_on} breaks={breakpoints} "
@@ -745,86 +849,16 @@ class AnthropicMessagesTransport:
             for key, value in auth_headers.items():
                 if str(key).lower() in ("content-type", "accept", "anthropic-version"):
                     continue
-                headers[key] = value
+                headers[str(key).lower()] = value
 
-        resp = None
-        last_error: Optional[Exception] = None
-        # 首次连接偶发 ProxyError/RemoteDisconnected（本机代理到站点的首连不稳），
-        # 重试一次即可，不叠加到 worker 的重试链（那会整轮重发消息）
-        for attempt in range(2):
-            try:
-                if request_observer is not None:
-                    request_observer(body)
-                resp = requests.post(
-                    url,
-                    headers=headers,
-                    json=body,
-                    stream=True,
-                    # 等响应头阶段与 worker 首字空闲阈值（180s）同源：
-                    # 600s 会让卡死的请求把重试计数钉在上一 attempt。
-                    timeout=(30, 180),
-                )
-                break
-            except Exception as exc:
-                last_error = exc
-                if attempt == 0:
-                    import time as _time
-
-                    _time.sleep(1.0)
-        if resp is None:
-            raise RuntimeError(
-                f"Anthropic 通道请求失败: {type(last_error).__name__}: {last_error}"
-            ) from last_error
-
-        if resp.status_code != 200:
-            detail = ""
-            try:
-                detail = (resp.text or "")[:500]
-            except Exception:
-                pass
-            status = resp.status_code
-            try:
-                resp.close()
-            except Exception:
-                pass
-            # 400 且错误点名 cache_control：该端点不认断点（部分中转直接拒绝
-            # 未知字段）。剥掉断点重发一次，并提示可永久关闭「提示缓存」。
-            if status == 400 and "cache_control" in detail and breakpoints:
-                removed = strip_cache_markers(body)
-                logger.warning(
-                    f"[AnthropicCache] 端点拒绝 cache_control（去掉 {removed} 个断点重试）: "
-                    f"{detail[:160]}"
-                )
-                try:
-                    if request_observer is not None:
-                        request_observer(body)
-                    resp = requests.post(
-                        url,
-                        headers=headers,
-                        json=body,
-                        stream=True,
-                        timeout=(30, 180),
-                    )
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Anthropic 通道降级重发失败: {type(exc).__name__}: {exc}"
-                    ) from exc
-                if resp.status_code == 200:
-                    return AnthropicMessagesStream(
-                        resp, supports_thinking=cfg.get("思考模式") is True
-                    )
-                status = resp.status_code
-                try:
-                    detail = (resp.text or "")[:500]
-                except Exception:
-                    detail = ""
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-            raise RuntimeError(f"Anthropic 通道 HTTP {status}: {detail}")
-
-        return AnthropicMessagesStream(resp, supports_thinking=cfg.get("思考模式") is True)
+        owned = None if isinstance(client, httpx.Client) else build_model_http_client()
+        try:
+            resp = _post_messages(owned if owned is not None else client, url, headers, body, request_observer)
+            return AnthropicMessagesStream(resp, owned, supports_thinking=cfg.get("思考模式") is True)
+        except BaseException:
+            if owned is not None:
+                owned.close()
+            raise
 
     # ---------- 错误映射 ----------
 

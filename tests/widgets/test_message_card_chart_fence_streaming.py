@@ -23,6 +23,11 @@
 - _render_tail_inline / _push_unrendered_tail_text 守卫同步补齐。
 """
 
+import base64
+import re
+
+import pytest
+
 from app.widgets.message_card import (
     _extract_closed_segments,
     _has_unclosed_chart_fence,
@@ -174,3 +179,39 @@ def test_chart_ids_in_extracts_container_ids():
     assert _chart_ids_in("") == frozenset()
     # 同内容 → 同 id：全量渲染与尾部行内渲染产物必须能对上，否则守卫失效
     assert _chart_ids_in('<div id="echart-0123456789ab"></div>') & _chart_ids_in(html)
+
+
+@pytest.mark.parametrize("inner_marker", ["```text", "````text", "    ````", "~~~"])
+def test_widget_source_stays_inside_its_fence_across_stream_chunks(inner_marker):
+    from app.widgets.card_render_core import (
+        _compute_stream_stable_len,
+        _render_inline_tail,
+        _render_stable_segment,
+    )
+    from app.widgets.stream_scan import StreamScan
+
+    prefix = "交互预览。\n\n"
+    opening = prefix + '````widget\n<div id="preview"></div>\n<script>\n/*\n'
+    template = inner_marker + '\n\n    <div data-id="${row.id}">${row.label}</div>\n\n'
+    pending = opening + template
+    state = StreamScan.full(opening).advance(pending)
+
+    assert state.chart_fence == (len(prefix), True)
+    assert _compute_stream_stable_len(pending) <= len(prefix)
+    stable, segments = _extract_closed_segments(pending)
+    assert stable <= len(prefix)
+    assert segments == [prefix.strip()]
+
+    html = _render_inline_tail(pending)
+    assert "chart-skeleton" in html
+    assert "code-container" not in html
+    assert "row.id" not in html
+
+    complete = pending + "*/\n</script>\n````\n\n后续正文。"
+    html = _render_stable_segment(complete)
+    payload = re.search(r'data-widget-src="([^"]+)"', html)
+    assert payload is not None
+    assert template in base64.b64decode(payload.group(1)).decode("utf-8")
+    assert "chart-skeleton" not in html
+    assert "code-container" not in html
+    assert "后续正文。" in html

@@ -16,7 +16,7 @@ PluginHostService 时，_discover_mcp_servers / _init_mcp_connections 的
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 from PyQt5.QtCore import QObject
@@ -179,6 +179,39 @@ class TestInitMcpConnectionsSemantics:
 
         svc._init_mcp_connections()
         mcp_mgr.connect_all_background.assert_called_once()
+
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_disabled_servers_only_sync_existing_client(self, monkeypatch, existing):
+        from app.core.services import mcp_sdk_bootstrap
+        from app.plugins.managers.plugin_manager import PluginManager
+        from app.tools.mcp_tools import MCPClientManager
+        from app.utils.config import Settings
+
+        svc = _make_host()
+        monkeypatch.setattr(svc, "_discover_mcp_servers", lambda: None)
+        cfg = SimpleNamespace(mcp_enabled=SimpleNamespace(value=True))
+        monkeypatch.setattr(Settings, "get_instance", lambda: cfg)
+        servers = [{"name": "disabled", "enabled": False}, {"name": ""}]
+        pm = SimpleNamespace(get_mcp_servers=lambda: servers)
+        monkeypatch.setattr(PluginManager, "get_instance", lambda: pm)
+        warmup = MagicMock()
+        monkeypatch.setattr(mcp_sdk_bootstrap, "start_warmup", warmup)
+        client = MagicMock(is_connected=False)
+        get_client = MagicMock(return_value=client)
+        monkeypatch.setattr(MCPClientManager, "_instance", client if existing else None)
+        monkeypatch.setattr(MCPClientManager, "get_instance", get_client)
+
+        svc._deferred_discover_mcp()
+        svc._init_mcp_connections()
+        warmup.assert_not_called()
+        if existing:
+            client.connect_all_background.assert_called_once_with(servers, on_done=ANY)
+        else:
+            get_client.assert_not_called()
+
+        servers.append({"name": "default-enabled"})
+        svc._deferred_discover_mcp()
+        warmup.assert_called_once_with()
 
     def test_skip_when_global_off(self, monkeypatch):
         import app.tools.mcp_tools as mt

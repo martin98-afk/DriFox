@@ -136,7 +136,7 @@ class TestDockMinLockUpgrade:
         return splitter
 
     def test_left_container_min_width_covers_card(self):
-        """LEFT 停靠区展开后 min 宽 ≥ 可见卡片最小宽（≥ _DOCK_MIN_H=240）"""
+        """LEFT 停靠区展开后应覆盖卡片自己的 240px 最小宽。"""
         _app()
         c = CardContainer(ContainerType.LEFT)
         card = _card(min_w=240, min_h=60)
@@ -149,18 +149,22 @@ class TestDockMinLockUpgrade:
         assert c.minimumWidth() >= 240, f"min width={c.minimumWidth()} 未覆盖卡片最小宽"
         assert c._axis_max() >= c._EXPAND_MAX
 
-    def test_dock_min_h_fixed_floor_300(self):
-        """横向 dock 有固定下限 300：即使卡片 minimumSizeHint 很小也不依赖"""
+    def test_dock_min_h_respects_narrow_card_and_remains_draggable(self):
+        """可收窄卡片沿用 40px 下限，首次展开仍须给足宽度。"""
         _app()
         c = CardContainer(ContainerType.LEFT)
         card = _card(min_w=10, min_h=60)  # 卡片自身 min 很小
         c.add_card("card", card)
-        self._make_dock(c, Qt.Horizontal)
+        splitter = self._make_dock(c, Qt.Horizontal)
         card.show()
         c.show()
         c._do_expand()
         _pump(300)
-        assert c.minimumWidth() >= 300, f"固定下限未生效: min width={c.minimumWidth()}"
+        assert c.minimumWidth() == 40
+        assert c.width() >= 300
+        splitter.setSizes([220, splitter.width() - 220 - splitter.handleWidth()])
+        _pump(50)
+        assert abs(c.width() - 220) <= 2
 
     def test_min_axis_takes_minimum_size(self):
         """硬编码 setMinimumWidth 的卡片：minimumSize 与 minimumSizeHint 独立，
@@ -249,7 +253,7 @@ class TestDockMinLockUpgrade:
         c.show()
         c._do_expand()
         _pump(300)
-        assert c.minimumWidth() >= 240
+        assert c.minimumWidth() == 200
         # 模拟用户把 dock 拖大
         splitter.setSizes([500, 400])
         _pump(50)

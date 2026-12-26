@@ -24,7 +24,7 @@ import weakref
 from PyQt5.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QWidget
-from qfluentwidgets import SettingCard
+from app.ui import SettingCard
 
 from app.utils import theme_mode
 from app.utils.design_tokens import Colors, scale_font_size
@@ -60,7 +60,7 @@ def _with_alpha(color: QColor, alpha: float) -> QColor:
 
 
 # ── 主题切换重绘：EV_THEME_CHANGED（不是 qconfig.themeChanged）──
-# 深色主题之间互切时 qfluentwidgets 的 Theme 枚举不变，themeChanged 不发射；
+# 深色主题之间互切时 Theme 枚举不变，themeChanged 不发射；
 # 项目自己的 on_theme_changed() 会无条件 publish EV_THEME_CHANGED，才是可靠广播源。
 # UIEventBus 强引用回调 → 只订阅模块级函数，实例用 WeakSet 登记。
 _SELECTORS: "weakref.WeakSet" = weakref.WeakSet()

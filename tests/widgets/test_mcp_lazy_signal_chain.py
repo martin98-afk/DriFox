@@ -16,7 +16,6 @@ import sys
 import pytest
 
 pytest.importorskip("PyQt5.QtWidgets")
-pytest.importorskip("qfluentwidgets")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -137,29 +136,24 @@ def test_controller_has_no_lazy_card_direct_wiring():
         ".hookListCard.hookToggled.connect",
     ):
         assert banned not in src, f"controller 接线段残留懒态卡直接接线: {banned}"
-    assert "_settings_popup.showAddHookCard.connect" in src
-    assert "_settings_popup.hooksChanged.connect" in src
 
 
-def test_wiring_uses_forwarded_signals_not_lazy_card():
-    """AST 守卫：controller 接线必须连主卡转发信号，不得直连懒态卡片属性"""
-    from pathlib import Path
+def test_wiring_uses_forwarded_signals_not_lazy_card(settings_card, monkeypatch):
+    """能力管理页在构造时统一接线，懒加载前即可将带参信号传入控制器。"""
+    from unittest.mock import Mock, call
 
-    src = (
-        Path(__file__).resolve().parent.parent.parent
-        / "app"
-        / "widgets"
-        / "cards"
-        / "global_card_controller.py"
-    ).read_text(encoding="utf-8-sig")
-    assert "_settings_popup.showAddCard.connect" in src, "controller 必须连主卡转发信号"
-    assert "_settings_popup.showEditCard.connect" in src, "controller 必须连主卡转发信号"
-    assert "_settings_popup.mcpListCard.showAddCard.connect" not in src, (
-        "controller 不得直连懒态卡片属性（懒态 NoneType crash 回归）"
-    )
-    assert "_settings_popup.mcpListCard.showEditCard.connect" not in src, (
-        "controller 不得直连懒态卡片属性（懒态 NoneType crash 回归）"
-    )
+    dispatch = Mock()
+    monkeypatch.setattr(settings_card, "controller_action", dispatch)
+    settings_card.showAddCard.emit()
+    settings_card.showEditCard.emit("wiki", {"command": "node"})
+    settings_card.showAddHookCard.emit()
+    settings_card.hooksChanged.emit()
+    assert dispatch.call_args_list == [
+        call("_show_mcp_add_card"),
+        call("_show_mcp_edit_card", "wiki", {"command": "node"}),
+        call("_show_hook_add_card"),
+        call("_on_hook_toggled"),
+    ]
 
 
 if __name__ == "__main__":

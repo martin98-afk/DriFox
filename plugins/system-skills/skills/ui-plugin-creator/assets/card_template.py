@@ -7,7 +7,7 @@
   2. 全局替换以下占位符：
      - CardTemplate       → 你的卡片类名（如 MyPluginCard）
      - <CardName>         → 中文卡片名
-     - FluentIcon.BOOK    → 合适的图标
+     - AppIcon.BOOK    → 合适的图标
      - "卡片标题"         → 显示标题
   3. 实现 _load_data() 返回数据
   4. 实现 _render_data(data) 填充内容布局
@@ -32,9 +32,9 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from loguru import logger
-from qfluentwidgets import (
-    FluentIcon,
-    FluentLabelBase,
+from app.plugins.sdk import (
+    AppIcon,
+    TextLabel,
     IconWidget,
     ScrollArea,
     StrongBodyLabel,
@@ -205,7 +205,7 @@ class CardTemplate(QWidget):
         三层字体策略：
         1. self.setFont(QFont) — 级联到无显式 font 的子控件
         2. _retheme() 替换 QSS 中的 color + font-size
-        3. FluentLabelBase 直接 setFont — 覆盖内部硬编码字体
+        3. TextLabel 直接 setFont — 覆盖内部硬编码字体
 
         ⚠️ 动态创建子控件后必须调 _retheme()！
         """
@@ -243,15 +243,15 @@ class CardTemplate(QWidget):
             pass
 
     def _retheme(self):
-        """第 2+3 层字体策略：替换 QSS 颜色字号 + 覆盖 FluentLabelBase"""
+        """第 2+3 层字体策略：替换 QSS 颜色字号 + 覆盖 TextLabel"""
         tc = self._cached_tc
         ff = self._cached_font_family
         fs = self._cached_font_size
 
         for child in self.findChildren(QLabel):
             try:
-                # 第 3 层：FluentLabelBase 强制覆盖
-                if isinstance(child, FluentLabelBase) and ff:
+                # 第 3 层：TextLabel 强制覆盖
+                if isinstance(child, TextLabel) and ff:
                     child.setFont(QFont(ff, fs))
 
                 # 第 2 层：替换 QSS 中的 color + font-size
@@ -335,7 +335,7 @@ class CardTemplate(QWidget):
         hly.setSpacing(8)
 
         # 图标
-        self._header_icon = IconWidget(FluentIcon.BOOK, header)
+        self._header_icon = IconWidget(AppIcon.BOOK, header)
         self._header_icon.setFixedSize(22, 22)
         hly.addWidget(self._header_icon)
 
@@ -356,13 +356,13 @@ class CardTemplate(QWidget):
         hly.addStretch(1)
 
         # 刷新按钮
-        self._refresh_btn = ToolButton(FluentIcon.SYNC, header)
+        self._refresh_btn = ToolButton(AppIcon.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.clicked.connect(self._async_refresh)
         hly.addWidget(self._refresh_btn)
 
         # 关闭按钮
-        close_btn = TransparentToolButton(FluentIcon.CLOSE, header)
+        close_btn = TransparentToolButton(AppIcon.CLOSE, header)
         close_btn.setFixedSize(24, 24)
         close_btn.setToolTip("关闭")
         close_btn.clicked.connect(self._on_close)

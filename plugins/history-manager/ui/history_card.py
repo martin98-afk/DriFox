@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
     QFrame,
 )
-from qfluentwidgets import (
+from app.plugins.sdk import (
     BodyLabel,
     CaptionLabel,
     MaskDialogBase,
@@ -31,12 +31,12 @@ from qfluentwidgets import (
     SimpleCardWidget,
     TransparentToolButton,
 )
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import AppIcon, IconWidget
 from app.plugins.sdk import caps_for
 
 from app.plugins.sdk import ElidedLabel as _ElidedLabel
 
-icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or AppIcon
 
 # ── 分页常量 ──
 _PAGE_SIZE = 30  # 每页显示的会话数（含当前会话）
@@ -654,7 +654,7 @@ class _TeamGroupCard(QFrame):
 
     方案 A（M4）：取消顶部团队分组区，团队会话在普通列表内按 run_id 合并为
     单一条目（数据层 merge_team=True 提供），此处渲染该条目：
-    - 标题行：展开箭头 + 👥 团队名 + 成员/轮数小标签（一眼识别团队）
+    - 标题行：展开箭头 + 👥 团队任务名 + 成员/轮数小标签（一眼识别团队）
     - 预览行：团队首问（样式与普通会话行一致）
     - 右侧：相对时间，hover 时换「恢复团队 / 归档」图标按钮
     - 展开区：点击行切换成员展开/收起；展开后渲染成员行
@@ -690,15 +690,11 @@ class _TeamGroupCard(QFrame):
         body.setSpacing(1)
         self._body = body
 
-        # 标题行：展开箭头 + 👥 团队名 + 成员/轮数小标签
+        # 标题行：展开箭头 + 👥 团队任务名 + 成员/轮数小标签
         title_row = QHBoxLayout()
         title_row.setSpacing(4)
-        self._arrow_label = QLabel("▸", self)
-        self._arrow_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; font-size: {self._caption_size}px; background: transparent;"
-            f" {self._font_family}"
-        )
-        self._arrow_label.setFixedWidth(12)
+        self._arrow_label = IconWidget(icons.CHEVRON_RIGHT_MED, self)
+        self._arrow_label.setFixedSize(14, 14)
         title_row.addWidget(self._arrow_label, 0)
 
         self.title_label = _ElidedLabel("", self)
@@ -812,7 +808,7 @@ class _TeamGroupCard(QFrame):
     def _toggle_members(self):
         """切换成员展开/收起"""
         self._members_visible = not self._members_visible
-        self._arrow_label.setText("▾" if self._members_visible else "▸")
+        self._arrow_label.setIcon(icons.CHEVRON_DOWN_MED if self._members_visible else icons.CHEVRON_RIGHT_MED)
         if not self._members_visible:
             if self._members_container is not None:
                 self._members_container.hide()
@@ -902,8 +898,8 @@ class _TeamGroupCard(QFrame):
     def update_group(self, group: Dict):
         """增量刷新团队合并条目（团队名/时间/成员·轮数标签/预览/成员列表）"""
         self._run_id = group.get("team_run_id", self._run_id)
-        team_name = group.get("team_name") or "团队对话"
-        self.title_label.setText(f"👥 {team_name}")
+        title = (group.get("title") or group.get("team_name") or "团队对话").strip()
+        self.title_label.setText(f"👥 {title}")
 
         self._last_time = group.get("last_time", "") or ""
         self.time_label.setText(format_relative_time(self._last_time))
@@ -942,10 +938,7 @@ class _TeamGroupCard(QFrame):
         """主题切换后重刷行样式（颜色在构造时已固化，需在此重建）"""
         Colors.refresh()
         self._apply_style()
-        self._arrow_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; font-size: {self._caption_size}px; background: transparent;"
-            f" {self._font_family}"
-        )
+        self._arrow_label.update()
         self._apply_title_style()  # 当前会话加粗在此维护，主题刷新不得抹掉
         self.meta_label.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background-color: {Colors.HOVER_BG};"
@@ -2415,7 +2408,7 @@ class HistoryCard(QWidget):
     def _on_url_import_result(self, content: str, error: str):
         """后台导入线程完成后的回调（主线程执行）"""
         if error:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.plugins.sdk import InfoBar, InfoBarPosition
             # 挂到宿主顶层窗口（未就绪时兜底卡片所在窗口）
             _host = _caps("window.host")
             bar_parent = (_host() if _host else None) or self.window()

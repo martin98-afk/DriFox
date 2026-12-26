@@ -25,6 +25,10 @@ _EMPTY_VALUES = (None, "", [])
 # 键名与 constants.PARAM_SCHEMA 的协议入口一致（消费方 chat_worker 按此读）。
 PROTOCOL_ENTRY_KEY = "协议入口"
 
+# 模型级默认思考强度（与六键同表同条目，非能力声明；空值 = 自动，跟随
+# apply_model_defaults 的默认档位）。键名与 constants.PARAM_SCHEMA 的「思考等级」一致。
+DEFAULT_EFFORT_KEY = "思考等级"
+
 # 生效层 → 展示文案（对话框与模型列表共用，口径必须一致）
 SOURCE_LABELS = {
     "declared": "自定义",
@@ -96,6 +100,51 @@ def apply_protocol_entry(
     if isinstance(legacy, dict) and PROTOCOL_ENTRY_KEY in legacy:
         legacy_clean = dict(legacy)
         legacy_clean.pop(PROTOCOL_ENTRY_KEY, None)
+        if legacy_clean:
+            data[model] = legacy_clean
+        else:
+            data.pop(model, None)
+    return data
+
+
+def read_default_effort(overrides: Dict[str, Any], provider: str, model: str) -> str:
+    """读该模型的默认思考强度（「思考等级」覆盖）；空/缺键 = 自动。"""
+    entry = _lookup_entry(overrides, provider, model)
+    value = entry.get(DEFAULT_EFFORT_KEY)
+    if value in _EMPTY_VALUES:
+        return ""
+    return str(value).strip()
+
+
+def apply_default_effort(
+    overrides: Dict[str, Any],
+    provider: str,
+    model: str,
+    value: Any,
+) -> Dict[str, Any]:
+    """返回**新** overrides：写入/删除该模型的默认思考强度（「思考等级」）。
+
+    空值（None/""/"auto"）等于删除键，回到自动默认；其余按原样落盘。
+    旧格式（纯模型名）条目里的同键一并清理，否则「改回自动」会被旧键复活。
+    其余模型参数（温度等）与六键声明原样保留。
+    """
+    data = dict(overrides or {})
+    key = override_key(provider, model)
+    entry = dict(data.get(key) or {})
+    normalized = "" if value in _EMPTY_VALUES or str(value).strip() == "auto" else str(value).strip()
+    if normalized:
+        entry[DEFAULT_EFFORT_KEY] = normalized
+    else:
+        entry.pop(DEFAULT_EFFORT_KEY, None)
+    if entry:
+        data[key] = entry
+    else:
+        data.pop(key, None)
+
+    legacy = data.get(model)
+    if isinstance(legacy, dict) and DEFAULT_EFFORT_KEY in legacy:
+        legacy_clean = dict(legacy)
+        legacy_clean.pop(DEFAULT_EFFORT_KEY, None)
         if legacy_clean:
             data[model] = legacy_clean
         else:

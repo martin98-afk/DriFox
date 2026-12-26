@@ -3,36 +3,86 @@
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QPushButton,
     QSizePolicy,
-    QStyle,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.utils import get_font_family_css, get_icon
+from app.widgets.choice_list import ChoiceList, ChoiceSearch
 
 
-class _ProjectRow(QStyledItemDelegate):
-    def paint(self, painter, option, index):
-        opt = QStyleOptionViewItem(option)
-        opt.state &= ~QStyle.State_HasFocus
-        super().paint(painter, opt, index)
-        if index.data(Qt.UserRole):
-            rect = opt.rect
-            get_icon("check").paint(painter, QRect(rect.right() - 24, rect.center().y() - 7, 14, 14))
+def add_tray_actions(layout, buttons):
+    """底部操作共用一行，每个文字入口保留等宽的点击区。"""
+    actions = QHBoxLayout()
+    actions.setSpacing(3)
+    layout.addLayout(actions)
+    for index, button in enumerate(buttons):
+        if index:
+            line = QFrame(button.parentWidget())
+            line.setFixedSize(1, 13)
+            line.setStyleSheet(f"background: {Colors.BORDER}; border: none;")
+            actions.addWidget(line, 0, Qt.AlignmentFlag.AlignVCenter)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setStyleSheet(f"""
+            QPushButton {{ {get_font_family_css()} {font_size_css(11)} color: {Colors.TEXT_SECONDARY};
+                border: none; border-radius: 6px; background: transparent; padding: 6px 5px; text-align: center; }}
+            QPushButton:hover, QPushButton:focus {{ color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}
+            QPushButton:disabled {{ color: {Colors.TEXT_MUTED}; }}
+        """)
+        actions.addWidget(button, 1)
+
+
+def position_tray_menu(menu, anchor, items, row_height, width, host=None):
+    """项目和分支菜单共用定位。先确定展开方向，再压缩列表，搜索时保持入口一侧不动。"""
+    point = anchor.mapToGlobal(QPoint()) if anchor is not None else QPoint()
+    screen = QApplication.screenAt(point) or menu.screen()
+    bounds = screen.availableGeometry()
+    if anchor is not None and isinstance(host, QWidget):
+        window = anchor.window()
+        rect = QRect(window.mapToGlobal(QPoint()), window.size()).adjusted(8, 40, -8, -8)
+        visible = rect.intersected(bounds)
+        bounds = visible if visible.contains(point) else rect
+
+    # 大字号时按钮的最小宽度可能超过菜单默认宽度，优先保留完整文字。
+    panel = items.parentWidget()
+    width = max(width, panel.layout().totalMinimumSize().width())
+    menu.setFixedWidth(min(width, bounds.width()))
+
+    def measure():
+        # 异步分支刚加入时，外层布局还缓存着只有一个分支时的高度。
+        layout = panel.layout()
+        layout.invalidate()
+        return layout.totalSizeHint().height()
+
+    height = measure()
+    if anchor is None:
+        menu.setFixedHeight(height)
+        return
+
+    above = point.y() - 4 - bounds.top()
+    below = point.y() + anchor.height() + 4
+    # 标题栏入口向下展开。首页即便异步补齐分支，也只增加完整行，不翻转菜单。
+    fixed = height - (items.height() if not items.isHidden() else row_height)
+    down = above < fixed + row_height and bounds.bottom() + 1 - below > above
+    available = bounds.bottom() + 1 - below if down else above
+    if height > available and not items.isHidden():
+        items.setFixedHeight(max(1, (available - fixed) // row_height) * row_height)
+        height = measure()
+    menu.setFixedHeight(height)
+
+    x = point.x()
+    y = below if down else point.y() - height - 4
+    x = min(max(x, bounds.left()), bounds.right() - menu.width() + 1)
+    y = min(max(y, bounds.top()), bounds.bottom() - height + 1)
+    menu.move(x, y)
 
 
 class TrayMenu(QWidget):
@@ -65,25 +115,12 @@ class TrayMenu(QWidget):
         layout = self.panel_layout = QVBoxLayout(panel)
         layout.setContentsMargins(7, 7, 7, 7)
         layout.setSpacing(3)
-        self.search = QLineEdit(panel)
-        self.search.setPlaceholderText(f"搜索{noun}")
-        self.search.setAccessibleName(f"搜索{noun}")
-        search_row = QHBoxLayout()
-        search_row.setContentsMargins(8, 0, 0, 0)
-        search_icon = QLabel(panel)
-        search_icon.setPixmap(get_icon("Search").pixmap(14, 14))
-        search_row.addWidget(search_icon)
-        search_row.addWidget(self.search)
-        layout.addLayout(search_row)
-        layout.addWidget(self._divider(panel))
-        self.projects = QListWidget(panel)
+        self.search = ChoiceSearch(f"搜索{noun}", panel)
+        layout.addWidget(self.search)
+        self.projects = ChoiceList(panel)
         self.projects.setAccessibleName(noun)
         self.projects.setFrameShape(QFrame.NoFrame)
-        self.projects.setItemDelegate(_ProjectRow(self.projects))
-        self.projects.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.projects.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.projects.setTextElideMode(Qt.ElideMiddle)
-        self.projects.setMouseTracking(True)
         self.projects.setIconSize(QSize(15, 15))
         layout.addWidget(self.projects)
         self.empty = QLabel(f"没有匹配的{noun}", panel)
@@ -105,13 +142,15 @@ class TrayMenu(QWidget):
             QListWidget {{ outline: none; }}
             QLabel {{ color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} {font_size_css(12)} }}
             QListWidget::item {{ padding: 5px 30px 5px 8px; border-radius: 7px; }}
-            QListWidget::item:selected, QListWidget::item:hover, QPushButton:hover, QPushButton:focus {{
+            QListWidget::item:selected {{ background: {Colors.SELECTED_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QListWidget::item:hover, QPushButton:hover, QPushButton:focus {{
                 background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
             QPushButton {{ text-align: left; border-radius: 7px; padding: 5px 8px; }}
         """)
         self.projects.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
         self.ensurePolished()
-        self._row_height = max(self.projects.sizeHintForRow(0), self.search.sizeHint().height())
+        # 固定显示整行，搜索框字号较大时也不在列表下缘截断下一项。
+        self._row_height = self.projects.sizeHintForRow(0) if self.projects.count() else self.search.height()
         self.empty.setFixedHeight(self._row_height)
         self._filter("")
 
@@ -133,33 +172,17 @@ class TrayMenu(QWidget):
         return line
 
     def _filter(self, query):
-        needle = query.strip().casefold()
-        current = None
-        count = 0
-        for i in range(self.projects.count()):
-            item = self.projects.item(i)
-            match = needle in item.text().casefold()
-            item.setHidden(not match)
-            if match:
-                count += 1
-                if current is None or item.data(Qt.UserRole):
-                    current = item
-        self.projects.setCurrentItem(current)
+        count = self.projects.filter_rows(query)
+        self.search.set_match_count(count, self.projects.count())
         self.projects.setVisible(count > 0)
         self.empty.setVisible(count == 0)
         self.projects.setFixedHeight(self._row_height * max(1, min(count, 7)))
         self._position()
 
     def _position(self):
-        anchor = self.tray.handle.mapToGlobal(QPoint())
-        screen = QApplication.screenAt(anchor) or self.tray.screen()
-        bounds = screen.availableGeometry()
-        self.setFixedWidth(min(self._menu_width, bounds.width()))
-        self.panel_layout.invalidate()
-        self.setFixedHeight(self.panel_layout.totalSizeHint().height())
-        x = min(max(anchor.x(), bounds.left()), bounds.right() - self.width() + 1)
-        y = max(bounds.top(), anchor.y() - self.height() - 4)
-        self.move(x, min(y, bounds.bottom() - self.height() + 1))
+        position_tray_menu(
+            self, self.tray.handle, self.projects, self._row_height, self._menu_width, getattr(self.tray, "_host", None)
+        )
 
     def _choose(self, item):
         if self.isVisible() and item is not None and not item.isHidden():
@@ -184,7 +207,11 @@ class TrayMenu(QWidget):
         super().hideEvent(event)
 
     def eventFilter(self, watched, event):
-        if watched is self.search and event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Down, Qt.Key_Up):
+        if (
+            watched is self.search
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_PageDown, Qt.Key.Key_PageUp)
+        ):
             QApplication.sendEvent(self.projects, event)
             return True
         kind = event.type()
@@ -208,26 +235,24 @@ class TrayMenu(QWidget):
 class _ProjectMenu(TrayMenu):
     def _populate(self, panel, layout):
         tray = self.tray
-        for name in dict.fromkeys([tray.project, *tray.list_projects()]):
-            item = QListWidgetItem(get_icon("folder"), name, self.projects)
-            item.setData(Qt.UserRole, not tray.temporary and name == tray.project)
+        names = list(dict.fromkeys([tray.project, *tray.list_projects()]))
+        self.projects.set_names(names, get_icon("folder"), checked=-1 if tray.temporary else 0)
         layout.addWidget(self._divider(panel))
-        for text, icon, signal in (
-            ("临时会话", "新建会话_temp", tray.temporarySelected),
-            ("新建项目", "folder-plus", tray.createRequested),
-            ("管理项目", "folder", tray.manageRequested),
+        buttons = []
+        for text, signal in (
+            ("临时会话", tray.temporarySelected),
+            ("新建项目", tray.createRequested),
         ):
-            action = QPushButton(get_icon(icon), text, panel)
-            action.setIconSize(QSize(15, 15))
-            action.setCursor(Qt.PointingHandCursor)
+            action = QPushButton(text, panel)
             action.clicked.connect(self.close)
             action.clicked.connect(signal)
-            layout.addWidget(action)
+            buttons.append(action)
             if text == "临时会话":
                 self.temporary_action = action
                 action.setToolTip("切换为临时会话（不进入历史）")
-            elif tray.temporary:
-                action.hide()
+                if tray.temporary:
+                    break
+        add_tray_actions(layout, buttons)
 
     def _select(self, item):
         self.tray.projectSelected.emit(item.text())
@@ -271,7 +296,8 @@ class ComposerTray(QFrame):
         input_layout.removeWidget(input_wrapper)
         input_layout.insertLayout(0, self._stack)
         self._stack.addWidget(self, 0, 1, 2, 1)
-        self._stack.addWidget(input_wrapper, 1, 0, 2, 3)
+        # 收起时外层可能晚一帧才缩小。空余高度留在输入框上面，保持下沿紧贴工具栏。
+        self._stack.addWidget(input_wrapper, 1, 0, 2, 3, Qt.AlignBottom)
         self.stackUnder(input_wrapper)
         for section in sections:
             section.installEventFilter(self)
@@ -312,7 +338,8 @@ class ComposerTray(QFrame):
 
     def refresh_style(self):
         self.setStyleSheet(f"""
-            QFrame#composerTray {{ background: {Colors.HOVER_BG}; border: none;
+            QFrame#composerTray {{ background: transparent; border: none; }}
+            QFrame#composerTray[details="true"] {{ background: {Colors.HOVER_BG};
                 border-top-left-radius: 12px; border-top-right-radius: 12px; }}
             QPushButton#trayPluginMore {{background:transparent; border:none; border-radius:7px;
                 color:{Colors.TEXT_SECONDARY}; {font_size_css(12)} }}
@@ -391,7 +418,14 @@ class ComposerTray(QFrame):
         undo = not self._undo.isHidden()
         members = self._members
         plugins = self._plugins is not None and not self._plugins.isHidden()
-        visible = not self._suspended and (project or queue or undo or members is not None or plugins)
+        # 普通项目入口悬浮在卡片上方，仅共用详情区需要整行底色。
+        details = queue or undo or members is not None
+        if self.property("details") != details:
+            self.setProperty("details", details)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+        visible = not self._suspended and (project or details or plugins)
         self._stack.setRowMinimumHeight(1, self.overlap if visible else 0)
         self.setVisible(visible)
         if not visible or members is None:
@@ -448,7 +482,6 @@ class ComposerTray(QFrame):
 class ProjectTray(QFrame):
     projectSelected = pyqtSignal(str)
     temporarySelected = pyqtSignal()
-    manageRequested = pyqtSignal()
     createRequested = pyqtSignal()
 
     def __init__(self, project, list_projects, parent, host=None):
@@ -485,9 +518,10 @@ class ProjectTray(QFrame):
         self.handle.setAccessibleName(f"切换项目，当前为 {label}")
         self.setStyleSheet(f"""
             QFrame#projectTray {{ background: transparent; border: none; }}
-            QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
-                background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 10px; }}
-            QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}
+            QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(11)} color: {Colors.TEXT_SECONDARY};
+                background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 6px; }}
+            QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{
+                color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}
             QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
         """)
         self.handle.setIcon(get_icon("新建会话_temp" if temporary else "folder"))
@@ -508,7 +542,7 @@ class ProjectTray(QFrame):
         text = self.handle.fontMetrics().elidedText(label, Qt.ElideMiddle, 170)
         self._chevron.setVisible(not self._compact)
         self.handle.setStyleSheet("QPushButton#projectTrayHandle { padding: 5px 7px; }" if self._compact else "")
-        self._row.setContentsMargins(1 if self._compact else 4, 4, 1 if self._compact else 4, 4)
+        self._row.setContentsMargins(0, 4, 1 if self._compact else 4, 4)
         self.handle.setText("" if self._compact else text.replace("&", "&&"))
 
     def _open_menu(self):

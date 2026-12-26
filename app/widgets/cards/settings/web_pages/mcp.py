@@ -15,7 +15,7 @@ STYLE = """/* MCP 列表：两行结构（名称/状态/动作 + 描述），凭
 .mcp-row + .mcp-row { border-top: 1px solid var(--border); }
 .mcp-row:hover { background: var(--hover); }
 .mcp-main { display: flex; align-items: center; gap: 8px; min-height: 30px; }
-.mcp-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 4px; }
+.mcp-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: var(--r-xs); }
 .mcp-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mcp-title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .mcp-name {
@@ -46,20 +46,21 @@ STYLE = """/* MCP 列表：两行结构（名称/状态/动作 + 描述），凭
 """
 
 SCRIPT = """
+// MCP 列表更新器注册表：Python 侧推新数据后按 key 重渲染列表
+const MCP_RENDERERS = {};
 function makeMcp(row) {
     const box = el('div', 'plugins');
     box.dataset.key = row.key;
 
     const toolbar = el('div', 'plugins-toolbar');
     const search = el('div', 'plugins-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;
@@ -88,7 +89,8 @@ function makeMcp(row) {
     empty.hidden = true;
     box.appendChild(empty);
 
-    const groups = row.groups || [];
+    let groups = row.groups || [];
+    let emptyText = row.empty || '暂无 MCP 服务器';
     let keyword = '';
     let timer = null;
 
@@ -230,7 +232,7 @@ function makeMcp(row) {
         if (!visible.length) {
             empty.textContent = keyword.trim()
                 ? '未找到匹配「' + keyword.trim() + '」的服务器'
-                : row.empty || '暂无 MCP 服务器';
+                : emptyText;
         }
         fitAll(list);
         reportHeight();
@@ -260,9 +262,27 @@ function makeMcp(row) {
         input.focus();
     });
 
+    MCP_RENDERERS[row.key] = function (next) {
+        groups = next.groups || [];
+        if (next.empty) emptyText = next.empty;
+        if (next.summary != null) summary.textContent = next.summary;
+        for (const group of groups) {
+            for (const item of group.items || []) {
+                if (item.checked !== undefined) state.values[item.key] = !!item.checked;
+            }
+        }
+        render();
+    };
+
     render();
     return box;
 }
+
+// MCP 列表整体替换：删除/编辑/热重载后只重渲染列表，不重建文档
+window.__setMcpList = function (key, row) {
+    const update = MCP_RENDERERS[key];
+    if (update) update(row || {});
+};
 
 window.__setMcpState = function (name, text, tone) {
     const node = document.querySelector('[data-mcp-state="' + name + '"]');

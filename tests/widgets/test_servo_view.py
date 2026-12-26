@@ -16,10 +16,45 @@ import pytest
 from app.widgets.servo_view import (
     ServoView,
     _apply_servo_process_defaults,
+    _canvas_options,
     _frame_buffer_capacity,
     _servo_diag_interval_ms,
     servo_host_path,
 )
+
+
+@pytest.mark.parametrize("platform", ("darwin", "win32", "linux", "other"))
+def test_local_canvas_transport(platform):
+    assert not _canvas_options(platform, "0")
+    assert bool(_canvas_options(platform, None)) == (platform == "darwin")
+    options = _canvas_options(platform, "1")
+    if platform == "other":
+        assert not options
+    else:
+        assert options == {"canvas": True, "native_rows": platform == "darwin"}
+        assert not _canvas_options(platform, "1", portable=True)["native_rows"]
+
+
+@pytest.mark.parametrize("case", ("empty", "full", "busy", "retired", "partial", "flood"))
+def test_history_pipe_drain_is_bounded(case):
+    from app.widgets.servo_view import _ChatServoProcess
+
+    calls = []
+    sizes = iter((0,) if case == "empty" else range(1000, -1, -1) if case == "flood" else (42, 17, 0))
+
+    def publish(ms):
+        calls.append(ms)
+        # 处理回执时可能同步排入下一批，禁止嵌套推进。
+        _ChatServoProcess._publish_handoff(proc)
+        return case != "full"
+
+    proc = SimpleNamespace(
+        retiring=case == "retired", _publishing=case == "busy",
+        state=lambda: QProcess.Running, bytesToWrite=lambda: next(sizes), waitForBytesWritten=publish,
+    )
+    _ChatServoProcess._publish_handoff(proc)
+    assert calls == [0] * {"full": 1, "partial": 2, "flood": 12}.get(case, 0)
+    assert proc._publishing == (case == "busy")
 
 
 def test_servo_diagnostics_are_opt_in(monkeypatch):
@@ -33,15 +68,19 @@ def test_servo_layout_default_is_macos_only_and_respects_override():
     mac_environment = QProcessEnvironment()
     _apply_servo_process_defaults(mac_environment, "darwin")
     assert mac_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":2}'
+    assert mac_environment.value("MallocSpaceEfficient") == "1"
 
     user_environment = QProcessEnvironment()
     user_environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":4}')
+    user_environment.insert("MallocSpaceEfficient", "0")
     _apply_servo_process_defaults(user_environment, "darwin")
+    assert user_environment.value("MallocSpaceEfficient") == "0"
     assert user_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":4}'
 
     linux_environment = QProcessEnvironment()
     _apply_servo_process_defaults(linux_environment, "linux")
     assert not linux_environment.contains("DRIFOX_SERVO_PREFS")
+    assert not linux_environment.contains("MallocSpaceEfficient")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")
@@ -57,16 +96,50 @@ def test_touchpad_contacts_do_not_reach_servo_or_cancel_a_touchscreen(qtbot, mon
     class Contacts(QTouchEvent):
         def touchPoints(self):
             return [
-                SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
-                for i in (1, 2)
+                SimpleNamespace(id=lambda: 1, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
             ]
 
     view.event(Contacts(QEvent.TouchBegin, screen))
     view.event(Contacts(QEvent.TouchBegin, pad))
     view.event(QTouchEvent(QEvent.TouchCancel, pad))
-    assert commands == [("touch", "Down", 1), ("touch", "Down", 2)]
+    assert commands == [("touch", "Down", 1)]
     view.event(QTouchEvent(QEvent.TouchCancel, screen))
-    assert commands[2:] == [("touch", "Cancel", 1), ("touch", "Cancel", 2)]
+    assert commands[1:] == [("touch", "Cancel", 1)]
+
+
+def test_system_servo_view_ignores_user_zoom(qtbot, qapp, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    device = QTouchDevice()
+    device.setType(QTouchDevice.TouchPad)
+    point = QPointF(40, 40)
+    qapp.sendEvent(view, QNativeGestureEvent(Qt.ZoomNativeGesture, device, point, point, point, 0.5, 0, 0))
+    assert view._page_zoom == 1.0
+    sent = []
+    monkeypatch.setattr(view, "_send_pointer", lambda cmd, pos, **kw: sent.append(cmd))
+    wheel = QWheelEvent(point, point, QPoint(0, 120), QPoint(), Qt.NoButton, Qt.ControlModifier, Qt.ScrollUpdate, False)
+    qapp.sendEvent(view, wheel)
+    assert view._page_zoom == 1.0
+    assert sent == ["wheel"]
+
+
+def test_system_servo_view_ignores_multi_touch_pinch(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    screen = QTouchDevice()
+    screen.setType(QTouchDevice.TouchScreen)
+    commands = []
+    monkeypatch.setattr(view, "_send_pointer", lambda cmd, pos, **kw: commands.append((cmd, kw["phase"], kw["id"])))
+
+    class Contacts(QTouchEvent):
+        def touchPoints(self):
+            return [
+                SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
+                for i in (1, 2)
+            ]
+
+    view.event(Contacts(QEvent.TouchBegin, screen))
+    assert commands == []
 
 
 def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):
@@ -91,6 +164,27 @@ def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):
     pinch(0.25)
     assert handled == [(1.25, 40, 40)]
     assert page.zoomFactor() == 4.0
+
+
+def test_plugin_page_multi_touch_reaches_servo(qtbot, monkeypatch):
+    from app.widgets.plugin_webview import WebView
+
+    page = WebView()
+    qtbot.addWidget(page)
+    screen = QTouchDevice()
+    screen.setType(QTouchDevice.TouchScreen)
+    commands = []
+    monkeypatch.setattr(page._view, "_send_pointer", lambda cmd, pos, **kw: commands.append((cmd, kw["phase"], kw["id"])))
+
+    class Contacts(QTouchEvent):
+        def touchPoints(self):
+            return [
+                SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
+                for i in (1, 2)
+            ]
+
+    page._view.event(Contacts(QEvent.TouchBegin, screen))
+    assert commands == [("touch", "Down", 1), ("touch", "Down", 2)]
 
 
 def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
@@ -669,9 +763,12 @@ def test_resume_resends_unchanged_viewport_before_unpausing(qtbot, monkeypatch):
     assert resize_index < unpause_index
 
 
-def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatch):
+@pytest.mark.parametrize(("ratio", "region"), [(1.0, (2, 0, 1, 3)), (1.25, (1, 0, 2, 3)), (2.0, (1, 0, 1, 2))])
+def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatch, ratio, region):
     view = ServoView()
     qtbot.addWidget(view)
+    # 映射按物理像素更新，Qt 刷新范围按逻辑坐标向外取整。
+    monkeypatch.setattr(view, "devicePixelRatioF", lambda: ratio)
     acknowledgements = []
     updates = []
     monkeypatch.setattr(view, "_send", lambda command, **kwargs: acknowledgements.append(command))
@@ -686,8 +783,30 @@ def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatc
 
     assert view._image.pixelColor(2, 1).name() == "#ff0000"
     assert view._image.pixelColor(1, 1).name() == "#000000"
-    assert updates == [(2, 0, 1, 3)]
+    assert updates == [region]
     assert acknowledgements == ["presented", "presented"]
+
+
+def test_native_rows_switch_back_to_rgba_without_stale_columns(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    acknowledgements = []
+    monkeypatch.setattr(view, "_send", lambda command, **kwargs: acknowledgements.append(command))
+    pixels = bytearray([11, 40, 220, 255] * 2)
+    monkeypatch.setattr(view, "_frame_mapping", pixels)
+    view._native_rows = True
+    view._present_frame(pixels, 2, 1, generation=8)
+    pixels[:4] = bytes([0, 0, 0, 255])
+    assert view._image.pixelColor(0, 0).getRgb() == (220, 40, 11, 255)
+    view._present_frame(pixels, 2, 1, 0, 1, 8, 0, 1)
+    assert view._image.pixelColor(0, 0).name() == "#000000"
+    assert view._image.pixelColor(1, 0).getRgb() == (220, 40, 11, 255)
+    # 同代次切回 RGBA 时，脏区之外的列也必须按新格式重新读入。
+    view._native_rows = False
+    view._present_frame(pixels, 2, 1, 0, 1, 8, 0, 1)
+    assert view._image.pixelColor(1, 0).getRgb() == (11, 40, 220, 255)
+    assert acknowledgements == ["presented"] * 3
+    view._frame_mapping = None
 
 
 def test_full_frame_copy_keeps_rgba_format_and_owns_pixels(qtbot, monkeypatch):
@@ -755,6 +874,32 @@ def test_shared_remote_process_closes_last_view_before_idle_reuse(qapp, tmp_path
         process.deleteLater()
 
 
+def test_parent_deletion_detaches_each_shared_view_once(qapp, tmp_path):
+    """父控件连带销毁共享视图时，已显式关闭的页面不得重复发送关闭命令。"""
+    import json
+
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.servo_view import _ChatServoProcess
+
+    parent = QWidget()
+    profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
+    process = _ChatServoProcess(profile, remote=True)
+    writes = []
+    process.state = lambda: QProcess.Running
+    process.write = lambda data: writes.append(json.loads(data)) or len(data)
+    first, second = [process.attach(QWidget(parent)) for _ in range(2)]
+    try:
+        process.detach(first)
+        sip.delete(parent)
+        assert not process.views
+        assert writes == [{"command": "close_view", "view_id": key} for key in (first, second)]
+    finally:
+        process._idle_close.stop()
+        process.retiring = True
+        process.deleteLater()
+
+
 def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
     """诊断轮询向 live view 发 debug_stats 并把摘要写入日志。"""
     from PyQt5.QtCore import QObject
@@ -780,6 +925,7 @@ def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
                 "views": [
                     {
                         "view_id": 1,
+                        "shared_texture": "dxgi",
                         "readback_bytes": 2 * 1048576,
                         "frame_buffer_bytes": 3 * 1048576,
                         "document": "file:///card.html",
@@ -797,7 +943,15 @@ def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
             "views=1" in line and "readback=2.0MiB" in line and "frame=3.0MiB" in line for line in infos
         )
         assert any("attached_total=1 handles=" in line for line in infos)
-        assert any("view=1" in line and "file:///card.html" in line for line in infos)
+        assert any("view=1" in line and "shared_texture=dxgi" in line and "file:///card.html" in line for line in infos)
+        process._on_debug_stats(
+            {
+                "pid": os.getpid(),
+                "canvas_scratch_bytes": 1048576,
+                "views": [{"readback_bytes": 1048576}, {"readback_bytes": 1048576}],
+            }
+        )
+        assert any("views=2" in line and "readback=3.0MiB" in line for line in infos)
     finally:
         process._diag_timer.stop()
         process.retiring = True

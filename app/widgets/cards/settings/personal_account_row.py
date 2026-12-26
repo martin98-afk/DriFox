@@ -1,9 +1,11 @@
 """侧栏个人信息和快捷菜单。"""
 
 import hashlib
+import sys
 import weakref
 import sip
 import time
+from functools import lru_cache
 from loguru import logger
 from PyQt5.QtCore import Qt, QSize, pyqtSignal, QPoint, QPointF, QRectF, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
@@ -17,14 +19,15 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import InfoBar, InfoBarPosition, SwitchButton
+from app.ui import InfoBar, InfoBarPosition, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
 from app.core.infra import window_registry
 from app.utils import theme_mode
 from app.utils.config import Settings
-from app.utils.design_tokens import Colors, font_size_css, scale_font_size
+from app.utils.design_tokens import Colors, font_size_css, scale_font_size, system_font_family
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+from app.widgets.button_warmup import ButtonWarmup
 from app.widgets.cards.settings.theme_mode_card import ThemeModeSelector
 from app.widgets.elided_label import _ElidedLabel
 
@@ -54,19 +57,60 @@ def _color_for_name(name: str) -> str:
     return _AVATAR_COLORS[idx]
 
 
+@lru_cache(maxsize=16)
 def _avatar_font(size: int) -> QFont:
     """头像字母字体：系统 UI 无衬线 + 像素档随头像尺寸
 
     不用 get_unified_font（楷体）：楷体字形斜倾且 em 框偏移，单字母在圆内
     视觉上偏斜偏心（用户实测 D 不在圆心）。缩写头像（GitHub/Teams 风）惯例
-    用无衬线粗体。显式字体族链：QFont() 默认族在某些机器解析到缺拉丁字形的
-    字体（实测 M/m 渲染成方块），Segoe UI/YaHei 链保证字形齐全。
+    用无衬线粗体。Windows 保留拉丁与中文回退链，其他平台优先使用系统界面
+    字体，避免启动时为不存在的 Windows 字体同步遍历全部字体别名。
+
+    按 size 缓存（返回值只读）：族链与像素大小均不依赖主题；DPI/字号变化会
+    随控件逻辑尺寸改变 size，自然命中新键。
     """
-    f = QFont()
-    f.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Helvetica", "Arial"])
+    if sys.platform == "win32":
+        f = QFont()
+        f.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Helvetica", "Arial"])
+    else:
+        f = QFont(system_font_family())
     f.setPixelSize(max(9, int(size * 0.65)))
     f.setBold(True)
     return f
+
+
+@lru_cache(maxsize=16)
+def _avatar_metrics(size: int) -> tuple[QFont, QFontMetrics]:
+    """头像字母 (font, metrics) 缓存：QFontMetrics 构造是首次 paint 的冷成本之一"""
+    font = _avatar_font(size)
+    return font, QFontMetrics(font)
+
+
+@lru_cache(maxsize=64)
+def _avatar_text_offset(size: int, text: str) -> tuple[float, float]:
+    """字母以字形 ink rect 居中所需的左上偏移（按 (尺寸, 字符) 缓存）"""
+    _font, metrics = _avatar_metrics(size)
+    br = metrics.boundingRect(text)
+    return (size - br.width()) / 2.0 - br.x(), (size - br.height()) / 2.0 - br.y()
+
+
+def warmup_avatar_text() -> None:
+    """预热头像字母绘制缓存（须在 GUI 线程调用）。
+
+    首次 QFontMetrics/字形度量会冷加载字体引擎，实测首帧 paint 阻塞 70ms+；
+    调用后按当前 DPI/字号预先填好缓存，避免首次 paintEvent 承担该成本。
+    """
+    # 36：非 macOS 折叠态默认尺寸（_COLLAPSED_PANEL_WIDTH=46 → rail-4-6）；
+    # 28/32/40/44 按当前字号缩放（默认控件 / 展开态 / 折叠上限 / 弹窗头像）。
+    sizes = {
+        scale_font_size(28),
+        scale_font_size(32),
+        scale_font_size(40),
+        scale_font_size(44),
+        36,
+    }
+    for size in sizes:
+        _avatar_text_offset(size, "?")
 
 
 def _avatar_palette(base: QColor) -> tuple:
@@ -248,14 +292,8 @@ class _AvatarCircleWidget(QWidget):
             # 居中白色文字（96% 不透明度）：按字形 ink rect 居中——AlignCenter 按字体
             # em 框对齐，大写字母会偏高偏心；boundingRect 给实际笔画范围，视觉正中
             painter.setPen(QColor(255, 255, 255, 245))
-            font = _avatar_font(size)
-            painter.setFont(font)
-            br = QFontMetrics(font).boundingRect(self._text)
-            baseline = QPointF(
-                (size - br.width()) / 2.0 - br.x(),
-                (size - br.height()) / 2.0 - br.y(),
-            )
-            painter.drawText(baseline, self._text)
+            painter.setFont(_avatar_font(size))
+            painter.drawText(QPointF(*_avatar_text_offset(size, self._text)), self._text)
 
         # 绑定失效警示：红色圆环边框 + 右上角红点角标
         if self._invalid:
@@ -284,6 +322,50 @@ class _ClickableElidedLabel(_ElidedLabel):
 # ── 仓库可见性选择弹窗（参考 _ProjectExportChoiceDialog） ──
 
 
+class _UpdateDownloadButton(TransparentToolButton):
+    """左下角更新下载按钮：静止态只显示图标，下载中在图标外圈画圆环进度。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._progress = -1  # <0 未下载；0~100 为圆环进度
+
+    def progress(self) -> int:
+        return self._progress
+
+    def set_progress(self, value: int) -> None:
+        value = max(0, min(100, int(value)))
+        if value == self._progress:
+            return
+        self._progress = value
+        self.update()
+
+    def reset_progress(self) -> None:
+        if self._progress < 0:
+            return
+        self._progress = -1
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._progress < 0:
+            return
+        Colors.refresh()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # 按钮 24px：圆环贴外缘 1.5px 内缩，图标 15px 居中不打架
+        rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        track = QColor(Colors.TEXT_MUTED)
+        track.setAlpha(70)
+        painter.setPen(QPen(track, 2.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(rect)
+        if self._progress > 0:
+            pen = QPen(QColor(Colors.TEXT_ACCENT), 2.0, Qt.SolidLine, Qt.RoundCap)
+            painter.setPen(pen)
+            painter.drawArc(rect, 90 * 16, -int(360 * 16 * self._progress / 100))
+        painter.end()
+
+
 class PersonalAccountRow(QFrame):
     """Tab 模式底部的紧凑个人信息快捷栏。"""
 
@@ -295,16 +377,22 @@ class PersonalAccountRow(QFrame):
         self.cfg = Settings.get_instance()
         self._invalid = False  # 绑定是否已失效（token 失效，需重新绑定）
         self._avatar_only = False  # 仅头像形态（侧边栏折叠态）
+        self._update_checker = None
+        self._has_update = False
+        self._update_version = ""
 
         from app.core.sync.config_sync import ConfigSyncService
 
         self._sync_svc = ConfigSyncService.get_instance()
         self._setup_ui()
+        self._connect_update_checker()
         self.cfg.personal_nickname.valueChanged.connect(self._refresh_ui)
         self.cfg.personal_cloud_connected.valueChanged.connect(self._refresh_ui)
         self._sync_svc.stateChanged.connect(self._refresh_ui)
         self._sync_svc.profileChanged.connect(self._refresh_ui)
         self._refresh_ui()
+        # 把首次字母球绘制的字体冷加载挪到构造期（窗口显示前），不让首帧承担
+        warmup_avatar_text()
 
     def _setup_ui(self):
         layout = QHBoxLayout(self)
@@ -324,13 +412,12 @@ class PersonalAccountRow(QFrame):
         layout.addWidget(self._name_label, 1)
 
         from app.utils.app_icon import AppIcon as _FIF
-        from qfluentwidgets import TransparentToolButton as _TransparentToolButton
 
         # popup 关闭时刻（monotonic 秒）：防抖用，见 _toggle_popup
         self._popup_closed_at = 0.0
 
-        def _make_icon_btn(icon, tooltip: str) -> "_TransparentToolButton":
-            btn = _TransparentToolButton(self)
+        def _make_icon_btn(icon, tooltip: str) -> "TransparentToolButton":
+            btn = TransparentToolButton(self)
             btn.setIcon(icon)
             btn.setFixedSize(scale_font_size(24), scale_font_size(24))
             btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
@@ -339,9 +426,22 @@ class PersonalAccountRow(QFrame):
             btn.setFocusPolicy(Qt.NoFocus)
             return btn
 
+        # 更新下载按钮（仅发现新版本时出现在设置齿轮左侧）
+        self._update_btn = _UpdateDownloadButton(self)
+        self._update_btn.setIcon(_FIF.DOWNLOAD)
+        self._update_btn.setFixedSize(scale_font_size(24), scale_font_size(24))
+        self._update_btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
+        self._update_btn.setToolTip("下载更新")
+        self._update_btn.setCursor(Qt.PointingHandCursor)
+        self._update_btn.setFocusPolicy(Qt.NoFocus)
+        self._update_btn.setVisible(False)
+        self._update_btn.clicked.connect(self._on_update_btn_clicked)
+        layout.addWidget(self._update_btn)
+
         # 设置按钮（齿轮图标，点击打开完整设置卡片）
         self._settings_btn = _make_icon_btn(_FIF.SETTING, "设置")
         self._settings_btn.clicked.connect(self._toggle_settings_card)
+        ButtonWarmup(self._settings_btn, self._prepare_settings)
         layout.addWidget(self._settings_btn)
 
         # 整块区域点击触发 Personal 管理弹窗（头像/名称）
@@ -385,7 +485,14 @@ class PersonalAccountRow(QFrame):
         from app.utils.app_icon import AppIcon as _FIF
 
         muted = QColor(Colors.TEXT_MUTED)
-        self._settings_btn.setIcon(_FIF.SETTING.colored(muted, muted))
+        self._update_btn.setIcon(_FIF.DOWNLOAD.icon(color=muted))
+        self._update_btn.setStyleSheet("""
+            TransparentToolButton {
+                background: transparent;
+                border: none;
+            }
+        """)
+        self._settings_btn.setIcon(_FIF.SETTING.icon(color=muted))
         self._settings_btn.setStyleSheet("""
             TransparentToolButton {
                 background: transparent;
@@ -397,6 +504,7 @@ class PersonalAccountRow(QFrame):
         """收起侧边栏时仅显示头像，隐藏文字和图标按钮"""
         self._avatar_only = avatar_only
         self._settings_btn.setVisible(not avatar_only)
+        self._update_btn.setVisible((not avatar_only) and self._has_update)
         self._name_label.setVisible(not avatar_only)
         if avatar_only:
             self._fit_avatar_only()
@@ -458,9 +566,68 @@ class PersonalAccountRow(QFrame):
         else:
             self._avatar.set_size(self._desired_avatar_size())
         btn_size = scale_font_size(24)
-        self._settings_btn.setFixedSize(btn_size, btn_size)
-        self._settings_btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
+        for btn in (self._update_btn, self._settings_btn):
+            btn.setFixedSize(btn_size, btn_size)
+            btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
         self._refresh_ui()
+
+    # ── 更新入口（系统设置左侧的下载按钮）───────────────
+    def _connect_update_checker(self):
+        try:
+            from app.update_checker import UpdateChecker
+
+            checker = UpdateChecker.get_instance()
+            checker.update_available_changed.connect(self._on_update_available_changed)
+            checker.download_progress.connect(self._on_update_download_progress)
+            checker.download_failed.connect(self._on_update_download_failed)
+            self._update_checker = checker
+            self._on_update_available_changed(checker.get_available_update())
+            self.destroyed.connect(self._disconnect_update_checker)
+        except Exception:
+            logger.exception("[PersonalAccountRow] 订阅更新状态失败")
+
+    def _disconnect_update_checker(self, *_args):
+        checker = self._update_checker
+        self._update_checker = None
+        if checker is None:
+            return
+        for sig, slot in (
+            (checker.update_available_changed, self._on_update_available_changed),
+            (checker.download_progress, self._on_update_download_progress),
+            (checker.download_failed, self._on_update_download_failed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _update_version_text(self) -> str:
+        v = self._update_version
+        if not v:
+            return ""
+        return v if v.lower().startswith("v") else f"v{v}"
+
+    def _on_update_available_changed(self, state):
+        self._update_version = str((state or {}).get("version") or "")
+        self._has_update = bool(self._update_version)
+        if self._has_update:
+            text = f"下载更新 {self._update_version_text()}"
+            self._update_btn.setToolTip(text)
+            self._update_btn.setAccessibleName(text)
+        self._update_btn.setVisible(self._has_update and not self._avatar_only)
+
+    def _on_update_download_progress(self, value):
+        self._update_btn.set_progress(value)
+
+    def _on_update_download_failed(self, _msg):
+        self._update_btn.reset_progress()
+
+    def _on_update_btn_clicked(self):
+        checker = self._update_checker
+        if checker is None or self._update_btn.progress() >= 0:
+            return
+        if checker.download_available_update():
+            self._update_btn.set_progress(0)
 
     def _toggle_popup(self):
         """点击整块区域切换浮动卡片显示状态
@@ -526,6 +693,13 @@ class PersonalAccountRow(QFrame):
         popup.move(x, y)
         popup.show()
         self._popup = popup
+
+    def _prepare_settings(self):
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        controller = get_global_card_controller()
+        if controller is not None and controller._tab_manager is self.window():
+            controller.prepare_settings()
 
     def _toggle_settings_card(self):
         """打开完整设置卡片"""
@@ -619,7 +793,7 @@ class _MenuRow(QPushButton):
 
 
 # ── 主题切换刷新：走 UIEventBus 的 EV_THEME_CHANGED，不用 qconfig.themeChanged ──
-# qconfig.themeChanged 只在 qfluentwidgets 的 Theme 枚举真变化时发射：深色主题之间
+# qconfig.themeChanged 只在 Theme 枚举真变化时发射：深色主题之间
 # 互切（true-black → midnight）时 setTheme 命中幂等短路，信号不发 → 弹窗停在旧配色
 # （真机反馈"主题刷新了，弹窗没刷，关掉重开才对"）。
 # UIEventBus 强引用回调，所以只订阅模块级函数 + WeakSet 登记实例，避免弹窗泄漏。
@@ -832,7 +1006,7 @@ class _PersonalMorePopup(QWidget):
         """主题切换后重刷整卡
 
         弹窗内的颜色全部写在构造期（容器背景、标签、行 hover 底色、图标位图），
-        QLabel 与自绘控件不会自动跟随 qfluentwidgets 的 setTheme，必须显式重写。
+        QLabel 与自绘控件不会自动跟随 setTheme，必须显式重写。
         解绑按钮的配色按绑定状态生成，交给 _refresh_account_state 覆盖。
         """
         Colors.refresh()

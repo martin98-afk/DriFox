@@ -103,6 +103,51 @@ def test_range_shrink_holds_viewport(qapp):
     area.close()
 
 
+def test_range_shrink_preserves_visible_message_anchor(qapp, qtbot):
+    """下方历史收缩挤掉锚点行程时，先保住行程再恢复同一消息位置。"""
+    from PyQt5.QtWidgets import QVBoxLayout
+
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    layout.setAlignment(Qt.AlignTop)
+
+    prefix = QWidget(container)
+    prefix.setFixedHeight(1600)
+    anchor = QWidget(container)
+    anchor.setFixedHeight(100)
+    tail = QWidget(container)
+    tail.setFixedHeight(1500)
+    layout.addWidget(prefix)
+    layout.addWidget(anchor)
+    layout.addWidget(tail)
+    area.setWidget(container)
+    area.resize(400, 300)
+    area.show()
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() > 2000)
+
+    win = _make_win(area, away=True)
+    win.chat_container = container
+    win._history_wheel_up = True
+    bar = area.verticalScrollBar()
+    bar.setValue(anchor.y())
+    qtbot.waitUntil(lambda: anchor.y() - bar.value() == 0)
+    win._viewport_reading_anchor = (anchor, 0)
+    win._prev_scroll_range = (bar.minimum(), bar.maximum())
+    bar.rangeChanged.connect(lambda minimum, maximum: win._on_scroll_range_changed(minimum, maximum))
+
+    tail.setFixedHeight(100)
+
+    qtbot.waitUntil(lambda: container.minimumHeight() > 0)
+    assert bar.value() == anchor.y()
+    assert anchor.y() - bar.value() == 0
+    assert container.minimumHeight() > 0
+    area.close()
+
+
 def test_follow_mode_does_not_hold(qapp):
     """跟随时（贴底阅读）不垫高：直接落新底，避免底部留白。"""
     area, container, big = _build_area(qapp)

@@ -229,7 +229,8 @@ _LAUNCH_SCHEMA = {
 }
 
 
-_PAGE_LIMIT = 6
+_DEFAULT_LIMIT = 6
+_PAGE_LIMIT = 20
 _LIST_SCHEMA = {
     "type": "function",
     "function": {
@@ -240,21 +241,23 @@ _LIST_SCHEMA = {
             "properties": {
                 "query": {"type": "string", "description": "关键词，省略则浏览"},
                 "offset": {"type": "integer", "minimum": 0, "description": "上一页 next_offset"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": _PAGE_LIMIT},
+                "limit": {"type": "integer", "minimum": 1, "maximum": _PAGE_LIMIT,
+                          "description": f"单页条数，默认 {_DEFAULT_LIMIT}，超过上限自动截断"},
             },
         },
     },
 }
 
 
-def _list_impl(tool_ctx, query="", offset=0, limit=_PAGE_LIMIT):
+def _list_impl(tool_ctx, query="", offset=0, limit=_DEFAULT_LIMIT):
     manager = tool_ctx.get("sub_agent_manager")
     if manager is None:
         return ToolResult(False, error="子代理服务未就绪")
     if not isinstance(query, str) or type(offset) is not int or offset < 0:
         return ToolResult(False, error="query 须为文本，offset 须为非负整数")
-    if type(limit) is not int or not 1 <= limit <= _PAGE_LIMIT:
-        return ToolResult(False, error=f"limit 须为 1 到 {_PAGE_LIMIT} 的整数")
+    if type(limit) is not int or limit < 1:
+        return ToolResult(False, error="limit 须为正整数")
+    limit = min(limit, _PAGE_LIMIT)
 
     term = query.strip().casefold()
     matches = []
@@ -301,7 +304,7 @@ def register(registry):
         "subagent", _LAUNCH_SCHEMA, impl=dispatch_task, danger="dangerous", icon="设置-subagent",
         cn_name="派发任务", group=GROUP_SUBAGENT, description="启动后台子代理", keep_in_content=True,
         preview=lambda args: str(args.get("task") or "")[:120],
-        metadata={"subagent_task": True, "permission_task": True, "permission_task_agent": True,
+        metadata={"discovery_intent": "delegate_code", "subagent_task": True, "permission_task": True, "permission_task_agent": True,
                   "subagent_result_injector": _inject_subagent_result},
     )
     registry.register(
@@ -318,6 +321,7 @@ def register(registry):
         group=GROUP_SUBAGENT,
         description="查询子代理状态",
         aliases=["subagent-status", "TaskStatus", "Status"],
+        metadata={"discovery_intent": "agent_status"},
         preview=_preview_subagent_status,
         summarize=make_summarize_from_preview(_preview_subagent_status),
     )

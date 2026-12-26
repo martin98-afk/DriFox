@@ -45,12 +45,12 @@ def _set_font(monkeypatch, family="微软雅黑", delta=0):
 
 
 def _make_menu():
-    from qfluentwidgets import FluentIcon
+    from app.ui import AppIcon
 
     from app.widgets.modules.tray_menu import TrayContextMenu
 
     menu = TrayContextMenu()
-    menu.add_hint_action(FluentIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
+    menu.add_hint_action(AppIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
     return menu
 
 
@@ -59,15 +59,15 @@ def test_font_family_change_updates_view_font(monkeypatch, qapp):
     _set_font(monkeypatch, family="微软雅黑")
     menu = _make_menu()
     menu.aboutToShow.emit()  # 首次弹出：应用当前配置
-    assert "微软雅黑" in menu.view.styleSheet()
+    assert "微软雅黑" in menu.styleSheet()
 
     # 运行期改字体（模拟设置卡切换）
     _set_font(monkeypatch, family="楷体")
     menu.aboutToShow.emit()
 
-    assert "楷体" in menu.view.styleSheet()
-    assert "微软雅黑" not in menu.view.styleSheet()
-    assert menu.view.font().families() == ["楷体"]
+    assert "楷体" in menu.styleSheet()
+    assert "微软雅黑" not in menu.styleSheet()
+    assert menu.font().families() == ["楷体"]
 
 
 def test_font_size_change_updates_item_widgets(monkeypatch, qapp):
@@ -75,13 +75,13 @@ def test_font_size_change_updates_item_widgets(monkeypatch, qapp):
     _set_font(monkeypatch, family="微软雅黑", delta=0)
     menu = _make_menu()
     menu.aboutToShow.emit()
-    item = menu.menuActions()[0].property("item")
-    before_w = item.sizeHint().width()
+    item = menu.actions()[0]
+    before_w = menu.actionGeometry(item).width()
 
     _set_font(monkeypatch, family="微软雅黑", delta=10)
     menu.aboutToShow.emit()
 
-    assert item.sizeHint().width() > before_w
+    assert menu.actionGeometry(item).width() > before_w
 
 
 def test_font_size_shrink_reduces_menu_width(monkeypatch, qapp):
@@ -101,7 +101,7 @@ def test_no_change_skips_recompute(monkeypatch, qapp):
     _set_font(monkeypatch, family="微软雅黑")
     menu = _make_menu()
     menu.aboutToShow.emit()
-    first_qss = menu.view.styleSheet()
+    first_qss = menu.styleSheet()
 
     calls = []
     orig = menu._apply_menu_font
@@ -113,16 +113,16 @@ def test_no_change_skips_recompute(monkeypatch, qapp):
     menu._apply_menu_font = spy
     menu.aboutToShow.emit()
     assert calls == []  # 未变则不再调用
-    assert menu.view.styleSheet() == first_qss
+    assert menu.styleSheet() == first_qss
 
 
 def test_theme_switch_keeps_working(monkeypatch, qapp):
     """主题切换冒烟：菜单 QSS 深浅切换仍由框架补刷链保证（不回归）"""
-    from qfluentwidgets import Theme, setTheme
+    from app.ui import Theme, setTheme
 
     _set_font(monkeypatch, family="微软雅黑")
     menu = _make_menu()
-    setTheme(Theme.DARK, lazy=True)
+    setTheme(Theme.DARK)
     menu.show()
     qapp.processEvents()
 

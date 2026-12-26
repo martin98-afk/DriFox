@@ -47,7 +47,7 @@ def test_anchor_drift_guarded_by_original_positioning(tmp_path: Path):
     """事故形态复现：edit1 的 newString 含 edit2 的锚点文本。
 
     旧流式实现会在 edit1 刚插入的副本上做 edit2 的替换（错位）；
-    原文定位 + 倒序拼接必须替换原文里的那份。
+    原文定位 + 区间拼接必须替换原文里的那份。
     """
     f = tmp_path / "b.py"
     original = "X = 1\nY = 3\n"
@@ -176,13 +176,7 @@ def test_non_utf8_reported_not_replaced(tmp_path: Path):
 
 
 def test_early_error_returns_result_not_exception(tmp_path: Path, monkeypatch):
-    """cleanup_note 必须在 try 之前初始化（reviewer 实测形态）。
-
-    try 前段（_resolve / read_text / _check_modified / 定位 / 自校验）任何异常
-    都走 except Exception 并引用 cleanup_note —— 若它定义在 try 之后，
-    会抛 UnboundLocalError 把原错误吞掉、异常直接逃逸给调用方，破坏
-    「失败返回 ToolResult(False)」的工具契约。
-    """
+    """早期异常通过 ToolResult 返回，原始错误可见。"""
     monkeypatch.setattr(
         _mod, "_resolve", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
     )
@@ -192,44 +186,70 @@ def test_early_error_returns_result_not_exception(tmp_path: Path, monkeypatch):
 
 
 def test_readonly_target_cleans_tmp(tmp_path: Path):
-    """复核阻断项：只读目标 → replace 失败 → 同目录不得残留 .tmp-multiedit。"""
-    import os as _os
-
+    """只读目标即使位于可写目录中也不可被替换。"""
     f = tmp_path / "ro.py"
-    f.write_text("x = 1\n", encoding="utf-8")
-    f.chmod(0o444)  # Windows：只读文件 os.replace 覆盖 → PermissionError
+    original = b"x = 1\n"
+    f.write_bytes(original)
+    f.chmod(0o444)
     try:
-        r = _call(tmp_path, "ro.py", [{"oldString": "x = 1", "newString": "x = 2"}])
-        assert not r.success, getattr(r, "error", None)
-        leftovers = [p.name for p in tmp_path.iterdir() if ".tmp-multiedit" in p.name]
-        assert not leftovers, f"失败路径残留 tmp 文件: {leftovers}"
-        assert "临时文件已清理" in (r.error or r.content or "")
+        r = _call(tmp_path, f.name, [{"oldString": "x = 1", "newString": "x = 2"}])
+        assert not r.success
+        assert f.read_bytes() == original
+        assert list(tmp_path.iterdir()) == [f]
     finally:
-        f.chmod(0o644)  # 恢复可写，便于 tmp_path 目录清理
+        f.chmod(0o644)
 
 
 def test_tmp_names_unique_across_calls(tmp_path: Path, monkeypatch):
-    """并发隔离：两次调用各自 tmp 名不同（pid + uuid4 随机段），不互相覆盖。"""
-    import os as _os
+    """注入提交失败，验证两次临时文件名独立且无残留，不依赖平台只读标志的实现。"""
+    import os
 
     f = tmp_path / "u.py"
-    f.write_text("x = 1\n", encoding="utf-8")
-    f.chmod(0o444)
+    original = b"x = 1\n"
+    f.write_bytes(original)
     seen = []
-    real_replace = _os.replace
 
     def spy_replace(src, dst):
-        seen.append(str(src))  # src = tmp 唯一名（dst = 目标文件）
-        real_replace(src, dst)  # 只读目标 → PermissionError
+        seen.append(str(src))
+        raise PermissionError("injected replace failure")
 
-    monkeypatch.setattr(_os, "replace", spy_replace)
-    try:
-        for _ in range(2):
-            r = _call(tmp_path, "u.py", [{"oldString": "x = 1", "newString": "x = 2"}])
-            assert not r.success
-    finally:
-        f.chmod(0o644)
-    assert len(seen) == 2, "两次调用都应走到 os.replace（tmp 均已写出）"
-    assert seen[0] != seen[1], f"tmp 名必须唯一，实测相同: {seen}"
-    leftovers = [p.name for p in tmp_path.iterdir() if ".tmp-multiedit" in p.name]
-    assert not leftovers, f"残留 tmp: {leftovers}"
+    monkeypatch.setattr(os, "replace", spy_replace)
+    for _ in range(2):
+        r = _call(tmp_path, f.name, [{"oldString": "x = 1", "newString": "x = 2"}])
+        assert not r.success and "injected replace failure" in r.error
+        assert f.read_bytes() == original
+        assert list(tmp_path.iterdir()) == [f]
+    assert len(seen) == len(set(seen)) == 2
+
+
+def test_missing_replacement_is_not_delete(tmp_path):
+    path = tmp_path / "data.txt"
+    path.write_bytes(b"keep me")
+    for item in ({}, {"newString": None}, {"newString": False}):
+        assert not _call(tmp_path, path.name, [{"oldString": "keep", **item}]).success
+        assert path.read_bytes() == b"keep me"
+    assert _call(tmp_path, path.name, [{"oldString": "keep ", "newString": ""}]).success
+    assert path.read_bytes() == b"me"
+
+
+def test_replacement_can_form_old_string_at_boundary(tmp_path):
+    path = tmp_path / "data.txt"
+    path.write_bytes(b"abb")
+    assert _call(tmp_path, path.name, [{"oldString": "ab", "newString": "a"}]).success
+    assert path.read_bytes() == b"ab"
+
+
+def test_batch_preserves_concurrent_external_change(tmp_path, monkeypatch):
+    path = tmp_path / "data.txt"
+    path.write_bytes(b"abc")
+    real_write = _mod._edit_engine._write
+
+    def change_then_write(path, expected, data):
+        path.write_bytes(b"external")
+        real_write(path, expected, data)
+
+    monkeypatch.setattr(_mod._edit_engine, "_write", change_then_write)
+    result = _call(tmp_path, path.name, [{"oldString": "abc", "newString": "xyz"}])
+    assert not result.success and "变化" in result.error
+    assert path.read_bytes() == b"external"
+    assert list(tmp_path.iterdir()) == [path]

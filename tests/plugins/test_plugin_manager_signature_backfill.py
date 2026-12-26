@@ -78,8 +78,10 @@ def test_initialize_hit_defers_signature(monkeypatch):
     pm.initialize()
     assert pm._initialized is True
     assert pm._last_scan_signature is None  # 不同步算
-    assert len(scheduled) == 1
-    delay, cb = scheduled[0]
+    # 工具预热也使用 2 秒定时器。这里只断言补算任务本身恰好调度一次。
+    backfills = [(ms, fn) for ms, fn in scheduled if fn == pm._backfill_scan_signature]
+    assert len(backfills) == 1
+    delay, cb = backfills[0]
     assert delay == 2000
     cb()  # 手动触发补算
     assert pm._last_scan_signature == ("sig-hit",)

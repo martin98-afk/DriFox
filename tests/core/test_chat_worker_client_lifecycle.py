@@ -108,3 +108,34 @@ def test_accumulated_tokens_survives_state_sync(qapp):
         assert w._accumulated_tokens == 12345
     finally:
         w._close_http_client()
+
+
+def test_native_pool_is_bound_to_worker_credentials_and_protocol(qapp):
+    import httpx
+
+    w = _make_worker(qapp, "KEY-A")
+    try:
+        sdk = w._get_http_client()
+        first = w._get_http_client(native=True)
+        assert sdk.is_closed() and isinstance(first, httpx.Client)
+        w._clear_pending_response_state()
+        assert w._get_http_client(native=True) is first and not first.is_closed
+        w.llm_config["API_KEY"] = "KEY-B"
+        second = w._get_http_client(native=True)
+        assert first.is_closed and not second.is_closed
+        w.llm_config["API_URL"] = "https://example.invalid"
+        third = w._get_http_client(native=True)
+        assert second.is_closed and not third.is_closed
+        other = w._get_http_client()
+        assert third.is_closed and other.api_key == "KEY-B"
+    finally:
+        w._close_http_client()
+    assert other.is_closed()
+
+
+def test_native_pool_released_at_worker_shutdown(qapp):
+    w = _make_worker(qapp, "KEY-A")
+    pool = w._get_http_client(native=True)
+    w._close_http_client()
+    w._close_http_client()
+    assert pool.is_closed and w._http_client is None

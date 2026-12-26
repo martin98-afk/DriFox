@@ -405,6 +405,53 @@ def test_estimated_height_ignores_embedded_image_bytes(qapp):
     assert estimate(40, "说明", ["a.png", "b.png"]) == estimate(40, "说明", ["a.png"]) > short
 
 
+def test_short_exchange_placeholder_fits_without_transient_scrollbar(qapp, monkeypatch):
+    from app.utils import design_tokens
+
+    monkeypatch.setattr(design_tokens, "get_ui_font_size", lambda: 16)
+    monkeypatch.setattr(design_tokens, "scale_font_size", lambda size: size)
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(670, 481)
+    win.chat_scroll_area.viewport = lambda: viewport
+    question = {"role": "user", "content": "第一问"}
+    answer = {"role": "assistant", "content": "第一答"}
+    estimate = win._estimate_batch_height
+    # 两轮各两张卡，三段 6 px 间距与 10 px 容器边距。短文本的真实卡高约为 84 / 90。
+    assert 84 <= estimate([question])
+    assert 90 <= estimate([answer])
+    assert 2 * (estimate([question]) + estimate([answer])) + 28 <= viewport.height()
+    assert estimate([dict(question, _image_attachments=["a.png"])]) > estimate([question])
+    for changed in ({"reasoning_content": "思考"}, {"content": "![图](a.png)"}, {"content": "示例\n第二行"}):
+        assert estimate([dict(answer, **changed)]) > estimate([answer])
+
+
+def test_short_reply_reserves_paragraph_spacing_without_a_full_blank_line(qapp, monkeypatch):
+    from app.utils import design_tokens
+
+    monkeypatch.setattr(design_tokens, "get_ui_font_size", lambda: 16)
+    monkeypatch.setattr(design_tokens, "scale_font_size", lambda size: size)
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(810, 600)
+    win.chat_scroll_area.viewport = lambda: viewport
+    reply = {"role": "assistant", "content": "第一段。\n\n第二段也是一行短回复。"}
+    estimate = win._estimate_batch_height
+    # 16 px 设置下，实测两段各一行的普通回复高 126 px。
+    assert abs(estimate([reply]) - 126) <= 4
+    for extra in (
+        {"tool_calls": [{}]},
+        {"reasoning_content": "更多内容"},
+        {"content": "标题\n\n# 正文"},
+        {"content": "标题\n\n" + "很长" * 24},
+        {"content": "标题\n\n\n正文"},
+        {"_image_attachments": ["a.png"]},
+    ):
+        assert estimate([dict(reply, **extra)]) > 160
+    viewport.resize(360, 600)
+    assert estimate([reply]) > 160
+
+
 def test_estimate_skips_folded_tool_result(qapp):
     """工具结果折叠进 #tool-section：不参与正文行数估算，也不拆分全文。
 

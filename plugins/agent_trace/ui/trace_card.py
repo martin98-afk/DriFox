@@ -55,7 +55,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import SearchLineEdit
+from app.plugins.sdk import SearchLineEdit
 
 from .detail_panel import DetailPanel
 from .request_inspector import RequestInspector
@@ -105,10 +105,15 @@ def _tool_api(kind: str = "read"):
 # 慢」）；每次重建还附带一次长会话全量投影（watchdog 542ms 阻塞来源之一）。
 # 共享 hub 让 collector 跨 widget 生命周期常驻：重建卡片只换绑信号，数据与
 # 计时连续。已关闭窗口的 collector 由 cleanup_closed 在切换时回收。
-def _shared_hub() -> TraceCollectorHub:
-    from . import _footer_hub
+# 模块顶层直接绑 import 模块级函数引用（运行时不再做 `from . import`），
+# 避免热重载后运行期相对导入撞见不同代插件包而抛 ImportError / 查到不同 hub。
+import importlib as _importlib
 
-    return _footer_hub(TraceCollectorHub)
+_get_shared_hub_factory = _importlib.import_module(__package__ + ".trace_collector").get_process_shared_hub
+
+
+def _shared_hub() -> TraceCollectorHub:
+    return _get_shared_hub_factory()
 
 
 class _StatusDot(QWidget):
@@ -169,6 +174,7 @@ class TraceCardWidget(QWidget):
         self._aux_dirty = False  # 有 O(N) 辅助刷新待补（见 _flush_aux_refresh）
         # (widget, 原最小宽)：卡片可见期间临时放开的宿主对话区下限（_relax_chat_min_width）
         self._chat_min_saved: Optional[Tuple[QWidget, int]] = None
+        self._card_bus_bindings = []
         self._build_ui()
         self._build_timer()
 
@@ -396,33 +402,54 @@ class TraceCardWidget(QWidget):
             self._pull_records(keep_selection=False)
 
     def _subscribe_events(self) -> None:
-        """订阅 EV_TAB_SWITCHED（幂等；weakref 防悬挂回调引用已销毁卡片）。"""
+        """订阅 UIEventBus 的 tab_switched / session_bound（幂等；weakref 防悬挂回调）。"""
         if getattr(self, "_events_subscribed", False):
             return
+        weak_self = weakref.ref(self)
+
+        def _on_tab_switched(payload: Dict[str, Any], _ref=weak_self) -> None:
+            card = _ref()
+            if card is not None:
+                card._on_tab_switched(payload)
+
+        subscribed_roles = []
         try:
-
-            weak_self = weakref.ref(self)
-
-            def _on_tab_switched(payload: Dict[str, Any], _ref=weak_self) -> None:
-                card = _ref()
-                if card is not None:
-                    card._on_tab_switched(payload)
-
             ev = _caps("ui.events")
             if ev is not None:
-                ev()["subscribe"]("tab_switched", _on_tab_switched)
-            self._events_subscribed = True
+                api = ev()
+                api["subscribe"]("tab_switched", _on_tab_switched)
+                api["subscribe"]("session_bound", _on_tab_switched)
+                subscribed_roles.append("capability")
         except Exception as e:
-            logger.warning(f"[agent_trace] 订阅 EV_TAB_SWITCHED 失败: {e}")
+            logger.debug(f"[agent_trace] 经 ui.events 订阅事件失败，尝试总线: {e}")
+
+        # 即便 capability 订阅成功，collector 内也只做定向窗口过滤；
+        # 对测试 FakeMainWidget 或极简宿主，兜底订阅 UIEventBus 并保存句柄以便 close/销毁清理。
+        if not subscribed_roles:
+            try:
+                from app.plugins.sdk import UIEventBus
+
+                bus = UIEventBus.get_instance()
+                bus.subscribe("tab_switched", _on_tab_switched)
+                bus.subscribe("session_bound", _on_tab_switched)
+                self._card_bus_bindings = [
+                    ("tab_switched", _on_tab_switched),
+                    ("session_bound", _on_tab_switched),
+                ]
+            except Exception as e:
+                logger.debug(f"[agent_trace] UIEventBus 订阅回退失败: {e}")
+        self._events_subscribed = True
+        self._card_bus_key = self._ctx.get("window_id") or ""
 
     def _on_tab_switched(self, payload: Dict[str, Any]) -> None:
         if not self.isVisible():
             return
-        # 🚀 同窗口切换零动作：collector 常驻且由 backend 信号驱动同步（切走
-        # 也在记 timing），数据不会过期；主题/字体未变，重刷样式与全量投影
-        # 纯冗余（长会话 _project_messages 全量遍历是切标签卡顿主源之一）。
         wid = str(payload.get("window_id") or "")
-        if wid and wid == self._active_wid:
+        sid = str(payload.get("session_id") or "")
+        # 单窗口多会话架构：_active_wid 不变但 session_id 变了，必须重新投影，不能被 wid 短路！
+        sid_provider = self._session_id_of(self._ctx.get("main_widget")) if self._ctx.get("main_widget") is not None else ""
+        effective_sid = sid or sid_provider
+        if wid and wid == self._active_wid and (not effective_sid or effective_sid == self._active_sid):
             return
         self._refresh_context()
 
@@ -552,7 +579,7 @@ class TraceCardWidget(QWidget):
             f"#traceWorkbench {{background: {canvas};}} QWidget {{font-family: '{pal.font_family}';}}"
             f"QFrame#traceSurface, QWidget#traceList, QWidget#traceDetails {{background: {surface}; "
             f"border: 1px solid {pal.q('line', 25)}; border-radius: 10px;}}"
-            f"QLabel#traceHeading {{color: {pal.q('text')}; font-size: {fs + 7}px; font-weight: 650;}}"
+            f"QLabel#traceHeading {{color: {pal.q('text')}; font-size: {fs + 5}px; font-weight: 650;}}"
             f"QLabel#traceSectionTitle {{color: {pal.q('text')}; font-size: {fs + 1}px; font-weight: 600;}}"
             f"QFrame#traceViewSwitch {{background: {surface}; border: 1px solid {pal.q('line', 28)}; border-radius: 9px;}}"
             f"QFrame#traceViewSwitch QPushButton, QFrame#traceSurface QPushButton {{color: {pal.q('text_muted')}; "
@@ -563,7 +590,7 @@ class TraceCardWidget(QWidget):
         )
         self._search_box.setStyleSheet(
             f"SearchLineEdit {{ background: {surface}; border: 1px solid {pal.q('line', 30)};"
-            f"  border-radius: 5px; color: {pal.q('text')};"
+            f"  border-radius: 8px; color: {pal.q('text')};"
             f"  font-family: '{pal.font_family}'; font-size: {max(10, fs - 1)}px; }}"
         )
         bottom = self.findChild(QFrame, "agentTraceBottomBar")
@@ -600,7 +627,7 @@ class TraceCardWidget(QWidget):
             # timing），常规链路数据不过期，无需全量重投影（长会话投影是切
             # 标签卡顿主源之一）。仅当 session_id 变化（加载历史会话等静默
             # 切换）才补一次投影 —— 比对是 O(1)，不是性能热点。
-            if sid and sid == self._active_sid:
+            if sid and sid == self._active_sid and getattr(self, "_ui_synced_sid", None) == sid:
                 return
             # ⚠️ ``_active_sid`` 只在投影**成功**后才更新。旧实现先赋值再
             # refresh，投影抛异常时 sid 已被污染 → ``_on_tick`` 的判据
@@ -614,6 +641,7 @@ class TraceCardWidget(QWidget):
                 logger.warning(f"[agent_trace] 会话切换后重投影失败（等心跳重试）: {e}")
                 return
             self._active_sid = sid
+            self._ui_synced_sid = sid
             # ⚠️ 必须**主动全量推送**，不能只依赖 collector 的信号：footer 的
             # ``_aggregate_records``（每张消息卡片构建 / 落定补刷时都跑）会在
             # 卡片之前先 refresh 同一个 collector，把它带到目标会话；等这里
@@ -640,6 +668,7 @@ class TraceCardWidget(QWidget):
                 self._pull_records(keep_selection=False)
                 return
             self._active_sid = sid
+            self._ui_synced_sid = sid
             self._bind_collector_signals(self._collector)
             self._bind_backend_stats_signals(main_widget)
             self._pull_records(keep_selection=False)
@@ -754,6 +783,7 @@ class TraceCardWidget(QWidget):
         return self._collector.records
 
     def _pull_records(self, keep_selection: bool = True) -> None:
+        self._sync_active_sid_from_collector()
         """全量推送（首次显示 / reset / 切换标签页）。
 
         ``keep_selection=True``（默认）时按**记录身份**保住当前详情：
@@ -765,6 +795,12 @@ class TraceCardWidget(QWidget):
         # items，旧索引那时的含义已经变了。
         self._refresh_input()
         ident = self._turn_list.selected_identity() if keep_selection else None
+        # keep_selection 的 reset（例如 hook 导致重投影，不是切会话）如果用户在往上翻读历史，
+        # 保留滚动位置不强行拽底；切会话 keep_selection=False 才滚到最新。
+        sb = getattr(self._turn_list, "_list", None)
+        saved_bar = sb.verticalScrollBar().value() if sb is not None else 0
+        saved_max = sb.verticalScrollBar().maximum() if sb is not None else 0
+        was_stick = getattr(self._turn_list, "_stick_to_bottom", True)
         # 旧索引在新投影里可能指向另一条记录 → 先摘掉选中，重建后按身份恢复
         # （否则 _restore_selection 会把「A 的索引」当成「A」重选到 B 上）。
         self._turn_list.clear_selection()
@@ -792,6 +828,15 @@ class TraceCardWidget(QWidget):
             self._detail.clear()
             self._hide_detail()  # 全量重置后回到无选中态 → 详情收起
         self._refresh_stats(vis)
+        if (
+            keep_selection
+            and sb is not None
+            and was_stick is False
+            and saved_max > 10
+        ):
+            bar = sb.verticalScrollBar()
+            bar.setValue(min(bar.maximum(), saved_bar))
+            self._turn_list._stick_to_bottom = bar.value() >= bar.maximum() - 4
 
     def _on_records_reset(self) -> None:
         self._pull_records()
@@ -800,6 +845,8 @@ class TraceCardWidget(QWidget):
         # ⚠️ start/count 是 stable（纯落盘）空间 → 切片也必须用 stable：
         # vis[start:start+count] 会把 tail 头几条错当增量行插进主列表。
         self._turn_list.append_records(self._collector.record_slice(start, count))
+        self._turn_list.maybe_follow_latest()
+        self._sync_active_sid_from_collector()
         self._schedule_aux_refresh()
 
     def _on_records_updated(self, start: int, count: int) -> None:
@@ -813,7 +860,19 @@ class TraceCardWidget(QWidget):
     def _on_tail_changed(self) -> None:
         tail = self._collector.tail if self._collector else []
         self._turn_list.set_tail(tail)
+        self._turn_list.maybe_follow_latest()
+        self._sync_active_sid_from_collector()
         self._schedule_aux_refresh()
+
+    def _sync_active_sid_from_collector(self) -> None:
+        """collector 因后台写入/版本轮询切换到新会话并发来增量/重置信号时，UI 同步跟踪新 sid。"""
+        c = self._collector
+        if c is None:
+            return
+        csid = str(getattr(c, "_active_session_id", "") or "")
+        if csid:
+            self._active_sid = csid
+            self._ui_synced_sid = csid
 
     def _on_preview_changed(self) -> None:
         if self.isVisible():

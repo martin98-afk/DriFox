@@ -5,9 +5,9 @@ window_state 通用窗口级状态容器测试（插件化 M5+：services["windo
 覆盖：
 1. window_state_set/get/delete 基本存取 + 默认值 + 覆盖 + 删除返回值
 2. 两个 ToolExecutor 实例互不干扰（窗口隔离核心断言）
-3. services["window_state"] 注入 → todowrite/todoread 走窗口状态（ToolResult.todos 回传）
-4. get_todos/set_todos/clear_todo_list 与 window_state("todo") 联动
-5. 无 services 时降级 app.tools.task_state 模块级
+3. services["window_state"] 注入 → todowrite/todoread 按会话键走窗口状态（ToolResult.todos 回传）
+4. 同窗口不同会话的待办互不覆盖/互不清空（键 todo:<session_id>）
+5. 无 services 时降级 task_tools 模块级
 
 运行: python -m pytest tests/test_window_state_isolation.py -v
 """
@@ -159,8 +159,8 @@ class TestTodoViaWindowState:
         r = task._todowrite_impl(tool_ctx=ctx, todos=[{"content": "t1", "status": "pending"}])
         assert r.success
         assert r.todos and r.todos[0]["content"] == "t1"
-        # 状态写入 window_state 容器（而非模块级）
-        assert ex.window_state_get("todo")[0]["content"] == "t1"
+        # 状态写入 window_state 容器（按会话分键，而非模块级）
+        assert ex.window_state_get("todo:s")[0]["content"] == "t1"
 
         r = task._todoread_impl(tool_ctx=ctx)
         assert r.success
@@ -179,45 +179,38 @@ class TestTodoViaWindowState:
         r_b = task._todoread_impl(tool_ctx=ctx_b)
         assert r_b.success
         assert r_b.todos == [], f"窗口 B 不应读到窗口 A 的 todo，实际: {r_b.todos}"
-        assert ex_a.window_state_get("todo")[0]["content"] == "A 的任务"
-        assert ex_b.window_state_get("todo") is None
+        assert ex_a.window_state_get("todo:a")[0]["content"] == "A 的任务"
+        assert ex_b.window_state_get("todo:b") is None
 
-    def test_get_todos_set_todos_clear_linkage(self):
-        """get_todos/set_todos/clear_todo_list 与 window_state("todo") 联动"""
+    def test_todo_isolated_between_sessions_same_window(self):
+        """核心：同窗口两个会话的 todo 互不覆盖、互不清空（键按 session_id 隔离）"""
+        task = _load_task_tools()
         ex = _new_executor()
-        # set_todos 归一化后写入 window_state
-        normalized = ex.set_todos([{"Content": "x", "STATUS": "DONE", "priority": "HIGH"}])
-        assert normalized[0]["status"] == "done"
-        assert normalized[0]["priority"] == "high"
-        assert ex.window_state_get("todo") == normalized
+        ctx_a = {"workdir": None, "session_id": "sess-a", "services": _ws_services(ex)}
+        ctx_b = {"workdir": None, "session_id": "sess-b", "services": _ws_services(ex)}
 
-        # get_todos 从 window_state 读（返回副本）
-        assert ex.get_todos() == normalized
-        # 副本语义：修改返回值不影响容器
-        ex.get_todos().clear()
-        assert len(ex.window_state_get("todo")) == 1
+        task._todowrite_impl(tool_ctx=ctx_a, todos=[{"content": "A 的任务", "status": "in_progress"}])
+        task._todowrite_impl(tool_ctx=ctx_b, todos=[{"content": "B 的任务", "status": "pending"}])
 
-        # clear_todo_list 删除 window_state("todo")
-        ex.clear_todo_list()
-        assert ex.window_state_get("todo") is None
-        assert ex.get_todos() == []
-
-    def test_get_todos_default_empty(self):
-        ex = _new_executor()
-        assert ex.get_todos() == []
-
+        r_a = task._todoread_impl(tool_ctx=ctx_a)
+        r_b = task._todoread_impl(tool_ctx=ctx_b)
+        assert [t["content"] for t in r_a.todos] == ["A 的任务"]
+        assert [t["content"] for t in r_b.todos] == ["B 的任务"]
+        # A 清空自己的待办不影响 B
+        task._todowrite_impl(tool_ctx=ctx_a, todos=[])
+        assert task._todoread_impl(tool_ctx=ctx_a).todos == []
+        assert [t["content"] for t in task._todoread_impl(tool_ctx=ctx_b).todos] == ["B 的任务"]
 
 class TestFallbackModuleState:
-    """无 services（直接调 impl 的测试/无窗口场景）降级 app.tools.task_state 模块级"""
+    """无 services（直接调 impl 的测试/无窗口场景）降级 task_tools 模块级"""
 
     @pytest.fixture(autouse=True)
     def _clean_module_state(self):
-        """清理模块级待办残留（进程级全局，避免污染其他测试）"""
-        from app.tools import task_state
-
-        task_state.set_todos([])
+        """清理插件模块级待办残留（进程级全局，避免污染其他测试）"""
+        task = _load_task_tools()
+        task._module_set_todos([])
         yield
-        task_state.set_todos([])
+        task._module_set_todos([])
 
     def test_no_services_falls_back_to_module(self):
         task = _load_task_tools()

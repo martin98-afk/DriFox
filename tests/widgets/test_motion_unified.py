@@ -265,3 +265,95 @@ def test_no_hardcoded_duration_regression(key):
     src = _read(key)
     bad = [m for m in re.findall(r"setDuration\(\s*(\d+)\s*\)", src) if m != "0"]
     assert not bad, f"{_SRC[key]} 仍有硬编码时长: {bad}"
+
+
+def test_loop_timer_suspends_and_resumes_only_when_requested(qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    from app.utils.motion import LoopTimer
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    timer = LoopTimer(host, 50, lambda: None)
+    timer.start()
+    assert not timer.running
+    host.show()
+    assert timer.running
+    host.hide()
+    assert not timer.running
+    timer.stop()
+    host.show()
+    assert not timer.running
+
+
+def test_composer_hover_reverses_without_reset_frame(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent
+
+    from app.utils.design_tokens import Animations
+    from app.widgets.composer_buttons import ComposerButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    button = ComposerButton(None)
+    qtbot.addWidget(button)
+    hover = button._hover
+    hover.eventFilter(button, QEvent(QEvent.Type.Enter))
+    hover.setCurrentTime(hover.duration() // 2)
+    mid = hover.progress
+    assert 0 < mid < 1
+    frames = []
+    hover.valueChanged.connect(frames.append)
+    hover.eventFilter(button, QEvent(QEvent.Type.Leave))
+    assert hover.progress == mid and all(frame == mid for frame in frames)
+    hover.eventFilter(button, QEvent(QEvent.Type.Hide))
+    assert hover.progress == 0 and not hover.state()
+
+
+def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QGraphicsOpacityEffect, QWidget
+
+    from app.utils.design_tokens import Animations, fade_in_widget
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    widget = QWidget()
+    qtbot.addWidget(widget)
+    fade_in_widget(widget, 30)
+    qtbot.waitUntil(lambda: widget.graphicsEffect() is None)
+    fade_in_widget(widget, 60)
+    effect = QGraphicsOpacityEffect(widget)
+    widget.setGraphicsEffect(effect)
+    qtbot.wait(100)
+    assert widget.graphicsEffect() is effect
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_session_title_and_arrow_share_one_hover(qtbot, monkeypatch, enabled):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtWidgets import QApplication
+    from app.widgets.ui_helpers import TitleEditWidget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: enabled)
+    title = TitleEditWidget("短标题")
+    qtbot.addWidget(title)
+    title.resize(600, 32)
+    title.show()
+    QApplication.sendEvent(title._label, QEvent(QEvent.Enter))
+    anim = title._hover_anim
+    if enabled:
+        anim.setCurrentTime(anim.duration() // 2)
+        assert 0 < title._hover_progress < 1
+    else:
+        assert title._hover_progress == 1
+        assert anim.state() == anim.Stopped
+    mid = title._hover_progress
+    QApplication.sendEvent(title._label, QEvent(QEvent.Leave))
+    QApplication.sendEvent(title._menu_btn, QEvent(QEvent.Enter))
+    assert title._hover_progress == mid
+    assert title._hover_rect().width() < title.width() // 2
+    title.setReadOnly(False)
+    assert anim.state() == anim.Stopped
+    assert title._hover_progress == 0
+    title.setReadOnly(True)
+    QApplication.sendEvent(title._label, QEvent(QEvent.Enter))
+    title.hide()
+    assert anim.state() == anim.Stopped
+    assert title._hover_progress == 0

@@ -171,7 +171,7 @@ def _reload_providers(ctx: ReloadContext) -> Any:
 
     - 删除路径(ctx.plugin is None)：unload_plugin 只注销该插件服务商，
       跨根覆盖由 watcher 内部恢复（重扫低等级根补注册）。
-    - 更新路径(ctx.plugin 非 None)：reload_plugin 注销旧 + 恢复覆盖 + 重注册。
+    - 更新路径(ctx.plugin 非 None)：试载完成后发布，失败保留旧定义。
     """
     from app.plugins.loaders.provider_loader import ensure_provider_watcher
 
@@ -181,7 +181,7 @@ def _reload_providers(ctx: ReloadContext) -> Any:
     if ctx.plugin is None:
         watcher.unload_plugin(ctx.plugin_name)
     else:
-        watcher.reload_plugin(ctx.plugin_name)
+        return watcher.reload_plugin(ctx.plugin_name) is not False
     return True
 
 
@@ -332,21 +332,24 @@ def _purge_gateway_plugin_modules(plugin_name: str) -> None:
     sys.modules。卸载/热更新若不清理，旧模块（及其 import 的第三方 SDK 等依赖）
     会残留在进程中，导致依赖无法去除、热更新代码不生效。
     """
-    import gc
     import sys
 
+    # 新版模块由 RuntimeComponentLoader 按对象身份清理。这里只处理旧入口遗留的引用，
+    # 避免插件名含下划线时误删邻居，也不要为了单个插件在事件线程做全堆回收。
     prefix = f"drifox_rt_gateways_{plugin_name}"
-    removed = [
-        m for m in list(sys.modules.keys()) if m == prefix or m.startswith(prefix + "_") or m.startswith(prefix + ".")
-    ]
-    for m in removed:
-        sys.modules.pop(m, None)
-    if removed:
-        import importlib
+    for name, module in sys.modules.copy().items():
+        if name != prefix and not name.startswith((prefix + "_", prefix + ".")):
+            continue
+        if getattr(module, "__drifox_runtime_owner__", None) is not None:
+            continue
+        filename = getattr(module, "__file__", None)
+        if filename:
+            from pathlib import Path
 
-        importlib.invalidate_caches()
-        gc.collect()
-        logger.debug(f"[builtin_reloaders] 已清理 gateway 模块 {len(removed)} 个: {plugin_name}")
+            if Path(filename).parent.parent.name != plugin_name:
+                continue
+        if sys.modules.get(name) is module:
+            sys.modules.pop(name, None)
 
 
 def _reload_gateways(ctx: ReloadContext) -> Any:
@@ -449,6 +452,8 @@ def register_builtin_reloaders(registry: ComponentReloaderRegistry) -> None:
         "engines": _reload_engines,
         "context_tiers": _reload_context_policies,
         "budget_resolvers": _reload_context_policies,
+        # 发现结果已由 PluginManager 刷新。绘制入口只在下次启动的独立进程加载。
+        "startup_animation": lambda ctx: True,
     }
     for comp, fn in mapping.items():
         registry.register(comp, fn)

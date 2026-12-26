@@ -7,7 +7,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from PyQt5.QtCore import QJsonDocument, QObject
+from PyQt5.QtCore import QJsonDocument, QObject, pyqtSignal
 from PyQt5.QtWidgets import QTextEdit, QWidget
 from PyQt5.QtWebChannel import QWebChannel, QWebChannelAbstractTransport
 import pytest
@@ -15,6 +15,7 @@ import requests
 
 from app.utils.diff_html import DiffHtmlGenerator
 from app.utils.diff_review_html import review_document
+from app.utils.input_context import read_context
 from app.widgets.diff_review_bridge import ReviewBridge
 from plugins.terminal.ui.document import terminal_document_url
 from plugins.terminal.ui.page import TaskBridge
@@ -145,10 +146,15 @@ def test_servo_terminal_transcript(qapp, servo):
 
 
 def test_servo_review_draft(qapp, servo, tmp_path):
+    class ContextInput(QTextEdit):
+        files_dropped = pyqtSignal(list)
+
     load, evaluate = servo
     host = QWidget()
     owner = QWidget(host)
-    owner.input_area = QTextEdit(owner)
+    owner.input_area = ContextInput(owner)
+    added = []
+    owner.input_area.files_dropped.connect(added.extend)
     owner._current_session_id = "current"
     host.get_current_window = lambda: owner
     channel = QWebChannel(host)
@@ -165,5 +171,8 @@ def test_servo_review_draft(qapp, servo, tmp_path):
         "note.dispatchEvent(new Event('input')); document.querySelector('.review-note [type=submit]').click()"
     )
     pump_until(qapp, evaluate, transport, lambda: evaluate("return !!document.querySelector('.note-body')"))
-    assert "servo-review-ok" in owner.input_area.toPlainText()
-    assert "a.py" in owner.input_area.toPlainText()
+    assert owner.input_area.toPlainText() == ""
+    assert len(added) == 1
+    content = read_context(added[0]) or ""
+    assert "servo-review-ok" in content
+    assert "a.py" in content

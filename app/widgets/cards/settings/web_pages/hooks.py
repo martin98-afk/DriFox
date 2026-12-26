@@ -9,7 +9,7 @@ STYLE = """/* Hooks 列表：事件分组 + 行内来源/类型标签、等宽�
 .hook-tag {
     flex: 0 0 auto;
     padding: 1px 6px;
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     font-size: .72em;
     font-weight: 600;
     line-height: 1.5;
@@ -46,20 +46,21 @@ STYLE = """/* Hooks 列表：事件分组 + 行内来源/类型标签、等宽�
 """
 
 SCRIPT = """
+// Hooks 列表更新器注册表：Python 侧推新数据后按 key 重渲染列表
+const HOOK_RENDERERS = {};
 function makeHooks(row) {
     const box = el('div', 'plugins');
     box.dataset.key = row.key;
 
     const toolbar = el('div', 'plugins-toolbar');
     const search = el('div', 'plugins-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;
@@ -81,7 +82,9 @@ function makeHooks(row) {
     empty.hidden = true;
     box.appendChild(empty);
 
-    const groups = row.groups || [];
+    let groups = row.groups || [];
+    let emptyText = row.empty || '暂无 Hooks';
+    let totalText = row.total_text || '';
     let keyword = '';
     let timer = null;
 
@@ -178,7 +181,7 @@ function makeHooks(row) {
         if (!visible.length) {
             empty.textContent = keyword.trim()
                 ? '未找到匹配「' + keyword.trim() + '」的 Hook'
-                : row.empty || '暂无 Hooks';
+                : emptyText;
         }
         let total = 0;
         let off = 0;
@@ -190,7 +193,7 @@ function makeHooks(row) {
         }
         summary.textContent = keyword.trim()
             ? '匹配 ' + count + ' 个'
-            : row.total_text || ('共 ' + total + ' 个 · 停用 ' + off + ' 个');
+            : totalText || ('共 ' + total + ' 个 · 停用 ' + off + ' 个');
         fitAll(list);
         reportHeight();
     };
@@ -219,10 +222,27 @@ function makeHooks(row) {
         input.focus();
     });
 
+    HOOK_RENDERERS[row.key] = function (next) {
+        groups = next.groups || [];
+        if (next.empty) emptyText = next.empty;
+        if (next.total_text != null) totalText = next.total_text;
+        for (const group of groups) {
+            for (const item of group.items || []) {
+                if (item.checked !== undefined) state.values[item.key] = !!item.checked;
+            }
+        }
+        render();
+    };
+
     render();
     return box;
 }
 
+// Hooks 列表整体替换：增删改/热重载后只重渲染列表，不重建文档
+window.__setHookList = function (key, row) {
+    const update = HOOK_RENDERERS[key];
+    if (update) update(row || {});
+};
 
 registerPage('hooks', function (row) {
     const wrap = el('div', 'row stacked plain');

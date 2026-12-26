@@ -1,48 +1,50 @@
 ---
 name: plugin-creator
-description: "DriFox 插件开发技能。何时使用：用户要新建可安装插件（脚手架→开发→调试→发布到 drifox-plugins 市场），或在既有插件内增改非 UI 组件：tools 工具、commands 命令、hooks、agents、skills、MCP、LSP、themes 主题、模型适配器、存储、序列化、provider、team_templates 等。触发语：「写个插件」「给插件加个工具/命令/hook」「接入 MCP」「做个主题」「打包发布插件」。新建完整 UI 插件时由本技能主导骨架+manifest，UI 载体部分桥接 ui-plugin-creator。不适用：只做插件内 UI 载体（浮动卡/渲染器/欢迎 tab）→ ui-plugin-creator；改 app/ 主程序 → drifox-dev；学习组件概念不产出安装物 → plugin-dev。"
+description: "新建、修改、调试或发布可安装的 DriFox 插件。覆盖工具与按需发现、会话事件和交接、命令、技能、钩子、模型、网关、MCP、主题、启动动画等。完整 UI 插件由本技能负责骨架、清单、能力和验证，界面部分交给 ui-plugin-creator。安装版内直接使用 plugin_workspace，无需源码或开发环境。"
 license: GPL-3.0-or-later
-compatibility: Requires DriFox plugin system (目录即插件, register(registry) 契约); Python 3.10+
-allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
+metadata:
+  short-description: "开发、调试、发布 DriFox 插件，界面搭配 ui-plugin-creator。"
+  compatibility: "DriFox 内置插件制作工具和随包公开接口"
+allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, question
 ---
 
-# plugin-creator — DriFox 插件开发技能
+# 制作 DriFox 插件
 
-> 从需求到发布，构建可安装的 DriFox 插件。本文件是路由面：按需加载 `references/`，不在本文件找实现细节。
+## 0. 安装版工作范围
 
-## 0. 何时用我 / 何时交回对方
+- 带「插件扩展」制作引用的灵感位任务直接使用 ui-plugin-studio。遵循引用中的文件流程，只读该任务，只写 work，不另建草稿。
+- 其他插件统一使用内置工具 plugin_workspace 和随包接口。用户无需宿主源码、Git、系统 Python 或市场仓库。即使当前目录碰巧是开发仓库也不读取、搜索或修改它，不查其他插件实现，不运行终端、不要求下载开发工具。
+- 只读用户指定的作品副本、制作工具返回的草稿目录及随包公开说明，只写该作品草稿。文档中的宿主内部路径、开发者命令和案例来源仅为背景，不访问也不执行。
+- **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接或动态导入、声明依赖、内嵌副本、兼容层和回退。迁移旧插件时一并移除这些路径，保留原交互。原生 UI 用 PyQt5 和 `app.plugins.sdk`，网页用 SDK `WebView`（Servo）。
+- 新插件用 `api_version: 2` 并声明最少能力。宿主状态走能力池，不直连 backend、窗口内部信号、私有模块或全局单例。先看 references/manifest.md 和 references/sdk-api.md，原生控件等临时接口查 references/sdk-provisional.md。
+- 业务状态归属会话，跨线程操作先保留目标。定时任务、交接、后台会话与历史定位读 references/session-lifecycle.md。
+## 1. 制作步骤
 
-| 需求 | 归属 |
-|------|------|
-| 可安装插件（11 类组件 / manifest / 发布） | **本技能** |
-| 插件内 UI 载体（浮动卡/渲染器/欢迎 tab） | ui-plugin-creator |
-| 完整 UI 插件（如插件市场） | **本技能主导**骨架+manifest+发布，UI 载体桥接 ui-plugin-creator |
-| 改 app/ 主程序（含 plugins/system-* 内置） | drifox-dev |
-| 主程序 bug/崩溃/性能 | drifox-dev + diagnose |
-| 学习单组件概念，不产出安装物 | plugin-dev 分项技能 |
-| 写 skill 本身 | skill-creator |
-
-> plugin-dev 让位条款：用户在学习单个组件概念 → plugin-dev；一旦要产出可安装插件 → 本技能。
-> plugin-dev 各分项阅读指引：`~/.drifox/plugins/plugin-dev/skills/<name>/SKILL.md`（相对路径，需自行在用户插件根下查找；Claude Code 生态教程，字段语义与 DriFox 有差异，以本技能 references 为准）。
-
-## 1. 触发与第一动作
+1. 用一句话确认用途，已有明确要求就直接做。只在答案会影响成品时用 question 问一个问题，技术选型和目录由你处理。
+2. 先调用 plugin_workspace。未出现在工具列表时，用 tool_search 按工具名查询，通过 tool_execute 调用。缺少工具时说明需要启用内置技能库的制作工具。不要让用户找仓库。
+3. 用 `{"action":"guide"}` 查看组件名和入口。按需查一种组件，例如 `{"action":"guide","components":["tools"]}`。返回的是本版本随包说明。只使用文档明确的公开 API。
+4. 新建时调用 `{"action":"create","name":"text-helper","title":"文字小助手","components":["tools","commands"]}`。只在它返回的绝对目录完成各个功能。含 ui 的组合可选 position 和 ui，原生填 native，网页填 web，虚拟长列表可填 web-list。其他组件的入口由你按说明实现。
+5. 续作用 `{"action":"list"}` 找草稿，按同一短名继续。不得重建覆盖。修改已安装 UI 作品优先从插件扩展的「修改已有插件」进入，其他插件只修改指定的工作副本。
+6. 用 `{"action":"check","name":"text-helper"}` 检查，按返回的文件名与原因修复再查。修改后须重新检查。检查不会导入草稿。
 
 **触发词表**（详解决策见 references/components.md 对应组件章节）：
 
 | 你说 | 任务类型 | 去向 |
 |------|---------|------|
-| "做个新插件""创建插件" | 新建 | 第一动作=新建 → references/workflow.md Scaffold |
+| "做个新插件""创建插件" | 新建 | plugin_workspace 或灵感位，详见 references/workflow.md |
 | "加个 /xx 命令" | Commands | references/components/commands.md |
 | "做个 @xx 智能体" | Agents | references/components/agents.md |
 | "做个技能""写 SKILL.md" | Skills | references/components/skills.md |
 | "加个钩子""事件驱动" | Hooks | references/components/hooks.md |
 | "配置 MCP 服务器" | MCP | references/components/mcp.md |
 | "配置 LSP 语言服务器" | LSP | references/components/lsp.md |
+| "启动动画""启动开场" | 独立进程绘制 | references/components/startup-animation.md |
 | "做个主题""改配色""换区域放视频背景""主题带音乐" | Themes | references/components/themes.md |
 | "做 UI 卡片""浮动卡""顶部 tab 注册自定义列表" | UI | → 调用 ui-plugin-creator 技能 |
+| WebView 混合插件首开、滚动或高频刷新卡顿 | 混合 UI 性能 | `plugin_workspace` 用 `{"action":"guide","components":["ui"],"ui":"web-list"}` 查随包示例与验收方法 |
 | "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | 混合 UI | references/hybrid-web-ui.md |
 | "替换整个对话区/模块级改宿主布局" | UI 模块级替换 | references/components/ui-modules.md |
-| "加个工具""做个 AI 工具" | Tools | references/components/tools.md |
+| "加个工具""工具发现/延迟加载""工具结果视图""PTC 并行" | Tools | references/components/tools.md |
 | "加个服务商""接新模型厂商" | Providers | references/components/providers.md |
 | "做团队模板""预设 @角色组合" | Team Templates | references/components/team-templates.md |
 | "hook 策略""控制 hook 触发" | Hook Policies | references/components/hook-policies.md |
@@ -58,12 +60,8 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | "改 plugin.json""设置页配置" | Manifest | references/manifest.md |
 | "能 import 什么""装机环境能依赖什么""SDK 有哪些""别人怎么写插件的" | 插件可用面 / 生态实测 | references/plugin-surface.md、references/ecosystem-report.md |
 | "做设置卡""设置页配置卡""测试连接按钮" | 设置卡 | references/settings-card.md |
-| "验证""跑测试""没源码怎么测""像源码那样迭代""UI 怎么验""外部目录开发""灰度加载" | 验证 / 灰度 | references/testing.md、no-source-dev.md、vibecoding.md、ui-testing.md、assets/dev_plugin.py |
-| "发布到市场""提 PR" | 发布 | references/publishing.md |
-| "不工作""报错""不加载" | 除错 | references/troubleshooting.md |
-| "改现有插件" | 修改 | 跳过 Scaffold，直改组件 + 更新 version |
-
-**第一动作三问分流**：新建？修改现有？发布？→ 新建走 workflow.md Scaffold；修改定位目标插件后直改；发布走 publishing.md。
+| "验证""不工作""不加载" | 验证 | plugin_workspace 的 check 和实际运行反馈 |
+| "发布到市场" | 明确要求发布时 | references/publishing.md |
 
 ## 2. 渐进加载表
 
@@ -72,17 +70,17 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 路由决策 | 本 SKILL.md（只读这一个） | 任务进入时 |
 | 脚手架与流程 | references/workflow.md | 新建插件、迭代循环、版本策略（SemVer） |
 | 组件实现 | references/components.md | 开发任一组件（模板+约束+真实案例） |
-| 混合 UI | references/hybrid-web-ui.md | Qt 壳 + QWebEngineView + QWebChannel 桥 + 前端 JS |
+| 混合 UI | references/hybrid-web-ui.md | QWidget 壳 + SDK WebView（Servo）+ QWebChannel 桥 + 前端 JS |
 | manifest 与配置 | references/manifest.md | 新建/修改 plugin.json、config_schema/E1 契约 |
 | 设置卡 UI | references/settings-card.md | 自绘设置卡（布局口径/联动/回显/折叠/连通性测试） |
-| 测试验证 | references/testing.md | 脱离宿主测试（`assets/offline_testkit`）、热更新、validate_plugins.py |
+| 测试验证 | references/testing.md | 仅限主动要求外部测试的开发者 |
 | 发布 | references/publishing.md | Fork→PR 上架官方市场 |
 | 排障 | references/troubleshooting.md | 报错、不加载、CI 失败 |
 | 参考成品 | examples/ 与 ui-plugin-creator/examples/（浮动卡/欢迎 tab） | 工具插件、config_schema 最小骨架；UI 骨架在对方包 |
 
 ## 3. 插件解剖速览
 
-插件位于 `~/.drifox/plugins/<name>/`，manifest 固定在 `<name>/.drifox-plugin/plugin.json`：
+通用草稿在工具返回的 `plugin-drafts/<name>/`，清单固定在 `<name>/.drifox-plugin/plugin.json`：
 
 ```
 your-plugin/
@@ -92,6 +90,7 @@ your-plugin/
 ├── skills/<name>/SKILL.md       ← AI 技能
 ├── hooks/hooks.json + *.py      ← 事件钩子
 ├── themes/<name>/*.yaml         ← 配色
+├── startup_animation/__init__.py ← 独立进程绘制（paint）
 ├── ui/__init__.py + *.py        ← UI 组件（register_ui）
 ├── web/ + <core_pkg>/           ← 混合 UI：前端资源 / 业务包（禁 import PyQt，须进 module_prefixes）
 ├── tools/*.py + icons/          ← 工具（register(registry)）
@@ -110,14 +109,9 @@ your-plugin/
 └── README.md / __init__.py      ← 说明 / 包标记（可选）
 ```
 
-> 第三方 pip 依赖一律写在 manifest `dependencies.pip`，仓库不放 `deps/` 目录：市场 CI 打包时按声明自动构建进按平台分发的 tarball（详见 references/manifest.md、publishing.md）。本地开发装依赖到 `deps/<platform>/` 仅用于自测。
+第三方运行依赖在清单 dependencies.pip 中声明。优先使用宿主已有的公开能力。安装和对外发布要另行确认。
 
-> 若插件要分发的是**可执行运行时**（解释器、命令行工具、动态库闭包）而非 pip 包，走另一条通道：manifest 声明 `deps.prepare.<platform>.script`，CI 在对应平台 runner 上执行该脚本产出 `deps/<platform>/`，运行期由插件的 `tools/*.py` 把它注入进程 PATH。
-> 两条通道互不干扰（`--deps-source pip` 只影响 pip 通道）。约定与三个 Windows 坑
-> （cp1252 stdout、PowerShell 无续行、API Set 虚拟 DLL）见 drifox-plugins 仓库
-> `docs/runtime-plugins.md`，参考实现 `plugins/git-runtime/`、`plugins/python-runtime/`。
-
-22 类组件速查（字段细节、代码模板 → references/components.md）：
+组件速查（字段细节、代码模板 → references/components.md）：
 
 | 组件 | manifest flag | 触发方式 |
 |------|--------------|---------|
@@ -127,7 +121,8 @@ your-plugin/
 | Hooks | `hooks: true` | DriFox 事件触发 |
 | MCP | `mcp: true` | DriFox 启动注入 |
 | LSP | `lsp: true` | DriFox 启动注入 |
-| Themes | `themes: true` | 用户 `/theme xx` |
+| Themes | `themes: true` | 设置 → 外观 → 主题风格中点选切换 |
+| Startup Animation | `startup_animation: true` | 用户启用并在外观页选中，下一次启动生效 |
 | UI | `ui: true` | 启动加载 + `/<card_id>` 命令 |
 | Tools | `tools: true` | AI 工具调用 |
 | Providers | `providers: true` | 用户选择模型/服务商 |
@@ -144,56 +139,14 @@ your-plugin/
 | Context Tiers | `context_tiers: true` | 上下文 cascade 按 order 逐层降级，达标即停 |
 | Budget Resolvers | `budget_resolvers: true` | 算 cascade 的输入预算（按模型上下文容量） |
 
-## 4. 硬停止（触达即停，不得绕行）
+## 4. 硬停止与兼容判断
 
-1. 要改 `app/` 主程序 → 停，转交 drifox-dev
-2. 一次性任务、无插件形态 → 停，not-a-skill，直接实现
-3. UI 载体开发（卡片/渲染器内部实现）→ 停，路由 ui-plugin-creator
-4. drifox-dev 未加载 → 停，先加载再继续
-5. 新建/修改对象不明 → 停，用 question 问清再动手
-6. `validate_plugins.py` 未通过 → 禁止提 PR
-7. 想用的 manifest 字段 / registry 方法在 references 清单里找不到 → 停，它不存在。如实告知并给最接近的真实形态，禁止编造或从其他生态移植
-8. 验证没跑或跑不了 → 停，如实报告「未验证」+ 缺什么、怎么补；禁止把「没报错」当「验证通过」
-9. 混合 UI 在 `@pyqtSlot` 里直接做网络/磁盘/进程等待 → 停，槽跑在 GUI 线程，必须走线程池 + request id 回传
+- 不得引入禁用 UI 库。检查不通过时先移除依赖和旧实现，再验证。GUI 线程禁止网络、磁盘和进程等待。
+- 目标宿主的公开 SDK、能力目录及组件契约优先于技能快照。没有源码时查随包参考、离线目录和目标版本的公开接口。未收录只能说明尚未确认。无法核实则说明缺口，禁止捏造接口、越权或直接导入宿主内部实现。
+- 只修改插件时不改宿主。无法验证的环节明确列出。市场校验失败不得发布。
 
-### 能力边界（清单之外不存在，别造）
+## 5. 验证与闭环
 
-- manifest 顶层字段全集 = references/manifest.md 字段总表。`commands` / `agents` / `hooks` / `skills` / `mcpServers` / `permissions` / `manifest_version` 等是 Claude Code 等其他生态的键，DriFox 没有它们；组件一律 `components: {flag: true}` + 目录约定。
-- `register(registry)` 契约、字段名、返回形态以 references/components.md 各组件模板为准；模板之外的方法签名、辅助函数不存在。
-- 需要的能力在 capabilities 清单里没有 → 该能力不存在或未开放，报告用户，不造 workaround。
-
-## 5. 验证
-
-```bash
-# 本包自检（结构/引用/evals 完整性）
-python scripts/check_skill_package.py .
-# manifest 字段表是否落后于宿主 schema（文档漂移检测）
-python scripts/check_manifest_fields.py
-
-# 插件自身验证（不依赖宿主启动；删过函数/改过模块名必跑）
-python scripts/check_plugin_imports.py ~/.drifox/plugins/<name>
-python -m py_compile ~/.drifox/plugins/<name>/ui/*.py
-
-# 插件完整验证（在 drifox-plugins clone 中，发布前必做）
-python tools/validate_plugins.py plugins/<name> --strict
-# marketplace.json 交给 CI 生成，不要手改提交（详见 references/publishing.md）
-```
-
-细节（热更新延迟表、检查项清单、除错流程）→ references/testing.md。
-
-## 6. 闭环
-
-- 新踩的坑 → 写回 `references/troubleshooting.md`（症状→原因→修法）
-- 技能改进 → writeback / 明确 none-with-reason
-- 收尾前跑 `python scripts/check_skill_package.py .` 留证据
-
-## 附：技能衔接
-
-```
-plugin-creator（本技能）
-├─ 🟡 需求不明确 → brainstorming
-├─ 🟡 UI 插件     → ui-plugin-creator
-├─ 🟡 编码规范     → drifox-dev/references/conventions.md
-├─ 🟡 修 Bug      → diagnose
-└─ 🟡 复杂任务     → subagent-driven-development
-```
+- 交付时告诉用户做成了什么、试哪个操作、预期看到什么。清楚区分已写好、静态检查通过、已运行、已安装。未验证的行为直接说明。
+- 灵感位按当前提交的 result.json 判断是否加载，安装留给用户在面板里确认。其他类型检查完成后只交付独立草稿，说明启用后会运行什么和所需权限，未经用户确认禁止写正式插件目录、启用或对外发布。
+- 普通制作不执行技能包自检、市场校验、宿主开发测试或同步任务。需要更详细的组件契约时仅使用本技能随包的 references。

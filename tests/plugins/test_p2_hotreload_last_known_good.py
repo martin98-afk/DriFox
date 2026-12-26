@@ -223,3 +223,23 @@ def test_failed_reload_does_not_broadcast_success(env, monkeypatch):
     assert _reload_tools(ctx) is False
     assert calls == ["v1"]
     watcher.unload_plugin("lg-plug")
+
+
+@pytest.mark.parametrize("failure", ["raise SystemExit(2)", "    raise SystemExit(2)", "    yield 1"])
+def test_failed_exit_or_deferred_registration_preserves_tool(env, failure):
+    from tools.eol_guard import write_text_keep_eol
+
+    tmp_path, watcher, reg = env
+    try:
+        watcher.reload_plugin("lg-plug")
+        old = reg.get("lg_tool")
+        assert old.impl() == "v1"
+        path = tmp_path / "lg-plug/tools/t.py"
+        write_text_keep_eol(path, GOOD_V2 + failure + "\n")
+        assert not watcher.reload_plugin("lg-plug")
+        assert reg.get("lg_tool") is old
+        write_text_keep_eol(path, GOOD_V2)
+        watcher.reload_plugin("lg-plug")
+        assert reg.get("lg_tool").impl() == "v2"
+    finally:
+        watcher.unload_plugin("lg-plug")

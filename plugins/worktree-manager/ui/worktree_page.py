@@ -21,11 +21,11 @@ from typing import Callable, Dict, Optional
 
 from loguru import logger
 
-from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, FluentIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
+from app.plugins.sdk import BodyLabel, AppIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
-from app.plugins.sdk import Colors, font_size_css
+from app.plugins.sdk import Colors, WorkspaceSelector, font_size_css
 from app.plugins.sdk import GitWorktreeDetector
 from app.plugins.sdk import get_font_family_css, get_icon
 from .worktree_section import (
@@ -65,27 +65,21 @@ class _PageLoadJob(QRunnable):
     def run(self):
         payload = {"ok": False, "reason": "", "git_root": "", "info": None, "main_root": "", "branches": []}
         try:
-            # 三路并行（互不依赖的只读 git 子进程）：Windows 下每条子进程
-            # 300~600ms，串行会把首屏拖到数秒；并行使关键路径 = 最慢一路
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            # 两路并行（互不依赖的只读 git 子进程）：Windows 下每条子进程
+            # 300~600ms，串行会把首屏拖到数秒；并行使关键路径 = 最慢一路。
+            # 行内说明/创建者（read_all_worktree_meta）不属首屏必需，由页面
+            # 渲染后再起后台任务回填（见 _schedule_meta_load），首屏只等两路。
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                 f_info = ex.submit(GitWorktreeDetector.get_repo_info, self._workdir)
                 f_branches = ex.submit(list_local_branches, self._workdir)
-                f_desc = ex.submit(read_all_worktree_meta, self._workdir)
                 info = f_info.result()
                 branches = f_branches.result()
-                descriptions, creators = f_desc.result()
 
             if info is None:
                 payload["reason"] = "not_git"
             elif not info.worktrees:
                 payload["reason"] = "no_info"
             else:
-                # 说明与创建者标记就地补到 wt 对象（_populate_rows 直接 getattr 读取）
-                for wt in info.worktrees:
-                    if not wt.is_main:
-                        name = os.path.basename(wt.path)
-                        wt.description = descriptions.get(name, "")
-                        wt.creator = creators.get(name, "")
                 # 当前目录落在某个 worktree 里时，info.root/current_branch 是
                 # 子工作树视角；页面（主仓库卡片、分支切换）必须永远渲染主仓库，
                 # 否则主仓库卡片会显示成子工作树、下拉还能选到已被其他 worktree
@@ -99,6 +93,28 @@ class _PageLoadJob(QRunnable):
                 payload["branches"] = branches
         except Exception as e:  # noqa: BLE001 - 后台探测兜底
             payload["reason"] = f"error: {e}"
+        self._signals.finished.emit(payload)
+
+
+class _MetaLoadSignals(QObject):
+    """工作树说明/创建者后台补齐完成信号（后台线程 → 主线程）"""
+
+    finished = pyqtSignal(object)  # (descriptions, creators)
+
+
+class _MetaLoadJob(QRunnable):
+    """后台线程：读 worktree 说明/创建者（页面首屏渲染后延迟执行，不占首屏关键路径）"""
+
+    def __init__(self, repo_root: str, signals: _MetaLoadSignals):
+        super().__init__()
+        self._repo_root = repo_root
+        self._signals = signals
+
+    def run(self):
+        try:
+            payload = read_all_worktree_meta(self._repo_root)
+        except Exception:  # noqa: BLE001 - 辅助标注失败不影响列表
+            payload = ({}, {})
         self._signals.finished.emit(payload)
 
 
@@ -142,13 +158,15 @@ class WorkdirCard(QWidget):
 
         head = QHBoxLayout()
         head.setSpacing(6)
-        title = QLabel("工作目录", self)
+        title = self._workdir_title = QLabel("工作目录", self)
+        title.setTextFormat(Qt.PlainText)
+        title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         title.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;"
             f" {get_font_family_css()} {font_size_css(13)}"
         )
-        head.addWidget(title)
-        self._git_tag = QLabel("非 git", self)
+        head.addWidget(title, 1)
+        self._git_tag = QLabel("非 Git", self)
         self._git_tag.setToolTip("该目录不是 git 仓库，因此不提供工作树管理")
         self._git_tag.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: {Colors.HOVER_BG};"
@@ -156,17 +174,12 @@ class WorkdirCard(QWidget):
         )
         self._git_tag.setVisible(not self._is_git)
         head.addWidget(self._git_tag)
-        head.addStretch()
 
-        change = QLabel("更换", self)
-        change.setCursor(Qt.PointingHandCursor)
-        change.setStyleSheet(
-            f"color: {Colors.TEXT_ACCENT}; font-weight: 600;"
-            f" {get_font_family_css()} {font_size_css(11)}"
-        )
+        change = TransparentPushButton("更换", self)
+        change.setMinimumHeight(28)
         change.setToolTip("选择其它文件夹作为工作目录")
-        change.mousePressEvent = lambda e: self._on_change()
-        self._turns = TransparentPushButton(FluentIcon.HISTORY, "回合改动", self)
+        change.clicked.connect(self._on_change)
+        self._turns = TransparentPushButton(AppIcon.HISTORY, "回合改动", self)
         self._turns.setFixedHeight(28)
         self._turns.setVisible(self._is_git)
         self._turns.clicked.connect(lambda: self.turnsRequested.emit(self._workdir))
@@ -174,7 +187,9 @@ class WorkdirCard(QWidget):
         head.addWidget(change)
         layout.addLayout(head)
 
-        self._path_label = QLabel(self._workdir or "（未设置）", self)
+        self._path_label = QLabel(self)
+        self._path_label.setTextFormat(Qt.PlainText)
+        self.set_workdir(self._workdir)
         self._path_label.setWordWrap(True)
         self._path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._path_label.setStyleSheet(
@@ -194,12 +209,26 @@ class WorkdirCard(QWidget):
     def set_workdir(self, workdir: str):
         self._workdir = workdir or ""
         self._path_label.setText(self._workdir or "（未设置）")
+        self._path_label.setToolTip(self._workdir)
+        self._workdir_title.setToolTip(self._workdir or "工作目录")
+        self._workdir_title.setAccessibleName("工作目录")
+        self._update_title()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_title()
+
+    def _update_title(self):
+        title = self._workdir_title
+        name = os.path.basename(os.path.normpath(self._workdir)) if self._workdir else ""
+        title.setText(title.fontMetrics().elidedText(name or "工作目录", Qt.ElideMiddle, title.width()))
 
     def set_is_git(self, is_git: bool):
         """更新 git 归属标记（探测结果回来后调用）"""
         self._turns.setVisible(is_git)
         self._is_git = bool(is_git)
         self._git_tag.setVisible(not self._is_git)
+        self._update_title()
 
 
 class SystemWorktreePage(QWidget):
@@ -212,6 +241,7 @@ class SystemWorktreePage(QWidget):
         super().__init__(parent)
         self._context_provider: Callable[[], dict] = dict
         self._current_project = "默认项目"
+        self._saving_workspace = False
         # 多窗口隔离：实例级工作目录缓存（{project: workdir_path}）
         self._instance_workdir: Dict[str, str] = {}
         self._section: WorktreeSectionWidget = None
@@ -288,7 +318,19 @@ class SystemWorktreePage(QWidget):
         if self._current_project != (project or "默认项目"):
             self._leave_turns()
         self._current_project = project or "默认项目"
+        self._sync_workspaces()
         self._rebuild()
+
+    def _sync_workspaces(self, preferred: str = ""):
+        ctx = self._context_provider()
+        root = self._get_effective_workdir(self._current_project)
+        paths = WorkspaceSelector.roots(self._current_project, root, ctx.get("backend"), ctx.get("main_widget"))
+        chip = getattr(ctx.get("main_widget"), "_branch_widget", None)
+        pending = getattr(chip, "pending_workspace", None)
+        if isinstance(pending, tuple) and pending[0] == self._current_project:
+            preferred = pending[1]
+            chip.pending_workspace = None
+        self._workspace.set_paths(self._current_project, paths, preferred)
 
     def refresh_data(self) -> None:
         ctx = self._context_provider()
@@ -299,8 +341,15 @@ class SystemWorktreePage(QWidget):
         self.setVisible(True)
 
     def on_project_changed(self, project: str, workdir: str, window_id: str = "") -> None:
+        if self._saving_workspace:
+            return  # 本页写入触发的同步广播，返回后按新路径更新，避免中途跳回主目录。
         if project != self._current_project or workdir != self._instance_workdir.get(project):
             self.set_project(project, workdir)
+        else:
+            previous = self._workspace.currentData()
+            self._sync_workspaces()
+            if self._workspace.currentData() != previous:
+                self._rebuild()
 
     def _on_tab_switched(self, _payload: dict) -> None:
         if self.isVisible():
@@ -334,7 +383,7 @@ class SystemWorktreePage(QWidget):
         # 头部图标：插件目录自带的 icon.svg / icon_dark.svg
         self._header_icon = IconWidget(self)
         self._header_icon.setFixedSize(22, 22)
-        self._back = TransparentToolButton(FluentIcon.RETURN, self)
+        self._back = TransparentToolButton(AppIcon.RETURN, self)
         self._back.setToolTip("返回工作树")
         self._back.setAccessibleName("返回工作树")
         self._back.clicked.connect(self._leave_turns)
@@ -355,6 +404,13 @@ class SystemWorktreePage(QWidget):
 
         install_title_drag(self, excluded=(self._back, self._close_btn), region=header)
         root.addLayout(header)
+
+        self._workspace = WorkspaceSelector(self)
+        self._workspace.currentIndexChanged.connect(self._rebuild)
+        workspace_row = QHBoxLayout()
+        workspace_row.setContentsMargins(12, 0, 12, 0)
+        workspace_row.addWidget(self._workspace)
+        root.addLayout(workspace_row)
 
         # 侧栏可用高度有限，工作树较多时允许滚动。
         scroll = QScrollArea(self)
@@ -439,7 +495,7 @@ class SystemWorktreePage(QWidget):
         self._repo_info = None
 
         project = self._current_project
-        workdir = self._get_effective_workdir(project)
+        workdir = self._workspace.currentData()
         if self._turn_page is not None and self._turn_page.workdir != workdir:
             self._leave_turns()
 
@@ -477,8 +533,7 @@ class SystemWorktreePage(QWidget):
             self._remount_workdir_card(workdir, is_git=is_git)
             if reason == "not_git":
                 self._show_empty(
-                    "该目录不是 git 仓库，无法管理工作树。\n"
-                    "工作目录已生效，可正常使用；如需工作树管理，请「更换」到 git 仓库目录。"
+                    "工作目录已生效。要管理工作树，请更换到 Git 仓库目录。"
                 )
             elif reason == "no_info":
                 self._show_empty(f"读取仓库信息失败：\n{payload.get('git_root', workdir)}")
@@ -495,6 +550,24 @@ class SystemWorktreePage(QWidget):
         self._repo_info = repo_info
         self._branches = list(branches)
         self._mount_section(repo_info, main_root, workdir, project, branches)
+        # 先渲染行，下一拍再后台读行内说明/创建者（首次打开少一路 git 子进程）
+        QTimer.singleShot(0, lambda r=request_id, root=main_root: self._schedule_meta_load(r, root))
+
+    def _schedule_meta_load(self, request_id: int, main_root: str):
+        if request_id != self._request_id or self._section is None:
+            return
+        signals = _MetaLoadSignals()
+        signals.finished.connect(lambda meta, r=request_id: self._on_meta_loaded(r, meta))
+        job = _MetaLoadJob(main_root, signals)
+        self._meta_signals = signals
+        self._meta_job = job
+        _PAGE_POOL.start(job)
+
+    def _on_meta_loaded(self, request_id: int, meta):
+        if request_id != self._request_id or self._section is None:
+            return
+        descriptions, creators = meta or ({}, {})
+        self._section.apply_worktree_meta(descriptions, creators)
 
     def _mount_section(self, repo_info, main_root: str, workdir: str, project: str, branches: list):
         """挂载工作树 section（旧实例同帧替换：新先插入、旧再 deleteLater，无空白帧）"""
@@ -542,20 +615,42 @@ class SystemWorktreePage(QWidget):
         self._empty_hint.setText(text)
         self._empty_hint.setVisible(True)
 
-    def _on_workdir_changed(self, path: str):
-        """用户更换工作目录：持久化 + 上抛宿主 + 重建（可能从非 git 变 git）"""
-        if not path:
-            return
+    def _save_workdir(self, path: str) -> bool:
+        """附加目录只替换本项，主目录沿用原会话和团队同步入口。"""
+        if not path or not os.path.isdir(path):
+            return False
         project = self._current_project
-        memory_mgr = self._get_memory_manager()
-        if memory_mgr is not None:
+        ctx = self._context_provider()
+        host = ctx.get("main_widget")
+        if ctx.get("project_name") and ctx["project_name"] != project:
+            return False
+        if self._workspace.currentIndex() > 0:
+            source = self._workspace.currentData()
+            self._saving_workspace = True
             try:
-                memory_mgr.set_working_directory(project, path)
-            except Exception as e:
-                logger.warning(f"[worktree-manager] 持久化工作目录失败: {e}")
+                if not host or not host._replace_additional_workspace(project, source, path):
+                    return False
+            finally:
+                self._saving_workspace = False
+            self._sync_workspaces(path)
+            return True
+        if self._workspace.index_of(path) > 0:
+            from .worktree_section import _show_infobar
+
+            _show_infobar(self, "目标目录已绑定为附加工作区", success=False)
+            return False
+        memory_mgr = self._get_memory_manager()
+        if memory_mgr is not None and not memory_mgr.set_working_directory(project, path):
+            self._show_empty("保存工作目录失败")
+            return False
         self._instance_workdir[project] = path
+        self._sync_workspaces(path)
         self._emit_working_dir(path)
-        self._rebuild()
+        return True
+
+    def _on_workdir_changed(self, path: str):
+        if self._save_workdir(path):
+            self._rebuild()
 
     # ── 交互 ──
 
@@ -573,20 +668,12 @@ class SystemWorktreePage(QWidget):
 
         否则 _rebuild 会甩出「工作目录不存在」空态（workdir 仍指向已删目录）。
         """
-        current = self._instance_workdir.get(self._current_project)
+        current = self._workspace.currentData()
         if current and self._repo_info is not None:
             cur_n = os.path.normcase(os.path.normpath(current))
             del_n = os.path.normcase(os.path.normpath(worktree_path))
             if cur_n == del_n or cur_n.startswith(del_n + os.sep):
-                root = self._repo_info.root
-                memory_mgr = self._get_memory_manager()
-                if memory_mgr is not None:
-                    try:
-                        memory_mgr.set_working_directory(self._current_project, root)
-                    except Exception as e:
-                        logger.warning(f"[worktree-manager] 回退工作目录持久化失败: {e}")
-                self._instance_workdir[self._current_project] = root
-                self._emit_working_dir(root)
+                self._save_workdir(self._repo_info.root)
         self.refresh_data()
 
     def _on_worktree_switched(self, original_folder: str, worktree_path: str):
@@ -596,17 +683,11 @@ class SystemWorktreePage(QWidget):
         均不变），复用已探测的 repo_info 即时重建：零 git 探测、不清空页面、
         无「正在读取仓库信息…」占位闪烁。
         """
-        if not worktree_path or not os.path.isdir(worktree_path):
+        if self._repo_info is None or self._repo_info.root != original_folder:
+            return
+        if not self._save_workdir(worktree_path):
             return
         project = self._current_project
-        memory_mgr = self._get_memory_manager()
-        if memory_mgr is not None:
-            try:
-                memory_mgr.set_working_directory(project, worktree_path)
-            except Exception as e:
-                logger.warning(f"[worktree-manager] 持久化工作目录失败: {e}")
-        self._instance_workdir[project] = worktree_path
-        self._emit_working_dir(worktree_path)
         if self._repo_info is None or self._workdir_card is None:
             self.refresh_data()
             return
@@ -619,13 +700,14 @@ class SystemWorktreePage(QWidget):
     def _on_workdir_restored(self, path: str):
         """工作目录被外部删除后回退（不重建工作树）"""
         self._leave_turns()
-        self._instance_workdir[self._current_project] = path
-        self._emit_working_dir(path)
+        if self._save_workdir(path) and self._workdir_card is not None:
+            self._workdir_card.set_workdir(path)
 
     def refresh_style(self):
         """主题刷新：重建整页（内联样式在构造时写死）"""
         Colors.refresh()
         self._title.setStyleSheet(self._title_qss())
+        self._sync_workspaces()
         self._apply_plugin_icon()
         self._empty_hint.setStyleSheet(
             f"background: transparent; color: {Colors.TEXT_MUTED};"

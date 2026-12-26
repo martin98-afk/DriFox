@@ -242,7 +242,16 @@ class TestOpenClose:
         _show_left_card(tm, "tp-left-toggle-all")
         _pump(400)
         assert tm._left_card_area_active(), "前置：卡片应已打开"
-        tm.titleBar._sidebar_btn.click()
+        button = tm.titleBar._sidebar_btn
+        if sys.platform == "darwin" and tm.titleBar._sidebar_toggle_occluded:
+            # 全尺寸标题栏与左卡重叠时，按钮应当让位。拖开内部分隔条后才可点击。
+            assert not button.isEnabled() and button.icon().isNull()
+            sp, idx, tab_w, card_w = _inner(tm)
+            sp.setSizes([200, tab_w + card_w - 200])
+            sp.splitterMoved.emit(200, idx)
+            _pump(250)
+        assert button.isEnabled() and button.toolTip()
+        button.click()
         for _ in range(6):
             QApplication.processEvents()
         _pump(400)

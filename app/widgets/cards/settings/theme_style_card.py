@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """主题风格卡：网格预览式主题选择器。
 
-qfluentwidgets 的 OptionsSettingCard 把选项铺成一列单选框，主题之间除了名字
+OptionsSettingCard 把选项铺成一列单选框，主题之间除了名字
 没有任何视觉差异，等同于盲选。这里换成网格预览：每格画出该主题的迷你外观
 —— window 渐变作底，主题背景图按放大后的不透明度叠上去，底部压一条 accent
 主色条，格子里写主题名。点格子即切换，选中格描 accent 边并打角标勾。
@@ -30,7 +30,7 @@ from PyQt5.QtGui import (
     QPen,
 )
 from PyQt5.QtWidgets import QGridLayout, QLabel, QSizePolicy, QWidget
-from qfluentwidgets import ExpandSettingCard
+from app.ui import ExpandSettingCard
 from app.utils.app_icon import AppIcon
 
 from app.utils.color_parse import parse_color as _parse_color_shared

@@ -43,6 +43,8 @@
 from PyQt5.QtCore import QEvent, QObject, Qt
 from PyQt5.QtWidgets import QApplication, QPushButton, QToolButton
 
+from app.utils.ui_event_guard import install_event_guard
+
 # 命令按钮：点击只触发动作，不需要键盘焦点。
 # QCheckBox/QRadioButton 等状态控件刻意不在内（见模块 docstring「边界」）。
 _COMMAND_BUTTONS = (QPushButton, QToolButton)
@@ -78,5 +80,5 @@ def install_guard(app=None) -> None:
     if app is None or getattr(app, "_drifox_click_focus_guard", None) is not None:
         return
     guard = _ClickFocusGuard(app)
-    app.installEventFilter(guard)
+    install_event_guard(app, QEvent.FocusIn, guard)
     app._drifox_click_focus_guard = guard  # 挂引用，防 GC 后过滤器失效

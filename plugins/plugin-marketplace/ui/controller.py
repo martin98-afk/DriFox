@@ -20,7 +20,9 @@ import threading
 import time
 import traceback
 import webbrowser
+from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -293,6 +295,36 @@ def _is_dark() -> bool:
         return True
 
 
+_ICON_MAX_BYTES = 64 * 1024
+_ICON_SVG_MAX_BYTES = 256 * 1024
+_ICON_MAX_EDGE = 128
+
+
+def _shrink_icon_bitmap(raw: bytes) -> bytes:
+    """把超大位图缩放到卡片所需分辨率以内，避免整图 base64 下发"""
+    try:
+        from PyQt5.QtCore import QBuffer, QByteArray, Qt
+        from PyQt5.QtGui import QImage
+    except ImportError:
+        return b""
+    img = QImage.fromData(raw)
+    if img.isNull():
+        return b""
+    edge = _ICON_MAX_EDGE
+    while edge >= 16:
+        scaled = img.scaled(edge, edge, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QBuffer.WriteOnly)
+        ok = scaled.save(buf, "PNG")
+        buf.close()
+        out = bytes(ba)
+        if ok and out and len(out) <= _ICON_MAX_BYTES:
+            return out
+        edge = int(edge * 0.75)
+    return b""
+
+
 def _icon_data_uri(path: Optional[Path]) -> str:
     if path is None:
         return ""
@@ -300,11 +332,20 @@ def _icon_data_uri(path: Optional[Path]) -> str:
         if not path.is_file():
             return ""
         raw = path.read_bytes()
-        if not raw or len(raw) > 64 * 1024:
+        if not raw:
             return ""
+        is_svg = path.suffix.lower() == ".svg"
         mime = mimetypes.guess_type(path.name)[0] or ""
-        if path.suffix.lower() == ".svg" or not mime:
-            mime = "image/svg+xml" if path.suffix.lower() == ".svg" else "image/png"
+        if is_svg or not mime:
+            mime = "image/svg+xml" if is_svg else "image/png"
+        limit = _ICON_SVG_MAX_BYTES if is_svg else _ICON_MAX_BYTES
+        if len(raw) > limit:
+            if is_svg:
+                return ""
+            raw = _shrink_icon_bitmap(raw)
+            if not raw:
+                return ""
+            mime = "image/png"
         return "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
     except OSError:
         return ""
@@ -315,33 +356,41 @@ def _resolve_local_icon(plugin_dir: Optional[Path], manifest: Optional[dict], da
         return None
     raw = (manifest or {}).get("icon")
     theme = "dark" if dark else "light"
+    fallback_theme = "light" if dark else "dark"
     if not raw:
         themed = ("icon_dark.svg", "icon_dark.png") if dark else ("icon.svg", "icon.png")
-        for rel in themed + _ASSETS_ICON_CANDIDATES + ("icon.svg",):
+        for rel in themed + _ASSETS_ICON_CANDIDATES + ("icon.svg", "icon.png"):
             p = plugin_dir / rel
             if p.is_file():
                 return p
         return None
     if isinstance(raw, str):
-        p = plugin_dir / raw
-        return p if p.is_file() else None
-    if isinstance(raw, dict):
-        rel = raw.get(theme) or raw.get("light", "")
+        rels = [raw]
+    elif isinstance(raw, dict):
+        rels = [raw.get(theme) or "", raw.get(fallback_theme) or ""]
+    else:
+        return None
+    for rel in rels:
         if rel:
             p = plugin_dir / rel
-            return p if p.is_file() else None
+            if p.is_file():
+                return p
     return None
 
 
 def _resolve_cached_remote_icon(name: str, meta: dict, dark: bool) -> Optional[Path]:
-    theme = "dark" if dark else "light"
     try:
         urls = resolve_remote_icon_urls(meta)
         if not urls:
             return None
-        from ._squircle_avatar import _cache_hit
+        from . import _squircle_avatar as avatar_mod
 
-        return _cache_hit(name, theme)
+        themes = ("dark", "light") if dark else ("light", "dark")
+        for theme in themes:
+            hit = avatar_mod._cache_hit(name, theme)
+            if hit is not None:
+                return hit
+        return None
     except Exception:
         return None
 
@@ -349,6 +398,60 @@ def _resolve_cached_remote_icon(name: str, meta: dict, dark: bool) -> Optional[P
 def _text_color(secondary: bool = False) -> str:
     """仅保留给旧测试 / 状态文案的兼容色（Web 页面不用它着色）"""
     return "rgba(255,255,255,0.55)" if secondary else "rgba(255,255,255,0.9)"
+
+
+# ── 安装前权限审查：远端清单（市场索引不带 capabilities 时兜底） ──
+
+_REVIEW_MANIFEST_RELS = (".drifox-plugin/plugin.json", ".claude-plugin/plugin.json")
+
+
+def review_manifest_urls(meta: dict) -> list:
+    """市场条目 → 远端清单候选 URL（GitHub raw；复用图标解析的仓库/子路径推导）"""
+    try:
+        from ._squircle_avatar import (
+            _resolve_plugin_ref,
+            _resolve_plugin_repo,
+            _resolve_plugin_subpath,
+        )
+
+        repo = _resolve_plugin_repo(meta)
+        if not repo:
+            return []
+        ref = _resolve_plugin_ref(meta)
+        sub = _resolve_plugin_subpath(meta)
+    except Exception:  # noqa: BLE001
+        return []
+    base = f"https://raw.githubusercontent.com/{repo}/{ref}"
+    if sub:
+        base += f"/{sub}"
+    return [f"{base}/{rel}" for rel in _REVIEW_MANIFEST_RELS]
+
+
+def _pending_permission_review() -> dict:
+    """清单还在拉取中的占位审查：前端显示「正在读取插件清单…」并禁用确认"""
+    return {
+        "declared": False,
+        "compatibility_mode": False,
+        "required": [],
+        "high_risk": [],
+        "unknown": [],
+        "summary": [],
+        "requires_confirmation": True,
+        "pending": True,
+    }
+
+
+def _unknown_permission_review() -> dict:
+    """远端清单读取失败：不能误报「未声明能力清单」，要说明是没读到"""
+    return {
+        "declared": False,
+        "compatibility_mode": True,
+        "required": [],
+        "high_risk": [],
+        "unknown": [],
+        "summary": ["未能读取插件清单，无法核实权限。旧版插件可能访问当前入口的全部能力"],
+        "requires_confirmation": True,
+    }
 
 
 # ── 工作线程信号桥 ──────────────────────────────────────────
@@ -368,6 +471,8 @@ class _Emitter(QObject):
     diagReady = pyqtSignal(str, str)
     depsDone = pyqtSignal(str, object)
     downloadsFetched = pyqtSignal(object)
+    reviewFetched = pyqtSignal(str, str, object, str)  # key, name, manifest, err
+    iconsFetched = pyqtSignal(str, str)  # name, theme
 
 
 # ── 控制器 ──────────────────────────────────────────────────
@@ -381,6 +486,7 @@ class MarketplaceController(QObject):
     toast = pyqtSignal(object)  # {"text","tone"}
     proxy_status = pyqtSignal(object)  # {"ok","message"}
     detail_changed = pyqtSignal(object)  # {"name"} 详情内容变化（依赖装完等）
+    install_review = pyqtSignal(object)  # {"name","review"}：远端清单到达后的最终审查
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -398,6 +504,8 @@ class MarketplaceController(QObject):
         self._emitter.diagReady.connect(self._on_diagnostics_ready)
         self._emitter.depsDone.connect(self._on_deps_done)
         self._emitter.downloadsFetched.connect(self._on_downloads_fetched)
+        self._emitter.reviewFetched.connect(self._on_review_fetched)
+        self._emitter.iconsFetched.connect(self._on_icons_fetched)
 
         # 数据
         self._plugin_data: list = []
@@ -426,6 +534,11 @@ class MarketplaceController(QObject):
         self._query: str = ""
         self._page_limit: int = _PAGE_SIZE
         self._permission_reviews: dict[str, dict] = {}
+        self._review_targets: dict[str, str] = {}
+        # 权限审查用的远端清单缓存（key = name@version）/ 拉取中 / 拉取失败
+        self._review_manifest_cache: dict[str, dict] = {}
+        self._review_fetching: set = set()
+        self._review_manifest_failed: set = set()
 
         # 加载 / 渲染合并
         self._loading: bool = False
@@ -456,6 +569,9 @@ class MarketplaceController(QObject):
         self._check_thread = None
         self._diagnostics_busy: bool = False
         self._icon_cache: dict = {}
+        self._icons_fetching: set = set()
+        self._icons_failed: set = set()
+        self._icon_flush_timer: Optional[QTimer] = None
         self._local_path_cache: dict = {}
         self._dl_fetch_thread = None
         self._dl_fetch_pending: list = []
@@ -773,6 +889,8 @@ class MarketplaceController(QObject):
                     meta["categories"] = m.get("categories", []) or []
                     meta["keywords"] = m.get("keywords", []) or []
                     meta["homepage"] = m.get("homepage", "")
+                    if isinstance(m.get("capabilities"), list):
+                        meta["capabilities"] = m["capabilities"]
                     if m.get("icon") is not None:
                         meta["icon"] = m.get("icon")
                     if m.get("platforms") is not None:
@@ -819,6 +937,8 @@ class MarketplaceController(QObject):
                     meta["categories"] = m.get("categories", []) or []
                     meta["keywords"] = m.get("keywords", []) or []
                     meta["homepage"] = m.get("homepage", "")
+                    if isinstance(m.get("capabilities"), list):
+                        meta["capabilities"] = m["capabilities"]
                     break
         except Exception:
             pass
@@ -1261,36 +1381,158 @@ class MarketplaceController(QObject):
                 return p
         return None
 
+    @staticmethod
+    def _review_key(meta: dict) -> str:
+        # 同名同版本仍可能切换源、分支、平台包或能力声明。页面状态不参与身份比较。
+        fields = (
+            "name",
+            "version",
+            "type",
+            "api_version",
+            "capabilities",
+            "manifest",
+            "source",
+            "tarball",
+            "_marketplace",
+            "_marketplace_source",
+            "dependencies",
+        )
+        return json.dumps({k: meta[k] for k in fields if k in meta}, sort_keys=True, separators=(",", ":"))
+
+    def _review_manifest_for(self, name: str, meta: dict, manifest: dict) -> Optional[dict]:
+        """审查用清单：条目自带 capabilities 键 → 直接用（列表=已声明，null=已知未声明，
+        新市场索引发这两种，不必远端拉取）；否则远端缓存 → 本地已装同版本；都没有返回 None"""
+        if "capabilities" in manifest:
+            if manifest is meta and manifest["capabilities"] is None:
+                # 市场索引用 null 标注「缺省」。真实 plugin.json 显式 null 则是格式错误。
+                return {k: v for k, v in manifest.items() if k != "capabilities"}
+            return manifest
+        cached = self._review_manifest_cache.get(self._review_key(meta))
+        if cached is not None:
+            return cached
+        try:
+            local = get_installer().get_manifest_map().get(name)
+        except Exception:  # noqa: BLE001
+            local = None
+        if (
+            isinstance(local, dict)
+            and isinstance(local.get("capabilities"), list)
+            and str(local.get("version") or "") == str(meta.get("version") or "")
+        ):
+            return local
+        return None
+
     def install(self, name: str) -> dict:
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
         manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
-        # system 插件不会从市场安装。已明确标为 system 的本地条目保持内部调用兼容。
-        if str(manifest.get("type") or meta.get("type") or "") == "system":
-            self._async_install(meta)
-            return {"ok": True}
-        review = review_manifest_permissions(manifest)
-        self._permission_reviews[name] = review
+        # 市场条目自报的 type 不能证明它是宿主内置插件。
+        self._permission_reviews.pop(name, None)
+        self._review_targets[name] = self._review_key(meta)
+        review_manifest = self._review_manifest_for(name, meta, manifest)
+        if review_manifest is not None:
+            review = review_manifest_permissions(review_manifest, raw_manifest=True)
+            self._permission_reviews[name] = deepcopy(review)
+            return {"ok": True, "review_required": True, "review": review}
+        # 索引缺 capabilities（旧索引 / 其他市场源）：后台拉远端插件清单，完成后用 install_review 事件回填审查
+        if self._start_review_manifest_fetch(name, meta):
+            return {
+                "ok": True,
+                "review_required": True,
+                "review_pending": True,
+                "review": _pending_permission_review(),
+            }
+        review = _unknown_permission_review()
+        self._permission_reviews[name] = deepcopy(review)
         return {"ok": True, "review_required": True, "review": review}
+
+    def _start_review_manifest_fetch(self, name: str, meta: dict) -> bool:
+        """后台拉远端清单；True=在拉/将推 install_review 事件，False=拉不到"""
+        key = self._review_key(meta)
+        if key in self._review_fetching:
+            return True
+        if key in self._review_manifest_failed:
+            return False
+        urls = review_manifest_urls(meta)
+        if not urls:
+            self._review_manifest_failed.add(key)
+            return False
+        self._review_fetching.add(key)
+
+        def _work():
+            manifest = None
+            err = ""
+            for url in urls:
+                try:
+                    mgr = get_marketplace_manager()
+                    resp = mgr._http_get(url, timeout=8, follow_redirects=True)
+                    data = resp.json()
+                except Exception as e:  # noqa: BLE001
+                    err = str(e)
+                    continue
+                if isinstance(data, dict):
+                    manifest = data
+                    err = ""
+                    break
+            self._emitter.reviewFetched.emit(key, name, manifest, err)
+
+        threading.Thread(target=_work, daemon=True, name=f"marketplace-review-{name}").start()
+        return True
+
+    def _on_review_fetched(self, key: str, name: str, manifest, err: str) -> None:
+        self._review_fetching.discard(key)
+        if self._review_targets.get(name) != key:
+            return
+        if isinstance(manifest, dict):
+            self._review_manifest_cache[key] = manifest
+            review = review_manifest_permissions(manifest, raw_manifest=True)
+        else:
+            self._review_manifest_failed.add(key)
+            review = _unknown_permission_review()
+            logger.warning(f"[Marketplace] 读取插件清单失败（{name}）: {err}")
+        self._permission_reviews[name] = deepcopy(review)
+        self.install_review.emit({"name": name, "review": review})
 
     def confirm_install(self, name: str) -> dict:
         """用户确认权限审查后才进入实际安装队列。"""
         meta = self._find_plugin(name)
-        if meta is None:
-            return {"ok": False, "message": "插件不存在"}
         review = self._permission_reviews.pop(name, None)
-        if review is None:
+        target = self._review_targets.pop(name, None)
+        if meta is None or review is None or target != self._review_key(meta):
             return {"ok": False, "message": "权限审查已过期，请重新发起安装"}
-        self._async_install(meta)
+        self._async_install(deepcopy(meta), review=review)
         return {"ok": True, "confirmed": True}
 
-    def _async_install(self, plugin_meta: dict) -> None:
+    def _async_install(self, plugin_meta: dict, *, review: dict | None = None) -> None:
         name = plugin_meta.get("name", "")
+
+        def install():
+            installer = get_installer()
+            if review is None:
+                return installer.install_with_dependencies(plugin_meta)
+
+            def verify(manifest):
+                if not isinstance(manifest, dict) or str(manifest.get("name") or name).strip() != name:
+                    raise ValueError(f"{name} 的下载清单缺失或名称不符")
+                actual = review_manifest_permissions(manifest, raw_manifest=True)
+                approved = {item["id"] for item in review["required"]}
+                if review["compatibility_mode"]:
+                    # 旧版兼容只放行宿主内建能力。插件间服务也要逐项明确确认。
+                    widened = any(item["group"] == "service" for item in actual["required"])
+                else:
+                    widened = actual["compatibility_mode"] or any(
+                        item["id"] not in approved for item in actual["required"]
+                    )
+                if widened or not set(actual["unknown"]).issubset(review["unknown"]):
+                    raise PermissionError(f"{name} 的下载清单超出已确认的能力范围，请刷新市场后重新审查")
+
+            return installer.install_with_dependencies(plugin_meta, verify_manifest=verify)
+
         self._submit_task(
             kind="install",
             name=name,
-            fn=lambda m=plugin_meta: get_installer().install_with_dependencies(m),
+            fn=install,
             busy_text="安装中…",
             status_text="安装中…",
             status_color=_text_color(secondary=True),
@@ -1304,7 +1546,12 @@ class MarketplaceController(QObject):
             self.toast.emit({"text": f"{name} 安装成功", "tone": "ok"})
         else:
             self._refresh_row_states()
-            if self._is_git_missing(get_installer().last_error):
+            err = get_installer().last_error or ""
+            if f"{name} 的下载清单" in err:
+                self.toast.emit(
+                    {"text": f"{name} 下载清单与审查不符，已停止安装。请刷新市场后重新审查", "tone": "danger"}
+                )
+            elif self._is_git_missing(err):
                 self.toast.emit({"text": f"{name} 安装失败：未检测到 git，已为你引导安装", "tone": "danger"})
                 self._guide_install_git(name)
             else:
@@ -1687,13 +1934,13 @@ class MarketplaceController(QObject):
         meta = rec.get("meta")
         if not meta:
             return {"ok": False, "message": "缺少插件元数据，无法重试"}
-        action_text = "安装" if rec.get("action") == "install" else "更新"
-        name = _display_name(meta) or rec.get("name", "")
         if rec.get("action") == "install":
-            self._async_install(meta)
-        else:
-            self._async_update(meta)
-        return {"ok": True, "message": f"已重新提交{action_text}：{name}"}
+            # 记录中的包和权限可能早已变化。按当前市场源重建确认页。
+            name = rec.get("name") or meta.get("name", "")
+            return {"name": name, **self.install(name)}
+        name = _display_name(meta) or rec.get("name", "")
+        self._async_update(meta)
+        return {"ok": True, "message": f"已重新提交更新：{name}"}
 
     def clear_records(self) -> dict:
         try:
@@ -1998,6 +2245,87 @@ class MarketplaceController(QObject):
             reason = ver_reason
         return plat_ok, reason
 
+    def _kickoff_icons(self, plugins: list) -> None:
+        """为缺少本地/缓存图标的可见插件后台拉取远程图标（按主题）"""
+        from . import _squircle_avatar as avatar_mod
+        from ._squircle_avatar import _ICON_CACHE_EXTS
+
+        dark = _is_dark()
+        theme = "dark" if dark else "light"
+        tasks = []
+        for p in plugins or []:
+            name = p.get("name", "") or ""
+            if not name:
+                continue
+            local_path = self._local_path(name)
+            if local_path is not None and _resolve_local_icon(local_path, p, dark) is not None:
+                continue
+            if any(avatar_mod._cache_hit(name, t) is not None for t in (("dark", "light") if dark else ("light", "dark"))):
+                continue
+            urls = resolve_remote_icon_urls(p)
+            if not urls:
+                continue
+            candidates = urls.get(theme) or urls.get("light", [])
+            if isinstance(candidates, str):
+                candidates = [candidates]
+            candidates = [u for u in candidates if u]
+            if not candidates:
+                continue
+            key = (name, theme)
+            if key in self._icons_fetching or key in self._icons_failed:
+                continue
+            self._icons_fetching.add(key)
+            tasks.append((name, theme, candidates))
+        for name, theme, candidates in tasks:
+            threading.Thread(
+                target=self._fetch_icon_worker,
+                args=(name, theme, candidates),
+                daemon=True,
+                name=f"marketplace-icon-{name}",
+            ).start()
+
+    def _fetch_icon_worker(self, name: str, theme: str, candidates: list) -> None:
+        """按候选 URL + 代理配置拉取图标并写缓存"""
+        from . import _squircle_avatar as avatar_mod
+        from ._squircle_avatar import _ICON_CACHE_EXTS
+
+        mgr = get_marketplace_manager()
+        for url in candidates:
+            try:
+                resp = mgr._http_get(url, timeout=8, follow_redirects=True)
+                data = resp.content
+                if not data:
+                    continue
+                ext = Path(urlparse(url).path).suffix.lower()
+                if ext not in _ICON_CACHE_EXTS:
+                    ext = ".svg"
+                cache = avatar_mod._icon_cache_dir() / f"{name}__{theme}{ext}"
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(data)
+                self._emitter.iconsFetched.emit(name, theme)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+        self._icons_failed.add((name, theme))
+
+    def _on_icons_fetched(self, name: str, theme: str) -> None:
+        """合并短时间内到达的图标下载，避免逐张全量重推快照"""
+        self._icons_fetching.discard((name, theme))
+        for key in list(self._icons_fetching):
+            if key[0] == name:
+                self._icons_fetching.discard(key)
+        self._icon_cache.clear()
+        if self._icon_flush_timer is None:
+            self._icon_flush_timer = QTimer(self)
+            self._icon_flush_timer.setSingleShot(True)
+            self._icon_flush_timer.setInterval(150)
+            self._icon_flush_timer.timeout.connect(self._flush_icon_update)
+        if not self._icon_flush_timer.isActive():
+            self._icon_flush_timer.start()
+
+    def _flush_icon_update(self) -> None:
+        self.changed.emit()
+
     def _icon_for(self, p: dict, name: str) -> str:
         dark = _is_dark()
         local_path = self._local_path(name)
@@ -2122,6 +2450,7 @@ class MarketplaceController(QObject):
             page = matched[:max(_PAGE_SIZE, self._page_limit)]
             payloads = [self._plugin_payload(p) for p in page]
             has_more = len(matched) > len(payloads)
+        self._kickoff_icons(view_plugins if featured else page)
         installed_count = sum(1 for p in view_plugins if p.get("name", "") in self._installed_set)
         updates = [
             p.get("name", "")

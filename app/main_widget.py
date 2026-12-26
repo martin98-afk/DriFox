@@ -5,7 +5,6 @@ import contextlib
 import copy
 import collections
 import ctypes
-import heapq
 import os
 import re
 import shutil
@@ -37,7 +36,6 @@ from PyQt5.QtCore import (
     QThreadPool,
     QTimer,
     QUrl,
-    QEasingCurve,
     QVariantAnimation,
     pyqtSignal,
     pyqtSlot,
@@ -56,7 +54,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     CaptionLabel,
     IconWidget,
@@ -128,13 +126,15 @@ from app.utils.design_tokens import (
     Colors,
     apply_font_size_to_widget,
     font_size_css,
+    opaque_surface_color,
+    qcolor_from_token,
     scale_font_size,
     scale_icon_size,
     set_style_sheet_if_changed,
 )
 from app.utils.theme_manager import theme_manager
 from app.utils.provider_icons import get_provider_icon
-from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+from app.utils.scroll_tuning import set_wheel_input_hook
 from app.utils.app_paths import get_default_workspaces_dir
 from app.utils.utils import get_app_data_dir, get_font_family_css, get_icon
 
@@ -144,7 +144,10 @@ from app.utils.utils import get_app_data_dir, get_font_family_css, get_icon
 from app.widgets.bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
+    InputGlowUnderlay,
 )
+from app.widgets.composer_buttons import ComposerButton, model_button_text
+from app.widgets.composer_surface import ComposerSurface
 from app.widgets.conversation.helpers import image_path_to_data_uri as _image_path_to_data_uri
 
 # TabManagerWindow 延迟导入：133 处 InfoBar parent 统一表达式（get_instance() or self.window()）
@@ -164,7 +167,12 @@ from app.widgets.cards import (
     ContainerType,
     TopCardContainer,
 )
-from app.widgets.question_edge_navigator import QuestionEdgeNavigator, locate_question_batch, question_previews
+from app.widgets.question_edge_navigator import (
+    QuestionBatchIndex,
+    QuestionEdgeNavigator,
+    locate_question_batch,
+    question_previews,
+)
 
 # [PERF] 设置卡导入纪律：顶层仅保留 __init__/setup_ui 直线构造的卡片；
 # 延迟构建（_ensure_*）与运行时回调使用的卡片全部在使用点函数内导入，
@@ -187,6 +195,7 @@ from app.widgets.cards.floating.undo_delete_store import (
     UndoDeleteStore,
     UndoEntry,
 )
+from app.widgets.servo_features import history_frames_enabled
 from app.widgets.servo_view import ServoView, chat_servo_owner
 from app.widgets.message_card import (
     MessageCard,
@@ -247,6 +256,8 @@ _SYNC_WIDTH_BATCH = 8
 
 # 每次完成至少一批离屏卸载，给 Qt 留出绘制与处理下一次输入的时间。
 _QUOTA_UNLOAD_BUDGET_S = 0.006
+_IDLE_RECYCLE_CARD_LIMIT = 6
+_IDLE_RENDER_BUDGET_S = 0.007
 _SCROLL_RENDER_BUDGET_S = 0.004
 
 # 自适应高度的历史卡没有固定正文上限，限制冷加载时按字符数推算的占位。
@@ -284,6 +295,45 @@ _TEAM_MAIL_HEAD_KEEP = 3200
 _TEAM_MAIL_TAIL_KEEP = 800
 
 
+def _short_reply_height(batch, area) -> int:
+    """只为数段明确无需折行的纯文字预留高度。其余内容沿用保守估算。"""
+    if len(batch) != 1 or not isinstance(batch[0], dict) or batch[0].get("role") != "assistant":
+        return 0
+    message = batch[0]
+    text = message.get("content")
+    if not isinstance(text, str) or len(text) > 256 or "\n\n" not in text:
+        return 0
+    if any(message.get(key) for key in ("_image_attachments", "tool_calls", "reasoning_content", "_output_phase")):
+        return 0
+    paragraphs = text.split("\n\n")
+    if not 2 <= len(paragraphs) <= 4 or any(not re.fullmatch(r"[\w ，。！？、：；,.!?]+", p) for p in paragraphs):
+        return 0
+    from app.utils.design_tokens import get_ui_font_size, scale_font_size
+
+    px = max(8, int(scale_font_size(get_ui_font_size())))
+    viewport = area.viewport()
+    if viewport is None or max(map(len, paragraphs)) * px * 2 > viewport.width() - 40:
+        return 0
+    # 普通卡页脚与正文上下留白实测约 62 px。与网页 p 的 1.75 倍行高、
+    # 8 px 段间距一致，Markdown 空行不额外占一行。首报仍以实际高度为准。
+    lines = len(paragraphs)
+    return 62 + round(lines * px * 1.75) + (lines - 1) * 8
+
+
+def _chat_layout_geometry(layout):
+    """原生聊天布局复用成员快照，插件自定义布局仍按原有 Qt 接口遍历。"""
+    if callable(getattr(type(layout), "message_widgets", None)):
+        for widget in layout.message_widgets():
+            yield widget, widget.y(), widget.height()
+        return
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        widget = item.widget() if item else None
+        if widget is not None:
+            rect = widget.geometry()
+            yield widget, rect.top(), rect.height()
+
+
 def _clip_team_mail_desc(task_desc: str, mail: dict) -> str:
     """按注入上限截断邮件正文，并给出可用工具分页读取的邮件编号。"""
     limit = _TEAM_MAIL_INJECT_MAX
@@ -304,6 +354,25 @@ def _mw_attr(widget, name, default=None):
         return widget.__dict__.get(name, default)
     except Exception:
         return default
+
+
+@contextlib.contextmanager
+def _defer_placeholder_layout(host):
+    """卡片与等高占位互换时只排版一次，避免阅读锚点追逐缺卡或两者共存的中间位置。"""
+    layout = _mw_attr(host, "chat_layout")
+    if not isinstance(layout, QVBoxLayout) or not layout.isEnabled():
+        yield
+        return
+    layout.setEnabled(False)
+    try:
+        yield
+    finally:
+        layout.setEnabled(True)
+        layout.activate()
+        if host.__dict__.pop("_pending_history_layout", False):
+            # 锚点必须先看到最终卡片位置。提前更新范围会按旧坐标误加底部留白。
+            QApplication.sendEvent(host.chat_scroll_area, QEvent(QEvent.LayoutRequest))
+
 
 def _mw_team_current_session_id(widget) -> str:
     """widget 当前 UI 绑定会话 id（空串=无）。"""
@@ -697,37 +766,6 @@ def _is_current_tab_active(win) -> bool:
         return False
 
 
-def _abort_team_window(win) -> None:
-    """回收建窗成功但注册/join 失败的团队窗口（幽灵窗口兜底，E1/E2 共用）。
-
-    优先级：
-    1. 若窗口已注册进 Tab 管理器 → remove_window（内部完整清理：
-       _windows.pop / removeWidget / remove_tab / 断开闭包 / close /
-       deleteLater；close 自动触发 closeEvent → 从 _instances 移除）
-    2. remove_window 不可用/异常 → 兜底 win.close()（closeEvent 仍会清理）
-    3. 以上全部失败 → 静默（日志已由调用方输出）
-
-    Args:
-        win: 待回收的窗口实例（可能未完整初始化，调用方负责防御 None）。
-    """
-    if win is None:
-        return
-    try:
-        tm = TabManagerWindow.get_instance()
-        if tm is not None:
-            tm.remove_window(win)
-            return
-    except Exception:
-        pass
-    # 兜底：未注册 Tab（_create_fresh_window 中途失败）→ 直接 close
-    try:
-        close_fn = getattr(win, "close", None)
-        if callable(close_fn):
-            close_fn()
-    except Exception:
-        pass
-
-
 # ── 应用级共享线程池（标题生成等窗口后台任务的宿主）──
 # 历史：每个窗口自建 QThreadPool 承载标题生成任务。关闭窗口时 closeEvent 的
 # waitForDone(1000) 会同步等满 1 秒（实测 1000.2ms，占关页耗时 94%），且池
@@ -772,7 +810,15 @@ def _ensure_pressure_timer():
 
 
 def _warmup_qt_renderer_if_enabled() -> None:
-    """仅纯 Qt 渲染器通道预热（WebEngine 通道不建这些控件）。"""
+    """启动空闲预热：头像字体（所有通道）+ 纯 Qt 渲染器控件（仅该通道，WebEngine 不建）。"""
+    # 个人账号行字母头像的字体/度量缓存与渲染通道无关，启动空闲期统一预热一次
+    # （构造期已预热；此处覆盖未构造侧栏或字号变化后的场景，命中缓存几乎零成本）
+    try:
+        from app.widgets.cards.settings.personal_account_row import warmup_avatar_text
+
+        warmup_avatar_text()
+    except Exception:  # noqa: BLE001 - 预热失败不影响功能
+        logger.debug("[MainWidget] 头像字体预热失败", exc_info=True)
     try:
         from app.widgets.card_render_core import _qt_renderer_enabled
 
@@ -783,6 +829,91 @@ def _warmup_qt_renderer_if_enabled() -> None:
         warmup_qt_renderer()
     except Exception:  # noqa: BLE001 - 预热失败不影响功能
         logger.debug("[MainWidget] Qt 渲染器预热失败", exc_info=True)
+
+
+# ── 临时页归属：psutil 首次调用后台预热 ─────────────────────────
+# macOS 首次 psutil.Process(...).create_time() 会冷初始化解进程信息（实测
+# 55~156ms，栈 psutil._psosx._get_kinfo_proc），不得在 UI 线程调用。
+_self_create_time: float | None = None
+_self_create_time_lock = threading.Lock()
+_temp_owner_pending_windows: set[str] = set()
+_temp_owner_write_lock = threading.Lock()
+_temp_owner_warmup_thread: threading.Thread | None = None
+# 本进程正在使用/刚创建临时页目录的窗口 id：启动清扫后台并发时保护
+_live_temp_window_ids: set[str] = set()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """同目录临时文件 + os.replace 原子替换（防并发读方读到半写 json）；失败清理临时文件。"""
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _prepare_temp_owner_create_time(window_id: str) -> float | None:
+    """返回已缓存的进程启动时间；未就绪时登记 window_id 并启动后台预热。"""
+    global _temp_owner_warmup_thread
+    thread = None
+    with _self_create_time_lock:
+        value = _self_create_time
+        if value is None:
+            _temp_owner_pending_windows.add(window_id)
+            if _temp_owner_warmup_thread is None:
+                thread = threading.Thread(
+                    target=_fill_temp_owner_create_time,
+                    name="temp-owner-create-time",
+                    daemon=True,
+                )
+                _temp_owner_warmup_thread = thread
+    if thread is not None:
+        thread.start()
+    return value
+
+
+def _fill_temp_owner_create_time() -> None:
+    """后台线程：取本进程启动时间并回填待补写的归属文件（仅文件系统，不碰 Qt）。"""
+    global _self_create_time, _temp_owner_warmup_thread
+    try:
+        import psutil
+
+        value = float(psutil.Process(os.getpid()).create_time())
+    except Exception:
+        value = 0.0
+    with _self_create_time_lock:
+        _self_create_time = value
+        pending = list(_temp_owner_pending_windows)
+        _temp_owner_pending_windows.clear()
+        _temp_owner_warmup_thread = None
+    if not pending or value <= 0.0:
+        return
+    try:
+        import json
+
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        with _temp_owner_write_lock:
+            for window_id in pending:
+                path = owner_dir / f"{window_id}.json"
+                if not path.is_file():
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if int(data.get("pid") or 0) != os.getpid():
+                    continue
+                data["create_time"] = value
+                _atomic_write_text(path, json.dumps(data))
+    except Exception:
+        pass
+
 
 class _CtxUsageSnapshotTask(QRunnable):
     """上下文占用快照后台任务（A 优化）：快照计算移出主线程。
@@ -1024,8 +1155,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     _tool_call_depth: int = 0
     _pending_tool_calls: int = 0
     _first_tool_result: bool = True
-    _latest_todos: Optional[list] = None  # 最近一次 todowrite 回传的任务列表（卡片内嵌看板数据源）
-    _todo_panel_card = None  # 当前挂载任务看板的卡片（迁移时旧卡卸载用）
     _question_floating_widget = None
     _question_tool_call_id = None
     # 权限审批浮动卡（懒创建；与提问卡解耦，走结构化决策回传）
@@ -1114,8 +1243,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     # 内置 function 命令 → 方法名（类级映射；实例 dict 只承载动态注册如 UI 插件命令）
     # 查找顺序：实例 dict（动态）→ 本类级表（getattr 解析）→ FunctionCommandHandlers 全局 → 硬编码
     _BUILTIN_COMMAND_HANDLER_NAMES: Dict[str, str] = {
-        # subagents 已迁 system-subagent 插件（handler 走 FunctionCommandHandlers 全局表）
-        "todos": "_handle_todos_command",
+        # subagents/todos 已迁插件（handler 走 FunctionCommandHandlers 全局表）
         "team": "_handle_team_command",
         "toggle-window": "_handle_toggle_window_command",
         "clear": "_handle_clear_command",
@@ -1123,18 +1251,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         "toggle-workbench": "_handle_toggle_workbench_command",
     }
     # git 分支缓存已随工作树插件化迁入 plugins/worktree-manager（WorktreeService._branch_cache）
-    # models.dev 动态数据缓存：类级共享（DynamicModelsResult）。
-    # 多窗口只发一路网络请求，结果广播到全部活跃窗口。
-    _models_dev_cache: Optional[object] = None
-    # 同上 inflight 守卫：避免并发重复发起；首请求完成后再被广播唤醒。
-    _models_dev_fetch_inflight: bool = False
     # perf: (#6a-fix2) waiting/force_pass 两标记已移入 __init__ 实例化：
     # 类级作用域会让 A 窗的 pend 被 B 窗装配置抹掉（跨窗互踩，review #8c）
     # 与 _valid_configs 的多窗口隔离口径对齐
     insertResponse = pyqtSignal(str)
     createResponse = pyqtSignal(str)
     contextActionRequested = pyqtSignal(str, str)
-    skillExecutionRequested = pyqtSignal(str, dict)
     # AI 审核结果桥接（后台线程 → 主线程）：tool_call_id, result(dict|None), error
     _approval_review_ready = pyqtSignal(str, object, str)
     # 上下文占用快照后台化桥接（A 优化）：快照线程池 → 主线程画圆环
@@ -1147,8 +1269,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     _interrupt_complete = pyqtSignal(object, object)  # 中断完成后主线程回调
     # [PERF] 图片附件后台编码完成回主线程：上下文打包 dict（含 user_content）
     _deferred_send_ready = pyqtSignal(object)
-    userInterventionRequested = pyqtSignal(dict)
-    executionResultProduced = pyqtSignal(str)
     toolStartUiSyncRequested = pyqtSignal(str, str, object, str)
     ai_state_changed = pyqtSignal(str)
     # models.dev 动态模型数据后台刷新完成（后台线程 → 主线程）
@@ -1306,7 +1426,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.destroyed.connect(lambda: remove_enqueue_observer(_enqueue_observer))
         # 信号 → 槽接线：观察者只在入队线程 emit，真正 drain 在主线程槽内做
         # （缺这条接线 = 信号空操作 = 空闲期入队仍无人消费，回到挂死现场）
-        self._action_enqueued.connect(self._on_action_enqueued)
+        self._action_enqueued.connect(self._on_action_enqueued, Qt.ConnectionType.QueuedConnection)
+        from app.core.infra.ui_event_bus import EV_TURN_ENDED, UIEventBus
+
+        UIEventBus.get_instance().subscribe(EV_TURN_ENDED, self._settle_turn_actions)
 
         # 团队开窗实时处理器：worker 线程调用 submit_immediate → 这里只做
         # 弱引用判活 + 信号发射（自动排队主线程），窗口创建在槽内立即执行，
@@ -1608,17 +1731,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 兼容旧字段（当前绑定会话的邮件处理状态投影；外部脚本/测试仍可读写）
         self._team_processing: bool = False  # 串行处理锁（当前绑定成员会话）
         self._known_mail_ids: set = set()  # 已知邮箱邮件 id 快照（当前绑定成员会话）
-        self._last_stop_time: float = 0.0  # 手动停止时刻（停止后冷却，防止自动重触发，F1 P1-3）
+        self._team_stop_times: dict[str, float] = {}
         self._injected_team_mails: list = []  # 当前绑定会话流式中注入的团队邮件
         self._current_team_mail = None  # 当前绑定会话正在处理的任务邮件上下文
         self._team_agent_name: str = ""  # 团队模式下的 agent 名称（当前会话投影），空=非团队模式
         self._team_name: str = ""  # 团队名（TeamManager 模板名，当前会话投影），空=非团队模式
         self._team_run_id: str = ""  # 团队运行标识（当前会话投影），空=非团队模式
 
-        # ── 繁忙时排队消息（内存态，不持久化；切会话清空）──
+        # ── 繁忙时排队消息（内存态，按会话隔离）──
         self._pending_message_queue: list = []  # [{id, text, image_paths, session_id}]
-        # [并发] 被「手动停止/定向 interrupt」的会话：其活动行移除时不触发排队续发（旧语义：停止后不自动续）
-        self._suppress_queue_continue: set = set()
         self._pending_message_seq: int = 0
         # 已登记 defer、尚未进入发送收尾的 send 条数（UI 已置 _is_streaming=True，
         # 但 engine 还没启动 worker）。批式触发（多个定时任务同一 drain 出队）时
@@ -1837,7 +1958,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except Exception:
                     pass
             # 启动清扫：删除上次崩溃残留的临时页目录（此刻无存活临时页，全删安全）
-            cls._cleanup_orphan_temp_pages()
+            # 清扫要调 psutil 判活，首次调用阻塞 55~156ms，放后台线程避免卡首窗；
+            # skip_ids 保护本窗口随后可能创建的临时页目录不被并发清扫误删。
+            threading.Thread(
+                target=cls._cleanup_orphan_temp_pages,
+                kwargs={"skip_ids": {str(self._window_id)}},
+                name="temp-page-cleanup",
+                daemon=True,
+            ).start()
 
         # 设置文件操作记录的会话上下文
         if self.backend.tool_executor:
@@ -1953,6 +2081,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "retry_resolved": self._on_retry_resolved,
             "permission_approval_requested": self._on_permission_approval_requested,
             "context_updated": self._on_context_updated,
+            "context_activity": self._on_context_activity,
         }
         self.backend.set_all_callbacks(callbacks)
         # 团队邮件会话化：后台成员会话 run 终态（stream_finished/error）回调 → 收尾该会话邮件
@@ -1963,7 +2092,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [并发] 统一服务 UI 会话事件（挂起审批/提问状态变化）：跨线程 Queued 回主线程刷新浮层
         try:
             self.backend.ui_session_event.connect(self._on_ui_service_event)
+            self.backend.session_run_finished.connect(self._on_session_run_finished, Qt.ConnectionType.QueuedConnection)
+            self.backend.background_session_created.connect(
+                self._notify_history_data_changed, Qt.ConnectionType.QueuedConnection
+            )
         except Exception:  # noqa: BLE001 - 信号已连接/缺失不拦回调注册
+            pass
+        # [并发] 会话级提问生命周期（含后台会话）：转给 question.control 订阅者（超时策略）
+        try:
+            self.backend.service_question_event.connect(self._on_service_question_lifecycle)
+        except Exception:  # noqa: BLE001 - 测试桩/旧后端无此信号时不拦
             pass
         # [并发] 后台会话工具结果（无头流式）：转发为卡片事件，供更改栏等按会话收集
         try:
@@ -2111,6 +2249,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._question_floating_widget.cancelled.connect(self._on_question_cancelled)
         self._question_floating_widget.previewRequested.connect(self._on_question_preview_requested)
         self._question_floating_widget.questionChanged.connect(self._on_question_page_changed)
+        self._question_floating_widget.userFocusChanged.connect(self._on_question_user_focus_changed)
         if not getattr(self, "_question_floating_registered", False):
             self._question_floating_registered = True
             self._card_manager.register_card(
@@ -2188,8 +2327,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _model_selector_visible(self) -> bool:
         """模型选择浮层是否正在显示（替代原卡片管理器的可见性查询）"""
-        popup = getattr(self, "_model_selector_card", None)
         try:
+            popup = getattr(self, "_model_selector_card", None)
             return bool(popup is not None and popup.isVisible())
         except RuntimeError:  # C++ 对象已销毁
             return False
@@ -2202,6 +2341,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._ensure_model_selector_card()
         content = self._model_selector_card_content = ModelSelectorCardContent()
+        content.providersRequested.connect(self._load_model_selector_to_card)
         content.modelSelected.connect(self._on_model_selected_from_popup)
         content.editRequested.connect(self._on_configure_providers_from_card)
         content.addRequested.connect(self._on_add_provider_from_card)
@@ -2258,13 +2398,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         logger.debug(f"[_safe_duplicate_window] ENTER branch={branch}")
         try:
-            # 🆕 统一路由到 TabManagerWindow.spawn_tab（新标签页/分支标签页的统一编排）。
-            # spawn_tab 未就绪时回退原 _duplicate_window 实现。
-            tm = TabManagerWindow.get_instance()
-            if tm is not None:
-                tm.spawn_tab(self, new_session=not branch, branch=branch)
-            else:
-                self._duplicate_window(branch=branch)
+            self._duplicate_window(branch=branch)
         except BaseException:
             import traceback
 
@@ -2275,7 +2409,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except BaseException:
                 pass
             try:
-                from qfluentwidgets import InfoBar, InfoBarPosition
+                from app.ui import InfoBar, InfoBarPosition
 
                 InfoBar.error(
                     "复制失败",
@@ -2288,238 +2422,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         logger.debug(f"[_safe_duplicate_window] LEAVE branch={branch}")
 
     def _duplicate_window(self, branch: bool = False):
-        """复制当前窗口并以弹窗方式显示，或从当前会话分支创建新会话
+        """标题栏与命令都复用唯一视图的新建、分支入口。"""
+        from app.widgets.tab_manager_window import TabManagerWindow
 
-        Args:
-            branch: 如果为 True，则复制当前会话的消息到新窗口
-        """
-        try:
-            # 验证 self 和 homepage 是否有效
-            from PyQt5 import sip
-
-            try:
-                if sip.isdeleted(self) or sip.isdeleted(self.homepage):
-                    InfoBar.error(
-                        "窗口错误",
-                        "主窗口已关闭，无法创建新窗口",
-                        parent=TabManagerWindow.get_instance() or self.window(),
-                        position=InfoBarPosition.BOTTOM,
-                    )
-                    return
-            except Exception:
-                pass  # 忽略检查失败
-
-            # 确保 homepage 有效后再使用
-            valid_homepage = self.homepage
-            if valid_homepage is None:
-                return
-
-            # 创建新的窗口实例（传入 source_window 以标记复制/分支窗口，
-            # setup_ui 中将据此跳过 git 子进程、直接复制源窗口分支状态）
-            new_instance = OpenAIChatToolWindow(valid_homepage, source_window=self)
-
-            # ── 多窗口隔离：把源窗口的项目上下文原样复制给新窗口 ──
-            # 必须在 __init__ 跑完之后立刻覆盖,否则新窗口会从全局 cfg 读到
-            # 最近一次 _on_project_selected 写入的"当前最新选择的项目",
-            # 导致分支/复制窗口错位显示项目名。
-            new_instance._current_project = self._current_project
-            # 【按项目定义】不复制源窗口 workdir 实例缓存：复制窗口按当前项目
-            # 从 DB 读取项目定义的工作目录（showEvent is_duplicate 分支的
-            # _sync_working_directory 完成读取+写回）。避免继承源窗口的临时/
-            # 手动路径，确保 project_root 与项目定义一致，且不链式传播。
-            # new_instance._current_workdir = dict(self._current_workdir)  # 已移除
-            new_instance.backend._current_project = self._current_project
-            # 注：此处 tool_executor 可能尚未创建（延迟 200ms），if 分支会跳过；
-            # workdir 由 showEvent 的 is_duplicate 分支 _sync_working_directory
-            # （500ms 延迟）从 DB 按项目恢复。
-            if new_instance.backend.tool_executor:
-                new_instance.backend.tool_executor.set_current_project(self._current_project)
-            if hasattr(new_instance, "_project_label"):
-                new_instance._project_label.setText(self._current_project)
-
-            # ── workdir 不再从源窗口复制：由 _sync_working_directory 按项目从 DB 恢复 ──
-
-            # 同步刷新面包屑样式与 git 分支标签
-            if hasattr(new_instance, "_refresh_project_branch_style"):
-                new_instance._refresh_project_branch_style()
-            # 性能优化：复制/分支窗口与源窗口共享完全相同的项目与工作目录，
-            # 分支必然一致。setup_ui 已从源窗口复制了分支标签状态，这里再次从
-            # 源窗口(self)复制，跳过 _update_branch 的同步 git 子进程调用。
-            if hasattr(new_instance, "_copy_branch_from"):
-                new_instance._copy_branch_from(self)
-            elif hasattr(new_instance, "_update_branch"):
-                new_instance._update_branch()
-            # ──────────────────────────────────────────────────
-
-            # 如果是分支模式，传递当前会话的消息
-            if branch:
-                current_session = self.session_manager.get_current_session()
-                if current_session:
-                    branch_messages = list(current_session.messages)
-                    branch_name = current_session.name + " [分支]"
-                    # 设置分支会话数据，新窗口会使用这些消息创建会话
-                    new_instance._branch_session_data = {
-                        "messages": branch_messages,
-                        "name": branch_name,
-                        "project": self._current_project,  # 记录源项目，便于历史分组/检索
-                    }
-                # 分支模式不跳过历史恢复，而是使用传入的分支数据
-                new_instance._skip_restore_history = True  # 跳过 _restore_latest_session
-            else:
-                new_instance._skip_restore_history = True  # 跳过历史会话恢复，创建新会话
-
-            # 复制模型选择（确保两个实例都已初始化 UI）
-            try:
-                if (
-                    hasattr(self, "_current_provider_name")
-                    and hasattr(new_instance, "_current_provider_name")
-                    and self._current_provider_name
-                ):
-                    new_instance._current_provider_name = self._current_provider_name
-                    # 空模型名会让新窗口长期跟随全局配置模型名称（其他标签页
-                    # 改模型时本窗口实际模型跟着变）→ 从源视图补全具体模型名
-                    new_instance._current_model_name = self._current_model_name or (
-                        self._valid_configs.get(self._current_provider_name, {}) or {}
-                    ).get("模型名称", "")
-                    # #4 语义：分支/新窗口继承源窗口的"是否手动选过"标志，
-                    # 保持会话状态一致（手动选过的分支窗口同步时同样不被云端覆盖）
-                    new_instance._user_manually_selected_model = getattr(self, "_user_manually_selected_model", False)
-                    # 性能优化：直接复制 _valid_configs，避免新窗口在 showEvent 中
-                    # 重新从磁盘加载全部服务商配置（_load_model_configs 很重）
-                    new_instance._valid_configs = dict(self._valid_configs)
-                    new_instance._update_model_selector_btn()
-            except Exception:
-                pass  # 忽略模型复制失败
-
-            # 注：_is_duplicate_window 已在 __init__(source_window=self) 中设置，
-            # showEvent 据此跳过冗余初始化步骤（_load_model_configs / _sync_working_directory）。
-
-            # ── 多窗口隔离：仅分支会话复制工具权限；新建窗口使用系统默认 ──
-            # branch=True（分支当前对话）需要继承原窗口的工具权限；
-            # branch=False（新建窗口/标签页）跳过 copy_state_from，保持
-            # ToolPermissionController.__init__ 的默认行为，从全局 Settings
-            # 加载系统默认工具偏好。
-            if branch:
-                try:
-                    if hasattr(self, "_tool_permission_controller") and hasattr(
-                        new_instance, "_tool_permission_controller"
-                    ):
-                        new_instance._tool_permission_controller.copy_state_from(self._tool_permission_controller)
-                except Exception:
-                    pass  # 忽略权限复制失败
-
-            # 设置 session 初始化的标志，避免重复创建新 session
-            # 并标记为新会话模式，跳过历史会话恢复
-            # 注意：不要设置 _session_initialized，让 showEvent 正常执行初始化
-            new_instance._skip_restore_history = True  # 跳过历史会话恢复
-
-            # ── 统一路由到 Tab 管理器 ──
-            # 多窗口模式已下线，禁止降级为独立 ToolPopupDialog（幽灵窗口）。
-            # 若单例未就绪则惰性重建并确保可见。（TabManagerWindow 为模块级导入）
-            tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
-            tm.complete_construction()  # perf(startup): 兜底路径补建阶段二 UI（幂等）
-            if not tm.isVisible():
-                tm.show()
-            tm.add_window(new_instance)
-            logger.debug("[TabMode] 已添加新窗口到 Tab 管理器")
-            return
-        except Exception as e:
-            InfoBar.error(
-                "复制失败",
-                str(e),
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-        except BaseException:
-            # 极端情况（如 KeyboardInterrupt）也要兜底，防止 pyqt5_err_print → qFatal → abort
-            import traceback
-
-            from loguru import logger as _log
-
-            _log.error(f"[_duplicate_window] 未预期的异常: {traceback.format_exc()}")
-
-    def _create_fresh_window(
-        self,
-        branch_data: dict = None,
-        team_agent: str = "",
-        team_name: str = "",
-        team_run_id: str = "",
-        initial_session_delay_ms: int = 0,
-    ):
-        """创建一个全新的空白会话窗口（不复制任何已有窗口的上下文/会话内容）。
-
-        用于团队模板加载等需要纯净新窗口的场景：
-        - 不传 source_window（走完整初始化，不继承项目/模型/分支上下文）
-        - 跳过历史恢复（创建全新空白会话）
-        - Tab 模式：加入 Tab 管理器（纯追加，不动已有标签页）
-
-        Args:
-            branch_data: 可选。若提供，则在 add_window 之前赋值给新窗口的
-                _branch_session_data，确保 showEvent 触发
-                _apply_branch_or_create_session 时分支数据已就绪，
-                避免"窗口已显示、分支数据尚未赋值"的竞态导致走了
-                _create_new_session（历史会话无法加载的根因之一）。
-            team_agent: 可选。团队角色名（D2：标记前置——在 add_window
-                **之前**写入窗口，使 Tab 管理器 add_window 时
-                _resolve_tab_team_id 直接命中团队分组，消除"创建与注册
-                分离"竞态窗口期；空串表示非团队窗口）。
-            team_name: 可选。团队显示名（模板名），随 team_agent 一起前置。
-            team_run_id: 可选。团队运行标识（分组 key），随 team_agent 一起前置。
-            initial_session_delay_ms: 可选。showEvent 中
-                ``QTimer.singleShot`` 触发 ``_create_new_session`` 的延迟；
-                主要用于创建团队场景避免 N 窗 ``QTimer(0)`` 背靠背堆叠
-                阻塞主线程（4a：复用 ``_TEAM_NEW_TASK_STAGGER_MS``，
-                按 idx 线性递增传入）。默认 0 行为不变——其他入口不走这条
-                路径时,_initial_session_delay_ms 仍是 0（普通窗口）。
-        """
-        try:
-            from PyQt5 import sip
-
-            if sip.isdeleted(self) or sip.isdeleted(self.homepage):
-                return None
-            valid_homepage = self.homepage
-            if valid_homepage is None:
-                return None
-
-            # 全新窗口：不带 source_window，走完整初始化（不复制任何上下文）
-            new_instance = OpenAIChatToolWindow(valid_homepage)
-            # 跳过历史会话恢复，创建全新空白会话
-            new_instance._skip_restore_history = True
-            # 🆕 4a：错峰触发 _create_new_session 的延迟（创建团队场景专用）。
-            # 默认 0；_spawn_team_members 按 idx × _TEAM_NEW_TASK_STAGGER_MS 计算传入。
-            # showEvent 读此值决定 QTimer.singleShot 的延迟，4 窗依次间隔错峰，
-            # 避免 SessionStart→BuildSystemPrompt hook 背靠背同步阻塞主线程。
-            new_instance._initial_session_delay_ms = int(initial_session_delay_ms or 0)
-            # 🛡️ 分支数据在 add_window（触发 showEvent）之前赋值，
-            # 消除"分支数据赋值太晚"竞态（见 docstring）。
-            if branch_data is not None:
-                new_instance._branch_session_data = branch_data
-            # 🛡️ D2 根治：团队标记在 add_window **之前**写入，add_window 内
-            # _resolve_tab_team_id 直接命中团队分组，不再先落独立区再靠
-            # 300ms 后置 refresh_capsule 补救（成员缺位竞态根因）。
-            if team_agent:
-                new_instance._team_agent_name = team_agent
-                new_instance._team_name = team_name or ""
-                new_instance._team_run_id = team_run_id or ""
-
-            # 统一路由到 Tab 管理器：多窗口模式已下线（见 main.py 启动强约束），
-            # 一律以 Tab 形式承载，禁止降级为独立 ToolPopupDialog，
-            # 避免 /team --load 为每个模板角色弹出"幽灵窗口"。
-            # 若单例因异常未就绪则惰性重建，保证模板窗口一定进入 Tab 容器。
-
-            tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
-            tm.complete_construction()  # perf(startup): 兜底路径补建阶段二 UI（幂等）
-            if not tm.isVisible():
-                tm.show()
-            tm.add_window(new_instance)
-            return new_instance
-        except Exception as e:
-            logger.error(f"[_create_fresh_window] 创建全新窗口失败: {e}")
-            # 🛡️ E2 回收：窗口已构造但注册（add_window）抛异常 → 主动回收，
-            # 避免窗口残留在 _instances / Tab 容器成为"幽灵窗口"。
-            if "new_instance" in locals() and new_instance is not None:
-                _abort_team_window(new_instance)
-            return None
+        tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
+        tm.complete_construction()
+        return tm.spawn_tab(self, new_session=not branch, branch=branch)
 
     def _request_tool_start_ui_sync(self, tool_call_id: str, tool_name: str, arguments: dict, round_id: str = None):
         self.toolStartUiSyncRequested.emit(tool_call_id, tool_name, arguments or {}, round_id or "")
@@ -2798,6 +2706,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             QTimer.singleShot(0, lambda: self._safe_timer_call(self._build_settings_popup))
 
     def hideEvent(self, event):
+        self._input_preview_target = None
         super().hideEvent(event)
         if getattr(self, "_session_initialized", False) and not getattr(self, "_is_destroyed", False):
             # 快速切换保留原卡片，持续隐藏才释放页面。切回会取消本次回收及其重试。
@@ -3013,6 +2922,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 启动子智能体日志自动清理（每6小时清理一次，保留14天）
         self._start_subagent_log_cleanup()
 
+        # 启动闲置会话自动归档检查（全局单 timer，10 分钟一轮）
+        self._start_auto_archive_timer()
+
         # 团队成员窗口：角色工具权限覆盖补应用（幂等）。
         # 背景：apply_agent 只在 /team --load 的延迟 join 与 /agent 命令路径执行；
         # 重启恢复/重建的成员窗口不会经过这两条路径，controller 停留在用户模式
@@ -3109,6 +3021,108 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:
             logger.warning(f"[Cleanup] 子代理日志清理异常: {e}")
 
+    # ── 闲置会话自动归档 ────────────────────────────────────
+
+    @classmethod
+    def _on_class_auto_archive_timer(cls):
+        """类级自动归档 timer 回调：找任意存活窗口执行扫描"""
+        for win in window_registry.alive_window_instances():
+            if not getattr(win, "_is_destroyed", False):
+                try:
+                    win._do_auto_archive_scan()
+                except Exception as e:
+                    logger.warning(f"[AutoArchive] 扫描异常: {e}")
+                return
+
+    @classmethod
+    def _start_auto_archive_timer(cls):
+        """启动闲置会话自动归档定时器（全局仅一个，10 分钟一轮）"""
+        if getattr(window_registry, "auto_archive_timer", None) is not None:
+            return
+        timer = QTimer()
+        timer.setInterval(10 * 60 * 1000)
+        timer.timeout.connect(cls._on_class_auto_archive_timer)
+        timer.start()
+        window_registry.auto_archive_timer = timer
+        # 启动后延迟首扫：错开启动期装配，不拖慢首帧
+        QTimer.singleShot(5000, cls._on_class_auto_archive_timer)
+
+    @classmethod
+    def stop_auto_archive_timer(cls):
+        """退出前停止自动归档 timer，避免悬空回调"""
+        timer = getattr(window_registry, "auto_archive_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except RuntimeError:
+                pass
+            window_registry.auto_archive_timer = None
+
+    @classmethod
+    def trigger_auto_archive_check(cls):
+        """配置变更后立即跑一次自动归档检查（设置页写配置时调用）"""
+        cls._on_class_auto_archive_timer()
+
+    def _do_auto_archive_scan(self):
+        """闲置会话自动归档：读配置 → 排除各窗口当前会话 → 派发后台归档。
+
+        写盘与删库在 HistoryManager 后台线程完成；完成回调里清理状态并通知
+        历史/欢迎卡片刷新。
+        """
+        hm = self.history_manager
+        if hm is None:
+            return
+        try:
+            from app.utils.config import Settings
+            from app.utils.session_auto_archive import resolve_auto_archive_days
+
+            days = resolve_auto_archive_days(Settings.get_instance().session_auto_archive_days.value)
+        except Exception as e:
+            logger.warning(f"[AutoArchive] 读取自动归档配置失败: {e}")
+            return
+        if not days:
+            return
+        exclude: set = set()
+        for win in window_registry.alive_window_instances():
+            if getattr(win, "_is_destroyed", False):
+                continue
+            for attr in ("_current_session_id", "_displayed_session_id"):
+                sid = getattr(win, attr, None)
+                if sid:
+                    exclude.add(sid)
+        owner = self
+
+        def _on_archived(archived_ids: list):
+            if getattr(owner, "_is_destroyed", False):
+                return
+            ids = [sid for sid in (archived_ids or []) if sid]
+            if not ids:
+                return
+            try:
+                if owner.backend.tool_executor and owner.backend.file_recorder:
+                    for sid in ids:
+                        owner.backend.file_recorder.clear_session(sid)
+            except Exception:
+                pass
+            try:
+                owner._drop_session_workspace_states(ids)
+            except Exception as e:
+                logger.warning(f"[AutoArchive] 清理归档会话工作区状态失败: {e}")
+            if owner._current_session_id in set(ids):
+                # 前置排除已挡住当前会话；竞态下真被归档时切新会话
+                owner._reset_after_chat_removal()
+            owner._notify_history_data_changed()
+            logger.info(f"[AutoArchive] 已自动归档 {len(ids)} 个闲置会话")
+
+        try:
+            candidates = hm.auto_archive_scan(days, exclude_ids=exclude, on_done=_on_archived)
+        except Exception as e:
+            logger.warning(f"[AutoArchive] 扫描失败: {e}")
+            return
+        if candidates:
+            logger.info(f"[AutoArchive] 派发自动归档 {len(candidates)} 个闲置会话（>{days} 天）")
+
     def _safe_timer_call(self, func):
         """安全执行 QTimer.singleShot 回调，在 widget 已销毁时自动跳过
 
@@ -3137,6 +3151,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def eventFilter(self, obj, event):
         """处理窗口大小变化"""
+        # 从其他应用切回时，聊天页可能从未隐藏，不会经过 showEvent。
+        if (
+            event.type() == QEvent.Type.WindowActivate
+            and obj is self.__dict__.get("chat_container")
+            and self.__dict__.get("_session_initialized")
+            and not self.__dict__.get("_reshow_token")
+            and self.isVisible()
+            and self._is_tab_active()
+            and (self._is_streaming or not self._is_view_at_bottom(tolerance=0))
+        ):
+            self._calibrate_scroll_on_reshow()
         reading = self.__dict__.get("_viewport_reading_anchor")
         if reading and obj is reading[0]:
             if event.type() in (QEvent.Move, QEvent.Resize):
@@ -3160,8 +3185,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 上界可能已被预抬，实际高度落地时不会再次发出 rangeChanged。
             self._follow_landed_bottom()
         # ── 真实滚动输入标记 ──
-        # away 状态机只认真实输入（见 `_on_scroll_changed`）：滚轮（qfw 平滑
-        # 滚动会逐拍把合成 Wheel 发给内置条，天然一并覆盖）、拖滑块 / 点页槽。
+        # away 状态机只认滚轮、拖滑块和点击页槽等真实输入。
         if event.type() == QEvent.Wheel and (event.pixelDelta().y() or event.angleDelta().y()):
             self._mark_user_scroll_input_if_scroll_bar(obj)
         elif event.type() == QEvent.MouseButtonPress:
@@ -3194,13 +3218,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._history_thumb_grip = (obj, event.globalPos(), grip[2])
                 elif self.__dict__.get("_thumb_drag_range") is not None:
                     self._align_held_history_thumb(obj, grip)
-        # 输入卡 wrapper / 容器尺寸变化 → 同步胶囊光晕底层几何，
-        # 否则输入框高度自适应（输入多行内容时）会让光晕"卡"在旧位置
-        if event.type() == event.Type.Resize and obj in (
-            getattr(self, "_input_card_wrapper", None),
-            getattr(self, "_bottom_input_container", None),
-        ):
-            self._position_input_glow_underlay()
+        # 欢迎页切换可只移动输入容器而不改变大小，工具栏和发送按钮必须一起跟随。
+        if event.type() in (QEvent.Move, QEvent.Resize):
+            if obj is self.__dict__.get("_bottom_input_container"):
+                self._position_bottom_toolbar()
+            elif obj is self.__dict__.get("_input_card_wrapper"):
+                self._position_input_glow_underlay()
 
         # 拖拽文件到扩展区域（输入卡空白区 / 附件行 / 消息列表）→ 添加 AttachmentChip
         # chat_container = 消息列表区：拖到对话区域任意位置都进入附件；
@@ -3324,6 +3347,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             pass
 
+        source = self.session_manager.get_current_session() if self.session_manager else None
+        if self.__dict__.get("_is_temp_scope") or getattr(source, "is_temp", False) is True:
+            return
         logger.info("[Branch] 开始创建分支会话")
 
         # 🛡️ 与 _create_new_session 对齐：切换前先保存被分支的旧会话，
@@ -3371,9 +3397,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._visible_batch_start = 0
         self._visible_batch_end = 0
         self._virtual_scroll_timer.stop()
-        # 只重置会话状态，保留 tool_executor（分支后还需要执行工具）
-        if self.backend.tool_executor:
-            self.backend.reset_session_state()
         session = self.backend.create_session()
         # 深拷贝隔离：源会话后台流式会继续写入其消息 dict，浅拷贝会串改分支快照
         session.messages = copy.deepcopy(messages)
@@ -3397,9 +3420,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if hasattr(self, "_project_label"):
             self._project_label.setText(resolved_project)
         self._current_session_id = session.session_id
+        self._store_window_model_for_session(session)
 
         try:
             self.backend.bind_ui_session(session.session_id, session)
+            self._publish_session_bound(session.session_id)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦分支会话
             logger.warning(f"[UnifiedSession] 分支会话绑定 UI 失败: {exc}")
         # 分支会话是普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
@@ -3434,29 +3459,68 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         （worker 已清理）。⚠️ 不能倒过来：backend 里存的是上一轮对话的旧快照，
         worker 活着时优先读它会工具循环期间永远显示旧值（不及时 Bug）。
         """
-        ring = getattr(self, "context_usage_ring", None)
+        ring = self.__dict__.get("context_usage_ring")
         if not ring:
             return
 
-        stats_dict = None
-        worker = self.backend.get_current_worker()
-        if worker:
+        # 统计按会话隔离：取当前显示会话的 id，切会话后只读该会话的数据
+        sid = ""
+        sm = self.__dict__.get("session_manager")
+        if sm is not None:
             try:
-                raw = worker.get_cache_stats()
-                if hasattr(raw, "to_dict"):
-                    stats_dict = raw.to_dict()
-                elif isinstance(raw, dict):
-                    stats_dict = raw
+                session = sm.get_current_session()
             except Exception:
-                pass
-            # worker 刚建还没收到 usage 时（requests=0），不覆盖上一轮的旧值
-            if not stats_dict or stats_dict.get("requests", 0) == 0:
-                stats_dict = None
+                session = None
+            session_sid = getattr(session, "session_id", "") if session is not None else ""
+            if isinstance(session_sid, str):
+                sid = session_sid
 
-        if not stats_dict:
-            stats_dict = self.backend.get_last_cache_stats()
+        backend = self.__dict__.get("backend")
+        stats_dict = None
+        if sid and backend is not None:
+            worker = None
+            try:
+                worker = backend.get_current_worker()
+            except Exception:
+                worker = None
+            if worker:
+                try:
+                    raw = worker.get_cache_stats()
+                    if isinstance(raw, dict):
+                        stats_dict = raw
+                    elif hasattr(raw, "to_dict"):
+                        converted = raw.to_dict()
+                        if isinstance(converted, dict):
+                            stats_dict = converted
+                except Exception:
+                    stats_dict = None
+                worker_sid = getattr(worker, "session_id", "")
+                if isinstance(worker_sid, str) and worker_sid and worker_sid != sid:
+                    stats_dict = None
+                # worker 刚建还没收到 usage 时（requests=0），不覆盖上一轮的旧值
+                if stats_dict is not None and stats_dict.get("requests", 0) == 0:
+                    stats_dict = None
 
-        if not stats_dict:
+            if stats_dict is None:
+                try:
+                    stats_dict = backend.get_last_cache_stats(sid)
+                except TypeError:
+                    # 兼容未带 session_id 参数的旧 backend 桩
+                    try:
+                        stats_dict = backend.get_last_cache_stats()
+                    except Exception:
+                        stats_dict = None
+                except Exception:
+                    stats_dict = None
+                if isinstance(stats_dict, dict) and stats_dict.get("requests", 0) == 0:
+                    stats_dict = None
+
+        if not isinstance(stats_dict, dict) or not stats_dict:
+            # 无数据时也要归零：切到没有缓存记录的会话时，不能让上一个会话的水填/tooltip 残留
+            try:
+                ring.set_cache_stats()
+            except Exception as e:
+                logger.debug(f"[CacheStats] Failed to reset: {e}")
             return
 
         try:
@@ -3493,6 +3557,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 total_input_hit_rate=total_input_hit_rate,
                 cache_hits=cache_hits,
                 cache_misses=cache_misses,
+                cache_unknown=stats_dict.get("cache_unknown", 0),
                 requests=stats_dict.get("requests", 0),
             )
         except Exception as e:
@@ -3557,8 +3622,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 温度等模型级参数都写在这张表里——不监听会让其他标签页的圆环、参数卡停在
         # 旧值（2026-11-16 用户实测「改完上下文要新建标签页才刷新」）。
         self._reg_sig(self.cfg.llm_model_overrides.valueChanged, self._on_model_overrides_changed)
-        # 监听技能配置变更（启用/禁用），确保多窗口同步
-        self._reg_sig(self.cfg.llm_enabled_skills.valueChanged, self._on_skills_config_changed)
 
         # 云同步完成后刷新服务商配置，尚无选择的窗口可取得同步后的默认模型。
         # 不用 valueChanged 监听（llm_selected_model 全项目无监听器，且直接监听会破坏
@@ -3601,7 +3664,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 在 _ensure_xxx_card() 中按需添加至容器，此处跳过避免访问 None。
 
         # ── 对话区装配（Phase F：已迁移到 ChatAreaModule，由 compose 驱动）──
-        from app.widgets.modules.chat_area_module import ChatAreaModule, ChatMessageLayout, overlay_session_bar
+        from app.widgets.modules.chat_area_module import (
+            ChatAreaModule,
+            ChatMessageLayout,
+            install_chat_scrolling,
+            overlay_session_bar,
+        )
         from app.widgets.ui_composition import compose
 
         chat_area_module = UIPluginRegistry.get_instance().get_ui_module("chat_area")
@@ -3648,7 +3716,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.chat_layout.setAlignment(Qt.AlignBottom)
                 self.chat_scroll_area.setWidget(self.chat_container)
                 # 与 chat_area_module 同一口径：关平滑、保留加速（见 scroll_tuning）
-                install_fast_wheel(self.chat_scroll_area, native_scrollbar=True, smooth_ms=0)
+                install_chat_scrolling(self.chat_scroll_area)
                 # [PERF #I2] 与 chat_area_module 同口径：纯色主题刷等价实底启用 blit
                 from app.widgets.modules.chat_area_module import apply_chat_surface_opaque
 
@@ -3749,7 +3817,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         compose(host=self, module_ids=["input_card"], root_layout_factory=lambda h: None)
         # 输入框草稿按会话隔离：每次文本变更同步记入当前会话的草稿缓存
         if getattr(self, "input_area", None) is not None:
-            self.input_area.textChanged.connect(self._on_input_draft_text_changed)
+            self.input_area.draftTextChanged.connect(self._on_input_draft_text_changed)
 
         # ── 底部工具栏（Phase F 模块化：装配代码已迁 app/widgets/modules/bottom_toolbar_module.py）──
         from app.widgets.ui_composition import compose
@@ -3760,8 +3828,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 状态卡（子智能体/排队/撤销）在其上方堆叠。放在此处（而非 chat_area 模块内）
         # 是为了让插件 override chat_area 时该层同样存在。
         layout.addWidget(self._completion_container)
-        layout.addWidget(self._bottom_input_container)
+        # 横向布局平分输入区达到首页宽度上限后剩余的空间，窄窗仍可自由缩小。
+        composer_row = QHBoxLayout()
+        composer_row.addWidget(self._bottom_input_container)
+        layout.addLayout(composer_row)
         from app.widgets.project_tray import ComposerTray, ProjectTray
+        from app.widgets.welcome_footer import WelcomeFooter
+
+        self._welcome_footer = WelcomeFooter(self, self._bottom_input_container)
+        layout.addWidget(self._welcome_footer)
 
         self._project_tray = ProjectTray(
             self._current_project,
@@ -3771,7 +3846,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         self._project_tray.projectSelected.connect(self._select_welcome_project)
         self._project_tray.temporarySelected.connect(self._select_welcome_temporary)
-        self._project_tray.manageRequested.connect(self._toggle_project_selector_panel)
         self._project_tray.createRequested.connect(self._on_project_open_folder_btn)
         self._composer_tray = ComposerTray(
             self._bottom_input_layout,
@@ -3797,31 +3871,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             cc.ensure_settings_popup()
 
     def _position_bottom_toolbar(self):
-        """将底部工具栏绝对定位到窗口底部 44px 高的条带。
-
-        工具栏是 self 的直接子控件，不在 main layout 里。这样：
-        - 输入卡折叠/展开时，工具栏的窗口绝对 Y 坐标完全不变。
-        - 系统卡片打开时，工具栏也不会被推上去。
-        位置 = 窗口底部抬高 5px（主布局 1px + 输入容器 4px 底边距）、
-        左右缩进 11px（1px 主 margin + 10px 容器边距），与输入卡等宽同底。
-        """
+        """工具栏覆盖输入容器预留的底部条带，在首页和正式会话中共用同一个锚点。"""
         if not hasattr(self, "_bottom_toolbar_strip"):
             return
-        w = self.width()
-        h = self.height()
-        toolbar_h = 44
-        # 与主布局 1px margin + 输入容器 margins(10, 3, 10, 4) 对齐：
-        # strip 左右缩进 11px，底部抬高 5px（1px 主 margin + 4px 容器 margin），
-        # 输入卡与工具栏条保持等宽同底，四周留出呼吸边距
-        toolbar_x = 11
-        toolbar_y = max(0, h - 5 - toolbar_h)
-        toolbar_w = max(0, w - 22)
+        container = self._bottom_input_container
+        slot = container.geometry().marginsRemoved(container.layout().contentsMargins())
+        toolbar_h = self._bottom_toolbar_strip.height()
+        toolbar_x = slot.x()
+        toolbar_y = max(0, slot.bottom() + 1 - toolbar_h)
+        toolbar_w = max(0, slot.width())
         self._bottom_toolbar_strip.setGeometry(toolbar_x, toolbar_y, toolbar_w, toolbar_h)
         # 发送按钮挂主窗口（跨条带与输入区两段、避免被 strip 矩形裁剪），
         # 几何变化时以主窗口坐标系同步：右距条带右缘 10px、底部距条带底边界 6px
         send_btn = getattr(getattr(self, "input_area", None), "send_btn", None) if hasattr(self, "input_area") else None
         if send_btn is not None and send_btn.parent() is self:
-            send_btn.move(toolbar_x + toolbar_w - 50, toolbar_y + toolbar_h - 6 - send_btn.height())
+            send_btn.move(toolbar_x + toolbar_w - 10 - send_btn.width(), toolbar_y + toolbar_h - 6 - send_btn.height())
         # 工具栏位置 / 大小变了 → 胶囊光晕底层也需要同步
         self._position_input_glow_underlay()
 
@@ -3849,6 +3913,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         wrapper_top = wrapper_top_left.y()
         toolbar_geo = toolbar.geometry()
         toolbar_bottom = toolbar_geo.bottom() + 1  # geometry().bottom() 是含端点的最后像素
+        if isinstance(toolbar, ComposerSurface):
+            toolbar.set_upper_height(toolbar_geo.top() - wrapper_top)
 
         pill_left = wrapper_top_left.x()
         pill_top = wrapper_top
@@ -3858,32 +3924,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         # 给光晕留 margin（要 >= 最大 blur，避免被 underlay 自己的矩形边界裁掉）
-        margin = 80
+        margin = 12
         underlay_x = pill_left - margin
         underlay_y = pill_top - margin
         underlay_w = pill_width + 2 * margin
         underlay_h = pill_height + 2 * margin
         self._input_glow_underlay.setGeometry(underlay_x, underlay_y, underlay_w, underlay_h)
         # 胶囊在 underlay 局部坐标中的位置
-        self._input_glow_underlay.set_pill_geometry(margin, margin, pill_width, pill_height, radius=16)
+        self._input_glow_underlay.set_pill_geometry(margin, margin, pill_width, pill_height)
 
     # ========== 内置命令初始化 ==========
 
     def _apply_bottom_input_stack_style(self, focused: bool | None = None):
-        """刷新输入卡 + 工具栏拼接样式（等宽紧贴，上圆角 + 下圆角合成胶囊）
-
-        视觉结构：
-        - _input_card：上方 16px 圆角，下方直角；border 完整除了 border-bottom: none
-        - _bottom_toolbar_strip：上方直角，下方 16px 圆角；border 完整含 border-top
-          作为分隔线；左右下边框 1px 灰色，永远不变（不跟随焦点）
-        - 两张卡严丝合缝拼接，整体看起来是一张胶囊
-        - collapsed 时（系统卡片打开，input_card 高=0）：toolbar 切回四角圆角，
-          独立成一张完整卡片显示
-
-        抖动修复：
-        - spacing 永久 0，toolbar y 位置只随 _input_card 高度单调变化
-        - stylesheet 切换（圆角变化）不影响 layout 几何，无中间帧错位
-        """
+        """输入卡与固定工具栏共用实色表面，折叠时工具栏独立显示。"""
         if focused is not None:
             self._input_card_focused = focused
         if not hasattr(self, "_input_card") or not hasattr(self, "_bottom_toolbar_strip"):
@@ -3893,47 +3946,40 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         collapsed = bool(getattr(self, "_input_area_collapsed", False))
         focused = bool(getattr(self, "_input_card_focused", False)) and not collapsed
 
-        input_border = Colors.INPUT_FOCUS_BORDER if focused else Colors.INPUT_BORDER
-        # 上下边框宽度保持一致（1px），不要在焦点时加粗成 2px：
-        # 2px 的亮色 border 会形成明显的"边缘高亮"，和工具栏 1px 边框
-        # 视觉上不一致；焦点态的差异改由 underlay 的内发光承担。
-        input_border_width = 1
-        # 一体舱单色底：输入卡与工具条 strip 用同一纯色（取各自焦点态的 END 色）。
-        # 之前输入卡用渐变而 strip 用纯色，即使接缝处数值连续，「上亮下暗」
-        # 的观感仍被读成两层；且这些色都带 alpha，半透明色叠底对基底敏感，
-        # 失焦态（alpha 180）两段合成结果出现偏差 → 色差，聚焦态（alpha 250）
-        # 近不透明则无色差。这里统一把 alpha 钳到 250，合成结果与基底解耦，
-        # 两段像素级同色（渐变 START→END 仅 ~10 灰阶，损失可忽略）。
-        input_bg_raw = Colors.INPUT_FOCUS_BG_END if focused else Colors.INPUT_BG_END
-        input_bg = re.sub(r",\s*\d+\s*\)$", ", 250)", input_bg_raw.strip())
+        # 浅色取输入渐变的亮端，深色取暗色主题的底端。两段均使用实色，避免接缝。
+        light = theme_manager.is_light_theme()
+        if light:
+            surface = Colors.INPUT_FOCUS_BG_START if focused else Colors.INPUT_BG_START
+        else:
+            surface = Colors.INPUT_FOCUS_BG_END if focused else Colors.INPUT_BG_END
+        input_bg = qcolor_from_token(surface).name()
+        border = opaque_surface_color(Colors.INPUT_BORDER, 155 if light else 220, input_bg).name()
+        input_border = opaque_surface_color(Colors.INPUT_FOCUS_BORDER, 160, border).name() if focused else border
+        radius = InputGlowUnderlay.DEFAULT_RADIUS
 
-        # 同状态重复调用跳过 QSS 重解析：setStyleSheet 会触发控件树样式重建，
-        # 输入舱两张卡单次合计 ~20ms（本机，低配机更高），焦点切换路径会重复
-        # 触发。短路只覆盖 QSS 本身——光晕段不在范围内：主题可能只改
-        # glow preset（INPUT_GLOW_*）而不改底色/边框，短路会把光晕刷新一并吞掉。
-        qss_key = (input_bg, input_border, collapsed, focused)
-        if qss_key != self.__dict__.get("_bottom_input_stack_qss_key"):
-            self._bottom_input_stack_qss_key = qss_key
+        # 只对聚焦和失焦过渡。切主题、折叠和首次显示直接采用最终颜色。
+        key = (input_bg, input_border, collapsed, focused)
+        previous = self.__dict__.get("_bottom_input_stack_qss_key")
+        self._bottom_input_stack_qss_key = key
+        if isinstance(self._input_card, ComposerSurface) and isinstance(self._bottom_toolbar_strip, ComposerSurface):
+            if key != previous:
+                animate = previous is not None and previous[2] == collapsed and previous[3] != focused
+                for part in (self._input_card, self._bottom_toolbar_strip):
+                    part.set_surface(input_bg, input_border, radius, animate=animate)
+        elif key != previous:
+            # 兼容通过 UI 模块替换输入卡或工具栏的插件。
 
-            # 输入卡：上圆角 + 下直角 + border-bottom: none（让 toolbar 上 border 兼任分隔线）
             self._input_card.setStyleSheet(f"""
                 QWidget#_input_card {{
                     background: {input_bg};
-                    border: {input_border_width}px solid {input_border};
+                    border: 1px solid {input_border};
                     border-bottom: none;
-                    border-top-left-radius: 16px;
-                    border-top-right-radius: 16px;
-                    border-bottom-left-radius: 0px;
-                    border-bottom-right-radius: 0px;
+                    border-top-left-radius: {radius}px;
+                    border-top-right-radius: {radius}px;
                 }}
             """)
 
-            # toolbar：上方直角（紧贴 input_card 下方）+ 下方 16px 圆角
-            # 一体化输入舱：strip 与输入卡同一纯色底（input_bg）、同一边框色；
-            # 非 collapsed 时 border-top: none（输入卡 border-bottom 亦为 none），
-            # 两段共享一条连续外框，视觉上合成单张圆角卡；
-            # collapsed 时恢复完整边框 + 四角圆角，strip 作为独立卡显示。
-            toolbar_top_radius = 16 if collapsed else 0
+            toolbar_top_radius = radius if collapsed else 0
             strip_border_top = f"1px solid {input_border}" if collapsed else "none"
             self._bottom_toolbar_strip.setStyleSheet(f"""
                 QWidget#bottomToolbarStrip {{
@@ -3942,42 +3988,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     border-top: {strip_border_top};
                     border-top-left-radius: {toolbar_top_radius}px;
                     border-top-right-radius: {toolbar_top_radius}px;
-                    border-bottom-left-radius: 16px;
-                    border-bottom-right-radius: 16px;
+                    border-bottom-left-radius: {radius}px;
+                    border-bottom-right-radius: {radius}px;
                 }}
             """)
 
-        # === 统一胶囊光晕底层 ===
-        # 旧实现里两个 widget 各挂 QGraphicsDropShadowEffect，光晕只走各自局部
-        # 轮廓 + 接缝相互遮挡 → 看起来"上半弧形发光、下半突兀"。现在改由
-        # InputGlowUnderlay 沿整个胶囊轮廓一次性自绘；_input_card / _input_card_wrapper
-        # 与 _bottom_toolbar_strip 均已不挂载 effect，故此处无需再对占位 shadow 归零。
-
         if hasattr(self, "_input_glow_underlay"):
-            self._input_glow_underlay.set_color(QColor(Colors.INPUT_FOCUS_BORDER))
-            if focused:
-                # 只要柔和的内发光（环境光层），不要主光那层紧致高亮 ─→
-                # 避免边缘出现"亮色描边"的 lit-border 观感，让上下视觉一致。
-                # 同时复用下方的 INPUT_GLOW_AMBIENT_* token，主题可微调。
-                self._input_glow_underlay.animate_glow_to(
-                    primary_alpha=0,
-                    primary_blur=0,
-                    ambient_alpha=Colors.INPUT_GLOW_AMBIENT_ALPHA,
-                    ambient_blur=Colors.INPUT_GLOW_AMBIENT_BLUR,
-                    duration=Animations.NORMAL_MS,
-                )
-            else:
-                # 失焦态：默认完全关闭；glow preset（如 breath）会通过
-                # INPUT_GLOW_UNFOCUSED_* token 保留微光，营造"持续呼吸"的奢华感
-                self._input_glow_underlay.animate_glow_to(
-                    primary_alpha=0,
-                    primary_blur=0,
-                    ambient_alpha=Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_ALPHA,
-                    ambient_blur=Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_BLUR,
-                    duration=Animations.NORMAL_MS,
-                )
-            # 焦点 / 折叠状态变化都可能改变胶囊几何（如 toolbar 圆角切换、
-            # input_card 折叠到 0），同步一次确保 underlay 跟上
+            self._input_glow_underlay.set_color(
+                qcolor_from_token(Colors.INPUT_FOCUS_BORDER), dark=not light, surface=input_bg
+            )
+            # 保留主题预设之间的强弱差异，彩色焦点环最多向外扩展 4px。
+            alpha = Colors.INPUT_GLOW_AMBIENT_ALPHA if focused else Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_ALPHA
+            blur = Colors.INPUT_GLOW_AMBIENT_BLUR if focused else Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_BLUR
+            self._input_glow_underlay.animate_glow_to(
+                primary_alpha=0,
+                primary_blur=0,
+                ambient_alpha=min(42, round(alpha * 0.65)),
+                ambient_blur=min(4, round(blur / 6)),
+                duration=Animations.HOVER_MS,
+            )
             self._position_input_glow_underlay()
 
         # 工具栏阴影已不再挂载（原因见 bottom_toolbar_module：其 blur 四周对称扩散，
@@ -4059,12 +4088,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         bar = getattr(self, "_message_search_bar", None)
         if bar is None:
             return
+        # 独立 Tool 窗口先就位再显示，避免首帧在默认位置闪现。
+        self._position_message_search_bar()
         if bar.isVisible():
             bar.input.setFocus()
             bar.input.selectAll()
         else:
             bar.show_search(getattr(self, "_message_search_query", ""))
-        self._position_message_search_bar()
+        bar.raise_()
 
     def _position_message_search_bar(self):
         bar = getattr(self, "_message_search_bar", None)
@@ -4073,12 +4104,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         point = area.mapToGlobal(QPoint(10, 6))
         bar.setGeometry(point.x(), point.y(), max(180, area.width() - 20), 42)
-        bar.raise_()
 
     def _close_message_search(self):
         bar = getattr(self, "_message_search_bar", None)
         if bar is not None:
-            bar.hide()
+            bar.reset_search()
         self._message_search_query = ""
         self._message_search_hits = []
         self._message_search_hit_index = -1
@@ -4086,47 +4116,63 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._apply_message_search_highlight("")
 
     def _on_message_search_query(self, query: str):
-        from app.widgets.message_search import collect_message_search_hits
+        from app.widgets.message_search import MessageSearchIndex
 
         query = str(query or "").strip()
         self._message_search_query = query
-        load_history = getattr(self, "_load_all_history_for_search", None)
-        if callable(load_history):
-            load_history()
-        self._message_search_hits = collect_message_search_hits(getattr(self, "_message_batch", []), query)
-        total = len(self._message_search_hits)
+        self._message_search_hits = []
         self._message_search_hit_index = -1
         self._message_search_active_card = None
         bar = getattr(self, "_message_search_bar", None)
-        if bar is not None:
-            if query:
-                bar.set_result_count(total)
-            else:
+        if not query:
+            if bar is not None:
                 bar.result_label.clear()
-        self._apply_message_search_highlight(query)
-        if total:
-            self._navigate_message_search(1)
+            self._apply_message_search_highlight("")
+            return
 
-    def _load_all_history_for_search(self) -> None:
-        """搜索前补齐分段历史，确保老消息也能命中并定位。"""
+        def search():
+            if getattr(self, "_history_window_active", False):
+                yield from self._load_all_history_for_search()
+            batches = getattr(self, "_message_batch", [])
+            hits = MessageSearchIndex(query)
+            deadline = time.perf_counter() + 0.004
+            for index, batch in enumerate(batches):
+                hits.add_batch(index, batch)
+                if time.perf_counter() >= deadline:
+                    yield True
+                    if batches is not self._message_batch:
+                        return
+                    deadline = time.perf_counter() + 0.004
+            self._message_search_hits = hits.results()
+            if bar is not None:
+                bar.set_result_count(len(hits))
+            if hits:
+                self._navigate_message_search(getattr(bar, "direction", 1))
+            self._apply_message_search_highlight(query)
+
+        if bar is not None and callable(getattr(bar, "run_search", None)):
+            bar.run_search(search())
+        else:
+            for _ in search():
+                pass
+
+    def _load_all_history_for_search(self):
+        """每读取一个历史窗口就让出事件循环。游标未向前推进时停止。"""
         if not getattr(self, "_history_window_active", False):
             return
-        previous_start = None
-        # 每次读取由存储层限制为一页。游标没有前进时停止，避免存储插件
-        # 返回异常游标导致搜索卡死。
-        while getattr(self, "_history_has_more_before", False):
-            current_start = getattr(self, "_history_loaded_start", None)
-            if current_start == previous_start:
+        while self._history_has_more_before:
+            start = self._history_loaded_start
+            self._load_more_history_window()
+            if self._history_loaded_start >= start:
                 break
-            previous_start = current_start
-            if not self._load_more_history_window():
-                next_start = getattr(self, "_history_loaded_start", None)
-                if next_start == current_start:
-                    break
+            yield True
 
     def _apply_message_search_highlight(self, query: str, *, scroll: bool = False):
         for cards in getattr(self, "_batch_cards", ()) or ():
             for card in cards or ():
+                # 定位本身已高亮目标卡，重复投递会作废尚未落地的 JS 定位回调。
+                if query and card is self._message_search_active_card:
+                    continue
                 try:
                     card.apply_search_highlight(query, scroll=scroll)
                 except (AttributeError, RuntimeError):
@@ -4137,6 +4183,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not hits:
             return
         current = self._message_search_hit_index
+        if current == -1 and direction < 0:
+            current = 0
         self._message_search_hit_index = (current + (1 if direction >= 0 else -1)) % len(hits)
         batch_index, message_index, occurrence = hits[self._message_search_hit_index]
         bar = getattr(self, "_message_search_bar", None)
@@ -4288,7 +4336,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     logger.debug(f"[MainWidget] watcher 基线期收口失败（不影响启动）: {e}")
 
                 # 自动设置卡回放：PluginManager 扫描期只登记 schema（不能 import
-                # UI 链，否则把 Qt/qfluentwidgets 级联拖进 initialize 同步段），
+                # UI 链，否则把 Qt 级联拖进 initialize 同步段），
                 # 此处 UI 栈已就绪，统一注册（幂等；失败项留 pending 待下次）
                 try:
                     from app.plugins.managers.plugin_manager import PluginManager
@@ -4323,37 +4371,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 加载所有已启用的 UI 插件（慢插件会让出事件循环，完成后回调继续）
         self._load_all_ui_plugins(on_done=_after_plugins_loaded)
 
+    def _plugin_input_button_context(self, info):
+        """工具栏左右键与命令入口使用同一份按插件裁剪的能力池。"""
+        from app.plugins.registries.ui_plugin_registry import callback_context
+
+        context = callback_context(info.plugin_name, self, {"button_id": info.button_id})
+        if not context["session_id"]:
+            context["session_id"] = getattr(self, "_current_session_id", "") or ""
+        return context
+
     def _on_plugin_input_button_clicked(self, info):
-        """输入区插件按钮点击：组上下文（window_id + button_id）派发 info.on_click"""
         try:
-            if info.on_click is None:
-                return
-            context = {
-                "button_id": info.button_id,
-                "plugin_name": info.plugin_name,
-                "window_id": getattr(self, "_window_id", None),
-                "session_id": getattr(self, "_current_session_id", "") or "",
-                "main_widget": self,
-                "services": self._build_ui_services(),
-            }
-            info.on_click(context)
+            if info.on_click is not None:
+                info.on_click(self._plugin_input_button_context(info))
         except Exception as e:
             logger.error(f"[MainWidget] 输入区插件按钮 {info.button_id} 回调失败：{e}")
 
     def _on_plugin_input_button_right_clicked(self, info):
-        """输入区插件按钮右键：组同款上下文派发 info.on_right_click（未注册则忽略）"""
         try:
-            if getattr(info, "on_right_click", None) is None:
-                return
-            context = {
-                "button_id": info.button_id,
-                "plugin_name": info.plugin_name,
-                "window_id": getattr(self, "_window_id", None),
-                "session_id": getattr(self, "_current_session_id", "") or "",
-                "main_widget": self,
-                "services": self._build_ui_services(),
-            }
-            info.on_right_click(context)
+            if getattr(info, "on_right_click", None) is not None:
+                info.on_right_click(self._plugin_input_button_context(info))
         except Exception as e:
             logger.error(f"[MainWidget] 输入区插件按钮 {info.button_id} 右键回调失败：{e}")
 
@@ -4408,8 +4445,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         - "end"          默认：末尾追加
         - "before:<id>"  锚定到 objectName=<id> 的 widget 左侧
         - "after:<id>"   锚定到 objectName=<id> 的 widget 右侧
-        锚点缺失（典型场景：老插件使用 memory/history 锚点，系统按钮已迁出）→ 降级到
-        新建会话按钮左侧插入；新建会话按钮也不存在时兜底末尾追加。
+        锚点缺失（含已迁出的 memory/history/new_session）时追加到末尾。
         """
         if not hasattr(self, "_toolbar_capsule"):
             return
@@ -4433,18 +4469,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if capsule_layout is None:
             return
 
-        Colors.refresh()
-        btn_capsule_style = f"""
-            TransparentToolButton {{ background: transparent; border: none; }}
-            TransparentToolButton:hover {{ background: {Colors.HOVER_BG_STRONG}; border-radius: 5px; }}
-        """
-
         def _make_btn(info):
-            icon = self._resolve_input_button_icon(info)
-            btn = TransparentToolButton(icon, self._toolbar_capsule)
-            btn.setFixedSize(24, 24)
+            btn = ComposerButton(self._toolbar_capsule)
+            btn.setIcon(self._resolve_input_button_icon(info))
             btn.setToolTip(info.tooltip or info.button_id)
-            btn.setStyleSheet(btn_capsule_style)
+            btn.setAccessibleName(info.tooltip or info.button_id)
             btn.setObjectName(info.button_id)  # 供其他插件锚点匹配
             btn._plugin_input_info = info  # 供主题切换时刷新图标
             btn.clicked.connect(lambda checked=False, i=info: self._on_plugin_input_button_clicked(i))
@@ -4487,13 +4516,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 rel, _, anchor_id = info.position.partition(":")
                 idx = _find_anchor_index(anchor_id)
                 if idx < 0:
-                    # 锚点缺失（老插件用 memory/history 等已迁出按钮的 objectName）：
-                    # 降级到新建会话按钮左侧插入，保留视觉上的"系统按钮区"语义。
-                    ns_idx = _find_anchor_index("new_session")
-                    if ns_idx < 0:
-                        capsule_layout.addWidget(btn)  # 兜底：末尾追加
-                    else:
-                        capsule_layout.insertWidget(ns_idx, btn)
+                    capsule_layout.addWidget(btn)
                 elif rel == "before":
                     capsule_layout.insertWidget(idx, btn)
                 else:  # after
@@ -4830,7 +4853,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             from app.utils.theme_manager import theme_manager
             from app.utils.design_tokens import get_ui_font_size, _get_global_font
-            from qfluentwidgets import isDarkTheme
+            from app.ui import isDarkTheme
 
             theme_id = theme_manager.get_current_theme_id()
             theme_data = theme_manager.get_current_theme()
@@ -5218,19 +5241,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if command_name == "new":
                 self._new_chat_action()
                 return True
-            elif command_name == "new-window":
-                tm = TabManagerWindow.get_instance()
-                if tm is not None:
-                    tm.spawn_tab(self, new_session=True)
-                else:
-                    self._duplicate_window(branch=False)
-                return True
-            elif command_name == "branch":
-                tm = TabManagerWindow.get_instance()
-                if tm is not None:
-                    tm.spawn_tab(self, branch=True)
-                else:
-                    self._duplicate_window(branch=True)
+            elif command_name in ("new-window", "branch"):
+                self._duplicate_window(branch=command_name == "branch")
                 return True
             else:
                 # 无 Python 处理器注册 → 降级到 prompt 注入（缺处理器语义）
@@ -5548,14 +5560,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:  # noqa: BLE001
             session = None
         # 清会话 metadata 团队身份并落库（避免切回/重载又被当团队成员）
-        if session is not None:
-            try:
-                from app.core.team.team_manager import set_session_team_meta
-
-                set_session_team_meta(session, run_id="")
-                self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_handle_team_leave] 清除会话团队身份失败: {e}")
+        self._clear_session_team_identity(member_id, session=session)
 
         # 1) 先停 watcher（避免随后 rmtree 邮箱目录与监听竞态）再离开团队
         self._stop_team_watcher()
@@ -5590,6 +5595,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 6) 恢复模型选择按钮的 tooltip（离开团队后不再显示 agent 信息）
         self._update_model_selector_btn()
+        # 7) 立即刷新共享团队抽屉（批量解散/事件未及主线程时也保证 UI 同步收掉）
+        try:
+            host = TabManagerWindow.get_instance()
+            if host is not None and host.get_current_window() is self:
+                host._sync_team_tray()
+        except Exception:  # noqa: BLE001
+            pass
 
         if not silent:
             InfoBar.info(
@@ -5716,7 +5728,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         流程：
         1. 读取 template，校验 agent_name 在系统中存在
-        2. 为模板的每个角色调用 _create_fresh_window 新建全新空白窗口
+        2. 为模板的每个角色新建独立的成员会话
         3. 新窗口延后到下一帧（QTimer）切换 + join，确保 backend 初始化完成
         4. 触发 Ctrl+Shift+G 排列窗口
 
@@ -5835,11 +5847,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 团队项目。修复：开新团队时把本次 run_id 的团队工作目录重置为源标签页
         # 当前工作目录，使本次所有新成员窗口在 _apply_team_workdir 时共享同一
         # 工作树。带 run_id 写入后不再污染顶层/其他 run_id 槽位。
-        src_workdir = self._resolve_project_workdir() or ""
+        # 临时对话页的工作目录是 tmp-sessions/{window_id}，不能写进团队级
+        # workdir（会污染整个团队的统一工作树）；与 _do_join_team 同款守卫。
+        src_workdir = (
+            "" if self.__dict__.get("_is_temp_scope", False) else (self._resolve_project_workdir() or "")
+        )
         tm_mgr.set_team_workdir(src_workdir, run_id=new_run_id)
 
         # 为模板的每个角色新建一个全新空白窗口（复用公共创建链路：
-        # _create_fresh_window + 同步前置 join + 300ms 延迟 join）。
+        # 会话创建时同步登记成员身份）。
         # 注意：这是"开新团队"路径，run_id 已在上方 force 生成，
         # _spawn_team_member_window 内部 get_team_run_id() 取到的即新 run_id。
         # 🛡️ M1：透传 run_id + 模板名作为 team_label（多团队并存时按 label
@@ -5974,6 +5990,124 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.debug(f"[team] 模型档案解析失败 profile={profile_id}: {exc}")
             return ""
 
+    def _resolve_model_selection_query(self, query: str) -> Optional[tuple]:
+        """把「服务商:模型名」/「服务商」/「模型名」解析成 (config_id, model_name)。
+
+        模型档案（model_profile）与团队构建继承共用；解析不到返回 None。
+        """
+        q = str(query or "").strip()
+        valid = getattr(self, "_valid_configs", None) or {}
+        if not q or not isinstance(valid, dict) or not valid:
+            return None
+        if ":" in q:
+            provider, model_q = q.split(":", 1)
+            provider, model_q = provider.strip(), model_q.strip()
+            cid = self._resolve_service_provider(provider)
+            if cid:
+                if not model_q:
+                    default_model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+                    return (cid, default_model) if default_model else None
+                matched = self._fuzzy_match_model_name(
+                    cid, model_q.lower(), lambda: self._get_model_list_for_provider(cid)
+                )
+                return (cid, matched or model_q)
+        cid = self._resolve_service_provider(q)
+        if cid:
+            default_model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+            if default_model:
+                return (cid, default_model)
+        try:
+            target = self._resolve_history_model_target(q)
+        except Exception:  # noqa: BLE001
+            target = None
+        if target:
+            return target
+        cur = str(getattr(self, "_current_provider_name", "") or "")
+        if cur in valid:
+            try:
+                matched = self._fuzzy_match_model_name(
+                    cur, q.lower(), lambda: self._get_model_list_for_provider(cur)
+                )
+            except Exception:  # noqa: BLE001
+                matched = None
+            if matched:
+                return (cur, matched)
+        return None
+
+    def _team_member_model_selection(self, model_profile: str = "") -> Optional[tuple]:
+        """为团队新成员解析独立模型选择 (config_id, model_name)。
+
+        优先级：model_profile 指定的模型档案 → 继承构建者当前选中的模型。
+        解析不到返回 None（由调用方跳过，不写半截元数据）。
+        """
+        profile = str(model_profile or "").strip().lower()
+        if profile:
+            try:
+                model_str = self._team_model_for_profile(profile)
+            except Exception:  # noqa: BLE001
+                model_str = ""
+            target = self._resolve_model_selection_query(model_str) if model_str else None
+            if target:
+                return target
+        cid = str(getattr(self, "_current_provider_name", "") or "")
+        model = str(getattr(self, "_current_model_name", "") or "")
+        valid = getattr(self, "_valid_configs", None) or {}
+        if cid and not model and isinstance(valid, dict):
+            model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+        if cid and model:
+            return (cid, model)
+        return None
+
+    def _store_team_member_model_selection(self, session, model_profile: str = "") -> None:
+        """把成员会话的独立模型选择写入 session.metadata["model"]。
+
+        成员会话共享窗口级模型选择时，切换成员会互相沿用上一个成员的模型；
+        建成员时落定自己的 metadata["model"] 后，切成员/切回普通会话各自恢复。
+        """
+        target = self._team_member_model_selection(model_profile)
+        if not target or session is None:
+            return
+        cid, model_name = target
+        valid = getattr(self, "_valid_configs", None) or {}
+        info = valid.get(cid) if isinstance(valid, dict) else {}
+        provider_name = str((info or {}).get("provider_name", "") or "")
+        meta = getattr(session, "metadata", None)
+        if not isinstance(meta, dict):
+            meta = {}
+            session.metadata = meta
+        meta["model"] = {
+            "config_id": cid,
+            "model_name": model_name,
+            "provider_name": provider_name,
+        }
+
+    def _store_window_model_for_session(self, session) -> None:
+        """把窗口当前模型选择写入会话 metadata["model"]（已有则保留）。
+
+        普通会话（「当前智能体」）与各团队成员会话都各自持有模型选择，
+        切换时按 metadata["model"] 恢复，不再共享窗口当前模型。
+        """
+        if session is None:
+            return
+        meta = getattr(session, "metadata", None)
+        if isinstance(meta, dict):
+            cur = meta.get("model")
+            if isinstance(cur, dict) and str(cur.get("model_name") or ""):
+                return
+        cid = str(getattr(self, "_current_provider_name", "") or "")
+        model = str(getattr(self, "_current_model_name", "") or "")
+        valid = getattr(self, "_valid_configs", None) or {}
+        if cid and not model and isinstance(valid, dict):
+            model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+        if not cid or not model:
+            return
+        info = valid.get(cid) if isinstance(valid, dict) else {}
+        provider_name = str((info or {}).get("provider_name", "") or "")
+        if not isinstance(meta, dict):
+            meta = {}
+            session.metadata = meta
+        meta["model"] = {"config_id": cid, "model_name": model, "provider_name": provider_name}
+
     def _team_current_session_id(self) -> str:
         """当前 UI 绑定会话 id（空串=无）。"""
         return _mw_team_current_session_id(self)
@@ -6001,7 +6135,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _persist_session_team_meta(self, session, *, run_id: str, team_name: str = "", agent_name: str = ""):
         """把会话的团队身份写回历史记录（DB 列 + metadata）；失败只记日志。"""
         try:
-            if session is None or self.history_manager is None:
+            if session is None or getattr(session, "is_temp", False) or self.history_manager is None:
                 return
             sid = str(getattr(session, "session_id", "") or "")
             if not sid:
@@ -6021,7 +6155,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     messages,
                     title=str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or ""),
                     session_id=sid,
-                    project=self.__dict__.get("_current_project") or "默认项目",
+                    project=meta.get("project") or self.__dict__.get("_current_project") or "默认项目",
                     team_run_id=run_id,
                     team_name=team_name,
                     agent_name=agent_name,
@@ -6031,6 +6165,102 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team] 会话团队身份落库失败: {e}")
 
+    def _clear_session_team_identity(self, session_id: str, session=None) -> None:
+        """清除一个会话的团队身份（会话 metadata + 历史库 team 列）。
+
+        会话对象不在内存（后台未加载成员 / 解散批量清理）时也要把 DB 记录里的
+        team_run_id/agent_name/metadata.team 清空——否则历史侧栏仍把它当团队成员，
+        重新打开/发消息时 `_sync_team_markers_from_record` 会把它又拉回团队。
+        """
+        sid = str(session_id or "")
+        if not sid:
+            return
+        from app.core.team.team_manager import set_session_team_meta
+
+        if session is None:
+            try:
+                backend = getattr(self, "backend", None)
+                if backend is not None:
+                    session = backend.get_current_session(sid)
+            except Exception:  # noqa: BLE001
+                session = None
+        if session is None:
+            try:
+                sm = getattr(self, "session_manager", None)
+                cur = sm.get_current_session() if sm is not None else None
+                if cur is not None and str(getattr(cur, "session_id", "") or "") == sid:
+                    session = cur
+            except Exception:  # noqa: BLE001
+                session = None
+        if session is not None:
+            try:
+                set_session_team_meta(session, run_id="")
+            except Exception:  # noqa: BLE001
+                pass
+            self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
+            return
+        try:
+            hm = getattr(self, "history_manager", None)
+            if hm is None:
+                return
+            rec = hm.get_session_by_session_id(sid, cache_messages=False)
+            if not rec:
+                return
+            meta = dict(rec.get("metadata") or {})
+            meta.pop("team", None)
+            meta.pop("agent", None)
+            messages = list(rec.get("messages") or [])
+            updated = hm.update_session_by_id(
+                sid,
+                messages,
+                team_run_id="",
+                team_name="",
+                agent_name="",
+                metadata=meta,
+            )
+            if not updated:
+                hm.save_session(
+                    messages,
+                    title=str(rec.get("title") or rec.get("name") or ""),
+                    session_id=sid,
+                    project=str(rec.get("project") or "默认项目"),
+                    team_run_id="",
+                    team_name="",
+                    agent_name="",
+                    metadata=meta,
+                    allow_empty=True,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[team] 清除会话团队身份失败 {sid[:8]}: {e}")
+
+    def _forget_archived_team_members(self, session_ids) -> None:
+        """归档成功后把已归档会话从 TeamManager 成员表移除（归档 = 不再算团队成员）。"""
+        try:
+            tm = self._get_team_manager()
+        except Exception:  # noqa: BLE001
+            return
+        removed = False
+        for sid in session_ids or ():
+            sid_s = str(sid or "")
+            if not sid_s:
+                continue
+            try:
+                if tm.is_team_member(sid_s):
+                    tm.leave_team(sid_s)
+                    removed = True
+            except Exception:  # noqa: BLE001
+                pass
+        if not removed:
+            return
+        try:
+            self._sync_active_windows_to_team_manager()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._rearm_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _create_team_member_session(
         self,
         agent_name: str,
@@ -6039,6 +6269,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         team_label: str = "",
         team_name: str = "",
         model_profile: str = "",
+        model_selection: Optional[dict] = None,
         is_leader: bool = False,
         initial_messages=None,
         title: str = "",
@@ -6073,6 +6304,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     session.metadata["team_model_profile"] = str(model_profile)
                 except Exception:
                     pass
+            # 独立模型选择：成员会话各自记住自己的模型（切换成员/切回普通会话
+            # 时按 metadata["model"] 恢复，不再共享窗口当前模型）
+            try:
+                if isinstance(model_selection, dict) and model_selection.get("model_name"):
+                    meta = getattr(session, "metadata", None)
+                    if not isinstance(meta, dict):
+                        meta = {}
+                        session.metadata = meta
+                    meta["model"] = {
+                        "config_id": str(model_selection.get("config_id") or ""),
+                        "model_name": str(model_selection.get("model_name") or ""),
+                        "provider_name": str(model_selection.get("provider_name") or ""),
+                    }
+                else:
+                    self._store_team_member_model_selection(session, model_profile)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[team] 成员模型选择写入失败 {agent_name}: {exc}")
             # 团队级工作目录/项目：写进会话 metadata/归属，切回该会话时按会话解析
             try:
                 team_wd = tm.get_team_workdir(run_id) if run_id else ""
@@ -6104,18 +6352,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     session.name = title
                 except Exception:
                     pass
-            tm.join_team(
-                window_id=sid,
-                agent_name=agent_name,
-                run_id=run_id,
-                team_label=team_label,
-                model_profile=model_profile,
-            )
+            try:
+                tm.join_team(
+                    window_id=sid,
+                    agent_name=agent_name,
+                    run_id=run_id,
+                    team_label=team_label,
+                    model_profile=model_profile,
+                )
+            except Exception:
+                backend.forget_session(sid)
+                raise
             if is_leader:
                 try:
                     tm.set_leader_window_id(sid)
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[_create_team_member_session] leader 登记失败: {e}")
+            # 先触发 SessionStart hook（团队 #team_member 三条在此注入 session.messages），
+            # 再落库——否则 hook 注入消息只留在稍后被历史加载替换的临时对象里，
+            # 绑定会话从 SQLite 重载时团队上下文全部丢失。
+            if trigger_hook:
+                try:
+                    backend.trigger_session_start_hook(session)
+                except Exception:  # noqa: BLE001
+                    logger.exception(f"[_create_team_member_session] SessionStart hook 失败: {agent_name}")
             # 落库（含 team_members 快照）：切换/恢复路径按 session_id 从历史读取团队字段
             try:
                 if self.history_manager is not None and not getattr(session, "is_temp", False):
@@ -6142,11 +6402,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     )
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[_create_team_member_session] 成员会话落库失败 {agent_name}: {e}")
-            if trigger_hook:
-                try:
-                    backend.trigger_session_start_hook(session)
-                except Exception:  # noqa: BLE001
-                    logger.exception(f"[_create_team_member_session] SessionStart hook 失败: {agent_name}")
             return session
         except Exception as e:  # noqa: BLE001
             logger.error(f"[_create_team_member_session] 创建成员会话失败 {agent_name}: {e}")
@@ -6347,11 +6602,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         old_ids = [m["window_id"] for m in members if m.get("window_id")]
-        old_roles = [
-            (str(m.get("agent_name") or "").strip(), str(m.get("model_profile") or "").strip())
-            for m in members
-            if m.get("window_id")
-        ]
+        old_roles = []
+        for m in members:
+            mid = m.get("window_id")
+            if not mid:
+                continue
+            model_sel = None
+            try:
+                rec = self.history_manager.get_session_by_session_id(mid) if self.history_manager else None
+                md = (rec or {}).get("metadata") if isinstance(rec, dict) else None
+                if isinstance(md, dict) and isinstance(md.get("model"), dict):
+                    model_sel = md["model"]
+            except Exception:  # noqa: BLE001
+                model_sel = None
+            old_roles.append(
+                (str(m.get("agent_name") or "").strip(), str(m.get("model_profile") or "").strip(), model_sel)
+            )
         team_label = ""
         try:
             team_label = (tm_mgr.get_template_for_run_id(previous_run) or {}).get("name") or ""
@@ -6375,7 +6641,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.warning(f"[_handle_team_new_task] 旧成员会话离队失败 {str(mid)[:8]}: {e}")
         created = []
         leader_assigned = False
-        for role, profile in old_roles:
+        for role, profile, model_sel in old_roles:
             if not role:
                 continue
             is_leader = (not leader_assigned) and role == "leader"
@@ -6386,10 +6652,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 run_id=new_run_id,
                 team_label=team_label,
                 model_profile=profile,
+                model_selection=model_sel,
                 is_leader=is_leader,
             )
             if session is not None:
                 created.append(session)
+        if created and not leader_assigned:
+            # 旧团队无 leader 角色成员（如全员 build/plan）：新团队不设 leader 会
+            # 导致外部消息改投/leader 移交等全部退化，兜底首个新成员担任 leader。
+            try:
+                first_sid = str(getattr(created[0], "session_id", "") or "")
+                if first_sid:
+                    tm_mgr.set_leader_window_id(first_sid)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_handle_team_new_task] 兜底设置 leader 失败: {e}")
         try:
             self._sync_active_windows_to_team_manager()
         except Exception:  # noqa: BLE001
@@ -6670,7 +6946,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         # 🛡️ 停止后冷却（F1 P1-3）：手动停止后 1s 内不自动拉起 pending 邮件。
-        if time.monotonic() - getattr(self, "_last_stop_time", 0.0) < 1.0:
+        if time.monotonic() - _mw_attr(self, "_team_stop_times", {}).get(mid, 0.0) < 1.0:
             logger.debug("[TeamMail] 停止冷却期内，跳过 pending 自动处理")
             # G3：冷却只延迟不吞掉本次检查——安排过期后自动重检
             self._schedule_pending_recheck(mid)
@@ -6710,10 +6986,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         pending = _mw_attr(self, "_team_pending_recheck", None)
         if pending is None:
             pending = self._team_pending_recheck = set()
-        if mid in pending or _mw_attr(self, "_pending_recheck_scheduled", False):
+        if mid in pending:
             return
         pending.add(mid)
-        self._pending_recheck_scheduled = True
         from PyQt5.QtCore import QTimer as _QTimer
 
         _QTimer.singleShot(1150, lambda m=mid: self._pending_recheck_fire(m))
@@ -6723,8 +6998,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         mid = str(member_id or _mw_team_member_id(self))
         pending = _mw_attr(self, "_team_pending_recheck", None)
         if pending is not None:
+            if mid not in pending:
+                return
             pending.discard(mid)
-        self._pending_recheck_scheduled = False
         if getattr(self, "_is_destroyed", False):
             return
         self._check_and_process_pending(mid)
@@ -6828,9 +7104,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 当前绑定会话：走 UI 发送路径（卡片/流式渲染/哨兵）
             self._current_team_mail = ctx
             self._on_send_clicked(user_msg, hook_event="TeamMail", preserve_input=True)
-            # 🛡️ 团队邮件锁释放（Bug2）：_on_send_clicked 有多个 send 前提前 return
-            # 分支；同步检查 _is_streaming 可区分「被拦截」vs「正常进入流式」。
-            if not self._is_streaming:
+            # 已排队的请求也持有邮件锁，不能回滚成 pending 造成重复投递。
+            if not self._is_streaming and not OpenAIChatToolWindow._session_is_running(self, mid):
                 self._rollback_team_mail_processing(mid)
                 return
             from PyQt5.QtCore import QTimer as _QTimer
@@ -6843,7 +7118,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             send = getattr(self.backend, "send_to_session", None) if getattr(self, "backend", None) else None
             if callable(send):
-                delivered = bool(send(mid, user_msg, hook_event="TeamMail"))
+                # send_to_session 的 extra 原样进 engine.send_message，引擎只认
+                # _hook_event；传 hook_event 会被忽略 → 消息无 TeamMail 标记 →
+                # _mail_was_responded 永假 → 邮件回滚 pending 后立即重跑（死循环）
+                delivered = bool(send(mid, user_msg, _hook_event="TeamMail"))
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[TeamMail] 后台成员会话发送失败 {str(mid)[:8]}: {e}")
         if not delivered:
@@ -6886,16 +7164,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             held = True
         if not held:
             return
-        running = False
-        if _mw_team_is_bound_member(self, mid):
-            running = bool(getattr(self, "_is_streaming", False))
-        else:
-            try:
-                runner = self.backend.session_runner(mid) if getattr(self, "backend", None) else None
-                running = bool(runner is not None and getattr(runner, "busy", False))
-            except Exception:
-                running = False
-        if not running:
+        if _mw_team_is_bound_member(self, mid) and getattr(self, "_is_streaming", False):
+            return
+        if not OpenAIChatToolWindow._session_is_running(self, mid):
             self._rollback_team_mail_processing(mid)
 
     def _finalize_single_team_mail(self, mail: dict, done_result: str = "", member_id=None) -> bool:
@@ -7199,6 +7470,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self_sid = str(getattr(self, "_current_session_id", "") or "")
         if self_sid:
             active_ids.add(self_sid)
+        # 团队会话成员（DB 里有 team_run_id 的会话）也算活跃：应用重启后未恢复的
+        # 成员不在进程内会话表，若只按进程内活跃集合清理，打开/加入单个成员会
+        # 把其他成员的 members / team_members 快照与邮箱目录误清掉。
+        try:
+            hm = getattr(self, "history_manager", None)
+            if hm is not None:
+                for rid in tm.get_team_run_ids() or []:
+                    for rec in hm.get_team_sessions_by_run_id(rid) or []:
+                        sid = str(rec.get("session_id") or "").strip()
+                        if sid:
+                            active_ids.add(sid)
+        except Exception:  # noqa: BLE001
+            pass
         tm.set_active_window_ids(active_ids)
 
     def _get_team_manager(self):
@@ -7210,10 +7494,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """用智能体名称的 hash 生成稳定的辨识色
 
         保证输出的 HSL 颜色有良好的饱和度和亮度，避免过亮/过暗。
-        同一 agent_name 始终返回同一颜色。
+        同一 agent_name 始终返回同一颜色（跨进程/重启一致）。
         """
-        # 使用 Python 内置 hash（稳定但进程间不一致，够用）
-        h = abs(hash(agent_name)) % 360
+        import hashlib
+
+        h = int(hashlib.md5(str(agent_name).encode("utf-8")).hexdigest()[:8], 16) % 360
         # 固定饱和 65%，亮度 50%（中等亮度）
         return f"hsl({h}, 65%, 50%)"
 
@@ -7266,16 +7551,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             pass
 
-        # Tab 模式下主动同步胶囊状态：加入/离开团队时不依赖 windowTitleChanged 信号
-        # （Qt 在标题未变时不发射该信号，新建空白窗口加入团队后标题仍是默认"飘狐"，
-        # 导致 _on_win_title_changed 不触发、胶囊不显示）
-        try:
-            if self.cfg.enable_tab_manager.value:
-                _tm = TabManagerWindow.get_instance()
-                if _tm is not None:
-                    _tm.refresh_capsule_for_window(self)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[_refresh_team_ui] 同步 Tab 胶囊/分组跳过: {e}")
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        manager = TabManagerWindow.get_instance()
+        if manager is not None and manager.get_current_window() is self:
+            manager._sync_team_tray()
 
     def _get_session_display_title(self, session=None) -> str:
         """取得会话页显示标题。团队成员共用 run 级任务名，会话自身标题仍独立保存。"""
@@ -7703,7 +7983,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._apply_interrupted_messages_to_session(interrupted)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ActionQueue] 停流失败: {e}")
-        self._last_stop_time = time.monotonic()
+        self.__dict__.setdefault("_team_stop_times", {})[_mw_team_member_id(self)] = time.monotonic()
         try:
             self._sync_team_mail_on_stop()
         except Exception as e:  # noqa: BLE001
@@ -7719,13 +7999,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """输入框 / 触发 - 更新命令卡片并显示"""
         if not hasattr(self, "_command_card"):
             return
-        # 先让 CardManager 处理互斥和容器展开（仅首次生效，后续因卡片已可见而跳过）
-        self._card_manager.show_card("command", self._window_id)
-        # 再以正确 query 加载数据（CardManager 内部 show_card 会重置 query 为空）
-        self._command_card.show_card(query)
-        if self._command_card.filtered_count > 0:
-            # 把焦点还给输入框（卡片不抢焦点）
+        # 先按实际搜索结果定高，避免首帧先展开整张列表再收缩。
+        card = self._command_card
+        card.show_card(query)
+        if card.filtered_count:
+            self._card_manager.show_card("command", self._window_id)
             self.input_area.setFocus(Qt.OtherFocusReason)
+        elif self._card_manager.is_card_visible("command", self._window_id):
+            self._card_manager.hide_card("command", self._window_id)
 
     def _on_slash_dismissed(self):
         """输入框 / 触发结束 - 隐藏命令卡片"""
@@ -7739,7 +8020,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """输入框 完整命令 + 空格 - 显示参数提示
 
         将命令卡片切换到 detail 模式，显示该命令的参数提示信息。
-        如果卡片尚未显示，先让 CardManager 展开容器。
+        按参数提示的实际高度展开容器。
 
         Args:
             cmd_name: 命令名（不含 /）
@@ -7749,15 +8030,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not hasattr(self, "_command_card"):
             return
         card = self._command_card
-        # 如果卡片还没显示（首次进入 detail 模式），展开容器
-        if not card.is_card_visible:
-            self._card_manager.show_card("command", self._window_id)
-        # 构建数据源（供 detail 模式参数列表使用）
+        # 只有进入对应参数时才需要枚举。普通命令无需读取所有模型能力和团队模板。
         data_provider = {
-            "model_options": self._get_all_model_options_flat(),
-            "agent_options": self._get_selectable_agent_names(),
-            "template_options": self._get_team_template_names(),
-            "plugin_options": self._get_plugin_names(),
+            "model_options": self._get_all_model_options_flat,
+            "agent_options": self._get_selectable_agent_names,
+            "template_options": self._get_team_template_names,
+            "plugin_options": self._get_plugin_names,
         }
         # 提取当前输入文本和光标位置，让 show_command_detail 重建 widgets
         # 后能立即应用 active 状态（修复失焦→重新聚焦时 active 状态丢失）
@@ -7773,6 +8051,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             full_text=full_text,
             cursor_pos=cursor_pos,
         )
+        if card.is_card_visible:
+            self._card_manager.show_card("command", self._window_id)
         # 把焦点还给输入框
         self.input_area.setFocus(Qt.OtherFocusReason)
 
@@ -7780,6 +8060,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _get_current_workdir(self) -> str:
         """获取当前工作目录（项目根目录）"""
+        # 临时对话页：工作目录固定为整页临时目录（tmp 目录不入 _current_workdir
+        # 实例缓存，直接读缓存会拿到项目目录 → metadata.workdir / @ 文件列表错位）
+        if self.__dict__.get("_is_temp_scope", False):
+            try:
+                workdir = self.backend.tool_executor.get_workdir()
+                if workdir:
+                    return str(workdir)
+            except Exception:
+                pass
+            return ""
         # 优先从实例缓存获取
         project = getattr(self, "_current_project", "")
         if project and hasattr(self, "_current_workdir") and self._current_workdir:
@@ -7808,7 +8098,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 若顺序反转（先 CardManager 后 show_card），_do_expand 会在卡片
         # fixedHeight 尚未设置时读取 QScrollArea 默认 sizeHint（≈72px=2 item），
         # 导致容器动画到错误高度且因动画钳制 maximumHeight 不触发 Resize 修正。
-        card.show_card(workdir, query, project=getattr(self, "_current_project", ""))
+        project = getattr(self, "_current_project", "")
+        memory = self.backend.memory_manager
+        extras = []
+        if memory and not self._is_temp_scope:
+            extras = memory.additional_workspaces(project, workdir)
+        card.show_card(workdir, query, project=project, additional_roots=extras)
         self._card_manager.show_card("file_mention", self._window_id)
         # 把焦点还给输入框
         self.input_area.setFocus(Qt.OtherFocusReason)
@@ -7968,6 +8263,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             return []
 
+    def _prepare_model_selector(self):
+        """首次点击前准备浮层和本地页面，显示时再取最新模型目录。"""
+        self._ensure_model_selector_card_content()
+        self._model_selector_card.prepare_view()
+
     def _toggle_model_selector_card(self):
         """切换模型选择浮层的显示"""
         self._ensure_model_selector_card()
@@ -7975,7 +8275,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if popup.isVisible() and not popup.is_closing:
             popup.dismiss()
             return
-        self._load_model_selector_to_card()
+        # 键盘或极快点击未经过悬停，先启动本地页面，加载期间再构建模型目录。
+        self._prepare_model_selector()
+        popup.content.request_providers()
         # 顶层窗口从最小化恢复后再锚定，否则坐标按最小化前的几何算
         top_window = self.window()
         if top_window:
@@ -7992,7 +8294,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._ensure_model_selector_card_content()
         from app.core.modelmeta.selector_data import build_selector_provider_data
 
-        merged_provider_models = get_merged_provider_models()
+        # 启动早期实例配置仍在等待供应商，读取合并目录会在主线程等待插件扫描。
+        # 配置到达后 _load_model_configs 会主动刷新已打开的浮层。
+        loading = not self._valid_configs and bool(self.cfg.llm_saved_providers.value)
+        merged_provider_models = get_merged_provider_models() if self._valid_configs else {}
         provider_models_data, self._display_to_config_id, self._display_to_provider_name = (
             build_selector_provider_data(self._valid_configs, self._current_provider_name, merged_provider_models)
         )
@@ -8007,62 +8312,43 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
         self._model_selector_card_content.set_providers_data(
-            provider_models_data, current_display, self._current_model_name or "", self._display_to_provider_name
+            provider_models_data,
+            current_display,
+            self._current_model_name or "",
+            self._display_to_provider_name,
+            loading=loading,
         )
 
     # ──────────────────────────────────────────────
     # models.dev 动态数据后台预热
     # ──────────────────────────────────────────────
     def _start_models_dev_sync(self):
-        """后台预热 models.dev 动态模型数据（内存缓存未填充时）。
+        """各窗口共用模块级目录。若后台仍在加载，订阅同一轮结果，不额外持有旧目录。"""
+        from weakref import ref
 
-        主线程只读内存/文件缓存（毫秒级），零阻塞；仅当本进程尚未加载过
-        动态数据且本地缓存不可用时，才经 refresh_dynamic_models_async 在
-        后台线程发起网络拉取（30s + 15s 超时全部落在后台），完成后经
-        _models_dev_ready 信号回主线程刷新 UI。
+        from app.core.modelmeta.models_dev_sync import (
+            get_dynamic_models,
+            join_pending_refresh,
+            refresh_dynamic_models_async,
+        )
 
-        多窗口并发：类级缓存命中直接 emit 给本窗口；inflight 期间直接返回
-        （首个请求的 on_done 回调会广播所有窗口）；首个发起者负责置 inflight
-        并把结果写类级缓存、清 inflight、广播所有活跃窗口。
-        """
-        from app.core.modelmeta.models_dev_sync import get_dynamic_models, refresh_dynamic_models_async
+        window = ref(self)
 
-        # 类级内存缓存命中（多窗口已加载过）→ 直接 emit 给本窗口，无需发请求
-        cached = OpenAIChatToolWindow._models_dev_cache
-        if cached is not None:
-            self._models_dev_ready.emit(cached)
+        def _on_done(result):
+            target = window()
+            if target is not None and not getattr(target, "_is_destroyed", False):
+                try:
+                    target._models_dev_ready.emit(result)
+                except RuntimeError:
+                    pass  # Qt 窗口已销毁
+
+        if join_pending_refresh(_on_done):
             return
-
-        # 模块级缓存命中（单窗口预热已成功）→ 写类级缓存并 emit
         cached = get_dynamic_models()
         if cached.provider_models or cached.model_capabilities:
-            OpenAIChatToolWindow._models_dev_cache = cached
             self._models_dev_ready.emit(cached)
             return
-
-        # inflight 中：跳过（首个请求完成回调会广播所有窗口）
-        if OpenAIChatToolWindow._models_dev_fetch_inflight:
-            return
-
-        # 首个发起者：置 inflight、发请求，on_done 写类级缓存并广播
-        OpenAIChatToolWindow._models_dev_fetch_inflight = True
-
-        def _on_done(_r):
-            try:
-                OpenAIChatToolWindow._models_dev_cache = _r
-                # 遍历活跃窗口逐个 emit；跳过已销毁/无该信号的窗口
-                for win in window_registry.alive_window_instances():
-                    try:
-                        if getattr(win, "_is_destroyed", False):
-                            continue
-                        win._models_dev_ready.emit(_r)
-                    except RuntimeError:
-                        # C++ 对象已销毁（弱引用来不及过滤）→ 跳过
-                        continue
-            finally:
-                OpenAIChatToolWindow._models_dev_fetch_inflight = False
-
-        refresh_dynamic_models_async(on_done=_on_done)
+        refresh_dynamic_models_async(on_done=_on_done, join_if_busy=True)
 
     @pyqtSlot(object)
     def _on_models_dev_ready(self, _result):
@@ -8084,36 +8370,60 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._settings_popup.llmProviderCard._refresh_items()
 
     def _on_add_provider_from_card(self):
-        """从模型选择浮层点击「添加」按钮 - 显示添加服务商卡片"""
+        """从模型选择浮层点击「新建供应商」 - 直达设置 › 供应商 › 供应商墙"""
         if self._model_selector_visible():
             self._model_selector_card.close()
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        cc = get_global_card_controller()
+        if cc is not None and hasattr(cc, "open_provider_workspace"):
+            cc.open_provider_workspace("wall")
+            return
         self._show_provider_add_card()
 
     def _on_configure_providers_from_card(self, display_name: str = ""):
-        """从模型选择卡片点供应商编辑入口 - 打开该服务商配置卡片
+        """从模型选择卡片点供应商编辑入口 - 直达该供应商的编辑页。
 
         display_name 是网页分组行的供应商显示名；映射不到时回退到当前选中的
-        服务商（一跳到位），再回退到设置卡片并展开服务商列表。
+        服务商（一跳到位），再回退到设置 › 供应商列表。
         """
-        # 隐藏模型选择浮层
         if self._model_selector_visible():
             self._model_selector_card.close()
 
         config_id = ""
         if display_name:
             config_id = getattr(self, "_display_to_config_id", {}).get(display_name, "")
-        current_provider = config_id or getattr(self, "_current_provider_name", "")
-        if current_provider and current_provider in self._valid_configs:
-            # 直接打开该服务商配置卡片（一跳到位）
-            self._show_provider_edit_card(current_provider, self._valid_configs[current_provider])
+            if not config_id:
+                for cid, info in (getattr(self, "_valid_configs", {}) or {}).items():
+                    if display_name in (
+                        info.get("name"),
+                        info.get("provider_name"),
+                        info.get("display_name"),
+                        info.get("config_id"),
+                    ):
+                        config_id = cid
+                        break
+        if not config_id:
+            current_provider = getattr(self, "_current_provider_name", "")
+            if current_provider in (getattr(self, "_valid_configs", {}) or {}):
+                config_id = current_provider
+        provider_info = (getattr(self, "_valid_configs", {}) or {}).get(config_id) if config_id else None
+
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        cc = get_global_card_controller()
+        if cc is not None and hasattr(cc, "open_provider_workspace"):
+            if config_id and provider_info is not None:
+                cc.open_provider_workspace("edit", config_id, provider_info)
+            else:
+                cc.open_provider_workspace("list")
             return
 
-        # 回退：未选中服务商时显示设置卡片并展开服务商下拉
-        # 显示设置卡片（通过 CardManager 保证生命周期一致性，触发容器展开）
+        if config_id and provider_info is not None:
+            self._show_provider_edit_card(config_id, provider_info)
+            return
         self._card_manager.show_card("settings", self._window_id)
-        # 滚动设置卡片内容到顶部
         QTimer.singleShot(100, self._scroll_settings_to_top)
-        # 展开服务商下拉
         QTimer.singleShot(200, lambda: self._expand_provider_list_card())
 
     def _scroll_settings_to_top(self):
@@ -8171,6 +8481,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # （仅改元数据不置脏会被切会话保存链跳过）
                 self._session_dirty = True
                 self._save_current_session_to_history()
+                # 空会话（无消息的团队成员会话等）被 _session_has_history_to_save
+                # 守卫跳过：按 session_id 定向更新已存在记录的 metadata，不新建空记录
+                if self._session_dirty and self.history_manager is not None:
+                    _sid = str(getattr(cur_session, "session_id", "") or "")
+                    if _sid and self.history_manager.update_session_by_id(
+                        _sid,
+                        list(getattr(cur_session, "messages", None) or []),
+                        metadata=self._persistable_session_metadata(cur_session),
+                    ):
+                        self._session_dirty = False
         except Exception:  # noqa: BLE001 - 记录失败不拦模型切换
             pass
         # 保存到全局配置（作为新窗口的默认值，不影响当前窗口实例）
@@ -8221,13 +8541,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         meta = getattr(session, "metadata", None) or {}
         m = meta.get("model") if isinstance(meta, dict) else None
-        if not isinstance(m, dict):
+        model_name = str(m.get("model_name") or "") if isinstance(m, dict) else ""
+        if not model_name:
+            # 成员会话未写 metadata["model"]（旧数据/外部恢复）：按模型档案兜底
+            profile = str(meta.get("team_model_profile") or "") if isinstance(meta, dict) else ""
+            if profile:
+                try:
+                    model_str = self._team_model_for_profile(profile)
+                except Exception:  # noqa: BLE001
+                    model_str = ""
+                if model_str:
+                    valid = getattr(self, "_valid_configs", None) or {}
+                    if not valid:
+                        provider_hint, model_hint = (
+                            (p.strip(), m.strip()) if ":" in model_str else ("", model_str.strip())
+                        )
+                        self._pending_model_restore = (model_hint, provider_hint, "")
+                        return
+                    try:
+                        target = self._resolve_model_selection_query(model_str)
+                    except Exception:  # noqa: BLE001
+                        target = None
+                    if target and target != (self._current_provider_name, self._current_model_name):
+                        self._current_provider_name, self._current_model_name = target
+                        self._user_manually_selected_model = True
+                        self._update_model_selector_btn()
+                        self._refresh_context_usage_indicator()
             return
-        model_name = str(m.get("model_name") or "")
         config_id = str(m.get("config_id") or "")
         provider_hint = str(m.get("provider_name") or "")
-        if not model_name:
-            return
         if not self._valid_configs:
             # 启动早期配置晚于会话显示就绪：暂存待 _load_model_configs 补恢复
             self._pending_model_restore = (model_name, provider_hint, config_id)
@@ -8355,6 +8697,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 replies.append(msg)
         return [] if turn_id else replies
 
+    @staticmethod
+    def _latest_reply_message(messages):
+        """本轮最新一条 assistant（不以卡片 turn_id 定位，插话/换卡后仍成立）。
+
+        _reply_messages 依赖卡片 _turn_id 与消息里的 user 匹配：插话后
+        _on_queued_user_injected 新建的卡片没有 _turn_id，按卡片边界定位会返回空，
+        导致插话/换段后整段不写 elapsed。写整轮耗时改用本方法。
+        """
+        for index in range(len(messages or []) - 1, -1, -1):
+            msg = messages[index]
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                return msg
+            if role == "user" and not _is_hook_message(msg):
+                return None
+        return None
+
+    def _stamp_final_reply_elapsed(self, elapsed: float) -> None:
+        """把轮次落定的整轮耗时写入 session.messages 本轮最后一条 assistant。"""
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        if session is None or not getattr(session, "messages", None):
+            return
+        target = self._latest_reply_message(session.messages)
+        if target is None:
+            return
+        target["elapsed"] = round(float(elapsed), 1)
+        self._session_dirty = True
     def _round_model_snapshot(self) -> tuple:
         """本轮回复真实使用的 (model_name, config_id)。
 
@@ -8488,7 +8859,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _get_model_btn_text_style(self) -> str:
         """动态构建模型按钮文字样式（运行时重新计算 font_size_css）"""
         Colors.refresh()
-        return f"color: {Colors.TEXT_PRIMARY}; {font_size_css(13)} font-weight: bold; background: transparent;"
+        return (
+            f"color: {Colors.TEXT_PRIMARY}; {font_size_css(11)} "
+            "font-weight: normal; background: transparent; border: none;"
+        )
 
     def _refresh_provider_icon_pixmap(self):
         """按当前主题重设输入框模型按钮的服务商 icon 位图。
@@ -8504,13 +8878,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if pname in self._valid_configs:
             pname = self._valid_configs[pname].get("provider_name", pname)
         icon = get_provider_icon(pname) if pname else None
-        if icon and not icon.isNull():
-            pm = icon.pixmap(15, 15)
-            if pm.width() != pm.height():
-                pm = pm.scaled(15, 15, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self._model_btn_icon.setPixmap(pm)
-        else:
-            self._model_btn_icon.setPixmap(get_icon("大模型").pixmap(15, 15))
+        if not icon or icon.isNull():
+            icon = get_icon("大模型")
+        # 按屏幕像素密度取样，避免小图标被放大后发虚。
+        ratio = self._model_btn_icon.devicePixelRatioF()
+        side = round(15 * ratio)
+        pm = icon.pixmap(side, side)
+        if max(pm.width(), pm.height()) > side:
+            pm = pm.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pm.setDevicePixelRatio(ratio)
+        self._model_btn_icon.setPixmap(pm)
 
     def _update_model_selector_btn(self):
         """更新模型选择按钮的图标和文字显示"""
@@ -8532,7 +8909,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 设置文字（用 display_name 给用户看，避免 UUID 显示）
         if self._current_provider_name and self._current_model_name:
-            self._model_btn_text.setText(self._current_model_name)
+            self._model_btn_text.setText(model_button_text(self._current_model_name))
             caps = resolve_capabilities_for_model(self._current_model_name, self._current_provider_def_name())
             note = caps.get("note", "")
             # 第一行：服务商 · 模型 · 价格(单位在末尾一次) · 多模态/思考
@@ -8561,77 +8938,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._model_btn_text.setText(display)
             self.current_model_btn.setToolTip(display)
         else:
-            self._model_btn_text.setText("选择模型...")
+            self._model_btn_text.setText("选择模型")
             self.current_model_btn.setToolTip("")
 
+        self.current_model_btn.setAccessibleName(self.current_model_btn.toolTip() or "选择模型")
         self._update_balance_display()
         self._update_settings_effort_btn()
 
-    def _effort_capsule_colors(self, effort: str):
-        """思考强度等级 → 胶囊配色 (text, bg, border)。
-
-        色阶语义：low 绿 / medium 蓝 / high 琥珀 / max 紫；未知等级默认蓝。
-        """
-        Colors.refresh()
-        palette = {
-            # low 用饱和绿（SUCCESS）替代淡绿，浅色主题下仍清晰可读
-            "low": (Colors.SUCCESS, "rgba(34,197,94,0.14)", "rgba(34,197,94,0.35)"),
-            "medium": (Colors.RING_NORMAL, "rgba(90,169,255,0.10)", "rgba(90,169,255,0.30)"),
-            "high": (Colors.TAG_ORANGE_TEXT, "rgba(255,179,102,0.12)", "rgba(255,179,102,0.30)"),
-            "max": (Colors.TAG_PURPLE_TEXT, "rgba(179,136,255,0.12)", "rgba(179,136,255,0.30)"),
-        }
-        return palette.get(str(effort or "").lower(), palette["medium"])
-
-    def _get_settings_effort_style(self, effort: str = "") -> str:
-        """思考强度胶囊样式（主题感知：背景/文字色随主题与等级刷新）"""
-        text_color, bg_color, border_color = self._effort_capsule_colors(effort)
-        return f"""
-            QLabel {{
-                background: {bg_color};
-                color: {text_color};
-                border: 1px solid {border_color};
-                border-radius: 5px;
-                padding: 1px 3px;
-                {font_size_css(10)}
-                font-weight: 600;
-                {get_font_family_css()}
-            }}
-        """
-
     def _update_settings_effort_btn(self):
-        """参数配置按钮显示当前思考强度（模型支持 reasoning_effort 且思考开启时）。
-
-        显示条件：模型能力 thinking_param == "reasoning_effort"（可调强度等级）、
-        当前配置里有"思考等级"值、且思考模式为开启。
-        开关型思考（thinking）/ 无等级模型 / 思考模式关闭 → 只显图标。
-
-        等级会经 normalize_reasoning_effort 强制校验：保存值不在该模型
-        reasoning_effort_values 中时回退到中间值，胶囊颜色随等级变化。
-        """
-        if not hasattr(self, "_settings_effort_label") or not hasattr(self, "effort_btn"):
+        """仅在启用分级思考时展示模型支持的强度。"""
+        if not hasattr(self, "effort_btn"):
             return
-        text = ""
         effort = ""
-        tooltip = "点击切换思考强度等级"
-        try:
-            if self._current_model_name:
-                caps = resolve_capabilities_for_model(self._current_model_name, self._current_provider_def_name())
-                if caps.get("supports_thinking") and caps.get("thinking_param") == "reasoning_effort":
-                    config = self._get_current_model_config()
-                    raw_effort = config.get("思考等级", "")
-                    thinking_mode = config.get("思考模式", True)
-                    # 思考模式关闭 → reasoning_effort 不会随请求发送，不显示强度
-                    if raw_effort and self._is_thinking_enabled(thinking_mode):
-                        # 强制校验：无效等级回退到该模型可选值的中间配置
-                        effort = normalize_reasoning_effort(raw_effort, caps.get("reasoning_effort_values"))
-                        text = effort
-                        tooltip = f"点击切换思考强度等级 · 当前: {effort}"
-        finally:
-            self._settings_effort_label.setText(text)
-            self._settings_effort_label.setVisible(bool(text))
-            self.effort_btn.setVisible(bool(text))
-            self._settings_effort_label.setStyleSheet(self._get_settings_effort_style(effort))
-            self.effort_btn.setToolTip(tooltip)
+        values = []
+        if self._current_model_name:
+            caps = resolve_capabilities_for_model(self._current_model_name, self._current_provider_def_name())
+            if caps.get("supports_thinking") and caps.get("thinking_param") == "reasoning_effort":
+                config = self._get_current_model_config()
+                raw_effort = config.get("思考等级", "")
+                if raw_effort and self._is_thinking_enabled(config.get("思考模式", True)):
+                    values = caps.get("reasoning_effort_values") or []
+                    effort = normalize_reasoning_effort(raw_effort, values)
+        self.effort_btn.set_level(effort, values)
+        self.effort_btn.setVisible(bool(effort))
 
     @staticmethod
     def _is_thinking_enabled(value) -> bool:
@@ -8713,9 +9042,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         session_id = session.session_id
         previous = self.__dict__.get("_ctx_usage_session_id")
-        self._ctx_usage_session_id = session_id
         if previous is not None and previous != session_id:
             ring.set_usage(0, 0, 0)
+            force = True
+            self._ctx_usage_empty_retries = 0
             force = True
 
         now = time.monotonic()
@@ -8779,7 +9109,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         elif error or not isinstance(snapshot, dict):
             if error:
                 logger.debug(f"[CtxRing] 快照后台计算失败: {error}")
+        elif not snapshot:
+            # engine 未就绪（切到被回收的会话时 runner 尚未重建）：空快照不是 0 占用，
+            # 不能画成 0%，补一轮等 bind_ui_session 建好引擎；限次防无限补刷。
+            retries = int(self.__dict__.get("_ctx_usage_empty_retries", 0) or 0) + 1
+            self._ctx_usage_empty_retries = retries
+            if retries <= 3:
+                self._ctx_usage_pending = True
         elif gen == getattr(self, "_ctx_usage_gen", 0) and session is not None:
+            self._ctx_usage_empty_retries = 0
             ring = getattr(self, "context_usage_ring", None)
             if ring:
                 ring.set_usage(
@@ -8800,6 +9138,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 card = getattr(self, "_current_assistant_card", None)
                 if card and not _is_sip_deleted(card) and used_for_display > 0:
                     card.set_meta_info(token_usage={"total": used_for_display})
+            self._refresh_cache_stats()
         # 合并等待中的刷新，立即补算最新值。
         if getattr(self, "_ctx_usage_pending", False):
             self._ctx_usage_pending = False
@@ -9043,17 +9382,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             cc._on_provider_edit_closed()
 
     def _show_provider_add_card(self):
-        """（委托全局卡片控制器 GlobalCardController）
-
-        P1-7 起先开预置卡片墙（`_show_provider_picker_card`），由卡片墙决定
-        进「预置表单」还是「自定义表单」。
-        """
+        """打开设置 › 供应商页的供应商墙（统一 Web 页，不再弹独立 Qt 卡片）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
 
         cc = get_global_card_controller()
         if cc is not None:
-            cc._show_provider_picker_card()
-
+            if hasattr(cc, "open_provider_workspace"):
+                cc.open_provider_workspace("wall")
+            else:
+                cc._show_provider_picker_card()
     def _show_hook_add_card(self):
         """（委托全局卡片控制器 GlobalCardController）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
@@ -9087,13 +9424,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             cc._on_hook_edit_closed()
 
     def _show_provider_edit_card(self, config_id: str, provider_info: dict):
-        """（委托全局卡片控制器 GlobalCardController）"""
+        """打开设置 › 供应商 › 该供应商编辑页（统一 Web 页）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
 
         cc = get_global_card_controller()
         if cc is not None:
-            cc._show_provider_edit_card(config_id, provider_info)
-
+            if hasattr(cc, "open_provider_workspace"):
+                cc.open_provider_workspace("edit", config_id, provider_info)
+            else:
+                cc._show_provider_edit_card(config_id, provider_info)
     def _show_mcp_add_card(self):
         """（委托全局卡片控制器 GlobalCardController）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
@@ -9266,8 +9605,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if any_window_dragging:
             return
         if hasattr(self, "input_area"):
+            # 同时打开第二张卡时保持当前进度，不把半途高度记成原始高度。
+            if self.__dict__.get("_input_area_collapsed"):
+                return
             # 标记系统卡片处于打开状态
             self._system_cards_open = True
+            if footer := self.__dict__.get("_welcome_footer"):
+                footer.set_suspended(True)
             if composer := self.__dict__.get("_composer_tray"):
                 composer.set_suspended(True)
 
@@ -9284,56 +9628,54 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._apply_bottom_input_stack_style(False)
             card = self._input_card
             start_h = card.height()
-            self._input_card_uncollapsed_h = max(start_h, 1)
+            anim = self.__dict__.get("_collapse_anim")
+            if anim is None or anim.state() != QVariantAnimation.Running:
+                self._input_card_uncollapsed_h = max(start_h, 1)
             card.setMinimumHeight(0)
-            if not Animations.motion_enabled() or start_h <= 0:
-                # reduced-motion / 已收起：保持原同步行为
-                card.setMaximumHeight(0)
-                self.input_area.setVisible(False)
-                card.update()
-                return
-            # 高度动画收起：input_area 保持可见跟随裁切，动画收尾再隐藏
-            # （原版 setUpdatesEnabled(False) 同步隐藏是为避免中间帧抖动；
-            #   动画版有意展示过渡帧，收尾时一次性隐藏 + 锁死高度）
-            card.setMaximumHeight(start_h)
+            self._input_card_wrapper.setMaximumHeight(start_h)
             self._start_input_collapse_anim(float(start_h), 0.0)
 
     def _start_input_collapse_anim(self, start_h: float, end_h: float):
-        """输入卡高度收起/展开动画（复用同一动画对象，方向由 end_h 决定）"""
-        anim = getattr(self, "_collapse_anim", None)
-        if anim is None:
-            anim = QVariantAnimation(self)
-            anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
-            anim.valueChanged.connect(self._on_input_collapse_value)
-            anim.finished.connect(self._on_input_collapse_finished)
-            self._collapse_anim = anim
-        anim.stop()
-        anim.setDuration(Animations.NORMAL_MS)
-        anim.setStartValue(float(start_h))
-        anim.setEndValue(float(end_h))
-        anim.start()
+        """从当前实测高度续接。反向时撤销前一次的隐藏或解除限高回调。"""
+        from app.utils.motion import retarget
 
-    def _on_input_collapse_value(self, v):
-        if hasattr(self, "_input_card"):
-            self._input_card.setMaximumHeight(max(0, int(round(float(v)))))
+        anim = self.__dict__.get("_collapse_anim")
+        if anim is None:
+            anim = self._collapse_anim = QVariantAnimation(self)
+            anim.valueChanged.connect(self._on_input_collapse_value)
+        opening = end_h > 0
+        if not retarget(
+            anim,
+            start_h,
+            end_h,
+            duration=Animations.ENTER_MS if opening else Animations.EXIT_MS,
+            curve=Animations.EASE_ENTER if opening else Animations.EASE_EXIT,
+            on_finished=self._on_input_collapse_finished,
+        ):
+            self._on_input_collapse_finished()
+        elif isinstance(self.__dict__.get("_input_glow_underlay"), InputGlowUnderlay):
+            full_height = round(end_h) if opening else self._input_card_uncollapsed_h
+            self._input_glow_underlay.set_draft_fade(full_height, self._bottom_toolbar_strip.height())
+
+    def _on_input_collapse_value(self, value):
+        height = max(0, round(value))
+        # 约束外层，让布局在同一帧分配输入卡和工具栏。只缩内层会被旧的
+        # wrapper 居中一帧，上下各留一条空带。
+        wrapper = self._input_card_wrapper
+        if wrapper.maximumHeight() != height:
+            wrapper.setMaximumHeight(height)
+            # 高度限制会立即裁短控件，原点却要等下次布局。只同步输入区内的布局。
+            self._bottom_input_layout.activate()
 
     def _on_input_collapse_finished(self):
-        """收起/展开动画收尾：按方向分别锁死高度或交还内容自适应"""
-        anim = getattr(self, "_collapse_anim", None)
-        if anim is None or not hasattr(self, "_input_card"):
-            return
-        end_h = int(round(float(anim.endValue() or 0)))
-        if end_h <= 0:
-            # 收起完成：隐藏输入区并锁死高度
-            if getattr(self, "_system_cards_open", False):
-                self.input_area.setVisible(False)
-                self._input_card.setMaximumHeight(0)
-                self._input_card.update()
+        if isinstance(self.__dict__.get("_input_glow_underlay"), InputGlowUnderlay):
+            self._input_glow_underlay.set_draft_fade()
+        if self._system_cards_open:
+            self.input_area.hide()
+            self._input_card_wrapper.setMaximumHeight(0)
         else:
-            # 展开完成：放开高度约束，交还内容自适应
-            self._input_card.setMaximumHeight(16777215)
+            self._input_card_wrapper.setMaximumHeight(16777215)
             self._on_input_area_height_changed()
-            self._input_card.update()
 
     def _do_hide_input_area(self):
         """保留向后兼容 — 已在 _on_system_card_opened 同步执行 setVisible(False)
@@ -9347,10 +9689,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _on_system_card_closed(self, card_id: str):
         """系统卡片关闭时检查是否还有其他同类卡片开着，没有则恢复文本输入框
 
-        关键顺序：必须先 setFixedHeight(91) 恢复 _input_card 高度，
-        再 setVisible(True) input_area。理由与 _on_system_card_opened 对称：
-        避免 setVisible(True) 时 _input_card 仍 39px，input_area 加入
-        layout 后 toolbar 几何被推到 53-87（容器外）造成视觉跳变。
+        先在原限高内恢复编辑器，读取多行草稿和附件的实际目标高度，再解除约束。
 
         Args:
             card_id: 卡片 ID。特殊值 "hot_reload_restore" 表示强制恢复，
@@ -9372,6 +9711,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     return
         # 所有系统卡片已关闭，清除打开标记
         self._system_cards_open = False
+        if footer := self.__dict__.get("_welcome_footer"):
+            footer.set_suspended(False)
 
         if hasattr(self, "input_area"):
             self.input_area.setFocusPolicy(Qt.ClickFocus)
@@ -9386,15 +9727,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 tray.setVisible(bool(getattr(self, "_welcome_layout_active", False)))
             card = self._input_card
             card.setMinimumHeight(0)
-            target_h = int(getattr(self, "_input_card_uncollapsed_h", 91))
+            start_h = max(card.height(), 0)
             self.input_area.setVisible(True)
-            if not Animations.motion_enabled():
-                card.setMaximumHeight(16777215)
-                self._on_input_area_height_changed()
-                card.update()
-                return
-            # 高度从当前值动画回塌缩前高度，动画结束后放开约束
-            self._start_input_collapse_anim(float(max(card.height(), 0)), float(target_h))
+            target_h = card.sizeHint().height()
+            if target_h <= 0:
+                target_h = getattr(self, "_input_card_uncollapsed_h", 91)
+            self._start_input_collapse_anim(float(start_h), float(target_h))
 
     def _system_cards(self) -> list:
         """返回所有系统卡片的列表，用于检查是否有系统卡片可见
@@ -9478,6 +9816,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 🛡️ 团队实时状态同步：流式/思考/提问 → busy；空闲 → idle
             # （覆盖所有流式/思考阶段，供 team_manage(action=list) 查询路径可见）
             self._sync_team_member_runtime_status(state)
+            # 当前会话的 _ai_state 是当前成员卡片状态的来源之一（thinking 等
+            # 活动表不覆盖的状态）：状态变化时刷新共享团队抽屉，不依赖切会话。
+            try:
+                host = TabManagerWindow.get_instance()
+                if host is not None and host.get_current_window() is self:
+                    host._sync_team_tray()
+            except Exception:  # noqa: BLE001 - 抽屉刷新失败不拦状态推进
+                pass
 
     def _sync_team_member_runtime_status(self, state: str) -> None:
         """将 AI 状态同步到团队成员 runtime 状态（按当前会话成员身份；非成员静默跳过）"""
@@ -9669,8 +10015,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         收敛所有「会话状态变化 → 历史卡片/欢迎卡片同步」路径：
         1. 本窗口为活跃窗口且历史页可见时触发页面自刷新（页面按 current_tab
            分流历史/归档列表）
-        2. 本窗口欢迎卡片缓存失效；当前正显示欢迎卡片（空会话）时交错调度重建，
-           确保 recent_sessions/top_by_count 拿到最新数据
+        2. 空会话缺少欢迎卡片时按需补建，已有卡片不受历史变化影响
         3. broadcast=True 时广播 Tab 管理器其他窗口（接收方 broadcast=False
            防递归），修复跨窗口会话状态不即时同步
 
@@ -9688,14 +10033,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         #   窗口只通知时机；仅本窗口为活跃窗口时触发（后台窗口数据变更不打扰
         #   活跃页面，多窗口串态防护语义不变）。
         self._refresh_history_page_if_active()
-        # 2. 欢迎卡片数据同步：优先「软更新」——缓存卡片仍在时保留
-        #    QWebEngineView 实例、仅重渲染 body（避免其他标签页对话完成广播
-        #    到本窗口时欢迎卡片被销毁重建，视觉上"重新加载一下"+ 100-500ms
-        #    主线程卡顿）；缓存无活卡片时退回旧逻辑：失效缓存，当前正显示
-        #    欢迎卡片（空会话）且窗口可见 → 同步重建（摘除旧卡后立即补位，
-        #    避免延迟空白）；窗口不可见（Tab 后台）→ 仅失效缓存，切回时
-        #    _on_tab_selected 补刷；已有 pending 渲染（_create_new_session 的
-        #    schedule）→ 由槽位回调重建，避免双渲染 QWebEngineView。
+        # 2. 历史列表只在侧栏维护，已有首页和插件页面保持原样。
         if not self._refresh_welcome_card_data():
             self._invalidate_welcome_card()
             if (
@@ -9713,7 +10051,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._show_initial_welcome()
                 else:
                     self._schedule_initial_welcome()
-        # 3. Tab 模式广播其他窗口
+        # 3. 工作区树刷新（新会话落库 / 标题、时间变化后历史行同步）：走 250ms 防抖，
+        #    一次新建/保存里的多次通知会合并成一次重建
+        try:
+            tm = TabManagerWindow.get_instance()
+            if tm is not None:
+                tm.refresh_workspace_tree()
+        except Exception:
+            pass
+        # 4. Tab 模式广播其他窗口
         if broadcast:
             self._broadcast_history_data_changed()
 
@@ -9801,7 +10147,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             tm = TabManagerWindow.get_instance()
             if tm is not None:
                 if index == -1:
-                    new = tm.enter_new_chat()
+                    new = tm.enter_new_chat(temp_scope=bool(self.__dict__.get("_is_temp_scope", False)))
                 else:
                     record = self._history_popup_card.get_history_at_index(index)
                     if record is not None and tm.activate_session_window(str(record.get("session_id") or "")):
@@ -9815,7 +10161,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 新建会话：进入唯一新建页草稿（发消息前不占标签页；历史页签保持）
             tm = TabManagerWindow.get_instance()
             if tm is not None and hasattr(tm, "enter_new_chat"):
-                tm.enter_new_chat()
+                tm.enter_new_chat(temp_scope=bool(self.__dict__.get("_is_temp_scope", False)))
             else:
                 self._create_new_session()
         else:
@@ -9827,15 +10173,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # ★ 页签保持（仅流式分支）：流式时点会话开新标签页不改变工作台当前页签，
         # 保持批量翻阅体验；非流式路径已在上方加载后收起
 
-    def _on_team_restore_requested(self, run_id: str):
-        """从历史面板恢复团队会话（会话化：按旧成员角色建全新成员会话）。
+    def _on_team_restore_requested(self, run_id: str, target_agent: str = "", target_window_id: str = ""):
+        """从历史面板恢复团队会话（复用原 run_id 与既有成员会话）。
 
-        恢复语义：内容恢复 + 新 session_id + 新 run_id（恢复是一次新的团队运行，
-        产生新会话记录，不覆盖原历史记录）。成员会话建在当前唯一窗口的 backend 上，
-        登记 TeamManager（成员 id = 新 session_id），最后切到 leader 会话。
+        会话化后成员会话本身已持久在历史库中，恢复 = 重新登记 TeamManager
+        成员并打开目标成员会话；不再复制新 run/新 session（否则历史列表
+        会多出一条重复团队会话）。快照只作旧成员/同角色多成员的补充依据，
+        且合并该 run 下全部会话的 team_members（单条快照常只含部分成员）。
 
         Args:
-            run_id: 要恢复的团队运行标识（来自 history_card.teamRestoreRequested）
+            run_id: 要恢复的团队运行标识（来自 history 团队动作）
+            target_agent: 恢复后要进入的成员角色名（点无会话成员触发恢复时传入）
+            target_window_id: 目标成员的旧 window_id（同角色多成员时消歧）
         """
         if not run_id or getattr(self, "_is_destroyed", False):
             return
@@ -9858,157 +10207,227 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             return
 
-        # 2) 恢复 = 创建**独立**新团队：新 run_id（不动现有团队/现有 run 槽位）
-        tm_mgr = self._get_team_manager()
-        new_run_id = uuid.uuid4().hex
-
-        by_agent: Dict[str, Dict] = {}
-        for session in member_sessions:
-            agent_name = (session.get("agent_name") or "").strip()
-            if not agent_name:
-                continue
-            cur = by_agent.get(agent_name)
-            if cur is None or (session.get("last_time") or "") > (cur.get("last_time") or ""):
-                by_agent[agent_name] = session
-
-        # 成员快照：最新会话的 team_members（含同角色多成员）→ 成员计划；
-        # 无快照（老数据）→ 按 agent 每角色 1 个
         from app.utils.history_manager import parse_team_members_snapshot
 
-        _latest_session = max(member_sessions, key=lambda s: s.get("last_time") or "", default=None)
-        snapshot_members: List[Dict] = []
-        if _latest_session:
-            for rec in parse_team_members_snapshot((_latest_session.get("team_members") or "").strip()):
-                if rec not in snapshot_members:
-                    snapshot_members.append(rec)
+        tm_mgr = self._get_team_manager()
+        team_label = next(
+            (
+                str(s.get("team_name") or "").strip()
+                for s in member_sessions
+                if str(s.get("team_name") or "").strip()
+            ),
+            "",
+        )
+        if not team_label:
+            try:
+                team_label = str(tm_mgr.get_team_label_by_run(run_id) or "").strip()
+            except Exception:  # noqa: BLE001
+                team_label = ""
+        team_label = team_label or "团队对话"
 
-        sessions_by_agent: Dict[str, List[Dict]] = {}
+        # 2) 合并全部成员会话的 team_members 快照（同一批成员同秒落库时，
+        #    单条快照常只含创建当时已 join 的部分成员，按单条读取会漏人）
+        snapshot_members: List[Dict[str, Any]] = []
         for session in member_sessions:
-            agent_name = (session.get("agent_name") or "").strip()
-            if agent_name:
+            for rec in parse_team_members_snapshot((session.get("team_members") or "").strip()):
+                key = (rec.get("agent_name") or "", rec.get("window_id") or "")
+                existing = next(
+                    (r for r in snapshot_members if (r.get("agent_name"), r.get("window_id")) == key),
+                    None,
+                )
+                if existing is None:
+                    snapshot_members.append(dict(rec))
+                elif not existing.get("model_profile") and rec.get("model_profile"):
+                    existing["model_profile"] = rec["model_profile"]
+
+        sessions_by_agent: Dict[str, List[Dict[str, Any]]] = {}
+        for session in member_sessions:
+            agent_name = str(session.get("agent_name") or "").strip()
+            sid = str(session.get("session_id") or "").strip()
+            if agent_name and sid:
                 sessions_by_agent.setdefault(agent_name, []).append(session)
         for lst in sessions_by_agent.values():
-            lst.sort(key=lambda s: s.get("last_time") or "", reverse=True)
+            lst.sort(key=lambda s: str(s.get("last_time") or ""), reverse=True)
 
-        plan: List[tuple] = []
-        if snapshot_members:
-            _wid_agents: set = set()
-            for rec in snapshot_members:
-                agent = rec["agent_name"]
-                if rec.get("window_id"):
-                    plan.append((agent, rec.get("model_profile", "")))
-                    _wid_agents.add(agent)
-            _plain_seen: set = set()
-            for rec in snapshot_members:
-                agent = rec["agent_name"]
-                if rec.get("window_id") or agent in _wid_agents or agent in _plain_seen:
-                    continue
-                _plain_seen.add(agent)
-                plan.append((agent, ""))
-        else:
-            plan = [(agent, "") for agent in by_agent]
-
-        team_display_name = next(
-            (s.get("team_name") for s in member_sessions if (s.get("team_name") or "").strip()),
-            "团队对话",
-        )
-
-        # 3) 每个计划角色新建成员会话（复用旧会话消息内容）
-        restored_sessions = []
-        restored_infos = []
-        agent_index: Dict[str, int] = {}
-        leader_assigned = False
-        for agent_name, model_profile in plan:
-            idx = agent_index.get(agent_name, 0)
-            agent_index[agent_name] = idx + 1
-            agent_sessions = sessions_by_agent.get(agent_name, [])
-            old = agent_sessions[idx] if idx < len(agent_sessions) else {}
-            old_sid = str(old.get("session_id") or "")
-            try:
-                messages = self.history_manager.get_session_messages(old_sid) if old_sid else []
-            except Exception:
-                messages = []
-            title = (old.get("title") or old.get("name") or "").strip()
-            is_leader = (not leader_assigned) and agent_name == "leader"
-            if is_leader:
-                leader_assigned = True
-            try:
-                session = self._create_team_member_session(
-                    agent_name,
-                    run_id=new_run_id,
-                    team_label=team_display_name,
-                    model_profile=model_profile,
-                    is_leader=is_leader,
-                    initial_messages=messages or None,
-                    title=title,
-                    project=str(old.get("project") or ""),
+        # 3) 成员槽：有 window_id 的快照优先；同角色的无 window_id 模板/旧格式槽不再重复
+        wid_agents = {str(r.get("agent_name") or "") for r in snapshot_members if r.get("window_id")}
+        slots: List[Dict[str, Any]] = []
+        seen_slot_keys: set = set()
+        for rec in snapshot_members:
+            agent = str(rec.get("agent_name") or "").strip()
+            old_wid = str(rec.get("window_id") or "").strip()
+            if not agent:
+                continue
+            if not old_wid and agent in wid_agents:
+                continue
+            key = (agent, old_wid)
+            if key in seen_slot_keys:
+                continue
+            seen_slot_keys.add(key)
+            slots.append(
+                {
+                    "agent_name": agent,
+                    "old_window_id": old_wid,
+                    "model_profile": str(rec.get("model_profile") or ""),
+                    "session": None,
+                    "sid": "",
+                }
+            )
+        if not slots:
+            for agent in sessions_by_agent:
+                slots.append(
+                    {
+                        "agent_name": agent,
+                        "old_window_id": "",
+                        "model_profile": "",
+                        "session": None,
+                        "sid": "",
+                    }
                 )
-                if session is None:
-                    continue
-                restored_sessions.append(session)
-                restored_infos.append((str(session.session_id or ""), agent_name, model_profile))
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"[_on_team_restore_requested] 恢复成员 {agent_name} 失败: {e}")
 
-        # 4) 重建 team_members 快照（清除历史残留 wid，多次恢复成员数恒定）
-        try:
-            tm_mgr.rebuild_team_members_snapshot(
-                [
-                    (sid, agent_name, new_run_id, team_display_name, model_profile)
-                    for sid, agent_name, model_profile in restored_infos
-                ]
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[_on_team_restore_requested] 重建成员快照失败: {e}")
-
-        # 5) 新会话记录补写 team_members 快照（历史恢复不依赖当前 team.json）
-        try:
-            import json as _json
-
-            snapshot_json = _json.dumps(
-                tm_mgr.get_team_member_snapshot(run_id=new_run_id), ensure_ascii=False
-            )
-            for session in restored_sessions:
-                try:
-                    self.history_manager.update_session_by_id(
-                        str(session.session_id or ""),
-                        list(getattr(session, "messages", None) or []),
-                        team_members=snapshot_json,
+        # 4) 给槽匹配既有会话（不新建）：先精确匹配 old_window_id == session_id
+        #    （会话化快照把成员 session_id 记在 window_id），再按同角色最新未用会话兜底。
+        used_sids: set = set()
+        for slot in slots:
+            agent = slot["agent_name"]
+            agent_sessions = sessions_by_agent.get(agent, [])
+            matched = None
+            old_wid = slot["old_window_id"]
+            if old_wid:
+                matched = next(
+                    (
+                        s
+                        for s in agent_sessions
+                        if str(s.get("session_id") or "") == old_wid
+                        and str(s.get("session_id") or "") not in used_sids
+                    ),
+                    None,
+                )
+                if matched is None:
+                    # 旧数据：快照 window_id 是 win_xx，不映射会话 id → 取同角色最新未用会话
+                    matched = next(
+                        (s for s in agent_sessions if str(s.get("session_id") or "") not in used_sids),
+                        None,
                     )
-                except Exception:
-                    pass
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[_on_team_restore_requested] 写成员快照失败: {e}")
-
-        restored_count = len(restored_sessions)
-        if restored_count > 0:
-            try:
-                self._sync_active_windows_to_team_manager()
-            except Exception:  # noqa: BLE001
-                pass
-            # 切到 leader 会话（无 leader 则首个成员会话）
-            try:
-                leader_sid = next(
-                    (sid for sid, agent_name, _p in restored_infos if agent_name == "leader"),
-                    restored_infos[0][0],
+            else:
+                matched = next(
+                    (s for s in agent_sessions if str(s.get("session_id") or "") not in used_sids),
+                    None,
                 )
-                tmw = TabManagerWindow.get_instance()
-                if tmw is not None and leader_sid:
-                    tmw._bind_session(leader_sid)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_on_team_restore_requested] 切换到恢复成员会话失败: {e}")
-            try:
-                self._start_team_watcher()
-            except Exception:  # noqa: BLE001
-                pass
-            InfoBar.success(
-                "团队已恢复",
-                f"已恢复 {restored_count} 个成员会话",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=4000,
-                position=InfoBarPosition.BOTTOM,
+            if matched is not None:
+                sid = str(matched.get("session_id") or "")
+                slot["session"] = matched
+                slot["sid"] = sid
+                used_sids.add(sid)
+                if not slot["model_profile"]:
+                    # 轻量会话记录无 model_profile 字段：从会话 metadata 的
+                    # team_model_profile 兜底（快照缺失时恢复成员档案）
+                    _md = matched.get("metadata") if isinstance(matched, dict) else None
+                    slot["model_profile"] = str(
+                        matched.get("model_profile")
+                        or (_md.get("team_model_profile") if isinstance(_md, dict) else "")
+                        or ""
+                    )
+
+        # 旧快照可能整个漏掉某角色（如 leader）：数据库里有会话的角色补槽
+        for agent, agent_sessions in sessions_by_agent.items():
+            if any(slot["agent_name"] == agent for slot in slots):
+                continue
+            cand = next(
+                (s for s in agent_sessions if str(s.get("session_id") or "") not in used_sids),
+                None,
             )
-        else:
+            if cand is None:
+                continue
+            sid = str(cand.get("session_id") or "")
+            used_sids.add(sid)
+            slots.append(
+                {
+                    "agent_name": agent,
+                    "old_window_id": sid,
+                    "model_profile": "",
+                    "session": cand,
+                    "sid": sid,
+                }
+            )
+
+        # 5) 重新登记团队成员：既有会话直接 join（成员 id = session_id）；
+        #    仅快照里有、数据库无会话的成员才在原 run 下补建空成员会话。
+        restored_infos: List[tuple] = []  # (sid, agent, old_wid, model_profile)
+        backend = getattr(self, "backend", None)
+        owned_sids = None
+        if backend is not None:
+            try:
+                owned_sids = getattr(backend, "_owned_session_ids", None)
+                if owned_sids is None:
+                    owned_sids = set()
+                    backend._owned_session_ids = owned_sids
+            except Exception:  # noqa: BLE001
+                owned_sids = None
+
+        for slot in slots:
+            agent_name = slot["agent_name"]
+            model_profile = slot["model_profile"]
+            old_wid = slot["old_window_id"]
+            sid = slot["sid"]
+            if slot["session"] is not None and sid:
+                try:
+                    tm_mgr.join_team(
+                        window_id=sid,
+                        agent_name=agent_name,
+                        run_id=run_id,
+                        team_label=team_label,
+                        model_profile=model_profile,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[_on_team_restore_requested] 登记成员 {agent_name} 失败: {e}")
+                    continue
+                if owned_sids is not None:
+                    try:
+                        owned_sids.add(sid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                restored_infos.append((sid, agent_name, old_wid, model_profile))
+                continue
+            # 快照成员无历史会话：在原 run 下补一个空成员会话（不产生新团队/新 run）
+            try:
+                new_sess = self._create_team_member_session(
+                    agent_name,
+                    run_id=run_id,
+                    team_label=team_label,
+                    model_profile=model_profile,
+                    is_leader=False,
+                )
+                if new_sess is None:
+                    continue
+                new_sid = str(getattr(new_sess, "session_id", "") or "")
+                if not new_sid:
+                    continue
+                try:
+                    already_member = bool(tm_mgr.is_team_member(new_sid))
+                except Exception:  # noqa: BLE001
+                    already_member = False
+                if not already_member:
+                    try:
+                        tm_mgr.join_team(
+                            window_id=new_sid,
+                            agent_name=agent_name,
+                            run_id=run_id,
+                            team_label=team_label,
+                            model_profile=model_profile,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                if owned_sids is not None:
+                    try:
+                        owned_sids.add(new_sid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                restored_infos.append((new_sid, agent_name, old_wid, model_profile))
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[_on_team_restore_requested] 补建成员 {agent_name} 失败: {e}")
+
+        if not restored_infos:
             InfoBar.warning(
                 "团队会话恢复失败",
                 "未创建任何恢复成员会话（可能为空会话）",
@@ -10016,7 +10435,127 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 duration=4000,
                 position=InfoBarPosition.BOTTOM,
             )
-        # 会话数据变更统一通知：恢复团队会话产生新会话记录（新 run_id）
+            return
+
+        # 6) 团队模板槽：老 run 的模板槽可能已被裁剪/无槽；缺失时按本 run 成员重建
+        #    最小模板，避免 get_template_for_run_id 回退顶层残留模板（别的团队/为空）。
+        try:
+            existing_tpl = tm_mgr.get_template_for_run_id(run_id)
+            tpl_name = str(existing_tpl.get("name") or "") if isinstance(existing_tpl, dict) else ""
+            if not tpl_name or tpl_name != team_label:
+                template_agents = []
+                seen_agents: set = set()
+                for _sid, agent_name, _wid, _profile in restored_infos:
+                    if agent_name in seen_agents:
+                        continue
+                    seen_agents.add(agent_name)
+                    template_agents.append({"agent_name": agent_name, "description": ""})
+                if template_agents:
+                    tm_mgr.set_template_for_run_id(
+                        {
+                            "name": team_label,
+                            "description": "",
+                            "agents": template_agents,
+                            "runtime": True,
+                        },
+                        run_id,
+                    )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[_on_team_restore_requested] 补团队模板槽失败: {e}")
+
+        # 7) leader：优先角色名 leader 的成员；否则保留现有合法 leader / 首个成员
+        leader_sid = next((sid for sid, agent, _w, _p in restored_infos if agent == "leader"), "")
+        if not leader_sid:
+            try:
+                cur_leader = str(tm_mgr.get_leader_window_id(run_id=run_id) or "")
+            except Exception:  # noqa: BLE001
+                cur_leader = ""
+            if cur_leader and any(sid == cur_leader for sid, *_rest in restored_infos):
+                leader_sid = cur_leader
+        leader_sid = leader_sid or restored_infos[0][0]
+        try:
+            tm_mgr.set_leader_window_id(leader_sid)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_on_team_restore_requested] 设置 leader 失败: {e}")
+
+        # 8) 只重建本 run 的快照记录（保留其它团队快照，防多团队互相清空）
+        try:
+            tm_mgr.rebuild_team_members_snapshot(
+                [
+                    (sid, agent_name, run_id, team_label, model_profile)
+                    for sid, agent_name, _wid, model_profile in restored_infos
+                ],
+                run_id=run_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_on_team_restore_requested] 更新成员快照失败: {e}")
+
+        try:
+            self._sync_active_windows_to_team_manager()
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 9) 切到目标成员会话（点无会话成员触发恢复时进入该成员）；未指定目标则 leader
+        try:
+            target_sid = ""
+            if target_agent:
+                candidates = [info for info in restored_infos if info[1] == target_agent]
+                if target_window_id:
+                    for sid, _agent, old_wid, _p in candidates:
+                        if old_wid and old_wid == target_window_id:
+                            target_sid = sid
+                            break
+                if not target_sid and candidates:
+                    target_sid = candidates[0][0]
+            enter_sid = target_sid or leader_sid
+            tmw = TabManagerWindow.get_instance()
+            if tmw is not None and enter_sid:
+                tmw._bind_session(enter_sid)
+            if enter_sid:
+                # 当前已在该会话时 _bind_session 不会重载（不触发 _follow_session_meta_model）：
+                # 显式按会话 metadata 恢复模型，防恢复后模型停在窗口旧值
+                try:
+                    _cur = self.session_manager.get_current_session() if self.session_manager else None
+                    if _cur is not None and str(getattr(_cur, "session_id", "") or "") == enter_sid:
+                        self._follow_session_meta_model(_cur)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._ensure_team_session_start_hooks()
+            # 当前已在该会话时 _bind_session 不会重载：显式补同步团队标记
+            if (
+                enter_sid
+                and str(getattr(self, "_current_session_id", "") or "") == enter_sid
+                and not str(getattr(self, "_team_run_id", "") or "")
+            ):
+                enter_agent = next(
+                    (agent for sid, agent, _w, _p in restored_infos if sid == enter_sid), ""
+                )
+                try:
+                    self._sync_team_markers_from_record(
+                        {
+                            "session_id": enter_sid,
+                            "team_run_id": run_id,
+                            "team_name": team_label,
+                            "agent_name": enter_agent,
+                        }
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_on_team_restore_requested] 切换到恢复成员会话失败: {e}")
+
+        try:
+            self._start_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+        InfoBar.success(
+            "团队已恢复",
+            f"已恢复 {len(restored_infos)} 个成员会话",
+            parent=TabManagerWindow.get_instance() or self.window(),
+            duration=4000,
+            position=InfoBarPosition.BOTTOM,
+        )
+        # 会话数据变更统一通知（补建快照成员时产生新会话记录）
         try:
             self._notify_history_data_changed()
         except Exception:  # noqa: BLE001
@@ -10024,7 +10563,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if getattr(self, "_message_search_bar", None) is not None:
+        bar = getattr(self, "_message_search_bar", None)
+        if bar is not None and bar.isVisible():
             self._position_message_search_bar()
         # 对话区横向下限恒 1px：宽度跟随所在窗格，内容随视口收缩。
         # 旧实现按「窗口总宽 - 左 dock 最小需求」在 320/0 之间切换，
@@ -10050,9 +10590,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if self._resize_preview_active:
                     self._resize_preview_active = False
                     self._release_leftover_preview_placeholders()
-            # 节流而非防抖：计时中只保留最新视口尺寸，不推迟下一拍。
+            # 同一轮布局只同步一次，等滚动区分配好视口就更新可见卡片。
             if not self._resize_debounce_timer.isActive():
-                self._resize_debounce_timer.start(16)
+                self._resize_debounce_timer.start(0)
             self._position_bottom_toolbar()
             return
         # 动画期间宿主会抑制预览模式：中间对话区原样实时显示（#31）
@@ -10089,7 +10629,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._sidebar_drag_live = enabled
         if not enabled and self._sidebar_drag_resized:
             self._sidebar_drag_resized = False
-            self._resize_debounce_timer.stop()
+            if self._resize_debounce_timer.isActive():
+                # 最后一次 move 和 release 可能在同一轮事件里，不能丢掉末次宽度。
+                self._resize_debounce_timer.stop()
+                self._do_debounced_resize()
             self._resize_debounce_timer.setInterval(self._RESIZE_DEBOUNCE_MS)
             self._resize_complete_timer.start()
 
@@ -10240,13 +10783,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._sync_width_idx = 0
         self._process_sync_width_batch(epoch)
 
+    def _resize_batch_is_current(self, epoch: int | None) -> bool:
+        # singleShot 的闭包可能活得比窗口更久，两个分帧阶段都要在访问 Qt 控件前退出。
+        if self._is_destroyed or (epoch is not None and epoch != self._restore_epoch):
+            return False
+        scroll = self.chat_scroll_area
+        return not isinstance(scroll, QWidget) or self._qt_widget_alive(scroll)
+
     def _process_sync_width_batch(self, epoch: int | None = None):
         """第一阶段：分帧推进全量宽度同步；完成后进入第二阶段恢复链。
 
         Args:
             epoch: 链代次。与 self._restore_epoch 不符说明本轮 resize 已作废本链。
         """
-        if epoch is not None and epoch != self._restore_epoch:
+        if not self._resize_batch_is_current(epoch):
             return
         # [L2] 后台页挂起：切回激活时 on_activated 重跑 _sync_all_cards_width（新 epoch）。
         orchestrator = ResizeOrchestrator.get_instance()
@@ -10367,6 +10917,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             container,
             self._should_follow_bottom,
             programmatic_scroll_fn=self._programmatic_scroll,
+            reading_card_fn=self._mixed_height_anchor,
         )
         self._height_batch = batch
         return batch
@@ -10463,7 +11014,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             epoch: 恢复链代次。与 self._restore_epoch 不符说明本链已被新一轮
                 resize 作废，立即退出，避免多链并存互相清空队列。
         """
-        if epoch is not None and epoch != self._restore_epoch:
+        if not self._resize_batch_is_current(epoch):
             return
         # [L2] 链式恢复途中被切到后台：挂起剩余批次，激活时补跑。
         # 不挂起的话，后台页会继续以批间隔的节奏分配 GPU 缓冲，
@@ -10575,30 +11126,36 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         at_bottom = scroll_area.verticalScrollBar().maximum() > 0 and viewport_top == scroll_area.verticalScrollBar().maximum()
         degenerate = True
         try:
-            for i in range(self.chat_layout.count()):
-                item = self.chat_layout.itemAt(i)
-                widget = item.widget() if item else None
-                if widget is None:
+            for widget, top, height in _chat_layout_geometry(self.chat_layout):
+                if not degenerate and top > viewport_bottom + 200:
                     continue
-                rect = widget.geometry()
+                bottom = top + height - 1
+                if not degenerate and bottom < viewport_top - 200:
+                    continue
                 # 批口径（严格相交，无缓冲）：占位映射优先、_message_index 兜底
                 idx = ph_by_widget.get(id(widget))
                 if idx is None:
                     idx = getattr(widget, "_message_index", None)
-                if (question_anchor is None or at_bottom) and rect.height() > 0 and rect.bottom() >= viewport_top and rect.top() < viewport_bottom and not widget.isHidden():
+                if (
+                    (question_anchor is None or at_bottom)
+                    and height > 0
+                    and bottom >= viewport_top
+                    and top < viewport_bottom
+                    and not widget.isHidden()
+                ):
                     live_round = getattr(widget, "_question_live_round", None)
                     if live_round is not None and (idx is None or not 0 <= idx < len(self._message_batch) or not self._message_batch[idx]):
                         question_anchor = ("round", live_round)
                     elif idx is not None and idx >= 0:
                         question_anchor = ("batch", idx)
                 if idx is not None:
-                    if rect.height() > 0:
+                    if height > 0:
                         degenerate = False
-                    if rect.bottom() >= viewport_top and rect.top() <= viewport_bottom:
+                    if bottom >= viewport_top and top <= viewport_bottom:
                         visible_batches.append(int(idx))
                 # 卡口径（±200px 缓冲）：只有 MessageCard 参与
                 if isinstance(widget, MessageCard):
-                    if rect.bottom() < viewport_top - 200 or rect.top() > viewport_bottom + 200:
+                    if bottom < viewport_top - 200 or top > viewport_bottom + 200:
                         continue
                     visible_ids.add(id(widget))
                     near_cards.append(widget)
@@ -10650,6 +11207,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if self.__dict__.get("_chat_page_hidden"):
             return
+        body = self.__dict__.get("chat_container")
+        if body is None:
+            body = self.chat_scroll_area.widget()
+            if body is None:
+                return
+        if body.__dict__.get("_scene_pending") and not body._scene_idle.isActive():
+            body._scene_idle.start(0)
         self._expand_history_at_viewport()
         landing = self.__dict__.pop("_thumb_release_position", None)
         if landing is not None and landing[0] is self._message_batch:
@@ -10668,6 +11232,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         # 观测：稳态下的并发渲染页 / 复用池占用（内部自带 2s 节流）
         self._log_render_quota("scroll")
+        # 滚轮热路径用这份邻近卡片快照重选阅读锚点，避免每个输入事件都从
+        # 布局首项遍历整个长会话。仅保留当前视口及 200px 缓冲范围内的卡片。
+        self._scroll_anchor_candidates = scan["near_cards"]
         self._last_layout_scan = scan
         edge = self.__dict__.get("_question_edge")
         anchor = scan.get("question_anchor")
@@ -10700,14 +11267,61 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._last_visible_card_ids = scan["visible_ids"]
 
-        # [占位死区] 滚动停在/经过已回收批次的占位区时：
-        # - 视口直接落在占位上 → 同步原位重建（本回调已合并滚动事件，
-        #   视口立刻有卡片骨架，不再叠加 500ms 定时器等待）
-        # - 占位只在邻域（±缓冲）→ 提前启动防抖 timer，缩短停手等待
-        # （判定在扫描内完成：rng=None → in_view/near 均 False，不动作）
+        # 当前可见的占位优先。连续滚动时提前两屏准备前方的页面，
+        # 给建卡、排版和首帧合成留出时间。拖动滑块仍只在松开后展开。
+        bar = self.chat_scroll_area.verticalScrollBar()
+        top = bar.value()
+        previous = self.__dict__.get("_history_prefetch_top", top)
+        self._history_prefetch_top = top
         if scan["ph_in_view"]:
-            self._restore_placeholders_in_viewport()
+            restored = self._restore_placeholders_in_viewport()
+            # 已经追到冷页时也保留下一拍的补给机会。懒队列消费后会重新检查输入方向。
+            if (
+                body.__dict__.get("_retained_handoff") and top != previous and not bar.isSliderDown()
+                and (motion := self.__dict__.get("_history_motion"))
+                and self.__dict__.get("_history_continued") is not motion
+                and self._history_lookahead(self.chat_scroll_area.viewport().height(), 1 if top > previous else -1)
+                > 2 * self.chat_scroll_area.viewport().height()
+            ):
+                from app.widgets.history_prefetch import continue_input
+
+                direction = 1 if top > previous else -1
+                scene = body.__dict__.get("_session_scene")
+                if (
+                    not restored and not self._pending_lazy_cards and body.__dict__.get("_scene_rows")
+                    and scene is not None and scene.active and scene.prepared
+                ):
+                    # 已验收的会话原图不消耗建页机会。把空出的同步机会交给前方首个冷页。
+                    self._restore_placeholders_in_viewport(ahead=direction)
+                self._history_continued = motion
+                continue_input(self, direction, motion)
         elif scan["ph_near"]:
+            if (
+                top != previous
+                and not bar.isSliderDown()
+                and self._has_recent_user_scroll_input()
+                and not self._pending_lazy_cards
+            ):
+                direction = 1 if top > previous else -1
+                if (
+                    body.__dict__.get("_scene_replay") and self.__dict__.get("_history_motion")
+                    and self._history_lookahead(self.chat_scroll_area.viewport().height(), direction)
+                    > 2 * self.chat_scroll_area.viewport().height()
+                ):
+                    from app.widgets.history_scene import reserve_mixed_rows
+
+                    reserve_mixed_rows(self, scan["rng"])
+                restored = self._restore_placeholders_in_viewport(ahead=direction)
+                motion = self.__dict__.get("_history_motion")
+                if (
+                    restored and motion and self.__dict__.get("_history_continued") is not motion
+                    and self._history_lookahead(self.chat_scroll_area.viewport().height(), direction)
+                    > 2 * self.chat_scroll_area.viewport().height()
+                ):
+                    from app.widgets.history_prefetch import continue_input
+
+                    self._history_continued = motion
+                    continue_input(self, direction, motion)
             self._virtual_scroll_timer.start()
 
         # 拍结束：快照失效。拍外的 `_viewport_batch_range` 消费方（占位重建
@@ -10988,27 +11602,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pass  # 快照失败不阻塞主题切换
         Colors.refresh()
         try:
-            from qfluentwidgets import Theme, setTheme
+            from app.ui import Theme, setTheme
 
-            # [PERF] lazy=True：qfluentwidgets 默认对**所有**已注册控件逐个
-            # setStyleSheet（含隐藏的设置弹窗 1087 控件、未打开的工作台页），
-            # 实测 295ms。lazy=True 时不可见控件（visibleRegion 为空）跳过
-            # 重设、只置 dirty-qss 属性，由框架自带的 DirtyStyleSheetWatcher
-            # 在恢复可见时补刷。
-            # 验证：整窗逐像素比对（eager vs lazy，含 6 帧稳定窗口与弹窗填充
-            # 场景）0/768000 差异；成本 295ms → 8.6ms（probe_settheme_lazy.py）。
-            # 补刷链由框架保证：style_sheet.py:402 `widget.visibleRegion().isNull()`
-            # → `register(file, widget)` + dirty 标记，显示时重放。
             if theme_manager.is_light_theme():
-                setTheme(Theme.LIGHT, lazy=True)
+                setTheme(Theme.LIGHT)
             else:
-                setTheme(Theme.DARK, lazy=True)
+                setTheme(Theme.DARK)
         except Exception:
             pass
         # [T12] on_theme_changed（EV_THEME_CHANGED publish）移到 setTheme 之后：
-        # setTheme 触发 qfluentwidgets 全系组件框架级重刷，插件卡若在 setTheme
-        # 前收到 EV 派发 refresh_style，随后又被框架重刷覆盖一遍 → 双刷。
-        # 先框架后派发，插件卡一次刷在最终主题态上。
+        # 先同步控件主题，再让插件卡按最终主题刷新。
         # 铁律：仍居全局段（先于 per-window 循环）、无条件 publish（勿加 scope 过滤）
         ThemeRefreshCoordinator.timer_start("ev_publish")
         theme_manager.on_theme_changed()
@@ -11088,13 +11691,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             and hasattr(self._settings_popup, "llmProviderCard")
         ):
             self._settings_popup.llmProviderCard._refresh_items()
-        # 如果模型选择浮层当前可见，刷新内容
-        if self._model_selector_visible():
-            self._load_model_selector_to_card()
 
     def _execute_skill_toggle(self, skill_name: str, enable: bool):
         """执行技能启用/禁用（FUNCTION 命令，不发送消息给 LLM）"""
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         from app.utils.config import Settings
 
@@ -11118,7 +11718,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if changed:
             cfg.set(cfg.llm_enabled_skills, enabled_skills, save=True)
-            # 保存后 cfg.set 会触发 valueChanged → _on_skills_config_changed → 自动同步 UI
             InfoBar.success(
                 title="技能" + ("已启用" if enable else "已禁用"),
                 content=msg,
@@ -11138,20 +11737,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not self._is_streaming:
             self.input_area.toggle_send_button(True)
 
-    def _sync_skill_list_cards(self):
-        """同步所有窗口的技能列表卡片状态（无条件同步，widget 隐藏时也更新）"""
-        for win in window_registry.alive_window_instances():
-            if win._is_destroyed:
-                continue
-            try:
-                popup = getattr(win, "_settings_popup", None)
-                if popup and hasattr(popup, "llmSkillsCard"):
-                    card = popup.llmSkillsCard
-                    card._sync_skill_states()
-                    card._update_skill_token_count()
-            except (RuntimeError, AttributeError):
-                pass
-
     def _on_model_overrides_changed(self, overrides=None):
         """模型级参数/能力声明变更（LLM.ModelOverrides）→ 本窗口同步刷新。
 
@@ -11170,6 +11755,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._refresh_context_usage_indicator(force=True)
         except Exception as e:
             logger.debug(f"[ModelOverrides] 圆环刷新失败: {e}")
+        try:
+            self._update_settings_effort_btn()
+        except Exception as e:
+            logger.debug(f"[ModelOverrides] 思考强度显示刷新失败: {e}")
         # 卡片重建延后到下一拍：本信号可能正是在 ModelConfigCard.configApplied
         # 的发射栈里（用户点保存 → _on_config_applied → cfg.set → 此处），
         # 当场 set_config 会在控件发信号的栈内清空并重建同一批控件。
@@ -11195,13 +11784,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._load_model_selector_to_card()
         except Exception as e:
             logger.debug(f"[ModelOverrides] 模型选择卡刷新失败: {e}")
-
-    def _on_skills_config_changed(self, enabled_skills):
-        """技能配置变更时的回调（多窗口同步）
-
-        当一个窗口启用/禁用了技能，轻量同步开关状态，不重建列表。
-        """
-        self._sync_skill_list_cards()
 
     def _register_tool_reload_notice(self):
         """注册工具热重载风险通知监听（进程级一次，多窗口只注册首个）
@@ -11436,47 +12018,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 pass
             _mark("工作台调度/全局热键")
 
-        # 技能变更：刷新技能列表（settings popup + 卡片 token 估算）
-        # 注意：settings popup 是全局共享单例（所有窗口通过 property 访问同一实例），
-        # 遍历窗口时每个窗口都会命中同一实例 → 只处理一次即 break，避免重复刷新。
-        if result.get("skills"):
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    if not hasattr(win._settings_popup, "llmSkillsCard"):
-                        continue
-                    win._settings_popup.llmSkillsCard._refresh_skills()
-                    break
-                except (RuntimeError, AttributeError):
-                    # 多窗口竞态：窗口已被销毁
-                    pass
-            logger.debug("[HotReload] skills list re-discovered")
-
-        # Hooks 变更：刷新 hook 设置卡片（settings popup 全局单例 → 只刷一次）
-        if result.get("hooks"):
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    card = getattr(win._settings_popup, "hookListCard", None)
-                    if card is None:
-                        # 懒态守卫（#40）：hooks 页未进入时卡片未构建，跳过本窗口，
-                        # 不靠 except AttributeError 吞错（异常兜底只留给窗口销毁竞态）
-                        continue
-                    if card._hook_manager:
-                        card._hook_manager.reload_global_hooks(str(card._hooks_config_file))
-                    card._refresh(reload=True)
-                    break
-                except RuntimeError:
-                    # 多窗口竞态：窗口已被销毁
-                    pass
-            logger.debug("[HotReload] hooks card refreshed")
-
         # 主题变更：刷新主题下拉列表（settings popup 全局单例，只刷一次）
         if result.get("themes"):
             for win in list(window_registry.alive_window_instances()):
@@ -11490,91 +12031,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except (RuntimeError, AttributeError):
                     pass
             logger.debug("[HotReload] settings theme dropdown refreshed")
-
-        # MCP 配置变更：刷新全局 MCP 服务器列表
-        # 注意：settings popup 是全局唯一共享卡片（所有窗口通过 property 访问同一实例），
-        # 且 consume_hot_reload() 的抑制标记是单次消费——若遍历窗口时每个窗口都消费/刷新，
-        # 多窗口下第一个窗口消费掉自触发标记后，其余窗口会重复全量重建列表。
-        # 因此整轮广播只处理一次：自触发（开关操作）→ consume 返回 True → 跳过刷新；
-        # 外部修改 .mcp.json 或插件被热重载 → consume 返回 False → 执行一次 _refresh()。
-        #
-        # 关键修复（2026-08）：PluginManager.rescan_plugin 在【每次】插件热重载时都会失效
-        # MCP 服务器缓存（invalidate_mcp_cache），但触发热重载的未必是 .mcp.json（例如插件
-        # Python 代码变更会被归类到其它 component），此时 result['mcp'] 为 False，下方列表行
-        # （仅由 _refresh() 重建）便残留旧数据；而 x/x 计数由 3s 定时器读取新缓存会自动更新，
-        # 于是出现「计数已更新、列表未更新」的现象。故只要发生了插件重载（任一组件标志为真）
-        # 就刷新一次 MCP 列表。
-        _mcp_reload = bool(result.get("mcp")) or any(
-            result.get(k) for k in ("agents", "commands", "themes", "skills", "lsp", "ui")
-        )
-        if _mcp_reload:
-            mcp_card = None
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    mcp_card = getattr(win._settings_popup, "mcpListCard", None)
-                    if mcp_card is None:
-                        # 懒态守卫（#40）：MCP 页未进入时卡片未构建，跳过本窗口
-                        continue
-                    # 自触发（开关操作）→ consume 返回 True → 跳过刷新（避免整卡闪烁）；
-                    # 外部修改 .mcp.json / 插件被热重载 / 插件被删除 → consume 返回 False → 刷新一次。
-                    if mcp_card.consume_hot_reload():
-                        logger.debug("[HotReload] MCP server list: suppress self-triggered refresh")
-                    else:
-                        # 强制失效 MCP 缓存（rescan 已失效，此处兜底），确保 _refresh 读到最新列表
-                        try:
-                            mcp_card._get_pm().invalidate_mcp_cache()
-                        except Exception:
-                            pass
-                        # 置脏入口：面板未打开/卡片折叠时只置脏，showEvent/展开时补刷
-                        # （_refresh 全量重建逐行 500ms+，热重载开发期高频，watchdog 实测 61 次阻塞）
-                        mcp_card._refresh_if_visible()
-                        # 补连新增/未连接的已启用服务器：
-                        # 热重载路径只刷新列表 + 断开孤儿连接（disconnect_missing），
-                        # 从不主动连接新出现的服务器——而唯一连接入口 _init_mcp_connections
-                        # 只在启动时跑一次。导致插件热重载安装（带 .mcp.json）后，
-                        # 配置显示开启但 MCP 实际未启动。refresh_connections 幂等：
-                        # 已连接的跳过、全局开关关闭时跳过。
-                        mcp_card.refresh_connections()
-                        logger.debug("[HotReload] MCP server list refreshed")
-                    break
-                except (RuntimeError, AttributeError):
-                    # 多窗口竞态：窗口已被销毁
-                    pass
-            # 插件删除 / 服务器移除 / 禁用后，断开已不在启用列表中的运行连接（避免子进程残留）。
-            # 后端删除分支已置 result['mcp']=True（若插件含 MCP 组件），可触发到此分支。
-            if mcp_card is not None:
-                try:
-                    pm = mcp_card._get_pm()
-                    # 直接以 PluginManager 取最新启用列表（不依赖卡片存活），断开孤儿连接
-                    pm.invalidate_mcp_cache()
-                    servers = pm.get_mcp_servers()
-                    valid_names = {s.get("name", "") for s in servers if s.get("enabled", True)}
-                    mgr = mcp_card._get_mcp_manager()
-                    mgr.disconnect_missing(valid_names)
-                except Exception as e:
-                    logger.debug(f"[HotReload] MCP 断开失效连接失败: {e}")
-
-        # LSP 配置变更：刷新 LSP 状态列表（settings popup 全局单例 → 只刷一次）
-        if result.get("lsp"):
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    if not hasattr(win._settings_popup, "lspListCard"):
-                        continue
-                    card = win._settings_popup.lspListCard
-                    if hasattr(card, "_rebuild"):
-                        card._rebuild()
-                    break
-                except (RuntimeError, AttributeError):
-                    pass
-            logger.debug("[HotReload] LSP server list refreshed")
 
         _mark("设置卡族")
         # 服务商变更：刷新添加服务商卡片墙（provider 插件热装/卸载后注册表
@@ -11807,7 +12263,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         else:
             _message_cards = []
         _base_settings = [w for w in _all_widgets if isinstance(w, BaseSettingsCard)]
-        from qfluentwidgets import SettingCard
+        from app.ui import SettingCard
 
         if is_font_size:
             _setting_cards = [w for w in _all_widgets if isinstance(w, SettingCard)]
@@ -11824,16 +12280,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._first_run_guide.refresh_style()
         if is_color:
             if not _skip_global:
-                # 同步 qfluentwidgets 基础主题
-                # [PERF] lazy=True 同 _execute_batched_theme_refresh 的全局段
+                # 同步基础主题
                 # （批处理路径已刷，此处是非批处理/单窗口直调兜底，语义一致）
                 try:
-                    from qfluentwidgets import Theme, setTheme
+                    from app.ui import Theme, setTheme
 
                     if theme_manager.is_light_theme():
-                        setTheme(Theme.LIGHT, lazy=True)
+                        setTheme(Theme.LIGHT)
                     else:
-                        setTheme(Theme.DARK, lazy=True)
+                        setTheme(Theme.DARK)
                 except Exception:
                     pass
 
@@ -11922,7 +12377,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             elif hasattr(self, "input_area"):
                 setFont(self.input_area, scale_font_size(15))
 
-            # 递归刷新所有 qfluentwidgets 组件字体大小
+            # 递归刷新所有控件字号
             apply_font_size_to_widget(self, 14)
 
             # 欢迎卡片 tab 条显式适配：CustomTabButton 的文字样式由
@@ -12376,6 +12831,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     ]
                 )
 
+        # 首次加载和供应商变更都可能延后到浮层打开之后，在数据就绪时统一刷新。
+        if self._model_selector_visible():
+            self._load_model_selector_to_card()
+
     def _load_agent_list(self):
         """加载智能体列表到按钮组（仅显示 primary agents）"""
         # 防重复调用：showEvent 和 session 创建都可能触发，避免无意义重复
@@ -12494,9 +12953,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         logger.info(f"[_on_agent_changed] Switching from {self._current_agent} to {agent_name}")
 
         self._pending_agent_switch = None
+        same_agent = self._current_agent == agent_name
         self._current_agent = agent_name
         self.backend.switch_agent(agent_name)
         self._update_agent_status(agent_name)
+        # 启动时引擎就绪后会补发当前助手。原生首页与助手内容无关，避免销毁再绘制造成闪烁。
+        footer = self.__dict__.get("_welcome_footer")
+        if same_agent and footer is not None and footer.showing_home:
+            return
         # 🛡️ 失效欢迎卡片缓存：卡片内容依赖 _current_agent（智能体名称/描述）。
         # 切换智能体不影响当前会话消息，但若欢迎卡片正在显示需重建。
         self._invalidate_welcome_card()
@@ -12575,7 +13039,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         force_in_place: bool = False,
         defer_session_start_hook: bool = False,
         keep_worktree: bool = False,
-        keep_pending_queue: bool = False,
+        handoff: dict | None = None,
+        project_switch: bool = False,
     ):
         """新建会话
 
@@ -12593,8 +13058,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                          手动新建不传（保持同步 hook 原语义）。
             keep_worktree: 继承当前工作树（不显式回主仓库）——交接（handoff）
                          自动新建会话专用，否则上下文交接后会话跑到主树。
-            keep_pending_queue: 保留待发（排队）消息队列——交接自动新建专用，
-                         否则用户排队的消息在交接时被清空。
+            handoff: 仅本次创建的目标会话可领取的交接正文。
+            project_switch: 切项目时保留可见的原生首页，绑定新会话后再刷新项目相关内容。
         """
         import time as _time
 
@@ -12634,24 +13099,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._pending_history_load = None
         self._loading_session_id = ""
-        # 🛡️ 失效欢迎卡片缓存（必须在 _clear_chat_area 之前同步执行，
-        # 避免 sip.isdeleted 竞态导致 _show_initial_welcome 命中旧缓存）。
-        # 缓存内容依赖 _current_project/_current_agent，新建会话时这两个字段
-        # 可能因项目切换 / 智能体切换而变化，必须重建。
-        self._invalidate_welcome_card()
+        # 原生首页只有狐狸和问候语，插件上下文由窗口实时提供。插件正文仍须按新会话重建。
+        keep_home = project_switch and self._can_keep_project_home()
+        if not keep_home:
+            self._invalidate_welcome_card()
 
         # 独占模式拦截已移除（用户决策 2026-08-21）：autoloop 运行卡（full 覆盖层）
         # 已物理替换发起 tab 的对话框，其他标签页不应被软件级限制阻断。
         # [统一会话] 旧会话正在流：新建会话不打断它——旧会话转后台（无头）跑完，
         # 事件照常进统一服务（活动条可选回切）；这里只复位窗口级流式展示状态。
-        _prev_sid = str(getattr(self, "_current_session_id", "") or "")
-        _prev_runner = None
-        if self._is_streaming and _prev_sid:
-            try:
-                _prev_runner = self.backend.session_runner(_prev_sid)
-            except Exception:  # noqa: BLE001 - 查询失败按无 runner 处理
-                _prev_runner = None
-        _keep_prev_stream = bool(_prev_runner is not None and getattr(_prev_runner, "busy", False))
+        _prev_sid = str(self.__dict__.get("_current_session_id") or "")
+        _keep_prev_stream = bool(_prev_sid and self._session_is_running(_prev_sid))
         if _keep_prev_stream:
             self._set_ai_state("idle")
             try:
@@ -12711,8 +13169,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 临时会话不落盘：新建会话前登记到保留表，切走后历史列表仍能显示与切回
         self._remember_temp_session(previous_session)
         had_messages = bool(previous_session and previous_session.messages)
-        # 运行中会话驻留卡片树（非运行且未开保留期 → 原销毁链）
-        self._park_or_cache_current_session_cards()
+        if keep_home:
+            # 布局里只有首页，摘下再挂回会打断狐狸动画和页签状态。
+            self._reset_search_on_session_leave()
+        else:
+            self._park_or_cache_current_session_cards()
         _t2 = _time.perf_counter()
         # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
         self._batch_cards = []
@@ -12728,7 +13189,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             import threading as _threading
 
-            if defer_session_start_hook:
+            if defer_session_start_hook and not handoff:
                 session = self.backend.create_session(trigger_hook=False)
                 ready = _threading.Event()
                 self._session_start_hook_ready = (session.session_id, ready)
@@ -12738,7 +13199,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             else:
                 self._session_start_hook_ready = None
                 self._pending_session_hook = True
-                session = self.backend.create_session()
+                session = self.backend.create_session(handoff=handoff) if handoff else self.backend.create_session()
         finally:
             self._pending_session_hook = False
         # 临时对话页：页内新建的会话标记临时（自动保存守卫链据此跳过落库）
@@ -12748,6 +13209,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        self._interject_withdrawn_texts = set()
         # 团队会话化：新建会话 = 普通对话（团队投影/角色/权限在绑定引擎后恢复）
         # 输入框草稿按会话隔离：新会话无草稿则清空，已有草稿则恢复
         self._restore_input_draft_for_session(session.session_id)
@@ -12758,12 +13220,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [统一会话] 新会话绑定 UI（组件就绪时立即建该会话 runner 引擎）
         try:
             self.backend.bind_ui_session(session.session_id, session)
+            self._publish_session_bound(session.session_id)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦新建会话
             logger.warning(f"[UnifiedSession] 新建会话绑定 UI 失败: {exc}")
         # 普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
         self._restore_normal_session_context()
-        if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
-            host._sync_team_tray()
+        self._store_window_model_for_session(session)
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
         # （session scope 只改窗口缓存 + executor），新会话直接落在别人的
         # 独立工作树里。不在工作树中时本调用零开销直接返回。
@@ -12773,15 +13235,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if _wt_svc is not None and not keep_worktree:
             _wt_svc.on_session_loaded(self, {})
         self._history_preview_messages = None
-        self._clear_chat_area()
+        # SessionStart 或恢复默认助手可能已经替换了首页。
+        keep_home = keep_home and self._can_keep_project_home()
+        self._clear_chat_area(keep_home=keep_home)
+        self._set_welcome_layout(True)
         self.title_edit.setText("新对话")
         self.node_preview.clear_nodes()
         # 新会话无用户消息，徽章应隐藏（clear_nodes 绕过了 _update_node_preview）
         self._update_history_questions_badge()
-        # 新会话重置任务列表快照（工具插件状态由 clear_todo_list 清理）
-        self._latest_todos = None
-        self._todo_panel_card = None
-        self.backend.clear_todo_list()
         self.backend.set_session_context(self._current_session_id)
         if self._question_floating_widget:
             self._question_floating_widget.clear()
@@ -12805,14 +13266,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 同步对话框窗口标题（新会话默认名称如"对话 07-25 14:19"）
         self._sync_dialog_title()
-        # 欢迎卡片渲染（QWebEngineView 100-500ms 主线程占用）改为交错时间片调度：
-        # 并发新建 N 个会话时避免 N 个 welcome 在同一事件批次连续渲染卡死 UI（C2）。
-        self._schedule_initial_welcome()
+        if keep_home and is_session_empty(session):
+            self._cancel_pending_welcome_render()
+        elif project_switch and self.isVisible():
+            # 从已有对话切入新项目时，首绘前补上首页，避免先画出一帧空视口。
+            self._show_initial_welcome()
+        else:
+            # 并发建窗仍错峰渲染，避免同一批创建多个网页。
+            self._schedule_initial_welcome()
         self._refresh_context_usage_indicator()
-        # 🆕 会话数据变更统一通知：建新会话时旧会话已被 _auto_save_current_session
-        # 入库，历史面板 UI 需同步最新数据（旧会话缺失修复）+ 欢迎卡片失效
-        # （_schedule_initial_welcome 已调度重建，notify 只补历史卡片与跨窗口广播）
-        self._notify_history_data_changed(broadcast=had_messages)
+        self._notify_history_data_changed(broadcast=had_messages or project_switch)
+        if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
+            host._activate_new_session(self)
 
     def _release_inactive_session_messages(self):
         """释放非活跃会话在 HistoryManager 中的消息数据。
@@ -12834,7 +13299,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if released:
             logger.debug(f"[Memory] 已释放 {released} 个非活跃会话的消息数据")
 
-    def _display_current_session(self, *, history_first_paint: bool = False, prepared_history=None):
+    def _publish_session_bound(self, session_id: str) -> None:
+        """新建、切换、分支及移除后的重置共享同一绑定通知。"""
+        previous = self.__dict__.get("_last_bound_session_id", "")
+        if not session_id or previous == session_id or self.backend._ui_session_id != session_id:
+            return
+        from app.core.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus
+
+        self._last_bound_session_id = session_id
+        UIEventBus.get_instance().publish(
+            EV_SESSION_BOUND,
+            session_id=session_id,
+            prev_session_id=previous,
+            window_id=str(self.__dict__.get("_window_id") or ""),
+        )
+
+    def _display_current_session(
+        self, *, history_first_paint: bool = False, prepared_history=None, previous_frame=None
+    ):
         self._pending_history_load = None
         self._loading_session_id = ""
         # 驻留恢复标记只在本次切换内有效：清掉上一轮遗留（随后由
@@ -12856,17 +13338,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # _push_workbench_updates 自带活跃窗口隔离（非活跃窗口跳过）与
             # 面板不可见零开销（refresh_workbench 首行 return），可安全调用。
             self._push_workbench_updates()
+            self._refresh_cache_stats()
             return
 
         if self.__dict__.get("_displayed_session_id") not in (None, session.session_id):
-            self.__dict__["_message_search_query"] = ""
-            self.__dict__["_message_search_hits"] = []
-            self.__dict__["_message_search_hit_index"] = -1
-            self.__dict__["_message_search_active_card"] = None
-            search_bar = self.__dict__.get("_message_search_bar")
-            if search_bar is not None:
-                search_bar.input.clear()
-                search_bar.result_label.clear()
+            self._reset_search_on_session_leave()
 
         self.title_edit.setText(self._get_session_display_title(session))
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
@@ -12876,6 +13352,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_session_id = session.session_id
         # 输入框草稿按会话隔离：切到本会话时恢复其缓存文本（无草稿清空）
         self._restore_input_draft_for_session(session.session_id)
+        withdrawn = self.__dict__.setdefault("_withdrawn_by_session", {})
+        self._interject_withdrawn_texts = withdrawn.get(session.session_id, set())
+        self._restore_recovered_interjects()
         # 排队消息按会话归属：切会话后按新会话重建队列卡（条目/显隐都按当前会话过滤）
         self._refresh_queue_card()
         # [并发] 模型选择按会话：切会话优先按会话元数据恢复，不沿用上一个会话的模型
@@ -12883,14 +13362,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._follow_session_meta_model(session)
         except Exception as exc:  # noqa: BLE001 - 模型恢复失败不拦会话显示
             logger.debug(f"[UnifiedSession] 会话模型恢复失败: {exc}")
-        # 已撤回插话登记是会话级内存态：切会话清空，防跨会话同文本误吞回填
-        self._interject_withdrawn_texts = set()
         # [统一会话] UI 绑定当前会话：组件就绪时切/建该会话 runner 引擎；
         # 切走会话由 backend 自动转无头继续流（不停止其 run）。
         try:
             self.backend.bind_ui_session(session.session_id, session)
+            self._publish_session_bound(session.session_id)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦会话显示
             logger.warning(f"[UnifiedSession] 绑定 UI 会话失败: {exc}")
+        # 会话切换后同步刷新缓存命中统计（按会话隔离，无数据归零，防串台/残留）
+        self._refresh_cache_stats()
         # 会话级角色同步（引擎已就绪）：团队会话按会话 metadata.agent；
         # 普通会话消费引擎未就绪期的暂存切换（_pending_agent_switch）。
         try:
@@ -12924,13 +13404,31 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._scroll_to_bottom(sticky_ms=900)
             # 🐛 修复（工作台刷新不及时）：缓存恢复也是一次会话切换，同步刷新工作台
             self._push_workbench_updates()
-            # 任务看板归属最新卡片：缓存卡片重建后面板需重新挂载
-            QTimer.singleShot(0, lambda: self._sync_todo_panel())
             return
 
         # [A3-C] 方案 C：切回保留期未过期的会话 → 零重建恢复
+        # 驻留恢复会把保留卡片前置插回布局；若当前布局还停在上一会话（如
+        # 历史合并条目直连 _load_session_from_record，不经
+        # _switch_to_session_by_id 的停车/销毁步骤），旧会话卡片会留在新会话
+        # 下方一起显示（切到 B 却同时看到 A 的消息）。命中驻留前先按既有链路
+        # 把上一会话停车/清理，保证恢复时布局只属于目标会话。
+        if session.session_id in (self.__dict__.get("_kept_session_tabs") or {}) and self.__dict__.get(
+            "_displayed_session_id"
+        ) not in (None, session.session_id):
+            self._park_or_cache_current_session_cards()
         if self._restore_kept_session(session.session_id):
-            self._restore_session_reading_position(self._saved_session_reading_position(session.session_id))
+            position = self._saved_session_reading_position(session.session_id)
+            if not self._restore_session_reading_position(position):
+                # 没有可恢复的离底阅读位置（切走时贴底跟随）或位置已失效：
+                # 驻留树恢复后滚动条 value 仍是上一个会话的残留值，补一次贴底
+                # 校准，不等下一次高度事件（后台静默时可能永远不来）。
+                self._reset_bottom_follow()
+                self._calibrate_scroll_on_reshow()
+            if self._batch_placeholders:
+                # 驻留时可能还没补齐首屏。切回后滚动值未必变化，布局更新后主动检查一次。
+                self._scroll_sync_timer.start(0)
+            if previous_frame is not None:
+                self._history_first_paint_gate().transition_to_ready(previous_frame)
             self._update_node_preview()
             self._refresh_context_usage_indicator()
             self._push_workbench_updates()
@@ -12991,15 +13489,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 阅读点在远处：整段先占位，首批网页预算留给真正要显示的内容。
             self._visible_batch_start = self._visible_batch_end
         if history_first_paint:
-            self._begin_history_first_paint(session.session_id)
-        self._load_message_batch(initial=True)
+            self._begin_history_first_paint(session.session_id, previous_frame)
+        first_run = 0
+        if history_first_paint and position is None and history_frames_enabled():
+            from app.widgets.history_prefetch import initial_run
+
+            first_run = initial_run(self)
+        if first_run:
+            self._visible_batch_start = min(self._visible_batch_start, self._visible_batch_end - first_run)
+            self._load_message_batch(initial=True, first_run=first_run)
+        else:
+            self._load_message_batch(initial=True)
         self._restore_session_reading_position(position)
         # 🐛 修复（工作台刷新不及时）：会话显示完成的统一出口，按新 session_id
         # 重拉工作台数据（_load_session_from_record / _create_new_session /
         # _switch_to_session_by_id 等所有加载路径都经过本方法，无需逐处补刷）
         self._push_workbench_updates()
-        # 任务看板：重建/懒渲染完成后再挂一次（列表数据是窗口级，不随会话变化）
-        QTimer.singleShot(0, lambda: self._sync_todo_panel())
 
     def enable_first_run_guide(self, fresh_install: bool):
         """仅启动首窗参与，在本机记住未完成或已跳过的指引。"""
@@ -13013,12 +13518,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.widgets.first_run_guide import FirstRunGuide
 
         self._set_welcome_layout(True)
+        self._welcome_footer.detach()
         guide = self._first_run_guide
         if guide is None:
             guide = FirstRunGuide(self)
             self._first_run_guide = guide
             layout = self.chat_scroll_area.parentWidget().layout()
-            layout.insertWidget(layout.indexOf(self.chat_scroll_area), guide, 1)
+            # 引导页与滚动区互斥，保留顶卡和会话滚动区的相邻顺序。
+            layout.insertWidget(layout.indexOf(self.chat_scroll_area) + 1, guide, 1)
             guide.addProvider.connect(self._open_guide_provider_picker)
             guide.chooseModel.connect(self._toggle_model_selector_card)
             from app.widgets.cards.global_card_controller import get_global_card_controller
@@ -13038,7 +13545,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         controller = get_global_card_controller()
         if controller is not None:
-            controller._show_provider_picker_card(return_to_settings=False)
+            if hasattr(controller, "open_provider_workspace"):
+                controller.open_provider_workspace("wall")
+            else:
+                controller._show_provider_picker_card(return_to_settings=False)
 
     def _update_first_run_progress(self):
         guide = self._first_run_guide
@@ -13336,6 +13846,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._welcome_layout_active == active:
             return
         self._welcome_layout_active = active
+        if active:
+            self._welcome_footer.prepare(home=not _state_get("welcome_plugin_tab", ""))
+        else:
+            self._welcome_footer.detach()
         self._place_branch_widget()
         bar = self.chat_scroll_area.verticalScrollBar()
         self._align_chat_messages(bar.minimum(), bar.maximum())
@@ -13380,6 +13894,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 不能把正在聊的普通会话标成临时（否则切走时跳过落盘直接丢失）
         if session is not None and is_session_empty(session):
             session.is_temp = enabled
+            if enabled:
+                session.pin_on_first_save = False
+                session.sidebar_section_draft = ""
         if not enabled:
             # 从临时态切回普通：没有保留的临时会话时清掉整页临时目录；
             # 还有保留的临时会话（历史列表可切回）时目录要留着当工作目录
@@ -13465,6 +13982,34 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         out.sort(key=lambda item: item["last_time"], reverse=True)
         return out
 
+    def _close_temp_session(self, session_id: str) -> bool:
+        """前后台临时会话均需空闲才能丢弃。关闭当前会话后保留页面的临时态。"""
+        sid = str(session_id or "")
+        if not sid:
+            return False
+        box = self.__dict__.setdefault("_temp_sessions", {})
+        current = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        current_sid = str(getattr(current, "session_id", "") or "")
+        is_current = bool(current is not None and current_sid == sid and getattr(current, "is_temp", False))
+        if not is_current and sid not in box:
+            return False
+        if is_current and getattr(self, "_is_streaming", False):
+            return False
+        backend = self.__dict__.get("backend")
+        if backend and backend.session_removal_busy(sid):
+            return False
+        box.pop(sid, None)
+        if backend:
+            self._drop_session_workspace_states([sid])
+        if is_current:
+            self._reset_after_chat_removal()
+            # 临时对话页内新建的空白会话一律继承临时态（与 _create_new_session 同口径）
+            new_session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+            if new_session is not None:
+                new_session.is_temp = bool(self.__dict__.get("_is_temp_scope", False))
+        self._notify_history_data_changed()
+        return True
+
     def _promote_draft_tab(self) -> None:
         """唯一新建页草稿发出首条消息 → 转正为普通标签页（幂等）"""
         if not getattr(self, "_is_new_chat_draft", False):
@@ -13478,11 +14023,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.exception("[MainWidget] 草稿转正标签页失败")
 
     def _new_chat_action(self) -> None:
-        """「新建对话」入口：进入唯一新建页草稿（发消息前不占标签页）"""
+        """「新建对话」入口：进入唯一新建页草稿（发消息前不占标签页）
+
+        临时对话页内新建继承临时态（页内新建一律临时）：不传 temp_scope 时
+        enter_new_chat 默认 False，会把临时态静默切回普通态，新会话和
+        工作目录都掉回项目目录。
+        """
         self._close_history_panel()
+        temp_scope = bool(self.__dict__.get("_is_temp_scope", False))
         tm = TabManagerWindow.get_instance()
         if tm is not None and hasattr(tm, "enter_new_chat"):
-            tm.enter_new_chat()
+            tm.enter_new_chat(temp_scope=temp_scope)
             return
         self._create_new_session(close_history=True)
 
@@ -13496,6 +14047,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if getattr(widget, "_is_welcome", False):
                     self.chat_layout.removeWidget(widget)
                     widget.hide()
+
+    def _can_keep_project_home(self) -> bool:
+        """只保留独占聊天布局的原生首页，不复用旧项目的插件正文或消息。"""
+        footer = self.__dict__.get("_welcome_footer")
+        if footer is None or not footer.showing_home or self._first_run_enabled or self._displayed_session_id:
+            return False
+        if self.chat_layout.count() != 1 or self._welcome_card_tabs_stale():
+            return False
+        card = self._welcome_card_cache[self._window_id]
+        return self.chat_layout.itemAt(0).widget() is card and card.isVisible()
 
     def _welcome_card_tabs_stale(self) -> bool:
         """缓存欢迎卡片的 tab 集合是否与当前插件注册表不一致（需重建）
@@ -13581,9 +14142,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _invalidate_welcome_card(self):
         """显式失效欢迎卡片缓存（pop + delete widget）
 
-        修复 bug：_welcome_card_cache 仅按 _window_id 缓存，但卡片内容依赖
-        _current_project 和 _current_agent。切换项目/智能体/会话数据时必须
-        主动失效，否则会展示上一个项目/智能体的陈旧数据。
+        _welcome_card_cache 仅按 _window_id 缓存。插件正文可能依赖项目、智能体和会话，
+        切换时须主动失效。仅原生首页在切项目时可原地保留。
 
         性能：失效后下次显示会重建 QWebEngineView（~100-500ms 主线程占用）。
         同窗口内无变化的重复调用仍走缓存命中路径，性能优化保留。
@@ -13593,10 +14153,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         缓存命中即返回旧卡片，导致「新建/切项目后欢迎卡片数据不刷新」。
 
         调用点：
-        - _on_project_selected 切换 _current_project 之后
-        - _on_agent_changed 切换 _current_agent 之后
-        - _create_new_session 入口（确保 _show_initial_welcome 走重建路径）
-        - _on_archived_session_deleted / _renamed 之后（recent_sessions 列表已变化）
+        - _on_project_selected 切换项目后清理旧插件页
+        - _on_agent_changed 切换智能体之后
+        - _create_new_session 入口（未复用原生首页时）
         """
         cached = self._welcome_card_cache.pop(self._window_id, None)
         if cached is None:
@@ -13638,7 +14197,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pass
         cached.deleteLater()
 
-    def _load_message_batch(self, initial: bool = False):
+    def _load_message_batch(self, initial: bool = False, *, first_run: int = 0):
         """按当前可见窗口加载消息。"""
         session = self.session_manager.get_current_session()
         if session:
@@ -13656,18 +14215,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._initial_scroll_to_bottom = False  # 重置滚底标记，让首次懒渲染强制滚底
         # [T-011 §3] 首屏只建视口内的 tail 批，其余批次用等高占位撑住总高，
         # 占位进入视口或邻域时复用正常的恢复路径。DRIFOX_FIRST_PAINT_BATCHES=0 时整批建卡。
-        tail_n = self._first_paint_batch_count() if initial else 0
+        tail_n = (first_run or self._first_paint_batch_count()) if initial else 0
         head_count = max(0, len(visible_batches) - tail_n) if tail_n else 0
         try:
             if head_count > 0:
                 head = visible_batches[:head_count]
-                for i, batch in enumerate(head):
-                    idx = self._visible_batch_start + i
-                    placed = self._install_batch_placeholder(
-                        idx, self._estimate_batch_height(batch), self.chat_layout.count()
-                    )
-                    if not placed:
-                        self._render_message_to_card([batch], batch_offset=idx)
+                # 多个占位逐个 show 会让滚动区反复改高。尾部真实卡片仍在布局恢复后创建。
+                with _defer_placeholder_layout(self):
+                    for i, batch in enumerate(head):
+                        idx = self._visible_batch_start + i
+                        placed = self._install_batch_placeholder(
+                            idx, self._estimate_batch_height(batch), self.chat_layout.count()
+                        )
+                        if not placed:
+                            self._render_message_to_card([batch], batch_offset=idx)
                 self._render_message_to_card(
                     visible_batches[head_count:],
                     batch_offset=self._visible_batch_start + head_count,
@@ -13679,6 +14240,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
         finally:
             self._suspend_auto_scroll = False
+
+        # 尾屏直接建卡，未经过上方批次的占位流程。让短段落在网页首报前也
+        # 预留相同的高度，避免超时揭示后整屏再往上跳。已测量过的卡片不重钉。
+        if initial and tail_n:
+            reserve = 0
+            if first_run:
+                from app.widgets.history_scene import mixed_rows
+
+                run = visible_batches[head_count:]
+                if mixed_rows(run):
+                    # 仅给混排首组申请同一行数的画布，消息布局继续使用各自的真实高度。
+                    reserve = min(448, max(self._estimate_batch_height(batch) for batch in run))
+            for offset in range(head_count, len(visible_batches)):
+                cards = self._batch_cards[self._visible_batch_start + offset]
+                if not cards or len(cards) != 1 or type(cards[0]) is not MessageCard:
+                    continue
+                card = cards[0]
+                if reserve and card.role == "assistant" and card.viewer is None and not card._streaming:
+                    gate = self._history_first_paint_gate()
+                    card._initial_rows = reserve, (weakref.ref(gate), gate.session_id)
+                    # 同尺寸骨架与正文可以共用映射代次。首组也要由真实内容帧签收。
+                    if card.__dict__.get("_history_cover") is None:
+                        card.show_history_cover()
+                    card._history_cover._reserve_rows = reserve
+                    card._history_cover._opening_natural = True
+                    card._opening_cover = weakref.ref(card._history_cover)
+                if card.viewer is None and not card._layout_height_pinned and not card._streaming:
+                    if height := _short_reply_height(visible_batches[offset], self.chat_scroll_area):
+                        card.pin_layout_height(height)
 
         # 长历史在首次显示前确定滑块长度，按下和移动时使用同一条轨道。
         if initial and self._visible_batch_start:
@@ -13717,6 +14307,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             first = batch[0] if batch and isinstance(batch[0], dict) else {}
             overhead = 150
             # 首次占位估算与单帧的物理像素预算无关。重建已有卡片时使用实测高度。
+            if short_height := _short_reply_height(batch, self.chat_scroll_area):
+                return short_height
             body_cap = _MAX_ESTIMATED_CARD_H
             if first.get("role") == "user":
                 body_cap = PlainTextViewer.MAX_HEIGHT
@@ -13725,6 +14317,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             # 只计可见正文（助手/用户 content）；tool 消息与思考在历史卡折叠区。
             line_height = int(px * 1.65)
+            # 单行短消息实际约 84–90 px。套用复杂卡片的 150 px 固定开销会在
+            # 会话切回时临时撑出滚动条，随后挤窄视口并再次触发全部卡片的换行。
+            # 仅收紧确定能放入半行的普通文本，带工具、图片或块级标记时仍保守估算。
+            short_text = first.get("content")
+            if (
+                first.get("role") in ("user", "assistant")
+                and len(batch) == 1
+                and isinstance(short_text, str)
+                and 0 < len(short_text) <= cols // 2
+                and not any(first.get(key) for key in ("_image_attachments", "tool_calls", "reasoning_content"))
+                and re.fullmatch(r"[\w ，。！？、：；,.!?]+", short_text)
+            ):
+                overhead = max(64, 4 * px)
             body = 0
             has_folded = False
             for msg in batch or []:
@@ -14133,7 +14738,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         for w in widgets:
             self._remove_placeholder_widget(w)
 
-    def _restore_placeholders_in_viewport(self) -> int:
+    def _restore_placeholders_in_viewport(self, *, ahead: int = 0) -> int:
         """同步重建与视口直接相交的占位批次（不等 500ms 防抖到期）。
 
         滚动停顿后视口若落在占位区，等 `_virtual_scroll_timer` 自然到期再走
@@ -14142,8 +14747,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         下一拍重新检查视口，WebEngine 渲染仍由懒渲染队列调度。
 
         幂等：重建摘掉占位（`_take_batch_placeholder`），下次调用不再命中。
-        只处理与视口**直接相交**的批次；邻域（±缓冲）批次仍交给防抖路径，
-        避免滚动中反复重建边界批次（T42 对拆自激的教训）。
+        默认只处理与视口直接相交的批次。前方预取每拍至多建一个批次，
+        超过两屏的邻域仍交给防抖路径。
 
         Returns:
             本次重建的批次数。
@@ -14154,11 +14759,53 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if rng is None:
             return 0
         vp_start, vp_end = rng
-        restored = 0
         scrolling = self._has_recent_user_scroll_input()
-        deadline = time.perf_counter() + _SCROLL_RENDER_BUDGET_S
+        replay = getattr(self.__dict__.get("chat_container"), "_scene_replay", False)
+        budget = _SCROLL_RENDER_BUDGET_S if scrolling and (ahead or not replay) else 0.007
+        deadline = time.perf_counter() + budget
         # 先恢复视口上沿的阅读位置。合并占位切开时倒序插入，字典顺序会先锁住下方卡片。
-        for batch_idx in range(vp_start, vp_end + 1):
+        if ahead:
+            bar = self.chat_scroll_area.verticalScrollBar()
+            height = self.chat_scroll_area.viewport().height()
+            distance = self._history_lookahead(height, ahead)
+            low = bar.value() + (height if ahead > 0 else -distance)
+            edge = vp_end if ahead > 0 else vp_start
+            horizon = 8
+            if distance > 2 * height and self.chat_container.__dict__.get("_retained_handoff"):
+                # 已显示页面和飞行中的页面共用八个槽位，每个剩余槽至多再跨一个问题和一张回复。
+                visible = sum(
+                    bool(batch and batch[0].get("role") == "assistant")
+                    for batch in self._message_batch[vp_start : vp_end + 1]
+                )
+                horizon = max(8, 2 * (8 - visible - 1))
+            if (
+                ahead < 0 and 0 < edge <= horizon and low <= 0
+                and self.chat_container.__dict__.get("_adaptive_rows")
+            ):
+                # 贴到顶端后无法再通过调整滚动条抵消上方高度差，提前完成第一组的排版。
+                indices = range(0, edge)
+                if (
+                    edge >= 2 and self.chat_container.__dict__.get("_scene_rows")
+                    and 0 in self._batch_placeholders and 1 in self._batch_placeholders
+                    and self._message_batch[0] and self._message_batch[0][0].get("role") == "user"
+                    and self._message_batch[1] and self._message_batch[1][0].get("role") == "assistant"
+                ):
+                    # 优先提交要经过宿主排版的第一张回复。下一拍仍先补同步气泡，布局位置不变。
+                    indices = (1, 0, *range(2, edge))
+            else:
+                indices = range(edge + ahead, edge + (horizon + 1) * ahead, ahead)
+        else:
+            indices = range(vp_start, vp_end + 1)
+        # 同一次输入的相邻问题和回复共用一次布局提交，槽位仍逐个按当前索引查找。
+        group = scrolling and getattr(self.__dict__.get("chat_container"), "_retained_handoff", False)
+        if group and not any(i in self._batch_placeholders for i in indices):
+            return 0
+        with _defer_placeholder_layout(self) if group else contextlib.nullcontext():
+            return self._restore_history_slots(indices, ahead, deadline, low if ahead else 0, distance if ahead else 0)
+
+    def _restore_history_slots(self, indices, ahead, deadline, low, distance):
+        restored = 0
+        for batch_idx in indices:
             ph = self._batch_placeholders.get(batch_idx)
             if ph is None:
                 continue
@@ -14170,38 +14817,73 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 对已删除 C++ 对象调 indexOf 会抛 RuntimeError，进而中断整轮重建。
             if not self._is_widget_alive(ph):
                 continue
+            if ahead and (ph.__dict__.get("_history_span") or ph.y() >= low + distance or ph.y() + ph.height() <= low):
+                break
+            scene = self.chat_container.__dict__.get("_session_scene")
+            if scene is not None and scene.defer(self, batch_idx, ph):
+                continue
             anchor = self.chat_layout.indexOf(ph)
             if anchor < 0:
                 continue
-            if scrolling and restored and time.perf_counter() >= deadline:
+            # 直接定位和场景回放也不能无限同步建卡。保留回放快速补齐相邻
+            # 问答的机会，但慢卡超过一帧的一半时先归还事件循环。
+            if restored and time.perf_counter() >= deadline:
                 # 下一拍重新取视口，只恢复用户届时还看得见的占位。
                 self._scroll_sync_timer.start(16)
                 break
-            self._render_message_to_card(
-                self._message_batch[batch_idx : batch_idx + 1],
-                batch_offset=batch_idx,
-                anchor_layout_index=anchor,
-            )
+            with _defer_placeholder_layout(self):
+                self._render_message_to_card(
+                    self._message_batch[batch_idx : batch_idx + 1],
+                    batch_offset=batch_idx,
+                    anchor_layout_index=anchor,
+                )
             restored += 1
+            if ahead:
+                # 用户气泡不需要 Servo。一次预取可以跨过它，直到提交一张网页。
+                if (
+                    not getattr(self.__dict__.get("chat_container"), "_servo_history_frames", False)
+                    or self._message_batch[batch_idx][0].get("role") != "user"
+                    or time.perf_counter() >= deadline
+                ):
+                    break
         if restored:
             # 懒队列和同步建卡混合时按实况对账，每轮只遍历一次全表。
             self._recount_rendered_cards()
         return restored
 
-    def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> None:
-        """恢复待重建批次，批次顺序仍按会话中的正序处理。"""
-        restored = False
+    def _schedule_restore_continuation(self) -> None:
+        # 新滚动会重启 500ms 防抖。只在视口仍静止时续跑，不捕获旧会话或旧布局下标。
+        # 补建和回收可能同时超出预算，一帧只安排一次后续检查。
+        if self.__dict__.get("_idle_restore_scheduled") or "_virtual_scroll_timer" not in self.__dict__:
+            return
+        self._idle_restore_scheduled = True
+        QTimer.singleShot(16, self._continue_idle_restore)
+
+    def _continue_idle_restore(self) -> None:
+        self._idle_restore_scheduled = False
+        if not self._is_destroyed and not self._virtual_scroll_timer.isActive():
+            self._recycle_out_of_view_batches()
+
+    def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> int:
+        """静止后也分拍补建，下一拍重新读取当前视口，不保留已过期的布局位置。"""
+        restored = 0
+        deadline = time.perf_counter() + _IDLE_RENDER_BUDGET_S
         for batch_idx, anchor in pending_restore:
             if batch_idx >= len(self._message_batch) or not self._message_batch[batch_idx]:
                 continue
-            self._render_message_to_card(
-                self._message_batch[batch_idx : batch_idx + 1],
-                batch_offset=batch_idx,
-                anchor_layout_index=anchor,
-            )
-            restored = True
+            if restored and time.perf_counter() >= deadline:
+                self._schedule_restore_continuation()
+                break
+            with _defer_placeholder_layout(self):
+                self._render_message_to_card(
+                    self._message_batch[batch_idx : batch_idx + 1],
+                    batch_offset=batch_idx,
+                    anchor_layout_index=anchor,
+                )
+            restored += 1
         if restored:
             self._recount_rendered_cards()
+        return restored
 
     def _layout_index_for_batch(self, batch_index: int) -> int:
         """按消息批次归属计算布局插入点，供占位丢失时恢复使用。
@@ -14271,11 +14953,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             vp_start, vp_end = self._resolve_viewport_range()
             active_start = max(0, vp_start - buffer_batches)
             active_end = vp_end + 1 + buffer_batches
+            # 空闲预备的最后一轮要保留到首次输入。不能在预取结束后立即拆掉它。
+            if (
+                self.__dict__.get("_history_seed_token") is not None
+                and self.chat_container.__dict__.get("_scene_replay")
+                and self._is_view_at_bottom()
+            ):
+                active_start = max(0, active_start - 2 * self.chat_container.__dict__.get("_seed_reserve", 0))
 
             # 第一步：确保当前激活范围内所有卡片都已经懒渲染完成
             lazy_render_count = 0
             rendered_delta = 0
-            for batch_idx in range(active_start, active_end):
+            deadline = time.perf_counter() + _IDLE_RENDER_BUDGET_S
+            # 首屏优先。超过一拍时重新取视口，避免用户反向滚动后仍在渲染旧邻域。
+            active = range(active_start, min(active_end, len(self._batch_cards)))
+            for batch_idx in sorted(active, key=lambda idx: max(0, vp_start - idx, idx - vp_end)):
                 if batch_idx >= len(self._batch_cards):
                     continue
                 cards = self._batch_cards[batch_idx]
@@ -14284,6 +14976,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 for card in cards:
                     if isinstance(card, MessageCard) and not getattr(card, "_lazy_rendered", True):
                         card.ensure_rendered()
+                        if not card._lazy_rendered:
+                            continue  # 隐藏页等待 showEvent，不为没有进展的卡片续拍。
                         lazy_render_count += 1
                         # 🐛 配额计数归属：这里补渲染出的 viewer 必须计入
                         # _rendered_card_count，否则配额被永久低估 →
@@ -14292,8 +14986,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         # （_render_deferred）会让 ensure_rendered 空转，
                         # 故按渲染后实际持有的网页数记账。
                         rendered_delta += _rendered_web_pages(card)
+                        if time.perf_counter() >= deadline:
+                            break
+                if lazy_render_count and time.perf_counter() >= deadline:
+                    break
             if rendered_delta > 0:
                 self._sync_global_rendered_pages(self._rendered_card_count + rendered_delta)
+            if lazy_render_count and time.perf_counter() >= deadline:
+                self._schedule_restore_continuation()
+                return
 
             # ── 第 1.5 步：重建视口附近的已回收批次（占位死区修复）──
             # 上翻穿过「已回收批次」的等高空白占位区时没有任何重建触发点：
@@ -14331,6 +15032,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 anchor = self.chat_layout.indexOf(ph)
                 if anchor < 0:
                     continue
+                if (
+                    (batch_idx < vp_start or batch_idx > vp_end)
+                    and (body := self.__dict__.get("chat_container")) is not None
+                    and body.__dict__.get("_session_rows")
+                    and (scene := body.__dict__.get("_session_scene")) is not None
+                    and scene.can_stay_parked(self, batch_idx, ph)
+                ):
+                    # 会话已经保存原像素。只跳过空闲邻域预建，视口重建与导航仍走原路径。
+                    continue
                 pending_restore.append((batch_idx, anchor))
             if pending_restore:
                 # ⚠️ 这里刻意**不做**锚点几何补偿（T42 撤除）。
@@ -14350,15 +15060,34 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 卡片真实高度与占位的差值由 `_on_message_card_height_changed`
                 # 的单卡增量补偿处理（那条路径读的是稳定几何，语义也不同）。
                 _restore_t0 = time.perf_counter()
-                self._restore_pending_placeholder_batches(pending_restore)
-                logger.info(
-                    f"[virtual-scroll] 原位重建 {len(pending_restore)} 个视口附近占位批次 "
+                # 首拍优先填满可见区，随后再补上下缓冲区。相同距离保留文档顺序。
+                pending_restore.sort(key=lambda slot: max(0, vp_start - slot[0], slot[0] - vp_end))
+                restored = self._restore_pending_placeholder_batches(pending_restore)
+                logger.debug(
+                    f"[virtual-scroll] 原位重建 {restored} 个视口附近占位批次 "
                     f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
                 )
 
-            # 第二步：回收超出缓冲区的批次
+            recycled_count = self._recycle_outside_buffer(active_start, active_end, (vp_start, vp_end))
+            if recycled_count or lazy_render_count:
+                logger.debug(
+                    f"[virtual-scroll] 懒渲染 {lazy_render_count}，回收 {recycled_count} 个离屏批次（含数据清理）"
+                )
+        finally:
+            self._is_virtual_recycling = False
+
+        # 上一拍可能因 viewer 高度未落定而跳过离屏卡。空闲拍即使没有新建卡也要复核配额。
+        if self._rendered_card_count > self._effective_max_rendered_cards():
+            self._recycle_lru_batches()
+
+    def _recycle_outside_buffer(self, active_start: int, active_end: int, vp_range: tuple[int, int]) -> int:
+        """同一轮回收共用替换前的视口范围，避免按新旧控件共存时的临时高度计算距离。"""
+        with _defer_placeholder_layout(self):
             recycled_count = 0
             recycled_card_ids = set()
+            # 真正的 cleanup/deleteLater 在收集后才执行，同时限制数量，单批内保持高度守恒。
+            deadline = time.perf_counter() + _QUOTA_UNLOAD_BUDGET_S
+            more = False
 
             # ── 收集上方（历史方向）需要回收的卡片 ──
             above_widgets = []
@@ -14381,6 +15110,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 不占内存，回收零收益
                     if cards and not self._batch_fully_rendered(cards):
                         continue
+                    if cards and recycled_count and (
+                        len(recycled_card_ids) >= _IDLE_RECYCLE_CARD_LIMIT or time.perf_counter() >= deadline
+                    ):
+                        more = True
+                        break
                     if cards:
                         batch_cards = []
                         batch_height = 0
@@ -14415,6 +15149,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                                 batch_idx, batch_height, first_index, batch_overhead
                             ):
                                 above_removed_height += batch_height
+                            elif self.chat_container.__dict__.get("_servo_history_frames"):
+                                self._retain_history_frame(batch_idx, batch_cards)
                             above_widgets.extend(batch_cards)
                             # [MEM] detach 前按入口态记账（alive 子集口径，与
                             # _recount_rendered_cards 一致）：detach 会把池化
@@ -14424,7 +15160,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                             )
                             # [池化] 高度已记录、占位已装好，此时摘 WebView 不影响几何
                             # 距离只在进入 detach 候选时算一次（批次单位≈屏）
-                            _dist = float(self._batch_distance(batch_idx))
+                            _dist = float(self._batch_distance(batch_idx, vp_range))
                             for card in batch_cards:
                                 self._try_detach_card_viewer(card, distance_h=_dist)
                         recycled_count += 1
@@ -14437,6 +15173,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 由远到近：池容量有限时最后入池的才是「最可能回滚」的最近批次，
             # 由近到远会让最远的批次占满池、最近的反被 pop(0) 淘汰（命中率≈0）。
             for batch_idx in range(len(self._batch_cards) - 1, active_end - 1, -1):
+                if more:
+                    break
                 # 🛡️ 同上：range 上界在创建时求值，防执行中列表被收缩后越界
                 if batch_idx >= len(self._batch_cards):
                     break
@@ -14447,6 +15185,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 同上方批次：未渲染批次整批保留（占位高度失真风险）
                     if cards and not self._batch_fully_rendered(cards):
                         continue
+                    if cards and recycled_count and (
+                        len(recycled_card_ids) >= _IDLE_RECYCLE_CARD_LIMIT or time.perf_counter() >= deadline
+                    ):
+                        more = True
+                        break
                     if cards:
                         batch_cards = []
                         batch_height = 0
@@ -14472,7 +15215,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if batch_cards:
                             # 同上方批次：优先留等高占位（含槽内间距），保持容器总高度不变
                             batch_height += self._batch_slot_gap(len(batch_cards))
-                            self._install_batch_placeholder(batch_idx, batch_height, first_index, batch_overhead)
+                            if self._install_batch_placeholder(batch_idx, batch_height, first_index, batch_overhead):
+                                if self.chat_container.__dict__.get("_servo_history_frames"):
+                                    self._retain_history_frame(batch_idx, batch_cards)
                             below_widgets.extend(batch_cards)
                             # [MEM] detach 前按入口态记账（alive 子集口径，与
                             # _recount_rendered_cards 一致）：detach 会把池化
@@ -14483,7 +15228,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                             )
                             # [池化] 同上：几何已固定后再摘 WebView
                             # 距离只在进入 detach 候选时算一次（批次单位≈屏）
-                            _dist = float(self._batch_distance(batch_idx))
+                            _dist = float(self._batch_distance(batch_idx, vp_range))
                             for card in batch_cards:
                                 self._try_detach_card_viewer(card, distance_h=_dist)
                         recycled_count += 1
@@ -14511,25 +15256,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._pending_lazy_cards = [
                     c for c in self._pending_lazy_cards if id(c) not in recycled_card_ids and self._is_widget_alive(c)
                 ]
-
-            # 回收完成，如果有回收触发GC
-            if recycled_count > 0 or lazy_render_count > 0:
-                logger.debug(
-                    f"[virtual-scroll] 懒渲染 {lazy_render_count}，回收 {recycled_count} 个离屏批次（含数据清理）"
-                )
-                if recycled_count > 0:
-                    # [T23 改动3] 批次回收 = 卡片离场，节点定位结构变化
-                    # [T23 改动2] 剔除已回收卡的 id：id() 是内存地址，卡片销毁后
-                    # 新卡可能复用同一地址，残留集合会让新卡被误判「已在视口」
-                    # 而永久跳过宽度同步（表现为宽度不跟随窗口）。
-                    self._last_visible_card_ids -= recycled_card_ids
-
-        finally:
-            self._is_virtual_recycling = False
-
-        # 上一拍可能因 viewer 高度未落定而跳过离屏卡。空闲拍即使没有新建卡也要复核配额。
-        if self._rendered_card_count > self._effective_max_rendered_cards():
-            self._recycle_lru_batches()
+                self._last_visible_card_ids -= recycled_card_ids
+            if more:
+                self._schedule_restore_continuation()
+            return recycled_count
 
     # ── B4 温和层：WebEngine 并发页上限（T12 蓝图） ──
 
@@ -14632,6 +15362,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return False
         return True
 
+    def _retain_history_frame(self, batch_idx, cards):
+        from app.widgets.history_frame import HistoryFrame
+
+        frame = HistoryFrame.capture(cards, self._message_batch[batch_idx])
+        if frame is not None:
+            frame.store(self._batch_placeholders[batch_idx])
+            if self.chat_container.__dict__.get("_session_replay"):
+                from app.widgets.session_scene import capture_card, remember_card
+
+                remember_card(self, batch_idx, capture_card(self, batch_idx, cards, frame))
+
     def _unload_batch(self, batch_idx: int, force: bool = False) -> int:
         """卸载一个批次的 UI（释放 WebEngine renderer），保留 _message_batch 数据。
 
@@ -14709,6 +15450,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if _est_h > removed_h:
                 removed_h = _est_h
 
+        frame = None
+        if settled and getattr(self.__dict__.get("chat_container"), "_servo_history_frames", False):
+            from app.widgets.history_frame import HistoryFrame
+
+            frame = HistoryFrame.capture(alive_cards, self._message_batch[batch_idx])
+        scene_item = None
+        if frame is not None and self.chat_container.__dict__.get("_session_replay"):
+            from app.widgets.session_scene import capture_card, remember_card
+
+            scene_item = capture_card(self, batch_idx, alive_cards, frame)
         # ── 第二步：高度已记录，安全摘下 WebView 归还复用池 ──
         for card in alive_cards:
             self._try_detach_card_viewer(card)
@@ -14719,6 +15470,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 🐛 等高占位优先：总高度不变 → 调用方无需补偿，也就不会与
             # _ensure_at_bottom 的重试链相互拉扯。失败则回退旧的补偿行为。
             placeholder_ok = self._install_batch_placeholder(batch_idx, removed_h, first_index, overhead)
+            if placeholder_ok and frame is not None:
+                frame.store(self._batch_placeholders[batch_idx])
+                if scene_item is not None:
+                    remember_card(self, batch_idx, scene_item)
         # 估算占位比实测高：仅当批次在视口**上方**时补 value（否则下方内容
         # 会整体下移）。视口下方留高不影响当前阅读，滚到时再自然落位。
         extra_h = removed_h - measured_h
@@ -14787,20 +15542,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         visible: List[int] = []
         degenerate = True
         try:
-            for i in range(self.chat_layout.count()):
-                item = self.chat_layout.itemAt(i)
-                widget = item.widget() if item else None
-                if widget is None:
+            for widget, top, height in _chat_layout_geometry(self.chat_layout):
+                if not degenerate and top > viewport_bottom:
+                    continue
+                if not degenerate and top + height <= viewport_top:
                     continue
                 idx = ph_by_widget.get(id(widget))
                 if idx is None:
                     idx = getattr(widget, "_message_index", None)
                 if idx is None:
                     continue
-                rect = widget.geometry()
-                if rect.height() > 0:
+                if height > 0:
                     degenerate = False
-                if rect.bottom() < viewport_top or rect.top() > viewport_bottom:
+                if top + height <= viewport_top or top > viewport_bottom:
                     continue
                 visible.append(int(idx))
         except Exception:
@@ -14817,6 +15571,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         rng = self._viewport_batch_range()
         if rng is not None:
             return rng
+        # 实时追加的回复在登记批次前没有 _message_index。长回复独占视口时，
+        # 仍以最后一个历史批次为邻居，避免把所有已加载的占位都当成可见卡片。
+        batches = self.__dict__.get("_batch_cards")
+        if batches and self.__dict__.get("chat_layout") is not None:
+            for i in reversed(range(self.chat_layout.count())):
+                item = self.chat_layout.itemAt(i)
+                widget = item.widget() if item is not None else None
+                if widget is None or widget.isHidden():
+                    continue
+                if (
+                    not isinstance(widget, MessageCard)
+                    or widget._message_index is not None
+                    or getattr(widget, "_is_welcome", False)
+                ):
+                    break
+                if not widget.visibleRegion().isEmpty():
+                    last = len(batches) - 1
+                    return (last, last)
         return (self._visible_batch_start, max(self._visible_batch_start, self._visible_batch_end - 1))
 
     def _virtual_buffer_batches(self) -> int:
@@ -15030,7 +15802,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _batch_distance(self, batch_idx: int, vp_range: Optional[tuple] = None) -> int:
         """批次到**可视区**的距离（批次数，0 = 在视口内）。"""
-        vp_start, vp_end = self._resolve_viewport_range(vp_range)
+        vp_start, vp_end = vp_range if vp_range is not None else self._resolve_viewport_range()
         if batch_idx < vp_start:
             return vp_start - 1 - batch_idx
         if batch_idx > vp_end:
@@ -15467,8 +16239,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
                 return
 
-            html = generate_multi_file_diff_html(operations, working_tree=True)
-            show_diff_viewer(self, html)
+            from app.widgets.diff_report_task import DiffReportQueue
+
+            if not hasattr(self, "_session_diff_reports"):
+                self._session_diff_reports = DiffReportQueue(self)
+            self._session_diff_reports.request(self, session_id, operations, working_tree=True)
 
         except ImportError as e:
             logger.error(f"[DiffViewer] 导入模块失败: {e}")
@@ -15529,7 +16304,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         QTimer.singleShot(0, _run)
 
-    def _clear_chat_area(self, delete_widgets: bool = True):
+    def _clear_chat_area(self, delete_widgets: bool = True, *, keep_home: bool = False):
         # [首屏一次显示] 聊天区整体清空 = 当前等待已无意义（会话删除/清空/切换），
         # 立刻撤罩，避免残留一轮等待在空聊天区上超时后才揭开。
         self._history_drag_full = False
@@ -15547,6 +16322,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [T23 改动2] 同步重置可视集：卡片已全部销毁，id() 是内存地址，
         # 新卡可能复用旧地址 → 残留集合会让新卡被误判为「已在视口」跳过同步。
         self._last_visible_card_ids = set()
+        self.__dict__.pop('_history_prefetch_top', None)
         self._visible_batch_start = 0
         self._visible_batch_end = 0
         self._is_loading_history_batches = False
@@ -15566,6 +16342,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 kept_pages = 0
         self._sync_global_rendered_pages(kept_pages)
         self._pending_kept_restore = None
+        if keep_home:
+            return
         # 先收集所有 widget（不能在迭代中修改 layout），再统一处理
         widgets = []
         while self.chat_layout.count():
@@ -15737,8 +16515,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:  # noqa: BLE001
             pass
 
+    def _reset_search_on_session_leave(self):
+        bar = self.__dict__.get("_message_search_bar")
+        if self.__dict__.get("_message_search_query") or (bar is not None and not bar.isHidden()):
+            self._close_message_search()
+
     def _park_or_cache_current_session_cards(self) -> bool:
         """离开当前会话前调用：可驻留（运行中 / 保留期）则保留卡片树，否则走原销毁链。"""
+        # 新建、分支和切换都在驻留前清除高亮，避免旧查询跟随缓存卡片回来。
+        self._reset_search_on_session_leave()
         try:
             if self._keep_previous_session_tab():
                 return True
@@ -15852,6 +16637,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             timer.start(keep * 1000)
         self._kept_session_tabs[sid] = {
             "sid": sid, "widgets": widgets, "snap": snap, "timer": timer,
+            "question_batch_index": self.__dict__.get("_question_batch_index"),
             "placeholders": dict(self.__dict__.get("_batch_placeholders", {}) or {}),
             "overheads": dict(self.__dict__.get("_batch_placeholder_overhead", {}) or {}),
             "full_range": self.__dict__.get("_history_drag_full", False),
@@ -15859,6 +16645,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "running": running,
             "stream_snapshot": self._capture_kept_stream_snapshot(sid) if running else None,
             "active_card": active_card,
+            "pending_lazy_cards": tuple(self._pending_lazy_cards),
         }
         # 占位登记随驻留树归档：当前会话上下文已不复用这些占位控件
         self._batch_placeholders = {}
@@ -15919,6 +16706,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._batch_cards = _batch_cards
         self._message_batch = _message_batch
         self._user_prefix_cache = prefix
+        self._question_batch_index = kept.get("question_batch_index")
         self._node_batch_map_cache = node_cache
         self._batch_placeholders = kept["placeholders"]
         self._batch_placeholder_overhead = kept["overheads"]
@@ -15928,6 +16716,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 驻留期间后台可能有新消息落库：只重建发生变化的尾段批次，前缀卡片原样保留
         if self._reconcile_restored_kept_batches(session_id, kept):
             kept["stream_snapshot"] = None
+        # 切走会清空窗口的懒渲染队列。尾段校准后，只续排仍在当前布局中的旧卡。
+        if pending := kept.pop("pending_lazy_cards", ()):
+            self._pending_lazy_cards.extend(
+                card for card in pending
+                if self._is_widget_alive(card) and not card._lazy_rendered and self.chat_layout.indexOf(card) >= 0
+            )
+            self._resume_pending_lazy_cards()
         self._pending_kept_restore = kept if kept.get("running") else None
         return True
 
@@ -15991,6 +16786,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._build_user_prefix_cache()
                 self._node_batch_map_cache = None
                 return False
+            # 发送后立刻切走：_fix_new_card_message_index 为新卡追加了尾部空占位槽
+            # （[]），切回时后台还没产出 partial（或 user 消息尚未进 session.messages），
+            # fresh 比 old 短或尾部仍是空槽。占位槽里的助手卡就是当前流式卡，不能当
+            # 旧尾段销毁（否则 _current_assistant_card 悬垂，后续正文/工具回调全丢）。
+            tail_old = old[prefix:]
+            if tail_old and all(not batch for batch in tail_old):
+                active_card = kept.get("active_card")
+                if (
+                    active_card is not None
+                    and self._is_widget_alive(active_card)
+                    and str(getattr(active_card, "role", "") or "") == "assistant"
+                ):
+                    fresh_tail = fresh[prefix:]
+                    if len(fresh_tail) <= len(tail_old):
+                        self._message_batch = list(fresh) + [[] for _ in range(len(tail_old) - len(fresh_tail))]
+                        self._build_user_prefix_cache()
+                        self._node_batch_map_cache = None
+                        return False
         # 需要保留的前缀卡片/占位（其余布局项一律视为与当前消息不一致的旧尾段）
         preserved = set()
         for cards in self._batch_cards[:prefix]:
@@ -16159,6 +16972,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 跳过宽度同步；同时旧卡的 id 残留在集合里也会让后续高亮/同步错位。
         # 此处作废布局纪元 + 清空可视集，让新会话的卡片重新跑一轮判定。
         self._last_visible_card_ids = set()
+        self.__dict__.pop('_history_prefetch_top', None)
         return widgets
 
     def _cache_current_session_cards(self):
@@ -16259,147 +17073,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._session_card_cache.pop(session.session_id, None)
         return False
 
-    def _welcome_history_list(self) -> list:
-        """欢迎卡片数据源：全量历史已就绪时走缓存列表，否则走快速路径。
-
-        [PERF] 启动首屏 _ensure_history_loaded 要读 5000 条轻量行（慢盘/杀软
-        环境实测 500ms+，主线程阻塞等预热线程的锁）。欢迎卡片只需要十余条，
-        故未就绪时直接 SQL LIMIT 300 出首屏（~20ms），并挂一次性回调，
-        预热完成后按全量口径软更新（见 _on_welcome_history_loaded）。
-        """
-        hm = self.history_manager
-        if hm is None:
-            return []
-        if getattr(hm, "_history_loaded", True):
-            # sync_db=False：每轮对话收尾都会走到这里（_on_stream_finished →
-            # 存历史 → _notify_history_data_changed → 本方法）。此时本进程刚
-            # 写库、内存即权威；若走 get_history_list 默认路径，db signature
-            # 每轮保存后必然变化 → 主线程全量重载 5000 条 + WAL 锁等待
-            # （MainThreadWatchdog 实测 500ms+，watchdog L12580/L17912 实锤）。
-            # 跨进程变更由历史面板等 sync_db=True 的低频读取方兜底。
-            return hm.get_history_list(self._current_project, sync_db=False)
-
-        self._hook_welcome_history_loaded()
-        getter = getattr(hm, "get_recent_lightweight", None)
-        if getter is None:
-            return hm.get_history_list(self._current_project)
-        return getter(limit=300, project=self._current_project)
-
-    def _hook_welcome_history_loaded(self):
-        """一次性连接「历史首次加载完成」信号（首屏快速路径后软更新用）"""
-        if getattr(self, "_welcome_history_hooked", False):
-            return
-        self._welcome_history_hooked = True
-        try:
-            self.history_manager._history_load_signals.loaded.connect(self._on_welcome_history_loaded)
-        except Exception as e:
-            logger.debug(f"[welcome] 连接历史加载信号失败: {e}")
-
-    def _on_welcome_history_loaded(self):
-        """历史全量加载完成（主线程槽）：欢迎卡仍在屏上时按全量口径软更新"""
-        if getattr(self, "_is_destroyed", False):
-            return
-        if self._displayed_session_id is not None:
-            return
-        try:
-            self._refresh_welcome_card_data()
-        except Exception as e:
-            logger.debug(f"[welcome] 历史加载完成后软更新失败: {e}")
-
-    def _collect_welcome_sessions(self):
-        """收集欢迎卡片会话列表数据（按当前项目过滤，剔除团队会话）
-
-        返回 (recent_sessions, top_by_count)，供 _get_or_create_welcome_card
-        构建与 _refresh_welcome_card_data 软更新共用，保证两路径数据口径一致。
-        """
-        history_list = self._welcome_history_list()
-        # 🛡️ 过滤团队会话：欢迎卡片展示的是"可继续的独立对话"，团队会话
-        # （team_run_id 非空）由历史面板团队分组/合并条目统一管理，逐条混入
-        # 欢迎卡片会导致成员会话重复展示且点击后团队上下文丢失。与历史面板
-        # get_history_list(merge_team=True) 的语义对齐：团队会话不进入推荐列表。
-        history_list = [s for s in history_list if not (s.get("team_run_id") or "").strip()]
-
-        # 最近会话（按时间排序，取前 7：hero 展示最新一条，列表需再从 hero 之后取 6 条铺满 3×2 网格）
-        recent_sessions = []
-        for session in history_list[:7]:
-            recent_sessions.append(
-                {
-                    "title": session.get("title"),
-                    "last_time": session.get("last_time"),
-                    "session_id": session.get("session_id"),
-                    "message_count": session.get("message_count", 0),
-                    "created_at": session.get("created_at") or session.get("saved_at") or "",
-                    # hero 元信息首行：用户最后一条消息预览（DB preview 列，零反序列化）
-                    "preview": session.get("preview") or "",
-                }
-            )
-
-        # 最多消息的会话（取前 7：同一会话可能被 hero 占用，剔除后仍足 3×2）
-        top_sessions = heapq.nlargest(7, history_list, key=lambda x: x.get("message_count", 0))
-        top_by_count = []
-        for session in top_sessions:
-            top_by_count.append(
-                {
-                    "title": session.get("title"),
-                    "last_time": session.get("last_time"),
-                    "session_id": session.get("session_id"),
-                    "message_count": session.get("message_count", 0),
-                    "created_at": session.get("created_at") or session.get("saved_at") or "",
-                    "preview": session.get("preview") or "",
-                }
-            )
-        return recent_sessions, top_by_count
-
-    def _refresh_welcome_card_data(self, *, before_show=False) -> bool:
-        """软更新欢迎卡片会话列表数据（缓存命中时，不销毁 QWebEngineView）
-
-        会话数据变更（如其他标签页对话完成 → 广播）时，欢迎卡片 recent/top
-        列表需同步最新数据。旧实现 _invalidate_welcome_card 销毁卡片后重建
-        QWebEngineView（100-500ms 主线程占用 + 视觉闪烁「重新加载一下」）；
-        此处保留卡片实例，仅重渲染 body。
-
-        返回 True = 已软更新（调用方无需再走销毁重建路径）；False = 缓存无
-        活卡片（已销毁/未创建），调用方应退回旧逻辑（失效 + 按需补建）。
-        """
+    def _refresh_welcome_card_data(self) -> bool:
+        """历史变化无需重绘欢迎页。仅在卡片尚未创建或已销毁时补建。"""
         cached = self._welcome_card_cache.get(self._window_id)
-        if cached is None:
-            return False
-        if not OpenAIChatToolWindow._qt_widget_alive(cached):
-            return False
-        if not before_show and (not self.isVisible() or cached.isHidden()):
-            # 后台页和已摘除的欢迎卡只记脏；切回标签页或重新挂载时刷新。
-            cached._welcome_history_dirty = True
-            return True
-        try:
-            recent_sessions, top_by_count = self._collect_welcome_sessions()
-            cached.refresh_welcome_data(recent_sessions, top_by_count)
-            cached._welcome_history_dirty = False
-            return True
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[_refresh_welcome_card_data] soft refresh failed: {e}")
-            return False
+        return cached is not None and OpenAIChatToolWindow._qt_widget_alive(cached)
 
     def _get_or_create_welcome_card(self) -> MessageCard:
-        # P1-4：按 _window_id 缓存 welcome 卡片（窗口维度复用，同窗口重复调用不重建）。
-        # 不能做跨窗口全局单例：recent_sessions/top_by_count 按当前项目过滤，
-        # 多窗口共享会串数据。缓存命中时跳过 QWebEngineView 重建（省 100-500ms 主线程占用）。
+        # 插件页面保留窗口级项目上下文。
         cached = self._welcome_card_cache.get(self._window_id)
         if cached is not None:
             # 🛡️ 同上：父链存活探测，避免把悬垂 widget 重新插回布局
             if OpenAIChatToolWindow._qt_widget_alive(cached):
-                if not cached.__dict__.get("_welcome_history_dirty") or self._refresh_welcome_card_data(before_show=True):
-                    return cached
-                self._invalidate_welcome_card()
+                return cached
             self._welcome_card_cache.pop(self._window_id, None)
 
         agent = self.backend.get_agent(self._current_agent)
         agent_name = agent.name if agent else ""
         agent_desc = agent.description if agent else ""
 
-        recent_sessions, top_by_count = self._collect_welcome_sessions()
-
-        # 首次构建后按窗口缓存；会话数据变更点（删除/重命名等）可调用失效（见遗留）
-        # 模式：sessions（默认）/ 插件注册 tab
         from app.utils.config import Settings
 
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -16415,8 +17106,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self,
             agent_name,
             agent_desc,
-            recent_sessions,
-            top_by_count,
             mode=welcome_mode,
             context_provider=self._build_ui_context,
         )
@@ -16434,10 +17123,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         #   弱引用 self：避免卡片反向持有窗口形成引用环，窗口无法回收。
         _wid = self._window_id
         _self_ref = weakref.ref(self)
+        _card_ref = weakref.ref(welcome_card)
 
         def _drop_cached_card(_obj=None):
             mw = _self_ref()
-            if mw is not None:
+            # 切项目时旧卡 deleteLater 可能晚于新卡挂载，不能摘掉新卡的搜索入口。
+            if mw is not None and mw._welcome_card_cache.get(_wid) is _card_ref():
                 mw._welcome_card_cache.pop(_wid, None)
 
         welcome_card.destroyed.connect(_drop_cached_card)
@@ -16529,10 +17220,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         prepared = self.__dict__.get("_prepared_history")
         if prepared is not None and prepared.batches is not self._message_batch:
             self._prepared_history = None
-        self._user_prefix_cache = [0]
-        for batch in self._message_batch:
-            is_user = batch and batch[0].get("role") == "user"
-            self._user_prefix_cache.append(self._user_prefix_cache[-1] + (1 if is_user else 0))
+        self._question_batch_index = QuestionBatchIndex(self._message_batch)
+        self._user_prefix_cache = self._question_batch_index.prefix
 
     def _refresh_all_cards_round_index(self):
         """
@@ -16720,7 +17409,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._batch_placeholder_overhead = overheads
         self._clamp_visible_batch_window()
 
-    def _rebuild_batch_cards_from_layout(self) -> None:
+    def _rebuild_batch_cards_from_layout(self, removed_batches=None) -> None:
         """
         从 chat_layout 中存活卡片按顺序重建 _batch_cards。
 
@@ -16735,11 +17424,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         1. 重置 _batch_cards 为 len(_message_batch) 个 None
         2. 遍历 chat_layout 中所有存活的非 welcome MessageCard（按 layout 顺序）
         3. 按顺序分配到 _batch_cards，同步更新每个 card 的 _message_index
+
+        removed_batches：删除路径传入被删批次的旧下标。长会话只渲染尾部窗口
+        （前面批次既无卡也无占位）时，按布局顺序从 0 编号会把存活卡片整体错位
+        （_round_index 偏小 → 下次删除删错轮，2026-12-24）；提供该参数时改为
+        「旧槽位摘除 + 其余槽位原样前移」，未渲染槽位的 None 保持不变。
         """
         if self.__dict__.get("_history_drag_full"):
             self._reindex_history_layout()
             return
         new_len = len(self._message_batch)
+        if removed_batches:
+            removed = {int(idx) for idx in removed_batches if isinstance(idx, int)}
+            kept: List[Optional[List[MessageCard]]] = []
+            for old_idx, slot in enumerate(self._batch_cards):
+                if old_idx in removed:
+                    continue
+                kept.append(slot)
+            if len(kept) == new_len:
+                self._clear_batch_placeholders(remove_from_layout=True)
+                for new_idx in range(len(kept)):
+                    for card in kept[new_idx] or []:
+                        if not sip.isdeleted(card):
+                            card._message_index = new_idx
+                self._batch_cards = kept
+                self._clamp_visible_batch_window()
+                logger.debug(
+                    f"[Delete] _rebuild_batch_cards_from_layout: 精确移除 {len(removed)} 个批次槽位 → {new_len} slots"
+                )
+                return
         # 🛡️ 布局即将按存活卡片重建，占位必须一并摘掉：否则它们会留在
         # chat_layout 里占位，且与重建后的 _batch_cards 索引错位。
         self._clear_batch_placeholders(remove_from_layout=True)
@@ -17216,6 +17929,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     cards.append(assistant_card)
                     if ph is not None and type(assistant_card) is MessageCard and self._has_recent_user_scroll_input():
                         assistant_card.show_history_cover()
+                        watch = self.chat_container.__dict__.get("_servo_scroll_watch")
+                        if watch is not None and watch.__dict__.get("_mixed_rows") and len(batch) == 1:
+                            from app.widgets.history_scene import can_reserve
+
+                            if can_reserve(batch[0]):
+                                assistant_card._history_cover._reserve_rows = watch._mixed_rows
+                        if self.chat_container.__dict__.get("_servo_history_frames"):
+                            from app.widgets.history_frame import HistoryFrame
+
+                            frame = HistoryFrame.take(placeholder, batch[0])
+                            if frame is not None:
+                                assistant_card._history_cover.retain(frame)
                     # 使用辅助函数渲染消息
                     # [T11] 错峰：历史加载时不立即派发全量渲染，避免 N 卡
                     # 同帧重渲压垮 renderer；末尾由 _flush_batch_immediate_renders
@@ -17224,7 +17949,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 从 batch 中恢复元信息（耗时和 token）
                     self._restore_meta_from_batch(assistant_card, batch)
                     UIEventBus.get_instance().publish(
-                        "assistant_card.restored", host=self, card=assistant_card, messages=batch
+                        "assistant_card.restored",
+                        host=self,
+                        card=assistant_card,
+                        messages=batch,
+                        session_id=str(self.__dict__.get("_current_session_id", "") or ""),
                     )
                 if insert_index is not None and assistant_card:
                     insert_index += 1
@@ -17254,8 +17983,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         ):
             # 新卡已占据布局，但 QScrollArea 要到下一拍才重算容器的真实尺寸。
             # 同步处理本次布局请求，让屏外占位换成卡片与底部跟随在一次绘制前完成。
-            self.chat_layout.activate()
-            QApplication.sendEvent(self.chat_scroll_area, QEvent(QEvent.LayoutRequest))
+            if self.chat_layout.isEnabled():
+                self.chat_layout.activate()
+                QApplication.sendEvent(self.chat_scroll_area, QEvent(QEvent.LayoutRequest))
+            else:
+                self._pending_history_layout = True
 
         # 批量处理懒渲染：渲染完所有卡片后再统一触发，避免每次都触发滚动
         # 🛡️ 视口优先（历史加载「卡片一张张慢慢浮现」的根因修复）：
@@ -17370,6 +18102,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         viewer = getattr(c, "viewer", None)
                         if viewer is None or _is_sip_deleted(viewer):
                             return
+                        # 已验证正文像素且没有新内容时，不再让兜底补渲占用首屏队列。
+                        if (
+                            viewer.__dict__.get("_paired_surface")
+                            and viewer.__dict__.get("_history_frame_verified")
+                            and not viewer._streaming
+                            and not viewer._render_deferred
+                            and not viewer._needs_full_render
+                            and not viewer._lazy_markdown_cb
+                        ):
+                            return
                         viewer._schedule_render(immediate=True)
                     except RuntimeError:
                         pass
@@ -17387,19 +18129,61 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.widgets.webview_pool import WebViewPool
 
         pool = WebViewPool.get_instance()
-        if not pool.enabled or pool.size() or _qt_renderer_enabled() or card.role != "assistant":
+        from app.widgets.servo_view import chat_servo_owner
+
+        if not pool.enabled or _qt_renderer_enabled() or card.role != "assistant":
+            return
+        if pool.size() and pool.can_reuse_chat(chat_servo_owner(card)):
             return
         viewport = self._viewport_batch_range()
         idx = getattr(card, "_message_index", None)
-        if viewport is None or idx is None or not viewport[0] <= idx <= viewport[1]:
+        if viewport is None or idx is None:
             return
         buffer = self._virtual_buffer_batches()
-        for i in range(self.chat_layout.count()):
+        handoff = self.chat_container.__dict__.get("_servo_history_frames")
+        if not viewport[0] <= idx <= viewport[1]:
+            # 预取同样消耗网页配额。先从行进反方向交接已落定的实例，
+            # 不等超限后再创建、销毁整套绘图上下文。
+            if self.chat_container.__dict__.get("_retained_handoff") and card.__dict__.get("_history_cover"):
+                buffer = max(buffer, 14)
+            if not handoff or self._batch_distance(idx, viewport) > buffer:
+                return
+        indices = range(self.chat_layout.count())
+        direction = -1 if idx < viewport[0] else 1 if idx > viewport[1] else 0
+        area = self.chat_scroll_area
+        height = area.viewport().height()
+        top = area.verticalScrollBar().value()
+        fast = direction and self._history_lookahead(height, direction) > 2 * height
+        if handoff:
+            if not (fast and self.chat_container.__dict__.get("_servo_paired_surface")):
+                buffer = max(*self._restore_batch_margins(*viewport))
+            if idx < viewport[0]:
+                indices = reversed(indices)
+        for i in indices:
             candidate = self.chat_layout.itemAt(i).widget()
             if not isinstance(candidate, MessageCard) or candidate.role != "assistant":
                 continue
             source = getattr(candidate, "_message_index", None)
-            if source is None or self._batch_is_protected(source, viewport, buffer):
+            if source is None:
+                continue
+            # 只从行进反方向借页。按真实矩形保留半屏回旋空间，避免前方
+            # 连续短气泡把对称的批数保护区撑大，导致预取不停新建网页。
+            if fast and self.chat_container.__dict__.get("_servo_paired_surface"):
+                margin = height // 2
+                if (
+                    self.chat_container.__dict__.get("_retained_handoff")
+                    and getattr(candidate.viewer, "_history_frame_verified", False)
+                    and getattr(candidate.viewer, "_reserve_rows", 0)
+                ):
+                    margin = 0
+                behind = (
+                    source > viewport[1] and candidate.y() >= top + height + margin
+                    if direction < 0
+                    else source < viewport[0] and candidate.y() + candidate.height() <= top - margin
+                )
+                if not behind or self._batch_must_stay_loaded(source):
+                    continue
+            elif self._batch_is_protected(source, viewport, buffer):
                 continue
             cards = self._batch_cards[source]
             if (
@@ -17410,8 +18194,34 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 and getattr(candidate.viewer, "_is_js_ready", False)
                 and self._batch_fully_rendered(cards)
             ):
+                view = candidate.viewer
+                cover = card.__dict__.get("_history_cover")
+                if cover is not None and view.__dict__.get("_scene_replay") and not view._frames_paused:
+                    cover.prepare_transfer(candidate, card)
+                    batched = view.__dict__.get("_script_batch") and cover.__dict__.get("_reserve_rows")
+                    if batched:
+                        view._history_scripts = []
+                    view._history_transfer = True
+                    try:
+                        # 原卡退出和等高占位接替只提交一次布局，不暴露移除后的中间高度。
+                        sparse = view.__dict__.get("_sparse_canvas")
+                        with _defer_placeholder_layout(self) if sparse else contextlib.nullcontext():
+                            self._unload_batch(source)
+                    except BaseException:
+                        if batched:
+                            view._finish_history_transfer()
+                        raise
+                    finally:
+                        view.__dict__.pop("_history_transfer", None)
+                    return view if batched else None
                 self._unload_batch(source)
                 return
+        # 整组都在途时，远端预取等一拍再试，避免为第九页新建物理画布。
+        # 到达一屏内、减速或停滚即解除限制，视口内的建卡从不等待名额。
+        if fast and self.chat_container.__dict__.get("_frame_budget"):
+            gap = max(card.y() - top - height, top - card.y() - card.height())
+            if gap > height and self._rendered_card_count >= min(8, self._effective_max_rendered_cards()):
+                return False
 
     def _process_next_lazy_batch(self):
         """滚动期间给输入与绘制留出时间，首屏加载沿用较大的渲染预算。"""
@@ -17430,7 +18240,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         scrolling = self._has_recent_user_scroll_input()
-        deadline = time.perf_counter() + (_SCROLL_RENDER_BUDGET_S if scrolling else 0.016)
+        # 给首屏正文、输入和页面回报预留同一帧内的时间，避免连续建卡占满 16ms。
+        deadline = time.perf_counter() + (_SCROLL_RENDER_BUDGET_S if scrolling else 0.007)
         new_count = 0
         attempted = False
         # 每次只消费进入本拍时的队列快照。不可见卡片的 ensure_rendered 会
@@ -17438,16 +18249,38 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 从队列消失并永久停留在空白占位态。
         pending_this_tick = len(self._pending_lazy_cards)
         processed_this_tick = 0
+        retry_history = False
         while self._pending_lazy_cards and processed_this_tick < pending_this_tick:
             card = self._pending_lazy_cards.pop(0)
             processed_this_tick += 1
             if self._is_widget_alive(card) and not getattr(card, "_lazy_rendered", False):
                 attempted = True
+                transfer = None
                 if scrolling and self.__dict__.get("_history_drag_full") and not self.__dict__.get("_thumb_dragging"):
-                    self._reuse_distant_history_page(card)
-                card.ensure_rendered()
+                    cover = card.__dict__.get("_history_cover")
+                    if (
+                        cover is not None and cover._frame is not None and not card.__dict__.get("_scene_replayed")
+                        and self.chat_container.__dict__.get("_scene_replay")
+                    ):
+                        from app.widgets.history_scene import replay_while_moving
+
+                        if replay_while_moving(self, card, cover):
+                            card._scene_replayed = True
+                            continue
+                    transfer = self._reuse_distant_history_page(card)
+                    if transfer is False:
+                        retry_history = True
+                        self._pending_lazy_cards.append(card)
+                        continue
+                try:
+                    card.ensure_rendered()
+                finally:
+                    if transfer is not None:
+                        transfer._finish_history_transfer()
                 if not getattr(card, "_lazy_rendered", False) and getattr(card, "_render_deferred", False) is True:
                     self._pending_lazy_cards.append(card)
+                    if time.perf_counter() >= deadline:
+                        break
                     continue
                 search_query = self.__dict__.get("_message_search_query", "")
                 if search_query:
@@ -17459,6 +18292,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if time.perf_counter() >= deadline:
                 break
 
+        if not self._pending_lazy_cards and (resume := self.__dict__.pop("_after_history_drain", None)):
+            QTimer.singleShot(0, resume)
         if not attempted:
             if self._pending_lazy_cards:
                 QTimer.singleShot(0, self._process_next_lazy_batch)
@@ -17495,7 +18330,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if not self._is_lazy_render_page_active():
                 self._lazy_batch_timer_active = False
                 return
-            QTimer.singleShot(16 if scrolling else 80, self._process_next_lazy_batch)
+            # 已经有进展时尽快续建；全部因隐藏而推迟时保留退避。
+            delay = 12 if scrolling else 16
+            progressed = len(self._pending_lazy_cards) < pending_this_tick
+            QTimer.singleShot(delay if progressed or retry_history else 80, self._process_next_lazy_batch)
         else:
             finished_initial_load = self._loading_session
             self._loading_session = False
@@ -17697,6 +18535,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._invalidate_current_session_card_cache()
         self._history_preview_messages = None
         session = self.session_manager.get_current_session()
+        # 清空/截断/删除/撤销消息后，历史里的项目上下文注入随之消失，
+        # 清掉该会话的去重指纹，下一次发送才会重新注入（含多工作区列表）。
+        backend = getattr(self, "backend", None)
+        reset_dedup = getattr(backend, "reset_project_context_dedup", None)
+        if session and getattr(session, "session_id", "") and callable(reset_dedup):
+            reset_dedup(session.session_id)
 
         # [DEBUG-diagnose-welcome] 诊断欢迎卡片显示问题
         _diag_session_empty = is_session_empty(session)
@@ -17751,17 +18595,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         有合成限制。全程吞 RuntimeError：卡片在动画启动前被回收不致命。
         """
         try:
-            from PyQt5.QtCore import QPropertyAnimation
-            from PyQt5.QtWidgets import QGraphicsOpacityEffect
+            from app.utils.design_tokens import fade_in_widget
 
-            from app.utils.motion import fade_widget
-
-            effect = QGraphicsOpacityEffect(card)
-            effect.setOpacity(0.0)
-            card.setGraphicsEffect(effect)
-            card._fade_effect = effect
-            card._fade_anim = QPropertyAnimation(effect, b"opacity", card)
-            fade_widget(card, 1.0, on_finished=lambda: card.setGraphicsEffect(None))
+            # 原生消息创建时已经开始淡入。仅给没有效果的卡片补入场，
+            # 不覆盖插件效果，也不让 finished 闭包把已回收的卡片留到下一轮。
+            if card.graphicsEffect() is None:
+                fade_in_widget(card, Animations.ENTER_MS)
         except RuntimeError:
             pass  # 卡片在动画启动前被回收/销毁
 
@@ -17778,6 +18617,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if isinstance(widget, MessageCard):
             if widget.role == "welcome":
                 self._set_welcome_layout(True)
+                self._welcome_footer.attach(widget)
             elif self._welcome_layout_active:
                 self._hide_welcome_cards()
         add_message_to_layout(widget, self.chat_layout, is_widget_alive, insert_index=insert_index)
@@ -17823,7 +18663,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._pending_lazy_cards.append(widget)
             if not self._lazy_batch_timer_active:
                 self._lazy_batch_timer_active = True
-                delay = 0 if self._loading_session or self._has_recent_user_scroll_input() else 200
+                immediate = self._loading_session or self.__dict__.get("_seeding_history") or self._has_recent_user_scroll_input()
+                delay = 0 if immediate else 200
                 QTimer.singleShot(delay, self._process_next_lazy_batch)
 
     def _archive_history_session(self, index: int):
@@ -17865,6 +18706,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if removed:
                 if self.backend.file_recorder:
                     self.backend.file_recorder.clear_session(session_id)
+                self._drop_session_workspace_states([session_id])
                 self._reset_after_chat_removal()
                 self._notify_history_data_changed()
         else:
@@ -17875,6 +18717,31 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         else:
             self._refresh_chat_tree()
 
+    def _drop_session_workspace_states(self, session_ids) -> None:
+        """归档、删除或丢弃临时会话后统一释放，保留其余会话和项目草稿。"""
+        manager = TabManagerWindow.get_instance()
+        for sid in set(session_ids or ()):
+            if not sid:
+                continue
+            self._discard_session_requests(sid)
+            self._expire_kept_session(sid)
+            for name in (
+                "_temp_sessions", "_input_draft_texts", "_input_draft_attachments", "_session_reading_positions",
+                "_session_card_cache", "_team_stop_times", "_withdrawn_by_session",
+            ):
+                self.__dict__.get(name, {}).pop(sid, None)
+            self.__dict__.get("_team_pending_recheck", set()).discard(sid)
+            self.backend.forget_session(sid)
+            if manager is not None:
+                manager._drop_session_workspace_state(sid)
+
+    def _discard_session_requests(self, sid: str) -> None:
+        from app.core.conversation.action_queue import get_action_queue
+
+        get_action_queue().clear_for_session(self._window_id, sid, include_unbound=sid == self._current_session_id)
+        self._pending_message_queue = [e for e in self._pending_message_queue if e.get("session_id") != sid]
+        self._refresh_queue_card()
+
     def _refresh_chat_tree(self):
         manager = TabManagerWindow.get_instance()
         if manager is not None:
@@ -17882,15 +18749,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _reset_after_chat_removal(self):
         self._session_switched = True
+        self._reply_token = object()
         self._session_dirty = False
         self._history_preview_messages = None
         self._clear_pending_message_queue()
-        self._invalidate_current_session_card_cache()
         self._message_batch = []
         self._batch_cards = []
         new_state = create_new_session_state(self.session_manager, self.backend.chat_engine)
         init_new_session_after_archive(self, new_state, self.backend, self._clear_chat_area, self._show_initial_welcome)
+        # 归档/删除的是团队成员会话时，新会话必须是普通会话：清窗口团队投影、
+        # 恢复用户权限与默认智能体（否则残留标记会在下一条消息保存时把新会话
+        # 写成旧团队成员）。
+        self._restore_normal_session_context()
+        try:
+            self._store_window_model_for_session(self.session_manager.get_current_session())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            host = TabManagerWindow.get_instance()
+            if host is not None and host.get_current_window() is self:
+                host._sync_team_tray()
+        except Exception:  # noqa: BLE001
+            pass
         self._restore_input_draft_for_session(self._current_session_id)
+        self._publish_session_bound(self._current_session_id or "")
         self._sync_dialog_title()
 
     def _archive_session_by_id(self, session_id: Optional[str]) -> bool:
@@ -17902,13 +18784,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if not session_id or self.history_manager is None:
             return False
+        if self.backend.session_removal_busy(session_id):
+            InfoBar.warning("暂时无法归档", "请等待该会话生成、排队和保存结束。", parent=self.window())
+            return False
         # 全量列表 index 在本方法内解析、消费，不向调用方泄露
         full_index = self.history_manager.find_index_by_session_id(session_id)
         if full_index is None:
             # 会话不存在（并发归档 / 已被删除）
             return False
-
-        archived_current = self._current_session_id is not None and session_id == self._current_session_id
 
         def _on_archived(archived_ids: list):
             if getattr(self, "_is_destroyed", False):
@@ -17923,7 +18806,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if self.backend.tool_executor and self.backend.file_recorder:
                 self.backend.file_recorder.clear_session(session_id)
                 logger.info(f"[FileRecorder] 已清理归档会话的文件操作记录: {session_id}")
-            if archived_current and self._current_session_id == session_id:
+            self._drop_session_workspace_states(archived_ids)
+            self._forget_archived_team_members(archived_ids)
+            if self._current_session_id in archived_ids:
                 self._reset_after_chat_removal()
             self._notify_history_data_changed()
             self._refresh_chat_tree()
@@ -17954,38 +18839,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             return
 
-        member_ids = {s.get("session_id") for s in members if s.get("session_id")}
-        archived_current = self._current_session_id in member_ids
-
-        # 归档当前会话时需先保存旧会话管理器/引擎引用（归档后切换新会话用）
-        old_session_manager = None
-        old_chat_engine = None
-        if archived_current:
-            old_session_manager = self.session_manager
-            old_chat_engine = self.backend.chat_engine
-            # 清理归档会话的文件操作记录和备份
-            if self.backend.tool_executor and self.backend.file_recorder:
-                for sid in member_ids:
-                    try:
-                        self.backend.file_recorder.clear_session(sid)
-                    except Exception:
-                        pass
-
         def _on_archived(archived_ids: list):
             if getattr(self, "_is_destroyed", False):
                 return
             count = len(archived_ids)
-            if archived_current and count > 0:
-                # 复用 create_new_session_state + init_new_session_after_archive
-                new_state = create_new_session_state(old_session_manager, old_chat_engine)
-                init_new_session_after_archive(
-                    self,
-                    new_state,
-                    self.backend,
-                    self._clear_chat_area,
-                    self._show_initial_welcome,
-                )
-                self._restore_input_draft_for_session(self._current_session_id)
+            self._drop_session_workspace_states(archived_ids)
+            self._forget_archived_team_members(archived_ids)
+            if self.backend.file_recorder:
+                for sid in archived_ids:
+                    self.backend.file_recorder.clear_session(sid)
+            if self._current_session_id in archived_ids:
+                self._reset_after_chat_removal()
 
             # 会话数据变更统一通知：刷新历史面板（团队合并条目消失 / 成员卡片移除）
             # + 欢迎卡片失效 + 跨窗口广播
@@ -18013,7 +18877,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._notify_history_data_changed()
             InfoBar.warning(
                 "归档失败",
-                "没有可归档的成员会话",
+                "成员会话仍在运行、排队、保存或已被移除。",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
@@ -18030,24 +18894,31 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session_id = session_record.get("session_id")
         if not session_id:
             return
-        # 1. 更新 history_manager 内存缓存（按 session_id 定位，避免 index 并发错位）
+        self._rename_history_session_by_id(session_id, new_title)
+
+    def _rename_history_session_by_id(self, session_id: str, new_title: str) -> bool:
+        """原生历史卡和 Web 侧栏共用稳定 ID，避免排序变化时改错标题。"""
+        new_title = new_title.strip()
+        if not session_id or not new_title or not self.history_manager:
+            return False
+        if self.session_store and not self.session_store.update_session_title(session_id, new_title):
+            return False
         if not self.history_manager.update_session_title_by_id(session_id, new_title):
-            return
+            return False
         self.history_manager.set_user_edited_title_by_id(session_id, True)
-        # 2. 持久化到 DB
-        if self.session_store:
-            self.session_store.update_session_title(session_id, new_title)
-        # 3. 同步当前 session 对象（若正在查看该会话）
-        current_session = self.session_manager.get_current_session() if self.session_manager else None
-        if current_session and current_session.session_id == session_id:
-            current_session.set_topic_summary(new_title)
-            current_session.set_user_edited_title(True)
+        current = self.session_manager.get_current_session() if self.session_manager else None
+        is_current = current is not None and current.session_id == session_id
+        lookup = getattr(getattr(self, "backend", None), "_session_by_id", None)
+        target = current if is_current else lookup(session_id) if callable(lookup) else None
+        if target is not None:
+            target.set_topic_summary(new_title)
+            target.set_user_edited_title(True)
+        if is_current:
+            self.title_edit.setText(new_title)
             self._publish_team_title(new_title, overwrite=True)
-            # 4. 同步窗口标题 → Tab 标题（windowTitleChanged 信号自动传播）
             self._sync_dialog_title()
-        # 5. 会话数据变更统一通知：刷新历史卡片 + 失效欢迎卡片（recent_sessions
-        #    标题会变化）+ 跨窗口广播（其他窗口的欢迎卡片也展示该标题）
         self._notify_history_data_changed()
+        return True
 
     def _on_session_imported(self, data: dict):
         """处理导入的会话文件"""
@@ -18337,6 +19208,85 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except Exception:  # noqa: BLE001
                     pass
 
+    @staticmethod
+    def _has_team_session_start_hooks(messages) -> bool:
+        """会话消息里是否已有 SessionStart 的团队 hook 注入（#team_member 三条之一）。"""
+        for msg in messages or []:
+            if not isinstance(msg, dict) or msg.get("_hook_event") != "SessionStart":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and "团队协作启动指引" in content:
+                return True
+        return False
+
+    def _ensure_team_session_start_hooks(self, session=None) -> bool:
+        """团队会话缺 SessionStart 团队 hook 注入时补触发并落库（旧创建时序 bug 遗留修复）。
+
+        触发范围只限 ``#team_member`` 规则组（团队协作启动指引/团队上下文/智能体身份），
+        不重放技能等普通 SessionStart hook；已注入过的会话直接跳过（幂等）。
+        """
+        if getattr(self, "_is_destroyed", False):
+            return False
+        backend = getattr(self, "backend", None)
+        if backend is None or not getattr(self, "history_manager", None):
+            return False
+        if session is None:
+            session = self.session_manager.get_current_session() if self.session_manager else None
+        if session is None:
+            return False
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid or not str(getattr(self, "_team_run_id", "") or ""):
+            return False
+        if self._has_team_session_start_hooks(getattr(session, "messages", None)):
+            return False
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            if not TeamManager.get_instance().is_team_member(sid):
+                return False
+        except Exception:
+            return False
+        try:
+            cur = backend.get_current_session() if hasattr(backend, "get_current_session") else None
+            if cur is not None and str(getattr(cur, "session_id", "") or "") != sid:
+                return False
+        except Exception:
+            return False
+        before = len(getattr(session, "messages", None) or [])
+        try:
+            hook_mgr = getattr(backend, "hook_manager", None) or getattr(backend, "_hook_manager", None)
+            build_ctx = getattr(backend, "_build_session_context", None)
+            if hook_mgr is None or not callable(build_ctx):
+                return False
+            ctx = build_ctx("startup", sid)
+            results = hook_mgr.trigger_event(
+                "SessionStart",
+                context=ctx,
+                current_message="",
+                trigger_async=False,
+                only_matchers={"#team_member"},
+            )
+            from app.core.conversation.backend import _inject_hook_to_session
+
+            for r in results:
+                if r.success and r.output:
+                    _inject_hook_to_session(session, "SessionStart", r.output, r.status_message)
+        except Exception:
+            logger.exception("[TeamHooks] 补触发团队 SessionStart hook 失败")
+            return False
+        if len(getattr(session, "messages", None) or []) <= before:
+            return False
+        try:
+            rec = self.history_manager.get_session_by_session_id(sid, cache_messages=False) or {}
+            self._merge_record_metadata_into_session(session, rec)
+        except Exception:
+            pass
+        try:
+            self._write_session_history(session)
+        except Exception:
+            logger.debug("[TeamHooks] 补注入团队 hook 后保存会话失败", exc_info=True)
+        return True
+
     def _load_session_from_record(self, session_record: Dict):
         """从 session_record 加载历史会话（公共逻辑，供面板 index 与成员直选复用）
 
@@ -18366,10 +19316,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._pending_history_load = None
         self._loading_session_id = session_id
         self._target_session_record = None
-        # [首屏一次显示] 用户已点开别的会话：上一轮等待（遮罩）立即作废。
-        # 冷打开读链是异步的（_kick_load_history_messages），若等它回包后的
-        # _display_current_session 才取消，旧遮罩会多挂一段且可能揭示错会话。
-        self._cancel_history_first_paint()
+        # 异步读盘期间仍在显示原会话，保留其首屏保护，避免连点时露出半成品。
+        # 只有最后一个有效请求能进入 _apply_loaded_history，在换绑前撤罩。
 
         # [统一会话] 切会话（历史面板 / 团队成员直选）不收流：旧会话转后台继续流，
         # 与 _switch_to_session_by_id 同语义——只复位窗口级流式展示状态。
@@ -18400,8 +19348,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 新切入会话只显示属于自己的排队（卡片按当前会话过滤）
         self._refresh_queue_card()
 
-        self.backend.reset_session_state()
-
         clear_session_token_caches(keep_text_estimates=True)
 
         # 通过 session_id 获取会话消息，确保即使列表顺序变化也能加载正确的会话
@@ -18425,13 +19371,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         def read():
             # 历史列表只持元数据；完整记录由此次打开持有，工具参数和思考一并恢复。
             record = history.get_session_by_session_id(session_id, cache_messages=False)
-            if not record or not record.get("messages"):
-                # 只实现基础存储契约的插件通过 get 提供完整记录。
-                record = get_session_storage().get(session_id)
-                if not record or not record.get("messages"):
-                    return None
+            if record is None or (not record.get("messages") and record.get("_messages_released")):
+                # 只实现基础存储契约的插件通过 get 提供完整记录；内存态已释放
+                # 消息体的记录也回存储补读。真正 0 条消息的会话（如团队新成员）
+                # 保留 record 继续加载，否则点成员会静默不切换。
+                fallback = get_session_storage().get(session_id)
+                if fallback is not None:
+                    record = fallback
+            if record is None:
+                return None
             metadata = {**session_record, **record}
-            messages = metadata.pop("messages")
+            messages = metadata.pop("messages", None) or []
             title = metadata.get("title") or metadata.get("name") or "历史对话"
             restored = create_session_from_record(metadata, messages, title)
             from app.widgets.ui_helpers import prepare_history_display
@@ -18458,9 +19408,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._loading_session_id = ""
         if self.backend:
             restored = self.backend.resolve_session_for_runner(restored)
+        self._merge_record_metadata_into_session(restored, session_record)
         session_id, title = restored.session_id, restored.name
         messages = restored.messages
 
+        previous_frame = self._capture_session_frame(session_id)
+        self._cancel_history_first_paint()
         # 使用辅助函数初始化
         init_after_loading_session(self, restored, session_id, title, self.backend)
 
@@ -18490,22 +19443,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # - 普通会话 → 清空团队标记，避免团队窗口加载普通会话后 _team_run_id
         #   残留，导致保存时普通会话被写入团队字段、混入团队合并条目
         self._sync_team_markers_from_record(session_record)
-        # Tab 模式：团队标记已变，同步胶囊/分组（对齐 _refresh_team_ui 的
-        # refresh_capsule_for_window 调用；无 Tab 管理器时静默跳过）
-        try:
-            if self.cfg.enable_tab_manager.value:
-                _tm = TabManagerWindow.get_instance()
-                if _tm is not None:
-                    _tm.refresh_capsule_for_window(self)
-        except Exception:
-            pass
-
+        self._ensure_team_session_start_hooks(restored)
         # 自动切换到该会话关联的 worktree（规则内聚在 WorktreeService.on_session_loaded）
         _wt_svc = self._worktree_service()
         if _wt_svc is not None:
             _wt_svc.on_session_loaded(self, session_record)
 
-        self._display_current_session(history_first_paint=True, prepared_history=prepared_history)
+        self._display_current_session(
+            history_first_paint=True,
+            prepared_history=prepared_history,
+            previous_frame=previous_frame,
+        )
         target_message_id = self.__dict__.pop("_pending_history_message_id", "")
         if target_message_id:
             QTimer.singleShot(0, lambda mid=target_message_id: self._jump_to_history_message(mid))
@@ -18557,11 +19505,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return False
 
     def _on_team_member_selected(self, member_record: dict, message_id: str = ""):
-        """团队合并条目成员行被点击 → 直接进入该成员会话（不依赖面板 index）"""
+        """团队合并条目成员行被点击 → 进入该成员会话（不依赖面板 index）。
+
+        快照成员（无 session_id，无历史会话记录）点击 = 恢复整个团队并进入该成员的新会话。
+        """
         if not member_record:
             return
         session_id = member_record.get("session_id")
         if not session_id:
+            run_id = str(member_record.get("team_run_id") or "")
+            if run_id:
+                self._on_team_restore_requested(
+                    run_id,
+                    target_agent=str(member_record.get("agent_name") or ""),
+                    target_window_id=str(member_record.get("window_id") or ""),
+                )
             return
         # 补全完整记录（成员轻量记录可能缺 messages 字段）
         full_record = self.history_manager.get_session_by_session_id(session_id) if self.history_manager else None
@@ -18672,13 +19630,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         card._round_index = user_round_index
         if live:
             card._question_live_round = user_round_index
+        elif self.chat_container.__dict__.get("_session_rows") and isinstance(content, str) and not image_attachments:
+            # 先按真实视口同步卡片，懒建气泡时直接使用同一宽度。插入后仍按原路径校正。
+            self._sync_single_card_width(card)
+            card._history_width = card._last_synced_width
         # 图片附件预览：正文下方缩略图条（恢复会话时 content 为 multimodal list，
         # 传入作路径失效兑底；发送当下 content 是纯文本，路径必然有效）
         # 不再以 image_attachments 非空为前提：修复前落库的历史消息（插话等）
         # 缺 _image_attachments 标记，但 content 里有 image_ref 块，仍应出图。
         meta = input_meta or source_message or {}
         if meta.get("_input_attachments") and isinstance(meta.get("_raw_input_text"), str):
-            card.set_input_attachments(meta["_raw_input_text"], meta["_input_attachments"], image_attachments, content)
+            visible_input = meta["_raw_input_text"]
+            if visible_input.startswith("/ui-plugin-studio ") and visible_input.endswith("\n只在灵感位试制，等我确认后再安装。"):
+                visible_input = visible_input.removeprefix("/ui-plugin-studio ").removesuffix("\n只在灵感位试制，等我确认后再安装。")
+                visible_input = visible_input.removeprefix("帮我制作一个 DriFox UI 插件，").removeprefix("继续修改试制版，")
+            card.set_input_attachments(visible_input, meta["_input_attachments"], image_attachments, content)
         else:
             card.set_image_attachments(image_attachments, fallback_content=content)
             card.update_content(content)
@@ -18771,7 +19737,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             config_id=config_id,
             on_action=self._on_code_action,
             on_context_action=self._on_assistant_context_action,
-            on_tool_diff=self._on_tool_diff_requested,
             on_open_file=self._on_open_file_requested,
             on_save_file=self._on_save_file_requested,
             on_branch=self._on_branch_from_card_requested,
@@ -18787,8 +19752,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         card.retryRequested.connect(self._on_error_retry_requested)
 
         self._add_chat_widget(card, insert_index=insert_index)
-        # 新卡建好后任务看板随之迁移（挂在最新 assistant 卡片内）：
-        # _latest_todos 缓存由 todowrite 结果联动，此处按缓存重挂一次。
         # 🐛 这是流式输出期间最热的强制滚底点（`_append_assistant_message`）：
         # 每个工具轮次都会新建 assistant 卡片。此前无条件置底，用户上滚读历史时
         # 只要后台有工具回调就会被拽回。纳入统一守卫。
@@ -18821,7 +19784,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _report_history_write_failure(self):
         if getattr(self, "_history_write_warning", False):
             return
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
 
         self._history_write_warning = True
         InfoBar.error(
@@ -18863,6 +19826,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _on_user_added(self, session):
         if not getattr(self, "_is_destroyed", False) and self.session_manager.get_current_session() is session:
             self._commit_message_change()
+            if getattr(session, "is_temp", False):
+                # 临时会话不落盘（保存链空操作）：用户消息入库后通知历史列表刷新
+                self._notify_history_data_changed()
 
     def _persist_stream_piece(self, field: str, piece: str) -> None:
         if not piece or not getattr(self, "_is_streaming", False) or getattr(self, "_session_switched", False):
@@ -19097,7 +20063,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         question_key = self.__dict__.pop("_pending_question_key", None)
         if question_key is not None:
-            target_batch_index = locate_question_batch(self._message_batch, question_key)
+            target_batch_index = locate_question_batch(
+                self._message_batch, question_key, batch_index=self.__dict__.get("_question_batch_index")
+            )
             if target_batch_index is None:
                 return
             if target_batch_index < self._visible_batch_start:
@@ -19141,11 +20109,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         anchor = self.chat_layout.indexOf(ph)
         if anchor < 0:
             return False
-        self._render_message_to_card(
-            message_batch[batch_idx : batch_idx + 1],
-            batch_offset=batch_idx,
-            anchor_layout_index=anchor,
-        )
+        with _defer_placeholder_layout(self):
+            self._render_message_to_card(
+                message_batch[batch_idx : batch_idx + 1],
+                batch_offset=batch_idx,
+                anchor_layout_index=anchor,
+            )
         return bool(self._batch_cards[batch_idx])
 
     def _materialize_placeholder_batches_for_rebuild(self) -> int:
@@ -19254,12 +20223,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     @staticmethod
     def _reading_message_key(message):
+        # 优先用消息创建时间 timestamp 标识「同一条消息」：流式 partial 的
+        # ts_ms 与 content 每次追加都会变，只有 timestamp 建消息后不变。
+        # 带 ts_ms/content hash 的旧口径会让后台仍在输出的会话切回时位置 key
+        # 失配 → 阅读位置不恢复（切回后台运行中会话时位置漂移）。
+        role = message.get("role")
+        timestamp = message.get("timestamp")
+        if isinstance(timestamp, str) and timestamp:
+            return (role, timestamp)
+        ts_ms = message.get("ts_ms")
+        if isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool) and ts_ms > 0:
+            return (role, int(ts_ms))
         content = message.get("content")
         if isinstance(content, list):
             content = tuple(
                 block["text"] for block in content if isinstance(block, dict) and isinstance(block.get("text"), str)
             )
-        return (message.get("role"), message.get("ts_ms"), hash(content) if isinstance(content, (str, tuple)) else None)
+        return (role, hash(content) if isinstance(content, (str, tuple)) else None)
 
     def _start_question_card_jump(self, card, offset=None):
         self._lock_scroll_after_jump()
@@ -19278,7 +20258,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._apply_jump_target_now()
         self._schedule_jump_settle()
 
-    def _remember_reading_offset(self, placeholder) -> int | None:
+    def _remember_reading_offset(self, placeholder, *, prefer_bottom: bool = False) -> int | None:
         """保留当前阅读锚点。视口上沿落在待替换的占位内时，将偏移交给新卡。"""
         if (
             self.__dict__.get("_viewport_reading_anchor")
@@ -19298,7 +20278,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if -placeholder.height() < offset <= max(0, self.chat_layout.spacing()):
                 return offset
         bottom = top + self.chat_scroll_area.viewport().height()
-        for i in range(self.chat_layout.count()):
+        indices = range(self.chat_layout.count() - 1, -1, -1) if prefer_bottom else range(self.chat_layout.count())
+        for i in indices:
             card = self.chat_layout.itemAt(i).widget()
             if (
                 isinstance(card, MessageCard)
@@ -19571,7 +20552,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         session = self.session_manager.get_current_session()
         if not session:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
 
             InfoBar.warning(
                 title="",
@@ -19584,7 +20565,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         record = self._load_session_export_record(session)
         if not record.get("messages"):
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
 
             InfoBar.warning(
                 title="",
@@ -19694,7 +20675,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         def locate() -> bool:
             if target_key is not None:
-                batch_idx = locate_question_batch(self._message_batch, target_key)
+                batch_idx = locate_question_batch(
+                    self._message_batch, target_key, batch_index=self.__dict__.get("_question_batch_index")
+                )
             else:
                 users = (i for i, b in enumerate(self._message_batch) if b and b[0].get("role") == "user")
                 batch_idx = next((i for row, i in enumerate(users) if row == index), None)
@@ -19862,7 +20845,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 🛡️ 设置截断哨兵，必须领先于 _on_stop_clicked，防止 worker 的 finished_with_messages
         # 信号在 _delete_user_round 截断 session 后到达并覆盖新消息。
-        # 哨兵会在 _on_finalize_complete（流式场景）或下方（非流式场景）清除。
+        # 哨兵由 _on_messages_updated 识别新 worker 时清除（或 _on_finalize_complete 未命中时清除）。
         if was_streaming and session:
             self._truncation_sentinel = {
                 "session_id": session.session_id,
@@ -19874,9 +20857,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # === 抓取回退锚点（必须在删除前，删除后 widget 已从布局摘除）===
         # layout_index 记录被删区域在 chat_layout 中的起始位置，恢复时原位插回；
         # 旧实现恢复一律走全量重建，滚动位置和阅读锚点全部丢失。
+        # 轮次定位 session 优先：card._round_index 在虚拟滚动重排后会错位（2026-12-24）
+        round_index = self._resolve_card_round_index(card, session)
         entry = self._build_undo_entry(
             session=session,
-            round_index=card._round_index,
+            round_index=round_index,
             kind=KIND_DELETE_ROUND,
             layout_index=self._layout_index_of_card(card),
         )
@@ -19884,11 +20869,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         before_len = len(session.messages) if session else 0
 
         # 执行删除（卡片自身的可见性全部由 CardManager 驱动，无需再预清理状态）
-        self._delete_user_round(card)
+        self._delete_user_round(card, round_index=round_index)
 
-        # 非流式场景：_on_finalize_complete 不会运行，手动清除哨兵
-        if not was_streaming:
-            self._truncation_sentinel = None
+        # 🛡️ 不清除截断哨兵：停止后 finalize 仍在后台跑（_is_streaming 已 False），
+        # 旧 worker 的 _on_finalize_complete / finished_with_messages 迟到时若无哨兵，
+        # 会用旧快照合并回 session → 已删消息复活（UI 卡片已删但发送仍带上，2026-12-24）。
+        # 哨兵由 _on_messages_updated 识别出新 worker 时清除（_on_send_clicked 设 pending 标志）。
 
         # 删除未生效（round_index 失效 / 卡片不在布局中）时不入栈，避免"幽灵条目"
         if entry is None or not session or len(session.messages) >= before_len:
@@ -19905,7 +20891,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         withdraw(ghost_text)
                     except Exception as e:
                         logger.warning(f"[DELETE] 摘除队列插话失败: {e}")
-                self._interject_withdrawn_texts.add(ghost_text)
+                self._remember_withdrawn_interject(card, ghost_text)
                 if self._remove_interject_ghost_card(ghost_text, turn_id=getattr(card, "_turn_id", None)):
                     logger.info("[DELETE] 幽灵插话卡片已移除（session 无对应消息）")
                 return
@@ -20420,20 +21406,87 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.warning(f"[UNDO] 文件快照失败: {file_path} - {e}")
         return snapshots
 
-    def _delete_user_round(self, card: MessageCard):
+    def _resolve_card_round_index(self, card, session=None, round_ranges=None) -> Optional[int]:
+        """定位 user 卡片对应的 session 轮次索引（删除/撤销共用口径）。
+
+        定位优先级：session 精确匹配（turn_id / 文本+时间戳）> 批次下标反算 >
+        card._round_index。虚拟滚动/窗口加载下 `_message_index` 与 `_round_index`
+        会被重排改错，不能作为首选（2026-11-06 撤销事故、2026-12-24 删除事故）。
+        """
+        session = session or self.session_manager.get_current_session()
+        if session is None:
+            return None
+        canonical = consolidate_messages(session.messages)
+        if round_ranges is None:
+            round_ranges = get_user_round_ranges(canonical)
+        total = len(round_ranges)
+
+        turn_id = getattr(card, "_turn_id", None)
+        session_round = None
+        if isinstance(turn_id, str) and turn_id:
+            session_round = find_turn_index(canonical, turn_id)
+        else:
+            session_round = self._find_user_round_index_from_session(
+                session,
+                card.get_plain_text(),
+                getattr(card, "timestamp", ""),
+                getattr(card, "_source_message", None),
+            )
+        if session_round is not None and not (0 <= session_round < total):
+            session_round = None
+
+        batch_round = self._find_user_round_index_for_card(card)
+        if batch_round is not None and not (0 <= batch_round < total):
+            batch_round = None
+
+        if session_round is not None and batch_round is not None and session_round != batch_round:
+            logger.warning(
+                "[DELETE] 轮次定位分歧，以会话消息为准: "
+                f"session={session_round}, batch={batch_round}, "
+                f"message_index={getattr(card, '_message_index', None)}, "
+                f"round_index={getattr(card, '_round_index', None)}, rounds={total}"
+            )
+
+        resolved = session_round if session_round is not None else batch_round
+        if resolved is None:
+            fallback = getattr(card, "_round_index", None)
+            if isinstance(fallback, int) and 0 <= fallback < total:
+                resolved = fallback
+        return resolved
+
+    def _delete_user_round(self, card: MessageCard, round_index: Optional[int] = None):
         """
         删除单个 round：找到 card 在 chat_layout 中的位置，
         删除该 user card 及其后直到下一个 user card 之间的所有卡片
         """
         from loguru import logger
 
-        logger.info(f"[DELETE] Starting deletion for card at round_index={card._round_index}")
+        session = self.session_manager.get_current_session()
+        if not session:
+            logger.error("[DELETE] No session found")
+            return
+
+        canonical_messages = consolidate_messages(session.messages)
+        round_ranges = get_user_round_ranges(canonical_messages)
+
+        # 🛡️ 先定位并校验，再删 UI：定位失败时不得先删卡片，否则 UI 卡片消失但
+        # session 未变，后续发送仍带上「已删」消息（2026-12-24）。
+        if round_index is None:
+            round_index = self._resolve_card_round_index(card, session, round_ranges=round_ranges)
+        if round_index is None or round_index < 0 or round_index >= len(round_ranges):
+            logger.warning(
+                f"[DELETE] Invalid round_index: {round_index} "
+                f"(card._round_index={getattr(card, '_round_index', None)})"
+            )
+            return
+
+        logger.info(f"[DELETE] Starting deletion for card at round_index={round_index}")
 
         self._prepare_round_removal(card)
 
         # [DEBUG-diagnose-welcome] 记录删除前状态
         logger.info(
-            f"[DEBUG-diagnose-welcome] _delete_user_round BEFORE: session.messages count = {len(self.session_manager.get_current_session().messages) if self.session_manager.get_current_session() else 0}"
+            f"[DEBUG-diagnose-welcome] _delete_user_round BEFORE: session.messages count = {len(session.messages) if session else 0}"
         )
         logger.info(
             f"[DEBUG-diagnose-welcome] _delete_user_round BEFORE: chat_layout.count = {self.chat_layout.count()}"
@@ -20464,6 +21517,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 break
             widgets_to_remove.append(w)
 
+        # 被删卡片的旧批次下标：供重排精确摘槽位（窗口加载下布局只有尾部卡片）
+        removed_batches = [
+            idx
+            for w in widgets_to_remove
+            if isinstance((idx := getattr(w, "_message_index", None)), int)
+        ]
+
         from app.widgets.ui_helpers import delete_widgets_from_layout
 
         delete_widgets_from_layout(widgets_to_remove, self.chat_layout)
@@ -20475,30 +21535,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
         # === 2. 更新 session 数据 ===
-        session = self.session_manager.get_current_session()
-        if not session:
-            logger.error("[DELETE] No session found")
-            return
-
-        # 从 card._round_index 计算 session 截断位置
-        round_index = card._round_index
-        if round_index is None:
-            logger.error("[DELETE] Card has no _round_index")
-            return
-
-        canonical_messages = consolidate_messages(session.messages)
-        round_ranges = get_user_round_ranges(canonical_messages)
-
-        if round_index < 0 or round_index >= len(round_ranges):
-            logger.warning(f"[DELETE] Invalid round_index: {round_index}")
-            # [DEBUG-diagnose-welcome] 记录无效 round_index
-            logger.info(
-                "[DEBUG-diagnose-welcome] _delete_user_round: INVALID round_index, will return without showing welcome"
-            )
-            # 校验失败 = 什么都没删，撤销条目不入栈、卡片不显示
-            # （调用方 _delete_message 会检测会话未变化而跳过 push）
-            return
-
         success, old_count, new_count = truncate_and_remove_round(session, round_index, round_ranges)
         if not success:
             # [DEBUG-diagnose-welcome] 记录 truncate 失败
@@ -20516,11 +21552,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._message_batch = group_messages_for_display(
             session.messages, compaction_cache=getattr(session, "compaction_cache", None)
         )
-        # 重建 _batch_cards：从 layout 中存活卡片按顺序分配到对应 batch 位置
-        # 不能简单裁剪（_batch_cards[:new_len]），因为删除中间 round 后，
-        # 后面 round 的卡片（如 c_u2）仍在 layout 中但会被裁剪掉，
-        # 导致后续这些卡片的 _round_index 永远无法被 _refresh_all_cards_round_index 更新。
-        self._rebuild_batch_cards_from_layout()
+        # 重建 _batch_cards：按被删槽位精确前移（未渲染槽位保持 None）。
+        # 不能按布局顺序从 0 编号：长会话只渲染尾部窗口，前面批次无卡 → 整体错位。
+        self._rebuild_batch_cards_from_layout(removed_batches=removed_batches)
         # 重建 user 前缀和缓存
         self._build_user_prefix_cache()
 
@@ -20881,10 +21915,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _resolve_tool_diff_text(self, tool_call_id: str) -> str:
         """按 tool_call_id 取该次工具调用的 unified diff 文本（取不到返回空串）
 
-        两级取值与 ``_on_tool_diff_requested`` 同源：优先会话消息里 tool 条目
-        内嵌的 ``diff``（工具结果自带 unified diff，随消息落库），缺失时用
+        两级取值规则与 system-file-changes 插件的工具差异弹窗一致：优先会话消息里
+        tool 条目内嵌的 ``diff``（工具结果自带 unified diff，随消息落库），缺失时用
         file_recorder 的备份重新生成。全部失败返回空串——调用方按「无差异」
-        处理，打开本身不受影响。
+        处理，打开本身不受影响。本方法服务于「工具卡路径点击 → 文件树插件接管
+        打开」的 meta["diff"]，弹窗展示本身已迁入 system-file-changes 插件。
         """
         if not tool_call_id:
             return ""
@@ -20928,114 +21963,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:
             logger.debug(f"[MainWidget] 取工具差异文本失败（按无差异处理）: {e}")
             return ""
-
-    def _on_tool_diff_requested(self, tool_call_id: str):
-        """
-        处理工具差异对比请求
-
-        优先通过 file_recorder 的备份文件生成差异；
-        若备份文件缺失，则从会话消息中提取内嵌 diff 内容作为 fallback。
-
-        Args:
-            tool_call_id: 工具调用 ID
-        """
-        if not tool_call_id:
-            return
-
-        session = self.session_manager.get_current_session()
-        if not session:
-            return
-
-        session_id = session.session_id
-
-        # 检查是否有 file_recorder
-        if not self.backend.tool_executor or not self.backend.file_recorder:
-            logger.warning("[LLMChatter] file_recorder 未初始化，尝试从消息内容回退")
-            self._show_diff_from_message_content(session, tool_call_id)
-            return
-
-        try:
-            # 获取该 tool_call_id 对应的文件操作记录
-            operations = self.backend.file_recorder.get_operations_for_preview(
-                session_id=session_id, call_id=tool_call_id
-            )
-
-            # 使用辅助函数获取第一个文件操作
-            success, backup_path, operation = get_first_file_operation(operations)
-            if not success:
-                # 🛡️ Fallback：备份文件缺失时，从会话消息中提取内嵌 diff
-                logger.info(
-                    f"[LLMChatter] file_recorder 无操作记录 (tool_call_id={tool_call_id[:12]})，回退到消息内嵌 diff"
-                )
-                self._show_diff_from_message_content(session, tool_call_id)
-                return
-
-            # 使用辅助函数读取备份文件和生成 diff
-            old_content, new_content, backup_file = read_backup_files(backup_path)
-            html = generate_diff_html(old_content, new_content, backup_file, file_path=operation.get("file_path"))
-
-            # 显示差异
-            show_diff_viewer(self, html)
-
-        except FileNotFoundError:
-            # 备份文件被清理或不存在，回退到消息内嵌 diff
-            logger.info(f"[LLMChatter] 备份文件不存在 (tool_call_id={tool_call_id[:12]})，回退到消息内嵌 diff")
-            self._show_diff_from_message_content(session, tool_call_id)
-        except Exception as e:
-            logger.error(f"[LLMChatter] 显示工具差异失败: {e}")
-            InfoBar.error(
-                "差异显示失败",
-                str(e),
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-
-    def _show_diff_from_message_content(self, session, tool_call_id: str):
-        """从会话消息内容中提取内嵌 diff 并显示（file_recorder 无数据时的 fallback）
-
-        遍历 session.messages 查找 role==tool 且 tool_call_id 匹配的消息，
-        提取其 diff 字段，生成 HTML 报告并展示。
-        """
-        from app.utils.diff_html import DiffHtmlGenerator
-
-        diff_content = None
-
-        for msg in session.messages:
-            if msg.get("role") != "tool":
-                continue
-            if msg.get("tool_call_id") != tool_call_id:
-                # 兼容 content 字符串格式中的 tool_call_id
-                content = msg.get("content", "")
-                if isinstance(content, str) and f"tool_call_id: {tool_call_id}" in content:
-                    pass  # 字符串格式匹配，继续提取
-                else:
-                    continue
-            diff_content = msg.get("diff")
-            break
-
-        if not diff_content:
-            InfoBar.warning(
-                "无差异信息",
-                "此工具没有修改任何文件，或差异数据已丢失",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        try:
-            html = DiffHtmlGenerator.generate_html_report(diff_content)
-            show_diff_viewer(self, html)
-        except Exception as e:
-            logger.error(f"[LLMChatter] 消息内嵌 diff 显示失败: {e}")
-            InfoBar.error(
-                "差异显示失败",
-                str(e),
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
 
     def branch_session_from_message(self, message_index: int, source_window=None):
         """消息级「从这里分支」：以**选中的那一条消息**为界复制成新会话。
@@ -21378,14 +22305,41 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not dy:
             return  # 手势结束的零位移事件不能释放刚建好的阅读锚点
         self._mark_user_scroll_input()
+        self.__dict__.pop("_history_seed_token", None)
         bar = self.chat_scroll_area.verticalScrollBar()
+        if not pixel.isNull() and getattr(self.__dict__.get("chat_container"), "_servo_paired_surface", False):
+            # 从真实输入预估下个网页可用之前还会跨过的距离，不把落高补偿计作滚动。
+            now = time.monotonic()
+            last, speed = self.__dict__.get("_history_motion", (0, 0))
+            dt = now - last
+            sample = dy / (dt if 0.008 <= dt <= 0.1 else 0.020)
+            if self.chat_container.__dict__.get("_retained_handoff"):
+                recent = () if speed * dy <= 0 or dt > 0.1 else self.__dict__.get("_history_travel", ())
+                self._history_travel = (*recent[-3:], abs(dy))
+            speed = sample if speed * dy <= 0 or dt > 0.1 else speed * 0.6 + sample * 0.4
+            self.__dict__.pop("_after_history_drain", None)
+            self._history_motion = (now, speed)
+            if (
+                self.chat_container.__dict__.get("_frame_budget")
+                and (bar.value() > bar.minimum() if dy > 0 else bar.value() < bar.maximum())
+                and self.__dict__.get("_history_drag_full")
+                and not self.__dict__.get("_thumb_dragging")
+                and abs(speed) * 0.24 > 2 * self.chat_scroll_area.viewport().height()
+            ):
+                watch = self.chat_container.__dict__.get("_servo_scroll_watch")
+                if watch is not None and not watch.__dict__.get("_checked_mix"):
+                    from app.widgets.history_scene import reserve_mixed_rows
+
+                    reserve_mixed_rows(self, self._viewport_batch_range())
         if dy > 0 and bar.maximum() > bar.minimum():
             # 触控板第一步常只有 1–3px。即使重排暂时把滑块钳到底，也保留上滚意图。
             self._history_wheel_up = True
         elif dy < 0:
             self._history_wheel_up = False
             if self._is_view_at_bottom():
+                # 已在下边界继续下滚时不会再发 valueChanged。
                 self._user_intentionally_away_from_bottom = False
+                self._forget_reading_offset()
                 self._release_viewport_hold()
 
     def _prepare_history_drag_range(self):
@@ -21421,7 +22375,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._insert_history_span(start, min(stop, start + chunk), step, layout_index)
         self._visible_batch_start = 0
         self._history_drag_full = True
+        self.__dict__.pop("_history_motion", None)
+        self.__dict__.pop("_history_travel", None)
+        self.__dict__.pop("_after_history_drain", None)
         self.chat_layout.activate()
+        from app.widgets.history_prefetch import seed_history
+
+        seed_history(self)
         self._scroll_max_cache = None
         maximum = self._sync_scroll_maximum()
         with self._programmatic_scroll():
@@ -21447,12 +22407,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _split_history_span(self, first, widget, start, stop):
         count, step = widget._history_span
         layout_index = self.chat_layout.indexOf(widget)
-        self._batch_placeholders.pop(first)
-        self._remove_placeholder_widget(widget)
-        self._insert_history_span(stop, first + count, step, layout_index)
-        for idx in range(stop - 1, start - 1, -1):
-            self._insert_history_span(idx, idx + 1, step, layout_index)
-        self._insert_history_span(first, start, step, layout_index)
+        # 整段等高替换。滚动条和阅读锚点只能看到完整的新布局。
+        with _defer_placeholder_layout(self):
+            self._batch_placeholders.pop(first)
+            self._remove_placeholder_widget(widget)
+            self._insert_history_span(stop, first + count, step, layout_index)
+            for idx in range(stop - 1, start - 1, -1):
+                self._insert_history_span(idx, idx + 1, step, layout_index)
+            self._insert_history_span(first, start, step, layout_index)
 
     def _expand_history_at(self, idx):
         if self.__dict__.get("_history_drag_full"):
@@ -21462,11 +22424,38 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._split_history_span(first, widget, idx, idx + 1)
                     return
 
+    def _history_lookahead(self, height, direction):
+        last, speed = self.__dict__.get("_history_motion", (0, 0))
+        if direction * speed >= 0 or time.monotonic() - last > 0.1:
+            return 2 * height
+        body = self.__dict__.get("chat_container")
+        watch = getattr(body, "_servo_scroll_watch", None)
+        cost = getattr(watch, "_frame_cost", None)
+        if getattr(body, "_retained_handoff", False) and abs(speed) * 0.24 > 2 * height:
+            # 从物理输入到视口扫描、排版、合成和 Qt 曝光可能跨越多个事件循环。
+            # 用最近四个同方向输入覆盖真实路程，不能让某张轻页的低延迟耗尽下一张的提前量。
+            travel = sum(self.__dict__.get("_history_travel", ()))
+            estimate = height + int(abs(speed) * (cost if isinstance(cost, float) else 0.24))
+            return min(5 * height, max(2 * height + 1, travel + height, estimate))
+        if isinstance(cost, float) and abs(speed) * 0.24 > 2 * height:
+            # 从实际卡片创建到正文像素验收，额外留一屏反应空间。
+            return min(4 * height, max(2 * height + 1, height + int(abs(speed) * cost)))
+        return min(4 * height, max(2 * height, int(abs(speed) * 0.24)))
+
     def _expand_history_at_viewport(self):
         if not self.__dict__.get("_history_drag_full"):
             return
         top = self.chat_scroll_area.verticalScrollBar().value()
-        bottom = top + self.chat_scroll_area.viewport().height()
+        height = self.chat_scroll_area.viewport().height()
+        bottom = top + height
+        # 预取器只能访问单个槽。将合并占位沿滚动方向提前切开，否则它永远
+        # 只能在内容进入视口之后才开始建页。切分保持总高，滑块拖动不预建。
+        if self.chat_container.__dict__.get("_servo_history_frames") and not self.__dict__.get("_thumb_dragging"):
+            delta = top - self.__dict__.get("_history_prefetch_top", top)
+            if delta < 0:
+                top -= self._history_lookahead(height, -1)
+            elif delta > 0:
+                bottom += self._history_lookahead(height, 1)
         changed = False
         for first, widget in tuple(self._batch_placeholders.items()):
             span = widget.__dict__.get("_history_span")
@@ -21500,6 +22489,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _on_message_group_toggle(self):
         """在折叠改变布局前，以点击时的阅读位置决定是否继续贴底。"""
+        # 让手动开合的每一帧共用一次布局和滚动修正，避免先预抬滚动条再移动卡片。
+        batch = self._ensure_height_batch()
+        if batch is not None:
+            batch.begin()
         if not self._is_view_at_bottom():
             self._user_intentionally_away_from_bottom = True
             self._scroll_bottom_timer.stop()
@@ -21728,8 +22721,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         "name": str(reference.get("title") or "历史会话"),
                     }
                 )
-        elif action == "welcome_search":
-            self._search_welcome_sessions(content)
+        elif action == "draft":
+            # 追加到末尾，不覆盖选区、附件或用户已有的草稿，也不直接发送。
+            from PyQt5.QtGui import QTextCursor
+
+            cursor = self.input_area.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            cursor.insertText(("\n" if cursor.positionInBlock() else "") + content)
+            self.input_area.setTextCursor(cursor)
+            self.input_area.setFocus()
         elif action == "workbench_history":
             # 欢迎卡片「全部」快捷按钮：直开右侧工作台并跳转「历史会话」页签
             self._open_workbench_history()
@@ -21745,48 +22745,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
         # 注：mode 切换由 MessageCard.welcomeModeChanged（PyQt 层）触发，不走 contextActionRequested
 
-    def _search_welcome_sessions(self, query: str) -> None:
-        """在当前项目会话中搜索标题、预览与项目名并更新欢迎卡片。"""
-        card = self._welcome_card_cache.get(self._window_id)
-        if card is None:
-            return
-        query = str(query or "").strip()
-        if not query:
-            recent, top = self._collect_welcome_sessions()
-            card.refresh_welcome_data(recent, top, search_query="")
-            return
-
-        terms = query.casefold().split()
-        sessions = []
-        for session in self._welcome_history_list():
-            if (session.get("team_run_id") or "").strip():
-                continue
-            searchable = " ".join(
-                str(session.get(field) or "") for field in ("title", "preview", "project")
-            ).casefold()
-            if all(term in searchable for term in terms):
-                sessions.append(session)
-
-        def _welcome_entry(session: dict) -> dict:
-            return {
-                "title": session.get("title"),
-                "last_time": session.get("last_time"),
-                "session_id": session.get("session_id"),
-                "message_count": session.get("message_count", 0),
-                "created_at": session.get("created_at") or session.get("saved_at") or "",
-                "preview": session.get("preview") or "",
-            }
-
-        recent = [_welcome_entry(session) for session in sessions[:7]]
-        top = [
-            _welcome_entry(session)
-            for session in heapq.nlargest(7, sessions, key=lambda item: item.get("message_count", 0))
-        ]
-        card.refresh_welcome_data(recent, top, search_query=query)
-
     def _switch_to_session_by_id(self, session_id: str):
         """根据 session_id 切换到对应会话（始终从最新源加载，保证跨窗口数据一致）"""
-        if not session_id:
+        if not session_id or self.history_manager is None or self.session_manager is None:
+            return
+
+        session_record = self.history_manager.get_session_by_session_id(session_id, cache_messages=False)
+        if not session_record and session_id not in self.__dict__.get("_temp_sessions", {}) and not any(
+            item.session_id == session_id for item in self.session_manager.get_all_sessions()
+        ):
+            logger.warning(f"未找到 session_id: {session_id}")
             return
 
         # [统一会话] 切走不停止旧会话的 run：UI 绑定切走后旧会话自动转无头继续流
@@ -21797,16 +22765,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 临时会话不落盘：切走前登记到窗口保留表，历史列表「最近」可显示并切回
         self._remember_temp_session(current_session)
         current_sid = str(getattr(current_session, "session_id", "") or self._current_session_id or "")
-        was_streaming = bool(self._is_streaming)
-        if current_sid and not was_streaming:
-            try:
-                runner = self.backend.session_runner(current_sid)
-                was_streaming = bool(getattr(runner, "busy", False))
-                if not was_streaming:
-                    snapshot = self.backend.session_snapshot(current_sid) or {}
-                    was_streaming = bool(snapshot.get("running"))
-            except Exception:  # noqa: BLE001 - UI flag remains the fallback
-                pass
+        was_streaming = self._is_streaming or (current_sid and self._session_is_running(current_sid))
         if self._is_streaming or self._ai_state != "idle":
             self._set_ai_state("idle")
             self._is_streaming = False
@@ -21842,14 +22801,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [并发] 切会话不清排队（条目按 session_id 归属，旧会话后台流结束自动续发）；
         # 队列卡在 _display_current_session 更新 _current_session_id 后按新会话刷新
 
+        # 这条路径在显示前就摘除旧卡，快照只随本次同步调用传递。
+        previous_frame = self._capture_session_frame(session_id) if current_sid else None
         # 离开旧会话：运行中会话驻留卡片树（切回零重建），否则走原销毁链
         self._park_or_cache_current_session_cards()
-        # 只重置会话状态，保留 tool_executor
-        self.backend.reset_session_state()
 
-        # 始终从 history_manager/SQLite 加载最新数据（保证跨窗口一致性）
-        # 即便 session_id 在当前 SessionManager 中存在，其他窗口可能已更新该会话
-        session_record = self.history_manager.get_session_by_session_id(session_id, cache_messages=False)
         if session_record:
             # 切到历史会话：退出临时态（保留的临时会话还在，不删临时目录）
             self.set_temp_scope(False)
@@ -21862,6 +22818,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             restored = create_session_from_record(session_record, messages, title)
             restored = self.backend.resolve_session_for_runner(restored)
+            self._merge_record_metadata_into_session(restored, session_record)
             session_id, title = restored.session_id, restored.name
             messages = restored.messages
             init_after_loading_session(self, restored, session_id, title, self.backend)
@@ -21892,11 +22849,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # （仅 _team_run_id 非空才传团队字段）会把团队会话当成普通会话保存，
             # 团队元数据被清空 → 会话从团队分组消失 / 恢复时漏成员。
             self._sync_team_markers_from_record(session_record)
+            self._ensure_team_session_start_hooks(restored)
             # 自动切换到该会话关联的 worktree（规则内聚在 WorktreeService.on_session_loaded）
             _wt_svc = self._worktree_service()
             if _wt_svc is not None:
                 _wt_svc.on_session_loaded(self, session_record)
-            self._display_current_session(history_first_paint=True)
+            self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
             self._resume_session_stream_ui(session_id)
             self._release_inactive_session_messages()
             # 历史页刷新：切走后临时会话行仍在「最近」、选中态跟随新会话
@@ -21908,13 +22866,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.set_temp_scope(True)
                 self.backend.set_current_session(temp_session)
                 self._sync_team_markers_from_record({"session_id": session_id})
-                self._display_current_session(history_first_paint=True)
+                self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
                 self._resume_session_stream_ui(session_id)
                 self._release_inactive_session_messages()
                 self._notify_history_data_changed()
                 return
             for i, session in enumerate(self.session_manager.get_all_sessions()):
                 if session.session_id == session_id:
+                    self.set_temp_scope(bool(getattr(session, "is_temp", False)))
                     self.backend.switch_session(i)
                     # 同步团队上下文：未落库会话同样要走标记同步，否则从团队会话
                     # 切过来会残留成员角色/权限（普通会话恢复用户权限与默认智能体）
@@ -21932,7 +22891,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     except Exception:  # noqa: BLE001
                         pass
                     self._sync_team_markers_from_record(_fb_rec)
-                    self._display_current_session(history_first_paint=True)
+                    self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
                     self._resume_session_stream_ui(session_id)
                     self._release_inactive_session_messages()
                     return
@@ -21964,7 +22923,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._restore_session_error_ui(session_id, snapshot)
             return False
         runner_busy = bool(getattr(runner, "busy", False))
-        service_running = bool(snapshot.get("running"))
+        service_running = bool(snapshot.get("running") or snapshot.get("queued"))
         if not runner_busy and not service_running:
             # 后台会话报错走无头路径（UI 回调不执行），错误文本只在活动表行里：
             # 切回时据此恢复报错卡片，否则报错态在切回后丢失。
@@ -21972,7 +22931,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         self._session_switched = False
         self._is_streaming = True
-        if self._response_start_time is None:
+        # 切回运行中会话：本轮真实起点取 runner 记下的 run 开始时刻（与 UI 发起时的
+        # _response_start_time 相差毫秒级）。不能只在 None 时设：中途切去别的会话再
+        # 发过消息会把这个字段覆盖成别的会话的起点，沿用会把本轮耗时算错。
+        started_wall = getattr(runner, "_run_started_at", None)
+        if isinstance(started_wall, (int, float)) and not isinstance(started_wall, bool) and started_wall > 0:
+            self._response_start_time = float(started_wall)
+        elif self._response_start_time is None:
             self._response_start_time = time.time()
         self._set_ai_state("streaming")
         self._toggle_send_stop(True)
@@ -22005,7 +22970,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if pending_kept is not None:
                 held_card = pending_kept.get("active_card")
                 if held_card is not None and not _is_sip_deleted(held_card):
-                    card = held_card
+                    # 已被 reconcile 摘出布局的卡（deleteLater 尚未处理）不能当当前卡：
+                    # 否则 _current_assistant_card 悬垂，后续正文/工具回调全抛 RuntimeError。
+                    try:
+                        held_in_layout = self.chat_layout.indexOf(held_card) >= 0
+                    except Exception:  # noqa: BLE001 - 布局查询失败按仍在布局处理
+                        held_in_layout = True
+                    if held_in_layout:
+                        card = held_card
         if card is None or _is_sip_deleted(card):
             try:
                 card = self._append_assistant_message(scroll=True)
@@ -22019,8 +22991,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._hydrate_streaming_card_from_runner(runner, card, kept=pending_kept)
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
+            self._resume_card_footer_tracking(card, worker)
         self._restore_pending_interaction_ui(session_id)
         return True
+
+    def _resume_card_footer_tracking(self, card, worker=None) -> None:
+        """切回运行中会话：恢复流式卡页脚的耗时计时与 footer_stat 刷新节拍。
+
+        重建路径的 finish_streaming(history=True) 会清掉 _elapsed_start_time
+        并停掉 1s 节拍（页脚耗时 + 插件 stat 刷新都靠它）→ 不补的话切回后
+        页脚计时与 tok/s 一直空白。worker 的 _run_started_at（monotonic）换算
+        成 wall-clock 起点，重建卡也能接着本轮真实耗时数；拿不到（测试桩 /
+        无 worker）时从此刻起算，回合落定时 set_meta_info 会以真实 elapsed 覆盖。
+        """
+        resume = getattr(card, "resume_elapsed_tracking", None)
+        if not callable(resume):
+            return
+        started_at = None
+        started_mono = getattr(worker, "_run_started_at", None) if worker is not None else None
+        if isinstance(started_mono, (int, float)) and started_mono > 0:
+            started_at = time.time() - max(0.0, time.monotonic() - float(started_mono))
+        try:
+            resume(started_at=started_at)
+        except RuntimeError:
+            pass
 
     def _restore_session_error_ui(self, session_id: str, snapshot: dict) -> bool:
         """切回后台已报错的会话：按活动表错误行恢复报错卡片。
@@ -22232,10 +23226,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.core.conversation import events as ev
 
         try:
+            if (event or {}).get("dropped"):
+                return
             etype = str((event or {}).get("type") or "")
         except Exception:  # noqa: BLE001 - 事件结构异常忽略
             return
         if etype in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
+            # 当前绑定会话的引擎回调分发器（backend._make_session_callback）会同步
+            # 调 UI 回调弹卡+通知；本信号是同一事件的服务侧投影，再 restore 会把
+            # 卡重建一次、_notify_if_inactive 再发一遍（多会话下表现为重复通知）。
+            cb_name = "permission_approval_requested" if etype == ev.PERMISSION_REQUESTED else "question_asked"
+            backend = getattr(self, "backend", None)
+            ui_handled = (
+                backend is not None
+                and str(getattr(backend, "_ui_session_id", "") or "") == str(session_id or "")
+                and cb_name in (getattr(backend, "_ui_callbacks_wrapped", None) or {})
+            )
+            if ui_handled:
+                return
             try:
                 self._restore_pending_interaction_ui(session_id)
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦事件循环
@@ -22277,8 +23285,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
         elif bool(getattr(runner, "busy", False)):
             return
-        if event_type == "error":
-            error = str((event or {}).get("message") or "会话运行失败")
+        if event_type == "error" or (event_type == "run_finished" and event.get("ok") is False):
+            error = str(event.get("message") or event.get("error") or "会话运行失败")
             self._on_engine_error(error)
             return
         if event_type == "run_finished":
@@ -22310,9 +23318,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     _MAX_VISIBLE_CHIPS = 12
 
     def _preview_input_image(self, path: str):
-        from PyQt5.QtGui import QImageReader, QPixmap
-
-        from app.widgets.card_viewers import _show_image_preview
+        from app.widgets.image_gallery import PreviewRead
 
         if path not in self._attachments:
             return
@@ -22321,11 +23327,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         if path not in self._attachments:
             return
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        image = reader.read()
+        self._input_preview_target = (path, self._input_draft_key())
+        if self.__dict__.get("_input_preview_job") is None:
+            self._input_preview_job = PreviewRead(path)
+            self._input_preview_job.start(self._input_preview_loaded)
+
+    def _input_preview_loaded(self, image):
+        from PyQt5.QtGui import QPixmap
+
+        from app.widgets.card_viewers import _show_image_preview
+
+        job, self._input_preview_job = self._input_preview_job, None
+        target, self._input_preview_target = self._input_preview_target, None
+        if not target or not self.isVisible() or self.__dict__.get("_is_destroyed", False):
+            return
+        path, draft = target
+        if path not in self._attachments or draft != self._input_draft_key():
+            return
+        if job.path != path:
+            # 快速点击不同附件时只打开最后一张。
+            self._preview_input_image(path)
+            return
         if image.isNull():
-            InfoBar.warning(title="无法预览图片", content=reader.errorString(), parent=self)
+            InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=self)
             return
         edited = _show_image_preview(
             QPixmap.fromImage(image),
@@ -22333,7 +23357,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             annotation_dir=(get_app_data_dir() / "screenshots" / "annotated").resolve(),
             inject=False,
         )
-        if edited and path in self._attachments:
+        if edited and path in self._attachments and draft == self._input_draft_key():
             self.input_area.replace_image_reference(path, os.path.normpath(edited), self._attachments)
             self.input_area.setFocus()
 
@@ -22380,8 +23404,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 pass
         return sid
 
-    def _on_input_draft_text_changed(self, *_):
-        """输入框文本变化 → 记入当前会话/项目草稿页的草稿缓存（供切换时恢复）"""
+    def _on_input_draft_text_changed(self, text: str = ""):
+        """输入框文本变化 → 记入当前会话/项目草稿页的草稿缓存（供切换时恢复）
+
+        text 由 input_area._on_text_changed 复用已取的 toPlainText 快照传入，
+        避免每键再多一次 O(n) 全文拷贝；无参调用时回退自取。
+        """
         if self.__dict__.get("_restoring_input_draft", False):
             return
         sess = None
@@ -22393,10 +23421,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         key = self._input_draft_key(session=sess)
         if not key:
             return
-        try:
-            text = self.input_area.toPlainText()
-        except Exception:
-            return
+        if text is None:
+            try:
+                text = self.input_area.toPlainText()
+            except Exception:
+                return
         drafts = self.__dict__.setdefault("_input_draft_texts", {})
         if text:
             drafts[key] = text
@@ -22562,6 +23591,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if getattr(self, "_is_destroyed", False):
             return
 
+        history = self.__dict__.get("history_manager")
+        if history and getattr(history, "is_archiving", lambda _: False)(self._current_session_id) is True:
+            InfoBar.warning("会话正在归档", "请在其他会话中发送。", parent=self.window())
+            return
         # 用户已选择在当前会话发送，迟到的历史读取不得再切走。
         self._pending_history_load = None
         self._loading_session_id = ""
@@ -22624,7 +23657,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 未真正执行（如插件无 handler 命令 /team --create=），附件
                     # 保留走后续普通发送流程——_build_user_text_with_attachments
                     # 把附件文本拼入 user_text 发给 AI，避免附件静默丢失。
-                    # ⚠️ _on_send_click 已把按钮切为 STOP，只在非流式时恢复为 SEND
+                    # 流式期间执行命令要保留停止按钮。
                     if not self._is_streaming:
                         self.input_area.toggle_send_button(True)
                     if self._execute_command(cmd_result.command_name, cmd_result.remainder) and not preserve_input:
@@ -22640,7 +23673,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         return
                 case CommandType.SUBAGENT:
                     # 子智能体命令：触发子智能体任务，不替换提示词
-                    # ⚠️ _on_send_click 已把按钮切为 STOP，只在非流式时恢复为 SEND
+                    # 流式期间执行命令要保留停止按钮。
                     if not self._is_streaming:
                         self.input_area.toggle_send_button(True)
                     self._execute_subagent_task(
@@ -22727,12 +23760,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # - 云端端点无 key 时请求发出后服务端返回 401，走现有错误处理
         llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or ""))
         if not llm_config:
-            InfoBar.warning(
+            warning = getattr(self, "_missing_model_warning", None)
+            if OpenAIChatToolWindow._qt_widget_alive(warning) and warning.isVisible():
+                return
+            self._missing_model_warning = InfoBar.warning(
                 "请先选择模型",
-                "请在设置中选择一个可用的模型后再发送消息",
+                "点击输入框下方的「选择模型」，选择模型或添加供应商。",
                 parent=TabManagerWindow.get_instance() or self.window(),
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
+                duration=4000,
+                position=InfoBarPosition.TOP,
             )
             return
 
@@ -22810,6 +23846,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not ephemeral and not hook_event:
             self._promote_draft_tab()
 
+        if footer := self.__dict__.get("_welcome_footer"):
+            footer.detach(animate=True)
         self._hide_welcome_cards()
 
         if not preserve_input:
@@ -22837,6 +23875,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
         assistant_card._turn_id = turn_id
+        if _raw_input_text and _raw_input_text.startswith("/ui-plugin-studio "):
+            from app.plugins.contracts.message_layout import studio_mode
+
+            assistant_card._studio_flow = True
+            assistant_card._output_mode = studio_mode(assistant_card._output_mode)
+            if getattr(assistant_card, "viewer", None) is not None:
+                assistant_card.viewer._output_mode = assistant_card._output_mode
         if session_ticket:
             assistant_card._session_ticket = session_ticket
             assistant_card._session_input = session_input
@@ -23473,7 +24518,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.input_area.setPlainText(text)
         else:
             self.input_area.setPlainText(self.input_area.toPlainText() + "\n" + text)
-        self._interject_withdrawn_texts.add(text)
+        OpenAIChatToolWindow._remember_withdrawn_interject(self, card, text)
+
+    def _remember_withdrawn_interject(self, card, text: str) -> None:
+        sid = self.__dict__.get("_current_session_id")
+        turn = getattr(card, "_turn_id", None)
+        self._interject_withdrawn_texts.add((turn, text) if isinstance(turn, str) and turn else text)
+        if sid:
+            self.__dict__.setdefault("_withdrawn_by_session", {})[sid] = self._interject_withdrawn_texts
 
     def _filter_withdrawn_interjects(self, recovered: list) -> list:
         """停止回填前过滤已撤回的插话条目（一次性消费）
@@ -23487,10 +24539,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         kept: list = []
         for item in recovered:
             text = str(item.get("_interject_text", "") or "")
-            if text and text in self._interject_withdrawn_texts:
+            key = (item.get("_turn_id"), text)
+            if key not in self._interject_withdrawn_texts:
+                key = text
+            if text and key in self._interject_withdrawn_texts:
                 # 用户已手动撤回并回填，跳过防止重复；集合登记一次性消费，
                 # 之后同文本的新插话不受影响
-                self._interject_withdrawn_texts.discard(text)
+                self._interject_withdrawn_texts.discard(key)
                 logger.info(f"[Interject] 跳过已撤回插话的迟到回填: {text[:40]!r}")
                 continue
             kept.append(item)
@@ -23579,22 +24634,34 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._refresh_queue_card()
         self._continue_from_entry(entry)
 
-    def _suppress_queue_continue_for(self, session_id: str) -> None:
-        sid = str(session_id or "")
-        if sid:
-            self._suppress_queue_continue.add(sid)
+    def _on_session_run_finished(self, sid: str, seq: int) -> None:
+        """仅成功结束的请求可以续发。旧轮次、停止、确认错误和移除活动行均不续发。"""
+        if self._is_destroyed or not self.backend.owns_session(sid):
+            return
+        snapshot = self.backend.session_snapshot(sid)
+        if snapshot.get("seq") != seq or snapshot.get("running") or snapshot.get("queued"):
+            return
+        # 后台会话不进 _on_stream_finished。前后台在这里按成功轮次统一通知，
+        # 避免延迟清理时读到用户刚切换过去的另一个会话。
+        try:
+            self._notify_completed_session(self.backend.get_current_session(sid))
+        except Exception as exc:
+            logger.warning(f"[Notify] 会话完成通知失败: {exc}")
+        self._drain_action_queue()
+        if self._session_is_running(sid) or not self._pending_entries_for(sid):
+            return
+        if sid == self._current_session_id:
+            self._continue_from_queue()
+        else:
+            self._continue_pending_for_session(sid)
 
     def _continue_pending_for_session(self, session_id: str) -> bool:
         """后台会话流结束：该会话排队的消息经统一服务定向续发（不进当前会话 UI）。"""
         sid = str(session_id or "")
         if not sid or getattr(self, "_is_destroyed", False):
             return False
-        if sid in self._suppress_queue_continue:
-            # 手动停止/定向 interrupt 收尾：不自动续发（队列保留，旧语义）
-            self._suppress_queue_continue.discard(sid)
-            return False
         if sid == str(getattr(self, "_current_session_id", "") or ""):
-            return False  # 当前会话走 _on_stream_finished → _continue_from_queue
+            return False
         idx = next(
             (i for i, e in enumerate(self._pending_message_queue) if str(e.get("session_id") or "") == sid),
             None,
@@ -24007,8 +25074,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         # 专属 UI 工具：不创建通用流式块，UI 联动由工具结果驱动
-        # （如 todowrite：结果携带 todos 字段 → _on_tool_result_received
-        #   推送到当前消息卡片底部的内嵌任务列表）
+        # （如 todowrite：卡片事件携带 result/todos → 插件订阅后投影到任务列表面板）
         if _ui_managed:
             return
 
@@ -24022,32 +25088,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 记录 tool_call_id 归属的卡片，确保工具结果落在与运行折叠框同一张卡片上
             self._tool_card_map[tool_call_id] = card
             card.update_tool_streaming(tool_call_id, tool_name, arguments)
-    def _handle_todos_command(self, args: str):
-        """/todos 命令：在最新消息卡片刷新内嵌任务列表"""
-        # 待办是窗口级状态（ToolExecutor.window_state["todo"]），直接读即可。
-        # 不能绕道 _tool_executor.execute("todoread")：那会连带跑 Pre/PostToolUse
-        # hook、重建插件能力池，全在主线程，纯读一个 dict 不值这个开销。
-        todos = []
-        try:
-            if self.backend:
-                todos = self.backend.get_todos() or []
-        except Exception:
-            todos = []
-        if todos:
-            self._latest_todos = todos
-            # 任务看板内嵌在最新 assistant 卡片内（右侧工作台任务区已移除）
-            self._sync_todo_panel(todos)
-        else:
-            from qfluentwidgets import InfoBar, InfoBarPosition
-
-            InfoBar.info(
-                "暂无待办事项",
-                "",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=1000,
-                position=InfoBarPosition.BOTTOM,
-            )
-
     def _handle_toggle_window_command(self, args: str):
         """/toggle-window 命令：一键隐藏/显示所有窗口"""
         from app.tray_manager import TrayManager
@@ -24070,12 +25110,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """/clear 命令：清空当前会话的所有消息（重新显示欢迎页）"""
         self._on_clear_shortcut()
 
-    def _on_background_tool_result(self, session_id: str, tool_call_id: str, tool_name: str):
+    def _on_background_tool_result(self, session_id: str, tool_call_id: str, tool_name: str, result=None):
         """后台会话（非当前 UI 绑定）的工具结果：转发给该会话驻留卡片上的订阅者。
 
         后台会话走无头流式，不经过 UI 回调，``assistant_card.tool_result`` 事件不会
-        发布；这里按 session_id 找到切走时驻留的流式卡片，补发同名事件，让更改栏等
-        卡片订阅者在后台期间也能收集。无驻留卡片时交给切回/历史渲染的 restored 事件。
+        发布；这里按 session_id 找到切走时驻留的流式卡片，补发同名事件（带 result
+        载荷，供任务列表/更改栏等卡片订阅者按会话收集）。无驻留卡片时交给切回/
+        历史渲染的 restored 事件。
         """
         if getattr(self, "_is_destroyed", False):
             return
@@ -24096,6 +25137,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 tool_call_id=str(tool_call_id or ""),
                 tool_name=str(tool_name or ""),
                 session_id=sid,
+                result=result,
             )
         except Exception as exc:  # noqa: BLE001 - 事件发布失败不拦主流程
             logger.debug(f"[FileChanges] 后台工具结果事件发布失败: {exc}")
@@ -24149,20 +25191,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except (TypeError, ValueError):
                 content = str(raw_content)
 
-        # 字段驱动：任何工具结果携带 todos 字段 → 更新任务看板
-        # （插件声明，主程序不写死工具名）。看板内嵌在最新 assistant 卡片。
-        todos = result.get("todos") if isinstance(result, dict) else getattr(result, "todos", None)
-        if isinstance(todos, list):
-            self._latest_todos = todos
-            self._sync_todo_panel(todos)
-        # 字段驱动：工具结果携带 artifacts 字段 → 挂成果栏（与 todos 同构入口）
+        # 字段驱动：工具结果携带 artifacts 字段 → 挂成果栏（todos 由插件订阅卡片事件处理）
         # 语义差异：成果不迁卡（见 _sync_artifact_panel docstring）
         artifacts = result.get("artifacts") if isinstance(result, dict) else getattr(result, "artifacts", None)
         if artifacts:
             self._sync_artifact_panel(artifacts)
         # 工作台浮层联动：文件写入类工具完成后刷新工作台各页
         try:
-            if not todos and (
+            if (
                 tool_name
                 and self.backend.file_recorder is not None
                 and self.backend.file_recorder.is_tracked_operation(tool_name)
@@ -24170,8 +25206,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._push_workbench_updates()
         except Exception:
             pass
-        # （T11-3c：原 if/elif 空分支已删——todo 更新由上方完成；
-        #   工具结果块由 append_tool_result 原地转换处理，无需额外动作）
+        # 工具结果块由 append_tool_result 原地转换处理，无需额外动作
 
         # 提取 diff 字段（ToolResult 对象或 dict 格式）
         diff_val = None
@@ -24202,7 +25237,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
             UIEventBus.get_instance().publish(
-                "assistant_card.tool_result", host=self, card=target_card, tool_call_id=tool_call_id, tool_name=tool_name
+                "assistant_card.tool_result",
+                host=self,
+                card=target_card,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                session_id=str(self.__dict__.get("_current_session_id", "") or ""),
+                result=result,
             )
 
         # 🐛 工具结果回填是流式期间最高频的强制滚底源（长任务一次跑十几轮工具，
@@ -24219,6 +25260,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     return widget
         return None
 
+    def _notify_completed_session(self, session) -> None:
+        if not self.cfg.llm_notify_enabled.value or not session or not session.messages:
+            return
+        last = session.messages[-1]
+        if not last or last.get("role") != "assistant" or last.get("_hook_event"):
+            return
+
+        from app.utils.session_preview import get_reply_preview
+
+        content = last.get("content", "")
+        if isinstance(content, list):
+            from app.core import content_to_text
+
+            content = content_to_text(content)
+        title = session.topic_summary or session.name or "对话完成"
+        preview = get_reply_preview(content) or "回复已完成"
+        self._notify_if_inactive(title, preview, reply_session_id=session.session_id)
+
     def _notify_if_inactive(self, title: str, message: str, *, reply_session_id: str = ""):
         if not self.cfg.llm_notify_enabled.value:
             return
@@ -24226,35 +25285,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not self._should_show_inactive_notification():
             return
 
-        sound_type = self.cfg.llm_notify_sound.value
-        if sound_type != "none":
-            QApplication.beep()
+        from app.utils.notification_sounds import play_notification_sound
+
+        play_notification_sound(self.cfg.llm_notify_sound.value)
 
         # 使用全局 TrayManager 发送通知（避免多窗口多个托盘图标的问题）
         # 传递顶层窗口引用，确保点击通知时能正确恢复最小化的对话框
         from app.tray_manager import TrayManager
 
         tray = TrayManager.get_instance()
-        if reply_session_id and tray.notify_chat_completion(title, message, self, reply_session_id):
+        # 提问/授权同样使用静音原生通知，只有完成通知允许快捷回复。
+        session_id = reply_session_id or str(getattr(self, "_current_session_id", "") or "")
+        if session_id and tray.notify_chat_completion(
+            title, message, self, session_id, allow_reply=bool(reply_session_id)
+        ):
             return
 
-        # 会话级：通知携带当前会话 id，点击时在唯一视图上绑定该会话
-        session_id = reply_session_id or str(getattr(self, "_current_session_id", "") or "")
         top_window = self.window() if callable(self.window) else self
         tray.notify(title, message, window=top_window, session_id=session_id)
 
     def _should_show_inactive_notification(self) -> bool:
-        """Only notify when the app window is not effectively visible to the user."""
-        window = None
-        if self.homepage and self.homepage.window():
-            window = self.homepage.window()
-        else:
-            window = self.window()
-
-        if window is None:
+        """按焦点开关判断，最小化或隐藏的窗口仍然接收通知。"""
+        skip_focused = getattr(self.cfg, "llm_notify_skip_focused", None)
+        if skip_focused is not None and not bool(skip_focused.value):
+            # 配置关闭「窗口在焦点时不通知」：不再看焦点/前台，直接通知
             return True
-
-        if not window.isVisible() or window.isMinimized():
+        # 独立应用启动时 homepage 是从未显示的 FakePage。聊天页已挂到标签管理器，
+        # 应检查它实际所属的顶层窗口，否则前台也会被误判为隐藏。
+        window = self.window()
+        if window is None or not window.isVisible() or window.isMinimized():
             return True
 
         native_result = self._is_window_in_foreground_native(window)
@@ -24262,7 +25321,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return not native_result
 
         app = QApplication.instance()
-        active_window = app.activeWindow() if app is not None else None
+        # macOS 切到其他应用后，Qt 仍可能保留上一个 activeWindow。
+        if app is None or app.applicationState() != Qt.ApplicationActive:
+            return True
+        active_window = app.activeWindow()
 
         # When the current app is not foreground, the chat reply should notify.
         if active_window is None:
@@ -24355,8 +25417,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 盲滚底已删：终渲染高度变化经 rangeChanged 即时贴底，早于 500ms，
             # 不再与用户滚轮竞争。
 
+        # 轮次落定：把最终整轮耗时写入 session 消息并标记脏，确保随后保存落盘
+        # （_on_messages_updated 写的是最后一次消息更新时刻，早于真正的结束时刻）。
+        if elapsed is not None:
+            self._stamp_final_reply_elapsed(elapsed)
         if self.history_manager and not getattr(self, "_session_switched", False):
             self._save_current_session_to_history()
+            _finished_session = self.session_manager.get_current_session()
+            if _finished_session is not None and getattr(_finished_session, "is_temp", False):
+                # 临时会话不落盘：流结束仍通知历史列表刷新（时间/预览）
+                self._notify_history_data_changed()
 
         # 🛡️ 延迟非UI关键操作到下一轮事件循环，让上一次 _perform_update 的
         # WebEngine layout/paint 事件有机会先被处理，避免主线程连续阻塞导致
@@ -24380,11 +25450,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 🆕 流式结束：标记流式中 hook 注入的团队邮件为已完成
         self._finalize_injected_team_mails()
 
-        # 繁忙时排队消息：本轮自然结束后自动续发下一条（复用 worker 语义 = 无缝开新一轮）。
-        # 手动停止（cancel 路径）不走本回调，队列保留待手动处理。
-        if self._pending_entries_for(getattr(self, "_current_session_id", "")):
-            QTimer.singleShot(0, self._continue_from_queue)
-
         self._focus_input_if_active()
 
         # 插件登记的动作（停流/新建/发消息）：本轮真正结束，主线程按序执行。
@@ -24407,11 +25472,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             wid = str(getattr(self, "_window_id", "") or "")
             queue = get_action_queue()
-            pending = [item["action"] for item in queue.peek(wid)]
+            items = queue.peek(wid)
+            pending = [item["action"] for item in items]
+            blocked = {
+                sid for item in items
+                if item["action"] == "handoff"
+                and (sid := item["payload"].get("expected_session_id"))
+                and self._session_is_running(sid)
+            }
             if not pending:
                 return
+            if self._worker_actually_busy():
+                blocked.update(("", str(self._current_session_id or "")))
             logger.info(f"[ActionQueue] drain 开始 wid={wid} actions={pending}")
             handlers = {
+                "handoff": self._handle_action_handoff,
                 "interrupt": self._handle_action_interrupt,
                 "new": self._handle_action_new,
                 "send": self._handle_action_send,
@@ -24419,7 +25494,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 "team_spawn": lambda p: self._drain_team_spawn(p),
                 "team_leader_watch": lambda p: self._drain_team_leader_watch(p),
             }
-            done = queue.drain(wid, handlers)
+            done = queue.drain(wid, handlers, blocked=blocked)
             logger.info(f"[ActionQueue] drain 结束 已执行 {done}/{len(pending)} 个")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ActionQueue] 动作队列执行失败: {e}")
@@ -24435,7 +25510,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 svc = ConversationService.get_instance()
                 snap = svc.snapshot(expected) or {}
                 if snap.get("running") or snap.get("queued"):
-                    self._suppress_queue_continue_for(expected)
                     svc.stop(expected)
             except Exception:  # noqa: BLE001 - 定向停流失败不拦后续动作
                 logger.exception(f"[ActionQueue] 后台会话定向 interrupt 失败 {expected[:8]}")
@@ -24500,63 +25574,47 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
     def _drain_team_leader_watch(self, payload: dict):
-        """create 工具路径的 leader 窗口收尾：移进团队框 + 启动邮箱 watcher（#10 P0）
+        """兼容旧插件的 leader 登记，只更新发起会话。"""
+        from app.core.team.team_manager import session_team_meta, set_session_team_meta
+        from app.widgets.tab_manager_window import TabManagerWindow
 
-        对齐手动 /team --join（_do_join_team）的 UI 动作：设窗口三标记
-        （_team_agent_name/_team_run_id/_team_name，_resolve_tab_team_id 的
-        分组 key 数据源）后调 TabManagerWindow.refresh_capsule_for_window
-        （tab_manager_window.py:4861，幂等：重复调用只是重设同一分组）。
-        分组与 watcher 独立 try，互不拖垮。
-        """
+        sid = str(payload.get("expected_session_id") or "")
         run_id = str(payload.get("run_id") or "")
+        if not sid or not run_id:
+            return
+        session = self.backend.get_current_session(sid)
+        if session is None or getattr(session, "is_temp", False):
+            return
         team_label = str(payload.get("team_label") or "")
-        try:
-            if run_id:
-                self._team_run_id = run_id
-                self._team_name = team_label
-                if not getattr(self, "_team_agent_name", ""):
-                    self._team_agent_name = "leader"
-                tm_win = TabManagerWindow.get_instance()
-                if tm_win is not None:
-                    tm_win.refresh_capsule_for_window(self)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[team_leader_watch] leader 分组失败（不影响 watcher）: {e}")
-        try:
-            self._start_team_watcher()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[team_leader_watch] watcher 启动失败: {e}")
+        identity = session_team_meta(session)
+        if identity and identity["run_id"] != run_id:
+            return
+        agent = identity.get("agent") or "leader"
+        set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent)
+        self._persist_session_team_meta(session, run_id=run_id, team_name=team_label, agent_name=agent)
+        if self._current_session_id == sid:
+            self._team_run_id = run_id
+            self._team_name = team_label
+            self._team_agent_name = agent
+        self._rearm_team_watcher()
+        if tm_win := TabManagerWindow.get_instance():
+            tm_win._sync_team_tray()
+
+    def _settle_turn_actions(self, event: dict) -> None:
+        """服务确认本轮终态后处理交接。调用线程只更新带锁队列，不接触 Qt 控件。"""
+        from app.core.conversation.action_queue import get_action_queue
+
+        get_action_queue().settle_handoff(
+            self._window_id,
+            event.get("session_id", ""),
+            event.get("turn_id", ""),
+            completed=event.get("reason") == "completed",
+        )
 
     def _on_action_enqueued(self, wid: str):
-        """入队观察者槽（信号已排队回主线程）：空闲期入队的动作立即 drain。
-
-        判忙守卫不可省：busy 期入队的 interrupt/new 语义是「本轮结束后才执行」
-        （同步停流会杀掉正在执行该工具的 worker），提前 drain 会破坏交接链路
-        时序；此类入队仍由 _on_stream_finished 末尾的 drain 消费（原契约）。
-        例外：队列里全部是后台会话的定向动作时立即 drain（定向执行不碰当前会话）。
-        drain 本身幂等（空队列直接返回），与老路径双触发无害。
-        """
-        if wid != str(getattr(self, "_window_id", "") or ""):
-            return
-        if self._worker_actually_busy():
-            # 内联判定（不走 self._only_background_actions）：测试用 mock 窗口以
-            # unbound 方式调用本槽，属性访问会命中 mock 自动属性而非类方法
-            background_only = False
-            try:
-                from app.core.conversation.action_queue import get_action_queue
-
-                cur = str(getattr(self, "_current_session_id", "") or "")
-                items = get_action_queue().peek(str(getattr(self, "_window_id", "") or ""))
-                if items:
-                    background_only = all(
-                        str((item.get("payload") or {}).get("expected_session_id") or "")
-                        not in ("", cur)
-                        for item in items
-                    )
-            except Exception:
-                background_only = False
-            if not background_only:
-                return
-        self._drain_action_queue()
+        """入队信号已回到主线程。由统一执行入口按目标过滤忙碌会话。"""
+        if wid == str(getattr(self, "_window_id", "") or ""):
+            self._drain_action_queue()
 
     def _on_team_spawn_now(self, wid: str, payload: dict):
         """团队开窗实时槽（主线程）：流式期间也立即创建窗口。
@@ -24584,16 +25642,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             tm.leave_team(sid, save_now=save_now)
         except Exception:  # noqa: BLE001
             pass
-        try:
-            backend = getattr(self, "backend", None)
-            session = backend.get_current_session(sid) if backend is not None else None
-            if session is not None:
-                from app.core.team.team_manager import set_session_team_meta
-
-                set_session_team_meta(session, run_id="")
-                self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
-        except Exception:  # noqa: BLE001
-            pass
+        # 会话对象可能不在内存（后台未加载成员）——统一走 DB 记录清理
+        self._clear_session_team_identity(sid)
         try:
             self._sync_active_windows_to_team_manager()
         except Exception:  # noqa: BLE001
@@ -24708,13 +25758,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._continue_from_entry(payload)
             return
         expected = str(payload.get("expected_session_id") or "")
-        # 交接三连逐个入队逐个 drain（空闲期入队观察者立即消费）时，new 执行时
-        # send 还没入队，队列重定基够不到它；send 到达时按 new 登记的映射改投新会话，
-        # 否则 expected 仍是源会话 → 定向派发回后台原会话循环续跑。
-        rebase = getattr(self, "_handoff_session_rebase", None)
-        if expected and rebase and expected in rebase:
-            payload = dict(payload)
-            payload["expected_session_id"] = expected = rebase.pop(expected)
         if expected and str(payload.get("mode") or "").strip().lower() == "skip":
             checker = getattr(self.backend, "_internal_delivery_is_busy", None)
             if callable(checker):
@@ -24730,10 +25773,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 sender = getattr(self.backend, "send_to_session", None)
                 if callable(sender):
                     try:
+                        send_kwargs = {"_ephemeral": bool(payload.get("ephemeral", True))}
+                        hook_event = str(payload.get("hook_event") or "").strip()
+                        if hook_event:
+                            # engine.send_message 只认 _hook_event；不转换会丢标记
+                            send_kwargs["_hook_event"] = hook_event
                         sender(
                             expected,
                             str(payload.get("text") or ""),
-                            _ephemeral=bool(payload.get("ephemeral", True)),
+                            **send_kwargs,
                         )
                     except Exception:  # noqa: BLE001 - 定向派发失败不得静默转给当前会话
                         logger.exception(f"[ActionQueue] 后台会话定向发送失败 {expected[:8]}")
@@ -24745,60 +25793,423 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 preserve_input=True, ephemeral=bool(payload.get("ephemeral", True)), **kwargs,
             )
 
+    def _handle_action_handoff(self, payload: dict) -> None:
+        """交接文档、创建和首条继续指令由同一动作携带，不登记跨轮重定向。"""
+        source = payload["expected_session_id"]
+        if not source or not payload.get("content") or not self._session_in_window(source):
+            return
+        if not self._action_session_matches({"expected_session_id": source}):
+            # 后台会话触发交接：新会话留在后台继续，不把当前查看的会话切走。
+            self._handle_background_handoff(payload)
+            return
+        target = self._handle_action_new(payload)
+        if target and target != source and self.backend._ui_session_id == target:
+            self._handle_action_send({
+                "text": payload["text"], "expected_session_id": target,
+                "ephemeral": False, "hook_event": "SessionSend",
+            })
+
+    def _handoff_source_location(self, source_sid: str, source_session) -> Dict[str, str]:
+        """读取源会话的项目 / 工作目录 / 工作树，供后台交接继承。"""
+        project = ""
+        workdir = ""
+        worktree_path = ""
+        if source_session is not None:
+            project = str(getattr(source_session, "originating_project", "") or "")
+            meta = getattr(source_session, "metadata", None)
+            if isinstance(meta, dict):
+                project = project or str(meta.get("project") or "")
+                workdir = str(meta.get("workdir") or "")
+                worktree_path = str(meta.get("worktree_path") or "")
+        if (not project or not workdir or not worktree_path) and self.history_manager is not None:
+            try:
+                record = self.history_manager.get_session_by_session_id(source_sid, cache_messages=False)
+            except Exception:
+                record = None
+            if isinstance(record, dict):
+                project = project or str(record.get("project") or "")
+                worktree_path = worktree_path or str(record.get("worktree_path") or "")
+                meta = record.get("metadata")
+                if isinstance(meta, dict):
+                    project = project or str(meta.get("project") or "")
+                    workdir = workdir or str(meta.get("workdir") or "")
+                    worktree_path = worktree_path or str(meta.get("worktree_path") or "")
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            if not project:
+                try:
+                    project = str(backend.get_session_project(source_sid) or "")
+                except Exception:
+                    project = ""
+            if not workdir:
+                try:
+                    workdir = str(backend.get_session_workdir(source_sid) or "")
+                except Exception:
+                    workdir = ""
+        return {
+            "project": project or "默认项目",
+            "workdir": workdir,
+            "worktree_path": worktree_path,
+        }
+
+    def _handle_background_handoff(self, payload: dict) -> None:
+        """后台会话触发交接：新建会话在后台继续，不改变当前查看的会话。"""
+        source = str(payload.get("expected_session_id") or "")
+        content = str(payload.get("content") or "")
+        text = str(payload.get("text") or "")
+        backend = getattr(self, "backend", None)
+        if not (source and content and text and backend is not None):
+            return
+        if not self._session_in_window(source):
+            return
+        src_session = None
+        try:
+            src_session = backend._session_by_id(source)
+        except Exception:
+            src_session = None
+        team_ctx = {}
+        try:
+            team_ctx = self._handoff_team_context_for_session(source)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[ActionQueue] 后台交接团队上下文捕获失败: {exc}")
+            team_ctx = {}
+        loc = self._handoff_source_location(source, src_session)
+        creator = getattr(backend, "create_detached_session", None)
+        if not callable(creator):
+            logger.warning("[ActionQueue] 后台交接缺少 create_detached_session，无法在后台新建会话")
+            return
+        try:
+            session = creator()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接创建会话失败: {exc}")
+            return
+        if session is None:
+            return
+        target = str(getattr(session, "session_id", "") or "")
+        if not target:
+            return
+        # 继承源会话的项目 / 工作目录 / 工作树 / 模型选择。
+        try:
+            session.originating_project = loc["project"]
+            meta = session.metadata if isinstance(session.metadata, dict) else {}
+            meta["project"] = loc["project"]
+            if loc["workdir"]:
+                meta["workdir"] = loc["workdir"]
+            if loc["worktree_path"]:
+                meta["worktree_path"] = loc["worktree_path"]
+            src_meta = getattr(src_session, "metadata", None) if src_session is not None else None
+            src_model = src_meta.get("model") if isinstance(src_meta, dict) else None
+            if isinstance(src_model, dict) and src_model.get("model_name"):
+                meta["model"] = dict(src_model)
+            session.metadata = meta
+            if not (isinstance(meta.get("model"), dict) and meta["model"].get("model_name")):
+                self._store_window_model_for_session(session)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[ActionQueue] 后台交接继承源会话上下文失败: {exc}")
+        title = " ".join(str(payload.get("title") or "").split())
+        if title:
+            try:
+                session.set_topic_summary(title)
+            except Exception:
+                pass
+        team_attached = False
+        if team_ctx:
+            try:
+                team_attached = self._attach_handoff_team_identity(session, team_ctx, persist=False)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 后台交接续接团队成员身份失败: {exc}")
+                team_attached = False
+        # 先建好会话 runner：SessionStart 上下文按 session_id 解析项目/工作目录，
+        # 需要从 runner.session 读到刚继承的 metadata。
+        try:
+            backend.ensure_session_runner(target, session)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接创建会话引擎失败: {exc}")
+        try:
+            backend.trigger_session_start_hook(
+                session,
+                handoff={"source_session_id": source, "content": content},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接 SessionStart hook 失败: {exc}")
+        try:
+            if self.history_manager is not None and not getattr(session, "is_temp", False):
+                self.history_manager.save_session(
+                    list(getattr(session, "messages", None) or []),
+                    title=str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or ""),
+                    session_id=target,
+                    project=loc["project"],
+                    worktree_path=loc["worktree_path"],
+                    metadata=self._persistable_session_metadata(session),
+                    allow_empty=True,
+                    **self._team_kwargs_for_session(session),
+                )
+                self._notify_history_data_changed(broadcast=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接目标会话落库失败: {exc}")
+        try:
+            sent = backend.send_to_session(
+                target,
+                text,
+                session=session,
+                _ephemeral=False,
+                _hook_event="SessionSend",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接继续指令发送失败: {exc}")
+            sent = None
+        if not sent:
+            logger.warning(f"[ActionQueue] 后台交接继续指令未派发 target={target[:8]}")
+        if team_attached:
+            try:
+                self._sync_active_windows_to_team_manager()
+                self._rearm_team_watcher()
+                host = TabManagerWindow.get_instance()
+                if host is not None:
+                    host._sync_team_tray()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _handle_action_new(self, payload: dict):
         """动作队列的新建会话：worker 必须先真正停下
 
         没停住就切会话，旧 worker 会继续把内容写进新会话（工具卡片、流式文本
         全出在新会话里）。这里抛异常中止整条队列，宁可本轮不交接。
 
-        统一会话下源会话可能不在前台（后台会话交接）：不得按「不匹配当前会话」
-        丢弃 new——否则交接三连只剩 send，继续指令按源会话定向派发回后台原会话，
-        原会话循环续跑、新会话永不出现；也不得停当前前台会话的流。先切回源会话
-        恢复其项目/工作树/模型，再新建会话继承。
+        统一会话下源会话可能不在前台（插件定向 new / 旧式 new+send 三连）：
+        不得按「不匹配当前会话」丢弃 new——否则只剩 send，继续指令按源会话
+        定向派发回后台原会话，原会话循环续跑、新会话永不出现；也不得停当前
+        前台会话的流。先切回源会话恢复其项目/工作树/模型，再新建会话继承。
+        真正的 handoff 动作在 _handle_action_handoff 已分流，后台触发不抢视图。
         """
         expected = str((payload or {}).get("expected_session_id") or "")
         if expected and not self._action_session_matches(payload):
             if not self._session_in_window(expected):
                 return
             self._switch_to_session_by_id(expected)
+            if not self._action_session_matches(payload):
+                raise RuntimeError("交接源会话绑定失败")
+        if not expected:
+            source = self.session_manager.get_current_session() if self.session_manager else None
+            expected = str(getattr(source, "session_id", "") or self._current_session_id or "")
         if self._worker_actually_busy():
             # 收尾阶段 engine 标志可能滞后于 worker 真实退出：先同步停一次再复核。
             # 漏了这一步会误判「worker 未停止」直接中止队列 → 交接静默不换会话。
             self._stop_stream_for_actions()
         if self._worker_actually_busy():
             raise RuntimeError("worker 未停止，放弃切换会话")
+        # 交接前捕获源会话团队身份：新建会清窗口投影，团队成员交接须在
+        # 新会话上续接同一团队/角色（否则成员被弹出当前团队）
+        _handoff_team_ctx = {}
+        try:
+            _handoff_team_ctx = self._handoff_team_context_for_session(
+                expected or str(getattr(self, "_current_session_id", "") or "")
+            )
+        except Exception as exc:  # noqa: BLE001 - 捕获失败退回普通新建
+            logger.debug(f"[ActionQueue] 交接团队上下文捕获失败: {exc}")
+            _handoff_team_ctx = {}
         # 交接（handoff）：就地新建并继承当前工作树、保留待发消息队列
         # （上下文交接 = 同一任务延续，不能回主树/清用户排队消息）
         self._create_new_session(
             close_history=True,
             force_in_place=True,
             keep_worktree=True,
-            keep_pending_queue=True,
+            handoff={"source_session_id": expected, "content": payload["content"]} if payload.get("content") else None,
         )
-        # 交接三连（interrupt → new → send）：new 之后当前会话已是新会话，
-        # 队列里剩余的 send 仍带发起时的 expected_session_id（源会话）。
-        # 统一会话下源会话仍在窗口内，按原值会走「后台定向派发」把继续指令
-        # 发回源会话（后台重跑），新会话空转——把同源会话的后续动作重定基到新会话。
-        old_sid = str((payload or {}).get("expected_session_id") or "")
         new_sid = str(getattr(self, "_current_session_id", "") or "")
-        if old_sid and new_sid and old_sid != new_sid:
-            rebase_map = getattr(self, "_handoff_session_rebase", None)
-            if rebase_map is None:
-                rebase_map = self._handoff_session_rebase = {}
-            rebase_map[old_sid] = new_sid
-            try:
+        if expected and new_sid and expected != new_sid:
+            for entry in self.__dict__.get("_pending_message_queue", []):
+                if entry.get("session_id") == expected:
+                    entry["session_id"] = new_sid
+            self._refresh_queue_card()
+            if not payload.get("content"):
+                # 旧插件的 new + send 仅重定向已经入队的第一条继续指令。
                 from app.core.conversation.action_queue import get_action_queue
 
-                rebased = get_action_queue().rebase_expected_session(
-                    str(getattr(self, "_window_id", "") or ""), old_sid, new_sid
-                )
-                if rebased:
-                    logger.info(
-                        f"[ActionQueue] 新建会话后重定基 {rebased} 个后续动作: {old_sid[:8]} → {new_sid[:8]}"
-                    )
-            except Exception as exc:  # noqa: BLE001 - 重定基失败不拦交接新建
-                logger.warning(f"[ActionQueue] 新建会话后重定基后续动作失败: {exc}")
+                get_action_queue().rebase_expected_session(self._window_id, expected, new_sid)
         self._apply_new_session_title(str((payload or {}).get("title") or ""))
+        if _handoff_team_ctx and new_sid and new_sid != _handoff_team_ctx.get("source_sid", ""):
+            try:
+                self._reattach_handoff_team_member(_handoff_team_ctx)
+            except Exception as exc:  # noqa: BLE001 - 续接失败记日志，不拦交接
+                logger.warning(f"[ActionQueue] 交接续接团队成员身份失败: {exc}")
+
+        return new_sid if new_sid != expected else None
+
+    def _handoff_team_context_for_session(self, session_id: str) -> Dict[str, Any]:
+        """捕获源会话的团队身份（交接新建前调用）；非团队成员返回 {}。"""
+        sid = str(session_id or "")
+        if not sid:
+            return {}
+        run_id = team_agent = team_label = model_profile = ""
+        model_selection = None
+        try:
+            from app.core.team.team_manager import session_team_meta
+
+            session = None
+            backend = getattr(self, "backend", None)
+            if backend is not None:
+                lookup = getattr(backend, "_session_by_id", None)
+                if callable(lookup):
+                    try:
+                        session = lookup(sid)
+                    except Exception:
+                        session = None
+            if session is None and self.session_manager is not None:
+                cur = self.session_manager.get_current_session()
+                if cur is not None and str(getattr(cur, "session_id", "") or "") == sid:
+                    session = cur
+            if session is not None:
+                meta = session_team_meta(session)
+                if meta:
+                    run_id = str(meta.get("run_id") or "")
+                    team_agent = str(meta.get("agent") or "")
+                    team_label = str(meta.get("name") or "")
+                md = getattr(session, "metadata", None)
+                if isinstance(md, dict):
+                    model_profile = str(md.get("team_model_profile") or "")
+                    sel = md.get("model")
+                    if isinstance(sel, dict) and sel.get("model_name"):
+                        model_selection = dict(sel)
+        except Exception:  # noqa: BLE001 - 读取失败退回窗口投影
+            pass
+        if not (run_id and team_agent) and str(getattr(self, "_current_session_id", "") or "") == sid:
+            run_id = str(getattr(self, "_team_run_id", "") or "")
+            team_agent = str(getattr(self, "_team_agent_name", "") or "")
+            team_label = str(getattr(self, "_team_name", "") or "")
+        if not (run_id and team_agent):
+            return {}
+        was_leader = False
+        try:
+            tm = self._get_team_manager()
+            if not team_label:
+                team_label = str(tm.get_team_label_by_run(run_id) or "")
+            was_leader = bool(tm.get_leader_window_id(run_id=run_id) == sid)
+            if not model_profile:
+                for m in tm.get_members(run_id=run_id) or []:
+                    if str(m.get("window_id") or "") == sid:
+                        model_profile = str(m.get("model_profile") or "")
+                        break
+        except Exception:  # noqa: BLE001 - 成员表不可用时仍可续接基本身份
+            was_leader = False
+        return {
+            "source_sid": sid,
+            "run_id": run_id,
+            "agent_name": team_agent,
+            "team_label": team_label,
+            "model_profile": model_profile,
+            "model_selection": model_selection,
+            "was_leader": was_leader,
+        }
+
+    def _attach_handoff_team_identity(
+        self, session, ctx: Dict[str, Any], *, sid: str = "", persist: bool = True
+    ) -> bool:
+        """把交接目标会话接入源会话的团队（同 run/同角色，旧会话离队）。不触碰窗口 UI。"""
+        old_sid = str((ctx or {}).get("source_sid") or "")
+        run_id = str((ctx or {}).get("run_id") or "")
+        agent_name = str((ctx or {}).get("agent_name") or "")
+        team_label = str((ctx or {}).get("team_label") or "")
+        model_profile = str((ctx or {}).get("model_profile") or "")
+        target_sid = str(sid or getattr(session, "session_id", "") or "")
+        if not (target_sid and run_id and agent_name) or target_sid == old_sid:
+            return False
+        from app.core.team.team_manager import set_session_team_meta
+
+        if session is not None:
+            try:
+                set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
+                md = getattr(session, "metadata", None)
+                if not isinstance(md, dict):
+                    md = {}
+                    session.metadata = md
+                sel = (ctx or {}).get("model_selection")
+                if isinstance(sel, dict) and sel.get("model_name"):
+                    md["model"] = dict(sel)
+                if model_profile:
+                    md["team_model_profile"] = model_profile
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 写入新成员会话团队 metadata 失败: {exc}")
+        tm = self._get_team_manager()
+        try:
+            tm.join_team(
+                window_id=target_sid,
+                agent_name=agent_name,
+                run_id=run_id,
+                team_label=team_label,
+                model_profile=model_profile,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[TeamHandoff] 新成员会话入队失败: {exc}")
+            return False
+        try:
+            if old_sid and tm.is_team_member(old_sid):
+                # 旧会话只离队（保留 DB/历史里的 team_run_id，仍可在历史团队组回看）
+                tm.leave_team(old_sid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[TeamHandoff] 旧成员会话离队失败: {exc}")
+        if (ctx or {}).get("was_leader"):
+            try:
+                tm.set_leader_window_id(target_sid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 新成员接管 leader 失败: {exc}")
+        if persist and session is not None:
+            try:
+                self._persist_session_team_meta(
+                    session, run_id=run_id, team_name=team_label, agent_name=agent_name
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 新成员会话团队字段落库失败: {exc}")
+        return True
+
+    def _reattach_handoff_team_member(self, ctx: Dict[str, Any]) -> bool:
+        """把交接新建出的当前会话接入源会话的团队（同 run/同角色，旧会话离队）。"""
+        run_id = str((ctx or {}).get("run_id") or "")
+        agent_name = str((ctx or {}).get("agent_name") or "")
+        team_label = str((ctx or {}).get("team_label") or "")
+        sid = str(getattr(self, "_current_session_id", "") or "")
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        if not self._attach_handoff_team_identity(session, ctx, sid=sid):
+            return False
+        self._team_run_id = run_id
+        self._team_name = team_label
+        self._team_agent_name = agent_name
+        try:
+            _ctrl = self.__dict__.get("_tool_permission_controller")
+            if _ctrl is not None and _ctrl.get_active_agent_name() != agent_name:
+                self._apply_agent_command_permissions(agent_name)
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamHandoff] 应用成员工具权限失败")
+        try:
+            if self.__dict__.get("_current_agent", "") != agent_name:
+                self._on_agent_changed(agent_name, defer=False)
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamHandoff] 切换成员引擎角色失败")
+        try:
+            self._refresh_team_ui(agent_name)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            host = TabManagerWindow.get_instance()
+            if host is not None and host.get_current_window() is self:
+                host._sync_team_tray()
+                refresh = getattr(host, "refresh_capsule_for_window", None)
+                if callable(refresh):
+                    refresh(self)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._sync_active_windows_to_team_manager()
+            self._rearm_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # 新会话创建时还不是成员，团队 SessionStart 上下文未注入：补触发
+            if getattr(self, "backend", None) is not None:
+                self.backend.trigger_session_event("startup", only_matchers={"#team_member"})
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamHandoff] 补触发团队 SessionStart hook 失败")
+        return True
 
     def _apply_new_session_title(self, title: str):
         """保存 session.new 调用者传入的显式标题。"""
@@ -24835,26 +26246,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._advance_visible_batch_window()
             self._register_new_cards_into_batches()
 
-        session = self.session_manager.get_current_session()
-        if session and session.messages:
-            last_msg = session.messages[-1] if session.messages else None
-            if last_msg and last_msg.get("role") == "assistant":
-                content = last_msg.get("content", "")
-                if isinstance(content, list):
-                    from app.core import content_to_text
-
-                    content = content_to_text(content)
-                # 如果最后一条消息是hook消息，不触发通知（例如新建会话时的SessionStart）
-                if last_msg.get("_hook_event"):
-                    logger.debug("[Notify] Skip notification for hook message")
-                else:
-                    # 直接截 raw content 会把 <plan>/思考/工具块当正文（toast 里只剩
-                    # 「目标/路径/风险」），改走清洗：剥协议块 + markdown 标记后截断。
-                    from app.utils.session_preview import get_reply_preview
-
-                    preview = get_reply_preview(content) or "回复已完成"
-                    current_title = self.title_edit.text() if self.title_edit else "对话完成"
-                    self._notify_if_inactive(current_title, preview, reply_session_id=session.session_id)
+        # 仅旧版未绑定会话的引擎没有 session_run_finished 信号。
+        if not getattr(self.backend, "_ui_session_id", ""):
+            self._notify_completed_session(self.session_manager.get_current_session())
 
         # 对话完成后更新缓存统计显示
         self._refresh_cache_stats()
@@ -25010,20 +26404,37 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return {}
         return {k: v for k, v in meta.items() if isinstance(k, str) and not k.startswith("_")}
 
+    @staticmethod
+    def _merge_record_metadata_into_session(session, session_record) -> None:
+        """把历史记录里最新的 metadata 合并进会话对象（模型选择以记录为准）。
+
+        runner 运行中 ``resolve_session_for_runner`` 返回旧会话对象，其 metadata
+        可能落后于 DB（用户后来选的模型）；不合并则恢复/补 hook 落盘会用旧
+        metadata 覆盖记录，表现为团队会话恢复后各成员模型选择丢失。
+        """
+        if session is None or not isinstance(session_record, dict):
+            return
+        db_meta = session_record.get("metadata")
+        if not isinstance(db_meta, dict) or not db_meta:
+            return
+        cur = getattr(session, "metadata", None)
+        if not isinstance(cur, dict):
+            cur = {}
+            session.metadata = cur
+        for key, value in db_meta.items():
+            if key == "model" and isinstance(value, dict) and str(value.get("model_name") or ""):
+                cur["model"] = dict(value)
+            elif key not in cur:
+                cur[key] = value
+
     def _write_session_history(self, session):
         saved_messages = list(session.messages)
         written = False
+        # 标记属于草稿对象，不按当前选中行猜测。首条消息与置顶位一起入库。
+        pin_draft = getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False)
+        initial_flags = {"pinned": True} if pin_draft else {}
 
-        # 🛡️ 团队元数据：高频保存路径（每轮消息）也需携带团队字段，
-        # 否则团队窗口的会话记录缺 team_run_id/agent_name，恢复时按
-        # agent 分组会漏成员（成员 4→1 根因之一）。
-        # 与 _auto_save_current_session 语义一致：仅当本窗口处于团队模式
-        # （_team_run_id 非空）才传团队字段；非团队窗口不传（None →
-        # update 保留现值 / INSERT 落空值），避免普通编辑篡改团队元数据。
-        # 🛡️ M1-r：team_members 快照也随高频保存落库（与 _auto_save
-        # _current_session 同口径）——否则仅靠关闭窗口时的 _auto_save 落库，
-        # 没对话过的成员（无自身会话、仅靠快照找回）在历史合并条目中不显示
-        # （_merge_team_lightweight 快照成员并入依赖会话记录里的 team_members）。
+        # 团队快照包含尚未发言的成员，每次保存都按来源会话收集。
         team_kwargs = self._team_kwargs_for_session(session)
 
         system_prompt = getattr(session, "system_prompt", "") or ""
@@ -25070,6 +26481,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.history_manager.save_session(
                     saved_messages,
                     title=session_title,  # 使用已有的 topic_summary
+                    **initial_flags,
                     session_id=session.session_id if session else None,
                     compaction_state=getattr(session, "compaction_state", {}),
                     compaction_cache=getattr(session, "compaction_cache", {}),
@@ -25083,6 +26495,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._current_session_id = session.session_id if session else None
                 written = True
             else:
+                # 若标题生成等先写入了记录，补写同一个会话的置顶位。
+                if pin_draft and not self.history_manager.set_session_pinned(session.session_id, True):
+                    raise RuntimeError("新会话置顶失败")
                 written = True
         else:
             # 🛡️ 新会话首次入库：优先用 session.originating_project（用户首次发消息时锁定），
@@ -25094,6 +26509,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.history_manager.save_session(
                 saved_messages,
                 title=session_title,  # 使用已有的 topic_summary
+                **initial_flags,
                 session_id=session.session_id if session else None,
                 compaction_state=getattr(session, "compaction_state", {}),
                 compaction_cache=getattr(session, "compaction_cache", {}),
@@ -25108,6 +26524,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             written = True
 
         # 🛡️ 成功保存后清除脏标记，后续无变更的重复 save 将被跳过
+        if pin_draft:
+            session.pin_on_first_save = False
         self._session_dirty = False
         self._update_node_preview()
         # 🆕 会话数据变更统一通知：历史面板刷新（可见时）+ 欢迎卡片缓存失效 +
@@ -25379,9 +26797,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._response_start_time is not None:
             # 🛡️ 用卡片快照（本轮真实配置）而非此刻窗口状态，防流式期间切换模型导致归属错乱
             _round_model, _round_cfg = self._round_model_snapshot()
-            for msg in self._reply_messages(messages):
-                if "elapsed" not in msg:
-                    msg["elapsed"] = round(time.time() - self._response_start_time, 1)
+            # elapsed 只写本轮最新一条 assistant（展示端按 batch 最后一条带 elapsed
+            # 的消息取值；逐条回填会让整轮 assistant 每次保存都生成新 digest，写入放大）。
+            # 定位优先用 _reply_messages；它按卡片 _turn_id 找轮边界，插话后新卡没有
+            # _turn_id 时返回空，回退 _latest_reply_message 兜底，否则插话/换段整段没耗时。
+            # 总是覆盖：merge 会沿用会话侧的旧 elapsed，不能再用 "elapsed" not in msg 判断。
+            replies = self._reply_messages(messages)
+            reply_target = replies[0] if replies else self._latest_reply_message(messages)
+            if reply_target is not None:
+                reply_target["elapsed"] = round(time.time() - self._response_start_time, 1)
+                if not reply_target.get("config_id") and _round_cfg:
+                    reply_target["config_id"] = _round_cfg
+            for msg in replies:
                 if not msg.get("config_id") and _round_cfg:
                     msg["config_id"] = _round_cfg
 
@@ -25410,7 +26837,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # preserve_input=True：不碰用户输入框/附件草稿，也不污染输入历史
         self._on_send_clicked(user_text="继续当前任务", preserve_input=True)
 
+    def _studio_interruption(self, message):
+        card = getattr(self, "_current_assistant_card", None)
+        callback = getattr(card, "_studio_interrupted", None)
+        if callable(callback):
+            card._studio_interrupted = None
+            try:
+                callback(message)
+            except RuntimeError:
+                pass  # 页面可能在生成期间卸载。
+
     def _on_engine_error(self, error: str):
+        self._studio_interruption("模型请求失败，请检查对话后重试。")
         if self._current_assistant_card:
             card = self._current_assistant_card
             # 先收尾流式（finish_streaming 内部的 stop_streaming_anim 会把 error
@@ -25439,11 +26877,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if session and session.messages:
                 # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
                 _round_model, _round_cfg = self._round_model_snapshot()
-                for msg in self._reply_messages(session.messages):
+                replies = self._reply_messages(session.messages)
+                target = replies[0] if replies else self._latest_reply_message(session.messages)
+                for msg in replies:
                     if "elapsed" not in msg:
                         msg["elapsed"] = round(elapsed, 1)
                     if not msg.get("config_id") and _round_cfg:
                         msg["config_id"] = _round_cfg
+                if target is not None:
+                    # 最新一条总是覆盖为落定耗时（中间值可能早于错误时刻）
+                    target["elapsed"] = round(elapsed, 1)
+                    if not target.get("config_id") and _round_cfg:
+                        target["config_id"] = _round_cfg
             self._response_start_time = None
 
         # 🔧 异常时保存已生成的部分消息到历史记录
@@ -25453,7 +26898,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._save_current_session_to_history()
 
         current_title = self.title_edit.text() if self.title_edit else "对话"
-        self._notify_if_inactive(f"{current_title} - 错误", error[:100])
+        self._refresh_cache_stats()
+        self._update_node_preview()
 
         self._update_node_preview()
 
@@ -25479,6 +26925,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._current_assistant_card.stop_retry_anim()
         self._set_ai_state("streaming")
 
+    def _on_context_activity(self, event: dict):
+        if getattr(self, "_is_destroyed", False) or not self._is_streaming:
+            return
+        if self._current_assistant_card:
+            self._current_assistant_card.update_context_activity(event)
+
     def _on_context_updated(self, token_count: int, limit: int, from_api: bool = False):
         """实时上下文占用更新回调"""
         if self.session_manager is None or getattr(self, "_is_destroyed", False):
@@ -25489,6 +26941,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session.last_api_prompt_tokens = token_count
         session.last_api_message_count = len(session.messages)
         session.last_api_prompt_from_usage = from_api
+        # usage 已到达：同步刷新缓存命中，不等到工具结果或整轮结束
+        self._refresh_cache_stats()
         ring = getattr(self, "context_usage_ring", None)
         if not ring or limit <= 0:
             return
@@ -25638,14 +27092,132 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """提问卡翻页（每题独立计时的重置信号）"""
         self._notify_question_event("page", {"index": int(index), "total": int(total)})
 
+    def _on_question_user_focus_changed(self, active: bool):
+        """提问卡获得/失去用户焦点 → 超时策略插件据此暂停/恢复倒计时"""
+        if getattr(self, "_is_destroyed", False):
+            return
+        self._notify_question_event("focus", {"active": bool(active)})
+
     # ══════════════════ question.control 能力（插件超时策略用） ══════════════════
 
-    def _publish_request_activity(self, kind, summary="", call_id=""):
+    def _publish_request_activity(self, kind, summary="", call_id="", session=None):
         from app.core.conversation.activity_feed import publish
 
         manager = self.__dict__.get("session_manager")
-        if manager is not None:
-            publish(self._window_id, manager.get_current_session(), kind, summary, call_id)
+        if session is None:
+            if manager is None:
+                return
+            session = manager.get_current_session()
+        if session is not None:
+            publish(self._window_id, session, kind, summary, call_id)
+
+    def _question_session_id(self) -> str:
+        """窗口提问卡所属会话：优先 UI 绑定会话（_current_session_id 可能滞后）。"""
+        try:
+            sid = str(getattr(getattr(self, "backend", None), "_ui_session_id", "") or "")
+        except Exception:
+            sid = ""
+        return sid or str(getattr(self, "_current_session_id", "") or "")
+
+    def _find_session_for_activity(self, session_id: str):
+        """按 session_id 找会话对象（后台会话活动归属用）；找不到返 None。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        try:
+            getter = getattr(getattr(self, "backend", None), "_session_by_id", None)
+            if callable(getter):
+                session = getter(sid)
+                if session is not None:
+                    return session
+        except Exception:  # noqa: BLE001
+            pass
+        manager = self.__dict__.get("session_manager")
+        try:
+            if manager is not None:
+                for s in manager.get_all_sessions() or []:
+                    if str(getattr(s, "session_id", "") or "") == sid:
+                        return s
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _pending_question_since(self, session_id: str):
+        """该会话挂起提问的单调时间戳（服务侧记录，提问发生时起点）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        try:
+            backend = getattr(self, "backend", None)
+            snap = backend.session_snapshot(sid) if backend is not None else {}
+            pending = (snap or {}).get("pending") or {}
+            if str(pending.get("type") or "") == "question_requested":
+                since = pending.get("since")
+                if isinstance(since, (int, float)):
+                    return float(since)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _pending_question_snapshot(self, session_id: str) -> dict:
+        """无前台提问卡会话（后台/未弹卡）的提问快照（取自服务挂起载荷）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return {}
+        try:
+            backend = getattr(self, "backend", None)
+            snap = backend.session_snapshot(sid) if backend is not None else {}
+        except Exception:  # noqa: BLE001
+            return {}
+        pending = (snap or {}).get("pending") or {}
+        if str(pending.get("type") or "") != "question_requested":
+            return {}
+        questions = pending.get("questions") or []
+        if not isinstance(questions, list):
+            questions = []
+        return {
+            "questions": list(questions),
+            "answers": {},
+            "index": 0,
+            "total": len(questions),
+            "tool_call_id": str(pending.get("call_id") or ""),
+        }
+
+    def _on_service_question_lifecycle(self, session_id: str, payload: object) -> None:
+        """会话级提问生命周期（含后台会话）→ 转发给 question.control 订阅者。
+
+        后台会话不弹提问卡（_on_question_asked 不执行），此前只有切回前台才会
+        发出 asked 并起倒计时。这里把服务层挂起/关闭事件统一转给订阅者。
+        """
+        if getattr(self, "_is_destroyed", False):
+            return
+        if not isinstance(payload, dict):
+            return
+        try:
+            sid = str(session_id or payload.get("session_id") or "")
+            event = str(payload.get("event") or "")
+            if event == "asked":
+                questions = payload.get("questions") or []
+                self._notify_question_event(
+                    "asked",
+                    {
+                        "session_id": sid,
+                        "tool_call_id": str(payload.get("call_id") or ""),
+                        "questions": list(questions) if isinstance(questions, list) else [],
+                        "asked_at": payload.get("since"),
+                    },
+                )
+            elif event == "closed":
+                self._notify_question_event(
+                    "closed",
+                    {
+                        "session_id": sid,
+                        "tool_call_id": str(payload.get("call_id") or ""),
+                        "reason": str(payload.get("reason") or ""),
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001 - 转发失败不得影响服务事件循环
+            logger.debug(f"[Question] 会话提问生命周期转发失败: {exc}")
 
     def _notify_question_event(self, event: str, payload: dict) -> None:
         """向已订阅的插件广播提问生命周期事件（监听者异常不得影响主流程）
@@ -25653,16 +27225,44 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         ⚠️ 用 __dict__ 取监听者列表：测试桩以 __new__ 构造（不跑 Qt 基类 __init__），
         PyQt 包装对象上 hasattr/getattr 会抛 RuntimeError 而非 AttributeError。
         """
+        payload = dict(payload or {})
+        payload.setdefault("window_id", str(getattr(self, "_window_id", "") or ""))
+        sid = str(payload.get("session_id") or "")
         if event == "asked":
+            if not sid:
+                sid = self._question_session_id()
+                payload["session_id"] = sid
+            if payload.get("asked_at") is None:
+                since = self._pending_question_since(sid)
+                if since is not None:
+                    payload["asked_at"] = since
             questions = payload.get("questions") or []
             prompt = questions[0].get("question", "") if questions and isinstance(questions[0], dict) else ""
-            self._publish_request_activity("question", prompt or "等待回答", payload.get("tool_call_id", ""))
+            if not sid or sid == self._question_session_id():
+                self._publish_request_activity("question", prompt or "等待回答", payload.get("tool_call_id", ""))
+            else:
+                session = self._find_session_for_activity(sid)
+                if session is not None:
+                    self._publish_request_activity(
+                        "question", prompt or "等待回答", payload.get("tool_call_id", ""), session=session
+                    )
         elif event == "closed":
-            self._publish_request_activity("question_closed", "提问已结束", self._question_tool_call_id or "")
+            if not sid:
+                sid = self._question_session_id()
+                payload["session_id"] = sid
+            call_id = payload.get("tool_call_id", "") or self.__dict__.get("_question_tool_call_id") or ""
+            if not sid or sid == self._question_session_id():
+                self._publish_request_activity("question_closed", "提问已结束", call_id)
+            else:
+                session = self._find_session_for_activity(sid)
+                if session is not None:
+                    self._publish_request_activity("question_closed", "提问已结束", call_id, session=session)
+        elif event in ("page", "focus") and not sid:
+            payload["session_id"] = self._question_session_id()
         listeners = self.__dict__.get("_question_listeners") or []
         for callback in list(listeners):
             try:
-                callback(event, dict(payload))
+                callback(event, payload)
             except Exception as e:  # noqa: BLE001 - 插件异常不得阻断提问卡
                 logger.warning(f"[Question] 生命周期监听者异常 event={event}: {e}")
 
@@ -25683,10 +27283,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except ValueError:
             return False
 
-    def question_control_snapshot(self) -> dict:
-        """当前提问卡快照（无提问时返回空 dict）"""
+    def question_control_snapshot(self, session_id: str = "") -> dict:
+        """提问快照（无参数=当前窗口卡；session_id 指定时可读后台会话挂起提问）"""
+        sid = str(session_id or "")
+        cur = self._question_session_id()
+        if sid and sid != cur:
+            return self._pending_question_snapshot(sid)
         widget = getattr(self, "_question_floating_widget", None)
         if widget is None or not self._question_tool_call_id:
+            if sid:
+                return self._pending_question_snapshot(sid)
             return {}
         try:
             snap = widget.snapshot()
@@ -25696,12 +27302,32 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         snap["tool_call_id"] = self._question_tool_call_id
         return snap
 
-    def question_control_answer(self, text: str) -> bool:
-        """代用户提交答案（与用户点提交同一条收尾链）"""
-        if not self._question_tool_call_id:
+    def question_control_answer(self, text: str, session_id: str = "") -> bool:
+        """代用户提交答案（与用户点提交同一条收尾链；可按会话定向提交后台提问）"""
+        sid = str(session_id or "")
+        cur = self._question_session_id()
+        if not sid or (sid == cur and self._question_tool_call_id):
+            if not self._question_tool_call_id:
+                return False
+            self._on_question_answered(str(text or ""))
+            return True
+        # 后台会话（或当前会话但卡未就绪）：直接提交给该会话引擎
+        try:
+            backend = getattr(self, "backend", None)
+            snap = backend.session_snapshot(sid) if backend is not None else {}
+            pending = (snap or {}).get("pending") or {}
+        except Exception:  # noqa: BLE001
+            pending = {}
+        if str(pending.get("type") or "") != "question_requested":
             return False
-        self._on_question_answered(str(text or ""))
-        return True
+        try:
+            ok = self.backend.provide_question_answer(str(text or ""), session_id=sid)
+        except TypeError:
+            ok = self.backend.provide_question_answer(str(text or ""))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Question] 后台会话答案提交失败 session={sid[:8]}: {e}")
+            return False
+        return ok is not False
 
     def question_control_countdown(self, seconds: int) -> bool:
         """启动提问卡倒计时徽标（seconds <= 0 = 不显示）"""
@@ -25969,17 +27595,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if getattr(self, "_is_destroyed", False):
             return
         changed = False
-        question_closed = False
         if getattr(self, "_question_floating_widget", None) is not None and (
             self._question_floating_widget.isVisible() or self._question_tool_call_id
         ):
             self._question_floating_widget.clear()
             self._question_tool_call_id = None
             changed = True
-            question_closed = True
-        if question_closed:
-            # 通知 question.control 订阅者：提问被清理（流结束/取消/错误路径）
-            self._notify_question_event("closed", {"reason": "dismissed"})
+            # 不在此发 question closed：切会话只收起卡片，会话级提问仍挂起，
+            # 生命周期由统一服务（回答/停止/结束/遗忘）驱动。
         if getattr(self, "_pending_permission_id", None) or (
             getattr(self, "_permission_floating_widget", None) is not None
             and self._permission_floating_widget.isVisible()
@@ -26484,6 +28107,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _get_current_worktree_path(self) -> str:
         """门面：当前 worktree 路径（空串=不在；实现在 WorktreeService）"""
+        # 临时对话页无工作树关联：不短路会按 _current_workdir[project] 探测到
+        # 项目的 worktree，写进会话 metadata 后后台会话 workdir 串回项目工作树
+        if self.__dict__.get("_is_temp_scope", False):
+            return ""
         svc = self._worktree_service()
         result = svc.get_current_worktree_path(self) if svc is not None else ""
         # [PERF-close] 回写窗口级已知值，供关窗保存免探测复用
@@ -26537,11 +28164,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         tm = TabManagerWindow.get_instance()
         svc = self._history_service()
-        page = svc.page if svc is not None else None
-        if page is None or not page.isVisible():
-            # 卡片未创建 / 已关闭 → 走浮动卡显示通道（不 toggle，避免二次点击关闭）
-            if tm is not None:
-                tm.open_workbench_history()
+        # 历史页可能同时存在两份（侧栏嵌入页 + 左侧浮动卡页），svc.page 只是
+        # 首个存活页（可能恰是隐藏的嵌入页）。判断是否已显示要按「任一可见页」，
+        # 否则会对已显示的浮动卡再走 open_workbench_history（toggle 语义）把它关掉。
+        visible = None
+        if svc is not None:
+            if hasattr(svc, "visible_page"):
+                visible = svc.visible_page()
+            else:
+                page = getattr(svc, "page", None)
+                visible = page if page is not None and page.isVisible() else None
+        if visible is None and tm is not None:
+            # 没有可见的历史列表 → 走浮动卡显示通道打开（仅此刻才该调）
+            tm.open_workbench_history()
             svc = self._history_service()
         if svc is not None and hasattr(svc, "open_project_selector"):
             svc.open_project_selector()
@@ -26589,7 +28224,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _build_project_root_dir_map(self, projects: List[str]) -> Dict[str, str]:
         """构建项目根目录映射 {项目名: 根目录路径}（未设置的项目不会出现）
 
-        根目录来源于 project_workdir 表记录的项目工作目录（每个项目最多 1 个）。
+        根目录取 project_workdir 表记录的主工作区。
         若 DB 中无根目录但实例缓存有临时工作目录，也一并返回。
         """
         root_dir_map: Dict[str, str] = {}
@@ -26784,6 +28419,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _on_project_selected(self, project: str):
         """切换到选中的项目"""
+        # 切项目 = 普通项目会话：先退出临时态（对齐 _select_welcome_project），
+        # 否则新建会话继承临时态，项目抽屉仍显示「临时会话」。
+        if getattr(self, "_is_temp_scope", False):
+            self.set_temp_scope(False)
         # 🆕 流式保护：当前标签页流式输出时，选择其他项目改开新标签页
         # （新项目·新会话），不污染当前流式对话的项目归属、不强行停流。
         if self._is_streaming:
@@ -26803,10 +28442,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._update_branch()
         # 保存上次状态（默认项目存 app_state.json，不入系统配置）
         _state_set("current_project", project)
-        # 🛡️ 失效欢迎卡片缓存：recent_sessions/top_by_count 按 _current_project 过滤，
-        # 项目切换后必须重建。虽然下方 _create_new_session 内部也会失效一次，
-        # 这里提前失效可在 _create_new_session 早期失败/跳过时仍有兜底。
-        self._invalidate_welcome_card()
+        # 工作目录变更会通知插件，先摘除仍持有旧项目内容的页面。
+        if not self._can_keep_project_home():
+            self._invalidate_welcome_card()
         # 更新 tool_executor 的当前项目
         if self.backend and self.backend.tool_executor:
             self.backend.tool_executor.set_current_project(project)
@@ -26815,10 +28453,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_history_project = project
         if self._history_popup_card is not None:
             self._history_popup_card.set_current_project(project)
-        self._notify_history_data_changed()
-        # 自动触发新建会话，避免原会话与切换后的项目不匹配
-        # （close_history=True：切项目 + 新建会话 = 真切换，历史页签让位）
-        self._create_new_session(close_history=True)
+        # 新会话绑定后统一通知历史和欢迎页，避免用新项目、旧会话预渲染一次插件。
+        self._create_new_session(close_history=True, project_switch=True)
         # 收起插件内的项目选择面板
         self._collapse_project_selector_panel()
 
@@ -26872,6 +28508,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                       （~/.drifox/workspaces/<project>/），AGENTS.md 等文件
                       写入指定路径而非默认路径。
         """
+        # 新建项目 = 普通项目会话：先退出临时态（对齐 _on_project_selected）
+        if getattr(self, "_is_temp_scope", False):
+            self.set_temp_scope(False)
         # 🆕 流式保护：当前标签页流式输出时，新建项目改开新标签页
         # （新项目·新会话），不污染当前流式对话的项目归属、不强行停流。
         # 项目上下文（_current_project / backend / tool_executor / 工作目录）
@@ -26926,9 +28565,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 刷新历史面板（history 服务未就绪时为 None，守卫后继续后续流程）
         if self._history_popup_card is not None:
             self._history_popup_card.refreshRequested.emit()
-        # 自动触发新建会话
-        # （close_history=True：新建项目 + 新建会话 = 真切换，历史页签让位）
-        self._create_new_session(close_history=True)
+        # 创建项目后也会切入新项目，沿用相同的首页和历史刷新时序。
+        self._create_new_session(close_history=True, project_switch=True)
         # 收起插件内的项目选择面板
         self._collapse_project_selector_panel()
         # 历史页项目过滤器跟随新项目（否则仍过滤旧项目，列表停留在旧项目会话）
@@ -26951,35 +28589,36 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 pass
 
-    def _on_project_renamed(self, old_name: str, new_name: str):
+    def _on_project_renamed(self, old_name: str, new_name: str, root: str = ""):
         """同步活跃窗口中的项目上下文，避免后续保存沿用旧项目名。"""
         from app.core.infra import window_registry
 
+        if old_name != new_name and _state_get("current_project", "") == old_name:
+            _state_set("current_project", new_name)
         for win in window_registry.alive_window_instances():
             if getattr(win, "_is_destroyed", False):
                 continue
             workdirs = getattr(win, "_current_workdir", None)
-            if isinstance(workdirs, dict) and old_name in workdirs:
-                workdirs[new_name] = workdirs.pop(old_name)
+            if isinstance(workdirs, dict):
+                previous = workdirs.pop(old_name, "")
+                if root or previous:
+                    workdirs[new_name] = root or previous
 
-            session = None
             backend = getattr(win, "backend", None)
-            manager = getattr(backend, "session_manager", None) if backend else None
+            manager = getattr(backend, "session_manager", None)
             if manager is not None:
-                getter = getattr(manager, "get_current_session", None)
-                if callable(getter):
-                    try:
-                        session = getter()
-                    except Exception:
-                        session = None
-            if session is not None and getattr(session, "originating_project", "") == old_name:
-                session.originating_project = new_name
+                # 后台会话也可能再次保存，避免它们把旧项目名写回数据库。
+                for session in manager.get_all_sessions():
+                    if (session.originating_project or session.metadata.get("project")) != old_name:
+                        continue
+                    session.originating_project = new_name
+                    session.metadata["project"] = new_name
+                    if root and not session.is_temp and not session.metadata.get("worktree_path"):
+                        session.metadata["workdir"] = root
 
             if getattr(win, "_current_project", None) != old_name:
                 continue
             win._current_project = new_name
-            if _state_get("current_project", "") == old_name:
-                _state_set("current_project", new_name)
             if backend:
                 backend._current_project = new_name
                 if backend.tool_executor:
@@ -27000,6 +28639,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
                     team = TeamManager.get_instance()
                     team.set_project_for_run_id(new_name, run_id, team_name=win._team_name or team.DEFAULT_TEAM)
+                    if root:
+                        team.set_team_workdir(root, run_id=run_id)
                 except Exception as e:
                     logger.warning(f"[ProjectRename] 团队项目同步失败: {e}")
 
@@ -27025,6 +28666,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if project_name in archiving:
             return
         archiving.add(project_name)
+        project_ids = {s["session_id"] for s in self.history_manager.get_history_list(project_name) if s.get("session_id")}
 
         # 强制清理该项目在 SQLite 各表中的所有数据（绕过 repo 层，直接 SQL 删除）
         # 避免 project_workdir / project_notes 残留数据导致 UNION 查询让项目"复活"
@@ -27040,6 +28682,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if getattr(self, "_is_destroyed", False):
                 return
             count = len(archived_ids)
+            self._drop_session_workspace_states(archived_ids)
+            self._forget_archived_team_members(archived_ids)
+            if project_ids.difference(archived_ids):
+                if self._current_session_id in archived_ids:
+                    self._reset_after_chat_removal()
+                self._notify_history_data_changed()
+                InfoBar.warning("项目归档未完成", "部分会话未归档，请稍后重试。", parent=self.window())
+                return
 
             # 如果归档的是当前项目，切换到默认项目
             if project_name == self._current_project:
@@ -27055,7 +28705,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self.backend.tool_executor.set_current_project(default_project)
                 # 归档后项目卡片保持展开（用户常在卡片内连续归档/切换）：只切
                 # 项目+新建会话，不再隐藏历史卡（真切换让位仅限用户显式动作）。
-                self._create_new_session(close_history=False)
+                if self._current_session_id in project_ids:
+                    self._reset_after_chat_removal()
+                else:
+                    self._create_new_session(close_history=False)
                 # 团队模式：归档当前项目切回默认项目，同样触发团队级同步
                 # P2-B：prev_project = project_name（归档前项目），此时
                 # _current_project 已切到默认项目，不能靠函数内兜底取值。
@@ -27116,7 +28769,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 刷新历史插件内的项目选择面板（已归档项目应从列表消失）
             self._refresh_project_selector()
 
-        self.history_manager.archive_project_async(project_name, on_done=_finish, cleanup_project=cleanup_project)
+        accepted = self.history_manager.archive_project_async(project_name, on_done=_finish, cleanup_project=cleanup_project)
+        if not accepted and project_ids:
+            archiving.discard(project_name)
+            InfoBar.warning("暂时无法归档", "请等待项目中的会话运行和保存结束。", parent=self.window())
 
 
     def _on_delete_project(self, project_name: str) -> bool:
@@ -27132,6 +28788,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         deleting.add(project_name)
         try:
+            project_ids = {s["session_id"] for s in self.history_manager.get_history_list(project_name) if s.get("session_id")}
             cleanup_project = None
             if self.backend and self.backend.session_store:
                 cleanup_project = self.backend.session_store.force_cleanup_project
@@ -27145,6 +28802,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if getattr(self, "_is_destroyed", False):
             return True
 
+        self._drop_session_workspace_states(project_ids)
+        self._forget_archived_team_members(project_ids)
         # 清掉缓存的该项目工作目录，避免同名新项目沿用旧路径
         workdirs = getattr(self, "_current_workdir", None)
         if isinstance(workdirs, dict):
@@ -27170,7 +28829,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _state_set("current_project", default_project)
             if self.backend and self.backend.tool_executor:
                 self.backend.tool_executor.set_current_project(default_project)
-            self._create_new_session(close_history=False)
+            if self._current_session_id in project_ids:
+                self._reset_after_chat_removal()
+            else:
+                self._create_new_session(close_history=False)
             self._broadcast_team_project(default_project, project_name)
             if self.cfg.enable_tab_manager.value:
                 try:
@@ -27585,134 +29247,121 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
     def _on_project_folder_dropped(self, folder_path: str):
-        """拖拽文件夹到项目选择卡片时的处理
+        """拖入文件夹时也可继续添加其他工作区。"""
+        self._on_project_open_folder_btn(folder_path)
 
-        1. 弹出对话框让用户确认/修改项目名（默认使用文件夹名）
-        2. 创建项目并绑定该目录（复用 _create_project_with_folder）
-
-        弹窗入口（项目浮层「新建项目」/ 工作区树「+」）走
-        ``_on_project_open_folder_btn``，不经过这里。
-        """
-        from app.widgets.common_dialogs import SingleInputDialog
-
-        # ── 提取文件夹名作为默认项目名 ──
-        folder_name = os.path.basename(folder_path.rstrip("/\\"))
-
-        # ── 弹出输入对话框（统一样式） ──
-        _project_name: list[str] = [""]
-
-        def _on_project_created(name: str):
-            _project_name[0] = name
-
-        _dialog = SingleInputDialog(
-            title="📁 新建项目",
-            hint="将自动绑定此文件夹为项目根目录",
-            placeholder="项目名称",
-            default_text=folder_name,
-            confirm_text="创建",
-            cancel_text="取消",
-            # parent 取顶层主窗口（Tab 模式下为 TabManagerWindow），而非 self 这个
-            # 嵌入 QStackedWidget 的子 widget——MaskDialogBase 用 parent 尺寸铺遮罩，
-            # 传子 widget 会导致遮罩只覆盖聊天区、弹窗层级/定位异常。
-            parent=self.window(),
-        )
-        _dialog.confirmed.connect(_on_project_created)
-        _dialog.exec_()
-        project_name = _project_name[0]
-
-        if not project_name:
-            return
-        self._create_project_with_folder(project_name, folder_path)
-
-    def _create_project_with_folder(self, project_name: str, folder_path: str):
-        """创建项目并把 folder_path 绑定为根目录。
-
-        拖拽文件夹与新建项目弹窗（选定源文件夹）共用此流程。
-        """
-        # ── 检查项目名是否已存在 ──
-        projects = self.history_manager.get_projects() if self.history_manager else ["默认项目"]
-        if project_name in projects:
-            InfoBar.warning(
-                title="项目已存在",
-                content=f"项目「{project_name}」已存在，请使用其他名称",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-            return
-
-        # ── 创建项目 ──
-        # 传入 root_dir=folder_path：直接绑定指定文件夹为工作目录，
-        # 不再创建默认项目文件夹（~/.drifox/workspaces/<project>/），
-        # AGENTS.md 等文件写入指定路径而非默认路径。
-        self._on_new_project_created(project_name, root_dir=folder_path)
-
-        # ── 将文件夹设为工作目录（根目录） ──
-        try:
-            if self.backend and self.backend.memory_manager:
-                self.backend.memory_manager.set_working_directory(project_name, folder_path)
-                logger.info(f"[MainWidget] 已绑定项目「{project_name}」根目录: {folder_path}")
-
-            # 同步实例缓存（与手动设置工作目录路径保持一致）
-            # 修复 bug：_on_new_project_created 内部调用的 _sync_working_directory 在
-            # 写库之前执行，导致 _instance_workdir 被错误缓存为空字符串，
-            # 后续 _get_effective_workdir 返回 None，has_active_wd=False，
-            # 工作树页永远不显示。
-            self._current_workdir[project_name] = folder_path
-            # 同步到 tool_executor
-            if self.backend and self.backend.tool_executor:
-                self.backend.tool_executor.set_workdir(folder_path)
-            # 刷新顶部项目 icon 右侧的分支标签
-            # 修复：_on_new_project_created 中的 _update_branch 在写库之前调用，
-            # 此时 DB 没有 workdir，分支标签停留在旧状态（隐藏或显示旧分支）。
-            self._update_branch()
-
-            # ── 刷新插件内的项目选择面板 ──
-            self._refresh_project_selector()
-
-            InfoBar.success(
-                title="项目已创建",
-                content=f"已创建项目「{project_name}」并绑定根目录",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-        except Exception as e:
-            logger.error(f"[MainWidget] 绑定项目根目录失败: {e}")
-            InfoBar.error(
-                title="绑定失败",
-                content=f"项目「{project_name}」创建成功，但绑定根目录时出错: {e}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                duration=5000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-
-    def _on_project_open_folder_btn(self):
-        """新建项目入口：弹出新建项目卡片（项目名称 + 源文件夹）。
-
-        弹窗内「添加」才打开文件夹选择器；名称与目录填妥后由
-        ``_on_project_created_from_dialog`` 落库。
-        """
+    def _on_project_open_folder_btn(self, folder_path: str = ""):
+        """新建项目入口，遮罩覆盖顶层窗口。"""
         from app.widgets.new_project_dialog import NewProjectDialog
 
         dialog = NewProjectDialog(
-            # parent 取顶层主窗口（Tab 模式下为 TabManagerWindow），而非 self 这个
-            # 嵌入 QStackedWidget 的子 widget——MaskDialogBase 用 parent 尺寸铺遮罩。
             parent=self.window(),
             existing_projects=self.history_manager.get_projects() if self.history_manager else [],
         )
+        if folder_path:
+            dialog.add_workspaces([folder_path])
         dialog.created.connect(self._on_project_created_from_dialog)
         dialog.exec_()
+        dialog.deleteLater()
 
-    def _on_project_created_from_dialog(self, project_name: str, source_dir: str):
-        """新建项目卡片确认：有源文件夹则绑定该目录，未选则用默认项目目录。"""
-        if source_dir:
-            self._create_project_with_folder(project_name, source_dir)
-        else:
+    def _on_project_created_from_dialog(self, project_name: str, workspaces: list[str]):
+        """先保存完整绑定，再切换项目。流式期间由新标签页接管工作目录。"""
+        if not workspaces:
             self._on_new_project_created(project_name)
+            return
+        memory = self.backend.memory_manager
+        if not memory or not memory.set_project_workspaces(project_name, workspaces):
+            InfoBar.error(title="创建失败", content="无法保存项目工作区", parent=self.window())
+            return
+        self._on_new_project_created(project_name, root_dir=workspaces[0])
+        self._refresh_project_selector()
+        InfoBar.success(
+            title="项目已创建",
+            content=f"项目「{project_name}」已绑定 {len(workspaces)} 个工作区",
+            parent=self.window(),
+        )
+
+    def _on_edit_project(self, project: str) -> str | None:
+        """返回保存后的名称，取消返回原名，失败返回 None。"""
+        from app.widgets.new_project_dialog import NewProjectDialog
+
+        memory = self.backend.memory_manager
+        try:
+            original = memory.get_project_workspaces(project)
+            dialog = NewProjectDialog(
+                parent=self.window(),
+                existing_projects=self.history_manager.get_projects(),
+                project_name=project,
+                workspaces=original,
+            )
+            accepted = dialog.exec_()
+            name, paths = dialog.project_name, dialog.workspaces
+            dialog.deleteLater()
+            if not accepted or (name == project and paths == original):
+                return project
+
+            changed = paths != original
+            if changed and not paths:
+                base = self._default_workspaces_dir()
+                default = base / name
+                if default.parent != base or name in {".", ".."}:
+                    raise ValueError("请使用有效的目录名，或选择工作区")
+                default.mkdir(parents=True, exist_ok=True)
+                paths = [str(default)]
+            if name == project:
+                saved = memory.set_project_workspaces(project, paths)
+            else:
+                saved = self.history_manager.rename_project(project, name, workspaces=paths if changed else None)
+            if not saved:
+                raise RuntimeError("项目名称已被占用或无法写入项目设置")
+        except Exception as e:
+            logger.warning(f"[MainWidget] 编辑项目失败: {e}")
+            InfoBar.error(title="编辑项目失败", content=str(e), parent=self.window())
+            return None
+
+        # 仅改变附加目录时无需重置各窗口的独立工作树。
+        root = paths[0] if paths[:1] != original[:1] else ""
+        if name != project or root:
+            self._on_project_renamed(project, name, root)
+        elif changed:
+            self._notify_project_workspaces_changed(project)
+        self._refresh_project_selector()
+        self._notify_history_data_changed()
+        return name
+
+    def _notify_project_workspaces_changed(self, project: str) -> None:
+        """仅附加绑定变化时刷新视图，不重置窗口或独立会话的工作目录。"""
+        from app.core.infra import window_registry
+
+        for win in window_registry.alive_window_instances():
+            if getattr(win, "_is_destroyed", False) or getattr(win, "_current_project", None) != project:
+                continue
+            win._last_project_ctx = None
+            win._publish_project_changed(project, win._resolve_project_workdir() or "")
+            win._update_branch()
+
+    def _replace_additional_workspace(self, project: str, source: str, target: str) -> bool:
+        """按原路径更新一项。异步建树期间绑定可能被删除或排序，不按旧索引写回。"""
+        from app.utils.app_paths import normalize_workspace_paths
+
+        try:
+            memory = self.backend.memory_manager
+            roots = memory.get_project_workspaces(project)
+            key = os.path.normcase(os.path.normpath(source))
+            index = next((i for i, p in enumerate(roots) if os.path.normcase(os.path.normpath(p)) == key), None)
+            if not index or not os.path.isdir(target):
+                raise ValueError("原工作区已变更或目标目录不存在")
+            roots[index] = target
+            if len(normalize_workspace_paths(roots)) != len(roots):
+                raise ValueError("目标目录已绑定到其他工作区")
+            if not memory.set_project_workspaces(project, roots):
+                raise RuntimeError("无法保存工作区")
+        except Exception as e:
+            logger.warning(f"[MainWidget] 更换附加工作区失败: {e}")
+            InfoBar.error(title="更换附加工作区失败", content=str(e), parent=self.window())
+            return False
+        self._notify_project_workspaces_changed(project)
+        return True
 
     def _on_working_dir_changed(self, file_path: str):
         """工作目录变更 → 更新实例缓存 + 同步到工具执行器 + 刷新分支标签
@@ -27739,55 +29388,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 团队模式：一人改工作目录全员同步（统一工作树）
         if resolved_path:
             self._broadcast_team_workdir(resolved_path)
-
-    # ── 卡片内嵌任务看板 ──
-
-    def _sync_todo_panel(self, todos: Optional[list] = None) -> None:
-        """把任务列表挂到「最新 assistant 卡片」的内嵌看板（旧卡卸载）
-
-        每个工具轮次都会新建 assistant 卡片，看板跟着最新那张走：旧卡
-        ``clear_todo_list()`` 摘除面板，新卡 ``update_todo_list()`` 接管。
-        迁移幂等——同卡重复推送由面板的内容签名比对挡掉，不重建控件。
-
-        Args:
-            todos: None 表示使用 ``_latest_todos`` 缓存（会话恢复 / 重建补推路径）
-        """
-        if getattr(self, "_is_destroyed", False):
-            return
-        if todos is None:
-            todos = getattr(self, "_latest_todos", None)
-        if not todos:
-            prev = getattr(self, "_todo_panel_card", None)
-            if todos == [] and prev is not None:
-                self._todo_panel_card = None
-                if self._is_widget_alive(prev):
-                    prev.clear_todo_list()
-            return
-        card = self._current_assistant_card or self._find_latest_assistant_card()
-        if card is None or not self._is_widget_alive(card):
-            return
-        # 旧卡卸载：遍历已挂过看板的卡片，只保留最新那张
-        try:
-            prev = getattr(self, "_todo_panel_card", None)
-            if prev is not None and prev is not card:
-                if self._is_widget_alive(prev):
-                    prev.clear_todo_list()
-            self._todo_panel_card = card
-        except RuntimeError:
-            self._todo_panel_card = card
-        try:
-            card.update_todo_list(todos)
-        except RuntimeError:
-            pass
+        self._publish_project_changed(self._current_project, resolved_path or "")
 
     def _sync_artifact_panel(self, artifacts) -> None:
         """把成果条目挂到 assistant 卡片的成果栏
 
-        ★ 与 ``_sync_todo_panel`` 的关键语义差异——**不迁卡**：任务列表是
-        "当前状态"，每轮工具都迁到最新卡（旧卡 ``clear_todo_list()``）；成果属于
-        产生它的那一轮，之后的新卡不继承旧卡的成果。所以这里**不卸载旧卡**，
-        只把条目追加到目标卡（面板内同路径去重）。后续维护者不要照抄 todos 的
-        迁移语义——那会让旧图串到新对话轮次里。
+        ★ **不迁卡**：成果属于产生它的那一轮，之后的新卡不继承旧卡的成果。所以这里
+        **不卸载旧卡**，只把条目追加到目标卡（面板内同路径去重）。
+        （任务列表是「当前状态」型，由 system-core 插件的会话投影桥做迁卡；
+        后续维护者不要照抄那套迁移语义——那会让旧图串到新对话轮次里。）
 
         目标卡优先 ``call_id`` 定位（异步任务晚于轮次结束回填原卡），否则最新卡。
         面板实现由 artifacts-manager 插件提供（``panel_id="artifacts"``）；
@@ -28068,9 +29677,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         - 每次同步刷新归属文件（pid + 进程启动时间），供跨进程清扫判活
         """
         try:
-            temp_dir = str(get_app_data_dir() / "tmp-sessions" / str(self._window_id))
+            window_id = str(self._window_id)
+            # mkdir 前先登记：后台启动清扫并发枚举时不得清掉本进程刚建的目录
+            _live_temp_window_ids.add(window_id)
+            # 绝对路径：开发环境 get_app_data_dir() 返回相对 .drifox，workdir 会
+            # 直接作为工具/子进程 cwd，相对路径依赖进程 cwd，换启动目录即失效
+            temp_dir = os.path.abspath(str(get_app_data_dir() / "tmp-sessions" / window_id))
             os.makedirs(temp_dir, exist_ok=True)
-            self._write_temp_owner(str(self._window_id))
+            self._write_temp_owner(window_id)
             if self.backend and self.backend.tool_executor:
                 self.backend.tool_executor.set_workdir(temp_dir)
             return temp_dir
@@ -28090,23 +29704,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         单实例开关默认关闭，多开/调试时另一进程的首窗清扫会遍历
         tmp-sessions —— 没有归属信息就只能盲删，正在用的临时页目录
         会被清空。psutil 不可用时 create_time 记 0（仅按 pid 判活）。
+
+        UI 线程只先落 pid（psutil 首次调用阻塞 55~156ms）；create_time 未就绪时
+        由后台线程算好后回填（见 _fill_temp_owner_create_time）。
         """
         try:
             import json
             import time
 
             pid = os.getpid()
-            create_time = 0.0
-            try:
-                import psutil
-
-                create_time = float(psutil.Process(pid).create_time())
-            except Exception:
-                create_time = 0.0
             owner_dir = cls._temp_owner_dir()
             owner_dir.mkdir(parents=True, exist_ok=True)
-            payload = {"pid": pid, "create_time": create_time, "ts": time.time()}
-            (owner_dir / f"{window_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+            with _temp_owner_write_lock:
+                create_time = _prepare_temp_owner_create_time(window_id)
+                payload = {
+                    "pid": pid,
+                    "create_time": float(create_time or 0.0),
+                    "ts": time.time(),
+                }
+                _atomic_write_text(owner_dir / f"{window_id}.json", json.dumps(payload))
         except Exception as e:
             logger.warning(f"[MainWidget] 写临时页归属文件失败: {e}")
 
@@ -28190,14 +29806,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
 
     @staticmethod
-    def _cleanup_orphan_temp_pages():
+    def _cleanup_orphan_temp_pages(skip_ids: set[str] | None = None):
         """启动清扫：删除归属进程已死的临时页残留目录
 
         临时页目录本应随窗口关闭删除；崩溃/强杀会残留。归属文件
         （.owners/<window_id>.json）记录的进程仍存活时跳过：单实例默认
         关闭，另一个实例启动时不得清空本实例正在用的临时工作目录。
+        skip_ids: 调用方进程自己的窗口 id（后台清扫与本进程新建临时页并发时保护）；
+        本进程已登记的临时页窗口（_live_temp_window_ids）自动并入跳过集合。
         """
         try:
+            skip = set(skip_ids or ())
+            skip.update(_live_temp_window_ids)
             base = get_app_data_dir() / "tmp-sessions"
             if not base.is_dir():
                 return
@@ -28207,7 +29827,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             for child in list(base.iterdir()):
                 if not child.is_dir() or child.name == ".owners":
                     continue
-                if OpenAIChatToolWindow._temp_owner_alive(child.name):
+                if child.name in skip or OpenAIChatToolWindow._temp_owner_alive(child.name):
                     kept += 1
                     continue
                 if OpenAIChatToolWindow._rmtree_force(child):
@@ -28286,6 +29906,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 停止全局子智能体日志清理定时器，避免退出后悬空回调（修 #3 timer：含 deleteLater 兜底）
         cls.stop_subagent_log_cleanup()
+        # 停止自动归档定时器
+        cls.stop_auto_archive_timer()
         for win in window_registry.alive_window_instances():
             if getattr(win, "_is_destroyed", False):
                 continue
@@ -28333,34 +29955,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return ""
 
     def _team_kwargs_for_session(self, session) -> Dict:
-        """会话保存时要带的团队元数据：优先会话自身 metadata.team，回退窗口投影标记。"""
-        try:
-            from app.core.team.team_manager import session_team_meta
+        """窗口标记仅供显示，保存只认会话自身的团队身份。"""
+        from app.core.team.team_manager import session_team_meta
 
-            meta = session_team_meta(session)
-        except Exception:
-            meta = {}
-        run_id = str(meta.get("run_id") or "")
-        if run_id:
-            return {
-                "team_run_id": run_id,
-                "team_name": meta.get("name") or "",
-                "agent_name": meta.get("agent") or "",
-                "team_members": self._get_team_members_snapshot_json(run_id),
-            }
-        # 兼容旧窗口投影路径（当前会话场景）
-        try:
-            cur = self.session_manager.get_current_session() if self.session_manager else None
-            if session is not None and cur is session and getattr(self, "_team_run_id", ""):
-                return {
-                    "team_run_id": self._team_run_id,
-                    "team_name": getattr(self, "_team_name", "") or "",
-                    "agent_name": getattr(self, "_team_agent_name", "") or "",
-                    "team_members": self._get_team_members_snapshot_json(),
-                }
-        except Exception:  # noqa: BLE001
-            pass
-        return {}
+        meta = session_team_meta(session)
+        if not meta:
+            return {}
+        return {
+            "team_run_id": meta["run_id"],
+            "team_name": meta["name"],
+            "agent_name": meta["agent"],
+            "team_members": self._get_team_members_snapshot_json(meta["run_id"]),
+        }
 
     def _auto_save_current_session(self, flush_mode: str = "sync") -> Optional[str]:
         """自动保存当前会话。
@@ -28441,13 +30047,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             self._current_session_id = _sid
 
+        team_kwargs = self._team_kwargs_for_session(session)
         if self._current_session_id is not None:
-            # 🛡️ 更新已有会话时不传 project，保留该会话原有的项目归属
-            # 避免项目切换后 _current_project 已改变，导致旧会话被错误地划归新项目
-            # 团队元数据：update_session 语义为 None 保留现值，故仅当本窗口
-            # 处于团队模式（_team_run_id 非空）才显式传参覆盖；非团队窗口
-            # 不传（None）→ 保留历史值，避免普通编辑把团队会话元数据清空。
-            team_kwargs = self._team_kwargs_for_session(session)
+            # 更新已有会话时保留其原有项目。
             updated = self.history_manager.update_session_by_id(
                 self._current_session_id,
                 session.messages,
@@ -28465,19 +30067,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 resolved_project = self._resolve_session_project_fallback(
                     self._current_session_id, self._current_project, session=session
                 )
-                # 团队元数据：与 update 分支语义一致——仅当本窗口处于团队模式
-                # （_team_run_id 非空）才传团队字段；非团队窗口传默认空串会经
-                # INSERT OR REPLACE 清空该团队会话的元数据（截断出内存的
-                # 老会话无法走 update 保留现值路径），故此处也需守卫。
-                team_save_kwargs = {}
-                if self._team_run_id:
-                    team_save_kwargs = {
-                        "team_run_id": self._team_run_id,
-                        "team_name": self._team_name or "",
-                        "agent_name": self._team_agent_name or "",
-                        # 🛡️ F3：团队成员快照随会话落库（见上方 update 分支注释）
-                        "team_members": self._get_team_members_snapshot_json(),
-                    }
                 self.history_manager.save_session(
                     session.messages,
                     session_id=session.session_id,
@@ -28486,7 +30075,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     system_prompt=system_prompt,
                     project=resolved_project,
                     **self._api_usage_kwargs(session),
-                    **team_save_kwargs,
+                    **team_kwargs,
                     **worktree_kwargs,
                     **metadata_kwargs,
                 )
@@ -28503,11 +30092,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 compaction_cache=getattr(session, "compaction_cache", {}),
                 system_prompt=system_prompt,
                 project=resolved_project,
-                team_run_id=self._team_run_id,
-                team_name=self._team_name or "",
-                agent_name=self._team_agent_name or "",
-                # 🛡️ F3：团队成员快照随会话落库（见上方 update 分支注释）
-                team_members=self._get_team_members_snapshot_json(),
+                **team_kwargs,
                 **self._api_usage_kwargs(session),
                 **worktree_kwargs,
                 **metadata_kwargs,
@@ -28616,14 +30201,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 标记窗口正在关闭，防止所有异步回调访问已销毁的 UI
         self._is_destroyed = True
-
-        # 关闭锁屏远程：恢复系统正常休眠策略，避免电脑一直无法休眠
-        try:
-            from app.core.system.lock_screen_remote import get_lock_screen_remote_manager
-
-            get_lock_screen_remote_manager().disable()
-        except Exception:
-            pass
 
         # 显式停止所有窗口级 timer，避免在 closeEvent 之后还触发回调
         # 访问已删除的 widget（_is_destroyed 守卫是第二道防线）
@@ -28926,11 +30503,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if not (self._is_streaming or self._worker_actually_busy() or self._deferred_send_pending):
             return
+        self._studio_interruption("已停止，草稿已保留。")
         self._reply_token = object()
 
         # 🛡️ 记录手动停止时刻（F1 P1-3）：停止后 1s 冷却期内不自动拉起 pending 邮件
-        self._last_stop_time = time.monotonic()
-        self._suppress_queue_continue_for(str(getattr(self, "_current_session_id", "") or ""))
+        self.__dict__.setdefault("_team_stop_times", {})[_mw_team_member_id(self)] = time.monotonic()
 
         # 🛡️ 停止即放弃本轮后续动作：插件登记的队列（停流/新建/发消息）若留着，
         # 下次 drain 会让「已停止」的会话又自己跑起来，与用户意图相反。
@@ -28982,7 +30559,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._current_assistant_card.set_meta_info(elapsed=self._stop_elapsed)
             else:
                 self._stop_elapsed = None
-            self._current_assistant_card.stop_streaming_anim()
+            # 停止后的排版会跨过一屏边界。预备好高度提交器，最终测高时再按当时的阅读位置提交。
+            self._ensure_height_batch()
+            # finish_streaming 同时负责停动画，避免提前切换两次页脚状态。
             # 🐛 打断路径必须强制归位：worker 已取消，活跃工具结果永不到达，
             # keep_dock 的兑底归位永不触发 → 工具区永久停在流式限高态。
             self._current_assistant_card.finish_streaming(force_dock_off=True)
@@ -28997,10 +30576,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             duration=2000,
             parent=TabManagerWindow.get_instance() or self.window(),
         )
-        self._focus_input_if_active()
-
         # ⚠️ 立即更新时间线节点（即使后台 finalize 还未完成）
         self._update_node_preview()
+        self._refresh_cache_stats()
 
         # 🆕 手动停止时同步团队邮件状态
         self._sync_team_mail_on_stop()
@@ -29078,11 +30656,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
         _round_model, _round_cfg = self._round_model_snapshot()
-        for msg in self._reply_messages(session.messages):
+        replies = self._reply_messages(session.messages)
+        target = replies[0] if replies else self._latest_reply_message(session.messages)
+        for msg in replies:
             if "elapsed" not in msg:
                 msg["elapsed"] = round(self._stop_elapsed, 1)
             if not msg.get("config_id") and _round_cfg:
                 msg["config_id"] = _round_cfg
+        if target is not None:
+            # 最新一条总是覆盖为停止时刻的最终耗时（中间值可能早于停止时刻）
+            target["elapsed"] = round(self._stop_elapsed, 1)
+            if not target.get("config_id") and _round_cfg:
+                target["config_id"] = _round_cfg
 
     def _apply_interrupted_messages_to_session(self, interrupted_messages: List[Dict[str, Any]]) -> bool:
         """将 worker 中断时的快照应用到当前 session（同步）。
@@ -29226,10 +30811,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._stop_elapsed = None
 
         self._update_node_preview()
+        self._refresh_cache_stats()
 
-        # 繁忙时插话：停止时未消费的插话消息回填输入框，不丢失
+        self._restore_recovered_interjects()
+
+    def _restore_recovered_interjects(self) -> None:
+        """停止完成或切回时，仅把当前会话未消费的插话和附件交还输入框。"""
         try:
-            recovered = self.backend.take_recovered_interjects() if self.backend else []
+            recovered = self.backend.take_recovered_interjects(self._current_session_id) if self.backend else []
         except Exception:
             recovered = []
         # 🛡️ 过滤用户已手动撤回的插话（撤回兜底已回填过，防迟到 stash 二次回填）
@@ -29304,7 +30893,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """主题快照（theme.read 能力的实现，与 _build_ui_context 共用）。"""
         from app.utils.design_tokens import _get_global_font, get_ui_font_size, scale_font_size
         from app.utils.theme_manager import theme_manager
-        from qfluentwidgets import isDarkTheme
+        from app.ui import isDarkTheme
 
         theme_data = theme_manager.get_current_theme()
         return {
@@ -29352,8 +30941,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.chat_scroll_area.setVisible(False)
         # 隐藏输入容器 + 工具栏
         self._set_bottom_input_visible(False)
-        # 禁用新建按钮
-        self.new_session_btn.setDisabled(True)
         # 窗口自适应缩小（聊天区和输入框隐藏后只保留运行卡片）
         self.adjustSize()
         logger.info(f"[ExclusiveUI] locked by {source_id}")
@@ -29369,8 +30956,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.chat_scroll_area.setVisible(True)
         # 恢复输入容器 + 工具栏
         self._set_bottom_input_visible(True)
-        # 启用新建按钮
-        self.new_session_btn.setDisabled(False)
         # 重新聚焦输入框（仅当此窗口为活动 Tab 时）
         self._focus_input_if_active()
         logger.info("[ExclusiveUI] unlocked")

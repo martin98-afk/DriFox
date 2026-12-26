@@ -4,7 +4,7 @@
 运行：
     .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py
     .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --scenes switch,scroll --rounds 1
-    .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --offscreen
+    .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --live --scenes first_paint,scroll,layout
 
 口径
 ----
@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import inspect
 import json
 import os
@@ -62,6 +63,8 @@ class JankMonitor:
         self._beat = time.perf_counter()
         self._main_ident = threading.main_thread().ident
         self._gaps: list[float] = []
+        self._gc_start = 0.0
+        self._full_gc_ms: list[float] = []
         self._blocks: dict[str, dict] = {}  # 指纹 -> {count, max_ms, stack}
         self._reported = False
         self._stop = False
@@ -78,19 +81,32 @@ class JankMonitor:
     def start(self) -> None:
         self._timer.start()
         self._thread.start()
+        gc.callbacks.append(self._record_gc)
 
     def stop(self) -> None:
         self._stop = True
         self._timer.stop()
+        gc.callbacks.remove(self._record_gc)
 
     def mark(self, scene: str) -> None:
         """切换场景：清空本场采样。"""
         self._pending_scene = scene
         self._gaps.clear()
+        self._full_gc_ms.clear()
         self._blocks.clear()
         self._reported = False
 
     # ── 采样 ──
+    def _record_gc(self, phase: str, info: dict) -> None:
+        # 全代回收也可能从后台线程发起，此时只有主线程栈无法判断停顿来源。
+        if info["generation"] != 2:
+            return
+        if phase == "start":
+            self._gc_start = time.perf_counter()
+        elif self._gc_start:
+            self._full_gc_ms.append(round((time.perf_counter() - self._gc_start) * 1000, 1))
+            self._gc_start = 0.0
+
     def _tick(self) -> None:
         now = time.perf_counter()
         gap_ms = (now - self._beat) * 1000.0
@@ -133,6 +149,7 @@ class JankMonitor:
         samples = gaps[1:] if len(gaps) > 2 else gaps
         out = {
             "samples": len(samples),
+            "full_gc_ms": self._full_gc_ms.copy(),
             "frame_p50_ms": _pct(samples, 0.50),
             "frame_p95_ms": _pct(samples, 0.95),
             "frame_max_ms": round(max(samples), 1) if samples else 0.0,
@@ -667,6 +684,41 @@ def scene_layout(ctx: dict) -> dict:
     viewer = getattr(card, "viewer", None)
     if viewer is None:
         return {"error": "no viewer"}
+    if not hasattr(viewer, "set_markdown"):
+        # Servo 正文由独立进程排版。分别记录整窗改宽的同步派发时间和恢复原宽后的稳定等待。
+        card.append_text(_long_md(ctx["stream_chars"]))
+        card.finish_streaming()
+        _pump(mw, 500)
+        window = mw.window()
+        size = window.size()
+        initial_width = viewer.width()
+        widths = {initial_width}
+        dispatch = []
+        try:
+            for i in range(max(3, ctx["layout_iters"])):
+                start = time.perf_counter()
+                window.resize(size.width() + 8 + (i % 2) * 24, size.height())
+                dispatch.append((time.perf_counter() - start) * 1000)
+                _pump(mw, 16)
+                widths.add(viewer.width())
+            # 拖动预览期间正文允许冻结，松开后应跟上最终宽度。
+            _pump(mw, 450)
+            widths.add(viewer.width())
+        finally:
+            window.resize(size)
+        _pump(mw, 300)
+        widths.add(viewer.width())
+        if len(widths) < 2:
+            raise RuntimeError(f"正文宽度未发生变化，初始宽度 {initial_width}")
+        timeout_ms = 8000
+        wait_ms = _wait_landed(card, timeout_ms=timeout_ms)
+        return {
+            "viewer": type(viewer).__name__,
+            "widths": sorted(widths),
+            "resize_dispatch_p95_ms": _pct(dispatch, 0.95),
+            "settle_ms": wait_ms,
+            "settled": 0 <= wait_ms < timeout_ms,
+        }
     _reset_block_probes()
     t_first = time.perf_counter()
     viewer.set_markdown(_long_md(ctx["stream_chars"]))
@@ -884,14 +936,38 @@ def scene_layout(ctx: dict) -> dict:
         "full_rows": full_rows,
     }
 
+def _wait_history_landed(mw, session_id: str) -> float:
+    """冷切换异步建立卡片。等待当前会话的正文，不能对旧卡或空骨架立即结束计时。"""
+    start = time.perf_counter()
+    while time.perf_counter() - start < 10:
+        _pump(mw, 16)
+        if mw._current_session_id != session_id or mw._loading_session or mw._history_first_paint_gate().is_waiting:
+            continue
+        card = next(
+            (c for batch in reversed(mw._batch_cards) for c in reversed(batch or []) if c.role == "assistant"),
+            None,
+        )
+        viewer = getattr(card, "viewer", None)
+        if viewer is None:
+            continue
+        if hasattr(viewer, "_is_js_ready") and (
+            not viewer._is_js_ready
+            or viewer.__dict__.get("_history_text_job")
+            or viewer.__dict__.get("_document_height", 0) <= 0
+        ):
+            continue
+        if _wait_landed(card) < 0:
+            return -1.0
+        return (time.perf_counter() - start) * 1000
+    return -1.0
+
+
 def scene_history(ctx: dict) -> dict:
     """历史会话加载：在短会话与「巨型单卡」会话间切换，测到内容落定。
 
     这条路径与流式不同：整段内容一次性 set_content → 全量 reconcile + 建块，
     是「打开含超长单卡的旧会话」的真实成本（vs 流式逐批增量）。
     """
-    from app.widgets.message_card import MessageCard
-
     mw = ctx["mw"]
     heavy = ctx.get("heavy_session_id")
     if not heavy:
@@ -906,21 +982,62 @@ def scene_history(ctx: dict) -> dict:
         t0 = time.perf_counter()
         mw._switch_to_session_by_id(heavy)
         switch_ms.append(round((time.perf_counter() - t0) * 1000, 1))
-        cards = [
-            c for c in mw.chat_container.findChildren(MessageCard) if getattr(c, "role", "") == "assistant"
-        ]
-        land = _wait_landed(cards[-1]) if cards else -1.0
+        land = _wait_history_landed(mw, heavy)
         lands.append(round(land, 1))
         per.append(round((time.perf_counter() - t0) * 1000, 1))
     return {
         "action_ms": round(statistics.median(per), 1),
         "action_max_ms": max(per),
         "switch_median_ms": round(statistics.median(switch_ms), 1),
-        "land_median_ms": round(statistics.median(lands), 1),
+        "land_median_ms": round(statistics.median(lands), 1) if min(lands) >= 0 else -1.0,
+        "unmeasured_rounds": sum(t < 0 for t in lands),
         "rounds": len(per),
     }
 
+
+def scene_startup_input(ctx: dict) -> dict:
+    """离屏输入覆盖启动后第八秒，分别记录键入间隔和一次性回收的成本。须独立进程运行。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QApplication
+
+    from app.core.infra.memory_governor import freeze_startup_objects
+    from app.core.infra.startup_idle import StartupFreezeTimer
+
+    if QApplication.platformName() != "offscreen":
+        raise RuntimeError("启动输入探针仅在离屏平台运行")
+    mw = ctx["mw"]
+    _ensure_visible(mw, ctx["tm"])
+    editor = mw.input_area
+    editor.setFocus()
+    marks = []
+    results = {}
+    start = time.perf_counter()
+
+    def collect():
+        t0 = time.perf_counter()
+        results["freeze_at_ms"] = round((t0 - start) * 1000, 1)
+        results["objects"] = freeze_startup_objects()
+        results["freeze_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+    StartupFreezeTimer(ctx["tm"], collect)
+    _pump(mw, 7150)
+    for _ in range(65):
+        marks.append(time.perf_counter())
+        QTest.keyClick(editor, Qt.Key_A)
+        _pump(mw, 32)
+    assert editor.toPlainText().endswith("a" * 65)
+    results["typing_end_ms"] = round((time.perf_counter() - start) * 1000, 1)
+    results["max_key_gap_ms"] = round(max(b - a for a, b in zip(marks, marks[1:])) * 1000, 1)
+    while "freeze_ms" not in results and time.perf_counter() - start < 13:
+        _pump(mw, 100)
+    assert "freeze_ms" in results and results["freeze_at_ms"] >= results["typing_end_ms"], results
+    print("[startup_input]", results, flush=True)
+    return results
+
+
 SCENES = {
+    "startup_input": scene_startup_input,
     "first_paint": scene_first_paint,
     "switch": scene_switch,
     "scroll": scene_scroll,
@@ -948,6 +1065,7 @@ def main() -> int:
     ap.add_argument("--layout-iters", type=int, default=30, help="layout 场景采样拍数")
     ap.add_argument("--no-paged-render", action="store_true", help="实验：关掉首帧分片渲染（同步一次性建块）")
     ap.add_argument("--warmup", action="store_true", help="实验：预建代码块/正文标签，把冷启动从首帧挪到启动期")
+    ap.add_argument("--startup-idle", action="store_true", help="和桌面入口一样在建窗后调度启动空闲回收")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -975,13 +1093,11 @@ def main() -> int:
     app = QApplication.instance() or QApplication(["scene-probe"])
     platform_name = QApplication.platformName()
     print(f"[platform] platformName={platform_name}", flush=True)
-    if args.live and platform_name != "windows":
-        # 硬断言：--live 必须拿到真实 Windows 平台，否则数据仍是离屏假数据
-        raise RuntimeError(
-            f"--live 需要真实 Windows 平台，当前 platformName={platform_name!r}"
-        )
+    native_platform = "cocoa" if sys.platform == "darwin" else "windows"
+    if args.live and platform_name != native_platform:
+        raise RuntimeError(f"--live 需要 {native_platform}，当前 platformName={platform_name!r}")
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
     from app.utils.config import Settings
     from app.widgets.tab_manager_window import TabManagerWindow
     from app.main_widget import OpenAIChatToolWindow
@@ -1045,6 +1161,16 @@ def main() -> int:
     tm.add_window(win)
     _mark("add_window")
 
+    # startup_input 场景自己记录回收时刻，避免重复安装。
+    if args.startup_idle and "startup_input" not in {s.strip() for s in args.scenes.split(",")}:
+        from app.core.infra.memory_governor import freeze_startup_objects
+        from app.core.infra.startup_idle import StartupFreezeTimer
+
+        def collect_startup() -> None:
+            freeze_startup_objects()
+
+        StartupFreezeTimer(tm, collect_startup)
+
     monitor = JankMonitor()
     monitor.start()
     layout_stats = _install_layout_probes(args.stack_for) if args.instrument_layout else {}
@@ -1098,6 +1224,7 @@ def main() -> int:
             "live": args.live,
             "chunk_interval_ms": args.chunk_interval_ms,
             "session_rounds": args.session_rounds,
+            "startup_idle": args.startup_idle,
         },
         "scenes": {},
         "env": {"python": sys.version.split()[0], "platform": sys.platform},
@@ -1132,6 +1259,8 @@ def main() -> int:
                     f"blocked={res['blocked_total_ms']}ms mem={res['mem_private_mb'][0]}MB {err}",
                     flush=True,
                 )
+                if res["full_gc_ms"]:
+                    print(f"    全代回收耗时 ms {res['full_gc_ms']}", flush=True)
                 for src in res["block_sources"]:
                     print(f"    [{src['max_ms']}ms x{src['count']}] {src['stack'][:220]}", flush=True)
     finally:

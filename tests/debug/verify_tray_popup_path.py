@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import QApplication
 app = QApplication(["probe", "-platform", "offscreen"])
 
 import app.utils.design_tokens as design_tokens
-from qfluentwidgets import Action, FluentIcon
+from app.ui import Action, AppIcon
 
 from app.widgets.modules.tray_menu import TrayContextMenu
 
@@ -28,8 +28,8 @@ def set_font(family, delta=0):
 
 set_font("微软雅黑")
 menu = TrayContextMenu()
-menu.add_hint_action(FluentIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
-menu.addAction(Action(FluentIcon.HOME, "打开主界面", menu))
+menu.add_hint_action(AppIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
+menu.addAction(Action(AppIcon.HOME, "打开主界面", menu))
 
 # 初始弹出
 menu.popup(QPoint(100, 100))

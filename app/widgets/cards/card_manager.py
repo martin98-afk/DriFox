@@ -19,6 +19,7 @@
 
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
+from weakref import WeakMethod
 
 from loguru import logger
 
@@ -202,6 +203,7 @@ class CardManager:
                 #   完整可见集写这里，避免"同层非栈顶卡无法被 is_card_visible 识别"。
                 "multi_visible": {},
                 # Phase G：dock（LEFT/RIGHT）多卡堆叠数据模型
+                "dock_listeners": {},  # 每侧一个弱引用，不持有已关窗口
                 "dock_visible_cards": {ct: [] for ct in DOCK_CONTAINER_TYPES},  # list[card_id]
                 "dock_active_cards": {ct: None for ct in DOCK_CONTAINER_TYPES},  # 栈顶 card_id
             }
@@ -273,6 +275,7 @@ class CardManager:
         stackable: bool = False,
         visible_when: Callable[[], bool] = None,
         order_hint: int = 100,
+        preserve_state: bool = False,
     ):
         """注册卡片到管理器
 
@@ -292,6 +295,7 @@ class CardManager:
             visible_when: 状态谓词，返回该卡是否"应该可见"。为 None 表示
                 仅由显式 show_card/hide_card 驱动，不参与谓词重算。
             order_hint: 层内排序权重，小值靠前
+            preserve_state: 已从其他宿主接管的页面只变更 Qt 显隐，禁止重跑插件初始化或清空草稿。
         """
         self._ensure_window_initialized(window_id)
 
@@ -309,6 +313,7 @@ class CardManager:
             "stackable": bool(stackable),
             "visible_when": visible_when,
             "order_hint": order_hint,
+            "preserve_state": preserve_state,
         }
         if system_card:
             win_data["system_cards"].add(card_id)
@@ -337,17 +342,10 @@ class CardManager:
         win_data["shown_callbacks"].pop(card_id, None)
         win_data["hidden_callbacks"].pop(card_id, None)
         win_data["card_meta"].pop(card_id, None)
-        # dock 容器多卡列表清理：原由 hide_card 负责，但插件卸载路径下
-        # unregister_card 早于 hide_card 执行（_remove_widget_from_container
-        # 已 pop containers[card_id]，晚一步调 unregister_card 会因取不到
-        # container_type 而跳过 visible_cards 复位），故此处必须自清 dock 列表
-        # （#19 问题 3：否则 dock_visible_cards / dock_active_cards 残留）。
-        for _ct in list(win_data.get("dock_visible_cards", {})):
-            dock_list = win_data["dock_visible_cards"].get(_ct, [])
-            if card_id in dock_list:
-                dock_list.remove(card_id)
-            if win_data.get("dock_active_cards", {}).get(_ct) == card_id:
-                win_data["dock_active_cards"][_ct] = dock_list[-1] if dock_list else None
+        # 热重载会直接注销，可能已经摘掉了 containers 里的映射。
+        for side, opened in win_data["dock_visible_cards"].items():
+            if side == container_type or card_id in opened:
+                self._remove_from_dock(win_data, side, card_id, unregister=True)
         for _ct, _mv in win_data.get("multi_visible", {}).items():
             if card_id in _mv:
                 _mv.remove(card_id)
@@ -361,8 +359,8 @@ class CardManager:
                 still_suppressed |= ids
             win_data["suppressed_by_others"] &= still_suppressed
 
-    def show_card(self, card_id: str, window_id: str):
-        """显示指定窗口的指定卡片"""
+    def show_card(self, card_id: str, window_id: str, *, resume: bool = False):
+        """显示卡片。切回草稿或迁移已打开的插件时只恢复可见性，跳过业务初始化。"""
         if window_id not in self._window_data:
             return
 
@@ -380,6 +378,8 @@ class CardManager:
         if self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget):
             return
 
+        resume = resume or win_data["card_meta"].get(card_id, {}).get("preserve_state", False)
+
         # ★ L2 状态层：可堆叠卡片走"层可见集重算"路径
         # 不与同层其他卡互斥（子智能体运行中打 / 不再吞掉状态卡），
         # 且必须在"已可见"早退之前判定 —— 否则栈顶卡可见时会跳过整层重算。
@@ -396,26 +396,27 @@ class CardManager:
         # 与覆盖层（TOP）无互斥关系，四向区域可同时存在
         coexist_cts = self._coexist_containers.get(window_id, frozenset())
         if container_type in DOCK_CONTAINER_TYPES or container_type in coexist_cts:
-            # Phase G：dock 容器多卡堆叠——可堆叠卡片追加到 dock_visible_cards 列表；
-            # 非堆叠卡片走原互斥路径（清空列表 + visible_cards 单值）。
-            stackable = self.is_card_stackable(card_id, window_id) if container_type in DOCK_CONTAINER_TYPES else False
-            if container_type in DOCK_CONTAINER_TYPES and stackable:
-                # 堆叠模式：追加到可见列表，active 指向本卡；不隐藏同容器其他卡
-                dock_list = win_data["dock_visible_cards"].setdefault(container_type, [])
-                if card_id not in dock_list:
-                    dock_list.append(card_id)
-                win_data["dock_active_cards"][container_type] = card_id
-                # visible_cards 单值保留为 active（兼容 is_card_visible 旧调用）
-                win_data["visible_cards"][container_type] = card_id
+            if container_type in DOCK_CONTAINER_TYPES:
+                opened = win_data["dock_visible_cards"][container_type]
+                active = win_data["dock_active_cards"][container_type]
+                # 单页与多页互斥。先关后台页，最后关当前页，避免逐页唤醒。
+                if active and not (
+                    self.is_card_stackable(card_id, window_id) and self.is_card_stackable(active, window_id)
+                ):
+                    for other in list(opened):
+                        if other != active:
+                            self.hide_card(other, window_id)
+                    self.hide_card(active, window_id)
+                if card_id not in opened:
+                    opened.append(card_id)
+                self.set_active_card(card_id, window_id)
             else:
-                # 非堆叠：原互斥路径（清空 dock 列表 + 单值）
                 self._hide_same_container_cards(window_id, container_type, exclude_card_id=card_id)
-                if container_type in DOCK_CONTAINER_TYPES:
-                    win_data["dock_visible_cards"][container_type] = [card_id]
-                    win_data["dock_active_cards"][container_type] = card_id
                 win_data["visible_cards"][container_type] = card_id
             try:
-                if hasattr(card_widget, "show_card"):
+                if resume:
+                    card_widget.setVisible(True)
+                elif hasattr(card_widget, "show_card"):
                     card_widget.show_card()
                     # ★ 契约兜底：容器 add_card 统一 setVisible(False) 藏卡，
                     # 实现 show_card() 的卡由卡片自管可见性——沿用旧弹窗语义
@@ -493,7 +494,9 @@ class CardManager:
         # 显示卡片
         try:
             # 调用卡片的 show_card 方法（由卡片自己管理计时器）
-            if hasattr(card_widget, "show_card"):
+            if resume:
+                card_widget.setVisible(True)
+            elif hasattr(card_widget, "show_card"):
                 card_widget.show_card()
                 # ★ 契约兜底：容器 add_card 统一 setVisible(False) 藏卡，实现
                 # show_card() 的卡由卡片自管可见性——沿用旧弹窗语义只做业务
@@ -505,7 +508,9 @@ class CardManager:
                 card_widget.setVisible(True)
             # [A2] 弹出过渡：仅覆盖层/补全弹出路径（本分支），dock 停靠分支
             # （上方早退）是侧栏嵌入形态、不做弹出动画。已可见卡早退不重放。
-            _animate_card_popup(card_widget)
+            # 整窗设置由宿主裁剪。叠加透明度特效会把裁剪区平移到左上角并逐帧合成整页。
+            if not resume and not getattr(card_widget, "manages_popup_transition", False):
+                _animate_card_popup(card_widget)
         except RuntimeError:
             # 竞态条件：检测后 widget 被删除了
             self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget)
@@ -531,8 +536,8 @@ class CardManager:
         except Exception:
             pass
 
-    def hide_card(self, card_id: str, window_id: str):
-        """隐藏指定窗口的指定卡片"""
+    def hide_card(self, card_id: str, window_id: str, *, from_widget: bool = False):
+        """隐藏指定卡片。响应控件自己的 closed 信号时不再回调其 hide_card。"""
         if window_id not in self._window_data:
             return
 
@@ -566,8 +571,12 @@ class CardManager:
         # 因为 L2 状态层刷新把栈顶单值抢走，此后每次 hide_card 都早退，
         # 表现为「点提交/忽略均无反应」，而答案其实已送达、正文照常输出）。
         # 记账只在确实属于本卡时交接出去，不动别的卡的占位。
+        if container_type == ContainerType.COMPLETION:
+            # 插件的 hide_card 可能同步发出 closed。先清可见记录，避免重入触发两次隐藏通知。
+            self._hand_over_stack_top(win_data, container_type, card_id, [])
         try:
-            if hasattr(card_widget, "hide_card"):
+            preserve = win_data["card_meta"].get(card_id, {}).get("preserve_state", False)
+            if not from_widget and not preserve and hasattr(card_widget, "hide_card"):
                 card_widget.hide_card()
             else:
                 card_widget.setVisible(False)
@@ -575,37 +584,10 @@ class CardManager:
             self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget)
             return
 
-        self._hand_over_stack_top(win_data, container_type, card_id, [])
-        # Phase G：dock 容器多卡——从可见列表移除；active 若指向本卡则指向列表尾
         if container_type in DOCK_CONTAINER_TYPES:
-            dock_list = win_data.get("dock_visible_cards", {}).get(container_type, [])
-            if card_id in dock_list:
-                dock_list.remove(card_id)
-            if win_data.get("dock_active_cards", {}).get(container_type) == card_id:
-                win_data["dock_active_cards"][container_type] = dock_list[-1] if dock_list else None
-
-        # hide_card 的语义是「让这张卡消失」，不能按栈顶记账是否匹配来决定要不要隐藏：
-        # 记账会被同容器其他层的重算改写（历史 bug：提问卡提交后永久关不掉，
-        # 因为 L2 状态层刷新把栈顶单值抢走，此后每次 hide_card 都早退，
-        # 表现为「点提交/忽略均无反应」，而答案其实已送达、正文照常输出）。
-        # 记账只在确实属于本卡时交接出去，不动别的卡的占位。
-        try:
-            if hasattr(card_widget, "hide_card"):
-                card_widget.hide_card()
-            else:
-                card_widget.setVisible(False)
-        except RuntimeError:
-            self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget)
-            return
-
-        self._hand_over_stack_top(win_data, container_type, card_id, [])
-        # Phase G：dock 容器多卡——从可见列表移除；active 若指向本卡则指向列表尾
-        if container_type in DOCK_CONTAINER_TYPES:
-            dock_list = win_data.get("dock_visible_cards", {}).get(container_type, [])
-            if card_id in dock_list:
-                dock_list.remove(card_id)
-            if win_data.get("dock_active_cards", {}).get(container_type) == card_id:
-                win_data["dock_active_cards"][container_type] = dock_list[-1] if dock_list else None
+            self._remove_from_dock(win_data, container_type, card_id)
+        elif container_type != ContainerType.COMPLETION:
+            self._hand_over_stack_top(win_data, container_type, card_id, [])
 
         # 如果隐藏的是系统卡片，检查是否还有系统卡片可见，没有则解除压制
         if card_id in win_data["system_cards"]:
@@ -675,11 +657,8 @@ class CardManager:
         except RuntimeError:
             logger.warning(f"[CardManager] 窗口 {window_id} 的卡片 {card_id} 已被删除，从管理器移除")
             win_data = self._window_data.get(window_id)
-            if win_data:
-                if container_type in win_data["cards"] and card_id in win_data["cards"][container_type]:
-                    del win_data["cards"][container_type][card_id]
-                if win_data["visible_cards"].get(container_type) == card_id:
-                    win_data["visible_cards"][container_type] = None
+            if win_data and win_data["cards"].get(container_type, {}).get(card_id) is card_widget:
+                self.unregister_card(card_id, window_id)
             return True
 
     def _hide_system_cards(
@@ -761,12 +740,16 @@ class CardManager:
             if exempt_stackable and self._is_declared_stackable(card_id, window_id):
                 continue
             if win_data["visible_cards"].get(container_type) == card_id:
+                if container_type == ContainerType.COMPLETION:
+                    self.hide_card(card_id, window_id)
+                    continue
                 card_widget = win_data["cards"][container_type][card_id]
                 # 检查 widget 是否已被删除
                 if self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget):
                     continue
                 try:
-                    if hasattr(card_widget, "hide_card"):
+                    preserve = win_data["card_meta"].get(card_id, {}).get("preserve_state", False)
+                    if not preserve and hasattr(card_widget, "hide_card"):
                         card_widget.hide_card()
                     else:
                         card_widget.setVisible(False)
@@ -997,6 +980,28 @@ class CardManager:
 
     # ── Phase G：dock 多卡堆叠 API ──
 
+    def bind_dock_view(self, window_id: str, side: ContainerType, callback: Callable) -> None:
+        """每个窗口的每一侧只同步自己的停靠容器。"""
+        self._ensure_window_initialized(window_id)
+        self._window_data[window_id]["dock_listeners"][side] = WeakMethod(callback)
+
+    @staticmethod
+    def _sync_dock(win_data, side, removed=None):
+        listener = win_data["dock_listeners"].get(side)
+        callback = listener() if listener else None
+        if callback is not None:
+            callback(removed)
+
+    def _remove_from_dock(self, win_data, side, card_id, *, unregister=False):
+        opened = win_data["dock_visible_cards"][side]
+        if card_id in opened:
+            opened.remove(card_id)
+        if win_data["dock_active_cards"][side] == card_id:
+            active = opened[-1] if opened else None
+            win_data["dock_active_cards"][side] = active
+            win_data["visible_cards"][side] = active
+        self._sync_dock(win_data, side, card_id if unregister else None)
+
     def is_card_stackable(self, card_id: str, window_id: str) -> bool:
         """卡片是否声明停靠区堆叠（widget 属性 stackInDock 优先）"""
         win_data = self._window_data.get(window_id)
@@ -1024,8 +1029,11 @@ class CardManager:
             return []
         return list(win_data.get("dock_visible_cards", {}).get(container_type, []))
 
+    def active_dock_card(self, window_id: str, side: ContainerType) -> Optional[str]:
+        return self._window_data.get(window_id, {}).get("dock_active_cards", {}).get(side)
+
     def set_active_card(self, card_id: str, window_id: str) -> None:
-        """切换栈顶卡（仅状态标记，不触发 show/hide 回调）"""
+        """切换栈顶并同步页面，不重复调用业务 show/hide。"""
         win_data = self._window_data.get(window_id)
         if not win_data:
             return
@@ -1033,10 +1041,11 @@ class CardManager:
         if ct is None or ct not in DOCK_CONTAINER_TYPES:
             return
         dock_list = win_data.get("dock_visible_cards", {}).get(ct, [])
-        if card_id not in dock_list:
+        if card_id not in dock_list or win_data["dock_active_cards"][ct] == card_id:
             return
         win_data["dock_active_cards"][ct] = card_id
         win_data["visible_cards"][ct] = card_id
+        self._sync_dock(win_data, ct)
 
     def get_all_windows(self) -> List[str]:
         """获取所有已注册的窗口ID（插件跨仓调用，勿删：480b039d 曾误删）"""

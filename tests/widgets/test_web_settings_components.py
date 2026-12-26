@@ -70,6 +70,89 @@ class TestThemeSwitchSync:
         assert loaded
 
 
+class TestThemeSwatchImages:
+    """主题预览图异步加载：切页只查缓存，未命中分帧解码后推给页面。"""
+
+    def _png(self, tmp_path, name):
+        from PyQt5.QtGui import QColor, QImage
+
+        path = tmp_path / name
+        image = QImage(8, 8, QImage.Format_RGB32)
+        image.fill(QColor("#336699"))
+        assert image.save(str(path), "PNG")
+        return str(path)
+
+    def test_swatch_options_only_read_cache_and_load_async(self, tmp_path, monkeypatch, qtbot, qapp):
+        entries = [
+            {"id": "t1", "name": "T1", "image": self._png(tmp_path, "t1.png"), "accent": "#112233"},
+            {"id": "t2", "name": "T2", "image": self._png(tmp_path, "t2.png"), "accent": "#445566"},
+        ]
+        monkeypatch.setattr(
+            "app.widgets.cards.settings.theme_style_card.collect_theme_entries",
+            lambda _is_light: list(entries),
+        )
+        monkeypatch.setattr(
+            "app.widgets.cards.settings.theme_style_card._resolve_theme_image_source",
+            lambda entry: entry.get("image"),
+        )
+        mod._THEME_PREVIEW_CACHE.clear()
+        ticks = []
+        monkeypatch.setattr(mod.QTimer, "singleShot", lambda _ms, fn: ticks.append(fn))
+
+        pushed = []
+
+        class _FakePage:
+            def set_swatch_image(self, key, value, image):
+                pushed.append((key, value, bool(image)))
+
+        card = LLMSettingsCard.__new__(LLMSettingsCard)
+        cfg = MagicMock()
+        cfg.ui_light_mode.value = False
+        card.cfg = cfg
+        card.__dict__["appearanceWebSection"] = _FakePage()
+
+        options = card._theme_swatch_options()
+        assert [o["value"] for o in options] == ["t1", "t2"]
+        assert all(o["image"] == "" for o in options)  # 首屏不现解码
+        assert ticks  # 未命中缓存 → 入队调度分帧
+
+        while ticks:
+            ticks.pop(0)()
+        assert [v for _k, v, _ok in pushed] == ["t1", "t2"]
+        assert all(key == "theme_style" and ok for key, _v, ok in pushed)
+        assert len(mod._THEME_PREVIEW_CACHE) == 2
+
+        # 二次构建直接命中缓存，不再入队
+        again = card._theme_swatch_options()
+        assert all(o["image"].startswith("data:image/") for o in again)
+        assert not ticks
+
+    def test_set_swatch_image_updates_schema_and_pushes(self):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__["_schema"] = {
+            "sections": [
+                {
+                    "rows": [
+                        {
+                            "key": "theme_style",
+                            "options": [{"value": "t1", "image": ""}, {"value": "t2", "image": ""}],
+                        }
+                    ]
+                }
+            ]
+        }
+        js = []
+        page.__dict__["_run_js"] = lambda script: js.append(script)
+
+        page.set_swatch_image("theme_style", "t2", "data:image/png;base64,AAA")
+        opts = page._schema["sections"][0]["rows"][0]["options"]
+        assert opts[1]["image"] == "data:image/png;base64,AAA"
+        assert opts[0]["image"] == ""
+        assert js and "__setSwatchImage" in js[0] and '"t2"' in js[0]
+
+
 class _Plugin:
     def __init__(self, name, is_system, description, components):
         self.name = name
@@ -80,7 +163,6 @@ class _Plugin:
 
 def _stub_card(plugins, enabled=None, items_enabled=None):
     card = LLMSettingsCard.__new__(LLMSettingsCard)
-    card.__dict__["_components_sig"] = {}
     pm = MagicMock()
     pm.get_enabled_plugins.return_value = plugins
     pm.is_component_enabled.side_effect = lambda p, c: (enabled or {}).get(f"{p}:{c}", True)
@@ -149,7 +231,7 @@ def test_context_pipeline_hides_internal_plugin_and_policy_ids():
 
     from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
-    manifest_path = Path(__file__).resolve().parents[2] / "plugins/codex-context/.drifox-plugin/plugin.json"
+    manifest_path = Path(__file__).resolve().parents[2] / "plugins/system-context/.drifox-plugin/plugin.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     visible_text = " ".join([
         manifest["display_name"]["zh"],
@@ -159,10 +241,10 @@ def test_context_pipeline_hides_internal_plugin_and_policy_ids():
     ])
     assert "codex" not in visible_text.casefold()
     assert all(field.get("pipeline", {}).get("group") != "codex-window" for field in manifest["config_schema"]["fields"])
-    assert "Codex" not in import_module("plugins.codex-context.context_tiers.codex_compact").CodexCompactTier.label
-    assert "Codex" not in import_module("plugins.codex-context.context_tiers.codex_normalize").CodexNormalizeTier.label
-    assert "Codex" not in import_module("plugins.codex-context.context_tiers.codex_tool_output").CodexToolOutputTier.label
-    assert "Codex" not in import_module("plugins.codex-context.budget_resolvers.codex").CodexBudgetResolver.label
+    assert "Codex" not in import_module("plugins.system-context.context_tiers.codex_compact").CodexCompactTier.label
+    assert "Codex" not in import_module("plugins.system-context.context_tiers.codex_normalize").CodexNormalizeTier.label
+    assert "Codex" not in import_module("plugins.system-context.context_tiers.codex_tool_output").CodexToolOutputTier.label
+    assert "Codex" not in import_module("plugins.system-context.budget_resolvers.codex").CodexBudgetResolver.label
 
     labels = {
         "codex-context": "会话上下文管理",
@@ -175,7 +257,7 @@ def test_context_pipeline_hides_internal_plugin_and_policy_ids():
     plugin_name = ContextPipelinePage._plugin_label("community-context", {"display_name": {"zh": "社区上下文"}})
     assert plugin_name == "社区上下文"
     assert ContextPipelinePage._source_label("plugin:community-context", {"community-context": plugin_name}) == "社区上下文"
-    assert ContextPipelinePage._plugin_label(manifest["name"], manifest) == "会话上下文管理"
+    assert ContextPipelinePage._plugin_label(manifest["name"], manifest) == "上下文管理"
 
 
 def test_context_message_map_colors_message_kinds():
@@ -431,71 +513,6 @@ def test_context_reorder_defers_preview_refresh_until_animation_finishes():
     assert updates == []
 
 
-def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):
-    plugins = [
-        _Plugin("sys-tools", True, "系统工具插件", {"tools": True}),
-        _Plugin("user-tools", False, "用户工具插件", {"tools": True}),
-    ]
-    card, pm = _stub_card(plugins)
-    fake_pm(pm)
-    monkeypatch.setattr(
-        mod,
-        "estimate_component_tokens",
-        lambda p, c: (1234, 5, 4) if p == "sys-tools" else (0, 0, 0),
-    )
-    monkeypatch.setattr(mod, "supports_items", lambda c: True)
-
-    schema = card._components_schema("tools", ("tools",), "工具启用", "按插件控制其工具的启停")
-    row = schema["sections"][0]["rows"][0]
-    assert row["type"] == "plugins"
-    assert row["search_placeholder"] == "搜索插件名 / 工具名"
-    groups = {item["label"]: item for item in row["items"]}
-    assert groups["sys-tools"]["badge"] == "系统"
-    assert groups["user-tools"]["badge"] == "用户"
-
-    sys_comp = groups["sys-tools"]["components"][0]
-    assert sys_comp["key"] == "comp:sys-tools:tools"
-    assert sys_comp["meta"] == "已注册 5 项 · 默认主对话 4 项 · ≈1,234 tokens"
-    assert sys_comp["tokens"] == 1234
-    assert sys_comp["items_supported"] is True
-    # 零工具插件（启用中）只标注、不给开关
-    user_comp = groups["user-tools"]["components"][0]
-    assert user_comp["note"]
-    assert user_comp["meta"] == ""
-
-
-def test_zero_tool_component_keeps_switch_when_disabled(fake_pm, monkeypatch):
-    plugins = [_Plugin("zero-tools", True, "", {"tools": True})]
-    card, pm = _stub_card(plugins, enabled={"zero-tools:tools": False})
-    fake_pm(pm)
-    monkeypatch.setattr(mod, "estimate_component_tokens", lambda p, c: (0, 0, 0))
-    monkeypatch.setattr(mod, "supports_items", lambda c: True)
-
-    schema = card._components_schema("tools", ("tools",), "工具启用", "")
-    comp = schema["sections"][0]["rows"][0]["items"][0]["components"][0]
-    assert comp["note"] == ""
-
-
-def test_component_search_index_only_managed_components(fake_pm, monkeypatch):
-    plugins = [_Plugin("p1", True, "", {"tools": True, "hooks": True})]
-    card, pm = _stub_card(plugins)
-    fake_pm(pm)
-
-    from app.plugins.component_items import ComponentItem
-
-    index = {
-        "p1": {
-            "tools": [ComponentItem(id="tool_a", label="工具 A", description="d")],
-            "hooks": [ComponentItem(id="hook_a", label="钩子 A")],
-            "agents": [ComponentItem(id="agent_a", label="智能体 A")],
-        }
-    }
-    monkeypatch.setattr("app.plugins.component_items.build_item_index", lambda: index)
-
-    payload = card._component_search_index(("tools",))
-    assert payload == {"p1": {"tools": [{"id": "tool_a", "label": "工具 A", "desc": "d"}]}}
-
-
 def test_write_failure_rolls_switch_back(fake_pm):
     plugins = [_Plugin("p1", True, "", {"tools": True})]
     card, pm = _stub_card(plugins, enabled={"p1:tools": False})
@@ -506,29 +523,6 @@ def test_write_failure_rolls_switch_back(fake_pm):
 
     card._write_component_value("tools", ("tools",), "comp:p1:tools", "true")
     section.push_value.assert_called_once_with("comp:p1:tools", False)
-
-
-def test_refresh_page_skips_reload_when_signature_unchanged(fake_pm, monkeypatch):
-    plugins = [_Plugin("p1", True, "", {"tools": True})]
-    card, pm = _stub_card(plugins)
-    fake_pm(pm)
-    section = MagicMock()
-    card.__dict__["toolsWebSection"] = section
-    card.__dict__["_components_sig"] = {"tools": ("same",)}
-    monkeypatch.setattr(card, "_components_schema", lambda *a: {"sections": []})
-
-    monkeypatch.setattr(card, "_components_signature", lambda tab: ("same",))
-    card._refresh_components_page("tools")
-    section.set_schema.assert_not_called()
-
-    monkeypatch.setattr(card, "_components_signature", lambda tab: ("changed",))
-    card._refresh_components_page("tools")
-    section.set_schema.assert_called_once()
-
-    section.set_schema.reset_mock()
-    monkeypatch.setattr(card, "_components_signature", lambda tab: ("changed",))
-    card._refresh_components_page("tools", force=True)
-    section.set_schema.assert_called_once()
 
 
 def test_item_toggle_enables_component_first(fake_pm):
@@ -566,7 +560,6 @@ class TestSkillsPage:
         card = LLMSettingsCard.__new__(LLMSettingsCard)
         card.cfg = _SkillCfg()
         card.__dict__["_skills_cache"] = skills
-        card.__dict__["_skills_sig"] = None
         return card
 
     def test_schema_groups_and_checked(self, monkeypatch):
@@ -630,15 +623,59 @@ class TestSkillsPage:
         card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
         assert "error" in card._skill_file("demo", "../outside.txt")
 
-    def test_sync_skill_states_pushes_values(self, monkeypatch):
-        card = self._card([{"name": "a", "description": ""}, {"name": "b", "description": ""}])
-        card.cfg = MagicMock()
-        card.cfg.llm_enabled_skills.value = ["a"]
-        section = MagicMock()
-        card.__dict__["skillsWebSection"] = section
-        monkeypatch.setattr(card, "_refresh_skills_summary", lambda: None)
-        card._sync_skill_states()
-        section.push_values.assert_called_once_with({"skill:a": True, "skill:b": False})
+    def test_skill_files_prunes_hidden_and_pycache(self, tmp_path):
+        """隐藏目录/文件与 __pycache__ 不进入清单（os.walk 剪枝）"""
+        (tmp_path / "SKILL.md").write_text("# x", encoding="utf-8")
+        (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+        (tmp_path / ".secret").write_text("x", encoding="utf-8")
+        for hidden in (".git", "__pycache__"):
+            sub = tmp_path / hidden
+            sub.mkdir()
+            (sub / "junk.txt").write_text("junk", encoding="utf-8")
+        sub = tmp_path / "refs"
+        sub.mkdir()
+        (sub / "doc.md").write_text("doc", encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
+        files = card._skill_detail("demo")["files"]
+        paths = {f["path"] for f in files}
+        assert paths == {"SKILL.md", "notes.txt", "refs/doc.md"}
+
+    def test_skill_files_cache_hit_and_root_mtime_invalidation(self, tmp_path):
+        """重复打开同一技能命中缓存（同一对象）；根目录变更后重扫"""
+        (tmp_path / "SKILL.md").write_text("# x", encoding="utf-8")
+        (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
+        first = card._skill_files(tmp_path)
+        second = card._skill_files(tmp_path)
+        assert second is first, "同目录重复扫描应命中 5s 缓存"
+        (tmp_path / "b.txt").write_text("b", encoding="utf-8")
+        third = card._skill_files(tmp_path)
+        assert third is not first
+        assert {f["path"] for f in third} == {"SKILL.md", "a.txt", "b.txt"}
+
+    def test_skill_detail_1000_files_under_50ms(self, tmp_path):
+        """1000 文件技能目录：冷扫描（同步段即主线程最大阻塞）保持 <50ms"""
+        import time
+
+        (tmp_path / "SKILL.md").write_text("# demo\n\n正文", encoding="utf-8")
+        for d in range(100):
+            sub = tmp_path / f"dir{d:03d}"
+            sub.mkdir()
+            for f in range(10):
+                (sub / f"file{f}.txt").write_text("x" * 50, encoding="utf-8")
+        for hidden in (".git", "__pycache__"):
+            sub = tmp_path / hidden
+            sub.mkdir()
+            for f in range(200):
+                (sub / f"junk{f}.pyc").write_text("x" * 50, encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "D", "path": str(tmp_path)}])
+        card._skill_detail("demo")  # 预热 markdown 渲染与导入，只测文件扫描主线程成本
+        card.__dict__["_skill_files_cache"] = {}
+        t0 = time.perf_counter()
+        detail = card._skill_detail("demo")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert len(detail["files"]) == 1000
+        assert elapsed_ms < 50.0, f"技能详情主线程阻塞超标: {elapsed_ms:.1f}ms"
 
 
 class TestWidthChangeHeight:
@@ -655,6 +692,7 @@ class TestWidthChangeHeight:
 
         page = SettingsWebPage.__new__(SettingsWebPage)
         page.__dict__.update(_resume_until=0.0, _placeholder_height=0, _deferred_height=None, _height_timer=MagicMock())
+        page.__dict__.update(_waiting_for_content=True, _placeholder_timer=MagicMock())
         page.__dict__["_content_height"] = 12772
         page.__dict__["_content_width"] = 470
         page.__dict__["_committed_height"] = 12772
@@ -707,6 +745,7 @@ class TestWidthChangeHeight:
         page._flush_deferred_height()
         assert ("height", 7524) in requested
         assert page._placeholder_height == 0
+        page._placeholder_timer.start.assert_called_once_with(500)
 
     def test_deferred_height_discarded_after_width_change(self):
         page, requested = self._page()
@@ -728,3 +767,299 @@ class TestWidthChangeHeight:
         page.__dict__.update(_view=object(), _content_width=1100, _run_js=requested.append)
         page._finish_width_sync()
         assert "__reportHeightNow" in requested[0]
+
+
+class TestProviderListIncrementalRefresh:
+    """删除供应商后只增量重渲染列表，不得整页 setHtml 重建（整页闪一下）。"""
+
+    @staticmethod
+    def _schema(count=2):
+        return {
+            "sections": [
+                {
+                    "rows": [
+                        {
+                            "type": "providers",
+                            "key": "provider_list",
+                            "total_text": f"共 {count} 个",
+                            "groups": [{"key": "api", "items": [{"key": "provider:a", "id": "a"}]}],
+                        }
+                    ]
+                }
+            ]
+        }
+
+    def _page(self, ready=True):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__.update(
+            _schema=self._schema(2),
+            _view=object() if ready else None,
+            _loading=False,
+            _suspended=False,
+        )
+        pushed = []
+        page.__dict__["call_js"] = lambda fn, *args: pushed.append((fn, args))
+        page.__dict__["set_schema"] = MagicMock()
+        return page, pushed
+
+    def _bridge(self, page):
+        from types import SimpleNamespace
+
+        from app.widgets.cards.settings.llm_settings_card import _ProviderListBridge
+
+        card = SimpleNamespace(providerWebSection=page)
+        card._provider_schema = MagicMock(return_value=self._schema(1))
+        bridge = _ProviderListBridge.__new__(_ProviderListBridge)
+        timer = MagicMock()
+        timer.isActive.return_value = False
+        bridge.__dict__.update(_is_deleting=False, _card=card, _icon_timer=timer)
+        return bridge
+
+    def test_ready_page_pushes_list_without_reload(self):
+        page, pushed = self._page(ready=True)
+        bridge = self._bridge(page)
+        bridge._refresh_items()
+        bridge._card._provider_schema.assert_called_once_with(include_wall=False)
+        bridge._icon_timer.start.assert_called_once()
+        assert page._schema["sections"][0]["rows"][0]["total_text"] == "共 1 个"
+        assert pushed and pushed[0][0] == "__setProviderList"
+        assert pushed[0][1][0] == "provider_list"
+        assert pushed[0][1][1]["total_text"] == "共 1 个"
+        page.set_schema.assert_not_called()
+
+    def test_wall_view_refreshes_without_deferred_icons(self):
+        page, pushed = self._page(ready=True)
+        bridge = self._bridge(page)
+        bridge._card._provider_view_request = "wall"
+        bridge._refresh_items()
+        bridge._card._provider_schema.assert_called_once_with(include_wall=True)
+        bridge._icon_timer.start.assert_not_called()
+        assert pushed and pushed[0][0] == "__setProviderList"
+        page.set_schema.assert_not_called()
+
+    def test_unready_page_falls_back_to_set_schema(self):
+        page, pushed = self._page(ready=False)
+        self._bridge(page)._refresh_items()
+        assert pushed == []
+        page.set_schema.assert_called_once()
+
+    def test_push_row_ignores_unknown_key(self):
+        page, pushed = self._page(ready=True)
+        assert page.push_row({"key": "no_such_row"}, "__setProviderList") is False
+        assert pushed == []
+
+    def test_providers_script_registers_incremental_updater(self):
+        from app.widgets.cards.settings.web_pages import providers
+
+        assert "window.__setProviderList" in providers.SCRIPT
+        assert "PROVIDER_RENDERERS[row.key]" in providers.SCRIPT
+
+
+class TestHookMcpListIncrementalRefresh:
+    """Hooks/MCP 增删改后同样只增量重渲染列表，不整页 setHtml 重建。"""
+
+    @staticmethod
+    def _page(row):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__.update(
+            _schema={"sections": [{"rows": [dict(row)]}]},
+            _view=object(),
+            _loading=False,
+            _suspended=False,
+        )
+        pushed = []
+        page.__dict__["call_js"] = lambda fn, *args: pushed.append((fn, args))
+        page.__dict__["set_schema"] = MagicMock()
+        return page, pushed
+
+    def test_mcp_refresh_pushes_list(self):
+        from types import SimpleNamespace
+
+        from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+
+        new_row = {"type": "mcp", "key": "mcp_list", "groups": [], "summary": "1/1"}
+        page, pushed = self._page({"type": "mcp", "key": "mcp_list", "groups": [], "summary": "2/2"})
+        card = SimpleNamespace(mcpWebSection=page)
+        card._mcp_schema = lambda: {"sections": [{"rows": [new_row]}]}
+        bridge = _McpListBridge.__new__(_McpListBridge)
+        bridge.__dict__.update(_card=card)
+        bridge.__dict__["_refresh_status_dots"] = MagicMock()
+        bridge.__dict__["_update_mcp_token_count"] = MagicMock()
+
+        bridge._refresh()
+
+        assert pushed and pushed[0][0] == "__setMcpList"
+        assert pushed[0][1] == ("mcp_list", new_row)
+        page.set_schema.assert_not_called()
+        bridge._refresh_status_dots.assert_called_once()
+        bridge._update_mcp_token_count.assert_called_once()
+
+    def test_hook_refresh_pushes_list(self):
+        from types import SimpleNamespace
+
+        from app.widgets.cards.settings.llm_settings_card import _HookListBridge
+
+        new_row = {"type": "hooks", "key": "hooks_list", "groups": [], "total_text": "共 0 个 · 停用 0 个"}
+        page, pushed = self._page(
+            {"type": "hooks", "key": "hooks_list", "groups": [], "total_text": "共 1 个 · 停用 0 个"}
+        )
+        card = SimpleNamespace(hooksWebSection=page)
+        card._hooks_schema = lambda: {"sections": [{"rows": [new_row]}]}
+        bridge = _HookListBridge.__new__(_HookListBridge)
+        bridge.__dict__.update(_card=card)
+
+        bridge._refresh()
+
+        assert pushed and pushed[0][0] == "__setHookList"
+        assert pushed[0][1] == ("hooks_list", new_row)
+        page.set_schema.assert_not_called()
+
+    def test_scripts_register_incremental_updaters(self):
+        from app.widgets.cards.settings.web_pages import hooks, mcp
+
+        assert "window.__setHookList" in hooks.SCRIPT
+        assert "HOOK_RENDERERS[row.key]" in hooks.SCRIPT
+        assert "window.__setMcpList" in mcp.SCRIPT
+        assert "MCP_RENDERERS[row.key]" in mcp.SCRIPT
+
+
+class TestDropdownVisibleSpace:
+    """下拉方向必须按外层 QScrollArea 视口而不是整页 window.innerHeight 决定。
+
+    回归背景：设置页 ServoView 被撑成整页内容高度（外观页可达 2600px），JS 里
+    ``window.innerHeight`` 返回 2600，导致屏幕底部只剩几十像素时仍误判下方充足，
+    菜单朝下弹出被窗口下边缘裁掉（界面字体下拉）。
+    """
+
+    def test_compute_menu_space_maps_outer_viewport_to_css_coords(self, qapp):
+        from types import SimpleNamespace
+
+        from PyQt5.QtCore import QPoint
+        from PyQt5.QtWidgets import QAbstractScrollArea
+
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__["_suspended"] = False
+        page.__dict__["_last_inner_h"] = 2600.0
+        page.__dict__["_inner_scroll"] = False
+        vp = SimpleNamespace(
+            height=lambda: 800,
+            mapToGlobal=lambda pt: QPoint(50, 500) + QPoint(0, 0),
+        )
+        area = SimpleNamespace(
+            isVisible=lambda: True,
+            viewport=lambda: vp,
+        )
+        page.__dict__["isVisible"] = lambda: True
+        page.__dict__["_view"] = SimpleNamespace(
+            height=lambda: 2600,
+            mapToGlobal=lambda pt: QPoint(100, 200),
+        )
+        page.__dict__["_outer_area"] = lambda: area
+
+        # innerHeight=2600 = view.height=2600（比例 1:1）；视口屏幕 y=500..1300、文档顶部屏幕 y=200
+        space = page.compute_menu_space(2600)
+        assert space == {"top": 300.0, "bottom": 1100.0}
+
+        # 未向下滚动（文档顶部在屏幕 700 > 视口顶 500）：top 收为 0，bottom=500+600-700=400
+        page.__dict__["_view"] = SimpleNamespace(
+            height=lambda: 2600,
+            mapToGlobal=lambda pt: QPoint(100, 700),
+        )
+        vp.height = lambda: 600
+        space2 = page.compute_menu_space(2600)
+        assert space2 == {"top": 0.0, "bottom": 400.0}
+
+    def test_js_place_menu_flips_up_and_caps_height_by_outer_space(self, tmp_path):
+        import json as _json
+        import shutil
+        import subprocess
+
+        from app.widgets.cards.settings.web_pages import base
+
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node:
+            pytest.skip("node 不可用")
+
+        cut_src = base.SCRIPT
+        start = cut_src.index("let __menuSpaceCache = null;")
+        end = cut_src.index("function makeSwitch(")
+        helper_js = cut_src[start:end]
+
+        harness = r"""
+const helperSrc = __HELPER__;
+const window = { innerHeight: 2600 };
+let bridge = { menuSpace: (_ih, cb) => cb(JSON.stringify({ top: -280, bottom: 780 })) };
+eval(helperSrc);
+
+let r = { top: 700, bottom: 734, height: 34, left: 600, right: 720 };
+let hr = { top: 650.0, bottom: 760.0 };
+const host = { getBoundingClientRect: () => hr };
+const anchor = { isConnected: true, getBoundingClientRect: () => r };
+let lastPlace = '';
+function makeMenu() {
+  lastPlace = '';
+  const classes = new Set();
+  const attrs = {};
+  return {
+    hidden: false, scrollHeight: 220, offsetHeight: 200, offsetParent: host, parentElement: host,
+    style: { top: '', bottom: '', maxHeight: '' },
+    get place() { return attrs['data-place']; },
+    classList: { remove: (...xs) => xs.forEach(x => classes.delete(x)), add: (...xs) => xs.forEach(x => classes.add(x)) },
+    setAttribute: (k, v) => { attrs[k] = v; },
+  };
+}
+
+// 案例 1：下方只剩 46px、上方 974px -> 向上弹，相对 host 底偏移 = 760 - 700 + 6 = 66px
+const m1 = makeMenu();
+window.placeMenuInVisibleSpace(anchor, m1, { maxHeight: 280, gap: 6 });
+if (m1.place !== 'up' || m1.style.top !== 'auto' || Math.abs(Number.parseFloat(m1.style.bottom) - 66) > 1) {
+  throw new Error('case1 failed: ' + JSON.stringify({ b: m1.style.bottom, t: m1.style.top, p: m1.place }));
+}
+
+// 案例 2：按钮贴近可见顶部（-230..-196），上方仅 44px、下方有 976px -> 向下弹
+r = { top: -230, bottom: -196, height: 34, left: 600, right: 720 };
+hr = { top: -280.0, bottom: -160.0 };
+const m2 = makeMenu();
+m1.hidden = true; m1.release && m1.release();
+window.placeMenuInVisibleSpace(anchor, m2, { maxHeight: 280, gap: 6 });
+if (m2.place !== 'down' || m2.style.bottom !== 'auto') {
+  throw new Error('case2 failed: ' + m2.style.top + ' p=' + m2.place);
+}
+
+// 案例 3：上方 120px、下方 44px（均不够 280） -> 选较大侧（上方）并把 maxHeight 限到 120px
+bridge.menuSpace = (_ih, cb) => cb(JSON.stringify({ top: 580, bottom: 790 }));
+r = { top: 706, bottom: 740, height: 34, left: 600, right: 720 };
+hr = { top: 690.0, bottom: 760.0 };
+m2.hidden = true;
+const m3 = makeMenu();
+const pl = window.placeMenuInVisibleSpace(anchor, m3, { maxHeight: 280, gap: 6 });
+pl.cleanup();
+if (m3.place !== 'up' || Number.parseFloat(m3.style.maxHeight) > 120.5) {
+  throw new Error('case3 failed: mh=' + m3.style.maxHeight + ' p=' + m3.place);
+}
+console.log('OK');
+"""
+        script = harness.replace("__HELPER__", _json.dumps(helper_js))
+        f = tmp_path / "dropdown_space_harness.js"
+        f.write_text(script, encoding="utf-8")
+        r = subprocess.run(
+            [node, str(f)], capture_output=True, encoding="utf-8", errors="replace", timeout=30
+        )
+        assert r.returncode == 0, r.stderr[:1200]
+        assert "OK" in r.stdout
+
+    def test_siblings_use_visible_placement_helpers(self):
+        from app.widgets.cards.settings import context_pipeline_page
+        from app.widgets.cards.settings.web_pages import model_selector, models
+
+        assert "window.placeMenuInVisibleSpace" in models.SCRIPT
+        assert "placePickerMenu(button,menu)" in context_pipeline_page._SCRIPT
+        assert "bridge.menuSpace" in context_pipeline_page._SCRIPT
+        assert "placePmenu(cur, menu)" in model_selector._SCRIPT
+        assert "placePmenu(btn, menu)" in model_selector._SCRIPT

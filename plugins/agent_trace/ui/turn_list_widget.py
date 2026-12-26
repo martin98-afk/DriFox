@@ -22,7 +22,7 @@ from typing import List, Optional, Tuple
 
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from qfluentwidgets import SmoothScrollDelegate
+from app.plugins.sdk import install_fast_wheel
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -298,7 +298,7 @@ class _RowDelegate(QStyledItemDelegate):
 
             # 行背景
             if selected:
-                painter.fillRect(rect, with_alpha(pal.accent, 26))
+                painter.fillRect(rect, with_alpha(pal.accent, 36))
                 painter.fillRect(QRect(rect.x(), rect.y() + 8, 3, rect.height() - 16), pal.accent)
             elif hovered:
                 painter.fillRect(rect, pal.line_at(12))
@@ -347,7 +347,7 @@ class _RowDelegate(QStyledItemDelegate):
             bw = min(type_rect.width() - 6, bfm.horizontalAdvance(rec.kind.label) + 14)
             badge = QRect(type_rect.x(), rect.y() + (rect.height() - 17) // 2, bw, 17)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(with_alpha(color, 34))
+            painter.setBrush(with_alpha(color, 42))
             painter.drawRoundedRect(QRectF(badge), 3, 3)
             painter.setPen(color if pal.is_dark else color.darker(175))
             painter.drawText(badge, Qt.AlignCenter, rec.kind.label)
@@ -498,6 +498,8 @@ class TurnListWidget(QWidget):
         self._turn_filter: int = 0  # >0 = 只看该轮（点 list 中的 Turn 分隔线）
         self._error_only: bool = False  # 只看失败条目
         self._error_count: int = 0  # 当前筛选结果里的失败数
+        # 用户是否主动上滚离开底部；贴底时新消息自动跟随滚到底部，离底时保留阅读位置。
+        self._stick_to_bottom: bool = True
         self._bounds = (0.0, 1.0)  # 会话时间边界（算区间相对秒数用）
         self._sort_key = "index"
         self._sort_desc = False
@@ -534,11 +536,12 @@ class TurnListWidget(QWidget):
         # 列为自适应压缩设计（对齐 Chrome DevTools Network：窄时省略/裁剪，
         # 无横向滚动概念）——显式关掉横向滚动条，防 sizeHint 回归再引入横滚。
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list.verticalScrollBar().valueChanged.connect(self._on_vscroll_value_changed)
         self._list.currentRowChanged.connect(self._on_current_row_changed)
         # 右键复制菜单（Name / 入参 / 结果 / tool_call_id）
         self._list.setContextMenuPolicy(Qt.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._on_context_menu)
-        SmoothScrollDelegate(self._list)  # 平滑滚动（与主程序同款引擎）
+        install_fast_wheel(self._list)  # 平滑滚动（与主程序同款引擎）
         outer.addWidget(self._list, 1)
 
         # 空态提示（无脚本运行时）
@@ -607,6 +610,18 @@ class TurnListWidget(QWidget):
     def set_records(self, records: List[TraceRecord]) -> None:
         self._records = list(records)
         self._refilter()
+        # 全量重置（首次打开/切会话）后定位到最新记录，别让面板停在顶部的 System Prompt。
+        self._stick_to_bottom = True
+        self.scroll_to_bottom()
+
+    def _on_vscroll_value_changed(self, value: int) -> None:
+        bar = self._list.verticalScrollBar()
+        self._stick_to_bottom = value >= bar.maximum() - 4
+
+    def maybe_follow_latest(self) -> None:
+        """用户处在底部附近时自动跟随追加的新记录（对齐 DevTools Network 默认行为）。"""
+        if self._stick_to_bottom:
+            self.scroll_to_bottom()
 
     def append_records(self, records: List[TraceRecord]) -> None:
         base = len(self._records)
@@ -762,7 +777,9 @@ class TurnListWidget(QWidget):
 
     def scroll_to_bottom(self) -> None:
         """跟随最新条目（对齐 Network 面板的 auto-scroll）。"""
-        self._list.scrollToBottom()
+        self._stick_to_bottom = True
+        bar = self._list.verticalScrollBar()
+        bar.setValue(bar.maximum())
 
     def clear_selection(self) -> None:
         self._selected_rec_idx = None

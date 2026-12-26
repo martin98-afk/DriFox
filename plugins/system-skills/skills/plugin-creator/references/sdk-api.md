@@ -1,12 +1,12 @@
 ---
-description: SDK 稳定符号 API 参考——106 个可导入符号的签名与用途，按场景分组，由源码 docstring 自动生成
+description: SDK 稳定符号 API 参考——可导入符号的签名与用途，按场景分组，由源码 docstring 自动生成
 ---
 
 # SDK 稳定符号 API 参考
 
-`from app.plugins.sdk import <符号名>`。本表由源码 docstring 自动生成，与实现同源，不会漂移。
+`from app.plugins.sdk import <符号名>`。本表为稳定接口快照。原生 UI、WebView 等另查 [临时 SDK 清单](sdk-provisional.md)。
 
-**先查这份表，再查能力池（103 个 ID），最后才考虑越界 import。**
+需要运行时状态时查 `manifest.md` 能力目录。禁止用内部导入绕过能力池。
 
 ## 数据契约与结果类型
 
@@ -96,6 +96,7 @@ description: SDK 稳定符号 API 参考——106 个可导入符号的签名与
 | `scale_font_size` | `(size: int) -> int` | 按用户字号设置缩放字体尺寸（最小 8px）。 |
 | `scale_icon_size` | `(size: int) -> int` | 图标大小随系统字体缩放 |
 | `get_ui_font_size` | `() -> int` | 获取当前配置的基础字体大小（未缩放） |
+| `refresh_field_styles` | `(root)` | 换主题后刷新容器下的输入框、文本框、数值框和下拉框样式，包括同为深色或浅色的主题互切 |
 | `apply_font_size_to_widget` | `(widget, base_size: int = 14)` | 递归设置 widget 及其所有子控件的字体像素大小 |
 | `global_font_family` | `() -> str` | 当前界面字体族名（用户设置优先，缺省用系统字体）。 |
 | `Animations` | `()` | 动画时间与缓动 Token — 克制使用，仅关键处动效 |
@@ -120,6 +121,7 @@ description: SDK 稳定符号 API 参考——106 个可导入符号的签名与
 | `UIEventBus` | `()` | UI 事件总线（单例）。**publish 同步直调**：订阅回调在调用线程执行，只能在 GUI 线程 publish；worker 线程经 queued signal 回主线程再发 |
 | `EV_WELCOME_TAB_REFRESHED` | — | str 常量/单例。str(object='') -> str |
 | `EV_PROJECT_CHANGED` | — | str 常量/单例。str(object='') -> str |
+| `EV_PLUGIN_ENTRIES_CHANGED` | — | 插件入口变更事件。 |
 | `EV_THEME_CHANGED` | — | str 常量/单例。str(object='') -> str |
 
 ## 渲染与文本
@@ -226,7 +228,7 @@ description: SDK 稳定符号 API 参考——106 个可导入符号的签名与
 
 ---
 
-共 106 个稳定符号（`_STABLE` 全部成员）。
+目标版本可用 `sdk_stability(name)` 确认接口分级。
 
 ## 怎么选
 
@@ -235,4 +237,4 @@ description: SDK 稳定符号 API 参考——106 个可导入符号的签名与
 3. **要读写内存状态** → 走能力池（`ctx["capabilities"]`），不是 SDK
 4. **要跨线程碰 UI** → `post_to_main`
 5. **要接 IM 平台** → IM 网关组（继承 `BasePlatformAdapter`）
-6. **上面都没有** → 该能力不存在或不开放，报告用户，别越界 import
+6. **上面都没有** → 核对当前版本公开接口，无法确认时说明缺口，禁止越界导入

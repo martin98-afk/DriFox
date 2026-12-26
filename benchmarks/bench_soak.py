@@ -189,7 +189,7 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication(["soak"])
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
 
     from app.utils.config import Settings
 

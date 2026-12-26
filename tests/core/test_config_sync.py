@@ -17,8 +17,8 @@ from unittest.mock import MagicMock, PropertyMock, call, patch
 import httpx
 import pytest
 from PyQt5.QtCore import QTimer
-from qfluentwidgets import Theme
-from qfluentwidgets.common.config import (
+from app.ui import Theme
+from app.ui.config import (
     BoolValidator,
     ConfigItem,
     EnumSerializer,
@@ -83,6 +83,11 @@ def reset_sync_service(tmp_path):
     # 停掉 watch 线程
     svc._stop_watching()
     yield svc
+    # 虚拟下载不一定执行主线程重载，不能把临时写盘保护泄漏到后续设置卡用例。
+    from app.utils.config import Settings
+
+    if getattr(Settings._instance, "_suppress_save_reason", "") == "sync-merge-pending-reload":
+        svc._release_save_suppression()
 
 
 # =============================================================================
@@ -929,7 +934,7 @@ class TestSetThemeAfterSkip:
     """
 
     def test_set_theme_effective_when_value_not_pre_written(self, qapp):
-        from qfluentwidgets import qconfig, setTheme
+        from app.ui import qconfig, setTheme
 
         from app.utils.config import Settings
 

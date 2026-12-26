@@ -42,7 +42,10 @@ def _brief_args(args: Any, limit: int = _LOG_ARG_VALUE_LIMIT) -> str:
         return s if len(s) <= limit else f"{s[:limit]}…(+{len(s) - limit} chars)"
     parts = []
     for k, v in args.items():
-        if isinstance(v, str) and len(v) > limit:
+        if isinstance(v, (list, tuple, dict)):
+            # 大批量 edits 和嵌套调用包含完整文件，不能先构造整份 repr 再截断。
+            parts.append(f"{k}=<{type(v).__name__} len={len(v)}>")
+        elif isinstance(v, str) and len(v) > limit:
             parts.append(f"{k}={v[:limit]!r}…(+{len(v) - limit} chars)")
         else:
             s = repr(v)
@@ -50,6 +53,33 @@ def _brief_args(args: Any, limit: int = _LOG_ARG_VALUE_LIMIT) -> str:
                 s = f"{s[:limit]}…(+{len(s) - limit} chars)"
             parts.append(f"{k}={s}")
     return "{" + ", ".join(parts) + "}"
+
+
+def _hook_tool_input(args: dict, *, pre: bool) -> dict:
+    """为 Hook 单独补全字段别名，保留实际执行和记录使用的原参数。"""
+    normalized = dict(args)
+    aliases = [("newString", "new_string"), ("oldString", "old_string"), ("path", "file_path"), ("file", "file_path")]
+    if pre:
+        aliases.append(("content", "tool_input_content"))
+    for source, target in aliases:
+        if source in normalized:
+            normalized.setdefault(target, normalized[source])
+        elif target in normalized:
+            normalized[source] = normalized[target]
+    for key in ("edits", "corrections"):
+        items = args.get(key)
+        if not isinstance(items, list):
+            continue
+        copied = [dict(item) if isinstance(item, dict) else item for item in items]
+        for item in copied:
+            if isinstance(item, dict):
+                if "newString" in item:
+                    item.setdefault("new_string", item["newString"])
+                if "oldString" in item:
+                    item.setdefault("old_string", item["oldString"])
+        normalized[key] = copied
+    return normalized
+
 
 from app.core.lsp.lsp_manager import get_lsp_manager
 from app.tools import BuiltinTools, ToolResult
@@ -233,40 +263,6 @@ class ToolExecutor:
         with self._window_state_lock:
             return self._window_state.pop(key, None)
 
-    # ========== 待办便捷包装（UI/backend 接口，基于通用 window_state） ==========
-
-    def get_todos(self):
-        """获取待办事项列表（窗口级，返回副本）"""
-        return [dict(t) for t in (self.window_state_get("todo", []) or [])]
-
-    def set_todos(self, todos) -> list:
-        """覆盖待办列表（窗口级）；返回归一化副本"""
-        normalized = []
-        for item in todos or []:
-            if not isinstance(item, dict):
-                continue
-            lower_item = {str(k).lower(): v for k, v in item.items()}
-            status = str(lower_item.get("status", "")).lower()
-            priority = str(lower_item.get("priority", "medium")).lower()
-            content = lower_item.get("content") or lower_item.get("description") or ""
-            normalized.append(
-                {
-                    "id": lower_item.get("id"),
-                    "content": content,
-                    "status": status or "pending",
-                    "priority": priority or "medium",
-                }
-            )
-        self.window_state_set("todo", normalized)
-        return [dict(t) for t in normalized]
-
-    def clear_todo_list(self):
-        """清空待办事项列表（窗口级，只影响本窗口）"""
-        self.window_state_delete("todo")
-    def reset_session_state(self):
-        """Reset session-scoped state when switching sessions（旧语义：清空待办）"""
-        self.clear_todo_list()
-
     def cleanup(self):
         """
         清理窗口独有状态。
@@ -319,11 +315,11 @@ class ToolExecutor:
         """获取文件操作记录器"""
         return self._file_recorder
 
-    def _check_team_member(self) -> bool:
-        """检查当前窗口是否是团队成员（委托给共用函数）"""
+    def _check_team_member(self, session_id: str = "") -> bool:
+        """有执行会话时只查询该会话的团队身份。"""
         from app.core.team.team_manager import check_team_member
 
-        return check_team_member(self._backend)
+        return check_team_member(session_id or self._backend)
 
     def _record_file_operation_before(self, tool_name: str, args: dict, session_id: str = None, call_id: str = None):
         """
@@ -490,6 +486,7 @@ class ToolExecutor:
         current_message_text: Optional[str] = None,
         hook_messages: Optional[List[Dict]] = None,
         session_id: str = "",
+        projected_usage: tuple[int, int] | None = None,
     ) -> None:
         """触发 PostToolUse hook（统一方法，减少重复代码）
 
@@ -513,24 +510,7 @@ class ToolExecutor:
             if session:
                 local_session_id = session.session_id or ""
 
-        # 创建标准化 tool_input 副本（兼容 Claude Code 字段命名）
-        _normalized_input = dict(args)
-        for _src, _dst in [
-            ("newString", "new_string"),
-            ("oldString", "old_string"),
-            ("path", "file_path"),
-            ("file", "file_path"),
-        ]:
-            if _src in _normalized_input and _dst not in _normalized_input:
-                _normalized_input[_dst] = _normalized_input[_src]
-            if _dst in _normalized_input and _src not in _normalized_input:
-                _normalized_input[_src] = _normalized_input[_dst]
-        for _edit in _normalized_input.get("edits", []):
-            if isinstance(_edit, dict):
-                if "newString" in _edit and "new_string" not in _edit:
-                    _edit["new_string"] = _edit["newString"]
-                if "oldString" in _edit and "old_string" not in _edit:
-                    _edit["old_string"] = _edit["oldString"]
+        _normalized_input = _hook_tool_input(args, pre=False)
 
         context = {
             "project_root": self._resolve_session_workdir(local_session_id) or os.getcwd(),
@@ -543,6 +523,7 @@ class ToolExecutor:
             # Claude Code 兼容字段（字段名已标准化）
             "tool_input": _normalized_input,
             "session_id": local_session_id,
+            "window_id": getattr(self._backend, "_window_id", "") or "",
             # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
             "current_role": "subagent" if hook_messages is not None else "primary",
             "is_subagent_call": hook_messages is not None,
@@ -597,7 +578,8 @@ class ToolExecutor:
                             break
 
         # ====== 注入上下文使用量信息（供 auto-compact hook 检测）======
-        token_count, token_limit = self._get_context_usage_info(local_session_id)
+        # worker 的本次请求已完成压缩，优先使用其服务端计量或投影估算，避免 UI 尚未更新时误交接。
+        token_count, token_limit = projected_usage or self._get_context_usage_info(local_session_id)
         context["token_count"] = token_count
         context["token_limit"] = token_limit
         if token_count > 0 and token_limit > 0:
@@ -852,6 +834,10 @@ class ToolExecutor:
                 "workdir": workdir,
                 "project": project,
                 "agent_name": self._current_agent_name(supplied_context, session_id),
+                "events": events,
+                "nested": supplied_context.get("_expected_entry") is not None,
+                "call_id": call_id,
+                "cancelled": supplied_context.get("_cancelled"),
             }
         )
         try:
@@ -916,7 +902,8 @@ class ToolExecutor:
         # 🛡️ 防御性补全 mcp__ 前缀：LLM 偶尔可能漏掉前缀
         # （如从 mcp_manage 返回的裸名、训练数据记忆的短名等），
         # 走完恢复后仍统一为可识别的完整名。
-        expected = (hook_context or {}).get("_expected_entry")
+        read_batch = (hook_context or {}).get("_explicit_read")
+        expected = read_batch.entry if read_batch else (hook_context or {}).get("_expected_entry")
         if expected is None:
             tool_name = self._try_recover_mcp_prefix(tool_name) or tool_name
         elif isinstance(expected, tuple):
@@ -960,26 +947,7 @@ class ToolExecutor:
         # 供 Pre/Post 两段 hook 复用；条件不满足时两段 hook 均早退，不会消费该值。
         current_message_text = ""
         if trigger_hooks and self._backend and self._backend.hook_manager:
-            # 创建标准化 tool_input 副本（兼容 Claude Code 字段命名）
-            _normalized_input = dict(args)  # 浅拷贝，不污染原始 args
-            for _src, _dst in [
-                ("newString", "new_string"),
-                ("oldString", "old_string"),
-                ("path", "file_path"),
-                ("file", "file_path"),
-                ("content", "tool_input_content"),  # 额外别名（部分钩子用）
-            ]:
-                if _src in _normalized_input and _dst not in _normalized_input:
-                    _normalized_input[_dst] = _normalized_input[_src]
-                if _dst in _normalized_input and _src not in _normalized_input:
-                    _normalized_input[_src] = _normalized_input[_dst]  # 双向兼容
-            # MultiEdit edits 子项驼峰→蛇形
-            for _edit in _normalized_input.get("edits", []):
-                if isinstance(_edit, dict):
-                    if "newString" in _edit and "new_string" not in _edit:
-                        _edit["new_string"] = _edit["newString"]
-                    if "oldString" in _edit and "old_string" not in _edit:
-                        _edit["old_string"] = _edit["oldString"]
+            _normalized_input = _hook_tool_input(args, pre=True)
 
             # 调用方 hook context 覆盖（如 subagent 传入 current_role="subagent"）
             _hook_ctx = hook_context or {}
@@ -997,8 +965,11 @@ class ToolExecutor:
                 # 默认角色：主智能体。调用方可通过 hook_context 覆盖
                 "current_role": _hook_ctx.get("current_role", "primary"),
                 "is_subagent_call": _hook_ctx.get("is_subagent_call", False),
-                # 团队上下文：当前窗口是否是团队成员
-                "is_team_member": _hook_ctx.get("is_team_member", self._check_team_member()),
+                "is_team_member": (
+                    _hook_ctx["is_team_member"]
+                    if "is_team_member" in _hook_ctx
+                    else self._check_team_member(local_session_id)
+                ),
             }
             file_path = args.get("path") or args.get("file")
             if file_path:
@@ -1075,18 +1046,32 @@ class ToolExecutor:
                             "content": _format_hook_output("PreToolUse", r.output, r.status_message),
                         })
 
-        # 空数组可表示清空列表。仅对 schema 明确允许的数组放行，保留其他必填值校验。
-        required = self._get_required_args(tool_name)
-        missing = [p for p in required if not args.get(p)]
-        if any(args.get(p) == [] for p in missing):
+        # 必填字段需区分缺失与合法的 false、0 和清空列表。保留对空字符串的原有保护。
+        missing = [key for key in self._get_required_args(tool_name) if not args.get(key)]
+        if missing:
             from app.tools.registry import ToolRegistry
 
             entry = ToolRegistry.get_instance().get(tool_name)
             props = entry.schema["function"]["parameters"].get("properties", {}) if entry else {}
-            missing = [
-                p for p in missing
-                if args.get(p) != [] or props.get(p, {}).get("type") != "array" or props[p].get("minItems", 0)
-            ]
+
+            def valid_empty(key: str) -> bool:
+                value = args.get(key)
+                spec = props.get(key) if isinstance(props, dict) else None
+                if value is None or not isinstance(spec, dict):
+                    return False
+                if spec.get("type") not in ("array", "boolean", "integer", "number"):
+                    return False
+                # 只在确有空值时检查该字段，遵守 minItems、minimum 和 enum 等约束。
+                from jsonschema import Draft7Validator
+                from referencing import Registry
+
+                try:
+                    return Draft7Validator(spec, registry=Registry()).is_valid(value)
+                except Exception:
+                    # 第三方 schema 无效或引用不可解析时，沿用必填参数缺失提示。
+                    return False
+
+            missing = [key for key in missing if not valid_empty(key)]
         if missing:
             from app.tools.usage_hint import build_usage_hint
 
@@ -1104,6 +1089,7 @@ class ToolExecutor:
             return self._execute_mcp_tool(
                 tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages,
                 expected=expected,
+                projected_usage=(hook_context or {}).get("_projected_usage"),
                 session_id=local_session_id,
             )
 
@@ -1112,6 +1098,8 @@ class ToolExecutor:
         # 执行期间 UI 可能被关闭，导致 BuiltinTools 访问崩溃
         if not self.is_valid():
             logger.warning("[ToolExecutor] ToolExecutor became invalid during hook phase")
+            if self._is_write_group(tool_name):
+                self._cleanup_backup_on_failure(local_session_id, local_call_id)
             return ToolResult(False, error="UI has been closed, tool execution unavailable")
 
         # registry 注册工具（插件工具：系统插件 + 第三方插件）
@@ -1119,14 +1107,23 @@ class ToolExecutor:
 
         _reg = ToolRegistry.get_instance().get(tool_name)
         if expected is not None and _reg is not expected:
+            if self._is_write_group(tool_name):
+                self._cleanup_backup_on_failure(local_session_id, local_call_id)
             return ToolResult(False, error="审批期间工具已变更，请重新调用")
         executor = None
         if _reg is not None and _reg.impl is not None:
+            if _reg.team_only and not self._check_team_member(local_session_id):
+                return ToolResult(False, error="当前会话未加入团队，无法使用团队专用工具。")
             executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context, local_call_id)
 
         if executor:
+            from app.core.services import capability_learning
+
+            attempt = capability_learning.begin(tool_name, args, entry=_reg)
             try:
                 result = executor()
+                # 工具自身失败与「执行后被 UI 关闭降级为失败」要分开：后者文件可能已写入
+                tool_failed = not (result and result.success)
                 # ========== 工具执行后的有效性检查（防御性）==========
                 # 对于耗时操作（bash、subagent_batch），执行期间 UI 可能被关闭
                 if not self.is_valid():
@@ -1136,10 +1133,15 @@ class ToolExecutor:
                         result.success = False
                         result.content = (result.content or "") + "\n[警告: UI 在执行过程中已关闭]"
                 # 文件操作成功后备份编辑后的文件（用于差异对比）
-                if self._is_write_group(tool_name) and result and result.success:
-                    self._record_file_operation_after(
-                        tool_name, args, file_path_before, local_session_id, local_call_id
-                    )
+                if self._is_write_group(tool_name):
+                    if result and result.success:
+                        self._record_file_operation_after(
+                            tool_name, args, file_path_before, local_session_id, local_call_id
+                        )
+                    elif tool_failed:
+                        # 工具以 ToolResult(False) 正常失败（未走异常分支）：清理执行前备份；
+                        # UI 关闭导致的成功后降级不清，文件可能已写入，备份留给撤销。
+                        self._cleanup_backup_on_failure(local_session_id, local_call_id)
 
                 # 自动 LSP 诊断：文件编辑成功后，若开启则自动诊断
                 if result and result.success and self._is_write_group(tool_name):
@@ -1150,11 +1152,13 @@ class ToolExecutor:
                 self._trigger_post_tool_use(
                     tool_name, args, result, enabled=trigger_hooks, current_message_text=current_message_text,
                     hook_messages=hook_messages,
+                    projected_usage=(hook_context or {}).get("_projected_usage"),
                     session_id=local_session_id,
                 )
                 # 子调用的结构化副本只对应原文。Hook 替换正文后不得再返回旧数据。
                 if expected is not None and result.content != original_content:
                     result.data = None
+                capability_learning.finish(attempt, result)
                 return result
             except Exception as e:
                 # 文件编辑操作失败时清理备份
@@ -1164,8 +1168,11 @@ class ToolExecutor:
                 self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks,
                                             current_message_text=current_message_text, hook_messages=hook_messages,
                                             session_id=local_session_id)
+                capability_learning.finish(attempt, err_result)
                 return err_result
 
+        if self._is_write_group(tool_name):
+            self._cleanup_backup_on_failure(local_session_id, local_call_id)
         return ToolResult(False, error=f"Unknown tool: {tool_name}")
 
     def _get_required_args(self, tool_name: str) -> list:
@@ -1193,8 +1200,10 @@ class ToolExecutor:
                 runner = runner_getter(session_id) if callable(runner_getter) else None
                 engine = getattr(runner, "engine", None)
                 name = str(getattr(engine, "_current_agent", "") or "")
-                if name:
+                if engine is not None:
                     return name
+                if callable(runner_getter):
+                    return ""
             return str(getattr(self._backend.chat_engine, "_current_agent", "") or "")
         except Exception:
             return ""
@@ -1255,11 +1264,13 @@ class ToolExecutor:
                 ungated=set(),
             )
 
+        management = None
         env = {"desktop_automation_enabled": True}
         try:
             from app.utils.config import Settings
 
             settings = Settings.get_instance()
+            management = getattr(settings, "ai_capability_management", None)
             env["desktop_automation_enabled"] = bool(
                 getattr(settings, "llm_desktop_automation_enabled", None)
                 and settings.llm_desktop_automation_enabled.value
@@ -1276,9 +1287,12 @@ class ToolExecutor:
         # 旧 services 键由能力池投影：只有一份实现（providers/tool_core.py）。
         # 键表进程级冻结（_tool_legacy_projection），只消除重复的静态过滤；
         # pool.legacy / "cap in pool" 仍每次调用，host 相关值不缓存。
+        # 显式声明所需旧键的工具只投影这些键，避免纯脚本和读文件也初始化 MCP、子代理。
+        # 未声明的插件仍保留全部兼容键。这里仅收窄投影，授权仍由能力池判定。
+        requested = (getattr(reg, "metadata", None) or {}).get("legacy_services")
         services = {}
         for _old, _cap in _tool_legacy_projection():
-            if _cap in pool:
+            if (requested is None or _old in requested) and _cap in pool:
                 # 用 pool.legacy 而非 pool[_cap]：一个能力可对应多个语义不同的
                 # 旧键（如 agent.read → get_agent_manager / get_agent_prompt），
                 # 直接取主实现会让两个键拿到同一个值。
@@ -1290,12 +1304,13 @@ class ToolExecutor:
                 services[_svc_key] = _AuditedService(plugin_name, _svc_key, services[_svc_key])
 
         # subagent 历史上走 ctx["sub_agent_manager"] 而非 services 键，单独取
-        sub_agent = pool["subagent.run"] if "subagent.run" in pool else None
+        needs_subagent = requested is None or "sub_agent_manager" in requested
+        sub_agent = pool["subagent.run"] if needs_subagent and "subagent.run" in pool else None
         if sub_agent is not None:
             sub_agent = _AuditedService(plugin_name, "subagent", sub_agent)
 
         # 团队身份（会话化）：成员身份 = session_id。优先按执行会话查 TeamManager；
-        # 未命中时回退旧窗口级 builtin_tools 上下文（兼容老路径/无会话调用）。
+        # 只有无会话调用才允许使用旧窗口级 builtin_tools 上下文。
         team_member_id = ""
         team_agent_name = ""
         try:
@@ -1308,7 +1323,7 @@ class ToolExecutor:
                 team_agent_name = tm.get_member_agent_name(sid_key) or ""
         except Exception:
             pass
-        if not team_member_id and bt is not None:
+        if not session_id and bt is not None:
             member_id = getattr(bt, "_team_window_id", "") or ""
             if member_id:
                 try:
@@ -1340,6 +1355,55 @@ class ToolExecutor:
             "denied_tools": self._denied_tools_for_call(hook_context, session_id),
         }
 
+        is_search = plugin_name == "assistant_hub" and getattr(reg, "name", "") == "tool_search"
+        if is_search or (plugin_name == "system-interact" and getattr(reg, "name", "") == "mcp_manage"):
+            from app.tools.tool_loading import can_discover
+
+            child = bool((hook_context or {}).get("is_subagent_call"))
+            denied = ctx["denied_tools"]
+            ctx["allow_deferred"] = lambda name: can_discover(name, session_id, denied, child=child)
+        if is_search and "subagent" not in ctx["denied_tools"]:
+            supplied = hook_context or {}
+            events = supplied.get("_session_events")
+            selection = getattr(events, "selection", None)
+            if (
+                selection
+                and events.sid == session_id
+                and not events.child
+                and not supplied.get("is_subagent_call")
+                and events.allowed_tools is None
+                and supplied.get("_expected_entry") is None
+            ):
+                cancelled = supplied.get("_cancelled")
+
+                def select(steps, rows, recall, *, page, discover):
+                    def stopped():
+                        return (
+                            events.closed
+                            or events.selection is not selection
+                            or events.allowed_tools is not None
+                            or bool(cancelled and cancelled())
+                        )
+
+                    return selection.choose(steps, rows, recall, page=page, discover=discover, cancelled=stopped)
+
+                ctx["select_candidates"] = select
+        if is_search and getattr(management, "value", False) is True:
+            try:
+                from app.core.services import capability_learning
+
+                capability_learning.attach(ctx)
+            except Exception as exc:
+                logger.debug(f"[能力检索] 本轮跳过学习 {type(exc).__name__}")
+
+        # 仅按需查询工作区，按发起会话定位项目，不读取前台窗口的当前项目。
+        if getattr(reg, "metadata", {}).get("project_workspaces") and session_id and self._backend:
+            project = self._backend.get_session_project(session_id)
+            ctx["project"] = project
+            memory = self._backend.memory_manager
+            if project and memory and not getattr(self._backend.get_current_session(session_id), "is_temp", False):
+                ctx["additional_workspaces"] = memory.additional_workspaces(project, ctx["workdir"])
+
         if (bridge := (hook_context or {}).get("_nested_dispatch")) and reg.metadata.get("nested_tools"):
             ctx["dispatch_readonly"] = bridge.dispatch
             ctx["is_cancelled"] = bridge.cancelled
@@ -1369,7 +1433,16 @@ class ToolExecutor:
         except (TypeError, ValueError):
             has_ctx = True
 
+        evidence = getattr(events, "evidence", None) if events and events.sid == session_id else None
+
         def _run():
+            if evidence and evidence.blocked(reg.source, reg.name, args, call_id):
+                return ToolResult(False, error="该请求已执行但结果未确认，已跳过重复操作。请按已有结果答复。")
+            if batch := (hook_context or {}).get("_explicit_read"):
+                if not batch.matches(reg, ctx, call_id, args):
+                    return ToolResult(False, error="读取目标或权限已变更，请重新确认。")
+                if args.get("mode") == "symbols":
+                    ctx["explicit_symbol_limit"] = batch.symbol_limit
             # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
             # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量
             # impl 本身）。只告警不改行为——存量调用点（如插件自动化工具）会
@@ -1377,9 +1450,25 @@ class ToolExecutor:
             _t0 = time.monotonic()
             try:
                 if has_ctx:
-                    result = impl(tool_ctx=ctx, **args)
+                    if plugin_name == "system-core" and events:
+                        from app.core.tools.execution_context import get_active_tool_context
+
+                        proof = get_active_tool_context().get("verification")
+                        if proof in ("verify_write", "verify_tests"):
+                            ctx[proof] = True
+                        if evidence and reg.name == "bash":
+                            from app.core.services.capability_acceptance import is_test_command
+
+                            if is_test_command(str(args.get("command") or "")):
+                                ctx["verify_tests"] = True
+                if "delivery_guard" in (getattr(reg, "metadata", None) or {}):
+                    from app.core.services.delivery_guard import dispatch
+
+                    result = dispatch(
+                        reg, args, ctx, lambda: impl(tool_ctx=ctx, **args) if has_ctx else impl(**args)
+                    )
                 else:
-                    result = impl(**args)
+                    result = impl(tool_ctx=ctx, **args) if has_ctx else impl(**args)
             finally:
                 if threading.current_thread() is threading.main_thread():
                     _ms = (time.monotonic() - _t0) * 1000
@@ -1388,15 +1477,22 @@ class ToolExecutor:
                             f"[ToolOnMainThread] tool={reg.name} 在主线程执行 {_ms:.0f}ms"
                             "（应走 worker/工具线程池，长时间持有会冻结界面）"
                         )
-            if isinstance(result, ToolResult):
-                return result
-            return ToolResult(True, content=str(result))
+            if not isinstance(result, ToolResult):
+                result = ToolResult(True, content=str(result))
+            if evidence:
+                evidence.capture(call_id, reg, args, result, ctx.get("workdir") or "")
+            if getattr(management, "value", False) is True:
+                from app.core.services.capability_management import record_use
+
+                record_use(self, session_id, reg.name, args, result.success)
+            return result
 
         return _run
 
     def _execute_mcp_tool(
         self, tool_name: str, args: dict, trigger_hooks: bool = True, current_message_text: Optional[str] = None,
         hook_messages: Optional[List[Dict]] = None, expected=None, session_id: str = "",
+        projected_usage: tuple[int, int] | None = None,
     ) -> ToolResult:
         """执行 MCP 工具调用"""
         # 执行前检查 ToolExecutor 有效性
@@ -1419,12 +1515,16 @@ class ToolExecutor:
         if not mcp_manager.is_connected:
             return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
+        from app.core.services import capability_learning
+
+        attempt = capability_learning.begin(tool_name, args)
         try:
             options = {"expected": expected} if expected is not None else {}
             result = mcp_manager.call_tool_sync(tool_name, args, **options)
         except TimeoutError as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' timeout: {e}")
             err_result = ToolResult(False, error="MCP 工具调用超时，请稍后重试")
+            capability_learning.finish(attempt, err_result)
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
@@ -1434,6 +1534,7 @@ class ToolExecutor:
         except Exception as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' raised exception: {e}")
             err_result = ToolResult(False, error=f"MCP 工具执行异常: {str(e)}")
+            capability_learning.finish(attempt, err_result)
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
@@ -1454,9 +1555,11 @@ class ToolExecutor:
             enabled=trigger_hooks,
             current_message_text=current_message_text,
             hook_messages=hook_messages,
+            projected_usage=projected_usage,
             session_id=session_id,
         )
 
+        capability_learning.finish(attempt, result)
         return result
 
     def _try_recover_mcp_prefix(self, tool_name: str) -> Optional[str]:

@@ -90,6 +90,32 @@ def test_attach_migrates_off_previous_card(fresh_registry):
     assert second.ensured == ["panel"]
 
 
+def test_attach_isolated_per_session_and_accepts_explicit_card(fresh_registry):
+    """同窗口多会话各自一桶：B 会话 attach 不摘 A 会话卡；显式 card/session_id 可定向"""
+    fresh_registry.register_card_inline_panel("demo", "panel", _FakePanel)
+
+    class _Host(_StubHost):
+        _window_id = "w1"
+        _current_session_id = "sA"
+
+    a1, a2, b1 = _StubCard("a1"), _StubCard("a2"), _StubCard("b1")
+    host = _Host(card=a1)
+    fresh_registry.attach_card_inline_panel("panel", main_widget=host)
+
+    host._current_session_id = "sB"
+    host._current_assistant_card = b1
+    fresh_registry.attach_card_inline_panel("panel", main_widget=host)
+
+    assert a1.removed == [], "B 会话 attach 不得摘掉 A 会话卡片上的面板"
+    assert b1.ensured == ["panel"]
+
+    # 回到 A 会话的新卡：显式 card/session_id 迁卡只摘同桶旧卡 a1
+    fresh_registry.attach_card_inline_panel("panel", main_widget=host, card=a2, session_id="sA")
+    assert a1.removed == ["panel"]
+    assert a2.ensured == ["panel"]
+    assert b1.removed == []
+
+
 def test_attach_without_card_returns_none(fresh_registry):
     fresh_registry.register_card_inline_panel("demo", "panel", _FakePanel)
     assert fresh_registry.attach_card_inline_panel("panel", main_widget=_StubHost()) is None

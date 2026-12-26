@@ -31,9 +31,11 @@ def worker(tmp_path, monkeypatch):
     (tmp_path / "b.py").write_bytes(b"x = 42\n")
     executor = ToolExecutor(workdir=str(tmp_path))
     tools = [reg.get(name).schema for name in ("programmatic", "glob", "list", "read", "grep")]
-    return OpenAIChatWorker(
+    cleanup = reg.get("programmatic").impl.__globals__["_close_launcher"]
+    yield OpenAIChatWorker(
         [], [], {}, tools=tools, tool_executor=executor, permission_check_callback=lambda *_: "allow"
     )
+    cleanup()
 
 
 def invoke(worker, code, timeout=10):
@@ -196,7 +198,7 @@ def test_hook_block_is_recoverable(worker, monkeypatch):
 
 def test_runtime_memory_and_unicode(worker):
     assert "本地 PTC" in invoke(worker, "emit(new ArrayBuffer(67108864).byteLength)")
-    assert json.loads(invoke(worker, "emit('前一次'); emit({结果:'完成'})")) == {"结果": "完成"}
+    assert json.loads(invoke(worker, "emit('前一次'); emit({结果:'完成'})")) == ["前一次", {"结果": "完成"}]
 
 
 def test_read_context_and_empty_result(worker, monkeypatch):
@@ -701,19 +703,20 @@ def test_defer_todos_and_artifact_alias(worker):
         """,
     )
     assert json.loads(output) == [[], [], False], output
-    assert worker.tool_executor.get_todos() == []
+    todo_keys = [k for k in worker.tool_executor._window_state if str(k).startswith("todo")]
+    assert all(not worker.tool_executor.window_state_get(k) for k in todo_keys)
     assert results[-1].to_dict()["todos"] == []
     assert [item["description"] for item in results[-1].artifacts] == ["源码", "示例"]
 
 
-def test_truncated_object_and_emit_warning(worker):
+def test_truncated_object_and_emit_append(worker):
     results = []
     worker.tool_result_received.connect(lambda *args: results.append(args[-1]))
     output = invoke(worker, r"""text('first'); emit({s:'中🙂"\n'.repeat(9000)})""")
     info = json.loads(output)
-    assert info["truncated"] and info["preview"].startswith('{"s":"中🙂')
+    assert info["truncated"] and info["preview"].startswith('["first",{"s":"中🙂')
     assert len(output.encode()) <= info["limit_bytes"] == 32768 < info["original_bytes"]
-    assert results[-1].data["emits"] == 2 and "最后一次" in results[-1].data["warning"]
+    assert results[-1].data["emits"] == 2 and "warning" not in results[-1].data
 
 
 @pytest.mark.parametrize(
@@ -887,3 +890,221 @@ def test_nested_shell_respects_deadline(worker, tmp_path):
     output = invoke(worker, "return tools.bash({command:'sleep 4; echo late > late',description:'等待'})", timeout=1)
     assert "超时" in output and time.monotonic() - start < 2.5, output
     assert not (tmp_path / "late").exists()
+
+
+def test_handled_control_failures_keep_partial_results(worker, tmp_path, monkeypatch):
+    expose(worker, "write")
+    output = invoke(
+        worker,
+        """
+        const rows = parallel([()=>tools.read({path:'b.py'}),()=>tools.write({path:'bad.txt',content:'x',description:'测试'})]);
+        return [rows[0].text,rows[1].code];
+    """,
+    )
+    assert json.loads(output) == ["x = 42", "parallel_not_allowed"]
+    assert not (tmp_path / "bad.txt").exists()
+    plugin = ToolRegistry.get_instance().get("programmatic")
+    assert plugin and plugin.impl
+    monkeypatch.setitem(plugin.impl.__globals__, "_MAX_CALLS", 1)
+    output = invoke(worker, "const first=tools.list();try{tools.list()}catch(e){emit([first.items.length,e.code])}")
+    assert json.loads(output) == [2, "call_limit"]
+    rows = json.loads(invoke(worker, "return tools.parallel([{name:'list'},{name:'list'}])"))
+    assert rows[0]["ok"] and rows[1]["code"] == "call_limit" and rows[1]["skipped_count"] == 1
+
+
+def test_script_search_ranks_coding_tasks_within_visible_scope(worker):
+    out = invoke(
+        worker,
+        """
+        return [tools.search('正则查找 TODO 注释')[0].name,
+                tools.search('打开 src/main.py')[0].name,
+                tools.search('新建配置文件').some(t=>t.name==='write')];
+    """,
+    )
+    assert json.loads(out) == ["grep", "read", False]
+
+
+def test_script_rejects_oversize_before_decoding(worker, tmp_path):
+    entry = ToolRegistry.get_instance().get("programmatic")
+    (tmp_path / "large.js").write_bytes(b"x" * 131072 + b"\xff")
+    result = entry.impl({"workdir": str(tmp_path)}, script="large.js")
+    assert not result.success and "128 KiB" in result.error
+
+
+def test_nested_team_check_uses_calling_session(worker, monkeypatch):
+    from app.core.tools.nested_calls import NestedCalls
+
+    registry = ToolRegistry.get_instance()
+    parent = registry.get("programmatic")
+    child = registry.get("read")
+    monkeypatch.setattr(child, "team_only", True)
+    monkeypatch.setattr(worker, "session_id", "background")
+    monkeypatch.setattr(worker.tool_executor, "_check_team_member", lambda sid: sid == "background")
+    calls = NestedCalls(worker, "p", parent)
+    assert calls._allowed("read", child, {"read"}, set())
+    assert not calls._allowed("read", child, set(), set())
+
+
+@pytest.fixture
+def local_runner(worker):
+    impl = ToolRegistry.get_instance().get("programmatic").impl
+    if not impl.__globals__["_can_preload"]():
+        pytest.skip("当前平台仅支持 spawn")
+    return impl
+
+
+def _run_local(impl, code, **kwargs):
+    ctx = {"is_cancelled": lambda: False, "dispatch_readonly": lambda *_: {"text": "ok"}}
+    return impl(ctx, code, "独立脚本回归", **kwargs)
+
+
+def test_launcher_reuses_only_clean_parent(local_runner):
+    import psutil
+
+    impl = local_runner
+    first = _run_local(impl, "globalThis.leaked = args.x; Array.prototype.extra = 3; return leaked", args={"x": 17})
+    assert first.success and first.content == "17" and first.data["launcher"] == "cold"
+    proc = impl.__globals__["_launcher"][0]
+    assert not psutil.Process(proc.pid).children()
+    second = _run_local(impl, "return [typeof leaked,typeof [].extra,typeof args.x,tools.budget().calls]")
+    assert second.success and json.loads(second.content) == ["undefined", "undefined", "undefined", 0]
+    assert second.data["launcher"] == "warm" and impl.__globals__["_launcher"][0] is proc
+    assert not psutil.Process(proc.pid).children()
+
+
+def test_timeout_reaps_execution_process_and_keeps_launcher(local_runner):
+    import psutil
+
+    failed = _run_local(local_runner, "emit('progress'); while(true){}", timeout=1)
+    assert not failed.success and "超时" in failed.error and "progress" in failed.error
+    proc = local_runner.__globals__["_launcher"][0]
+    assert not psutil.Process(proc.pid).children()
+    retry = _run_local(local_runner, "return 42")
+    assert retry.content == "42" and retry.data["launcher"] == "warm"
+
+
+def test_idle_exit_and_launcher_restart(local_runner, monkeypatch):
+    state = local_runner.__globals__
+    monkeypatch.setitem(state, "_LAUNCHER_IDLE", 0.15)
+    assert _run_local(local_runner, "return 1").data["launcher"] == "cold"
+    proc = state["_launcher"][0]
+    assert proc.wait(timeout=3) == 0
+    assert _run_local(local_runner, "return 2").data["launcher"] == "cold"
+    assert state["_launcher"][0] is not proc
+
+
+def test_launcher_failure_before_delivery_uses_spawn_once(local_runner, monkeypatch):
+    import subprocess
+
+    def unavailable(*a, **kw):
+        raise OSError("启动器不可用")
+
+    monkeypatch.setattr(subprocess, "Popen", unavailable)
+    calls = []
+    ctx = {"is_cancelled": lambda: False, "dispatch_readonly": lambda *a: calls.append(a) or {"text": "ok"}}
+    result = local_runner(ctx, "return tools.read({path:'x'}).text")
+    assert result.success and result.content == '"ok"' and result.data["launcher"] == "spawn"
+    assert len(calls) == 1
+    assert not local_runner.__globals__["_can_preload"]()
+
+
+def test_busy_launcher_does_not_queue_another_session(local_runner):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, finish = threading.Event(), threading.Event()
+
+    def hold(*a):
+        entered.set()
+        assert finish.wait(5)
+        return {"text": "first"}
+
+    ctx = {"is_cancelled": lambda: False, "dispatch_readonly": hold}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(local_runner, ctx, "return tools.read({path:'x'}).text")
+        try:
+            assert entered.wait(3)
+            other = _run_local(local_runner, "return args.id", args={"id": "second"})
+            assert other.content == '"second"' and other.data["launcher"] == "spawn"
+        finally:
+            finish.set()
+        assert future.result().content == '"first"'
+
+
+def test_script_failure_after_dispatch_never_replays(local_runner):
+    calls = []
+    ctx = {"is_cancelled": lambda: False, "dispatch_readonly": lambda *a: calls.append(a) or {"text": "ok"}}
+    result = local_runner(ctx, "tools.read({path:'x'}); throw new Error('stop-here')")
+    assert not result.success and "stop-here" in result.error and len(calls) == 1
+
+
+def test_local_script_projects_only_requested_services(worker, monkeypatch):
+    from app.plugins.capabilities.pool import CapabilityPool
+
+    keys = []
+    original = CapabilityPool.legacy
+
+    def record(self, key, cap_id):
+        keys.append(key)
+        return original(self, key, cap_id)
+
+    monkeypatch.setattr(CapabilityPool, "legacy", record)
+    assert invoke(worker, "return 42") == "42"
+    assert not keys
+    assert json.loads(invoke(worker, "return tools.read({path:'b.py'}).text")) == "x = 42"
+    assert keys == ["window_state"]
+
+
+def test_launcher_restarts_after_runtime_update(local_runner, tmp_path, monkeypatch):
+    from tools.eol_guard import write_text_keep_eol
+
+    state = local_runner.__globals__
+    runtime = tmp_path / "runtime.py"
+    source = Path(state["_RUNTIME"]).read_text(encoding="utf-8")
+    write_text_keep_eol(runtime, source)
+    monkeypatch.setitem(state, "_RUNTIME", str(runtime))
+    assert _run_local(local_runner, "return 1").data["launcher"] == "cold"
+    previous = state["_launcher"][0]
+    write_text_keep_eol(runtime, source + "\n# runtime updated\n")
+    assert _run_local(local_runner, "return 2").data["launcher"] == "cold"
+    assert previous.poll() is not None
+
+
+def test_launcher_fallback_executes_large_args(worker):
+    impl = ToolRegistry.get_instance().get("programmatic").impl
+    result = _run_local(impl, "return args.s.length", args={"s": "x" * (2 * 1024 * 1024)})
+    assert result.success and result.content == "2097152" and result.data["launcher"] == "spawn"
+
+
+def test_launcher_does_not_start_for_cancelled_script(worker):
+    impl = ToolRegistry.get_instance().get("programmatic").impl
+    ctx = {"is_cancelled": lambda: True, "dispatch_readonly": lambda *_: None}
+    result = impl(ctx, "return 1")
+    assert not result.success and "取消" in result.error
+    assert impl.__globals__["_launcher"] is None
+
+
+def test_nested_read_skips_display_hash_but_keeps_edit_reference(worker, monkeypatch, tmp_path):
+    expose(worker, "edit")
+    read = ToolRegistry.get_instance().get("read").impl
+    monkeypatch.setitem(read.__globals__, "_fingerprint", lambda _: pytest.fail("嵌套读取无需计算展示指纹"))
+    output = invoke(
+        worker,
+        """
+        const f = tools.read({path: 'b.py'});
+        tools.edit({path:'b.py', ref:f.ref, oldString:'42', newString:'43', description:'更新常量'});
+        return [f.text, !!f.ref];
+        """,
+    )
+    assert json.loads(output) == ["x = 42", True]
+    assert (tmp_path / "b.py").read_bytes() == b"x = 43\n"
+
+
+def test_launcher_recycles_after_bounded_runs(local_runner, monkeypatch):
+    state = local_runner.__globals__
+    monkeypatch.setitem(state, "_LAUNCHER_MAX_RUNS", 2)
+    assert _run_local(local_runner, "return 1").data["launcher"] == "cold"
+    previous = state["_launcher"][0]
+    assert _run_local(local_runner, "return 2").data["launcher"] == "warm"
+    assert _run_local(local_runner, "return 3").data["launcher"] == "cold"
+    assert previous.poll() is not None

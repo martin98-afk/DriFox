@@ -12,7 +12,6 @@ utils → widgets 反向依赖（diff_viewer 等 utils 模块需要 diff 高亮�
 import difflib
 import os
 import re
-from functools import lru_cache
 from html import escape
 
 # ===== Pygments 语法高亮（行内 diff 代码着色，复用与 message_card 一致的 dracula 主题）=====
@@ -22,11 +21,13 @@ from pygments import highlight as _pyg_highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_for_filename, get_lexer_by_name, TextLexer
 
+from app.utils.render_cache import render_cache
+
 # 行内 diff 专用 formatter（缓存）：按风格切换，nowrap 不包裹 <pre>。
 # noclasses=False：token 只带 class，颜色由骨架 #hl-css 的 .line-code 规则决定，
 # 同一份 diff HTML 在深浅主题间通用（noclasses=True 会把颜色固化进 style，
 # 切主题必须重渲整段 diff 才能换色）。
-_DIFF_FORMATTER_CACHE: dict = {"style": None, "formatter": None}
+_DIFF_FORMATTER_CACHE: dict[str, HtmlFormatter] = {}
 
 
 # 行内 diff 高亮风格（与 message_card.py 同步，由 set_diff_highlight_style 切换）
@@ -60,16 +61,19 @@ def set_diff_highlight_style(style_name: str):
     global _current_diff_style
     if style_name != _current_diff_style:
         _current_diff_style = style_name
-        _DIFF_FORMATTER_CACHE["style"] = None
+        _DIFF_FORMATTER_CACHE.clear()
 
 
 def _get_diff_formatter(style: str | None = None):
     """获取 diff 高亮 formatter，随风格切换重建（缺省用当前全局风格）"""
     style = style or _current_diff_style
-    if _DIFF_FORMATTER_CACHE["style"] != style:
-        _DIFF_FORMATTER_CACHE["style"] = style
-        _DIFF_FORMATTER_CACHE["formatter"] = HtmlFormatter(nowrap=True, style=style, noclasses=False)
-    return _DIFF_FORMATTER_CACHE["formatter"]
+    # 清理缓存后允许从空字典重建。构造成功后才发布，后台任务只返回自己的局部引用。
+    formatter = _DIFF_FORMATTER_CACHE.get(style)
+    if formatter is None:
+        formatter = HtmlFormatter(nowrap=True, style=style, noclasses=False)
+        _DIFF_FORMATTER_CACHE.clear()
+        _DIFF_FORMATTER_CACHE[style] = formatter
+    return formatter
 
 
 _TEXT_LEXER = TextLexer()
@@ -173,7 +177,7 @@ _HL_CACHE_MAX = 4096
 _HL_CACHE_MAX_CHARS = 1024
 
 
-@lru_cache(maxsize=_HL_CACHE_MAX)
+@render_cache(maxsize=_HL_CACHE_MAX, max_bytes=4 * 1024 * 1024)
 def _highlight_code_line_cached(text: str, lexer, style: str) -> str:
     """_highlight_code_line 的缓存实现；style 入 key，切主题后旧条目自然不命中。"""
     try:
@@ -216,8 +220,10 @@ def _highlighted_word_diff_html(old_text: str, new_text: str, lexer) -> tuple:
     new_parts = []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
-            old_parts.append(_highlight_code_line("".join(old_tokens[i1:i2]), lexer))
-            new_parts.append(_highlight_code_line("".join(new_tokens[j1:j2]), lexer))
+            # 相同词段在左右视图复用完全相同的 HTML。
+            shared = _highlight_code_line("".join(old_tokens[i1:i2]), lexer)
+            old_parts.append(shared)
+            new_parts.append(shared)
         elif tag == "delete":
             old_parts.append(f'<span class="word-del">{_highlight_code_line("".join(old_tokens[i1:i2]), lexer)}</span>')
         elif tag == "insert":
@@ -229,4 +235,4 @@ def _highlighted_word_diff_html(old_text: str, new_text: str, lexer) -> tuple:
 
 
 # 词级差异分词正则（模块级别缓存，避免重复编译）
-_WORD_RE = re.compile(r"(\w+|\W+)")
+_WORD_RE = re.compile(r"\w+|\W+")

@@ -422,7 +422,11 @@ def _init_headless_backend(
                 "API_KEY": api_key,
                 # NOTE: chat_worker 读取的是 "API_URL" 而非 "APIBase"
                 "API_URL": base_url,
-                "最大Token": cfg.get("最大Token", cfg.get("max_tokens", 4096)),
+                # 窗口缺省时交由模型能力解析器决定，max_tokens 只约束输出。
+                **{key: cfg[key] for key in (
+                    "声明_上下文长度", "最大Token", "context_limit", "上下文长度", "max_context_tokens",
+                    "最大输出", "最大新Token", "max_tokens", "max_output_tokens", "最大循环轮数",
+                ) if key in cfg},
                 "温度": cfg.get("温度", cfg.get("temperature", 0.7)),
                 "认证方式": cfg.get("认证方式", "bearer"),
                 "思考模式": cfg.get("思考模式"),

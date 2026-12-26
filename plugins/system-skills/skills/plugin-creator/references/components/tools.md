@@ -13,8 +13,8 @@ description: Tools（工具插件化）开发指南——文件位置、最小�
 <plugin>/
 ├── tools/
 │   ├── my_tool.py        ← 每个工具文件暴露 register(registry)
-│   └── icons/            ← 深色图标（tools/icons/*.svg）
-│       └── icons_light/  ← 浅色图标（可选，缺省回退深色版）
+│   ├── icons/            ← 深色图标（tools/icons/*.svg）
+│   └── icons_light/  ← 浅色图标（可选，缺省回退深色版）
 └── .drifox-plugin/
     └── plugin.json       ← components.tools = true
 ```
@@ -23,13 +23,13 @@ description: Tools（工具插件化）开发指南——文件位置、最小�
 
 ```python
 # tools/my_tool.py
-from app.tools.result import ToolResult
+from app.plugins.sdk import ToolResult
 
 def _my_impl(tool_ctx, **kwargs):
     """impl 签名：impl(tool_ctx, **kwargs)
     tool_ctx: workdir / session_id / call_id / env / services
     """
-    return ToolResult(True, content=f"结果: {kwargs.get('text', '')}")
+    return ToolResult(True, content="工具已运行")
 
 def register(registry):
     registry.register(
@@ -58,17 +58,30 @@ def register(registry):
 | group | 建议 | 权限卡片分组（**同时是能力分组**，见下） |
 | description | 建议 | 权限卡片行内描述 |
 | aliases | 可选 | Claude Code 风格别名（hook/命令解析用） |
+| result_view | 可选 | 完成后的结构化视图回调，见下节 |
+| team_only | 可选 | 仅在团队场景使用 |
 | render | 可选 | body 渲染闭包：render(result, tool_name, tool_args, success) -> str\|None |
 | render_mode | 可选 | `""`=默认折叠卡 / `"inline"`=单行紧凑(无body) / `"expand"`=无折叠展开 / `"none"`=不渲染 |
 | preview | 可选 | 自然语言预览闭包：preview(tool_args) -> str（inline 卡/折叠头） |
 | summarize | 可选 | 压缩摘要闭包：summarize(tool_name, tool_args, content) -> str（历史压缩） |
 | metadata | 可选 | 行为标记 dict（见下表） |
 
+### 发现、加载与权限
+
+- `name` 要稳定，`cn_name`、`aliases` 写用户会搜索的说法，`group` 与操作匹配。描述首句写清动作、对象、边界。`metadata["discovery_intent"]` 只复用宿主已有且语义相符的意图，如 `file_read`。不确定时省略，避免抢占无关查询。无需插件另建索引或改用户偏好。
+- 分别验证 `tool_search(mode="discover", queries=[...])` 的自然表达、按 `tool_names` 精确查参数、角色禁用和实际调用。既有会话的工具 Schema 会冻结，注册表更新后可经 `tool_execute` 中转。另建会话验证加载偏好。搜索命中不授予执行权限。排查 MCP 时分开看服务启用、连接状态和工具可见性。
+- 只有确实安全、可重入、互不依赖的工具才设 `metadata={"ptc_parallel": True}`。脚本并发还要求 `danger="safe"`，且无 `resolve_call`、`nested_tools`、`interactive`、`ordered_calls` 等冲突标记。勿依赖插件级默认继承。执行任意命令必须标为 `dangerous`，禁止为并行或免确认而降低危险等级。
+- 资源清理可在 `metadata["on_plugin_unload"]` 放无参幂等回调。共享资源复用同一回调，验证重载失败保留旧工具、成功替换及卸载时释放。
+
+### 结构化结果视图 v1
+
+注册时传 `result_view=回调`。回调读取 `ctx["success"]`、`ctx["result"]` 和参数副本 `ctx["arguments"]`，只返回数据，禁止网络和启动任务。示例见 `examples/tool-plugin/tools/example_tool.py`。
+返回 `{"version": 1, "items": [{"kind": "text", "text": "已完成"}]}`，可选 `header` 布尔值。每个视图 1–16 项，文本 1–4096 字符。失败返回 `None` 回退，`render_mode="none"` 仍不展示。
+图片先通过 `ctx["image_info"]("path")` 或 `"file_path"` 确认资源可用，再返回 `{"kind":"image","arg":"path","width":160,"height":120,"action":"preview_image"}`，arg 与查询键相同，宽高均为 1–512 整数。相对路径需声明 `workdir.read`。验证历史回看时源文件已变更或删除的情况。
+
 ### 渲染三闭包（主程序零工具名硬编码）
 
 > 工具的**渲染完全由插件声明**：主程序 `render_helpers` 只做闭包路由 + 通用兜底。
-> 参考 `plugins/system-interact/tools/`（bash 终端块、question 弹窗、screenshot 图片、
-> codegraph 结构化、edit diff 均为插件闭包实现）。
 
 ```python
 def _render_body(result, tool_name, tool_args, success):
@@ -133,8 +146,8 @@ def _impl(tool_ctx, **kwargs):
 ```python
 from app.plugins.sdk import caps_for
 
-read_cfg = caps_for("plugin.config.read")   # 工具执行时同样可用
-api_key = read_cfg("tavily_api_key", "")
+read_cfg = caps_for("plugin.config.read", plugin="my-plugin", surface="tool")
+api_key = read_cfg("api_key", "") if read_cfg else ""
 ```
 
 ### 成果栏（ToolResult.artifacts，免声明）
@@ -161,7 +174,7 @@ kind ∈ image/video/html/text/file；空列表不改变已有成果。推送按
 
 ### 热插拔
 
-`tools/*.py` 文件增/删/改自动热生效（后台 watcher 轮询），无需重启；同名工具先注册者优先（工作树 plugins/ 优先于用户插件目录）。
+`tools/*.py` 文件增/删/改自动热生效（后台 watcher 轮询），无需重启；同根同名先注册者优先，跨根用户插件优先。注册变化与活跃会话的 Schema 快照分开验证。
 
 ### 参考
 

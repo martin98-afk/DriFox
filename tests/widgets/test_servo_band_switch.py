@@ -41,6 +41,62 @@ def _viewer_stub(**extra):
     return view
 
 
+@pytest.mark.parametrize("field,value", [
+    ("_has_charts", True), ("_band_pending", _MARKER), ("_paint_y", 8),
+    ("_image_generation", 1), ("_last_resize", (200, 80, 1)), ("_sparse_canvas", False),
+    ("_plane_active", True), ("_exporting_image", True), ("_image_y", 4),
+])
+def test_short_page_coverage_needs_exact_frame(field, value):
+    from PyQt5.QtGui import QImage
+
+    image = QImage(200, 80, QImage.Format_RGBA8888_Premultiplied)
+    image.setDevicePixelRatio(2)
+    view = _viewer_stub(
+        _image=image, _sparse_canvas=True, _band_pending=None, _has_charts=False,
+        _frame_generation=0, _last_resize=(200, 80, 2), _surface_height=lambda: 40,
+        devicePixelRatioF=lambda: 2, width=lambda: 100, height=lambda: 39,
+    )
+    assert view._covers_static_view()
+    setattr(view, field, value)
+    assert not view._covers_static_view()
+
+
+def test_stream_progress_cannot_cross_document_or_geometry():
+    page = SimpleNamespace(_dom_text_len=2)
+    view = _viewer_stub(
+        _page=page, _console_prefix="active:", _sparse_canvas=True, _streaming=True,
+        _geometry_epoch=8, _geom_cycle=1, _frames_paused=False,
+    )
+    for message in (
+        "old:pywebview_progress:8|3", "active:pywebview_progress:7|3",
+        "active:pywebview_progress:8|-1", "active:pywebview_progress:8|a",
+    ):
+        view._receive_document_message(message)
+        assert page._dom_text_len == 2
+    view._receive_document_message("active:pywebview_progress:8|3")
+    assert page._dom_text_len == 3
+    view._frames_paused = True
+    view._receive_document_message("active:pywebview_progress:8|4")
+    assert page._dom_text_len == 3
+
+
+@pytest.mark.parametrize("ratio,width", [(1.0, 15999), (1.25, 3189), (2.0, 980), (2.5, 6000)])
+@pytest.mark.parametrize("state", ["_canvas_requested", "_shared_canvas"])
+def test_compact_canvas_physical_band_limits(qapp, ratio, width, state):
+    view = _viewer_stub(
+        _full_card_height=True,
+        width=lambda: width,
+        height=lambda: 20000,
+        window=lambda: SimpleNamespace(height=lambda: 5000),
+        devicePixelRatioF=lambda: ratio,
+        **{state: True},
+    )
+    band = round(view._surface_height() * ratio)
+    assert 0 < band <= 4000
+    assert band * round(width * ratio) <= view._compact_canvas_pixels
+    assert view.height() == 20000
+
+
 @pytest.mark.parametrize("first", [1, 5, 100])
 def test_incremental_frame_never_fakes_the_marker(qapp, first):
     """脏行不从 0 开始时，顶部像素是旧残留，不能当成标记帧。"""
@@ -78,6 +134,16 @@ def test_horizontal_partial_frame_cannot_fake_the_marker(qapp):
     assert view._band_pending == _MARKER
 
 
+def test_export_height_ignored_until_plane_restore(qapp):
+    """拼图已返回而页面样式尚未撤下时，不能把 2773 像素的正文缩成导出带。"""
+    view = _viewer_stub(
+        _exporting_image=False, _export_token=2, _band_pending=2,
+        _document_height=2773, _paint_y=1044, _band_target=1044,
+    )
+    view._on_height_reported(722)
+    assert view._document_height == 2773 and view._paint_y == 1044
+
+
 def test_empty_document_window_does_not_shrink_card(qapp):
     """容器清空→重建窗口：h=11 且 dom_text_len=0，不能把长卡缩成 40。"""
     view = _viewer_stub(
@@ -107,10 +173,19 @@ def test_resize_defers_visible_band_sync(qapp):
     view._is_js_ready = True
     calls = []
     view._sync_visible_band = lambda: calls.append(True)
-    ServoView.resizeEvent(view, QResizeEvent(QSize(20, 20), QSize(10, 10)))
+    for width in range(20, 28):
+        ServoView.resizeEvent(view, QResizeEvent(QSize(width, 20), QSize(width - 1, 20)))
     assert calls == []
     QCoreApplication.processEvents()
     assert calls == [True]
+    ServoView.resizeEvent(view, QResizeEvent(QSize(30, 20), QSize(27, 20)))
+    view._is_js_ready = False
+    QCoreApplication.processEvents()
+    assert calls == [True]
+    view._is_js_ready = True
+    ServoView.resizeEvent(view, QResizeEvent(QSize(32, 20), QSize(30, 20)))
+    QCoreApplication.processEvents()
+    assert calls == [True, True]
     view.deleteLater()
     QCoreApplication.processEvents()
 
@@ -159,6 +234,76 @@ def test_partial_frame_cannot_confirm_marker_removal(qapp, first, end):
     assert view._paint_y == 0
 
 
+@pytest.mark.parametrize(("direction", "pos", "expected"), [(1, 200, 50), (-1, 850, 700)])
+def test_wrong_prediction_keeps_frame_and_queued_input(qapp, direction, pos, expected):
+    """急停或反向时，重取以真实视口为中心的画面，不展示越过落点的预测帧。"""
+    from PyQt5.QtCore import QRect
+
+    requests, sent = [], []
+    view = _viewer_stub(
+        _shared_canvas=True,
+        _band_prediction=direction,
+        _band_input=[("move", None, {})],
+        visibleRegion=lambda: SimpleNamespace(boundingRect=lambda: QRect(0, pos, 200, 300)),
+        _surface_height=lambda: 600,
+        height=lambda: 2000,
+        _request_band=requests.append,
+        _send=sent.append,
+    )
+    view._present_frame(_MARKER, 200, 600, first=0, end=600)
+    assert sent == ["presented"]
+    assert requests == [expected]
+    assert view._paint_y == view._image_y == 0
+    assert view._band_input == [("move", None, {})]
+
+
+def test_composite_band_ignores_outdated_frame_after_cancel(qapp):
+    sent = []
+    view = _viewer_stub(
+        _plane_active=True,
+        _band_pending=None,
+        _band_serial=7,
+        _image_generation=3,
+        _send=sent.append,
+    )
+    view._dispatch({"event": "frame", "band_token": 6})
+    assert sent == ["presented"]
+    assert view._image_generation is None
+    assert view._paint_y == view._image_y == 0
+
+
+def test_composite_band_uses_frame_token_without_marker(qapp, monkeypatch):
+    from app.widgets.servo_view import ServoView
+
+    commits = []
+    view = _viewer_stub(_band_pending=11, _received_band=11, _sync_visible_band=lambda: None)
+    monkeypatch.setattr(ServoView, "_present_frame", lambda self, *a, **kw: commits.append(self._paint_y))
+    view._present_frame(bytes(16), 2, 2, generation=4)
+    assert commits == [400]
+    assert view._band_pending is None
+
+
+def test_correct_prediction_stays_on_shared_pixels(qapp, monkeypatch):
+    from PyQt5.QtCore import QRect
+
+    from app.widgets.servo_view import ServoView
+
+    frames = []
+    view = _viewer_stub(
+        _shared_canvas=True,
+        _band_prediction=1,
+        visibleRegion=lambda: SimpleNamespace(boundingRect=lambda: QRect(0, 500, 200, 300)),
+        _surface_height=lambda: 600,
+        _sync_visible_band=lambda: None,
+        _clear_frame_stamp=lambda *args: None,
+    )
+    monkeypatch.setattr(ServoView, "_present_frame", lambda self, *args, **kw: frames.append(kw["surface"]))
+    view._present_frame(_MARKER, 200, 600, first=0, end=600)
+    assert frames == [None]
+    assert view._band_pending is None
+    assert view._paint_y == 400
+
+
 def test_texture_waits_for_probed_marker_and_clean_frame(qapp, monkeypatch):
     from app.widgets.servo_view import ServoView
 
@@ -175,3 +320,161 @@ def test_texture_waits_for_probed_marker_and_clean_frame(qapp, monkeypatch):
     view._present_frame(bytes(4), 8, 8, surface=3)
     assert view._paint_y == 400
     assert calls == [("presented", {}), ("presented", {}), ("surface_probe", {"enabled": False}), ("show", 3)]
+
+
+def test_fold_holds_previous_surface_until_matching_frame(qapp):
+    moves = []
+    sent = []
+    view = _viewer_stub(
+        _full_card_height=True,
+        _band_pending=None,
+        _surface_widget=SimpleNamespace(height=lambda: 120, move=lambda x, y: moves.append((x, y))),
+        _surface_height=lambda: 180,
+        height=lambda: 180,
+        devicePixelRatioF=lambda: 2,
+        _confirmed_toggle_height=180,
+        _resize_locked=False,
+        _send=sent.append,
+    )
+    view.align_fold_frame_to_bottom()
+    assert moves == [(0, 60)]
+    view._present_frame(b"", 800, 240, surface=object())
+    assert sent == ["presented"]
+    # 绘制带有独立坐标，不能按短卡的底边移动。
+    view._paint_y = 500
+    view.align_fold_frame_to_bottom()
+    assert moves == [(0, 60)]
+
+
+@pytest.mark.parametrize(("canvas", "dom"), [(360, 242), (320, 180), (360, 0)])
+def test_fold_rejects_mismatched_composite_even_at_correct_canvas_size(qapp, canvas, dom):
+    presented = []
+    view = _viewer_stub(
+        _band_pending=None,
+        _full_card_height=True,
+        _surface_widget=object(),
+        _fold_probe_timer=SimpleNamespace(isActive=lambda: True),
+        _confirmed_toggle_height=180,
+        _resize_locked=False,
+        _surface_height=lambda: 180,
+        height=lambda: 180,
+        devicePixelRatioF=lambda: 2,
+        _send=presented.append,
+    )
+    stamp = bytes((213, 192 + dom // 64, 192 + dom % 64, 255))
+    view._present_frame(stamp, 800, canvas, surface=object())
+    assert presented == ["presented"]
+    assert view._image_generation == -1
+
+
+def test_history_worker_does_not_replace_reused_viewer(qapp):
+    from concurrent.futures import Future
+
+    old, new = Future(), Future()
+    job = ((7, None, "old"), old)
+    updates = []
+    view = _viewer_stub(_history_text_job=job, _render_seq=8, _perform_update=lambda: updates.append(True))
+    view._on_history_text_done(new)
+    assert view._history_text_job is job
+    view._on_history_text_done(old)
+    assert "_history_text_job" not in view.__dict__
+    assert not updates
+
+
+def test_old_final_markdown_does_not_replace_new_reply(qapp):
+    from concurrent.futures import Future
+
+    old = Future()
+    updates = []
+    view = _viewer_stub(
+        _history_text_job=((-2, None, "old"), old),
+        _final_render_seq=-3,
+        _render_seq=8,
+        _final_render_pending=True,
+        _is_history=False,
+        _perform_update=lambda: updates.append(True),
+    )
+    view._on_history_text_done(old)
+    assert "_history_text_job" not in view.__dict__
+    assert view._final_render_pending and not updates
+
+
+def test_repeated_band_checks_skip_unchanged_mapping_but_recover_missing_pixels(qtbot, monkeypatch):
+    from PyQt5.QtCore import QProcess
+    from PyQt5.QtWidgets import QWidget
+
+    from app.widgets.servo_view import ServoView
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(480, 440)
+    view = ServoView(host)
+    view.resize(440, 2400)
+    view._is_js_ready = True
+    view._band_pending = None
+    view._paint_y = 0
+    view._surface_height = lambda: host.height() * 2
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.Running)
+    monkeypatch.setattr(view, "_send", lambda *args, **kwargs: None)
+    mapped = []
+    original = view._resize_frame_mapping
+
+    def track(size):
+        mapped.append(size)
+        original(size)
+
+    monkeypatch.setattr(view, "_resize_frame_mapping", track)
+    try:
+        # 真正的 Qt 屏幕、窗口几何和共享映射。仅替换宿主进程的消息接收端。
+        view._resize_page()
+        mapped.clear()
+        for _ in range(24):
+            CodeWebViewer._sync_visible_band(view)
+        assert not mapped
+        host.resize(480, 520)
+        CodeWebViewer._sync_visible_band(view)
+        assert len(mapped) == 1 and view._last_resize[1] == round(1040 * view.devicePixelRatioF())
+        view._release_frame_mapping()
+        CodeWebViewer._sync_visible_band(view)
+        assert len(mapped) == 2 and view._frame_capacity > 0
+        view.setFramesPaused(True)
+        CodeWebViewer._sync_visible_band(view)
+        assert view._frame_capacity == 0
+        view.setFramesPaused(False)
+        assert view._frame_capacity > 0
+    finally:
+        view._release_frame_mapping()
+
+
+@pytest.mark.parametrize("target", [3208, 9760])
+def test_interrupt_keeps_last_complete_tail_until_compositor_has_new_layout(qapp, target, monkeypatch):
+    from app.widgets.servo_view import ServoView
+
+    sent, commits = [], []
+    monkeypatch.setattr(ServoView, "_present_frame", lambda *args, **kwargs: commits.append("stale"))
+    view = _viewer_stub(
+        _full_card_height=True,
+        _stop_band_height=1600,
+        _confirmed_toggle_height=target,
+        _band_pending=19,
+        _received_band=19,
+        _band_target=target - 1600,
+        _paint_y=target + 128,
+        _image_y=target - 1600,
+        height=lambda: target,
+        devicePixelRatioF=lambda: 1,
+        _send=sent.append,
+        _commit_band=lambda *args: commits.append(args[-1]),
+    )
+    # Qt 已把旧图贴底，下一带请求还没发出时，旧位置可能又回一张空白尾帧。
+    view._band_pending = None
+    view._present_frame(bytes(4), 708, 1600, generation=3)
+    assert sent == ["presented"] and view._image_y == target - 1600
+    # 合成偏移已生效，同一 token 的第一张图仍可能来自停止前的长文。
+    view._band_pending = 19
+    view._present_frame(bytes(4), 708, 1600, generation=3)
+    assert not commits and sent == ["presented", "presented"] and view._band_pending == 19
+    assert view._image_generation == -1
+    tag = bytes((213, 192 + ((target >> 6) & 63), 192 + (target & 63), 255))
+    view._present_frame(tag, 708, 1600, generation=3)
+    assert commits == [True] and not view.__dict__.get("_stop_band_height")

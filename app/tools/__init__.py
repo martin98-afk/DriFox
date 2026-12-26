@@ -11,7 +11,9 @@ import copy
 import platform
 import time
 from pathlib import Path
+from threading import RLock
 from typing import Any, Dict, List, Optional
+from weakref import ref
 
 from loguru import logger
 from PyQt5.QtCore import QObject
@@ -20,6 +22,7 @@ from PyQt5.QtCore import QObject
 # mcp(247ms)/lsprotocol(255ms)/plugin_tool_loader(262ms) 三条重链：
 # - get_lsp_manager / LspToolsIntegration → BuiltinTools._register_tools() 内导入
 # - MCPClientManager → BuiltinTools.__init__() 内导入
+from app.tools.registry import ToolRegistry
 from app.tools.result import ToolResult
 
 
@@ -32,7 +35,7 @@ class BuiltinTools(QObject):
     for every tool method.
     """
 
-    def __init__(self, homepage=None, workdir: str = None):
+    def __init__(self, homepage=None, workdir: str | None = None):
         super().__init__(homepage)
         self.homepage = homepage
 
@@ -220,6 +223,8 @@ class BuiltinTools(QObject):
 # schema / impl / icon / cn_name / danger / group / description / aliases。
 # 模块导入时加载一次（幂等），热重载由 PluginToolWatcher 后台轮询驱动。
 
+_CACHE_LOCK = RLock()
+_CACHE_REGISTRY_REF = None
 _CACHE_RESULT: Optional[List[Dict]] = None
 _CACHE_TIMESTAMP: float = 0.0
 _CACHE_VERSION: int = -1  # 缓存对应的 registry 版本（版本变化即失效）
@@ -268,13 +273,12 @@ def plugin_tools_ready() -> bool:
 def _invalidate_schema_cache(version: int) -> None:
     """ToolRegistry 变更监听：registry 版本变化时失效 get_builtin_tools_schema 缓存"""
     global _CACHE_RESULT
-    _CACHE_RESULT = None
+    with _CACHE_LOCK:
+        _CACHE_RESULT = None
 
 
 # 注册缓存失效钩子（模块加载时；立即回调一次用于初始化）
 try:
-    from app.tools.registry import ToolRegistry
-
     ToolRegistry.get_instance().on_change(_invalidate_schema_cache)
 except Exception:
     pass
@@ -287,7 +291,9 @@ except Exception:
 # 语义等价：任何 ToolRegistry 消费者首次读取前插件必已加载（幂等）。
 
 
-def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id: str = "") -> List[Dict]:
+def get_builtin_tools_schema(
+    agent_manager=None, builtin_tools=None, session_id: str = "", *, projection=None
+) -> List[Dict]:
     """获取工具的 schema 定义（用于给 LLM 调用，registry 驱动）
 
     系统插件工具（plugins/system-*/tools/*.py）与第三方插件工具经
@@ -300,31 +306,35 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         agent_manager: AgentManager 实例，用于动态注入可用子智能体列表
         builtin_tools: BuiltinTools 实例，用于动态注入 MCP 工具 schema
         session_id: 当前会话 id（供过滤器按会话归属解析，空走全局默认）
+        projection: 主对话传入的空字典，收集常驻范围。调用方须在权限过滤后执行最终投影。
     """
-    global _CACHE_RESULT, _CACHE_TIMESTAMP, _CACHE_VERSION, _CACHE_AGENT_REF
+    global _CACHE_RESULT, _CACHE_TIMESTAMP, _CACHE_VERSION, _CACHE_AGENT_REF, _CACHE_REGISTRY_REF
 
     _ensure_plugin_tools_loaded()
 
-    # 版本号驱动缓存失效（双保险：监听器 + 版本比对）
+    # 不同注册表可能有相同版本号。锁内只读写缓存，避免持锁调用插件或会话过滤器。
+    _tool_registry = None
     try:
-        current_version = ToolRegistry.get_instance().version()
+        _tool_registry = ToolRegistry.get_instance()
+        current_version = _tool_registry.version()
     except Exception:
         current_version = -1
 
     now = time.monotonic()
-    if (
-        _CACHE_RESULT is not None
-        and now - _CACHE_TIMESTAMP < _CACHE_TTL
-        and _CACHE_VERSION == current_version
-        and _CACHE_AGENT_REF is agent_manager  # 引用比对：agent 实例更换即失效（多窗口隔离）
-    ):
-        result = _shallow_clone_schemas(_CACHE_RESULT)
-        # 对话前 schema 过滤（缓存之后应用，助手权限档位等按 owner 裁剪）
-        try:
-            result = ToolRegistry.get_instance().apply_schema_filters(result, {"session_id": session_id})
-        except Exception as e:
-            logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")
-        return result
+    with _CACHE_LOCK:
+        cached = _CACHE_RESULT
+        if not (
+            cached is not None
+            and now - _CACHE_TIMESTAMP < _CACHE_TTL
+            and _CACHE_VERSION == current_version
+            and _tool_registry is not None
+            and _CACHE_REGISTRY_REF is not None
+            and _CACHE_REGISTRY_REF() is _tool_registry
+            and _CACHE_AGENT_REF is agent_manager
+        ):
+            cached = None
+    if cached is not None:
+        return _session_schemas(_shallow_clone_schemas(cached), builtin_tools, session_id, projection)
 
     # 动态获取子智能体名称列表
     subagent_names = []
@@ -336,8 +346,7 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
 
     # 从 registry 读取全部 schema（深拷贝，避免 description 改写污染注册数据）
     try:
-        _tool_registry = ToolRegistry.get_instance()
-        schemas = _tool_registry.schemas()
+        schemas = _tool_registry.schemas() if _tool_registry is not None else []
     except Exception as e:
         logger.warning(f"[BuiltinTools] 读取 registry schema 失败: {e}")
         schemas = []
@@ -368,27 +377,47 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
             if callable(builder):
                 schema["function"]["description"] = builder(subagent_names)
 
-    # 动态注入 MCP 工具 schema（走 mcp_manager property：未配置 MCP 时返回
-    # None 且不加载 SDK；异常吞护保持原样）
+    if _tool_registry is not None and current_version != -1:
+        with _CACHE_LOCK:
+            _CACHE_REGISTRY_REF = ref(_tool_registry)
+            _CACHE_RESULT = schemas
+            _CACHE_TIMESTAMP = now
+            _CACHE_VERSION = current_version
+            _CACHE_AGENT_REF = agent_manager
+
+    return _session_schemas(copy.deepcopy(schemas), builtin_tools, session_id, projection)
+
+
+def _snapshot_mcp_manager(builtin_tools):
+    if type(builtin_tools) is BuiltinTools and builtin_tools._mcp_manager is None:
+        from app.tools.mcp_tools import MCPClientManager
+
+        if MCPClientManager._instance is None:
+            return None
+    # 其他窗口可能刚建立连接。仍由原属性做配置检查和引用计数，兼容插件提供的 owner。
+    return builtin_tools.mcp_manager
+
+
+def _session_schemas(result: List[Dict], builtin_tools, session_id: str, projection=None) -> List[Dict]:
+    # 只缓存注册表。每次新建会话快照都重读当前连接，避免复用已关闭服务或漏掉新连接。
+    # 工具目录只读取已有连接。首次构造管理器会同步加载 SDK 并启动循环，
+    # 却不建立连接。真正的启用和调用入口仍经 mcp_manager 走完整的懒加载。
     if builtin_tools is not None:
         try:
-            mcp_schemas = builtin_tools.mcp_manager.get_tool_schemas() if builtin_tools.mcp_manager else None
+            manager = _snapshot_mcp_manager(builtin_tools)
+            mcp_schemas = manager.get_tool_schemas() if manager else None
             if mcp_schemas:
-                schemas.extend(mcp_schemas)
+                result.extend(mcp_schemas)
                 logger.debug(f"[BuiltinTools] 注入 {len(mcp_schemas)} 个 MCP 工具 schema")
         except Exception:
             pass
 
-    # 写入缓存
-    _CACHE_RESULT = schemas
-    _CACHE_TIMESTAMP = now
-    _CACHE_VERSION = current_version
-    _CACHE_AGENT_REF = agent_manager
-
-    result = copy.deepcopy(schemas)
     # 对话前 schema 过滤（缓存之后应用，助手权限档位等按 owner 裁剪）
     try:
-        result = ToolRegistry.get_instance().apply_schema_filters(result, {"session_id": session_id})
+        ctx: Dict[str, Any] = {"session_id": session_id}
+        if projection is not None:
+            ctx["tool_projection"] = projection
+        result = ToolRegistry.get_instance().apply_schema_filters(result, ctx)
     except Exception as e:
         logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")
     return result

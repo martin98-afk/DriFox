@@ -36,7 +36,8 @@ class TestProjectTrayYieldsToSystemCard:
         inst._system_cards_open = False
         inst.input_area = QWidget(inst)
         inst.input_area.show()
-        inst._input_card = QWidget(inst)
+        inst._input_card_wrapper = QWidget(inst)
+        inst._input_card = QWidget(inst._input_card_wrapper)
         inst._apply_bottom_input_stack_style = lambda *a, **k: None
         inst._on_input_area_height_changed = lambda *a, **k: None
         inst._input_area_collapsed = False

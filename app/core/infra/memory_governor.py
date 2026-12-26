@@ -179,10 +179,10 @@ def freeze_startup_objects() -> int:
     if not hasattr(gc, "freeze"):
         return 0
     gc.collect()  # 先回收启动期临时对象，剩下的才是真正常驻的
-    before = len(gc.get_objects())
+    # 直接读永久代计数，避免为了日志在主线程枚举整个对象图两次。
+    before = gc.get_freeze_count()
     gc.freeze()
-    after = len(gc.get_objects())
-    return max(0, before - after)
+    return max(0, gc.get_freeze_count() - before)
 
 # 主进程或网页宿主承压时按页释放，受保护的批次由聊天窗口判断。
 # macOS 按 phys_footprint 判断以覆盖 Servo 的 Metal / IOSurface 图形内存。

@@ -4,6 +4,10 @@ description: 插件测试、验证与除错指南
 
 # 测试与验证
 
+**安装版在这里结束**。通用制作只运行内置 plugin_workspace 的 check，灵感位通过 request.json 提交并核对 result.json。均不需要源码、Python 命令或其他工具。静态检查、启动确认和用户操作验证需分别说明。
+
+下文是开发者明确要求离线测试或市场发布时的可选说明。普通制作不执行这些命令。
+
 > 承接自 SKILL.md §6（已瘦身至路由面）。
 
 ---
@@ -31,13 +35,16 @@ assert ctx["capabilities"]["input.read"]()["text"] == "示例"
 
 ## 1. 本地热更新测试
 
+每次交付前对实际插件目录运行 `python scripts/check_plugin_imports.py <插件目录>`。移除禁用 UI 库的直接、动态和打包依赖。脚本检查相对导入与可见的禁用依赖，不覆盖任意动态代码或远端传递依赖。另用干净环境验证安装和实例化。
+热重载不会改写当前会话冻结的直接工具列表。验证目标插件在宿主的发现、注册、权限裁剪、搜索、实际调用、结果展示和卸载。
+
 DriFox 使用 **watchfiles** 实现插件热更新：
 
 | 修改内容 | 更新方式 | 延迟 |
 |---------|---------|------|
 | commands/*.md | 自动生效 | 1-3 秒 |
 | skills/*/SKILL.md | 自动生效 | 1-3 秒 |
-| themes/*.yaml | 用 `/theme <name>` 切换 | 即时 |
+| themes/*.yaml | 在「设置 → 外观 → 主题风格」重选该主题触发刷新（新增插件需先启用） | 即时 |
 | ui/ 卡片内容 | 自动重新加载 | 1-3 秒 |
 | tools/*.py / providers/*.py | 自动热生效（watcher 扫描） | 1-3 秒 |
 | hooks/*.py | 需重启 DriFox | — |
@@ -53,8 +60,8 @@ DriFox 使用 **watchfiles** 实现插件热更新：
    - Commands → 输入 /<command-name>
    - Agents → 输入 @<agent-name>
    - Skills → 触发场景让 AI 匹配
-   - Themes → 输入 /theme <name>
-   - Tools → AI 调用对应工具
+   - Themes → 打开「设置 → 外观 → 主题风格」，点选对应主题缩略图
+   - Tools → 验证注册、tool_search 搜索、tool_execute 中转和新会话调用，再卸载检查清理（详见 components/tools.md）
    - UI → 输入 /<card-id> 或查看消息流
 ④ 用 /plugin-marketplace 查看插件状态（已安装/启用/禁用）
 ```
@@ -193,8 +200,8 @@ store.data_root = lambda: tmp        # 数据目录指到临时目录，别污�
 
 布局/字号/层次这类问题，断言查不出来。写一个 `render_preview.py`：造一份假数据 → 渲染卡片 → `card.grab().save("preview.png")`，然后**自己读这张图**判断。
 
-- **不要用 `QT_QPA_PLATFORM=offscreen`**：该平台没有字体库，grab 出来只有色块没有文字，会误判成「文字没渲染」。
-- 用默认平台 + `card.show()` + `processEvents()` 再 grab。
+- 自动化测试进程及子进程保持 `QT_QPA_PLATFORM=offscreen`。在离屏环境中 `card.show()`、`processEvents()` 后再抓取。禁止激活桌面窗口或控制系统键鼠。
+- 若缺少字体或原生合成，说明无法验证的效果，不把离屏结果当成桌面验收。
 - 深浅色各出一张；出图文件看完删掉，别提交进仓库。
 
 > 这套办法在本轮开发里抓到了「标题字号被 Qt 内置 heading 格式盖掉」「纪要首行被裁」「输入框与标签重叠」三个纯视觉问题。
@@ -203,7 +210,7 @@ store.data_root = lambda: tmp        # 数据目录指到临时目录，别污�
 
 ## 4. 技能包自检脚本
 
-本技能包自带结构自检脚本（校验 frontmatter、行数上限、references/evals 引用完整性）：
+技能包自检覆盖 frontmatter、行数上限、引用、触发用例结构、示例清单和禁用 UI 依赖：
 
 ```bash
 # 在本技能包目录（plugin-creator/）下执行

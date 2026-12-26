@@ -32,15 +32,15 @@ from app.tools.registry import ToolRegistry
 
 
 @pytest.fixture(autouse=True)
-def fresh_state():
-    """重置 registry + 清空 schema 缓存（模块级，测试间防污染）"""
-    ToolRegistry.reset_instance()
-    tools_mod._CACHE_RESULT = None
-    tools_mod._CACHE_VERSION = -1
-    tools_mod._CACHE_TIMESTAMP = 0.0
-    yield
-    ToolRegistry.reset_instance()
-    tools_mod._CACHE_RESULT = None
+def fresh_state(monkeypatch):
+    """用例自己注册测试工具，退出后恢复原有工具表和对应的缓存。"""
+    monkeypatch.setattr(ToolRegistry, "_instance", ToolRegistry())
+    monkeypatch.setattr(tools_mod, "_plugin_tools_loaded", True)
+    monkeypatch.setattr(tools_mod, "_CACHE_RESULT", None)
+    monkeypatch.setattr(tools_mod, "_CACHE_VERSION", -1)
+    monkeypatch.setattr(tools_mod, "_CACHE_TIMESTAMP", 0.0)
+    monkeypatch.setattr(tools_mod, "_CACHE_AGENT_REF", None)
+    monkeypatch.setattr(tools_mod, "_CACHE_REGISTRY_REF", None)
 
 
 def _register(name, danger="safe", team_only=False, **meta):
@@ -182,7 +182,7 @@ class TestAgentDimensionIsolation:
 
     @pytest.fixture(autouse=True)
     def _load_system_plugins(self):
-        """subagent 是系统插件工具：reset 后需重新加载"""
+        """此组用例显式加载系统工具以取得真实的 subagent 描述"""
         from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
 
         load_plugin_tools()
@@ -213,8 +213,10 @@ class TestAgentDimensionIsolation:
         assert at._CACHE_AGENT_REF is am_a, "切回 A 必须重建，不得复用 B 的缓存"
 
         assert desc_a1 and desc_b and desc_a2
-        # 固定文案：有/无子智能体都含指向句（按需查询预设）
-        assert "subagent_list" in desc_a1
-        assert "subagent_list" in desc_b
+        # 预设查询指引在 agent 参数内。检查两种缓存投影，避免改写工具总描述。
+        for schemas in (s_a1, s_b, s_a2):
+            launch = next(s["function"] for s in schemas if s["function"]["name"] == "subagent")
+            assert "subagent_list" in launch["parameters"]["properties"]["agent"]["description"]
+        assert desc_b == desc_a1
         # 同一 agent 两次调用必须逐字相等（描述稳定）
         assert desc_a1 == desc_a2, "切回 A 应拿到同一份描述"

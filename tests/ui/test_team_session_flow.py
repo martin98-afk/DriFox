@@ -179,7 +179,7 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
         )
         mw._check_and_process_pending(by_agent["plan"])
         assert sent and sent[0][0] == by_agent["plan"], f"后台成员会话应经 send_to_session 派发，实际 {sent}"
-        assert sent[0][2].get("hook_event") == "TeamMail"
+        assert sent[0][2].get("_hook_event") == "TeamMail"
         mails = tmgr.get_mailbox_mails(by_agent["plan"])
         assert any(m["id"] == mail_id and m["status"] == "running" for m in mails)
     finally:
@@ -293,4 +293,570 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_path, monkeypatch):
+    """团队切换链路：新建会话不再 no-op、点 0 消息成员可切换、解散/归档清团队身份。"""
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.team import team_manager as tm_mod
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+
+    from types import SimpleNamespace
+
+    _agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._handle_team_load("default-team")
+        qtbot.wait(100)
+        run_id = tmgr.get_team_run_id()
+        by_agent = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run_id)}
+
+        # 1) 空成员会话上点「新建会话」不得 no-op（团队会话不是空白新建页）
+        assert tm._new_chat_is_noop(tm._single_view()) is False
+        mw._new_chat_action()
+        qtbot.wait(100)
+        assert mw._current_session_id != by_agent["leader"]
+        assert mw._team_agent_name == "" and mw._team_run_id == ""
+        assert mw._current_agent == "build"
+
+        # 2) 历史侧栏点 0 消息成员：必须切换并带上团队上下文
+        rows = mw.history_manager.get_history_list(merge_team=True)
+        team_row = next(r for r in rows if r.get("team_run_id") == run_id)
+        build_member = next(m for m in team_row["members"] if m["agent_name"] == "build")
+        mw._on_team_member_selected(build_member)
+        qtbot.wait(300)
+        assert mw._current_session_id == by_agent["build"], "点 0 消息成员应切换到该成员会话"
+        assert mw._team_agent_name == "build" and mw._team_run_id == run_id
+
+        # 3) 解散团队：后台未加载成员的 DB 记录也要清掉团队身份（否则「退不了」）
+        tm._on_team_close_requested(run_id)
+        qtbot.wait(300)
+        for ag, sid in by_agent.items():
+            rec = mw.history_manager.get_session_by_session_id(sid)
+            assert (rec or {}).get("team_run_id") == "", f"{ag} 离队后仍带 team_run_id"
+            assert ((rec or {}).get("metadata") or {}).get("team") is None, f"{ag} 离队后 metadata.team 残留"
+            assert not tmgr.is_team_member(sid)
+
+        # 4) 归档当前团队：新会话必须是普通会话，不再被旧团队标记污染
+        mw._handle_team_load("default-team")
+        qtbot.wait(100)
+        run2 = tmgr.get_team_run_id()
+        by2 = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run2)}
+        tm._bind_session(by2["review"])
+        qtbot.wait(100)
+        mw._on_team_archive_requested(run2)
+        qtbot.wait(600)
+        assert mw._team_agent_name == "" and mw._team_run_id == ""
+        assert mw._current_agent == "build"
+        cur = mw.session_manager.get_current_session()
+        assert mw._team_kwargs_for_session(cur) == {}
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_handoff_keeps_member_in_team(ui_app, qtbot, tmp_path, monkeypatch):
+    """交接（session.new）由团队成员会话发起：新会话仍须是同团队同角色的成员会话。
+
+    回归：_handle_action_new 原先一律走普通新建，清窗口团队投影且不 join
+    TeamManager，导致交接把成员弹出当前团队（UI 脱离团队、旧成员仍留在表里）。
+    """
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.team import team_manager as tm_mod
+
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+
+    from types import SimpleNamespace
+
+    _agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
+    monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
+    # 隔离无关副作用：空会话欢迎卡会触发 changelog 网络检查 QThread，
+    # 测试结束过快会把它随解释器析构（QThread destroyed while running）
+    monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._handle_team_load("default-team")
+        qtbot.wait(150)
+        run_id = tmgr.get_team_run_id()
+        by_agent = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run_id)}
+        leader_sid = by_agent["leader"]
+        assert mw._current_session_id == leader_sid
+
+        mw._handle_action_new({"expected_session_id": leader_sid, "title": "交接继续"})
+        qtbot.wait(200)
+        new_sid = mw._current_session_id
+        assert new_sid and new_sid != leader_sid, "交接必须新建会话"
+        assert tmgr.is_team_member(new_sid), "交接后的新会话仍应是团队成员"
+        member = next((m for m in tmgr.get_members() if m["window_id"] == new_sid), None)
+        assert member is not None and member["agent_name"] == "leader", member
+        assert member["run_id"] == run_id
+        assert tmgr.get_leader_window_id(run_id=run_id) == new_sid, "leader 交接后仍是 leader"
+        assert not tmgr.is_team_member(leader_sid), "旧成员会话应离队（由新会话接管）"
+        assert len(tmgr.get_members(run_id=run_id)) == 4, "成员数应保持 4（不重复不丢失）"
+        assert mw._team_run_id == run_id and mw._team_agent_name == "leader"
+        rec = mw.history_manager.get_session_by_session_id(new_sid)
+        assert rec and rec.get("team_run_id") == run_id and rec.get("agent_name") == "leader"
+
+        # 非 leader 成员交接：角色不变、leader 不变、旧会话离队
+        plan_sid = by_agent["plan"]
+        mw._switch_to_session_by_id(plan_sid)
+        qtbot.wait(150)
+        assert mw._team_agent_name == "plan"
+        mw._handle_action_new({"expected_session_id": plan_sid, "title": "plan 交接"})
+        qtbot.wait(200)
+        plan_new = mw._current_session_id
+        assert plan_new and plan_new != plan_sid
+        assert tmgr.is_team_member(plan_new) and not tmgr.is_team_member(plan_sid)
+        plan_member = next((m for m in tmgr.get_members() if m["window_id"] == plan_new), None)
+        assert plan_member is not None and plan_member["agent_name"] == "plan", plan_member
+        assert plan_member["run_id"] == run_id
+        assert mw._team_run_id == run_id and mw._team_agent_name == "plan"
+        assert tmgr.get_leader_window_id(run_id=run_id) == new_sid, "非 leader 交接不得抢走 leader"
+        assert len(tmgr.get_members(run_id=run_id)) == 4
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, monkeypatch):
+    """恢复团队会话必须复用原 run_id 与既有成员会话（不得在列表新建团队会话）。"""
+    import app.widgets.common_dialogs as dialogs_mod
+    from unittest.mock import patch
+    from app.core.team import team_manager as tm_mod
+
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+
+    from types import SimpleNamespace
+
+    _agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
+    monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._handle_team_load("default-team")
+        qtbot.wait(150)
+        run_id = tmgr.get_team_run_id()
+        orig = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run_id)}
+        orig_sessions = sorted(s["session_id"] for s in mw.history_manager.get_team_sessions_by_run_id(run_id))
+        before_rows = sorted(
+            r.get("team_run_id") for r in mw.history_manager.get_history_list(merge_team=True)
+            if r.get("team_run_id")
+        )
+
+        # 模拟重启后：当前会话是普通会话 + 团队成员表失活
+        mw._create_new_session()
+        qtbot.wait(80)
+        for m in list(tmgr.get_members() or []):
+            tmgr.leave_team(m["window_id"])
+        assert not tmgr.get_members(run_id=run_id)
+        assert mw._team_run_id == ""
+
+        with patch("app.main_widget.InfoBar"):
+            mw._on_team_restore_requested(run_id)
+        qtbot.wait(250)
+
+        after_rows = sorted(
+            r.get("team_run_id") for r in mw.history_manager.get_history_list(merge_team=True)
+            if r.get("team_run_id")
+        )
+        assert after_rows == before_rows, "恢复不得在会话列表新建团队条目"
+        assert sorted(
+            s["session_id"] for s in mw.history_manager.get_team_sessions_by_run_id(run_id)
+        ) == orig_sessions, "恢复不得新建成员会话记录"
+        restored = {m["window_id"]: m["agent_name"] for m in tmgr.get_members(run_id=run_id)}
+        assert restored == {sid: agent for agent, sid in orig.items()}, (
+            f"应重新登记原成员会话，实际 {restored}"
+        )
+        assert tmgr.get_leader_window_id(run_id=run_id) == orig["leader"]
+        assert mw._current_session_id == orig["leader"], "恢复后应切到 leader 会话"
+        assert mw._team_run_id == run_id and mw._team_agent_name == "leader"
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_member_model_selection_isolated_and_persisted(ui_app, qtbot, tmp_path, monkeypatch):
+    """团队成员会话各自选模型：空会话也落库，切成员互不串味。
+
+    回归：成员会话（0 消息）选模型时被 _session_has_history_to_save 守卫拦掉，
+    metadata["model"] 不落库；切走再切回按旧模型恢复 → 会话间模型不隔离。
+    """
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.team import team_manager as tm_mod
+    from types import SimpleNamespace
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+    agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
+
+    mw._valid_configs = {
+        "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
+        "cid-b": {"provider_name": "Provider B", "name": "Provider B", "模型名称": "model-b", "API_URL": "http://b"},
+    }
+    mw._display_to_config_id = {}
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._on_model_selected_from_popup("cid-a", "model-a")
+        mw._handle_team_load("default-team")
+        qtbot.wait(100)
+        by_agent = {m["agent_name"]: m["window_id"] for m in tmgr.get_members()}
+
+        # 切到 plan 成员会话（0 消息空会话）选 model-b：必须落库
+        tm._select_team_member(by_agent["plan"])
+        qtbot.wait(100)
+        mw._on_model_selected_from_popup("cid-b", "model-b")
+        qtbot.wait(50)
+        rec = mw.history_manager.get_session_by_session_id(by_agent["plan"]) or {}
+        assert (rec.get("metadata") or {}).get("model", {}).get("model_name") == "model-b", (
+            f"空成员会话的模型选择应落库，实际 {(rec.get('metadata') or {}).get('model')}"
+        )
+
+        # 切到 review：恢复 review 自己的 model-a；切回 plan：恢复 model-b
+        tm._select_team_member(by_agent["review"])
+        qtbot.wait(100)
+        assert (mw._current_provider_name, mw._current_model_name) == ("cid-a", "model-a"), (
+            f"切到 review 应恢复 model-a，实际 {(mw._current_provider_name, mw._current_model_name)}"
+        )
+        assert mw._get_session_model_config(by_agent["review"]).get("模型名称") == "model-a"
+        tm._select_team_member(by_agent["plan"])
+        qtbot.wait(100)
+        assert (mw._current_provider_name, mw._current_model_name) == ("cid-b", "model-b"), (
+            f"切回 plan 应恢复 model-b，实际 {(mw._current_provider_name, mw._current_model_name)}"
+        )
+        assert mw._get_session_model_config(by_agent["plan"]).get("模型名称") == "model-b"
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_path, monkeypatch):
+    """团队会话恢复：成员模型按 DB 最新 metadata 恢复，不被旧 runner 对象覆盖。
+
+    回归：成员会话后台运行中（runner busy）时 ``resolve_session_for_runner``
+    返回旧会话对象，其 metadata 落后于 DB（用户后来选的模型）；恢复/切成员
+    按旧 metadata 恢复模型，且补 hook 落盘把旧 metadata 写回覆盖 DB →
+    各成员模型选择丢失。
+    """
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.team import team_manager as tm_mod
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+    agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
+
+    mw._valid_configs = {
+        "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
+        "cid-b": {"provider_name": "Provider B", "name": "Provider B", "模型名称": "model-b", "API_URL": "http://b"},
+    }
+    mw._display_to_config_id = {}
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._on_model_selected_from_popup("cid-a", "model-a")
+        mw._handle_team_load("default-team")
+        qtbot.wait(150)
+        run_id = tmgr.get_team_run_id()
+        by_agent = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run_id)}
+
+        # plan 选 model-b（DB metadata=model-b）
+        tm._select_team_member(by_agent["plan"])
+        qtbot.wait(100)
+        mw._on_model_selected_from_popup("cid-b", "model-b")
+        qtbot.wait(50)
+
+        # 模拟重启：新建普通会话 + 成员表失活 + 窗口模型回 model-a
+        mw._create_new_session()
+        qtbot.wait(80)
+        mw._on_model_selected_from_popup("cid-a", "model-a")
+        qtbot.wait(30)
+        for m in list(tmgr.get_members() or []):
+            tmgr.leave_team(m["window_id"])
+
+        # 构造 plan 的旧 runner（后台运行中 + 旧 metadata=model-a），模拟 runner.session 落后于 DB
+        from app.core.conversation.chat_session import ChatSession as _CS
+
+        old_plan = _CS()
+        old_plan.session_id = by_agent["plan"]
+        old_plan.metadata = {
+            "model": {"config_id": "cid-a", "model_name": "model-a", "provider_name": "Provider A"},
+            "team": {"run_id": run_id, "name": "default-team", "agent": "plan"},
+        }
+
+        class _BusyRunner:
+            def __init__(self, session):
+                self.session = session
+                self.busy = True
+                self.engine = None
+
+        mw.backend._session_runners[by_agent["plan"]] = _BusyRunner(old_plan)
+
+        with patch("app.main_widget.InfoBar"):
+            mw._on_team_restore_requested(run_id)
+        qtbot.wait(250)
+
+        # 切到 plan：必须按 DB 最新 metadata 恢复 model-b（而非旧 runner 的 model-a）
+        tm._select_team_member(by_agent["plan"])
+        qtbot.wait(150)
+        assert (mw._current_provider_name, mw._current_model_name) == ("cid-b", "model-b"), (
+            f"恢复后 plan 应恢复 model-b，实际 {(mw._current_provider_name, mw._current_model_name)}"
+        )
+        rec = mw.history_manager.get_session_by_session_id(by_agent["plan"]) or {}
+        assert (rec.get("metadata") or {}).get("model", {}).get("model_name") == "model-b", (
+            f"恢复后 DB metadata 应保持 model-b，实际 {(rec.get('metadata') or {}).get('model')}"
+        )
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch):
+    """活跃集合同步：DB 里的团队会话成员算活跃，不被误清（members/快照/邮箱）。
+
+    回归：应用重启后仅当前会话在进程内活跃集合，/team --join、离队、归档等
+    路径触发 _sync_active_windows_to_team_manager 时会把其他团队成员从
+    members / team_members 快照清理并删除邮箱目录。
+    """
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.team import team_manager as tm_mod
+    from types import SimpleNamespace
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+    agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
+
+    mw._valid_configs = {
+        "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
+    }
+    mw._display_to_config_id = {}
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._handle_team_load("default-team")
+        qtbot.wait(150)
+        run_id = tmgr.get_team_run_id()
+        assert len(tmgr.get_members(run_id=run_id)) == 4
+
+        # 切到普通会话：进程内活跃集合只剩普通会话，团队会话成员仅存于 DB
+        mw._create_new_session()
+        qtbot.wait(80)
+        # 模拟重启后：进程内归属/runner 表不再持有团队成员（只剩 DB 记录）
+        for m in tmgr.get_members(run_id=run_id):
+            mw.backend._owned_session_ids.discard(m["window_id"])
+            mw.backend._session_runners.pop(m["window_id"], None)
+
+        mw._sync_active_windows_to_team_manager()
+        qtbot.wait(30)
+
+        assert len(tmgr.get_members(run_id=run_id)) == 4, (
+            f"DB 里的团队成员不应被清理，实际剩 {[m.get('agent_name') for m in tmgr.get_members(run_id=run_id)]}"
+        )
+        snap = tmgr.get_team_member_snapshot(run_id=run_id)
+        assert len(snap) == 4, f"team_members 快照不应被清理，实际 {len(snap)} 条"
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
+    """新建任务：旧团队无 leader 角色成员时，新团队兜底首个新成员担任 leader。
+
+    回归：advance_run 改旧成员 run_id 后逐个 leave_team，顶层 leader_window_id
+    被清空；旧成员全是 build/plan 时新成员无 leader → 外部消息改投/leader
+    移交等全部退化。
+    """
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.team import team_manager as tm_mod
+    from types import SimpleNamespace
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+    agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
+
+    mw._valid_configs = {
+        "cid-a": {"provider_name": "Provider A", "name": "Provider A", "模型名称": "model-a", "API_URL": "http://a"},
+    }
+    mw._display_to_config_id = {}
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._handle_team_load("default-team")
+        qtbot.wait(150)
+        run_id = tmgr.get_team_run_id()
+        by_agent = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run_id)}
+
+        # 移除 leader 角色成员 → 旧团队只剩 build/plan/review（无 leader 角色）
+        tmgr.leave_team(by_agent["leader"])
+        assert all(m["agent_name"] != "leader" for m in tmgr.get_members(run_id=run_id))
+
+        mw._handle_team_new_task()
+        qtbot.wait(200)
+
+        new_run = tmgr.get_team_run_id()
+        assert new_run and new_run != run_id
+        leader = tmgr.get_leader_window_id(run_id=new_run)
+        assert leader, "旧团队无 leader 角色时新团队应兜底设置 leader"
+        assert any(m["window_id"] == leader for m in tmgr.get_members(run_id=new_run)), (
+            f"兜底 leader 应是新团队成员，实际 {leader!r}"
+        )
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
         ConversationService.get_instance()

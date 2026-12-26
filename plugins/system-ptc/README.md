@@ -20,6 +20,10 @@ Hook `BLOCK` 属于单次调用被策略拦截，返回 `{ok:false, error:"<hook
 
 `tools.names()` / `tools.schema(name)` 和 `tools.search(q)` 共用 256 次查询预算；每次执行最多 128 个子调用，批次按实际提交任务计数。达到上限后返回 `query_limit` 或 `call_limit`，供脚本捕获和停止。`tools.budget()` 提供 `remaining_calls`、`remaining_queries`、`remaining_result_bytes` 与 `remaining_ms`。在循环或分批前检查预算，可减少失败调用。
 
+脚本遇到 `call_limit`、`query_limit`、`result_budget_exceeded` 或 `parallel_not_allowed` 时，应检查失败行的 `ok`、`code`、`error` 等字段，或直接交付包含失败行的结果。完全忽略这类失败并继续输出时，宿主会报告未处理的失败。读取状态只表示脚本看到了该结果，任务是否达成还需核验。
+
+`tools.search(q)` 在本次脚本可用范围内复用本地工具索引，支持中英文编码意图，最多返回 20 项简述。用 `tools.schema(name)` 获取具体参数。
+
 普通循环可直接检查错误码，保留已完成结果后停止：
 
 ```js
@@ -92,7 +96,7 @@ emit({head: a.text.slice(0, 80), hits: b.text.length});
 
 `description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。`tools.artifact(path, description)` 和 `tools.artifact({path, description})` 等价。批量登记可用已启用的 `tools.show_artifacts({items})`。
 
-`emit` 和 `text` 共用一个输出位置，优先于 `return`。多次调用只返回最后一个值，并将最终结果统一包在 `{result, _ptc_warning}` 中，让覆盖警告进入模型可见正文。需要全部结果时先收集到数组再 `emit(rows)`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具调用预算用量、目录查询数、工具耗时、桥接请求与回传字节数、拒绝回传字节数、最终输出字节数、emit 快照大小和压缩估算。
+`emit` 和 `text` 共用一个输出位置，优先于 `return`。调用一次直接返回该值；多次调用按顺序追加为 JSON 数组，例如 `emit('a'); emit({b:1})` 返回 `["a",{"b":1}]`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具调用预算用量、目录查询数、工具耗时、桥接请求与回传字节数、拒绝回传字节数、最终输出字节数、emit 快照大小和压缩估算。
 
 ```js
 const page = tools.glob({pattern: 'plugins/system-ptc/**/*.py', limit: 20});
@@ -104,10 +108,10 @@ const rows = page.items.map(path => {
 emit({rows, next: page.next_offset});
 ```
 
-- `tools.glob({pattern, path?, offset?, limit?, include_hidden?, max_entries?})`、`tools.list({path?, offset?, limit?})` 返回 `{items, next_offset}`。`glob` 给出路径，`list` 给出目录项名称，目录带 `[DIR] ` 前缀。下一页传 `offset: next_offset`，结束为 `null`。`include_hidden` 让通配符匹配点文件与点目录（`.drifox*`、`.worktrees`、`.git` 等仍排除，`.drifox-plugin` 插件清单目录例外可见）。`max_entries` 限制扫描目录项，超出报 `scan_limit`，不返回不完整结果。
+- `tools.glob({pattern, path?, offset?, limit?, include_hidden?, max_entries?})`、`tools.list({path?, offset?, limit?})` 返回 `{items, next_offset}`。`glob` 给出路径，`list` 给出目录项名称，目录带 `[DIR] ` 前缀。下一页传 `offset: next_offset`，结束为 `null`。`include_hidden` 让通配符匹配点文件与点目录（`.drifox*`、`.worktrees`、`.git` 等仍排除，`.drifox-plugin` 插件清单目录例外可见）。`max_entries` 限制扫描目录项；超出时返回已扫描部分，末尾提示不完整并在 `data.truncated` 标记。
 - `tools.read({path, startline?, endline?, show_line_numbers?})` 返回 `{text, next_startline}`。一次至多 500 行，下一页用 `startline: next_startline`，结束为 `null`。只支持文本，正文沿用内置工具的行末处理，不适合按字节统计。
 - `tools.readAll/globAll/listAll` 返回 `{kind, value, count, truncated, next, error}`。`readAll` 的 `value` 是文本，`globAll/listAll` 的 `value` 是数组。旧字段仍可在脚本中读取，但序列化输出只包含统一字段。页间遇到可恢复错误时保留已读内容，`error` 附错误码与消息，`next` 指向失败页的起始位置，可修正参数后续读。
-- `tools.grep({pattern, path?, include?, context?, files_only?, max_matches?, max_files?})` 返回 `{text}`，默认取 100 处、最多 500 处；默认跳过 `.worktrees`、`.drifox*`、`logs`，要搜这些目录需显式传 `path`。`max_files` 限制候选文件数，超出报 `scan_limit`。大仓库务必限定 `path`。
+- `tools.grep({pattern, path?, include?, context?, files_only?, max_matches?, max_files?})` 返回 `{text}`，默认取 100 处、最多 500 处；默认跳过 `.worktrees`、`.drifox*`、`logs`，要搜这些目录需显式传 `path`。`max_files` 限制候选文件数；超出时只扫描前 N 个，末尾提示不完整并在 `data.truncated` 标记。大仓库务必限定 `path`。
 
 ## 执行边界
 
@@ -118,6 +122,39 @@ emit({rows, next: page.next_offset});
 脚本开头注释可写 `// timeout_ms: 90000, max_output_tokens: 12000` 覆盖本次超时与输出预算（同一行可写多项，用逗号/分号分隔；只解析前 3 行）。用户停止或超时会结束脚本进程。等待输入、审批和工具耗时均计入预算。宿主同步工具及人工审批不会被强杀，返回后重新检查时限和取消状态。
 
 仅在接入审批桥的主会话中运行。JS 不直接提供文件、网络、系统环境或 Node API；经批准的工具可以执行对应操作。进程分离和 JS 堆限额不等于操作系统级沙箱，也不限制宿主工具自身的内存用量。
+
+## 启动与调度
+
+源码运行的 macOS、Linux 等支持传递文件描述符的 POSIX 环境会按需启动一个独立的单线程 Python 解释器，预加载 QuickJS 并编译固定引导代码。Qt 宿主不执行 fork。每次调用使用全新的执行进程、JS 上下文和数据管道。程序和参数只在执行进程就绪后通过本次私有管道交付。宿主始终逐项检查工具可见性、参数和审批。
+
+启动器空闲 60 秒后退出。连续处理 128 次后，下次调用前重建启动器，以限制连续创建进程时观察到的常驻内存增长。运行时文件更新会使旧启动器失效。Windows、打包版、启动器忙、启动帧超过 2 MiB 或预加载失败时使用原有 spawn 路径。预加载失败后 60 秒内直接走 spawn。已交付的脚本不会因执行失败自动重跑。
+
+工具结果中的 `ptc_trace.launcher` 标记 `cold`、`warm` 或 `spawn`。前两者表示首次创建启动器或使用已有启动器。 `launch_ms` 记录宿主从发起启动到交付程序的耗时，spawn 模式下子进程仍可能在初始化。总耗时用 `elapsed_ms` 查看。
+
+单个 `defer` 批次且无 JS 定时器时，宿主等待完成通知，最多等 10 ms 后重新检查取消和截止时间。需要并发处理慢 I/O 时可用 `parallel` 或 `defer`。短小的本地读取可先试同一脚本内的串行调用，线程调度也有成本。
+
+### 本机基准
+
+在仓库根目录运行以下命令。基准使用真实 Worker、工具注册表、自动允许的审批回调和 QuickJS 子进程。脚本样本不会发起模型请求。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python benchmarks/bench_ptc.py --rounds 7 --only engine,parallel,direct,batch --json
+```
+
+2026-12-26 在 macOS、Python 3.14.6 上，以 `82de927a2` 源码快照为基线，同一目录内只替换执行器、文件工具及两个 PTC 实现文件。两版各预热 2 次，取 7 轮中位数。20 个文件合计 2,122,364 字节，每次读取前 120 行。两版读取返回的汇总字符数均为 77,255，四次搜索均为 29,134。并行读取及搜索的成功数与任务数一致。
+
+| 场景 | 基线 ms | 优化后 ms |
+| --- | ---: | ---: |
+| 空脚本 | 61.41 | 2.93 |
+| 查询 20 次工具定义 | 64.27 | 3.87 |
+| 串行读取 20 个文件 | 79.73 | 12.78 |
+| 并行读取 20 个文件 | 75.61 | 14.24 |
+| defer 读取 20 个文件 | 101.91 | 15.11 |
+| 串行执行 4 次搜索 | 195.39 | 134.33 |
+| 并行执行 4 次搜索 | 199.85 | 154.24 |
+| 直接调用 read 20 次 | 9.80 | 9.49 |
+
+首次完整调用单样本从 612.54 ms 变为 130.73 ms，包含宿主按需加载，不作为稳定中位数。单独连续运行 1000 次短脚本，包含周期重建，P50 为 2.66 ms，P95 为 3.64 ms，最大 54.84 ms。每 100 次采样的启动器 RSS 为 26.58–28.39 MiB。RSS 包含共享内存，不能直接作为独占内存用量。
 
 ## 复用脚本文件
 

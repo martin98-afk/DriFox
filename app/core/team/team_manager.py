@@ -717,7 +717,16 @@ class TeamManager:
                         if not successor and len(other_runs) == 1:
                             data["leader_window_id"] = self.get_leader_window_id(team_name, run_id=other_runs.pop())
                         if not data["members"]:
-                            data["team_members"] = {}
+                            # 只清该 run 的快照：多团队并存时其他团队（已落盘未恢复）的记录仍需保留
+                            tm_snap = data.get("team_members") or {}
+                            if _leaving_run:
+                                data["team_members"] = {
+                                    k: v
+                                    for k, v in tm_snap.items()
+                                    if not (isinstance(v, dict) and str(v.get("run_id") or "") == _leaving_run)
+                                }
+                            else:
+                                data["team_members"] = {}
                 self._save_team_data(team_name, save_now=save_now)
 
         # 清理邮箱目录（后台线程，主线程不再同步阻塞在磁盘删除上）
@@ -954,10 +963,11 @@ class TeamManager:
         def _group_tools(group_name: str) -> list:
             """按注册表分组取工具名（能力判定不写死工具名，随插件 group 声明）"""
             try:
+                from app.tools import _ensure_plugin_tools_loaded
                 from app.tools.registry import ToolRegistry
 
-                reg = ToolRegistry.get_instance()
-                return [n for n in reg.names() if reg.get(n).group == group_name]
+                _ensure_plugin_tools_loaded()
+                return list(ToolRegistry.get_instance().tools_in_group(group_name))
             except Exception:
                 return []
 
@@ -1038,7 +1048,13 @@ class TeamManager:
                     results.append(dict(member))
         return results
 
-    def rebuild_team_members_snapshot(self, entries: List[Tuple[str, ...]], team_name: str = DEFAULT_TEAM):
+    def rebuild_team_members_snapshot(
+        self,
+        entries: List[Tuple[str, ...]],
+        team_name: str = DEFAULT_TEAM,
+        *,
+        run_id: str = "",
+    ):
         """重建顶层 team_members 快照（T18：恢复路径专用，窗口数防膨胀）。
 
         恢复窗口每次都是全新 window_id，join 只增不删会累积历史 wid →
@@ -1053,18 +1069,30 @@ class TeamManager:
         (wid, agent, run_id, team_label)——后者把多团队归属一并写入快照，
         用于恢复路径直接把窗口绑回原 run。
 
+        run_id 非空时只替换该 run 的快照记录，保留其它团队的条目
+        （旧实现整表覆盖，多团队并存下会把别的团队快照清空 →
+        其它团队成员会话后续保存把 DB team_members 覆盖成空）。
+
         Args:
             entries: [(window_id, agent_name), ...] 或
                 [(window_id, agent_name, run_id, team_label), ...]
+            run_id: 仅替换该 run 的记录（空串=整表重建，兼容旧调用）
         """
         with self._data_lock:
             data = self._get_team_data(team_name)
-            snapshot = {}
+            if run_id:
+                snapshot = {
+                    key: dict(value)
+                    for key, value in (data.get("team_members") or {}).items()
+                    if not (isinstance(value, dict) and str(value.get("run_id") or "") == run_id)
+                }
+            else:
+                snapshot = {}
             for entry in entries:
                 # 🛡️ M1：兼容 2 元组（wid, agent）与 4 元组（wid, agent, run_id, team_label）
                 wid = str(entry[0] or "").strip() if len(entry) >= 1 else ""
                 agent = str(entry[1] or "").strip() if len(entry) >= 2 else ""
-                run_id = str(entry[2]).strip() if len(entry) >= 3 and entry[2] is not None else ""
+                entry_run_id = str(entry[2]).strip() if len(entry) >= 3 and entry[2] is not None else ""
                 team_label = str(entry[3]).strip() if len(entry) >= 4 and entry[3] is not None else ""
                 model_profile = str(entry[4]).strip() if len(entry) >= 5 and entry[4] is not None else ""
                 if wid and agent:
@@ -1073,8 +1101,8 @@ class TeamManager:
                         "source": "restore",
                         "joined_at": time.time(),
                     }
-                    if run_id:
-                        rec["run_id"] = run_id
+                    if entry_run_id:
+                        rec["run_id"] = entry_run_id
                     if team_label:
                         rec["team_label"] = team_label
                     if model_profile:

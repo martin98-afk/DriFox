@@ -12,6 +12,7 @@ P2b：ChatBackend 的会话级能力（每会话引擎 / worker / 流状态）�
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from loguru import logger
@@ -20,13 +21,16 @@ from loguru import logger
 class SessionRunner:
     """一个会话的运行句柄（挂在 ``SessionRuntime.runner`` 上）。"""
 
-    __slots__ = ("session_id", "session", "_engine", "_service")
+    __slots__ = ("session_id", "session", "_engine", "_service", "_run_started_at")
 
     def __init__(self, session_id: str, session: Any, engine: Any, service: Any = None) -> None:
         self.session_id = str(session_id or "")
         self.session = session
         self._engine = engine
         self._service = service
+        # 本轮 run 的墙钟起点：切走后无头收尾按它写整轮 elapsed（与 UI 的
+        # _response_start_time 同口径，切换时不能断）。
+        self._run_started_at: float | None = None
 
     @property
     def engine(self) -> Any:
@@ -75,11 +79,15 @@ class SessionRunner:
             return False
         extra = dict(getattr(req, "extra", None) or {})
         content = getattr(req, "content", "")
+        self._run_started_at = time.time()
         try:
             ok = self._engine.send_message(content, **extra)
         except Exception:  # noqa: BLE001 - 引擎异常交由服务收口为 error/run_finished
+            self._run_started_at = None
             logger.exception(f"[SessionRunner] 会话 {self.session_id[:8]} 启动 run 失败")
             return False
+        if not ok:
+            self._run_started_at = None
         return bool(ok)
 
     def stop(self, request_id: str = "", *, timeout_ms: int = 500) -> bool:

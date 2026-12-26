@@ -133,25 +133,21 @@ class TestFormatToolChangesSchema:
         return mod
 
     @pytest.fixture()
-    def real_manifest_plugin_manager(self):
-        """PluginManager 返回 system-hooks 的真实 manifest（模拟生产声明裁剪路径）"""
+    def real_manifest_plugin_manager(self, monkeypatch):
+        """真实调用方解析还需核对已启用的插件目录和清单。"""
         import json
         from pathlib import Path
         from types import SimpleNamespace
 
-        import app.plugins.managers.plugin_manager as pm_mod
+        from app.plugins.managers.plugin_manager import PluginManager
 
-        manifest_path = (
-            Path(__file__).resolve().parents[2] / "plugins" / "system-hooks" / ".drifox-plugin" / "plugin.json"
-        )
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        fake_info = SimpleNamespace(manifest=manifest, path=str(manifest_path.parents[1]))
-        real_get = pm_mod.PluginManager.get_instance
-        pm_mod.PluginManager.get_instance = staticmethod(
-            lambda: SimpleNamespace(get_plugin=lambda name: fake_info if name == "system-hooks" else None)
-        )
-        yield manifest
-        pm_mod.PluginManager.get_instance = staticmethod(real_get)
+        root = Path(__file__).resolve().parents[2] / "plugins" / "system-hooks"
+        manifest = json.loads((root / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
+        pm = PluginManager()
+        pm._initialized = True
+        pm._plugins = {"system-hooks": SimpleNamespace(name="system-hooks", manifest=manifest, path=root)}
+        monkeypatch.setattr(PluginManager, "_instance", pm)
+        return manifest
 
     def test_local_tool_injects_full_schema_not_mcp_fallback(
         self, monkeypatch, hook_module, real_manifest_plugin_manager

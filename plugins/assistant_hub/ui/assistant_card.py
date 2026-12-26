@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.plugins.sdk import (
     InfoBar,
     InfoBarPosition,
     MaskDialogBase,
@@ -328,6 +328,7 @@ class AssistantCardWidget(QWidget):
         self._memory.viewGlobal.connect(self._on_view_global)
         self._memory.viewProject.connect(self._on_view_project)
         self._memory.viewDaily.connect(self._on_view_daily)
+        self._memory.searchRequested.connect(self._on_search_memory)
         self._memory.clearAll.connect(self._on_clear_all)
         self._memory.limitsChanged.connect(self._on_memory_limits)
         self._memory.sectionsChanged.connect(self._on_memory_sections_changed)
@@ -360,7 +361,9 @@ class AssistantCardWidget(QWidget):
         scroll.setWidget(content)
         # 透明背景：scroll 与内容容器都显式透明（viewport palette 底是插件内
         # 白色面板的根因，原生 QScrollArea 的后代选择器盖不住它）
-        scroll.enableTransparentBackground()
+        scroll.viewport().setAutoFillBackground(False)
+        content.setAutoFillBackground(False)
+        scroll.setStyleSheet("background: transparent; border: none;")
 
         # ── 子代理页（与助手页同卡互斥，外层自带滚动）──
         try:
@@ -945,6 +948,14 @@ class AssistantCardWidget(QWidget):
         self._mgr.write_pinned(aid, [(p, c) for p, c in items if p != pid])
         self._reload_pinned(aid)
 
+    def _on_search_memory(self) -> None:
+        if not self._active_aid:
+            return
+        from .memory_search import MemorySearchDialog
+
+        wd = self._mgr._current_workdir(self._ctx_caps_pool())
+        _open_dialog(MemorySearchDialog(self._mgr, self._active_aid, wd, parent=_host_window() or self.window()))
+
     def _on_view_global(self) -> None:
         """查看全局记忆（跨项目 MEMORY.md）。"""
         if not self._active_aid:
@@ -989,12 +1000,12 @@ class AssistantCardWidget(QWidget):
             return
         items = self._mgr.list_daily(self._active_aid, wd, limit=14)
         if not items:
-            _open_dialog(TextViewOverlay("工作日志", "（暂无工作日志）", parent=_host_window() or self.window()))
+            _open_dialog(TextViewOverlay("执行日志", "（暂无执行日志）", parent=_host_window() or self.window()))
             return
         parts = [f"# {items[0]['date']}\n{self._mgr.read_daily(self._active_aid, wd, items[0]['date']).strip()}"]
         if len(items) > 1:
             parts.append("# 更早的日志\n" + "\n".join(f"- {it['date']}（{it['chars']} 字）" for it in items[1:]))
-        _open_dialog(TextViewOverlay("工作日志", "\n\n".join(parts), parent=_host_window() or self.window()))
+        _open_dialog(TextViewOverlay("执行日志", "\n\n".join(parts), parent=_host_window() or self.window()))
 
     def _on_clear_all(self) -> None:
         if not self._active_aid:

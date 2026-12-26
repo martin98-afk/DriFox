@@ -163,6 +163,165 @@ class TestTempPageCleanup:
         monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
         OpenAIChatToolWindow._cleanup_orphan_temp_pages()
 
+    def test_cleanup_skips_ids_from_current_process(self, tmp_path, monkeypatch):
+        """后台清扫并发时，本进程窗口 id 对应的新目录不得被清掉"""
+        base = tmp_path / "tmp-sessions"
+        active = base / "win_active"
+        active.mkdir(parents=True)
+        (active / "keep.txt").write_text("活跃", encoding="utf-8")
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        OpenAIChatToolWindow._cleanup_orphan_temp_pages(skip_ids={"win_active"})
+        assert (active / "keep.txt").is_file()
+
+    def test_cleanup_skips_live_temp_window_ids(self, tmp_path, monkeypatch):
+        """本进程已登记的临时页窗口（_live_temp_window_ids）自动并入跳过"""
+        import app.main_widget as mw
+
+        base = tmp_path / "tmp-sessions"
+        active = base / "win_live"
+        active.mkdir(parents=True)
+        (active / "keep.txt").write_text("刚建", encoding="utf-8")
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr(mw, "_live_temp_window_ids", {"win_live"})
+        OpenAIChatToolWindow._cleanup_orphan_temp_pages()
+        assert (active / "keep.txt").is_file()
+
+    def test_startup_cleanup_dispatched_to_background_thread(self):
+        """首窗启动清扫必须经后台线程执行，不得在 UI 线程同步调 psutil"""
+        src = (_REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
+                init = _get_method(node, "__init__")
+                body = ast.unparse(init)
+                assert "threading.Thread" in body
+                assert "temp-page-cleanup" in body
+                assert "cls._cleanup_orphan_temp_pages()" not in body
+                return
+        raise AssertionError("未找到 OpenAIChatToolWindow")
+
+
+class TestTempOwnerPsutilOffUiThread:
+    """psutil 首次调用（macOS 冷初始化 55~156ms）必须离开 UI 线程"""
+
+    @pytest.fixture
+    def owner_state(self, tmp_path, monkeypatch):
+        import app.main_widget as mw
+
+        monkeypatch.setattr(mw, "get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr(mw, "_self_create_time", None)
+        monkeypatch.setattr(mw, "_temp_owner_pending_windows", set())
+        monkeypatch.setattr(mw, "_temp_owner_warmup_thread", None)
+        return mw
+
+    def test_write_temp_owner_does_not_block_on_psutil(self, owner_state, monkeypatch):
+        import threading
+        import time
+
+        mw = owner_state
+        gate = threading.Event()
+        started = threading.Event()
+
+        def slow_fill():
+            started.set()
+            gate.wait(2.0)
+
+        monkeypatch.setattr(mw, "_fill_temp_owner_create_time", slow_fill)
+        t0 = time.perf_counter()
+        OpenAIChatToolWindow._write_temp_owner("win_async")
+        elapsed = time.perf_counter() - t0
+        try:
+            assert elapsed < 0.2, f"UI 线程等待了后台预热: {elapsed:.2f}s"
+            data = json.loads(
+                (OpenAIChatToolWindow._temp_owner_dir() / "win_async.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert int(data["pid"]) == os.getpid()
+            assert float(data["create_time"]) == 0.0
+            assert started.wait(1.0), "未启动后台预热线程"
+        finally:
+            gate.set()
+        for t in threading.enumerate():
+            if t.name == "temp-owner-create-time":
+                t.join(1.0)
+
+    def test_write_temp_owner_uses_cached_create_time(self, owner_state):
+        mw = owner_state
+        mw._self_create_time = 4321.5
+        OpenAIChatToolWindow._write_temp_owner("win_cached")
+        data = json.loads(
+            (OpenAIChatToolWindow._temp_owner_dir() / "win_cached.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert float(data["create_time"]) == 4321.5
+        assert mw._temp_owner_warmup_thread is None, "已有缓存时不应再起预热线程"
+
+    def test_write_temp_owner_atomic_no_tmp_left(self, owner_state):
+        """owner json 原子写：文件完整且不残留同目录 tmp"""
+        mw = owner_state
+        mw._self_create_time = 123.0
+        OpenAIChatToolWindow._write_temp_owner("win_atomic")
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        data = json.loads((owner_dir / "win_atomic.json").read_text(encoding="utf-8"))
+        assert int(data["pid"]) == os.getpid()
+        assert float(data["create_time"]) == 123.0
+        assert sorted(p.name for p in owner_dir.iterdir()) == ["win_atomic.json"]
+
+    def test_atomic_write_cleans_tmp_on_replace_failure(self, owner_state, monkeypatch):
+        """os.replace 失败：清理临时文件，旧 owner 文件保持完整不被半写"""
+        mw = owner_state
+        mw._self_create_time = 123.0
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        owner_dir.mkdir(parents=True, exist_ok=True)
+        target = owner_dir / "win_fail.json"
+        target.write_text('{"pid": 1}', encoding="utf-8")
+
+        def boom(src, dst):
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(mw.os, "replace", boom)
+        OpenAIChatToolWindow._write_temp_owner("win_fail")
+        assert target.read_text(encoding="utf-8") == '{"pid": 1}'
+        assert sorted(p.name for p in owner_dir.iterdir()) == ["win_fail.json"]
+
+    def test_ensure_temp_page_workdir_registers_live_id(self, tmp_path, monkeypatch):
+        """建临时页目录时登记 live id（供并发清扫跳过）"""
+        import app.main_widget as mw
+
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr(mw, "_live_temp_window_ids", set())
+        monkeypatch.setattr(mw, "_self_create_time", 123.0)
+        win = _make_bare_window(_window_id="win_reg", backend=MagicMock())
+        temp_dir = win._ensure_temp_page_workdir()
+        assert temp_dir and "win_reg" in mw._live_temp_window_ids
+        assert (tmp_path / "tmp-sessions" / "win_reg").is_dir()
+
+    def test_background_fill_backfills_owner_file(self, owner_state, monkeypatch):
+        import types
+
+        mw = owner_state
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        owner_dir.mkdir(parents=True, exist_ok=True)
+        path = owner_dir / "win_fill.json"
+        path.write_text(
+            json.dumps({"pid": os.getpid(), "create_time": 0.0, "ts": 1.0}),
+            encoding="utf-8",
+        )
+        mw._temp_owner_pending_windows.add("win_fill")
+        fake = types.SimpleNamespace(
+            Process=lambda pid: types.SimpleNamespace(create_time=lambda: 9876.5)
+        )
+        monkeypatch.setitem(sys.modules, "psutil", fake)
+        mw._fill_temp_owner_create_time()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["create_time"] == 9876.5
+        assert int(data["pid"]) == os.getpid()
+        assert mw._self_create_time == 9876.5
+        assert mw._temp_owner_pending_windows == set()
+        assert sorted(p.name for p in owner_dir.iterdir()) == ["win_fill.json"], "回填原子写残留 tmp"
+
 
 # ═══════════════════════════════════════════════════════════════
 # 3 + 4. _sync_working_directory 在 temp 页指向 tmp 目录且跨会话/项目保留
@@ -356,6 +515,9 @@ def _trigger_context_menu(panel, pick: str):
         def close(self):
             return None
 
+        def deleteLater(self):
+            self._menu.deleteLater()
+
     fake = _FakeMenu()
 
     class _Ev:
@@ -396,7 +558,7 @@ class TestTempTabVisual:
     def test_temp_tab_context_menu_hides_branch_item(self, panel):
         """temp 页右键菜单无「分支标签页」入口（分支对不落盘页无意义）"""
         panel.add_tab("临时 · 新对话")
-        host = SimpleNamespace(_window_id="win_77", _windows=[SimpleNamespace(_is_temp_scope=True)])
+        host = SimpleNamespace(_window_id="win_77", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: True)
         with patch.object(panel, "_resolve_tab_host", return_value=host):
             fake = _trigger_context_menu(panel, "分支标签页")
         labels = [a.text() for a in fake.actions]
@@ -407,7 +569,7 @@ class TestTempTabVisual:
     def test_normal_tab_context_menu_keeps_branch_item(self, panel):
         """对照：普通页右键菜单保留「分支标签页」"""
         panel.add_tab("普通会话")
-        host = SimpleNamespace(_window_id="win_01", _windows=[SimpleNamespace(_is_temp_scope=False)])
+        host = SimpleNamespace(_window_id="win_01", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: False)
         with patch.object(panel, "_resolve_tab_host", return_value=host):
             fake = _trigger_context_menu(panel, "分支标签页")
         labels = [a.text() for a in fake.actions]
@@ -420,7 +582,7 @@ class TestTempTabVisual:
         旧代码 None == None 为 True → 误发 tabBranchRequested。
         """
         panel.add_tab("临时 · 新对话")
-        host = SimpleNamespace(_window_id="win_77", _windows=[SimpleNamespace(_is_temp_scope=True)])
+        host = SimpleNamespace(_window_id="win_77", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: True)
         emitted: list = []
         panel.tabBranchRequested.connect(lambda i: emitted.append(("branch", i)))
         panel.tabCloseRequested.connect(lambda i: emitted.append(("close", i)))
@@ -512,37 +674,32 @@ class TestNewChatRow:
         panel._on_new_chat_row_clicked(event)
         assert emitted == ["new"]
 
-    def test_more_menu_emits_temp_request(self, panel, qtbot):
-        """三点菜单选「新建临时对话页」→ 发 newTempTabRequested；含模式切换项"""
-        from unittest.mock import MagicMock as _MM
-
-        emitted: list = []
+    def test_more_menu_emits_temp_request(self, panel):
+        """历史插件未加载时仍能从更多菜单新建临时对话。"""
+        emitted = []
         panel.newTempTabRequested.connect(lambda: emitted.append("temp"))
-
-        fake_temp = _MM()
-        fake_list = _MM()
-        fake_tree = _MM()
-        fake_sep = _MM()
-        with patch("app.widgets.tab_panel.RoundedMenu") as _menu_cls:
-            menu_inst = _menu_cls.return_value
-            menu_inst.sizeHint.return_value.width.return_value = 168
-            menu_inst.addAction.side_effect = [fake_temp, fake_list, fake_tree]
-            menu_inst.addSeparator.return_value = fake_sep
-            menu_inst.exec_.return_value = fake_temp
+        with patch.object(panel, "_history_page", None), patch("app.widgets.tab_panel.RoundedMenu") as menu_cls:
+            menu = menu_cls.return_value
+            menu.sizeHint.return_value.width.return_value = 168
+            menu.exec_.return_value = menu.addAction.return_value
             panel._show_new_chat_menu()
-        calls = menu_inst.addAction.call_args_list
-        labels = [c.args[-1] for c in calls]
-        assert labels == ["新建临时对话页", "列表模式", "工作区树模式"]
-        assert calls[0].args[0] is not None and not calls[0].args[0].isNull()
+        menu.addAction.assert_called_once()
+        icon, label = menu.addAction.call_args.args
+        assert label == "新建临时对话页" and not icon.isNull()
         assert emitted == ["temp"]
-        # 选「列表模式」→ set_mode(list)
-        with patch("app.widgets.tab_panel.RoundedMenu") as _menu_cls, patch.object(panel, "set_mode") as _set_mode:
-            menu_inst = _menu_cls.return_value
-            menu_inst.sizeHint.return_value.width.return_value = 168
-            menu_inst.addAction.side_effect = [fake_temp, fake_list, fake_tree]
-            menu_inst.exec_.return_value = fake_list
+
+    def test_more_menu_opens_history_search(self, panel):
+        page = MagicMock()
+        page.isVisible.return_value = True
+        with patch.object(panel, "_history_page", page), patch("app.widgets.tab_panel.RoundedMenu") as menu_cls:
+            menu = menu_cls.return_value
+            menu.sizeHint.return_value.width.return_value = 168
+            search = object()
+            menu.addAction.side_effect = [object(), search]
+            menu.exec_.return_value = search
             panel._show_new_chat_menu()
-        _set_mode.assert_called_once()
+        assert [call.args[-1] for call in menu.addAction.call_args_list] == ["新建临时对话页", "搜索会话"]
+        page.open_search.assert_called_once_with()
 
     def test_collapse_hides_label_and_more_btn(self, panel):
         """收起态：新建行只剩 icon（文案与三点隐藏）"""
@@ -554,3 +711,162 @@ class TestNewChatRow:
         panel._update_toggle_button(switch_ui=True)
         assert not panel._new_chat_label.isHidden()
         assert not panel._new_more_btn.isHidden()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 9. 临时态下新建对话 / 工作目录不得掉回项目目录
+# ═══════════════════════════════════════════════════════════════
+class TestNewChatActionTempScopeInheritance:
+    """「新建对话」入口在临时态下必须继承临时态（页内新建一律临时）。
+
+    不传 temp_scope 时 enter_new_chat 默认 False，会把临时态静默切回普通态：
+    新会话落盘、工作目录切回项目目录 → 临时会话的工作目录没应用。
+    """
+
+    @staticmethod
+    def _patch_tm(monkeypatch):
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        fake_tm = MagicMock()
+        monkeypatch.setattr(TabManagerWindow, "get_instance", staticmethod(lambda: fake_tm))
+        return fake_tm
+
+    def test_temp_scope_new_chat_keeps_temp(self, monkeypatch):
+        fake_tm = self._patch_tm(monkeypatch)
+        win = _make_bare_window(_is_temp_scope=True, _close_history_panel=MagicMock())
+        win._new_chat_action()
+        fake_tm.enter_new_chat.assert_called_once_with(temp_scope=True)
+
+    def test_normal_scope_new_chat_unchanged(self, monkeypatch):
+        fake_tm = self._patch_tm(monkeypatch)
+        win = _make_bare_window(_is_temp_scope=False, _close_history_panel=MagicMock())
+        win._new_chat_action()
+        fake_tm.enter_new_chat.assert_called_once_with(temp_scope=False)
+
+    def test_history_new_selection_inherits_temp(self, monkeypatch):
+        fake_tm = self._patch_tm(monkeypatch)
+        win = _make_bare_window(
+            _is_destroyed=False,
+            _is_streaming=False,
+            _is_temp_scope=True,
+            _close_history_panel=MagicMock(),
+        )
+        win._on_history_session_selected(-1)
+        fake_tm.enter_new_chat.assert_called_once_with(temp_scope=True)
+
+
+class TestTempScopeWorkdirShortCircuit:
+    """临时态下工作目录 / 工作树探测都不得回落到项目缓存。"""
+
+    def test_get_current_workdir_uses_executor_workdir(self):
+        tool_executor = MagicMock()
+        tool_executor.get_workdir.return_value = "/data/tmp-sessions/win_77"
+        backend = MagicMock()
+        backend.tool_executor = tool_executor
+        win = _make_bare_window(
+            _is_temp_scope=True,
+            _current_project="源项目",
+            _current_workdir={"源项目": "X:/work/源项目"},
+            backend=backend,
+        )
+        assert win._get_current_workdir() == "/data/tmp-sessions/win_77"
+
+    def test_normal_scope_keeps_cache_priority(self):
+        tool_executor = MagicMock()
+        tool_executor.get_workdir.return_value = "X:/other"
+        backend = MagicMock()
+        backend.tool_executor = tool_executor
+        win = _make_bare_window(
+            _is_temp_scope=False,
+            _current_project="项目A",
+            _current_workdir={"项目A": "X:/work/项目A"},
+            backend=backend,
+        )
+        assert win._get_current_workdir() == "X:/work/项目A"
+
+    def test_temp_worktree_path_empty(self):
+        """临时态不探测项目 worktree（否则 metadata.worktree_path 串台）"""
+        win = _make_bare_window(_is_temp_scope=True)
+        assert win._get_current_worktree_path() == ""
+
+    def test_normal_worktree_path_delegates(self):
+        svc = MagicMock()
+        svc.get_current_worktree_path.return_value = "/work/tree"
+        win = _make_bare_window(_is_temp_scope=False, _worktree_service=lambda: svc)
+        assert win._get_current_worktree_path() == "/work/tree"
+        svc.get_current_worktree_path.assert_called_once_with(win)
+
+    def test_temp_page_workdir_is_absolute(self, tmp_path, monkeypatch):
+        """开发环境 get_app_data_dir() 返回相对 .drifox：workdir 必须是绝对路径"""
+        import app.main_widget as mw
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: Path(".drifox"))
+        monkeypatch.setattr(mw, "_live_temp_window_ids", set())
+        monkeypatch.setattr(mw, "_self_create_time", 123.0)
+        tool_executor = MagicMock()
+        backend = MagicMock()
+        backend.tool_executor = tool_executor
+        win = _make_bare_window(_window_id="win_abs", backend=backend)
+        temp_dir = win._ensure_temp_page_workdir()
+        assert os.path.isabs(temp_dir)
+        assert temp_dir.endswith(os.path.join(".drifox", "tmp-sessions", "win_abs"))
+        assert os.path.isdir(temp_dir)
+        tool_executor.set_workdir.assert_called_once_with(temp_dir)
+
+
+# ═══════════════════════════════════════════════════════════════
+# 10. 临时态下切项目 / 新建项目 = 普通项目会话（退出临时态）
+# ═══════════════════════════════════════════════════════════════
+class TestProjectSwitchExitsTempScope:
+    """临时态下从历史面板项目行点「新建会话」（切项目）必须退出临时态。
+
+    修复前：_on_project_selected 不退出临时态 → 新建会话仍 is_temp=True、
+    项目抽屉仍显示「临时会话」。
+    """
+
+    def _make_window(self, calls):
+        win = _make_bare_window(
+            _is_temp_scope=True,
+            _is_streaming=False,
+            _current_project="默认项目",
+            _current_history_project="",
+            _project_label=MagicMock(),
+            backend=MagicMock(),
+            cfg=SimpleNamespace(enable_tab_manager=SimpleNamespace(value=False)),
+        )
+        win.set_temp_scope = lambda enabled: calls.append(("temp_scope", bool(enabled)))
+        win._create_new_session = lambda **kw: calls.append(("create", kw.get("close_history")))
+        for name in (
+            "_refresh_project_branch_style",
+            "_update_branch",
+            "_invalidate_welcome_card",
+            "_sync_working_directory",
+            "_notify_history_data_changed",
+            "_collapse_project_selector_panel",
+            "_broadcast_team_project",
+        ):
+            setattr(win, name, MagicMock())
+        return win
+
+    def test_on_project_selected_exits_temp_scope(self, monkeypatch):
+        import app.main_widget as mw
+
+        monkeypatch.setattr(mw, "_state_set", lambda *a, **k: None)
+        calls = []
+        win = self._make_window(calls)
+        win._on_project_selected("项目 P")
+        assert calls[0] == ("temp_scope", False), "切项目前必须先退出临时态"
+        assert ("create", True) in calls
+        assert win._current_project == "项目 P"
+
+    def test_on_new_project_created_exits_temp_scope(self, monkeypatch):
+        import app.main_widget as mw
+
+        monkeypatch.setattr(mw, "_state_set", lambda *a, **k: None)
+        calls = []
+        win = self._make_window(calls)
+        win._current_workdir = {}
+        win._on_new_project_created("新项目")
+        assert calls[0] == ("temp_scope", False), "新建项目前必须先退出临时态"
+        assert ("create", True) in calls

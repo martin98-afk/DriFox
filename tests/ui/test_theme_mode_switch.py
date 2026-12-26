@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QLineEdit
-from qfluentwidgets import isDarkTheme
+from app.ui import isDarkTheme
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, WindowInfo, WorkbenchTabInfo
 from app.utils import theme_mode
@@ -19,7 +19,7 @@ from tools.ui_driver import place_offscreen
 pytestmark = pytest.mark.ui
 
 
-def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
+def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch):
     host = ui_app["chat_window"]
     tm = ui_app["tm"]
     qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=10000)
@@ -29,6 +29,16 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
     host._open_settings_popup()
     settings = host._settings_popup
     settings._set_active_page("common")
+    # 个人信息页已使用网页主题变量，观察实际下发的主题更新。
+    theme_updates = []
+    forward = settings.personalInfoPage._run_js
+
+    def track_theme(script):
+        if "window.__applyTheme" in script:
+            theme_updates.append(script)
+        forward(script)
+
+    monkeypatch.setattr(settings.personalInfoPage, "_run_js", track_theme)
     sidebar = tm._tab_panel
     info = WindowInfo(
         plugin_name="shortcut-manager",
@@ -42,6 +52,11 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
     qtbot.addWidget(plugin)
     place_offscreen(plugin)
     original_mode = theme_mode.current_mode()
+    # 打开分享等工作台页会替换启动页，独立准备一个待观察的页面，避免依赖测试顺序。
+    panel = tm.workbench_panel
+    existing = panel.start_tab_id()
+    start_id = existing or panel.open_start_tab(activate=False)
+    start_page = panel._start_tabs[start_id]
     try:
         for mode in ("dark", "light", "dark"):
             epoch = ThemeRefreshCoordinator.get_appearance_epoch()
@@ -53,8 +68,8 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
             assert plugin._content._search.text() == "保留筛选"
             assert Colors.CONTENT_BG in plugin.styleSheet()
             assert plugin._content.palette().window().color() == card_container_surface_color(246)
-            assert Colors.TEXT_PRIMARY in settings.personalInfoPage.styleSheet()
-            start_page = next(iter(tm.workbench_panel._start_tabs.values()))
+            assert theme_updates and f"--text: {Colors.TEXT_PRIMARY}" in theme_updates[-1]
+            assert panel._start_tabs[start_id] is start_page
             assert theme_manager.get_current_colors()["text_primary"] in start_page._theme_css
             assert Colors.TEXT_PRIMARY in host._file_mention_card._crumb_labels[-1].styleSheet()
 
@@ -70,6 +85,8 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
                 actual = widget.palette().color(widget.backgroundRole())
                 assert actual == expected, (mode, widget.objectName(), alpha, actual.getRgb(), expected.getRgb())
     finally:
+        if existing is None:
+            panel._close_start_tab(start_id, user=False)
         settings._on_close()
         epoch = ThemeRefreshCoordinator.get_appearance_epoch()
         theme_mode.set_mode(original_mode, save=False)

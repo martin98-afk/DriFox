@@ -245,7 +245,9 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
         card = ToolCardWidget({"name": "background_task", "result": result.content, "args_raw": json.dumps(args)})
         qtbot.addWidget(card)
         place_offscreen(card)
-        QTest.mouseClick(card._name_label, Qt.MouseButton.LeftButton, pos=QPoint(8, card._name_label.height() // 2))
+        assert "查看详情" in html and "查看详情" in card._preview_label.text()
+        assert card._name_label.text() == "运行测试"
+        QTest.mouseClick(card._preview_label, Qt.MouseButton.LeftButton, pos=QPoint(8, card._preview_label.height() // 2))
         view = group.tabs.currentWidget()
         assert view.windowTitle() == task.task_id
         assert open_record() is view

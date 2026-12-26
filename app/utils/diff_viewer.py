@@ -23,7 +23,7 @@ class DiffViewerWindow:
             self._window.setWindowFlags(self._window.windowFlags() | Qt.WindowModal)
         layout = QHBoxLayout(self._window)
         layout.setContentsMargins(0, 0, 0, 0)
-        self._webview = DiffReviewView(self._window, Path.cwd(), review=False)
+        self._webview = DiffReviewView(self._window, Path.cwd())
         layout.addWidget(self._webview)
         self._window.destroyed.connect(self._on_closed)
         self._instances.append(self)

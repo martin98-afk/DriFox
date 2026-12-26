@@ -1,0 +1,309 @@
+"""短菜单共用的单选列表，焦点标记只在相邻行间平移。"""
+
+from PyQt5.QtCore import QEvent, QRect, QRectF, QSize, Qt, QVariantAnimation
+from PyQt5.QtGui import QIcon, QPainter, QPen
+from PyQt5.QtWidgets import (
+    QLineEdit,
+    QListWidget,
+    QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QToolTip,
+)
+
+from app.utils.design_tokens import Animations, Colors, ControlMetrics, qcolor_from_token, scale_font_size
+from app.utils.motion import retarget
+from app.utils.utils import get_icon
+from app.widgets.composer_buttons import ComposerButton
+
+
+class ChoiceSearch(QLineEdit):
+    """菜单搜索。焦点只改变描边，候选数与清除键不挤动输入文字。"""
+
+    def __init__(self, placeholder, parent):
+        super().__init__(parent)
+        self.setPlaceholderText(placeholder)
+        self.setAccessibleName(placeholder)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setFixedHeight(max(ControlMetrics.HEIGHT, scale_font_size(13) + 18))
+        self._lens = get_icon("Search")
+        self._count = ""
+        self._focus_level = 0.0
+        self._focus_anim = QVariantAnimation(self)
+        self._focus_anim.valueChanged.connect(self._set_level)
+        button = self.clear_button = ComposerButton(self)
+        button.setIcon(get_icon("关闭"))
+        button.setIconSize(QSize(12, 12))
+        button.setAccessibleName("清空搜索")
+        button.setToolTip("清空搜索")
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.clicked.connect(self._clear_query)
+        button.hide()
+
+    def _clear_query(self):
+        self.clear()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def set_match_count(self, count, total):
+        self.clear_button.setVisible(bool(self.text()))
+        self._count = str(count)
+        self.setAccessibleDescription(f"共 {total} 项，匹配 {count} 项")
+        # 为最大位数预留空间，连续输入时不反复改变编辑区宽度。
+        width = self.fontMetrics().horizontalAdvance("8" * len(str(total))) + 44
+        if self.textMargins().right() != width:
+            self.setTextMargins(24, 0, width, 0)
+        self.update()
+
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        self.clear_button.move(self.width() - 31, (self.height() - 28) // 2)
+
+    def _set_level(self, value):
+        self._focus_level = value
+        self.update()
+
+    def _focus_to(self, target):
+        if not retarget(
+            self._focus_anim,
+            self._focus_level,
+            target,
+            epsilon=1 / 255,
+            duration=Animations.HOVER_MS if self.isVisible() else 0,
+            curve=Animations.EASE_HOVER,
+        ):
+            self._set_level(target)
+
+    def focusInEvent(self, a0):
+        super().focusInEvent(a0)
+        self._focus_to(1.0)
+
+    def focusOutEvent(self, a0):
+        super().focusOutEvent(a0)
+        self._focus_to(0.0)
+
+    def hideEvent(self, a0):
+        super().hideEvent(a0)
+        self._focus_anim.stop()
+        self._focus_level = 0.0
+
+    def paintEvent(self, a0):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = ControlMetrics.RADIUS
+        painter.setBrush(qcolor_from_token(Colors.CARD_BG_DIM))
+        painter.setPen(QPen(qcolor_from_token(Colors.BORDER)))
+        painter.drawRoundedRect(rect, radius, radius)
+        if self._focus_level:
+            accent = qcolor_from_token(Colors.TEXT_ACCENT)
+            accent.setAlpha(round(200 * self._focus_level))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(accent))
+            painter.drawRoundedRect(rect, radius, radius)
+        self._lens.paint(painter, 9, (self.height() - 14) // 2, 14, 14)
+        painter.setPen(qcolor_from_token(Colors.TEXT_SECONDARY))
+        right = self.width() - (34 if self.text() else 10)
+        painter.drawText(
+            QRect(0, 0, right, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._count
+        )
+        painter.end()
+        super().paintEvent(a0)
+
+
+class _ChoiceRow(QStyledItemDelegate):
+    """右侧勾表示已生效的选项，左侧短线表示按回车将选择的行。"""
+
+    def __init__(self, parent: "ChoiceList"):
+        super().__init__(parent)
+        self._checked_role = parent.checked_role
+        self.shared_icon = QIcon()
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if option is not None and not self.shared_icon.isNull() and option.icon.isNull():
+            option.icon = self.shared_icon
+            option.features |= QStyleOptionViewItem.HasDecoration
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        super().paint(painter, opt, index)
+        if index.data(self._checked_role):
+            rect = opt.rect
+            get_icon("check").paint(painter, QRect(rect.right() - 24, rect.center().y() - 7, 14, 14))
+
+    def helpEvent(self, event, view, option, index):
+        # 大列表只在指针停留时测量当前行。禁用原因、路径等业务提示仍优先展示。
+        if (
+            event is not None
+            and view is not None
+            and event.type() == QEvent.Type.ToolTip
+            and index.isValid()
+            and not index.data(Qt.ItemDataRole.ToolTipRole)
+        ):
+            text = index.data(Qt.ItemDataRole.DisplayRole) or ""
+            if option.fontMetrics.horizontalAdvance(text) > option.rect.width() - 60:
+                QToolTip.showText(event.globalPos(), text, view.viewport(), option.rect)
+                return True
+        return super().helpEvent(event, view, option, index)
+
+
+class ChoiceList(QListWidget):
+    """等高行只测量一次。高亮和键盘选择立即生效，动效不参与布局。"""
+
+    def __init__(self, parent=None, *, checked_role=Qt.ItemDataRole.UserRole):
+        super().__init__(parent)
+        self.checked_role = checked_role
+        self._choice_delegate = _ChoiceRow(self)
+        self.setItemDelegate(self._choice_delegate)
+        self.setUniformItemSizes(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(self.ScrollPerPixel)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._search_rows = None
+        self._last_filter = None
+        self._index_connected = False
+        self._mark_y = None
+        self._slide = QVariantAnimation(self)
+        self._slide.valueChanged.connect(self._move_mark)
+        self.currentItemChanged.connect(self._on_choice_changed)
+        bar = self.verticalScrollBar()
+        if bar is not None:
+            bar.valueChanged.connect(self._snap_mark)
+
+    def _invalidate_search(self):
+        self._search_rows = None
+        self._last_filter = None
+
+    def set_names(self, names: list[str], icon: QIcon, checked: int = -1):
+        """同图标的纯文字列表一次交给 Qt。搜索直接沿用输入数据，不逐行取回。"""
+        self.clear()
+        self._choice_delegate.shared_icon = icon
+        self.addItems(names)
+        if 0 <= checked < len(names):
+            item = self.item(checked)
+            assert item is not None
+            item.setData(self.checked_role, True)
+        self._watch_rows()
+        self._search_rows = [(name.casefold(), i == checked) for i, name in enumerate(names)]
+        self._last_filter = ""
+
+    def _watch_rows(self):
+        if not self._index_connected:
+            model = self.model()
+            assert model is not None
+            for signal in (
+                model.dataChanged,
+                model.rowsInserted,
+                model.rowsRemoved,
+                model.rowsMoved,
+                model.layoutChanged,
+                model.modelReset,
+            ):
+                signal.connect(self._invalidate_search)
+            self._index_connected = True
+
+    def filter_rows(self, query: str, *, keep_current=False) -> int:
+        """同步筛选，回车总是选择最新匹配。动态成员、异步分支入列后重新取文本。"""
+        self._watch_rows()
+        if self._search_rows is None:
+            self._search_rows = []
+            for index in range(self.count()):
+                item = self.item(index)
+                assert item is not None
+                self._search_rows.append((item.text().casefold(), bool(item.data(self.checked_role))))
+        needle = query.strip().casefold()
+        current = self.currentRow() if keep_current else -1
+        first = checked = -1
+        previous = self._last_filter
+        count = 0
+        for index, (text, preferred) in enumerate(self._search_rows):
+            hidden = needle not in text
+            # 模型变动后重新读取可见性，连续输入只把变化的行交给 Qt。
+            was_hidden = self.isRowHidden(index) if previous is None else previous not in text
+            if hidden != was_hidden:
+                self.setRowHidden(index, hidden)
+            if not hidden:
+                count += 1
+                if first < 0:
+                    first = index
+                if preferred:
+                    checked = index
+        self._last_filter = needle
+        if current < 0 or self.isRowHidden(current):
+            self.setCurrentRow(checked if checked >= 0 else first)
+        self._snap_mark()
+        return count
+
+    def _on_choice_changed(self, current, previous):
+        if not self.isVisible() or current is None or previous is None or previous.isHidden():
+            self._snap_mark()
+            return
+        before = self.visualItemRect(previous)
+        after = self.visualItemRect(current)
+        # 过滤后、跨页或滚动时不在无关行上扫过。
+        viewport = self.viewport()
+        if (
+            viewport is None
+            or before.isEmpty()
+            or after.isEmpty()
+            or not viewport.rect().contains(after)
+            or abs(before.center().y() - after.center().y()) > after.height() + 1
+        ):
+            self._snap_mark()
+            return
+        start = self._mark_y if self._mark_y is not None else before.center().y()
+        self._mark_y = start
+        if not retarget(
+            self._slide,
+            start,
+            after.center().y(),
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+            on_finished=self._snap_mark,
+        ):
+            self._snap_mark()
+
+    def _move_mark(self, y):
+        previous = self._mark_y
+        self._mark_y = y
+        viewport = self.viewport()
+        if previous is not None and viewport is not None:
+            # 只失效短线扫过的区域，避免整列触发行委托绘制。
+            top = int(min(previous, y)) - 11
+            viewport.update(0, top, 6, int(max(previous, y)) + 12 - top)
+
+    def _snap_mark(self):
+        if self._mark_y is not None:
+            self._slide.stop()
+            self._mark_y = None
+            viewport = self.viewport()
+            if viewport is not None:
+                viewport.update(0, 0, 6, viewport.height())
+
+    def hideEvent(self, a0):
+        self._snap_mark()
+        super().hideEvent(a0)
+
+    def resizeEvent(self, e):
+        self._snap_mark()
+        super().resizeEvent(e)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        current = self.currentItem()
+        if current is None or current.isHidden() or not current.isSelected():
+            return
+        row = self.visualItemRect(current)
+        if row.isEmpty():
+            return
+        y = self._mark_y if self._mark_y is not None else row.center().y()
+        height = min(18, row.height() * 0.5)
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
+        painter.drawRoundedRect(QRectF(3, y - height / 2, 2.5, height), 1.25, 1.25)
+        painter.end()

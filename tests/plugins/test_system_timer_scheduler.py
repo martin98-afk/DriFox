@@ -93,7 +93,7 @@ class _SendRecorder:
         self.delivered = delivered
         self.on_send = on_send
 
-    def find_window(self, session_id):
+    def find_window(self, session_id, window_id=""):
         return "w-rec"
 
     def send(self, text, window_id, mode="queue", session_id=""):
@@ -210,7 +210,7 @@ class TestPureLogic:
     def test_concurrent_add_thread_safety(self, fresh_scheduler):
         """worker 线程并发 add（工具 impl 线程纪律）：50 并发不丢不崩"""
         s = fresh_scheduler
-        s._find_window = lambda sid: None
+        s._find_window = lambda sid, wid="": None
         s._send = lambda text, wid, mode="queue", session_id="": False
 
         def _adder():
@@ -241,7 +241,7 @@ class TestPureLogic:
                 raise RuntimeError("send 桩首调炸")
             return True
 
-        s._find_window = lambda sid: "w-rec"
+        s._find_window = lambda sid, wid="": "w-rec"
         s._send = _send
         s.tick(time.monotonic() + 2)  # 首触发：send 抛异常
         assert len(calls) == 1
@@ -257,39 +257,28 @@ class TestPureLogic:
 
 
 class _StubCapRegistry:
-    """CapabilityRegistry 替身：捕获 build_pool 的 host 并注入 send 桩（monkeypatch 类整体）"""
+    """只替换 SDK 发送能力，定位、订阅与授权仍走真实能力池。"""
 
     def __init__(self):
-        self.sent = []  # [(window_id, text)]
+        self.sent = []
         self.hosts = []
 
-    def get_instance(self):
-        return self
+    def install(self, monkeypatch, scheduler):
+        module = sys.modules[type(scheduler).__module__]
+        resolve = module.caps_for
 
-    def register(self, *a, **k):
-        """ensure_registered("tool") 链路的 no-op：桩不收真 provider。
+        def lookup(name, *, plugin, surface):
+            if name != "session.send":
+                return resolve(name, plugin=plugin, surface=surface)
 
-        ⚠️ 不能用 __getattr__ 兜底：那会让 ensure_registered 在桩上「成功」
-        置位 bootstrap._READY["tool"]，monkeypatch 还原后真单例永远拿不到
-        provider，污染后续真链路用例（需配 reset_bootstrap() 清标记）。
-        """
-        return None
+            def send(text, *, window_id, mode, expected_session_id):
+                self.hosts.append({"surface": surface, "wid": window_id, "plugin": plugin})
+                self.sent.append((window_id, text, mode))
+                return bool(expected_session_id)
 
-    def build_pool(self, *, surface, host, plugin=""):
-        self.hosts.append({"surface": surface, "wid": getattr(host, "_window_id", ""), "plugin": plugin})
-        sentinel = self
+            return send
 
-        class _Pool(dict):
-            def __contains__(self, key):
-                return key == "session.send"
-
-            def __getitem__(self, key):
-                # 对齐真实 CapabilityPool 语义：session.send provider 返回裸可调用
-                # （tool_core._session_send 直返 _session_control(host)["send"]），非 dict
-                assert key == "session.send"
-                return lambda text, **kw: sentinel.sent.append((host._window_id, text, kw.get("mode", "queue"))) or True
-
-        return _Pool()
+        monkeypatch.setattr(module, "caps_for", lookup)
 
 
 def _mount_window(reg, wid: str, session_id: str):
@@ -337,7 +326,7 @@ class TestWindowResolve:
         """session_id 命中 → 经该窗口能力池 session.send，prompt 文本与 wid 正确"""
         s = _scheduler_mod(timer_mod).TimerScheduler()
         stub = _StubCapRegistry()
-        monkeypatch.setattr("app.plugins.capabilities.registry.CapabilityRegistry", stub)
+        stub.install(monkeypatch, s)
         self._mount_window("w1", "s-target")
         s.add_task("s-target", "定点提醒", delay_seconds=1)
         s.tick(time.monotonic() + 5)
@@ -350,7 +339,7 @@ class TestWindowResolve:
         """add_task 的 mode 存任务表并透传到 session.send"""
         s = _scheduler_mod(timer_mod).TimerScheduler()
         stub = _StubCapRegistry()
-        monkeypatch.setattr("app.plugins.capabilities.registry.CapabilityRegistry", stub)
+        stub.install(monkeypatch, s)
         self._mount_window("w1", "s-target")
         task = s.add_task("s-target", "催收", delay_seconds=1, mode="hook")
         assert task["mode"] == "hook"
@@ -364,7 +353,7 @@ class TestWindowResolve:
         """会话切走（session 不匹配）：一次性 missed 终结，循环顺延"""
         s = _scheduler_mod(timer_mod).TimerScheduler()
         stub = _StubCapRegistry()
-        monkeypatch.setattr("app.plugins.capabilities.registry.CapabilityRegistry", stub)
+        stub.install(monkeypatch, s)
         self._mount_window("w1", "s-elsewhere")
         once = s.add_task("s-mine", "会错过的", delay_seconds=1)
         loop = s.add_task("s-mine", "继续的", interval_minutes=1)
@@ -379,7 +368,7 @@ class TestWindowResolve:
         """已销毁窗口（session_manager 访问抛 RuntimeError）：跳过不崩"""
         s = _scheduler_mod(timer_mod).TimerScheduler()
         stub = _StubCapRegistry()
-        monkeypatch.setattr("app.plugins.capabilities.registry.CapabilityRegistry", stub)
+        stub.install(monkeypatch, s)
         win = MagicMock()
         win._window_id = "w-dead"
         win.session_manager.get_current_session.side_effect = RuntimeError("wrapped C/C++ object deleted")
@@ -488,14 +477,14 @@ class TestBusyWindowGate:
         win.backend = None
         win._is_streaming = True
         win._deferred_send_pending = 0
-        assert s._widget_busy(win) is True
+        assert s._session_busy("s1") is True
 
         win._is_streaming = False
         win._deferred_send_pending = 1
-        assert s._widget_busy(win) is True, "已登记 defer、worker 未启动的 tick 也算忙"
+        assert s._session_busy("s1") is True, "已登记 defer、worker 未启动的 tick 也算忙"
 
         win._deferred_send_pending = 0
-        assert s._widget_busy(win) is False
+        assert s._session_busy("s1") is False
         s.stop()
 
 
@@ -525,7 +514,7 @@ class TestUnifiedSessionBackground:
     def _mount_background(self, timer_mod, monkeypatch, busy=False):
         s = _scheduler_mod(timer_mod).TimerScheduler()
         stub = _StubCapRegistry()
-        monkeypatch.setattr("app.plugins.capabilities.registry.CapabilityRegistry", stub)
+        stub.install(monkeypatch, s)
         win = _mount_window(self._reg, "w1", "s-current")
         win._session_in_window = lambda sid: sid == "s-bg"
         win.backend._session_by_id = lambda sid: object() if sid == "s-bg" else None
@@ -705,8 +694,11 @@ class TestProviderRealChain:
         try:
             self_win = MagicMock()
             self_win._window_id = self.WID
+            self_win.backend._window_id = self.WID
+            self_win.backend.owns_session.side_effect = lambda sid: sid == "s-real"
             self_win.session_manager.get_current_session.return_value.session_id = "s-real"
             self_win.backend.chat_engine.is_streaming = False
+            self_win._deferred_send_pending = 0
             self_win._is_streaming = False
             self_win._deferred_send_pending = 0
             reg._window_main_widgets = {self.WID: self_win}
@@ -715,6 +707,7 @@ class TestProviderRealChain:
             s.tick(time.monotonic() + 5)
             pending = q.peek(self.WID)
             assert [item["action"] for item in pending] == ["send"]
+            assert pending[0]["payload"]["expected_session_id"] == "s-real"
             assert "⏰ 定时任务触发：全真链路" in pending[0]["payload"]["text"]
             assert s.list_tasks() == []
         finally:
@@ -875,7 +868,7 @@ class TestDrainSignalBridge:
         from app.main_widget import OpenAIChatToolWindow
 
         source = inspect.getsource(OpenAIChatToolWindow.__init__)
-        assert "self._action_enqueued.connect(self._on_action_enqueued)" in source, (
+        assert "self._action_enqueued.connect(self._on_action_enqueued, Qt.ConnectionType.QueuedConnection)" in source, (
             "_action_enqueued 信号未连接 _on_action_enqueued 槽：空闲期入队将无人消费（B1 回归）"
         )
 
@@ -1009,7 +1002,7 @@ class TestEventTrigger:
         monkeypatch.setattr(s, "_resolve_agent_window", lambda ident: "w-agent")
         kind, value, label, err = s.resolve_watch("agent:build@w-agent", "s1")
         assert err == ""
-        assert (kind, value) == ("window", "w-agent")
+        assert (kind, value) == ("session", "w-agent"), "成员标识=会话 id，应按会话匹配"
         assert "build" in label
 
     def test_resolve_watch_agent_missing_member(self, fresh_scheduler, monkeypatch):
@@ -1068,10 +1061,10 @@ class TestEventBridgeWiring:
             watch_label="当前会话",
         )
         s._ensure_subscriptions()
-        assert "w1" in s._bridges, "存活窗口应建事件桥"
+        assert backend.receivers(backend.stream_finished) == 1
         # 幂等：二次扫描不重复建桥
         s._ensure_subscriptions()
-        assert len(s._bridges) == 1
+        assert backend.receivers(backend.stream_finished) == 1
 
         backend.stream_finished.emit("报告内容")
         assert len(rec.calls) == 1, "backend 信号应经桥触达调度器"
@@ -1090,5 +1083,58 @@ class TestEventBridgeWiring:
 
         monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
         s._ensure_subscriptions()
-        assert s._bridges == {}, "无 backend 的窗口不建桥"
+        assert s._find_window("s1") is None
         s.stop()
+
+
+def test_session_event_signal_drives_background_member_task(timer_mod, qapp, monkeypatch):
+    """后台成员会话（非窗口当前会话）的 stream_finished 也应命中 watch=session 任务。"""
+    sched_mod = _scheduler_mod(timer_mod)
+    s = sched_mod.TimerScheduler()
+    rec = _SendRecorder(delivered=True)
+    rec.find_window = lambda session_id, window_id="": "w-se"
+    _arm(s, rec)
+
+    class _BackendSE(QObject):
+        session_event = pyqtSignal(str, str, dict)
+        session_changed = pyqtSignal(str)
+
+    backend = _BackendSE()
+    widget = _FakeWidget("s-current", backend)
+    reg = type("R", (), {"_window_main_widgets": {"w-se": widget}})()
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
+    s.add_event_task(
+        session_id="s-member",
+        prompt="收到：{response}",
+        event="stream_finished",
+        watch_kind="session",
+        watch_value="s-member",
+        watch_label="成员会话",
+    )
+    s._ensure_subscriptions()
+    backend.session_event.emit("s-member", "stream_finished", {"response": "后台完成"})
+    assert len(rec.calls) == 1, "后台成员会话事件应触达调度器事件任务"
+    assert "后台完成" in rec.calls[0][1]
+    s.stop()
+
+def test_session_removal_cancels_only_its_tasks(fresh_scheduler, qapp):
+    from app.core.infra.ui_event_bus import UIEventBus
+
+    scheduler = fresh_scheduler
+    scheduler.start()
+    try:
+        for sid in ("a", "b"):
+            scheduler.add_task(sid, "repeat", interval_minutes=30)
+        UIEventBus.get_instance().publish("session_removed", session_id="a", window_id="w")
+        assert [task["session_id"] for task in scheduler.list_tasks()] == ["b"]
+        UIEventBus.get_instance().publish("session_removed", session_id="", window_id="w")
+        assert len(scheduler.list_tasks()) == 1
+        from app.plugins.capabilities.registry import CapabilityRegistry
+
+        CapabilityRegistry.get_instance().release_plugin("system-timer")
+        UIEventBus.get_instance().publish("session_removed", session_id="b", window_id="w")
+        assert len(scheduler.list_tasks()) == 1
+    finally:
+        scheduler.stop()

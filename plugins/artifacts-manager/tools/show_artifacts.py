@@ -140,5 +140,5 @@ def register(registry):
         group=GROUP_READ,
         description="把文件放入成果栏",
         aliases=["present_files", "show_files"],
-        metadata={"permission_arg": "items"},
+        metadata={"discovery_intent": "artifacts", "permission_arg": "items"},
     )

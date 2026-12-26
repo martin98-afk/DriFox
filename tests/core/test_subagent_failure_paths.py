@@ -203,13 +203,14 @@ def test_stall_path_injects_failure_with_reason(monkeypatch):
     monkeypatch.setattr(
         mgr,
         "_dispatch_result_injection",
-        lambda tid, result, success, agent, desc: captured.update(
-            task_id=tid, result=result, success=success, agent=agent
+        lambda tid, result, success, agent, desc, *, session_id: captured.update(
+            task_id=tid, result=result, success=success, agent=agent, session_id=session_id
         ),
     )
 
     mgr._on_executor_finished(task_id, "")
 
+    assert captured["session_id"] == "s1"
     assert captured["success"] is False, "stall 任务不得按成功结算"
     assert "Task stalled" in captured["result"], "注入正文应带失败原因"
     assert captured["agent"] == "build", "executor 缺席时 agent_name 应回退归档"

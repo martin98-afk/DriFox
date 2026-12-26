@@ -185,32 +185,28 @@ def test_project_workdir_legacy_migration_conflict_keeps_new_value(tmp_path):
         db.close()
 
 
-# ── 二、_write_extras / 主 blob 一致性 / freelist 回收 ──
+# ── 二、扩展字段 / 主消息一致性 / freelist 回收 ──
+
 
 def test_write_extras_full_replace_semantics_and_blob_merge(store):
-    """锁住：_write_extras 全删全插语义（旧字段消失、新字段生效），主 blob 与 extras 合并后逐字段还原。"""
-    from app.core.store.serde import serialize
-
+    """通过真实消息日志验证替换、定向读取、清空和跨会话隔离。"""
     repo = store._session_repo
-    extras_v1 = {
-        0: {"reasoning_content": serialize("推理一"), "diff": serialize("diff-1")},
-        1: {"arguments": serialize({"x": 1})},
-    }
-    repo._write_extras("s-extras", extras_v1)
-    assert repo.load_extras_for_session("s-extras") == {
-        0: {"reasoning_content": "推理一", "diff": "diff-1"},
-        1: {"arguments": {"x": 1}},
-    }, "写入 → 读回必须逐字段一致（serde 透明解压）"
 
-    # 全删全插：第二次只留一个新字段，旧的行必须整体消失
-    extras_v2 = {2: {"reasoning_content": serialize("推理二")}}
-    repo._write_extras("s-extras", extras_v2)
+    def replace(sid, extras):
+        # 末尾三条保活消息不剥离扩展字段。
+        messages = [_msg("assistant", str(i), **extras.get(i, {})) for i in range(9)]
+        assert repo.save(_session(sid, messages))
+
+    extras_v1 = {0: {"reasoning_content": "推理一", "diff": "diff-1"}, 1: {"arguments": {"x": 1}}}
+    replace("s-extras", extras_v1)
+    assert repo.load_extras_for_session("s-extras") == extras_v1
+
+    replace("s-extras", {2: {"reasoning_content": "推理二"}})
     assert repo.load_extras_for_session("s-extras") == {2: {"reasoning_content": "推理二"}}
     assert repo.load_extras_for_session("s-extras", [0, 1]) == {}, "按 idx 查询同样不得残留旧行"
 
-    # 空 dict 等价于清空，且不影响其他会话
-    repo._write_extras("s-other", {5: {"diff": serialize("other")}})
-    repo._write_extras("s-extras", {})
+    replace("s-other", {5: {"diff": "other"}})
+    replace("s-extras", {})
     assert repo.load_extras_for_session("s-extras") == {}
     assert repo.load_extras_for_session("s-other") == {5: {"diff": "other"}}
 

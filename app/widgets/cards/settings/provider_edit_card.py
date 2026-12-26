@@ -15,7 +15,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     InfoBarPosition,
     LineEdit,
@@ -112,22 +112,37 @@ def fetch_provider_models(
     status 供定时刷新服务判定「健康检查」结果（三元组向后兼容：旧调用方按
     二元组解包会忽略第三项）。
     """
-    headers = {"Authorization": f"Bearer {api_key}"} if auth_type == "bearer" else {}
+    base = api_url.rstrip("/")
+    auth = str(auth_type or "").lower()
+    headers: dict = {}
+    params = None
+    if auth == "bearer":
+        headers["Authorization"] = f"Bearer {api_key}"
+    elif auth == "anthropic":
+        # Anthropic 风格模型列表（codefox anthropic_models）：x-api-key + 版本头。
+        # 缺头时官方 /v1/models 必 401；limit 默认只有 20 条，显式放大。
+        headers["x-api-key"] = api_key
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["anthropic-version"] = "2023-06-01"
+        params = {"limit": 1000}
 
     urls_to_try = []
     if provider_name == "DeepSeek":
-        urls_to_try = [f"{api_url.rstrip('/')}/models"]
+        urls_to_try = [f"{base}/models"]
+    elif auth == "anthropic" and not base.endswith("/v1"):
+        # Anthropic 端点惯例 base 不含 /v1，模型列表路径需要补 /v1
+        urls_to_try = [f"{base}/v1/models", f"{base}/models"]
     else:
         urls_to_try = [
-            f"{api_url.rstrip('/')}/models",
-            f"{api_url.rstrip('/')}/v1/models",
+            f"{base}/models",
+            f"{base}/v1/models",
         ]
 
     last_error = ""
     last_status = "unreachable"
     for url in urls_to_try:
         try:
-            response = requests.get(url, headers=headers, timeout=10)
+            response = requests.get(url, headers=headers, timeout=10, params=params)
 
             if response.status_code == 200:
                 data = response.json()
@@ -446,7 +461,7 @@ class ProviderEditCard(QWidget):
         key_row.addWidget(self.apiKeyEdit, 1)
         # 「获取 API KEY」（打开注册页）与「登录」（OAuth 类）互斥显示，同在 Key 行。
         # 按钮层级：次级样式（PushButton），强调色留给壳标题栏的「保存」（P2 美化）
-        from qfluentwidgets import PushButton
+        from app.ui import PushButton
 
         self.getKeyBtn = PushButton("获取 API KEY")
         self.getKeyBtn.clicked.connect(self._open_register_url)
@@ -556,14 +571,13 @@ class ProviderEditCard(QWidget):
         # 单行：模型管理 | stretch | 自动刷新模型 | 健康检查 | 获取模型列表
         # 双开关放按钮前面同行（用户要求）；⚠ 红线：开关值走 build_provider_save_plan
         # 的 form_values（bool 直传），**绝不进 extra_fields** —— collect_extra_fields
-        # 对编辑器调 .text()，SwitchButton 没有该方法，必炸 AttributeError。
+        # 读取的是编辑器文字，原生开关的文字不能表达选中状态。
 
         model_row = QHBoxLayout()
         model_row.addWidget(BodyLabel("模型管理:"))
         model_row.addStretch(1)
 
-        # 双开关用 _RowSwitch（无文字间隔）：qfw SwitchButton 空文本时
-        # setText 仍会自适应回 12px spacing，开关右侧留悬空空白
+        # 两列开关使用相同的无文字行控件。
         from app.widgets.model_list_edit_dialog import _RowSwitch
 
         auto_label = BodyLabel("自动刷新模型")
@@ -807,7 +821,7 @@ class ProviderEditCard(QWidget):
         # 关了授权页就只能干等 5 分钟）。两字文案不会像「授权中」那样被截字。
         self.loginBtn.setText("中止")
         self.loginBtn.setToolTip("正在等待浏览器授权，点击中止")
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -834,7 +848,7 @@ class ProviderEditCard(QWidget):
             self._login_cancel.set()
             self._login_cancel = None
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -900,7 +914,7 @@ class ProviderEditCard(QWidget):
             return
         self._reset_login_btn()
         self.apiKeyEdit.setText(api_key)
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -917,7 +931,7 @@ class ProviderEditCard(QWidget):
         if self._disposed:
             return
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -953,7 +967,7 @@ class ProviderEditCard(QWidget):
 
     def _on_fetch_models(self):
         """获取模型列表"""
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -1035,14 +1049,7 @@ class ProviderEditCard(QWidget):
             self._emit_if_alive("fetchFailed", "")
 
     def _on_fetch_success(self, models: list):
-        """获取成功（主线程）。
-
-        波8 重构：不再弹「合并 / 替换」三选弹窗，而是把拉取结果**整体注入候选区**
-        （与词典/被过滤项同区），由用户点击加回所需模型。理由：三选弹窗强制用户
-        在「看不到当前列表」的情况下做决策，而候选区让两边的差异一目了然、可逐个取舍。
-
-        默认模型失效判定随星标语义退役（P1-9）；拉取结果只进候选区。
-        """
+        """获取成功后直接合入主列表，保留已有模型和开关状态。"""
         if self._disposed:
             return
         self.fetchBtn.setEnabled(True)
@@ -1052,14 +1059,14 @@ class ProviderEditCard(QWidget):
         # 不想要的模型用行内开关关闭即可（opencode 同款流程，用户反馈候选区太绕）
         added = self.modelListEditor.add_models(self._fetched_models)
 
-        # 波7 状态元数据：在候选注入完成之后写（与刷新服务同键）
+        # 波7 状态元数据：在列表合并完成之后写（与刷新服务同键）
         from app.core.modelmeta.model_refresh_service import STATUS_OK, now_ts_str
 
         self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_OK}
 
         if not self._fetched_models:
             try:
-                from qfluentwidgets import InfoBar, InfoBarPosition
+                from app.ui import InfoBar, InfoBarPosition
                 from app.widgets.tab_manager_window import TabManagerWindow
 
                 parent = TabManagerWindow.get_instance() or self.window()
@@ -1074,7 +1081,7 @@ class ProviderEditCard(QWidget):
                 pass
             return
         try:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
             from app.widgets.tab_manager_window import TabManagerWindow
 
             parent = TabManagerWindow.get_instance() or self.window()
@@ -1091,7 +1098,7 @@ class ProviderEditCard(QWidget):
     def _apply_fetched(self, models: list, mode: str = "replace"):
         """兼容入口：把拉取结果写入主列表（旧三选弹窗的合并/替换语义）。
 
-        波8 起默认路径走 `_on_fetch_success` → 候选区；本方法保留供测试与
+        默认路径走 `_on_fetch_success` → 主列表头部；本方法保留供测试与
         插件/外部直接调用（合并 = 现有在前去重追加；替换 = 覆盖）。
         """
         new_list = list(models or [])
@@ -1109,7 +1116,7 @@ class ProviderEditCard(QWidget):
         from app.core.modelmeta.model_refresh_service import STATUS_UNREACHABLE, now_ts_str
 
         self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_UNREACHABLE}
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -1165,7 +1172,7 @@ class ProviderEditCard(QWidget):
                 "capability_type": self._current_capability_type(),
                 "name": self.configNameEdit.text(),
                 "models": current_models,
-                # 双开关（bool 直传；红线：绝不进 extra_fields —— SwitchButton 无 .text()）
+                # 双开关按选中状态保存，独立于文本字段。
                 "auto_refresh": self.autoRefreshSwitch.isChecked(),
                 "health_check": self.healthCheckSwitch.isChecked(),
                 # 手动刷新的状态元数据（有则随保存落盘）

@@ -318,6 +318,37 @@ def test_first_paint_short_session(ui_app, qtbot):
     assert bar.value() > previous + 100
 
 
+def test_session_switch_transitions_only_the_chat_viewport(ui_app, qtbot, monkeypatch):
+    """历史列表与活动条两种入口均应在卡片摘除前保留上一屏，连切只揭示最后一屏。"""
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    mw = ui_app["chat_window"]
+    ui_app["tm"].showNormal()
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    first = _seed_history(mw, _make_messages(6, False), "switch-first")
+    second = _seed_history(mw, _make_messages(12, True), "switch-second")
+    mw._switch_to_session_by_id(first)
+    gate = mw._history_first_paint_gate()
+    qtbot.waitUntil(lambda: not gate.is_waiting and gate._fading is None, timeout=5000)
+    viewport = mw.chat_scroll_area.viewport()
+    assert viewport.isVisible()
+    mw._load_session_from_record({"session_id": second})
+    qtbot.waitUntil(lambda: gate.session_id == second and gate.is_waiting)
+    assert gate._cover.parentWidget() is viewport
+    assert gate._cover._frame is not None
+    qtbot.waitUntil(lambda: not gate.is_waiting and gate._fading is None, timeout=5000)
+
+    mw._switch_to_session_by_id(first)
+    assert gate._cover._frame is not None
+    mw._load_session_from_record({"session_id": second})
+    qtbot.waitUntil(lambda: gate.session_id == second and gate.is_waiting)
+    assert gate._cover._frame is None
+    qtbot.waitUntil(lambda: not gate.is_waiting and gate._fading is None, timeout=5000)
+    assert mw._displayed_session_id == second
+    assert mw._is_view_at_bottom()
+
+
 @pytest.mark.parametrize("newer_is_cached", [False, True])
 def test_cold_history_switch_keeps_last_selection(ui_app, qtbot, monkeypatch, newer_is_cached):
     from threading import Event, get_ident
@@ -437,6 +468,33 @@ def test_first_paint_long_session(ui_app, qtbot):
     _run_case(ui_app, qtbot, rounds=24, long_text=True, name="long")
 
 
+def test_heavy_history_delivers_last_paragraph(ui_app, qtbot):
+    from app.widgets import card_viewers
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    messages = _make_messages(1, False)
+    messages[1]["content"] = ("长历史的一段正文。\n\n```python\nprint(42)\n```\n\n" * 2800) + "最终段落已到达"
+    sid = _seed_history(mw, messages, "heavy-history")
+    mw._switch_to_session_by_id(sid)
+
+    def heavy_viewer():
+        for batch in mw._batch_cards:
+            for card in batch or []:
+                if card.role == "assistant" and isinstance(card.viewer, card_viewers.CodeWebViewer):
+                    return card.viewer
+        return None
+
+    qtbot.waitUntil(lambda: heavy_viewer() is not None, timeout=10000)
+    viewer = heavy_viewer()
+    qtbot.waitUntil(lambda: bool(viewer.__dict__.get("_history_text_scheduled")), timeout=10000)
+    qtbot.waitUntil(
+        lambda: bool(viewer._run_js_sync("document.body.textContent.includes('最终段落已到达')")), timeout=10000
+    )
+    qtbot.waitUntil(lambda: viewer._document_height > mw.chat_scroll_area.height())
+    assert not viewer.__dict__.get("_history_text_failed")
+
+
 def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot, monkeypatch):
     from PyQt5.QtWidgets import QLabel
 
@@ -468,7 +526,8 @@ def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot,
         assert any("Native history text" in label.text() for label in native.findChildren(QLabel))
         assert isinstance(fence, CodeWebViewer)
         mw._recount_rendered_cards()
-        assert mw._rendered_card_count == 1  # 两个原生用户气泡与一张原生回复均不占网页配额。
+        # 整窗配额还包括后台保留的会话。当前会话只有插件回复占用一个网页。
+        assert mw._rendered_card_count - mw._kept_rendered_pages() == 1
 
         def has_text(expected):
             result = []
@@ -492,7 +551,7 @@ def test_first_paint_welcome_recent_session(ui_app, qtbot):
     _run_case(ui_app, qtbot, rounds=6, long_text=False, name="welcome_recent", welcome=True)
 
 
-def test_detached_welcome_refreshes_recent_sessions_once_on_return(ui_app, qtbot, monkeypatch):
+def test_detached_welcome_returns_to_home_after_loading_history(ui_app, qtbot):
     mw = ui_app["chat_window"]
     _reset_to_empty_session(mw)
     welcome = mw._get_or_create_welcome_card()
@@ -500,21 +559,14 @@ def test_detached_welcome_refreshes_recent_sessions_once_on_return(ui_app, qtbot
     mw._load_session_from_record(mw.history_manager.get_session_by_session_id(sid))
     qtbot.waitUntil(lambda: mw._displayed_session_id == sid and welcome.isHidden())
 
-    title = "改名前"
-    calls = []
+    from app.widgets.message_card import _EmptyWelcomeViewer
 
-    def collect():
-        calls.append(title)
-        return [{"session_id": sid, "title": title}], []
-
-    monkeypatch.setattr(mw, "_collect_welcome_sessions", collect)
     mw._notify_history_data_changed(broadcast=False)
-    title = "改名后"
-    mw._notify_history_data_changed(broadcast=False)
-    assert calls == []
+    assert mw._get_or_create_welcome_card() is welcome
     _reset_to_empty_session(mw)
     shown = mw._get_or_create_welcome_card()
-    assert calls == ["改名后"] and shown._welcome_recent[0]["title"] == "改名后"
+    qtbot.waitUntil(lambda: isinstance(shown.viewer, _EmptyWelcomeViewer))
+    assert "detached-welcome" not in shown.viewer.text()
 
 
 def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):
@@ -800,10 +852,24 @@ def test_small_wheel_keeps_visible_reply_when_history_height_settles(ui_session,
 
     mw = ui_session
     bar = mw.chat_scroll_area.verticalScrollBar()
-    qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards)
+    # 懒队列出清时，相邻批次仍可能是占位，或正在用实测高度替换估高。
+    # 让整窗先贴底落定，再单独施加下面的 2000px 变化。
+    def ready():
+        batches = mw._batch_cards
+        return (
+            not mw._loading_session
+            and not mw._pending_lazy_cards
+            and not mw._history_first_paint_gate().is_waiting
+            and not mw._virtual_scroll_timer.isActive()
+            and not mw._scroll_sync_timer.isActive()
+            and bar.value() == bar.maximum() > 0
+            and len(batches) >= 3
+            and all(batches[i] and batches[i][0].is_layout_height_settled() for i in (-3, -1))
+        )
+
+    qtbot.waitUntil(ready, timeout=10000)
     history = mw._batch_cards[-3][0]
     tail = mw._batch_cards[-1][0]
-    qtbot.waitUntil(lambda: history.is_layout_height_settled() and tail.is_layout_height_settled())
     # 控制上方历史回复从占位高度落定的时间，让真实滚轮输入落在两次布局之间。
     minimum, maximum = history.minimumHeight(), history.maximumHeight()
     initial_max = bar.maximum()

@@ -142,6 +142,8 @@ def test_dispatch_followup_and_historical_fork(store, manager, monkeypatch):
     assert manager.latest_task_for_session("session")["summary"]["status"] == "finished"
     follow = control("send", message="second question")
     assert follow["thread_id"] == thread and follow["turn_id"] != thread
+    # 追问换 turn 沿用同一 thread_id：运行面板按 thread_id 归并到同一行
+    assert manager._task_thread_ids[follow["turn_id"]] == thread
     assert [msg["content"] for msg in requests[1][-3:]] == [
         "## 子任务\nfirst question",
         "answer 1",
@@ -149,6 +151,7 @@ def test_dispatch_followup_and_historical_fork(store, manager, monkeypatch):
     ]
     fork = control("fork", turn_id=thread, message="branch question")
     assert fork["thread_id"] != thread
+    assert manager._task_thread_ids[fork["turn_id"]] == fork["thread_id"]
     branch = store.lookup("session", fork["thread_id"])
     assert (branch["parent_id"], branch["source_turn"]) == (thread, thread)
     assert requests[2][:-1] == requests[1][:-1]
@@ -158,6 +161,38 @@ def test_dispatch_followup_and_historical_fork(store, manager, monkeypatch):
     assert all(e["seq"] > first["seq"] for e in control("history", after=first["seq"])["events"])
     result = tools._subagent_thread_impl({**ctx, "session_id": "other"}, thread_id=thread, action="status")
     assert not result.success
+
+
+def test_dispatch_cwd_uses_session_workdir_not_foreground(store, monkeypatch):
+    """后台会话派发子代理：thread cwd 必须取会话目录，不能取前台共享 executor 的当前目录。"""
+    agent = SimpleNamespace(steps=3, inherit_history=False, is_subagent=lambda: True)
+    agents = SimpleNamespace(
+        get_agent=lambda name: agent,
+        get_agent_system_prompt=lambda *a, **kw: "system",
+        get_agent_tools_schema=lambda *a, **kw: [],
+    )
+    executor = SimpleNamespace(
+        get_workdir=lambda: "D:/foreground",
+        _backend=SimpleNamespace(
+            get_session_workdir=lambda sid: "C:/workspaces/pokemon" if sid == "bg" else "D:/foreground"
+        ),
+        _builtin_tools=None,
+    )
+    manager = runtime.SubAgentManager(agents, executor, lambda: {"model": "offline"})
+    manager.thread_store = store
+    manager.set_task_store(runtime.SubAgentTaskStore(store.db))
+    worker = runtime.SubAgentExecutor
+    monkeypatch.setattr(worker, "_serialize_for_api", lambda self, msgs, **kw: SimpleNamespace(messages=msgs.copy()))
+    monkeypatch.setattr(worker, "_trigger_hook_sync", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "start", worker.run)
+    monkeypatch.setattr(worker, "_make_api_call", lambda self, messages, *a: ("ok", [], ""))
+    ctx = {"session_id": "bg", "sub_agent_manager": manager}
+    launch = tools.dispatch_task(ctx, "explore", "question")
+    thread = launch.content["thread_ids"][0]
+    assert store.lookup("bg", thread)["cwd"] == "C:/workspaces/pokemon"
+    assert tools._subagent_thread_impl(ctx, thread_id=thread, action="wait").success
+    follow = tools._subagent_thread_impl(ctx, thread_id=thread, action="send", message="next")
+    assert follow.success, follow.error
 
 
 @pytest.mark.parametrize("stop", [False, True])
@@ -950,21 +985,28 @@ def test_preset_discovery_searches_full_catalog_before_paging(manager):
         assert result["items"][0]["display_name"] == "故障审阅员"
     assert tools._list_impl(ctx, query="没有此预设").content["total"] == 0
     assert not tools._list_impl(ctx, offset=-1).success
+    assert len(tools._list_impl(ctx, limit=10).content["items"]) == 10
+    capped = tools._list_impl(ctx, limit=999).content
+    assert len(capped["items"]) == 20 and capped["next_offset"] == 20
+    assert not tools._list_impl(ctx, limit=0).success
+    assert not tools._list_impl(ctx, limit="6").success
 
     from importlib import import_module
     from app.core.context.pipeline import ContextPipeline
     from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
     tiers = ContextPolicyRegistry()
-    for name in ("tool_normalize", "tool_offload", "tool_shape", "tool_prune"):
+    for name in ("tool_normalize", "tool_offload", "tool_shape", "codex_tool_output"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(tiers)
     pipeline = ContextPipeline(tiers)
 
     def project(payload):
         msg = {"role": "tool", "name": "subagent_list", "tool_call_id": "list",
                "content": json.dumps(payload, ensure_ascii=False)}
-        ingested = pipeline.ingest_tool_results([msg], {})
-        return pipeline.project_for_send(ingested, {}).messages[0]["content"]
+        # 窗口较小时整份目录会被裁剪，检索必须在裁剪前完成。
+        config = {"context_limit": 8192}
+        ingested = pipeline.ingest_tool_results([msg], config)
+        return pipeline.project_for_send(ingested, config).messages[0]["content"]
 
     assert "role-020" not in project(manager.list_profiles())
     found = tools._list_impl(ctx, query="故障审阅员").content

@@ -46,13 +46,14 @@ def tm_window(qtbot):
     QApplication.processEvents()
 
 
-def test_projection_restore_keeps_card_hidden(qtbot, tm_window):
+def test_projection_restore_keeps_card_hidden(qtbot, tm_window, request):
     """投影恢复（activate=False）路径不得把非当前页卡片强行 show 出来"""
     reg = UIPluginRegistry.get_instance()
     panel = tm_window.workbench_panel
     card_id = "wb-ghost-card"
 
-    reg.register_floating_card("tp", card_id, _TemplateCard, "right", title="幽灵卡")
+    request.addfinalizer(lambda: reg.unload_plugin("test-workbench-ghost"))
+    reg.register_floating_card("test-workbench-ghost", card_id, _TemplateCard, "right", title="幽灵卡")
     # 1) 用户打开卡片：挂载 + 激活
     reg.toggle_floating_card(card_id)
     for _ in range(3):
@@ -92,9 +93,8 @@ def test_projection_restore_keeps_card_hidden(qtbot, tm_window):
     assert not panel.has_card_tab(card_id), "切走后卡片 tab 应被摘除"
 
     # 4) 切回：投影恢复（auto_expand=False, activate=False）。
-    # 测试环境无对话窗口，toggle 时 scope 落 __global__ 兜底；
-    # 从记录集合取真实 scope，等价真实环境的「切回原对话 tab」
-    scope = next(iter(reg._workbench_card_scopes.keys()), "tp-fallback")
+    # 注册表可能已有其他会话。切回实际持有本次卡片的会话。
+    (scope,) = (key for key, cards in reg._workbench_card_scopes.items() if card_id in cards)
     reg.sync_floating_cards_to_tab(scope)
     QApplication.processEvents()
 

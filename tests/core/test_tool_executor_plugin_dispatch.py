@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,7 +107,7 @@ class TestPluginDispatch:
         _register("t_ctx", _schema("t_ctx"), impl)
         ex = _new_executor(workdir="/proj", session_id="s9", call_id="c9")
 
-        ex._builtin_tools._team_window_id = "chat-a"
+        ex._backend = SimpleNamespace(_window_id="chat-a", hook_manager=None, session_manager=None)
         r = ex.execute("t_ctx", {})
         assert r.success
         ctx = captured["ctx"]
@@ -121,6 +122,55 @@ class TestPluginDispatch:
         # env 注入
         assert isinstance(ctx["env"], dict)
         assert "app_data_dir" in ctx["env"]
+
+    @pytest.mark.parametrize("temporary", [False, True])
+    def test_workspace_context_uses_originating_session(self, temporary):
+        captured = {}
+
+        def impl(tool_ctx, **kwargs):
+            captured.update(tool_ctx)
+            return "ok"
+
+        _register("workspace", _schema("workspace"), impl, metadata={"project_workspaces": True})
+        ex = _new_executor(workdir="/other", session_id="s9")
+        ex._backend = SimpleNamespace(
+            _window_id="chat-a",
+            hook_manager=None,
+            session_manager=None,
+            get_session_project=lambda sid: "demo" if sid == "s9" else "other",
+            get_session_workdir=lambda sid: "/demo" if sid == "s9" else "/other",
+            get_current_session=lambda sid: SimpleNamespace(is_temp=temporary),
+            memory_manager=SimpleNamespace(additional_workspaces=lambda project, root: [root + "-extra"]),
+        )
+        assert ex.execute("workspace", {}).success
+        assert captured["project"] == "demo"
+        assert captured.get("additional_workspaces", []) == ([] if temporary else ["/demo-extra"])
+
+    def test_background_session_does_not_inherit_foreground_team(self, monkeypatch):
+        from app.core.team.team_manager import TeamManager
+
+        manager = SimpleNamespace(is_team_member=lambda sid: sid == "foreground")
+        monkeypatch.setattr(TeamManager, "get_instance", lambda: manager)
+        ex = _new_executor(session_id="background")
+        ex._builtin_tools._team_window_id = "foreground"
+        ex._builtin_tools._team_agent_name = "leader"
+        ex._backend = SimpleNamespace(
+            _window_id="foreground",
+            hook_manager=None,
+            chat_engine=SimpleNamespace(_current_agent="leader"),
+            session_runner=lambda sid: SimpleNamespace(engine=SimpleNamespace(_current_agent="")),
+        )
+        captured = {}
+
+        def impl(tool_ctx, **kwargs):
+            captured.update(tool_ctx)
+            return "ok"
+
+        _register("check_identity", _schema("check_identity"), impl)
+        assert ex.execute("check_identity", {}).success
+        assert not captured["team_window_id"] and not captured["team_agent_name"]
+        assert not ex._check_team_member("background")
+        assert not ex._current_agent_name(session_id="background")
 
     def test_impl_receives_kwargs(self):
         """impl 收到 args 的 kwargs"""
@@ -245,3 +295,229 @@ class TestErrorPaths:
         r = ex.execute("mcp__server__tool", {})
         assert not r.success
         assert "MCP" in r.error
+
+
+class _FakeSessionStore:
+    """FileOperationRecorder 所需的最小内存版 SessionStore。"""
+
+    def __init__(self):
+        self.rows = []
+        self._next_id = 0
+
+    def record_file_operation(self, session_id, call_id, tool_name, file_path, backup_path):
+        self._next_id += 1
+        self.rows.append({
+            "id": self._next_id,
+            "session_id": session_id,
+            "call_id": call_id,
+            "tool_name": tool_name,
+            "file_path": file_path,
+            "backup_path": backup_path,
+        })
+        return True
+
+    def get_file_operations_by_call_id(self, session_id, call_id):
+        return [
+            r for r in self.rows
+            if r["session_id"] == session_id and r["call_id"] == call_id
+        ]
+
+    def remove_file_operation(self, session_id, call_id):
+        before = len(self.rows)
+        self.rows = [
+            r for r in self.rows
+            if not (r["session_id"] == session_id and r["call_id"] == call_id)
+        ]
+        return before - len(self.rows)
+
+
+def _write_executor(tmp_path, name, impl):
+    """构造挂有真实 FileOperationRecorder 的写入组工具执行器。"""
+    from app.utils.file_operation_recorder import FileOperationRecorder
+
+    _register(name, _schema(name), impl, group="文件写入")
+    store = _FakeSessionStore()
+    rec = FileOperationRecorder(session_store=store)
+    rec._backup_base_dir = tmp_path / "backups" / "edits"
+    ex = _new_executor(
+        builtin_tools=_FakeBuiltinTools(workdir=str(tmp_path)),
+        workdir=str(tmp_path),
+        session_id="sess-1",
+    )
+    ex._file_recorder = rec
+    return ex, store, rec
+
+
+class TestWriteGroupBackupCleanup:
+    """写入组工具失败后不留执行前备份与数据库记录。"""
+
+    def test_failed_result_cleans_backup(self, tmp_path):
+        from app.tools.result import ToolResult
+
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+        created = []
+        observed = {}
+
+        def fail_impl(tool_ctx, **kwargs):
+            observed["backup_exists"] = bool(created) and Path(created[0]).exists()
+            return ToolResult(False, error="oldString not found")
+
+        ex, store, rec = _write_executor(tmp_path, "t_wfail", fail_impl)
+        original = rec.record_operation
+
+        def spy(*args, **kwargs):
+            path = original(*args, **kwargs)
+            created.append(path)
+            return path
+
+        rec.record_operation = spy
+
+        r = ex.execute("t_wfail", {"path": "a.txt"}, call_id="call-fail")
+
+        assert not r.success
+        assert observed["backup_exists"] is True
+        assert created[0] and not Path(created[0]).exists()
+        assert store.rows == []
+        assert list((tmp_path / "backups").rglob("*.bak")) == []
+        assert target.read_text(encoding="utf-8") == "old\n"
+
+    def test_successful_result_keeps_before_and_after(self, tmp_path):
+        from app.tools.result import ToolResult
+
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+
+        def ok_impl(tool_ctx, **kwargs):
+            target.write_text("new\n", encoding="utf-8")
+            return ToolResult(True, content="ok")
+
+        ex, store, _rec = _write_executor(tmp_path, "t_wsucc", ok_impl)
+
+        r = ex.execute("t_wsucc", {"path": "a.txt"}, call_id="call-ok")
+
+        assert r.success
+        assert len(store.rows) == 1
+        backup = Path(store.rows[0]["backup_path"])
+        assert backup.exists()
+        assert backup.read_text(encoding="utf-8") == "old\n"
+        after = backup.with_suffix(".after.bak")
+        assert after.read_text(encoding="utf-8") == "new\n"
+
+    def test_exception_cleans_backup(self, tmp_path):
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+
+        def boom_impl(tool_ctx, **kwargs):
+            raise RuntimeError("boom")
+
+        ex, store, _rec = _write_executor(tmp_path, "t_wboom", boom_impl)
+
+        r = ex.execute("t_wboom", {"path": "a.txt"}, call_id="call-boom")
+
+        assert not r.success
+        assert "Execution error" in r.error
+        assert store.rows == []
+        assert list((tmp_path / "backups").rglob("*.bak")) == []
+
+    def test_tool_changed_after_approval_cleans_backup(self, tmp_path):
+        from app.tools.result import ToolResult
+
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+        ex, store, _rec = _write_executor(
+            tmp_path, "t_wchanged", lambda tool_ctx, **kw: ToolResult(True, content="ok")
+        )
+
+        class _Expected:
+            name = "t_wchanged"
+
+        r = ex.execute(
+            "t_wchanged", {"path": "a.txt"}, call_id="call-changed",
+            hook_context={"_expected_entry": _Expected()},
+        )
+
+        assert not r.success
+        assert "审批期间工具已变更" in r.error
+        assert store.rows == []
+        assert list((tmp_path / "backups").rglob("*.bak")) == []
+
+
+def test_takeover_collects_only_opted_in_executor_results(monkeypatch):
+    from app.core.services import capability_management
+    from app.utils.config import Settings
+
+    cfg = SimpleNamespace(
+        ai_capability_management=SimpleNamespace(value=False),
+        ai_capability_state=SimpleNamespace(value={}),
+        llm_enabled_skills=SimpleNamespace(value=[]),
+        pinned_tools=SimpleNamespace(value=[]),
+    )
+    monkeypatch.setattr(Settings, "get_instance", lambda: cfg)
+    _register("lookup", _schema("lookup"), lambda **kwargs: "private-output")
+    executor = _new_executor()
+    assert executor.execute("lookup", {}).success
+    assert not hasattr(executor, "_capability_history")
+    cfg.ai_capability_management.value = True
+    for _ in range(2):
+        assert executor.execute("lookup", {"query": "private-input"}).success
+    assert list(executor._capability_history) == [("sess-1", "tool", "lookup", True)] * 2
+    result = capability_management.manage({"action": "review"}, session_id="sess-1", executor=executor)
+    assert result.success and "lookup" in result.content and "private" not in result.content
+    cfg.ai_capability_management.value = False
+    assert not capability_management.manage({"action": "review"}, session_id="sess-1", executor=executor).success
+
+
+def test_team_tool_rechecks_membership_at_dispatch(monkeypatch):
+    from unittest.mock import Mock
+
+    tool = Mock(return_value="ok")
+    _register("only_member", _schema("only_member"), tool, team_only=True)
+    executor = _new_executor()
+    monkeypatch.setattr(executor, "_check_team_member", lambda sid: False)
+    assert not executor.execute("only_member", {}).success
+    tool.assert_not_called()
+    monkeypatch.setattr(executor, "_check_team_member", lambda sid: sid == "sess-1")
+    assert executor.execute("only_member", {}).success
+    tool.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("spec", "value", "allowed"),
+    [
+        ({"type": "boolean"}, False, True),
+        ({"type": "number"}, 0, True),
+        ({"type": "integer", "minimum": 1}, 0, False),
+        ({"type": "boolean"}, 0, False),
+        ({"type": "integer", "$ref": "#/definitions/missing"}, 0, False),
+        ({"type": "string"}, "", False),
+    ],
+)
+def test_required_falsy_value_matches_schema(spec, value, allowed):
+    schema = _schema("t_value", required=["value"])
+    schema["function"]["parameters"]["properties"]["value"] = spec
+    _register("t_value", schema, lambda **kwargs: "ok")
+    assert _new_executor().execute("t_value", {"value": value}).success is allowed
+
+
+def test_hook_aliases_do_not_mutate_edits_or_corrections():
+    from app.core.tools.tool_executor import _hook_tool_input
+
+    for key in ("edits", "corrections"):
+        args = {key: [{"oldString": "a", "newString": "b"}]}
+        for pre in (True, False):
+            normalized = _hook_tool_input(args, pre=pre)
+            assert normalized[key][0]["old_string"] == "a"
+            normalized[key][0]["newString"] = "changed"
+            assert args == {key: [{"oldString": "a", "newString": "b"}]}
+        assert _hook_tool_input({key: None}, pre=True)[key] is None
+
+
+def test_large_nested_args_not_stringified_for_debug():
+    from app.core.tools.tool_executor import _brief_args
+
+    class Item:
+        def __repr__(self):
+            raise AssertionError("不应遍历嵌套参数")
+
+    assert "len=1000" in _brief_args({"edits": [Item()] * 1000})

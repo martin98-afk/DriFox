@@ -1,17 +1,7 @@
 # -*- coding: utf-8 -*-
 """MaskDialog 关闭兜底回归测试
 
-背景：qfluentwidgets 的 ``MaskDialogBase.done()`` 不直接关闭对话框，而是把
-真正的 ``QDialog.done`` 推迟到淡出动画 ``finished``。effect 被替换/清除、
-done 被重入重启动画时该信号永不发射 → ``exec_()`` 不返回、窗口保持模态，
-表现为「按钮点不动、遮罩也点不掉」。
-
-本文件锁定 ``app/utils/mask_dialog_guard.py`` 的兜底行为：
-1. 正常路径不受影响（关闭仍由 100ms 淡出动画完成）；
-2. effect 在淡出途中被清掉时，仍能在 ``FALLBACK_MS`` 内收尾；
-3. ``done()`` 被重入（连点/按钮+遮罩）不重启动画，第一次即关；
-4. 淡入动画收尾那一刻点击取消（真实自锁窗口）也能关掉；
-5. 幂等安装。
+覆盖动画中断、重入关闭、重新显示及淡入结束时取消。
 """
 
 import time
@@ -19,12 +9,6 @@ import time
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QPushButton
 from PyQt5.QtTest import QTest
-
-
-def _ensure_guard():
-    from app.utils.mask_dialog_guard import install_guard
-
-    install_guard()
 
 
 def _host():
@@ -43,7 +27,6 @@ def _host():
 def _dialog(**kwargs):
     from app.widgets.common_dialogs import ConfirmDialog
 
-    _ensure_guard()
     return ConfirmDialog(
         title=kwargs.get("title", "删除服务商"),
         content=kwargs.get("content", "确定要删除吗？\n删除后将不再出现在列表中。"),
@@ -80,18 +63,9 @@ def _run_with_actions(qapp, dlg, actions, timeout_ms=3000):
 
 
 class TestMaskDialogCloseGuard:
-    def test_guard_install_idempotent(self, qapp):
-        from qfluentwidgets import MaskDialogBase
-
-        from app.utils.mask_dialog_guard import install_guard
-
-        assert install_guard() in (True, False)
-        assert install_guard() is False
-        assert getattr(MaskDialogBase.done, "_drifox_guarded", False)
-
     def test_normal_close_unaffected(self, qapp):
         """正常关闭仍走淡出动画，不应等兜底定时器"""
-        from app.utils.mask_dialog_guard import FALLBACK_MS
+        from app.ui.dialogs import FALLBACK_MS
 
         dlg = _dialog()
         got = {"cancelled": False}
@@ -105,7 +79,7 @@ class TestMaskDialogCloseGuard:
 
     def test_effect_cleared_mid_fade_still_closes(self, qapp):
         """淡出动画被清 effect 打断：仍在 FALLBACK_MS 内收尾"""
-        from app.utils.mask_dialog_guard import FALLBACK_MS
+        from app.ui.dialogs import FALLBACK_MS
 
         dlg = _dialog()
         got = {"cancelled": False}
@@ -146,7 +120,7 @@ class TestMaskDialogCloseGuard:
         """复用同一实例再次显示时，上一轮的兜底不得关掉新一轮弹窗"""
         from PyQt5.QtCore import QTimer
 
-        from app.utils.mask_dialog_guard import FALLBACK_MS
+        from app.ui.dialogs import FALLBACK_MS
 
         dlg = _dialog(title="复用", content="第一轮")
         got = {"count": 0}

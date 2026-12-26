@@ -68,18 +68,19 @@ def test_sync_replace_tab_titles_updates_open_tab(qtbot, monkeypatch):
     from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
     tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
     qtbot.addWidget(tm)
     tm._replace_open[GLOBAL_WINDOW_ID] = OrderedDict({"plugin-marketplace": "插件市场 (2)"})
     tm._refresh_titlebar_cards()
     assert tm.titleBar._tabs["plugin-marketplace"]._label.text() == "插件市场 (2)"
 
-    class FakeRegistry:
-        def get_floating_cards(self):
-            return {"plugin-marketplace": SimpleNamespace(title="插件市场")}
-
-    monkeypatch.setattr(UIPluginRegistry, "get_instance", staticmethod(lambda: FakeRegistry()))
-
-    tm._sync_replace_tab_titles()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            UIPluginRegistry.get_instance(),
+            "get_floating_cards",
+            lambda: {"plugin-marketplace": SimpleNamespace(title="插件市场")},
+        )
+        tm._sync_replace_tab_titles()
 
     assert tm.titleBar._tabs["plugin-marketplace"]._label.text() == "插件市场"
     assert tm._replace_open[GLOBAL_WINDOW_ID]["plugin-marketplace"] == "插件市场", (
@@ -95,6 +96,7 @@ def test_update_shared_launcher_syncs_replace_tab_titles(qtbot, monkeypatch):
     _sync_replace_tab_titles 被调用（漏挂 = 修复失效）。
     """
     tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
     qtbot.addWidget(tm)
     calls = []
     monkeypatch.setattr(tm._tab_panel, "refresh_ui_plugins", lambda: None)
@@ -115,17 +117,14 @@ def test_sync_replace_tab_titles_falls_back_to_global_title(qtbot, monkeypatch):
     from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
     tm = TabManagerWindow.create_instance()
+    tm.complete_construction()
     qtbot.addWidget(tm)
     tm._replace_open[GLOBAL_WINDOW_ID] = OrderedDict({"settings": "旧标题"})
     tm._refresh_titlebar_cards()
     assert tm.titleBar._tabs["settings"]._label.text() == "旧标题"
 
-    class EmptyRegistry:
-        def get_floating_cards(self):
-            return {}
-
-    monkeypatch.setattr(UIPluginRegistry, "get_instance", staticmethod(lambda: EmptyRegistry()))
-
-    tm._sync_replace_tab_titles()
+    with monkeypatch.context() as patch:
+        patch.setattr(UIPluginRegistry.get_instance(), "get_floating_cards", dict)
+        tm._sync_replace_tab_titles()
 
     assert tm.titleBar._tabs["settings"]._label.text() == "系统设置"

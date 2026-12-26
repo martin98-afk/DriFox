@@ -62,6 +62,7 @@ class _FakeSignal:
 def _patch_fake_signal(monkeypatch):
     fake = _FakeSignal()
     monkeypatch.setattr(SendableTextEdit, "attachmentsRemoved", fake, raising=False)
+    monkeypatch.setattr(SendableTextEdit, "draftTextChanged", _FakeSignal())
     return fake
 
 
@@ -110,6 +111,7 @@ def test_single_toptext_call_per_text_changed(monkeypatch):
     assert c.n == 1, f"toPlainText 应只调 1 次，实际 {c.n}"
     assert ed.send_btn.calls == [True]
     assert ed._adjust_calls == 1
+    assert ed.draftTextChanged.emitted == ["hello world"]
 
 
 def test_placeholder_guard_ime_composing(monkeypatch):

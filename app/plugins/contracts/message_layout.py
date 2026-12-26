@@ -37,6 +37,7 @@ def layout_items(kinds, blocks):
 _VIEW_FIELDS = {
     "text": ("text",),
     "reasoning": ("content",),
+    "context_activity": ("event",),
     "tool_streaming": ("name", "tool_call_id", "preview", "char_count", "completed", "add_lines", "del_lines"),
     "tool_result": ("name", "tool_call_id", "arguments", "result", "success", "diff", "echarts"),
     "custom": ("custom_type", "data"),
@@ -167,6 +168,29 @@ def register_output_mode(registry, mode, *, plugin_name):
 
 def output_modes(registry):
     return [registry.get_ui_module(key) for key in registry.list_ui_module_ids() if key.startswith(PREFIX)] + [ORIGINAL]
+
+
+def _studio_steps(items, *, streaming):
+    """制作时仅折叠思考和操作，保留提问和正文。用户仍可展开任意一组。"""
+    start = None
+    for i, item in enumerate(items):
+        if item.kind in ("reasoning", "tool", "blank") or item.phase == "process":
+            if start is None:
+                start = i
+        elif start is not None:
+            yield start, i, False
+            start = None
+    if start is not None:
+        yield start, len(items), False
+
+
+def studio_mode(base):
+    if base.view_factory or not base.grouped:
+        return base
+    return OutputMode(
+        id="ui-plugin-studio", name="插件制作", description="展开查看制作细节", css=base.css,
+        plan=_studio_steps, summary=lambda items: "制作细节" if items else "制作中",
+    )
 
 
 def selected_mode():

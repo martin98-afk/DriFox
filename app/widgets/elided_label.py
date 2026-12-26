@@ -13,8 +13,10 @@ import re
 from typing import List
 
 from PyQt5.QtCore import QElapsedTimer, QEvent, QPointF, QSize, Qt, QTimer
-from PyQt5.QtGui import QFontMetrics, QPainter
+from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPen, QStaticText
 from PyQt5.QtWidgets import QLabel, QSizePolicy, QToolTip
+
+from app.utils.design_tokens import Animations
 
 # 控制字符 → 空格（单行归一化）。
 # 只处理换行/制表/回车这类**会引发换行或异常排版**的字符；不碰普通空格，
@@ -66,6 +68,7 @@ class _ElidedLabel(QLabel):
     def __init__(self, text: str = "", parent=None, elide_mode=Qt.ElideMiddle, hover_scroll: bool = False):
         super().__init__(text, parent)
         self._full_text = text
+        self._single_line = _to_single_line(text)
         self._elide_mode = elide_mode  # 省略方式（标题/预览用 Middle，角色名用 Right）
         self._hl_query = ""
         self._hl_queries: List[str] = []  # 多关键字高亮
@@ -86,7 +89,8 @@ class _ElidedLabel(QLabel):
         self._scroll_overflow = 0  # 可滚距离 = 全文宽 - 可视宽
         self._scroll_speed = _SCROLL_SPEED_PX_S
         self._scroll_dir = 1
-        self._scroll_pause_left = 0.0
+        self._scroll_text: QStaticText | None = None
+        self._scroll_ramp = 0.0
         self._scroll_last_time = 0.0
         if not hover_scroll:  # 滚动实例不挂 tooltip：滚动本身就是全文提示
             self.setToolTip(self._full_text)
@@ -95,16 +99,24 @@ class _ElidedLabel(QLabel):
 
     def setText(self, text: str):
         """设置完整文本，同时清除高亮"""
-        self._full_text = text
-        self._full_text_w = None  # 文本变了，全文宽度缓存作废
-        self._last_elided_w = -1  # 内容换了，同宽度也要重算
-        self._hl_query = ""
-        self._hl_queries = []
-        self._hl_color = ""
-        if not self._hover_scroll:
-            self.setToolTip(self._full_text)
-        self._reset_scroll()  # 换文本后旧的滚动偏移没有意义
-        self._update_elided()
+        self.set_highlighted_text(text, [], "")
+
+    def set_highlighted_text(self, text: str, queries: List[str], color: str):
+        """复用补全行时一次提交原文和命中，避免先退回纯文本再重建富文本布局。"""
+        if text != self._full_text:
+            self._full_text = text
+            self._single_line = _to_single_line(text)
+            if not self._hover_scroll:
+                self.setToolTip(text)
+        elif (
+            not self._hover_scroll
+            and self._hl_queries == queries
+            and self._hl_color == color
+            and self._last_elided_w == self.width()
+        ):
+            # 文件名和路径独立高亮，变化的一列无需带动另一列重新排版。
+            return
+        self.setHighlights(queries, color)
 
     def sizeHint(self):
         """sizeHint 返回**完整文本**宽度（受 maximumWidth 封顶），而非当前显示文本宽度。
@@ -114,8 +126,7 @@ class _ElidedLabel(QLabel):
         有充足空间也不恢复。以完整文本宽度作为 sizeHint 后：布局优先给足空间，
         只有容器真不够时才省略（兜底），放宽后 resizeEvent 自动恢复。
         """
-        fm = QFontMetrics(self.font())
-        w = fm.horizontalAdvance(_to_single_line(self._full_text)) + 2  # +2 抗锯齿边缘余量，防压线误省略
+        w = self._full_text_width() + 2  # +2 抗锯齿边缘余量，防压线误省略
         return QSize(min(w, self.maximumWidth()), super().sizeHint().height())
 
     def setHighlights(self, queries: List[str], color: str):
@@ -162,13 +173,17 @@ class _ElidedLabel(QLabel):
 
     def event(self, event):
         # 兜底：滚动中吞掉 tooltip 显示请求（外部仍可能给实例 setToolTip）
-        if event.type() == QEvent.ToolTip and self._is_scrolling():
-            return True
+        if event.type() == QEvent.ToolTip:
+            if self._is_scrolling():
+                return True
+            if self._hover_scroll and not Animations.motion_enabled() and self._scroll_overflow_px() > 0:
+                QToolTip.showText(event.globalPos(), f"<span>{html.escape(self._single_line)}</span>", self)
+                return True
         return super().event(event)
 
     def _hover_scroll_allowed(self) -> bool:
         """实例开关 + 不与高亮富文本冲突"""
-        return self._hover_scroll and not self._hl_queries
+        return self._hover_scroll and not self._hl_queries and Animations.motion_enabled()
 
     def _scroll_overflow_px(self) -> int:
         """全文宽与可视宽之差（<=0 表示不需要滚动）"""
@@ -181,9 +196,7 @@ class _ElidedLabel(QLabel):
         字形测量；缓存后滚动期零测量。
         """
         if self._full_text_w is None:
-            self._full_text_w = self.fontMetrics().horizontalAdvance(
-                _to_single_line(self._full_text)
-            )
+            self._full_text_w = self.fontMetrics().horizontalAdvance(self._single_line)
         return self._full_text_w
 
     def changeEvent(self, event):
@@ -211,6 +224,7 @@ class _ElidedLabel(QLabel):
         """停止滚动并回到常规省略渲染（幂等，未初始化定时器时直接返回）"""
         if self._scroll_delay_timer is not None:
             self._scroll_delay_timer.stop()
+        self._scroll_text = None
         was_scrolling = self._is_scrolling()
         if self._scroll_timer is not None and was_scrolling:
             self._scroll_timer.stop()
@@ -225,33 +239,38 @@ class _ElidedLabel(QLabel):
         if not self._hovering or not self._hover_scroll_allowed():
             return
         overflow = self._scroll_overflow_px()
-        if overflow <= 0 or not _to_single_line(self._full_text):
+        if overflow <= 0 or not self._single_line:
             return
         self._scroll_overflow = overflow
         self._scroll_speed = max(_SCROLL_SPEED_PX_S, overflow / _SCROLL_MAX_TRAVERSE_S)
         self._scroll_offset = 0.0
         self._scroll_dir = 1
-        self._scroll_pause_left = 0.0
+        self._scroll_ramp = 0.0
         self._scroll_last_time = 0.0
+        # 只为当前悬停的标题缓存字形布局，避免逐帧重排整串文字。
+        self._scroll_text = QStaticText(self._single_line)
+        self._scroll_text.setTextFormat(Qt.PlainText)
         self._scroll_clock.restart()
         # 系统 tooltip 延迟可能短于起滚延迟：已经弹出的那个不会自己消失，主动收掉
         QToolTip.hideText()
-        self._scroll_timer.start()
+        self._scroll_timer.start(_SCROLL_INTERVAL_MS)
         self.update()
 
     def _on_scroll_tick(self) -> None:
+        if not self._hover_scroll_allowed():
+            self._reset_scroll()
+            return
         now = self._scroll_clock.elapsed() / 1000.0
         dt = now - self._scroll_last_time
         self._scroll_last_time = now
-        if dt <= 0.0 or dt > 0.5:  # 首帧 / 事件循环卡顿后不追帧，避免瞬移
-            return
-        if self._scroll_pause_left > 0.0:
-            self._scroll_pause_left -= dt
-            if self._scroll_pause_left > 0.0:
-                return
-            dt = -self._scroll_pause_left  # 用停顿时长溢出量继续推进，节奏不断档
-            self._scroll_pause_left = 0.0
+        if self._scroll_timer.interval() != _SCROLL_INTERVAL_MS:
+            # 端点停留只唤醒一次，反向时从静止开始。
+            self._scroll_timer.setInterval(_SCROLL_INTERVAL_MS)
             self._scroll_dir = -self._scroll_dir
+            self._scroll_ramp = 0.0
+            return
+        if dt <= 0.0 or dt > 0.5:
+            return
 
         # 宽度可能在滚动中被改（hover 弹出关闭按钮、侧栏拖拽），随时重算
         overflow = self._scroll_overflow_px()
@@ -263,33 +282,39 @@ class _ElidedLabel(QLabel):
             self._scroll_speed = max(_SCROLL_SPEED_PX_S, overflow / _SCROLL_MAX_TRAVERSE_S)
             self._scroll_offset = min(self._scroll_offset, float(overflow))
 
-        self._scroll_offset += self._scroll_speed * dt * self._scroll_dir
-        if self._scroll_offset >= self._scroll_overflow:
-            self._scroll_offset = float(self._scroll_overflow)
-            self._scroll_pause_left = _SCROLL_EDGE_PAUSE_S
-        elif self._scroll_offset <= 0.0:
-            self._scroll_offset = 0.0
-            self._scroll_pause_left = _SCROLL_EDGE_PAUSE_S
+        self._scroll_ramp = min(1.0, self._scroll_ramp + dt * 1000 / Animations.HOVER_MS)
+        speed = self._scroll_speed * self._scroll_ramp
+        self._scroll_offset += speed * min(dt, 0.05) * self._scroll_dir
+        if not 0 < self._scroll_offset < self._scroll_overflow:
+            self._scroll_offset = float(self._scroll_overflow) if self._scroll_dir > 0 else 0.0
+            self._scroll_timer.setInterval(round(_SCROLL_EDGE_PAUSE_S * 1000))
         self.update()
 
     def paintEvent(self, event):
         if not self._is_scrolling():
             super().paintEvent(event)
             return
-        text = _to_single_line(self._full_text)
-        if not text:
-            return
-        # 自绘滚动：取 palette 的 foreground 色，QSS 的 color 会落到 palette 上
-        # （实测 label.setStyleSheet("color: rgb(...)") 后 palette().windowText 即该色）
         rect = self.contentsRect()
-        fm = self.fontMetrics()
+        if rect.isEmpty() or self._scroll_text is None:
+            return
+        # 仅在有文字滑出的一侧淡隐，使用前景色自身透明度，兼容选中底色与深浅主题。
+        ink = self.palette().color(self.foregroundRole())
+        edge = min(0.35, 12 / rect.width())
+        left = QColor(ink)
+        right = QColor(ink)
+        left.setAlphaF(ink.alphaF() * max(0.0, 1 - self._scroll_offset / 12))
+        remaining = max(0.0, self._scroll_overflow - self._scroll_offset)
+        right.setAlphaF(ink.alphaF() * max(0.0, 1 - remaining / 12))
+        fade = QLinearGradient(rect.left(), 0, rect.left() + rect.width(), 0)
+        fade.setColorAt(0, left)
+        fade.setColorAt(edge, ink)
+        fade.setColorAt(1 - edge, ink)
+        fade.setColorAt(1, right)
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.TextAntialiasing, True)
         painter.setClipRect(rect)
-        painter.setFont(self.font())
-        painter.setPen(self.palette().color(self.foregroundRole()))
-        baseline = rect.top() + (rect.height() - fm.height()) // 2 + fm.ascent()
-        painter.drawText(QPointF(rect.left() - self._scroll_offset, baseline), text)
+        painter.setPen(QPen(fade, 1))
+        top = rect.top() + (rect.height() - self.fontMetrics().height()) // 2
+        painter.drawStaticText(QPointF(rect.left() - self._scroll_offset, top), self._scroll_text)
 
     # ── 核心省略逻辑 ──────────────────────────────────────
 
@@ -300,7 +325,7 @@ class _ElidedLabel(QLabel):
             # 同值设置短路零开销），避免原文含 < > 时 AutoText 误判为富文本
             # （标签被吞/渲染错乱）
             self.setTextFormat(Qt.PlainText)
-            single = _to_single_line(self._full_text)
+            single = self._single_line
             if self.text() != single:
                 super().setText(single)
             self._last_elided_w = w
@@ -372,7 +397,7 @@ class _ElidedLabel(QLabel):
     def _plain_elide(self, width: int) -> str:
         """标准省略（默认 ElideMiddle；角色名等前缀有辨识度的文本可改 ElideRight）"""
         fm = self.fontMetrics()
-        return fm.elidedText(_to_single_line(self._full_text), self._elide_mode, width)
+        return fm.elidedText(self._single_line, self._elide_mode, width)
 
     def _elide_highlight_aware(self, width: int) -> str:
         """高亮感知的智能省略 — 确保匹配内容始终可见
@@ -382,11 +407,11 @@ class _ElidedLabel(QLabel):
         故匹配下标对原文同样成立。
         """
         fm = self.fontMetrics()
-        text = _to_single_line(self._full_text)
+        text = self._single_line
         query = self._hl_query.lower()
 
         # 若全文可见，无需省略
-        if fm.horizontalAdvance(text) <= width:
+        if self._full_text_width() <= width:
             return text
 
         # 在原文中找匹配位置（不区分大小写）

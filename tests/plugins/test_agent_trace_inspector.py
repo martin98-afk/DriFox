@@ -1,8 +1,10 @@
 """模型输入采集、字段检查与投影更新的回归测试。"""
 
+import json
 from importlib import import_module
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
@@ -53,28 +55,34 @@ def test_worker_captures_submitted_input(qapp, monkeypatch, protocol, impl, inpu
         chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: submitted.append(kw) or [])),
     )
 
-    def post(_url, **kwargs):
-        submitted.append(kwargs["json"])
-        return SimpleNamespace(status_code=200, close=lambda: None)
+    def post(_transport, request):
+        submitted.append(json.loads(request.read()))
+        return httpx.Response(200)
 
-    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", post)
     monkeypatch.setattr(TransportRegistry.get_instance(), "resolve", lambda _id: transport)
     collector = TraceCollector()
     collector.attach(backend, None, subscribe(backend))
+
+    def get_client(*, native=False):
+        assert native == (protocol == "anthropic_messages")
+        return None if native else client
+
     worker = SimpleNamespace(
         session_id="s",
         tool_executor=SimpleNamespace(_backend=backend),
-        _get_http_client=lambda: client,
+        _get_http_client=get_client,
         _cap_max_output_tokens=lambda _m, v: v,
     )
     messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "question"}]
     bound = OpenAIChatWorker._get_chat_transport(worker, protocol)
-    bound.create_stream(
+    stream = bound.create_stream(
         {"模型名称": "test-model", "API_URL": "https://example.invalid", "API_KEY": "unused"},
         messages,
         auth_headers={"Authorization": "ignored"},
         tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
     )
+    stream.close()
     name, _, sample = collector.latest_input
     assert name == protocol
     assert sample[input_key] == submitted[0][input_key]

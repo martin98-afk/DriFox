@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-全局配置管理 - 基于 qfluentwidgets QConfig
+全局配置管理 - 基于 app.ui.config
 
 使用单例模式管理全局配置，包括：
 - LLM 模型配置（API URL、模型名称、认证方式）
@@ -22,9 +22,10 @@ import uuid
 import orjson as json
 from loguru import logger
 
+from app.utils.notification_sounds import NOTIFICATION_SOUNDS
 from app.utils.secret_store import MODE_KEYRING, MODE_NONE, MODE_PASSWORD
 
-from qfluentwidgets import (
+from app.ui.config import (
     BoolValidator,
     ConfigItem,
     ConfigSerializer,
@@ -51,7 +52,7 @@ class ListDictValidator(ConfigValidator):
 class OptionalFolderPathValidator(ConfigValidator):
     """可空目录路径：空 = 用内置默认；非空时按存在性校验，但**不自动建目录**。
 
-    不用 qfluentwidgets 的 FolderValidator：它的 correct() 会就地 mkdir。配置可能
+    校验目录时只读，不创建目录。配置可能
     随云同步落到另一台机器，加载时就地建目录会在别人的盘符上造出一堆空目录。
     路径失效时不改值（保留用户设置），运行时由 get_default_workspaces_dir()
     回退内置默认。
@@ -254,19 +255,10 @@ class Settings(QConfig):
             except Exception:
                 logger.exception("无法加载配置文件")
                 cls._config_loaded = False
-            # 把 qfluentwidgets 全局 qconfig 指向本单例
-            # 原因：SwitchSettingCard / SwitchButton 等内置控件内部用 qconfig.set(item, value)
-            # 写入 item.value 后调 qconfig.save()；若 qconfig._cfg 仍是默认 QConfig 实例，
-            # save() 会写到错误的 config/config.json，导致 UI 改动不持久化。
-            # 替换后，qconfig.set / save / toDict 都走 Settings 单例，写入真正的 app.config。
-            try:
-                from qfluentwidgets import qconfig
+            from app.ui.config import qconfig
 
-                qconfig._cfg = cls._instance
-            except Exception:
-                pass
-            # 立即绑定同步记账器：晚绑会产生「配置改了但没打 t」的窗口，
-            # 期间云端更高 t 的旧内容会把这期间用户的改动整份回滚。
+            qconfig.bind(cls._instance)
+
             # 必须在 load 之后（拿到磁盘条目表）、qconfig 接管之后（信号链就绪）。
             try:
                 cls._bind_sync_recorder(cls._instance)
@@ -459,7 +451,7 @@ class Settings(QConfig):
         copy: bool
             whether to deep copy the new value
         """
-        # 与 qfluentwidgets 的 QConfig.set() 保持一致：值未变化时不触发信号或写盘
+        # 值未变化时不触发信号或写盘
         if item.value == value:
             return
 
@@ -954,7 +946,7 @@ class Settings(QConfig):
     auto_start = ConfigItem("General", "AutoStart", False, BoolValidator())
 
     # 版本信息
-    current_version = "v0.8.0b4"
+    current_version = "v0.8.0"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
@@ -990,6 +982,15 @@ class Settings(QConfig):
 
     # 单实例限制：开启后同时只允许运行一个 Drifox 实例（重启生效）
     enable_single_instance = ConfigItem("General", "EnableSingleInstance", False, BoolValidator())
+
+    # 闲置会话自动归档：off 关闭 / 7 / 14 / 30 天无新消息自动归档为 jsonl+zstd
+    # 归档文件并从历史列表移除（内容不删，可在归档页恢复）
+    session_auto_archive_days = ConfigItem(
+        "General",
+        "SessionAutoArchiveDays",
+        "off",
+        OptionsValidator(["off", "7", "14", "30"]),
+    )
 
     # 系统密钥存储（keyring）：开启后服务商 API Key / OAuth token 迁入 OS 凭证库，
     # app.config 落盘不含明文；关闭则回退明文落盘（与旧版一致）。
@@ -1047,12 +1048,15 @@ class Settings(QConfig):
             "git-commit",
             "plugin-creator",
             "ui-plugin-creator",
+            "ui-plugin-studio",
         ],
     )
     # 主智能体选择（单选，通过 inject_agent_identity hook 注入系统提示词）
     llm_primary_agent = ConfigItem("LLM", "PrimaryAgent", "")
     # 智能体完成通知
     llm_notify_enabled = ConfigItem("LLM", "NotifyEnabled", True, BoolValidator())
+    # 窗口在焦点时不触发通知（关闭后窗口在前台也通知）
+    llm_notify_skip_focused = ConfigItem("LLM", "NotifySkipFocused", True, BoolValidator())
     # 桌面自动化总开关 (mouse/keyboard/screenshot 3 工具)
     # 默认禁用, 需用户在设置卡显式开启后才能被 LLM 调用
     llm_desktop_automation_enabled = ConfigItem("LLM", "DesktopAutomationEnabled", True, BoolValidator())
@@ -1061,7 +1065,7 @@ class Settings(QConfig):
         "LLM",
         "NotifySound",
         "beep",
-        OptionsValidator(["beep", "short", "none"]),
+        OptionsValidator(NOTIFICATION_SOUNDS),
     )
     # 繁忙时 Enter 键行为（仅智能体运行时生效；Ctrl+Enter 恒为另一行为）
     # interject=插话发送（hook 式注入当前对话流，不停 worker）；queue=排队发送（排队卡片，结束后自动续发）
@@ -1128,6 +1132,8 @@ class Settings(QConfig):
     # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）；出厂默认关闭
     ui_message_identity = ConfigItem("UI", "MessageIdentity", False, BoolValidator())
 
+    ui_startup_animation = ConfigItem("UI", "StartupAnimation", "system/fox-startup")
+
     # 系统「减少动态效果」关闭时是否仍播放动效（外观页「始终播放动效」）。
     # 默认 False = 尊重系统辅助功能偏好；True 时不查询系统开关。
     ui_motion_always_on = ConfigItem("UI", "MotionAlwaysOn", False, BoolValidator())
@@ -1160,6 +1166,16 @@ class Settings(QConfig):
     sync_meta = ConfigItem("System", "SyncMeta", "{}")
     # 仅本机：缓存中的合并基准必须属于当前 app.config 的这一次落盘。
     preferences_base_hash = ConfigItem("System", "PreferencesBaseHash", "")
+
+    # 主对话工具定义的加载偏好，不改变插件开关和执行审批。
+    tool_loading = OptionsConfigItem("Tools", "Loading", "auto", OptionsValidator(["auto", "full"]))
+    tool_selection = OptionsConfigItem(
+        "Tools", "Selection", "auto", OptionsValidator(["fast", "auto", "precise", "deep"])
+    )
+    tool_selection_model = ConfigItem("Tools", "SelectionModel", "")
+    pinned_tools = ConfigItem("Tools", "Pinned", [])
+    ai_capability_management = ConfigItem("Tools", "AIManagement", False, BoolValidator())
+    ai_capability_state = ConfigItem("Tools", "AIState", {})
 
     # ========== MCP 服务器配置 ==========
     mcp_servers = ConfigItem("MCP", "Servers", [], ListDictValidator())
@@ -1219,10 +1235,10 @@ class Settings(QConfig):
 
     # ========== Tab 管理器 ==========
     enable_tab_manager = ConfigItem("UI", "EnableTabManager", True, BoolValidator())
-    # 窗口几何/面板宽度不做记忆（打开时固定默认 1100x800 居中 + 侧边栏 187），
+    # 窗口几何/面板宽度不做记忆（打开时固定默认 1100x800 居中 + 侧边栏 304），
     # 原 tab_panel_width / tab_panel_collapsed / tab_manager_geometry 配置项已移除
     # 实际值来源：tab_manager_window.py:_restore_geometry（1100x800 居中）、
-    # ：_DEFAULT_PANEL_WIDTH = 187（content 宽）
+    # ：_DEFAULT_PANEL_WIDTH = 304（content 宽）
     window_always_on_top = ConfigItem("UI", "WindowAlwaysOnTop", False, BoolValidator())
 
     # 自动档沿用 Qt WARP 和 Servo 硬件优先；显式软件档让两者都使用 WARP。

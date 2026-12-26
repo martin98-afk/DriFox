@@ -11,6 +11,11 @@ from app.widgets.bottom_input_area import AttachmentChip, SendableTextEdit
 from app.widgets.image_lightbox import ImageLightbox
 
 
+class _DraftHost(QWidget):
+    _input_preview_loaded = OpenAIChatToolWindow._input_preview_loaded
+    _preview_input_image = OpenAIChatToolWindow._preview_input_image
+
+
 def test_double_click_image_and_keep_normal_text_selection(qapp, tmp_path):
     path = str(tmp_path / "截图.png")
     edit = SendableTextEdit()
@@ -41,7 +46,7 @@ def test_double_click_image_and_keep_normal_text_selection(qapp, tmp_path):
 
 
 @pytest.mark.parametrize("apply", [True, False])
-def test_apply_or_cancel_annotation_in_draft(qapp, monkeypatch, tmp_path, apply):
+def test_apply_or_cancel_annotation_in_draft(qapp, qtbot, monkeypatch, tmp_path, apply):
     source = tmp_path / "截图.png"
     image = QImage(1600, 900, QImage.Format_ARGB32)
     image.fill(Qt.transparent)
@@ -51,10 +56,13 @@ def test_apply_or_cancel_annotation_in_draft(qapp, monkeypatch, tmp_path, apply)
     other.parent.mkdir()
     assert image.save(str(other))
     paths = [QUrl.fromLocalFile(str(p)).toLocalFile() for p in (other, source)]
-    host = QWidget()
+    host = _DraftHost()
+    host.resize(640, 480)
     host._attachments = paths.copy()
     host.input_area = SendableTextEdit(host)
     host._rebuild_attachment_chips = lambda: None
+    host._input_draft_key = lambda session=None: "draft"
+    host._sync_input_draft_attachments = lambda: OpenAIChatToolWindow._sync_input_draft_attachments(host)
     host.input_area.imageReferenceReplaced.connect(
         lambda old, new: OpenAIChatToolWindow._replace_image_attachment(host, old, new)
     )
@@ -67,7 +75,10 @@ def test_apply_or_cancel_annotation_in_draft(qapp, monkeypatch, tmp_path, apply)
     before = host.input_area.toPlainText()
     monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
 
+    opened = []
+
     def interact(dialog):
+        opened.append(True)
         dialog.show()
         qapp.processEvents()
         assert dialog.owner is host and dialog.geometry().size() == host.size()
@@ -92,16 +103,20 @@ def test_apply_or_cancel_annotation_in_draft(qapp, monkeypatch, tmp_path, apply)
         editor.undo()
         assert len(editor.marks) == 3
         if apply:
-            editor.apply_button.click()
+            with qtbot.waitSignal(dialog.accepted, timeout=5000):
+                editor.apply_button.click()
         else:
             QTest.keyClick(dialog, Qt.Key_Escape)
         return dialog.result()
 
     monkeypatch.setattr(ImageLightbox, "exec_", interact)
-    OpenAIChatToolWindow._preview_input_image(host, paths[1])
+    host.show()
+    host._preview_input_image(paths[1])
+    qtbot.waitUntil(lambda: bool(opened))
     assert source.read_bytes() == original
     if apply:
         first, edited = host._attachments
+        assert host._input_draft_attachments["draft"] == [first, edited]
         assert first == paths[0]
         annotated = QImage(edited)
         assert annotated.size() == image.size()
@@ -113,8 +128,10 @@ def test_apply_or_cancel_annotation_in_draft(qapp, monkeypatch, tmp_path, apply)
         assert edited in sent and first in sent and paths[1] not in sent
         host.input_area.undo()
         assert host._attachments == paths
+        assert host._input_draft_attachments["draft"] == paths
         assert host.input_area.toPlainText() == before
         host.input_area.redo()
+        assert host._input_draft_attachments["draft"] == [first, edited]
         assert host._attachments == [first, edited]
         assert host.input_area.toPlainText() == text
     else:
@@ -122,3 +139,57 @@ def test_apply_or_cancel_annotation_in_draft(qapp, monkeypatch, tmp_path, apply)
         assert host.input_area.toPlainText() == before
         assert not (tmp_path / "screenshots").exists()
     host.close()
+
+
+def test_preview_does_not_open_in_other_draft(qtbot, monkeypatch, tmp_path):
+    from threading import Event
+
+    from app.widgets import image_gallery
+
+    host = _DraftHost()
+    qtbot.addWidget(host)
+    path = str(tmp_path / "photo.png")
+    host._attachments = [path]
+    host.input_area = SendableTextEdit(host)
+    host._input_draft_key = lambda: "first"
+    host.show()
+    opened = []
+    waiting, resume = Event(), Event()
+
+    def delayed(path, data):
+        waiting.set()
+        resume.wait(2)
+        return QImage(40, 30, QImage.Format_RGB32)
+
+    monkeypatch.setattr(image_gallery, "read_preview_image", delayed)
+    monkeypatch.setattr(ImageLightbox, "exec_", lambda dialog: opened.append(dialog))
+    try:
+        OpenAIChatToolWindow._preview_input_image(host, path)
+        qtbot.waitUntil(waiting.is_set, timeout=1000)
+        host._input_draft_key = lambda: "second"
+    finally:
+        resume.set()
+    qtbot.waitUntil(lambda: host._input_preview_job is None)
+    assert not opened
+
+
+def test_fast_attachment_clicks_only_open_latest(qtbot, monkeypatch, tmp_path):
+    host = _DraftHost()
+    qtbot.addWidget(host)
+    host.input_area = SendableTextEdit(host)
+    host._input_draft_key = lambda: "draft"
+    host.show()
+    host._attachments = []
+    for width in (50, 90, 130):
+        path = str(tmp_path / f"{width}.png")
+        image = QImage(width, 50, QImage.Format_RGB32)
+        image.fill(Qt.blue)
+        assert image.save(path)
+        host._attachments.append(path)
+
+    shown = []
+    monkeypatch.setattr(ImageLightbox, "exec_", lambda dialog: shown.append(dialog.image.width()))
+    for path in host._attachments:
+        host._preview_input_image(path)
+    qtbot.waitUntil(lambda: bool(shown))
+    assert shown == [130]

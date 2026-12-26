@@ -52,8 +52,16 @@ def test_tc_b1_collapsed_independent_tab_icon_only(panel):
     assert state["title"] is False
     assert state["capsule"] is False
     assert state["close"] is False
-    # margin 收紧为 (4,4,4,4)
-    assert state["margins"] == (4, 4, 4, 4)
+    # 窄条两侧不留占位，保证大字号下图标仍能居中。
+    left, top, right, bottom = state["margins"]
+    assert left == right == 0 and top == bottom > 0
+    assert item._icon_widget._initials == "会"
+    item.set_title("编辑草稿")
+    item.refresh_style()
+    assert _shown(item._icon_widget) and item._icon_widget._initials == "编"
+    item.set_project("DF", "#2268ab")
+    panel.set_collapsed(False)
+    assert _shown(item._icon_widget) and item._icon_widget._initials == "DF"
 
 
 def test_tc_b4_team_mode_collapsed_shows_role_initial(panel):
@@ -87,6 +95,7 @@ def test_tc_d5_roundtrip_three_times_symmetric(panel):
     panel.add_tab("会话B")
     panel.set_tab_team_mode(1, True)
     panel.update_tab_capsule(1, "成员")
+    original_margins = panel._items[0].layout().getContentsMargins()
 
     panel.set_collapsed(True)
     panel.set_collapsed(False)
@@ -104,7 +113,7 @@ def test_tc_d5_roundtrip_three_times_symmetric(panel):
     assert expanded_round3[1]["capsule"] is True
     assert expanded_round3[1]["title"] is False
     # margins 还原为原始值
-    assert expanded_round3[0]["margins"] == (8, 4, 4, 4)
+    assert expanded_round3[0]["margins"] == original_margins
 
 
 def test_tc_a2_set_collapsed_no_signal(panel, qtbot):
@@ -313,15 +322,7 @@ def test_tc_c2_collapsed_header_hover_close_hidden(panel, qtbot):
 
 
 def test_tc_c1_collapsed_header_icon_tooltip(panel):
-    """折叠态 header：团队名隐藏、icon 保留 + 完整团队名不丢失（矩阵 C1/C2）
-
-    F8 修复（预先存在失败）：_ElidedLabel.text() 返回省略后的显示文本
-    （"研…队"），而 _apply_team_compact 用 name_label.text() 设置 header
-    tooltip，导致 header.toolTip() 也是省略文本（tab_panel.py 已冻结，
-    本次不动业务代码，该处建议后续改用 name_label._full_text）。完整团队名
-    始终保存在 _ElidedLabel._full_text 与 label.toolTip()（setText 时同步），
-    此处断言这两个完整文本 API，验证团队名未丢失。
-    """
+    """展开态文字可悬停滚动，折叠后由唯一可见的 header 提供完整标题。"""
     panel.add_tab("成员A")
     panel.set_tab_team(0, "teamT")
     panel.set_tab_team_mode(0, True)
@@ -331,11 +332,14 @@ def test_tc_c1_collapsed_header_icon_tooltip(panel):
     grp = panel._team_groups["teamT"]
     assert _shown(grp._team_name_label) is False
     assert _shown(grp._team_icon) is True
-    # 完整团队名保存在 _ElidedLabel（_full_text + toolTip 同步完整文本）
-    assert grp._team_name_label._full_text == "研发团队", "完整团队名应保留在 _ElidedLabel._full_text"
-    assert grp._team_name_label.toolTip() == "研发团队", "label tooltip 应始终是完整团队名"
-    # header tooltip 非空（折叠态提供 hover 提示；具体文本因 elided 缺陷为省略形式，不断言具体值）
-    assert bool(grp._team_header.toolTip()), "折叠态 header 应有 tooltip 提示"
+    assert grp._team_name_label._full_text == "研发团队"
+    assert grp._team_header.toolTip() == "研发团队"
+    long_title = "研发团队 · " + "长任务标题" * 25
+    panel.set_team_label("teamT", long_title)
+    assert grp._team_header.toolTip() == long_title
+    panel.set_collapsed(False)
+    panel.set_collapsed(True)
+    assert grp._team_header.toolTip() == long_title
 
 
 def test_tc_b123_streaming_indicator_paint_no_crash(panel, qtbot):
@@ -635,156 +639,89 @@ def test_refresh_style_preserves_collapsed_alpha(panel, qtbot):
     assert _bg_alpha(style3) == 40, f"展开态背景 alpha 应恢复 40，实际 {_bg_alpha(style3)}"
 
 
-# ── 自定义插件卡片折叠态紧凑（D5）：尊重折叠前 scroll 状态 ──
-
-def _add_custom_plugin_row(panel, title="测试插件"):
-    """手动注入一个自定义插件行（绕过 registry，聚焦折叠态 UI 行为）"""
-    from PyQt5.QtWidgets import QHBoxLayout
-
-    from app.widgets.tab_panel import UIPluginRow
-
-    row = UIPluginRow(title, None, panel._custom_plugin_section, plugin_name="test", card_id="card_x")
-    panel._custom_plugin_layout.addWidget(row)
-    panel._custom_plugin_buttons.append(row)
-    panel._custom_plugin_card.setVisible(True)
-    return row
+# 插件扩展入口现在弹出网格，折叠只切换单行图标、文字与计数，不能改变入口数据。
 
 
-def test_d5_collapsed_custom_plugin_collapsed_stays_collapsed(panel):
-    """折叠前 scroll 折叠：折叠态保持折叠，header 简化为只显 arrow（label/badge 隐藏）"""
-    row = _add_custom_plugin_row(panel)
-    # 折叠前 scroll 默认折叠
-    assert _shown(panel._custom_plugin_scroll) is False
-
-    panel.set_collapsed(True)
-
-    # scroll 保持折叠前状态（不强制展开）
-    assert _shown(panel._custom_plugin_scroll) is False, "折叠前折叠 → 折叠态保持折叠"
-    # header 简化：label/badge 隐藏、arrow 保留（46px 窄条只放得下 arrow）
-    assert _shown(panel._custom_plugin_label) is False, "折叠态 label 隐藏"
-    assert _shown(panel._custom_plugin_badge) is False, "折叠态 badge 隐藏"
-    assert _shown(panel._custom_plugin_arrow) is True, "折叠态 arrow 保留作为展开入口"
-    # 插件行仍紧凑（用户后续点 arrow 展开后行保持紧凑）
-    assert row._compact is True
-    assert _shown(row._title_label) is False
-    assert _shown(row._icon_label) is True
-
-
-def test_d5_collapsed_expanded_stays_expanded(panel):
-    """折叠前 scroll 展开：折叠态保持展开，icon 行可见"""
-    row = _add_custom_plugin_row(panel)
-    # 用户手动展开自定义插件列表
-    panel._on_custom_plugin_toggle()
-    assert _shown(panel._custom_plugin_scroll) is True
-
-    panel.set_collapsed(True)
-    assert _shown(panel._custom_plugin_scroll) is True, "折叠前展开 → 折叠态保持展开"
-    assert _shown(panel._custom_plugin_label) is False
-    assert _shown(panel._custom_plugin_badge) is False
-    assert _shown(panel._custom_plugin_arrow) is True
-    assert row._compact is True
-    assert _shown(row._icon_label) is True
-
-
-def test_d5_expand_restores_custom_plugin_card(panel):
-    """展开恢复：label/badge 按折叠前可见性恢复、scroll 按折叠前状态恢复、行恢复完整"""
-    row = _add_custom_plugin_row(panel)
-    # 折叠前默认折叠
-    panel.set_collapsed(True)
-    assert row._compact is True
-
-    panel.set_collapsed(False)
-    # 展开后 label/badge/arrow 都可见（恢复）
-    assert _shown(panel._custom_plugin_label) is True
-    assert _shown(panel._custom_plugin_badge) is True
-    assert _shown(panel._custom_plugin_arrow) is True
-    # scroll 恢复折叠前状态（默认折叠）
-    assert _shown(panel._custom_plugin_scroll) is False
-    assert row._compact is False
-    assert _shown(row._title_label) is True
-    assert row.layout().getContentsMargins() == (4, 2, 4, 2)
-
-
-def test_d5_collapsed_toggle_updates_saved_state(panel):
-    """折叠态下点 arrow 展开 scroll：saved_state 同步，展开侧边栏后保持展开
-
-    避免：用户在折叠态主动展开 → 展开侧边栏后被旧 saved_state 拉回折叠。
-    """
-    row = _add_custom_plugin_row(panel)
-    panel.set_collapsed(True)
-    assert _shown(panel._custom_plugin_scroll) is False
-
-    # 折叠态下点击 header 展开 scroll
-    panel._on_custom_plugin_toggle()
-    assert _shown(panel._custom_plugin_scroll) is True
-
-    # 展开侧边栏：应保持展开（saved_state 已被折叠态切换同步）
-    panel.set_collapsed(False)
-    assert _shown(panel._custom_plugin_scroll) is True
-    assert _shown(panel._custom_plugin_label) is True
-    assert _shown(panel._custom_plugin_badge) is True
-
-
-def test_d5_collapsed_refresh_plugins_preserves_scroll_state(panel):
-    """折叠态 refresh_ui_plugins 重建后：新行立即 compact，scroll 保持折叠前状态
-
-    修复回归：原实现 rebuild 后强制展开 scroll，覆盖用户折叠前的选择。
-    """
-    row = _add_custom_plugin_row(panel)
-    panel.set_collapsed(True)
-    assert _shown(panel._custom_plugin_scroll) is False
-    assert row._compact is True
-
-    # 重建（模拟插件热更新）
-    panel._custom_plugin_buttons.clear()
-    new_row = _add_custom_plugin_row(panel, "新插件")
-    panel._update_toggle_button()  # 等价于 refresh_ui_plugins 末尾重同步
-
-    assert new_row._compact is True, "折叠态重建后新行应立即紧凑"
-    assert _shown(panel._custom_plugin_scroll) is False, "折叠前折叠 → 重建后保持折叠"
-    assert _shown(panel._custom_plugin_label) is False
-    assert _shown(panel._custom_plugin_badge) is False
-
-
-def test_d5_expanded_refresh_keeps_manual_expand(panel):
-    """展开态手动展开 scroll 后 refresh_ui_plugins：保持展开（用户反馈 bug 修复）
-
-    原 bug：refresh_ui_plugins 总是 scroll.setVisible(False) 且在展开态不重同步，
-    导致用户在展开态手动展开的自定义插件列表在插件热更新/新增时被强制折叠。
-    """
-    row = _add_custom_plugin_row(panel)
-    # 展开态手动展开列表
-    panel._on_custom_plugin_toggle()
-    assert _shown(panel._custom_plugin_scroll) is True
-
-    # 模拟插件热更新 / 新增插件触发 refresh_ui_plugins
-    fake_registry = MagicMock()
-    fake_registry.get_sidebar_items.return_value = []
-    fake_registry.get_floating_cards.return_value = {}
-    fake_pm = MagicMock()
-    fake_pm.get_plugin.return_value = MagicMock(is_system=False)
+@pytest.fixture
+def custom_registry(panel):
+    registry = MagicMock()
+    registry.get_sidebar_items.return_value = []
+    registry.get_floating_cards.return_value = {
+        "card_x": MagicMock(title="测试插件", plugin_name="sample", metadata={}),
+    }
+    manager = MagicMock()
+    manager.get_plugin.return_value = MagicMock(is_system=False, overridden_by="")
     with (
-        patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry),
-        patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
+        patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry),
+        patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=manager),
+        patch("app.widgets.tab_panel._get_pinned", return_value=[]),
     ):
         panel.refresh_ui_plugins()
-
-    assert _shown(panel._custom_plugin_scroll) is True, "展开态刷新后应保持展开"
-    assert _shown(panel._custom_plugin_label) is True
-    assert _shown(panel._custom_plugin_badge) is True
+        yield registry
 
 
-def test_d5_expanded_toggle_collapse_then_expand_keeps_choice(panel):
-    """展开态手动折叠 scroll → 收起侧边栏 → 展开：保持折叠（saved_state 正确）"""
-    row = _add_custom_plugin_row(panel)
-    panel._on_custom_plugin_toggle()  # 展开
-    panel._on_custom_plugin_toggle()  # 再折叠
-    assert _shown(panel._custom_plugin_scroll) is False
+@pytest.mark.parametrize("compact", [False, True])
+def test_custom_plugin_grid_survives_refresh(panel, custom_registry, compact):
+    panel.set_collapsed(compact)
+    row = panel._custom_plugin_row
+    assert _shown(panel._custom_plugin_card) and _shown(row._icon_label)
+    assert _shown(row._title_label) is not compact
+    assert _shown(panel._custom_plugin_badge) is not compact
+    assert panel._custom_plugin_badge.text() == "1"
+    custom_registry.get_floating_cards.return_value["card_y"] = MagicMock(
+        title="新插件", plugin_name="second", metadata={}
+    )
+    panel.refresh_ui_plugins()
+    assert panel._custom_plugin_row is row and row._compact is compact
+    assert _shown(panel._custom_plugin_badge) is not compact
+    assert panel._custom_plugin_badge.text() == "2"
+    assert {entry[1] for entry in panel._custom_plugin_entries} == {"card_x", "card_y"}
 
-    panel.set_collapsed(True)
-    assert _shown(panel._custom_plugin_scroll) is False, "折叠态尊重折叠前状态"
-    panel.set_collapsed(False)
-    assert _shown(panel._custom_plugin_scroll) is False, "展开后保持折叠（saved_state 恢复）"
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_custom_plugin_grid_activates_entry_once(panel, custom_registry, compact):
+    panel.set_collapsed(compact)
+    with (
+        patch("app.widgets.tab_panel._PluginGridMenu") as grid,
+        patch.object(panel, "_on_ui_plugin_clicked") as activate,
+    ):
+        grid.return_value.width.return_value = grid.return_value.height.return_value = 100
+        panel._custom_plugin_row.clicked.emit()
+        grid.return_value.exec_.assert_called_once()
+        anchor, entries, callback, *_ = grid.call_args.args
+        assert anchor is panel._custom_plugin_row and entries[0][1] == "测试插件"
+        callback(entries[0][2])
+        activate.assert_called_once_with("card_x")
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_custom_plugin_removal_and_reload(panel, custom_registry, compact):
+    panel.set_collapsed(compact)
+    cards = custom_registry.get_floating_cards.return_value
+    entry = cards.pop("card_x")
+    panel.refresh_ui_plugins()
+    assert not _shown(panel._custom_plugin_card)
+    assert not panel._custom_plugin_entries
+    cards["card_x"] = entry
+    panel.refresh_ui_plugins()
+    assert _shown(panel._custom_plugin_card)
+    assert panel._custom_plugin_row._compact is compact
+    assert _shown(panel._custom_plugin_badge) is not compact
+
+
+def test_custom_plugin_roundtrip_preserves_entries_and_geometry(panel, custom_registry):
+    row = panel._custom_plugin_row
+    margins = row.layout().getContentsMargins()
+    entries = list(panel._custom_plugin_entries)
+    with patch.object(panel, "_show_custom_plugin_menu") as show:
+        for _ in range(3):
+            panel.set_collapsed(True)
+            assert not _shown(row._title_label) and not _shown(panel._custom_plugin_badge)
+            panel.set_collapsed(False)
+            assert _shown(row._title_label) and _shown(panel._custom_plugin_badge)
+            assert panel._custom_plugin_entries == entries
+            assert row.layout().getContentsMargins() == margins
+        show.assert_not_called()
 
 
 def test_compact_icon_horizontally_centered(panel, qtbot):

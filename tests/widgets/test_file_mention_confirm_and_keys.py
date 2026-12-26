@@ -204,6 +204,18 @@ def test_select_group_returns_false_at_boundary(qapp):
     assert card.select_group(1) is False
 
 
+def test_select_group_scrolls_section_title_to_top(qapp):
+    from app.widgets.cards.floating.file_mention_card import ITEM_HEIGHT
+
+    card = _make_card(qapp, index=1)
+    card._item_widgets = [object()] * len(card._filtered_items)
+    sb = card._scroll_area.verticalScrollBar()
+    sb.setRange(0, 1000)
+    assert card.select_group(1) is True
+    # 目标组首 index=3，其前一项 index=2 是分组标题 → 标题行对齐顶部
+    assert sb.value() == 2 * ITEM_HEIGHT
+
+
 def test_select_edge_skips_section_titles(qapp):
     card = _make_card(qapp, index=4)
     assert card.select_edge(first=True) is True
@@ -304,7 +316,7 @@ def test_key_dispatch_page_and_edges(qapp):
     _press(editor, Qt.Key_PageUp)
     _press(editor, Qt.Key_Home)
     _press(editor, Qt.Key_End)
-    assert card.calls == ["page:1", "page:-1", "edge:True", "edge:False"]
+    assert card.calls == ["group:1", "group:-1", "edge:True", "edge:False"]
 
 
 def test_key_dispatch_ctrl_arrows_go_to_groups(qapp):
@@ -478,3 +490,44 @@ def test_second_backspace_deletes_char_instead_of_unfolding_again(qapp, tmp_path
     assert editor.toPlainText() == "前文 @demo.py"
     _press(editor, Qt.Key_Backspace)
     assert editor.toPlainText() == "前文 @demo.p"
+
+
+# ==================== 默认选中位置 ====================
+
+
+def test_deferred_select_first_skips_section_title(qapp):
+    """扫描完成后延迟一帧的选中不得落回分组标题行，应停在首个可选项"""
+    card = FileMentionCard()
+    card._collect_session_items = lambda: []
+    card._collect_mention_items = lambda: []
+    card._file_cache = [
+        {"name": "a.py", "path": "/tmp/a.py", "relative_path": "a.py", "type": "file"},
+        {"name": "b.py", "path": "/tmp/b.py", "relative_path": "b.py", "type": "file"},
+    ]
+    card.load_items("")
+    card._filter_timer.stop()
+    card._do_filter_and_render()
+    assert card._filtered_items[0]["type"] == "section_title"
+    assert card._selected_index == 1
+
+    # 模拟 _on_scan_finished 收尾：清空上次索引后延迟一帧再次选中
+    card._last_selected_index = -1
+    card._deferred_select_first()
+
+    assert card._selected_index == 1
+    assert not card._item_widgets[0]._selected
+    assert card._item_widgets[1]._selected
+
+
+def test_plain_typing_after_mention_skips_path_checks_and_command_timer(qtbot, monkeypatch):
+    editor = SendableTextEdit()
+    qtbot.addWidget(editor)
+    calls = []
+    monkeypatch.setattr(editor, "_collapse_file_mention_token", lambda *args: calls.append(args))
+    editor.insertPlainText("@用户 ")
+    assert len(calls) == 1
+    for ch in "请阅读以下内容":
+        editor.insertPlainText(ch)
+    assert len(calls) == 1
+    assert editor._detail_sync_timer is not None
+    assert not editor._detail_sync_timer.isActive()

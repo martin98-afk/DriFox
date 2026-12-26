@@ -1,6 +1,14 @@
-## [v0.8.0b4] - 2026-12-21
+## 未发布
 
-自上一版本以来的变更 | 提交数：31 · 文件变更：265 · +11074/-1124 | 贡献者：dingma, martin98-afk
+- **插件设置跳转** 插件可通过 `ui.settings.open` 直达自己的独立设置页，或「插件设置」中的配置、权限、关于。`ui.settings.close` 仅关闭当前属于调用方的设置。工具栏左右键和命令入口统一按插件清单注入能力。
+- **插件开发** 独立页可选择占满高度，`config_keys` 支持自管配置，不额外生成表单。新增输入事件订阅、保留附件的可撤销写回、只写剪贴板和打开网页能力。SDK WebView 可复用下拉框样式。
+
+- **模型请求稳定性** Anthropic Messages、OpenAI Chat 和 Responses 使用定长分块上传，支持上传、等响应头和读取回复时停止。主对话、子代理与单次摘要最多各发送 3 次，包含参数降级和鉴权重发，写入超时只补发一次。等待响应头或读取已开始的响应超时后不自动重复提交。
+- **模型错误提示** 区分上传、连接、代理、读取、鉴权、限流和服务端故障。缺少流式结束标记时提示连接中断，摘要和插件代答不会接收残缺内容，AI 审核收到截断或过滤的回复时回落人工。工具选择使用本次检索的剩余时间，超时后归还名额并丢弃迟到的结果。
+
+## [v0.8.0] - 2026-12-25 (重新发布 #2)
+
+自 v0.8.0b3 以来的变更（累计） | 提交数：199 · 文件变更：1139 · +115040/-29164 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -15,18 +23,81 @@
 - **Servo 共享纹理** (`app/widgets/servo_iosurface.py` · `app/widgets/servo_view.py`): servo_iosurface 增强 dma-buf 处理与 OpenGL 帧缓冲管理，跨平台 GPU surface 处理与初始化逻辑。
 - **文件工具指纹** (`plugins/system-core/tools/file_tools.py`): grep 指纹逻辑与内容指纹。
 - **其他**: chart viewer 与 diff review 集成 chat servo owner；附件管理与历史管理器右键菜单；ProjectTray 按钮样式与 idle GC delay 转换。
+- **多工作区与 worktree 管理** (`plugins/worktree-manager/ui/` · `app/utils/git_worktree.py` · `app/widgets/workspace_selector.py`): 支持附加工作区切换/创建与 worktree 菜单入口，工作区选择器显示当前分支；项目上下文去重重置；Codex OAuth 与传输行为同步调整。
+- **模型选择** (`app/widgets/cards/settings/web_pages/models.py` · `app/main_widget.py`): 模型行选择逻辑优化并移除已废弃的自测工具；团队成员独立模型选择并持久化到空会话 metadata。
+- **后台自测框架** (`app/core/conversation/backend.py` · `app/main_widget.py`): 新增带 UI 集成的后台自测框架。
+- **未读会话与活动提示** (`app/widgets/activity_strip.py` · `app/widgets/tab_panel.py`): 未读会话处理与视觉指示；标签面板补充会话 ID 与活动跟踪。
+- **会话存储与搜索** (`app/core/store/` · `plugins/history-manager/`): 会话存储初始化与启动响应优化；会话搜索索引重构并引入存储能力协议（`app/plugins/contracts/storage.py`）；FTS 索引增强；离线会话数据库压缩脚本（`scripts/compact_sessions_db.py`）；历史管理器增量状态更新与行高动画；空闲会话自动归档（`app/utils/session_auto_archive.py`）；临时会话关闭通知与工作目录管理。
+- **消息卡片与附件** (`app/widgets/message_card.py` · `app/widgets/bottom_input_area.py`): 长粘贴内容自动转文本附件；附件处理与焦点跟踪；会话引用压缩保留工具调用摘要与助手回复；助手消息耗时统计与恢复跟踪；占位卡片处理。
+- **Provider 扩展** (`plugins/system-providers/providers/`): 新增 Meta (OAuth) provider 与 Meta family adapter；新增多个服务提供商插件；MiniMax 能力声明与用量获取；多家 provider 用量/余额获取器；provider 卡片改 CSS grid 布局；provider/hook/MCP 列表增量渲染（`app/widgets/cards/settings/web_pages/`）；provider 拖拽管理。
+- **Servo 共享纹理** (`app/widgets/servo_view.py` · `app/widgets/servo_iosurface.py`): 共享纹理重构与 worktree 加载优化；Windows SurfaceReceiver 缓存；run-state overlay 裁剪支持（`plugins/history-manager/ui/run_state_overlay.py`）；macOS 弹窗位置记忆。
+- **能力管理** (`plugins/capability-manager/`): 滚动位置跟踪与详情视图持久化；配置导入 UI；设置全窗口模式与团队抽屉。
+- **工作台** (`app/widgets/tab_manager_window.py` · `app/widgets/workbench_panel.py`): 标签管理与可见性；起始页排除 hide_sidebar 卡片；hover 预览防自动展开；双击标签自动关闭全屏。
+- **更新与通知** (`app/update_checker.py`): 预发布版本自动 beta 更新；窗口聚焦时抑制通知配置。
+- **主题与样式**: 主题 scheme 属性与调色板调整；主题预览与色板图处理；统一滚动条样式；拖拽 grip 改 HTML 元素（`app/widgets/web_drag_sort.py`）；effort 输入框自动增高 textarea。
+- **其他**: TodoBridge 会话隔离与面板管理（`app/tools/task_state.py`）；输入草稿 draftTextChanged 信号；任务行合并与子代理行复用；文件工具 max_files/max_entries 截断提示；文件引用卡选择逻辑；子代理搜索分页；错误状态处理与归档按钮恢复；Servo Host 版本更新。
 
 ### 🐛 问题修复 (Bug Fixes)
 - **消息搜索** (`app/widgets/message_search.py` · `app/widgets/message_card.py`): 修复搜索栏定位与覆盖问题；修复 PlainTextViewer 滚动条锁定。
 - **消息投递** (`app/core/engines/ui/engine.py` · `app/plugins/capabilities/providers/ui_core.py`): 空闲会话消息投递防重复并启动新轮次；重发当前任务时保留用户输入。
 - **会话处理** (`app/core/workers/chat_worker.py` · `app/main_widget.py`): 会话错误恢复；兼容旧团队 hook 检查器。
 - **历史管理器** (`plugins/history-manager/`): 修复右键菜单重入。
+- **会话切换响应起始时间** (`2c01cef3a`): 会话切换时准确处理响应开始时间。
+- **图片预算超限** (`a6fa9c2bf`): 发送前图片总量预算与 413 兜底重试，防请求体超限。
+- **插件市场权限审查** (`81d72798e`): 安装前权限审查显示真实能力清单。
+- **Servo Windows 共享纹理** (`0bba0e126` · `7160a6b97` · `89bdf0be0` · `82a8b3c88`): Windows 禁用共享纹理；ANGLE 不支持缩放 blit 时丢弃旧尺寸帧等匹配帧；处理过期 GL 错误；硬件 ANGLE 路径优先 `glBlitFramebufferANGLE` 并启用 accelerated 图形后端。
+- **模型搜索面板** (`ad19f57fa`): 搜索时锁定面板高度防滚动复位。
+- **标签管理器** (`d29747b5a`): 更新前检查对象是否已删除，避免 RuntimeError。
 
 ### ♻️ 代码重构 (Refactoring)
 - 移除 TrayManager 未使用的 notify 方法 (`app/tray_manager.py`)。
+- **能力管理** (`363375983`): HookEditCard 改为内联 hook 编辑器。
+- **技能同步** (`1c12c85d6`): 移除未使用的技能同步方法与相关代码。
 
 ### ⚡ 性能优化 (Performance)
 - Servo macOS layout workers 调优 (`app/widgets/servo_view.py`)。
+
+### 📚 文档 (Documentation)
+- **WebUIPage 约束** (`4589fe64f`): 沉淀 WebUIPage 踩坑与约束（CSP 放行 https 图、kit.list 定高容器 flex、chips 压缩、字号行高、跨源 fetch 限制、大目录缓存）。
+
+### 🔧 其他 (Chores & Build)
+- 版本号更新（v0.9.15 / v0.9.16 / v0.9.18 / v0.9.20）；插件市场清单自动重新生成；SVG 图标更新与 provider 内联流程测试；图像画廊与 lightbox 测试；会话级提问生命周期测试。
+
+### ✨ 新功能 (New Features) · 重新发布 #1 追加
+- **OpenAI Codex OAuth 插件** (`plugins/codex-oauth/`): 新增独立插件，支持 OpenAI Codex OAuth 登录（Device Flow）、Codex Responses Transport 请求转发、明暗主题图标与接入说明文档，附 `test_codex_responses_transport` 测试。
+- **外置插件 SDK 隐藏依赖收集** (`build.py` · `e285f628d`): PyInstaller `hidden_imports()` 纳入 `app.plugins.sdk` 懒加载符号引用的全部 `app.*` 宿主模块，避免外置插件经 SDK 懒加载时打包漏模块，附 SDK 依赖打包测试。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #1 追加
+- **无人值守续轮耗时与消息身份保留** (`app/core/conversation/message_merge.py` · `bfb2bd205`): assistant 快照合并匹配时忽略会话侧补写的 `_identity` 差异，匹配后保留历史身份并补回缺失的 `elapsed` 耗时，避免续轮合并丢失耗时展示，附续轮与统一会话流测试。
+- **贴底聊天展开待办不再撑满 + 历史菜单重入测试加固** (`plugins/system-core/ui/todo_panel.py` · `plugins/history-manager/ui/tree_menu.py`): 去掉任务列表布局尾部 stretch（会吸走贴底聊天布局剩余高度），展开待办时也立即计高展示，附贴底布局与历史菜单重入回归测试。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #1 追加
+- **插件市场清单自动同步** (`marketplace.json` · `b02a1231d`): 由 GitHub Actions 根据 `plugin.json` 自动重新生成，收录新增的 `codex-oauth` 插件条目。
+
+### ✨ 新功能 (New Features) · 重新发布 #2 追加
+- **原生 UI 控件层与插件 SDK** (`app/ui/` · `app/plugins/sdk.py` · `8ece837b8` · `ed8e38fd2`): 新增 `app/ui` 原生 PyQt5 控件包（卡片与设置卡、开关、滑块、下拉框、菜单、`AppIcon`、`InfoBar`、`MaskDialogBase`/`FormDialog` 遮罩弹框等），宿主设置页与弹框迁移至原生组件；SDK 向插件开放原生 PyQt5 设置卡、菜单、控件与遮罩表单，保留遮罩、投影、拖动与淡入淡出效果并修复非原点窗口遮罩偏移，附原生 UI 测试。
+- **能力索引、发现与学习闭环** (`app/core/services/capability_*.py` · `app/tools/capability_*.py` · `9aa5d7714` · `9715e8876` · `c322633b2` · `dbb7e729b` · `1a781021c` · `f2a58fb77`): 新增统一能力索引与语义检索（`capability_index`/`capability_embeddings`/`capability_semantics`）及按需能力提示（`capability_hint`）；引入能力学习、经验沉淀（lessons）、用户验收与质量评分反馈机制（`capability_learning`/`capability_quality`/`capability_experience`/`capability_acceptance`）；能力注册支持版本化（`capability_version`）与更细粒度索引。
+- **工具按需加载与偏好固定** (`app/tools/tool_loading.py` · `app/core/context/pipeline.py` · `b007f4232` · `1e0338dd5` · `1719b52a3` · `2a4eb8467`): 新增工具加载模式 `auto`/`full` 与工具 pin/unpin 偏好（作用于新会话），提供 `fit_tool_budget` 按上下文预算裁剪按需快照且优先保留固定项与搜索入口；`tool_search` 支持按参数分页和查询工具定义；为 `subagent`/`web`/`background_task`/`worktree` 等工具补充 `discovery_intent` 元数据以提升检索命中率；明确 `programmatic` 调用上限报错提示。
+- **MCP 连接反馈与发现状态管理** (`app/tools/mcp_tools.py` · `app/widgets/mcp_confirm_bar.py` · `app/widgets/cards/settings/mcp_setting_card.py` · `b6e0e6895` · `5bfdb81d1` · `49d85100a`): MCP 连接失败返回结构化原因与可执行操作建议，并在确认栏与状态 UI 中展示失败提示；按需工具发现索引仅收录已成功建立连接的服务元数据，避免注入不可用工具；能力管理器页与设置页联动显示工具/服务器加载状态与重查机制。
+- **消息卡片底部交互、媒体预览与反馈** (`app/widgets/message_footer.py` · `app/widgets/card_viewers.py` · `c903c25cd` · `5bfdb81d1` · `e5694b0e3`): 新增 `message_footer.py`（`FooterActions` 与带 hover 动效的 `_FooterButton`），管理流式期间底栏操作按钮显隐与样式；消息/任务右键菜单支持直接评分反馈并为子菜单提供层级组织，媒体画廊支持 GIF 与视频预览播放。
+- **下拉菜单智能方向定位与分支菜单对齐** (`app/widgets/cards/settings/web_pages/base.py` · `app/widgets/project_tray.py` · `2ce470afc` · `2c325510f`): 根据可视剩余空间自动选择上/下展开方向，避免设置页与模型选择器下拉列表超出窗口边界；修正项目托盘分支菜单定位对齐。
+- **system-bot 技能分配与附件处理** (`plugins/system-bot/` · `4aeef4454` · `6a4035c90` · `dbdc68274`): 系统 Bot 增加技能分配与管理面板接口（`ui/skills.py` 等），增强消息轮次（`turn.py`）与前端面板的附件上传和处理交互。
+- **worktree 分支菜单与会话交接增强** (`3b559ab67` · `1b69ea7c5` · `37b84e16d` · `0b13ac620`): worktree 分支菜单支持搜索并直接切换本地分支（无需新建 worktree），并列展示本地分支与已有 worktree；按 session ID 准确识别临时会话标签并复用已有会话管理器；`system-handoff` 与 `system-timer` 更新交接写入/注入及自动压缩钩子交互。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **消息展开闪帧与开合稳定性** (`app/widgets/render/block_render.py` · `app/widgets/bottom_input_area.py` · `55e84abcd` · `b09f4235f`): 修复消息内容展开时的闪烁帧，优化长历史渲染、输入区高度提交（`height_commit_batch`）与历史会话分区开合逻辑，同步补记性能账本。
+- **滚动条可见性与首页页头一致性** (`app/widgets/bottom_input_area.py` · `app/widgets/welcome_footer.py` · `6a04a9e49` · `d957ce18e`): 调宽输入区滚动条提高可见度，确保样式刷新后滚动条行为与策略正确；更新首页底部 `_HOME_HEADER` 布局数值保持首页排版一致。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #2 追加
+- **宿主 UI 移除 PyQt-Fluent-Widgets 依赖** (`ed8e38fd2` · `defa8c18c` · `83e26829a` · `8652b97e4`): 桌面端继续使用 PyQt5 但移除 `PyQt-Fluent-Widgets` 依赖（`pyproject.toml` 改用 `PyQt5-Frameless-Window`，同步移除 `darkdetect` 等冗余传递依赖），删除兼容层 `app/core/infra/qfluentwidgets_compat.py`；插件统一从 `app.plugins.sdk` 导入 `MaskDialogBase`、`InfoBar`、`AppIcon` 等控件与图标，已有主题设置与云同步字段保持兼容；重构浮动卡片、内联面板、回复面板样式与批量高度提交逻辑，测试全面切换至 `app.ui` 组件。
+- **上下文管线与子代理运行面板重构** (`app/core/context/pipeline.py` · `plugins/system-subagent/ui/run_panel.py` · `1e0338dd5` · `bc2d618aa` · `16d0be6e2` · `9460f31f5`): 拆分上下文管线的工具 schema 快照（`get_session_tools_schema`）与 Codex 压缩层级限额重置逻辑；子代理运行面板引入 `_ViewState` 状态记忆与恢复并新增详情折叠按钮；清理会话运行时废弃动作与合并/缓存旧路径，补充本地回环 URL 判断与工具发现文档。
+
+### 🎨 样式改进 (Style) · 重新发布 #2 追加
+- **能力管理器布局与溢出治理** (`plugins/capability-manager/ui/view.css` · `plugins/capability-manager/ui/view.js` · `ca5d03b0f` · `b8ec99faa`): 改进能力管理器长列表/详情布局、文本和按钮溢出处理与响应式排版，优化工具状态反馈色彩与加载态交互细节。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #2 追加
+- **测试与文档同步** (`tests/` · `README.md` · `docs/plugins/` · `a36332c62` · `e0672019c` · `2c325510f`): 新增/扩充能力管理、冷启动与 lessons、工具加载偏好、MCP 连接重试与凭据状态、历史搜索项目过滤与异步定位、原生 UI 与滚动条等回归测试；同步更新 README、插件开发文档（`ui-slots.md`/`subagents.md`/`coding-tools.md`/`mcp.md`）与 `CONTRIBUTING.md`。
+- **插件市场清单自动同步** (`marketplace.json` · `dd0bdde17` · `8d4b7a91d`): 由 GitHub Actions 根据各插件 `plugin.json` 自动重新生成市场索引。
 
 ## [v0.8.0b3] - 2026-12-21
 

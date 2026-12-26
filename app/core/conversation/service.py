@@ -10,6 +10,7 @@
 
 本模块不依赖 Qt（纯逻辑可单测）；UI 桥接由宿主的回调/信号完成。
 """
+
 from __future__ import annotations
 
 import threading
@@ -42,6 +43,7 @@ class PendingRequest:
     project: str = ""
     enqueued_at: float = 0.0
     extra: dict = field(default_factory=dict)
+    requires_runner: bool = False
 
 
 class ConversationService:
@@ -91,6 +93,9 @@ class ConversationService:
         self._deferred_hooks: list[tuple[ReleaseHook, str]] = []
         # 等待用户交互的挂起载荷（permission_requested / question_requested）
         self._pending: dict[str, dict] = {}
+        # 提问生命周期监听者（跨会话：asked / closed）与待锁外投递队列
+        self._question_listeners: list = []
+        self._interaction_notes: list[tuple[str, str, dict]] = []
 
     # ───────────── 活动表（活动会话条 / 历史页角标读这里）─────────────
     def list_active(self) -> list[ActivityRow]:
@@ -105,6 +110,22 @@ class ConversationService:
     def remove_activity_listener(self, listener: ActivityListener) -> None:
         self.activity_table.remove_listener(listener)
 
+    def add_question_listener(self, listener) -> None:
+        """订阅任意会话的提问生命周期（asked / closed）。
+
+        后台会话也会通知（不经 UI 提问卡），用于会话级超时策略。
+        """
+        with self._lock:
+            if listener not in self._question_listeners:
+                self._question_listeners.append(listener)
+
+    def remove_question_listener(self, listener) -> None:
+        with self._lock:
+            try:
+                self._question_listeners.remove(listener)
+            except ValueError:
+                pass
+
     def dismiss_error(self, session_id: str) -> bool:
         """用户已确认该会话的报错 → 移出活动表。"""
         return self.activity_table.dismiss_error(session_id)
@@ -116,12 +137,26 @@ class ConversationService:
         with self._lock:
             run = self._running.pop(session_id, None)
             self.activity_table.remove(session_id)
-            self._queues.pop(session_id, None)
+            self._clear_queue_locked(session_id)
             self._seq.pop(session_id, None)
-            self._pending.pop(session_id, None)
+            pending = self._pending.pop(session_id, None)
+            if isinstance(pending, dict) and pending.get("type") == ev.QUESTION_REQUESTED:
+                self._interaction_notes.append(
+                    (
+                        session_id,
+                        "closed",
+                        {
+                            "session_id": session_id,
+                            "call_id": str(pending.get("call_id") or ""),
+                            "reason": "forgotten",
+                        },
+                    )
+                )
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
             if rt is not None:
+                for subscription in tuple(rt.subscriptions):
+                    subscription.unsubscribe()
                 rt.run_active = False
                 rt.current_request_id = ""
                 rt.refresh_idle(self._clock())
@@ -184,6 +219,7 @@ class ConversationService:
         project: str = "",
         request_id: Optional[str] = None,
         allow_blank: bool = False,
+        require_runner: bool = False,
         **extra: Any,
     ) -> str:
         """提交一条用户消息；重复 request_id 幂等。返回 request_id。
@@ -199,9 +235,12 @@ class ConversationService:
             content = str(content or "")
         rid = request_id or uuid.uuid4().hex
         with self._lock:
-            queue = self._queues.setdefault(session_id, deque())
+            rt = self._ensure_runtime_locked(session_id, self._clock())
             current = self._running.get(session_id)
-            if (current is not None and current.request_id == rid) or any(r.request_id == rid for r in queue):
+            if current is not None and current.request_id == rid:
+                return rid
+            queue = self._queues.setdefault(session_id, deque())
+            if any(r.request_id == rid for r in queue):
                 return rid
             queue.append(
                 PendingRequest(
@@ -212,32 +251,37 @@ class ConversationService:
                     project=project,
                     enqueued_at=self._clock(),
                     extra=extra,
+                    requires_runner=require_runner or rt.runner is not None,
                 )
             )
-            self._ensure_runtime_locked(session_id, self._clock())
+            rt.queued = True
+            rt.refresh_idle(self._clock())
             dispatches, deliveries = self._pump_locked()
         self._flush_deferred_hooks()
         self._deliver_all(deliveries)
         self._dispatch_all(dispatches)
         return rid
 
+    def _clear_queue_locked(self, session_id: str) -> list[PendingRequest]:
+        dropped = self._queues.pop(session_id, ())
+        rt = self._runtimes.get(session_id)
+        if rt is not None:
+            rt.queued = False
+            rt.refresh_idle(self._clock())
+        return list(dropped)
+
     def stop(self, session_id: str) -> bool:
-        """停止：中止当前 run 并清空该会话排队的请求。"""
+        """停止当前请求，分别通知被取消的排队请求。"""
         with self._lock:
             req = self._running.get(session_id)
-            queue = self._queues.get(session_id)
-            had_queue = bool(queue)
-            if queue:
-                queue.clear()
-            if req is None and not had_queue:
-                return False
+            dropped = self._clear_queue_locked(session_id)
+            rt = self._runtimes.get(session_id)
+            runner = rt.runner if rt is not None else None
+        self._notify_dropped(dropped)
         if req is not None:
-            with self._lock:
-                rt = self._runtimes.get(session_id)
-                runner = rt.runner if rt is not None else None
             self._stop_run(session_id, req.request_id, runner)
             self.publish(session_id, ev.RUN_STOPPED, {"request_id": req.request_id})
-        return True
+        return req is not None or bool(dropped)
 
     def pending_count(self, session_id: str) -> int:
         with self._lock:
@@ -261,20 +305,17 @@ class ConversationService:
         终态事件带 request_id 且标 dropped：订阅端能收口排队卡片，activity 不动
         （不误删同会话 running 的活动行），也不清 running 的并行槽。
         """
-        dropped: list = []
         with self._lock:
-            queue = self._queues.get(session_id)
-            if queue:
-                dropped = list(queue)
-                queue.clear()
+            dropped = self._clear_queue_locked(session_id)
+        self._notify_dropped(dropped)
+        return len(dropped)
+
+    def _notify_dropped(self, dropped: list[PendingRequest]) -> None:
         for req in dropped:
             try:
-                self.publish(
-                    session_id, ev.RUN_STOPPED, {"request_id": req.request_id, "dropped": True}
-                )
+                self.publish(req.session_id, ev.RUN_STOPPED, {"request_id": req.request_id, "dropped": True})
             except Exception:  # noqa: BLE001 - 单条终态发布失败不拦其余
                 logger.exception("[ConversationService] 丢弃排队请求终态发布失败")
-        return len(dropped)
 
     def runtime_alive(self, session_id: str) -> bool:
         with self._lock:
@@ -443,8 +484,29 @@ class ConversationService:
         self._seq[session_id] = seq
         event = {**payload, "session_id": session_id, "type": event_type, "seq": seq, "ts": self._wall()}
         if event_type in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
-            self._pending[session_id] = {**payload, "type": event_type}
-        elif event_type in (
+            previous = self._pending.get(session_id)
+            if (
+                event_type == ev.QUESTION_REQUESTED
+                and isinstance(previous, dict)
+                and previous.get("type") == ev.QUESTION_REQUESTED
+                and str(previous.get("call_id") or "") != str(payload.get("call_id") or "")
+            ):
+                self._interaction_notes.append(
+                    (
+                        session_id,
+                        "closed",
+                        {
+                            "session_id": session_id,
+                            "call_id": str(previous.get("call_id") or ""),
+                            "reason": "replaced",
+                        },
+                    )
+                )
+            # since 用单调时钟：会话级提问超时以「提问发生时刻」为起点（非切回前台时刻）
+            self._pending[session_id] = {**payload, "type": event_type, "since": self._clock()}
+            if event_type == ev.QUESTION_REQUESTED:
+                self._interaction_notes.append((session_id, "asked", dict(self._pending[session_id])))
+        elif not payload.get("dropped") and event_type in (
             ev.PERMISSION_DECIDED,
             ev.QUESTION_ANSWERED,
             ev.RUN_STARTED,
@@ -452,7 +514,26 @@ class ConversationService:
             ev.RUN_STOPPED,
             ev.ERROR,
         ):
-            self._pending.pop(session_id, None)
+            removed = self._pending.pop(session_id, None)
+            if isinstance(removed, dict) and removed.get("type") == ev.QUESTION_REQUESTED:
+                reason = {
+                    ev.QUESTION_ANSWERED: "answered",
+                    ev.RUN_STARTED: "started",
+                    ev.RUN_FINISHED: "finished",
+                    ev.RUN_STOPPED: "stopped",
+                    ev.ERROR: "error",
+                }.get(event_type, "closed")
+                self._interaction_notes.append(
+                    (
+                        session_id,
+                        "closed",
+                        {
+                            "session_id": session_id,
+                            "call_id": str(removed.get("call_id") or ""),
+                            "reason": reason,
+                        },
+                    )
+                )
         self.activity_table.apply_event(session_id, event_type, payload, seq=seq, ts=event["ts"])
         rt = self._runtimes.get(session_id)
         sinks = [s.sink for s in rt.subscriptions] if rt is not None else []
@@ -464,17 +545,21 @@ class ConversationService:
         deliveries: list[tuple[list[EventSink], dict]] = []
         limit = max(1, int(self.policy.max_parallel_runs))
         while len(self._running) < limit:
-            picked: Optional[tuple[str, PendingRequest]] = None
-            for sid, queue in self._queues.items():
-                if not queue or sid in self._running:
-                    continue
-                picked = (sid, queue.popleft())
+            # 空队列及时删除。旧会话再次排队时按本次请求时间排序。
+            sid = min(
+                (key for key in self._queues if key not in self._running),
+                key=lambda key: self._queues[key][0].enqueued_at,
+                default=None,
+            )
+            if sid is None:
                 break
-            if picked is None:
-                break
-            sid, req = picked
+            queue = self._queues[sid]
+            req = queue.popleft()
+            if not queue:
+                del self._queues[sid]
             now = self._clock()
             rt = self._ensure_runtime_locked(sid, now)
+            rt.queued = bool(queue)
             rt.run_active = True
             rt.current_request_id = req.request_id
             rt.refresh_idle(now)
@@ -500,6 +585,16 @@ class ConversationService:
     def _flush_deferred_hooks(self) -> None:
         with self._lock:
             hooks, self._deferred_hooks = self._deferred_hooks, []
+            notes = self._interaction_notes
+            self._interaction_notes = []
+            listeners = list(self._question_listeners)
+        if notes and listeners:
+            for session_id, event, data in notes:
+                for listener in listeners:
+                    try:
+                        listener(session_id, event, dict(data))
+                    except Exception:  # noqa: BLE001 - 提问监听者异常不得打断服务主流程
+                        logger.exception("[ConversationService] 提问监听者调用失败")
         for hook, session_id in hooks:
             self._call_hook(hook, session_id)
 
@@ -525,9 +620,7 @@ class ConversationService:
                 rt = self._runtimes.get(session_id)
                 runner = rt.runner if rt is not None else None
                 # 锁外派发前复核：期间被 stop/forget 收掉的请求不得再打到（可能已清理的）runner
-                still_current = bool(
-                    rt is not None and rt.run_active and rt.current_request_id == req.request_id
-                )
+                still_current = bool(rt is not None and rt.run_active and rt.current_request_id == req.request_id)
             if not still_current:
                 continue
             start = getattr(runner, "start", None)
@@ -551,6 +644,13 @@ class ConversationService:
                 continue
             dispatcher = self.dispatcher
             if not callable(dispatcher):
+                # 纯事件服务允许外部驱动。已经接受的引擎请求不能静默占用并行槽。
+                if req.requires_runner:
+                    self.publish(
+                        session_id,
+                        ev.RUN_FINISHED,
+                        {"ok": False, "error": "会话引擎已释放", "request_id": req.request_id},
+                    )
                 continue
             try:
                 dispatcher(session_id, req)

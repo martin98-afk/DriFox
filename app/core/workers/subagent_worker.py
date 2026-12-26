@@ -36,6 +36,7 @@ from app.core.modelmeta.model_capabilities import (
 from app.core.modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
 from app.core.tools.tool_call_parser import smart_parse_arguments
 from app.plugins.contracts.loop_policy import LoopDecision, LoopState
+from app.plugins.contracts.request_control import MAX_SENDS, RequestControl
 from app.tools.result import ToolResult
 
 # ========== 性能优化：预编译正则表达式 ==========
@@ -47,11 +48,6 @@ _VALID_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")  # 验证标
 # 这些键的 api_param 也是 "max_tokens"（历史字段名），若不排除会在通配分支里
 # 与「最大输出」抢同一个 req_kwargs["max_tokens"]（按 dict 迭代序覆盖）。
 _CONTEXT_WINDOW_ONLY_KEYS = frozenset({"最大Token", "上下文长度"})
-
-# 子智能体单次 API 调用的重试次数。子任务在后台执行，失败要尽快回到主流程：
-# 5 次 × 退避上限 30s，总等待最坏约 65s（此前 15 次指数退避累计远超一小时，
-# 面板无任何反馈，观感等同于卡死）。
-_SUBAGENT_API_MAX_RETRIES = 5
 
 # [用户裁决 #35] 上下文注入预算已拆除（_CONTEXT_INJECTION_RATIO /
 # CHARS_PER_TOKEN / _compute_context_budget 随之删除）：父历史全文注入，
@@ -1435,7 +1431,9 @@ class SubAgentExecutor(QThread):
         # 全扫（纯文字任务此前 100% 为无效功），返回原引用零拷贝。True/None
         # 一律走拷贝路径——None 不在此快筛，直通只认「明确无图」；拿不准
         # 回退拷贝，绝不把 image_ref 发给 provider（红线）。
-        if self._api_cache_has_vision_refs is False:
+        if self._api_cache_has_vision_refs is False and (
+            messages is self._api_messages_cache or not self._scan_vision_refs(messages)
+        ):
             return messages
         # [E4] 物化耗时打点（守卫同 serialize）。
         _diag_t0 = time.perf_counter() if _diag_trace_enabled() else 0.0
@@ -1451,9 +1449,9 @@ class SubAgentExecutor(QThread):
                 m2["content"] = [dict(b) if isinstance(b, dict) else b for b in content]
             out.append(m2)
         try:
-            from app.core.store.session_repository import revive_vision_image_refs
+            from app.core.store.session_repository import SEND_IMAGE_TOTAL_BUDGET_BYTES, revive_vision_image_refs
 
-            _rv = revive_vision_image_refs(out)
+            _rv = revive_vision_image_refs(out, max_total_bytes=SEND_IMAGE_TOTAL_BUDGET_BYTES)
             if _diag_t0:
                 logger.debug(
                     f"[subagent-materialize] 耗时 {(time.perf_counter() - _diag_t0) * 1000:.2f}ms msgs={len(messages)}"
@@ -1546,12 +1544,22 @@ class SubAgentExecutor(QThread):
         # llm_config 任务内恒定（仅 __init__/run() 防御两处写入），缓存安全；
         # 任务结束由 run() finally 在本 worker 线程内 close（对齐 chat_worker
         # _close_http_client 惯例：client 留给主线程 gc 析构会卡主线程 695ms）
+        native = getattr(transport, "native_http_client", False) is True
+        if self._api_client is not None and native != getattr(self, "_api_client_native", False):
+            self._api_client.close()
+            self._api_client = None
         if self._api_client is None:
-            self._api_client = build_openai_client(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=httpx.Timeout(600.0, connect=60.0),
-            )
+            if native:
+                from app.utils.model_http import build_model_http_client
+
+                self._api_client = build_model_http_client()
+            else:
+                self._api_client = build_openai_client(
+                    api_key=api_key,
+                    base_url=base_url,
+                    timeout=httpx.Timeout(600.0, connect=60.0),
+                )
+            self._api_client_native = native
         client = self._api_client
         # 会话标识缺失时以 task_id 兜底：OpenCode Zen/Go 网关对无 x-opencode-session
         # 的请求直接 400 MissingSessionID，而派发方（斜杠命令/第三方插件经
@@ -1564,24 +1572,38 @@ class SubAgentExecutor(QThread):
 
             ctx = self.__dict__.get("_request_context")
             if ctx is None:
-                ctx = self._request_context = RequestContext()
+                ctx = self._request_context = RequestContext(
+                    tool_executor=getattr(self, "tool_executor", None),
+                    session_id=_request_session_id(self, self.task_id),
+                )
 
             def summarize(request):
-                self._set_activity("compacting", "正在整理较早的对话记录")
                 return collect_summary(
                     request,
                     config,
                     transport,
                     lambda: self._is_cancelled,
+                    raise_on_failure=True,
                     auth_headers=auth_headers or None,
                     client=client,
                     cap_max_tokens=lambda m, v: self._cap_max_output_tokens(m, v, config),
                 )
 
-            projected = ctx.project(messages, config, tools, summarize)
+            projected = ctx.project(
+                messages,
+                config,
+                tools,
+                summarize,
+                cancelled=lambda: self._is_cancelled,
+                on_summary=lambda _: self._set_activity("compacting", "正在整理较早的对话记录"),
+            )
             if self._is_cancelled:
                 return "", [], ""
-            api_messages = self._serialize_for_api(projected, config).messages
+            # 投影没有改写输入时才能复用增量缓存。裁剪、摘要和过滤结果单独序列化。
+            if projected is messages and self._api_messages_cache is not None:
+                api_messages = self._api_messages_cache
+            else:
+                api_messages = self._serialize_for_api(projected, config).messages
         else:
             self.__dict__.pop("_request_context", None)
         if api_messages is None:
@@ -1612,14 +1634,15 @@ class SubAgentExecutor(QThread):
                     except Exception:
                         pass
 
-        return create_api_call_with_retry(
-            client,
-            create_and_consume,
-            max_retries=_SUBAGENT_API_MAX_RETRIES,
-            retry_delay=5.0,
-            cancel_check=lambda: self._is_cancelled,
-            on_retry=self._notify_api_retry,
-        )
+        with RequestControl(lambda: self._is_cancelled).activate() as control:
+            return create_api_call_with_retry(
+                client,
+                create_and_consume,
+                max_retries=MAX_SENDS,
+                retry_delay=5.0,
+                cancel_check=control.cancelled,
+                on_retry=self._notify_api_retry,
+            )
 
     def _notify_api_retry(self, err: Exception, attempt: int, max_retries: int, wait_time: float) -> None:
         """重试状态上报：进任务日志 + 推面板行，避免重试期面板只有计时器在动。"""

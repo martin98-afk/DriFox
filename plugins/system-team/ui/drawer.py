@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
 )
 
 from app.core.team.team_manager import TeamManager
+from app.plugins.sdk import AppIcon
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.color_parse import parse_color
 from app.utils.utils import get_unified_font
@@ -48,13 +49,15 @@ class MemberDrawer(TeamMemberTray):
         self.selected.connect(host._select_team_member)
         self.menuRequested.connect(host._show_team_member_menu)
         self.toggleRequested.connect(host._toggle_team_drawer)
-        self.back = button(self, "‹ 发起会话", lambda: controller.back(self.team_id))
+        self.back = button(self, "发起会话", lambda: controller.back(self.team_id))
+        self.back.setIcon(AppIcon.LEFT_ARROW.qicon())
+        self.back.setAccessibleName("返回发起会话")
         self.layout().insertWidget(0, self.back)
         self.can_return = False
 
     def set_context(self, width, available, queue_open):
         self.back.setVisible(self.can_return)
-        self.back.setText("‹ 发起会话" if available > 460 else "‹")
+        self.back.setText("发起会话" if available > 460 else "")
         self.back.setToolTip("返回发起会话")
         reserved = self.back.sizeHint().width() + 3 if self.can_return else 0
         super().set_context(width, available - reserved, queue_open)
@@ -181,7 +184,9 @@ class OriginDrawer(QFrame):
         actions.setSpacing(4)
         self.result = button(self.actions, "回执", self._result)
         self.send = button(self.actions, "派单", self._send)
-        self.enter = button(self.actions, "进入  ›", self._open)
+        self.enter = button(self.actions, "进入", self._open)
+        self.enter.setLayoutDirection(Qt.RightToLeft)
+        self.enter.setIcon(AppIcon.CHEVRON_RIGHT_MED.qicon())
         self.enter.setObjectName("enterRun")
         for btn in (self.result, self.send, self.enter):
             actions.addWidget(btn)
@@ -202,7 +207,7 @@ class OriginDrawer(QFrame):
         rect = self.list.visualRect(index)
         narrow = rect.width() < 440
         self.send.setText("派单" if narrow else "发给 Leader")
-        self.enter.setText("›" if narrow else "进入  ›")
+        self.enter.setText("" if narrow else "进入")
         self.enter.setAccessibleName("进入团队")
         self.actions.adjustSize()
         self.actions.move(rect.right() - self.actions.width() - 9, rect.center().y() - self.actions.height() // 2)

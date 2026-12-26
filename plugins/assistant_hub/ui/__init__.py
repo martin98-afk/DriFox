@@ -58,6 +58,10 @@ def _ensure_shared_manager_module() -> None:
         logger.error("[assistant_hub] 无法创建 shared manager spec")
         return
     module = importlib.util.module_from_spec(spec)
+    # 显式指定的助手目录也属于会话边界，热重载不能悄悄切回默认用户数据。
+    previous = getattr(getattr(mod, "AssistantManager", None), "_instance", None)
+    if previous is not None and getattr(previous, "_explicit_root", False):
+        setattr(module, "_inherited_data_root", str(previous.root.resolve()))
     sys.modules[_SHARED_MANAGER_MODULE] = module
     try:
         spec.loader.exec_module(module)
@@ -333,11 +337,15 @@ def _on_welcome_new(content: str, ctx: dict) -> None:
 
 
 def _on_welcome_tab(content: str, ctx: dict) -> None:
-    """记忆分段切换：只记状态供重渲复用（radio 的即时切换由 CSS 完成）。"""
+    """切换当前窗口的记忆预览范围。"""
     mod = _welcome_panel_module()
     if mod is None:
         return
-    mod.remember_tab(str((ctx or {}).get("window_id") or ""), (content or "").strip())
+    window_id = str((ctx or {}).get("window_id") or "")
+    previous = mod.selected_tab(window_id)
+    mod.remember_tab(window_id, (content or "").strip())
+    if mod.selected_tab(window_id) != previous:
+        _notify_welcome_refresh()
 
 
 def _on_welcome_toggle(content: str, ctx: dict) -> None:
@@ -733,13 +741,7 @@ def register_ui(registry) -> None:
     store, _ = sys.modules[_SHARED_MANAGER_MODULE].AssistantManager.get_instance().subagent_store()
     for profile in store.list():
         store.publish(profile)
-    # 热重载兼容
-    prefix = "ui_plugin_assistant_hub."
-    stale = [k for k in sys.modules if k.startswith(prefix)]
-    for k in stale:
-        del sys.modules[k]
-
-    # 延迟 import — 卡片依赖 qfluentwidgets / PyQt5
+    # 延迟 import — 卡片依赖 PyQt5
     from .assistant_card import AssistantCardWidget
 
     icons_dir = _plugin_icons_dir()

@@ -19,6 +19,9 @@ from typing import Any, Callable, Optional
 
 from loguru import logger
 
+from app.plugins.contracts.request_control import current_request
+from app.plugins.contracts.stream_sink import StreamInterruptedError
+
 # 尝试导入新的错误分类器
 try:
     from app.core.workers.error_handler.error_classifier import (
@@ -45,6 +48,8 @@ def is_retriable_error(e: Exception) -> bool:
 
     如果 ErrorClassifier 可用，使用更智能的判断。
     """
+    if isinstance(e, StreamInterruptedError):
+        return e.retryable
     if _HAS_ERROR_CLASSIFIER:
         try:
             classifier = get_error_classifier()
@@ -306,19 +311,29 @@ def create_api_call_with_retry(
     last_error: Optional[Exception] = None
     compression_needed = False
 
+    control = current_request()
+    if control:
+        max_retries = min(max_retries, control.limit)
     for attempt in range(max_retries):
         # 🛡️ 检查取消
         if cancel_check and cancel_check():
             logger.info("[RetryHelper] 检测到取消，放弃重试")
             raise last_error or Exception("Cancelled by user")
 
+        if control:
+            control.remaining()
         try:
-            return create_func()
+            result = create_func()
+            if control:
+                control.remaining()
+            return result
         except Exception as e:
             if cancel_check and cancel_check():
                 raise
             last_error = e
 
+            if control and not control.can_retry(e):
+                raise
             if not is_retriable_error(e):
                 raise
 
@@ -344,6 +359,8 @@ def create_api_call_with_retry(
                     # 本地指数退避加入抖动，服务端给出的 Retry-After 则原样遵守。
                     wait_time = wait_time * (0.5 + random.random() * 0.5)
 
+                if control and wait_time >= control.remaining():
+                    raise
                 error_type = get_error_type_name(e)
                 logger.warning(
                     f"[API] {error_type} error, "
@@ -361,7 +378,8 @@ def create_api_call_with_retry(
                     if cancel_check and cancel_check():
                         logger.info("[RetryHelper] 等待期间检测到取消，放弃重试")
                         raise last_error or Exception("Cancelled by user")
-                    time.sleep(min(step, wait_time - elapsed))
+                    delay = min(step, wait_time - elapsed)
+                    time.sleep(min(delay, control.remaining()) if control else delay)
                     elapsed += step
             else:
                 logger.error(

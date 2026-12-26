@@ -8,7 +8,6 @@
 4. finally 复位：正常路径 _token_calc_running 复位，deleted 卡不炸 worker。
 """
 
-import os
 import sys
 import time
 import weakref
@@ -16,7 +15,7 @@ import weakref
 from PyQt5 import sip
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
+from app.widgets.cards.settings.llm_settings_card import _McpListBridge
 
 
 def _ensure_qapp():
@@ -51,13 +50,11 @@ def test_single_flight_dedup_and_finally_reset():
     """①入队置位 → 防重入生效 → worker 完成 emit 一次并复位标志"""
     _ensure_qapp()
     card = _FakeTokenCard()
-    cls = MCPListSettingCard
-
-    MCPListSettingCard._update_mcp_token_count(card)
+    _McpListBridge._update_mcp_token_count(card)
     assert card._token_calc_running is True  # 入队即置位
     # 置位期密集触发：直接 return，不再入队
-    MCPListSettingCard._update_mcp_token_count(card)
-    MCPListSettingCard._update_mcp_token_count(card)
+    _McpListBridge._update_mcp_token_count(card)
+    _McpListBridge._update_mcp_token_count(card)
     assert card._get_servers.call_count == 0  # 主线程零计算（重活在 worker）
 
     ok = _wait_until(lambda: card._tokenCountReady.emit.call_count >= 1)
@@ -73,16 +70,16 @@ def test_single_flight_dedup_and_finally_reset():
 def test_worker_thread_reused_across_cards():
     """②新实例触发 → 同一线程对象服务（不重建，无泄漏）"""
     _ensure_qapp()
-    cls = MCPListSettingCard
+    cls = _McpListBridge
     card1 = _FakeTokenCard()
-    MCPListSettingCard._update_mcp_token_count(card1)
+    _McpListBridge._update_mcp_token_count(card1)
     assert _wait_until(lambda: cls._token_worker_thread is not None and cls._token_worker_thread.is_alive())
     thread1 = cls._token_worker_thread
 
     assert _wait_until(lambda: card1._token_calc_running is False)
 
     card2 = _FakeTokenCard()
-    MCPListSettingCard._update_mcp_token_count(card2)
+    _McpListBridge._update_mcp_token_count(card2)
     assert cls._token_worker_thread is thread1, "卡片重建不得重建 worker 线程"
     assert _wait_until(lambda: card2._tokenCountReady.emit.call_count == 1)
     assert card2._token_calc_running is False
@@ -91,9 +88,9 @@ def test_worker_thread_reused_across_cards():
 def test_deleted_card_job_skipped_and_worker_survives():
     """③sip.delete 后残留 job 被硬判跳过：无异常逃逸、无 emit、worker 仍活"""
     _ensure_qapp()
-    cls = MCPListSettingCard
+    cls = _McpListBridge
     card = _FakeTokenCard()
-    MCPListSettingCard._update_mcp_token_count(card)  # 确保 worker 已起
+    _McpListBridge._update_mcp_token_count(card)  # 确保 worker 已起
     assert _wait_until(lambda: cls._token_worker_thread is not None and cls._token_worker_thread.is_alive())
     assert _wait_until(lambda: card._token_calc_running is False)
 
@@ -110,5 +107,5 @@ def test_deleted_card_job_skipped_and_worker_survives():
     assert ref() is not None  # wrapper 仍在（sip.delete 语义），仅 C++ 析构
     # worker 可继续服务后续正常卡
     alive_card = _FakeTokenCard()
-    MCPListSettingCard._update_mcp_token_count(alive_card)
+    _McpListBridge._update_mcp_token_count(alive_card)
     assert _wait_until(lambda: alive_card._tokenCountReady.emit.call_count == 1)

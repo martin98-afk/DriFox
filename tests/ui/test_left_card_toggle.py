@@ -26,7 +26,10 @@ class _DockCard(QWidget):
 
 def _make_chat_card(tm, mw, qtbot):
     from app.widgets.message_card import MessageCard
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
 
+    # 共享窗口可能还在跟随上一条长回复的底部，导致新插入顶部的取样卡整张处于屏外。
+    _reset_to_empty_session(mw)
     tm.resize(1400, 760)
     qtbot.wait(400)
     card = MessageCard(role="assistant")
@@ -94,6 +97,84 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
 
 
 @pytest.mark.ui
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_session_switch_during_left_card_exit_keeps_sidebar_width(ui_app, qtbot, monkeypatch, collapsed):
+    """退场时切会话，250 ms 后不能把动画中的临时宽度写回侧栏。"""
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.utils.design_tokens import Animations
+
+    tm, window = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    monkeypatch.setattr(tm, "_sidebar_collapsed_for_scope", lambda scope: collapsed)
+    tm.set_workbench_visible(False, animate=False)
+    tm._tab_panel.set_collapsed(False)
+    tm._on_sidebar_toggled(False, animate=False, auto=True)
+    qtbot.wait(80)
+    saved = tm._splitter.sizes()[0]
+    monkeypatch.setattr(tm, "_saved_panel_frame_width", saved, raising=False)
+    reg = UIPluginRegistry.get_instance()
+    card_id = "t-left-switching"
+    try:
+        _toggle_left_card(tm, card_id, True)
+        qtbot.waitUntil(lambda: tm._global_left_wrapper.width() > 100)
+        qtbot.waitUntil(lambda: not tm._left_card_anim.state())
+        reg.toggle_floating_card(card_id)
+        qtbot.waitUntil(lambda: tm._global_left_wrapper._pending_host_hide)
+        assert tm._splitter.sizes()[0] > saved
+        tm._apply_active_window_switch(window, -1)
+        qtbot.waitUntil(tm._global_left_wrapper.isHidden)
+        qtbot.wait(300)
+        assert tm._saved_panel_frame_width == saved
+        assert tm._tab_panel._collapsed == collapsed
+        if collapsed:
+            assert tm._splitter.sizes()[0] < tm._tab_panel._auto_collapse_width
+        else:
+            assert abs(tm._splitter.sizes()[0] - saved) <= 2
+    finally:
+        reg.unload_plugin("t-left-toggle")
+        if collapsed:
+            tm._tab_panel.set_collapsed(False)
+            tm._on_sidebar_toggled(False, animate=False, auto=True)
+
+
+@pytest.mark.ui
+def test_reopen_left_card_before_exit_finishes(ui_app, qtbot, monkeypatch):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.utils.design_tokens import Animations
+
+    tm, window = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm.set_workbench_visible(False, animate=False)
+    tm._tab_panel.set_collapsed(False)
+    tm._on_sidebar_toggled(False, animate=False, auto=True)
+    qtbot.wait(80)
+    saved = tm._splitter.sizes()[0]
+    reg = UIPluginRegistry.get_instance()
+    card_id = "t-left-reverse"
+    slot = tm._global_left_wrapper
+    try:
+        _toggle_left_card(tm, card_id, True)
+        qtbot.waitUntil(lambda: slot.width() > 100)
+        qtbot.waitUntil(lambda: not tm._left_card_anim.state())
+        expanded = slot.width()
+        reg.toggle_floating_card(card_id)
+        qtbot.waitUntil(lambda: slot._pending_host_hide)
+        tm._left_card_anim.setCurrentTime(60)
+        assert 0 < slot.width() < expanded
+        reg.toggle_floating_card(card_id)
+        qtbot.waitUntil(lambda: not slot._pending_host_hide and not tm._left_card_anim.state())
+        assert tm._tab_panel._left_card_present and slot.isVisible()
+        assert abs(slot.width() - expanded) <= 4
+        reg.toggle_floating_card(card_id)
+        qtbot.waitUntil(slot.isHidden)
+        assert abs(tm._splitter.sizes()[0] - saved) <= 2
+    finally:
+        reg.unload_plugin("t-left-toggle")
+
+
+@pytest.mark.ui
 def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
     from app.widgets.question_edge_navigator import QuestionPreview
@@ -140,6 +221,10 @@ def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     tm._tab_panel._collapsed = False
     tm._tab_panel._collapsed_by_squeeze = False
     tm._tab_panel.sync_collapsed_ui()
+    # 从默认侧栏宽度开合，避免沿用前一用例拖宽后的尺寸，压缩可观测的动画行程。
+    from app.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH, _FRAME_PADDING_X
+
+    tm._splitter.setSizes(tm._splitter_sizes_with_left(_DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X))
     tm._saved_panel_frame_width = tm._splitter.sizes()[0]
     start_w = tm._splitter.sizes()[0]
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -147,6 +232,9 @@ def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     reg = UIPluginRegistry.get_instance()
     widths = []
     panels = []
+    # 模拟上一次关闭前保留的分配。隐藏槽位时 sizes() 仍返回全宽，
+    # 重新显示后 splitter 会在首个动画节拍之前尝试按旧宽重排。
+    tm._sidebar_splitter.setSizes([216, 84])
     try:
         _toggle_left_card(tm, card_id, True)
         for _ in range(24):
@@ -249,15 +337,17 @@ def test_window_state_change_keeps_chat_text(ui_app, qtbot, state):
     assert not any(f for _p, f, _v in bad), f"{state}: 切换期冻结了对话区绘制：{bad}"
     assert not any(v for _p, _f, v in bad), f"{state}: 切换期 viewer 被隐藏：{bad}"
 
+
 @pytest.mark.ui
-def test_history_header_actions_receive_clicks(ui_app, qtbot):
+def test_history_header_actions_receive_clicks(ui_app, qtbot, ui_capture):
     from pathlib import Path
 
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import QPoint, Qt
 
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
     tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     registry = UIPluginRegistry.get_instance()
     card_id = "history-manager"
     plugin = Path(__file__).resolve().parents[2] / "plugins" / card_id
@@ -266,17 +356,27 @@ def test_history_header_actions_receive_clicks(ui_app, qtbot):
     registry.toggle_floating_card(card_id, main_widget=chat)
     try:
         page = registry.get_floating_card_widget(card_id, main_widget=chat)
-        qtbot.waitUntil(page.isVisible)
-        archived = next(btn for btn in page._sub_buttons if btn.tab_id == "archived")
-        for button in (archived, page._close_btn):
-            def hit():
-                return tm.childAt(tm.mapFromGlobal(button.mapToGlobal(button.rect().center())))
+        assert page is not None
+        qtbot.waitUntil(page.isVisible, timeout=10000)
+        qtbot.waitUntil(lambda: page._ready and page.view.width() > 100, timeout=10000)
+        # 归档入口已移到网页底栏，关闭仍在右上角。通过真实命中控件发送点击，
+        # 避免直接调用 RPC 绕过停靠卡、拖拽区或透明覆盖层。
+        view = page.view
+        surface = view.focusProxy() or view
 
-            qtbot.waitUntil(lambda: hit() is button or button.isAncestorOf(hit()))
-            target = hit()
-            qtbot.mouseClick(target, Qt.LeftButton, pos=target.mapFromGlobal(button.mapToGlobal(button.rect().center())))
-            if button is archived:
-                qtbot.waitUntil(lambda: page._current_tab == "archived")
+        def click(point):
+            def hit():
+                return tm.childAt(view.mapTo(tm, point))
+
+            qtbot.waitUntil(lambda: hit() is surface or surface.isAncestorOf(hit()))
+            qtbot.mouseClick(hit(), Qt.MouseButton.LeftButton, pos=hit().mapFromGlobal(view.mapToGlobal(point)))
+
+        ui_capture(tm, "history-dock")
+        click(QPoint(38, view.height() - 15))
+        qtbot.waitUntil(lambda: page._tab == "archived")
+        # Python 先切换 tab，网页还要收到 RPC 响应并重排隐藏了筛选按钮的标题栏。
+        qtbot.wait(250)
+        click(QPoint(view.width() - 18, 19))
         qtbot.waitUntil(lambda: not page.isVisible())
     finally:
         registry.hide_floating_card_globally(card_id)

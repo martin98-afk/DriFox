@@ -128,10 +128,9 @@ def _new_executor():
 
 
 @pytest.fixture()
-def fresh_registry():
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+def fresh_registry(monkeypatch):
+    # 保留进程原表，避免其它组件预热完毕后被换成空注册表。
+    monkeypatch.setattr(ToolRegistry, "_instance", ToolRegistry())
 
 
 def test_executor_end_to_end_dispatch(mod, fresh_registry):

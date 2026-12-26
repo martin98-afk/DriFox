@@ -198,43 +198,66 @@ class TestPluginEntriesProvider:
             "grouped",
             "activate",
             "move",
+            "begin_drag",
+            "popout",
             "icon_path",
             "pinned",
             "set_pinned",
         }
 
-    def test_move_only_applies_to_cards(self, isolated_app_state):
+    def test_drag_requires_pressed_left_button(self, isolated_app_state):
+        from PyQt5.QtCore import Qt
+
+        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+
+        api = _plugin_entries(host=MagicMock(_window_id="w1"))()
+        with patch("PyQt5.QtWidgets.QApplication.mouseButtons", return_value=Qt.MouseButton.NoButton):
+            assert api["begin_drag"]("card", "preview") is False
+
+    def test_popout_uses_explicit_open_and_rejects_non_window_entries(self, isolated_app_state):
         from app.plugins.capabilities.providers.ui_core import _plugin_entries
 
         reg, _pm = _fake_env()
-        reg.move_floating_card.return_value = True
-        with patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
-            return_value=reg,
-        ):
+        with patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=reg):
+            popout = _plugin_entries(host=MagicMock(_window_id="w1"))()["popout"]
+            assert popout("card", "preview") is True
+            assert popout("window", "preview") is True
+            assert popout("sidebar", "preview") is False
+            assert popout("card", "") is False
+        reg.popout_card.assert_called_once_with("preview")
+        reg.open_window.assert_called_once_with("preview")
+        reg.toggle_window.assert_not_called()
+
+    def test_move_only_applies_to_bound_pages(self, isolated_app_state, fresh_registry):
+        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+
+        reg = fresh_registry
+        reg.register_floating_card("editor", "editor:card", object, "left")
+        reg.register_sidebar_item("actions", "solo", "动作", on_click=MagicMock())
+        reg.register_sidebar_item("actions", "foreign", "其他插件", card_id="editor:card")
+        with patch.object(reg, "move_and_reveal_card", return_value=True) as move:
             api = _plugin_entries(host=MagicMock(_window_id="w1"))()
             assert api["move"]("sidebar", "solo", "left") is False
-            assert api["move"]("card", "some_card", "left") is True
-        reg.move_floating_card.assert_called_once_with("some_card", "left")
+            assert api["move"]("sidebar", "foreign", "left") is False
+            assert api["move"]("card", "editor:card", "left") is True
+            move.assert_called_once_with("editor:card", "left")
 
-    def test_move_shows_previously_hidden_card(self, isolated_app_state, monkeypatch):
-        """移动即打开：原本隐藏的卡片 moved 后补 toggle 显示（与内置弹窗一致）"""
-        from app.plugins.capabilities.providers import ui_core
+    def test_move_shows_previously_hidden_card(self, isolated_app_state, fresh_registry):
+        """已隐藏的卡片只打开一次，目标位置无效时不打开。"""
         from app.plugins.capabilities.providers.ui_core import _plugin_entries
 
-        reg, _pm = _fake_env()
-        reg.move_floating_card.return_value = True
-        cm = MagicMock()
-        cm.is_card_visible.return_value = False
-        host_win = MagicMock(_card_manager=cm, _window_id="global")
-        monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: host_win)
-        with patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
-            return_value=reg,
+        reg = fresh_registry
+        reg.register_floating_card("editor", "editor:card", object, "left")
+        host = MagicMock(_window_id="global")
+        host._card_manager.is_card_visible.return_value = False
+        with (
+            patch.object(reg, "_resolve_global_host", return_value=host),
+            patch.object(reg, "_show_floating_card") as show,
         ):
-            api = _plugin_entries(host=MagicMock(_window_id="w1"))()
-            assert api["move"]("card", "some_card", "left") is True
-        reg.toggle_floating_card.assert_called_once_with("some_card")
+            api = _plugin_entries(host=host)()
+            assert api["move"]("card", "editor:card", "left") is True
+            assert api["move"]("card", "editor:card", "not-a-position") is False
+            show.assert_called_once_with("editor:card", main_widget=host)
 
     def test_set_pinned_writes_state_and_refreshes_sidebar(self, isolated_app_state):
         from app.plugins.capabilities.providers.ui_core import _plugin_entries

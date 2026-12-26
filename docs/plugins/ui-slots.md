@@ -9,6 +9,15 @@
 `ui/__init__.py` 暴露 `def register_ui(registry)`，在加载时注册组件；
 **签名以本节为准**（`app/plugins/registries/ui_plugin_registry.py`），按文档写错会直接 `TypeError`。
 
+DriFox 0.8.0 的插件可从 `app.plugins.sdk` 按需导入 PyQt5 控件。设置页使用 `ExpandSettingCard`，
+向 `viewLayout` 添加表单行，向 `addWidget` 传入标题栏控件。动态增删行后调用 `_adjustViewSize()`。
+弹窗可使用 `FormDialog(parent)`，向 `viewLayout` 添加内容并设置 `yesButton` 和 `cancelButton` 的文案。
+菜单使用 `CheckableMenu` 和 `Action`，图标使用 `AppIcon`，深浅主题切换可通过 `on_theme_changed` 订阅。
+
+插件设置表单可直接使用 SDK 的 `LineEdit`、`PasswordLineEdit`、`SearchLineEdit`、`TextEdit`、`SpinBox`、`ComboBox` 和 `EditableComboBox`。
+这些控件与 `config_schema` 自动生成的表单共用主题样式。下拉框会按可用宽度省略长文字，读取完整值可用 `currentText()` 或 `currentData()`。
+在控件上直接调用 `setStyleSheet()` 会替换默认样式，插件需自行维护主题切换时的外观。
+
 ### 1.1 渲染器 / 工厂（内容层）
 
 ```python
@@ -63,7 +72,7 @@ def register_ui(registry):
 
 ```python
 def register_ui(registry):
-    # 浮动卡片（container: "top"|"bottom"|"left"|"right"|"full"；Tab 窗口级容器对应方位）
+    # 浮动卡片（container 可选 top、bottom、left、right、full 或当前对话的 completion）
     # ★ left 语义（2026-10-12 起）：挂 #tabFrame 内部的 sidebarSplitter，
     #   嵌在侧边栏圆角框内、TabPanel 右侧（视觉上从侧边栏长出）。卡片打开时
     #   TabPanel 自动收起让位（46px）、frame 加宽、对话区让位；关闭时全部恢复。
@@ -121,6 +130,13 @@ def register_ui(registry):
        # 宿主侧：MessageCard.ensure_inline_panel / get_inline_panel / remove_inline_panel
        # 取用：registry.attach_card_inline_panel(panel_id, main_widget=mw) → 实例
        #        registry.detach_card_inline_panel(panel_id)（卸载路径，按窗口分桶）
+       # 可选：自绘标题的面板实现 inline_tab() 和 set_tabbed(True) 后可以合并到回复底部。
+       # inline_tab() 无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
+       # 可选 extra 提供额外统计，live 标识运行中，open 建议初始展开。内容变化后发出 heightChanged。
+       # 合并后 set_tabbed(True) 隐藏自身标题并展开内容，宿主按注册顺序负责切页、铺平和收放。
+       # 列表行可复用 app.plugins.sdk.InlinePanelStyle。layout_row(layout, icon_width, detail=True)
+       # 对齐图标和多行文字。单行省略 detail，主副文字分别使用 text_css() 和 text_css(secondary=True)。
+       # 切换主题时重新应用 row_css(行对象名)、action_css(按钮选择器) 和 style_more(按钮, 是否展开)。
 
     # 服务实现反置（主程序只留门面，业务实现在插件里）
     registry.register_service(
@@ -174,7 +190,7 @@ def register_ui(registry):
 > - **常驻**（`register_titlebar_tab`）：始终显示在标题栏 tab 区（「聊天」右侧），不可关闭，点击触发插件回调。
 > - **非常驻**（`register_floating_card(container="full")`）：卡片打开时动态出现在标题栏（带 × 关闭钮），关闭即从标题栏移除；点击 tab 切换覆盖层显示。
 
-空会话中，欢迎卡片占满输入区上方的聊天视口，输入框上沿的内缩托盘靠左依次显示项目名和当前 Git 分支。点击项目名向上打开搜索菜单，项目列表上下各有一条分隔线。列表下方依次是临时会话、新建项目和管理项目。再次点击分支标签或「管理项目」会关闭对应面板。临时会话在独立标签页中打开，不进入历史；在临时页选择项目会打开普通项目标签页。通过 `register_welcome_tab` 注册的页面共用该视口，短内容贴近底部页签，长内容从顶部开始独立滚动，图表随可用宽度伸缩。开始对话或打开已有消息的会话后，项目选择器回到会话标题行。撤销提示和消息队列共用输入框上沿的托盘，可同时显示。队列超过四条时可在托盘内滚动。
+空会话中，欢迎卡片占满输入区上方的聊天视口，输入框上沿的内缩托盘靠左依次显示项目名和当前 Git 分支。点击项目名向上打开搜索菜单，项目列表上下各有一条分隔线。列表下方依次是临时会话和新建项目。再次点击分支标签会关闭对应面板。临时会话在独立标签页中打开，不进入历史；在临时页选择项目会打开普通项目标签页。通过 `register_welcome_tab` 注册的页面共用该视口，短内容贴近底部页签，长内容从顶部开始独立滚动，图表随可用宽度伸缩。开始对话或打开已有消息的会话后，项目选择器回到会话标题行。撤销提示和消息队列共用输入框上沿的托盘，可同时显示。队列超过四条时可在托盘内滚动。
 
 切换深浅主题时，工作台、工作区和设置中已经打开的插件页会就地刷新，后台页在下次显示时补刷。Qt 页面可实现无参 `refresh_style()`，或通过 SDK 的 `bind_theme_qss` 为控件登记样式。工作台页需要宿主颜色时，可调用 `context["context_provider"]()` 获取当前配色。欢迎页插件的 HTML 会用新的 `is_dark` 重新渲染。
 
@@ -346,6 +362,46 @@ settings:update      PANEL          设置面板更新分区插件卡
 | `TOOLBAR_BUTTON` | `InputButtonInfo` | 输入区工具栏按钮 |
 | `MENU` | `ContextMenuActionInfo` | 右键菜单项 |
 | `PANEL` | `SettingsCardInfo` | 设置面板卡片 |
+
+### 输入框上方的补全浮层
+
+浮动卡注册时传入 `container="completion"`，即可和 `@`、`/` 共用输入框上方的位置。首页浮层对齐输入框，向上展开，普通聊天沿用输入区上方的布局。宿主按窗口、`session_id` 和卡片 ID 分别创建控件，同一时间显示一个面板。示例用命令 `/my-plugin:workshop` 或输入区按钮打开编辑器。
+
+```python
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QPlainTextEdit
+
+
+class Workshop(QPlainTextEdit):
+    closed = pyqtSignal()
+
+    def set_context_provider(self, provider):
+        self.context = provider
+
+    def show_card(self):
+        area = self.context()["main_widget"].input_area
+        self.setPlainText(area.toPlainText())
+        self.show()
+
+
+def register_ui(registry):
+    key = "my-plugin:workshop"
+    registry.register_floating_card(
+        "my-plugin", key, Workshop, container="completion",
+        title="提示词工坊", metadata={"hide_sidebar": True},
+    )
+    registry.register_input_button(
+        "my-plugin", "my-plugin:open", tooltip="打开工坊",
+        on_click=lambda ctx: registry.toggle_floating_card(key, main_widget=ctx["main_widget"]),
+    )
+```
+
+- 使用带插件名前缀的唯一 ID。`command` 和 `file_mention` 由宿主保留。只需命令入口时可省去按钮注册。
+- `reveal_floating_card(key, window)` 可保持已打开的面板。用 `get_floating_card_widget(key, window)` 取回实例。关闭按钮发出 `closed`，输入框或面板内按 Esc 也可收起。卸载插件时宿主清理实例。
+- 切换会话时，宿主在内存中保留原面板和打开状态。切回时，先前打开的面板会重新显示，手动收起的面板仍保持收起。切换过程不调用插件的 `hide_card()` 和 `show_card()`，Qt 的 `hideEvent` 和 `showEvent` 仍会触发。会话关闭、删除、归档或窗口关闭时释放对应实例。
+- `get_floating_card_widget` 只返回当前会话的实例。后台回调应保留原面板的引用。切走后该面板的上下文提供器只返回原会话、窗口、插件和卡片的 ID，切回后再提供输入框和项目等上下文。
+- 卡片负责绘制表面。用 `sizeHint()` 声明理想高度，长内容放进可滚动控件。可选实现 `set_completion_budget(height)` 响应首页可用高度变化，离开首页时收到 `None`。
+- 后台任务返回时先更新原面板的预览。写回前重新取上下文，确认 `main_widget` 可用并核对原草稿，避免覆盖其他会话或用户后续编辑。
 
 ### 输入框共享抽屉
 
@@ -591,7 +647,7 @@ def register_ui(registry):
 
     registry.register_settings_tab(
         "my-plugin", "advanced", "高级配置", AdvancedPage,
-        icon="工具",       # 资源名或 FluentIcon 枚举；None 用默认应用图标
+        icon="工具",       # 资源名或 AppIcon 枚举；None 用默认应用图标
         priority=0,
     )
 ```

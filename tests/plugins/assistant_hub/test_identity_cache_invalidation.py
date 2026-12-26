@@ -85,7 +85,8 @@ def test_get_agent_tools_schema_passes_session_id(monkeypatch):
 
     captured = {}
 
-    def _fake_gbs(agent_manager, builtin_tools=None, session_id=""):
+    def _fake_gbs(agent_manager, builtin_tools=None, session_id="", *, projection=None):
+        captured["projection"] = projection
         captured["session_id"] = session_id
         return []
 
@@ -94,9 +95,12 @@ def test_get_agent_tools_schema_passes_session_id(monkeypatch):
     mgr = agent_mod.AgentManager.__new__(agent_mod.AgentManager)
     mgr._builtin_tools = None
     monkeypatch.setattr(mgr, "get_agent", lambda name: object())
-    mgr.get_agent_tools_schema("build", session_id="sess-xyz")
+    projection = {}
+    mgr.get_agent_tools_schema("build", session_id="sess-xyz", projection=projection)
+    assert captured["projection"] is projection
     assert captured.get("session_id") == "sess-xyz"
 
     # 缺省为空（兼容子智能体等旧调用点，回落主助手档位）
     mgr.get_agent_tools_schema("build")
     assert captured.get("session_id") == ""
+    assert captured["projection"] is None

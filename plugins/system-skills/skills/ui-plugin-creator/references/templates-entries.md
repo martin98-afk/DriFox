@@ -82,7 +82,7 @@ def _on_clicked(context: Dict[str, Any]) -> None:
     main_widget = context.get("main_widget")
     _close_stale()  # 单实例防护：旧窗口存活先关（见 §9.4）
     try:
-        # 延迟 import PyQt5/qfluentwidgets/子模块 —— 注册期不加载 UI 依赖
+        # 延迟 import PyQt5/app.plugins.sdk/子模块 —— 注册期不加载 UI 依赖
         ...
     except Exception as e:  # noqa: BLE001 — 全流程兜底，不留残留窗口
         logger.error(f"[{PLUGIN_NAME}] 动作失败: {e}")
@@ -106,14 +106,14 @@ QApplication.clipboard().setPixmap(pixmap)            # ❌ 粘贴链路会静�
 
 ### 9.4 提示通道规范（坑 ⚠️）
 
-**用户反馈统一走 InfoBar（qfluentwidgets），QToolTip 在 DriFox 内不可靠：**
+**用户反馈统一走 InfoBar（app.plugins.sdk），QToolTip 在 DriFox 内不可靠：**
 主程序源码明确注释「绕开 QToolTip 样式问题」（bottom_toolbar_module 自绘 hover tooltip），
 QToolTip.showText 可能不显示。InfoBar 需要 parent：
 
 ```python
 def _notify(main_widget, title: str, msg: str) -> None:
     try:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.plugins.sdk import InfoBar, InfoBarPosition
 
         InfoBar.success(title, msg, parent=main_widget,
                         position=InfoBarPosition.BOTTOM, duration=2500)

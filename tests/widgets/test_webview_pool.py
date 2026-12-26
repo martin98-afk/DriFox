@@ -208,8 +208,6 @@ class TestSignalPairing:
         "contentHeightChanged",
         "groupHeightChanged",
         "groupToggleRequested",
-        "toolDiffRequested",
-        "subAgentLogRequested",
         "saveFileRequested",
         "chartExpandRequested",
         "saveChartPngRequested",

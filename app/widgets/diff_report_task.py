@@ -1,0 +1,98 @@
+"""文件差异只在后台读快照、对比和生成 HTML。窗口状态与页面更新留在主线程。"""
+
+from collections.abc import Callable
+from functools import partial
+
+from loguru import logger
+from PyQt5 import sip
+from PyQt5.QtCore import QObject, Qt, QThreadPool, pyqtSignal
+
+
+class DiffReportTask(QObject):
+    """单次只读任务。完成信号直接连到接收窗口，窗口销毁后由 Qt 自动断开。"""
+
+    finished = pyqtSignal(object, object, str)
+
+    def __init__(self, build: Callable[[], str], receive):
+        super().__init__()
+        self._build = build
+        self.finished.connect(receive, Qt.QueuedConnection)
+
+    def start(self):
+        QThreadPool.globalInstance().start(self._run)
+
+    def _run(self):
+        try:
+            html = self._build()
+        except UnicodeError:
+            self.finished.emit(self, None, "此文件无法显示文本差异。")
+        except OSError:
+            self.finished.emit(self, None, "文件或备份已变化，请重新打开预览。")
+        except Exception:
+            logger.exception("生成文件差异预览失败")
+            self.finished.emit(self, None, "暂时无法生成差异预览。")
+        else:
+            # SnapshotReport 是带快照信息的字符串子类，跨线程不能转换成普通 str。
+            self.finished.emit(self, html, "")
+
+
+class DiffReportQueue(QObject):
+    """单个入口按点击顺序打开不同报告。重复点击合并，退出会话时丢弃排队项目。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._pending = {}
+
+    def clear(self):
+        self._pending.clear()
+
+    def request(self, owner, session_id, operations, *, title="差异审阅", working_tree=False):
+        from app.utils.theme_manager import is_light_theme
+        from app.widgets.ui_helpers import generate_multi_file_diff_html
+
+        # 只把路径快照传给后台，不能在工作线程读取会话、主题或活动标签。
+        paths = tuple((op.get("file_path"), op.get("backup_path")) for op in operations)
+        key = (owner, session_id, title, working_tree, paths)
+        if self._pending and next(iter(self._pending))[:2] != (owner, session_id):
+            self.clear()
+        if key in self._pending:
+            return
+        build = partial(
+            generate_multi_file_diff_html,
+            [{"file_path": path, "backup_path": backup} for path, backup in paths],
+            working_tree=working_tree,
+            fallback_to_disk=not working_tree,
+            light=is_light_theme(),
+        )
+        task = self._pending[key] = DiffReportTask(build, self._done)
+        if len(self._pending) == 1:
+            task.start()
+
+    def _done(self, task, html, error):
+        from app.ui import InfoBar
+        from app.widgets.tab_manager_window import TabManagerWindow
+        from app.widgets.ui_helpers import show_diff_viewer
+
+        key = next(iter(self._pending), None)
+        if self._pending.get(key) is not task:
+            return
+        del self._pending[key]
+        owner, session_id, title, _, _ = key
+        host = TabManagerWindow.get_instance()
+        if (
+            sip.isdeleted(owner)
+            or owner._current_session_id_for_extras() != session_id
+            or (host is not None and (sip.isdeleted(host) or host.get_current_window() is not owner))
+        ):
+            self.clear()
+            return
+        if self._pending:
+            next(iter(self._pending.values())).start()
+        if not error:
+            try:
+                show_diff_viewer(owner, html, title=title)
+                return
+            except Exception:
+                logger.exception("打开文件差异预览失败")
+                error = "暂时无法打开差异预览。"
+        InfoBar.warning("差异预览失败", error, parent=owner.window())

@@ -17,7 +17,7 @@ T-026 复核确认，任何「从某个 anchor 重扫一段」的方案都必须
 因此本模块让 `StreamScan` 自身携带结构状态，`advance` 只吃新增字节：
 
 - `fence_marker` / `chart_pos`：复刻 `_scan_chart_fences` 的行级状态机（一行只处理
-  首个围栏标记、开栏按 `` `{3,} `` / `~{3,}` 记录完整 marker、同 marker 前缀闭合）；
+  首个围栏标记、开栏按 `` `{3,} `` / `~{3,}` 记录完整 marker、同 marker 的独立行闭合）；
 - `tag_states`：复刻 `_last_unpaired_open_pos` 的 `(depth, first_open)`，逐字符推进，
   跨批半 token（`<thi` + `nk>`）靠「最后一个 `<` 若是真前缀就原地保留」处理；
 - `svg_anchor`：已确认「全部 svg/style/围栏结构闭合」的前缀，增量调
@@ -259,17 +259,18 @@ class StreamScan:
 
 # ── 围栏状态机（复刻 `_scan_chart_fences` 的行级语义）──
 
-def _apply_fence_line(stripped, start, marker, open_pos, chart_pos, lang):
-    """应用一行围栏标记的状态转换（`stripped` 已去掉行首尾空白）。"""
+def _apply_fence_line(line, start, marker, open_pos, chart_pos, lang):
+    """应用一行围栏标记的状态转换，保留闭栏行的缩进。"""
     core = _core()
     if not marker:
+        stripped = line.lstrip()
         opening = core._CHART_FENCE_OPEN_RE.match(stripped)
-        marker = opening.group(1) if opening else stripped[:3]
+        marker = opening.group(1) if opening else core._FENCE_MARKER_RE.match(stripped).group()
         lang = opening.group(2).strip().lower() if opening else ""
         open_pos = start
         if opening and core._is_render_fence_lang(opening.group(2)):
             chart_pos = start
-    elif stripped.startswith(marker):
+    elif line == marker:
         marker = ""
         open_pos = -1
         chart_pos = -1
@@ -281,7 +282,7 @@ def _advance_fences(text: str, pos: int, marker: str, open_pos: int, chart_pos: 
     """按围栏标记跳跃推进（无标记的行由 C 级 search 跳过，不逐行扫）。
 
     语义与 `_scan_chart_fences` 逐项一致：一行只认首个标记、标记前必须是空白、
-    开栏记录完整 marker（`{3,}`）、同 marker 前缀即闭合。
+    开栏记录完整 marker（`{3,}`）、同 marker 的独立行闭合。
 
     `include_partial=True` 时把「还没换行的尾行」也应用进返回值（只用于输出态，
     调用方不提交它）；False 时尾行留给下一帧重算。
@@ -305,11 +306,11 @@ def _advance_fences(text: str, pos: int, marker: str, open_pos: int, chart_pos: 
         if end < 0:
             if include_partial:
                 marker, open_pos, chart_pos, lang = _apply_fence_line(
-                    text[start:size].strip(), start, marker, open_pos, chart_pos, lang
+                    text[line_start:size].rstrip(), start, marker, open_pos, chart_pos, lang
                 )
             return line_start, marker, open_pos, chart_pos, lang
         marker, open_pos, chart_pos, lang = _apply_fence_line(
-            text[start:end].strip(), start, marker, open_pos, chart_pos, lang
+            text[line_start:end].rstrip(), start, marker, open_pos, chart_pos, lang
         )
         pos = end
 
@@ -472,9 +473,7 @@ def _svg_try_close(text: str, kind: str, start: int, meta, search_from: int):
     core = _core()
     if kind == "fence":
         token, _info, _has_line_end = meta
-        close = re.compile(
-            r"^ {0,3}" + re.escape(token[0]) + "{" + str(len(token)) + r",}[ \t]*$", re.M
-        )
+        close = re.compile(r"^" + token + r"[ \t]*$", re.M)
         end = close.search(text, search_from)
         return end.end() if end else None
     if kind == "style":
@@ -572,7 +571,7 @@ def _slice_to(text: str, base: int, tail_cut: int, svg_cut: int, chart_fence: tu
 
     无未闭合围栏时走快速路径：切点 = 守卫上界内最后一个 `\n\n` 之后（C 级 rfind），
     不再逐段跑 `_extract_closed_segments`。4+ 反引号容器与未闭合围栏仍走全量扫描：
-    前者两套围栏状态机口径不同（`_extract_closed_segments` 只认前 3 字符），后者
+    前者可能包含嵌套标记，后者
     成本就是围栏本身长度、闭合后自动恢复线性。
     """
     size = len(text)
@@ -588,7 +587,7 @@ def _slice_to(text: str, base: int, tail_cut: int, svg_cut: int, chart_fence: tu
     seg = text[base:limit]
     if fence_marker or long_fence or _seg_has_protocol_tag(seg):
         # 围栏/协议块在场：段级闭合判定交给全量扫描（段级 think 平衡比全文 count
-        # 更严，4 反引号容器两套围栏口径也不同）。
+        # 更严，也会检查长围栏的闭合行）。
         try:
             stable_len, _segs = _core()._extract_closed_segments(text[base:])
         except Exception:  # noqa: BLE001 - 与全量实现同口径：扫描失败退回 base

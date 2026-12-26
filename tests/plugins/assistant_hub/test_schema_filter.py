@@ -81,6 +81,14 @@ def test_none_empty(monkeypatch):
 
 def test_readonly_only_safe(monkeypatch):
     _patch_manager(monkeypatch, "readonly")
+    # 危险等级来自注册表，不能依赖先前测试是否触发过插件懒加载。
+    registry = _RealRegistry()
+    monkeypatch.setattr(_RealRegistry, "get_instance", lambda: registry)
+    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    for schema in _schemas():
+        name = schema["function"]["name"]
+        danger = "dangerous" if name in {"write", "edit", "bash"} else "safe"
+        registry.register(name, schema, source="plugin:test", danger=danger)
     out = m.filter_tools_schema(_schemas(), {"session_id": "s1"})
     names = [s["function"]["name"] for s in out]
     assert set(names) == {"read", "grep", "recall_experience"}
@@ -95,15 +103,14 @@ def test_no_manager_passthrough(monkeypatch):
 
 def test_register_wires_registry(monkeypatch):
     """register() 把过滤器挂到 app.tools.registry 的 ToolRegistry 单例。"""
-    _RealRegistry.reset_instance()
-    reg = _RealRegistry.get_instance()
+    reg = _RealRegistry()
+    monkeypatch.setattr(_RealRegistry, "_instance", reg)
     m.register(None)  # 参数仅占位（真实入口传 proxy，这里直接用单例）
     assert "assistant_hub" in reg._schema_filters
     # 全链路：full 模式不过滤
     _patch_manager(monkeypatch, "full")
     out = reg.apply_schema_filters(_schemas(), {"session_id": "s1"})
     assert len(out) == 6
-    _RealRegistry.reset_instance()
 
 
 def test_search_snapshot_advertises_servers_only(monkeypatch):

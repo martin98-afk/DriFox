@@ -14,7 +14,7 @@ import webbrowser
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     ComboBox,
     LineEdit,

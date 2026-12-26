@@ -50,7 +50,7 @@ def _get_light_icon_map():
 
 
 # get_app_data_dir 实现已拆至 app.utils.app_paths（纯路径模块）：
-# utils 顶层 import Settings → qfluentwidgets → AppKit，无 GUI 场景（core.store）
+# utils 顶层 import Settings → Qt → AppKit，无 GUI 场景（core.store）
 # 经此模块取路径会被动拉起 AppKit（实测 import 期 RSS +134MB）。此处保留符号
 # re-export 兼容既有 from app.utils.utils import get_app_data_dir 调用点。
 from app.utils.app_paths import get_app_data_dir  # noqa: E402
@@ -195,6 +195,8 @@ class _ThemeIconEngine(QIconEngine):
 
     def _load_uncached(self, is_light: bool) -> QIcon:
         """真正执行一次图标加载（缓存未命中时调用）。"""
+        # 首个请求可能早于 AppIcon 导入，否则会把应用图标当作搜索等控件图标缓存。
+        from app.utils import icons_light_rc, icons_rc  # noqa: F401
         from app.utils.icon_name_map import ICON_NAME_TO_FILE
 
         prefix = ":/icons_light" if is_light else ":/icons"
@@ -295,6 +297,7 @@ def get_local_skills(project_dir: str | None = None) -> list:
     - name: 技能名称（无前缀，用于 load_skill 内部查找）
     - qualified_name: 完整名称（用户插件含 plugin: 前缀，用于列表展示）
     - description: 技能描述
+    - short_description: 可选的对话清单短说明，不替换检索使用的详细描述
     - plugin_name: 所属插件名（非插件来源为 None）
     - is_system: 是否为系统插件技能
     """
@@ -572,6 +575,7 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
     content = skill_file.read_text(encoding="utf-8")
     name = skill_dir.name
     description = ""
+    brief = None
 
     # 解析 frontmatter
     if content.startswith("---"):
@@ -583,6 +587,9 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
             if meta:
                 name = meta.get("name", skill_dir.name)
                 description = meta.get("description", "")
+                metadata = meta.get("metadata")
+                if isinstance(metadata, dict):
+                    brief = metadata.get("short-description")
         except Exception:
             pass
 
@@ -596,6 +603,7 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
         "name": name,
         "qualified_name": qualified_name,
         "description": description,
+        **({"short_description": brief.strip()} if isinstance(brief, str) and brief.strip() else {}),
         "plugin_name": plugin_name,
         "is_system": is_system,
         "path": str(skill_dir.resolve()),
@@ -863,6 +871,11 @@ class AsyncUpdateChecker(QThread):
         self._token = value
 
     async def fetch_github(self):
+        import asyncio
+
+        return await asyncio.to_thread(self._fetch_github)
+
+    def _fetch_github(self):
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"
@@ -877,8 +890,8 @@ class AsyncUpdateChecker(QThread):
 
         # 检查更新始终直连 API 域（加速前缀只作用于下载）；
         # 但 direct/prefix 模式需显式 trust_env=False 以屏蔽环境变量代理
-        async with httpx.AsyncClient(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
-            resp = await client.get(url, headers=headers)
+        with httpx.Client(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
+            resp = client.get(url, headers=headers)
             if resp.status_code == 200:
                 release = self._pick_release(resp.json())
                 # 惰性格式化：release 是完整 release 对象（含 body 全文，实测单条
@@ -908,6 +921,11 @@ class AsyncUpdateChecker(QThread):
         return None
 
     async def fetch_gitcode(self):
+        import asyncio
+
+        return await asyncio.to_thread(self._fetch_gitcode)
+
+    def _fetch_gitcode(self):
         headers = {"Authorization": self.token} if self.token else {}
         # Beta 模式拉列表取最新（含 prerelease）；latest 接口恒不返回预发布版
         if self.allow_beta:
@@ -916,8 +934,8 @@ class AsyncUpdateChecker(QThread):
             url = f"https://gitcode.com/api/v5/repos/{self.repo}/releases/latest"
         import httpx  # [PERF] 延迟导入
 
-        async with httpx.AsyncClient(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
-            resp = await client.get(url, headers=headers)
+        with httpx.Client(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
+            resp = client.get(url, headers=headers)
             if resp.status_code == 200:
                 return self._pick_release(resp.json())
             else:
@@ -925,22 +943,17 @@ class AsyncUpdateChecker(QThread):
                 return None
 
     def run(self):
-        import asyncio  # [PERF] 延迟导入：仅更新检查路径需要
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
+        # 已在独立 QThread 中，单次检查复用同步传输栈，无需再创建事件循环。
+        result = None
         try:
             if self.platform == "github":
-                result = loop.run_until_complete(self.fetch_github())
+                result = self._fetch_github()
             elif self.platform == "gitcode":
-                result = loop.run_until_complete(self.fetch_gitcode())
+                result = self._fetch_gitcode()
             else:
-                result = None
                 self.error.emit("不支持的平台")
         except Exception as e:
             self.error.emit(str(e))
-            result = None
         finally:
             self.check_finished.emit(result)
 

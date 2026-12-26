@@ -14,7 +14,6 @@ from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
 
-
 @pytest.fixture()
 def widget(qtbot):
     """轻量窗口骨架：仅工具栏胶囊，避免构造完整 OpenAIChatToolWindow"""
@@ -111,7 +110,7 @@ def test_refresh_icons_updates_button(qtbot, widget, fresh_registry, monkeypatch
     assert not btn.icon().isNull()
 
 
-def test_build_buttons_renders(qtbot, widget, fresh_registry):
+def test_build_buttons_renders(qtbot, widget, fresh_registry, monkeypatch):
     """注册按钮 → 构建出 QToolButton（tooltip 正确）"""
     from PyQt5.QtWidgets import QToolButton
 
@@ -120,7 +119,16 @@ def test_build_buttons_renders(qtbot, widget, fresh_registry):
     def _on_click(ctx):
         clicks.append(ctx)
 
-    fresh_registry.register_input_button("demo", "btn-1", tooltip="插件按钮", on_click=_on_click)
+    from PyQt5.QtCore import QPoint
+
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
+    right_clicks = []
+    widget._current_session_id = "current"
+    monkeypatch.setattr(CapabilityRegistry.get_instance(), "resolve_declared", lambda plugin: frozenset({"ui.settings.open"}))
+    fresh_registry.register_input_button(
+        "demo", "btn-1", tooltip="插件按钮", on_click=_on_click, on_right_click=right_clicks.append
+    )
     widget._build_plugin_input_buttons()
 
     capsule = widget._toolbar_capsule
@@ -131,6 +139,14 @@ def test_build_buttons_renders(qtbot, widget, fresh_registry):
     assert len(clicks) == 1
     assert clicks[0]["button_id"] == "btn-1"
     assert clicks[0]["window_id"] == "test-window"
+    buttons[0].customContextMenuRequested.emit(QPoint(2, 2))
+    assert [ctx["button_id"] for ctx in right_clicks] == ["btn-1"]
+    for ctx in (clicks[0], right_clicks[0]):
+        assert ctx["session_id"] == "current"
+        assert "ui.settings.open" in ctx["capabilities"]
+        assert "input.read" not in ctx["capabilities"]
+        assert ctx["services"] == {}
+    assert len(clicks) == 1
 
 
 def test_rebuild_idempotent(qtbot, widget, fresh_registry):

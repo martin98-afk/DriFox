@@ -266,3 +266,49 @@ def test_resume_idle_session_reuses_kept_placeholder_assistant_card():
     assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-err3") is False
     inst._append_assistant_message.assert_not_called()
     kept_card.set_error_state.assert_called_once_with(True, error_message="连接超时")
+
+
+def test_ui_service_event_skips_restore_when_ui_callback_handles():
+    """当前绑定会话的引擎回调会弹卡+通知：服务事件不得再 restore（否则通知发两遍）。"""
+    inst, _runner = _make_stub([])
+    inst._current_session_id = "sess-1"
+    inst.backend._ui_session_id = "sess-1"
+    inst.backend._ui_callbacks_wrapped = {
+        "permission_approval_requested": lambda *a: None,
+        "question_asked": lambda *a: None,
+    }
+    inst._restore_pending_interaction_ui = MagicMock()
+
+    OpenAIChatToolWindow._on_ui_service_event(inst, "sess-1", {"type": "permission_requested"})
+    OpenAIChatToolWindow._on_ui_service_event(inst, "sess-1", {"type": "question_requested"})
+
+    inst._restore_pending_interaction_ui.assert_not_called()
+
+
+def test_ui_service_event_restores_when_ui_callback_missing():
+    """UI 回调未接管（未注册/非当前绑定）时仍走 restore 兜底。"""
+    inst, _runner = _make_stub([])
+    inst._current_session_id = "sess-1"
+    inst.backend._ui_session_id = "sess-1"
+    inst.backend._ui_callbacks_wrapped = {}
+    inst._restore_pending_interaction_ui = MagicMock()
+
+    OpenAIChatToolWindow._on_ui_service_event(inst, "sess-1", {"type": "question_requested"})
+
+    inst._restore_pending_interaction_ui.assert_called_once_with("sess-1")
+
+
+def test_resume_stream_ignores_held_card_removed_from_layout():
+    """驻留卡已被 reconcile 摘出布局（deleteLater 尚未处理）：不得把它设为当前流式卡。"""
+    inst, _runner = _make_stub([{"role": "user", "content": "hi"}])
+    held = MagicMock()
+    inst._pending_kept_restore = {"sid": "sess-held", "running": True, "active_card": held}
+    inst.chat_layout.indexOf.return_value = -1
+    placeholder = MagicMock()
+    inst._append_assistant_message.return_value = placeholder
+
+    ok = OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-held")
+
+    assert ok is True
+    assert inst._current_assistant_card is placeholder
+    placeholder.start_streaming_anim.assert_called_once()

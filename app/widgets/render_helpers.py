@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 from html import escape
+from itertools import zip_longest
 
 import orjson as json
 from loguru import logger
@@ -23,6 +24,7 @@ from app.utils.diff_highlight import (
     _TEXT_LEXER,
     _get_diff_lexer,
     _highlight_code_line,
+    _highlight_code_line_cached,
     _highlighted_word_diff_html,
     _sync_diff_style_to_theme,
     set_diff_highlight_style,
@@ -468,36 +470,61 @@ def _format_unified_table(
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+),?\d* \+(\d+),?\d* @@(.*)")
 
 
+_DIFF_HEADERS = re.compile(r"\n(?:--- |\+\+\+ )[^\n]*")
+
+
 def _summarize_diff(diff_text: str) -> dict:
-    """Return lightweight stats for inline diff badges and headers."""
-    added = 0
-    deleted = 0
-    files = []
-    pending_old_path = ""
+    """按行首计数，仅为文件头分配字符串。兼容 splitlines 支持的其它行分隔符。"""
+    if "\r" in diff_text:
+        diff_text = diff_text.replace("\r\n", "\n").replace("\r", "\n")
+    if any(sep in diff_text for sep in "\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        diff_text = "\n".join(diff_text.splitlines())
 
-    def _clean_path(path: str) -> str:
-        path = path.strip()
-        if path.startswith("a/") or path.startswith("b/"):
+    def count_changes(sign: str) -> int:
+        marker = sign * 3
+        first = diff_text.startswith(sign) and not diff_text.startswith(marker)
+        return first + diff_text.count("\n" + sign) - diff_text.count("\n" + marker)
+
+    def headers():
+        if diff_text.startswith(("--- ", "+++ ")):
+            end = diff_text.find("\n")
+            yield diff_text if end < 0 else diff_text[:end]
+        for match in _DIFF_HEADERS.finditer(diff_text):
+            yield diff_text[match.start() + 1 : match.end()]
+
+    files = {}
+    pending_old = ""
+    for line in headers():
+        path = line[4:].strip()
+        if path.startswith(("a/", "b/")):
             path = path[2:]
-        return path
-
-    for line in diff_text.splitlines():
         if line.startswith("--- "):
-            pending_old_path = _clean_path(line[4:])
-            continue
-        if line.startswith("+++ "):
-            new_path = _clean_path(line[4:])
-            display = new_path or pending_old_path
-            if display and display != "/dev/null" and display not in files:
-                files.append(display)
-            pending_old_path = ""
-            continue
-        if line.startswith("+") and not line.startswith("+++"):
-            added += 1
-        elif line.startswith("-") and not line.startswith("---"):
-            deleted += 1
+            pending_old = path
+        else:
+            display = path or pending_old
+            if display and display != "/dev/null":
+                files[display] = None
+            pending_old = ""
 
-    return {"added": added, "deleted": deleted, "files": files}
+    return {"added": count_changes("+"), "deleted": count_changes("-"), "files": list(files)}
+
+
+def _diff_preview_lines(text: str, limit: int = 500) -> tuple[list, int]:
+    """跳过首行及尾部空行，仅切分可见的首尾行，避免为被省略的行分配对象。"""
+    end = len(text)
+    while end and text[end - 1] == "\n":
+        end -= 1
+    count = text.count("\n", 0, end)
+    if count <= limit:
+        return text[:end].split("\n")[1:], 0
+    half = limit // 2
+    left = 0
+    right = end
+    for _ in range(half):
+        left = text.index("\n", left) + 1
+        right = text.rindex("\n", 0, right)
+    left = text.index("\n", left)
+    return text[:left].split("\n")[1:] + [None] + text[right + 1 : end].split("\n"), count - limit
 
 
 def _render_diff_preview(diff_text: str) -> str:
@@ -516,15 +543,7 @@ def _render_diff_preview(diff_text: str) -> str:
     """
     # 渲染前按当前主题同步 diff 风格，避免工具渲染管线漏同步导致浅色背景白字
     _sync_diff_style_to_theme()
-    lines = diff_text.split("\n")[1:]
-    # 去掉 split 产生的尾随空行（diff 文本通常以一个换行结尾），避免渲染出多余空行
-    while lines and lines[-1] == "":
-        lines.pop()
-    MAX_LINES = 500
-    if len(lines) > MAX_LINES:
-        half = MAX_LINES // 2
-        shown = len(lines) - MAX_LINES
-        lines = lines[:half] + [None] + lines[-half:]
+    lines, shown = _diff_preview_lines(diff_text)
 
     def _clean_path(p: str) -> str:
         p = p.strip()
@@ -635,6 +654,7 @@ def _render_diff_preview(diff_text: str) -> str:
             f'<span class="line-code">{code_html}</span></div>'
         )
 
+    empty_cell = _cell("", "", "", "", empty=True)
     rows = []
     _prev_blank = False  # 折叠连续空上下文行，只保留一条细分隔线
     for seg in segments:
@@ -649,57 +669,26 @@ def _render_diff_preview(diff_text: str) -> str:
             # .diff-seg-paired（双列 split-view）：左右对照的配对行
             rows.append('<div class="diff-segment">')
 
-            # 配对行的词级高亮 HTML 只计算一次，单列/双列两视图共用同一份
-            # 输出（_highlighted_word_diff_html 含 SequenceMatcher + Pygments 着色，
-            # 重复计算代价高；共用也保证两视图字节级一致）。
-            paired_htmls = []
+            # 单列和双列共用整行 HTML，包括未配对的增删行。
+            left_cells = []
+            right_cells = []
             for k in range(pair):
                 od, oa = dels[k], adds[k]
                 old_html, new_html = _highlighted_word_diff_html(od["text"], oa["text"], od["lexer"])
-                paired_htmls.append((od, old_html, oa, new_html))
+                left_cells.append(_cell("del", od["old_ln"], "-", old_html))
+                right_cells.append(_cell("add", oa["new_ln"], "+", new_html))
+            for od in dels[pair:]:
+                left_cells.append(_cell("del", od["old_ln"], "-", _highlight_code_line(od["text"], od["lexer"])))
+            for oa in adds[pair:]:
+                right_cells.append(_cell("add", oa["new_ln"], "+", _highlight_code_line(oa["text"], oa["lexer"])))
 
-            # ── 单列视图：所有删除行先、所有新增行后（带词级高亮） ──
-            # 再分两段输出：先 del 全打，再 add 全打——避免 del/add 交替时
-            # 既要保持 "del→add" 配对又得来回切上下文。
             rows.append('<div class="diff-seg-col">')
-
-            # 1) 所有删除行
-            for k in range(pair):
-                od, old_html, _, _ = paired_htmls[k]
-                rows.append(_cell("del", od["old_ln"], "-", old_html))
-            for k in range(pair, len(dels)):
-                od = dels[k]
-                rows.append(_cell("del", od["old_ln"], "-", _highlight_code_line(od["text"], od["lexer"])))
-
-            # 2) 所有新增行
-            for k in range(pair):
-                _, _, oa, new_html = paired_htmls[k]
-                rows.append(_cell("add", oa["new_ln"], "+", new_html))
-            for k in range(pair, len(adds)):
-                oa = adds[k]
-                rows.append(_cell("add", oa["new_ln"], "+", _highlight_code_line(oa["text"], oa["lexer"])))
+            rows.extend(left_cells)
+            rows.extend(right_cells)
             rows.append("</div>")
-
-            # ── 双列视图：配对行（旧左新右），带词级高亮 ──
             rows.append('<div class="diff-seg-paired">')
-            for k in range(pair):
-                od, old_html, oa, new_html = paired_htmls[k]
-                rows.append('<div class="diff-seg-row">')
-                rows.append(_cell("del", od["old_ln"], "-", old_html))
-                rows.append(_cell("add", oa["new_ln"], "+", new_html))
-                rows.append("</div>")
-            for k in range(pair, len(dels)):
-                od = dels[k]
-                rows.append('<div class="diff-seg-row">')
-                rows.append(_cell("del", od["old_ln"], "-", _highlight_code_line(od["text"], od["lexer"])))
-                rows.append(_cell("add", "", "", "", empty=True))
-                rows.append("</div>")
-            for k in range(pair, len(adds)):
-                oa = adds[k]
-                rows.append('<div class="diff-seg-row">')
-                rows.append(_cell("del", "", "", "", empty=True))
-                rows.append(_cell("add", oa["new_ln"], "+", _highlight_code_line(oa["text"], oa["lexer"])))
-                rows.append("</div>")
+            for left, right in zip_longest(left_cells, right_cells, fillvalue=empty_cell):
+                rows.extend(('<div class="diff-seg-row">', left, right, "</div>"))
             rows.append("</div>")  # /.diff-seg-paired
 
             rows.append("</div>")  # /.diff-segment
@@ -985,12 +974,17 @@ def _format_natural_preview(tool_name: str, tool_args: dict) -> str:
     return ""
 
 
-def _render_tool_status_badge(success: bool) -> str:
-    """生成工具执行状态的 HTML 徽章（显示在图标右上角）"""
+def _render_tool_status_badge(success: bool | None) -> str:
+    """在工具图标右上角显示执行结果状态点，运行中或未知时不显示。"""
     if success is None:
         return ""
+    label = "已完成" if success else "失败"
     bg = "#4CAF50" if success else "#F44336"
-    return f'<span class="tool-status-badge" style="position:absolute;top:-2px;right:-2px;width:7px;height:7px;border-radius:50%;background:{bg};z-index:2;box-shadow:0 1px 2px rgba(0,0,0,0.35);"></span>'
+    return (
+        f'<span class="tool-status-badge" role="img" aria-label="{label}" '
+        'style="position:absolute;top:-2px;right:-2px;width:7px;height:7px;border-radius:50%;'
+        f'background:{bg};z-index:2;box-shadow:0 1px 2px rgba(0,0,0,0.35);"></span>'
+    )
 
 
 def _render_tool_body_heading(label: str, detail: str = "") -> str:
@@ -1022,7 +1016,9 @@ def _result_items_html(view):
                 f'<button type="button" class="tool-image-preview" aria-label="预览原图" title="预览原图" '
                 f'style="max-width:min({item.width + 2}px,100%);padding:0;border:1px solid var(--border);'
                 'border-radius:8px;background:transparent;cursor:zoom-in;">'
-                f'<img src="{url}" alt="图片不可用" decoding="async" loading="lazy" '
+                # 外层 Qt 在长回复内滚动，网页自己的视口可能始终看不到此节点。
+                # 同一路径可能被工具覆盖。缩略图按文件版本取图，点击仍交付原始地址。
+                f'<img src="{url}?dfx_rev={item.revision}" alt="图片不可用" decoding="async" loading="eager" '
                 f'style="display:block;max-width:100%;max-height:{item.height}px;width:auto;height:auto;'
                 'cursor:zoom-in;border-radius:7px;"></button>'
             )
@@ -1090,7 +1086,7 @@ def _render_inline_tool(
     shell = f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; {wrap}align-items: center; padding: 4px 10px; {_tool_font_css()}">"""
     header = f"""
         <span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
+            <span class="tool-result-icon" style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
                 {badge_html}
             </span>
@@ -1333,6 +1329,9 @@ def render_tool_block(
     preview_target = ""
     if _sub_reg and success is not False:
         preview_target = ToolRegistry.get_instance().preview_target(_native, tool_args, result) or ""
+    if preview_target and not preview_text.strip():
+        # 有意图描述、无文件路径时仍保留插件入口，避免把内部载荷当文案展示。
+        preview_text = "查看详情"
     preview_span = ""
     # 只有编辑类工具（edit / multi_edit / write）的路径才带 tool_call_id：宿主据此
     # 反查该次调用的 diff 交给接管方渲染差异。其余工具带 call_id 只会让宿主白查一遍。
@@ -1561,3 +1560,4 @@ def invalidate_render_caches():
     _QRC_ICON_EXISTS_CACHE.clear()
     _DIFF_FORMATTER_CACHE.clear()
     _DIFF_LEXER_CACHE.clear()
+    _highlight_code_line_cached.cache_clear()

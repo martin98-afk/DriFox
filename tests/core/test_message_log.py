@@ -434,3 +434,212 @@ def test_lazy_light_assistant_message_survives_consolidate_and_save(store):
     reopened = repo.get_full_messages("lazy")
     assert len(reopened) == len(msgs) + 1
     assert any(m.get("reasoning_content") == "只有思考" for m in reopened)
+
+
+def test_compact_session_keeps_recent_versions_and_reclaims_orphans(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "compact", "messages": [{"role": "user", "content": "v0"}]}
+    assert repo.save(record)
+    for i in range(1, 8):
+        record["messages"] = [{"role": "user", "content": f"v{i}"}]
+        assert repo.save(record)
+    assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='compact'").fetchone()[0] == 8
+    assert conn.execute("SELECT count(*) FROM session_message_objects WHERE session_id='compact'").fetchone()[0] == 8
+
+    with store._db.atomic_write() as tx:
+        deleted = message_log.compact_session(tx, "compact", 8, keep=4)
+
+    assert deleted == 4
+    assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='compact'").fetchone()[0] == 4
+    assert [
+        r[0]
+        for r in conn.execute("SELECT revision FROM session_message_events WHERE session_id='compact' ORDER BY revision")
+    ] == [1, 2, 3, 4]
+    assert message_log.revision(conn.execute("SELECT messages FROM sessions WHERE session_id='compact'").fetchone()[0]) == 4
+    assert [m["content"] for m in repo.get_full_messages("compact")] == ["v7"]
+
+    # 压缩后继续保存：从新 head 追加，读回一致
+    record["messages"] = [{"role": "user", "content": "v8"}]
+    assert repo.save(record)
+    assert message_log.revision(conn.execute("SELECT messages FROM sessions WHERE session_id='compact'").fetchone()[0]) == 5
+    assert [m["content"] for m in repo.get_full_messages("compact")] == ["v8"]
+
+
+def test_compact_session_renumbers_stream_parts(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "cpart", "messages": [{"role": "user", "content": "q0"}]}
+    assert repo.save(record)
+    for i in range(1, 6):
+        record["messages"] = [{"role": "user", "content": f"q{i}"}]
+        assert repo.save(record)
+    assert store.append_stream_part("cpart", "content", "半截", "", "")
+    with store._db.atomic_write() as tx:
+        message_log.compact_session(tx, "cpart", 6, keep=4)
+
+    head = message_log.revision(conn.execute("SELECT messages FROM sessions WHERE session_id='cpart'").fetchone()[0])
+    assert head == 4
+    assert [r[0] for r in conn.execute("SELECT revision FROM session_stream_parts WHERE session_id='cpart'")] == [4]
+    got = repo.get("cpart")["messages"]
+    assert got[-1]["_partial"] and got[-1]["content"] == "半截"
+
+
+def test_compact_all_is_idempotent(store):
+    repo = store.session_repo
+    for sid in ("a", "b"):
+        for i in range(6):
+            assert repo.save({"session_id": sid, "messages": [{"role": "user", "content": f"{sid}-{i}"}]})
+    with store._db.atomic_write() as tx:
+        first = message_log.compact_all(tx, keep=4)
+        second = message_log.compact_all(tx, keep=4)
+    assert first["sessions"] == 2 and first["deleted_objects"] == 4
+    assert second["deleted_objects"] == 0
+    assert repo.get_full_messages("a")[-1]["content"] == "a-5"
+
+
+def test_compact_message_log_once_marks_version_and_page_size(store):
+    repo = store.session_repo
+    for i in range(8):
+        assert repo.save({"session_id": "once", "messages": [{"role": "user", "content": f"m{i}"}]})
+    db_path = store._db_path
+    # 迁移只在启动同步段（无其他连接）执行：关掉主连接后模拟
+    store.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA user_version=0")
+        conn.commit()
+        store._compact_message_log_once(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 65536
+        # 再次调用直接跳过（幂等）
+        store._compact_message_log_once(conn)
+        assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='once'").fetchone()[0] == 4
+    finally:
+        conn.close()
+
+
+def test_fts_index_updates_on_save_and_delete(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    assert repo.save({"session_id": "fts", "messages": [{"role": "user", "content": "独特关键词 alpha-otter-123"}]})
+    hits = message_log.fts_match(conn, "alpha-otter-123")
+    assert hits and "fts" in hits
+    # 追加消息后新内容可搜
+    assert repo.save(
+        {
+            "session_id": "fts",
+            "messages": [
+                {"role": "user", "content": "独特关键词 alpha-otter-123"},
+                {"role": "assistant", "content": "回答 beta-heron-456"},
+            ],
+        }
+    )
+    assert "fts" in (message_log.fts_match(conn, "beta-heron-456") or {})
+    # 删除会话 → FTS 行随触发器清理
+    assert repo.delete("fts")
+    assert not message_log.fts_match(conn, "alpha-otter-123")
+
+
+def test_fts_backfill_covers_legacy_blob_sessions(store, monkeypatch, tmp_path):
+    from app.core.store.serde import serialize
+
+    hm = history(store, monkeypatch, tmp_path)
+    conn = store._db._conn
+    legacy = [{"role": "user", "content": "旧会话里的独特词 gamma-owl-789"}]
+    conn.execute("INSERT INTO sessions(session_id, messages) VALUES(?,?)", ("legacy-fts", serialize(legacy)))
+    conn.commit()
+    assert message_log.backfill_fts(conn) >= 1
+    conn.commit()
+    hits = message_log.fts_match(conn, "gamma-owl-789")
+    assert hits and "legacy-fts" in hits
+    res = hm.search_session_content("gamma-owl-789", session_ids=["legacy-fts"])
+    assert res and res[0]["message_index"] == 0
+    assert res[0]["message_id"] == message_log.stable_message_id(0, message_log.digest(legacy[0]))
+
+
+def test_fts_compact_drops_orphan_rows(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "fts-c", "messages": [{"role": "user", "content": "v0 oldword-aaa"}]}
+    assert repo.save(record)
+    for i in range(1, 8):
+        record["messages"] = [{"role": "user", "content": f"v{i} newword-bbb"}]
+        assert repo.save(record)
+    assert message_log.fts_match(conn, "oldword-aaa")
+    with store._db.atomic_write() as tx:
+        message_log.compact_session(tx, "fts-c", 8, keep=4)
+    assert not message_log.fts_match(conn, "oldword-aaa")
+    assert message_log.fts_match(conn, "newword-bbb")
+
+
+def test_digest_snapshot_recomputes_on_inplace_mutation(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    msgs = [{"role": "user", "content": "原内容"}]
+    assert repo.save({"session_id": "snap", "messages": msgs})
+    msgs[0]["content"] = "新内容"  # 原地改（同对象）
+    assert repo.save({"session_id": "snap", "messages": msgs})
+    assert repo.get_full_messages("snap")[0]["content"] == "新内容"
+    assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='snap'").fetchone()[0] == 2
+
+
+def test_light_save_checks_body_per_occurrence_and_preserves_input(store):
+    repo = store.session_repo
+    original = {"role": "assistant", "content": "答", "meta": {"n": 1}, "diff": "补丁"}
+    tail = [{"role": "user", "content": str(i)} for i in range(3)]
+    assert repo.save({"session_id": "edit", "messages": [original, original, *tail]})
+    light = repo.get("edit")["messages"]
+    ref = light[0]["_x_ref"]
+    assert repo.save({"session_id": "edit", "messages": light})
+    # 正文嵌套编辑，True 和 1 在 Python 中相等，在 JSON 中必须区分。
+    light[1]["meta"]["n"] = True
+    assert repo.save({"session_id": "edit", "messages": light})
+    assert light[0]["_x_ref"] == light[1]["_x_ref"] == ref
+    assert "diff" not in light[1]
+    result = repo.get_full_messages("edit")
+    assert result[0]["meta"]["n"] is not True
+    assert result[1]["meta"]["n"] is True
+    assert result[0]["diff"] == result[1]["diff"] == "补丁"
+    # 主动移除引用后，同样的正文不得命中上次带扩展字段的摘要。
+    assert repo.save({"session_id": "edit", "messages": [{"role": "assistant", "content": "答", "meta": {"n": 1}}]})
+    assert "diff" not in repo.get_full_messages("edit")[0]
+
+
+def test_missing_light_ref_aborts_after_compaction_even_when_cached(store):
+    repo = store.session_repo
+    original = {"role": "assistant", "content": "原文", "reasoning_content": "原始思考"}
+    tail = [{"role": "user", "content": str(i)} for i in range(3)]
+    assert repo.save({"session_id": "removed", "messages": [original, *tail]})
+    light = repo.get("removed")["messages"]
+    assert repo.save({"session_id": "removed", "messages": light})
+    with store._db.atomic_write() as conn:
+        head = message_log.append_change(
+            conn,
+            "removed",
+            1,
+            [message_log.digest(m) for m in [original, *tail]],
+            [message_log.digest(m) for m in tail],
+            tail,
+            (),
+        )
+        message_log.compact_session(conn, "removed", head, keep=1)
+    assert not repo.save({"session_id": "removed", "messages": light})
+    assert repo.get_full_messages("removed") == tail
+
+
+def test_digest_snapshot_limits_do_not_hide_edits(store, monkeypatch):
+    from app.core.store import session_repository
+
+    monkeypatch.setattr(session_repository, "_DIGEST_SNAPSHOT_BYTES", 160)
+    monkeypatch.setattr(session_repository, "_DIGEST_SNAPSHOT_ITEM_BYTES", 90)
+    repo = store.session_repo
+    messages = [{"role": "assistant", "content": "x" * size, "meta": {"n": i}} for i, size in enumerate([8, 100, 8, 8])]
+    assert repo.save({"session_id": "budget", "messages": messages})
+    snapshot, _, weights = repo._digest_snapshot["budget"]
+    assert sum(weights) <= 160
+    assert snapshot[1] is None and snapshot[-1] is None
+    for message in messages:
+        message["meta"]["n"] += 1
+    assert repo.save({"session_id": "budget", "messages": messages})
+    assert repo.get_full_messages("budget") == messages

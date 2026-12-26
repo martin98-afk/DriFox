@@ -24,6 +24,44 @@ class TestEventBus:
         bus.publish(EV_THEME_CHANGED, theme_id="dark", is_dark=True)
         assert got == [{"theme_id": "dark", "is_dark": True}]
 
+    def test_counting_and_unsubscribing_never_invoke_a_callback(self, bus):
+        seen = []
+
+        def receive(payload=None):
+            seen.append(payload)
+
+        bus.subscribe("probe", receive, plugin_name="owner")
+        assert bus.subscriptions()["probe"] == 1
+        assert seen == []
+        bus.publish("probe", revision=2)
+        bus.unsubscribe("probe", receive)
+        bus.publish("probe", revision=3)
+        assert seen == [{"revision": 2}]
+        assert "probe" not in bus.subscriptions()
+
+    def test_unload_during_publish_skips_old_callback_and_defers_replacement(self, bus):
+        seen = []
+
+        def reload_other(payload):
+            if payload["revision"] == 1:
+                bus.unsubscribe_plugin("other")
+                bus.subscribe("probe", seen.append, plugin_name="other")
+
+        bus.subscribe("probe", reload_other, plugin_name="first")
+        bus.subscribe("probe", seen.append, plugin_name="other")
+        bus.publish("probe", revision=1)
+        assert not seen
+        bus.publish("probe", revision=2)
+        assert seen == [{"revision": 2}]
+
+    def test_unsubscribe_distinguishes_builtin_methods_of_same_receiver(self, bus):
+        seen = []
+        bus.subscribe("probe", seen.append)
+        bus.subscribe("probe", seen.extend)
+        bus.unsubscribe("probe", seen.extend)
+        bus.publish("probe", revision=1)
+        assert seen == [{"revision": 1}]
+
     def test_event_isolation(self, bus):
         got = []
         bus.subscribe(EV_THEME_CHANGED, lambda p: got.append(p))

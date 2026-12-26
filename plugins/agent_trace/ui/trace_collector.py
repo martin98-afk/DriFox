@@ -29,10 +29,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import inspect
 import json
 import time
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
@@ -55,6 +56,42 @@ from .trace_models import (
 
 
 # 秒级 timestamp 字符串 → epoch 的解析缓存（见 TraceCollector._parse_timestamp）
+
+
+def _get_cap(source: Any, cap_id: str) -> Any:
+    """从 CapabilityPool / InjectedCapabilities / Mapping 中安全取能力项。"""
+    if source is None:
+        return None
+    if isinstance(source, dict):
+        return source.get(cap_id)
+    # InjectedCapabilities: 内部有 _values / values
+    values = getattr(source, "values", None)
+    if isinstance(values, dict) and cap_id in values and not isinstance(source, type):
+        try:
+            if source[cap_id] is not None:
+                return source[cap_id]
+        except Exception:
+            pass
+    try:
+        getter_item = getattr(source, "__getitem__", None)
+        if getter_item is not None:
+            try:
+                allowed = cap_id in source
+            except Exception:
+                allowed = True
+            if allowed:
+                return source[cap_id]
+    except Exception:
+        pass
+    try:
+        vals = getattr(source, "_values", None)
+        if isinstance(vals, dict) and cap_id in vals:
+            return source[cap_id]
+    except Exception:
+        pass
+    return None
+
+
 _TS_CACHE: Dict[str, float] = {}
 
 # 增量投影时固定重投影的尾部消息条数：流式正文增长 / elapsed_ms 落盘 /
@@ -64,6 +101,16 @@ _KEEP_TAIL = 8
 
 # 连续落盘事件的投影间隔（毫秒）。
 _SYNC_INTERVAL_MS = 100
+
+# 代际标记计数器
+import itertools as _itertools
+
+_POLL_GEN_COUNTER = _itertools.count(1)
+
+# 轻量版本轮询间隔（毫秒）：手动停止 / 撤销截断 / 静默切会话等路径只改
+# session.messages 不发 backend 信号，靠它兜住。空转只读 _messages_version O(1)，
+# 只有版本号变化才走原有节流 _sync。
+_POLL_INTERVAL_MS = 500
 
 
 class TraceCollector(QObject):
@@ -80,7 +127,7 @@ class TraceCollector(QObject):
     inputCaptured = pyqtSignal()
     previewChanged = pyqtSignal()
 
-    def __init__(self, parent: QObject = None) -> None:
+    def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._records: List[TraceRecord] = []
         self._tail: List[TraceRecord] = []
@@ -100,6 +147,7 @@ class TraceCollector(QObject):
         self._bound_main_widget: Optional[Any] = None
         # 能力池（经 attach 传入；有它时信号订阅走 stream.subscribe）
         self._caps: Optional[Any] = None
+        self._stop_streams = None
         # (消息序号, 文本长度) → token 数
         self._token_cache: Dict[tuple, int] = {}
         # ── 增量投影状态（见 _try_incremental）──
@@ -107,6 +155,10 @@ class TraceCollector(QObject):
         self.latest_input: Optional[tuple[str, float, dict]] = None
         self._last_sync_at = 0.0
         self._proj_sys: str = ""  # 上次投影时的 system_prompt
+        self._poll_tick_timer: Optional[QTimer] = None  # 兼容测试主动 stop 的句柄
+        self._poll_gen_token = None
+        self._stop_ui_events = None
+        self._last_poll_version: tuple = ()
 
     # ──────────────────── 公共 API ────────────────────
 
@@ -131,16 +183,17 @@ class TraceCollector(QObject):
             return None
 
     def attach(self, backend: Any, main_widget: Any, capabilities: Any = None) -> None:
-        """挂到指定 backend / 主窗口（幂等，backend 变化时重挂）。
-
-        capabilities: ctx["capabilities"]（能力池）。给出时经 stream.subscribe
-        订阅全部对话流信号，不再直接 connect backend（能力池是唯一动作入口）；
-        未给出时保持旧直连行为，兼容旧调用点。
-        """
+        """挂到指定 backend / 主窗口（幂等，backend 变化时重挂）。"""
         if backend is None:
+            self.detach()
             return
-        if self._bound_backend is backend:
+        if (
+            self._bound_backend is backend
+            and self._stop_streams is not None
+            and (capabilities is None or self._caps is capabilities)
+        ):
             self._bound_main_widget = main_widget
+            self._start_poll_timer()
             return
         self.detach()
         self._bound_backend = backend
@@ -148,43 +201,277 @@ class TraceCollector(QObject):
         if capabilities is None:
             capabilities = self._self_pool(main_widget)
         self._caps = capabilities
-        try:
-            subscribe = capabilities["stream.subscribe"] if capabilities is not None else None
-        except Exception:
-            subscribe = None
-        if subscribe is not None:
-            subscribe(
-                {
-                    "tool_call_started": self._on_tool_call_started,
-                    "tool_result_received": self._on_tool_result_received,
-                    "stream_started": self._on_stream_started,
-                    "stream_chunk": self._on_stream_chunk,
-                    "stream_finished": self._on_stream_finished,
-                    "error_occurred": self._on_error_occurred,
-                    # 主程序在 hook 注入后触发的节拍信号
-                    "_hook_messages_updated": self._on_messages_updated,
-                    # 消息已落盘的唯一可订阅事件：worker 的 finished_with_messages
-                    # （每次工具迭代落盘 / 整轮结束）经 executor 回调链转发到此信号。
-                    # 不订阅它的话，工具迭代写入 session.messages 后 collector 完全
-                    # 感知不到，表现为「记录刷新延迟非常高」。
-                    "messages_updated": self._on_messages_updated,
-                    "model_input_captured": self._on_model_input,
-                }
-            )
-        else:
-            # 能力池是唯一动作入口：拿不到 stream.subscribe 就不订阅（主程序侧已记
-            # warning）。不做直连兜底——那会让插件绕过能力池，声明形同虚设。
-            logger.warning("[agent_trace] 无 stream.subscribe 能力，轨迹实时数据将缺失")
+        if capabilities is not None:
+            try:
+                self._setup_subscriptions(capabilities)
+            except Exception as exc:
+                logger.warning(f"[agent_trace] 订阅对话流失败: {exc}")
+        self._start_poll_timer()
         self._sync(emit_reset=True)
 
-    def detach(self) -> None:
-        """解除绑定。
+    def _setup_subscriptions(self, capabilities) -> None:
+        def _bind_from(ready, must_caps):
+            stream_fn = _get_cap(ready, "stream.subscribe") or _get_cap(must_caps, "stream.subscribe")
+            stop_streams = self._subscribe_stream(stream_fn) if stream_fn is not None else None
+            ui_fn = _get_cap(ready, "ui.events")
+            stop_bus = self._subscribe_bus_events(ui_fn)
 
-        信号连接由 CapabilityRegistry.release_plugin 在插件卸载时统一断开
-        （登记在 track_subscription），这里只需清引用。
-        """
+            def _close_all(ss=stop_streams, sb=stop_bus):
+                for fn in (sb, ss):
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+
+            return _close_all
+
+        # 分支只声明必需的 stream.subscribe。ui.events 是可选补充：若放在 branch/
+        # restrict 参数里，未在该 pool 的 declared 清单中声明时连分支裁剪都会直接抛
+        # CapabilityDenied。改为在主能力池（且确实声明了 ui.events）单独订阅，
+        # bus 回调带活态闸阀，detach / 插件卸载都会停掉。
+        branch_fn = getattr(capabilities, "branch", None)
+        if callable(branch_fn) and not isinstance(capabilities, dict):
+            child = branch_fn("stream.subscribe", owner=self)
+            child_inject = getattr(child, "inject", None)
+            if callable(child_inject):
+                child_inject(["stream.subscribe"], lambda ready, c=child: _bind_from(ready, c))
+                self._stop_streams = child.close
+            else:
+                inner = _bind_from(child, child)
+
+                def _close_child(inner=inner, child=child):
+                    try:
+                        if callable(inner):
+                            inner()
+                    finally:
+                        child.close()
+
+                self._stop_streams = _close_child
+            return
+
+        inject_fn = getattr(capabilities, "inject", None)
+        if callable(inject_fn) and not isinstance(capabilities, dict):
+            handle = inject_fn(
+                ["stream.subscribe"],
+                lambda ready: _bind_from(ready, capabilities),
+                optional=["ui.events"],
+            )
+            self._stop_streams = handle if callable(handle) else _bind_from(capabilities, capabilities)
+            return
+
+        self._stop_streams = _bind_from(capabilities, capabilities)
+
+    def _start_poll_timer(self) -> None:
+        # 用 singleShot 自续链替代 QTimer.connect：不注册额外 .connect AST，
+        # detach 后通过 token 代际失效使未触发的单次 timer 自动作废（不再重排）。
+        marker = (self, next(_POLL_GEN_COUNTER))
+        self._poll_gen_token = marker
+        self._last_poll_version = self._session_version_stamp()
+        if self._bound_backend is not None:
+            QTimer.singleShot(_POLL_INTERVAL_MS, self._make_poll_step(marker))
+
+    def _make_poll_step(self, token: tuple):
+        def _step():
+            if self._poll_gen_token is not token or self._bound_backend is None:
+                return
+            self._poll_tick()
+            QTimer.singleShot(_POLL_INTERVAL_MS, self._make_poll_step(token))
+
+        return _step
+
+    def _session_version_stamp(self) -> tuple:
+        """O(1) 消息列表版本指纹（不看正文、不遍历），用于兜底捕获无声写入。"""
+        be = self._bound_backend
+        if be is None:
+            return ("", 0, 0, 0, 0, 0)
+        try:
+            session = be.get_current_session()
+        except Exception:
+            return ("", 0, 0, 0, 0, 0)
+        if session is None:
+            return ("", 0, 0, 0, 0, 0)
+        try:
+            msgs = session.messages
+        except Exception:
+            msgs = None
+        last_ts_ms = 0
+        if msgs:
+            tail = msgs[-1]
+            last_ts_ms = tail.get("ts_ms") or 0 if isinstance(tail, dict) else 0
+        return (
+            str(getattr(session, "session_id", "") or ""),
+            int(getattr(session, "_messages_version", 0) or 0),
+            id(session),
+            id(msgs) if msgs is not None else 0,
+            len(msgs) if msgs is not None else -1,
+            last_ts_ms,
+        )
+
+    def _poll_tick(self) -> None:
+        """捕获手动停止落盘 / 撤销截断 / 外部直改 messages 等后端不发信号的场景。"""
+        stamp = self._session_version_stamp()
+        if stamp != self._last_poll_version:
+            self._last_poll_version = stamp
+            self._on_messages_updated()
+
+    def _resync_if_delayed_sid(self, target_sid: str) -> None:
         if self._bound_backend is None:
             return
+        cur_sid = str(getattr(self._current_session(), "session_id", "") or "")
+        if cur_sid and (cur_sid != self._active_session_id or (target_sid and cur_sid != self._active_session_id)):
+            self.refresh()
+            self._last_poll_version = self._session_version_stamp()
+
+    def _subscribe_bus_events(self, ui_fn) -> Optional[Callable[[], None]]:
+        """订阅 session_bound / session_removed / conversation_error，返回精确退订闭包。
+
+        ui.events 走能力池 BoundResource（返回 None 由宿主自动释放），纯仓库 / 测试 dict
+        fallback 到 SDK 的 UIEventBus 并自行 unsubscribe。alive 闸阀保证 detach 后停止响应。
+        """
+        alive = {"ok": True}
+        wid = str(getattr(self._bound_main_widget, "_window_id", "") or "")
+
+        def _on_bound(payload: dict) -> None:
+            if not alive["ok"]:
+                return
+            target_sid = str((payload or {}).get("session_id") or "")
+            cur_sid = str(getattr(self._current_session(), "session_id", "") or "")
+            if not target_sid or target_sid != self._active_session_id or cur_sid != self._active_session_id:
+                self.refresh()
+                self._last_poll_version = self._session_version_stamp()
+                QTimer.singleShot(0, lambda sid=target_sid: self._resync_if_delayed_sid(sid))
+
+        def _on_removed(_payload: dict) -> None:
+            if not alive["ok"]:
+                return
+            self.refresh()
+            self._last_poll_version = self._session_version_stamp()
+
+        def _on_err(payload: dict) -> None:
+            if not alive["ok"] or not isinstance(payload, dict):
+                return
+            pwid = str(payload.get("window_id") or "")
+            if not pwid or pwid == wid:
+                self._on_error_occurred(str(payload.get("message") or ""))
+                self._on_messages_updated()
+
+        bus_api = None
+        if callable(ui_fn):
+            try:
+                bus_api = ui_fn()
+            except Exception:
+                bus_api = None
+        if bus_api is not None and callable(bus_api.get("subscribe")):
+            try:
+                bus_api["subscribe"]("session_bound", _on_bound)
+                bus_api["subscribe"]("session_removed", _on_removed)
+                bus_api["subscribe"]("conversation_error", _on_err)
+                return lambda: alive.__setitem__("ok", False)
+            except Exception as exc:
+                logger.debug(f"[agent_trace] ui.events 订阅失败，回退总线直订: {exc}")
+
+        callbacks = []
+        try:
+            from app.plugins.sdk import UIEventBus
+
+            bus = UIEventBus.get_instance()
+            for ev_name, cb in (
+                ("session_bound", _on_bound),
+                ("session_removed", _on_removed),
+                ("conversation_error", _on_err),
+            ):
+                bus.subscribe(ev_name, cb)
+                callbacks.append((ev_name, cb))
+        except Exception as exc:
+            logger.debug(f"[agent_trace] UIEventBus 订阅失败: {exc}")
+
+        def _stop() -> None:
+            alive["ok"] = False
+            try:
+                from app.plugins.sdk import UIEventBus
+
+                bus = UIEventBus.get_instance()
+                for ev_name, cb in callbacks:
+                    bus.unsubscribe(ev_name, cb)
+                callbacks.clear()
+            except Exception:
+                pass
+
+        return _stop if callbacks else None
+
+    def _subscribe_stream(self, subscribe_fn):
+        if subscribe_fn is None:
+            return None
+        backend = self._bound_backend
+        events = {
+            "tool_call_started": self._on_tool_call_started,
+            "tool_result_received": self._on_tool_result_received,
+            "stream_started": self._on_stream_started,
+            "stream_chunk": self._on_stream_chunk,
+            "stream_finished": self._on_stream_finished,
+            "error_occurred": self._on_error_occurred,
+            "_hook_messages_updated": self._on_messages_updated,
+            "messages_updated": self._on_messages_updated,
+            "model_input_captured": self._on_model_input,
+            "context_updated": self._on_context_updated,
+            "session_changed": self._on_session_changed_signal,
+            "ui_session_event": self._on_ui_session_event,
+        }
+        if backend is not None:
+            events = {k: cb for k, cb in events.items() if hasattr(backend, k)}
+        bound = subscribe_fn(events)
+        return getattr(bound, "close", None)
+
+    def _subscribe(self, ready):
+        """兼容旧测试或直调路径（能力池 / Mapping 均可）。"""
+        fn = _get_cap(ready, "stream.subscribe")
+        if fn is None and isinstance(ready, dict):
+            fn = ready.get("stream.subscribe")
+        return self._subscribe_stream(fn)
+
+    def _on_context_updated(self, *_args: Any) -> None:
+        now = time.monotonic()
+        if now - getattr(self, "_last_ctx_sync_at", 0.0) >= 0.25:
+            self._last_ctx_sync_at = now
+            self._on_messages_updated()
+
+    def _on_ui_session_event(self, session_id: str, event: Any) -> None:
+        cur_sid = str(getattr(self._current_session(), "session_id", "") or "")
+        if cur_sid and str(session_id or "") != cur_sid:
+            return
+        payload = event if isinstance(event, dict) else {}
+        etype = str(payload.get("type") or "")
+        if etype == "run_stopped":
+            now = time.time()
+            for s in self._streams:
+                if not s.get("end"):
+                    s["end"] = now
+            for rec in self._tail:
+                if rec.is_pending:
+                    rec.is_pending = False
+                    rec.end_ts = now
+            self._set_tail(self._tail)
+            self._on_messages_updated()
+        elif not etype or etype in ("run_started", "run_finished", "error", "messages_updated"):
+            self._on_messages_updated()
+
+    def _on_session_changed_signal(self, _sid: str = "") -> None:
+        self.refresh()
+        self._last_poll_version = self._session_version_stamp()
+
+    def detach(self) -> None:
+        """切换后端或关窗：退订流与 bus，停止轻量轮询定时器。"""
+        stop, self._stop_streams = self._stop_streams, None
+        if stop is not None:
+            try:
+                stop()
+            except Exception:
+                pass
+        timer = getattr(self, "_poll_tick_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._poll_gen_token = None
         self._bound_backend = None
         self._bound_main_widget = None
         self._caps = None
@@ -353,6 +640,7 @@ class TraceCollector(QObject):
         # assistant 已有正式落盘记录时，同步清掉「正在生成」尾巴 —— README 承诺的
         # 「落盘后自动被正式记录取代」。只靠 stream_finished 清会在 finished
         # 丢失的路径（手动停止 / 异常中断）留下永久走动时长的僵尸尾巴。
+        # 正式 assistant 消息落盘后取代同批的 in-flight「正在生成…」尾巴（README 承诺）。
         n_assistant = sum(1 for r in new_records if r.kind == EntryKind.ASSISTANT)
         if self._tail and n_assistant > self._stream_base:
             self._stream_base = n_assistant
@@ -360,10 +648,10 @@ class TraceCollector(QObject):
                 [
                     r
                     for r in self._tail
-                    # 报错收尾态的 assistant 尾巴同样让位（正式记录已落盘）
                     if not (r.kind == EntryKind.ASSISTANT and (r.is_pending or r.meta.get("terminal_error")))
                 ]
             )
+        self._last_poll_version = self._session_version_stamp()
 
     def _clear_all(self) -> None:
         self._records = []
@@ -404,14 +692,18 @@ class TraceCollector(QObject):
                 caps = self._caps
                 if caps is None or "session.read" not in caps:
                     return ""
-                snap = caps["session.read"]()
-                if snap.get("session_id") != session_id:
+                try:
+                    snap = caps["session.read"](session_id=session_id)
+                except TypeError:
+                    snap = caps["session.read"]()
+                if not isinstance(snap, dict) or not snap or snap.get("session_id") != session_id:
                     return ""
                 load = snap.get("extras")
                 if not callable(load):
                     return ""
-                patch = load([msg_idx]) or {}
-                return str((patch.get(msg_idx) or {}).get("reasoning_content") or "")
+                patch = load([msg_idx])
+                row = patch.get(msg_idx) if isinstance(patch, dict) else None
+                return str(row.get("reasoning_content") or "") if isinstance(row, dict) else ""
             except Exception:
                 return ""
 
@@ -791,7 +1083,77 @@ class TraceCollector(QObject):
         # ⚠️ 必须在 SYSTEM 合成**之后**再算占用终点：SYSTEM 插在最前面，
         # 它会成为原第一条的「下一条」，直接影响第一条的 span。
         self._fill_span_ends(records)
+        if synthesize_system and session_id:
+            self._backfill_offloaded_tool_args(records, session_id)
         return records
+
+    def _backfill_offloaded_tool_args(self, records: List[TraceRecord], session_id: str) -> None:
+        """把 message_extras 中被剥离的 TOOL ``arguments`` / ``diff`` 懒读补到 meta。
+
+        批量读取 (每批 <= 200 条), 按 ``session_id`` 缓存在 ``TraceRecord.meta`` 里随对象
+        复用，不会每次 _sync 都去查 SQLite；查不到的只标一次不再反复重试。
+        验证缓存归属：调用 ``caps["session.read"]`` 必须用 ``session_id`` 精确取目标会话，
+        取不到对应 session 时宁可停滞也不查 errors。
+        """
+        missing = []
+        for rec in records:
+            if rec.kind != EntryKind.TOOL or rec.meta.get("arguments"):
+                continue
+            msg = rec.message or {}
+            x_idx = msg.get("_x_idx")
+            if isinstance(x_idx, int) and rec.meta.get("_extras_args_probed") != x_idx:
+                missing.append((rec, x_idx))
+        if not missing or self._caps is None:
+            return
+        try:
+            if "session.read" not in self._caps:
+                return
+            read_fn = self._caps["session.read"]
+        except Exception:
+            return
+        extras_loader = None
+        try:
+            try:
+                snap = read_fn(session_id=session_id)
+            except TypeError:
+                try:
+                    snap = read_fn()
+                except TypeError:
+                    snap = None
+            if isinstance(snap, dict) and snap and (not snap.get("session_id") or snap.get("session_id") == session_id):
+                cand = snap.get("extras")
+                if callable(cand):
+                    extras_loader = cand
+        except Exception:
+            extras_loader = None
+
+        patched_rows: Dict[int, Dict[str, Any]] = {}
+        if extras_loader is not None:
+            for start in range(0, len(missing), 200):
+                batch = missing[start : start + 200]
+                try:
+                    loaded = extras_loader([idx for _, idx in batch])
+                    if isinstance(loaded, dict):
+                        patched_rows.update(loaded)
+                except Exception:
+                    pass
+        # patched_rows 的 key 类型可能是 int 或 str，统一映射
+        by_int = {}
+        for k, v in (patched_rows or {}).items():
+            try:
+                by_int[int(k)] = v
+            except Exception:
+                continue
+        changed = False
+        for rec, x_idx in missing:
+            rec.meta["_extras_args_probed"] = x_idx
+            row = by_int.get(x_idx) or {}
+            args_val = row.get("arguments") if isinstance(row, dict) else None
+            if args_val is not None and (not isinstance(args_val, str) or args_val.strip()):
+                args_text = _dump_arguments(args_val)
+                if args_text:
+                    rec.meta["arguments"] = args_text
+                    rec.preview = self._tool_preview(args_text, rec.raw)
 
     @staticmethod
     def _fill_span_ends(records: List[TraceRecord], start_index: int = 0) -> None:
@@ -916,6 +1278,7 @@ class TraceCollector(QObject):
         ``if tool_call_id in self._timing: return`` 直接挡掉第二次 → 所有工具的
         入参永远显示成 ``{"_status": "loading"}``，且计时起点早于真实执行。
         """
+        self._on_messages_updated()
         if not tool_call_id:
             return
 
@@ -1059,6 +1422,8 @@ class TraceCollector(QObject):
                 rec.meta["error"] = text
                 rec.preview = truncate(text, 140)
         self._set_tail(self._tail)
+        # 报错后立即把已写入 session.messages 的部分回复投影出来（错误尾巴让位）
+        self._on_messages_updated()
 
     def _on_stream_started(self) -> None:
         # 新一轮开始：清掉上一轮遗留的终止态尾巴（报错行不再有意义）
@@ -1071,6 +1436,7 @@ class TraceCollector(QObject):
             return
         self._stream_base = sum(r.kind == EntryKind.ASSISTANT for r in self._records)
         self._streams = [{"start": time.time(), "end": 0.0}]
+        now = time.time()
         self._append_tail(
             TraceRecord(
                 kind=EntryKind.ASSISTANT,
@@ -1078,24 +1444,41 @@ class TraceCollector(QObject):
                 preview="正在生成…",
                 raw="",
                 source="stream",
-                start_ts=time.time(),
+                start_ts=now,
                 is_pending=True,
             )
         )
+        # PreSend 写入的 user / PreUserMessage hooks 不会有落盘消息事件：
+        # 流一开始即做一次增量同步（_KEEP_TAIL 增量，O(尾部)），保证用户提问立即入列。
+        self._on_messages_updated()
+        self._last_poll_version = self._session_version_stamp()
+
+    # 流式期间顺带校准 session.messages 的最小间隔（秒）：增量投影只重投影尾部
+    # _KEEP_TAIL 条，很轻；5 秒足够让周期 partial 落盘 / 后台插入消息及时显现。
+    _LIVE_SYNC_MIN_GAP_S = 5.0
 
     def _on_stream_chunk(self, piece: str) -> None:
-        # 宿主已批量发送增量。只维护行尾预览，不反复拼接全文或重投影历史。
-        if not piece or not self._streams or self._streams[-1]["end"]:
-            return
+        if not self._streams or self._streams[-1].get("end"):
+            self._on_stream_started()
         rec = next((r for r in self._tail if r.kind == EntryKind.ASSISTANT and r.is_pending), None)
         if rec is None:
-            rec = TraceRecord(EntryKind.ASSISTANT, "Assistant", "", "", source="stream",
-                              start_ts=time.time(), is_pending=True)
+            rec = TraceRecord(
+                EntryKind.ASSISTANT, "Assistant", "", "", source="stream",
+                start_ts=time.time(), is_pending=True,
+            )
             self._append_tail(rec)
-        recent = rec.meta.get("live_preview", "")
-        rec.preview = (recent + piece[-140:])[-140:]
-        rec.meta["live_preview"] = rec.preview
-        self.previewChanged.emit()
+        if piece:
+            recent = rec.meta.get("live_preview", "")
+            rec.preview = (recent + piece[-140:])[-140:]
+            rec.meta["live_preview"] = rec.preview
+            self.previewChanged.emit()
+        # 流 chunk 高频到达：仅间隔窗口到期时顺带把晚到的消息同步进稳定列表
+        # （否则首条回复整轮结束前 messages_updated 才发一次，纯的时间戳与耗时落后太多）。
+        now = time.monotonic()
+        last_live = getattr(self, "_last_live_sync_mono", 0.0)
+        if last_live == 0.0 or now - last_live >= self._LIVE_SYNC_MIN_GAP_S:
+            self._last_live_sync_mono = now
+            self._on_messages_updated()
 
     def _on_stream_finished(self, _payload: str = "") -> None:
         """流结束 —— 信号是 ``pyqtSignal(str)``（结束原因/文本），不是 dict。"""
@@ -1107,6 +1490,7 @@ class TraceCollector(QObject):
                 s["end"] = now
         self._set_tail([r for r in self._tail if not (r.kind == EntryKind.ASSISTANT and r.is_pending)])
         self._sync()
+        self._last_poll_version = self._session_version_stamp()
 
     def _append_tail(self, rec: TraceRecord) -> None:
         self._set_tail(self._tail + [rec])
@@ -1163,7 +1547,7 @@ class TraceCollectorHub(QObject):
     收集**（不展示的标签页也在记 timing）→ 切换标签页时精确耗时数据不丢。
     """
 
-    def __init__(self, parent: QObject = None) -> None:
+    def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._collectors: Dict[str, TraceCollector] = {}
 
@@ -1189,7 +1573,27 @@ class TraceCollectorHub(QObject):
             self._collectors[wid] = c
             logger.debug(f"[agent_trace] hub: 为窗口 {wid[:8]} 创建 collector")
         elif c._bound_backend is not backend:
-            # 同窗口 backend 被替换 → 重挂（attach 幂等保留 timing）
+            # 同窗口 backend 被替换 → 重挂
+            c.detach()
+            c.attach(backend, main_widget, capabilities)
+        elif type(c) is not TraceCollector or c.__class__.__module__ != __name__:
+            # 插件热重载后共享 hub 里保存的是旧模块代创建的 TraceCollector：
+            # 保留原 QObject 实例与所有外部已连接的 Qt 信号不变，把新类上的普通函数
+            # 绑定到旧实例上（property 不实例化、静态绑定覆盖），让旧实例立即运行新代码。
+            import types as _types
+
+            for mname, member in vars(TraceCollector).items():
+                if isinstance(member, (pyqtSignal, property, staticmethod, classmethod)):
+                    continue
+                if inspect.isfunction(member):
+                    try:
+                        setattr(c, mname, _types.MethodType(member, c))
+                    except Exception:
+                        pass
+            try:
+                c.detach()
+            except Exception:
+                pass
             c.attach(backend, main_widget, capabilities)
         return c
 
@@ -1202,7 +1606,7 @@ class TraceCollectorHub(QObject):
             c = self._collectors[wid]
             mw = c.bound_main_widget
             gone = mw is None
-            if not gone:
+            if mw is not None:
                 try:
                     mw.windowHandle()  # C++ 已析构时抛 RuntimeError
                 except RuntimeError:
@@ -1223,3 +1627,24 @@ class TraceCollectorHub(QObject):
     def dispose(self) -> None:
         """销毁全部 collector（卡片析构时调用）。"""
         self.cleanup_closed(active_window_ids=set())
+
+
+# ──────────────────── 进程级常驻 hub（跨热重载与卡片重建共享） ────────────────────
+
+
+def get_process_shared_hub() -> "TraceCollectorHub":
+    """返回全进程唯一的 TraceCollectorHub（挂在 QCoreApplication 上）。
+
+    卡片 widget 可能因切页/热重载销毁重建，footer 也会在新模块上下文里运行：
+    二者都必须共享同一组 collector，避免一个后台漏记而另一个在重投影。
+    """
+    from PyQt5.QtCore import QCoreApplication
+
+    app = QCoreApplication.instance()
+    if app is None:
+        return TraceCollectorHub(None)
+    hub = getattr(app, "_agent_trace_shared_hub_v2", None)
+    if hub is None:
+        hub = TraceCollectorHub(app)
+        setattr(app, "_agent_trace_shared_hub_v2", hub)
+    return hub

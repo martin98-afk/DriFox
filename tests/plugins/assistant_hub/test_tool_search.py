@@ -249,3 +249,126 @@ def test_search_preserves_complete_best_definition_and_large_exact_lookup(monkey
     assert "```" not in deferred and all(s["function"]["name"] in deferred for s in schemas)
     exact = m._search_impl(ctx, tool_names=["mcp__wiki__find"]).content
     assert json.loads(exact.split("```json\n")[1].split("\n```")[0]) == params
+
+
+def test_lazy_mcp_hint_excludes_disabled_and_denied(monkeypatch):
+    _setup_registry(monkeypatch, [])
+
+    class Services(_FakeMcp):
+        def get_status(self):
+            return [
+                {"name": "wiki-lazy", "enabled": False, "onDemand": True},
+                {"name": "wiki-closed", "enabled": False, "onDemand": False},
+            ]
+
+    ctx = {"services": {"mcp": Services([])}}
+    hint = m._search_impl(ctx, queries=["wiki"]).content
+    assert "wiki-lazy" in hint and "enable" in hint and "wiki-closed" not in hint
+    for denied in ("mcp", "mcp_manage"):
+        result = m._search_impl({**ctx, "denied_tools": [denied]}, queries=["wiki"])
+        assert "wiki-lazy" not in result.content
+
+
+def test_lazy_mcp_list_and_search_use_last_known_purpose_without_schema(monkeypatch):
+    _setup_registry(monkeypatch, [("local_docs", "文档", "查询", "查工单", [])])
+
+    class Services(_FakeMcp):
+        def get_discovery_status(self):
+            return [
+                {"name": "support", "onDemand": True, "search_terms": [("mcp__support__find", "查工单 private")]},
+                {"name": "broken", "onDemand": True, "state": "failed"},
+            ]
+
+    ctx = {"services": {"mcp": Services([])}}
+    listing = m._search_impl(ctx, mode="list").content
+    assert "support" in listing and "broken" in listing and "检查" in listing
+    assert "support" not in m._search_impl({**ctx, "denied_tools": ["mcp_manage"]}, mode="list").content
+    result = m._search_impl(ctx, queries=["查工单"]).content
+    assert "local_docs" in result and "support" in result and "private" not in result
+    assert "mcp__support__find" not in result
+    exact = m._search_impl(ctx, tool_names=["mcp__support__find"]).content
+    assert "mcp_manage" in exact and "enable" in exact and "Parameters:" not in exact
+    broken = m._search_impl(ctx, queries=["broken"]).content
+    assert "检查" in broken and "enable" not in broken
+
+
+def test_catalog_paging_and_exact_lookup_beyond_preview(monkeypatch):
+    tools = [(f"extra{i:05d}", "", "docs", "searchable", []) for i in range(1001)]
+    _setup_registry(monkeypatch, tools)
+    first = m._search_impl(mode="list", group="docs").content
+    assert "page=2" in first and "extra01000" not in first
+    assert "extra01000" in m._search_impl(mode="list", group="docs", page=51).content
+    assert "extra01000" in m._search_impl(queries=["searchable"], page=201).content
+    assert "Parameters:" in m._search_impl(tool_names=["extra01000"]).content
+
+
+def test_large_definition_only_expands_when_requested(monkeypatch):
+    _setup_registry(monkeypatch, [("large", "", "docs", "a" * 10000, [])])
+    preview = m._search_impl(queries=["large"]).content
+    assert "large" in preview and len(preview) < 500
+    import json
+
+    root = m._search_impl(tool_names=["large"]).content
+    assert "/description" in root and len(root) < 500
+    parts = []
+    for page in range(1, 4):
+        result = m._search_impl(tool_names=["large"], schema_path="/description", page=page)
+        assert result.success and len(result.content) < 4000
+        parts.append(result.content.split("长值片段\n")[1].split("\n下一页")[0])
+    assert json.loads("".join(parts)) == "a" * 10000
+
+
+def test_exact_name_never_substitutes_a_partial_match(monkeypatch):
+    _setup_registry(monkeypatch, _TOOLS)
+    assert "没有找到" in m._search_impl(tool_names=["web"]).content
+    assert "## websearch" in m._search_impl(queries=["web"]).content
+
+
+def test_team_membership_filters_discovery_and_exact_alias(monkeypatch):
+    from types import SimpleNamespace
+
+    reg = SimpleNamespace(
+        name="shared", team_only=True, aliases=["shared_alias"], group="team",
+        cn_name="", description="", schema=_schema("shared"),
+    )
+    api = {"list": lambda: [reg], "get": lambda n: reg if n == reg.name else None}
+    monkeypatch.setattr(m, "_tool_api", lambda kind: api)
+    for args in ({"mode": "list"}, {"queries": ["shared"]}, {"tool_names": ["shared"]}, {"tool_names": ["shared_alias"]}):
+        assert "shared" not in m._search_impl({}, **args).content
+        assert "shared" in m._search_impl({"team_window_id": "member"}, **args).content
+
+
+def test_exact_native_does_not_scan_registry_or_connected_services(monkeypatch):
+    from types import SimpleNamespace
+
+    entry = SimpleNamespace(name="docs", schema=_schema("docs"))
+    monkeypatch.setattr(m, "_tool_api", lambda kind: {"get": lambda n: entry})
+    mcp = _FakeMcp([])
+    assert "## docs" in m._search_impl({"services": {"mcp": mcp}}, tool_names=["docs"]).content
+    assert not mcp.calls
+
+
+def test_large_mcp_schema_can_be_explored_without_expanding_enum(monkeypatch):
+    import json
+
+    _setup_registry(monkeypatch, [])
+    name = "mcp__support__find"
+    choices = [f"value_{i:05d}" for i in range(5000)]
+    params = {"type": "object", "properties": {"a/b~": {"type": "string", "enum": choices}}, "required": ["a/b~"]}
+    ctx = {"services": {"mcp": _FakeMcp([_schema(name, "help", params)])}}
+
+    def lookup(path="", page=1):
+        return m._search_impl(ctx, tool_names=[name], schema_path=path, page=page)
+
+    assert "/parameters" in lookup().content and "value_" not in lookup().content
+    assert "/parameters/required" in lookup("/parameters").content
+    assert "/parameters/properties/a~1b~0" in lookup("/parameters/properties").content
+    pointer = "/parameters/properties/a~1b~0/enum"
+    first = lookup(pointer)
+    assert "page=2" in first.content and len(first.content) < 2000
+    assert "value_04999" in lookup(pointer, 417).content
+    exact = lookup(pointer + "/4999")
+    assert json.loads(exact.content.split("```json\n")[1].split("\n```")[0]) == choices[-1]
+    assert not lookup(pointer, 418).success
+    assert not lookup(pointer + "/-1").success
+    assert not lookup("/unknown").success

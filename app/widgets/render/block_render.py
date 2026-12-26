@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from typing import Any, Dict, List, Sequence
 
 from app.widgets.card_render_core import (
@@ -66,6 +67,22 @@ CHAR_COUNT_HTML = _CHAR_COUNT_HTML
 _tls = threading.local()
 
 
+# 仅用于下面这套固定的 Markdown 扩展。保留转义、占位符、链接、强调、HTML 和 nl2br。
+_INLINE_SYNTAX = re.compile(r"[\\\x02\x03\[\x60*_<&\n]")
+
+
+class _PlainTextNodes:
+    """块解析后，纯文字节点不必再逐条运行行内规则。"""
+
+    def run(self, root):
+        from markdown.util import AtomicString
+
+        for node in root.iter():
+            text = node.text
+            if type(text) is str and not _INLINE_SYNTAX.search(text):
+                node.text = AtomicString(text)
+
+
 def _thread_markdown():
     """线程局部 Markdown 实例（配置与全局实例一致）。"""
     md = getattr(_tls, "md", None)
@@ -73,6 +90,8 @@ def _thread_markdown():
         from markdown import Markdown
 
         md = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5", safe=False)
+        # inline 的优先级为 20。保留原解析器处理所有可能包含语法的节点。
+        md.treeprocessors.register(_PlainTextNodes(), "drifox_plain_text", 21)
         _tls.md = md
     return md
 
@@ -103,6 +122,9 @@ def _convert(md_text: str, ctx: RenderCtx) -> str:
     md = _thread_markdown()
     md.reset()
     html = md.convert(md_text)
+    if len(md_text) >= 12000 and threading.current_thread() is not threading.main_thread():
+        # 长文解析和代码块包装都是 CPU 密集步骤，在两者之间给 Qt 一次获取 GIL 的机会。
+        time.sleep(0.001)
     html = _wrap_code_blocks_with_copy_button_web(
         html,
         icon_prefix=ctx.icon_prefix or None,
@@ -124,6 +146,9 @@ def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool, flip_offset: in
     safe_md = _extract_formulas(safe_md)
     safe_md = _unwrap_code_blocks_with_context_links(safe_md)
     safe_md = _inject_context_links(safe_md)
+    # 注入器只识别 <...>。没有标签时无需拆出每段代码再原样拼回。
+    if "<" not in safe_md:
+        return safe_md, 0
     fences, safe_md = _extract_fenced_code(safe_md)
     safe_md, think_count = _inject_numbered_think_cards(safe_md, completed, ctx.compact, flip_offset)
     safe_md = _inject_tool_blocks(
@@ -237,6 +262,8 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
     """
     # perf: custom 块的 data 是可变 dict（就地修改不换引用），无廉价失效判据，
     # 不驻留照旧直算；其余类型 sig 均严格覆盖全部指纹输入。
+    if block.get("type") == "context_activity":
+        return "context_activity", fingerprint("context_activity", repr(block.get("event")), ctx.compact)
     if block.get("type") == "custom":
         return _block_key_uncached(block, ctx, completed)
 
@@ -386,6 +413,11 @@ def render_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_of
     """
     btype = block.get("type")
     kind, key = block_key(block, ctx, completed)
+
+    if btype == "context_activity":
+        from app.widgets.render.context_activity import render_activity
+
+        return BlockRender(kind=kind, key=key, html=render_activity(block.get("event")), home=_reasoning_home(ctx))
 
     if btype == "reasoning":
         html = _render_reasoning_block(block, ctx, completed, flip_offset)

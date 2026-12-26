@@ -30,7 +30,8 @@ def test_measure_team(ui_app, qtbot):
     panel = tm._tab_panel
     original_size = tm.size()
     original_mode = panel.current_mode()
-    windows = []
+    sessions = []
+    original = origin.session_manager.get_current_session()
     try:
         tm.resize(1200, 850)
         panel.set_mode("list", persist=False)
@@ -38,25 +39,27 @@ def test_measure_team(ui_app, qtbot):
         qtbot.wait(4200)  # 等待原版的延迟构建链和全局设置预热完成
         _snapshot("single", tm)
         for role in ("leader", "plan", "build", "review"):
-            win = origin._create_fresh_window(team_agent=role, team_name="文件树改造", team_run_id="measurement")
-            assert win is not None
-            windows.append(win)
-        qtbot.waitUntil(lambda: all(not w._initialization_in_progress for w in windows), timeout=30000)
+            member = origin._create_team_member_session(role, team_label="文件树改造", run_id="measurement")
+            assert member is not None
+            sessions.append(member.session_id)
         qtbot.wait(4300)
         _snapshot("four", tm)
-        for win in windows:
-            panel.set_active_index(tm._windows.index(win))
-            qtbot.wait(700)  # 覆盖隐藏页面 500ms 的回收窗口
-            assert tm.get_current_window() is win
+        for sid in sessions:
+            assert tm._bind_session(sid) is origin
+            qtbot.wait(700)
+            assert origin._current_session_id == sid
         qtbot.wait(1800)
         _snapshot("visited", tm)
     finally:
-        panel.set_active_index(tm._windows.index(origin))
-        for win in reversed(windows):
-            tm.remove_window(win)
+        origin.backend.set_current_session(original)
+        origin._display_current_session()
+        for sid in sessions:
+            origin._get_team_manager().leave_team(sid)
+            origin.history_manager.delete_history_by_id(sid, missing_ok=True)
+        origin._drop_session_workspace_states(sessions)
         tm.resize(original_size)
         panel.set_mode(original_mode, persist=False)
     qtbot.wait(1500)
     _snapshot("removed", tm)
     assert tm.get_current_window() is origin
-    assert all(win not in tm._windows for win in windows)
+    assert tm._windows == [origin] and not any(origin.backend.owns_session(sid) for sid in sessions)

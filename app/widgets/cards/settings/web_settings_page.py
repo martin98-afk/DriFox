@@ -30,13 +30,15 @@ import json
 import time
 from typing import Any, Callable
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QAbstractScrollArea, QVBoxLayout, QWidget
 from loguru import logger
 
 from app.utils.scroll_tuning import scroll_wheel_to
 from app.utils.web_channel_client import web_channel_script
+from app.utils.web_icons import icon_css, icon_url
 from app.widgets.servo_channel import LocalDocumentTransport
 from app.widgets.servo_view import ServoView, chat_servo_owner
 from app.widgets.web_title_bar import install_web_title_bar
@@ -68,10 +70,13 @@ def _css_surface() -> str:
 
 def _theme_css() -> str:
     """当前主题 -> :root 变量（键名与主题 colors 段一致）"""
-    from app.utils.design_tokens import BorderRadius, current_theme
+    from app.utils.design_tokens import Animations, BorderRadius, Colors, current_theme
 
     theme = current_theme()
+    knob = _knob_color()
     pairs = (
+        ("--hover-ms", f"{Animations.HOVER_MS}ms"),
+        ("--press-ms", f"{Animations.PRESS_MS}ms"),
         ("--surface", _css_surface()),
         ("--panel", theme.get("card_bg_solid", "rgba(33,33,38,250)")),
         ("--border", theme.get("border", "#3d3d3d")),
@@ -80,15 +85,28 @@ def _theme_css() -> str:
         ("--text-secondary", theme.get("text_secondary", "rgba(255,255,255,.5)")),
         ("--text-muted", theme.get("text_muted", "rgba(255,255,255,.35)")),
         ("--accent", theme.get("accent", "#f59e0b")),
-        ("--switch-knob", _knob_color()),
-        ("--chevron", _CHEVRON),
+        ("--switch-knob", knob),
+        ("--primary-add-icon", icon_url("add", knob)),
         ("--hover", theme.get("hover_bg", "rgba(255,255,255,.08)")),
         ("--selected", theme.get("selected_bg", "rgba(255,255,255,.14)")),
         # 细项区底色：深色主题用微亮、浅色主题用微暗，都是「下沉一层」的语义
         ("--sunken", "rgba(255, 255, 255, .035)" if _is_dark() else "rgba(0, 0, 0, .03)"),
+        ("--ok", Colors.SUCCESS),
+        ("--warn", Colors.WARNING),
+        ("--danger", Colors.ERROR),
     )
     body = "; ".join(f"{k}: {v}" for k, v in pairs)
-    return f":root {{ {body}; {BorderRadius.CSS_VARS} }}"
+    css = f":root {{ {body}; {BorderRadius.CSS_VARS} }}"
+    # 内嵌页面的媒体查询未必能读到宿主的辅助功能偏好。
+    if not Animations.motion_enabled():
+        css += (
+            "\n#root *, #root *::before, #root *::after {"
+            " transition-duration: 0s !important; animation: none !important; }"
+            "#root .action:active, #root .switch:active::after { transform: none; }"
+            "#root .switch[aria-checked=true]:active::after {"
+            " transform: translateX(calc(var(--switch-w) - var(--switch-h))); }"
+        )
+    return css
 
 
 def _knob_color() -> str:
@@ -118,14 +136,6 @@ def _font_css() -> str:
         f"body {{ font-family: {family}, 'PingFang SC', 'Microsoft YaHei', sans-serif;"
         f" font-size: {scale_font_size(13)}px; }}"
     )
-
-
-_CHEVRON = (
-    "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' "
-    "viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.4' "
-    "stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\")"
-)
-
 
 
 def _is_dark() -> bool:
@@ -158,7 +168,7 @@ def _document(
             "",
         )
     return (
-        "<!DOCTYPE html><html style=\"color-scheme:" + scheme + "\"><head>"
+        "<!DOCTYPE html><html data-scheme=\"" + scheme + "\" style=\"color-scheme:" + scheme + "\"><head>"
         + _CSP
         + '<meta charset="utf-8">'
         + '<style id="theme">'
@@ -167,6 +177,7 @@ def _document(
         + _font_css()
         + "</style>"
         + "<style>"
+        + icon_css(style + extra_style)
         + style + "\n" + extra_style
         + "</style></head><body>"
         + '<main id="root"></main>'
@@ -295,6 +306,13 @@ class SettingsPageBridge(QObject):
         """
         self._page.menu_open = bool(opened)
 
+    @pyqtSlot(float, result=str)
+    def menuSpace(self, inner_height: float) -> str:
+        """外层滚动区可视顶/底在 getBoundingClientRect 同坐标系下的范围（CSS px）"""
+        return json.dumps(
+            self._page.compute_menu_space(float(inner_height)), ensure_ascii=False
+        )
+
 
 class SettingsWebPage(QWidget):
     """一张设置页的 Servo 渲染区块。
@@ -303,6 +321,7 @@ class SettingsWebPage(QWidget):
     ``writers`` 把 key 映射到写配置回调，``actions`` 映射动作名到回调。
     """
 
+    documentLoaded = pyqtSignal(bool)
     _CHANNEL_OBJECT = "settings"
     _CONNECT_FUNCTION = "connectSettings"
     _VIEW_RETENTION_MS = 8000
@@ -317,6 +336,7 @@ class SettingsWebPage(QWidget):
         index_providers: dict[str, Callable[[], Any]] | None = None,
         detail_providers: dict[str, Callable[[str], Any]] | None = None,
         file_providers: dict[str, Callable[[str, str], Any]] | None = None,
+        defer_load: bool = False,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -342,12 +362,20 @@ class SettingsWebPage(QWidget):
         self._applying_height = False
         self._hooked_viewport = None
         self.menu_open = False
+        self._last_inner_h = 0.0
+        self._menu_space_timer = QTimer(self)
+        self._menu_space_timer.setSingleShot(True)
+        self._menu_space_timer.setInterval(40)
+        self._menu_space_timer.timeout.connect(self.push_menu_space)
         self._loading = False
         self._pending_load = False
         # 切走后短暂保留 view：快速返回可复用，超时后销毁以回收资源
         self._suspended = False
         # resume 占位：切回时先保持上次高度，避免首帧（空文档）把布局抽扁
         self._placeholder_height = 0
+        self._placeholder_timer = QTimer(self)
+        self._placeholder_timer.setSingleShot(True)
+        self._placeholder_timer.timeout.connect(self._finish_placeholder)
         self._resume_until = 0.0
         self._watched_scroll_area: QAbstractScrollArea | None = None
         self._suspend_timer = QTimer(self)
@@ -366,15 +394,33 @@ class SettingsWebPage(QWidget):
         self._layout = layout
 
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self._create_view()
-        self.load()
+        if defer_load:
+            # 复用切页挂起后的恢复路径，首显前更新的 schema 只加载一次。
+            self._suspended = True
+            self._view = self._wheel_forwarder = None
+            self._waiting_for_content = False
+        else:
+            self._create_view()
+            self.load()
+
+    def prepare_view(self) -> None:
+        """隐藏期预热，未真正显示的页面同样遵循保留时限。"""
+        if not self.isVisible():
+            self._resume_view()
+            self._suspend_timer.start()
 
     def _create_view(self) -> None:
         """建 Servo view + 通道（首次构造与 resume 共用）"""
         # 复用全应用共享的 Servo 宿主（与聊天正文同一个进程），不再为设置页
         # 单开进程。chat_servo_owner 在 DRIFOX_SHARED_SERVO=0 时返回 None，
         # 此时 ServoView 自动退回独立进程。
+        # 冷启动和未测高就挂起的页面都需要非零首屏，避免合成 1px 的空帧。
+        # _apply_height 后续会同时替换上下限，短页仍可缩小。
+        if not self._placeholder_height:
+            self.setMinimumHeight(320)
+        self._waiting_for_content = True
         self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
+        self._view.framePresented.connect(self._on_initial_frame)
         self._layout.addWidget(self._view, 1)
         self._wheel_forwarder = _WheelForwarder(self._view, self)
         self._view.installEventFilter(self._wheel_forwarder)
@@ -386,6 +432,37 @@ class SettingsWebPage(QWidget):
         self._transport = LocalDocumentTransport(self._view, self._channel, self._CONNECT_FUNCTION)
         self._view.loadFinished.connect(self._on_load_finished)
 
+    def _on_initial_frame(self) -> None:
+        # 空文档也会发帧。等 JS 测到内容且合成帧已到达再撤掉占位。
+        if self._content_height and self.sender() is self._view:
+            self._finish_placeholder()
+
+    def _finish_placeholder(self) -> None:
+        if self._waiting_for_content and self._view is not None:
+            self._placeholder_timer.stop()
+            self._waiting_for_content = False
+            self._view.framePresented.disconnect(self._on_initial_frame)
+            self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt 回调
+        super().paintEvent(event)
+        if not self._waiting_for_content or self._suspended or self.width() < 160:
+            return
+        # 在透明网页下绘制静态占位，不加控件、动效计时器或额外的布局。
+        ink = QColor("#ffffff" if _is_dark() else "#0f172a")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        for i, y in enumerate((34, 114, 194)):
+            ink.setAlpha(13)
+            painter.setBrush(ink)
+            painter.drawRoundedRect(8, y, self.width() - 16, 70, 10, 10)
+            ink.setAlpha(27)
+            painter.setBrush(ink)
+            painter.drawRoundedRect(24, y + 16, min(94 + i * 18, self.width() // 3), 12, 6, 6)
+            painter.drawRoundedRect(24, y + 40, min(200 - i * 16, self.width() // 2), 9, 4, 4)
+        painter.end()
+
     def _suspend_view(self) -> None:
         """保留期结束后销毁 Servo view，只留 schema 与回调
 
@@ -396,6 +473,7 @@ class SettingsWebPage(QWidget):
         if self._suspended or self._view is None:
             return
         self._suspend_timer.stop()
+        self._placeholder_timer.stop()
         self._suspended = True
         self._loading = False
         self._pending_load = False
@@ -443,10 +521,19 @@ class SettingsWebPage(QWidget):
             return
         previous = self._watched_scroll_area
         if previous is not None:
-            previous.verticalScrollBar().valueChanged.disconnect(self._sync_render_visibility)
+            bar_old = previous.verticalScrollBar()
+            bar_old.valueChanged.disconnect(self._sync_render_visibility)
+            for sig in (bar_old.valueChanged, bar_old.rangeChanged):
+                try:
+                    sig.disconnect(self._schedule_menu_space)
+                except (TypeError, RuntimeError):
+                    pass
         self._watched_scroll_area = area
         if area is not None:
-            area.verticalScrollBar().valueChanged.connect(self._sync_render_visibility)
+            bar = area.verticalScrollBar()
+            bar.valueChanged.connect(self._sync_render_visibility)
+            bar.valueChanged.connect(self._schedule_menu_space)
+            bar.rangeChanged.connect(self._schedule_menu_space)
 
     def _sync_render_visibility(self, *_args) -> None:
         """暂停视口外设置页的帧更新，进入视口后恢复。"""
@@ -542,6 +629,10 @@ class SettingsWebPage(QWidget):
         if self._pending_load:
             self._pending_load = False
             self.load()
+            return
+        if not ok:
+            self._finish_placeholder()
+        self.documentLoaded.emit(bool(ok))
 
     def reload(self) -> None:
         """重载页面（结构变化后由宿主调用；主题刷新走 refresh_style）"""
@@ -559,6 +650,32 @@ class SettingsWebPage(QWidget):
         if self._inner_scroll_top:
             self._saved_inner_scroll = self._inner_scroll_top
         self.load()
+
+    def push_row(self, row: dict, function: str) -> bool:
+        """按 key 就地替换 schema 里的一行并增量推送；页面未就绪时返回 False
+
+        已加载的页面只调页面内更新函数，不重建文档（setHtml 会闪一帧）；
+        schema 同步替换，保证后续 snapshot 与切回重建拿到新数据。
+        """
+        key = row.get("key")
+        if not key:
+            return False
+        replaced = False
+        for section in self._schema.get("sections", []):
+            rows = section.get("rows", [])
+            for index, existing in enumerate(rows):
+                if existing.get("key") == key:
+                    rows[index] = row
+                    replaced = True
+                    break
+            if replaced:
+                break
+        if not replaced:
+            return False
+        if self._view is None or self._loading or self._suspended:
+            return False
+        self.call_js(function, key, row)
+        return True
 
     def set_options(self, key: str, options: list) -> None:
         """替换某个下拉/色块组的选项并重载（主题集随深浅变化时用）
@@ -582,7 +699,8 @@ class SettingsWebPage(QWidget):
         runJavaScript，视觉上与 QWidget 卡片的刷新同时完成。
         """
         css = json.dumps(_theme_css() + "\n" + _font_css())
-        self._run_js(f"window.__applyTheme && window.__applyTheme({css})")
+        scheme = "dark" if _is_dark() else "light"
+        self._run_js(f"window.__applyTheme && window.__applyTheme({css}, {json.dumps(scheme)})")
 
     def push_value(self, key: str, value: Any) -> None:
         """把某个键的权威值推回页面（写配置失败或开关被回滚时用）
@@ -646,6 +764,24 @@ class SettingsWebPage(QWidget):
             f"window.__setListPlaying && window.__setListPlaying({json.dumps(list_key)}, {int(index)})"
         )
 
+    def set_swatch_image(self, key: str, value: str, image: str) -> None:
+        """主题预览图异步解码完成后补图：同步 schema 并即时推给页面。
+
+        schema 同步更新保证后续 snapshot/重载也带上图；页面已渲染时经
+        ``__setSwatchImage`` 就地补图（不重建文档）。
+        """
+        for section in self._schema.get("sections", []):
+            for row in section.get("rows", []):
+                if row.get("key") != key:
+                    continue
+                for option in row.get("options", []):
+                    if option.get("value") == value:
+                        option["image"] = image
+        self._run_js(
+            "window.__setSwatchImage && window.__setSwatchImage("
+            f"{json.dumps(key)}, {json.dumps(value)}, {json.dumps(image)})"
+        )
+
     def set_row_desc(self, key: str, desc: str) -> None:
         """更新某一行的说明文字（播放中等瞬时状态，不写配置）"""
         self._run_js(
@@ -698,6 +834,9 @@ class SettingsWebPage(QWidget):
         self._commit_measurement(content)
 
     def _commit_measurement(self, content: int) -> None:
+        if not self._content_height and self._waiting_for_content:
+            # 静态页偶尔先送达最终帧、后回报高度，此后不再重绘。
+            self._placeholder_timer.start(500)
         self._placeholder_height = 0
         self._content_height = content
         self._content_width = self.width()
@@ -754,10 +893,13 @@ class SettingsWebPage(QWidget):
         self._applying_height = True
         try:
             self._committed_height = target
+            if not inner:
+                self._last_inner_h = float(target)
             self.setFixedHeight(target)
         finally:
             self._applying_height = False
         QTimer.singleShot(0, self._sync_render_visibility)
+        self._schedule_menu_space()
         if self._scroll_restore is not None:
             # 高度已恢复：把外层滚动条拉回切走时的位置
             area = self._outer_area()
@@ -782,6 +924,48 @@ class SettingsWebPage(QWidget):
         if self._view is not None:
             self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
 
+    def _schedule_menu_space(self, *_args) -> None:
+        timer = self.__dict__.get("_menu_space_timer")
+        if timer is not None:
+            timer.start()
+
+    def compute_menu_space(self, inner_height: float) -> dict:
+        """QScrollArea 真实可见上下边界在 ``getBoundingClientRect`` 坐标系中的 y。
+
+        SettingsWebPage 把 ServoView 撑成整页内容高度，窗口内 ``window.innerHeight``
+        是整个网页高度而非屏幕一屏高度（比如网页 2600px、窗口视口仅 800px），
+        因此 JS 不能用 innerHeight 判断下拉朝向。这里用 Qt 外层滚动区的视口
+        屏幕 y 坐标，按 ``inner_height / view.height()`` 换算为 CSS px。
+        """
+        view = self._view
+        ih = float(inner_height or 0.0)
+        if ih <= 1:
+            ih = float(self._last_inner_h or 0.0)
+        if view is None or self._suspended or view.height() <= 1 or ih <= 1:
+            return {}
+        area = self._outer_area()
+        if area is None or not area.isVisible() or not self.isVisible():
+            return {"top": 0.0, "bottom": round(ih, 2)}
+        vp = area.viewport()
+        ratio = ih / float(view.height())
+        dy = vp.mapToGlobal(QPoint(0, 0)).y() - view.mapToGlobal(QPoint(0, 0)).y()
+        raw_top = dy * ratio
+        raw_bottom = raw_top + vp.height() * ratio
+        top = max(0.0, raw_top)
+        bottom = min(ih, raw_bottom)
+        return {"top": round(top, 2), "bottom": round(max(top, bottom), 2)}
+
+    def push_menu_space(self) -> None:
+        if self._view is None or self._suspended or not self.isVisible():
+            return
+        payload = self.compute_menu_space(0.0)
+        if payload:
+            self._run_js(
+                "window.__setMenuSpace && window.__setMenuSpace("
+                + json.dumps(payload)
+                + ")"
+            )
+
     def _hook_viewport(self) -> None:
         """盯住外层滚动区视口高度：内滚模式下区块要跟着视口变高"""
         area = self._outer_area()
@@ -799,6 +983,7 @@ class SettingsWebPage(QWidget):
         self._hooked_viewport = viewport
         viewport.installEventFilter(self)
         self._apply_height()
+        self._schedule_menu_space()
 
     def showEvent(self, event):  # noqa: N802 - Qt 回调
         super().showEvent(event)
@@ -820,6 +1005,9 @@ class SettingsWebPage(QWidget):
         if obj is self._hooked_viewport and event.type() == QEvent.Resize:
             self._apply_height()
             self._sync_render_visibility()
+            timer = self.__dict__.get("_menu_space_timer")
+            if timer is not None:
+                timer.start(0)
         elif obj is self._hooked_viewport and event.type() in (QEvent.Show, QEvent.Hide):
             self._sync_render_visibility()
         return super().eventFilter(obj, event)

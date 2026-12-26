@@ -23,6 +23,8 @@ host 相关能力若确实拿不到窗口，按其自身的空值语义返回（
 from __future__ import annotations
 
 import pathlib
+import sys
+import weakref
 from typing import Any, FrozenSet, Optional
 
 from loguru import logger
@@ -31,6 +33,7 @@ from loguru import logger
 # 多窗口同一插件各开一张卡时记最后一个：卡片的 host 本就是"它显示所在窗口"，
 # 后台线程取的是最近一次交互过的窗口，与 window.current 的活跃窗口语义一致。
 _plugin_hosts: dict[str, Any] = {}
+_observed_hosts: weakref.WeakSet = weakref.WeakSet()
 
 # 调用方文件路径 → 解析结果缓存（文件名 / 插件名 / surface）。
 # ★ 不能用 inspect.stack()：它会为每一帧做 findsource → getmodule → realpath，
@@ -58,7 +61,7 @@ def _caller_info(skip: int) -> tuple[str, str]:
 
     try:
         filename = sys._getframe(skip).f_code.co_filename
-    except (ValueError, AttributeError):
+    except ValueError, AttributeError:
         return "", "ui"
     hit = _CALLER_CACHE.get(filename)
     if hit is not None:
@@ -69,7 +72,9 @@ def _caller_info(skip: int) -> tuple[str, str]:
     surface = "ui"
     if "plugins" in parts:
         idx = parts.index("plugins") + 1
-        if idx < len(parts):
+        # 只有插件目录中的文件才是插件调用者。宿主 app/plugins 与测试根
+        # tests/plugins 下的直接模块不代表插件，显式传名仍用于宿主代办。
+        if idx + 1 < len(parts) and (idx < 2 or parts[idx - 2] not in ("app", "tests")):
             plugin = parts[idx]
             # plugins/<name>/tools/ 或 hooks/ → tool surface。
             # hook 跑在引擎事件上下文，无窗口，host 语义与 tool 池（host=None）
@@ -104,7 +109,7 @@ def host_alive(host: Any) -> bool:
     if host is None:
         return False
     try:
-        import sip
+        from PyQt5 import sip
 
         if sip.isdeleted(host):
             return False
@@ -115,6 +120,7 @@ def host_alive(host: Any) -> bool:
     except Exception:
         return False
 
+
 def note_host(plugin: str, host: Any) -> None:
     """登记某插件当前绑定的窗口（供无 ctx 的后台调用点解析 host）。
 
@@ -124,19 +130,31 @@ def note_host(plugin: str, host: Any) -> None:
     同插件多窗覆盖登记时，旧窗口销毁只清「仍是它」的登记，不误删新窗口。
     """
     if plugin and host is not None:
+        if _plugin_hosts.get(plugin) is host:
+            return
         _plugin_hosts[plugin] = host
         try:
-            host.destroyed.connect(lambda *_: forget_host(plugin, host))
-        except (AttributeError, TypeError, RuntimeError):
+            # 一个窗口只连接一次。PyQt 的 Python 槽即使断连也可能留下内部
+            # destroyed 观察者，切插件或反复切会话时不能按回调次数重复连接。
+            if host in _observed_hosts:
+                return
+            ref = weakref.ref(host)
+
+            def on_destroyed(*_):
+                window = ref()
+                for name, bound in tuple(_plugin_hosts.items()):
+                    if bound is window:
+                        forget_host(name, window)
+
+            host.destroyed.connect(on_destroyed)
+            _observed_hosts.add(host)
+        except AttributeError, TypeError, RuntimeError:
             pass
 
 
 def forget_host(plugin: str, host: Any = None) -> None:
     """注销绑定。host 给出且与登记的不一致时不清（防误删别窗口的登记）。"""
-    if host is None:
-        _plugin_hosts.pop(plugin or "", None)
-        return
-    if _plugin_hosts.get(plugin or "") is host:
+    if host is None or _plugin_hosts.get(plugin or "") is host:
         _plugin_hosts.pop(plugin or "", None)
 
 
@@ -183,11 +201,18 @@ def active_main_widget() -> Any:
 
 
 def _resolve_host(plugin: str, surface: str) -> Any:
-    """按插件名解析 host：绑定窗口 → 活跃窗口 → surface 默认 host。
+    """工具优先使用当前执行器，无调用上下文时才解析插件绑定或活跃窗口。
 
     绑定窗口可能已销毁（卡片所在窗口关闭后登记未清），失效即清登记并回落
     活跃窗口；否则固化的僵死引用会让该插件全部 host 相关能力静默失败。
     """
+    if surface == "tool":
+        # 后台工具也会经 SDK 取能力，应与 tool_ctx 注入的池绑定同一执行器。
+        from app.core.tools.execution_context import get_active_tool_context
+
+        executor = get_active_tool_context().get("tool_executor")
+        if executor is not None:
+            return executor
     host = _plugin_hosts.get(plugin)
     if host is not None:
         if host_alive(host):
@@ -197,22 +222,89 @@ def _resolve_host(plugin: str, surface: str) -> Any:
 
 
 def _registry():
-    from app.plugins.capabilities.bootstrap import ensure_registered
     from app.plugins.capabilities.registry import CapabilityRegistry
 
     return CapabilityRegistry.get_instance()
 
 
+def _pool_for_caller(plugin: str, surface: str, namespace: dict, host: Any = None):
+    """以最初调用 SDK 的模块为准，转接接口也不能丢失运行时入口的作用域。"""
+    from app.plugins.capabilities.bootstrap import ensure_registered
+
+    reg = _registry()
+    ensure_registered(surface)
+    if host is None:
+        host = _resolve_host(plugin, surface)
+    scope = namespace.get("__drifox_runtime_scope__")
+    if scope is not None:
+        pool = reg.runtime_pool(scope, plugin, surface, host)
+    elif "__drifox_tool_scope__" in namespace and surface != "tool":
+        pool = reg.cross_surface_pool(plugin, "tool", surface, host)
+    elif "__drifox_webview_imports__" in namespace and surface != "ui":
+        pool = reg.cross_surface_pool(plugin, "ui", surface, host)
+    else:
+        pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
+    # 解析宿主可能重入重载。不得把重载期间创建的新池交给旧回调。
+    _loaded_caller(namespace)
+    return pool
+
+
+def _loaded_caller(namespace: dict) -> tuple[str, str] | None:
+    """优先识别加载器持有的对象。旧回调与新回调可能有完全相同的文件名和模块名。"""
+    runtime = namespace.get("__drifox_runtime_scope__")
+    if runtime is not None:
+        if runtime.closed:
+            raise PermissionError("运行时组件调用方已卸载")
+        return runtime.plugin, "ui"
+    tool_scope = namespace.get("__drifox_tool_scope__")
+    if tool_scope is not None:
+        scope = tool_scope()
+        if scope is None or scope.closed or _registry().scope_for(scope.plugin, "tool") is not scope:
+            raise PermissionError("工具调用方不属于当前加载实例")
+        return scope.plugin, "tool"
+    ui = namespace.get("__drifox_webview_imports__")
+    if ui is not None:
+        # 未安装代码不能借用正式同名插件的能力，也不能走未声明清单的兼容授权。
+        if getattr(ui, "trial", False):
+            raise PermissionError("试用页面尚未安装，不能访问正式宿主能力")
+        module = sys.modules.get(namespace.get("__name__", ""))
+        if module is None or module.__dict__ is not namespace:
+            raise PermissionError("UI 调用方已卸载")
+        return ui.ui_path.parent.name, "ui"
+    return None
+
+
 def _caller_target(plugin: str, surface: str) -> tuple[str, str]:
     """补齐未显式传入的 (plugin, surface)：只取一次帧，不重复扫栈。
 
-    取帧深度 3：0=_caller_info / 1=_caller_target / 2=caps_for|pool_for /
+    取帧深度 3：0=_caller_info / 1=_caller_target / 2=caps_for|pool_for|tool_registry_api /
     3=真实调用方。**不能写 2**——那会拿到本模块自己的文件名，插件名恒为空，
     授权退化成「兼容期全量放行」（声明裁剪静默失效）。
     """
-    if plugin and surface:
-        return plugin, surface
-    caller_plugin, caller_surface = _caller_info(3)
+    caller = sys._getframe(2)
+    caller_plugin, caller_surface = _loaded_caller(caller.f_globals) or _caller_info(3)
+    if caller_plugin:
+        import os
+
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        info = pm.get_plugin(plugin or caller_plugin)
+        active = pm.is_initialized() is True
+        explicit_alias = bool(plugin and caller_plugin != plugin)
+        if explicit_alias or active:
+            filename = caller.f_code.co_filename
+            # 目录与清单名不同的插件按已选中的真实来源归属；常规调用不做磁盘查询。
+            if info is None and not plugin and active:
+                for candidate in pm.list_plugins():
+                    if candidate.path.name == caller_plugin and filename.startswith(str(candidate.path) + os.sep):
+                        info = candidate
+                        plugin = candidate.name
+                        break
+            root = getattr(info, "path", None)
+            if explicit_alias or (root and not filename.startswith(str(root) + os.sep)):
+                if not root or not pathlib.Path(filename).resolve().is_relative_to(pathlib.Path(root).resolve()):
+                    raise PermissionError(f"插件 {caller_plugin} 无法使用 {plugin or caller_plugin} 的能力清单")
     return plugin or caller_plugin, surface or caller_surface
 
 
@@ -233,12 +325,7 @@ def caps_for(cap_id: str, plugin: str = "", surface: str = "") -> Any:
     """
     try:
         plugin, surface = _caller_target(plugin, surface)
-        reg = _registry()
-        from app.plugins.capabilities.bootstrap import ensure_registered
-
-        ensure_registered(surface)
-        host = _resolve_host(plugin, surface)
-        pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
+        pool = _pool_for_caller(plugin, surface, sys._getframe(1).f_globals)
         if cap_id not in pool:
             # 排障要点：原先只说「未授权或未注册」，两种根因（manifest 声明没生效 /
             # provider 未注册）在日志里无法区分，实测排查要多花一轮。这里带上
@@ -267,20 +354,20 @@ def caps_for(cap_id: str, plugin: str = "", surface: str = "") -> Any:
         return None
 
 
-def pool_for(plugin: str = "", surface: str = "", host: Any = None) -> Optional[Any]:
+def pool_for(plugin: str = "", surface: str = "", host: Any = None, *, active: bool = False) -> Optional[Any]:
     """取整个能力池视图（需要多个能力 / 要判 ``in`` 时用这个）。
 
-    host 显式传入时优先用它；否则按插件名解析（见 :func:`caps_for`）。
+    无上下文的 UI 命令可用 active=True 绑定当前窗口。默认按插件名解析（见 :func:`caps_for`）。
     """
     try:
         plugin, surface = _caller_target(plugin, surface)
-        from app.plugins.capabilities.bootstrap import ensure_registered
-
-        reg = _registry()
-        ensure_registered(surface)
-        if host is None:
-            host = _resolve_host(plugin, surface)
-        return reg.build_pool(surface=surface, host=host, plugin=plugin)
+        if active:
+            if host is not None or surface != "ui":
+                return None
+            host = active_main_widget()
+            if host is None:
+                return None
+        return _pool_for_caller(plugin, surface, sys._getframe(1).f_globals, host)
     except Exception as e:
         logger.debug(f"[pool_for] 建池失败 plugin={plugin}: {e}")
         return None
@@ -289,7 +376,7 @@ def pool_for(plugin: str = "", surface: str = "", host: Any = None) -> Optional[
 def declared_for(plugin: str = "") -> Optional[FrozenSet[str]]:
     """该插件的已解析能力清单（None = 兼容期全量放行）。排查用。"""
     try:
-        plugin = plugin or _caller_plugin(skip=2)
+        plugin, _ = _caller_target(plugin, "")
         return _registry().resolve_declared(plugin)
     except Exception:
         return None

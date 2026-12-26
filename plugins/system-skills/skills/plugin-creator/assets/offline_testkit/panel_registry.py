@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 class CardInlinePanelInfo:
     """消息卡片内嵌面板注册信息
 
-    内嵌面板挂在 assistant 气泡布局末尾（正文、任务看板、成果栏之后，页脚之前），
+    内嵌面板挂在 assistant 气泡布局末尾（正文与内联槽位面板之后，页脚之前），
     与浮动卡的区别：无独立容器/标题/命令，生命周期跟随卡片，由宿主在「新卡出现」
     时迁卡（旧卡摘除、新卡接管）。
 
@@ -15,7 +15,7 @@ class CardInlinePanelInfo:
         plugin_name: 所属插件名
         panel_id: 面板唯一 ID
         widget_class: QWidget 子类，构造签名为 ``widget_class(parent)``
-        order: 同卡多面板时的排布顺序（升序；缺省 100，排在任务看板/成果栏之后）
+        order: 同卡多面板时的排布顺序（升序；缺省 100）
         metadata: 附加元数据
         history_loader: 会话重载时的历史数据提供者（见 ``register_card_inline_panel``）
     """

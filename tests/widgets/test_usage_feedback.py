@@ -1,0 +1,97 @@
+"""两种用量浮层的首帧、控件复用和进度过渡。"""
+
+from PyQt5.QtCore import QAbstractAnimation, QPoint, QRect
+from PyQt5.QtGui import QColor
+
+from app.utils.motion import Animations
+from app.widgets.coding_plan_ring import CodingPlanRing
+from app.widgets.context_usage_ring import ContextUsageRing
+from app.widgets.usage_feedback import UsageBar
+
+
+def test_usage_bar_reverses_at_visible_boundary_and_stops(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    bar = UsageBar(None)
+    qtbot.addWidget(bar)
+    bar.resize(256, 8)
+    blue, red = QColor("#2468df"), QColor("#ff1122")
+    bar.set_segments([(0.1, blue)])
+    bar.show()
+    bar.set_segments([(0.96, red)])
+    assert bar._motion.state() == QAbstractAnimation.Running
+    bar._motion.setCurrentTime(bar._motion.duration() // 3)
+    current = bar._shown[0]
+    assert 0.1 < current < 0.96
+    bar.set_segments([(0.2, blue)])
+    assert bar._shown == (current,)
+    bar._motion.setCurrentTime(bar._motion.duration())
+    assert bar._shown == (0.2,)
+    bar.set_segments([(0.9, red)])
+    bar.hide()
+    assert bar._motion.state() == QAbstractAnimation.Stopped
+    assert bar._shown == (0.9,)
+    bar.show()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    bar.set_segments([(0.4, blue)])
+    assert bar._shown == (0.4,) and bar._motion.state() == QAbstractAnimation.Stopped
+    bar.set_segments([(0.25, blue), (0.75, red)])
+    image = bar.grab().toImage()
+    assert image.pixelColor(image.width() // 8, 3) == blue
+    assert image.pixelColor(image.width() // 2, 3) == red
+
+
+def test_plan_percentages_do_not_cover_progress_or_reset(qtbot, qapp):
+    ring = CodingPlanRing()
+    qtbot.addWidget(ring)
+    ring.set_usage(rolling={"percent": 1}, weekly={"percent": 100, "reset_sec": 89000}, monthly={"percent": 75})
+    assert ring._tooltip_obj is None
+    ring._show_tooltip()
+    tip = ring._tooltip
+    qtbot.addWidget(tip)
+    first = tip.geometry()
+    qapp.processEvents()
+    assert tip.geometry() == first
+    assert "100%" in ring.accessibleDescription()
+    edges = []
+    for (_, _, reset, bar), label in zip(tip._layer_rows, tip._percent_labels):
+        assert label.geometry().right() <= bar.geometry().right()
+        assert label.geometry().left() > reset.geometry().right()
+        assert label.geometry().bottom() < bar.geometry().top()
+        assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
+        edges.append(label.mapTo(tip, QPoint(label.width(), 0)).x())
+    assert len(set(edges)) == 1
+    ring.leaveEvent(None)
+    assert ring._hide_timer.isActive()
+    ring.enterEvent(None)
+    assert not ring._hide_timer.isActive() and tip.isVisible()
+    ring.clear()
+    assert not tip.isVisible() and not ring.accessibleDescription()
+
+
+def test_context_updates_reuse_rows_and_stay_on_screen(qtbot, qapp):
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    bounds = ring.screen().availableGeometry()
+    ring.move(bounds.right() - 42, bounds.bottom() - 45)
+    ring.show()
+    rows = [{"label": "正文", "tokens": 100, "color": "#0465e9"}]
+    ring.set_usage(10, 100, 1000, {}, 100, 0, rows)
+    ring._show_tooltip()
+    tip = ring._tooltip
+    qtbot.addWidget(tip)
+    first = tip.geometry()
+    qapp.processEvents()
+    assert tip.geometry() == first
+    layout = tip._legend_layout
+    row = layout.itemAt(0).widget()
+    rows = [dict(rows[0], tokens=150), {"label": "工具", "tokens": 50, "color": "#259464"}]
+    ring.set_usage(20, 200, 1000, {"active": True}, 170, 30, rows)
+    qapp.processEvents()
+    assert row is layout.itemAt(0).widget()
+    assert row.value.text() == "150" and row.pct.text() == "75%"
+    assert bounds.contains(tip.geometry())
+    assert not tip.geometry().intersects(QRect(ring.mapToGlobal(QPoint()), ring.size()))
+    ring.set_usage(10, 100, 1000, {}, 100, 0, rows[:1])
+    assert layout.count() == 1 and not tip._compact_wrap.isVisible()
+    ring.hide()
+    assert not tip.isVisible()

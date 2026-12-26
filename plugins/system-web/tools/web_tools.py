@@ -13,6 +13,7 @@ import re
 import threading
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Optional
+from urllib.parse import urlsplit
 
 from loguru import logger
 
@@ -130,7 +131,7 @@ _WEBSEARCH_SCHEMA = {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "关键词"},
-                "num_results": {"type": "integer", "description": "结果数量"},
+                "num_results": {"type": "integer", "minimum": 1, "description": "结果数量"},
             },
             "required": ["query"],
         },
@@ -140,7 +141,9 @@ _WEBSEARCH_SCHEMA = {
 
 def _websearch_impl(tool_ctx, **kwargs):
     query = kwargs.get("query", "")
-    num_results = int(kwargs.get("num_results") or 10)
+    num_results = kwargs.get("num_results", 10)
+    if type(num_results) is not int or num_results < 1:
+        return ToolResult(False, error="num_results 必须为正整数")
     if not query:
         return ToolResult(False, error="query 不能为空")
 
@@ -299,13 +302,26 @@ def _tinyfish_fetch(tool_ctx, url: str, fmt: str):
         logger.warning(f"[WebTools] TinyFish fetch error: {e}")
         return None
 
+
+def _is_loopback_page(url: str) -> bool:
+    from ipaddress import ip_address
+
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return False
+        host = parts.hostname.rstrip(".")
+        return host == "localhost" or ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _webfetch_impl(tool_ctx, **kwargs):
     url = kwargs.get("url", "")
     fmt = kwargs.get("format", "markdown")
-    try:
-        offset = int(kwargs.get("offset", 0))
-        max_chars = int(kwargs.get("max_chars", 6000))
-    except (ValueError, TypeError):
+    offset = kwargs.get("offset", 0)
+    max_chars = kwargs.get("max_chars", 6000)
+    if type(offset) is not int or type(max_chars) is not int:
         return ToolResult(False, error="offset 和 max_chars 必须是整数")
     if offset < 0 or max_chars < 1 or fmt not in ("markdown", "text", "html"):
         return ToolResult(False, error="需要 offset ≥ 0、max_chars ≥ 1，格式为 markdown/text/html")
@@ -314,14 +330,17 @@ def _webfetch_impl(tool_ctx, **kwargs):
 
     scope = (tool_ctx.get("session_id", ""), url, fmt)
     requested = kwargs.get("snapshot", "")
+    if not isinstance(requested, str):
+        return ToolResult(False, error="snapshot 必须是字符串")
     if requested:
         with _pages_lock:
             cached = _pages.get((*scope, requested))
         if scope[0] and cached is not None:
             return _web_page(cached, offset, max_chars, scope, requested, cached=True)
 
-    # TinyFish 优先；text 无对应输出格式，直接走本地实现
-    if fmt in ("markdown", "html"):
+    # 本机预览页只在本机读取，避免向远端渲染服务或系统代理传递本地链接。
+    local_page = _is_loopback_page(url)
+    if not local_page and fmt in ("markdown", "html"):
         text = _tinyfish_fetch(tool_ctx, url, fmt)
         if text is not None:
             return _web_page(text, offset, max_chars, scope, requested)
@@ -332,7 +351,10 @@ def _webfetch_impl(tool_ctx, **kwargs):
     from bs4 import BeautifulSoup
 
     try:
-        response = _get_client().get(url)
+        if local_page:
+            response = httpx.get(url, trust_env=False, timeout=15, follow_redirects=False)
+        else:
+            response = _get_client().get(url)
         response.raise_for_status()
         html_content = response.text
         if fmt == "html":
@@ -403,10 +425,10 @@ def register(registry):
         cn_name="网页搜索",
         group=GROUP_NETWORK,
         description="网络关键词搜索",
-        aliases=["WebSearch", "web_search", "Search", "SearchWeb"],
+        aliases=["WebSearch", "web_search", "SearchWeb"],
         preview=_preview_websearch,
         summarize=make_summarize_from_preview(_preview_websearch),
-        metadata={"permission_arg": "query"},
+        metadata={"permission_arg": "query", "discovery_intent": "web_search"},
     )
     registry.register(
         "webfetch",
@@ -422,6 +444,7 @@ def register(registry):
         summarize=make_summarize_from_preview(_preview_webfetch),
         metadata={
             "permission_arg": "url",
+            "discovery_intent": "web_fetch",
             "preview_target": _webfetch_preview_target,
             "open_preview": _webfetch_open_preview,
         },

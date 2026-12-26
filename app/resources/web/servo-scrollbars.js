@@ -13,6 +13,9 @@
     let hovered = null;
     let dragging = null;
     let scheduled = false;
+    let layoutDirty = true;    // 结构/样式/几何需重算
+    let scrollIdleTimer = 0;
+    const SCROLL_IDLE_MS = 120;
     const defaultThickness = 10;
 
     function targetStyle(target) {
@@ -41,7 +44,6 @@
         } else {
             target.scrollLeft = value;
         }
-        schedule();
     }
 
     function createTrack(vertical) {
@@ -51,7 +53,8 @@
         thumb.style.cssText = "position:absolute;box-sizing:border-box;background:#777f8b;border:1px solid rgba(255,255,255,.7);border-radius:6px;";
         rail.appendChild(thumb);
         shadow.appendChild(rail);
-        const bar = {rail, thumb, vertical, target: null, start: 0, travel: 0, range: 0, offset: 0};
+        const bar = {rail, thumb, vertical, target: null, start: 0, travel: 0, range: 0, offset: 0,
+                     visible: false, railStyle: {}, thumbStyle: {}};
 
         rail.addEventListener("mousedown", event => {
             if (event.button !== 0 || !bar.target) return;
@@ -72,9 +75,17 @@
     const pageBars = [createTrack(true), createTrack(false)];
     const innerBars = [createTrack(true), createTrack(false)];
 
-    function sync(bar, target, box, corner) {
+    // 仅写入变化的属性，避免重复内联样式触发样式失效。
+    function applyStyle(style, cache, values) {
+        for (const key in values) {
+            if (cache[key] === values[key]) continue;
+            cache[key] = values[key];
+            style[key] = values[key];
+        }
+    }
+
+    function sync(bar, target, box, corner, config) {
         const {vertical, rail, thumb} = bar;
-        const config = targetStyle(target);
         const thickness = config.thickness;
         const range = vertical ? target.scrollHeight - target.clientHeight : target.scrollWidth - target.clientWidth;
         const length = (vertical ? box.bottom - box.top : box.right - box.left) - (corner ? thickness : 0);
@@ -84,21 +95,22 @@
         const pos = vertical ? target.scrollTop : target.scrollLeft;
         Object.assign(bar, {
             target,
+            visible: true,
             range,
             travel: length - size,
             start: vertical ? box.top : box.left,
             thickness,
             inset: Math.min(config.inset, Math.max(0, (thickness - 2) / 2))
         });
-        bar.offset = Math.max(0, Math.min(bar.travel, bar.travel * pos / range));
-        Object.assign(rail.style, {
+        followPosition(bar, pos);
+        applyStyle(rail.style, bar.railStyle, {
             display: "block", left: (vertical ? box.right - thickness : box.left) + "px",
             top: (vertical ? box.top : box.bottom - thickness) + "px",
             width: (vertical ? thickness : length) + "px", height: (vertical ? length : thickness) + "px",
             background: config.track, borderRadius: config.radius + "px", opacity: String(config.opacity)
         });
-        Object.assign(thumb.style, {
-            left: (vertical ? bar.inset : bar.offset) + "px", top: (vertical ? bar.offset : bar.inset) + "px",
+        applyStyle(thumb.style, bar.thumbStyle, {
+            left: (vertical ? bar.inset : 0) + "px", top: (vertical ? 0 : bar.inset) + "px",
             width: (vertical ? thickness - bar.inset * 2 : size) + "px",
             height: (vertical ? size : thickness - bar.inset * 2) + "px",
             background: config.thumb,
@@ -108,9 +120,24 @@
     }
 
     function hide(bar) {
-        bar.target = null;
-        bar.rail.style.display = "none";
         if (dragging?.bar === bar) dragging = null;
+        bar.target = null;
+        bar.range = 0;
+        if (!bar.visible) return;
+        bar.visible = false;
+        applyStyle(bar.rail.style, bar.railStyle, {display: "none"});
+    }
+
+    function followPosition(bar, position) {
+        moveThumb(bar, Math.max(0, Math.min(bar.travel, bar.travel * position / bar.range)));
+    }
+
+    // 轨道几何不随每个滚轮事件变化。拖动和内容滚动共用相同的位移。
+    function moveThumb(bar, offset) {
+        if (offset === bar.offset) return;
+        bar.offset = offset;
+        const axis = bar.vertical ? "Y" : "X";
+        applyStyle(bar.thumb.style, bar.thumbStyle, {transform: "translate" + axis + "(" + offset + "px)"});
     }
 
     function axes(element, page) {
@@ -147,26 +174,59 @@
             }
         }
         if (box.left >= box.right || box.top >= box.bottom) return bars.forEach(hide);
-        bars.forEach((bar, index) => visible[index] ? sync(bar, target, box, visible[1-index]) : hide(bar));
+        const config = visible.some(Boolean) ? targetStyle(target) : null;
+        bars.forEach((bar, index) => visible[index] ? sync(bar, target, box, visible[1-index], config) : hide(bar));
+    }
+
+    function flush() {
+        scheduled = false;
+        // 虚拟列表滚动时会频繁增删行。等手势结束再测轨道尺寸和祖先裁剪。
+        if (dragging || scrollIdleTimer) return;
+        if (!layoutDirty) return;
+        layoutDirty = false;
+        update(pageBars, document.scrollingElement, true);
+        update(innerBars, hovered, false);
     }
 
     function schedule() {
-        if (scheduled) return;
+        layoutDirty = true;
+        if (scheduled || scrollIdleTimer || dragging) return;
         scheduled = true;
-        requestAnimationFrame(() => {
-            scheduled = false;
-            update(pageBars, document.scrollingElement, true);
-            update(innerBars, hovered, false);
-        });
+        requestAnimationFrame(flush);
+    }
+
+    function onScroll(event) {
+        if (dragging) return;
+        // 在捕获阶段读取真实位置，避免页面自己的滚动监听器更新虚拟列表后再测量。
+        // 仅处理本次滚动的可见轴，先读完两轴再写样式。禁止用滚轮增量猜测位置。
+        const page = event.target === document || event.target === window;
+        const target = page ? document.scrollingElement : event.target;
+        const [vertical, horizontal] = page ? pageBars : innerBars;
+        const y = vertical.visible && vertical.target === target ? target.scrollTop : null;
+        const x = horizontal.visible && horizontal.target === target ? target.scrollLeft : null;
+        if (y !== null) followPosition(vertical, y);
+        if (x !== null) followPosition(horizontal, x);
+        window.clearTimeout(scrollIdleTimer);
+        scrollIdleTimer = window.setTimeout(() => {
+            scrollIdleTimer = 0;
+            schedule();
+        }, SCROLL_IDLE_MS);
+    }
+
+    function endDrag() {
+        if (!dragging) return;
+        dragging = null;
+        schedule();
     }
 
     const observer = new ResizeObserver(schedule);
     observer.observe(root);
     observer.observe(document.body);
     // 定高容器追加内容时，自身的边框尺寸不变；合并同一帧内的 DOM 变更。
+    // 观察整个文档（含 head 里的 #theme）使换肤改写主题样式也能刷新滚动条配色。
     new MutationObserver(() => {
         if (hovered || !root.classList.contains("dfx-full-card")) schedule();
-    }).observe(document.body, {subtree: true, childList: true, characterData: true});
+    }).observe(document.documentElement, {subtree: true, childList: true, characterData: true});
     function selectTarget(element) {
         if (dragging || element === host) return;
         while (element && element !== root && element !== document.scrollingElement) {
@@ -183,20 +243,21 @@
 
     document.addEventListener("mouseover", e => selectTarget(e.target), true);
     document.addEventListener("focusin", e => selectTarget(e.target), true);
-    document.addEventListener("scroll", schedule, true);
+    window.addEventListener("scroll", onScroll, true);
     document.addEventListener("drifox-scrollbar-refresh", schedule);
-    window.addEventListener("scroll", schedule);
     window.addEventListener("resize", schedule);
     window.addEventListener("mousemove", event => {
         if (!dragging) return;
         const {bar, grab} = dragging;
         if (!bar.travel) return;
         const point = bar.vertical ? event.clientY : event.clientX;
-        setScroll(bar.target, bar.vertical, (point - bar.start - grab) * bar.range / bar.travel);
+        const offset = Math.max(0, Math.min(bar.travel, point - bar.start - grab));
+        moveThumb(bar, offset);
+        setScroll(bar.target, bar.vertical, offset * bar.range / bar.travel);
         event.preventDefault();
         event.stopPropagation();
     }, true);
-    window.addEventListener("mouseup", () => { dragging = null; }, true);
-    window.addEventListener("blur", () => { dragging = null; });
+    window.addEventListener("mouseup", endDrag, true);
+    window.addEventListener("blur", endDrag);
     schedule();
 })();

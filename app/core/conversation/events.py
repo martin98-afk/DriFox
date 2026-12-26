@@ -5,7 +5,11 @@
 与现有 ChatBackend 信号名保持语义对齐，但统一为 ``session_id + event dict`` 通道，
 由 ``ConversationService`` 分配单调 seq 后分发。
 """
+
 from __future__ import annotations
+
+# 归档、删除或丢弃临时会话后通过 UIEventBus 通知插件释放会话资源。
+SESSION_REMOVED = "session_removed"
 
 # ── run 生命周期 ──
 RUN_STARTED = "run_started"

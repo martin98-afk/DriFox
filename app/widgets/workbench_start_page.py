@@ -17,10 +17,14 @@ import re
 from typing import Any, Dict, List, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QCursor
+from PyQt5.QtWidgets import QApplication, QSizePolicy, QVBoxLayout, QWidget
+
+from app.widgets.web_drag_sort import STYLE as DRAG_SORT_STYLE, SCRIPT as DRAG_SORT_SCRIPT
 
 PREFS_STATE_KEY = "workbench_start_page"
+_RECENT_PLUGINS_KEY = "workbench_recent_plugins"
 
 _CSP = (
     '<meta http-equiv="Content-Security-Policy" content="'
@@ -67,6 +71,46 @@ def clear_prefs() -> None:
         state_set(PREFS_STATE_KEY, {})
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[WorkbenchStartPage] 清空管理偏好失败: {e}")
+
+
+def _recent_plugins() -> list[str]:
+    from app.utils.app_state import get
+
+    keys = get(_RECENT_PLUGINS_KEY, [])
+    return [k for k in keys if isinstance(k, str)][:24] if isinstance(keys, list) else []
+
+
+def remember_plugin(key: str) -> None:
+    """只保存可再次打开的入口键，不记录页签标题、网页地址或动态实例 id。"""
+    from app.utils.app_state import set as state_set
+
+    try:
+        keys = _recent_plugins()
+        if not keys or keys[0] != key:
+            state_set(_RECENT_PLUGINS_KEY, [key, *(k for k in keys if k != key)][:24])
+    except OSError as exc:
+        logger.warning(f"[WorkbenchStartPage] 保存最近插件失败: {exc}")
+
+
+def _web_suggestions(rows: list[dict]) -> list[dict[str, str]]:
+    """从浏览器历史选取最近的普通网页，过滤本地文件、内部页和带登录信息的地址。"""
+    pages = []
+    seen = set()
+    for row in rows:
+        url = str(row.get("url") or "").strip()
+        parsed = QUrl(url)
+        if not parsed.isValid() or parsed.scheme() not in ("http", "https") or not parsed.host() or parsed.userInfo():
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        title = str(row.get("title") or "").strip()
+        if not title or title == url:
+            title = parsed.host() + parsed.path()
+        pages.append({"url": url, "host": parsed.host(), "title": title[:160]})
+        if len(pages) == 3:
+            break
+    return pages
 
 
 # ── 主题令牌 → CSS 变量 ───────────────────────────────────────────────
@@ -155,8 +199,15 @@ def theme_snapshot() -> Tuple[str, bool]:
         (f"--fs-{name}", f"{max(8, round(size + delta))}px")
         for name, size in _FONT_SIZES
     ]
+    from app.utils.design_tokens import Animations
+
+    motion = Animations.motion_enabled()
+    pairs.append(("--feedback", f"{Animations.HOVER_MS if motion else 0}ms"))
     body = "; ".join(f"{name}: {value}" for name, value in pairs)
-    return f":root {{ {body}; }}", dark
+    css = f":root {{ {body}; }}"
+    if not motion:
+        css += ".start .pcard:hover { transform:none } .start * { transition:none !important }"
+    return css, dark
 
 
 # ── 页面资源（内联，无外部依赖）──────────────────────────────────────
@@ -168,10 +219,11 @@ _START_HTML = """
       <div class="search-wrap">
         <div class="search-box">
           <span class="s-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span>
-          <input id="q" type="text" placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
+          <input id="q" type="text" role="combobox" aria-controls="pop" aria-expanded="false" aria-autocomplete="list"
+            placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
           <span class="kbd">Ctrl K</span>
         </div>
-        <div class="pop" id="pop"></div>
+        <div class="pop" id="pop" role="listbox"></div>
       </div>
       <div class="sec-head">
         <span class="sec-title">插件</span>
@@ -221,7 +273,7 @@ button{font-family:inherit}
 .search-wrap{position:relative;flex:0 0 auto}
 .search-box{display:flex;align-items:center;gap:10px;height:46px;padding:0 12px 0 14px;
   background:var(--surface);border:1px solid var(--divider);border-radius:12px;
-  transition:border-color .14s,box-shadow .14s}
+  transition:border-color var(--feedback,120ms) ease-out,box-shadow var(--feedback,120ms) ease-out}
 .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--hover)}
 .search-box .s-ic{display:inline-flex;color:var(--text-3);flex:0 0 auto}
 .search-box input{flex:1;min-width:0;border:0;outline:0;background:transparent;
@@ -234,15 +286,22 @@ button{font-family:inherit}
   background:var(--surface);border:1px solid var(--border);border-radius:10px;
   box-shadow:0 12px 30px rgba(0,0,0,.22);padding:5px}
 .pop.open{display:block}
+.pop-results{position:relative;max-height:min(360px,40vh);overflow-y:auto;overscroll-behavior:contain}
 .pop-label{font-size:var(--fs-10-5);color:var(--text-3);padding:5px 8px 3px}
 .pop-item{appearance:none;border:0;background:transparent;width:100%;text-align:left;
   display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;
   font-size:var(--fs-12-5);color:var(--text);cursor:pointer}
-.pop-item:hover,.pop-item.sel{background:var(--selected)}
+.pop-item:hover{background:var(--hover)}
+.pop-item.sel{background:var(--selected);box-shadow:inset 3px 0 var(--accent)}
+.pop-item>span:nth-child(2){min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pop-item,.ghost-btn{transition:background-color var(--feedback,120ms) ease-out}
+.pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible{
+  outline:2px solid var(--accent);outline-offset:-2px}
 .pop-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
   color:var(--text-2);flex:0 0 auto}
 .pop-ic img.ic{width:15px;height:15px}
-.pop-sub{margin-left:auto;font-size:var(--fs-10-5);color:var(--text-3)}
+.pop-sub{margin-left:auto;flex-shrink:0;max-width:42%;overflow:hidden;white-space:nowrap;
+  text-overflow:ellipsis;font-size:var(--fs-10-5);color:var(--text-3)}
 .pop-divider{height:1px;background:var(--divider);margin:4px 6px}
 .pop-foot{padding:4px 8px 2px;font-size:var(--fs-10-5);color:var(--text-3)}
 
@@ -254,7 +313,7 @@ button{font-family:inherit}
 .pcard{appearance:none;font-family:inherit;display:flex;flex-direction:row;align-items:center;
   justify-content:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--divider);
   border-radius:12px;background:var(--surface);color:var(--text);cursor:pointer;text-align:left;
-  transition:border-color .14s,transform .14s}
+  transition:border-color var(--feedback,120ms) ease-out,transform var(--feedback,120ms) ease-out}
 .pcard:hover{border-color:var(--accent);transform:translateY(-1px)}
 .pcard:active{transform:translateY(0)}
 .pcard .pic{width:32px;height:32px;border-radius:8px;background:var(--hover);color:var(--accent);
@@ -282,16 +341,12 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
   border-radius:9px;background:var(--surface);font-size:var(--fs-12-5);cursor:grab;
   user-select:none;-webkit-user-select:none;touch-action:none;
   transition:transform .18s cubic-bezier(.25,.46,.45,.94),border-color .14s}
-.mrow .grip{display:inline-flex;color:var(--text-3);cursor:grab;padding:2px 0}
+.mrow .grip{display:inline-flex;align-items:center;color:var(--text-2);cursor:grab;padding:2px 0;opacity:1}
 .mrow .mpic{width:24px;height:24px;border-radius:7px;background:var(--hover);color:var(--accent);
   display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;overflow:hidden}
 .mrow .mpic img.ic{width:15px;height:15px}
 .mrow .mname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mrow.off{opacity:.5}
-.mrow.dragging{opacity:.96;border-color:var(--accent);box-shadow:0 10px 26px rgba(0,0,0,.22);
-  cursor:grabbing;transition:none;position:relative}
-.mplaceholder{list-style:none;flex:0 0 auto;border:1px dashed var(--divider);border-radius:9px;
-  background:transparent}
 .eye{appearance:none;border:0;background:transparent;color:var(--text-3);width:26px;height:26px;
   border-radius:6px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto}
 .eye:hover{background:var(--hover);color:var(--text)}
@@ -306,12 +361,15 @@ _START_JS = r"""
   'use strict';
 
   var entries = [];
+  var recentPlugins = [], recentPages = [];
+  var popRequested = false;
   var query = '';
   var sel = 0;
+  var hits = [];
+  var options = [];
   var bridge = null;
-  var drag = null;
+  var mgrSort = null;
 
-  var ICON_GRIP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></svg>';
   var ICON_EYE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
   var ICON_EYE_OFF = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.4 10.4 0 0 1 12 5c6.5 0 10 7 10 7a13 13 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13 13 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.39-1.61"/><path d="m2 2 20 20"/></svg>';
   var ICON_GLOBE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>';
@@ -351,11 +409,17 @@ _START_JS = r"""
     renderAll();
   };
 
+  window.__startApplyRecent = function (keys, pages) {
+    recentPlugins = keys;
+    recentPages = pages;
+    if (popRequested && !query.trim()) renderPop();
+  };
+
   window.__startApplyTheme = function (css, dark) {
     var style = $('theme');
     if (style) style.textContent = css;
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-    if (query.trim()) renderPop();
+    if (popRequested) renderPop();
   };
 
   function send(action) {
@@ -393,11 +457,11 @@ _START_JS = r"""
   }
 
   function renderManager() {
-    if (drag) finishDrag();
+    if (mgrSort && mgrSort.isDragging()) mgrSort.finish();
     var list = $('mgrList');
     list.innerHTML = entries.map(function (e) {
       return '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '">' +
-        '<span class="grip">' + ICON_GRIP + '</span>' +
+        '<span class="grip">' + ((window.WebDragSort && window.WebDragSort.gripHtml) || '<span class="wds-grip"></span>') + '</span>' +
         '<span class="mpic">' + iconHtml(e) + '</span>' +
         '<span class="mname">' + esc(e.title) + '</span>' +
         '<button type="button" class="eye" data-eye="' + esc(e.key) + '" title="' +
@@ -420,52 +484,120 @@ _START_JS = r"""
     }
     var dark = document.documentElement.getAttribute('data-theme') === 'dark';
     var src = dark ? (e.dark || e.light) : (e.light || e.dark);
-    return '<img class="ic" src="' + esc(src || '') + '" alt="">';
+    var iconClass = dark && e.invert ? 'ic d invert' : 'ic';
+    return '<img class="' + iconClass + '" src="' + esc(src || '') + '" alt="">';
+  }
+
+  function hitHtml(e, index) {
+    var web = !!e.host;
+    return '<button type="button" class="pop-item" role="option" tabindex="-1" id="hit-' + index +
+      '" data-pick="' + index + '" title="' + esc(e.title) + '">' +
+      '<span class="pop-ic">' + (web ? ICON_GLOBE : popIcon(e)) + '</span>' +
+      '<span>' + esc(e.title) + '</span>' +
+      (web ? '<span class="pop-sub">' + esc(e.host) + '</span>' : '') + '</button>';
+  }
+
+  function recentHtml() {
+    var html = '<div class="pop-results" id="popResults">';
+    if (recentPages.length) {
+      html += '<div class="pop-label">最近访问</div>' + recentPages.map(hitHtml).join('');
+    }
+    if (hits.length > recentPages.length) {
+      if (recentPages.length) html += '<div class="pop-divider"></div>';
+      html += '<div class="pop-label">最近使用的插件</div>';
+      for (var i = recentPages.length; i < hits.length; i++) html += hitHtml(hits[i], i);
+    }
+    return html + '</div>';
+  }
+
+  function searchHtml(q) {
+    var html = '';
+    if (hits.length) {
+      html += '<div class="pop-label">插件</div><div class="pop-results" id="popResults">';
+      html += hits.map(hitHtml).join('');
+      html += '</div><div class="pop-divider"></div>';
+    }
+    return html + '<div class="pop-label">网页</div>' +
+      '<button type="button" class="pop-item" role="option" tabindex="-1" id="hit-' + hits.length +
+      '" data-pick="' + hits.length + '">' +
+        '<span class="pop-ic">' + ICON_GLOBE + '</span>' +
+        '<span>在浏览器中搜索“' + esc(q) + '”</span>' +
+      '</button>';
+  }
+
+  function fitRecentList() {
+    if (!$('pop').classList.contains('recents')) return;
+    var list = $('popResults'), foot = $('pop').querySelector('.pop-foot');
+    var available = window.innerHeight - list.getBoundingClientRect().top - foot.offsetHeight - 14;
+    list.style.maxHeight = Math.max(48, Math.min(360, available)) + 'px';
   }
 
   function renderPop() {
-    var pop = $('pop');
-    var q = query.trim();
-    if (!q) { pop.className = 'pop'; pop.innerHTML = ''; return; }
-    var hits = matchEntries();
-    var html = '';
-    var idx = 0;
-    if (hits.length) {
-      html += '<div class="pop-label">插件</div>';
-      hits.forEach(function (e) {
-        html += '<button type="button" class="pop-item' + (sel === idx ? ' sel' : '') + '" data-pick="' + idx + '">' +
-          '<span class="pop-ic">' + popIcon(e) + '</span>' +
-          '<span>' + esc(e.title) + '</span>' +
-        '</button>';
-        idx++;
-      });
-      html += '<div class="pop-divider"></div>';
+    var pop = $('pop'), q = query.trim();
+    // 清单热更新跟随已选条目。空输入没有「网页搜索」兜底项。
+    var previous = hits[sel], web = options.length && sel === hits.length;
+    if (q) {
+      hits = matchEntries();
+    } else {
+      var plugins = recentPlugins.map(findEntry).filter(function (e) { return e && !e.hidden; });
+      hits = recentPages.concat(plugins.slice(0, 3));
+      if (!hits.length) { hidePop(true); return; }
     }
-    html += '<div class="pop-label">网页</div>' +
-      '<button type="button" class="pop-item' + (sel === idx ? ' sel' : '') + '" data-pick="' + idx + '">' +
-        '<span class="pop-ic">' + ICON_GLOBE + '</span>' +
-        '<span>在浏览器中搜索“' + esc(q) + '”</span>' +
-      '</button>' +
+    if (previous) sel = Math.max(0, hits.findIndex(function (e) { return e.key === previous.key; }));
+    else if (web) sel = hits.length;
+    pop.innerHTML = (q ? searchHtml(q) : recentHtml()) +
       '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
-    pop.innerHTML = html;
-    pop.className = 'pop open';
+    pop.className = q ? 'pop open' : 'pop open recents';
+    options = pop.querySelectorAll('.pop-item');
+    $('q').setAttribute('aria-expanded', 'true');
+    if (!q) fitRecentList();
+    selectHit(sel);
+  }
+
+  // 搜索结果变化后才重建列表。方向键只移动当前项，并且只滚动弹层。
+  function selectHit(index) {
+    var prev = options[sel], row = options[index];
+    if (!row) return;
+    if (prev && prev !== row) {
+      prev.classList.remove('sel');
+      prev.setAttribute('aria-selected', 'false');
+    }
+    sel = index;
+    row.classList.add('sel');
+    row.setAttribute('aria-selected', 'true');
+    $('q').setAttribute('aria-activedescendant', row.id);
+    // 推荐和搜索共用键盘导航。网页搜索操作和键盘提示始终在滚动区域外。
+    if (index === hits.length) return;
+    var list = $('popResults'), top = row.offsetTop, end = top + row.offsetHeight;
+    if (index === 0) list.scrollTop = 0;
+    else if (top < list.scrollTop) list.scrollTop = top;
+    else if (end > list.scrollTop + list.clientHeight) list.scrollTop = end - list.clientHeight;
   }
 
   function renderAll() {
+    if ($('app').classList.contains('managing')) { renderManager(); return; }
     renderGrid();
-    renderManager();
-    if (query.trim()) renderPop();
+    if (popRequested) renderPop();
   }
 
   // ── 交互 ──
 
+  function hidePop(waiting) {
+    // 历史异步返回前可能没有任何推荐。失焦或 Esc 后的迟到结果不能重新展开。
+    popRequested = waiting === true;
+    sel = 0;
+    hits = [];
+    options = [];
+    $('q').setAttribute('aria-expanded', 'false');
+    $('q').removeAttribute('aria-activedescendant');
+    $('pop').className = 'pop';
+    $('pop').replaceChildren();
+  }
+
   function closePop() {
     query = '';
-    sel = 0;
-    var input = $('q');
-    if (input) input.value = '';
-    var pop = $('pop');
-    if (pop) { pop.className = 'pop'; pop.innerHTML = ''; }
+    $('q').value = '';
+    hidePop();
   }
 
   function openEntry(e) {
@@ -473,9 +605,10 @@ _START_JS = r"""
   }
 
   function pick(idx) {
-    var hits = matchEntries();
     if (idx < hits.length) {
-      openEntry(hits[idx]);
+      if (hits[idx].host) send({ type: 'recentWeb', key: hits[idx].key });
+      else openEntry(hits[idx]);
+      hidePop();
       return;
     }
     var q = query.trim();
@@ -485,45 +618,94 @@ _START_JS = r"""
 
   function bind() {
     var input = $('q');
+    function requestPop() {
+      if (popRequested || document.activeElement !== input) return;
+      popRequested = true;
+      renderPop();
+    }
     input.addEventListener('input', function () {
       query = input.value;
       sel = 0;
-      renderPop();
+      hits = [];
+      options = [];
+      if (document.activeElement === input) {
+        popRequested = true;
+        renderPop();
+      }
     });
-    input.addEventListener('focus', function () {
-      if (query.trim()) renderPop();
-    });
+    input.addEventListener('focus', requestPop);
+    input.addEventListener('click', requestPop);
+    input.addEventListener('blur', function () { hidePop(); });
+    window.addEventListener('blur', function () { hidePop(); });
+    window.addEventListener('resize', fitRecentList);
     input.addEventListener('keydown', function (ev) {
-      if (!query.trim()) return;
-      var total = matchEntries().length + 1;
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault(); sel = (sel + 1) % total; renderPop();
-      } else if (ev.key === 'ArrowUp') {
-        ev.preventDefault(); sel = (sel - 1 + total) % total; renderPop();
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault(); closePop(); return;
+      }
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || (ev.key === 'Enter' && query.trim())) requestPop();
+      if (!options.length) return;
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        var step = ev.key === 'ArrowDown' ? 1 : -1;
+        selectHit((sel + step + options.length) % options.length);
       } else if (ev.key === 'Enter') {
         ev.preventDefault(); pick(sel);
-      } else if (ev.key === 'Escape') {
-        ev.preventDefault(); closePop();
       }
     });
 
     $('pop').addEventListener('mousedown', function (ev) {
+      if (ev.target.closest && ev.target.closest('.pop-item')) ev.preventDefault();
+    });
+    $('pop').addEventListener('click', function (ev) {
       var item = ev.target.closest ? ev.target.closest('.pop-item') : null;
-      if (!item) return;
-      ev.preventDefault();
-      pick(Number(item.getAttribute('data-pick')));
+      if (item) pick(Number(item.getAttribute('data-pick')));
     });
 
     document.addEventListener('mousedown', function (ev) {
       var wrap = document.querySelector('.search-wrap');
       if (wrap && wrap.contains(ev.target)) return;
-      var pop = $('pop');
-      if (pop && pop.className.indexOf('open') !== -1) { pop.className = 'pop'; }
+      if (popRequested) hidePop();
     });
 
-    $('grid').addEventListener('click', function (ev) {
+    var grid = $('grid');
+    var press = null, holdTimer = 0, dragged = null;
+    function cancelHold() {
+      clearTimeout(holdTimer);
+      holdTimer = 0;
+      press = null;
+    }
+    function beginDrag() {
+      var start = press;
+      cancelHold();
+      if (!start || !grid.contains(start.button)) return;
+      dragged = start.button;
+      send({ type: 'drag', key: start.button.getAttribute('data-key') });
+    }
+    grid.addEventListener('mousedown', function (ev) {
+      if (ev.button !== 0) return;
+      cancelHold();
+      dragged = null;
       var btn = ev.target.closest ? ev.target.closest('.pcard') : null;
       if (!btn) return;
+      press = {button: btn, x: ev.clientX, y: ev.clientY};
+      holdTimer = setTimeout(beginDrag, 400);
+    });
+    document.addEventListener('mousemove', function (ev) {
+      if (!press) return;
+      if (!(ev.buttons & 1)) cancelHold();
+      else if (Math.abs(ev.clientX - press.x) + Math.abs(ev.clientY - press.y) > 8) beginDrag();
+    });
+    document.addEventListener('mouseup', cancelHold);
+    window.addEventListener('blur', cancelHold);
+    grid.addEventListener('wheel', cancelHold);
+    grid.addEventListener('dragstart', function (ev) {
+      ev.preventDefault();
+      beginDrag();
+    });
+    grid.addEventListener('click', function (ev) {
+      var btn = ev.target.closest ? ev.target.closest('.pcard') : null;
+      if (!btn || (ev.detail !== 0 && btn === dragged)) return;
       var e = findEntry(btn.getAttribute('data-key'));
       if (e) openEntry(e);
     });
@@ -535,7 +717,7 @@ _START_JS = r"""
     });
     $('mgrDone').addEventListener('click', function () {
       $('app').classList.remove('managing');
-      renderGrid();
+      renderAll();
     });
     $('mgrReset').addEventListener('click', function () {
       if (bridge && bridge.resetPrefs) bridge.resetPrefs();
@@ -548,35 +730,35 @@ _START_JS = r"""
       if (!e) return;
       e.hidden = !e.hidden;
       renderManager();
-      renderGrid();
       savePrefs();
     });
 
-    // 管理列表拖拽排序：pointer 事件（Servo 不支持 HTML5 drag & drop）
-    // 被拖行 fixed 跟随指针 + 占位符换位 + FLIP 补位动画
-    $('mgrList').addEventListener('pointerdown', function (ev) {
-      var row = ev.target.closest ? ev.target.closest('.mrow') : null;
-      if (!row) return;
-      if (ev.target.closest && ev.target.closest('[data-eye]')) return;
-      if (typeof ev.button === 'number' && ev.button !== 0) return;
-      if (drag) return;
-      ev.preventDefault();
-      try { row.setPointerCapture(ev.pointerId); } catch (e) {}
-      beginDrag(ev, row);
+    // 管理列表拖拽排序：复用系统级 WebDragSort（浮起 + 占位槽 + FLIP 补位）
+    mgrSort = window.WebDragSort.attach($('mgrList'), {
+      itemSelector: '.mrow',
+      ignoreSelector: '[data-eye]',
+      onReorder: function (info) {
+        var rows = info.order || [];
+        var byKey = {};
+        entries.forEach(function (e) { byKey[e.key] = e; });
+        var next = [];
+        for (var i = 0; i < rows.length; i++) {
+          var e = byKey[rows[i].getAttribute('data-key')];
+          if (e) next.push(e);
+        }
+        if (next.length === entries.length && !sameOrder(next, entries)) {
+          entries = next;
+          savePrefs();
+        }
+      },
     });
-    document.addEventListener('pointermove', function (ev) {
-      if (!drag) return;
-      drag.row.style.top = (drag.top + ev.clientY - drag.startY) + 'px';
-      placePlaceholder(ev.clientY);
-    });
-    document.addEventListener('pointerup', finishDrag);
-    document.addEventListener('pointercancel', finishDrag);
 
     document.addEventListener('keydown', function (ev) {
       if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
         ev.preventDefault();
         input.focus();
         input.select();
+        requestPop();
       }
     });
   }
@@ -589,108 +771,6 @@ _START_JS = r"""
     return true;
   }
 
-
-  function reorderWithFlip(mutate) {
-    var list = $('mgrList');
-    var nodes = [];
-    var kids = list.children;
-    for (var i = 0; i < kids.length; i++) {
-      if (kids[i].classList && kids[i].classList.contains('mrow')) nodes.push(kids[i]);
-    }
-    // 先落定上一轮动画（清 transform）再测布局位置，避免叠加错位
-    for (var i = 0; i < nodes.length; i++) {
-      nodes[i].style.transition = 'none';
-      nodes[i].style.transform = '';
-    }
-    var tops = [];
-    for (var i = 0; i < nodes.length; i++) tops.push(nodes[i].getBoundingClientRect().top);
-    mutate();
-    for (var i = 0; i < nodes.length; i++) {
-      var n = nodes[i];
-      var after = n.getBoundingClientRect().top;
-      var d = tops[i] - after;
-      if (Math.abs(d) > 0.5) {
-        n.style.transform = 'translateY(' + d + 'px)';
-        void n.offsetHeight; // 强制回流：让过渡从偏移值起跳
-        n.style.transition = 'transform .18s cubic-bezier(.25,.46,.45,.94)';
-        n.style.transform = '';
-      } else {
-        n.style.transition = '';
-      }
-    }
-  }
-
-  function beginDrag(ev, row) {
-    var list = $('mgrList');
-    var rect = row.getBoundingClientRect();
-    var ph = document.createElement('li');
-    ph.className = 'mplaceholder';
-    ph.style.height = rect.height + 'px';
-    list.insertBefore(ph, row);
-    list.removeChild(row);
-    document.body.appendChild(row);
-    row.style.position = 'fixed';
-    row.style.left = rect.left + 'px';
-    row.style.top = rect.top + 'px';
-    row.style.width = rect.width + 'px';
-    row.style.height = rect.height + 'px';
-    row.style.margin = '0';
-    row.style.zIndex = '40';
-    row.style.pointerEvents = 'none';
-    row.classList.add('dragging');
-    drag = { row: row, ph: ph, startY: ev.clientY, top: rect.top, pointerId: ev.pointerId };
-  }
-
-  function placePlaceholder(clientY) {
-    if (!drag) return;
-    var list = $('mgrList');
-    var rows = list.querySelectorAll('.mrow'); // 被拖行已移到 body，不在其中
-    var after = null;
-    for (var i = 0; i < rows.length; i++) {
-      var b = rows[i].getBoundingClientRect();
-      if (clientY < b.top + b.height / 2) { after = rows[i]; break; }
-    }
-    var curNext = drag.ph.nextElementSibling;
-    if ((after || null) === (curNext || null)) return;
-    reorderWithFlip(function () {
-      if (after) list.insertBefore(drag.ph, after); else list.appendChild(drag.ph);
-    });
-  }
-
-  function finishDrag() {
-    if (!drag) return;
-    var list = $('mgrList');
-    var row = drag.row;
-    var ph = drag.ph;
-    if (ph.parentNode) {
-      list.insertBefore(row, ph);
-      list.removeChild(ph);
-    } else {
-      list.appendChild(row);
-    }
-    row.style.position = '';
-    row.style.left = '';
-    row.style.top = '';
-    row.style.width = '';
-    row.style.height = '';
-    row.style.margin = '';
-    row.style.zIndex = '';
-    row.style.pointerEvents = '';
-    row.classList.remove('dragging');
-    drag = null;
-    var rows = list.querySelectorAll('.mrow');
-    var byKey = {};
-    entries.forEach(function (e) { byKey[e.key] = e; });
-    var next = [];
-    for (var i = 0; i < rows.length; i++) {
-      var e = byKey[rows[i].getAttribute('data-key')];
-      if (e) next.push(e);
-    }
-    if (next.length === entries.length && !sameOrder(next, entries)) {
-      entries = next;
-      savePrefs();
-    }
-  }
 
   bind();
 })();
@@ -711,10 +791,11 @@ def build_document(theme_css: str, dark: bool) -> str:
         '<meta charset="utf-8">\n'
         + _CSP + "\n"
         + '<style id="theme">' + theme_css + "</style>\n"
-        + "<style>body{" + font_css + "}" + _START_CSS + "</style>\n"
+        + "<style>body{" + font_css + "}" + _START_CSS + DRAG_SORT_STYLE + "</style>\n"
         + "</head>\n<body>\n"
         + _START_HTML
         + '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>\n'
+        + "<script>" + DRAG_SORT_SCRIPT + "</script>\n"
         + "<script>" + _START_JS + "</script>\n"
         + "</body>\n</html>\n"
     )
@@ -757,13 +838,15 @@ class WorkbenchStartPage(QWidget):
     """右侧工作台开始页（WebView 渲染）。
 
     信号：
+        pluginDragRequested(kind, id, point)：按住插件卡后起拖
         pluginRequested(kind, id)：点击插件卡片或搜索选中的插件
-        webSearchRequested(query)：搜索框里的「在浏览器中搜索」
+        webSearchRequested(query)：网页搜索词或用户选中的历史网址
         prefsChanged(order, hidden)：管理视图改动排序/隐藏
         prefsResetRequested()：恢复默认
     """
 
     pluginRequested = pyqtSignal(str, str)
+    pluginDragRequested = pyqtSignal(str, str, object)
     webSearchRequested = pyqtSignal(str)
     prefsChanged = pyqtSignal(list, list)
     prefsResetRequested = pyqtSignal()
@@ -775,7 +858,13 @@ class WorkbenchStartPage(QWidget):
         self._bridge: _StartBridge | None = None
         self._ready = False
         self._entries: List[Dict[str, Any]] = []
+        self._recent_plugins: list[str] = []
+        self._web_pages: list[dict[str, str]] = []
+        self._history_request: object | None = None
+        self._history_version = 0
+        self._recent_dirty = False
         self._theme_css, self._dark = theme_snapshot()
+        self._theme_dirty = self._entries_dirty = True
         self._push_pending = False
         self._idle_release_timer = QTimer(self)
         self._idle_release_timer.setSingleShot(True)
@@ -792,16 +881,62 @@ class WorkbenchStartPage(QWidget):
 
     def set_entries(self, entries: List[Dict[str, Any]]) -> None:
         """更新插件条目（顺序即网格/管理视图的显示顺序）"""
+        if self._entries == entries:
+            return
         self._entries = [dict(e) for e in (entries or [])]
-        self._schedule_push()
+        self._entries_dirty = True
+        self.refresh_data()
 
     def refresh_theme(self) -> None:
         """主题切换：重新取主题令牌并刷到页面（不重建文档）"""
-        self._theme_css, self._dark = theme_snapshot()
+        theme = theme_snapshot()
+        if theme == (self._theme_css, self._dark):
+            return
+        self._theme_css, self._dark = theme
+        self._theme_dirty = True
         self._schedule_push()
 
     # 面板切页/刷新沿用的通用协议名
     def refresh_data(self) -> None:
+        if self.isVisible():
+            keys = _recent_plugins()
+            if keys != self._recent_plugins:
+                self._recent_plugins = keys
+                self._recent_dirty = True
+            self._refresh_web_pages()
+        self._schedule_push()
+
+    def _refresh_web_pages(self) -> None:
+        """浏览器按需异步提供历史。开始页本身不读取插件数据库。"""
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        browser = UIPluginRegistry.get_instance().get_floating_cards().get("browser")
+        load = (getattr(browser, "metadata", None) or {}).get("recent_web_pages")
+        if not callable(load) or not any(e["key"] == "card:browser" and not e.get("hidden") for e in self._entries):
+            self._history_request = None
+            self._set_web_pages([])
+            return
+        if self._history_request is not None:
+            return
+        request = self._history_request = object()
+
+        def received(rows):
+            if self._history_request is request:
+                self._history_request = None
+                self._set_web_pages(_web_suggestions(rows))
+
+        try:
+            load(self, received)
+        except Exception as exc:
+            logger.warning(f"[WorkbenchStartPage] 读取浏览历史失败: {exc}")
+            received([])
+
+    def _set_web_pages(self, pages: list[dict[str, str]]) -> None:
+        if self._web_pages == pages:
+            return
+        self._web_pages = pages
+        self._history_version += 1
+        self._recent_dirty = True
         self._schedule_push()
 
     # ── WebView 生命周期（懒创建：工作台没有展开过时不创建 Servo 视图）──
@@ -810,9 +945,12 @@ class WorkbenchStartPage(QWidget):
         super().showEvent(event)
         self._idle_release_timer.stop()
         self._ensure_view()
+        self.refresh_data()
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         super().hideEvent(event)
+        self._history_request = None
+        self._set_web_pages([])
         if self._view is not None and _IDLE_RELEASE_MS > 0:
             self._idle_release_timer.start(_IDLE_RELEASE_MS)
 
@@ -875,6 +1013,8 @@ class WorkbenchStartPage(QWidget):
     def _schedule_push(self) -> None:
         if not self._ready or self._push_pending:
             return
+        if not (self._theme_dirty or self._entries_dirty or self._recent_dirty):
+            return
         self._push_pending = True
         QTimer.singleShot(0, self._flush_push)
 
@@ -882,16 +1022,28 @@ class WorkbenchStartPage(QWidget):
         self._push_pending = False
         if not self._ready:
             return
-        state = json.dumps({"entries": self._entries}, ensure_ascii=False)
-        self._run_js(
-            "window.__startApplyTheme && window.__startApplyTheme("
-            + json.dumps(self._theme_css) + ", " + ("true" if self._dark else "false") + ");"
-            "window.__startApplyState && window.__startApplyState(" + json.dumps(state) + ");"
-        )
+        scripts = []
+        if self._theme_dirty:
+            scripts.append(f"window.__startApplyTheme({json.dumps(self._theme_css)}, {json.dumps(self._dark)});")
+        if self._entries_dirty:
+            state = json.dumps({"entries": self._entries}, ensure_ascii=False)
+            scripts.append(f"window.__startApplyState({json.dumps(state)});")
+        if self._recent_dirty:
+            # 只传标题、站点与当前快照的键。完整 URL 不进入文档，也不接受 JS 自报的历史地址。
+            pages = [
+                {"key": f"web:{self._history_version}:{i}", "title": page["title"], "host": page["host"]}
+                for i, page in enumerate(self._web_pages)
+            ]
+            scripts.append(f"window.__startApplyRecent({json.dumps(self._recent_plugins)}, {json.dumps(pages)});")
+        self._theme_dirty = self._entries_dirty = self._recent_dirty = False
+        self._run_js("".join(scripts))
 
     # ── JS 回调 ──
 
     def _on_bridge_ready(self) -> None:
+        # 隐藏超时后创建的是全新文档，需要重新发送完整快照。
+        self._theme_dirty = self._entries_dirty = True
+        self._recent_dirty = bool(self._recent_plugins or self._web_pages)
         self._ready = True
         self._schedule_push()
 
@@ -903,11 +1055,24 @@ class WorkbenchStartPage(QWidget):
         if not isinstance(data, dict):
             return
         kind = data.get("type")
+        if kind == "drag":
+            if not self.isVisible() or not QApplication.mouseButtons() & Qt.LeftButton:
+                return
+            key = data.get("key")
+            entry = next((e for e in self._entries if e["key"] == key and not e.get("hidden")), None)
+            if entry is not None:
+                self.pluginDragRequested.emit(entry["kind"], entry["id"], QCursor.pos())
+            return
         if kind == "open":
             entry_kind = str(data.get("kind") or "")
             entry_id = str(data.get("id") or "")
             if entry_kind and entry_id:
                 self.pluginRequested.emit(entry_kind, entry_id)
+        elif kind == "recentWeb":
+            for i, page in enumerate(self._web_pages):
+                if data.get("key") == f"web:{self._history_version}:{i}":
+                    self.webSearchRequested.emit(page["url"])
+                    break
         elif kind == "webSearch":
             q = str(data.get("query") or "").strip()
             if q:

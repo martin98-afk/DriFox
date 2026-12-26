@@ -73,11 +73,15 @@ def test_prose_lines_do_not_create_per_line_slices(monkeypatch):
 def test_all_stream_prefixes_match_original_state_machine(monkeypatch, text, chunk_size):
     languages = {"echarts", "mermaid", "html", "widget", "svg", "plugin_chart", "plugin.chart+v2"}
     monkeypatch.setattr(core, "_is_render_fence_lang", lambda lang: lang.lower() in languages)
+    fences = core.LiveFenceScan()
     for end in [*range(0, len(text), chunk_size), len(text)]:
         prefix = text[:end]
         pos, pending = _reference(prefix, languages)
         assert core._first_unclosed_chart_fence_pos(prefix) == pos, repr(prefix)
         assert core._has_unclosed_chart_fence(prefix) == pending, repr(prefix)
+        assert fences.scan(prefix) == core._scan_chart_fences(prefix)
+        assert core._has_unclosed_chart_fence(prefix, fences=fences) == pending
+        assert core._tail_before_unclosed_block(prefix, fences=fences) == core._tail_before_unclosed_block(prefix)
 
 
 @pytest.mark.parametrize("lookup", [core._first_unclosed_chart_fence_pos, core._has_unclosed_chart_fence])
@@ -97,3 +101,41 @@ def test_repeated_fences_resolve_each_language_once_per_scan(monkeypatch, lookup
     languages.clear()  # 下一次扫描必须看见插件卸载，不缓存跨批结果。
     result = lookup(prose)
     assert result is False or result == -1
+
+
+def test_live_fences_recheck_unclosed_plugin_and_rewrites(monkeypatch):
+    languages = set()
+    monkeypatch.setattr(core, "_is_render_fence_lang", languages.__contains__)
+    scan = core.LiveFenceScan()
+    closed = "前文\r\n~~~python\r\nx\r\n~~~\r\n"
+    partial = closed + "~~~plugin\r\n秘密"
+    assert scan.scan(closed) == (-1, False)
+    assert scan.scan(partial) == (-1, True)
+    languages.add("plugin")
+    assert scan.scan(partial) == (len(closed), True)
+    # 内容等长改写、回退、重新开始和协议嵌套都不能沿用已经失效的边界。
+    for text in (
+        partial.replace("python", "plugin").replace("~~~\r", "正文啊\r"),
+        "前",
+        "",
+        closed + "<think>" + partial,
+    ):
+        assert scan.scan(text) == core._scan_chart_fences(text)
+        assert core._tail_before_unclosed_block(text, fences=scan) == core._tail_before_unclosed_block(text)
+
+
+def test_persistent_misaligned_chunks_skip_finished_lines(monkeypatch):
+    scanned = 0
+    original = core._scan_chart_fences
+
+    def track(text):
+        nonlocal scanned
+        scanned += len(text)
+        return original(text)
+
+    scan = core.LiveFenceScan()
+    monkeypatch.setattr(core, "_scan_chart_fences", track)
+    chunk = "前文" * 50 + "\n~~~python\nx = 42\n~~~\n下一段"
+    for i in range(1, 161):
+        assert scan.scan(chunk * i) == (-1, False)
+    assert scanned < 10 * len(chunk) * 160

@@ -56,7 +56,6 @@ worker 侧用签名探测区分新旧实现：`create_stream` 接受 `client` �
 
 **注册表行为**：按 id 解析，无该 id 回退 `"openai_chat"`；registry 不自带 fallback 实例，全无时 `resolve` 返回 `None` 由调用方决定降级。
 
-**参考**：契约 `app/plugins/contracts/protocol_transport.py`；实现 `plugins/system-transports/transports/{openai_chat,openai_responses,anthropic_messages}.py`。
 
 ---
 
@@ -69,7 +68,7 @@ class StreamEventSink(Protocol):
     def consume(self, event: StreamEvent, ...) -> ...: ...
 ```
 
-**分派机制**：`StreamSinkRegistry` 按 id 解析，无该 id 回退 `"openai_chat"`；默认实现 `plugins/system-stream-sinks/stream_sinks/openai_chat.py`。
+**分派机制**：`StreamSinkRegistry` 按 id 解析，无该 id 回退 `"openai_chat"`。
 
 **分工边界**（四者不可混）：
 
@@ -82,7 +81,6 @@ class StreamEventSink(Protocol):
 
 新增协议 = 新插件（transport + 可选 sink），主程序 worker/backend 零改动。
 
-**参考**：契约 `app/plugins/contracts/stream_sink.py`；注册表 `app/plugins/registries/stream_sink_registry.py`。
 
 ---
 
@@ -174,7 +172,6 @@ for tier in self._chain(view.stage):          # 按 order 升序
 
 `get_budget_resolver()` 先取 `_active_resolver`（默认 `"builtin"`），取不到则取第一个已注册的。可用 `set_active_resolver(id)` 切换。解析器抛错或零注册时，pipeline 回退 `_fallback_budget`：`budget = max(500, ctx_limit - 4096)`，`target = budget * 0.6`。这个兜底刻意不复刻插件内的系统提示挤压策略——插件在时策略归插件，插件不在时够用即可。
 
-**参考**：契约 `app/plugins/contracts/context_policy.py`（可 import）；注册表 `app/plugins/registries/context_policy_registry.py`（可 import）；内置实现 `plugins/system-context/`（**装机环境可见**）。
 
 > 本文已把 `ContextView` 字段表、cascade 编排伪代码、`TierOutcome` 语义全部写进正文，不依赖打开主程序源码。
 
@@ -194,7 +191,6 @@ class ContextBudgetResolver(Protocol):
 
 **零注册语义**：`resolve_chain` 返回空链意味着「不做任何上下文管理」= 全量发送，不抛错（与 StorageRegistry 的 noop 兜底不同，这里只打 warning，不改写入语义）。
 
-**参考**：实现 `plugins/system-context/budget_resolvers/builtin.py`（按模型上下文容量算历史消息可用 token）。
 
 ---
 

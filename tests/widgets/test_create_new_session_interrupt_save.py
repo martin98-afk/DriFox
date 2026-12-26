@@ -171,6 +171,8 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
 
     # 会话切换哨兵
+    inst._store_window_model_for_session = MagicMock()
+    inst._current_session_id = ""
     inst._session_switched = False
     inst._pending_session_hook = False
     inst._is_streaming = streaming
@@ -192,7 +194,6 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     session.session_id = "new-session-001"
     backend.create_session.return_value = session
     backend.set_session_context = MagicMock()
-    backend.clear_todo_list = MagicMock()
     inst.backend = backend
 
     # 关键 spy
@@ -212,6 +213,7 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     inst._virtual_scroll_timer = MagicMock()
     inst._history_preview_messages = None
     inst._clear_chat_area = MagicMock()
+    inst._set_welcome_layout = MagicMock()
     inst.title_edit = MagicMock()
     inst.node_preview = MagicMock()
     inst._update_history_questions_badge = MagicMock()
@@ -364,7 +366,7 @@ def test_replaced_cards_release_resources_on_next_tick(qtbot, monkeypatch, has_c
     assert host._flush_deleted_chat_widgets.call_count == int(has_card)
 
 
-def test_hidden_welcome_refreshes_when_its_tab_is_visible(qapp):
+def test_history_updates_leave_hidden_and_visible_welcome_alone(qapp):
     from types import SimpleNamespace
 
     from PyQt5.QtWidgets import QWidget
@@ -374,18 +376,14 @@ def test_hidden_welcome_refreshes_when_its_tab_is_visible(qapp):
     parent = QWidget()
     card = QWidget(parent)
     card.refresh_welcome_data = MagicMock()
-    host = SimpleNamespace(
-        _window_id="hidden", _welcome_card_cache={"hidden": card},
-        isVisible=parent.isVisible, _collect_welcome_sessions=MagicMock(return_value=(["latest"], [])),
-    )
+    host = SimpleNamespace(_window_id="w", _welcome_card_cache={"w": card})
     assert OpenAIChatToolWindow._refresh_welcome_card_data(host)
-    host._collect_welcome_sessions.assert_not_called()
-    assert card._welcome_history_dirty
     parent.show()
     try:
         assert OpenAIChatToolWindow._refresh_welcome_card_data(host)
-        card.refresh_welcome_data.assert_called_once_with(["latest"], [])
-        assert not card._welcome_history_dirty
+        card.refresh_welcome_data.assert_not_called()
+        host._welcome_card_cache.clear()
+        assert not OpenAIChatToolWindow._refresh_welcome_card_data(host)
     finally:
         parent.close()
 

@@ -341,7 +341,10 @@ class _FakeCardManager:
     def on_card_hidden(self, window_id, card_id, callback):
         self.hidden_callbacks.setdefault(card_id, []).append(callback)
 
-    def hide_card(self, card_id, window_id):
+    def hide_card(self, card_id, window_id, *, from_widget=False):
+        pass
+
+    def show_card(self, card_id, window_id, *, resume=False):
         pass
 
     def is_card_visible(self, card_id, window_id):
@@ -425,7 +428,7 @@ def test_show_floating_card_registers_as_system_card():
 
 
 class _VisibleCardManager(_FakeCardManager):
-    """模拟卡片始终可见的 CardManager（触发 move_floating_card 重建路径）"""
+    """模拟卡片始终可见的 CardManager（触发 move_floating_card 迁移路径）"""
 
     def is_card_visible(self, card_id, window_id):
         return True
@@ -723,8 +726,8 @@ def _register_move_card(reg, main_widget):
     )
 
 
-def test_move_floating_card_switches_container_and_rebuilds():
-    """可见卡片 move：更新注册方位 + 销毁旧实例 + 按新方位重建显示"""
+def test_move_floating_card_switches_container_and_reuses_widget():
+    """可见卡片 move 保留已创建的实例"""
     reg = UIPluginRegistry.get_instance()
     reg.reset()
     main_widget = _FakeMainWidgetVisibleCard()
@@ -735,11 +738,13 @@ def test_move_floating_card_switches_container_and_rebuilds():
     assert len(main_widget._top_card_container.added) == 1
     assert main_widget._top_card_container.added[0][0] == "plug-move"
 
-    # 移动到底部 → 注册信息更新 + 重建到 bottom 容器
+    card = reg.get_floating_card_widget("plug-move")
+    # 移动到底部 → 注册信息更新 + 挂到 bottom 容器
     assert reg.move_floating_card("plug-move", "bottom") is True
     assert reg.get_floating_cards()["plug-move"].container == "bottom"
     assert len(main_widget._bottom_card_container.added) == 1
-    assert main_widget._bottom_card_container.added[0][0] == "plug-move"
+    assert main_widget._bottom_card_container.added[0] == ("plug-move", card)
+    assert card is not None and not card.deleted
 
     # 清理
     from app.core.commands.command_manager import CommandManager
@@ -758,6 +763,7 @@ def test_move_floating_card_hidden_card_updates_only_and_bounds():
 
     # 首次显示（is_card_visible 恒 False → 隐藏状态）
     reg._show_floating_card("plug-move")
+    card = reg.get_floating_card_widget("plug-move")
     top_count = len(main_widget._top_card_container.added)
     assert top_count == 1
 
@@ -770,6 +776,10 @@ def test_move_floating_card_hidden_card_updates_only_and_bounds():
     assert reg.move_floating_card("plug-move", "bottom") is True
     assert len(main_widget._top_card_container.added) == top_count
     assert len(main_widget._bottom_card_container.added) == 0
+
+    reg.toggle_floating_card("plug-move")
+    assert main_widget._bottom_card_container.added == [("plug-move", card)]
+    assert card is not None and not card.deleted
 
     # 非法方位 → False
     assert reg.move_floating_card("plug-move", "diagonal") is False
@@ -1125,61 +1135,40 @@ def register_ui(registry):
 # ═══════════════════════════════════════════════════════════════
 
 
-def test_reload_plugin_clears_and_recreates_pycache(tmp_path):
-    """reload_plugin 应清除旧的 __pycache__，Python 重新编译后重新创建
+def test_reload_plugin_ignores_stale_pycache_without_mutating_it(tmp_path):
+    """连续等长改写且 mtime 不变，旧 pyc 留在原位，正式 renderer 每轮都应读到新代码。"""
+    import os
+    import py_compile
+    from pathlib import Path
 
-    验证 watchfiles 在 __pycache__ 被删除时不会错误触发热重载：
-    - watchfiles 的过滤规则会过滤含 __pycache__ 的路径
-    - reload_plugin 幂等，多次重载后插件仍正常工作
-    """
-    reg = UIPluginRegistry.get_instance()
-    reg.reset()
+    from tools.eol_guard import write_text_keep_eol
 
+    reg = UIPluginRegistry()
     plugin_dir = tmp_path / "pycache-test"
     ui_dir = plugin_dir / "ui"
     ui_dir.mkdir(parents=True)
-    (ui_dir / "cards.py").write_text('VERSION = "v1"\n', encoding="utf-8")
-    (ui_dir / "__init__.py").write_text(
+    source = ui_dir / "cards.py"
+    write_text_keep_eol(source, 'VERSION = "v1"\n')
+    write_text_keep_eol(
+        ui_dir / "__init__.py",
         "from .cards import VERSION\n"
         "def register_ui(registry):\n"
         '    registry.register_content_renderer("pycache-test", "t1", lambda d, c: VERSION, 0)\n',
-        encoding="utf-8",
     )
-
-    # 首次加载 → 创建 __pycache__
-    assert reg.load_plugin("pycache-test", plugin_dir)
-    pycache = ui_dir / "__pycache__"
-    assert pycache.exists(), "首次加载后应有 __pycache__"
-    initial_pyc_files = list(pycache.iterdir())
-    assert len(initial_pyc_files) > 0, "__pycache__ 中应有 .pyc 文件"
-
-    # 连续多次重载（模拟 watchfiles 触发的热重载）
-    for i in range(3):
-        # 每次修改 cards.py（模拟开发中不断改代码）
-        version = f"v{i + 2}"
-        (ui_dir / "cards.py").write_text(f'VERSION = "{version}"\n', encoding="utf-8")
-
-        assert reg.reload_plugin("pycache-test", plugin_dir), f"第 {i + 1} 次重载失败"
-
-        # 验证 __pycache__ 被重新创建
-        assert pycache.exists(), f"重载后 __pycache__ 应被重新创建 (第 {i + 1} 次)"
-        pyc_files = list(pycache.iterdir())
-        assert len(pyc_files) > 0, f"重载后 __pycache__ 中应有 .pyc 文件 (第 {i + 1} 次)"
-
-        # 验证新代码生效
-        info = reg.get_content_renderer("t1")
-        assert info is not None
-        assert info.render_func(None, None) == version, (
-            f"第 {i + 1} 次重载后 renderer 应返回 {version}，实际: {info.render_func(None, None)}"
-        )
-
-    # 清理
-    import shutil
-
-    for k in list(sys.modules.keys()):
-        if k.startswith("ui_plugin_pycache_test"):
-            del sys.modules[k]
-    reg.reset()
+    pyc = Path(py_compile.compile(str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
+    original = pyc.read_bytes()
+    stamp = source.stat()
+    try:
+        assert reg.load_plugin("pycache-test", plugin_dir)
+        assert reg.get_content_renderer("t1").render_func(None, None) == "v1"
+        for version in ("v2", "v3", "v4"):
+            write_text_keep_eol(source, f'VERSION = "{version}"\n')
+            os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert reg.reload_plugin("pycache-test", plugin_dir)
+            assert pyc.read_bytes() == original
+            assert reg.get_content_renderer("t1").render_func(None, None) == version
+    finally:
+        reg.unload_plugin("pycache-test")
 
 
 def test_watchfiles_filter_ignores_pycache_paths():

@@ -13,7 +13,6 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PyQt5.QtWidgets")
-pytest.importorskip("qfluentwidgets")
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
@@ -51,6 +50,31 @@ def _load(name: str, file: str):
 for _f in ("assistant_avatar", "arc_stack", "overlays", "sections", "rename_dialog"):
     _load(_f, f"{_f}.py")
 card_mod = _load("assistant_card", "assistant_card.py")
+
+
+def test_personas_reuse_and_retire_before_deferred_delete(qtbot, tmp_path):
+    avatar = tmp_path / "avatar.png"
+    items = [{"id": "test", "name": "测试", "avatar_path": str(avatar)}]
+    section = card_mod.AboutSection(items, "test")
+    qtbot.addWidget(section)
+    section.show()
+    original = section._chips[0]
+    section.rebuild_chips([dict(items[0])])
+    assert section._chips[0] is original
+    assert original._selected
+
+    items[0]["name"] = "更新"
+    section.rebuild_chips(items)
+    updated = section._chips[0]
+    assert original.isHidden() and updated is not original
+    assert updated._selected and updated._name.text() == "更新"
+    avatar.touch()
+    section.rebuild_chips(items)
+    assert updated.isHidden()
+    assert section._chips_row.count() == 2  # 人格及新增按钮
+    with qtbot.waitSignal(section.personaChangeRequested) as signal:
+        section._chips[0].clicked.emit()
+    assert signal.args == ["test"]
 
 
 def test_card_construct_and_bind(tmp_path, monkeypatch):
@@ -155,3 +179,142 @@ def test_worker_threads_do_not_use_single_shot():
         f"assistant_card.py 有 {len(calls)} 处 QTimer.singleShot 调用（应只有 1 处主线程用法）；"
         "后台线程里 QTimer.singleShot 永不触发，请改用 self._main_thread_call.emit(...)"
     )
+
+
+def test_search_memory_in_card(tmp_path, monkeypatch, qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    manager_type = card_mod.AssistantManager
+    monkeypatch.setattr(manager_type, "_instance", None)
+    mgr = manager_type.get_instance(root_dir=str(tmp_path / "hub"))
+    aid = mgr.active_id()
+    wd = str(tmp_path / "project")
+    mgr.append_memory_entry(aid, "工具与环境", "光标锁定需核对原生事件")
+    mgr.write_project_memory(aid, wd, "## 视口\n- 光标锁定沿用既有视口坐标")
+    mgr.append_daily(aid, wd, "光标锁定已完成离屏验证", "2024-06-11", summary="回归")
+    mgr.mark_daily_distilled(aid, wd, "2024-06-11")
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(900, 650)
+    monkeypatch.setattr(card_mod, "_host_window", lambda: host)
+    monkeypatch.setattr(mgr, "_current_workdir", lambda *args: wd)
+    captured = []
+    monkeypatch.setattr(card_mod, "_open_dialog", captured.append)
+    card = card_mod.AssistantCardWidget()
+    qtbot.addWidget(card)
+    card._memory._search_btn.click()
+    dialog = captured.pop()
+    dialog._query.setText("光标锁定")
+    dialog._query.returnPressed.emit()
+    qtbot.waitUntil(lambda: dialog._results.count() == 3)
+    details = []
+    for i in range(3):
+        dialog._results.setCurrentRow(i)
+        details.append(dialog._detail.toPlainText())
+    assert any("全局记忆" in d and "原生事件" in d for d in details)
+    assert any("项目记忆" in d and "视口坐标" in d for d in details)
+    assert any("执行日志" in d and "已归档" in d and "离屏验证" in d for d in details)
+    dialog._query.setText("木星轨道")
+    dialog._submit.click()
+    qtbot.waitUntil(lambda: dialog._submit.isEnabled())
+    assert "没有找到" in dialog._hint.text()
+    assert dialog._results.count() == 0 and not dialog._detail.toPlainText()
+    wd = ""
+    card._memory._search_btn.click()
+    dialog = captured.pop()
+    assert "仅搜索全局记忆" in dialog._hint.text()
+    dialog._query.setText("光标锁定")
+    dialog._submit.click()
+    qtbot.waitUntil(lambda: dialog._results.count() == 1)
+    assert "全局记忆" in dialog._detail.toPlainText()
+
+
+def test_memory_graph_navigation_edit_and_review(tmp_path, monkeypatch, qtbot):
+    from PyQt5.QtWidgets import QWidget
+    from ui_plugin_assistant_hub.memory_graph import MemoryGraphDialog
+
+    manager_type = card_mod.AssistantManager
+    monkeypatch.setattr(manager_type, "_instance", None)
+    mgr = manager_type.get_instance(root_dir=str(tmp_path / "hub"))
+    aid = mgr.active_id()
+    wd = str(tmp_path / "project")
+    mgr.write_project_memory(aid, wd, "银杏路由=R-6240\n重新装载配置")
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(920, 660)
+    dialog = MemoryGraphDialog(mgr, aid, wd, host)
+    dialog.items.setCurrentRow(1)
+    dialog.edit_node.click()
+    dialog.edits["name"].setText("重载服务")
+    dialog.save.click()
+    dialog.items.setCurrentRow(0)
+    dialog.edit_node.click()
+    dialog.edits["name"].setText("银杏路由")
+    dialog.edits["aliases"].setText("转运通道")
+    dialog.edits["fix"].setText("重载服务")
+    dialog.save.click()
+    assert dialog.pages.currentIndex() == 0
+    assert dialog.canvas.links == [("修复", "重载服务", 1, False)]
+    dialog._navigate(1)
+    assert dialog.canvas.links == [("修复", "银杏路由", 0, True)]
+    dialog._navigate(0)
+    dialog.filter.setText("转运通道")
+    assert dialog.items.isRowHidden(1) and not dialog.items.isRowHidden(0)
+    dialog.filter.setText("重载服务")
+    assert dialog.items.currentRow() == 1
+    dialog.filter.setText("天王星")
+    assert dialog.items.currentRow() == -1 and not dialog.edit_body.isEnabled()
+    dialog.filter.clear()
+    dialog.edit_body.click()
+    dialog.content.setPlainText("银杏路由=R-2540")
+    dialog.correct.click()
+    assert "R-2540" in mgr.recall_memory(aid, wd, "转运通道", session_id="graph")
+    mgr.finish_memory_turn(aid, wd, "graph", "R-2540")
+    dialog._refresh()
+    dialog.tab_buttons[1].click()
+    assert dialog.tabs.currentIndex() == 1
+    dialog.events.setCurrentRow(next(i for i, e in enumerate(dialog.info["events"]) if e["status"] == "observed"))
+    dialog.ratings["verified"].click()
+    assert dialog.metrics[1].text() == "1"
+    assert not dialog.widget.grab().isNull()
+    dialog.tab_buttons[0].click()
+    dialog.edit_node.click()
+    dialog.unbind.click()
+    assert not mgr.recall_memory(aid, wd, "转运通道")
+
+
+def test_graph_evidence_never_edits_wrong_row(qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtWidgets import QWidget
+    from ui_plugin_assistant_hub.memory_graph import MemoryGraphDialog
+
+    manager_type = card_mod.AssistantManager
+    monkeypatch.setattr(manager_type, "_instance", None)
+    mgr = manager_type.get_instance(root_dir=str(tmp_path / "hub"))
+    aid = mgr.active_id()
+    wd = str(tmp_path / "wd")
+    mgr.write_project_memory(aid, wd, "检查任务队列")
+    mgr.append_daily(aid, wd, "复测成功", "2025-03-01")
+    mgr.bind_memory_concept(
+        aid,
+        wd,
+        "project",
+        "L1",
+        mgr.memory_fingerprint(aid, "project", wd),
+        dict(kind="decision", name="队列", evidence=["2025-03-01#1"]),
+    )
+    host = QWidget()
+    qtbot.addWidget(host)
+    dlg = MemoryGraphDialog(mgr, aid, wd, host)
+    dlg._navigate(dlg.canvas.links[0][2])
+    assert dlg.body.toPlainText() == "复测成功"
+    assert not dlg.edit_body.isEnabled() and not dlg.edit_node.isEnabled()
+    dlg._navigate(-1)
+    assert dlg.body.toPlainText() == "检查任务队列" and dlg.edit_body.isEnabled()
+    dlg.edit_node.click()
+    dlg.edits["name"].setText("新名字")
+    mgr.bind_memory_concept(
+        aid, wd, "project", "L1", mgr.memory_fingerprint(aid, "project", wd), dict(kind="decision", name="另一窗口")
+    )
+    dlg.save.click()
+    assert "本体已更新" in dlg.hint.text()
+    assert "另一窗口" in mgr.memory_ontology(aid, wd)

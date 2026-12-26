@@ -9,6 +9,49 @@ models.dev 映射 / family 能力。
 from app.plugins.registries.provider_registry import ProviderDef
 
 
+def _fetch_models(config):
+    """模型列表获取钩子：原生 GET /v1beta/models（OpenAI 兼容端点无 /models，实测 404）。"""
+    import requests
+
+    api_key = str((config or {}).get("API_KEY", "") or "").strip()
+    if not api_key:
+        return []
+    base = str((config or {}).get("API_URL", "") or "").strip().rstrip("/")
+    if base.endswith("/openai"):
+        # OpenAI 兼容 base .../v1beta/openai → 原生 base .../v1beta
+        base = base[: -len("/openai")]
+    if not base:
+        base = "https://generativelanguage.googleapis.com/v1beta"
+    try:
+        resp = requests.get(
+            f"{base}/models",
+            params={"key": api_key, "pageSize": 1000},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+    except Exception:
+        return []
+    rows = data.get("models") if isinstance(data, dict) else None
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name", "") or "")
+        if name.startswith("models/"):
+            name = name[len("models/") :]
+        if not name:
+            continue
+        methods = row.get("supportedGenerationMethods")
+        if isinstance(methods, list) and methods and not any(
+            m in ("generateContent", "streamGenerateContent") for m in methods
+        ):
+            continue  # 过滤 embedding / 计数等非对话模型
+        out.append(name)
+    return out
+
+
 def register(registry):
     """注册 Google Gemini 服务商定义"""
     registry.register(
@@ -47,6 +90,7 @@ def register(registry):
                 # Gemini 原生 generateContent 无 frequency/presence penalty 概念，OpenAI
                 # 兼容层会把未知字段透传给 protobuf 解析，整请求 400 Unknown name
                 "unsupported_params": ["frequency_penalty", "presence_penalty"],
+                "models_hook": _fetch_models,
             },
         )
     )

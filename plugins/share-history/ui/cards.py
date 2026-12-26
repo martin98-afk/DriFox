@@ -14,15 +14,14 @@
 
 import json as json_mod
 import os
-import re
 import subprocess
 import sys
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt5.QtCore import QObject, QSize, QThread, Qt, pyqtSignal
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import QObject, QRectF, QSize, Qt, QThreadPool, QVariantAnimation, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QFont, QPainter
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -37,17 +36,32 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from loguru import logger
-from qfluentwidgets import (
-    FluentIcon,
-    FluentLabelBase,
-    IconWidget,
-    InfoBar,
-    ScrollArea,
-    TransparentToolButton,
-    isDarkTheme,
-)
+
+# 记录同步可在独立进程导入，只有界面依赖宿主 SDK。
+try:
+    from app.plugins.sdk import (
+        Animations,
+        AppIcon,
+        IconWidget,
+        InfoBar,
+        ScrollArea,
+        TransparentToolButton,
+        get_unified_scrollbar_style,
+        isDarkTheme,
+        qcolor_from_token,
+        retarget,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name not in {"app", "app.plugins", "app.plugins.sdk"}:
+        raise
+    _TYPE_ICONS = {}
+    _TYPE_ICON_FALLBACK = None
+else:
+    _TYPE_ICONS = {"session": AppIcon.CHAT, "project": AppIcon.ZIP_FOLDER}
+    _TYPE_ICON_FALLBACK = AppIcon.DOCUMENT
 
 from .db import clear_all_records, delete_record, get_records, get_share_dir, records_signature, update_record_file_path
+from .record_viewport import RecordViewport
 
 
 # ════════════════════════════════════════════════════════════
@@ -76,10 +90,6 @@ def _ctx_border_color(ctx: dict) -> str:
     return ctx.get("colors", {}).get("border", "rgba(128,128,128,0.15)")
 
 
-def _ctx_color(ctx: dict, key: str, fallback: str) -> str:
-    return ctx.get("colors", {}).get(key, fallback)
-
-
 # ════════════════════════════════════════════════════════════
 # 默认主题配置
 # ════════════════════════════════════════════════════════════
@@ -102,9 +112,6 @@ _DEFAULT_THEME: Dict[str, Any] = {
 # 类型常量
 # ════════════════════════════════════════════════════════════
 
-# 类型图标（矢量图标，随主题动态取色）
-_TYPE_ICONS = {"session": FluentIcon.CHAT, "project": FluentIcon.ZIP_FOLDER}
-_TYPE_ICON_FALLBACK = FluentIcon.DOCUMENT
 _TYPE_LABELS = {"session": "会话", "project": "项目"}
 
 
@@ -147,6 +154,8 @@ class _RecordItem(QFrame):
     ):
         super().__init__(parent)
         self._record = record
+        self._hover = 0.0
+        self._motion = None
 
         # 主题配置（合并默认值）
         self._theme = dict(_DEFAULT_THEME)
@@ -167,12 +176,67 @@ class _RecordItem(QFrame):
         # 操作行（可整体重建：下载完成后行内刷新，不重载列表）
         self._action_row: Optional[QHBoxLayout] = None
 
-        # 下载线程/worker 引用（防止局部变量被 GC 导致线程信号丢失）
-        self._download_thread: Optional[QThread] = None
+        # 下载期间，即使筛选暂时隐藏此行，也保留同一个接收者。
         self._download_worker: Optional[_DownloadWorker] = None
         self._download_mode = "download"
 
         self._setup_ui()
+
+    @staticmethod
+    def _info_text(rec):
+        rtype = rec.get("type", "session")
+        extra = rec.get("extra_info") or {}
+        if isinstance(extra, str):
+            try:
+                extra = json_mod.loads(extra)
+            except Exception:
+                extra = {}
+
+        if not isinstance(extra, dict):
+            return ""
+        info_parts = []
+        if rtype == "session":
+            mc = extra.get("msg_count", 0)
+            if mc:
+                info_parts.append(f"{mc} 轮对话")
+            proj = extra.get("project", "")
+            if proj:
+                info_parts.append(proj)
+        elif rtype == "project":
+            sc = extra.get("session_count", 0)
+            if sc:
+                info_parts.append(f"{sc} 个会话")
+
+        return " · ".join(info_parts)
+
+    def try_reuse(self, record):
+        """滚动时复用操作相同的行，保留正在下载、持有焦点或等待弹窗确认的行。"""
+        if self._download_worker or self.isAncestorOf(QApplication.focusWidget()) or QApplication.activeModalWidget():
+            return False
+        previous = self._record
+        if previous.get("type", "session") != record.get("type", "session") or previous.get("format") != record.get(
+            "format"
+        ):
+            return False
+        if bool(self._copy_btn) != bool(record.get("upload_url")):
+            return False
+        path = record.get("file_path")
+        if bool(self._open_btn) != bool(path and Path(path).exists()):
+            return False
+        info = self._info_text(record)
+        if bool(self._info_lb) != bool(info):
+            return False
+        self.hide()
+        self._record = record
+        self._title_lb.setText(record.get("title", "未命名"))
+        self._time_lb.setText(record.get("created_at", ""))
+        self._delete_btn.setAccessibleName("删除分享记录 " + self._title_lb.text())
+        if self._info_lb:
+            self._info_lb.setText(info)
+        if self._download_btn:
+            self._download_btn.setText("下载")
+        self.layout().invalidate()
+        return True
 
     def _setup_ui(self):
         rec = self._record
@@ -180,15 +244,6 @@ class _RecordItem(QFrame):
         title = rec.get("title", "未命名")
         fmt = rec.get("format", "")
         created_at = rec.get("created_at", "")
-        file_path = rec.get("file_path", "") or ""
-        upload_url = rec.get("upload_url", "") or ""
-        extra = rec.get("extra_info", {})
-        if isinstance(extra, str):
-            try:
-                extra = json_mod.loads(extra)
-            except Exception:
-                extra = {}
-
         self.setObjectName("recordRow")
 
         layout = QVBoxLayout(self)
@@ -205,6 +260,7 @@ class _RecordItem(QFrame):
 
         self._title_lb = QLabel(title)
         self._title_lb.setObjectName("recordRowTitle")
+        self._title_lb.setTextFormat(Qt.PlainText)
         # 窄工作台（最小 320）不横向溢出：标题允许换行并让布局自由压缩
         self._title_lb.setWordWrap(True)
         self._title_lb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -226,24 +282,14 @@ class _RecordItem(QFrame):
 
         self._time_lb = QLabel(created_at)
         self._time_lb.setObjectName("recordRowTime")
+        self._time_lb.setTextFormat(Qt.PlainText)
         row2.addWidget(self._time_lb)
 
-        info_parts = []
-        if rtype == "session":
-            mc = extra.get("msg_count", 0)
-            if mc:
-                info_parts.append(f"{mc} 轮对话")
-            proj = extra.get("project", "")
-            if proj:
-                info_parts.append(proj)
-        elif rtype == "project":
-            sc = extra.get("session_count", 0)
-            if sc:
-                info_parts.append(f"{sc} 个会话")
-
-        if info_parts:
-            self._info_lb = QLabel(" · ".join(info_parts))
+        info = self._info_text(rec)
+        if info:
+            self._info_lb = QLabel(info)
             self._info_lb.setObjectName("recordRowInfo")
+            self._info_lb.setTextFormat(Qt.PlainText)
             self._info_lb.setWordWrap(True)
             self._info_lb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             row2.addWidget(self._info_lb, 1)
@@ -291,44 +337,45 @@ class _RecordItem(QFrame):
         importable = self._is_importable()
 
         if has_file:
-            self._open_btn = QPushButton(FluentIcon.FOLDER.icon(), "打开", self)
+            self._open_btn = QPushButton(AppIcon.FOLDER.icon(), "打开", self)
             self._open_btn.setFixedHeight(26)
             self._open_btn.setCursor(Qt.PointingHandCursor)
             self._open_btn.clicked.connect(lambda: self._open_file(self._record.get("file_path", "")))
             row.addWidget(self._open_btn)
         elif has_url:
-            self._download_btn = QPushButton(FluentIcon.DOWNLOAD.icon(), "下载", self)
+            self._download_btn = QPushButton(AppIcon.DOWNLOAD.icon(), "下载", self)
             self._download_btn.setFixedHeight(26)
             self._download_btn.setCursor(Qt.PointingHandCursor)
-            self._download_btn.clicked.connect(lambda: self._download_file(upload_url))
+            self._download_btn.clicked.connect(lambda: self._download_file(self._record["upload_url"]))
             row.addWidget(self._download_btn)
         else:
-            self._missing_btn = QPushButton(FluentIcon.DOCUMENT.icon(), "文件缺失", self)
+            self._missing_btn = QPushButton(AppIcon.DOCUMENT.icon(), "文件缺失", self)
             self._missing_btn.setFixedHeight(26)
             self._missing_btn.setEnabled(False)
             row.addWidget(self._missing_btn)
 
         if importable and (has_file or has_url):
-            self._import_btn = QPushButton(FluentIcon.DOWNLOAD.icon(), "导入", self)
+            self._import_btn = QPushButton(AppIcon.DOWNLOAD.icon(), "导入", self)
             self._import_btn.setFixedHeight(26)
             self._import_btn.setCursor(Qt.PointingHandCursor)
             self._import_btn.clicked.connect(self._on_import_clicked)
             row.addWidget(self._import_btn)
 
         if has_url:
-            self._copy_btn = QPushButton(FluentIcon.LINK.icon(), "复制链接", self)
+            self._copy_btn = QPushButton(AppIcon.LINK.icon(), "复制链接", self)
             self._copy_btn.setFixedHeight(26)
             self._copy_btn.setCursor(Qt.PointingHandCursor)
-            self._copy_btn.clicked.connect(lambda: self._copy_link(upload_url))
+            self._copy_btn.clicked.connect(lambda: self._copy_link(self._record["upload_url"]))
             row.addWidget(self._copy_btn)
 
         # 删除按钮：普通 QToolButton（Fluent 版每次构造 ~0.55ms，行多时是主成本）
         self._delete_btn = QToolButton(self)
-        self._delete_btn.setIcon(FluentIcon.DELETE.icon())
+        self._delete_btn.setIcon(AppIcon.DELETE.icon())
         self._delete_btn.setIconSize(QSize(16, 16))
         self._delete_btn.setFixedSize(32, 26)
         self._delete_btn.setCursor(Qt.PointingHandCursor)
         self._delete_btn.setToolTip("删除此记录")
+        self._delete_btn.setAccessibleName("删除分享记录 " + self._title_lb.text())
         self._delete_btn.clicked.connect(self._on_delete_clicked)
         row.addWidget(self._delete_btn)
 
@@ -350,6 +397,49 @@ class _RecordItem(QFrame):
             if rid is not None:
                 self.deleted.emit(rid)
 
+    def _set_hover(self, value):
+        self._hover = value
+        self.update()
+
+    def _hover_to(self, target):
+        if self._motion is None:
+            self._motion = QVariantAnimation(self)
+            self._motion.valueChanged.connect(self._set_hover)
+        if not retarget(
+            self._motion,
+            self._hover,
+            target,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
+        ):
+            self._set_hover(target)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._hover_to(1.0)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._hover_to(0.0)
+
+    def hideEvent(self, event):
+        if self._motion is not None:
+            self._motion.stop()
+            self._hover = 0.0
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._hover:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setOpacity(self._hover)
+            painter.setBrush(qcolor_from_token(self._theme["hover_bg"]))
+            painter.drawRoundedRect(QRectF(self.rect()), 8, 8)
+            painter.end()
+
     def _apply_theme(self):
         """用当前缓存的颜色值刷新全部样式表"""
         t = self._theme
@@ -359,28 +449,19 @@ class _RecordItem(QFrame):
         # 图标：Fluent 图标按当前主题取色，普通 QPushButton/QToolButton 不会自动
         # 跟随主题刷新，主题变更时在这里重设（构造时也会走一次）。
         for btn, icon in (
-            (self._open_btn, FluentIcon.FOLDER),
-            (self._download_btn, FluentIcon.DOWNLOAD),
-            (self._missing_btn, FluentIcon.DOCUMENT),
-            (self._copy_btn, FluentIcon.LINK),
-            (self._import_btn, FluentIcon.DOWNLOAD),
-            (self._delete_btn, FluentIcon.DELETE),
+            (self._open_btn, AppIcon.FOLDER),
+            (self._download_btn, AppIcon.DOWNLOAD),
+            (self._missing_btn, AppIcon.DOCUMENT),
+            (self._copy_btn, AppIcon.LINK),
+            (self._import_btn, AppIcon.DOWNLOAD),
+            (self._delete_btn, AppIcon.DELETE),
         ):
             if btn is not None:
                 btn.setIcon(icon.icon())
                 btn.setIconSize(QSize(16, 16))
 
-        # QFrame 自身背景：列表行透明（跟随工作台底图），只保留 hover 反馈
-        self.setStyleSheet(f"""
-            #recordRow {{
-                background: transparent;
-                border: none;
-                border-radius: 8px;
-            }}
-            #recordRow:hover {{
-                background: {t["hover_bg"]};
-            }}
-        """)
+        self._badge_color = t.get("accent") or t["tcs"]
+        self.update()
 
         # 标题
         if self._title_lb:
@@ -409,93 +490,29 @@ class _RecordItem(QFrame):
                     padding: 0 8px;
                     font-size: 11px;
                     font-weight: 500;
-                    color: {t["tcs"]};
+                    color: {self._badge_color};
                     font-family: '{ff}';
                 }}
             """)
 
         btn_fs = max(fs - 2, 11)
 
-        # 打开按钮
-        if self._open_btn:
-            self._open_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {t["btn_bg"]};
-                    border: 1px solid {t["btn_border"]};
-                    border-radius: 4px;
-                    padding: 0 12px;
-                    color: {t["tc"]};
-                    font-size: {btn_fs}px;
-                    font-family: '{ff}';
-                }}
-                QPushButton:hover {{
-                    background: {t["hover_bg"]};
-                }}
-            """)
-
-        # 复制按钮
-        if self._copy_btn:
-            self._copy_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {t["btn_bg"]};
-                    border: 1px solid {t["btn_border"]};
-                    border-radius: 4px;
-                    padding: 0 12px;
-                    color: {t["tc"]};
-                    font-size: {btn_fs}px;
-                    font-family: '{ff}';
-                }}
-                QPushButton:hover {{
-                    background: {t["hover_bg"]};
-                }}
-            """)
-
-        # 文件缺失
-        if self._missing_btn:
-            self._missing_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {t["card_bg_dim"]};
-                    border: 1px solid transparent;
-                    border-radius: 4px;
-                    padding: 0 12px;
-                    color: {t["btn_disabled"]};
-                    font-size: {btn_fs}px;
-                    font-family: '{ff}';
-                }}
-            """)
-
-        # 下载按钮样式
-        if self._download_btn:
-            self._download_btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background: {t["btn_bg"]};
-                        border: 1px solid {t["btn_border"]};
-                        border-radius: 4px;
-                        padding: 0 12px;
-                        color: {t["tc"]};
-                        font-size: {btn_fs}px;
-                        font-family: '{ff}';
-                    }}
-                    QPushButton:hover {{
-                        background: {t["hover_bg"]};
-                    }}
-                """)
-
-        if self._import_btn:
-            self._import_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {t["btn_bg"]};
-                    border: 1px solid {t["btn_border"]};
-                    border-radius: 4px;
-                    padding: 0 12px;
-                    color: {t["tc"]};
-                    font-size: {btn_fs}px;
-                    font-family: '{ff}';
-                }}
-                QPushButton:hover {{
-                    background: {t["hover_bg"]};
-                }}
-            """)
+        # 操作按钮共享内边距，窄栏优先收紧间距，避免删除按钮被挤出视口。
+        action_style = f"""
+            QPushButton {{
+                background: {t["btn_bg"]}; border: 1px solid {t["btn_border"]};
+                border-radius: 6px; padding: 0 7px; color: {t["tc"]};
+                font-size: {btn_fs}px; font-family: '{ff}';
+            }}
+            QPushButton:hover {{ background: {t["hover_bg"]}; }}
+            QPushButton:focus {{ border-color: {self._badge_color}; }}
+            QPushButton:disabled {{
+                background: {t["card_bg_dim"]}; border-color: transparent; color: {t["btn_disabled"]};
+            }}
+        """
+        for button in (self._open_btn, self._copy_btn, self._missing_btn, self._download_btn, self._import_btn):
+            if button is not None:
+                button.setStyleSheet(action_style)
 
         # 类型图标（AppIcon 按当前主题动态取色，重绘即可）
         if self._icon_lb:
@@ -551,9 +568,7 @@ class _RecordItem(QFrame):
         """判断记录是否支持导入到当前应用。"""
         record_type = str(self._record.get("type", "session")).strip().lower()
         fmt = str(self._record.get("format", "")).strip().lower()
-        return (record_type == "session" and fmt == "json") or (
-            record_type == "project" and fmt == "drifox_project"
-        )
+        return (record_type == "session" and fmt == "json") or (record_type == "project" and fmt == "drifox_project")
 
     def _on_import_clicked(self) -> None:
         """导入本地文件或先下载远端文件后导入。"""
@@ -567,10 +582,11 @@ class _RecordItem(QFrame):
             self._download_file(url, mode="import")
 
     def _download_file(self, url: str, *, mode: str = "download"):
-        """后台下载分享文件到本地（QThread + signals，不卡 UI）"""
+        """后台下载分享文件到本地"""
+        if self._download_worker is not None:
+            return
         self._download_mode = mode
         rec = self._record
-        record_id = rec.get("id")
         rtype = rec.get("type", "session")
         title = rec.get("title", "未命名")
         safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "download"
@@ -606,33 +622,21 @@ class _RecordItem(QFrame):
             self._download_btn.setText("下载中…")
             self._download_btn.setEnabled(False)
         if self._import_btn:
-            self._import_btn.setText("下载中…")
             self._import_btn.setEnabled(False)
 
-        # ── QThread 方式：和 DownloadThread 同模式 ──
-        # 注意：必须保存为实例变量，防止 Python GC 在线程启动前回收 worker/thread
-        self._cleanup_download()
-        self._download_worker = _DownloadWorker(url, str(save_path))
-        self._download_thread = QThread(self)
-        self._download_worker.moveToThread(self._download_thread)
+        # 行滚出视口、筛选或关闭工作台都不等待网络。接收控件销毁时 Qt 自动断开连接。
+        worker = self._download_worker = _DownloadWorker(url, str(save_path))
+        worker.finished.connect(self._receive_download, Qt.QueuedConnection)
+        worker.error.connect(self._on_download_error, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(worker.run)
 
-        self._download_thread.started.connect(self._download_worker.run)
-        self._download_worker.finished.connect(lambda fp: self._on_download_done(fp, record_id))
-        self._download_worker.error.connect(self._on_download_error)
-        self._download_worker.finished.connect(self._download_thread.quit)
-        self._download_worker.error.connect(self._download_thread.quit)
-        self._download_thread.finished.connect(self._download_thread.deleteLater)
-        self._download_thread.finished.connect(self._cleanup_download)
-        self._download_thread.start()
-
-    def _cleanup_download(self):
-        """清理下载线程引用，防止内存泄漏"""
-        self._download_worker = None
-        self._download_thread = None
+    @pyqtSlot(str)
+    def _receive_download(self, path):
+        self._on_download_done(path, self._record["id"])
 
     def _on_download_done(self, file_path: str, record_id: int):
         """下载成功回调（主线程），行内刷新不重载列表"""
-        self._cleanup_download()
+        self._download_worker = None
         update_record_file_path(record_id, file_path)
         self._record["file_path"] = file_path
 
@@ -655,10 +659,12 @@ class _RecordItem(QFrame):
         self._build_action_row()
         self._apply_theme()
 
+    @pyqtSlot(str)
     def _on_download_error(self, err: str):
         """下载失败回调（主线程）：恢复按钮文案"""
+        self._download_mode = "download"
         logger.warning(f"[ShareHistory] 下载失败: {err}")
-        self._cleanup_download()
+        self._download_worker = None
         if self._download_btn:
             self._download_btn.setText("重试")
             self._download_btn.setEnabled(True)
@@ -677,7 +683,7 @@ class _RecordItem(QFrame):
 
 
 class _DownloadWorker(QObject):
-    """文件下载 Worker — 与 app.utils.utils.DownloadThread 同模式，QThread + signals"""
+    """文件下载 Worker"""
 
     finished = pyqtSignal(str)  # 文件路径
     error = pyqtSignal(str)  # 错误信息
@@ -717,7 +723,6 @@ class ShareHistoryCard(QWidget):
     def __init__(self, parent: Optional[QWidget] = None, context=None):
         super().__init__(parent)
         self._context_provider: Optional[Callable[[], dict]] = None
-        self._worker_thread: Optional[QThread] = None
         self._worker: Optional[_LoadWorker] = None
 
         # 全量记录 + 主题配置
@@ -731,8 +736,10 @@ class ShareHistoryCard(QWidget):
 
         # widget 引用
         self._search_input: Optional[QLineEdit] = None
-        self._clear_btn: Optional[TransparentToolButton] = None
+        self._clear_btn = None
 
+        self._search_origin = None
+        self._query = ""
         self._setup_ui()
         self.set_context(context or {})
 
@@ -770,6 +777,7 @@ class ShareHistoryCard(QWidget):
             tc,
             tcs,
             border_c,
+            colors.get("accent") or colors.get("text_accent"),
             colors.get("card_bg_dim"),
             colors.get("hover_bg"),
             colors.get("toolbar_bg"),
@@ -782,6 +790,7 @@ class ShareHistoryCard(QWidget):
         self._theme.update(
             {
                 "tc": tc,
+                "accent": colors.get("accent") or colors.get("text_accent") or tc,
                 "tcs": tcs,
                 "border_c": border_c,
                 "card_bg_dim": colors.get("card_bg_dim", "rgba(128,128,128,0.06)"),
@@ -795,90 +804,32 @@ class ShareHistoryCard(QWidget):
             }
         )
 
-        # 第 1 层：QFont 级联
         if font_family:
             self.setFont(QFont(font_family, font_size if font_size else 14))
 
-        # 第 2+3 层
-        self._retheme()
-
-        # 分隔线
-        try:
-            self._sep.setStyleSheet(f"background: {border_c}; max-height: 1px;")
-        except RuntimeError:
-            pass
-
-    def _retheme(self):
-        """刷新全部子控件颜色+字体"""
+        # 避免对子控件树逐项正则改写 QSS，状态文字单独保留次级色。
+        self._sep.setStyleSheet(f"background: {border_c}; max-height: 1px;")
+        self._status_lb.setStyleSheet(
+            f"color: {tcs}; font-size: 12px; font-family: '{font_family}'; background: transparent;"
+        )
         t = self._theme
-        tc = t["tc"]
-        tcs = t["tcs"]
-        ff = t["ff"]
-        fs = t["fs"]
-
-        # 刷新状态文本
-        try:
-            self._status_lb.setStyleSheet(f"color: {tcs}; font-size: 12px; background: transparent;")
-        except RuntimeError:
-            pass
-
-        # 搜索框样式
-        try:
-            if self._search_input:
-                self._search_input.setStyleSheet(f"""
-                    QLineEdit {{
-                        background: {t["card_bg_dim"]};
-                        border: 1px solid {t["border_c"]};
-                        border-radius: 4px;
-                        padding: 4px 8px;
-                        color: {tc};
-                        font-size: 12px;
-                        font-family: '{ff}';
-                        selection-background-color: {tc};
-                    }}
-                """)
-        except RuntimeError:
-            pass
-
-        # QLabel 级联刷新（跳过记录行内部：行由 _RecordItem.refresh_theme 统一刷）
-        for child in self.findChildren(QLabel):
-            try:
-                if isinstance(child.parentWidget(), _RecordItem):
-                    continue
-                if isinstance(child, FluentLabelBase) and ff:
-                    child.setFont(QFont(ff, fs))
-
-                ss = child.styleSheet()
-                if not ss:
-                    continue
-                new_ss = re.sub(r"color:\s*[^;]+;", f"color: {tc};", ss)
-                if fs:
-                    new_ss = re.sub(r"font-size:\s*[^;]+;", f"font-size: {fs}px;", new_ss)
-                if ff and f"font-family: '{ff}'" not in new_ss:
-                    new_ss += f" font-family: '{ff}';"
-                if new_ss != ss:
-                    child.setStyleSheet(new_ss)
-            except RuntimeError:
-                pass
-
-        # QPushButton 不单独刷：行内按钮均由下方 _RecordItem.refresh_theme 用完整
-        # QSS 重设。旧实现在这里 append 字体声明，每次 show 叠加一段，字符串无界增长。
-
-        # 图标载体（AppIcon 按当前主题动态取色，重绘即可）
-        for child in self.findChildren(IconWidget):
-            try:
-                if isinstance(child.parentWidget(), _RecordItem):
-                    continue
-                child.update()
-            except RuntimeError:
-                pass
-
-        # 刷新 _RecordItem 子项
-        for child in self.findChildren(_RecordItem):
-            try:
-                child.refresh_theme(self._theme)
-            except RuntimeError:
-                pass
+        self._search_input.setStyleSheet(f"""
+            QLineEdit {{
+                background: {t["card_bg_dim"]};
+                border: 1px solid {border_c};
+                border-radius: 8px;
+                padding: 4px 8px;
+                color: {tc};
+                font-size: 12px;
+                font-family: '{font_family}';
+                selection-background-color: {t["hover_bg"]};
+                selection-color: {tc};
+            }}
+            QLineEdit:focus {{ border-color: {t["accent"]}; }}
+        """)
+        self._search_icon.update()
+        self._scroll.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(6))
+        self._content.refresh_style(t)
 
     # ── 界面搭建 ────────────────────────────────────────
 
@@ -897,52 +848,33 @@ class ShareHistoryCard(QWidget):
 
         # ── 分隔线 ──
         self._sep = QFrame(self)
-        self._sep.setFrameShape(QFrame.HLine)
+        self._sep.setFixedHeight(1)
         self._sep.setStyleSheet("background: rgba(128,128,128,0.15); max-height: 1px;")
         root.addWidget(self._sep)
 
-        # ── 搜索条 ──
-        self._build_search_bar(root)
-
         # ── 滚动内容区 ──
         self._scroll = ScrollArea(self)
-        self._scroll.setWidgetResizable(True)
         self._scroll.setMinimumWidth(0)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll.setStyleSheet(
-            "ScrollArea { background: transparent; border: none; }"
-            "ScrollArea > QWidget > QWidget { background: transparent; }"
-            "QScrollBar:vertical {"
-            "    width: 6px; background: transparent;"
-            "}"
-            "QScrollBar::handle:vertical {"
-            "    background: rgba(255,255,255,0.12);"
-            "    border-radius: 3px; min-height: 30px;"
-            "}"
-            "QScrollBar::add-line:vertical,"
-            "QScrollBar::sub-line:vertical { height: 0; }"
-        )
-        self._content = QWidget(self._scroll)
-        self._content.setStyleSheet("background: transparent;")
-        self._content_layout = QVBoxLayout(self._content)
-        self._content_layout.setContentsMargins(8, 6, 8, 8)
-        self._content_layout.setSpacing(4)
-        self._content_layout.setAlignment(Qt.AlignTop)
-        self._scroll.setWidget(self._content)
-        # 列表背景保持透明（不刷实底）：行背景透明后需透出工作台底图；
-        # 代价是滚动 blit 失效，可见行全量重绘（50 行量级成本可控）。
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._content = RecordViewport(self._scroll, self._make_row)
         root.addWidget(self._scroll, 1)
 
     def _build_header(self, root: QVBoxLayout):
         """记录条数 + 清空/刷新。页签已标明页面名，这里不再重复标题。"""
         header = QWidget(self)
         header.setStyleSheet("background: transparent;")
-        hly = QHBoxLayout(header)
-        hly.setContentsMargins(12, 8, 12, 2)
+        self._toolbar = QHBoxLayout(header)
+        self._toolbar.setContentsMargins(12, 7, 12, 7)
+        self._toolbar.setSpacing(6)
+        self._build_search_bar(self._toolbar)
+        hly = QHBoxLayout()
+        self._toolbar.addLayout(hly)
         hly.setSpacing(8)
 
         # 状态/计数（页签已提供页面名，头部只留计数）
         self._status_lb = QLabel("", header)
+        self._status_lb.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         self._status_lb.setStyleSheet(
             f"color: {_text_color(secondary=True)}; font-size: 12px; background: transparent;"
         )
@@ -951,55 +883,68 @@ class ShareHistoryCard(QWidget):
         hly.addStretch(1)
 
         # 清空按钮
-        self._clear_btn = TransparentToolButton(FluentIcon.DELETE, header)
+        self._clear_btn = TransparentToolButton(AppIcon.DELETE, header)
         self._clear_btn.setToolTip("清空全部记录")
+        self._clear_btn.setAccessibleName("清空全部记录")
         self._clear_btn.clicked.connect(self._on_clear_all)
         hly.addWidget(self._clear_btn)
 
         # 刷新按钮
-        self._refresh_btn = TransparentToolButton(FluentIcon.SYNC, header)
+        self._refresh_btn = TransparentToolButton(AppIcon.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
+        self._refresh_btn.setAccessibleName("刷新分享记录")
         self._refresh_btn.clicked.connect(self._load_records)
         hly.addWidget(self._refresh_btn)
 
         root.addWidget(header)
 
-    def _build_search_bar(self, root: QVBoxLayout):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = event.size().width()
+        direction = QHBoxLayout.TopToBottom if width < 360 else QHBoxLayout.LeftToRight
+        if self._toolbar.direction() != direction:
+            self._toolbar.setDirection(direction)
+
+    def _build_search_bar(self, root: QHBoxLayout):
         """搜索输入条"""
         container = QWidget(self)
         container.setStyleSheet("background: transparent;")
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(12, 4, 12, 2)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self._search_icon = IconWidget(FluentIcon.SEARCH, container)
+        self._search_icon = IconWidget(AppIcon.SEARCH, container)
         self._search_icon.setFixedSize(16, 16)
         layout.addWidget(self._search_icon)
 
         self._search_input = QLineEdit(container)
         self._search_input.setPlaceholderText("搜索标题…")
+        self._search_input.setAccessibleName("搜索分享标题")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setFixedHeight(28)
+        self._search_input.setMinimumHeight(32)
         self._search_input.textChanged.connect(self._on_search_changed)
         layout.addWidget(self._search_input, 1)
 
-        root.addWidget(container)
+        root.addWidget(container, 1)
 
     # ── 搜索 ────────────────────────────────────────────
 
     def _on_search_changed(self, text: str):
         """搜索文本变化 → 重新过滤渲染"""
-        self._apply_filter(text.strip())
+        keyword = text.strip().casefold()
+        if keyword != self._query:
+            if not self._query:
+                self._search_origin = self._content.reading_position()
+            self._query = keyword
+            self._apply_filter(keyword)
 
-    def _apply_filter(self, keyword: str):
+    def _apply_filter(self, keyword: str, *, position=None):
         """根据关键字过滤并重新渲染"""
-        if not keyword:
-            self._render_records(self._all_records, update_search=False)
-            return
-
-        keyword_lower = keyword.lower()
-        filtered = [r for r in self._all_records if keyword_lower in r.get("title", "").lower()]
-        self._render_records(filtered, update_search=False)
+        query = keyword.casefold()
+        filtered = (
+            [r for r in self._all_records if query in r.get("title", "").casefold()] if query else self._all_records
+        )
+        self._render_records(filtered, update_search=False, position=position)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1013,102 +958,60 @@ class ShareHistoryCard(QWidget):
 
     def _load_records(self):
         """异步加载分享记录"""
-        self._cleanup_worker()
+        if self._worker is not None:
+            return
         self._refresh_btn.setEnabled(False)
         self._status_lb.setText("读取中…")
-        self._show_empty_state()
+        if not self._all_records:
+            self._content.set_records([], "正在读取分享记录…")
+        if self._loaded and not self._query:
+            self._search_origin = self._content.reading_position()
         self._pending_sig = records_signature()
+        worker = self._worker = _LoadWorker()
+        worker.finished.connect(self._on_records_loaded, Qt.QueuedConnection)
+        worker.error.connect(self._on_load_error, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(worker.run)
 
-        # 清空搜索框
-        if self._search_input:
-            self._search_input.blockSignals(True)
-            self._search_input.clear()
-            self._search_input.blockSignals(False)
-
-        self._worker = _LoadWorker()
-        self._worker_thread = QThread(self)
-        self._worker.moveToThread(self._worker_thread)
-        self._worker_thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._on_records_loaded)
-        self._worker.error.connect(self._on_load_error)
-        self._worker.finished.connect(self._worker_thread.quit)
-        self._worker.error.connect(self._worker_thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker.error.connect(self._worker.deleteLater)
-        self._worker_thread.finished.connect(self._worker_thread.deleteLater)
-        self._worker_thread.start()
-
+    @pyqtSlot(list)
     def _on_records_loaded(self, records: List[Dict[str, Any]]):
         self._refresh_btn.setEnabled(True)
-        self._status_lb.setText("")
-        self._cleanup_worker()
-
+        self._worker = None
+        if records_signature() != self._pending_sig:
+            # 读取期间发生删除或同步，旧结果不能把已移除的记录重新带回来。
+            self._load_records()
+            return
         self._loaded = True
         self._records_sig = self._pending_sig
         self._all_records = records
-        self._render_records(records, update_search=False)
+        self._content.reset_records(records)
+        # 读取期间仍可输入，按回到主线程时的查询显示结果。
+        self._apply_filter(self._query)
 
+    @pyqtSlot(str)
     def _on_load_error(self, err: str):
         logger.warning(f"[ShareHistory] 加载记录失败: {err}")
         self._refresh_btn.setEnabled(True)
-        self._status_lb.setText("")
-        self._cleanup_worker()
+        self._status_lb.setText("读取失败")
+        self._worker = None
         self._loaded = False
         self._records_sig = None
+        if not self._all_records:
+            self._content.set_records([], "读取失败，请点击刷新重试")
 
-    # ── 渲染 ────────────────────────────────────────────
+    def _make_row(self, record, parent):
+        item = _RecordItem(record, parent, theme=self._theme)
+        item.deleted.connect(self._on_item_deleted)
+        item.downloaded.connect(self._on_item_downloaded)
+        item.imported.connect(self._on_item_imported)
+        return item
 
-    def _render_records(self, records: List[Dict[str, Any]], update_search: bool = True):
-        """渲染记录列表"""
-        # 清空内容
-        self._clear_content()
-
-        if not records:
-            self._show_empty_state()
-            self._status_lb.setText(f"共 {len(self._all_records)} 条" if self._all_records else "")
-            return
-
-        self._status_lb.setText(f"共 {len(records)} 条")
-        self._content.setUpdatesEnabled(False)
-        try:
-            for rec in records:
-                item = _RecordItem(rec, theme=self._theme)
-                item.deleted.connect(self._on_item_deleted)
-                item.downloaded.connect(self._on_item_downloaded)
-                item.imported.connect(self._on_item_imported)
-                self._content_layout.addWidget(item)
-
-            self._content_layout.addStretch()
-        finally:
-            self._content.setUpdatesEnabled(True)
-            self._content.update()
-
-        # 不需要再调 _retheme() — _RecordItem 构造时已用最新 theme
-
-    def _show_empty_state(self):
-        """显示空状态"""
-        self._clear_content()
-        t = self._theme
-        empty_lb = QLabel("暂无分享记录\n分享会话或导出项目后，记录将出现在这里")
-        empty_lb.setAlignment(Qt.AlignCenter)
-        empty_lb.setWordWrap(True)
-        empty_lb.setStyleSheet(
-            f"color: {t['tcs']}; background: transparent; padding: 40px;"
-            f" font-family: '{t['ff']}'; font-size: {t['fs']}px;"
+    def _render_records(self, records: List[Dict[str, Any]], update_search: bool = True, *, position=None):
+        total = len(self._all_records)
+        self._status_lb.setText(f"{len(records)} / {total}" if self._query else f"共 {total} 条")
+        empty = "没有匹配的分享记录" if total else "暂无分享记录\n分享会话或导出项目后，记录将出现在这里"
+        self._content.set_records(
+            records, empty if not records else "", position=position if self._query else self._search_origin
         )
-        self._content_layout.addWidget(empty_lb, 1, Qt.AlignCenter)
-
-    def _clear_content(self):
-        """清空内容布局"""
-        while self._content_layout.count():
-            item = self._content_layout.takeAt(0)
-            w = item.widget() if item is not None else None
-            if w is not None:
-                # 立即脱父：只 deleteLater 时旧行仍挂在 content 子树上，
-                # 重建期间 findChildren/重绘都会多扫一遍，且与新建行同时占内存。
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
 
     # ── 删除 ────────────────────────────────────────────
 
@@ -1119,9 +1022,10 @@ class ShareHistoryCard(QWidget):
             self._records_sig = records_signature()
             # 从内存缓存中移除
             self._all_records = [r for r in self._all_records if r.get("id") != record_id]
-            # 重新应用搜索过滤
-            keyword = self._search_input.text().strip() if self._search_input else ""
-            self._apply_filter(keyword)
+            position = self._content.reading_position()
+            if not self._query:
+                self._search_origin = position
+            self._apply_filter(self._query, position=position)
 
             parent = self.window()
             if parent:
@@ -1162,9 +1066,7 @@ class ShareHistoryCard(QWidget):
         capabilities = (context or {}).get("capabilities") or {}
         record_type = str(record.get("type", "session")).strip().lower()
         cap_id, action_name = (
-            ("session.history.write", "import")
-            if record_type == "session"
-            else ("project.write", "drop_file")
+            ("session.history.write", "import") if record_type == "session" else ("project.write", "drop_file")
         )
         api = capabilities.get(cap_id)
         if callable(api) and not isinstance(api, dict):
@@ -1201,6 +1103,8 @@ class ShareHistoryCard(QWidget):
         if reply == QMessageBox.Yes:
             if clear_all_records():
                 self._all_records.clear()
+                self._content.reset_records([])
+                self._search_origin = None
                 self._records_sig = records_signature()
                 self._render_records([], update_search=False)
 
@@ -1219,19 +1123,3 @@ class ShareHistoryCard(QWidget):
                         duration=2000,
                         parent=parent,
                     )
-
-    # ── 生命周期 ────────────────────────────────────────
-
-    def _cleanup_worker(self):
-        if self._worker_thread is not None:
-            try:
-                self._worker_thread.quit()
-                self._worker_thread.wait(500)
-            except RuntimeError:
-                pass
-            self._worker_thread = None
-        self._worker = None
-
-    def deleteLater(self):
-        self._cleanup_worker()
-        super().deleteLater()

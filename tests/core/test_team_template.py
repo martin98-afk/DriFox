@@ -1416,8 +1416,8 @@ class TestLoadMissingDegradation:
         # 🆕 公共规范必须位于 section 之外（create 段之前），供两个 section 共享
         create_start = team_md.index("<!-- section:create -->")
         common_part = team_md[:create_start]
-        for kw in ("子智能体创建规范", "权限推导规则", "骨架模板", "mkdir", "文件路径约定", "加载时机"):
-            assert kw in common_part, f"「子智能体创建规范」公共区必须含 {kw}（位于 section 之外）"
+        for kw in ("权限推导规则", "骨架模板", "mkdir", "文件路径约定", "加载时机"):
+            assert kw in common_part, f"团队公共创建规范区必须含 {kw}（位于 section 之外）"
         # 公共区不得包含 section 起始标记（避免 select_prompt 误解析）
         assert "<!-- section:" not in common_part.split("<!--")[0], "公共区不应出现 section 起始标记"
 
@@ -1444,16 +1444,19 @@ class TestLoadMissingDegradation:
             prompt_sections=_loaded["prompt_sections"],
         )
         for _marker, _sec in (
-            ("--create=x", "任务：创建 DriFox 团队模板"),
-            ("--load=x 缺失角色: a", "任务：补全 /team --load 缺失的子智能体"),
+            ("--create=x", "任务：创建"),
+            ("--load=x 缺失角色: a", "任务：补全"),
         ):
             _out = _cm.select_prompt("team", _marker) or ""
-            assert "子智能体创建规范" in _out, f"select_prompt({_marker!r}) 必须保留公共规范"
+            assert _out.count("### 1. 完整骨架模板") == 1, (
+                f"select_prompt({_marker!r}) 必须保留公共骨架模板且只出现一次"
+            )
+            assert "权限推导规则" in _out, f"select_prompt({_marker!r}) 必须保留权限推导规则公共规范"
             assert _sec in _out, f"select_prompt({_marker!r}) 必须包含对应 section"
         # 无匹配参数时（命令报错回退场景）至少返回公共规范，而非空字符串
         _fallback = _cm.select_prompt("team", "--unknown") or ""
         assert _fallback.strip(), "select_prompt 无匹配参数时必须返回公共规范（不能为空字符串）"
-        assert "子智能体创建规范" in _fallback, "无匹配参数时回退内容必须含公共规范"
+        assert "### 1. 完整骨架模板" in _fallback, "无匹配参数时回退内容必须含公共骨架模板"
 
 
 # ══════════════════════════════════════════════════════════

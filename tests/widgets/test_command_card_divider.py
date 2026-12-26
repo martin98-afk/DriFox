@@ -14,6 +14,8 @@ import sys
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
 
 def _ensure_qapp():
     """确保 QApplication 可用"""
@@ -44,6 +46,7 @@ def _make_card(items=None):
 
     card = CommandCard()
     src = items if items is not None else _ITEMS
+    card._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
     card._all_items_cache = list(src)
     card._cache_dirty = False
     return card
@@ -78,6 +81,7 @@ def _card_with_tooltip():
     items = [
         dict(name=f"cmd{i}", type="command", subtype="", description=f"cmd{i} description text") for i in range(25)
     ]
+    card._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
     card._all_items_cache = list(items)
     card._cache_dirty = False
     card._filtered_items = list(items)
@@ -362,6 +366,7 @@ class TestCommandCardDivider:
             {"name": "skill-a", "type": "skill", "description": "技能A"},
             {"name": "agent-b", "type": "agent", "description": "智能体B"},
         ]
+        card._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
         card._all_items_cache = list(items)
         card._cache_dirty = False
         card._refresh_data()
@@ -410,6 +415,7 @@ class TestCommandCardDivider:
             {"name": 'quote"skill', "type": "skill", "description": "技能A"},
             {"name": "cmd-x", "type": "command", "subtype": "", "description": "命令X"},
         ]
+        card._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
         card._all_items_cache = list(items)
         card._cache_dirty = False
         card._refresh_data()

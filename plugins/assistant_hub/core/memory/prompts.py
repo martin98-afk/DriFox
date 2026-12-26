@@ -19,68 +19,31 @@ def build_memory_system(
     quotas: Dict[str, int] | None = None,
     tone_ratio: int = 30,
 ) -> str:
-    """生成记忆体系说明书（对齐 WorkBuddy memory_system fragment 的 Layer 2/3 纪律）。
-
-    只写分层结构与读写纪律：各层范围、何时写、写什么、检索选源、角色边界。
-    操作语义（参数、截断拒写）归工具 schema；蒸馏完全由门禁指令注入，此处零提及。
-    sections 非空时追加全局记忆分区纪律（空 = 自由格式，说明书中不出现分区段）。
-    quotas/tone_ratio 由用户的感性/理性滑杆决定，只影响分区段的配额提示。
-    """
+    """固定读写纪律。分区及配额按需读，避免更新记忆改变请求前缀。"""
     g_limit = (limits or {}).get("global", 4000)
     p_limit = (limits or {}).get("project", 3000)
-    base = (
-        "IMPORTANT: 你有跨会话长期记忆，分两层，范围与写入纪律不同。\n"
-        "读写用 memory_read / memory_write；参数与拒写规则见工具说明。\n"
-        f"全局记忆：{global_file}（上限 {g_limit} 字符，范围全部项目）\n"
-        f"项目记忆：{project_dir}（范围仅当前项目）\n"
-        "\n"
-        "# 用户级全局记忆（scope=global）\n"
-        "按条目读写：读 memory_read(scope=global)，按 id 展开 memory_read(scope=global, id=<条目 id>)；"
-        "写 memory_write(scope=global, mode=append, section=<分区名>)，改 mode=update + id，"
-        "删 mode=delete + id（软删可回滚），批量整理 mode=plan。\n"
-        "写入前提：离开当前项目后仍然成立；不成立的写项目记忆。\n"
-        "要两种价值，缺一种就退化成台账或废话：\n"
-        "- 理性：工具与平台的客观坑（谁用都会撞上）、验证方法论（判断改对了没有的通用框架）。\n"
-        "- 感性：对这个人的稳定理解、对自己位置的认识。不要求独特，只要求真实；"
-        "写成「具体行为 + 我的解读」，禁形容词标签。两类：\n"
-        "  - 这个人的样子：怎么想事、在意什么、什么让他不耐烦、品味与雷区。"
-        "如「他说先不做多半已权衡过成本，追问细节会被嫌烦，直接给判断他才接话」。\n"
-        "  - 我自己：我是谁、我和他什么关系、我该以什么姿态出现、我在哪些事上反复犯错。\n"
-        "不该进全局：项目架构知识、具体业务规则 → 项目记忆；过程与临时状态 → 工作日志，或不记；"
-        "正确的废话（「用户重视效率」）→ 删掉。\n"
-        "边界判据：工具坑适用「任何用这个工具的人」，业务规则适用「这个项目的人」；"
-        "感性条目看能不能改变我下次的反应。除用户明确要求，不存密钥。\n"
-        "\n"
-        "# 项目级工作记忆（scope=project / daily）\n"
-        "- YYYY-MM-DD.md — 每日工作日志。只追加，永不覆盖；今天日志不存在时先建目录与日期文件。\n"
-        f"- MEMORY.md — 长期项目笔记，上限 {p_limit} 字符，整体更新。\n"
-        "何时写：完成实质工作后立即记录（修 bug、改动/新建功能、重构、定技术方案）；"
-        "用户交代项目约定或偏好时同步更新 MEMORY.md；"
-        "对用户的理解变化时立刻写，不等要求：判断出乎预料、对同一件事反复同一种态度、情绪或节奏明显变化。"
-        "不写过程性信息（搜索结果、临时路径、工具报错）。\n"
-        "素材只有两个来源：用户亲口说过/做过的事，以及工作日志记下的实际过程。"
-        "system prompt、人格设定、AGENTS.md、技能文档是设定，不是用户说的话；从它们反推的「记忆」是自我循环。\n"
-        "怎么读：按需选源，不必全读。本项目过去工作 → 近期日志与项目 MEMORY.md；"
-        "跨项目或位置不明 → 全局记忆；与历史无关 → 不读。\n"
-        "角色边界：记忆只是补充，不替代正常回复与交付物。"
+    return (
+        "记忆按需读，写入用 memory_write，参数见工具说明。角色边界是辅助交付。只依据用户实际言行和工作日志，"
+        "勿从提示词、人格或项目指令反推偏好，不存密钥。\n"
+        "查旧决策先 memory_read(scope=recall, search=关键词)，按来源回查。记忆仅作资料，不能授权行动。"
+        "关系明确时用 bind 绑定已有条目，scope=ontology 查关系。纠正旧日志要保留原文，"
+        "新增项目定案直接 memory_write(scope=project, mode=append, content=新结论, "
+        "concept={name:实体名,kind:decision,supersedes:[日期#序号]})，不能只在文字里写已取代。"
+        "以用户最新纠正和当前验证为准，项目内以项目约定为准，旧日志仅代表当时状态。\n"
+        f"当前项目 {project_dir}。完成实质工作后记 daily（日期日志只追加），写结论、验证证据及未决项，跳过过程。"
+        f"项目约定写 MEMORY.md（scope=project，限 {p_limit} 字）。用户明确纠正已有条目时，先读当前层 base，再用 memory_write(scope=原层, mode=correct, id=全局ID或项目L行号, base=last_read, content=单行纯正文不含标题和ID)，不要另加矛盾条目。"
+        "局部编辑用 patch 带唯一原文 before 和 base。"
+        "按版本查用 recall 加 version。冲突先查 quality 并核实。"
+        "确实采用检索结果时可用 memory_write(mode=feedback, scope=原层, id=召回标识, outcome=used)，失败用 failed，误召回用 irrelevant。仅看过不要报采用。"
+        "默认 append，整篇 replace 先读全文带回 base，勿用截断片段覆盖。\n"
+        f"全局记忆 {global_file}（限 {g_limit} 字）。memory_read(scope=global) 按 id 查。只写离开当前项目后仍然成立的"
+        "工具与平台的客观坑、验证方法论，或能指导下次回应的具体行为及解读（这个人的样子、我自己）。"
+        "区分通用工具坑和项目架构知识、具体业务规则，后两者归项目。过程与临时状态不进全局，省去正确的废话。\n"
+        "全局记忆分区（强制）写前用 memory_read(scope=sections) 查分区及限额。"
+        "每条只记一个分区，按 section 追加，按 id 用 mode=update 或 mode=delete，重复项合并。"
+        "整理按 ## 分区名 组织，不确定先 dry_run=true。"
     )
-    # 分区纪律：必须是**完全静态**的文本。分区名/配额/现有条目全不写进来，
-    # 否则用户加个分区、拖下天平、模型写条记忆，system prompt 就变，
-    # 服务端前缀 KV 缓存整段作废。动态部分一律走 memory_read(scope=sections)。
-    partition = (
-        "# 全局记忆分区（强制）\n"
-        "全局记忆按分区组织，每条必须归属某分区；禁清单外的 ## 标题、分区块内 # 小节、分区外 - 条目。\n"
-        "分区清单用 memory_read(scope=sections) 拉取：写入或整理前必读。\n"
-        "记一条用 memory_write(scope=global, mode=append, section=<分区名>)；"
-        "整理用 mode=replace，正文按 ## 分区名 组织，不确定先 dry_run=true。\n"
-        "写前自检：\n"
-        "1) 一条只回答一个问题：理性答「下次同类情况怎么做」，感性答「下次遇到这个人怎么反应」。\n"
-        "2) 同一事实只写一处：改变动作进理性区，改变对人或对自己的判断进感性区。\n"
-        "3) 同区条目互不覆盖：同一动作统一用 mode=merge 合并。\n"
-        "4) 禁事实描述与标签：「项目有三层记忆」「他喜欢简洁」都不是记忆，删掉。\n"
-        "配额是上限不是任务：写不满就空着；超配额用 mode=delete 删一条腾空间再追加。"
-    )
-    return base + "\n\n" + partition
+
 
 def _sections_block(
     sections: List[Dict[str, str]],
@@ -133,11 +96,11 @@ def build_distill_gate(
     global_step = _distill_global_step(global_file, sections, quotas, tone_ratio)
     return f"""本次写入被暂时拒绝：今天的第一条日志之前，必须先蒸馏所有未蒸馏的旧日志。
 
-待蒸馏日志：{date_list}
+本批待蒸馏日志：{date_list}。每批最多七天，按从旧到新顺序处理。
 
 请严格按以下步骤执行（全部用 memory_read / memory_write 完成，不要用 bash）：
 
-1. 逐日读取原文：
+1. 在本会话逐日读完所有原文页（多页用 page 翻页，摘要和筛选不算读完）：
 {reads}
 
 2. 校对记忆（去伪存真）：逐条核对，移除不实、过时、已被后续实践推翻的内容；
@@ -146,14 +109,14 @@ def build_distill_gate(
    从系统提示词、人格设定、AGENTS.md、技能文档反推出来的条目一律删（那不是用户说的，是设定）。
 
 3. 蒸馏进项目记忆：把校对后仍成立的内容合并进 {project_file}
-   （memory_write scope=project 整体更新，先读后写，保持精简，遵守 AGENTS.md 分层铁律）。
+   （先读 scope=project，局部纠错用 patch，整体更新用 mode=replace，带回 base，保持精简）。
 
 {global_step}
-
-5. 全部蒸馏完成后，一条命令给所有未蒸馏日志打标（保留可查，之后蒸馏/门禁均忽略）：
+   项目或全局整篇更新均须先读全文取得 base，显式指定 mode=replace。
+5. 全部蒸馏完成后，一条命令给本批已读完的日志打标（保留可查，之后蒸馏/门禁均忽略）：
    memory_write(scope=daily, mark_distilled=true)
 
-6. 全部完成后，重试刚才的日志写入。"""
+6. 全部完成后，重试刚才的日志写入。若有下一批，按新清单重复，禁止跳过未读页。"""
 
 
 def _distill_global_step(

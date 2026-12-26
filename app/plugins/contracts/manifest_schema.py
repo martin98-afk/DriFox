@@ -25,8 +25,12 @@ SPEC: Dict[str, tuple] = {
     "api_version": ((int,), 1),
     "dependencies": ((dict,), None),
     "config_schema": ((dict,), None),
+    "config_keys": ((list,), None),  # 自绘设置页的持久化键，不生成自动表单
     "module_prefixes": ((list,), None),
-    "capabilities": ((list,), None),  # 能力清单：类型不符按未声明处理（兼容期语义）
+    "reload_paths": ((dict,), None),
+    "independent_providers": ((bool,), None),
+    "task_limits": ((dict,), None),
+    "capabilities": ((list,), None),  # 只有完全省略才适用旧插件兼容语义
     "ptc_parallel": ((bool,), None),  # 本插件 danger=safe 工具在脚本调用里默认允许并行（可工具级 ptc_parallel=False 关闭）
 }
 
@@ -55,6 +59,10 @@ def validate_manifest(
             warnings.append(f"{tag}字段 name 缺失或为空，回退目录名: {fallback_name!r}")
             out["name"] = fallback_name
 
+    if "capabilities" in out and not isinstance(out["capabilities"], list):
+        warnings.append(f"{tag}字段 capabilities 类型应为 list，按空授权清单处理")
+        out["capabilities"] = []
+
     for key, (types, default) in SPEC.items():
         if key == "name":
             continue  # 上方单独处理
@@ -76,6 +84,34 @@ def validate_manifest(
                 f"{tag}字段 {key} 类型不符（期望 {expect}，实际 {type(val).__name__}），按缺省处理"
             )
             _apply_default(out, key, default)
+    if limits := out.get("task_limits"):
+        valid = {}
+        for key, value in limits.items():
+            if key not in {"max_concurrency", "max_outstanding", "timeout_ms", "max_compute_bytes"}:
+                warnings.append(f"{tag}未知任务限制 task_limits.{key}")
+            elif type(value) is not int or value <= 0 or (key == "timeout_ms" and value > 86_400_000):
+                warnings.append(f"{tag}无效任务限制 task_limits.{key}，沿用宿主默认值")
+            else:
+                valid[key] = value
+        out["task_limits"] = valid
+    if paths := out.get("reload_paths"):
+        from app.plugins.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
+
+        routes = {}
+        for path, targets in paths.items():
+            segments = path.lower().split("/") if isinstance(path, str) else [""]
+            if (
+                any(s in ("", ".", "..") or "\\" in s or ":" in s or "*" in s for s in segments)
+                or segments[0] in KNOWN_COMPONENTS
+                or segments[0] in ROOT_FILE_COMPONENTS
+                or not isinstance(targets, list)
+                or not targets
+                or not all(isinstance(t, str) and t in KNOWN_COMPONENTS for t in targets)
+            ):
+                warnings.append(f"{tag}忽略无效的共享源码重载规则 {path!r}")
+                continue
+            routes["/".join(segments)] = list(dict.fromkeys(targets))
+        out["reload_paths"] = routes
     return out, warnings
 
 

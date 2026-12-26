@@ -95,12 +95,13 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 **症状**：manifest 的 `capabilities` 明明写了 `ui.dialog` / `engine.session`，调用处却拿到 `None`，代码走了兜底分支（回退原生控件、跳过功能），没有任何报错。
 
 **原因**（按概率排序）：
-1. 卡片里用了 `caps_for(...)` 而不是 `ctx["capabilities"]`——`caps_for` 要重新解析插件绑定窗口，卡片/后台线程场景可能解不出 host，**静默返回 None**
+1. 用了 `caps_for(cap_id)` 但没显式传 `plugin=` / `surface=`——它按调用栈文件名推断插件，包一层函数或在线程入口调用会推断失败；或者卡片/后台线程里取了依赖窗口的能力（`window.*` / `session.*`）而解不出 host → 返回 `None`
 2. `api_version >= 2` 但 manifest 漏声明该能力 → 能力池里压根没有这一项（无 warning）
 3. 改了 manifest 没重载插件（`plugin.json` 变更需重启宿主）
 
 **修法**：
-- 卡片内统一从 ctx 池取：`(self._ctx() or {}).get("capabilities", {}).get(cap_id)`；`caps_for` 只用于无 ctx 场景
+- 卡片里有 ctx 就从 ctx 池取；壳/桥/后台线程用 `from app.plugins.sdk import caps_for` 并显式传 `plugin=PLUGIN_NAME, surface="ui"`；跨线程在槽里先解析出 callable 再交给线程池
+- 先看日志 `[caps_for] plugin=<name> cap=<id> 不可用（declared=…, catalog=…）`：`declared` 不含该项 = 没声明；`catalog` 未登记 = 能力 ID 写错/宿主没有
 - 日志核对：`plugins.log` 搜 `[CapabilityAudit] plugin=<name>`，看是「全量注入」还是按清单裁剪
 - 兜底分支必须打日志（`logger.warning`），否则「退化」和「本来就没实现」分不清
 
@@ -142,6 +143,53 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 
 **修法**：先按上述三点自检；仍不行 → **调用 `ui-plugin-creator` 技能**，提供详细症状。
 
+### ❌ 网页视图报「使用了尚未适配 Servo 的接口 QWebEnginePage / QWebEngineSettings」
+
+**症状**：加载插件 UI 时日志 `[UnhandledException] ImportError: 插件 <name> 使用了尚未适配 Servo 的接口 QWebEnginePage。插件网页视图请使用 app.plugins.sdk.WebView。`；卡片停在占位或空白。
+
+**原因**：插件 import 代理把 `PyQt5.QtWebEngineWidgets.QWebEngineView` 重定向到 SDK 的 Servo `WebView`，但 `QWebEnginePage` / `QWebEngineSettings` / `PyQt5.QtWebEngine*`（除 `QWebEngineView` 外）直接拒绝。`from app.plugins.sdk import WebView` 不受影响。
+
+**修法**：卡片壳改用 SDK WebView（`PyQt5.QtWebChannel` 仍可用）：
+
+```python
+from PyQt5.QtWebChannel import QWebChannel
+from app.plugins.sdk import WebView
+
+view = WebView(self)
+channel = QWebChannel(view)
+channel.registerObject("myapp", bridge)
+view.page().setWebChannel(channel)   # 先设 channel
+view.setHtml(html)                    # CSS/JS 内联单文档；loadFinished 后自动接入本地文档通道
+```
+
+把 `<link href="./styles.css">` / `<script src="./app.js">` 内联进 HTML（`app.js` 里的字面量 `</script>` 转义），不要再用 `QWebEnginePage` 子类、`QWebEngineProfile`、`QWebEngineSettings`。完整骨架见 `hybrid-web-ui.md §3.1`。
+
+### ❌ 卡片一直停在「正在加载…」占位
+
+**症状**：卡片能打开但一直显示 placeholder 文案，真实界面不出现；日志有异常或没消息。
+
+**原因**：`_ensure_view()` 抛异常没被兜住，`showEvent` 里 Qt 吞掉异常，`self._booted` 永远为 False。常见：① `from ..core.store import X` 报 `attempted relative import beyond top-level package`（`ui/` 包根是 `ui_plugin_<name>`，`..` 越界）② `QWebEnginePage` 的 ImportError（见上条）。
+
+**修法**：
+- `_ensure_view` 整体包 `try/except`，异常写进 placeholder 并 `logger.exception`（下次一眼看到真因）
+- 同包文件（`ui/store.py`、`ui/bridge.py`）用 `from .store import X`；跨 `ui/` 与 `tools/` 的共享模块放插件根 `<core_pkg>/`，文件头把插件根加入 `sys.path` 再绝对导入（见 `hybrid-web-ui.md §1`）
+
+### ❌ 卡片主题/项目信息取不到（用了 theme_mode / theme_colors）
+
+**症状**：自绘主题不跟随、项目隔离键为空，或上下文对象里留着一堆宿主窗口引用。
+
+**原因**：`set_context_provider` 返回的上下文键是 `project_root`、`project_name`、`session_id`、`window_id`、`theme_id`、`theme_name`、`is_dark`（bool）、`colors`（dict）、`font_family`、`font_size`、`capabilities` 等；不存在 `theme_mode` / `theme_colors`。
+
+**修法**：只白名单提取需要的键并保存（别整包 `dict.update` 把 `main_widget`/`backend`/`services` 留在 `self._context`）；桥的 `getContext` 返回 `isDark` + `colors` 供首屏对齐；主题推送走桥信号 `themeChanged`（`loadFinished` 后重置去重缓存再推一次）。详见 `hybrid-web-ui.md §6`。
+
+### ❌ model.complete 返回空串（插件里 Bot/摘要没有输出）
+
+**症状**：`caps_for("model.complete", ...)` 可调用但返回 `""`；或 `caps_for` 返回 `None`。
+
+**原因**：manifest 没声明 `"model.complete"`（`api_version>=2` 无授权）→ `caps_for` 返回 `None`；或没有可用的服务商/模型配置，能力内部记日志后返回空串（不抛异常）；`model_query` 拼错模型名也会返回空串。
+
+**修法**：manifest `capabilities` 加 `"model.complete"` 并重启宿主；`model_query` 留空用当前模型，或写对 `服务商:模型名`；返回值空串要有兜底提示，别静默吞掉。日志搜 `[Capability] model.complete 取模型配置失败` / `模型配置不完整`。
+
 ### ❌ 改了代码但热重载没生效 / 无法确认是否生效
 
 **症状**：往 `~/.drifox/plugins/<name>/` 复制/保存文件后，面板行为还是旧的；或不确定重载是否成功。
@@ -157,7 +205,7 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 #    [PluginHost] Plugin [<name>] reloaded via kernel: ... ui=True ...
 Get-Content "$env:USERPROFILE\.drifox\logs\all.log" | Select-String "<name>" | Select-String "reloaded|Loaded UI"
 ```
-UI 逻辑离线实测（不依赖 DriFox 运行时）：`D:\work\DriFox\.venv\Scripts\python.exe` 带完整 PyQt5 + qfluentwidgets，可写 QTimer 序列脚本验证 QSS/高度/动画等 widget 行为（base 环境的 PyQt5 缺 QtCore，不可用）。
+UI 逻辑离线实测（不依赖 DriFox 运行时）：`D:\work\DriFox\.venv\Scripts\python.exe` 带完整 PyQt5 + app.plugins.sdk，可写 QTimer 序列脚本验证 QSS/高度/动画等 widget 行为（base 环境的 PyQt5 缺 QtCore，不可用）。
 
 ### ❌ 插件内修改被升级覆盖
 
@@ -246,11 +294,11 @@ git commit -m "chore: update marketplace.json"
 
 **修法**：各组件文档自带「排障」小节——见 [components/](components/) 目录对应文件。
 
-### ❌ qfluentwidgets ComboBox 存了数据但 currentData() 恒为 None
+### ❌ app.plugins.sdk ComboBox 存了数据但 currentData() 恒为 None
 
 **症状**：`combo.addItem(text, key)` 显示正常，保存时 `currentData()` 取到 None（如 cron-tasks 选了 gateway 会话仍报"无可用会话"）。
 
-**原因**：qfluentwidgets `ComboBox.addItem` 签名是 `(text, icon=None, userData=None)`——第二位置参数是 icon，不是 userData。
+**原因**：app.plugins.sdk `ComboBox.addItem` 签名是 `(text, icon=None, userData=None)`——第二位置参数是 icon，不是 userData。
 
 **修法**：
 ```python
@@ -274,7 +322,7 @@ git commit -m "chore: update marketplace.json"
 
 **修法**：插件执行器自建硬看门狗——QThread 主体轮询时自查运行时长，超时+缓冲仍无结果则强制 `session.cancel()` 并按 timeout 收尾。参考 cron-tasks `executor.py` 的 `hard_deadline`。根因（流式无读超时）需主程序侧修。
 
-### ❌ 服务商/工具图标显示为占位图形（FluentIcon 兜底）
+### ❌ 服务商/工具图标显示为占位图形（AppIcon 兜底）
 
 **症状**：`providers/icons/<icon>.svg` 文件存在，编辑卡/列表里却显示默认占位图标（四个方块拼图）；字母回退也不出现。
 
@@ -323,4 +371,34 @@ card = ProviderEditCard(provider_name="", provider_info={}, is_new=True, preset_
 card.show(); app.processEvents()
 assert card.fetchBtn.isVisible()
 ```
-headless 下 registry 需先手动注册 ProviderDef（模拟 loader 的 icon_dir 注入），ast_guard/qfluentwidgets 在系统 python 环境均可用。
+headless 下 registry 需先手动注册 ProviderDef（模拟 loader 的 icon_dir 注入），ast_guard/app.plugins.sdk 在系统 python 环境均可用。
+
+### ❌ WebUIPage 页面里 fetch 远端接口报 CORS / 动态 import 失败
+
+**症状**：页面 JS `fetch('https://api.example.com/...')` 抛 `Network error: CORS check failed`；`await import('https://host/three.module.js')` 报 `Module fetching failed`，即使 CSP 已经放开 `script-src https:` / `connect-src https:`。
+
+**原因**：WebUIPage 用 `setHtml` 加载单文档，文档是不透明源（opaque origin）；跨源 fetch / 模块要服务端返回 `Access-Control-Allow-Origin: null`（几乎没人放）。CSP 只是第一道门，CORS 是第二道。
+
+**修法**：远程数据一律走 Python 侧 `net.http` 能力，RPC / 事件把结果交给页面；`<img src="https://...">` 属 no-cors 加载不受此限（还须在插件自己的 `ui/webui/page.py` CSP 里放行 `img-src https:`）。实测 Servo WebView：`DecompressionStream` 可用、`canvas.getContext('webgl')` 可用且真实出像素（WebGL2 不可用）。
+
+### ❌ 大目录接口首次打开要等好几秒（每次重启都重来）
+
+**症状**：接口是一次性全量 JSON（如 7MB / gzip 后 1.5MB），面板首次打开白等 5~20 秒；重启或插件热重载后又从头等。
+
+**原因**：下载占绝对时间（本地 `json.loads` + 建索引只要几十毫秒）；单接口没有按题拆分，前端拿不到增量。
+
+**修法**：
+1. 磁盘缓存：抓完写 `<app_data>/plugin_data/<name>/catalog.json.gz`（`storage.data_dir` 能力拿 app_data 根、gzip 压缩、临时文件 + `os.replace` 原子替换）；
+2. 下次打开先读盘秒开（实测 <0.1s）再后台联网只比对 digest 根字段：变了重建索引并推送，没变不发事件（界面不闪）；
+3. 模块级共享索引跨页面实例复用；`build()` 每次都重发当前状态（view 销毁重建时前端能自恢复）；
+4. 状态里带 `rev`（索引版本）+ `refreshing`：JS 只在 `rev` 变化时重绘，刷新按钮按 `refreshing` 转圈；
+5. 离线 harness 验证：建页写缓存 → 清共享索引 → 再建页，量首次信号时间（实测 0.08s）且 digest 未变时 rev 不变；
+6. 注意竞态：`rpc()` 返回 `pending` 时后台线程的完成事件可能先到——pending 分支别清掉已渲染的数据 / 别覆盖事件写好的状态。
+
+### ❌ 工作台页切走一会儿再切回，界面回到初始状态
+
+**症状**：切到别的 tab 超过 8 秒再切回，页面重新载入，回到了默认 tab / 丢了当前视图。
+
+**原因**：WebUIPage 隐藏超过 8 秒会销毁 view、切回重建文档省内存，JS 状态全部重置，`build()` 被再次调用。
+
+**修法**：把「当前状态」放 Python 页面实例（不要只放 JS 里），`build()` 时 emit 当前快照；前端启动先 `rpc('state')` 拉一次，并保证初始化可重入（重复收到状态事件不重复渲染）。宿主还会在切到本页时调用可选的无参 `refresh_data()`，可做「没数据就补拉」的入口。

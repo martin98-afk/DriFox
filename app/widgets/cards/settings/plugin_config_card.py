@@ -24,7 +24,7 @@ from typing import Any, Dict, Optional
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     ExpandSettingCard,
     IndeterminateProgressBar,
@@ -59,8 +59,8 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         title_text = schema.title if schema else "插件配置"
         # 副标题：归属 + 字段数（不同插件的 schema.title 可能重名，归属是扫视关键）
         plugin_label = self._plugin_display_name()
-        if schema and schema.fields:
-            content_text = f"{plugin_label} · {len(schema.fields)} 项配置"
+        if schema and schema.form_fields:
+            content_text = f"{plugin_label} · {len(schema.form_fields)} 项配置"
         else:
             content_text = plugin_label
         self._base_content_text = content_text
@@ -329,7 +329,7 @@ class ToolActionDialog(QDialog):
         self._progress.start()
         layout.addWidget(self._progress)
 
-        from qfluentwidgets import PushButton
+        from app.ui import PushButton
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -378,11 +378,11 @@ class ToolActionDialog(QDialog):
         except Exception:
             pass
         if state == "error":
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
 
             InfoBar.error("执行失败", message[:160], parent=self, position=InfoBarPosition.TOP, duration=4000)
         elif state == "done":
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
 
             InfoBar.success("执行完成", message[:160], parent=self, position=InfoBarPosition.TOP, duration=4000)
 

@@ -12,7 +12,7 @@
 """
 
 import pytest
-from qfluentwidgets import BodyLabel
+from app.ui import BodyLabel
 
 DECL_KEYS = (
     "声明_支持思考",

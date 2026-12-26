@@ -73,7 +73,7 @@ except Exception:  # pragma: no cover
 
 import html as _html_mod
 
-from qfluentwidgets import ScrollArea
+from app.ui import IconWidget, ScrollArea
 from app.utils.design_tokens import (
     Animations,
     Colors,
@@ -1177,7 +1177,9 @@ def _block_key(b: Dict[str, Any]) -> str:
     fp = b.get("_fp")
     if fp:
         return fp
-    if b["type"] == "tool":
+    if b["type"] == "context_activity":
+        raw = repr(b.get("event"))
+    elif b["type"] == "tool":
         raw = repr((b.get("name"), b.get("args_raw"), b.get("result"), b.get("diff"), b.get("success")))
     elif b["type"] == "tool_streaming":
         raw = repr((b["tool_call_id"], b["name"], b["preview"], b["char_count"], b["add_lines"], b["del_lines"]))
@@ -1676,9 +1678,6 @@ class _CollapsibleHeightAnimMixin:
     约定宿主已具备：_expanded/_anim 状态与 _body_wrap/_chevron 控件。
     """
 
-    CHEVRON_DOWN = "▾"
-    CHEVRON_RIGHT = "▸"
-
     def _toggle_expanded(self) -> None:
         # 两头都从"当前实际渲染高度"起步：展开完成时限高已放开(16777215)，
         # 直接拿 maximumHeight 当起点会导致大半动画时长无视觉变化、末尾骤缩；
@@ -1692,7 +1691,7 @@ class _CollapsibleHeightAnimMixin:
             self._body_wrap.setMaximumHeight(start)  # 先钳到实际高度再动画
             target = 0
             self._expanded = False
-        self._chevron.setText(self.CHEVRON_DOWN if self._expanded else self.CHEVRON_RIGHT)
+        self._chevron.setIcon(get_icon("展开" if self._expanded else "chevron-right"))
         if self._anim is not None:
             self._anim.stop()
         if not Animations.motion_enabled():
@@ -1763,10 +1762,8 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
             f" font-size:{scale_font_size(11)}px; background:transparent;"
         )
-        self._chevron = QLabel(self.CHEVRON_RIGHT, header)
-        self._chevron.setStyleSheet(
-            f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
-        )
+        self._chevron = IconWidget(get_icon("chevron-right"), header)
+        self._chevron.setFixedSize(14, 14)
         for w in (self._icon_label, self._title_label, self._preview_label):
             hl.addWidget(w)
         hl.addStretch()
@@ -1821,23 +1818,33 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             self._refresh_title()
 
     def _refresh_live_preview(self) -> None:
-        self._preview_label.setText(" ".join(self._content[-160:].split()))
+        from app.widgets.card_render_core import _think_display_text
+
+        text = _think_display_text(self._content, streaming=True)
+        self._preview_label.setText(" ".join(text[-160:].split()))
 
     def _refresh_title(self) -> None:
         """完成态标题/预览：图标标题 + 结论优先预览（与 WebEngine 版一致）。"""
         self._title_label.setText("深度思考")
         try:
-            from app.widgets.message_card import _get_think_preview
+            from app.widgets.card_render_core import _get_think_preview, _think_sections
 
-            self._preview_label.setText(_get_think_preview(self._content) if self._content else "")
+            sections = _think_sections(self._content)
+            self._preview_label.setText(sections[-1][0] if sections else _get_think_preview(self._content))
         except Exception:
             self._preview_label.setText("")
+
+    def _refresh_body(self) -> None:
+        from app.widgets.card_render_core import _think_display_text
+
+        text = _think_display_text(self._content, streaming=self._streaming_active)
+        self._body_label.setText(text.replace("```", "").strip())
 
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原位更新（不重建控件）：正文文本 + 完成态标题/预览。"""
         self._content = b.get("content") or ""
         if self._expanded:
-            self._body_label.setText(self._content.replace("```", "").strip())
+            self._refresh_body()
         if not b.get("completed", True) and self._streaming_active:
             self._refresh_live_preview()
         else:
@@ -1845,7 +1852,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
 
     def toggle(self) -> None:
         if not self._expanded:
-            self._body_label.setText(self._content.replace("```", "").strip())
+            self._refresh_body()
         self._toggle_expanded()
 
 
@@ -2139,7 +2146,7 @@ class ToolProgressRow(QFrame):
         if icon is not None:
             self._icon.setPixmap(icon)
         else:
-            self._icon.setText("⚙")
+            self._icon.setPixmap(get_icon("工具").pixmap(16, 16))
         self._name.setText(_tool_cn_name_safe(name) or name)
         font = get_font_family_css()
         set_style_sheet_if_changed(
@@ -2238,7 +2245,7 @@ class ToolResultWidget(QFrame):
 
         pixmap = QPixmap(path)
         if not pixmap.isNull():
-            _show_image_preview(pixmap, parent=self.window())
+            _show_image_preview(pixmap, parent=self.window(), gallery_source=path)
 
 
 class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
@@ -2262,13 +2269,13 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         )
         hl = QHBoxLayout(header)
         hl.setContentsMargins(2, 0, 6, 0)
-        # 工具自定义图标（registry/qrc 驱动，QSvgRenderer 直渲，对齐 WebEngine 版），失败回退 ⚙
+        # 工具自定义图标（registry/qrc 驱动，QSvgRenderer 直渲，对齐 WebEngine 版），失败回退系统工具图标
         gear = QLabel(header)
         self._icon_pm = _tool_icon_pixmap(block.get("name") or "", block.get("args_raw") or "")
         if self._icon_pm is not None:
             gear.setPixmap(self._icon_pm)
         else:
-            gear.setText("⚙")
+            gear.setPixmap(get_icon("工具").pixmap(16, 16))
         self._icon_is_pixmap = self._icon_pm is not None  # 兼容 update_content 判断（语义：img 可用）
         gear.setFixedSize(18, 18)
         gear.setAlignment(Qt.AlignCenter)
@@ -2297,10 +2304,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         self._name_label.setTextFormat(Qt.PlainText)
         self._name_label.linkActivated.connect(self._open_preview)
         self._preview_label.linkActivated.connect(self._open_preview)
-        self._chevron = QLabel(self.CHEVRON_RIGHT, header)
-        self._chevron.setStyleSheet(
-            f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
-        )
+        self._chevron = IconWidget(get_icon("chevron-right"), header)
+        self._chevron.setFixedSize(14, 14)
         self._name_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         self._preview_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         hl.addWidget(gear)
@@ -2421,7 +2426,10 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         """右侧预览文字：插件给了点击目标就整段包成链接（点击 → open_preview）。
         无目标时退回纯文本交互态，与改动前完全一致。
         """
-        if target and text.strip():
+        if target:
+            # 与网页卡片一致，说明占据标题时也能打开无路径的插件目标。
+            if not text.strip():
+                text = "查看详情"
             self._preview_label.setTextFormat(Qt.RichText)
             self._preview_label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
             self._preview_label.setText(
@@ -2566,7 +2574,8 @@ class _SeparatorRow(QFrame):
         lay.setContentsMargins(2, 4, 8, 4)
         lay.setSpacing(6)
 
-        self._chevron = QLabel("▾", self)
+        self._chevron = IconWidget(get_icon("展开"), self)
+        self._chevron.setFixedSize(14, 14)
         label = QLabel(text, self)
         label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
@@ -2600,7 +2609,7 @@ class _SeparatorRow(QFrame):
         super().mousePressEvent(event)
 
     def set_collapsed(self, collapsed: bool) -> None:
-        self._chevron.setText("▸" if collapsed else "▾")
+        self._chevron.setIcon(get_icon("chevron-right" if collapsed else "展开"))
 
     def set_extra(self, text: str) -> None:
         self._extra.setText(text)
@@ -3561,7 +3570,7 @@ class MarkdownBlockViewer(QWidget):
         rendered = []
         for block in source:
             kind = block["type"]
-            if kind == "tool_streaming":
+            if kind in ("tool_streaming", "context_activity"):
                 parsed = [block]
             else:
                 tid = block.get("tool_call_id") if kind == "tool_result" else None
@@ -3610,12 +3619,14 @@ class MarkdownBlockViewer(QWidget):
         from app.plugins.contracts.message_layout import describe_group
         from app.widgets.render_helpers import _keep_in_content_tools
 
-        if not any(b["type"] in ("think", "tool", "tool_streaming") for b in blocks):
+        if not any(b["type"] in ("think", "tool", "tool_streaming", "context_activity") for b in blocks):
             return _slot_items(blocks)
         keep = _keep_in_content_tools()
         kinds = []
         for block in blocks:
-            if block["type"] == "think":
+            if block["type"] == "context_activity":
+                kind = "context_activity"
+            elif block["type"] == "think":
                 kind = "reasoning"
             elif block["type"] in ("tool", "tool_streaming") and block.get("name") not in keep:
                 kind = "tool"
@@ -3645,6 +3656,10 @@ class MarkdownBlockViewer(QWidget):
     @staticmethod
 
     def _build_block_widget(b: Dict[str, Any]) -> QWidget:
+        if b["type"] == "context_activity":
+            from app.core.conversation.message_content import content_to_markdown
+
+            return RichTextLabel(content_to_markdown([b]))
         if b["type"] == "group":
             return CompactActivityGroup(b)
         if b["type"] == "think":

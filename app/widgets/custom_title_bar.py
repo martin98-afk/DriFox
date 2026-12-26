@@ -26,6 +26,7 @@ from PyQt5.QtCore import (
     QPoint,
     QRect,
     QRectF,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -35,14 +36,13 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QColor, QCursor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QSizePolicy,
     QSpacerItem,
-    QToolButton,
+    QVBoxLayout,
     QWidget,
     QWidgetAction,
 )
@@ -60,9 +60,10 @@ from app.utils.design_tokens import (
     scale_icon_size,
 )
 from app.utils.main_thread_watchdog import resume_reporting, suspend_reporting
+from app.utils.motion import retarget
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.elided_label import _ElidedLabel
-from app.widgets.rounded_menu import RoundedMenu
+from app.widgets.grid_menu import GridEntry, GridMenu
 
 # ── Windows 原生消息常量（仅 win32 分支使用，模块级常量避免热路径重复定义）──
 _WM_SYSCOMMAND = 0x0112
@@ -210,6 +211,7 @@ class CustomTabButton(QWidget):
     """
 
     clicked = pyqtSignal(str)  # tab_id（整卡点击）
+    double_clicked = pyqtSignal(str)  # tab_id（整卡双击）
     close_clicked = pyqtSignal(str)  # tab_id（× 关闭钮）
 
     HEIGHT = 28  # 标题栏 38，tab 容器上下各留 5
@@ -258,6 +260,8 @@ class CustomTabButton(QWidget):
         # 动画进度（0..1），paintEvent 按此插值
         self._hover_t = 0.0
         self._active_t = 0.0
+        self._press_t = 0.0
+        self._press_fade = None
         # 文字色 QSS 缓存键（量化进度 + 字重 + 主题色），见 _apply_label_color
         self._label_css_key = None
         self.setCursor(Qt.PointingHandCursor)
@@ -349,8 +353,9 @@ class CustomTabButton(QWidget):
             anim.setEndValue(target)
             anim.setCurrentTime(anim.duration())
             return
-        anim.setStartValue(current)
-        anim.setEndValue(target)
+        with QSignalBlocker(anim):
+            anim.setStartValue(current)
+            anim.setEndValue(target)
         anim.start()
 
     def _on_hover_value(self, value) -> None:
@@ -365,16 +370,57 @@ class CustomTabButton(QWidget):
 
     # ── 交互 ──
 
+    def _set_press(self, value):
+        self._press_t = float(value)
+        self.update()
+
+    def _release_press(self):
+        if not self._press_t:
+            return
+        if self._press_fade is None:
+            self._press_fade = self._make_anim(self._set_press)
+        if not retarget(
+            self._press_fade,
+            self._press_t,
+            0.0,
+            duration=Animations.PRESS_MS,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
+        ):
+            self._set_press(0.0)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
+            if self._press_fade is not None:
+                self._press_fade.stop()
+            self._set_press(1.0)
             self.clicked.emit(self.tab_id)
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._release_press()
+        super().mouseReleaseEvent(event)
+
+    def hideEvent(self, event) -> None:
+        if self._press_fade is not None:
+            self._press_fade.stop()
+        self._press_t = 0.0
+        super().hideEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit(self.tab_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def enterEvent(self, event) -> None:
         self.set_hover(True)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
+        self._release_press()
         self.set_hover(False)
         super().leaveEvent(event)
 
@@ -480,6 +526,15 @@ class CustomTabButton(QWidget):
             c.setAlphaF(alpha)
             painter.setBrush(c)
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), self.RADIUS, self.RADIUS)
+
+        if self._press_t:
+            # 保持图标、文字和点击区域不动，只在胶囊内侧叠加主题高光。
+            tint = _qcolor(Colors.TEXT_ACCENT, "#66c6ff")
+            tint.setAlpha(round(24 * self._press_t))
+            painter.setBrush(tint)
+            tint.setAlpha(round(80 * self._press_t))
+            painter.setPen(QPen(tint, 1))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), self.RADIUS, self.RADIUS)
 
     def set_badge(
         self,
@@ -610,7 +665,7 @@ class CustomTabButton(QWidget):
 
         ★ 颜色不能走 QPalette：label 由 QSS 管辖（字体声明），父级/全局
         styleSheet repolish（主题刷新链里 ``CustomTitleBar.refresh_style`` /
-        ``_tab_container.setStyleSheet`` / qfw setTheme 都会做）会用 QSS 缓存的
+        ``_tab_container.setStyleSheet`` / setTheme 都会做）会用 QSS 缓存的
         palette 重写 widget palette，把新主题色打回旧值。实测：切主题后 tab
         文字保持旧色，hover 触发下一次写入才变（用户感知为「鼠标划过才刷新」）。
         颜色与字体同走 QSS，repolish 后仍以 QSS 的 color 为准，主题切换即时生效。
@@ -761,8 +816,9 @@ class _TabSegment(QWidget):
             self._plate_alpha = target
             self.update()
             return
-        self._plate_anim.setStartValue(self._plate_alpha)
-        self._plate_anim.setEndValue(target)
+        with QSignalBlocker(self._plate_anim):
+            self._plate_anim.setStartValue(self._plate_alpha)
+            self._plate_anim.setEndValue(target)
         self._plate_anim.start()
 
     def _on_plate_value(self, value) -> None:
@@ -791,7 +847,7 @@ class _TabSegment(QWidget):
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         painter.end()
 
-class _PageGridMenu(RoundedMenu):
+class _PageGridMenu(GridMenu):
     """展开态「页面」弹窗：宽度跟随侧栏，列数与格子宽按可用宽度动态算。
 
     弹窗宽度 = 侧栏宽 - 左右各 6px，条目横排（图标 + 名称、左对齐）：侧栏
@@ -810,7 +866,9 @@ class _PageGridMenu(RoundedMenu):
     MIN_WIDTH = 200  # 折叠 rail 时弹窗不能跟着缩到没法用
     SIDE_INSET = 12  # 左右各内缩 6px，弹窗比侧栏窄一圈
 
-    def __init__(self, anchor, pages, current_id, on_pick, on_close, current_provider=None, host_width=0):
+    def __init__(
+        self, anchor, pages, current_id, on_pick, on_close, current_provider=None, host_width=0, max_height=None
+    ):
         super().__init__(anchor)
         self._on_pick = on_pick
         self._on_close = on_close
@@ -818,56 +876,34 @@ class _PageGridMenu(RoundedMenu):
         self._current_provider = current_provider
         #: 本次打开的弹窗宽度；关闭单页重排时沿用，避免每关一个就缩一次
         self._width = max(self.MIN_WIDTH, int(host_width) - self.SIDE_INSET) if host_width else 240
-        panel = QWidget(self)
-        panel.setObjectName("pageGridPanel")
-        panel.setAttribute(Qt.WA_StyledBackground, True)
-        grid = QGridLayout(panel)
-        grid.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
-        grid.setHorizontalSpacing(self.GAP)
-        grid.setVerticalSpacing(self.GAP)
-        cols, cell_w = self._layout_for(len(pages), self._width)
-        self._panel = panel
-        self._grid = grid
-        self._cols = cols
-        self._cells: list = []
-        for i, page in enumerate(pages):
-            cell = QToolButton(panel)
-            cell.setObjectName("pageGridCell")
-            cell.setProperty("tabId", page.tab_id)
-            cell.setProperty("current", page.tab_id == current_id)
-            cell.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            cell.setText(page.toolTip())
-            cell.setIcon(page.page_icon)
-            cell.setIconSize(QSize(18, 18))
-            cell.setFixedSize(cell_w, self.CELL_H)
-            cell.setCursor(Qt.PointingHandCursor)
-            cell.clicked.connect(lambda _checked=False, p=page: self._pick(p.tab_id))
-            if getattr(page, "_closable", False):
-                close = QPushButton("×", cell)
-                close.setObjectName("pageGridClose")
-                close.setFixedSize(16, 16)
-                close.setCursor(Qt.PointingHandCursor)
-                close.move(cell_w - 20, 4)
-                close.clicked.connect(lambda _checked=False, p=page: self._close(p.tab_id))
-            grid.addWidget(cell, i // cols, i % cols)
-            self._cells.append(cell)
-        panel.setFixedWidth(self._width)
-        action = QWidgetAction(self)
-        action.setDefaultWidget(panel)
-        self.addAction(action)
         self.setStyleSheet(
             "QMenu { background: transparent; border: none; padding: 0; }"
             f"#pageGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
             f" border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
-            f"#pageGridCell {{ background: transparent; border: none; border-radius: 8px;"
-            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(11)};"
-            f" text-align: left; padding: 0px 16px 0px 8px; }}"
-            f"#pageGridCell:hover {{ background: {Colors.HOVER_BG}; }}"
-            f"#pageGridCell[current=\"true\"] {{ background: {Colors.TAB_ACTIVE_BG}; font-weight: 600; }}"
             f"#pageGridClose {{ background: transparent; border: none; border-radius: 4px;"
             f" color: {Colors.TEXT_SECONDARY}; {font_size_css(14)}; }}"
             f"#pageGridClose:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}"
         )
+        # 先让 QMenu 接管空面板，避免 QWidgetAction 改父级时整组按钮重复应用样式。
+        panel = QWidget()
+        action = QWidgetAction(self)
+        action.setDefaultWidget(panel)
+        self.addAction(action)
+        panel.setObjectName("pageGridPanel")
+        panel.setAttribute(Qt.WA_StyledBackground, True)
+        self._panel = panel
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
+        entries = [
+            GridEntry(page.page_icon, page.toolTip(), page.tab_id, getattr(page, "_closable", False))
+            for page in pages
+        ]
+        limit = min(420, (max_height if max_height is not None else 640) - 2 * self.PAD)
+        columns, _ = self._layout_for(len(entries), self._width)
+        area = self._setup_grid(panel, entries, columns=columns, stacked=False, limit=limit, current=current_id)
+        layout.addWidget(area)
+        self._fit_pages()
+        panel.setFixedWidth(self._width)
 
     @classmethod
     def _layout_for(cls, count: int, width: int):
@@ -885,54 +921,34 @@ class _PageGridMenu(RoundedMenu):
         self.close()
         self._on_pick(tab_id)
 
-    def _close(self, tab_id):
-        """关闭一页但保留弹窗：连续关多个不用反复点「更多」。
+    def _fit_pages(self):
+        cols, width = self._layout_for(len(self._entries), self._width)
+        rows = (len(self._entries) + cols - 1) // cols
+        if rows * (self.CELL_H + self.GAP) - self.GAP > self._limit:
+            cols, width = self._layout_for(len(self._entries), self._width - 8)
+        self._size_grid(cols, width)
 
-        宿主删完页签后把这一格从网格里摘掉并重排；格子清空才关闭弹窗。
-        宽度沿用初始列数，避免每关一个就缩一次、光标下的格子跟着跳。
-        """
-        self._on_close(tab_id)
-        cell = next((c for c in self._cells if c.property("tabId") == tab_id), None)
-        if cell is None:
+    def _close(self, tab_id):
+        """连续关页时保留菜单位置，更新被移除条目后的按钮和当前页。"""
+        index = next((i for i, entry in enumerate(self._entries) if entry.key == tab_id), None)
+        if index is None:
             return
-        self._cells.remove(cell)
-        self._grid.removeWidget(cell)
-        cell.deleteLater()
-        if not self._cells:
+        self._on_close(tab_id)
+        self._entries.pop(index)
+        if not self._entries:
             self.close()
             return
-        self._relayout()
-        self._refresh_current()
-
-    def _relayout(self) -> None:
-        """按剩余条目重排列数与尺寸。
-
-        QMenu 不会跟着 QWidgetAction 的内容变化自己缩：只删格子不重设尺寸，
-        弹窗会保留旧宽高，下方多出一大片空白。这里按当前宽度重算列数与
-        格子宽，左上角保持原位；宽度沿用打开时的值，不跟着条目数缩。
-        """
-        count = len(self._cells)
-        cols, cell_w = self._layout_for(count, self._width)
-        self._cols = cols
-        for i, cell in enumerate(self._cells):
-            self._grid.addWidget(cell, i // cols, i % cols)
-            cell.setFixedSize(cell_w, self.CELL_H)
-            close = cell.findChild(QPushButton, "pageGridClose")
-            if close is not None:
-                close.move(cell_w - 20, 4)
-        self._panel.setFixedWidth(self._width)
+        if self._current_provider is not None:
+            self._current = self._current_provider()
+        # 尚未开始键盘导航时，首个方向键应从宿主切换后的当前页出发。
+        if not self._keyboard and self._current_provider is not None:
+            self._index = next((i for i, entry in enumerate(self._entries) if entry.key == self._current), -1)
+        elif self._index > index:
+            self._index -= 1
+        self._index = min(self._index, len(self._entries) - 1)
+        self._fit_pages()
         self._panel.adjustSize()
-        # QMenu.sizeHint() 不含「action widget 变矮」这件事（itemsDirty 只在增删
-        # action 时置脏），直接 resize(sizeHint()) 尺寸不会动。按面板实际尺寸
-        # 硬设，菜单本身 QSS 已去掉 padding/border，两者等大。
         self.resize(self._panel.size())
-
-    def _refresh_current(self) -> None:
-        current = self._current_provider() if self._current_provider is not None else None
-        for cell in self._cells:
-            cell.setProperty("current", cell.property("tabId") == current)
-            cell.style().unpolish(cell)
-            cell.style().polish(cell)
 
 
 class TabHoverSyncHost(QWidget):
@@ -1100,10 +1116,17 @@ class TabIndicatorController(QObject):
         self._snap_pending = False
         self.snap_to_active()
 
-    def snap_to_active(self) -> None:
-        """把胶囊钉到当前 active 按钮的几何（不动画；无效几何则跳过）"""
+    def reset(self) -> None:
+        """条目被移除或宿主隐藏时，终止旧位置的过渡。"""
+        self._anim.stop()
+        self._indicator.hide()
+
+    def snap_to_active(self, *, immediate: bool = False) -> None:
+        """对齐当前页签；容器变宽/变窄时可丢弃旧坐标系的动画。"""
         target = self._active_geometry()
         if target is not None:
+            if immediate:
+                self._anim.stop()
             self.move_to(QRect(target), animate=False)
 
     @property
@@ -1123,22 +1146,24 @@ class TabIndicatorController(QObject):
         animate=False 用于布局平移场景（resize / 增删 / 折行平移）：按钮整组
         瞬移时胶囊跟随瞬移，只有显式切换激活 tab 才做滑动动画。
 
-        ★ 动画运行中一律只重定向目标（setEndValue），绝不能瞬移：切换动画
-        期间新 tab 的文字动画逐帧 setStyleSheet（字重 400→600），label 的
-        sizeHint 变化会触发 layout invalidate → LayoutRequest → 宿主 hover
-        sync 以 animate=False 回到这里。若此路径 stop+setGeometry，切换动画
-        会被自己的副作用在第一帧就杀掉（真实平台必现；offscreen 无字体不触发）。
+        布局校正只更新终点，不打断在途动画。主动连点则从眼前的位置重新出发。
         """
         if target.width() <= 0:
             # 布局还没跑（首帧 / 刚 add），geometry 无效；一拍后由宿主
             # hover sync 兜底钉位
             return
-        if self._anim.state() == QAbstractAnimation.Running:
-            self._indicator.show()
-            if QRect(self._anim.endValue()) != target:
-                self._anim.setEndValue(target)
-            return
-        if not animate or not Animations.motion_enabled() or not self._indicator.isVisible():
+        duration = self.ANIM_MS
+        moving = Animations.motion_enabled() and self._indicator.isVisible()
+        if self.running and moving:
+            if self._anim.endValue() == target:
+                return
+            if not animate:
+                # 直接改 endValue 会按已有进度重算当前帧，导致胶囊跳位。
+                # 保留原截止时间，连续布局校正也不会让动画一直追赶。
+                duration = self._anim.duration() - self._anim.currentTime()
+                animate = duration > 0
+            self._anim.stop()
+        if not animate or not moving:
             self._anim.stop()
             self._indicator.setGeometry(target)
             self._indicator.show()
@@ -1146,9 +1171,10 @@ class TabIndicatorController(QObject):
         if QRect(self._indicator.geometry()) == target:
             return
         # 从当前几何续接（连点两个 tab 时从中途位置拐向新目标，不跳变）
-        self._anim.stop()
-        self._anim.setStartValue(self._indicator.geometry())
-        self._anim.setEndValue(target)
+        with QSignalBlocker(self._anim):
+            self._anim.setDuration(duration)
+            self._anim.setStartValue(self._indicator.geometry())
+            self._anim.setEndValue(target)
         self._anim.start()
 
 
@@ -1180,10 +1206,29 @@ class _TopRowDragFilter(QObject):
         self._dragging = False
 
     def install_tree(self, root: QWidget) -> None:
+        # 正文滚动、流式更新和插卡不需要交给窗口拖动处理。
+        if getattr(root, "_exclude_title_drag", False):
+            return
         root.installEventFilter(self)
         for child in root.children():
             if isinstance(child, QWidget):
                 self.install_tree(child)
+
+    def _in_workbench_tab_button(self, obj) -> bool:
+        """obj 是否位于右侧工作台页签标签内（仅页签按钮，不含 tab 行空白/其它按钮）。"""
+        if not isinstance(obj, QWidget):
+            return False
+        win = self.bar.window()
+        panel = getattr(win, "workbench_panel", None)
+        buttons = getattr(panel, "_tab_buttons", None)
+        if not buttons:
+            return False
+        widget = obj
+        while widget is not None:
+            if any(widget is b for b in buttons):
+                return True
+            widget = widget.parentWidget()
+        return False
 
     def eventFilter(self, obj, event):
         kind = event.type()
@@ -1192,7 +1237,7 @@ class _TopRowDragFilter(QObject):
             if isinstance(child, QWidget):
                 self.install_tree(child)
             return False
-        if isinstance(obj, QLineEdit) and kind == QEvent.MouseButtonPress:
+        if kind == QEvent.MouseButtonPress and isinstance(obj, QLineEdit):
             self._ignore_drag = True
             QTimer.singleShot(0, lambda: setattr(self, "_ignore_drag", False))
             return False
@@ -1208,6 +1253,11 @@ class _TopRowDragFilter(QObject):
                 and event.button() == Qt.LeftButton
                 and 0 <= self.bar.window().mapFromGlobal(pos).y() < self.bar.height()
             ):
+                if self._in_workbench_tab_button(obj):
+                    # 工作台页签标签：不接窗口拖动 / 最大化，放给按钮自身的
+                    # double_clicked → 切「全屏/退出全屏右侧边栏」。tab 行空白等
+                    # 其它区域仍按标题栏处理（双击最大化、按住拖动窗口）。
+                    return False
                 if kind == QEvent.MouseButtonDblClick:
                     self.bar._toggle_max_state()
                     event.accept()
@@ -1290,6 +1340,8 @@ class CustomTitleBar(TitleBarBase):
         self._is_mac: bool = sys.platform == "darwin"
         self.sidebar_pages = sidebar_pages
         self._minimal = bool(minimal)
+        self._fullwindow_mode = False
+        self._fullwindow_visibility_snapshot: list = []
         self._sidebar_toggle_collapsed = False
         self._sidebar_toggle_occluded = False
         super().__init__(parent)
@@ -1518,6 +1570,44 @@ class CustomTitleBar(TitleBarBase):
         self._sidebar_hovered = on
         self.sidebar_hover_changed.emit(on)
 
+    def set_fullwindow_mode(self, enabled: bool) -> None:
+        """整窗设置页期间：隐藏标题栏品牌与侧栏开关，保留窗口按钮、工作台按钮与拖拽热区。
+
+        工作台按钮必须保留：设置页打开时右侧工作台可展开，没有开关按钮就收不回去。
+        """
+        enabled = bool(enabled)
+        if bool(getattr(self, "_fullwindow_mode", False)) == enabled:
+            return
+        self._fullwindow_mode = enabled
+        widgets = []
+        for name in (
+            "_sidebar_btn",
+            "_titlebar_brand",
+            "_plugin_icon",
+            "_plugin_title",
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widgets.append(widget)
+        if enabled:
+            snapshot = []
+            for widget in widgets:
+                try:
+                    snapshot.append((widget, widget.isHidden()))
+                    widget.hide()
+                except RuntimeError:
+                    continue
+            self._fullwindow_visibility_snapshot = snapshot
+        else:
+            snapshot = getattr(self, "_fullwindow_visibility_snapshot", [])
+            self._fullwindow_visibility_snapshot = []
+            for widget, was_hidden in snapshot:
+                try:
+                    widget.setVisible(not was_hidden)
+                except RuntimeError:
+                    pass
+        self.update()
+
     def set_workbench_expanded(self, expanded: bool) -> None:
         action = "收起当前会话的工作台" if expanded else "展开当前会话的工作台"
         self._workbench_btn.setAccessibleName(action)
@@ -1526,6 +1616,11 @@ class CustomTitleBar(TitleBarBase):
         full_btn = getattr(self, "_wb_full_btn", None)
         if full_btn is not None:
             full_btn.setVisible(bool(expanded) and not self._minimal)
+        # 按钮组左界变了（多/少一个撑满钮）：同步工作台 tab 栏右侧避让
+        try:
+            self.window()._sync_window_controls_geometry()
+        except Exception:
+            pass
 
     def set_sidebar_toggle_collapsed(self, collapsed: bool) -> None:
         """同步侧栏开关语义，同时保留插件遮挡时的视觉隐藏状态。"""
@@ -1587,12 +1682,11 @@ class CustomTitleBar(TitleBarBase):
             btn.setToolTip("撑满对话区")
             btn.setAccessibleName("撑满对话区")
             btn.setFixedSize(30, 28)
-        # mac 上按钮浮在主窗口右上角（不在布局里），宽度变了必须重算位置
-        if self._is_mac:
-            try:
-                self.window()._sync_window_controls_geometry()
-            except Exception:
-                pass
+        # 按钮宽度变了：重算标题栏按钮位置与工作台 tab 栏右侧避让
+        try:
+            self.window()._sync_window_controls_geometry()
+        except Exception:
+            pass
 
     def _emit_workbench_hover(self, on: bool) -> None:
         """工作台开关按钮 hover 状态变化：True=进入 False=离开"""
@@ -1636,8 +1730,11 @@ class CustomTitleBar(TitleBarBase):
         elif obj is getattr(self, "_tab_container", None):
             if self.sidebar_pages and t == QEvent.Resize and event.size().width() != event.oldSize().width():
                 self._fit_sidebar_pages()
-            if t in (QEvent.LayoutRequest, QEvent.Resize):
-                # 布局重排（含增删 tab 的延迟删除）后胶囊需重新钉位到 active tab
+                # 侧栏逐帧变宽时，按钮整组平移或由纵排翻成横排。旧动画是在
+                # 上一帧布局里开始的，不能继续从原位置追新的按钮。
+                self._indicator_ctl.snap_to_active(immediate=True)
+            if t in (QEvent.LayoutRequest, QEvent.Resize, QEvent.Show):
+                # 布局重排或托盘重新显示后，用最终几何补一次适配和钉位。
                 self._schedule_tab_hover_sync()
         elif obj is getattr(self, "_workbench_btn", None):
             if t == QEvent.HoverEnter:
@@ -1653,8 +1750,11 @@ class CustomTitleBar(TitleBarBase):
 
     # ── 布局 ──
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
+    def resizeEvent(self, a0) -> None:
+        super().resizeEvent(a0)
+        # 分隔条的最后一帧可能先改变页签行，再调整标题栏。不要等下一次 hover 才补品牌。
+        if self._is_mac and self.sidebar_pages and a0 is not None and a0.size().width() != a0.oldSize().width():
+            self._sync_titlebar_brand()
         self._sync_tab_centering()
         # 居中占位随宽度变化 → 整组 tab 平移，光标静止时 Qt 不补发 enter/leave
         self._schedule_tab_hover_sync()
@@ -1941,6 +2041,9 @@ class CustomTitleBar(TitleBarBase):
             self._tab_container.setVisible(False)
         if self._active_id == tab_id:
             self._active_id = None
+            if self.sidebar_pages:
+                # 窄栏可能在这帧同时展开，旧选中框的几何不再属于任何按钮。
+                self._indicator_ctl.reset()
             if reactivate and self._tabs:
                 # 增删后整组按钮在平移补位，胶囊跟随瞬移，不做滑动
                 self.set_active_tab(next(iter(self._tabs)), animate=False)
@@ -1971,10 +2074,21 @@ class CustomTitleBar(TitleBarBase):
             # 品牌已并入标题栏首行：侧栏顶部只留出标题栏高度（TabPanel 布局
             # top margin 预留），页签托盘直接落在首位。
             panel.layout().insertWidget(0, self._tab_container)
+            divider_idx = 1
         else:
             brand_row = self._ensure_brand_row(panel)
             panel.layout().insertWidget(0, brand_row)
             panel.layout().insertWidget(1, self._tab_container)
+            divider_idx = 2
+        # tab 栏与下方插件栏之间的分隔线：与 TabPanel 内部插件区/新建对话分隔线
+        # 同款（1px DIVIDER_COLOR、左右内缩 14px、实时跟随主题）。仅 mounted 时存在。
+        from app.widgets.tab_panel import _InsetHLine
+
+        tab_divider = getattr(panel, "_tab_divider", None)
+        if tab_divider is None:
+            tab_divider = _InsetHLine(panel, top=0, bottom=2, inset=14)
+            panel._tab_divider = tab_divider
+        panel.layout().insertWidget(divider_idx, tab_divider)
         self._sidebar_btn.show()
         self._tab_container.setVisible(bool(self._tabs))
         if self._is_mac:
@@ -2008,6 +2122,16 @@ class CustomTitleBar(TitleBarBase):
         self._brand_text_size = 16
         self._apply_brand_style()
         return box
+
+    def _sync_titlebar_brand(self) -> None:
+        brand = getattr(self, "_titlebar_brand", None)
+        if brand is None:
+            return
+        visible = self.width() >= self._titlebar_brand_min_width()
+        if visible == brand.isHidden():
+            brand.setVisible(visible)
+            if (layout := self.layout()) is not None:
+                layout.activate()
 
     def _titlebar_brand_min_width(self) -> int:
         """顶行放得下品牌 + 折叠钮所需的最小标题栏宽度（含左右留白与间隙）。"""
@@ -2143,9 +2267,7 @@ class CustomTitleBar(TitleBarBase):
         if self._is_mac:
             # 标题栏首行品牌：侧栏宽度放不下「品牌 + 折叠钮」时整块隐藏，
             # 只保留交通灯与折叠钮（阈值按实际 sizeHint 算，字号缩放后也成立）。
-            brand = getattr(self, "_titlebar_brand", None)
-            if brand is not None:
-                brand.setVisible((not compact) and self.width() >= self._titlebar_brand_min_width())
+            self._sync_titlebar_brand()
         # 非 mac：品牌行常驻可见，紧凑态由 _layout_brand_row 收成只留折叠钮；
         # 不能按宽度隐藏整行，折叠钮就在该行里。
         active._label.setVisible(not compact)
@@ -2186,11 +2308,11 @@ class CustomTitleBar(TitleBarBase):
             self._page_menu_btn.setFixedWidth(24)
             self._page_menu_btn.setVisible(show_menu)
             self._set_page_alignment(self._page_menu_btn, Qt.AlignHCenter)
-            layout.activate()
             # 高度按布局实测：行高由按钮 sizeHint / QSS padding 决定，旧公式
             # 用 active.height()+menu_width 估算，与实际布局差一截，会在页签组
             # 底部留出一条空隙（折叠 rail 里尤其明显）。
-            self._tab_container.setFixedHeight(self._tab_layout.sizeHint().height())
+            self._tab_container.setFixedHeight(layout.sizeHint().height())
+            layout.activate()
             return
 
         if layout.direction() != QHBoxLayout.LeftToRight:
@@ -2241,15 +2363,6 @@ class CustomTitleBar(TitleBarBase):
             host = self
             host_width = 0
         # 宽度跟侧栏：弹窗宽 = 侧栏宽（内含 6px 内缩），列数与格子宽按宽动态算
-        menu = _PageGridMenu(
-            anchor,
-            pages,
-            self._active_id,
-            on_pick=lambda tab_id: self._tabs[tab_id].clicked.emit(tab_id) if tab_id in self._tabs else None,
-            on_close=lambda tab_id: self.tab_close_clicked.emit(tab_id),
-            current_provider=lambda: self._active_id,
-            host_width=host_width,
-        )
         # 左缘对齐窗口左缘、从按钮下缘向下展开（与插件扩展弹窗同一套定位：
         # 触发点与弹窗同一条竖轴，鼠标点完只往下移）
         x = host.mapToGlobal(QPoint(0, 0)).x()
@@ -2261,10 +2374,20 @@ class CustomTitleBar(TitleBarBase):
         win = self.window()
         bounds = screen.availableGeometry().intersected(QRect(win.mapToGlobal(QPoint(0, 0)), win.size()))
         margin, gap = 6, 4
-        menu_h = menu.sizeHint().height()
-        menu_w = menu.sizeHint().width()
         below_h = bounds.bottom() - margin - (anchor_bottom + gap)
         above_h = (anchor_top - gap) - (bounds.top() + margin)
+        menu = _PageGridMenu(
+            anchor,
+            pages,
+            self._active_id,
+            on_pick=lambda tab_id: self._tabs[tab_id].clicked.emit(tab_id) if tab_id in self._tabs else None,
+            on_close=lambda tab_id: self.tab_close_clicked.emit(tab_id),
+            current_provider=lambda: self._active_id,
+            host_width=host_width,
+            max_height=max(above_h, below_h),
+        )
+        menu_h = menu.sizeHint().height()
+        menu_w = menu.sizeHint().width()
         y = anchor_top - gap - menu_h if above_h > below_h else anchor_bottom + gap
         pos = QPoint(x, y)
         pos.setX(max(bounds.left() + margin, min(pos.x(), bounds.right() - menu_w - margin + 1)))
@@ -2392,6 +2515,8 @@ class CustomTitleBar(TitleBarBase):
         左外侧 (55,68,58)，坐标对照见 tmp 探针）。mac 主窗与旧式布局的标题栏
         里仍有文字，保持绘制。
         """
+        if getattr(self, "_fullwindow_mode", False):
+            return False  # 整窗设置页：标题栏透明，不铺雾化底
         if self._minimal:
             return False  # 插件独立弹窗无壁纸，避免整条发灰
         if self.sidebar_pages and not self._is_mac:

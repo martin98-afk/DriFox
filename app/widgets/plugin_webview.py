@@ -5,7 +5,7 @@ import re
 import time
 
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from app.widgets.servo_view import ServoView
@@ -110,12 +110,32 @@ class WebPage(QObject):
     def setNetworkOnline(self, online):
         self.parent()._servo_request("set_online", online=bool(online))
 
-    def getCookies(self, url, callback):
-        """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。
+    def getCookies(self, url, callback, source="http"):
+        """读取该地址的 cookie。回调收到列表或 None，每项含 name、value、domain、path、
+        secure、http_only、same_site、expires（Unix 秒）、max_age（秒）、partitioned。
+        source="http" 返回含 HttpOnly 的全部 cookie；"non_http" 按 document.cookie 语义过滤 HttpOnly。
 
         仅对 HTTP(S) 页面有意义：本地文档视图使用独立进程，没有 cookie。
         """
-        self.parent()._view.getCookies(QUrl(url), callback)
+        self.parent()._view.getCookies(QUrl(url), callback, source=source)
+
+    def setCookie(self, url, cookie, callback=None):
+        """写入 cookie。cookie 为 Set-Cookie 字符串或属性字典，字段见 ServoView.setCookie。
+        回调收到 True（成功）或 False（参数无效）。
+        """
+        self.parent()._view.setCookie(QUrl(url), cookie, callback)
+
+    def deleteCookie(self, url, name, callback=None, *, domain=None, path=None):
+        """删除该地址下的指定 cookie。回调收到 True（成功）或 False（参数无效）。"""
+        self.parent()._view.deleteCookie(QUrl(url), name, callback, domain=domain, path=path)
+
+    def clearCookies(self, callback=None):
+        """清空当前进程中的全部 cookie。回调收到 True。"""
+        self.parent()._view.clearCookies(callback)
+
+    def clearSessionCookies(self, callback=None):
+        """清空会话 cookie（无 Max-Age/Expires）。回调收到 True。"""
+        self.parent()._view.clearSessionCookies(callback)
 
 
 class WebView(QWidget):
@@ -146,13 +166,51 @@ class WebView(QWidget):
         self._user_content = {False: ([], []), True: ([], [])}
         self._inspectors = 0
         self._accessibility_active = False
+        self._input_method_persistent = False
         self._storage_dir = storage_dir
         self._isolated = bool(isolated)
         self._owner_factory = owner_factory
         self._pool_idle_since = 0.0
         self._history = WebHistory(self)
+        self._select_style_source = None
         self._view = self._create_view(False)
         self._page = WebPage(self)
+        self._layout_check = QTimer(self)
+        self._layout_check.setSingleShot(True)
+        self._layout_check.setInterval(60)
+        self._layout_check.timeout.connect(self._check_local_layout)
+
+    def showEvent(self, a0):
+        super().showEvent(a0)
+        if not self._remote:
+            self._layout_check.start()
+
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        if not self._remote and self.isVisible():
+            self._layout_check.start()
+
+    def _check_local_layout(self):
+        # Servo 恢复挂载时，页面的 resize 回调若同时改写子节点高度，根盒可能
+        # 仍停在收起动画的 1px。等布局稳定后只校正本地页，不重载或重发 resize。
+        if self._remote or not self.isVisible() or not self._view.url().isValid():
+            return
+        self._view.runJavaScript("""
+            (() => {
+                const root = document.documentElement;
+                if (!root || innerHeight < 2 || innerWidth < 2) return;
+                const box = root.getBoundingClientRect();
+                if (Math.abs(box.height - innerHeight) <= 2 && Math.abs(box.width - innerWidth) <= 2) return;
+                // 临时规则触发整页重排，保留页面的内联样式、输入值和焦点。
+                for (const sheet of document.styleSheets) {
+                    let i;
+                    try { i = sheet.insertRule(':root { min-height: 0.1px }', sheet.cssRules.length); }
+                    catch { continue; }
+                    try { void root.offsetHeight; } finally { sheet.deleteRule(i); }
+                    break;
+                }
+            })()
+        """)
 
     def _create_view(self, remote):
         owner = None
@@ -177,9 +235,11 @@ class WebView(QWidget):
             transparent=not remote,
             storage_dir=self._storage_dir,
             chat_owner=owner,
+            user_zoom=True,
         )
         if not remote:
             install_web_title_bar(view)
+        view._select_style_source = self._select_style_source
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
         view.controlWheel.connect(self._on_zoom_gesture)
@@ -199,8 +259,33 @@ class WebView(QWidget):
         view.titleChanged.connect(self.titleChanged)
         view.renderProcessTerminated.connect(self.renderProcessTerminated)
         self._layout.addWidget(view)
+        # 后台标签中途换成远程视图时，子控件从未显示，不会收到首次 hideEvent。
+        # 在导航前同步父页初态，后续切换仍由 ServoView 的显隐事件驱动。
+        if remote and not self.isVisible():
+            view.setFramesPaused(True)
         self.setFocusProxy(view)
+        if self._input_method_persistent:
+            view._hold_input_method = True
+            view.setAttribute(Qt.WA_InputMethodEnabled, True)
         return view
+
+    def setInputMethodPersistent(self, enabled: bool = True) -> None:
+        """让该页面常开 Qt 输入法通道。
+
+        Servo 对脚本聚焦的 input / 部分弹窗文本框不会发 InputMethod control
+        （ServoView 只在收到该 control 时才打开 WA_InputMethodEnabled），系统
+        输入法不激活导致中文打不了字。开启后 ServoView 始终保持输入法启用，
+        由 inputMethodEvent 把组合串转发给 host；无文本焦点时 Servo 侧忽略。
+        """
+        self._input_method_persistent = bool(enabled)
+        view = self._view
+        if isinstance(view, ServoView):
+            view._hold_input_method = self._input_method_persistent
+            if self._input_method_persistent:
+                view.setAttribute(Qt.WA_InputMethodEnabled, True)
+                from PyQt5.QtGui import QGuiApplication
+
+                QGuiApplication.inputMethod().update(Qt.ImQueryAll)
 
     def _on_zoom_gesture(self, factor, x, y):
         if self.receivers(self.controlWheel):
@@ -270,6 +355,13 @@ class WebView(QWidget):
     def page(self):
         return self._page
 
+    def setSelectPopupStyle(self, combo) -> None:
+        """单选菜单沿用指定 SDK ComboBox 的字体与样式；传 None 恢复默认。"""
+        from weakref import ref
+
+        self._select_style_source = ref(combo) if combo is not None else None
+        self._view._select_style_source = self._select_style_source
+
     def reset_for_reuse(self):
         """归还插件池前清空页面状态。
 
@@ -278,6 +370,7 @@ class WebView(QWidget):
         避免串到下一个页面。视图类型（local/remote）保持不变，同类型复用
         无需重建进程。
         """
+        self.setSelectPopupStyle(None)
         self._page.disconnect_document()
         self._inspectors = 0
         self._accessibility_active = False

@@ -55,20 +55,11 @@ def _make_401(message: str = "Invalid credential"):
 
 
 def _make_worker(fake_client, monkeypatch):
-    """最小可用 worker（绕过 __init__），经 adapter flags 直挂 fake transport。"""
+    """初始化真实 worker，直接注入假传输器。"""
     from types import SimpleNamespace
 
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    worker.llm_config = {"API_KEY": "rt-x", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
-    worker._supports_vision = False
-    worker._api_messages_cache = None
-    worker._api_messages_built = False
-    worker._current_response = None
-    worker._partial_content_backup = None
-    worker.session_id = None
-    worker.tools = None
-    worker._is_cancelled = False
-    worker._model_adapter = None
+    cfg = {"API_KEY": "rt-x", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
+    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None

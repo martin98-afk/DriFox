@@ -490,6 +490,11 @@ class AgentThreadStore:
                 (turn_id, revision + 1, start, len(old) - start - suffix,
                  orjson.dumps(messages[start:len(new) - suffix]), cursor, head["initial_size"] or len(new)),
             )
+            # 旧版本的流式片段已无读者（partial_reply 只读 head 版本），随新版本提交清理
+            self.execute(
+                f"DELETE FROM {self.parts} WHERE turn_id=? AND revision<?",
+                (turn_id, revision + 1),
+            )
             self._baselines[turn_id] = (revision + 1, new)
             self._baselines.move_to_end(turn_id)
             if len(self._baselines) > 32:

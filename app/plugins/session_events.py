@@ -1,6 +1,12 @@
 """工具插件的会话生命周期。仅传普通数据，窗口、线程与派发权保留在宿主。"""
 
 import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.core.services.capability_delivery import DeliveryReview
+    from app.core.services.delivery_evidence import TurnEvidence
+    from app.core.services.tool_selection import SelectionAgent
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +63,9 @@ class TurnEvents:
         self.turn_id = uuid4().hex
         self.state = {}
         self.had_tools = False
+        self.review: DeliveryReview | None = None
+        self.evidence: TurnEvidence | None = None
+        self.selection: SelectionAgent | None = None
         self.sequence = 0
         self.closed = False
         self.steering = []
@@ -73,17 +82,27 @@ class TurnEvents:
                     child=child,
                     local=local,
                     turn_id=self.turn_id,
-                    key=ticket[3] if own else None,
+                    key=ticket[3] if ticket and own else None,
                 )
                 if own:
                     self.rejected = bool(out.get("stop")) or not local
                 self.state[name] = (cb, local)
 
     def emit(self, event, **data):
-        if not self.state or self.closed:
+        if event in ("finish", "abort") and hasattr(self, "_hint_key"):
+            from app.core.services.capability_hint import discard
+
+            discard(self)
+        if self.closed:
             return ""
         if event in ("finish", "abort"):
             self.closed = True
+            self.review = self.evidence = None
+            self.selection = None
+            self._direct_task = self._direct_run = self._capability_discovery = None
+            self._quality_latest = self._quality_pending = self._task_path = None
+        if not self.state:
+            return ""
         if event == "usage":
             self.sequence += 1
             data.setdefault("sequence", self.sequence)
@@ -105,9 +124,54 @@ class TurnEvents:
     def before_request(self, worker, messages):
         if not self.steering and (reason := self.emit("before_request")):
             return reason
+        prior = ""
+        if getattr(worker, "tools", None):
+            try:
+                from app.core.services.tool_selection import bind
+
+                bind(self, worker)
+            except Exception as exc:
+                self.selection = None
+                log.debug("跳过当轮工具选择子代理 %s", type(exc).__name__)
+            try:
+                from app.core.services.capability_delivery import bind_review
+                from app.core.services.capability_learning import bind_task
+
+                bind_review(self, worker)
+                prior = bind_task(self, worker)
+            except Exception as exc:
+                log.debug("跳过当轮直调学习 %s", type(exc).__name__)
+        if prior and not self.steering and (getattr(self, "_prior_choice", None) or getattr(self, "_task_path", None)):
+            self._hint_sent = True
+        if not self.steering and not getattr(self, "_hint_sent", False) and getattr(worker, "tools", None):
+            try:
+                from app.core.services.capability_hint import suggest
+
+                if hint := suggest(worker, self):
+                    self._hint_sent = True
+                    self.steering.extend(context_messages("capability-discovery", hint))
+            except Exception as exc:
+                self._hint_sent = True
+                log.debug("跳过当轮工具提示 %s", type(exc).__name__)
+        if prior and not self.steering and not getattr(self, "_quality_pending", None):
+            self.steering.extend(context_messages("capability-quality", prior))
+        elif prior:
+            self._prior_choice = None
+            if task := getattr(self, "_task_path", None):
+                task.offered = ()
+        if getattr(self, "_quality_pending", None):
+            from app.core.services.capability_quality import take_correction
+
+            if note := take_correction(self):
+                self.steering.extend(context_messages("capability-quality", note))
+        if self.evidence and self.evidence.note:
+            self.steering.extend(context_messages("delivery-evidence", self.evidence.note))
+            self.evidence.note = ""
         if self.steering:
-            messages.extend(self.steering)
-            worker._append_to_api_cache(self.steering)
+            # 仅本轮发送的提示不能成为新用户轮次，也不能写入长期压缩检查点。
+            notes = [{**item, "_turn_steering": True} for item in self.steering]
+            messages.extend(notes)
+            worker._append_to_api_cache(notes)
             self.steering = []
             if self.allowed_tools is not None:
                 worker.tools = [t for t in worker.tools if t.get("function", {}).get("name") in self.allowed_tools]
@@ -120,7 +184,7 @@ def sid_of(window):
 
 
 def notice(window, text):
-    from qfluentwidgets import InfoBar, InfoBarPosition
+    from app.ui import InfoBar, InfoBarPosition
 
     if text:
         InfoBar.info("会话", str(text), parent=window.window(), duration=6500, position=InfoBarPosition.BOTTOM)
@@ -198,7 +262,10 @@ def schedule(window):
         for ticket in candidates:
             if not valid(ticket, sid):
                 continue
-            if window._worker_actually_busy() or get_action_queue().peek(window._window_id):
+            actions = get_action_queue().peek(window._window_id)
+            if window._worker_actually_busy() or any(
+                item["payload"].get("expected_session_id") in (None, "", sid) for item in actions
+            ):
                 QTimer.singleShot(100, attempt)
                 return
             name, cb, _, key = ticket

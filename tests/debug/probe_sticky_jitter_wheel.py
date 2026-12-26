@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """探针 v2：真实滚轮路径下的吸顶抖动量化
 
-复刻真实接线：SmoothScrollDelegate（useAni 默认 False，走平滑滚动引擎，
+复刻真实接线：install_fast_wheel（useAni 默认 False，走平滑滚动引擎，
 每帧向原生滚动条投递合成 wheel 事件）。
 
 指标：跟踪固定目录行 l0 在**屏幕坐标系**里的 y（= 吸顶条高 + visualRect.top()），
@@ -54,7 +54,7 @@ sticky_mod = _load("file_tree_sticky_ui.sticky_scroll", _PLUGIN_UI / "sticky_scr
 StickyScrollOverlay = sticky_mod.StickyScrollOverlay
 FileTreeModel = tree_widget_mod.FileTreeModel
 
-from qfluentwidgets import SmoothScrollDelegate  # noqa: E402
+from app.ui import install_fast_wheel  # noqa: E402
 
 
 def _node(name, path, is_dir):
@@ -80,7 +80,7 @@ class Tree:
         self.view = QTreeView()
         self.view.setModel(self.model)
         # 与 cards.py 完全一致：平滑滚动委托挂在树身
-        self.delegate = SmoothScrollDelegate(self.view)
+        self.delegate = install_fast_wheel(self.view)
 
         self.host = QWidget()
         lay = QVBoxLayout(self.host)

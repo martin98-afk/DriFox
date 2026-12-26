@@ -328,6 +328,45 @@ class TestQuestionMarkPlaceholderRegression:
         assert not result.startswith("?"), f"输出被压成问号: {result!r}"
         assert "v0.7.0" in result
 
+def test_wrapped_pytest_keeps_final_counts_and_diagnostics():
+    output = (
+        "collected 3 items\n"
+        "tests/test_file.py::test_green PASSED                              [ 33%]\n"
+        "tests/test_file.py::test_skip SKIPPED (no device)                  [ 66%]\n"
+        "tests/test_file.py::test_slow XFAIL                               [100%]\n"
+        "warnings summary\n"
+        "  UserWarning: 14 passed in the last run\n"
+        "====== 1 passed, 1 skipped, 1 xfailed, 1 warning in 0.19s ======\n"
+    )
+    for command in (
+        "pytest -v", ".venv/bin/python -m pytest -v", "uv run pytest -v",
+        r".venv\Scripts\python.exe -m pytest -v", "QT_QPA_PLATFORM=offscreen uv run python3.14 -m pytest",
+    ):
+        result = _shell_compressor.compress(command, output, include_stats=False)
+        assert "test_green" not in result
+        assert "test_skip SKIPPED (no device)" in result and "test_slow XFAIL" in result
+        assert "UserWarning: 14 passed in the last run" in result
+        assert "1 passed, 1 skipped, 1 xfailed, 1 warning in 0.19s" in result
+
+
+def test_pytest_compacts_only_confirmed_progress():
+    progress = "............................................................... [100%]\n"
+    summary = "63 passed in 1.22s"
+    assert compress_output(".venv/bin/python -m pytest -q", progress + summary) == summary
+    for extra in ("", "1 failed, 62 passed in 1.2s", "Interrupted: 62 passed", "1 error, 62 passed in 1s"):
+        assert compress_output("pytest", progress + extra) == (progress + extra).strip()
+    for command in ("pytest-wrapper", "pytest -s", "pytest --capture=no", "pytest | cat", "uv run pytest --collect-only"):
+        assert compress_output(command, progress + summary) == (progress + summary).strip()
+
+
+def test_pytest_long_run_keeps_end_and_skipped_tests():
+    output = "".join(f"tests/test_any.py::test_{i} PASSED [ 50%]\n" for i in range(150))
+    output += "tests/test_any.py::test_last SKIPPED (GPU) [100%]\n150 passed, 1 skipped in 4.81s"
+    result = compress_output("uv run pytest -v", output)
+    assert "test_last SKIPPED (GPU)" in result and "150 passed, 1 skipped in 4.81s" in result
+    assert " PASSED" not in result
+
+
 if __name__ == "__main__":
     import pytest
     sys.exit(pytest.main([__file__, "-v"]))

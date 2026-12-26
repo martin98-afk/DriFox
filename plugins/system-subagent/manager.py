@@ -383,6 +383,10 @@ class SubAgentManager(QObject):
         self._finished_tasks = _BoundedTaskDict(
             maxlen=200
         )  # task_id -> {"result": str, "error": str, "session_id": str}
+        # task_id → 所属子线程 thread_id：同一子线程的追问/重试/恢复会带新的
+        # task_id 但沿用原 thread_id（thread_store.start 以 thread_id or task_id
+        # 建轮次）。运行面板按 thread_id 归并行、历史回填按 thread_id 去重。
+        self._task_thread_ids = _BoundedTaskDict(maxlen=200)
         # 结算幂等标记：同一 task_id 只进一次完成链。executor 线程的两种出口
         # 信号（finished_with_result / error_occurred）与 stall 路径可能对同一
         # 任务先后到达，重复结算会让 _batch_completed 超发、下一批提前汇总。
@@ -431,6 +435,20 @@ class SubAgentManager(QObject):
         except Exception:  # noqa: BLE001 - 取当前会话失败回退旧字段
             pass
         return str(self._current_session_id or "")
+
+    def _session_workdir(self, session_id: str) -> str:
+        """按会话解析工作目录：派发在主线程执行，不能读前台共享 executor 的当前目录。"""
+        sid = str(session_id or "")
+        backend = getattr(self._tool_executor, "_backend", None) if self._tool_executor else None
+        getter = getattr(backend, "get_session_workdir", None)
+        if sid and callable(getter):
+            try:
+                return str(getter(sid) or "")
+            except Exception:  # noqa: BLE001 - 解析失败退回 executor 当前目录
+                pass
+        if self._tool_executor is not None and hasattr(self._tool_executor, "get_workdir"):
+            return str(self._tool_executor.get_workdir() or "")
+        return ""
 
     def set_current_session_id(self, session_id: str):
         """设置当前会话 ID，用于会话隔离"""
@@ -1252,8 +1270,10 @@ class SubAgentManager(QObject):
             # ★ T24：转发子智能体 ask 权限请求到主线程（带 window_id 供多窗口定位弹窗）
             executor.permission_requested.connect(self._forward_permission_request)
 
+            self._task_thread_ids[task_id] = thread_id or task_id
+
             if self.thread_store is not None:
-                cwd = self._tool_executor.get_workdir() if hasattr(self._tool_executor, "get_workdir") else ""
+                cwd = self._session_workdir(task_session_id)
                 self.thread_store.start(
                     task_id,
                     thread_id or task_id,
@@ -1502,7 +1522,7 @@ class SubAgentManager(QObject):
             raise ValueError("该轮次已经完成，可使用 send 追问")
         if action in {"send", "fork"} and not message.strip():
             raise ValueError("请提供后续任务消息")
-        cwd = self._tool_executor.get_workdir() if hasattr(self._tool_executor, "get_workdir") else ""
+        cwd = self._session_workdir(session_id)
         if row["cwd"] != str(cwd or ""):
             raise ValueError("请切回子线程创建时的工作目录")
         history = store.messages(run_id)
@@ -1834,8 +1854,10 @@ class SubAgentManager(QObject):
         # 检查运行中的任务
         if task_id in self._running_tasks:
             executor = self._running_tasks[task_id]
+            summary = dict(executor.get_summary())
+            summary["status"] = "running"
             return {
-                "summary": executor.get_summary(),
+                "summary": summary,
                 "logs": executor.get_logs(),
                 "found": True,
                 "status": "running",
@@ -1898,12 +1920,14 @@ class SubAgentManager(QObject):
         for task_id, executor in reversed(list(self._running_tasks.items())):
             if session_id and getattr(executor, "_task_session_id", "") not in (session_id, ""):
                 continue
+            summary = dict(executor.get_summary())
+            summary["status"] = "running"
             return {
                 "found": True,
                 "task_id": task_id,
                 "agent_name": getattr(executor, "agent_name", ""),
                 "logs": executor.get_logs(),
-                "summary": executor.get_summary(),
+                "summary": summary,
                 "status": "running",
                 "session_id": getattr(executor, "_task_session_id", ""),
             }

@@ -14,8 +14,8 @@
 
 from typing import Dict, List
 
-from PyQt5.QtCore import QRectF, Qt
-from PyQt5.QtGui import QColor, QPainter, QPainterPath
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -26,8 +26,9 @@ from PyQt5.QtWidgets import (
 )
 
 from app.utils.color_parse import parse_color as _parse_color_shared
-from app.utils.design_tokens import font_size_css, scale_font_size
+from app.utils.design_tokens import font_size_css, scale_font_size, set_style_sheet_if_changed
 from app.utils.utils import get_font_family_css
+from app.widgets.usage_feedback import UsageBar
 
 # 百分比列宽按「100%」实测宽度缓存：固定 34px 在放大字号下会裁掉首位数字
 _pct_col_key: tuple = ()
@@ -79,69 +80,45 @@ def _split_percents(values: List[int]) -> List[int]:
     return floors
 
 
-class _StackedBar(QWidget):
-    """单条堆叠比例条（带圆角裁剪），只画分段，不写字。"""
+class _UsageRow(QWidget):
+    """图例、压缩明细共用一行，更新数据时不替换控件。"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent):
         super().__init__(parent)
-        self.setFixedHeight(10)
-        self._segments: List[tuple] = []  # [(fraction, color_str), ...]
-        self._track = QColor(255, 255, 255, 26)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.swatch = QLabel(self)
+        self.swatch.setFixedSize(8, 8)
+        self.name = QLabel(self)
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
+        self.value = QLabel(self)
+        self.pct = QLabel(self)
+        self.pct.setAlignment(Qt.Alignment(Qt.AlignmentFlag.AlignRight) | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.swatch)
+        layout.addWidget(self.name)
+        layout.addStretch(1)
+        layout.addWidget(self.value)
+        layout.addWidget(self.pct)
 
-    def set_theme_colors(self, track_color: QColor):
-        """设置主题感知的轨道底色"""
-        self._track = track_color
-        self.update()
-
-    def set_segments(self, segments: List[tuple]):
-        """设置堆叠分段（按占整个上下文预算的比例）"""
-        self._segments = segments or []
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
-
-        rect = self.rect()
-        w_total = rect.width()
-        radius = rect.height() / 2.0
-
-        # 裁剪到圆角矩形，使分段看起来是一条圆角条
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(rect), radius, radius)
-        painter.setClipPath(clip)
-
-        # 背景轨道（代表整个上下文预算）
-        painter.setBrush(self._track)
-        painter.drawRoundedRect(rect, radius, radius)
-
-        # 各分段按「占整个上下文预算」的比例绘制，空闲部分留为轨道
-        x = 0
-        for frac, color in self._segments:
-            if frac <= 0:
-                continue
-            if x >= w_total:
-                break
-            w = int(w_total * frac)
-            if x + w > w_total:
-                w = w_total - x
-            if w <= 0:
-                # 极小分段保底 1px，避免占比条上整类消失
-                if x + 1 > w_total:
-                    break
-                w = 1
-            painter.setBrush(_parse_color(color, "#888888"))
-            painter.drawRect(int(x), rect.top(), w, rect.height())
-            x += w
+    def bind(self, tip, color, label, tokens, pct):
+        self.name.setText(label)
+        self.value.setText(f"{tokens:,}")
+        self.pct.setText(f"{pct}%")
+        self.pct.setFixedWidth(_pct_column_width())
+        font = f"{get_font_family_css()} {font_size_css(12)}"
+        set_style_sheet_if_changed(self.swatch, f"background: {color}; border-radius: 2px;")
+        set_style_sheet_if_changed(self.name, f"color: {tip._text_primary}; {font}")
+        set_style_sheet_if_changed(self.value, f"color: {tip._text_secondary}; {font}")
+        set_style_sheet_if_changed(self.pct, f"color: {tip._text_muted}; {font}")
 
 
 class ContextBreakdownTooltip(QWidget):
     """上下文占比浮动卡片"""
 
     def __init__(self, parent=None):
-        super().__init__(parent, Qt.ToolTip | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        super().__init__(parent, Qt.WindowFlags(Qt.WindowType.ToolTip) | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         # 定宽 300（内容更长或字号放大时允许撑宽，不裁字）
         self.setMinimumWidth(300)
         self._data: Dict = {}
@@ -176,13 +153,13 @@ class ContextBreakdownTooltip(QWidget):
         # 头部：第一行 标题 + 大号占比；第二行 用量单独成行（不与占比并排，避免撑宽）
         self._title = QLabel("上下文占用")
         self._pct = QLabel("")
-        self._pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._pct.setAlignment(Qt.Alignment(Qt.AlignmentFlag.AlignRight) | Qt.AlignmentFlag.AlignVCenter)
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
-        header.addWidget(self._title, 0, Qt.AlignTop)
+        header.addWidget(self._title, 0, Qt.AlignmentFlag.AlignTop)
         header.addStretch(1)
-        header.addWidget(self._pct, 0, Qt.AlignTop)
+        header.addWidget(self._pct, 0, Qt.AlignmentFlag.AlignTop)
         self._layout.addLayout(header)
 
         self._usage = QLabel("")
@@ -191,7 +168,7 @@ class ContextBreakdownTooltip(QWidget):
 
         # 堆叠比例条
         self._layout.addSpacing(8)
-        self._bar = _StackedBar(self)
+        self._bar = UsageBar(self)
         self._layout.addWidget(self._bar)
 
         # 列头（构成 / 占已用）：外包裹带上下留白，整块隐藏时不留空隙
@@ -211,7 +188,7 @@ class ContextBreakdownTooltip(QWidget):
         lhw.addWidget(self._legend_head)
         self._layout.addWidget(self._legend_head_wrap)
 
-        # 图例容器（动态重建）
+        # 图例容器
         self._legend_host = QWidget(self)
         self._legend_layout = QVBoxLayout(self._legend_host)
         self._legend_layout.setContentsMargins(0, 0, 0, 0)
@@ -220,12 +197,12 @@ class ContextBreakdownTooltip(QWidget):
 
         # 压缩块（外包裹带上边距，整块隐藏时不留空隙）
         self._compact_wrap = QWidget(self)
-        cw = QVBoxLayout(self._compact_wrap)
+        cw = self._compact_wrap_layout = QVBoxLayout(self._compact_wrap)
         cw.setContentsMargins(0, 12, 0, 0)
         cw.setSpacing(0)
         self._compact_panel = QFrame(self._compact_wrap)
         self._compact_panel.setObjectName("ctxCompactPanel")
-        cp = QVBoxLayout(self._compact_panel)
+        cp = self._compact_panel_layout = QVBoxLayout(self._compact_panel)
         cp.setContentsMargins(8, 9, 8, 8)
         cp.setSpacing(0)
         self._compact_title = QLabel("压缩")
@@ -282,42 +259,24 @@ class ContextBreakdownTooltip(QWidget):
         self._stats_rows_layout.addWidget(row)
         return row, key, val
 
-    def _make_row(self, parent, color: str, label: str, tokens: int, pct: str) -> QWidget:
-        """图例/压缩块通用行：色块 + 名称 + token 数 + 百分比。"""
-        fam = get_font_family_css()
-        row = QWidget(parent)
-        rlay = QHBoxLayout(row)
-        rlay.setContentsMargins(0, 0, 0, 0)
-        rlay.setSpacing(8)
-
-        swatch = QLabel(row)
-        swatch.setFixedSize(8, 8)
-        swatch.setStyleSheet(f"background: {color}; border-radius: 2px;")
-
-        name = QLabel(label, row)
-        name.setStyleSheet(f"color: {self._text_primary}; {fam} {font_size_css(12)}")
-
-        val = QLabel(f"{tokens:,}", row)
-        val.setStyleSheet(f"color: {self._text_secondary}; {fam} {font_size_css(12)}")
-
-        pc = QLabel(pct, row)
-        pc.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(12)}")
-        pc.setFixedWidth(_pct_column_width())
-        pc.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-
-        rlay.addWidget(swatch)
-        rlay.addWidget(name)
-        rlay.addStretch(1)
-        rlay.addWidget(val)
-        rlay.addWidget(pc)
-        return row
-
     def _apply_theme_styles(self):
         """把主题色回填到静态控件（每次显示前调用，跟随主题切换）。"""
         fam = get_font_family_css()
-        self._title.setStyleSheet(
-            f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(13)}"
+        style = (
+            fam,
+            font_size_css(11),
+            font_size_css(12),
+            font_size_css(13),
+            self._text_primary,
+            self._text_secondary,
+            self._text_muted,
+            self._soft_bg,
+            self._divider,
         )
+        if getattr(self, "_style_key", None) == style:
+            return
+        self._style_key = style
+        self._title.setStyleSheet(f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(13)}")
         self._usage.setStyleSheet(f"color: {self._text_secondary}; {fam} {font_size_css(12)}")
         self._legend_head_l.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
         self._legend_head_r.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
@@ -333,19 +292,16 @@ class ContextBreakdownTooltip(QWidget):
             (self._cache_key, self._cache_val),
         ):
             key_lb.setStyleSheet(f"color: {self._text_secondary}; {fam} {font_size_css(12)}")
-            val_lb.setStyleSheet(
-                f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(12)}"
-            )
+            val_lb.setStyleSheet(f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(12)}")
 
     # ---------- 数据更新 ----------
     def set_data(self, data: Dict, force: bool = False):
         self._data = data or {}
         self._refresh(force=force)
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        # 仅当隐藏期间有数据被短路未刷新时才补刷。无条件刷新会在 show 的同一帧
-        # 重建 legend（takeAt 先移除旧行），尺寸瞬间缩水再逐级长回 → 可见闪烁。
+    def showEvent(self, a0):
+        super().showEvent(a0)
+        # show 前已确定最终尺寸，只有隐藏时暂缓的更新需要补刷。
         if self._refresh_pending:
             self._refresh()
 
@@ -387,7 +343,7 @@ class ContextBreakdownTooltip(QWidget):
         if data.get("empty"):
             self._set_pct_text("—", self._text_primary)
             self._usage.setText("未选择会话或模型")
-            self._bar.set_theme_colors(self._track_color())
+            self._bar.refresh_theme()
             self._bar.set_segments([])
             self._rebuild_legend([])
             self._legend_head_wrap.setVisible(False)
@@ -407,7 +363,7 @@ class ContextBreakdownTooltip(QWidget):
         budget_txt = f"{budget:,}" if budget else "—"
         self._usage.setText(f"已用 {used:,} / {budget_txt} tokens")
 
-        self._bar.set_theme_colors(self._track_color())
+        self._bar.refresh_theme()
 
         # 堆叠条：按「占整个上下文预算」的比例绘制，剩余部分显示为空闲轨道
         if breakdown and budget > 0:
@@ -420,7 +376,7 @@ class ContextBreakdownTooltip(QWidget):
             # 无明细：按占比画单色条
             frac = max(0.0, min(1.0, used / budget)) if budget else 0.0
             segments = [(frac, ring_color)] if frac > 0 else []
-        self._bar.set_segments(segments)
+        self._bar.set_segments([(frac, _parse_color(color, "#888888")) for frac, color in segments])
 
         # 图例
         self._legend_head_wrap.setVisible(bool(breakdown))
@@ -438,108 +394,58 @@ class ContextBreakdownTooltip(QWidget):
 
     def _set_pct_text(self, text: str, color: str):
         self._pct.setText(text)
-        self._pct.setStyleSheet(
-            f"color: {color}; font-weight: 700; {get_font_family_css()} {font_size_css(21)}"
+        set_style_sheet_if_changed(
+            self._pct, f"color: {color}; font-weight: 700; {get_font_family_css()} {font_size_css(21)}"
         )
 
-    def _track_color(self) -> QColor:
-        try:
-            from app.utils.theme_manager import theme_manager
-
-            is_light = theme_manager.is_light_theme()
-        except Exception:
-            is_light = False
-        return QColor(15, 23, 42, 28) if is_light else QColor(255, 255, 255, 26)
-
-    @staticmethod
-    def _clear_layout(layout: QLayout):
-        while layout.count():
-            item = layout.takeAt(0)
-            w = item.widget()
-            if w:
-                # 必须先 hide() 再 setParent(None)：悬浮窗可见时刷新会重建行，
-                # 旧行直接 setParent(None) 脱离父控件即变独立顶层窗口（无父），
-                # 下一拍事件循环被系统当普通窗口显示在屏幕左上角一闪而过（幽灵窗口）。
-                # hide() 先摘掉可见态，再断父引用 + deleteLater 排队销毁。
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-
-    def _polish_rows(self, rows: List[QWidget], layout: QLayout):
-        # 新建行的 QSS 字体在 polish 前不参与尺寸计算；且 addWidget 的 reparent
-        # 会把行置为隐藏（Qt setParent 语义），隐藏控件不计入布局 → sizeHint 为空，
-        # adjustSize() 拿到旧高度。先 show 再 polish，让本次刷新尺寸一次到位。
-        for row in rows:
+    def _update_rows(self, layout, rows):
+        while layout.count() > len(rows):
+            old = layout.takeAt(layout.count() - 1).widget()
+            old.hide()
+            old.deleteLater()
+        for index, values in enumerate(rows):
+            if index < layout.count():
+                layout.itemAt(index).widget().bind(self, *values)
+                continue
+            row = _UsageRow(layout.parentWidget())
+            row.bind(self, *values)
+            layout.addWidget(row)
             row.show()
             row.ensurePolished()
-            for child in row.findChildren(QWidget):
+            for child in row.findChildren(QLabel):
                 child.ensurePolished()
         layout.activate()
 
     def _rebuild_legend(self, breakdown: List[Dict]):
-        self._clear_layout(self._legend_layout)
-        if not breakdown:
-            self._legend_layout.activate()
-            self._layout.activate()
-            return
-
-        tokens_list = [int(b.get("tokens", 0) or 0) for b in breakdown]
-        pcts = _split_percents(tokens_list)
-        new_rows: List[QWidget] = []
-        for b, tokens, pct in zip(breakdown, tokens_list, pcts):
-            row = self._make_row(
-                self._legend_host,
-                color=b.get("color", "#888888"),
-                label=b.get("label", ""),
-                tokens=tokens,
-                pct=f"{pct}%",
-            )
-            self._legend_layout.addWidget(row)
-            new_rows.append(row)
-        self._polish_rows(new_rows, self._legend_layout)
+        tokens = [int(b.get("tokens", 0) or 0) for b in breakdown]
+        rows = [
+            (b.get("color", "#888888"), b.get("label", ""), value, pct)
+            for b, value, pct in zip(breakdown, tokens, _split_percents(tokens))
+        ]
+        self._update_rows(self._legend_layout, rows)
 
     def _rebuild_compaction(self, compaction: Dict, normal_tokens: int, compacted_tokens: int):
-        self._clear_layout(self._compact_rows_layout)
         if not compaction.get("active"):
             self._compact_wrap.setVisible(False)
-            self._compact_rows_layout.activate()
             return
         self._compact_wrap.setVisible(True)
-
         total = normal_tokens + compacted_tokens
-        new_rows: List[QWidget] = []
+        self._compact_rows_host.setVisible(total > 0)
         if total > 0:
-            pcts = _split_percents([compacted_tokens, normal_tokens])
-            try:
-                from app.utils.design_tokens import Colors
+            from app.utils.design_tokens import Colors
 
-                Colors.refresh()
-                compacted_color = Colors.RING_COMPACTED
-            except Exception:
-                compacted_color = "#9b59b6"
-            # 保留段用圆环当前主色（正常蓝 / 警告黄 / 危险红），与圆环同一套编码
+            Colors.refresh()
+            pcts = _split_percents([compacted_tokens, normal_tokens])
             retained_color = self._data.get("ring_color", "#5aa9ff")
-            new_rows.append(
-                self._make_row(
-                    self._compact_rows_host, compacted_color, "压缩摘要", compacted_tokens, f"{pcts[0]}%"
-                )
+            self._update_rows(
+                self._compact_rows_layout,
+                [
+                    (Colors.RING_COMPACTED, "压缩摘要", compacted_tokens, pcts[0]),
+                    (retained_color, "未压缩（保留）", normal_tokens, pcts[1]),
+                ],
             )
-            new_rows.append(
-                self._make_row(
-                    self._compact_rows_host, retained_color, "未压缩（保留）", normal_tokens, f"{pcts[1]}%"
-                )
-            )
-            for row in new_rows:
-                self._compact_rows_layout.addWidget(row)
-            self._compact_rows_host.setVisible(True)
-            self._polish_rows(new_rows, self._compact_rows_layout)
-            # 嵌套布局逐级激活：压缩块比图例深两层，只激活行布局则外层
-            # sizeHint 仍是旧值（80 vs 真实 130），show 后气泡会突然长高
-            self._compact_panel.layout().activate()
-            self._compact_wrap.layout().activate()
-        else:
-            self._compact_rows_host.setVisible(False)
-            self._compact_rows_layout.activate()
+            self._compact_panel_layout.activate()
+            self._compact_wrap_layout.activate()
 
         summarized = int(compaction.get("summarized_count", 0) or 0)
         kept = int(compaction.get("kept_count", 0) or 0)
@@ -561,9 +467,13 @@ class ContextBreakdownTooltip(QWidget):
         hit = float(cache.get("hit_rate", 0) or 0)
         savings = float(cache.get("cost_savings", 0) or 0)
         parts = []
-        if hit > 0:
+        requests = int(cache.get("requests") or 0)
+        unknown = int(cache.get("cache_unknown") or 0)
+        if hit > 0 or requests > unknown:
             parts.append(f"{int(round(hit * 100))}%")
-        if savings > 0:
+        if unknown:
+            parts.append(f"{unknown} 次未上报" if unknown < requests else "未上报")
+        if savings > 0 and not unknown:
             parts.append(f"省 ${savings:.2f}" if savings >= 0.01 else "省 < $0.01")
         has_cache = bool(parts)
         if has_cache:
@@ -574,10 +484,10 @@ class ContextBreakdownTooltip(QWidget):
         self._stats_wrap.setVisible(has_pruned or has_cache)
 
     # ---------- 绘制卡片背景（圆角 + 边框） ----------
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         bg = _parse_color(self._card_bg, "#212126")
         painter.setBrush(bg)
         r = 12
@@ -585,6 +495,6 @@ class ContextBreakdownTooltip(QWidget):
 
         # 边框
         painter.setPen(_parse_color(self._border, "#3d3d3d"))
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), r, r)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)

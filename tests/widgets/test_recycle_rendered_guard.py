@@ -221,6 +221,26 @@ def test_restore_placeholders_only_in_viewport(qapp):
     assert calls == [(5, 7)], "视口内批次按原布局位重建；视口外占位留给防抖路径"
 
 
+def test_prefetch_restores_only_nearest_batch_in_scroll_direction(qapp):
+    win = _make_restore_win((5, 5))
+    win.chat_scroll_area = MagicMock()
+    win.chat_scroll_area.viewport.return_value.height.return_value = 500
+    win.chat_scroll_area.verticalScrollBar.return_value.value.return_value = 1000
+    win._batch_placeholders = {}
+    for idx, y in ((3, 500), (4, 750), (6, 1500), (7, 1750)):
+        widget = MagicMock()
+        widget.y.return_value = y
+        widget.height.return_value = 250
+        win._batch_placeholders[idx] = widget
+    calls = []
+    win._render_message_to_card = lambda batches, batch_offset, anchor_layout_index: calls.append(batch_offset)
+    assert win._restore_placeholders_in_viewport(ahead=-1) == 1
+    assert win._restore_placeholders_in_viewport(ahead=1) == 1
+    assert calls == [4, 6]
+    win._batch_placeholders[6]._history_span = (100, 250)
+    assert win._restore_placeholders_in_viewport(ahead=1) == 0
+
+
 def test_restore_resumes_in_current_viewport(qapp, monkeypatch):
     import app.main_widget as mw_mod
 
@@ -299,3 +319,39 @@ def test_scroll_sync_uses_sync_restore_for_in_view_placeholders():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("recent", [True, False])
+def test_slow_placeholder_yields_even_for_scene_replay(qapp, monkeypatch, recent):
+    import app.main_widget as mw_mod
+
+    win = _make_restore_win((1, 3))
+    win._has_recent_user_scroll_input = lambda: recent
+    win.chat_container = QWidget()
+    win.chat_container._scene_replay = True
+    win._scroll_sync_timer = MagicMock()
+    win._batch_placeholders = {idx: MagicMock() for idx in (1, 2, 3)}
+    clock = [0.0]
+    monkeypatch.setattr(mw_mod.time, "perf_counter", lambda: clock[0])
+
+    def restore(batches, batch_offset, anchor_layout_index):
+        win._batch_placeholders.pop(batch_offset)
+        clock[0] += 0.012
+
+    win._render_message_to_card = restore
+    assert win._restore_placeholders_in_viewport() == 1
+    assert set(win._batch_placeholders) == {2, 3}
+    win._scroll_sync_timer.start.assert_called_once()
+
+
+def test_idle_restore_stops_after_slow_card_and_rechecks_range(qapp, monkeypatch):
+    import app.main_widget as mw_mod
+
+    win = _make_restore_win((1, 2))
+    clock = [0.0]
+    monkeypatch.setattr(mw_mod.time, "perf_counter", lambda: clock[0])
+    win._schedule_restore_continuation = MagicMock()
+    win._render_message_to_card = MagicMock(side_effect=lambda *a, **kw: clock.__setitem__(0, 0.012))
+    win._restore_pending_placeholder_batches([(1, 1), (2, 2)])
+    assert win._render_message_to_card.call_count == 1
+    win._schedule_restore_continuation.assert_called_once()

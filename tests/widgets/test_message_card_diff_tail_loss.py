@@ -143,7 +143,14 @@ def test_append_text_incremental_never_marks_formatted_paragraph():
     下次差量渲染 updateContentAppend 移除全部增量节点时会连带删除该稳定
     段落，已渲染正文永久丢失（"内容显示不全"）。
     """
-    src = inspect.getsource(CodeWebViewer._append_text_incremental)
+    from app.widgets.card_render_core import _STREAM_APPEND_HELPERS_JS
+    from app.widgets.card_viewers import _stream_append_call_js
+
+    # 追加逻辑随骨架注入，逐块只传调用。两段均须覆盖，防止 helper 存在但未调用。
+    caller = inspect.getsource(CodeWebViewer._append_text_incremental)
+    assert "_stream_append_call_js(_text_json)" in caller
+    assert "window._dfxAppendStreamText(t)" in _stream_append_call_js('"尾段"')
+    src = _STREAM_APPEND_HELPERS_JS
     # 追加条件：last 是带 data-incremental 标记的增量节点（v18 实际写法）
     assert "last.getAttribute('data-incremental') === 'true'" in src, "追加分支必须要求 last 已是增量节点"
     # 🐛 回归（流式文字跳位）：#char-count 拼在全量 HTML 末尾，是 lastElementChild；
@@ -176,7 +183,15 @@ def test_full_render_marks_unclosed_tail_paragraph_incremental():
     assert "echarts-container" in src, "图表/公式容器不得打 data-incremental（会销毁已渲染 canvas）"
     assert "data-incremental" in src, "全量渲染后应给未闭合段末尾节点补打增量标记"
     # stable 推进必须到最后段落边界，而非 md 末尾（否则打标删除会丢内容）
-    assert 'rfind("\\n\\n")' in src, "全量渲染后 stable 必须推进到最后一个 \\n\n 之后"
+    from app.widgets.card_render_core import _compute_stream_stable_len
+
+    assert "self._stable_md_len = _compute_stream_stable_len(_md_r)" in src
+    assert _compute_stream_stable_len("首段未完") == 0
+    closed = "首段\n\n第二段\n\n"
+    assert _compute_stream_stable_len(closed + "未闭合尾段") == len(closed)
+    fence = closed + "```py\n1\n\n2\n```"
+    markdown = fence + "\n未闭合尾段"
+    assert markdown[_compute_stream_stable_len(markdown):] == "未闭合尾段"
 
 
 def _simulate_stream_dom(chunks, fixed=True):

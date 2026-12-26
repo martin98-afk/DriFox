@@ -15,7 +15,7 @@
 - stop()：窗口销毁时调用；未执行的 critical 丢弃并 warning。
 
 调度为 QTimer.singleShot 自泵：start() 后单发泵循环推进，全部任务完成后
-自动停止。纯 QtCore，可独立单测。
+自动休眠。追加任务时沿用首次启动时间恢复调度，直到显式调用 stop()。
 """
 
 import threading
@@ -74,14 +74,7 @@ class DeferredTaskQueue(QObject):
             delay_ms: 相对 start() 的最早执行延迟（对齐原 QTimer.singleShot 语义）
             once: 任务只执行一次
         """
-        if self._stopped:
-            logger.warning(f"[DeferredTaskQueue] stop 后注册 {name}，忽略")
-            return self
-        if name in self._tasks and self._tasks[name].ran:
-            logger.debug(f"[DeferredTaskQueue] 任务 {name} 已执行过，忽略重复注册")
-            return self
-        self._tasks[name] = _Task(name, fn, priority, int(delay_ms), once)
-        return self
+        return self._register_task(_Task(name, fn, priority, int(delay_ms), once))
 
     def register_async(self, name: str, fn, *, delay_ms: int = 0) -> "DeferredTaskQueue":
         """注册后台线程任务：fn 在守护线程执行，完成后回主线程标记 ran。
@@ -92,13 +85,21 @@ class DeferredTaskQueue(QObject):
 
         fn 必须不碰 Qt widget（后台线程），且自身幂等。
         """
+        return self._register_task(_Task(name, fn, "idle", int(delay_ms), True, async_run=True))
+
+    def _register_task(self, task: _Task) -> "DeferredTaskQueue":
+        name = task.name
         if self._stopped:
             logger.warning(f"[DeferredTaskQueue] stop 后注册 {name}，忽略")
             return self
         if name in self._tasks and self._tasks[name].ran:
             logger.debug(f"[DeferredTaskQueue] 任务 {name} 已执行过，忽略重复注册")
             return self
-        self._tasks[name] = _Task(name, fn, "idle", int(delay_ms), True, async_run=True)
+        self._tasks[name] = task
+        # 启动动画可能让首窗 showEvent 在预热队列清空后才注册模型加载等任务。
+        if self._finished:
+            self._finished = False
+            self._schedule_pump(0)
         return self
 
     def add_order_constraint(self, before: str, after: str):

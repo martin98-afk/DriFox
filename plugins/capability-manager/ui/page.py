@@ -1,5 +1,6 @@
 """能力管理：单个 Servo 文档，复用设置桥和原生编辑器。"""
 
+import json
 from collections import defaultdict
 from pathlib import Path
 
@@ -7,16 +8,25 @@ from loguru import logger
 from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy
 
+from app.core.services.capability_experience import records
+from app.core.services.capability_management import manual_override
+from app.core.services.tool_selection import MODES, model_choices
+from app.plugins.contracts.plugin_display import plugin_display_name
 from app.utils.config import Settings
 from app.utils.utils import get_app_data_dir
 from app.widgets.cards.global_card_controller import get_global_card_controller
 from app.widgets.cards.settings.llm_settings_card import CapabilityActions, _HookListBridge, _McpListBridge
 from app.widgets.cards.settings.web_settings_page import SettingsWebPage, _document
 from .catalog import ToolCatalog
+from .importers import (
+    import_mcp_candidates,
+    import_skill_candidates,
+    scan_mcp_sources,
+    scan_skill_sources,
+)
 
 ROOT = Path(__file__).parent
 TABS = ("tools", "skills", "mcp", "hooks", "lsp", "agents")
-
 
 class CapabilityPage(SettingsWebPage, CapabilityActions):
     closed = pyqtSignal()
@@ -30,17 +40,22 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def __init__(self, parent=None):
         self.cfg = Settings.get_instance()
         self._current_tab = "overview"
-        self._skills_cache = self._skills_sig = self._skills_save_timer_obj = None
+        self._skills_cache = self._skills_save_timer_obj = None
         self._suppress_plugin_changed = False
         self.catalog = ToolCatalog(Path(get_app_data_dir()) / "cache" / "capability-manager")
         self.mcpListCard = self.hookListCard = None
+        # 导入：扫描结果缓存（token → 完整候选）+ 最近一次导入结果
+        self._import_cache = {}
+        self._import_seq = 0
+        self._last_import_result = None
         super().__init__(
             {},
             parent=parent,
             values_provider=lambda: {},
             writers={"*": self.write_value},
             actions={"*": self.dispatch},
-            detail_providers={"page": self.payload, "skills": self._skill_detail},
+            detail_providers={"page": self.payload, "skills": self._skill_detail, "import": self._import_payload,
+                          "hook_form": self._hook_form, "learning": records},
             file_providers={"skills": self._skill_file},
         )
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -50,6 +65,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._reload.setSingleShot(True)
         self._reload.setInterval(250)
         self._reload.timeout.connect(self.refresh)
+        self.cfg.ai_capability_state.valueChanged.connect(self.changed)
+        self.cfg.ai_capability_management.valueChanged.connect(self.changed)
         from app.core.services.plugin_host_service import PluginHostService
 
         PluginHostService.get_instance().plugin_changed.connect(self.changed)
@@ -118,6 +135,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._skills_cache = None
         self.call_js("refreshCapabilities")
 
+
     def set_schema(self, schema):
         # 旧桥在编辑或重连后回推单页；只刷新数据，不重载整个文档。
         self._reload.start()
@@ -126,7 +144,38 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._reload.start()
 
     def write_value(self, key, raw):
-        if key.startswith(("comp:", "item:")):
+        if key == "ai_capability_management":
+            if raw in ("true", "false"):
+                from app.core.services.capability_management import set_management_enabled
+
+                set_management_enabled(self.cfg, raw == "true")
+                self._reload.start()
+        elif key in ("tool_selection", "tool_selection_model"):
+            if key == "tool_selection" and raw in MODES:
+                self.cfg.set(self.cfg.tool_selection, raw, save=True)
+            elif key == "tool_selection_model" and (raw == "" or raw in model_choices(self.cfg)):
+                self.cfg.set(self.cfg.tool_selection_model, raw, save=True)
+            self._reload.start()
+        elif key == "tool_loading":
+            if raw in ("true", "false"):
+                self.cfg.set(self.cfg.tool_loading, "auto" if raw == "true" else "full", save=True)
+                self._reload.start()
+        elif key.startswith("pin_tool:"):
+            from app.tools.registry import ToolRegistry
+            from app.tools.tool_loading import pinned_names
+
+            name = key.split(":", 1)[1]
+            pins = pinned_names(self.cfg)
+            if raw == "true" and ToolRegistry.get_instance().has(name):
+                pins.add(name)
+            elif raw == "false":
+                pins.discard(name)
+            else:
+                return
+            self.cfg.set(self.cfg.pinned_tools, sorted(pins), save=True)
+            manual_override(self.cfg, "tool", name)
+            self._reload.start()
+        elif key.startswith(("comp:", "item:")):
             parts = key.split(":", 3)
             if len(parts) < 3 or parts[2] not in ("tools", "agents"):
                 return
@@ -135,11 +184,15 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 self._reload.start()
                 return
             self._write_component_value(parts[2], (parts[2],), key, raw)
+            if parts[0] == "item" and parts[2] == "tools":
+                manual_override(self.cfg, "tool", parts[3])
             self._reload.start()
         elif key.startswith("skill:"):
             self._write_skill_value(key, raw)
+            manual_override(self.cfg, "skill", key.split(":", 1)[1])
         elif key.startswith("hook:"):
             self._write_hook_value(key, raw)
+            manual_override(self.cfg, "hook", key.split(":", 1)[1])
         elif key.startswith("mcp_"):
             self._write_mcp_value(key, raw)
         elif key == "lsp_auto_diag":
@@ -148,6 +201,12 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def dispatch(self, action):
         if action == "capability:close":
             self.closed.emit()
+        elif action == "hook:add":
+            self.open_hook_editor("", {})
+        elif action.startswith("hook:edit:"):
+            self.open_hook_editor(action.split(":", 2)[2], {})
+        elif action.startswith("import:apply:"):
+            self._import_apply(action)
         elif action.startswith("mcp:"):
             self._mcp_action_dispatch(action)
         elif action.startswith("hook:"):
@@ -157,30 +216,356 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         elif action.startswith("lsp_"):
             self._lsp_action_dispatch(action)
 
+    # ── 从其他 agent 导入 ─────────────────────────────────
+
+    def _import_payload(self, name: str):
+        """detail_providers['import']：扫描（mcp / skills）或取上次导入结果（last）。
+
+        扫描结果只返回脱敏展示字段；完整候选留在 self._import_cache，
+        由用户勾选后通过 ``import:apply:<token>:<mode>:<ids>`` 执行导入。
+        """
+        if name == "last":
+            return self._last_import_result or {"error": "无导入结果"}
+        if name not in ("mcp", "skills"):
+            return {"error": "不支持的导入类型"}
+        if name == "mcp":
+            existing = set()
+            try:
+                pm = self._plugin_manager()
+                if pm is not None and pm.is_initialized():
+                    existing = {str(s.get("name", "")) for s in (pm.get_mcp_servers() or []) if s.get("name")}
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[CapabilityPage] 读取现有 MCP 服务器失败: {e}")
+            scanned = scan_mcp_sources(existing_names=existing)
+        else:
+            try:
+                existing = {str(s.get("name", "")) for s in (self._ensure_skills(force=True) or []) if s.get("name")}
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[CapabilityPage] 读取现有技能失败: {e}")
+                existing = set()
+            scanned = scan_skill_sources(existing_names=existing)
+        self._import_seq += 1
+        token = f"{name}-{self._import_seq}"
+        self._import_cache[token] = {"tab": name, "candidates": scanned.pop("_full")}
+        # 只保留最近 8 轮扫描，防长期挂页堆积
+        while len(self._import_cache) > 8:
+            self._import_cache.pop(next(iter(self._import_cache)))
+        return {"token": token, "sources": scanned["sources"], "candidates": scanned["candidates"]}
+
+    def _import_apply(self, action: str):
+        """import:apply:<token>:<mode>:<id1,id2> —— 写入用户勾选的候选并记录结果。"""
+        parts = action.split(":")
+        if len(parts) < 5:
+            return
+        token, mode, id_csv = parts[2], parts[3], ":".join(parts[4:])
+        entry = self._import_cache.get(token)
+        if entry is None:
+            self._last_import_result = {
+                "imported": 0,
+                "skipped": 0,
+                "failed": 1,
+                "items": [{"name": "", "status": "failed", "error": "扫描已过期，请重新扫描"}],
+            }
+            return
+        ids = [x for x in id_csv.split(",") if x]
+        if not ids:
+            self._last_import_result = {"imported": 0, "skipped": 0, "failed": 0, "items": []}
+            return
+        try:
+            if entry["tab"] == "mcp":
+                result = import_mcp_candidates(entry["candidates"], ids, self._plugin_manager())
+            else:
+                result = import_skill_candidates(
+                    entry["candidates"], ids, mode=mode if mode in ("copy", "link") else "copy"
+                )
+                self._skills_cache = None
+        except Exception as e:  # noqa: BLE001 - 导入失败不崩页面，把原因写回结果
+            logger.warning(f"[CapabilityPage] 导入失败: {e}")
+            result = {
+                "imported": 0,
+                "skipped": 0,
+                "failed": len(ids),
+                "items": [{"name": "", "status": "failed", "error": str(e)}],
+            }
+        self._last_import_result = result
+        self._import_cache.pop(token, None)
+        self.changed()
+
+    # ── Hook 内嵌网页编辑器（Qt HookEditCard 已在 9c5545ce8 被移除） ──
+
+    def open_hook_editor(self, hook_id: str = "", hook_data: dict | None = None) -> None:
+        """拉起能力管理并进入 Hooks 页的内嵌编辑表单（供全局控制器/菜单统一调用）"""
+        self.payload("hooks")
+        self._pending_edit_id = str(hook_id or "")
+        self._pending_draft = None
+        self.reveal()
+        QTimer.singleShot(50, self._send_pending_hook_editor)
+
+    def open_hook_draft(self, hook_id, draft):
+        if getattr(self, "_pending_edit_id", None) is not None:
+            raise ValueError("钩子编辑器正在打开，请稍后再提交草稿。")
+        self.open_hook_editor(hook_id)
+        self._pending_draft = draft
+
+    def _send_pending_hook_editor(self):
+        hook_id = getattr(self, "_pending_edit_id", None)
+        if hook_id is None:
+            return
+        if self._view is None or self._loading:
+            return
+        self._pending_edit_id = None
+        draft = getattr(self, "_pending_draft", None)
+        self._pending_draft = None
+        self.call_js("openCapabilityAndEditHooks", hook_id, draft)
+
+    def open_mcp_server(self, name: str) -> None:
+        self._pending_mcp_server = name
+        self._send_pending_mcp_server()
+
+    def start_mcp_recovery(self, name, recovery):
+        if not self.mcpListCard:
+            self._data("mcp")
+        self.mcpListCard.start_recovery(name, recovery)
+
+    def _send_pending_mcp_server(self):
+        name = getattr(self, "_pending_mcp_server", None)
+        if name and self._view is not None and not self._loading:
+            self._pending_mcp_server = None
+            self.call_js("openCapabilityMcp", name)
+
+    def _on_load_finished(self, ok: bool) -> None:
+        super()._on_load_finished(ok)
+        if ok and getattr(self, "_pending_mcp_server", None):
+            QTimer.singleShot(150, self._send_pending_mcp_server)
+        if ok and getattr(self, "_pending_edit_id", None) is not None:
+            QTimer.singleShot(150, self._send_pending_hook_editor)
+
+    @staticmethod
+    def _hook_matcher_tools() -> list[str]:
+        """匹配条件多选候选：与 hook 上下文 tool_name 一致的 Claude 风格工具名（跳过 MCP 工具）"""
+        try:
+            from app.tools.registry import ToolRegistry
+            from app.tools.tool_name_mapper import ToolNameMapper
+
+            names = set()
+            for reg in ToolRegistry.get_instance().list():
+                name = getattr(reg, "name", "") or ""
+                if not name or name.startswith("mcp__"):
+                    continue
+                names.add(ToolNameMapper.to_claude_style(name))
+            return sorted(names)
+        except Exception as e:  # noqa: BLE001 - 读不到工具注册表时前端回退默认列表
+            logger.debug(f"[CapabilityPage] 读取匹配条件工具名失败: {e}")
+            return []
+
+    def _hook_form(self, req_json: str) -> dict:
+        """同步 RPC：bridge.detail('hook_form', JSON)。mode: load / save"""
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            HOOK_EVENT_ORDER,
+        )
+
+        try:
+            req = json.loads(req_json) if isinstance(req_json, str) else (req_json or {})
+            if not isinstance(req, dict):
+                raise ValueError
+        except Exception:
+            return {"error": "请求格式错误"}
+
+        mode = req.get("mode", "load")
+        if mode == "save":
+            ok, err, new_id = self._apply_hook_form_save(req)
+            if not ok:
+                return {"ok": False, "error": err}
+            if new_id.startswith("ai-"):
+                manual_override(self.cfg, "hook", new_id)
+            controller = get_global_card_controller()
+            if controller is not None:
+                controller.bind_ability_owner(self)
+                controller._on_hook_toggled()
+            return {"ok": True, "id": new_id}
+
+        hook_id = str(req.get("id") or "")
+        out = {
+            "ok": True,
+            "is_new": not bool(hook_id),
+            "events": [
+                {"value": e, "label": f"{HOOK_EVENT_DISPLAY_NAMES.get(e, e)}（{e}）"}
+                for e in HOOK_EVENT_ORDER
+            ],
+            "types": [
+                {"value": "command", "label": "命令（command）"},
+                {"value": "prompt", "label": "提示词（prompt）"},
+                {"value": "python", "label": "Python 函数（python）"},
+                {"value": "http", "label": "HTTP 请求（http）"},
+            ],
+            "tools": self._hook_matcher_tools(),
+        }
+        initial = {
+            "event": "PreToolUse", "type": "command", "body": "", "matcher": "",
+            "statusMessage": "", "commandWindows": "", "enabled": True,
+            "add_output_to_context": False, "id": "",
+        }
+        if hook_id:
+            self.payload("hooks")
+            entry = (self._hook_data_by_id or {}).get(hook_id)
+            if not entry:
+                return {"error": "该 Hook 已不存在（可能已被删除或热重载移除）"}
+            from app.widgets.cards.settings.hook_setting_card import hook_effective_command
+
+            initial = {
+                "event": entry.get("_event") or entry.get("event") or "PreToolUse",
+                "type": entry.get("type") or "command",
+                "body": hook_effective_command(entry) or entry.get("detail") or "",
+                "matcher": entry.get("matcher") or "",
+                "statusMessage": entry.get("statusMessage") or "",
+                "commandWindows": entry.get("commandWindows") or "",
+                "enabled": bool(entry.get("enabled", True)),
+                "add_output_to_context": bool(entry.get("add_output_to_context", True)),
+                "id": hook_id,
+            }
+        out.update(initial)
+        return out
+
+    def _apply_hook_form_save(self, data: dict):
+        from uuid import uuid4
+
+        event = str(data.get("event") or "").strip()
+        hook_type = str(data.get("type") or "command").strip()
+        body = str(data.get("body") or "").strip()
+        matcher = str(data.get("matcher") or "").strip()
+        cmd_win = str(data.get("commandWindows") or "").strip()
+        msg = str(data.get("statusMessage") or "").strip().rstrip(":：")[:60]
+        enabled = bool(data.get("enabled", True))
+        add_out = hook_type == "prompt" or bool(data.get("add_output_to_context", False))
+
+        if not event:
+            return False, "必须选择触发事件", ""
+        if not body:
+            return False, "执行内容不能为空", ""
+        if hook_type not in ("command", "prompt", "python", "http"):
+            return False, f"不支持的 Hook 类型: {hook_type}", ""
+
+        values = {
+            "event": event, "type": hook_type, "command": body,
+            "matcher": matcher, "enabled": enabled, "add_output_to_context": add_out,
+        }
+        if msg:
+            values["statusMessage"] = msg
+        if cmd_win or hook_type == "command":
+            values["commandWindows"] = cmd_win
+        if hook_type == "python":
+            values["function"] = body
+        elif hook_type == "http":
+            values["url"] = body
+        elif hook_type == "prompt":
+            values["prompt"] = body
+
+        hook_id = str(data.get("id") or "").strip()
+        bridge = self._ensure_hook_bridge()
+        hm = self._hook_manager_of()
+        target = Path(bridge._hooks_config_file)
+
+        if hook_id:
+            if hm is None:
+                return False, "Hook 管理器未就绪", ""
+            prev_enabled = enabled
+            found = hm._find_hook_by_id(hook_id)
+            if found is not None:
+                prev_enabled = bool(getattr(found[3], "enabled", True))
+            if not hm.edit_hook_by_id(hook_id, values):
+                return False, "保存失败：未能写入 Hook 所属配置文件，请检查文件权限", ""
+            if prev_enabled != enabled:
+                hm.toggle_hook_by_id(hook_id, enabled)
+        else:
+            hook_id = uuid4().hex
+            entry = {
+                "id": hook_id, "type": hook_type, "command": body,
+                "matcher": matcher, "enabled": enabled, "add_output_to_context": add_out,
+            }
+            if hook_type == "python":
+                entry["function"] = body
+            elif hook_type == "http":
+                entry["url"] = body
+            elif hook_type == "prompt":
+                entry["prompt"] = body
+            if cmd_win:
+                entry["commandWindows"] = cmd_win
+            if msg:
+                entry["statusMessage"] = msg
+            self._append_hook_to_json(target, event, matcher, entry)
+
+        try:
+            if hm is not None and target.exists():
+                hm.reload_global_hooks(str(target))
+        except Exception as e:
+            logger.warning(f"[CapabilityPage] 保存后重载钩子失败: {e}")
+        return True, "", hook_id
+
+    @staticmethod
+    def _append_hook_to_json(config_file: Path, event: str, matcher: str, hook_entry: dict) -> None:
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg = {}
+        if config_file.exists():
+            try:
+                parsed = json.loads(config_file.read_text(encoding="utf-8") or "{}")
+                if isinstance(parsed, dict):
+                    cfg = parsed
+            except Exception:
+                logger.warning("[CapabilityPage] 读取用户 Hooks 文件失败，写入前重建结构")
+        raw_map = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else None
+        if raw_map is None:
+            # 兼容顶层直接是事件的写法，统一升级为标准 {"hooks": {...}}
+            raw_map = {k: v for k, v in cfg.items() if isinstance(v, list)}
+        wrapped = {"hooks": raw_map}
+        rules = raw_map.setdefault(event, [])
+        for rule in rules:
+            if (rule.get("matcher") or "") == matcher:
+                rule.setdefault("hooks", []).append(hook_entry)
+                break
+        else:
+            rules.append({"matcher": matcher or "", "hooks": [hook_entry]})
+        config_file.write_text(json.dumps(wrapped, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _ensure_hook_bridge(self):
+        if not self.hookListCard:
+            from app.core.hooks.hook_manager import HookManager
+
+            self.hookListCard = _HookListBridge(self, self._hook_manager_of() or HookManager())
+            self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
+            self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
+            self.hookListCard.hooksChanged.connect(self.hooksChanged)
+            self.hookListCard.hookToggled.connect(self.hookToggled)
+        return self.hookListCard
+
     def _components(self, tab, overview=False):
         pm = self._plugin_manager()
         live = defaultdict(list)
-        token_cost = {}
         if tab == "tools":
-            import json
-
             from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
-            from app.core.infra.token_estimator import estimate_tokens
             from app.tools.registry import ToolRegistry
+            from app.tools.tool_loading import can_defer, pinned_names, project_tools
 
             _ensure_plugin_tools_loaded()
             entries = ToolRegistry.get_instance().list()
             for reg in entries:
                 live[reg.source].append(reg)
-            # 按默认主对话实际可见的精简定义计量，每次只遍历一次注册表。
-            try:
-                token_cost = {
-                    schema["function"]["name"]: estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
-                    for schema in compact_tool_schemas([reg.schema for reg in entries])
-                }
-            except Exception as exc:
-                logger.debug(f"工具定义估算不可用：{exc}")
-                token_cost = None
+            # 用默认主对话口径预览，具体助手和角色可能进一步缩减可见范围。
+            base = compact_tool_schemas([reg.schema for reg in entries if not reg.team_only])
+            team_only = {reg.name for reg in entries if reg.team_only}
+            projected = project_tools(base, self.cfg)
+            names = {s["function"]["name"] for s in base}
+            direct = {s["function"]["name"] for s in projected}
+            pins = pinned_names(self.cfg)
+            loading = {
+                "mode": self.cfg.tool_loading.value,
+                "ready": can_defer(names),
+                "selection": self.cfg.tool_selection.value,
+                "selectorModel": self.cfg.tool_selection_model.value,
+                "selectorModels": model_choices(self.cfg),
+                "managed": bool(self.cfg.ai_capability_management.value),
+                "managerAvailable": pm.is_item_enabled("capability-manager", "tools", "manage_capabilities"),
+            }
         groups = []
         for plugin in sorted(pm.list_plugins(), key=lambda p: (not p.is_system, p.name)):
             if not plugin.components.get(tab):
@@ -192,11 +577,17 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             if tab == "tools":
                 registered = live["plugin:" + name]
                 items = self.catalog.items(plugin, registered, available and enabled, disabled)
-                if token_cost is not None:
-                    names = {reg.name for reg in registered}
-                    for tool in items:
-                        key = tool["id"]
-                        tool["tokens"] = token_cost.get(key, 0) if key in names else 0
+                # 接管入口由总览控制。运行时和依赖插件即使声明 tools，也可能没有工具。
+                items = [item for item in items if item["id"] != "manage_capabilities"]
+                if not items:
+                    continue
+                for tool in items:
+                    key = tool["id"]
+                    if key in names:
+                        tool["loading"] = "direct" if key in direct else "deferred"
+                        tool["pinned"] = key in pins
+                    elif key in team_only:
+                        tool["loading"] = "team"
             else:
                 items = []
                 from app.plugins.component_items import list_component_items
@@ -214,7 +605,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 item.update(key=f"item:{name}:{tab}:{item['id']}", checked=item["id"] not in disabled)
             groups.append(
                 {
-                    "label": name,
+                    "label": plugin_display_name(getattr(plugin, "manifest", {})) or name,
+                    "id": name,
                     "detail": plugin.description,
                     "key": f"comp:{name}:{tab}",
                     "available": available,
@@ -223,11 +615,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 }
             )
         result = {"groups": groups}
-        if tab == "tools" and token_cost is not None:
-            result["tokens"] = sum(
-                item["tokens"] for group in groups if group["available"] and group["checked"]
-                for item in group["items"] if item["checked"]
-            )
+        if tab == "tools":
+            result["loading"] = loading
         return result
 
     def _data(self, tab, overview=False):
@@ -242,7 +631,10 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 servers = pm.get_mcp_servers() if pm.is_initialized() else []
                 return {
                     "groups": [
-                        {"items": [{"label": s.get("name"), "checked": s.get("enabled", True)} for s in servers]}
+                        {"items": [
+                            {"label": s.get("name"), "checked": _McpListBridge._connection_mode(s) != "off"}
+                            for s in servers
+                        ]}
                     ],
                     "global": bool(self.cfg.mcp_enabled.value),
                 }
@@ -262,18 +654,26 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
                 self.hookListCard.hooksChanged.connect(self.hooksChanged)
                 self.hookListCard.hookToggled.connect(self.hookToggled)
+            from app.widgets.cards.settings.hook_setting_card import hook_effective_command
+
             row = self._hooks_schema()["sections"][0]["rows"][0]
             for group in row["groups"]:
                 for item in group["items"]:
                     hook_id = item["key"].split(":", 1)[1]
                     hook = self._hook_data_by_id.get(hook_id, {})
-                    command = item["label"] or hook.get("prompt") or hook.get("command") or ""
+                    command = hook_effective_command(hook) or item["detail"] or ""
                     title = hook.get("statusMessage") or hook.get("name") or hook.get("description") or ""
                     title = str(title).strip().rstrip(":：")
                     if not title:
                         title = next((line.strip() for line in command.splitlines() if line.strip()), hook_id)
+                    kind = str(hook.get("type") or "command")
                     item["label"] = title.splitlines()[0] or hook_id
                     item["detail"] = command
+                    item["kind"] = kind
+                    item["matcher"] = str(hook.get("matcher") or "")
+                    if kind == "prompt" and not overview:
+                        # 列表快照直接带上渲染好的 HTML，点开详情即刻有排版、不再二次跳变
+                        item["detailHtml"] = self._hook_body_html(command)
                     item["search"] += f" {title} {hook_id}"
 
             if overview:
@@ -287,6 +687,34 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 }
             return {"rows": rows, "values": self._lsp_values()}
         raise ValueError(tab)
+
+    @staticmethod
+    def _hook_body_html(text: str) -> str:
+        """把提示词渲染成轻排版 HTML：保留 <tag> 字面标签，独占行的包裹标签前后留空行"""
+        import re
+        from html import escape
+
+        source = (text or "").strip()
+        if not source:
+            return ""
+        # XML 包裹标签行前后补空行，避免紧跟 <li> 最后一行导致闭合标签被 render 进去
+        lines = source.splitlines()
+        out_lines = []
+        for idx, line in enumerate(lines):
+            if re.fullmatch(r"\s*</?[A-Za-z_][A-Za-z0-9_:.-]*>\s*", line):
+                if out_lines and out_lines[-1].strip():
+                    out_lines.append("")
+                out_lines.append(line.strip())
+                if idx + 1 < len(lines) and lines[idx + 1].strip():
+                    out_lines.append("")
+            else:
+                out_lines.append(line)
+        normalized = "\n".join(out_lines)
+        # 行内代码段之外把半角左尖括号转成实体，防止 <a href=...> 或 <tag> 被 HTML 解析吞字
+        parts = re.split(r"(`+[^`\n]*`+)", normalized)
+        cleaned = "".join(part if i % 2 else part.replace("<", "&lt;") for i, part in enumerate(parts))
+        html = CapabilityActions._render_skill_markdown(cleaned)
+        return html or f"<pre>{escape(source)}</pre>"
 
     def payload(self, tab):
         if tab not in (*TABS, "overview"):
@@ -327,8 +755,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                                 "active": active,
                             }
                         )
-                overview[name] = {"items": records, "unknown": unknown, "tokens": data.get("tokens"),
-                                  "summary": data.get("summary", "")}
+                overview[name] = {
+                    "items": records, "unknown": unknown, "loading": data.get("loading"),
+                }
             except Exception:
                 logger.exception(f"读取能力目录失败：{name}")
                 overview[name] = {"error": "读取失败"}

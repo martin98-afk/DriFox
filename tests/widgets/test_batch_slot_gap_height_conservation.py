@@ -85,7 +85,7 @@ def _make_window(qapp, per=2):
     win._recycle_lru_batches = MagicMock()
     win._sync_global_rendered_pages = MagicMock()
     win._process_next_lazy_batch = MagicMock()
-    win._try_detach_card_viewer = lambda card: False
+    win._try_detach_card_viewer = lambda card, distance_h=None: False
     win._is_widget_alive = lambda w: w is not None
     win._get_load_msg_extras_fn = lambda: None
     win._current_session_id_for_extras = lambda: "s1"

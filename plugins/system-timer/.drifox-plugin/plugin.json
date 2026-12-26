@@ -21,6 +21,8 @@
         "ui": true
     },
     "capabilities": [
-        "session.send"
+        "session.send",
+        "session.lifecycle",
+        "team.read"
     ]
 }

@@ -6,8 +6,7 @@ Stop hook 与退出前 hook 队列注入反复 ``continue`` 续命，``run()`` �
 路径 → ``finished`` 永不发出 → executor T6-A 收尾与 engine_session 残留回收均无
 触发点（实测单 worker 最长存活 4511s）。
 
-修复语义：超限**必须走正常完成路径**（emit finished_with_messages +
-finished_with_content），禁止直接 return 跳过收尾。
+超限保存消息后走错误终态，正常完成信号只用于成功。
 
 阈值三条语义（MAX_WORKER_LIFETIME_S / MAX_CONTINUATIONS 两个参数统一）：
 ``0`` = 显式关闭限制；正数 = 生效；负数 / 非数字 / nan / inf = 非法，回退默认并
@@ -17,14 +16,7 @@ WARNING。此处的 ``0`` 只涉及寿命/续轮，与权限审批路径的 ``0`
 （用户实测连续对话在 3600s 被中断），防挂死改由续轮上限独立承担——正常对话到不了
 8 次续命，只有 hook 反复 CONTINUE 这条异常路径会触顶。
 
-范围说明：question / 权限两处等待本轮确认**保持无上限**（原始无限轮询，见
-``test_wiring_question_and_permission_wait_unlimited``）。寿命守卫位于 run()
-主循环顶部，卡在嵌套等待循环时回不到顶部——守卫管「持续续命」，管不了
-「卡在等待」；这两处属已知的潜伏风险而非已发生故障，不在本轮处理。
-
-注：守卫内联在 run() 主循环里（与 _check_loop_round_limit 调用点同构），现有测试
-基建无 run() 全循环驱动；本文件用「判定函数行为级 + 接线源码级」双层覆盖，与
-test_worker_loop_policy_integration 的「代码审查级断言」惯例一致。
+交互等待默认不限时，显式配置寿命时也要检查超限。
 """
 
 import time
@@ -245,14 +237,19 @@ def test_wiring_run_entry_records_lifetime_start():
     assert "self._run_started_at = time.monotonic()" in block
     assert "self._continuation_count = 0" in block
 
-def test_wiring_lifetime_guard_emits_finished_sequence():
-    """while 顶部守卫超限分支必须 emit finished 两组信号（正常完成路径），不得裸 return。"""
-    src = _source()
-    anchor = src.index("_lt_reason = self._worker_lifetime_reason()")
-    block = src[anchor : anchor + 800]
-    assert "finished_with_messages" in block
-    assert "finished_with_content" in block
-    assert "_clear_pending_response_state" in block
+def test_lifetime_failure_reports_error_and_preserves_messages():
+    cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+    w = cls(messages=[], session_messages=[], llm_config={"模型名称": "local-test"})
+    w.MAX_WORKER_LIFETIME_S = 1
+    w._run_started_at = time.monotonic() - 2
+    trace = []
+    w.finished_with_messages.connect(trace.append)
+    w.finished_with_content.connect(trace.append)
+    w.error_occurred.connect(trace.append)
+    messages = [{"role": "user", "content": "check"}]
+    assert w._stop_if_over_limit(messages)
+    assert len(trace) == 2 and trace[0] == messages and trace[1].startswith("[timeout] ")
+
 
 def test_wiring_stop_hook_continue_counts_continuation():
     """Stop hook CONTINUE 分支必须累加 _continuation_count（续命计数入口之一）。"""
@@ -263,29 +260,18 @@ def test_wiring_stop_hook_continue_counts_continuation():
     assert 'getattr(self, "_continuation_count", 0) + 1' in block
 
 def test_wiring_drain_guard_rejects_when_exceeded():
-    """hook 队列续命守卫：超限走完成路径，未超限才 continue。"""
     src = _source()
     anchor = src.index("if self._drain_pending_hooks_before_exit(current_session_messages):")
-    block = src[anchor : anchor + 1500]
-    cont_idx = block.index("continue")
-    assert "_worker_lifetime_reason" in block
-    # continue 必须在守卫的 else 分支内（守卫判定之后）
-    assert block.index("_worker_lifetime_reason") < cont_idx
-    assert "finished_with_messages" in block  # 落穿目标：下方正常完成路径
+    block = src[anchor : anchor + 600]
+    assert block.index("_stop_if_over_limit") < block.index("continue")
 
-def test_wiring_question_and_permission_wait_unlimited():
-    """question / 权限等待保持原始无限轮询（无 deadline），且无 deadline 残留。
 
-    已知潜伏风险（非本轮范围）：卡在嵌套等待循环时回不到主循环顶部，
-    寿命守卫管不了「卡在等待」。此用例把「无上限」钉成显式现状，
-    防止未来有人误以为守卫已覆盖。
-    """
+def test_wiring_question_and_permission_event_waits():
+    """两处等待默认按事件唤醒，显式寿命守卫和子工具截止时间均有效。"""
     src = _source()
-    for forbidden in ("QUESTION_WAIT_DEADLINE_S", "PERMISSION_WAIT_DEADLINE_S", "_q_deadline", "_perm_deadline"):
-        assert forbidden not in src, forbidden
-    q_anchor = src.index("while self._pending_answer is None and not self._is_cancelled:")
-    q_block = src[q_anchor : q_anchor + 300]
-    assert "_answer_event.wait(timeout=1.0)" in q_block
-    perm_anchor = src.index("time.sleep(0.1)  # 保留 sleep 用于轮询等待用户授权")
-    perm_block = src[perm_anchor - 400 : perm_anchor]
-    assert "self._permission_pending is not None" in perm_block
+    question = src.split("while self._pending_answer is None and not self._is_cancelled:")[1][:600]
+    permission = src.split("self._permission_pending is not None and not self._is_cancelled")[1][:800]
+    assert "_answer_event.wait(timeout=1.0)" in question
+    assert "_permission_event.wait(timeout=wait_s)" in permission
+    assert "deadline is None" in permission
+    assert "_lifetime_expired()" in question and "_lifetime_expired()" in permission

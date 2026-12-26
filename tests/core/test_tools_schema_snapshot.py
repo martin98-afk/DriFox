@@ -152,3 +152,29 @@ def test_presend_worker_uses_tools_provider():
     assert calls == ["s1"]
     assert worker._available_tools == [{"sentinel": True}]
     worker._agent_manager.get_agent_tools_schema.assert_not_called()
+
+
+def test_restart_restores_order_but_never_restores_a_stale_tool():
+    import json
+    from types import SimpleNamespace
+    from app.core.conversation.chat_session import ChatSession
+
+    def request(session, tools, agent="build"):
+        engine = _engine(_FakeAgentMgr(tools))
+        engine._current_agent = agent
+        engine._session_manager = SimpleNamespace(get_current_session=lambda: session)
+        return engine.get_session_tools_schema(session.session_id)
+
+    session = ChatSession()
+    initial = [_tool("bash", "private description"), _tool("read")]
+    assert request(session, initial) == initial
+    blob = json.dumps(session.to_dict())
+    assert "private description" not in blob
+    resumed = ChatSession.from_dict(json.loads(blob))
+    assert request(resumed, initial[::-1]) == initial
+    updated = [_tool("read"), _tool("bash", "changed")]
+    assert request(resumed, updated) == updated[::-1]
+    assert request(resumed, updated, agent="review") == updated
+    assert request(resumed, [_tool("read")]) == [_tool("read")]
+    resumed.metadata["prompt_tool_order_v1"] = {"scope": [], "order": [None]}
+    assert request(resumed, updated) == updated

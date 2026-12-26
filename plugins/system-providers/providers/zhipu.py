@@ -116,6 +116,8 @@ def register(registry):
             preset_urls=[
                 "https://open.bigmodel.cn/api/coding/paas/v4",
                 "https://open.bigmodel.cn/api/paas/v4",
+                "https://api.z.ai/api/coding/paas/v4",
+                "https://api.z.ai/api/paas/v4",
             ],
             auth_type="bearer",
             default_model="glm-4-flash",

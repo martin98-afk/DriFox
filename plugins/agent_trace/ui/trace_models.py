@@ -73,8 +73,13 @@ class EntryKind(str, Enum):
         return Lane.INPUT
 
 
-class Lane(Enum):
-    """时间线泳道 — 对齐 DeepSeek Harness 的 Input / Model / Tools。"""
+class Lane(str, Enum):
+    """时间线泳道 — 对齐 DeepSeek Harness 的 Input / Model / Tools。
+
+    ⚠️ 必须是 ``str`` 子类：跨插件代（热重载后常驻 collector 与按钮重开的
+    TimelinePanel 各持有一份模块内定义的 ``Lane`` 枚举对象）下，值比较比
+    ``is / !=`` 可靠 —— `Lane` 纯 Enum 时两个模块的 ``Lane.INPUT`` 不相等!
+    """
 
     INPUT = "Input"
     MODEL = "Model"

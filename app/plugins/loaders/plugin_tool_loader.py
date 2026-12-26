@@ -29,11 +29,15 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
+from contextlib import ExitStack
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Dict, List, Optional, Set, Tuple
+from weakref import ReferenceType, ref
 
 from loguru import logger
 
+from app.plugins.loaders._entrypoint import call_entry, execute_entry
 from app.plugins.loaders._roots import _is_selected_plugin_dir
 from app.plugins.loaders._roots import (
     _ROOT_KIND_PRIORITY,
@@ -64,8 +68,21 @@ def _iter_tool_modules(plugin_root: Path, only: str = ""):
     """遍历插件目录下所有 tools/*.py（含 <name>/tools/ 与 <name>/<name>.py 结构）"""
     if not plugin_root.is_dir():
         return
-    dirs = (plugin_root / only,) if only else _ordered_plugin_dirs(plugin_root)
-    for plugin_dir in dirs:
+    from app.plugins.managers.plugin_manager import PluginManager
+
+    pm = PluginManager.get_instance()
+    if only:
+        selected = pm.get_plugin(only) if pm.is_initialized() else None
+        directory = plugin_root / only
+        if selected and selected.path.name != only:
+            if selected.path.parent.resolve() != plugin_root.resolve():
+                return
+            directory = selected.path
+        candidates = ((directory, only),)
+    else:
+        aliases = {p.path: p.name for p in pm.list_plugins() if p.path.name != p.name} if pm.is_initialized() else {}
+        candidates = ((d, aliases.get(d, d.name)) for d in _ordered_plugin_dirs(plugin_root))
+    for plugin_dir, plugin_name in candidates:
         if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
             continue
         tools_dir = plugin_dir / "tools"
@@ -73,12 +90,12 @@ def _iter_tool_modules(plugin_root: Path, only: str = ""):
             for py in sorted(tools_dir.glob("*.py")):
                 if py.name.startswith("_"):
                     continue
-                yield plugin_dir.name, py
+                yield plugin_name, py
         else:
             # 单文件插件：<name>/<name>.py 带 register 入口
             single = plugin_dir / f"{plugin_dir.name}.py"
             if single.exists():
-                yield plugin_dir.name, single
+                yield plugin_name, single
 
 
 class _PluginRegistryProxy:
@@ -150,7 +167,7 @@ class _PluginRegistryProxy:
                 icon_dir_light = str(_icons_light)
         # 把 root_kind 注入 metadata（渲染层/卡片用：区分 system / user 来源）
         merged_metadata = dict(metadata or {})
-        merged_metadata.setdefault("_plugin_root_kind", self._root_kind)
+        merged_metadata["_plugin_root_kind"] = self._root_kind
         ok = self._registry.register(
             name,
             schema,
@@ -192,25 +209,9 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     Windows 文件系统 mtime 精度低，快速写入后 exec 可能误复用旧 pyc
     （热重载内容不更新）——直接读文件编译最可靠。
     """
-    mod_name = f"_plugin_tool_{plugin_name}_{path.stem}"
-    sys.modules.pop(mod_name, None)
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    if spec is None or spec.loader is None:
-        if strict:
-            raise ImportError(str(path))
-        logger.warning(f"[PluginToolLoader] 无法加载 {path}")
-        return None
-    module = importlib.util.module_from_spec(spec)
-    # 修复：module_from_spec 的模块 dict 中 __builtins__ 可能异常（NoneType），
-    # 强制注入真实 builtins（exec 自定义命名空间的规范做法）。
-    module.__dict__["__builtins__"] = __builtins__
-    # 修复：exec 前注册到 sys.modules——dataclasses 等库在 _process_class 中
-    # 检查 `cls.__module__ in sys.modules`，未注册会导致装饰器异常。
-    sys.modules[mod_name] = module
     try:
         source = path.read_text(encoding="utf-8")
-    except (OSError, SyntaxError) as e:
-        sys.modules.pop(mod_name, None)
+    except (OSError, SyntaxError, UnicodeError) as e:
         if strict:
             raise
         logger.warning(f"[PluginToolLoader] 读取/编译失败 {path}: {e}")
@@ -222,9 +223,11 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     # 文件名快速过滤（test_*/conftest）保留在调用侧（与原 _is_tool_entry_module 一致）。
     name = path.name
     if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":
-        sys.modules.pop(mod_name, None)
         return None
     from app.plugins.loaders._ast_guard import guard_plugin_module_once
+    from app.plugins.loaders.tool_preflight import take_code
+
+    code = take_code(path, source)
 
     # 声明式放行：与 ui loader（ui_plugin_registry）同口径——插件在 plugin.json
     # 声明的 module_prefixes 允许注册自有共享模块（如 assistant_hub_manager）。
@@ -241,13 +244,11 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
         plugin_dir=path.parent.parent,
     )
     if guard.syntax_error or guard.rejected_writes:
-        sys.modules.pop(mod_name, None)
         if strict:
             raise ImportError(f"工具模块校验未通过: {path}")
         # 拒载原因已由聚合门按行号输出 warning
         return None
     if not guard.has_register:
-        sys.modules.pop(mod_name, None)
         logger.debug(f"[PluginToolLoader] 跳过非工具入口文件（无 register 函数）: {path}")
         return None
     if guard.dangerous_imports:
@@ -263,15 +264,45 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     # 记录的 pyc 事故正是 mtime 精度不足导致误复用旧字节码，自建缓存不能重蹈。
     from app.plugins.loaders import _code_cache
 
-    code, _hit = _code_cache.get_code(source, str(path))
-    if not _hit:
+    if code is None:
+        code, _hit = _code_cache.get_code(source, str(path))
         _code_cache.schedule_flush()
+    # 入口及延迟调用都绑定到这一代工具。试载线程拿到候选作用域，旧工具仍持有原作用域。
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
+    scope = CapabilityRegistry.get_instance().scope_for(plugin_name, "tool")
+    # 验证和编译成功后才占用模块名。dataclass 要求 exec 前已能在 sys.modules 找到本模块。
+    with _module_lock:
+        base = f"_plugin_tool_{plugin_name}_{path.stem}"
+        mod_name = base
+        previous = sys.modules.get(mod_name)
+        refs = _module_refs.get(plugin_name, {})
+        suffix = 0
+        while previous is not None and (mod_name not in refs or refs[mod_name]() is not previous):
+            suffix += 1
+            mod_name = f"{base}@{len(plugin_name)}.{suffix}"
+            previous = sys.modules.get(mod_name)
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            if strict:
+                raise ImportError(str(path))
+            logger.warning(f"[PluginToolLoader] 无法加载 {path}")
+            return None
+        module = importlib.util.module_from_spec(spec)
+        module.__dict__["__builtins__"] = __builtins__
+        module.__dict__["__drifox_tool_owner__"] = plugin_name
+        module.__dict__["__drifox_tool_scope__"] = ref(scope)
+        sys.modules[mod_name] = module
+        _module_refs.setdefault(plugin_name, {})[mod_name] = ref(module)
     try:
-        exec(code, module.__dict__)
-    except Exception:
-        sys.modules.pop(mod_name, None)
+        execute_entry(code, module)
+    except BaseException:
+        with _module_lock:
+            if sys.modules.get(mod_name) is module:
+                _forget_modules(plugin_name, {mod_name: module})
+                if previous is not None:
+                    _restore_modules(plugin_name, {mod_name: previous})
         raise
-    module.__drifox_tool_owner__ = plugin_name
     return module
 
 
@@ -383,7 +414,7 @@ def _register_module(registry, plugin_name, module, root, root_tracker) -> Set[s
         return set()
     proxy = _PluginRegistryProxy(registry, plugin_name, root=root, root_tracker=root_tracker)
     try:
-        register_fn(proxy)
+        call_entry(register_fn, proxy)
     except Exception:
         # 部分成功回滚：异常在第 N 个注册时抛出，此前已注册的工具需逐一注销，
         # 避免失败插件留下半套工具污染 registry（含覆盖的工具，proxy 已记录）
@@ -450,21 +481,52 @@ def load_plugin_tools(
     return loaded
 
 
-def _owned_modules(plugin_name):
-    prefix = f"_plugin_tool_{plugin_name}_"
-    return {key: module for key, module in sys.modules.copy().items()
-            if key.startswith(prefix) and getattr(module, "__drifox_tool_owner__", None) == plugin_name}
+# 冷启动与 watcher 共用精确索引，避免每个工具试载都复制解释器的整张模块表。
+_module_refs: dict[str, dict[str, ReferenceType[ModuleType]]] = {}
+_module_lock = threading.RLock()
+
+
+def _owned_modules(plugin_name: str) -> dict[str, ModuleType]:
+    with _module_lock:
+        return {
+            key: module
+            for key, weak in _module_refs.get(plugin_name, {}).items()
+            if (module := weak()) is not None and sys.modules.get(key) is module
+        }
+
+
+def _forget_modules(plugin_name: str, modules: dict[str, ModuleType]) -> int:
+    with _module_lock:
+        refs = _module_refs.get(plugin_name, {})
+        removed = 0
+        for key, module in modules.items():
+            if key in refs and refs[key]() is module:
+                del refs[key]
+                if sys.modules.get(key) is module:
+                    del sys.modules[key]
+                    removed += 1
+        if not refs:
+            _module_refs.pop(plugin_name, None)
+        return removed
+
+
+def _restore_modules(plugin_name: str, modules: dict[str, ModuleType]) -> None:
+    with _module_lock:
+        for key, module in modules.items():
+            if sys.modules.setdefault(key, module) is module:
+                _module_refs.setdefault(plugin_name, {})[key] = ref(module)
 
 
 def _purge_tool_modules(plugin_name: str) -> int:
-    owned = _owned_modules(plugin_name)
-    for key in owned:
-        sys.modules.pop(key, None)
-    return len(owned)
+    with _module_lock:
+        removed = _forget_modules(plugin_name, _owned_modules(plugin_name))
+        _module_refs.pop(plugin_name, None)
+        return removed
 
 
 def _dispose(entries, retained=()):
     """共享的管理器只释放一次，仍由新版本持有时不关闭。"""
+
     def identity(fn):
         return (id(getattr(fn, "__self__", None)), id(getattr(fn, "__func__", fn)))
 
@@ -476,7 +538,7 @@ def _dispose(entries, retained=()):
         seen.add(identity(fn))
         try:
             fn()
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             logger.warning("回收工具 {} 资源失败: {}", entry.name, exc)
 
 
@@ -542,44 +604,59 @@ class PluginToolWatcher:
         # 显式 scan_now()（启动对齐 / 插件启停）不触发——那些场景用户已知情。
         self._reload_listeners: List[Callable[[], None]] = []
 
-    def _align_needed(self) -> bool:
-        """启用状态对齐重扫是否有真实差异（无差异可跳过全量注销+重扫）。
+    def _align_enabled(self, cleanup: ExitStack) -> None:
+        """启动对齐只处理来源差异。保留导入时已经注册的工具、能力池与过滤器。"""
+        from app.plugins.managers.plugin_manager import _has_tool_register
 
-        启动链 _do_deferred 会调 scan_now 做“启用状态对齐”，但 import 期
-        加载与此时 enabled 集通常一致，全量注销+重扫是纯浪费（实测 ~330ms，
-        且几十个工具 unregister/register 触发下游缓存失效）。此处对比
-        磁盘期望注册集 vs 注册表实际注册集，一致则跳过。
-        """
-        try:
-            disk: set = set()
-            for root in self._roots:
-                for pname, _py in _iter_tool_modules(Path(root)):
-                    disk.add(pname)
-            expect = {
-                p
-                for p in disk
-                if _is_plugin_enabled(p)
-                and _is_component_enabled(p)
-                and not _is_plugin_load_blocked(p)
-            }
-            actual = {
-                reg.source[len("plugin:"):]
-                for reg in self._registry.list()
-                if isinstance(reg.source, str) and reg.source.startswith("plugin:")
-            }
-            return expect != actual
-        except Exception as e:
-            logger.debug(f"[PluginToolWatcher] 对齐差异判定失败，保守回退全量重扫: {e}")
-            return True
+        # 保持发现阶段的拓扑顺序。单文件插件也可能提供 register 入口。
+        roots = {}
+        disk: dict[str, dict[str, Path]] = {}
+        for root in map(Path, self._roots):
+            kind = _root_kind(root)
+            roots.setdefault(kind, root)
+            for name, path in _iter_tool_modules(root):
+                if not name or Path(name).name != name or name in (".", ".."):
+                    continue
+                target = path.parent if path.parent.name == "tools" else path
+                disk.setdefault(name, {}).setdefault(kind, target)
+        expected = {
+            name
+            for name in disk
+            if _is_plugin_enabled(name) and _is_component_enabled(name) and not _is_plugin_load_blocked(name)
+        }
+        active: dict[str, set[str]] = {}
+        for entry in self._registry.list():
+            if not isinstance(entry.source, str) or not entry.source.startswith("plugin:"):
+                continue
+            owner = entry.source.removeprefix("plugin:")
+            kind = entry.metadata.get("_plugin_root_kind")
+            # UI 通过 tool.register 动态注册的工具不由启动扫描管理。
+            if kind is None:
+                if entry.name not in self._loaded.get(owner, ()):
+                    continue
+                kind = _root_kind(self._root_tracker.get(entry.name))
+            active.setdefault(owner, set()).add(kind)
+            self._loaded.setdefault(owner, set()).add(entry.name)
+            if kind in roots:
+                self._root_tracker.setdefault(entry.name, roots[kind])
+
+        for name in sorted(self._loaded.keys() - expected):
+            self._unload_locked(name, cleanup)
+        for name, sources in disk.items():
+            if name not in expected or active.get(name) == sources.keys():
+                continue
+            if name in active:
+                # 插件发现后选中的根已改变，不能继续保留旧来源的权限和回调。
+                self._unload_locked(name, cleanup)
+            # 纯辅助脚本没有工具入口，不能用空的注册表替换 UI 动态工具。
+            if any(_has_tool_register(target) for target in sources.values()):
+                self._reload_locked(name, cleanup)
 
     def scan_now(self, force: bool = True) -> None:
         """全量重扫：先注销已加载插件的全部工具，再全量重新注册（幂等）。
 
-        ⚡️ 对齐快路径：注册表实际注册集与磁盘期望注册集一致时直接返回
-        （零注销零重扫），见 _align_needed。
-        force=False 仅限启动对齐场景（deferred rescan）：快路径判定生效，
-        无对齐差异时跳过；热更新场景（文件内容变更但注册集不变）必须
-        force=True 才会真正重扫（默认值保持热更新语义不变）。
+        force=False 用于启动对齐，只装卸缺失或失效的来源，不重跑已对齐的插件。
+        默认 force=True 强制读取全部源码。已知目标的源码编辑使用 reload_plugin。
 
         ⚠️ 修复：旧实现用「注册前后 diff（after-before）」记录 _loaded，
         热更新场景（工具已注册、文件内容变更）diff 为空集，导致 _loaded
@@ -590,37 +667,40 @@ class PluginToolWatcher:
         的覆盖关系跨多次 scan 持续生效（否则每次 scan 都新建 root_tracker，
         跨根保护失效，用户覆盖会被还原）。
         """
-        with self._scan_lock:
-            if not force and not self._align_needed():
-                logger.debug("[PluginToolWatcher] 启用状态无差异，跳过全量重扫")
+        with self._registry.notify_batch(), ExitStack() as cleanup, self._scan_lock:
+            if not force:
+                self._align_enabled(cleanup)
                 return
             # 批量通知合并：注销+全量重扫期内几十次 register/unregister 的
             # 变更通知合并为一次（registry.notify_batch，异常安全），避免
             # UI 重建/缓存失效在热重载时反复排队。
-            with self._registry.notify_batch():
-                # 0) 全量重扫会重建覆盖记账，先清空防插件消失后残留孤儿条目
-                _CROSS_ROOT_OVERRIDES.clear()
-                # 1) 注销已加载插件的全部工具（幂等；执行中的调用不受影响——快照机制）
-                sources = {f"plugin:{name}" for name in self._loaded}
-                previous = [entry for entry in self._registry.list() if entry.source in sources]
-                # 一次遍历清除本次重扫涉及的旧入口，包括已从磁盘删除的文件。
-                for key, module in sys.modules.copy().items():
-                    if key.startswith("_plugin_tool_") and getattr(module, "__drifox_tool_owner__", None) in self._loaded:
-                        sys.modules.pop(key, None)
-                for plugin_name, old_names in self._loaded.items():
-                    unload_plugin_tools(plugin_name, old_names, self._registry, root_tracker=self._root_tracker)
-                # 2) 全量重扫注册（含跨根优先级保护与 enabled 过滤，load_plugin_tools 内部处理）
-                try:
-                    self._loaded = load_plugin_tools(
-                        registry=self._registry,
-                        plugin_roots=self._roots,
-                        root_tracker=self._root_tracker,
-                    )
-                except Exception as e:
-                    logger.warning(f"[PluginToolWatcher] 全量重扫失败: {e}")
-                    # 重扫失败：registry 可能已被部分修改，下次 scan 会重新注销+重扫
-                finally:
-                    _dispose(previous, self._registry.list())
+            # 0) 全量重扫会重建覆盖记账，先清空防插件消失后残留孤儿条目
+            _CROSS_ROOT_OVERRIDES.clear()
+            # 1) 注销已加载插件的全部工具（幂等；执行中的调用不受影响——快照机制）
+            sources = {f"plugin:{name}" for name in self._loaded}
+            previous = [entry for entry in self._registry.list() if entry.source in sources]
+            # 一次遍历清除本次重扫涉及的旧入口，包括已从磁盘删除的文件。
+            for key, module in sys.modules.copy().items():
+                if key.startswith("_plugin_tool_") and getattr(module, "__drifox_tool_owner__", None) in self._loaded:
+                    sys.modules.pop(key, None)
+            from app.plugins.capabilities.registry import CapabilityRegistry
+
+            caps = CapabilityRegistry.get_instance()
+            for plugin_name, old_names in self._loaded.items():
+                unload_plugin_tools(plugin_name, old_names, self._registry, root_tracker=self._root_tracker)
+                caps.release_plugin(plugin_name, surface="tool", cleanup=cleanup)
+            # 2) 全量重扫注册（含跨根优先级保护与 enabled 过滤，load_plugin_tools 内部处理）
+            try:
+                self._loaded = load_plugin_tools(
+                    registry=self._registry,
+                    plugin_roots=self._roots,
+                    root_tracker=self._root_tracker,
+                )
+            except Exception as e:
+                logger.warning(f"[PluginToolWatcher] 全量重扫失败: {e}")
+                # 重扫失败：registry 可能已被部分修改，下次 scan 会重新注销+重扫
+            finally:
+                cleanup.callback(_dispose, previous, self._registry.list())
 
     def _root_of_plugin(self, plugin_name: str) -> Optional[Path]:
         """反推某插件名所属扫描根（磁盘目录可能已删除）。
@@ -690,40 +770,57 @@ class PluginToolWatcher:
         等级根**重扫一次（load_plugin_tools 内部按 root_kind 优先级恢复同名工具，
         已存在的他插件工具被「先注册者优先」保护跳过，无副作用）。
         """
-        with self._scan_lock:
-            with self._registry.notify_batch():
-                tool_names = set(self._loaded.get(plugin_name, set()))
-                # 兜底：_loaded 未跟踪但 registry 残留的同源工具（防御状态漂移）
-                for reg in self._registry.list():
-                    if reg.source == f"plugin:{plugin_name}":
-                        tool_names.add(reg.name)
-                # 在 unload 前（root_tracker 尚未被 pop）捕获被删插件所属根
-                removed_root = self._root_of_plugin(plugin_name)
-                removed_rank = _ROOT_KIND_PRIORITY.get(_root_kind(removed_root), 0)
-                # 记账快照：unload_plugin_tools 会清空该插件的覆盖记录，须先读
-                had_overrides = bool(_CROSS_ROOT_OVERRIDES.get(plugin_name))
-                previous = [reg for reg in self._registry.list() if reg.source == f"plugin:{plugin_name}"]
-                unload_plugin_tools(plugin_name, tool_names, self._registry, root_tracker=self._root_tracker)
-                _dispose(previous, self._registry.list())
-                self._loaded.pop(plugin_name, None)
-                # 摘除该插件的工具模块引用：_load_module 常驻 sys.modules，
-                # 不清理则旧模块对象（含模块级单例/依赖）在进程内滞留，
-                # 卸载后旧代码仍可能被引用、重装时命中旧缓存。
-                _purge_tool_modules(plugin_name)
-                # 跨根覆盖恢复：仅当该插件确实覆盖过低等级根工具时才需重扫
-                if had_overrides:
-                    self._restore_lower_roots(removed_rank)
-                else:
-                    logger.debug(f"[PluginToolLoader] {plugin_name} 未覆盖低等级根工具，跳过跨根恢复重扫")
+        with self._registry.notify_batch(), ExitStack() as cleanup, self._scan_lock:
+            self._unload_locked(plugin_name, cleanup)
+
+    def _unload_locked(self, plugin_name: str, cleanup: ExitStack) -> None:
+        from app.plugins.capabilities.registry import CapabilityRegistry
+
+        tool_names = set(self._loaded.get(plugin_name, set()))
+        # 兜底：_loaded 未跟踪但 registry 残留的同源工具（防御状态漂移）
+        for reg in self._registry.list():
+            if reg.source == f"plugin:{plugin_name}":
+                tool_names.add(reg.name)
+        # 在 unload 前（root_tracker 尚未被 pop）捕获被删插件所属根
+        removed_root = self._root_of_plugin(plugin_name)
+        removed_rank = _ROOT_KIND_PRIORITY.get(_root_kind(removed_root), 0)
+        # 记账快照：unload_plugin_tools 会清空该插件的覆盖记录，须先读
+        had_overrides = bool(_CROSS_ROOT_OVERRIDES.get(plugin_name))
+        previous = [reg for reg in self._registry.list() if reg.source == f"plugin:{plugin_name}"]
+        unload_plugin_tools(plugin_name, tool_names, self._registry, root_tracker=self._root_tracker)
+        cleanup.callback(_dispose, previous, self._registry.list())
+        CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="tool", cleanup=cleanup)
+        self._loaded.pop(plugin_name, None)
+        # 摘除该插件的工具模块引用：_load_module 常驻 sys.modules，
+        # 不清理则旧模块对象（含模块级单例/依赖）在进程内滞留，
+        # 卸载后旧代码仍可能被引用、重装时命中旧缓存。
+        _purge_tool_modules(plugin_name)
+        # 跨根覆盖恢复：仅当该插件确实覆盖过低等级根工具时才需重扫
+        if had_overrides:
+            self._restore_lower_roots(removed_rank)
+        else:
+            logger.debug(f"[PluginToolLoader] {plugin_name} 未覆盖低等级根工具，跳过跨根恢复重扫")
 
     def reload_plugin(self, plugin_name: str) -> bool:
         """仅试载目标目录。在临时表完成全部注册后，一次发布；失败保留旧版本。"""
         if not plugin_name or Path(plugin_name).name != plugin_name or plugin_name in (".", ".."):
             return False
-        if not _is_plugin_enabled(plugin_name) or not _is_component_enabled(plugin_name) or _is_plugin_load_blocked(plugin_name):
+        if (
+            not _is_plugin_enabled(plugin_name)
+            or not _is_component_enabled(plugin_name)
+            or _is_plugin_load_blocked(plugin_name)
+        ):
             self.unload_plugin(plugin_name)
             return True
-        with self._scan_lock:
+        with ExitStack() as cleanup, self._scan_lock:
+            return self._reload_locked(plugin_name, cleanup)
+
+    def _reload_locked(self, plugin_name: str, cleanup: ExitStack) -> bool:
+        from app.plugins.capabilities.registry import CapabilityRegistry
+
+        # 清理动作可能再调用宿主，必须在退出扫描锁后执行。
+        caps = CapabilityRegistry.get_instance()
+        with caps.stage_tool_reload(plugin_name, cleanup) as publish_scope:
             registry = self._registry
             source = f"plugin:{plugin_name}"
             before = registry.snapshot()
@@ -747,22 +844,27 @@ class PluginToolWatcher:
                             modules[module.__name__] = module
                             proxy = _PluginRegistryProxy(staged, plugin_name, root=root, root_tracker=roots)
                             proxy.overrides = overrides
-                            module.register(proxy)
+                            call_entry(module.register, proxy)
+                            if sys.modules.get(module.__name__) is not module:
+                                raise ImportError(f"工具入口在注册期间被替换或卸载: {path.name}")
                             if proxy.rejected:
                                 raise ValueError(f"工具登记校验失败: {path.name}")
                             names.update(proxy.registered_names)
                 incoming = {name: staged.get(name) for name in names}
-                previous = registry.replace_plugin_tools(plugin_name, before, incoming, filters.get(plugin_name))
+                # 延后监听器通知，确保观察者看到新工具及对应的资源，且可安全重入扫描。
+                cleanup.enter_context(registry.notify_batch())
+                with publish_scope():
+                    previous = registry.replace_plugin_tools(plugin_name, before, incoming, filters.get(plugin_name))
             except Exception as exc:
                 _purge_tool_modules(plugin_name)
-                sys.modules.update(old_modules)
-                _dispose((reg for reg in staged.list() if reg.source == source), before.values())
-                logger.warning("[PluginToolLoader] 插件 {} 重载失败，保留旧注册（last-known-good）: {}", plugin_name, exc)
+                _restore_modules(plugin_name, old_modules)
+                cleanup.callback(_dispose, [reg for reg in staged.list() if reg.source == source], before.values())
+                logger.warning(
+                    "[PluginToolLoader] 插件 {} 重载失败，保留旧注册（last-known-good）: {}", plugin_name, exc
+                )
                 return False
 
-            for key in old_modules.keys() - modules.keys():
-                sys.modules.pop(key, None)
-            sys.modules.update(modules)
+            _forget_modules(plugin_name, {key: old_modules[key] for key in old_modules.keys() - modules.keys()})
             for key in owned - names:
                 self._root_tracker.pop(key, None)
             self._root_tracker.update({name: roots[name] for name in names})
@@ -776,7 +878,7 @@ class PluginToolWatcher:
                 _CROSS_ROOT_OVERRIDES.pop(plugin_name, None)
             if old_overrides - names:
                 self._restore_lower_roots(rank)
-            _dispose(previous.values(), registry.list())
+            cleanup.callback(_dispose, previous.values(), registry.list())
             return True
 
     def on_tools_reloaded(self, listener: Callable[[], None]) -> None:
@@ -817,14 +919,16 @@ def ensure_plugin_tool_watcher() -> Optional[PluginToolWatcher]:
     builtin_reloaders._reload_tools），本函数仅负责单例构造。
     """
     global _plugin_watcher
-    if _plugin_watcher is not None:
+    if _plugin_watcher is not None and _plugin_watcher._registry is ToolRegistry.get_instance():
         return _plugin_watcher
     with _plugin_watcher_lock:
-        if _plugin_watcher is not None:
+        registry = ToolRegistry.get_instance()
+        if _plugin_watcher is not None and _plugin_watcher._registry is registry:
             return _plugin_watcher
         try:
-            _plugin_watcher = PluginToolWatcher()
+            _plugin_watcher = PluginToolWatcher(registry=registry)
             logger.debug("[PluginToolWatcher] watcher 单例已创建（事件驱动，无线程）")
         except Exception as e:
             logger.warning(f"[PluginToolWatcher] watcher 创建失败: {e}")
+            return None
     return _plugin_watcher

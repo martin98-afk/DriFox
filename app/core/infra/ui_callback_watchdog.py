@@ -82,7 +82,7 @@ def _disable_component(plugin: str, component: str) -> None:
     logger.warning(f"[UIWatchdog] {key} 连续 {DEGRADE_LIMIT} 次 degrade，已自动停用")
     # InfoBar 告知用户（无 QApplication 时降级为纯日志，不抛）
     try:
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
 
         InfoBar.warning(
             title="UI 组件已自动停用",

@@ -1,0 +1,13 @@
+{
+    "name": "fox-startup",
+    "display_name": {"zh": "小狐狸 · 探望", "en": "Fox · A Little Visit"},
+    "description": "小狐狸从 DriFox 图标连跳到镜头前，竖耳侧望，探头用鼻尖轻碰星星，眯眼后卷尾跃回图标。可在外观设置中切换，下次启动生效。",
+    "icon": "logo.png",
+    "version": "1.7.0",
+    "type": "system",
+    "api_version": 2,
+    "author": {"name": "DriFox Contributors"},
+    "license": "GPL-3.0-or-later",
+    "capabilities": [],
+    "components": {"startup_animation": true}
+}

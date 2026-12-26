@@ -61,7 +61,7 @@
         },
         {
             "name": "assistant_hub",
-            "description": "智能体助手中心 — 助手切换 + 人格（persona）切换：人格是只读的内置预设（personas/<id>/persona.md），点卡片即切换；新增人格在对话里说「创建新人格」走 persona-creator 技能。含人工提示（pinned.md）、长期记忆体系（全局 MEMORY.md + 项目 .drifox/memory/<助手>/：MEMORY.md 长期笔记 + YYYY-MM-DD.md 每日日志，模型经 memory_read/memory_write 工具自主读写，照抄 WorkBuddy 双层结构）、专属技能、头像库、预置工具档位（全量、编码、只读、极简、仅搜索、无工具），编码档直接提供文件和终端工具，其他工具按需搜索后中转调用、经验库（recall/record_experience 工具自主维护，无后台 LLM 管线）。激活助手后通过系统提示词替换当前智能体身份注入（不改动原 build 智能体，仍可用于子代理派发）。",
+            "description": "智能体助手中心 — 助手切换 + 人格（persona）切换：人格是只读的内置预设（personas/<id>/persona.md），点卡片即切换；新增人格在对话里说「创建新人格」走 persona-creator 技能。含人工提示（pinned.md）、三层记忆（全局记忆、项目记忆、执行日志，支持混合检索、按问题自动补充、知识图谱、纠正、复用反馈和快照恢复）、专属技能、头像库、预置工具档位（全量、编码、只读、极简、仅搜索、无工具），编码档直接提供文件和终端工具，其他工具按需搜索后中转调用、经验库（recall/record_experience 工具自主维护，无后台 LLM 管线）。激活助手后通过系统提示词替换当前智能体身份注入（不改动原 build 智能体，仍可用于子代理派发）。",
             "version": "0.5.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
@@ -97,7 +97,8 @@
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
             "categories": [
-                "ui"
+                "ui",
+                "tool"
             ],
             "source": {
                 "type": "git-subdir",
@@ -106,7 +107,8 @@
                 "ref": "master"
             },
             "components": {
-                "ui": true
+                "ui": true,
+                "tools": true
             },
             "display_name": {
                 "zh": "能力管理"
@@ -144,6 +146,28 @@
             }
         },
         {
+            "name": "fox-startup",
+            "description": "小狐狸从 DriFox 图标连跳到镜头前，竖耳侧望，探头用鼻尖轻碰星星，眯眼后卷尾跃回图标。可在外观设置中切换，下次启动生效。",
+            "version": "1.7.0",
+            "author": "DriFox Contributors",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/fox-startup",
+                "ref": "master"
+            },
+            "components": {
+                "startup_animation": true
+            },
+            "display_name": {
+                "zh": "小狐狸 · 探望",
+                "en": "Fox · A Little Visit"
+            },
+            "icon": "logo.png"
+        },
+        {
             "name": "history-manager",
             "description": "DriFox 内置 UI 组件：工作台历史会话页（历史 / 归档列表、项目切换、置顶、归档 · 恢复 · 导入）",
             "version": "1.1.0",
@@ -172,7 +196,7 @@
         },
         {
             "name": "plugin-hub",
-            "description": "侧栏「插件扩展」入口：集中列出用户安装的插件，点击直接打开，支持固定到常驻区与切换卡片方位",
+            "description": "侧栏「插件扩展」入口：集中列出用户安装的插件，左键打开，悬停或右键选择位置、弹出独立窗口，支持固定到常驻区",
             "version": "0.1.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
@@ -306,6 +330,33 @@
             }
         },
         {
+            "name": "system-bot",
+            "description": "独立智能体与群聊，支持流式回复、团队协作、记忆、技能和定时任务。",
+            "version": "1.0.0",
+            "author": "DriFox Contributors",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "ui"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/system-bot",
+                "ref": "master"
+            },
+            "components": {
+                "ui": true
+            },
+            "display_name": {
+                "zh": "Bot 智能体",
+                "en": "Bot"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
             "name": "system-browser",
             "description": "全页 Web 浏览器，支持多标签、元素选择、对话草稿、AI 自动化和手动接管。",
             "version": "1.13.0",
@@ -368,7 +419,7 @@
         },
         {
             "name": "system-commands",
-            "description": "DriFox 内置斜杠命令：/new /compact /team /theme /debug /release 等",
+            "description": "DriFox 内置斜杠命令：/new /clear /new-window /branch /settings /history /team /release 等",
             "version": "1.0.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
@@ -421,11 +472,12 @@
         },
         {
             "name": "system-core",
-            "description": "DriFox 内置核心工具：文件读写（read/write/edit/grep/glob）、终端执行（bash）、待办（todowrite）",
+            "description": "DriFox 内置核心工具：文件读写（read/write/edit/grep/glob）、终端执行（bash）、待办（todowrite/todoread）与任务列表卡片面板、/todos 命令与源码版后台自测（/selftest、ui_selftest）",
             "version": "1.0.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
             "categories": [
+                "ui",
                 "tool"
             ],
             "source": {
@@ -435,7 +487,9 @@
                 "ref": "master"
             },
             "components": {
-                "tools": true
+                "commands": true,
+                "tools": true,
+                "ui": true
             },
             "display_name": {
                 "zh": "内置核心工具"
@@ -844,7 +898,7 @@
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
             "categories": [
-                "workflow"
+                "tool"
             ],
             "source": {
                 "type": "git-subdir",
@@ -853,7 +907,8 @@
                 "ref": "master"
             },
             "components": {
-                "skills": true
+                "skills": true,
+                "tools": true
             },
             "display_name": {
                 "zh": "内置技能库"
@@ -1232,7 +1287,6 @@
                 "ref": "master"
             },
             "components": {
-                "commands": true,
                 "ui": true,
                 "tools": true
             },

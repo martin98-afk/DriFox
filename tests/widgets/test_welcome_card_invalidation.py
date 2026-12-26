@@ -262,11 +262,14 @@ class TestInvalidationBehavior:
         session.topic_summary = None
         session.name = "空会话"
         session.session_id = "s_empty"
+        session.compaction_cache = None
         session.messages = []
 
         widget.session_manager = MagicMock()
         widget.session_manager.get_current_session.return_value = session
         widget.title_edit = MagicMock()
+        widget._team_run_id = ""
+        widget._queue_message_card = None
         widget._sync_dialog_title = MagicMock()
         widget._restore_cached_session_cards = MagicMock(return_value=False)
         widget._restore_kept_session = MagicMock(return_value=False)

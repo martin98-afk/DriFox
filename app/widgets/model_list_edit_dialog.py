@@ -12,7 +12,10 @@
 - 「设默认模型」语义退役：「模型名称」由保存链自动维护（见 provider_save_plan）。
 """
 
-from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
+from collections import Counter, deque
+from time import perf_counter
+
+from PyQt5.QtCore import QEvent, QPersistentModelIndex, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -23,29 +26,39 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, PushButton, SwitchButton, TransparentToolButton
+from app.ui import CheckBox, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
-from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size
+from app.utils.design_tokens import (
+    Colors,
+    ControlMetrics,
+    font_size_css,
+    get_unified_scrollbar_style,
+    qcolor_from_token,
+    scale_font_size,
+    set_style_sheet_if_changed,
+)
+from app.utils.motion import Animations, retarget
 from app.utils.utils import get_font_family_css
-from app.widgets.capability_badges import ModelCapabilityBadges
+from app.widgets.capability_badges import ModelCapabilityBadges, cap_badge_colors
+from app.widgets.inline_disclosure import DisclosureButton, DisclosureMotion
 from app.widgets.flow_layout import FlowLayout  # noqa: F401  （候选区/外部沿用导入路径）
 
 _DUP_COLOR = "#e05656"  # 重复项前景色
 
 _ROW_H = 62  # 行高：名称行 + 元信息行（上下文 + 能力胶囊 + 铅笔）+ 分隔线（实测自然高）
-# 行控件分批异步构建：单行 ~7ms（qfluentwidgets 开关 4.5ms 占大头），几百行同步建
-# 会冻结 UI 数秒（用户实测「模型列表多时进卡卡很久」）。item（纯数据）同步全建，
-# 行控件超出阈值的部分入队由 QTimer 分批建，拍间事件循环呼吸，UI 全程可响应。
-# [PERF] 同步建行上限 12：单行实测 7.4ms（qfluentwidgets 开关 ~2ms 占大头），
-# 旧值 30 = 进卡首帧固定冻 220ms。留 12 行（≈1 屏可见量）同步保证首屏即时可见，
-# 其余走下面的分批队列。
+# 同步创建列表数据及首屏行，剩余控件由 QTimer 分批构建，避免阻塞界面。
 _DEFER_ROW_THRESHOLD = 12  # 同步建行上限
-_ROW_BUILD_BATCH = 6  # 每拍建行数（~45ms/拍，低于 50ms 可感卡顿阈值；旧值 40 ≈ 280ms/拍）
+_ROW_BUILD_BATCH = 6
+_ROW_CACHE_LIMIT = 36  # 常规窗口保留数屏，避免反向滚动立即重建
+_ROW_BUILD_SECONDS = 0.005  # 给滚动、输入及下一帧绘制留出时间
 # 表格列宽（行控件与表头共用）：价格/开关列固定；徽章列随字号缩放（_badges_col_width）
 _COL_PRICE_W = 68  # 单个价格列（右对齐；$10.00 实测需 ~46px，余量给名称列）
 _COL_SWITCH_W = 68  # 开关列
@@ -115,22 +128,11 @@ class _ElidedLabel(QLabel):
             self.setText(elided)
 
 class _RowSwitch(SwitchButton):
-    """无文字间隔开关：qfw 的 SWITCH_BUTTON.qss 带 ``qproperty-spacing: 12``，
-    polish / 主题刷新时 Qt 在 C++ 元对象层直写 spacing（setSpacing/property
-    都拦不住），空文本 label 会被推开，开关右侧留 12px 悬空空白（用户实测）。
-    治法：直接隐藏空 label——hBox 只剩 indicator 一个元素，spacing 无作用
-    对象，qss 写多少都无视觉影响。"""
+    """模型行仅显示开关，保持列宽固定。"""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setOnText("")
-        self.setOffText("")
-        self.label.hide()
-        # 定宽 = indicator 实宽（2 + 42）：无文字后不再吃 adjustSize 的动态宽度，
-        # 右对齐放置时指示器始终贴列右缘
+        super().__init__(parent=parent)
         self.setFixedWidth(44)
-        # 触发一次 _updateText → setText("")+adjustSize：同步布局状态
-        self._updateText()
 
 
 class _ModelRowWidget(QWidget):
@@ -194,6 +196,9 @@ class _ModelRowWidget(QWidget):
         self._caps_btn_fx = QGraphicsOpacityEffect(self.caps_btn)
         self._caps_btn_fx.setOpacity(0.4)
         self.caps_btn.setGraphicsEffect(self._caps_btn_fx)
+        self._edit_motion = None
+        self._edit_hover = False
+        self._edit_focus = False
         self.caps_btn.installEventFilter(self)
         self._meta_row.addWidget(self.caps_btn, 0, Qt.AlignVCenter)
         self._meta_row.addStretch(1)
@@ -283,51 +288,152 @@ class _ModelRowWidget(QWidget):
 
     def set_enabled_state(self, enabled: bool, animate: bool = False):
         """外部同步开关态（不触发回调；供 set_disabled_models 批量刷新）"""
+        if self.switch.isChecked() == enabled:
+            return
         self.switch.blockSignals(True)
         self.switch.setChecked(enabled)
         self.switch.blockSignals(False)
-        self._apply_text_style()
+        self._apply_state_colors()
 
     def set_duplicate(self, duplicate: bool):
         """重复项标红（不阻止操作；保存链仍会去重）"""
+        if self._duplicate == duplicate:
+            return
         self._duplicate = bool(duplicate)
-        self._apply_text_style()
+        self._apply_state_colors()
 
     def _apply_text_style(self):
         Colors.refresh()
-        enabled = self.switch.isChecked()
-        muted = self._duplicate
-        name_color = _DUP_COLOR if muted else (Colors.TEXT_MUTED if not enabled else Colors.TEXT_PRIMARY)
-        self.name_label.setStyleSheet(
-            f"color: {name_color}; font-weight: 600; {get_font_family_css()} "
-            f"{font_size_css(14)}; background: transparent; border: none;"
+        set_style_sheet_if_changed(
+            self.name_label,
+            f"font-weight: 600; {get_font_family_css()} {font_size_css(14)}; background: transparent; border: none;"
         )
-        self.sub_label.setStyleSheet(
+        set_style_sheet_if_changed(
+            self.sub_label,
             f"color: {Colors.TEXT_MUTED}; {get_font_family_css()} {font_size_css(11)}; "
             f"background: transparent; border: none;"
         )
         # 价格列：启用态正文色、关闭/重复态灰化（opencode 关闭模型整行变灰的等价表达）
-        price_color = _DUP_COLOR if muted else (Colors.TEXT_MUTED if not enabled else Colors.TEXT_SECONDARY)
-        price_style = (
-            f"color: {price_color}; {get_font_family_css()} {font_size_css(12)}; background: transparent; border: none;"
-        )
+        price_style = f"{get_font_family_css()} {font_size_css(12)}; background: transparent; border: none;"
         for lbl in self.price_labels:
-            lbl.setStyleSheet(price_style)
-        self._line.setStyleSheet(f"background-color: {Colors.BORDER}; border: none;")
+            set_style_sheet_if_changed(lbl, price_style)
+        set_style_sheet_if_changed(self._line, f"background-color: {Colors.BORDER}; border: none;")
         # 字体/字号变化会改 fontMetrics → 省略结果需重算
         self.name_label._apply_elide()
+        self._apply_state_colors()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次挂入 QListWidget 时，Qt 会在 polish 中重置子控件的调色板。
+        self._apply_state_colors()
+
+    def _apply_state_colors(self):
+        # 启停只改变前景色，避免每行重新解析七份 QSS 并重算字体和省略宽度。
+        override = _DUP_COLOR if self._duplicate else (None if self.switch.isChecked() else Colors.TEXT_MUTED)
+        for label in (self.name_label, *self.price_labels):
+            base = Colors.TEXT_PRIMARY if label is self.name_label else Colors.TEXT_SECONDARY
+            palette = label.palette()
+            palette.setColor(label.foregroundRole(), qcolor_from_token(override or base))
+            label.setPalette(palette)
 
     def eventFilter(self, obj, event):
-        """铅笔按钮 hover 提亮（默认 0.4，进入行时满不透明）"""
-        if obj is self.caps_btn and self._caps_btn_fx is not None:
-            if event.type() == QEvent.Enter:
-                self._caps_btn_fx.setOpacity(1.0)
-            elif event.type() == QEvent.Leave:
-                self._caps_btn_fx.setOpacity(0.4)
-        return super().eventFilter(obj, event)
+        if obj is self.caps_btn:
+            kind = event.type()
+            if kind in (QEvent.Enter, QEvent.Leave):
+                self._edit_hover = kind == QEvent.Enter
+            elif kind in (QEvent.FocusIn, QEvent.FocusOut):
+                self._edit_focus = kind == QEvent.FocusIn
+            elif kind == QEvent.Hide:
+                self._edit_hover = self._edit_focus = False
+            else:
+                return False
+            self._update_edit_hint()
+        return False
+
+    def _update_edit_hint(self):
+        target = 1.0 if self._edit_hover or self._edit_focus else 0.4
+        effect = self._caps_btn_fx
+        if self.caps_btn.isVisible() and Animations.motion_enabled():
+            if self._edit_motion is None:
+                self._edit_motion = QPropertyAnimation(effect, b"opacity", self)
+            if retarget(
+                self._edit_motion,
+                effect.opacity(),
+                target,
+                duration=Animations.HOVER_MS,
+                curve=Animations.EASE_HOVER,
+                epsilon=1 / 255,
+            ):
+                return
+        elif self._edit_motion is not None:
+            self._edit_motion.stop()
+        effect.setOpacity(target)
 
     def refresh_style(self):
         self._apply_text_style()
+        self.badges.refresh_style()
+
+
+class _ModelRowDelegate(QStyledItemDelegate):
+    """快速滚动时先绘制模型名，下一拍补齐价格、能力与开关。"""
+
+    needsRows = pyqtSignal()
+
+    def paint(self, painter, option, index):
+        view = self.parent()
+        super().paint(painter, option, index)
+        # 选中标记由委托绘制。控件尚未挂载或已回收时，选中态仍然可见。
+        if option.state & QStyle.State_Selected:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
+            painter.drawRoundedRect(QRectF(option.rect.x() + 3, option.rect.center().y() - 9, 3, 18), 1.5, 1.5)
+            painter.restore()
+        if view.itemWidget(view.item(index.row())) is not None:
+            return
+        # 首帧就按控件的双行布局对齐，挂载开关和元信息时名称不再从行中央跳到上方。
+        painter.save()
+        font = view.font()
+        font.setPixelSize(scale_font_size(14))
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
+        prices_and_switch = 4 * _COL_PRICE_W + _COL_SWITCH_W
+        bounds = option.rect.adjusted(12, 4, -8 - prices_and_switch, 0)
+        bounds.setHeight((_ROW_H - 10) // 2)
+        text = painter.fontMetrics().elidedText(str(index.data(Qt.UserRole) or ""), Qt.ElideRight, max(0, bounds.width()))
+        painter.drawText(bounds, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, text)
+        painter.restore()
+        self.needsRows.emit()
+
+
+class _CandidateList(QListWidget):
+    """候选随外层设置页滚动。行高由样式决定，开合中只限制列表的可见高度。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("candidateModels")
+        self.setAccessibleName("候选模型，按回车加回")
+        self.setUniformItemSizes(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumHeight(0)
+        self.setCursor(Qt.PointingHandCursor)
+        self.hide()
+
+    def sizeHint(self):
+        height = self.sizeHintForRow(0) * self.count() + 10 if self.count() else 0
+        return QSize(0, height)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if not event.isAutoRepeat() and self.currentItem() is not None:
+                self.itemClicked.emit(self.currentItem())
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class _SortableItem(QListWidgetItem):
@@ -398,6 +504,8 @@ class ModelListEditorWidget(QWidget):
         self._only_enabled = False
         # 分批建行队列：待建行控件的 item（数据已同步建好，见 _make_row_item）
         self._pending_rows: list = []
+        self._mounted_rows: deque[QPersistentModelIndex] = deque()
+        self._duplicate_names: set[str] = set()
         self._row_build_timer: QTimer | None = None
         self._init_ui(self._dedupe(models or []))
         self.refresh_style()
@@ -504,6 +612,7 @@ class ModelListEditorWidget(QWidget):
                     key = price
             item._sort_key = key
         self.listWidget.sortItems(Qt.DescendingOrder if desc else Qt.AscendingOrder)
+        self._prioritize_pending_rows()
         self._refresh_header_arrows()
 
     def _refresh_header_arrows(self):
@@ -514,13 +623,13 @@ class ModelListEditorWidget(QWidget):
                 arrow = " ↓" if self._sort_desc else " ↑"
                 try:
                     lbl.setText(title + arrow)
-                    lbl.setStyleSheet(f"color: {Colors.SYSTEM_ACCENT};")
+                    set_style_sheet_if_changed(lbl, f"color: {Colors.SYSTEM_ACCENT};")
                 except RuntimeError:
                     pass
             else:
                 try:
                     lbl.setText(title)
-                    lbl.setStyleSheet("")
+                    set_style_sheet_if_changed(lbl, "")
                 except RuntimeError:
                     pass
 
@@ -533,11 +642,25 @@ class ModelListEditorWidget(QWidget):
             QWidget {{
                 background: transparent;
             }}
+            QCheckBox {{
+                color: {Colors.TEXT_PRIMARY};
+                spacing: 5px;
+            }}
+            QCheckBox::indicator {{
+                width: 12px;
+                height: 12px;
+                border-radius: 3px;
+                border: 1px solid {Colors.TEXT_MUTED};
+            }}
+            QCheckBox::indicator:checked {{
+                border-color: {Colors.INPUT_FOCUS_BORDER};
+                background-color: {Colors.INPUT_FOCUS_BORDER};
+            }}
             QListWidget {{
                 background-color: {Colors.CONTENT_BG};
                 color: {Colors.TEXT_PRIMARY};
                 border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
+                border-radius: {ControlMetrics.RADIUS}px;
                 {get_font_family_css()}
                 font-size: {scale_font_size(13)}px;
                 outline: none;
@@ -561,7 +684,7 @@ class ModelListEditorWidget(QWidget):
                 background-color: {Colors.CONTENT_BG};
                 color: {Colors.TEXT_PRIMARY};
                 border: 1px solid {Colors.BORDER};
-                border-radius: 4px;
+                border-radius: {ControlMetrics.RADIUS}px;
                 padding: 4px 8px;
                 {get_font_family_css()}
                 font-size: {scale_font_size(12)}px;
@@ -574,12 +697,21 @@ class ModelListEditorWidget(QWidget):
                 {font_size_css(10)} {get_font_family_css()}
                 background: transparent; border: none; padding: 0;
             }}
-            QLabel#candidateLink {{
-                color: {Colors.TEXT_MUTED};
-                {font_size_css(11)} {get_font_family_css()}
-                background: transparent; border: none; padding: 0;
-                text-decoration: underline;
+            QPushButton#candidateLink, QPushButton#candidateRestore, QPushButton#modelAdd {{
+                color: {Colors.TEXT_SECONDARY}; {font_size_css(12)} {get_font_family_css()}
+                background: transparent; border: 1px solid transparent;
+                border-radius: {ControlMetrics.RADIUS}px; padding: 4px 6px;
             }}
+            QPushButton#candidateRestore, QPushButton#modelAdd {{
+                color: {Colors.TEXT_ACCENT}; background: {Colors.SELECTED_BG}; padding: 4px 12px;
+            }}
+            QPushButton#candidateLink:hover, QPushButton#candidateRestore:hover, QPushButton#modelAdd:hover {{
+                color: {Colors.TEXT_ACCENT}; background: {Colors.HOVER_BG};
+            }}
+            QPushButton#candidateRestore:focus, QPushButton#modelAdd:focus, QListWidget#candidateModels:focus {{
+                border-color: {Colors.INPUT_FOCUS_BORDER};
+            }}
+            QListWidget#candidateModels::item {{ height: 30px; padding: 0 12px; }}
             QWidget#modelTableHeader {{
                 background: transparent;
                 border: none;
@@ -599,24 +731,30 @@ class ModelListEditorWidget(QWidget):
         此时部分子控件尚未创建 → 直接 `self.xxx` 会 AttributeError 崩在构造路径上
         （用户实测：卡片墙选预置服务商进表单即崩）。用 getattr 逐个守卫，缺谁跳谁。
         """
-        self.setStyleSheet(self._build_qss())
+        sheet = self._build_qss()
+        # 重开卡片时宿主会再发外观刷新。相同样式不让 Qt 重新 polish 数千个子控件。
+        # 行内价格调色板和能力徽章有独立配色，不能只比较容器样式。
+        signature = (sheet, Colors.TEXT_SECONDARY, Colors.SYSTEM_ACCENT, cap_badge_colors())
+        if self.__dict__.get("_list_style") == signature and self.styleSheet() == sheet:
+            return
+        set_style_sheet_if_changed(self, sheet)
         search = getattr(self, "searchEdit", None)
         if search is not None:
             search.setPlaceholderText("搜索过滤；输入后回车或点「添加」新增（支持多行/逗号分隔）")
         title = getattr(self, "candidate_title", None)
         if title is not None:
-            title.setStyleSheet("")  # 样式走 QSS objectName 选择器
+            set_style_sheet_if_changed(title, "")  # 样式走 QSS objectName 选择器
         lw = getattr(self, "listWidget", None)
         if lw is not None:
-            for i in range(lw.count()):
-                row = lw.itemWidget(lw.item(i))
-                if row is not None and hasattr(row, "refresh_style"):
-                    try:
-                        row.refresh_style()
-                    except RuntimeError:
-                        pass
+            for row in self._mounted_widgets():
+                try:
+                    row.refresh_style()
+                except RuntimeError:
+                    pass
         # 主题切换后 accent 色变 → 排序列箭头色需重建
         self._refresh_header_arrows()
+        if lw is not None and search is not None and title is not None:
+            self._list_style = signature
 
     def set_provider_name(self, name: str):
         """切换所属服务商（新建卡切下拉时调用）：能力查询跟随，缓存作废。
@@ -730,39 +868,112 @@ class ModelListEditorWidget(QWidget):
             enabled=name not in self._disabled,
             on_toggle=self._on_row_toggle,
             on_edit_caps=self._on_row_edit_caps,
-            parent=self.listWidget,
+            # 直接使用最终父控件，避免 setItemWidget 再迁移整棵子树并重刷样式。
+            parent=self.listWidget.viewport(),
         )
         row.setToolTip(self._tooltip_for(name))
+        row.set_duplicate(name in self._duplicate_names)
         # 行容器横向 Expanding：跟随 viewport 拉满（防窄窗口下挤压叠印）
         row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.listWidget.setItemWidget(item, row)
+        self._mounted_rows.append(QPersistentModelIndex(self.listWidget.indexFromItem(item)))
         return row
 
+    def _mounted_widgets(self):
+        """更新外观和批量状态时只访问仍有控件的行。未挂载的行在建行时读取最新状态。"""
+        for index in self._mounted_rows:
+            if index.isValid():
+                row = self.listWidget.itemWidget(self.listWidget.item(index.row()))
+                if row is not None:
+                    yield row
+
     def _schedule_row_build(self):
-        """启动分批建行 timer（队列空则不动；timer 挂 self，销毁级联自动停）"""
-        if not self._pending_rows:
+        """有待建行或连续少量头插超出缓存时，下一拍按视口处理。"""
+        if not self._pending_rows and len(self._mounted_rows) <= _ROW_CACHE_LIMIT:
             return
         if self._row_build_timer is None:
             self._row_build_timer = QTimer(self)
             self._row_build_timer.setInterval(0)
-            self._row_build_timer.timeout.connect(self._build_rows_batch)
-        self._row_build_timer.start()
+            self._row_build_timer.timeout.connect(self._build_visible_rows)
+        if not self._row_build_timer.isActive():
+            self._row_build_timer.start()
 
-    def _build_rows_batch(self):
-        """每拍建一批行控件；队列清空后收尾（停 timer + 重算过滤/重复标红）"""
-        batch = self._pending_rows[:_ROW_BUILD_BATCH]
-        del self._pending_rows[:_ROW_BUILD_BATCH]
-        for item in batch:
-            # item 可能已被删除（分批期间用户 Delete/set_models）——不在列表则跳过
+    def _build_visible_rows(self):
+        # 主列表高度是全部结果的高度，真正的裁剪来自外层设置卡片。
+        # 每拍重取可见区域，快滚、排序或筛选后不再为上一屏消耗预算。
+        view = self.listWidget
+        rect = view.viewport().visibleRegion().boundingRect()
+        candidates = []
+        if not rect.isEmpty():
+            # 贴底时末行直接可操作，避免拖到底等前面两批都构建好。
+            at_end = rect.bottom() == view.viewport().rect().bottom()
+            y = rect.bottom() if at_end else rect.top()
+            while rect.top() <= y <= rect.bottom() and len(candidates) < _ROW_BUILD_BATCH:
+                item = view.itemAt(rect.center().x(), y)
+                if item is None:
+                    # 列表下缘有少量留白。
+                    if at_end and y == rect.bottom():
+                        y -= 8
+                        continue
+                    break
+                if view.itemWidget(item) is None:
+                    candidates.append(item)
+                bounds = view.visualItemRect(item)
+                y = min(y - 1, bounds.top() - 1) if at_end else max(y + 1, bounds.bottom() + 1)
+        if candidates:
+            self._build_rows_batch(candidates)
+        else:
+            self._row_build_timer.stop()
+        if not rect.isEmpty():
+            self._trim_rows(rect)
+
+    def _trim_rows(self, rect):
+        """按挂载顺序释放远端控件，保留数据项、选中态、键盘焦点和视口邻行。"""
+        limit = max(_ROW_CACHE_LIMIT, rect.height() // _ROW_H + _DEFER_ROW_THRESHOLD)
+        mounted = self._mounted_rows
+        if len(mounted) <= limit:
+            return
+        view = self.listWidget
+        keep = rect.adjusted(0, -2 * _ROW_H, 0, 2 * _ROW_H)
+        focus = self.focusWidget()
+        # 持久索引随排序和头插移动，已删除的模型自动失效。每拍至多释放一个建行批次。
+        budget = _ROW_BUILD_BATCH
+        for _ in range(len(mounted)):
+            if len(mounted) <= limit or not budget:
+                break
+            index = mounted.popleft()
+            if not index.isValid():
+                continue
+            item = view.item(index.row())
+            row = view.itemWidget(item)
+            if row is None:
+                continue
+            if (not item.isHidden() and keep.intersects(row.geometry())) or (
+                focus is not None and (focus is row or row.isAncestorOf(focus))
+            ):
+                mounted.append(index)
+                continue
+            view.removeItemWidget(item)
+            self._pending_rows.append(item)
+            budget -= 1
+        if not budget and len(mounted) > limit:
+            self._schedule_row_build()
+
+    def _build_rows_batch(self, candidates=None):
+        """按当前视口或指定的队列顺序挂载行控件，数据始终完整。"""
+        deadline = perf_counter() + _ROW_BUILD_SECONDS
+        built = set()
+        for item in candidates if candidates is not None else self._pending_rows[:_ROW_BUILD_BATCH]:
+            built.add(id(item))
             if self.listWidget.row(item) >= 0:
                 self._build_row_for(item)
-        if self._pending_rows:
-            self._check_duplicates()
-        else:
+            if perf_counter() >= deadline:
+                break
+        self._pending_rows = [item for item in self._pending_rows if id(item) not in built]
+        if not self._pending_rows:
             if self._row_build_timer is not None:
                 self._row_build_timer.stop()
             self._check_duplicates()
-            self._apply_filter()
 
     def _row_of(self, name: str):
         """按模型名即时反查行控件（不建 name→widget 索引：重复名场景会互相覆盖）"""
@@ -784,7 +995,10 @@ class ModelListEditorWidget(QWidget):
         self.searchEdit.setClearButtonEnabled(True)
         self.searchEdit.textChanged.connect(lambda _t: self._apply_filter())
         self.searchEdit.returnPressed.connect(self._on_search_return)
-        self.addBtn = PushButton("添加")
+        self.addBtn = QPushButton("添加")
+        self.addBtn.setAutoDefault(False)
+        self.addBtn.setObjectName("modelAdd")
+        self.addBtn.setCursor(Qt.PointingHandCursor)
         self.addBtn.clicked.connect(self._on_search_return)
         # 只看启用：关闭的行直接隐藏（与搜索关键词叠加）
         self.onlyEnabledBox = CheckBox("只看启用")
@@ -799,7 +1013,6 @@ class ModelListEditorWidget(QWidget):
 
         # 表头（opencode 表格风；列宽常量与行控件共享 → 跨行严格对齐）
         self.headerWidget = self._build_header()
-        layout.addWidget(self.headerWidget)
 
         # 候选模型区（默认折叠：只显示标题行，点击展开；右侧「全部加回」一键批量）
         # 布局在主列表**上方**：获取模型列表后自动展开，新模型直接出现在眼前
@@ -810,28 +1023,40 @@ class ModelListEditorWidget(QWidget):
         # 标题行：左侧「其他 N 个（点击展开）」+ 右侧「全部加回」（拉取几十个模型后逐个点太累）
         candidate_header = QHBoxLayout()
         candidate_header.setContentsMargins(0, 0, 0, 0)
-        self.candidate_title = QLabel("")
+        candidate_header.setSpacing(2)
+        self._candidate_arrow = DisclosureButton(self.candidateWidget)
+        self._candidate_arrow.clicked.connect(self._toggle_candidates)
+        candidate_header.addWidget(self._candidate_arrow)
+        self.candidate_title = QPushButton()
+        self.candidate_title.setAutoDefault(False)
+        self.candidate_title.setFocusPolicy(Qt.NoFocus)  # 与左侧展开箭头共用一个键盘入口
         self.candidate_title.setObjectName("candidateLink")
         self.candidate_title.setCursor(Qt.PointingHandCursor)
-        self.candidate_title.mousePressEvent = self._toggle_candidates
+        self.candidate_title.clicked.connect(self._toggle_candidates)
         candidate_header.addWidget(self.candidate_title)
         candidate_header.addStretch(1)
-        self.candidate_add_all = QLabel("全部加回")
-        self.candidate_add_all.setObjectName("candidateLink")
+        self.candidate_add_all = QPushButton("全部加回")
+        self.candidate_add_all.setAutoDefault(False)
+        self.candidate_add_all.setObjectName("candidateRestore")
         self.candidate_add_all.setCursor(Qt.PointingHandCursor)
-        self.candidate_add_all.mousePressEvent = self._add_all_candidates
+        self.candidate_add_all.clicked.connect(self._add_all_candidates)
         candidate_header.addWidget(self.candidate_add_all)
         candidate_layout.addLayout(candidate_header)
-        self.candidateList = QListWidget()
-        # 高度随候选数自适应全部展开，不内滚（点行即加回主列表）
-        self.candidateList.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.candidateList = _CandidateList()
         self.candidateList.itemClicked.connect(self._restore_candidate)
         candidate_layout.addWidget(self.candidateList)
+        self._candidate_motion = DisclosureMotion(self.candidateList, self.candidateWidget.updateGeometry)
+        self._candidate_motion.progressChanged.connect(self._candidate_arrow.set_progress)
         self.candidateWidget.setVisible(False)
         layout.addWidget(self.candidateWidget)
+        layout.addWidget(self.headerWidget)  # 表头紧挨对应的价格和开关列
 
         # 主列表（行内开关启停；无拖拽、无双击编辑；高度全展开不内滚，滚动交给外层卡片）
         self.listWidget = QListWidget()
+        delegate = _ModelRowDelegate(self.listWidget)
+        delegate.needsRows.connect(self._schedule_row_build)
+        self.listWidget.setItemDelegate(delegate)
+        self.listWidget.setUniformItemSizes(True)
         self.listWidget.setSelectionBehavior(QListWidget.SelectRows)
         # 多选：Ctrl 点选 / Shift 范围选 / Ctrl+A 全选；批量启停走右键菜单
         self.listWidget.setSelectionMode(QListWidget.ExtendedSelection)
@@ -844,6 +1069,9 @@ class ModelListEditorWidget(QWidget):
         self._fill_rows(models)
         self._update_list_height()
         layout.addWidget(self.listWidget)
+        # 过滤或批量删除后，外层滚动区要到下一次布局才会缩短。让过剩高度落在表尾，
+        # 防止表头先撑高、把仍可见的结果挤出视口一帧。
+        layout.addStretch(1)
 
         # 属性别名：候选区的前身是「被过滤模型」区，旧名仍有调用方/测试引用
         self.filteredWidget = self.candidateWidget
@@ -862,7 +1090,7 @@ class ModelListEditorWidget(QWidget):
             self._disabled.add(name)
         row = self._row_of(name)
         if row is not None:
-            row._apply_text_style()
+            row._apply_state_colors()
         if self._only_enabled:
             # 只看启用开着：关掉的行立即从视野消失（用户明确要求语义干净）
             self._apply_filter()
@@ -961,9 +1189,9 @@ class ModelListEditorWidget(QWidget):
             self._disabled.difference_update(names)
         else:
             self._disabled.update(names)
-        for name in names:
-            row = self._row_of(name)
-            if row is not None and hasattr(row, "set_enabled_state"):
+        targets = set(names)
+        for row in self._mounted_widgets():
+            if row.model_name in targets:
                 row.set_enabled_state(enabled)
         if self._only_enabled:
             # 批量关掉的行立即从视野消失（与单行语义一致）
@@ -973,24 +1201,24 @@ class ModelListEditorWidget(QWidget):
 
     def _remove_names(self, names: list):
         """按名批量移出主列表（关闭态随之清除；候选区可找回）"""
-        for name in names:
-            self._disabled.discard(name)
-            for i in range(self.listWidget.count()):
-                item = self.listWidget.item(i)
-                if str(item.data(Qt.UserRole) or "") == name:
-                    self.listWidget.takeItem(i)
-                    break
+        remaining = Counter(names)
+        self._disabled.difference_update(remaining)
+        indexes = []
+        for i in range(self.listWidget.count()):
+            name = self.listWidget.item(i).data(Qt.UserRole)
+            if remaining[name]:
+                remaining[name] -= 1
+                indexes.append(i)
+        for index in reversed(indexes):
+            self.listWidget.takeItem(index)
         self._check_duplicates()
-        self._update_list_height()
         self._apply_filter()
 
     def set_disabled_models(self, models: list):
         """装载「模型关闭列表」（磁盘值；装载后同步各行开关态）"""
         self._disabled = {str(m) for m in (models or [])}
-        for i in range(self.listWidget.count()):
-            row = self.listWidget.itemWidget(self.listWidget.item(i))
-            if row is not None and hasattr(row, "set_enabled_state"):
-                row.set_enabled_state(row.model_name not in self._disabled)
+        for row in self._mounted_widgets():
+            row.set_enabled_state(row.model_name not in self._disabled)
         if self._only_enabled:
             self._apply_filter()
 
@@ -1004,14 +1232,26 @@ class ModelListEditorWidget(QWidget):
         """按搜索关键词 + 只看启用隐藏主列表项（仅视觉过滤，不删数据）；重算高度"""
         kw = self.searchEdit.text().strip().lower()
         only_enabled = self._only_enabled
+        visible = 0
         for i in range(self.listWidget.count()):
             item = self.listWidget.item(i)
             name = str(item.data(Qt.UserRole) or "")
             hidden = bool(kw) and kw not in name.lower()
             if only_enabled and name in self._disabled:
                 hidden = True
-            item.setHidden(hidden)
-        self._update_list_height()
+            visible += not hidden
+            if item.isHidden() != hidden:
+                item.setHidden(hidden)
+        self._update_list_height(visible)
+        self._prioritize_pending_rows()
+
+    def _prioritize_pending_rows(self):
+        """按当前显示顺序建行，避免末尾的搜索结果等整张表加载完才显示。"""
+        if not self._pending_rows:
+            return
+        self._pending_rows = [item for item in self._pending_rows if item.listWidget() is self.listWidget]
+        self._pending_rows.sort(key=lambda item: (item.isHidden(), self.listWidget.row(item)))
+        self._schedule_row_build()
 
     def _on_only_enabled_toggled(self, checked: bool):
         """「只看启用」勾选变化 → 重新过滤"""
@@ -1032,28 +1272,34 @@ class ModelListEditorWidget(QWidget):
         成功新增时滚动到顶部并选中首行（新增直接可见）。
         """
         existing = set(self.get_models())
-        added = 0
-        # 逆序遍历头插：最终顺序与输入一致（首个 token 在最上）。
-        # 总量超阈值时，超出部分 defer（行控件异步建，item 同步入列保数据完整）
-        added_count = sum(1 for t in tokens if t not in existing)
-        seen_in_batch = 0
-        for t in reversed(tokens):
-            if t in existing:
-                continue
-            seen_in_batch += 1
-            defer = added_count > _DEFER_ROW_THRESHOLD and seen_in_batch <= added_count - _DEFER_ROW_THRESHOLD
-            self._make_row_item(t, insert_at=0, defer=defer)
-            existing.add(t)
-            added += 1
-        if added:
-            self._schedule_row_build()
-            self._check_duplicates()
-            self._apply_filter()
-            # 当前处于排序态：新行也要按同列归位（否则新行带着名称键混在价格序里）
+        # 先按首次出现顺序去重，避免重复粘贴将首屏行也算入延迟队列。
+        new_names = [name for name in dict.fromkeys(tokens) if name not in existing]
+        added = len(new_names)
+        if not added:
+            return 0
+        view = self.listWidget
+        # 可见的 QListWidget 每次头插都重新安排已有行控件，关闭绘制仍会发生。
+        # 在本次同步调用中一次恢复可见性，不向事件循环提交中间态。
+        batch = added > _DEFER_ROW_THRESHOLD and view.isVisible()
+        focus = self.focusWidget() if batch else None
+        if batch:
+            view.hide()
+        try:
+            self._fill_rows(new_names, prepend=True)
+            # 新名称已去重且和原集合不相交，已有行的重复标记不会改变。
+            if self._only_enabled or self.searchEdit.text().strip():
+                self._apply_filter()
+            else:
+                self._update_list_height(view.count())
             if self._sort_col:
                 self._apply_sort()
-            self.listWidget.scrollToTop()
-            self.listWidget.setCurrentRow(0)
+            view.scrollToTop()
+            view.setCurrentRow(0)
+        finally:
+            if batch:
+                view.show()
+                if focus is not None and (focus is view or view.isAncestorOf(focus)):
+                    focus.setFocus(Qt.OtherFocusReason)
         return added
 
     def add_models(self, models: list) -> int:
@@ -1061,9 +1307,10 @@ class ModelListEditorWidget(QWidget):
         clean = [str(m or "").strip() for m in (models or [])]
         return self._add_tokens([m for m in clean if m])
 
-    def _update_list_height(self):
+    def _update_list_height(self, visible=None):
         """主列表高度随可见行数全部展开，不内滚（滚动交给外层编辑卡）；表头随行数显隐"""
-        visible = sum(1 for i in range(self.listWidget.count()) if not self.listWidget.item(i).isHidden())
+        if visible is None:
+            visible = sum(1 for i in range(self.listWidget.count()) if not self.listWidget.item(i).isHidden())
         self.listWidget.setFixedHeight(max(visible, 1) * _ROW_H + 8)
         header = getattr(self, "headerWidget", None)
         if header is not None:
@@ -1071,11 +1318,20 @@ class ModelListEditorWidget(QWidget):
 
     # ── 编辑操作 ───────────────────────────────────────────
 
+    def hideEvent(self, event):
+        if self._candidate_motion.toggling:
+            self._candidate_motion.set_expanded(self._candidate_expanded, animate=False)
+        super().hideEvent(event)
+
     def keyPressEvent(self, event):
         key = event.key()
         mods = event.modifiers()
 
         if key in (Qt.Key_Return, Qt.Key_Enter) and not mods:
+            if self.candidate_add_all.hasFocus():
+                if not event.isAutoRepeat():
+                    self.candidate_add_all.click()
+                return
             self._on_search_return()
             return
 
@@ -1127,15 +1383,10 @@ class ModelListEditorWidget(QWidget):
 
     def _check_duplicates(self):
         """重复项标红提示（不阻止操作；写回下拉时仍会自动去重）"""
-        counts: dict = {}
-        for i in range(self.listWidget.count()):
-            t = str(self.listWidget.item(i).data(Qt.UserRole) or "")
-            counts[t] = counts.get(t, 0) + 1
-        for i in range(self.listWidget.count()):
-            item = self.listWidget.item(i)
-            row = self.listWidget.itemWidget(item)
-            if row is not None and hasattr(row, "set_duplicate"):
-                row.set_duplicate(counts.get(str(item.data(Qt.UserRole) or ""), 0) > 1)
+        counts = Counter(self.get_models())
+        self._duplicate_names = {name for name, count in counts.items() if count > 1}
+        for row in self._mounted_widgets():
+            row.set_duplicate(row.model_name in self._duplicate_names)
 
     # ── 候选区（默认折叠，点击展开）────────────────────────
 
@@ -1148,42 +1399,32 @@ class ModelListEditorWidget(QWidget):
         self._candidate_models = models
         self._candidate_folded_hint = folded_hint
         self._candidate_expanded = False
+        self.candidateList.clear()
         self._render_candidates()
         self.candidateWidget.setVisible(bool(models))
 
-    def _render_candidates(self):
-        """按当前展开态渲染候选区（折叠时只留标题行）"""
+    def _render_candidates(self, *, animate=False):
         n = len(self._candidate_models)
-        hint = self._candidate_folded_hint
-        if self._candidate_expanded:
-            self.candidate_title.setText(f"{hint} {n} 个（点击收起）")
-        else:
-            self.candidate_title.setText(f"{hint} {n} 个（点击展开）")
-        self.candidateList.clear()
-        if self._candidate_expanded:
-            for m in self._candidate_models:
-                it = QListWidgetItem(m)
-                it.setSizeHint(QSize(0, 30))
-                self.candidateList.addItem(it)
-            # 高度按与 setSizeHint 一致的项高累计（30/项），否则内容不足
-            # 设定高度 → 底部大片空白（用户实测截图）
-            self.candidateList.setFixedHeight(max(self.candidateList.count(), 1) * 30 + 10)
-        self.candidateList.setVisible(self._candidate_expanded)
+        expanded = self._candidate_expanded and bool(n)
+        action = "收起" if expanded else "展开"
+        label = f"{self._candidate_folded_hint} {n} 个"
+        self.candidate_title.setText(f"{label}（点击{action}）")
+        self._candidate_arrow.setAccessibleName(f"{action}候选模型，{label}")
+        self._candidate_arrow.setToolTip(f"{action}候选模型")
+        # 首次展开才批量装入。折返时保留同一批 item 和键盘位置。
+        if expanded and not self.candidateList.count():
+            self.candidateList.addItems(self._candidate_models)
+        self.candidateList.updateGeometry()
+        self._candidate_motion.set_expanded(expanded, animate=animate)
 
     def _toggle_candidates(self, _event=None):
-        """点击标题行：展开/收起候选区"""
         self._candidate_expanded = not self._candidate_expanded
-        self._render_candidates()
+        self._render_candidates(animate=True)
 
     def _add_all_candidates(self, _event=None):
-        """候选区一键全部加回主列表（获取模型列表后逐个点击太累，批量入口）"""
-        if not self._candidate_models:
-            return
-        models = list(self._candidate_models)
-        self._candidate_models.clear()
-        self._add_tokens(models)
-        self._render_candidates()
-        self.candidateWidget.setVisible(False)
+        if self._candidate_models:
+            self._add_tokens(self._candidate_models)
+            self.set_candidate_models([], self._candidate_folded_hint)
 
     def get_candidate_models(self) -> list:
         """当前仍在候选区的模型（加回后的项会从这里移除）"""
@@ -1191,13 +1432,16 @@ class ModelListEditorWidget(QWidget):
 
     def _restore_candidate(self, item):
         """点击候选项：加回主列表并从候选区移除"""
-        name = item.text()
-        if name in self._candidate_models:
-            self._candidate_models.remove(name)
+        index = self.candidateList.row(item)
+        if index < 0:
+            return
+        name = self._candidate_models.pop(index)
+        self.candidateList.takeItem(index)
         self._add_tokens([name])
-        self._render_candidates()
         if not self._candidate_models:
-            self.candidateWidget.setVisible(False)
+            self._candidate_expanded = False
+            self.candidateWidget.hide()
+        self._render_candidates()
 
     def _restore_filtered(self, item):
         """薄别名：旧名 _restore_filtered → _restore_candidate"""
@@ -1255,6 +1499,7 @@ class ModelListEditorWidget(QWidget):
 
     def set_models(self, models: list):
         """装载模型列表（去重保序；清空后填入；关闭集保留交集，行开关按其回显）"""
+        self._mounted_rows.clear()
         self.listWidget.clear()
         # 丢弃旧分批队列（旧 item 已随 clear 失效）
         self._pending_rows.clear()
@@ -1266,17 +1511,38 @@ class ModelListEditorWidget(QWidget):
         self._fill_rows(self._dedupe(models))
         self._check_duplicates()
         self._apply_filter()
-        self._update_list_height()
         self._refresh_header_arrows()
 
-    def _fill_rows(self, models: list):
-        """批量装行：前 _DEFER_ROW_THRESHOLD 行同步建（首屏即时可见，兼容
-        测试的同步断言），超出部分 item 同步入列 + 行控件入分批队列异步建"""
-        models = list(models or [])
-        for m in models[:_DEFER_ROW_THRESHOLD]:
-            self._make_row_item(str(m))
-        for m in models[_DEFER_ROW_THRESHOLD:]:
-            self._make_row_item(str(m), defer=True)
+    def _fill_rows(self, models: list, *, prepend: bool = False):
+        """先插入整批数据，再挂首屏控件。否则可见列表每次插入都会重排已有的行控件。"""
+        first = len(self._pending_rows)
+        view = self.listWidget
+        # 已有行控件时，Qt 的单次布局模式会为每次头插都重排整列。只在数据插入期间
+        # 合并布局，确保返回前 itemAt、排序、焦点和滚动范围仍然同步可用。
+        mode = view.layoutMode()
+        batch = prepend and len(models) >= _DEFER_ROW_THRESHOLD and view.count() > 0 and mode == view.SinglePass
+        if batch:
+            view.setLayoutMode(view.Batched)
+        try:
+            for index, name in enumerate(models):
+                self._make_row_item(str(name), insert_at=index if prepend else -1, defer=True)
+        finally:
+            if batch:
+                view.setLayoutMode(mode)
+        # 头插时原队列中可能还保留着上次未显示的行，只取本次新增的首屏。
+        # 可见窗口里批量粘贴或重载时，首轮也遵循建行预算，剩余可见行由计时器补齐。
+        # 小表和首次构造保持同步首屏，避免改变调用方立即读取行控件的语义。
+        # 大批量头插时列表在调用结束前暂时隐藏，仍然按编辑器的可见性限制建行时间。
+        deadline = (
+            perf_counter() + _ROW_BUILD_SECONDS if self.isVisible() and len(models) > _DEFER_ROW_THRESHOLD else None
+        )
+        built = 0
+        for item in self._pending_rows[first : first + _DEFER_ROW_THRESHOLD]:
+            self._build_row_for(item)
+            built += 1
+            if deadline is not None and perf_counter() >= deadline:
+                break
+        del self._pending_rows[first : first + built]
         self._schedule_row_build()
 
     def get_models(self) -> list:

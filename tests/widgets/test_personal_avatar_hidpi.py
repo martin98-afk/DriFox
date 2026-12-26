@@ -182,3 +182,72 @@ def test_scaled_cache_keyed_by_dpr(qtbot):
 
     widget.set_image(_quadrant_source())
     assert widget._scaled_key is None, "set_image 未清缓存"
+
+
+def _clear_avatar_text_caches():
+    from app.widgets.cards.settings import personal_account_row as par
+
+    par._avatar_font.cache_clear()
+    par._avatar_metrics.cache_clear()
+    par._avatar_text_offset.cache_clear()
+
+
+def test_avatar_font_and_metrics_cached():
+    """同尺寸重复取字体/度量应命中缓存，返回同一对象（避免逐帧构造）"""
+    from app.widgets.cards.settings import personal_account_row as par
+
+    _clear_avatar_text_caches()
+    font1, metrics1 = par._avatar_metrics(32)
+    font2, metrics2 = par._avatar_metrics(32)
+    assert font1 is font2
+    assert metrics1 is metrics2
+    assert par._avatar_font(32) is font1
+
+
+def test_warmup_avatar_text_fills_cache():
+    """warmup_avatar_text 预填字体/度量/居中偏移缓存，供首帧无 miss 命中"""
+    from app.utils.design_tokens import scale_font_size
+    from app.widgets.cards.settings import personal_account_row as par
+
+    _clear_avatar_text_caches()
+    par.warmup_avatar_text()
+    size = scale_font_size(32)
+    assert par._avatar_font.cache_info().currsize >= 1
+    assert par._avatar_metrics.cache_info().currsize >= 1
+    assert par._avatar_text_offset.cache_info().currsize >= 1
+    misses = par._avatar_text_offset.cache_info().misses
+    offset = par._avatar_text_offset(size, "?")
+    assert par._avatar_text_offset.cache_info().misses == misses, "预热后仍未命中缓存"
+    font, metrics = par._avatar_metrics(size)
+    br = metrics.boundingRect("?")
+    assert offset == (
+        (size - br.width()) / 2.0 - br.x(),
+        (size - br.height()) / 2.0 - br.y(),
+    )
+
+
+def test_warmup_avatar_text_covers_collapsed_36():
+    """非 macOS 折叠态默认 36 档（rail-4-6）必须在预热后首查命中"""
+    from app.widgets.cards.settings import personal_account_row as par
+
+    _clear_avatar_text_caches()
+    par.warmup_avatar_text()
+    misses = par._avatar_text_offset.cache_info().misses
+    par._avatar_text_offset(36, "?")
+    assert par._avatar_text_offset.cache_info().misses == misses, "折叠态 36 档未预热"
+
+
+def test_letter_avatar_paints_after_warmup(qtbot):
+    """走缓存路径的字母渐变球分支可正常绘制"""
+    from app.widgets.cards.settings.personal_account_row import (
+        _AvatarCircleWidget,
+        warmup_avatar_text,
+    )
+
+    warmup_avatar_text()
+    widget = _AvatarCircleWidget("A")
+    qtbot.addWidget(widget)
+    widget.set_size(32)
+    img = widget.grab().toImage()
+    assert not img.isNull()
+    assert img.width() > 0 and img.height() > 0

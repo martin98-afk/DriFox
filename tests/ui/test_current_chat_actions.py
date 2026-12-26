@@ -109,7 +109,12 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
         if expanded:
             assert tm.open_workbench_tab("file-tree")
             assert tm.workbench_panel.current_tab_id() == "file-tree"
-            assert tm.workbench_panel.mapToGlobal(QPoint()).y() > toggle.mapToGlobal(toggle.rect().bottomLeft()).y()
+            # 工作台页签与窗口按钮共用顶行，标签和页面均不能挡到开关。
+            panel = tm.workbench_panel
+            toggle_bottom = toggle.mapToGlobal(toggle.rect().bottomLeft()).y()
+            qtbot.waitUntil(lambda: panel._stack.mapToGlobal(QPoint()).y() > toggle_bottom)
+            tabs_right = panel._tab_scroll.mapToGlobal(panel._tab_scroll.rect().topRight()).x()
+            assert tabs_right < toggle.mapToGlobal(QPoint()).x()
         actions.clear()
         qtbot.mouseClick(button, Qt.LeftButton)
         assert "重命名会话" in actions and "分享对话" in actions
@@ -157,7 +162,11 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
         assert len(moves) == 1
         drag_background(tm.mapFromGlobal(bar._workbench_btn.mapToGlobal(QPoint())).x() - 80)
         if expanded:
-            drag_background(tm._workbench_frame.mapTo(tm, QPoint()).x() + 30)
+            # 页签有自己的拖放，仅空白区拖窗。
+            tab = tm.workbench_panel._tab_buttons[0]
+            drag(tab, tab.rect().center())
+            assert not moves
+            qtbot.waitUntil(lambda: tm.workbench_panel._tab_drag is None)
 
     editor = chat.title_edit._edit
     # 标题文字是下拉按钮，行尾空段仍只负责拖窗/双击最大化
@@ -188,8 +197,11 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
     assert editor.isHidden()
     assert chat.session_manager.get_current_session().topic_summary == "Renamed session"
     toggle = bar._sidebar_btn
+    qtbot.waitUntil(lambda: not bar.top_row_drag._ignore_drag)
+    expanded = tm._tab_panel.isVisible()
     drag(toggle, toggle.rect().center())
-    assert not moves
+    assert len(moves) == 1
+    assert tm._tab_panel.isVisible() == expanded
 
 @pytest.mark.ui
 def test_title_click_menu_delay_and_double_click_maximizes(ui_session, qtbot, monkeypatch):
@@ -203,7 +215,7 @@ def test_title_click_menu_delay_and_double_click_maximizes(ui_session, qtbot, mo
     opened = []
     monkeypatch.setattr(QMenu, "exec_", lambda menu, pos: opened.append(menu))
     label = window.title_edit._label
-    assert label.isVisible()
+    qtbot.waitUntil(lambda: label.isVisible() and label.width() > 0)
 
     assert not tm.isMaximized()
     qtbot.mouseDClick(label, Qt.LeftButton, pos=label.rect().center())
@@ -214,6 +226,7 @@ def test_title_click_menu_delay_and_double_click_maximizes(ui_session, qtbot, mo
     qtbot.mouseDClick(label, Qt.LeftButton, pos=label.rect().center())
     qtbot.waitUntil(lambda: not tm.isMaximized(), timeout=3000)
 
+    qtbot.waitUntil(lambda: label.width() > 0)
     opened.clear()
     qtbot.mouseClick(label, Qt.LeftButton, pos=label.rect().center())
     assert not opened  # 延迟窗内不应立即弹

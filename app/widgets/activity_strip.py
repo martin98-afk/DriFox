@@ -4,14 +4,20 @@ TabPanel 的原生 tab 列表。
 
 语义（替代旧「已打开的标签页」）：
   - 条上只出现活动会话：running（流式输出中）/ waiting_answer（等待回答）/ error（报错）；
-  - 对话完成 / 停止（活动表移除，``row=None``）即从条上消失，默认不显示；
+  - 当前会话完成 / 停止（活动表移除，``row=None``）即从条上消失；
+  - 后台会话运行结束（run_finished / run_stopped）不自动消失：行留在条上转
+    「未读」，项目 icon 蓝色闪烁，切到该会话（已读）才消失；
+  - 其它移出（error dismiss / 会话删除，forget_session → remove）直接消失，
+    不转未读；
   - 样式沿用 TabPanel 现有 TabItem（折叠态窄条图标不变），本类只维护
     ``index ↔ session_id`` 映射与状态标记。
 
 本类不依赖 Qt（panel 为 duck-typed 的 TabPanel），可直接单测。
 """
+
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Callable, Iterable, Optional
 
 from app.core.conversation.activity import ActivityRow, ActivityState
@@ -26,6 +32,7 @@ class ActivityStrip:
         self._ids: list[str] = []  # index → session_id（与 panel 的 tab index 对齐）
         self._rows: dict[str, ActivityRow] = {}
         self._active_session = ""
+        self._unread: set[str] = set()  # 后台运行结束、未读滞留的会话（行保留，蓝闪至已读）
         self._muted = False  # 数据投影期间（增删行 → TabPanel 自动选中/发 tabSelected）不触发会话激活
 
     # ── 查询 ──
@@ -46,6 +53,9 @@ class ActivityStrip:
     def session_at(self, index: int) -> str:
         return self._ids[index] if 0 <= index < len(self._ids) else ""
 
+    def is_unread(self, session_id: str) -> bool:
+        return session_id in self._unread
+
     # ── 数据投影（由 ConversationService.activity_table 监听器驱动）──
     def apply(self, session_id: str, row: Optional[ActivityRow]) -> None:
         """活动表一行变化：添加 / 更新 / 移除（row None）。"""
@@ -55,14 +65,44 @@ class ActivityStrip:
         self._muted = True
         try:
             if row is None:
-                self._remove(session_id)
+                self._on_removed(session_id)
                 return
+            previous = self._rows.get(session_id)
+            if previous is not None and (previous.state, previous.title, previous.project) == (
+                row.state,
+                row.title,
+                row.project,
+            ):
+                # 不让请求序号和时间戳变化触发整行的图标和排版更新。
+                self._rows[session_id] = row
+                return
+            self._unread.discard(session_id)
             idx = self.index_of(session_id)
             if idx < 0:
-                idx = int(self._panel.add_tab(title=row.title or "对话"))
+                # 行 ↔ session_id 随 add_tab 一起登记（add_tab 内会同步重建工作区树）
+                idx = int(self._panel.add_tab(title=row.title or "对话", session_id=session_id))
                 self._ids.append(session_id)
-            self._rows[session_id] = row
             self._render(idx, row)
+            self._rows[session_id] = row
+        finally:
+            self._muted = prev_muted
+
+    @contextmanager
+    def _batch(self, action: str, count: int):
+        """真实面板支持合并布局，轻量宿主仍可只提供逐项接口。"""
+        begin = getattr(self._panel, f"begin_batch_{action}", None)
+        end = getattr(self._panel, f"end_batch_{action}", None)
+        if count < 2 or not callable(begin) or not callable(end):
+            yield
+            return
+        prev_muted = self._muted
+        self._muted = True
+        try:
+            begin()
+            try:
+                yield
+            finally:
+                end()
         finally:
             self._muted = prev_muted
 
@@ -70,18 +110,39 @@ class ActivityStrip:
         """全量对齐（绑定活动表监听器时的初始快照 / 修正用）。"""
         rows = list(rows)
         wanted = {r.session_id for r in rows}
-        for sid in list(self._ids):
-            if sid not in wanted:
+        removed = [sid for sid in reversed(self._ids) if sid not in wanted and sid not in self._unread]
+        with self._batch("remove", len(removed)):
+            for sid in removed:
                 self._remove(sid)
-        for row in rows:
-            self.apply(row.session_id, row)
+        with self._batch("add", len(wanted.difference(self._ids))):
+            for row in rows:
+                self.apply(row.session_id, row)
+        for sid in list(self._unread):
+            if sid == self._active_session or self.index_of(sid) < 0:
+                self._mark_read(sid)
+
+    def discard(self, session_id: str) -> None:
+        """会话关闭 / 删除 / 归档：清掉滞留行（未读不复活）。"""
+        if not session_id:
+            return
+        prev_muted = self._muted
+        self._muted = True
+        try:
+            self._unread.discard(session_id)
+            self._rows.pop(session_id, None)
+            self._remove(session_id)
+        finally:
+            self._muted = prev_muted
 
     # ── 激活（用户点条上的会话）──
     def activate_index(self, index: int) -> str:
         """TabPanel tabSelected(index) → session_id（交给 on_activate 切会话）。"""
         sid = self.session_at(index)
-        if sid and callable(self._on_activate):
-            self._on_activate(sid)
+        if sid:
+            # 用户点击 = 已读：未读行点击即清（不依赖宿主回调顺序）
+            self._mark_read(sid)
+            if callable(self._on_activate):
+                self._on_activate(sid)
         return sid
 
     def activate_session(self, session_id: str) -> bool:
@@ -98,8 +159,12 @@ class ActivityStrip:
         set_active_index 会无条件发 tabSelected（且宿主监听把它当「用户点选会话」
         转 _bind_session）；这里是程序性同步选中，必须同 apply/_remove 一样用
         muted 包住，否则活动表/绑定更新触发的 tabSelected 会把当前会话绑回旧会话。
+
+        绑定 = 已读：该会话若为未读滞留行，立即清标记并移出条。
         """
         self._active_session = session_id or ""
+        if self._active_session:
+            self._mark_read(self._active_session)
         idx = self.index_of(self._active_session)
         if idx >= 0:
             prev_muted = self._muted
@@ -110,8 +175,37 @@ class ActivityStrip:
                 self._muted = prev_muted
 
     # ── 内部 ──
+    def _mark_read(self, session_id: str) -> None:
+        """已读：未读滞留行清标记并移出条（不在未读里则无动作）。"""
+        if session_id not in self._unread:
+            return
+        self._unread.discard(session_id)
+        self._remove(session_id)
+
+    def _on_removed(self, session_id: str) -> None:
+        """活动表行移除（row None）：后台运行结束转未读滞留，其余直接消失。
+
+        只有 running / waiting_answer 被移出才是「运行结束」（run_finished /
+        run_stopped）；error 被 dismiss 或会话删除直接移除，不转未读。
+        """
+        prev = self._rows.pop(session_id, None)
+        idx = self.index_of(session_id)
+        if (
+            prev is not None
+            and prev.state in (ActivityState.RUNNING, ActivityState.WAITING_ANSWER)
+            and idx >= 0
+            and session_id != self._active_session
+        ):
+            self._unread.add(session_id)
+            self._render_unread(idx)
+            return
+        self._unread.discard(session_id)
+        self._remove(session_id)
+
     def _remove(self, session_id: str) -> None:
         idx = self.index_of(session_id)
+        self._unread.discard(session_id)
+        self._rows.pop(session_id, None)
         if idx < 0:
             return
         prev_muted = self._muted
@@ -119,7 +213,6 @@ class ActivityStrip:
         try:
             self._panel.remove_tab(idx)
             del self._ids[idx]
-            self._rows.pop(session_id, None)
         finally:
             self._muted = prev_muted
 
@@ -153,3 +246,12 @@ class ActivityStrip:
         else:  # ActivityState.ERROR
             panel.update_tab_streaming(idx, False, error=True)
             panel.update_tab_question(idx, False)
+        # 活动行（重新运行 / 状态迁移）压过未读滞留：清未读标记
+        panel.update_tab_unread(idx, False)
+
+    def _render_unread(self, idx: int) -> None:
+        """后台运行结束滞留：清运行态、项目 icon 蓝色慢闪（已读才消失）。"""
+        panel = self._panel
+        panel.update_tab_streaming(idx, False)
+        panel.update_tab_question(idx, False)
+        panel.update_tab_unread(idx, True)

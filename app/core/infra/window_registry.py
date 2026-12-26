@@ -37,6 +37,9 @@ last_hot_reload_fingerprint: Optional[str] = None
 # ── 子智能体日志全局清理 timer（原 OpenAIChatToolWindow._class_subagent_log_cleanup_timer，保留不动）──
 subagent_log_cleanup_timer = None
 
+# ── 闲置会话自动归档全局 timer（每 10 分钟一轮，全局仅一个）──
+auto_archive_timer = None
+
 
 def register_window(win: "OpenAIChatToolWindow") -> None:
     """登记窗口实例（存入弱引用，避免强持有导致关窗后泄漏）。"""

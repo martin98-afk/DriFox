@@ -36,7 +36,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
 .skill-md li { margin: 2px 0; }
 .skill-md code {
     padding: 1px 4px;
-    border-radius: 3px;
+    border-radius: var(--r-xs);
     background: var(--hover);
     font-family: 'JetBrains Mono', ui-monospace, monospace;
     font-size: .85em;
@@ -46,7 +46,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     padding: 8px 10px;
     overflow-x: auto;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     background: var(--hover);
 }
 .skill-md pre code { padding: 0; background: none; }
@@ -71,7 +71,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     overflow: auto;
     padding: 6px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--r-md);
     background: var(--hover);
 }
 .skill-tree-row {
@@ -79,7 +79,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     align-items: center;
     gap: 5px;
     padding: 4px 6px;
-    border-radius: 5px;
+    border-radius: var(--r-sm);
     color: var(--text-secondary);
     font-size: .82em;
     white-space: nowrap;
@@ -88,17 +88,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
 .skill-tree-row:hover { background: var(--selected); color: var(--text); }
 .skill-tree-row[aria-selected="true"] { background: var(--selected); color: var(--text); }
 .skill-tree-row.dir { color: var(--text); font-weight: 600; }
-.skill-tree-chevron {
-    flex: 0 0 auto;
-    width: 6px;
-    height: 6px;
-    border: solid var(--text-muted);
-    border-width: 0 1.4px 1.4px 0;
-    transform: rotate(-45deg);
-    transition: transform .15s;
-}
-.skill-tree-row[aria-expanded="true"] .skill-tree-chevron { transform: rotate(45deg); }
-.skill-tree-spacer { flex: 0 0 auto; width: 6px; }
+.skill-tree-spacer { flex: 0 0 auto; width: 14px; }
 .skill-tree-name { overflow: hidden; text-overflow: ellipsis; }
 .skill-tree-children[hidden] { display: none; }
 .skill-preview {
@@ -108,7 +98,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     flex-direction: column;
     overflow: hidden;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--r-md);
 }
 .skill-preview-head {
     flex: 0 0 auto;
@@ -167,14 +157,13 @@ function makePlugins(row) {
 
     const toolbar = el('div', 'plugins-toolbar');
     const search = el('div', 'plugins-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;
@@ -530,14 +519,13 @@ function makeGroups(row) {
 
     const toolbar = el('div', 'plugins-toolbar');
     const search = el('div', 'plugins-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;

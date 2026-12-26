@@ -7,15 +7,11 @@
 
 ## 1. 修改前必读
 
-### 1.1 找到目标插件
+如果请求来自「插件扩展」的灵感位，直接使用制作引用中的 work 副本，跳过下列正式目录查找、写入和热重载步骤。只用 `scripts/preview_ui.py <试制插件目录> --stage` 提交试用，更新由用户在灵感位确认。
 
-```bash
-# 系统插件
-ls plugins/<plugin-name>/
+### 1.1 使用指定的副本
 
-# 用户插件（运行时下载的）
-ls ~/.drifox/plugins/<plugin-name>/
-```
+灵感位使用 work 下已有的副本，普通制作通过 plugin_workspace 的 list 找到指定草稿。仅在该副本定位入口，不搜索宿主工程或其他插件，不改正式安装目录。
 
 ### 1.2 阅读入口
 
@@ -55,7 +51,7 @@ def register_ui(registry):
 ```python
 # ui/cards.py
 # 1. 在 _setup_ui 的头部布局加按钮
-self._export_btn = ToolButton(FluentIcon.SHARE, header)
+self._export_btn = ToolButton(AppIcon.SHARE, header)
 self._export_btn.setToolTip("导出数据")
 self._export_btn.clicked.connect(self._on_export)
 hly.addWidget(self._export_btn)  # 在 close_btn 之前
@@ -117,7 +113,7 @@ def _fetch_data(self) -> dict:
         "error": None,
     }
 
-# 3. 如果插件不在 _vendor/，需要把 requests 加进去（见 templates-plugins.md）
+# 3. 优先用 net.http，必须使用业务依赖时在清单中声明（见 templates-plugins.md）
 ```
 
 ### 2.5 改容器（bottom → top / full）

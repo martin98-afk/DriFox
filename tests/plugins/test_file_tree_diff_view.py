@@ -10,15 +10,12 @@
 import difflib
 import importlib.util
 import os
-import sys
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _FT_DIR = os.path.join(_REPO_ROOT, "plugins", "file-tree")
-if _FT_DIR not in sys.path:
-    sys.path.insert(0, _FT_DIR)
 
 
 def _load_diffview():
@@ -116,12 +113,12 @@ class TestTextTruncation:
     """显示行数上限（20000）与截断提示"""
 
     def test_limit_is_20000_lines(self):
-        from ui.preview import TEXT_MAX_LINES
+        TEXT_MAX_LINES = importlib.import_module("plugins.file-tree.ui.preview").TEXT_MAX_LINES
 
         assert TEXT_MAX_LINES == 20000, "放宽到 20000 行：视图实测扛得住（1 万行 33ms）"
 
     def test_line_truncation_reports_total(self, tmp_path):
-        from ui.preview import read_text
+        read_text = importlib.import_module("plugins.file-tree.ui.preview").read_text
 
         p = tmp_path / "lines_only.py"
         # 25000 行 × ~20 字节 ≈ 488KB：只超行数、字节未超 1MB → 提示带总行数
@@ -132,7 +129,7 @@ class TestTextTruncation:
 
     def test_byte_truncation_omits_total(self, tmp_path):
         """字节超限时不给总行数：len(lines) 只是前 1MB 的口径，报出去会误导"""
-        from ui.preview import read_text
+        read_text = importlib.import_module("plugins.file-tree.ui.preview").read_text
 
         p = tmp_path / "big.py"
         p.write_text("".join(f"{'x' * 40}{i}\n" for i in range(100000)), encoding="utf-8")
@@ -142,7 +139,7 @@ class TestTextTruncation:
         assert "MB" in hint
 
     def test_small_file_has_no_hint(self, tmp_path):
-        from ui.preview import read_text
+        read_text = importlib.import_module("plugins.file-tree.ui.preview").read_text
 
         p = tmp_path / "small.py"
         p.write_text("print(1)\n" * 100, encoding="utf-8")
@@ -152,7 +149,7 @@ class TestTextTruncation:
 
     def test_jump_beyond_limit_is_clamped_not_silent(self, qapp, tmp_path):
         """超上限的文件跳到界外行：钳到末行（原来 2000 行上限下会静默落在 2000）"""
-        from ui.preview import FilePreviewPage
+        FilePreviewPage = importlib.import_module("plugins.file-tree.ui.preview").FilePreviewPage
 
         p = tmp_path / "x.py"
         p.write_text("".join(f"line{i}\n" for i in range(1, 21)), encoding="utf-8")
@@ -173,7 +170,7 @@ class TestTextTruncation:
 
 @pytest.fixture()
 def code_view(qapp):
-    from ui.preview import _CodeView
+    _CodeView = importlib.import_module("plugins.file-tree.ui.preview")._CodeView
 
     view = _CodeView()
     view.resize(600, 400)
@@ -258,7 +255,7 @@ class TestCodeViewDiffMode:
 
 @pytest.fixture()
 def preview_page(qapp):
-    from ui.preview import FilePreviewPage
+    FilePreviewPage = importlib.import_module("plugins.file-tree.ui.preview").FilePreviewPage
 
     page = FilePreviewPage()
     page.resize(600, 400)
@@ -316,7 +313,7 @@ class TestPreviewPageDiff:
 
 class TestCardPreviewMeta:
     def test_preview_path_applies_diff(self, qapp, tmp_path):
-        from ui.cards import FileTreeCard
+        FileTreeCard = importlib.import_module("plugins.file-tree.ui.cards").FileTreeCard
 
         root = str(tmp_path)
         p = os.path.join(root, "x.py")
@@ -341,7 +338,7 @@ class TestCardPreviewMeta:
             card.deleteLater()
 
     def test_preview_path_rejects_missing_or_unsupported(self, qapp, tmp_path):
-        from ui.cards import FileTreeCard
+        FileTreeCard = importlib.import_module("plugins.file-tree.ui.cards").FileTreeCard
 
         root = str(tmp_path)
         card = FileTreeCard(

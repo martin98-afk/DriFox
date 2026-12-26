@@ -160,140 +160,32 @@ def test_no_title_attribute_left_in_panel():
 # ── 4. 管理 / 设为主助手 ───────────────────────────────────
 
 
-def test_promote_button_only_on_non_primary():
-    mgr_mod = sys.modules["assistant_hub_manager"]
+def test_picker_lists_every_assistant_and_preserves_promote_action():
+    from types import SimpleNamespace
 
-    class _A:
-        def __init__(self, aid, primary):
-            self.id = aid
-            self.name = aid
-            self.color = "#7C3AED"
-            self.primary = primary
-            self.tool_access = "full"
-
-    class _Mgr:
-        def assistant_avatar_path(self, aid):
-            return None
-
-        def prompt_stats(self, aid):
-            return {}
-
-    primary_html = wp._render_agent_card(_Mgr(), _A("a1", True), False)
-    other_html = wp._render_agent_card(_Mgr(), _A("a2", False), False)
-    assert wp.ACTION_PRIMARY not in primary_html, "主助手卡不该出现提权入口"
-    assert wp.ACTION_PRIMARY in other_html
-    assert mgr_mod  # 仅为确认 manager 模块已装配
+    assistants = [
+        SimpleNamespace(id=f"a{i}", name=f"助手 {i}", primary=i == 0)
+        for i in range(12)
+    ]
+    mgr = SimpleNamespace(assistant_avatar_path=lambda aid: None)
+    picker, promote = wp._render_picker(mgr, assistants, assistants[-1])
+    assert '<details class="ah2-picker"' in picker
+    assert 'aria-label="切换助手，当前：助手 11"' in picker
+    assert picker.count(f'data-type="{wp.ACTION_SELECT}"') == len(assistants)
+    assert 'aria-current="true"' in picker
+    assert f'data-type="{wp.ACTION_PRIMARY}" data-content="a11"' in promote
+    assert not wp._render_picker(mgr, assistants, assistants[0])[1]
 
 
-def test_promote_is_nested_context_tag():
-    """提权入口必须自带 data-type：外层也要 data-type，_closestTag 先命中最内层。"""
+def test_single_assistant_has_no_redundant_picker():
+    from types import SimpleNamespace
 
-    class _A:
-        id = "a2"
-        name = "花子"
-        color = "#7C3AED"
-        primary = False
-        tool_access = "full"
-
-    class _Mgr:
-        def assistant_avatar_path(self, aid):
-            return None
-
-        def prompt_stats(self, aid):
-            return {}
-
-    html = wp._render_agent_card(_Mgr(), _A(), False)
-    outer = html.index(f'data-type="{wp.ACTION_SELECT}"')
-    inner = html.index(f'data-type="{wp.ACTION_PRIMARY}"')
-    assert outer < inner, "提权入口必须在卡片内部（DOM 更深处）才会优先命中"
-
-
-def test_promote_hidden_until_card_hover():
-    """平时不显示星标（否则每张非主助手卡都挂个星星，视觉噪音）。"""
-    css = wp._CSS
-    base = css.split(".ah2-promote{")[1].split("}")[0]
-    assert "opacity:0" in base.replace(" ", "")
-    hover = css.split(".ah2-ag:hover .ah2-promote{")[1].split("}")[0]
-    assert "opacity:1" in hover.replace(" ", "")
-
-
-def test_promote_vertically_centered():
-    """星标靠 top:50% + translateY(-50%) 居中；漏掉 translateY 会整体下移半格。"""
-    css = wp._CSS
-    base = css.split(".ah2-promote{")[1].split("}")[0].replace(" ", "")
-    assert "top:50%" in base
-    assert "translateY(-50%)" in base
-    # hover 放大时必须保留 translateY，否则点上去会跳一下
-    hover = css.split(".ah2-promote:hover{")[1].split("}")[0].replace(" ", "")
-    assert "translateY(-50%)" in hover
-
-
-def test_hovered_card_raises_stacking_context():
-    """悬停卡片必须提层叠，否则 tooltip 被后面的兄弟卡片压住。
-
-    .ah2-ag:hover 带 transform:translateY(-1px)，这会创建层叠上下文；tooltip 是
-    卡片内部的 ::before，z-index:30 只在卡片内部生效，越不过兄弟卡（实测被
-    「新建助手」压住）。必须给悬停卡自身提 z-index。
-    """
-    css = wp._CSS
-    hover = css.split(".ah2-ag:hover{")[1].split("}")[0].replace(" ", "")
-    assert "z-index:" in hover, "悬停卡片未提层叠，tooltip 会被兄弟卡压住"
-
-
-def test_agent_card_tip_opens_upward():
-    """助手条处向下展开会顶到 body.welcome-page 的 overflow 边界被裁掉。
-
-    助手条靠近页面底部，向下展开没有空间；向上则落在记忆/经验面板的留白上。
-    """
-    import re
-
-    css = wp._CSS
-    m = re.search(r"\.ah2-ag \[data-tip\]:hover::before\{([^}]*)\}", css)
-    assert m, "助手条 tooltip 定位规则缺失"
-    body = m.group(1).replace(" ", "")
-    assert "top:auto" in body, "未取消向下展开"
-    assert "bottom:calc(100%+6px)" in body, "未改为向上展开"
-
-
-def test_tip_position_rule_does_not_hit_promote():
-    """.ah2 [data-tip] 的 position:relative 会覆盖星标的 absolute。
-
-    两者权重相同（.ah2 + 类 = 0,2,0 vs 单类 0,1,0 —— 实际 [data-tip] 那条更高），
-    星标一旦被降级成 relative 就变成 flex item：挤占卡片右侧宽度、top:50% 改
-    为相对自身偏移，整颗星掉到卡片下沿外（实测 centerOffset 26px）。
-    """
-    css = wp._CSS
-    # 定位规则必须把星标排除掉
-    assert ".ah2 [data-tip]:not(.ah2-promote){position:relative}" in css
-    # 不允许存在未排除星标的通用规则
-    assert ".ah2 [data-tip]{position:relative}" not in css.replace(
-        ".ah2 [data-tip]:not(.ah2-promote){position:relative}", ""
-    )
-    # 星标自身必须还是 absolute
-    base = css.split(".ah2-promote{")[1].split("}")[0].replace(" ", "")
-    assert "position:absolute" in base
-
-
-def test_agent_card_has_promote_class():
-    """有星标的卡要带 has-promote（右侧让位），主助手卡不带。"""
-
-    class _Mgr:
-        def assistant_avatar_path(self, aid):
-            return None
-
-        def prompt_stats(self, aid):
-            return {}
-
-    class _A:
-        def __init__(self, primary):
-            self.id = "a2"
-            self.name = "花子"
-            self.color = "#7C3AED"
-            self.primary = primary
-            self.tool_access = "full"
-
-    assert "has-promote" in wp._render_agent_card(_Mgr(), _A(False), False)
-    assert "has-promote" not in wp._render_agent_card(_Mgr(), _A(True), False)
+    mgr = SimpleNamespace(assistant_avatar_path=lambda aid: None)
+    only = SimpleNamespace(id="default", name="<助手>", primary=True)
+    picker, promote = wp._render_picker(mgr, [only], only)
+    assert "&lt;助手&gt;" in picker
+    assert "<details" not in picker
+    assert not promote
 
 
 def test_manage_button_uses_open_action():
@@ -331,13 +223,7 @@ def test_no_data_content_has_triple_pipe():
     assert not bad, f"data-content 含 ||| 会截断消息：{bad}"
 
 
-def test_promote_offset_from_right_edge():
-    """星标贴卡片右缘会顶到圆角，需留出内边距（用户在 6px 时要求再往左）。"""
-    import re
 
-    base = wp._CSS.split(".ah2-promote{")[1].split("}")[0].replace(" ", "")
-    right = int(re.search(r"right:(\d+)px", base).group(1))
-    assert right >= 12, f"星标距右缘 {right}px 太贴边"
 
 
 def test_open_action_switches_back_to_assistant_page():

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Protocol, runtime_checkable
 
@@ -70,6 +71,8 @@ def prefix_digest(messages: list[dict], count: int) -> str:
             (msg.get("name") or "tool") if msg.get("role") == "tool" else msg.get("name"),
             msg.get("reasoning_content") or "",
         )
+        if msg.get("role") == "tool" and msg.get("success") is False:
+            fields += ("failed",)
         # params 会被 chat 序列化器拼接到用户原文，按发送顺序校验。无附加参数的旧指纹仍有效。
         params = msg.get("params")
         if msg.get("role") == "user" and isinstance(params, dict) and params:
@@ -91,12 +94,17 @@ def checkpoint_matches(messages: list[dict], cache: dict) -> bool:
 
 @dataclass(frozen=True)
 class SummaryRequest:
-    """纯投影仅提出摘要请求。由 worker 在投影之外使用本轮模型执行，禁止携带工具。"""
+    """纯投影仅提出摘要请求。由 worker 在投影之外执行，禁止携带工具。"""
 
     messages: list[dict[str, Any]]
     max_tokens: int
     # 分段按时间排序，由 worker 依次执行，所有段成功后才安装摘要。
     remaining: tuple[SummaryRequest, ...] = ()
+
+
+# 插件可延迟提供按优先级排列的（独立模型配置，分段请求）。None 配置沿用当前模型。
+# 仅 worker 执行时解析，预览、检查点与请求日志均不携带连接信息。
+SummaryCandidates = Callable[[], Iterable[tuple[dict | None, SummaryRequest]]]
 
 
 @dataclass(frozen=True)
@@ -116,7 +124,7 @@ class TierOutcome:
     applied: bool = True
     # 可选的持久化检查点和一次性摘要请求，均随结果返回，不修改输入 view。
     checkpoint: dict[str, Any] | None = None
-    summary_request: SummaryRequest | None = None
+    summary_request: SummaryRequest | SummaryCandidates | None = None
 
     @staticmethod
     def skip() -> "TierOutcome":
@@ -140,6 +148,8 @@ class ContextTier(Protocol):
     """上下文降级层。
 
     可选声明（为兼容旧插件，不增加 Protocol 必需属性）：
+    历史策略可选 should_compact_early(view)，独立判断工具历史预算。只读且不能触发摘要调用，
+    返回 True 仅允许进入正常过滤和投影，apply 仍须复核过滤后的历史。实时 UI 重放跳过该判断。
     default_enabled=False 仅显式加入后运行。pipeline_phase 仅建议初始位置（-1 前置、0 常规、1 后置），手动排序优先。
     preview_safe=True 可提供 preview_sample 文本、字典或函数(stage)。
     字典含 messages 列表及可选 system、context_limit，仅用于工作台试跑。

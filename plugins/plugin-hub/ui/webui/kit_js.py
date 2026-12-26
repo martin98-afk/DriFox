@@ -36,10 +36,16 @@ const ICONS = {
     chevron: '<path d="M6 3.5L10.5 8 6 12.5"/>',
     trash: '<path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.6 8h4.8l.6-8"/>',
     refresh: '<path d="M13 8a5 5 0 1 1-1.6-3.7M13 3v3h-3"/>',
-    pin: '<path d="M9.5 2.5l4 4-1.5 1.5-.8 3.2-4.9-4.9 3.2-.8zM6.3 9.7L2.5 13.5"/>',
+    mark: '<path d="M2 5V3a1 1 0 0 1 1-1h2m6 0h2a1 1 0 0 1 1 1v2M2 11v2a1 1 0 0 0 1 1h2M6 6l4 8 1.2-3L14 10Z"/>',
+    pin: '<path d="M4.5 2h7M5.5 2v4.3L3.2 9v1h9.6V9l-2.3-2.7V2M8 10v4.3"/>',
+    unpin: '<path d="M5.5 2h6M10.5 2v4.3l2.3 2.7M5.5 5.5v.8L3.2 9v1H10M8 10v4.3M2 2l12 12"/>',
     folder: '<path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/>',
     file: '<path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3"/>',
     more: '<circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/>',
+    bottom: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M2.5 11h11" stroke-width="4" stroke-linecap="butt"/>',
+    left: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M4 3v10" stroke-width="4" stroke-linecap="butt"/>',
+    right: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M12 3v10" stroke-width="4" stroke-linecap="butt"/>',
+    full: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M4 8h8" stroke-width="7" stroke-linecap="butt"/>',
     external: '<path d="M9.5 3h3.5v3.5M13 3L7.5 8.5M12 9.5v3.5H3.5V4.5H7"/>',
     filter: '<path d="M2.5 3.5h11l-4.2 5v4l-2.6 1v-5z"/>',
     archive: '<path d="M2.5 3.5h11v2.5h-11zM3.5 6v6.5h9V6M6.5 8.5h3"/>',
@@ -600,16 +606,21 @@ kit.list = function (host, opts) {
 
 /* ── 浮层：右键菜单 ───────────────────────────────── */
 let openMenu = null;
-function closeMenu() {
+function closeMenu(restoreFocus = true) {
     if (!openMenu) return;
-    const { node, restore } = openMenu;
+    const { node, trigger, onClose } = openMenu;
     openMenu = null;
     node.remove();
-    if (restore) restore();
+    if (onClose) onClose();
+    if (trigger) {
+        trigger.setAttribute('aria-expanded', 'false');
+        if (restoreFocus && trigger.isConnected) trigger.focus();
+    }
 }
-kit.menu = function (x, y, items) {
-    closeMenu();
+kit.menu = function (x, y, items, trigger, options = {}) {
+    closeMenu(false);
     const node = el('ul', 'menu');
+    if (options.className) node.classList.add(options.className);
     node.setAttribute('role', 'menu');
     for (const item of items || []) {
         if (item === '-') { node.appendChild(el('hr')); continue; }
@@ -619,7 +630,11 @@ kit.menu = function (x, y, items) {
         li.appendChild(el('span', '', item.label));
         if (item.kbd) li.appendChild(el('span', 'kbd', item.kbd));
         if (item.danger) li.className = 'danger';
-        if (item.checked) li.setAttribute('aria-selected', 'true');
+        if (item.checked) {
+            li.setAttribute('aria-selected', 'true');
+            li.appendChild(icon('check', 14, '--accent'));
+        }
+        li.tabIndex = -1;
         if (item.disabled) { li.setAttribute('aria-disabled', 'true'); continue; }
         li.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -630,19 +645,36 @@ kit.menu = function (x, y, items) {
     }
     document.body.appendChild(node);
     const box = node.getBoundingClientRect();
-    const left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4));
-    const top = Math.max(4, Math.min(y, window.innerHeight - box.height - 4));
+    const inset = 10;
+    const left = Math.max(inset, Math.min(x, window.innerWidth - box.width - inset));
+    const top = Math.max(inset, Math.min(y, window.innerHeight - box.height - inset));
     node.style.left = left + 'px';
     node.style.top = top + 'px';
-    const previous = document.activeElement;
-    openMenu = { node, restore: () => { if (previous && previous.focus) previous.focus(); } };
+    openMenu = { node, trigger, onClose:options.onClose, passive:options.passive, toggle:options.toggle };
+    if (trigger) trigger.setAttribute('aria-expanded', 'true');
+    node.tabIndex = -1;
+    if (!options.passive) node.focus();
     return node;
 };
 document.addEventListener('mousedown', (e) => {
-    if (openMenu && !openMenu.node.contains(e.target)) closeMenu();
+    if (!openMenu || openMenu.node.contains(e.target)) return;
+    if (openMenu.toggle && openMenu.trigger?.contains(e.target)) return;
+    closeMenu(false);
 }, true);
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && openMenu) { e.stopPropagation(); closeMenu(); }
+    if (!openMenu) return;
+    // 悬停打开的菜单不抢输入框焦点或按键。
+    if (openMenu.passive) { closeMenu(false); return; }
+    if (e.key === 'Tab') { closeMenu(); return; }
+    const items = Array.from(openMenu.node.querySelectorAll('li:not([aria-disabled])'));
+    const index = items.indexOf(document.activeElement);
+    if (e.key === 'Escape') closeMenu();
+    else if (e.key === 'ArrowDown') items[(index + 1) % items.length]?.focus();
+    else if (e.key === 'ArrowUp') items[index <= 0 ? items.length - 1 : index - 1]?.focus();
+    else if (e.key === 'Enter' || e.key === ' ') items[index]?.click();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
 }, true);
 
 /* ── 浮层：抽屉 ───────────────────────────────────── */

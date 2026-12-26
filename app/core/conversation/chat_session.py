@@ -21,10 +21,12 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from PyQt5.QtCore import QObject
 
+from app.core.context.activity import handoff_content_from_message
 from app.core.conversation.message_content import (
     _is_hook_message,
     consolidate_messages,
     invalidate_consolidate_cache,
+    normalize_message,
     user_turn_id,
 )
 from app.core.infra.token_estimator import count_messages_tokens
@@ -63,7 +65,6 @@ class ChatSession:
         self._messages_loader: Optional[Callable[[str], Optional[List[Dict]]]] = None
         self._messages_released: bool = False
         # 赋值走 property setter（不加类型注解，避免与 property 声明冲突）
-        # [B1] owner=self：缓存条目挂本会话弱引用探针，会话释放后条目自动失效
         self.messages = self._normalize_session_history(messages or [])
         # topic_summary 初始化为 name 的副本，确保首次保存时 title 字段不为空
         self.topic_summary: str = self.name
@@ -96,6 +97,9 @@ class ChatSession:
         self.originating_project: str = ""
         # 临时会话标记：临时对话页内新建的会话不落盘、不进历史
         self.is_temp: bool = False
+        # 仅当前空白草稿有效，首次保存后以历史库中的 pinned 为准。
+        self.pin_on_first_save: bool = False
+        self.sidebar_section_draft: str = ""
         # [PERF T33] 发送前处理缓存版本号：消息列表内容/顺序任何变化都自增，
         # 供 ContextBudgetAllocator 的 consolidate+token 估算缓存做失效判定。
         # 缓存本身不持久化（to_dict 不输出），进程内复用。
@@ -144,7 +148,7 @@ class ChatSession:
         # __init__ 首次赋值（self._messages 尚不存在）。
         old = getattr(self, "_messages", None)
         if old:
-            invalidate_consolidate_cache(old)
+            invalidate_consolidate_cache(old, release=True)
         self._messages = value or []
         self._messages_released = False
         # [PERF T33] 赋值路径统一失效（覆盖 set_messages 之外的直写点，
@@ -195,7 +199,7 @@ class ChatSession:
         released = len(self._messages)
         self.message_count = released
         # [TLS] 释放前登记旧列表投影失效（同 messages.setter，见彼处注释）
-        invalidate_consolidate_cache(self._messages)
+        invalidate_consolidate_cache(self._messages, release=True)
         self._messages = []
         self._messages_released = True
         # [PERF T33] 释放后内容不再可用（下次读会从 SQLite 重载），
@@ -207,7 +211,12 @@ class ChatSession:
         """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
         owned = []
         previous_user = None
-        for msg in consolidate_messages(messages, owner=self):
+        # 输入来自读库或 worker 快照，只使用一次。直接写入会话自己的列表，
+        # 避免缓存一个在释放会话时无法通过 self._messages 找到的临时投影。
+        for raw in messages:
+            msg = normalize_message(raw)
+            if not msg:
+                continue
             if user_turn_id(msg):
                 if previous_user is not None and msg == owned[previous_user]:
                     # 旧快照会重放一段完全相同的「提问前 hook + 带 ID 的提问」。
@@ -223,6 +232,27 @@ class ChatSession:
                         continue
                 previous_user = len(owned)
             owned.append(msg)
+        handoff_index = -1
+        handoff_content = ""
+        for index, msg in enumerate(owned):
+            if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
+                handoff_content = handoff_content_from_message(msg)
+                if handoff_content:
+                    handoff_index = index
+                    break
+        if handoff_content:
+            for msg in owned[handoff_index + 1 :]:
+                events = msg.get("_context_activity")
+                if not isinstance(events, list):
+                    continue
+                filled = False
+                for event in events:
+                    if isinstance(event, dict) and event.get("kind") == "handoff" and not event.get("content"):
+                        event["content"] = handoff_content
+                        filled = True
+                        break
+                if filled:
+                    break
         return owned
 
     def get_context_messages(self) -> List[Dict[str, str]]:
@@ -633,16 +663,19 @@ class SessionManager(QObject):
     def get_session_names(self) -> List[str]:
         return [s.name for s in self.sessions]
 
-
     def set_current_session(self, session: ChatSession):
-        # 三个分支（首次 / 索引越界 / 覆盖当前位）语义一致：append 或覆盖后设为当前，
-        # 末尾统一执行淘汰与非活跃消息体释放。
         self._attach_loader(session)
         if self.current_index < 0 or self.current_index >= len(self.sessions):
             self.sessions.append(session)
             self.current_index = len(self.sessions) - 1
         else:
             self.sessions[self.current_index] = session
+        # 重开历史会话可能重建同 ID 对象。移除旧副本，确保按 ID 取到新对象的模型与消息。
+        for index in range(len(self.sessions) - 1, -1, -1):
+            if index != self.current_index and self.sessions[index].session_id == session.session_id:
+                self.sessions.pop(index)
+                if index < self.current_index:
+                    self.current_index -= 1
         self._touch_session(session.session_id)
         self._evict_if_needed()
         self._release_stale_messages()
@@ -653,7 +686,9 @@ class SessionManager(QObject):
             # 从访问记录中移除
             self._last_access.pop(session.session_id, None)
             self.sessions.pop(index)
-            if self.current_index >= len(self.sessions):
+            if index < self.current_index:
+                self.current_index -= 1
+            elif self.current_index >= len(self.sessions):
                 self.current_index = len(self.sessions) - 1
             return True
         return False

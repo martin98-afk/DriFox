@@ -53,8 +53,10 @@ def test_set_status_auth_expired_uses_error_as_tooltip():
 
 
 def test_refresh_dots_keeps_auth_expired_for_disabled_server():
-    """配置里 enabled=false 也不能把「授权失效」盖成「已关闭」。"""
+    """配置里 enabled=false 也不能把「授权失效」盖成「已关闭」（能力管理逻辑桥口径）。"""
     from types import SimpleNamespace
+
+    from app.widgets.cards.settings.llm_settings_card import _McpListBridge
 
     class _Mgr:
         @staticmethod
@@ -62,18 +64,21 @@ def test_refresh_dots_keeps_auth_expired_for_disabled_server():
             return [
                 {
                     "name": "figma",
-                    "state": MCPState.AUTH_EXPIRED,
+                    "state": "auth_expired",
                     "error": "授权已过期",
                     "tool_count": 0,
                 }
             ]
 
-    card = mod.MCPListSettingCard.__new__(mod.MCPListSettingCard)
-    card.cfg = SimpleNamespace(mcp_enabled=SimpleNamespace(value=True))
-    card._server_rows = {"figma": _row_with_status()}
-    card._get_mcp_manager = lambda: _Mgr()
-    card._get_servers = lambda: [{"name": "figma", "enabled": False}]
+    calls = []
+    section = SimpleNamespace(call_js=lambda fn, *args: calls.append((fn, args)))
+    bridge = _McpListBridge.__new__(_McpListBridge)
+    bridge.cfg = SimpleNamespace(mcp_enabled=SimpleNamespace(value=True))
+    bridge._card = SimpleNamespace(mcpWebSection=section)
+    bridge._get_mcp_manager = lambda: _Mgr()
+    bridge._get_servers = lambda: [{"name": "figma", "enabled": False}]
 
-    card._refresh_status_dots()
+    bridge._refresh_status_dots()
 
-    assert card._server_rows["figma"]._current_state == MCPState.AUTH_EXPIRED
+    states = [args for fn, args in calls if fn == "__setMcpStates"]
+    assert states and states[-1][0] == [["figma", "授权失效", "danger"]]

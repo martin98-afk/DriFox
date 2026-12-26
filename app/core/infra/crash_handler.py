@@ -8,7 +8,7 @@ Python 层异常有 sys.excepthook / sys.unraisablehook 兜底（main.py），
 dump 并以 InfoBar 横幅告知报告位置，解决「闪退后无从排查」的问题。
 
 判定规则：
-- dump 文件含「Windows fatal exception」（faulthandler）或「[DRIFOX VEH」（VEH
+- dump 文件含「Fatal Python error:」「Windows fatal exception」（faulthandler）或「[DRIFOX VEH」（VEH
   捕获器）现场标记 → 发生过原生崩溃，InfoBar 报告
 - 未命中标记的文件一律保留（证据保全，不误删）——空文件也可能来自取证链
   尚未覆盖的崩溃形态
@@ -383,7 +383,7 @@ def check_pending_crashes(logs_dir: Path) -> list:
                 content = f.read_text(encoding="utf-8", errors="replace")
             except Exception:
                 continue
-            if EXCEPTION_MARK in content or VEH_MARK in content:
+            if EXCEPTION_MARK in content or VEH_MARK in content or "Fatal Python error:" in content:
                 pending.append(f)
             # 证据保全（T16 P0）：不再删除未命中标记的文件，杜绝误删真崩溃现场
         pending.sort(key=lambda p: p.stat().st_mtime)
@@ -444,6 +444,23 @@ def _nearby_wer_report(crash_log: Path, window_s: float = 600.0) -> Optional[str
         return None
 
 
+def report_pending_crashes(logs_dir: Path, *, enabled: bool, parent=None) -> None:
+    """关闭启动横幅时也将旧报告标记已读，保留文件，避免重新开启时集中弹出。"""
+    for dump in check_pending_crashes(logs_dir):
+        logger.warning(f"[CrashHandler] 检测到上次崩溃报告: {dump}")
+        if enabled:
+            prompt_crash_report(dump, parent=parent)
+        else:
+            _mark_reported(dump)
+
+
+def _mark_reported(dump: Path) -> None:
+    try:
+        dump.rename(dump.with_name(dump.name + ".reported"))
+    except OSError as exc:
+        logger.warning(f"[CrashHandler] 标记已读失败: {exc}")
+
+
 def prompt_crash_report(dump_path: Path, parent=None) -> None:
     """以 InfoBar 横幅展示上次崩溃摘要，并提供打开报告目录的入口。
 
@@ -454,7 +471,7 @@ def prompt_crash_report(dump_path: Path, parent=None) -> None:
         from PyQt5.QtCore import Qt, QUrl
         from PyQt5.QtGui import QDesktopServices
         from PyQt5.QtWidgets import QHBoxLayout, QWidget
-        from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
+        from app.ui import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
 
         dump_path = Path(dump_path)
         try:
@@ -514,12 +531,9 @@ def prompt_crash_report(dump_path: Path, parent=None) -> None:
         bar.show()
         # 报告已告知 → 重命名标记已读：文件保留供排查（崩溃证据不可再生），
         # 后缀变化使 check_pending_crashes 不再命中，避免重复提示
-        try:
-            dump_path.rename(dump_path.with_name(dump_path.name + ".reported"))
-        except Exception:
-            pass
+        _mark_reported(dump_path)
     except Exception:
-        pass
+        logger.exception("[CrashHandler] 显示崩溃报告失败")
 
 
 def _silent_remove(path: Path) -> None:

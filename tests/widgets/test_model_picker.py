@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
-from qfluentwidgets import BodyLabel
+from app.ui import BodyLabel
 
 from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
 
@@ -40,6 +40,19 @@ def test_roundtrip_and_follow_state(qapp):
     row.setCurrentData("")
     assert row.currentData() == ""
     assert row.model_combo.isEnabled() is False
+
+
+def test_disabled_model_hint_is_never_an_option(qapp):
+    row = _build_row([("空服务商", [])])
+    assert row.model_combo.placeholderText() == "请先选择服务商"
+    assert row.model_combo.count() == 0
+    assert row.currentData() == ""
+    row.setCurrentData("空服务商:")
+    assert row.model_combo.placeholderText() == "暂无可用模型"
+    assert row.model_combo.currentData() is None
+    row.setCurrentData("旧模型")
+    assert row.model_combo.placeholderText() == ""
+    assert row.currentData() == "旧模型"
 
 
 def test_set_current_data_does_not_emit(qapp):
@@ -160,3 +173,23 @@ def test_unknown_selected_model_is_marked_unavailable(qapp):
     row.setCurrentData("Command Code:已关闭的模型")
     assert row.currentData() == "Command Code:已关闭的模型"
     assert row.model_combo.currentText() == "已关闭的模型（不在可用列表）"
+
+
+def test_plugin_picker_can_retire_during_theme_refresh(qapp, monkeypatch):
+    """设置卡重建可能恰好在解析主题时释放下拉控件，延迟的回调也不能访问旧对象。"""
+    from PyQt5 import sip
+
+    row = _build_row()
+    combo = row.provider_combo
+    refresh = combo._sync_style
+    style = combo._style
+
+    def retire(colors):
+        sheet = style(colors)
+        sip.delete(row)
+        return sheet
+
+    monkeypatch.setattr(combo, "_style", retire)
+    refresh()
+    assert sip.isdeleted(combo)
+    refresh()

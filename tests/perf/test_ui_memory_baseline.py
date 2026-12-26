@@ -258,7 +258,7 @@ def _build_window(qapp):
         return _CACHED_WIN
     from PyQt5.QtWidgets import QWidget
 
-    from qfluentwidgets import Theme, setTheme
+    from app.ui import Theme, setTheme
 
     setTheme(Theme.DARK)
 

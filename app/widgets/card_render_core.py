@@ -66,6 +66,7 @@ from app.utils.design_tokens import (
 # 正文 HTML 的圆角变量串：与 design_tokens.BorderRadius 同源，
 # 保证 Web 侧（消息正文）与 Qt 侧（控件）使用同一套圆角节奏。
 _BORDER_RADIUS_CSS_VARS = BorderRadius.CSS_VARS
+from app.utils.render_cache import render_cache
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
 from app.widgets.flow_layout import FlowLayout
@@ -223,7 +224,7 @@ _PRE_CONTENT_PATTERN = re.compile(r"<pre[^>]*>(.*?)</pre>", re.DOTALL)
 _TOOL_NAME_PATTERN = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
 # 未闭合 `<tool>` 是否真的是协议块：真实块由 content_to_markdown 生成，恒以
 # `name:` 行起首；模型正文里的字面 `<tool>` 后面接普通句子。判据只认首个非空行。
-_TOOL_PROTOCOL_HEAD_RE = re.compile(r"^name:\s*\S", re.MULTILINE)
+_TOOL_PROTOCOL_HEAD_RE = re.compile(r"\n*name:\s*\S")
 _TOOL_SUCCESS_PATTERN = re.compile(r"^success:\s*(.+?)\s*$", re.MULTILINE)
 _TOOL_ID_PATTERN = re.compile(r"^tool_call_id:\s*(.+?)\s*$", re.MULTILINE)
 # 只匹配实际字段名，避免日志内容中的“状态: running”等屏蔽结果
@@ -297,10 +298,49 @@ def current_icon_prefix() -> str:
 _unescape_html = unescape  # 别名，保持语义清晰
 
 
+# 只预热内置语言。Pygments 首次构造会在类上编译正则，同一语言的别名共用一把初始化锁。
+_LEXER_GUARDS: dict[str, threading.Lock] = {}
+for _aliases in (
+    "python py python3 py3", "javascript js", "typescript ts", "json", "bash sh", "rust rs", "go", "cpp c++"
+):
+    _LEXER_GUARDS.update(dict.fromkeys(_aliases.split(), threading.Lock()))
+_lexer_warmup: concurrent.futures.Future | None = None
+
+
+def prewarm_history_lexer(text: str) -> None:
+    """懒渲染前只看正文开头的第一个代码围栏。线程池只接收语言名，不持有消息或卡片。"""
+    global _lexer_warmup
+    if _lexer_warmup is not None and not _lexer_warmup.done():
+        return
+    start = text.find("```", 0, 2048)
+    if start < 0:
+        return
+    end = text.find("\n", start + 3, start + 24)
+    if end < 0:
+        return
+    language = text[start + 3 : end].strip()
+    if language not in _LEXER_GUARDS or language in _LEXER_CACHE:
+        return
+    try:
+        _lexer_warmup = _RENDER_POOL.submit(_get_lexer_cached, language)
+    except RuntimeError:
+        pass  # 线程池已关闭，正式绘制仍能按需构造。
+
+
 def _get_lexer_cached(lang: str):
-    """按语言名缓存 lexer 实例（lexer 构造开销大，含完整词法分析器初始化）"""
+    """缓存命中直接返回。尚未开始的预热任务不阻塞当前绘制。"""
     if not lang:
         return _TEXT_LEXER
+    if (lexer := _LEXER_CACHE.get(lang)) is not None:
+        return lexer
+    guard = _LEXER_GUARDS.get(lang)
+    if guard is None:
+        return _load_lexer(lang)
+    with guard:
+        return _load_lexer(lang)
+
+
+def _load_lexer(lang: str):
     lex = _LEXER_CACHE.get(lang)
     if lex is None:
         try:
@@ -359,9 +399,8 @@ def _get_formatter_cached():
 # 局部 formatter（B3）各自实例稳定，实例变即 key 变，不会旧产物假命中。
 # 流式活动块内容每批增长 → key 每批变属预期 miss（活动块走尾部 4000 降级路径）；
 # 收益集中在已闭合块 = formalize / v1 重渲场景，二次起直接命中。
-# 128 条上限：高亮产物约为源码 10~15 倍（B3 注释实测 12KB→154KB），超限 LRU
-# 淘汰；异常不入缓存（lru_cache 默认行为），失败由调用侧兜底为 escape 纯文本。
-@lru_cache(maxsize=128)
+# 高亮产物可达源码的 10~15 倍，按输入和产物的实际大小共同淘汰。
+@render_cache(maxsize=128, max_bytes=4 * 1024 * 1024)
 def _highlight_block_cached(code_text: str, lang: str, formatter) -> str:
     """单代码块高亮并提取 <pre> 内部 HTML（产物完整非截断）。
 
@@ -955,7 +994,7 @@ def _promote_render_fences_html(html: str) -> str:
 
 # 列表标签扫描：属性里可能带引号包裹的 '>'，逐个字符吃属性避免截断。
 _LIST_TAG_RE = re.compile(r"<(/?)(ol|ul|li)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", re.IGNORECASE)
-_LI_TAG_RE = re.compile(r"<li\b", re.IGNORECASE)
+_OL_TAG_RE = re.compile(r"<ol\b", re.IGNORECASE)
 
 def number_ordered_lists(html: str) -> str:
     """给有序列表的直接子项补 ``data-n``，供 CSS 画序号。
@@ -965,7 +1004,7 @@ def number_ordered_lists(html: str) -> str:
     改为 ``list-style:none`` + ``::before{content:attr(data-n)}``，编号在这里
     生成。``<ul>`` 不受影响；``<li value>`` 按 HTML 语义重置后续编号。
     """
-    if not _LI_TAG_RE.search(html):
+    if not _OL_TAG_RE.search(html):
         return html
     pieces: list[str] = []
     position = 0
@@ -1048,52 +1087,19 @@ def _wrap_code_blocks_with_copy_button_web(
         # 生成行号（纯文本，每行一个数字）
         line_numbers_text = "\n".join(str(i + 1) for i in range(line_count))
 
-        # 构建新的代码容器（行号固定 + 代码可横向滚动）
-        code_block_html = f"""
-        <div class="code-container">
-            <div class="line-numbers">{escape(line_numbers_text)}</div>
-            <div class="code-content">
-                <pre>{inner_code_html}</pre>
-            </div>
-        </div>
-        """
-
-        return f'''
-        <div style="
-            position: relative;
-            margin: 12px 0;
-            background: transparent;
-            border: 1px solid var(--code-border, rgba(58, 63, 71, 0.6));
-            border-radius: 10px;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.18), 0 1px 3px rgba(0,0,0,0.2);
-            font-family: Consolas, monospace;
-            font-size: {_font_size}px;
-        ">
-            <!-- 顶部工具栏区域 -->
-            <div style="
-                display: flex; justify-content: space-between; align-items: center;
-                padding: 6px 10px; height: 30px; background: var(--code-toolbar, rgba(255, 255, 255, 0.03));
-                border-bottom: 1px solid var(--code-border, rgba(45, 45, 57, 0.5)); border-radius: 10px 10px 0 0;
-            ">
-                {f'<span style="color: var(--accent-warm, #FFA500); font-size: {_font_size}px; font-weight: bold;">{lang}</span>' if lang else '<span style="color: var(--text-muted, #888);">Plain Text</span>'}
-                <div style="display: flex; gap: 12px; align-items: center; padding-right: 4px;">
-                    <button type="button" data-action="save_file" data-lang="{lang}" data-copy="{b64_copy}" class="code-btn" data-tooltip="保存本地文件" style="width: 30px; height: 30px; background: transparent; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px;">
-                        <span class="ci ci-save"></span>
-                    </button>
-                    <button type="button" data-action="copy" data-copy="{b64_copy}" class="code-btn" data-tooltip="复制代码" style="width: 30px; height: 30px; background: transparent; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px;">
-                        <span class="ci ci-copy"></span>
-                    </button>
-                </div>
-            </div>
-            <!-- 可横向滚动的代码区域 -->
-            <div style="
-                padding: 8px 0 0 0;
-                border-radius: 0 0 10px 10px;
-            ">
-                {code_block_html}
-            </div>
-        </div>
-        '''
+        # 多代码块历史共用骨架样式，避免每段重复传输和解析整份工具栏 CSS。
+        label = escape(lang) if lang else "Plain Text"
+        label_class = "dfx-code-lang" if lang else "dfx-code-plain"
+        return (
+            f'<div class="dfx-code" style="font-size:{_font_size}px">'
+            f'<div class="dfx-code-bar"><span class="{label_class}">{label}</span>'
+            f'<button type="button" class="code-btn ci-save" data-action="save_file" data-lang="{escape(lang)}" '
+            f'data-copy="{b64_copy}" data-tooltip="保存本地文件" aria-label="保存本地文件"></button>'
+            f'<button type="button" class="code-btn ci-copy" data-action="copy" data-copy="{b64_copy}" '
+            'data-tooltip="复制代码" aria-label="复制代码"></button></div>'
+            f'<div class="code-container"><div class="line-numbers">{line_numbers_text}</div>'
+            f'<div class="code-content"><pre>{inner_code_html}</pre></div></div></div>'
+        )
 
     return _CODE_BLOCK_WITH_LANG_PATTERN.sub(replacer, html)
 
@@ -1108,6 +1114,10 @@ def _looks_like_table_separator(line: str) -> bool:
     if not set(stripped) <= set("|:- \t"):
         return False
     return len(stripped.strip("|").split("|")) >= 2
+
+
+# Python-Markdown 要求闭栏与开栏的字符及长度相同，且闭栏后只有空白。
+_FENCE_MARKER_RE = re.compile(r"`{3,}|~{3,}")
 
 
 def _normalize_table_blocks(md_text: str) -> str:
@@ -1133,19 +1143,19 @@ def _normalize_table_blocks(md_text: str) -> str:
         return md_text
     lines = md_text.split("\n")
     out: list = []
-    in_fence = False
+    fence_marker = ""
     i = 0
     n = len(lines)
     while i < n:
         line = lines[i]
-        if line.lstrip(" \t")[:3] in ("```", "~~~"):
-            in_fence = not in_fence
-            out.append(line)
-            i += 1
-            continue
-        if (
-            not in_fence
-            and "|" in line
+        stripped = line.strip()
+        if fence_marker:
+            if line.rstrip() == fence_marker:
+                fence_marker = ""
+        elif opening := _FENCE_MARKER_RE.match(stripped):
+            fence_marker = opening.group()
+        elif (
+            "|" in line
             and i + 1 < n
             and _looks_like_table_separator(lines[i + 1])
         ):
@@ -1197,14 +1207,17 @@ def _escape_bare_hash_headers(md_text: str) -> str:
     if "#" not in md_text:
         return md_text
     out: list = []
-    in_fence = False
+    fence_marker = ""
     raw_tag = ""  # 非空 = 正处于 <style>/<script> 原样块内
     for line in md_text.split("\n"):
-        if line.lstrip(" \t")[:3] in ("```", "~~~"):
-            in_fence = not in_fence
+        stripped = line.strip()
+        if fence_marker:
+            if line.rstrip() == fence_marker:
+                fence_marker = ""
             out.append(line)
             continue
-        if in_fence:
+        if opening := _FENCE_MARKER_RE.match(stripped):
+            fence_marker = opening.group()
             out.append(line)
             continue
         if raw_tag:
@@ -1245,12 +1258,12 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     fence_marker = ""
     fence_open_line = -1
     for _li, _line in enumerate(md_text.split("\n")):
-        _tok = _line.lstrip(" \t")[:3]
+        stripped = _line.strip()
         if fence_marker:
-            if _tok == fence_marker:
+            if _line.rstrip() == fence_marker:
                 fence_marker = ""
-        elif _tok in ("```", "~~~"):
-            fence_marker = _tok
+        elif opening := _FENCE_MARKER_RE.match(stripped):
+            fence_marker = opening.group()
             fence_open_line = _li
     if fence_marker:
         # 流式中间态：末尾未闭合 fence 若是图表语言，改语言标记降级为骨架占位。
@@ -1266,11 +1279,9 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
         # 插件注册的 fence 也要改标（否则半截源码会被当成品渲染）。
         lines = md_text.split("\n")
         stripped = lines[fence_open_line].strip()
-        lang_token = stripped[3:].strip()
-        if (
-            lang_token.lower() in ("mermaid", "echarts", "html", "widget", "svg")
-            or _get_plugin_fence_renderer(lang_token.lower()) is not None
-        ):
+        opening = _CHART_FENCE_OPEN_RE.match(stripped)
+        if opening and _is_render_fence_lang(opening.group(2)):
+            lang_token = opening.group(2)
             lines[fence_open_line] = lines[fence_open_line].replace(
                 lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1
             )
@@ -1299,13 +1310,13 @@ def _svg_block_end(text: str, start: int) -> int | None:
     return None
 
 
-def _svg_stream_prefix(text: str, state=None) -> str:
+def _svg_stream_prefix(text: str, state=None, *, chart_ends=None) -> str:
     """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。
 
     `state` 为 `StreamScan` 时直接取增量扫描的 svg_cut（与全量结果逐项相等，
     见 tests/widgets/test_stream_scan_consistency.py）；None 保留原全量实现。
     """
-    if state is not None:
+    if state is not None and chart_ends is None:
         cut = int(state.svg_cut)
         return text if cut >= len(text) else text[:cut]
     if "<" not in text:
@@ -1320,11 +1331,13 @@ def _svg_stream_prefix(text: str, state=None) -> str:
         if token[0] in "`~":
             line_end = text.find("\n", match.end())
             info = text[match.end():line_end if line_end >= 0 else None].strip().lower()
-            close = re.compile(r"^ {0,3}" + token[0] + "{" + str(len(token)) + r",}[ \t]*$", re.M)
+            close = re.compile(r"^" + token + r"[ \t]*$", re.M)
             end = close.search(text, line_end + 1) if line_end >= 0 else None
             if end is None:
                 return text[:start] if info == "svg" or (line_end < 0 and "svg".startswith(info)) else text
             pos = end.end()
+            if chart_ends is not None and info == "svg":
+                chart_ends.append(pos)
         elif token == "<style":
             end = re.search(r"</style\s*>", text[match.end():], re.I)
             if end is None:
@@ -1335,9 +1348,47 @@ def _svg_stream_prefix(text: str, state=None) -> str:
             if end is None:
                 return text[:start]
             pos = end
+            if chart_ends is not None and (pos == len(text) or text[pos] in "\r\n"):
+                chart_ends.append(pos)
         else:
             return text[:start]
     return text
+
+
+class ChartPrefix:
+    """只为正在输出的最后一个文字块保留已闭合图表，复用切分后的字符串。"""
+
+    def __init__(self, parts=()):
+        self.parts = list(parts)
+        self.tags = tuple(_registered_tag_names_safe())
+
+    def split(self, text: str):
+        # 闭合围栏可能被下一批追加的字符重新打开。仅当后接换行或仍在末尾时复用。
+        start = 0
+        tags = tuple(_registered_tag_names_safe())
+        if self.tags != tags:
+            self.parts.clear()
+            self.tags = tags
+        for part in self.parts:
+            end = start + len(part)
+            if not text.startswith(part, start) or (end < len(text) and text[end] != "\n"):
+                self.parts.clear()
+                start = 0
+                break
+            start = end
+
+        tail = text[start:]
+        ends = []
+        visible = _svg_stream_prefix(tail, chart_ends=ends)
+        if _text_has_protocol_tag(visible):
+            # 遇到工具、思考或插件标签时，将完整前缀交回原来的协议处理路径。
+            self.parts.clear()
+            return None
+        cursor = 0
+        for end in ends:
+            self.parts.append(visible[cursor:end])
+            cursor = end
+        return self.parts, visible[cursor:], len(tail) - len(visible)
 
 
 def _protect_inline_svg_blocks(md_text: str) -> str:
@@ -1360,16 +1411,20 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
     out_lines = []
     buf: list = []
     in_svg = False
-    in_fence = False
+    fence_marker = ""
     for line in lines:
         stripped = line.strip()
         if not in_svg:
-            # fix: 补 ~~~ 形态（对齐 _sanitize_incomplete_markdown 双形态口径）：
-            # SVG 保护圈的 fence 翻转此前只认 ```，~~~ 围栏内的 SVG 会被误撕。
-            # 保持既有「行首三连翻转」简化语义，不引入 marker 配对。
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                in_fence = not in_fence
-            if not in_fence and re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
+            if fence_marker:
+                if line.rstrip() == fence_marker:
+                    fence_marker = ""
+                out_lines.append(line)
+                continue
+            if opening := _FENCE_MARKER_RE.match(stripped):
+                fence_marker = opening.group()
+                out_lines.append(line)
+                continue
+            if re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
                 in_svg = True
                 buf = [line]
                 continue
@@ -1409,6 +1464,51 @@ def _get_think_block_styles() -> str:
 # 服务端没有独立 title 字段（事件只带 delta / summary_index），ChatGPT 与
 # Codex 客户端那个分段标题就是这一行加粗文本（2026-11-07 实测 OpenCode Go）。
 _THINK_TITLE_RE = re.compile(r"^\s*\*\*(.+?)\*\*\s*$")
+
+
+def _think_sections(content: str, *, streaming: bool = False) -> list[tuple[str, str]]:
+    """识别独占一行的摘要标题，兼容旧会话中首尾相接的多段 **标题**。"""
+    if not content.lstrip().startswith("**"):
+        return []
+    sections = []
+    title = ""
+    body = []
+    fence = ""
+    lines = content.split("\n")
+    for number, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            fence = "" if fence and stripped.startswith(fence) else fence or stripped[:3]
+        partial = streaming and number == len(lines) - 1
+        if not fence and stripped.startswith("**") and (partial or stripped.endswith("**")):
+            # 只在完整标题之间拆分四颗星，保留正文中的幂运算、行内强调和代码。
+            headings = stripped[2:].split("****")
+            headings[-1] = headings[-1].rstrip("*") if partial else headings[-1][:-2]
+            if partial and not headings[-1]:
+                headings.pop()
+            if all(h.strip() and "**" not in h for h in headings):
+                for heading in headings:
+                    if title:
+                        sections.append((title, "\n".join(body).strip()))
+                    title, body = heading.strip(), []
+                continue
+        if not title and stripped:
+            return []
+        if not partial or stripped != "*":
+            body.append(line)
+    if title:
+        sections.append((title, "\n".join(body).strip()))
+    return sections
+
+
+def _think_display_text(content: str, *, streaming: bool = False) -> str:
+    """仅投影视图文本。首个星号、尾部未收齐的分隔符都留到后续包判定。"""
+    if streaming and content.strip() in ("*", "**"):
+        return ""
+    sections = _think_sections(content, streaming=streaming)
+    if not sections:
+        return content
+    return "\n".join(part for section in sections for part in section if part)
 
 
 def _split_think_title(content: str) -> tuple:
@@ -1630,10 +1730,13 @@ def _render_tool_streaming_block(
 
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
     preview_text = preview or "准备中..."
+    waiting = _tool_preview_is_placeholder(tool_name, preview_text, char_count)
+    # 插件的自然语言预览常自带工具名，避免标题与参数重复显示同一个动词。
+    if cn_name and preview_text.startswith(cn_name + " "):
+        preview_text = preview_text[len(cn_name) :].lstrip()
     preview_display = escape(preview_text)
     title_steps, title_ms = tool_entry_timing(cn_name)
     preview_steps, preview_ms = tool_entry_timing(preview_text)
-    waiting = _tool_preview_is_placeholder(tool_name, preview_text, char_count)
     pending_params = ' data-awaiting-args=""' if waiting else ""
     # 五层裁剪共用一条时间线。紫色尾迹在后，青色前沿内嵌一束窄高光。
     sweep_layers = "".join(
@@ -1680,6 +1783,25 @@ def _render_tool_streaming_block(
     </div>"""
 
 
+def _render_think_sections(sections: list[tuple[str, str]], compact: bool, key: str, flip_attr: str) -> str:
+    """多段摘要只占一行，沿用工具区的键盘操作和折叠状态恢复。"""
+    kind = "think-compact" if compact else "think-block"
+    rows = []
+    for title, body in sections:
+        detail = f'<div class="think-section-body">{escape(body)}</div>' if body else ""
+        rows.append(f'<div class="think-section"><span>{escape(title)}</span>{detail}</div>')
+    return (
+        f'<div class="cm-collapsible {kind} think-sections" data-block-key="{key}"{flip_attr} data-expanded="false">'
+        '<button type="button" class="cm-collapsible__summary" aria-expanded="false">'
+        f'<span class="think-compact__icon">{_get_think_icon_html(scale_icon_size(14))}</span>'
+        f'<span class="think-section-latest">{escape(sections[-1][0])}</span>'
+        '<span class="think-section-expanded">思考摘要</span>'
+        f'<span class="think-section-count">{len(sections)} 段</span>'
+        '<span class="cm-collapsible__chevron" aria-hidden="true"></span></button>'
+        f'<div class="cm-collapsible__body"><div class="think-section-list">{"".join(rows)}</div></div></div>'
+    )
+
+
 def _render_think_block(content: str, completed: bool = True, compact: bool = False, flip_idx: int = -1) -> str:
     # 🆕 FLIP 稳定键：流式态（.think-streaming）与完成态（.think-compact/.think-block）
     # 用的是不同 DOM 结构与不同 block-key（后者按内容哈希），导致结束态重排时
@@ -1691,7 +1813,11 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
         # ── 完成态 ──
         # Responses 摘要自带小节标题（首行 **标题**）：标题进 summary 行、正文去掉该行，
         # 避免展开后重复一行带星号的标题。无标题时回到旧行为（预览采样）。
-        think_title, think_body = _split_think_title(content)
+        block_key = "think-" + hashlib.sha1(f"{content}|1".encode("utf-8")).hexdigest()[:12]
+        sections = _think_sections(content)
+        if len(sections) > 1:
+            return _render_think_sections(sections, compact, block_key, _flip_attr)
+        think_title, think_body = sections[0] if sections else _split_think_title(content)
 
         # ── 简洁模式：纯文本行，不走折叠框（避免 save/restore 导致的消失→重现闪烁）──
         # 带标题的摘要同时显示正文摘句。
@@ -1702,8 +1828,6 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
             label = escape(sample or preview)
             if title:
                 label = f"<strong>{escape(title)}</strong>" + (f" · {escape(sample)}" if sample else "")
-            block_seed = f"{content}|1"
-            block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
             # 图标与文字用固定宽图标框 + margin 对齐：Qt WebEngine 5.15(Chromium 83)
             # 布局层不支持 flex gap（CSS.supports 报 true 但盒宽不变），靠 gap 撑的
             # 间距全部失效 → 思考行文字贴图标右缘，比工具行少 14px。
@@ -1715,7 +1839,7 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
             )
 
         # ── 非简洁模式：完整折叠框UI（图标标签 + 预览 + 可展开全文）──
-        body_source = think_body or content
+        body_source = think_body or think_title or content
         think_icon = _get_think_icon_html()
         status_text = f'<span class="think-bulb">{think_icon}</span>'
         font_style = _get_think_block_styles()
@@ -1723,8 +1847,6 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
         preview = think_title or _get_think_preview(body_source)
         preview_weight = '500' if think_title else 'normal'
         content_escaped = escape(_strip_code_blocks(body_source))
-        block_seed = f"{content}|1"
-        block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
         # 预览文字单行省略：长预览不再折行撑高 summary 行（视觉升级）
         summary_right = (
             f'<span style="color: var(--text-secondary); font-weight: {preview_weight}; margin-left: 12px; '
@@ -1745,9 +1867,10 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
 </div>"""
 
     # 首帧及重新挂载时直接使用当前快照，HTML 中只插入转义后的文本。
+    preview = escape(_think_display_text(content, streaming=True))
     return (
         f'<div class="think-streaming"{_flip_attr} data-streaming="true">'
-        f'<div class="think-streaming-live"><div class="think-streaming-live-text">{escape(content)}</div></div></div>'
+        f'<div class="think-streaming-live"><div class="think-streaming-live-text">{preview}</div></div></div>'
     )
 
 
@@ -1760,8 +1883,11 @@ def _render_think_block_lightweight(content: str, completed: bool = True) -> str
     """
     if completed:
         # ── 完成态：可折叠UI（图标 + 预览 + 可展开全文） ──
-        think_title, think_body = _split_think_title(content)
-        body_source = think_body or content
+        sections = _think_sections(content)
+        if len(sections) > 1:
+            return _render_think_sections(sections, False, "think-light", "")
+        think_title, think_body = sections[0] if sections else _split_think_title(content)
+        body_source = think_body or think_title or content
         think_icon = _get_think_icon_html()
         status_text = f'<span class="think-bulb">{think_icon}</span>'
         content_escaped = escape(body_source)
@@ -2149,7 +2275,38 @@ def _should_use_qt_renderer(content: Any, streaming: bool = False) -> bool:
     return True
 
 
-def _has_unclosed_chart_fence(text: str) -> bool:
+class LiveFenceScan:
+    """只复用换行处且所有围栏已配对的前缀。未闭合段仍从开栏之前重新判定。"""
+
+    __slots__ = ("_closed",)
+
+    def __init__(self):
+        self._closed = ""
+
+    def scan(self, text: str) -> tuple[int, bool]:
+        if not text.startswith(self._closed):
+            self._closed = ""
+        offset = len(self._closed)
+        if offset == len(text):
+            return -1, False
+        if text.find("~~~", offset) < 0 and text.find("```", offset) < 0:
+            pos, inside = -1, False
+        else:
+            pos, inside = _scan_chart_fences(text[offset:])
+        # 必须等到整行确定。分包可能补上语言名、另一个反引号或闭合行。
+        if not inside:
+            if text.endswith("\n"):
+                self._closed = text
+            elif len(text) - offset >= 1024:
+                # 分包可能始终停在半行。跳过不含围栏的尾行时，前一行仍在栏外。
+                # 隔一段再更新，避免每个 token 都复制长前缀。
+                end = text.rfind("\n", offset) + 1
+                if end > offset and not _CHART_FENCE_MARK_RE.search(text, end):
+                    self._closed = text[:end]
+        return (offset + pos if pos >= 0 else -1), inside
+
+
+def _has_unclosed_chart_fence(text: str, *, fences: LiveFenceScan | None = None) -> bool:
     """检测文本是否停在未闭合的渲染型 fence（图表/卡片类）内部。
 
     fence 开闭按行首 ``` / ~~~ 判定（与 _extract_fenced_code 同语义）。
@@ -2165,7 +2322,7 @@ def _has_unclosed_chart_fence(text: str) -> bool:
         return True
     if "```" not in text and "~~~" not in text:
         return False
-    chart_pos, inside = _scan_chart_fences(text)
+    chart_pos, inside = fences.scan(text) if fences is not None else _scan_chart_fences(text)
     # 单独三个围栏符也可能是新开栏。已经配对的闭合行则立即撤掉占位。
     return chart_pos >= 0 or (inside and partial_tail is not None)
 
@@ -2188,7 +2345,7 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
         stripped = text[start:consumed].strip()
         if not marker:
             opening = _CHART_FENCE_OPEN_RE.match(stripped)
-            marker = opening.group(1) if opening else stripped[:3]
+            marker = opening.group(1) if opening else _FENCE_MARKER_RE.match(stripped).group()
             if opening:
                 lang = opening.group(2)
                 # 只在本次扫描内复用，下一批可立即看到插件注册表的变化。
@@ -2196,7 +2353,7 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
                     render_langs[lang] = _is_render_fence_lang(lang)
                 if render_langs[lang]:
                     chart_pos = start
-        elif stripped.startswith(marker):
+        elif start == line_start and stripped == marker:
             marker = ""
             chart_pos = -1
     return chart_pos, bool(marker)
@@ -2236,7 +2393,6 @@ def _last_para_break_outside_fence(md: str) -> int:
     """
     if "```" not in md and "~~~" not in md:
         return md.rfind("\n\n")
-    inside = False
     marker = ""
     last = -1
     i = 0
@@ -2247,16 +2403,16 @@ def _last_para_break_outside_fence(md: str) -> int:
             j = i
             while j < n and md[j] in " \t":
                 j += 1
-            tok = md[j : j + 3]
-            if tok in ("```", "~~~"):
-                if not inside:
-                    inside = True
-                    marker = tok
-                elif tok == marker:
-                    inside = False
-                i = j + 3
+            if opening := _FENCE_MARKER_RE.match(md, j):
+                if not marker:
+                    marker = opening.group()
+                else:
+                    end = md.find("\n", opening.end())
+                    if i == j and md[j : end if end >= 0 else n].rstrip() == marker:
+                        marker = ""
+                i = opening.end()
                 continue
-        if not inside and md.startswith("\n\n", i):
+        if not marker and md.startswith("\n\n", i):
             last = i
             i += 2
             continue
@@ -2293,7 +2449,6 @@ def _last_closed_fence_end(md: str) -> int:
     """
     if "```" not in md and "~~~" not in md:
         return -1
-    inside = False
     marker = ""
     last_end = -1
     i = 0
@@ -2303,17 +2458,15 @@ def _last_closed_fence_end(md: str) -> int:
             j = i
             while j < n and md[j] in " \t":
                 j += 1
-            tok = md[j : j + 3]
-            if tok in ("```", "~~~"):
-                if not inside:
-                    inside = True
-                    marker = tok
-                elif tok == marker:
-                    inside = False
-                    # 闭合行可能带语言/说明后缀（```js），结束点取该行换行之后
-                    _eol = md.find("\n", j)
-                    last_end = (_eol + 1) if _eol != -1 else n
-                i = j + 3
+            if opening := _FENCE_MARKER_RE.match(md, j):
+                if not marker:
+                    marker = opening.group()
+                else:
+                    end = md.find("\n", opening.end())
+                    if i == j and md[j : end if end >= 0 else n].rstrip() == marker:
+                        marker = ""
+                        last_end = end + 1 if end >= 0 else n
+                i = opening.end()
                 continue
         i += 1
     return last_end
@@ -2587,9 +2740,8 @@ def find_tool_segment_by_call_id(md_text: str, tool_call_id: str) -> str | None:
         i = end + len("</tool>")
 
 
-# perf: maxsize 128→64（#21 裁决）：条目 40KB 级大 HTML 常驻内存减半；64 槽覆盖
-# 历史重绘/主题切换的 50 条 replay 全命中（16 槽会全 miss），现实占用 ~0.2MB
-@lru_cache(maxsize=64)
+# 保留小工具块的重绘命中率，长结果和展开后的 HTML 共享 4 MiB。
+@render_cache(maxsize=64, max_bytes=4 * 1024 * 1024)
 def _render_tool_block_content(
     content: str, compact: bool = False, heavy_caps=None, lazy_body: bool = False, body_only: bool = False
 ) -> str:
@@ -2639,10 +2791,23 @@ def _render_tool_block_content(
     result_search_start = 0  # 默认值
     tool_args_str = ""
 
+    parsed_args = None
     if args_start != -1:
         brace_start = content.find("{", args_start)
         if brace_start != -1:
-            # 找到最外层的 } 或 ]（结束 JSON/数组）
+            # 内置工具的参数是单行 JSON。直接解码，跳过逐字符括号匹配和二次解析。
+            line_end = content.find("\n", brace_start)
+            if line_end == -1:
+                line_end = len(content)
+            line = content[brace_start:line_end].rstrip()
+            if line.endswith("}"):
+                try:
+                    parsed_args = json.loads(line)
+                    result_search_start = line_end
+                except json.JSONDecodeError:
+                    pass
+        if brace_start != -1 and parsed_args is None:
+            # 多行、同一行混有其它字段或尚未闭合时保留原有容错路径。
             depth = 0
             i = brace_start
             in_string = False
@@ -2679,8 +2844,8 @@ def _render_tool_block_content(
             if not tool_args_str and brace_start >= 0:
                 tool_args_str = content[brace_start:]
                 result_search_start = i
-        else:
-            line = content[args_start:].split("\n")[0]
+        elif brace_start == -1:
+            line = content[args_start:].split("\n", 1)[0]
             tool_args_str = line[args_start + 5 :].strip()
             result_search_start = args_start + len(line)
     else:
@@ -2718,8 +2883,9 @@ def _render_tool_block_content(
     if _render_mode_fast == "none":
         return ""
     if _render_mode_fast == "inline":
-        _quick_args = {}
-        if tool_args_str:
+        if parsed_args is not None:
+            _quick_args = parsed_args
+        elif tool_args_str:
             try:
                 _quick_args = json.loads(tool_args_str)
                 if not isinstance(_quick_args, dict):
@@ -2777,8 +2943,9 @@ def _render_tool_block_content(
             echarts_content = echarts_after.strip()
 
     # ========== 解析 args JSON 为字典 ==========
-    args_dict = {}
-    if tool_args_str:
+    if parsed_args is not None:
+        args_dict = parsed_args
+    elif tool_args_str:
         # 1. 尝试完整 JSON 解析
         try:
             args_dict = json.loads(tool_args_str)
@@ -3124,15 +3291,18 @@ def _inject_tool_blocks(
             parts.append(md_text[i:].replace("</tool>", ""))
             break
         parts.append(md_text[i:start_idx])
-        end_idx = md_text.find("</tool>", start_idx + len("<tool>"))
-        content_head = md_text[start_idx + len("<tool>") :].lstrip("\n")
+        # 只切当前块。在每个开标签处复制整段余文会让多工具回复的重绘成本呈平方增长。
+        content_start = start_idx + len("<tool>")
+        end_idx = md_text.find("</tool>", content_start)
         if end_idx != -1:
-            content = md_text[start_idx + len("<tool>") : end_idx]
+            content = md_text[content_start:end_idx]
             # 🐛 协议段防重复（2026-10-25）：无 tool_call_id 字段的闭合块 = 模型
             # 正文照抄的协议文本（真实工具结果由 worker 写入 markdown，必带 id）。
             # 渲染成卡会与真实完成块内容重复，且空 id 使去重/清理判据失效、
             # 每次全量渲染累积一张（probe4 实证终态 3 块）。一律丢弃。
-            if _TOOL_ID_PATTERN.search(content):
+            # 先用字符串搜索定位候选，避免多行锚点正则逐字符扫描整段 diff。
+            id_pos = content.find("tool_call_id:")
+            if id_pos != -1 and _TOOL_ID_PATTERN.search(content, id_pos):
                 # perf: 流式（completed=False）bypass lru：递增 content key 永不命中，
                 # 直算省 40KB 级 hash 与缓存槽污染（#6 实测启用 0.692s vs 禁用 0.029s）
                 _tool_fn = _render_tool_block_content if completed else _render_tool_block_content.__wrapped__
@@ -3142,7 +3312,7 @@ def _inject_tool_blocks(
                     )
                 )
             i = end_idx + len("</tool>")
-        elif not _TOOL_PROTOCOL_HEAD_RE.match(content_head):
+        elif not _TOOL_PROTOCOL_HEAD_RE.match(md_text, content_start):
             # 🐛 修复（字面 `<tool>` 吞掉正文，2026-10-29）：正文里提到协议标签
             # （讨论格式 / 贴日志 / 写 XML 片段）时，`<tool>` 之后既无 `</tool>`
             # 也无 `name:` 字段行——旧实现把 content 取到 md 末尾并整段丢弃
@@ -3254,7 +3424,6 @@ def _inject_hook_blocks(md_text: str, completed: bool = True) -> str:
 # - 公式不进 markdown 管线，天然免疫 _ ^ \ 的转义
 # - fence / inline code 内永不提取
 # - 未闭合定界符（流式半截）不命中，保持原文
-_RE_KATEX_FENCE_OPEN = re.compile(r"(```|~~~)")
 _RE_KATEX_INLINE_CODE = re.compile(r"`[^`\n]+`")
 _RE_KATEX_SENTINEL = re.compile("\x00(\\d+)\x00")
 _RE_KATEX_DISPLAY_DOLLAR = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
@@ -3322,18 +3491,18 @@ def _extract_formulas(md_text: str) -> str:
     in_fence = False
     fence_marker = ""
     for line in md_text.split("\n"):
-        stripped = line.lstrip()
+        stripped = line.strip()
         if in_fence:
             buf.append(line)
-            if stripped.startswith(fence_marker):
+            if line.rstrip() == fence_marker:
                 segments.append((True, "\n".join(buf)))
                 buf, in_fence, fence_marker = [], False, ""
         else:
-            m = _RE_KATEX_FENCE_OPEN.match(stripped)
+            m = _FENCE_MARKER_RE.match(stripped)
             if m:
                 if buf:
                     segments.append((False, "\n".join(buf)))
-                buf, in_fence, fence_marker = [line], True, m.group(1)
+                buf, in_fence, fence_marker = [line], True, m.group()
             else:
                 buf.append(line)
     # 流式半截 fence 到结尾：整段视为 fence，不提取
@@ -3409,9 +3578,9 @@ def _extract_fenced_code(md_text: str) -> tuple[list[str], str]:
     fence_marker = ""
     offset = 0  # 当前行之前累计的字符数（协议块状态取样用）
     for line in md_text.split("\n"):
-        stripped = line.lstrip()
+        stripped = line.strip()
         if buf is None:
-            m = _RE_KATEX_FENCE_OPEN.match(stripped)
+            m = _FENCE_MARKER_RE.match(stripped)
             # 🐛 孤儿 fence 熔断（2026-10-12 消息卡内容截断根因）：
             # 开栏时若处于未闭合协议块（<think>/<tool>/注册 tag）内部，
             # 这是协议块内容里的字面 fence（典型：模型思考里贴代码忘写闭合）。
@@ -3426,13 +3595,13 @@ def _extract_fenced_code(md_text: str) -> tuple[list[str], str]:
                 or tag_open_count > 0
                 or _PARTIAL_TAG_TAIL_RE.search(md_text[max(0, offset - _PARTIAL_TAG_TAIL_WINDOW) : offset])
             ):
-                fence_marker = m.group(1)
+                fence_marker = m.group()
                 buf = [line]
             else:
                 out_lines.append(line)
         else:
             buf.append(line)
-            if stripped.startswith(fence_marker):
+            if line.rstrip() == fence_marker:
                 fences.append("\n".join(buf))
                 out_lines.append(f"\x00F{len(fences) - 1}\x00")
                 buf = None
@@ -3488,9 +3657,7 @@ def _restore_fenced_code(md_text: str, fences: list[str]) -> str:
 _LRU_CACHE_SIZE_THRESHOLD = 200 * 1024  # 200KB
 
 
-@lru_cache(
-    maxsize=32
-)  # 16→32（T16）：key 加 theme_ver 尾参后深浅两版各占一份；>200KB 大文本已走 __wrapped__ 绕过缓存
+@render_cache(maxsize=32, max_bytes=8 * 1024 * 1024)
 def _render_markdown_to_html_cached_impl(
     raw_md: str, compact: bool = False, heavy_caps=None, theme_ver: int = 0, lazy_body: bool = False
 ) -> str:
@@ -3541,8 +3708,13 @@ def _render_markdown_to_html_cached(
     "思考恒顶部" 正是由前置拼接 + append 恒末尾共同造成（Bug B 修复）。
     """
     # 大文本跳过缓存，防止内存膨胀 — 用 __wrapped__ 绕过 LRU，不清空缓存
-    text_size = len(raw_md.encode("utf-8"))
-    if text_size > _LRU_CACHE_SIZE_THRESHOLD:
+    # UTF-8 每个码点占 1 到 4 字节。仅对临界区间内的非 ASCII 文本实际编码。
+    length = len(raw_md)
+    if length > _LRU_CACHE_SIZE_THRESHOLD or (
+        length > _LRU_CACHE_SIZE_THRESHOLD // 4
+        and not raw_md.isascii()
+        and len(raw_md.encode("utf-8")) > _LRU_CACHE_SIZE_THRESHOLD
+    ):
         return _render_markdown_to_html_cached_impl.__wrapped__(
             raw_md, compact=compact, heavy_caps=heavy_caps, lazy_body=lazy_body
         )
@@ -3826,7 +3998,7 @@ _SKELETON_CACHE_MAX = 48
 # 归位仍两段式 → 必须靠版本号让旧缓存失效。
 # v37（2026-10-08）：任务看板迁出 WebEngine——#todo-panel/#todo-content DOM、
 # .todo-item 全套 CSS、window._updateTodoList / _todoCount / _todoProgressText
-# 全部删除；任务区改由卡片内原生 Qt 面板承担（app/widgets/inline_todo_panel.py）。
+# 全部删除；任务区改由卡片内原生 Qt 面板承担（plugins/system-core/ui/todo_panel.py）。
 # 旧骨架仍带 todo DOM 与 JS（虽无数据源、恒隐藏），必须靠版本号让旧缓存失效。
 # _SKELETON_CACHE_VERSION +1（v39）：[#12] R2 恢复工具区滚动保护链（_scrollToolContentToBottom
 # + tc scroll 监听 + 意图绑定）；R1 display 空窗 scrollTop 快照保护；R3 flush 纯揭示化。
@@ -4084,7 +4256,13 @@ _SKELETON_CACHE_MAX = 48
 #   分组栏改左侧竖线 + 缩进（参考 codex）。旧骨架缓存须失效。
 # v170：简洁模式整个折叠框左移 10px——分组标题左侧 padding 归零，
 #   分组栏竖线同步从 21px 收到 11px（仍落在标题图标槽中心）。
-_SKELETON_CACHE_VERSION = 170
+# v171：流式正文和思考按到包节奏逐帧显示。
+# v172：折叠分组与后续正文的间距在流式排版和最终排版中保持一致。
+# v173：绘制带样式与图表接收状态随页面复用清理。
+# v176：流式长表格保留滚动容器和稳定行。
+# v177：单层列表追加时保留已显示的完整条目。
+# v178：多段思考摘要的收起和展开样式。
+_SKELETON_CACHE_VERSION = 178
 
 
 def _js_literal(value) -> str:
@@ -4236,26 +4414,26 @@ def _last_unpaired_open_pos(md: str, open_tag: str, close_tag: str) -> int:
     """返回最后一个**未闭合**开标签的起始偏移（无未闭合块 → -1）。"""
     depth = 0
     first_open = -1
-    i = 0
-    n = len(md)
+    # 只有标签处会改变嵌套深度。跳过长正文和首个开标签之前的孤立闭标签。
+    i = md.find(open_tag)
     o_len, c_len = len(open_tag), len(close_tag)
-    while i < n:
+    while i >= 0:
         if md.startswith(open_tag, i):
             if depth == 0:
                 first_open = i
             depth += 1
             i += o_len
-            continue
-        if md.startswith(close_tag, i):
+        elif md.startswith(close_tag, i):
             if depth > 0:
                 depth -= 1
             i += c_len
-            continue
-        i += 1
+        else:
+            i += 1
+        i = md.find("<", i)
     return first_open if depth > 0 else -1
 
 
-def _tail_before_unclosed_block(md: str, state=None) -> str:
+def _tail_before_unclosed_block(md: str, state=None, *, fences: LiveFenceScan | None = None) -> str:
     """截取 md 中第一个**未闭合** `<think>` / `<tool>` / 注册 tag / 渲染型 fence 之前的部分。
 
     `state` 为 `StreamScan` 时直接取增量扫描的 tail_cut（与全量结果逐项相等，
@@ -4274,7 +4452,9 @@ def _tail_before_unclosed_block(md: str, state=None) -> str:
         return md if cut >= len(md) else md[:cut]
     if not md:
         return md
-    _fence_pos = _first_unclosed_chart_fence_pos(md)
+    _fence_pos = fences.scan(md)[0] if fences is not None else _first_unclosed_chart_fence_pos(md)
+    if "<" not in md:
+        return md if _fence_pos < 0 else md[:_fence_pos]
     if not _has_unclosed_think_or_tool(md) and _fence_pos == -1:
         return md
     cut = len(md)
@@ -4377,14 +4557,14 @@ def _extract_closed_segments(md: str):
         was_open = fence_open
         if "`" in seg or "~" in seg:
             for line in seg.split("\n"):
-                tok = line.lstrip(" \t")[:3]
+                stripped = line.strip()
                 if fence_open:
-                    if tok == fence_marker:
+                    if line.rstrip() == fence_marker:
                         fence_open = False
                         fence_marker = ""
-                elif tok in ("```", "~~~"):
+                elif opening := _FENCE_MARKER_RE.match(stripped):
                     fence_open = True
-                    fence_marker = tok
+                    fence_marker = opening.group()
                     fence_start = i
         if fence_open:
             # fence 开启未闭合（本段开栏 / fence 内延续 / 闭后又开）→ 不产出，
@@ -4658,7 +4838,8 @@ _STREAMING_DOCK_JS = """
                     var on = !!active && !!window._toolCompactMode;
                     var wasOn = document.body.classList.contains('streaming-dock');
                     window._streamingActive = !!active;
-                    document.body.toggleAttribute('data-tool-activity', !!active);
+                    // 用兄弟节点控制工具动画，避免切换时逐一作废正文中的 SVG 缓存。
+                    document.head.toggleAttribute('data-tool-activity', !!active);
                     if (on === wasOn) return;
                     var ts = document.getElementById('tool-section');
                     document.body.classList.toggle('streaming-dock', on);
@@ -4703,19 +4884,30 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    // 已归还的滚动位置在移除正文前一次清空，避免重置中途反复排版空容器。
+                    if (window._dfxFrontier) {
+                        for (const element of [document.body, document.getElementById('content-placeholder'), document.getElementById('tool-content')]) {
+                            if (element && element.scrollTop) element.scrollTop = 0;
+                        }
+                        window._dfxHistoryTag?.remove();
+                        delete window._dfxHistoryTag;
+                    }
                     window._dfxBandMarker?.remove();
                     delete window._dfxBandMarker;
                     document.documentElement.style.removeProperty('--dfx-page-top');
+                    window._dfxBandStyle?.remove();
+                    delete window._dfxBandStyle;
+                    document.getElementById('dfx-svg-progress')?.remove();
                     // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
                     document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
-                    if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
+                    if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); if (!window._dfxFrontier) c.scrollTop = 0;
                         delete c._groupOverrides; }
                     document.body.classList.remove('dfx-grouped', 'dock-reading');
                     window._dfxSetResizing?.(false);
                     window._dfxCancelGroupMotion?.();
                     var t = document.getElementById('tool-content');
-                    if (t) { t.innerHTML = ''; t.scrollTop = 0; }
+                    if (t) { t.innerHTML = ''; if (!window._dfxFrontier) t.scrollTop = 0; }
                     // 计数药丸复位：清空工具区不等于清空头部文本，不复位会让
                     // 复用卡在新内容到达前顶着上一张卡的「N 次思考 · N 次操作」
                     var _tsc = document.querySelector('#tool-separator > .ts-count');
@@ -4724,7 +4916,7 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     if (ts) { ts.removeAttribute('data-collapsed'); ts.style.display = 'none'; }
                     // 坞态/滚动跟随等易失标志复位（避免沿用上一张卡片的阅读状态）
                     document.body.classList.remove('streaming-dock');
-                    document.body.removeAttribute('data-tool-activity');
+                    document.head.removeAttribute('data-tool-activity');
                     window._clearToolEntries?.();
                     // [T38] 空正文折叠标志同样复位：上一张卡可能停在 cp-blank，
                     // 不复位会让新卡片一开始就隐藏正文区
@@ -4756,7 +4948,7 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                         _tcR0._downScrollBaseMax = 0;
                         _tcR0._dfxReleaseRaf = 0;
                     }
-                    document.body.scrollTop = 0;
+                    if (!window._dfxFrontier) document.body.scrollTop = 0;
                     window._userScrolledWithin = false;
                     window._userScrolledUp = false;
                     window._suppressScrollEvent = false;
@@ -5772,6 +5964,9 @@ def clear_global_render_cache():
     应在会话切换、清空聊天区域时调用，释放缓存的 HTML 字符串。
     """
     _render_markdown_to_html_cached_impl.cache_clear()
+    _render_tool_block_content.cache_clear()
+    _highlight_block_cached.cache_clear()
+    _INLINE_TAIL_MEMO.update(key=None, out="")
     _skeleton_cache.clear()
 
 
@@ -5831,6 +6026,10 @@ def _collect_and_strip_asks(md_text: str) -> tuple[str, list[str]]:
     2. **删掉的必须展示出来**——摘除集合 ≡ 文末区块的展示集合。凡是「删了但不上区块」
        的形态（占位词 / 超出条数上限）一律原样保留，否则就是纯粹的正文丢字。
     """
+    # 流式片段通常没有完整追问，跳过全文围栏、行内代码和协议块扫描。
+    if "<ask>" not in md_text or "</ask>" not in md_text:
+        return md_text, []
+
     # 受保护区间：这些位置里的 <ask> 是示例 / 非正文文本，一律不摘（摘了等于删内容）
     #   - ``` 围栏（_CODE_BLOCK_PATTERN）与 ~~~ 围栏：代码块内容原样展示
     #   - 缩进代码块（4 空格 / Tab）：markdown 的另一种代码块形态
@@ -5965,7 +6164,8 @@ def _inject_context_links(md_text: str) -> str:
 
         return f'<span class="context-tag" data-type="{action}" data-content="{escape(content)}" data-action="{action}">{content}</span>'
 
-    md_text = _CONTEXT_LINK_PATTERN.sub(replacer, md_text)
+    if "](" in md_text:
+        md_text = _CONTEXT_LINK_PATTERN.sub(replacer, md_text)
 
     # 追问统一收拢到文末：正文里的 <ask> 全部摘除（去重）后集中渲染成一个区块。
     md_text, ask_items = _collect_and_strip_asks(md_text)

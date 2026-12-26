@@ -18,8 +18,11 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from PyQt5.QtCore import QTimer
 
+from app.plugins.sdk import caps_for
+
+_PLUGIN = "system-timer"
 _TICK_MS = 1000
 
 # 可订阅的对话流事件（与 ChatBackend._TRACE_SIGNAL_ARITY 的真实转发集对齐）。
@@ -33,91 +36,6 @@ EVENT_NAMES = (
 )
 
 
-class _WindowEventBridge(QObject):
-    """单窗口事件桥：把 backend 信号搬回主线程后再转给调度器。
-
-    backend 的 stream_finished 等在 worker 线程 emit；若直接 connect 到普通
-    callable，Qt 会在发射线程就地执行，等于在 worker 线程摸任务表和窗口。
-    桥是主线程 QObject，AutoConnection 自动排队回主线程，槽内再 emit 内部
-    信号给调度器（同线程直连）。
-    """
-
-    event = pyqtSignal(str, str, str, dict)  # event_name, window_id, session_id, payload
-
-    def __init__(self, window_id: str, widget: Any):
-        super().__init__()
-        self._window_id = str(window_id)
-        self._widget = widget
-
-    def _current_session_id(self) -> str:
-        try:
-            session = self._widget.session_manager.get_current_session()
-            return str(getattr(session, "session_id", "") or "")
-        except Exception:  # noqa: BLE001 - 窗口销毁中，视为空会话
-            return ""
-
-    def on_stream_finished(self, response: Any = "") -> None:
-        self.event.emit(
-            "stream_finished", self._window_id, self._current_session_id(), {"response": str(response or "")}
-        )
-
-    def on_stream_started(self) -> None:
-        self.event.emit("stream_started", self._window_id, self._current_session_id(), {})
-
-    def on_messages_updated(self) -> None:
-        self.event.emit("messages_updated", self._window_id, self._current_session_id(), {})
-
-    def on_error(self, error: Any = "") -> None:
-        self.event.emit(
-            "error_occurred", self._window_id, self._current_session_id(), {"error": str(error or "")}
-        )
-
-    def on_session_changed(self, session_id: Any = "") -> None:
-        sid = str(session_id or "")
-        self.event.emit("session_changed", self._window_id, sid, {"session_id": sid})
-
-
-# backend 信号名 → 桥槽方法名
-_SIGNAL_HANDLERS = {
-    "stream_finished": "on_stream_finished",
-    "stream_started": "on_stream_started",
-    "messages_updated": "on_messages_updated",
-    "error_occurred": "on_error",
-    "session_changed": "on_session_changed",
-}
-
-
-class _WindowHost:
-    """能力池 host 替身：session.send 入队只需要 window_id。
-
-    tool_core._session_control(host) 的解析顺序是 backend._window_id →
-    host._window_id；本替身同时解析目标窗口 backend（供 skip 模式按目标
-    会话 runner 判忙），解析不到时仍按 host._window_id 精确落窗。
-    """
-
-    def __init__(self, window_id: str):
-        self._window_id = window_id
-        self._backend = self._resolve_backend(window_id)
-
-    @staticmethod
-    def _resolve_backend(window_id: str) -> Any:
-        try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            registry = UIPluginRegistry.get_instance()
-            widgets = getattr(registry, "_window_main_widgets", {}) if registry is not None else {}
-            widget = widgets.get(window_id) or widgets.get(str(window_id))
-            backend = getattr(widget, "backend", None) if widget is not None else None
-            # 只认 window_id 对得上的真实 backend：替身/已解绑窗口的 backend 不可信，
-            # 否则 _session_control 会拿替身的非字符串 _window_id 入错队列。
-            bid = getattr(backend, "_window_id", None)
-            if not isinstance(bid, str) or bid != str(window_id):
-                return None
-            return backend
-        except Exception:  # noqa: BLE001 - 窗口表不可用按无 backend 处理
-            return None
-
-
 class TimerScheduler:
     """内存级定时任务调度器（模块级单例，见 get_scheduler/create_scheduler）。"""
 
@@ -125,9 +43,12 @@ class TimerScheduler:
         self._lock = threading.Lock()
         self._tasks: Dict[str, Dict[str, Any]] = {}
         self._timer: Optional[QTimer] = None
-        # window_id -> 事件桥；_connections 记录 (signal, handler) 供 stop 精确断开
-        self._bridges: Dict[str, _WindowEventBridge] = {}
-        self._connections: List[tuple] = []
+        self._subscription = None
+
+    @staticmethod
+    def _lifecycle():
+        factory = caps_for("session.lifecycle", plugin=_PLUGIN, surface="ui")
+        return factory() if factory else None
 
     # ── 生命周期（仅主线程） ──
 
@@ -144,23 +65,13 @@ class TimerScheduler:
         logger.info("[system-timer] 调度器已启动（tick=1000ms）")
 
     def stop(self) -> None:
-        """停定时器、断开事件桥并清空任务表（幂等）。"""
+        """停止调度并精确退订，插件卸载时宿主也会兜底清理。"""
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
-        for sig, handler in self._connections:
-            try:
-                sig.disconnect(handler)
-            except Exception:  # noqa: BLE001 - 窗口已销毁时 Qt 可能已自动断连
-                pass
-        self._connections.clear()
-        for bridge in self._bridges.values():
-            try:
-                bridge.event.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
-            bridge.deleteLater()
-        self._bridges.clear()
+        if self._subscription is not None:
+            self._subscription["close"]()
+            self._subscription = None
         with self._lock:
             self._tasks.clear()
 
@@ -290,7 +201,7 @@ class TimerScheduler:
         if self._timer is not None:
             # 每秒顺带补订阅新窗口（窗口可能在调度器启动后才创建）。
             # QTimer 槽内未捕获异常默认 abort 进程（PyQt5 ≥5.5），这里必须吞掉：
-            # 窗口销毁竞态随时可能让 _bridges/widgets 的访问抛 RuntimeError。
+            # 窗口销毁时刷新订阅可能抛 RuntimeError。
             try:
                 self._ensure_subscriptions()
             except Exception as e:  # noqa: BLE001
@@ -340,9 +251,7 @@ class TimerScheduler:
         """
         task_id = snapshot["id"]
         delivered = False
-        window_id = self._find_window(
-            snapshot["session_id"], str(snapshot.get("window_id") or "")
-        )
+        window_id = self._find_window(snapshot["session_id"], str(snapshot.get("window_id") or ""))
         if window_id is None:
             logger.warning(
                 f"[system-timer] 任务 {task_id} 未找到目标窗口"
@@ -403,93 +312,52 @@ class TimerScheduler:
             ident = text[len("agent:") :].strip()
             if not ident:
                 return "", "", "", "watch=agent: 需要提供角色名（可写 agent@短ID，成员会话 ID 后 4 位）"
-            window_id = self._resolve_agent_window(ident)
-            if not window_id:
+            try:
+                member_id = self._resolve_agent_window(ident, session_id)
+            except TypeError:  # 兼容旧覆写/测试桩的单词条签名
+                member_id = self._resolve_agent_window(ident)
+            if not member_id:
                 return "", "", "", f"未找到团队成员 {ident}（团队未组建或成员已退出）"
             label = f"成员 {ident.split('@', 1)[0]}"
-            return "window", window_id, label, ""
+            # 会话化后成员身份 = session_id：按会话匹配，后台成员事件也能命中
+            return "session", member_id, label, ""
         return "", "", "", f"无法解析 watch：{text}，支持 session:/window:/agent:/* 或留空"
 
     @staticmethod
-    def _resolve_agent_window(ident: str) -> str:
-        """团队成员标识（角色名或角色名@短ID）→ 窗口 id。"""
+    def _resolve_agent_window(ident: str, session_id: str = "") -> str:
+        """团队成员标识（角色名或角色名@短ID）→ 成员会话 id（按创建者所属 run 限定）。"""
         try:
-            from app.core.team.team_manager import TeamManager
-
-            tm = TeamManager.get_instance()
-            member = tm.find_member(ident) if tm is not None else None
+            read_team = caps_for("team.read", plugin=_PLUGIN, surface="ui")
+            tm = read_team() if read_team else None
+            if tm is None:
+                return ""
+            run_id = None
+            if session_id:
+                try:
+                    if tm.is_team_member(session_id):
+                        run_id = tm.get_member_run_id(session_id) or None
+                except Exception:  # noqa: BLE001
+                    run_id = None
+            member = tm.find_member(ident, run_id=run_id)
             return str((member or {}).get("window_id", "") or "")
         except Exception as e:  # noqa: BLE001 - 团队未启用时按解析失败处理
             logger.warning(f"[system-timer] 成员窗口解析失败 {ident}: {e}")
             return ""
 
     def _ensure_subscriptions(self) -> None:
-        """给尚未订阅的存活窗口补建事件桥（tick 每秒调一次）。"""
-        try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            registry = UIPluginRegistry.get_instance()
-            if registry is None:
+        if self._subscription is None:
+            lifecycle = self._lifecycle()
+            if lifecycle is None:
                 return
-            widgets = dict(getattr(registry, "_window_main_widgets", {}) or {})
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[system-timer] 窗口表不可用，跳过事件订阅: {e}")
-            return
-        # 已关闭窗口的桥就地释放（异常退出/强制关窗时 Qt 未必及时回收）
-        # ★ 删桥前必须精确断开 backend→bridge 的订阅（_connections 中归属该桥的
-        # 条目）：只 deleteLater 时悬挂连接留到桥析构批次清理，实测触发
-        # 「TypeError: native Qt signal is not callable」（C 层异常，excepthook
-        # 拿不到 traceback；2026-11-08 关任意 tab 必现）。与 stop() 的精确断开
-        # 逻辑保持一致。
-        for window_id in list(self._bridges):
-            if window_id in widgets:
-                continue
-            bridge = self._bridges.pop(window_id, None)
-            if bridge is not None:
-                kept = []
-                for sig, handler in self._connections:
-                    if getattr(handler, "__self__", None) is bridge:
-                        try:
-                            sig.disconnect(handler)
-                        except Exception:  # noqa: BLE001 - Qt 可能已自动断连
-                            pass
-                    else:
-                        kept.append((sig, handler))
-                self._connections[:] = kept
-                try:
-                    bridge.event.disconnect()
-                except Exception:  # noqa: BLE001
-                    pass
-                bridge.deleteLater()
-        for window_id, widget in widgets.items():
-            window_id = str(window_id)
-            if window_id in self._bridges:
-                continue
-            backend = getattr(widget, "backend", None)
-            if backend is None:
-                continue
-            bridge = _WindowEventBridge(window_id, widget)
-            connected = 0
-            for event_name, handler_name in _SIGNAL_HANDLERS.items():
-                sig = getattr(backend, event_name, None)
-                handler = getattr(bridge, handler_name, None)
-                if sig is None or not hasattr(sig, "connect") or handler is None:
-                    continue
-                try:
-                    sig.connect(handler)
-                    self._connections.append((sig, handler))
-                    connected += 1
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[system-timer] 订阅 {event_name} 失败（{window_id}）: {e}")
-            if not connected:
-                bridge.deleteLater()
-                continue
-            bridge.event.connect(self._on_event)
-            self._bridges[window_id] = bridge
-            logger.debug(f"[system-timer] 已订阅窗口 {window_id} 的 {connected} 个对话流事件")
+            self._subscription = lifecycle["subscribe"](self._on_event)
+        self._subscription["refresh"]()
 
     def _on_event(self, event_name: str, window_id: str, session_id: str, payload: Optional[Dict[str, Any]]) -> None:
         """主线程事件入口：筛出匹配的重复任务并触发（锁内只标记 firing）。"""
+        if event_name == "session_removed":
+            if session_id:
+                self.cancel(all_tasks=True, session_id=session_id)
+            return
         payload = dict(payload or {})
         now = time.monotonic()
         due: List[Dict[str, Any]] = []
@@ -529,9 +397,7 @@ class TimerScheduler:
         """触发一个命中的事件任务：渲染模板 → session.send 入队 → 计数/出表。"""
         task_id = snapshot["id"]
         delivered = False
-        window_id = self._find_window(
-            snapshot["session_id"], str(snapshot.get("window_id") or "")
-        )
+        window_id = self._find_window(snapshot["session_id"], str(snapshot.get("window_id") or ""))
         if window_id is None:
             logger.warning(
                 f"[system-timer] 事件任务 {task_id} 未找到目标窗口"
@@ -577,133 +443,15 @@ class TimerScheduler:
         label = snapshot.get("watch_label") or "当前会话"
         return f"🔔 事件触发（{label} · {snapshot.get('event')}）：{text}"
 
+    def _status(self, session_id: str, window_id: str) -> dict:
+        lifecycle = self._lifecycle()
+        return lifecycle["status"](session_id, window_id) if lifecycle else {}
+
     def _find_window(self, session_id: str, window_id: str = "") -> Optional[str]:
-        """优先按任务保存的窗口 ID 定位，再按 session_id 反查。"""
-        entry = self._find_window_entry(session_id, window_id)
-        return entry[0] if entry is not None else None
-
-    def _find_window_entry(self, session_id: str, window_id: str = "") -> Optional[tuple]:
-        """按目标窗口 ID 或 session_id 解析 (window_id, main_widget)。
-
-        [统一会话] 单窗口下会话切换不再换窗口：目标会话可能已切走成为后台
-        会话（不在窗口 session_manager 当前位）。先按当前会话匹配，再按窗口
-        backend 的会话表 / runner / 窗口会话判定定位所属窗口。
-        """
-        try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            registry = UIPluginRegistry.get_instance()
-            if registry is None:
-                return None
-            widgets = dict(getattr(registry, "_window_main_widgets", {}) or {})
-            if window_id:
-                widget = widgets.get(str(window_id))
-                if widget is None:
-                    return None
-                return str(window_id), widget
-            for candidate_id, main_widget in list(widgets.items()):
-                try:
-                    session = main_widget.session_manager.get_current_session()
-                except Exception:  # noqa: BLE001 - 窗口已销毁/不可访问，不参与匹配
-                    continue
-                if session is not None and getattr(session, "session_id", "") == session_id:
-                    return str(candidate_id), main_widget
-                if self._window_has_session(main_widget, session_id):
-                    return str(candidate_id), main_widget
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-timer] 窗口定位失败: {e}")
-        return None
-
-    @staticmethod
-    def _window_has_session(main_widget: Any, session_id: str) -> bool:
-        """目标会话是否属于该窗口（统一会话后台会话：不在当前会话位）。"""
-        backend = getattr(main_widget, "backend", None)
-        if backend is not None:
-            lookup = getattr(backend, "_session_by_id", None)
-            if callable(lookup):
-                try:
-                    if lookup(session_id) is not None:
-                        return True
-                except Exception:  # noqa: BLE001 - 单判据失败继续看其余判据
-                    pass
-            runner_of = getattr(backend, "session_runner", None)
-            if callable(runner_of):
-                try:
-                    if runner_of(session_id) is not None:
-                        return True
-                except Exception:  # noqa: BLE001
-                    pass
-        checker = getattr(main_widget, "_session_in_window", None)
-        if callable(checker):
-            try:
-                return bool(checker(session_id))
-            except Exception:  # noqa: BLE001
-                pass
-        return False
-
-    @staticmethod
-    def _is_current_session(main_widget: Any, session_id: str) -> bool:
-        try:
-            session = main_widget.session_manager.get_current_session()
-        except Exception:  # noqa: BLE001 - 窗口已销毁按不匹配处理
-            return False
-        return session is not None and getattr(session, "session_id", "") == session_id
+        return self._status(session_id, window_id).get("window_id")
 
     def _session_busy(self, session_id: str, window_id: str = "") -> bool:
-        """目标会话是否在途（流式中/发送待启动）。找不到窗口返回 False，
-        交给 _fire 走「未找到目标窗口」的 missed 分支，与原有语义一致。
-
-        [统一会话] 忙判定按目标会话自己的 runner 引擎，不读窗口当前引擎：
-        当前会话在流式不应拦住后台会话的定时任务，反之亦然。
-        整体 try：本方法在 tick 的 QTimer 槽内调用，槽内未捕获异常会 abort 进程
-        （PyQt5 ≥5.5），查询失败一律按「不忙」退回原行为。
-        """
-        try:
-            entry = self._find_window_entry(session_id, window_id)
-            if entry is None:
-                return False
-            main_widget = entry[1]
-            if self._is_current_session(main_widget, session_id):
-                return self._widget_busy(main_widget)
-            backend = getattr(main_widget, "backend", None)
-            checker = getattr(backend, "_internal_delivery_is_busy", None)
-            if callable(checker):
-                try:
-                    return bool(checker(session_id))
-                except Exception:  # noqa: BLE001 - 判忙失败按空闲处理
-                    pass
-            runner_of = getattr(backend, "session_runner", None)
-            if callable(runner_of):
-                try:
-                    runner = runner_of(session_id)
-                    return bool(getattr(runner, "busy", False)) if runner is not None else False
-                except Exception:  # noqa: BLE001
-                    pass
-            return False
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[system-timer] 会话忙判定失败，按空闲处理: {e}")
-            return False
-
-    @staticmethod
-    def _widget_busy(main_widget: Any) -> bool:
-        """窗口忙判据：engine 真实状态优先，缺失时回退 UI 标志与延迟发送计数。
-
-        只读宿主对象状态，不触碰 UI：tick 在主线程跑，读属性是安全的。
-        _deferred_send_pending 必须计入——_on_send_clicked 已建卡登记、worker
-        尚未启动的那一 tick 内 engine.is_streaming 仍为 False。
-        """
-        engine = getattr(getattr(main_widget, "backend", None), "chat_engine", None)
-        if engine is not None:
-            try:
-                return bool(engine.is_streaming)
-            except Exception:  # noqa: BLE001 - 状态读取失败按后续判据继续
-                pass
-        if bool(getattr(main_widget, "_is_streaming", False)):
-            return True
-        try:
-            return int(getattr(main_widget, "_deferred_send_pending", 0) or 0) > 0
-        except Exception:  # noqa: BLE001
-            return False
+        return bool(self._status(session_id, window_id).get("busy"))
 
     def _send(self, text: str, window_id: str, mode: str = "queue", session_id: str = "") -> bool:
         """经目标窗口 tool surface 能力池 session.send 入队（mode 透传触发方式）
@@ -712,24 +460,11 @@ class TimerScheduler:
         不指定会话会发到窗口当前会话——定时任务属于哪个会话就发回哪个会话）。
         """
         try:
-            from app.plugins.capabilities.bootstrap import ensure_registered
-            from app.plugins.capabilities.registry import CapabilityRegistry
-
-            ensure_registered("tool")
-            pool = CapabilityRegistry.get_instance().build_pool(
-                surface="tool", host=_WindowHost(window_id), plugin="system-timer"
-            )
-            if "session.send" not in pool:
-                logger.warning("[system-timer] session.send 能力未放行（manifest 未声明？）")
-                return False
-            # session.send 的 provider 返回裸 send 可调用（tool_core._session_send
-            # 直接返回 _session_control(host)["send"]），不是 dict —— 先例见
-            # system-handoff/hooks/auto_compact_trigger.py:72
-            send = pool["session.send"]
+            send = caps_for("session.send", plugin=_PLUGIN, surface="tool")
             if not callable(send):
                 logger.warning("[system-timer] session.send 能力形状异常（非可调用）")
                 return False
-            kwargs = {"mode": mode}
+            kwargs = {"mode": mode, "window_id": window_id}
             if session_id:
                 kwargs["expected_session_id"] = session_id
             return bool(send(text, **kwargs))

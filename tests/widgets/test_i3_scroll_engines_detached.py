@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""I3 回归：三处内滚容器摘 qfw 平滑引擎 + install_fast_wheel 单步到位行为
-
-断言：
-1. 三处落点源码不再实例化 SmoothScrollDelegate（静态守卫）
-2. 落点 1（用户气泡 PlainTextViewer）/ 2（输入框）均走 step_ratio=1.0
-   （= Qt 原生速度）；落点 2 额外断言 setSmoothMode(NO_SMOOTH) 关引擎 +
-   native_scrollbar=False（保 Fluent 条显隐链）
-3. 行为：滚轮事件经 _FastWheelFilter 后 scrollbar value 立即单步到位
-   （smooth_ms=0 无动画插值），高精度触控板 delta（非 120 倍数）放行走原生
-"""
+"""输入框和气泡使用原生滚动条及统一的单步滚轮处理器。"""
 
 import sys
 from pathlib import Path
@@ -22,8 +13,6 @@ sys.path.insert(0, str(_REPO_ROOT))
 
 _FILES = {
     "viewers": _REPO_ROOT / "app" / "widgets" / "card_viewers.py",
-    # 落点 2（plugins/file-tree/ui/cards.py）按用户指令撤销：树视口保留原装
-    # SmoothScrollDelegate（无性能问题），不纳入守卫。
     "input": _REPO_ROOT / "app" / "widgets" / "bottom_input_area.py",
 }
 
@@ -40,11 +29,12 @@ def test_no_smooth_scroll_delegate_instantiation_left():
 
 
 def test_three_call_sites_wired_correctly():
-    """落点参数断言：两处内滚容器均用原生步长；输入框关引擎+native_scrollbar=False"""
+    """落点参数断言：两处内滚容器均用原生步长；输入框自行控制原生滚动条显隐"""
     viewers = _FILES["viewers"].read_text(encoding="utf-8")
     assert "install_fast_wheel(self.text_edit, step_ratio=1.0)" in viewers
     inp = _FILES["input"].read_text(encoding="utf-8")
-    assert inp.count("setSmoothMode(SmoothMode.NO_SMOOTH)") == 2, "输入框两方向平滑引擎均须关闭"
+    assert "self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)" in inp
+    assert "scrollDelegate" not in inp
     assert "install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)" in inp
 
 

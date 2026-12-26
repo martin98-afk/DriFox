@@ -82,10 +82,11 @@ def test_no_warning_on_same_mode_repeat(panel, dialog_factory):
 
 
 def test_top_title_switches_with_mode(panel, dialog_factory):
-    """顶部标题跟随模式切换：列表=「对话页」/树=「工作区」"""
-    factory, _ = dialog_factory
-    assert panel._sessions_label.text() == "对话页"
-    panel.set_mode(PANEL_MODE_TREE, persist=False)
-    assert panel._sessions_label.text() == "工作区"
-    panel.set_mode(PANEL_MODE_LIST, persist=False)
-    assert panel._sessions_label.text() == "对话页"
+    """顶栏保留新建对话，工作区标题与新建项目只在树模式出现。"""
+    for mode in (PANEL_MODE_LIST, PANEL_MODE_TREE, PANEL_MODE_LIST):
+        panel.set_mode(mode, persist=False)
+        assert _shown(panel._new_chat_row, panel)
+        assert panel._new_chat_label._full_text == "新建对话"
+        assert _shown(panel._tree_header, panel) is (mode == PANEL_MODE_TREE)
+        assert _shown(panel._tree_new_project_btn, panel) is (mode == PANEL_MODE_TREE)
+        assert panel._tree_header_label.text() == "工作区"

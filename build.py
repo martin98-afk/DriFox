@@ -48,7 +48,6 @@ to_remove_linux = [
     "PyQt5/Qt5/lib/libQt5QuickTemplates2.so*",
     "PyQt5/Qt5/lib/libQt5QuickShapes.so*",
     "PyQt5/Qt5/lib/libQt5Location.so*",
-    "PyQt5/Qt5/lib/libQt5Multimedia.so*",
     "PyQt5/Qt5/lib/libQt5Positioning.so*",
     "PyQt5/Qt5/qml/QtQuick",
     "PyQt5/Qt5/qml/QtQuick3D",
@@ -165,12 +164,14 @@ _hidden_imports = [
     "app.gateway.adapters.feishu",
     "app.gateway.adapters.extra",
     # system 插件工具（plugins/system/tools/*.py 运行时加载）引用的 app 内模块
-    "app.tools.task_state",
     "app.tools.process_job",
     "app.tools.command_runtime",
     # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，
     # PyInstaller 分析不到，漏打会导致 system-transports/stream-sinks 加载失败
     "app.plugins.sdk",
+    # system-team 插件 UI 抽屉（plugins/system-team/ui/drawer.py）引用，主代码零静态引用，
+    # 漏打会导致抽屉控制器加载失败（No module named）、输入框抽屉不显示团队成员
+    "app.widgets.team_member_tray",
     # 工作台终端插件动态加载 Qt 通道和平台 PTY。
     "PyQt5.QtWebChannel",
     *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
@@ -194,6 +195,7 @@ _hidden_imports = [
     # （插件源文件运行时动态加载，PyInstaller 不分析插件依赖），漏打会导致
     # 插件 import pypinyin 失败、拼音排序静默降级
     "pypinyin",
+    "graphlib",  # system-bot 的恢复流程由插件动态加载，主程序没有静态导入。
 ]
 
 # 打包排除：由插件自包含 deps/ 提供（codegraph-tools / desktop-automation），
@@ -232,15 +234,19 @@ def hidden_imports():
     # 收集由插件和核心懒加载的子模块。
     from PyInstaller.utils.hooks import collect_submodules
 
-    return (
-        collect_submodules("app.core")
-        + collect_submodules("app.plugins")
-        + _hidden_imports
-    )
+    from app.plugins.sdk import _SYMBOLS
+
+    # 外置插件经 SDK 懒加载宿主模块，PyInstaller 无法静态发现这些依赖。
+    sdk_modules = sorted({module for module, _ in _SYMBOLS.values() if module.startswith("app.")})
+    return list(dict.fromkeys(
+        collect_submodules("app.core") + collect_submodules("app.plugins") + collect_submodules("app.ui")
+        + _hidden_imports + sdk_modules
+    ))
 
 
 vendor_dir = "app/resources/web/vendor"
 bundle_data = [
+    ("app/resources/sounds", "app/resources/sounds"),
     ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
     ("app/resources/web/servo-svg-motion.js", "app/resources/web"),
     ("plugins", "plugins"),
@@ -398,7 +404,7 @@ _MAC_INFO_PLIST = {
 
 
 def inject_macos_info_plist(dist_path):
-    """把 macOS 权限描述写入 .app 的 Info.plist（仅 Darwin 生效）。
+    """把 macOS 权限描述和启动环境写入 .app 的 Info.plist（仅 Darwin 生效）。
 
     PyInstaller 的 BUNDLE 在 assemble 阶段才写 Info.plist 并随即 adhoc 签名，
     CLI 参数表没有 info_plist 入口，故此处后置重写 plist 并重签。
@@ -424,9 +430,17 @@ def inject_macos_info_plist(dist_path):
 
     with open(plist_path, "rb") as fh:
         info = plistlib.load(fh)
-    changed = {k: v for k, v in _MAC_INFO_PLIST.items() if info.get(k) != v}
+    changed: dict[str, object] = {k: v for k, v in _MAC_INFO_PLIST.items() if info.get(k) != v}
+    # libmalloc 在 Python 入口之前读取配置。合并已有启动环境，尊重自定义构建的显式选择。
+    environment = info.get("LSEnvironment", {})
+    if "MallocSpaceEfficient" not in environment:
+        changed["LSEnvironment"] = {
+            **environment,
+            "MallocSpaceEfficient": "1",
+            "DRIFOX_BUNDLE_MALLOC_DEFAULT": "1",
+        }
     if not changed:
-        print("  [Plist] 权限描述已存在，仍需重签新增的 Servo 运行库")
+        print("  [Plist] 启动配置已存在，仍需重签新增的 Servo 运行库")
     else:
         info.update(changed)
         with open(plist_path, "wb") as fh:
@@ -465,8 +479,23 @@ def post_build_cleanup(dist_path):
             items = to_remove_common + to_remove_windows
         _remove_items(t, items)
 
-        # 清理缓存
-        for root, dirs, files in os.walk(t):
+        if is_resources and platform.system() == "Darwin":
+            # PyInstaller 在两处顶层交叉链接同一批依赖。删库后残留的悬空链接会使严格签名校验失败。
+            contents = Path(t).parent
+            for directory in (contents / "Frameworks", contents / "Resources"):
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                for item in directory.iterdir():
+                    if item.is_symlink() and not item.exists() and item.resolve().is_relative_to(contents.resolve()):
+                        item.unlink()
+
+        # macOS 的 Frameworks/plugins 只是一条链接，os.walk 默认不会进入实际资源目录。
+        cache_roots = [Path(t)]
+        if is_resources and platform.system() == "Darwin":
+            plugins = Path(t).parent / "Resources" / "plugins"
+            if plugins.is_dir() and not plugins.is_symlink():
+                cache_roots.append(plugins)
+        for root, dirs, files in (row for base in cache_roots for row in os.walk(base)):
             for d in dirs:
                 if d in (".mypy_cache", "__pycache__"):
                     try:

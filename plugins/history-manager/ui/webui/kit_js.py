@@ -38,6 +38,7 @@ const ICONS = {
     refresh: '<path d="M13 8a5 5 0 1 1-1.6-3.7M13 3v3h-3"/>',
     pin: '<path d="M9.5 2.5l4 4-1.5 1.5-.8 3.2-4.9-4.9 3.2-.8zM6.3 9.7L2.5 13.5"/>',
     folder: '<path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/>',
+    'folder-plus': '<path d="M2.5 5a1 1 0 0 1 1-1h3.2l1.5 1.5h4.3a1 1 0 0 1 1 1v5.2a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/><path d="M9.5 7.5v4M7.5 9.5h4"/>',
     file: '<path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3"/>',
     more: '<circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/>',
     external: '<path d="M9.5 3h3.5v3.5M13 3L7.5 8.5M12 9.5v3.5H3.5V4.5H7"/>',
@@ -174,7 +175,7 @@ function fitAll(root) {
     const nodes = (root || document).querySelectorAll('[data-fit]');
     // 先批量读宽度再逐个写：读写交替会让每个节点各触发一次强制布局
     const widths = new Array(nodes.length);
-    for (let i = 0; i < nodes.length; i += 1) widths[i] = nodes[i].clientWidth;
+    for (let i = 0; i < nodes.length; i += 1) widths[i] = nodes[i].hasAttribute('data-fade') ? 0 : nodes[i].clientWidth;
     for (let i = 0; i < nodes.length; i += 1) fitText(nodes[i], undefined, widths[i]);
 }
 let fitTimer = null;
@@ -501,6 +502,8 @@ kit.list = function (host, opts) {
     let fitDirty = false;
     let emptyNode = null;
     let adopted = false;
+    let mountedStart = 0, mountedEnd = 0;
+    let patchPending = false;
 
     function teardown() {
         for (const node of nodes.values()) node.remove();
@@ -531,17 +534,20 @@ kit.list = function (host, opts) {
             host.appendChild(emptyNode);
         }
     }
-    function range() {
+    function range(scrolling) {
         if (!virtual) return [0, items.length];
-        const top = host.scrollTop;
         const height = host.clientHeight || 600;
-        const start = Math.max(0, Math.floor(top / rowHeight) - overscan);
-        const end = Math.min(items.length, Math.ceil((top + height) / rowHeight) + overscan);
-        return [start, end];
+        const top = Math.min(host.scrollTop, Math.max(0, items.length * rowHeight - height));
+        const first = Math.floor(top / rowHeight);
+        const last = Math.ceil((top + height) / rowHeight);
+        // 小幅滚动先消耗预留行，距离边缘不足半个缓冲区时再补齐。
+        const guard = Math.floor(overscan / 2);
+        if (scrolling && (mountedStart === 0 || first >= mountedStart + guard) &&
+            (mountedEnd === items.length || last <= mountedEnd - guard)) return null;
+        return [Math.max(0, first - overscan), Math.min(items.length, last + overscan)];
     }
-    function render() {
+    function render(scrolling = false) {
         scheduled = false;
-        if (o.onRender) o.onRender();
         // 自愈：外部若清空过宿主（如空态用 textContent='' 抹掉内容），
         // spacer/viewport 会一起被删。此时 virtual 标志仍是 true，不重建
         // 就永远回不到虚拟滚动 —— 表现为「上千行全部渲染、页面被拉长」。
@@ -550,6 +556,7 @@ kit.list = function (host, opts) {
             teardown();
             virtual = null;
             if (keep) setup(true);
+            scrolling = false;
         }
         if (o.empty && (!emptyNode || !host.contains(emptyNode))) {
             emptyNode = o.empty();
@@ -560,6 +567,7 @@ kit.list = function (host, opts) {
             nodes.clear();
             if (spacer) spacer.style.height = '0px';
             if (emptyNode) emptyNode.hidden = false;
+            if (o.onRender) o.onRender();
             return;
         }
         const wantVirtual = items.length > threshold;
@@ -573,11 +581,24 @@ kit.list = function (host, opts) {
                 child.remove();
             }
         }
-        const [start, end] = range();
+        const nextRange = range(scrolling && !fitDirty);
+        if (!nextRange) return;
+        const [start, end] = nextRange;
+        mountedStart = start;
+        mountedEnd = end;
         const wanted = new Map();
         for (let i = start; i < end; i += 1) wanted.set(String(keyOf(items[i])), i);
-        for (const [key, node] of Array.from(nodes)) {
-            if (!wanted.has(key)) { node.remove(); nodes.delete(key); }
+        // 仅本帧滚出视口、结构相同的行可复用，不常驻额外 DOM。
+        const spare = new Map();
+        for (const [key, node] of nodes) {
+            if (wanted.has(key)) continue;
+            const kind = scrolling && o.recycleKey && o.recycleKey(node._item, node);
+            if (kind) {
+                if (!spare.has(kind)) spare.set(kind, []);
+                spare.get(kind).push(node);
+            }
+            node.remove();
+            nodes.delete(key);
         }
         const ordered = [];
         let rendered = false;
@@ -585,7 +606,8 @@ kit.list = function (host, opts) {
         for (const [key, index] of wanted) {
             let node = nodes.get(key);
             if (!node) {
-                node = el('div', 'list-item');
+                const kind = spare.size && o.recycleKey(items[index]);
+                node = (kind && spare.get(kind)?.pop()) || el('div', 'list-item');
                 node.dataset.key = key;
                 nodes.set(key, node);
             }
@@ -594,7 +616,7 @@ kit.list = function (host, opts) {
                 node.classList.toggle('virtual', !!virtual);
             }
             if (virtual) {
-                node.style.height = rowHeight + 'px';
+                if (node.style.height !== rowHeight + 'px') node.style.height = rowHeight + 'px';
                 const tf = 'translateY(' + (index * rowHeight) + 'px)';
                 if (node.style.transform !== tf) node.style.transform = tf;
             } else if (node.style.height || node.style.transform) {
@@ -615,7 +637,8 @@ kit.list = function (host, opts) {
         for (let i = 0; i < ordered.length; i += 1) {
             if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i], parent.children[i] || null);
         }
-        if (virtual) spacer.style.height = (items.length * rowHeight) + 'px';
+        if (virtual && !scrolling) spacer.style.height = (items.length * rowHeight) + 'px';
+        if (o.onRender) o.onRender();
         if (emptyNode) emptyNode.hidden = items.length > 0;
         if (rendered || fitDirty) {
             fitDirty = false;
@@ -625,7 +648,7 @@ kit.list = function (host, opts) {
     function schedule() {
         if (scheduled) return;
         scheduled = true;
-        requestAnimationFrame(render);
+        requestAnimationFrame(() => { if (scheduled) render(true); });
     }
     // 非虚拟模式滚动不改变可见集合，不需要重排（虚拟模式才按 range 增删行）
     host.addEventListener('scroll', () => { if (virtual) schedule(); }, { passive: true });
@@ -639,6 +662,18 @@ kit.list = function (host, opts) {
             items = next || [];
             if (height) rowHeight = height;
             render();
+        },
+        // 键和位置不变的单行更新。未挂载的虚拟行只改数据，滚入视口后才绘制。
+        patch(index, item) {
+            items[index] = item;
+            const node = nodes.get(String(keyOf(item)));
+            if (!node) return;
+            o.render(node, item, index);
+            node._item = item;
+            if (o.onRender && !patchPending) {
+                patchPending = true;
+                Promise.resolve().then(() => { patchPending = false; o.onRender(); });
+            }
         },
         get items() { return items; },
         scrollToIndex(index) {

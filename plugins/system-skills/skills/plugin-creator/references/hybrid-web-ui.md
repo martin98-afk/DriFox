@@ -1,12 +1,17 @@
 ---
-description: 混合 UI 插件开发流程——Qt 宿主壳 + QWebEngineView + QWebChannel 桥 + 前端 JS，含两个真实案例的结构与坑
+description: 混合 UI 插件开发流程——QWidget 壳 + 宿主 SDK WebView（Servo）+ QWebChannel 桥 + 前端 JS，含真实案例的结构与坑
 ---
 
-# 混合 UI 插件：Qt 宿主壳 + WebEngine 前端
+# 混合 UI 插件：Qt 宿主壳 + Servo WebView 前端
 
-> 当前标准发行包使用 Servo。新插件从 `app.plugins.sdk` 导入 `WebView`，调用 `load(QUrl.fromLocalFile(...))` 或 `setHtml(html, baseUrl)` 加载本地资源。接口及旧插件自动路由范围见 `docs/plugins/ui-workspace.md`「插件 WebView」。下文涉及 QWebEngineProfile、自定义 Page 和 Chromium 83 的段落记录旧插件的实现，迁移时可据此识别依赖。
+> 当前标准发行包使用 Servo。新插件一律 `from app.plugins.sdk import WebView`（`setHtml(html)` / `setHtml(html, baseUrl)` / `setUrl(url)`）。**不要导入 `PyQt5.QtWebEngineWidgets` 里的 `QWebEnginePage` / `QWebEngineSettings`**：插件 import 代理会直接 `ImportError`「使用了尚未适配 Servo 的接口 …」。新插件照抄 §3.1；下文带「旧 QtWebEngine」标注的段落（QWebEngineProfile、自定义 Page、Chromium 83）只用于识别与迁移旧插件。
+> 接口及旧插件自动路由范围见 `docs/plugins/ui-workspace.md`「插件 WebView」。
 > 参考实现：`drifox-plugins2/plugins/music-studio`（工作台浮动卡）、`plugins/terminal`（工作台页签 + 工具）。
 > 纯 Qt 控件插件看 `ui-plugin-creator/references/templates-cards.md`，本文只讲混合形态多出来的那几层。
+
+## 首开、长列表和跨端刷新
+
+新建普通页面可直接使用 `web` 模板。虚拟列表用 `web-list`，保留生成的桥即可，跳过下文的手工装配步骤。安装版通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"web-list"}`。同一份[性能指南](../../ui-plugin-creator/references/webview-performance.md)也适用于自行搭桥的插件，先确认版本、合并语义、文档生命周期和重新同步策略。
 
 ## 0. 何时选这条路线
 
@@ -27,7 +32,7 @@ description: 混合 UI 插件开发流程——Qt 宿主壳 + QWebEngineView + Q
 ├── __init__.py                  ← 包标记（可空）
 ├── ui/
 │   ├── __init__.py              ← register_ui，只注册不实现
-│   ├── card.py | page.py        ← QWidget 壳：QWebEngineView + QWebChannel
+│   ├── card.py | page.py        ← QWidget 壳：SDK WebView（Servo）+ QWebChannel
 │   └── bridge.py                ← QObject 桥：唯一跨语言面
 ├── <core_pkg>/                  ← 纯 Python 业务（禁 import PyQt）
 │   ├── shell.py / tasks.py      ← terminal 的 PTY 与任务表
@@ -61,6 +66,8 @@ if _PLUGIN_ROOT not in sys.path:
 
 from music_studio_core.store import Store      # 不是 from ..core.store
 ```
+
+只在 `ui/` 内部用到的存储/模型可直接放 `ui/store.py`，用同包相对导入 `from .store import Store`；不需要 `module_prefixes`，也不会触发越界。跨 `ui/` 与 `tools/` 共享才走上面的 `<core_pkg>`。
 
 ## 2. 五层职责边界
 
@@ -129,6 +136,50 @@ card._view.page().runJavaScript(
     lambda r: print("[preview] page state:", r),
 )
 ```
+
+## 3.1 Servo WebView 装配骨架（新插件照抄）
+
+```python
+import re
+from pathlib import Path
+from PyQt5.QtWebChannel import QWebChannel
+from app.plugins.sdk import WebView
+from .bridge import MyBridge          # 同 ui/ 包（见 §1）；或 sys.path 方案
+
+def _document() -> str:
+    web = Path(__file__).resolve().parents[1] / "web"
+    html = (web / "index.html").read_text(encoding="utf-8")
+    css = (web / "styles.css").read_text(encoding="utf-8")
+    js = (web / "app.js").read_text(encoding="utf-8").replace("</script>", "<\\/script>")
+    html = re.sub(r'<link\b[^>]*href=["\']\.?/?styles\.css["\'][^>]*>',
+                  lambda _: "<style>" + css + "</style>", html, flags=re.IGNORECASE)
+    return re.sub(r'<script\b[^>]*src=["\']\.?/?app\.js["\'][^>]*>\s*</script>',
+                  lambda _: "<script>" + js + "</script>", html, flags=re.IGNORECASE)
+
+def _ensure_view(self) -> None:
+    try:
+        view = WebView(self)
+        bridge = MyBridge(view)
+        channel = QWebChannel(view)
+        channel.registerObject("myapp", bridge)   # JS: channel.objects.myapp
+        view.page().setWebChannel(channel)        # 先设 channel，再 setHtml
+        view.loadFinished.connect(self._on_load_finished)
+        view.setHtml(_document())
+        # self._layout.addWidget(view) / replaceWidget(占位, view)
+        self._view = view
+    except Exception as e:                        # 必须兜住，否则永远停在占位
+        self._placeholder.setText("加载失败：\n" + str(e))
+        logger.exception(f"[my-plugin] 创建 WebView 失败: {e}")
+```
+
+要点：
+
+- 只导 `from app.plugins.sdk import WebView`（宿主 `app.widgets.plugin_webview.WebView`，内部跑 Servo）。`from PyQt5.QtWebEngineWidgets import QWebEngineView` 会被插件 import 代理改指向同一个 SDK WebView；`QWebEnginePage` / `QWebEngineSettings` / `QtWebEngineCore` 会被直接拒绝（`ImportError`）。
+- `view.setHtml(html)` 会把 HTML 里的 `<script src="qrc:///qtwebchannel/qwebchannel.js"></script>` 替换为内联 `web_channel_script()`，并给本地文档注入通道自举脚本。这个标签要原样写进 `index.html`，不要自己引 CDN/本地 qwebchannel.js。
+- 本地 CSS/JS 推荐像上面那样内联成单文档（`setHtml(html)` 无 baseUrl，不依赖 `file://` 子资源/ESM 加载）；`app.js` 里（如字符串常量）不要直接出现 `</script>`，`_document()` 里的 `.replace("</script>", "<\/script>")` 会转义成等价写法，避免内联时提前闭合 `<script>`。
+- `setHtml(html, QUrl.fromLocalFile(str(web) + os.sep))` 会插入 `<base>` 解析相对资源；多文件 ESM 在 Servo 本地文档里的支持未经完整验证，桥接页优先单文档内联。
+- JS 侧 `new QWebChannel(qt.webChannelTransport, ch => ...)` 拿 `channel.objects.myapp`；顺序必须是先 `view.page().setWebChannel(channel)` 再 `setHtml`。
+- SDK WebView 没有 `QWebEnginePage.acceptNavigationRequest` / `QWebEngineProfile` / `QWebEngineSettings` 这些扩展点；外链交 `QDesktopServices.openUrl` 或前端处理。
 
 ## 4. 桥接契约（QWebChannel）
 
@@ -267,9 +318,9 @@ def show_card(self) -> None:
     # 不要 setVisible(True)
 ```
 
-### 5.3 释放顺序
+### 5.3 释放顺序（旧 QtWebEngine 示例）
 
-先让 JS 停播并清定时器，等一个事件循环周期，再销毁 WebEngine。顺序反了音频线程可能还在跑：
+先让 JS 停播并清定时器，等一个事件循环周期，再销毁视图。顺序反了音频线程可能还在跑（下面 `view.stop()` / `setUrl(about:blank)` 是旧 QtWebEngine API；SDK WebView 只需 `bridge.shutdown()` + `view.setParent(None); view.deleteLater()`）：
 
 ```python
 view.page().runJavaScript("(function(){try{if(window.__shutdownPlayer)window.__shutdownPlayer();}catch(e){}})();")
@@ -279,7 +330,7 @@ page.deleteLater()
 view.stop(); view.setUrl(QUrl("about:blank")); view.setParent(None); view.deleteLater()
 ```
 
-### 5.4 WebEngine profile 必须固定名 + 绝对路径
+### 5.4（旧 QtWebEngine）WebEngine profile 必须固定名 + 绝对路径
 
 ```python
 _PROFILE = None   # 模块级单例
@@ -303,7 +354,9 @@ def _shared_profile(parent):
 
 `_profile_root()` 必须 `resolve()`：宿主与预览进程 cwd 不同，相对路径会让「同一个 profile 名」落到不同目录。
 
-### 5.5 导航白名单
+> SDK WebView 由宿主管理 Servo 进程与存储（构造参数 `storage_dir` / `isolated` / `owner_factory`），没有 `QWebEngineProfile` API；新插件跳过本节。
+
+### 5.5（旧 QtWebEngine）导航白名单
 
 ```python
 class _LocalPage(QWebEnginePage):
@@ -317,9 +370,15 @@ class _LocalPage(QWebEnginePage):
         return False
 ```
 
-## 6. 主题与字体注入
+> SDK WebView 没有 `QWebEnginePage` 子类化入口（`QWebEnginePage` 会被 import 代理拒绝）；桥接页用 `setHtml` 单文档，外链交前端或 `QDesktopServices.openUrl` 处理。
 
-宿主主题变化时用 `runJavaScript` 注入，JS 侧暴露固定入口：
+## 6. 主题、上下文与字体注入
+
+**SDK WebView 推荐走桥信号**（不必 `runJavaScript` 拼字符串）：桥声明 `themeChanged = pyqtSignal(str)`，JS `bridge.themeChanged.connect(p => applyTheme(JSON.parse(p)))`。宿主上下文由 `set_context_provider(provider)` / `set_context(ctx)` 提供，真实键是 `project_root` / `project_name` / `session_id` / `window_id` / `theme_id` / `theme_name` / `is_dark`（bool）/ `colors`（dict）/ `font_family` / `font_size` / `capabilities` 等；**没有 `theme_mode` / `theme_colors`**。壳里只白名单提取需要的键（不要把 `main_widget`、`backend`、`services` 整包存进 `self._context`）。
+
+首屏对齐：桥的 `getContext` 返回 `isDark` + `colors`（页面连上后立即拉），`loadFinished` 后清掉去重缓存再推一次 `themeChanged`，避免加载完成前丢事件。轮询（QTimer 1.5s）读取 provider，payload 与上次相同则不要 emit。
+
+旧 QtWebEngine 的写法（宿主主题变化时用 `runJavaScript` 注入，JS 侧暴露固定入口）：
 
 ```python
 def _push_theme(self) -> None:
@@ -359,7 +418,7 @@ def monospace_stack(family):
 
 ## 7. 能力池与配置
 
-`ctx["capabilities"]` 优先，`caps_for` 只作兜底：
+`ctx["capabilities"]` 优先（浮动卡 context 由 `set_context_provider` 注入，含 `capabilities`），`caps_for` 作兜底。**壳/桥/后台线程没有 ctx 时**用 `caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` 并显式传 `plugin=` / `surface=`（不传时按调用栈文件名推断，包装函数/线程入口会推断失败）；返回 `None` 先搜日志 `[caps_for] plugin=<name> cap=<id> 不可用（declared=…, catalog=…）` 区分未声明 / 未注册。跨线程用法：槽里解析出 callable，再 `submit` 线程池调用（别在 UI 线程直接跑模型/网络）。`api_version: 2` 的插件必须在 manifest `capabilities` 声明能力，改 manifest 后需重启宿主。
 
 ```python
 pool = ctx.get("capabilities") or {}
@@ -368,6 +427,11 @@ if reader is None:
     from app.plugins.sdk import caps_for
     reader = caps_for("plugin.config.read", plugin=PLUGIN_NAME, surface="ui")
 values = reader() if callable(reader) else {}
+
+# 一次性模型输出（manifest 必须声明 "model.complete"）
+complete = caps_for("model.complete", plugin=PLUGIN_NAME, surface="ui")
+text = complete(prompt, model_query=bot.model or "", system=role, max_tokens=800, timeout=60.0)
+# 失败返回 ""（不抛异常）；无工具、无历史上下文，要对话就把最近消息自己拼进 prompt
 ```
 
 混合 UI 常用能力：
@@ -379,6 +443,7 @@ values = reader() if callable(reader) else {}
 | `window.workbench` | `open(key)` / `page(key)` / `refresh()` | `page()` 拿自己的页做原位操作 |
 | `process.policy` | 命令安全检查 + 进程配额 | terminal 的 PTY 启动用 |
 | `window.host` | 弹窗的合适 parent | 独立 WebEngine 弹窗用 |
+| `model.complete` | 一次性模型补全：`complete(prompt, model_query="", system="", temperature=0.3, max_tokens=2000, timeout=60.0)` | 失败返回空串；无工具/无历史；在后台线程调用；manifest 必须声明 `model.complete` |
 
 **配置热更新**：WebEngine 不重建时，`_ensure_view` 里读到的配置会一直是旧值。用户改了设置却要重启宿主才生效。显示/隐藏时带节流重读一次：
 
@@ -421,7 +486,9 @@ metadata={"on_plugin_unload": manager.shutdown}
 
 ## 8. 前端工程约束
 
-### 8.1 Chromium 83（Qt 5.15.2）
+### 8.1（旧 QtWebEngine）Chromium 83（Qt 5.15.2）
+
+> 只适用于旧 QtWebEngine；SDK WebView 跑 Servo，新插件不要加这些 polyfill。
 
 宿主内置的 WebEngine 比当下浏览器落后数代。本机 Chrome 一切正常、宿主里布局错乱，先怀疑这里。
 
@@ -484,11 +551,13 @@ web/vendor/
 1. 独立预览能起、能截图、页面无 console 错误？        → tests/preview.py
 2. 首次打开才建 WebEngine（构造期无 WebEngine 开销）？ → showEvent 懒建
 3. 关 tab 后资源释放（音频停、线程池关、view 销毁）？  → ParentChange + release
-4. 重开 tab 数据还在（localStorage / 缓存）？         → profile 固定名 + 绝对路径
-5. 主题切换立即生效（不用重开）？                     → refresh_theme + 双重 JSON
+4. 重开 tab 数据还在（localStorage / 缓存）？         → 本地 JSON 存储（storage.data_dir）；旧 WebEngine 才靠 profile
+5. 主题切换立即生效（不用重开）？                     → themeChanged 信号 + getContext 首屏
 6. 异步请求不卡界面、超时能返回错误？                 → request id + 30s 超时
 7. 热重载后 `<core_pkg>` 是新代码？                   → module_prefixes 声明
 8. 工作台页左右下三边描边还在？                       → 根布局 (1, 0, 1, 1)
+9. 加载失败时占位显示错误文本、日志有 traceback（不会永远「正在加载…」）？ → _ensure_view 整体 try/except
+10. 新插件无 PyQt5.QtWebEngine* import、只用 app.plugins.sdk.WebView？     → grep 核对
 ```
 
 ## 10. 打包

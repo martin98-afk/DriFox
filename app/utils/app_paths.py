@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """应用数据目录解析（纯路径模块，零重依赖）。
 
-从 app.utils.utils 拆出的动机：utils 顶层 import Settings → qfluentwidgets →
+从 app.utils.utils 拆出的动机：utils 顶层 import Settings → Qt →
 AppKit(pyobjc)，core.store 等无 GUI 场景 import 该链路会被动拉起 AppKit
 （实测 import 期 RSS +134MB）。本模块只允许 os/sys/pathlib 级依赖，
 AppKit 延迟 import 保留在函数体内（仅打包环境调用时触发）。
@@ -68,3 +68,27 @@ def get_default_workspaces_dir(override: str = "") -> Path:
         except (OSError, ValueError):
             pass
     return Path.home() / ".drifox" / "workspaces"
+
+
+def normalize_workspace_paths(paths: list[str]) -> list[str]:
+    """按平台路径规则去重，保持用户选取顺序。"""
+    unique = {}
+    for path in paths:
+        if isinstance(path, str) and path.strip():
+            path = path.replace("\\", "/")
+            unique.setdefault(os.path.normcase(os.path.normpath(path)), path)
+    return list(unique.values())
+
+
+def workspace_labels(roots):
+    """同名目录按绑定顺序编号，浏览和手动输入使用同一套路径。"""
+    used_names = set()
+    for root in roots:
+        base = os.path.basename(os.path.normpath(root)) or os.path.splitdrive(root)[0] or "工作区"
+        name = base
+        number = 2
+        while name.casefold() in used_names:
+            name = f"{base} ({number})"
+            number += 1
+        used_names.add(name.casefold())
+        yield name, root

@@ -40,12 +40,16 @@ from PyQt5.QtWidgets import (
 
 # UI 与工具由宿主分别加载，通过插件私有包共享同一进程表。
 _plugin_dir = str(Path(__file__).resolve().parents[1])
-if _plugin_dir not in sys.path:
+_added_path = _plugin_dir not in sys.path
+if _added_path:
     sys.path.insert(0, _plugin_dir)
-
-from drifox_terminal.tasks import manager
-
-from drifox_terminal.shell import ShellSession, default_shell
+try:
+    from drifox_terminal.tasks import manager
+    from drifox_terminal.shell import ShellSession, default_shell
+finally:
+    # 私有包已持有自身的搜索路径，不能让终端目录下的 ui 遮蔽其它插件。
+    if _added_path and _plugin_dir in sys.path:
+        sys.path.remove(_plugin_dir)
 
 
 class _ViewBridge(QObject):
@@ -309,7 +313,7 @@ class TerminalGroup(QWidget):
         self.header = header
         header.setObjectName("terminalHeader")
         bar = QHBoxLayout(header)
-        bar.setContentsMargins(8, 6, 8, 6)
+        bar.setContentsMargins(8, 4, 8, 4)
         bar.setSpacing(4)
         self.selector = QToolButton()
         self.selector.setObjectName("shellSelector")
@@ -354,10 +358,19 @@ class TerminalGroup(QWidget):
         self._task_timer = QTimer(self)
         self._task_timer.setInterval(1000)
         self._task_timer.timeout.connect(self._update_task_chip)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 只刷新可见工作区的计数，后台命令、输出接收与任务生命周期不受影响。
+        self._update_task_chip()
         self._task_timer.start()
 
+    def hideEvent(self, event):
+        self._task_timer.stop()
+        super().hideEvent(event)
+
     def apply_appearance(self, appearance):
-        from qfluentwidgets import FluentIcon
+        from app.plugins.sdk import AppIcon
 
         if getattr(self, "appearance", None) == appearance:
             return
@@ -368,19 +381,19 @@ class TerminalGroup(QWidget):
         muted = "#a0a7af" if dark else "#616a74"
         edge = "#33393f" if dark else "#dce0e5"
         hover = "#363d44" if dark else "#e5e9ed"
-        accent = QColor("#91d6ba" if dark else "#28735b")
+        accent = QColor(appearance.get("accent") or ("#91d6ba" if dark else "#28735b"))
         font = QFont(appearance["family"])
         font.setPixelSize(appearance["size"])
         self.setFont(font)
         self.menu.setFont(font)
         for button, icon in (
-            (self.selector, FluentIcon.COMMAND_PROMPT),
-            (self.add_button, FluentIcon.ADD),
-            (self.close_button, FluentIcon.CLOSE),
+            (self.selector, AppIcon.COMMAND_PROMPT),
+            (self.add_button, AppIcon.ADD),
+            (self.close_button, AppIcon.CLOSE),
         ):
             button.setFont(font)
             button.setIcon(icon.icon(color=accent if button is self.selector else QColor(muted)))
-            button.setIconSize(QSize(15, 15))
+            button.setIconSize(QSize(16, 16))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet(f"""
             QWidget#terminalGroup {{ background: transparent; }}
@@ -397,13 +410,13 @@ class TerminalGroup(QWidget):
             }}
             QLabel#terminalDirectory {{ color: {muted}; background: transparent; }}
             QToolButton {{ border: 1px solid transparent; background: transparent; color: {ink};
-                           padding: 5px; border-radius: 5px; }}
+                           padding: 5px; border-radius: 8px; }}
             QToolButton#shellSelector {{ padding: 4px 16px 4px 7px; background: transparent; border-color: {edge}; }}
             QToolButton::menu-indicator {{ subcontrol-position: right center; subcontrol-origin: padding; }}
             QToolButton:hover, QToolButton:pressed, QToolButton#shellSelector:hover {{ background: {hover}; }}
             QToolButton:focus {{ border-color: {muted}; }}
             QMenu {{ background: {header}; color: {ink}; border: 1px solid {edge}; padding: 4px; }}
-            QMenu::item {{ padding: 5px 16px; border-radius: 4px; }}
+            QMenu::item {{ padding: 6px 12px; border-radius: 6px; }}
             QMenu::item:selected {{ background: {hover}; }}
         """)
         for bridge in self.findChildren(_ViewBridge):
@@ -661,6 +674,7 @@ class TerminalPage(QWidget):
             "size": font_size,
             "terminalFontSize": max(10, font_size - 1),
             "dark": dark,
+            "accent": colors.get("accent"),
             # 终端画布不透明：取主题内容底色与主文字色，缺省才退回内置深浅色。
             "background": colors.get("content_bg") or ("#16191d" if dark else "#ffffff"),
             "foreground": colors.get("text_primary") or ("#e1e5ea" if dark else "#24292f"),

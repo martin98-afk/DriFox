@@ -116,7 +116,8 @@ class TestInputAreaTallTextFastPath:
             box.setPlainText(_make_text(_HUGE_CHARS))
             assert box.height() == box.maximumHeight() == 300
             # 内容确实可滚动（有真实余量，不是假滚条）
-            assert box._needs_input_scrollbar()
+            bar = box.verticalScrollBar()
+            assert bar.maximum() > bar.minimum()
         finally:
             box.close()
 
@@ -248,20 +249,20 @@ def test_input_scrollbar_visible_from_first_overflow(qtbot, monkeypatch, constra
         monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
         box.setFixedHeight(100)
     bar = box.verticalScrollBar()
-    fluent = box.scrollDelegate.vScrollBar
     for lines in range(2, 40):
         box.setPlainText("\n".join(["example"] * lines))
         QApplication.processEvents()
         if 2 < bar.maximum() - bar.minimum() < bar.pageStep():
             if constrained:
                 assert box.height() == 100
-            assert fluent.isVisible()
+            assert bar.isVisible()
+            assert bar.sizeHint().width() > 0, "滚动条样式不能把原生滑块宽度设为零"
             break
     else:
         pytest.fail("没有覆盖不足一屏的溢出")
     box.clear()
     QApplication.processEvents()
-    assert not fluent.isVisible()
+    assert not bar.isVisible()
 
 
 def test_input_scrollbar_stays_hidden_when_single_line_fits(qtbot):
@@ -276,4 +277,4 @@ def test_input_scrollbar_stays_hidden_when_single_line_fits(qtbot):
         box.setPlainText(text)
         QApplication.processEvents()
         assert box.document().size().height() <= box.viewport().height()
-        assert not box.scrollDelegate.vScrollBar.isVisible()
+        assert not box.verticalScrollBar().isVisible()

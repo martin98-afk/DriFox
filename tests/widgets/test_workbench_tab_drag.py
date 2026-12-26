@@ -77,9 +77,12 @@ def test_reorder_tab_keeps_order_and_current(qapp):
         panel.deleteLater()
 
 
-def test_drag_flow_moves_tab_with_animation(qapp):
+def test_drag_flow_moves_tab_with_animation(qapp, monkeypatch):
     from PyQt5.QtCore import QPoint
 
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
     host, panel, widgets = _make_panel()
     try:
         host.resize(700, 500)
@@ -108,6 +111,16 @@ def test_drag_flow_moves_tab_with_animation(qapp):
 
         # 拖到最右：跨过 b、c 的中心 → 目标下标 2，并生成让位动画
         right_global = panel._tab_host.mapToGlobal(QPoint(panel._tab_host.width() - 1, 10))
+        start_x = panel._tab_drop_indicator.x()
+        panel._update_tab_drag(right_global)
+        assert state["target"] == 2
+        motion = panel._drop_motion
+        motion.setCurrentTime(motion.duration() // 2)
+        mid_x = panel._tab_drop_indicator.x()
+        assert start_x < mid_x < state["placeholder"].x()
+        panel._update_tab_drag(panel._tab_host.mapToGlobal(QPoint(1, 10)))
+        assert panel._tab_drop_indicator.x() == mid_x
+        assert state["target"] == 0
         panel._update_tab_drag(right_global)
         assert state["target"] == 2
         assert state["anims"], "其它页签让位应创建 QPropertyAnimation"
@@ -118,9 +131,75 @@ def test_drag_flow_moves_tab_with_animation(qapp):
         panel._finalize_tab_drag(state)
         assert panel._tab_drag is None
         assert panel._tab_order == ["b", "c", "a"]
+        assert panel._tab_buttons[-1] is btn_a
+        assert panel._tab_drop_indicator.isHidden()
+        assert motion.state() == motion.Stopped
         assert _stack_order(panel) == ["b", "c", "a"]
         assert panel.current_tab_id() == "a"
     finally:
         panel.close()
         host.deleteLater()
         panel.deleteLater()
+
+
+def test_reduced_motion_drops_without_waiting(qapp, monkeypatch):
+    from PyQt5.QtCore import QPoint
+
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: False))
+    host, panel, _ = _make_panel()
+    try:
+        host.resize(700, 500)
+        panel.setGeometry(0, 0, 640, 400)
+        host.show()
+        qapp.processEvents()
+        btn = panel._tab_buttons[0]
+        state = {"btn": btn, "tab_id": "a", "start": btn.mapToGlobal(btn.rect().center())}
+        panel._tab_drag = state
+        panel._begin_tab_drag(state)
+        panel._update_tab_drag(panel._tab_host.mapToGlobal(QPoint(panel._tab_host.width() - 1, 10)))
+        assert state["target"] == 2
+        assert not state["anims"]
+        panel._settle_tab_drag()
+        assert panel._tab_drag is None
+        assert _stack_order(panel) == ["b", "c", "a"]
+    finally:
+        host.deleteLater()
+
+
+def test_reorder_and_update_reuse_existing_tabs(qapp):
+    host, panel, widgets = _make_panel()
+    try:
+        by_id = {btn.tab_id: btn for btn in panel._tab_buttons}
+        panel._reorder_tab("c", 0)
+        panel.open_card_tab("b", "更新标题", widgets["b"])
+        panel.open_card_tab("d", "新标签", QWidget())
+        panel.close_card_tab("a")
+        assert panel._tab_ids == ["c", "b", "d"]
+        assert panel._tab_buttons[:2] == [by_id["c"], by_id["b"]]
+        assert by_id["b"].toolTip() == "更新标题"
+        assert by_id["a"].parent() is None
+        for i, button in enumerate(panel._tab_buttons):
+            assert panel._tab_bar_layout.itemAt(i).widget() is button
+    finally:
+        host.deleteLater()
+
+
+def test_tab_wheel_prefers_trackpad_pixels(qapp):
+    from PyQt5.QtCore import QPoint, QPointF, Qt
+    from PyQt5.QtGui import QWheelEvent
+
+    from app.widgets.workbench_panel import _TabScrollArea
+
+    area = _TabScrollArea()
+    bar = area.horizontalScrollBar()
+    bar.setRange(0, 1000)
+    bar.setValue(400)
+    for pixel, expected in ((QPoint(-6, 1), 406), (QPoint(0, -7), 413), (QPoint(), 533)):
+        event = QWheelEvent(
+            QPointF(), QPointF(), pixel, QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False
+        )
+        area.wheelEvent(event)
+        assert bar.value() == expected
+        assert event.isAccepted()

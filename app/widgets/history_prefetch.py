@@ -1,0 +1,241 @@
+"""首屏落定后，用空闲配额准备历史方向的第一组真实页面。"""
+
+import os
+from weakref import ref
+
+from PyQt5 import sip
+from PyQt5.QtCore import QTimer
+
+from app.widgets.servo_features import history_frames_enabled
+
+
+def initial_run(window):
+    """首次打开长历史时，按页面配额组装连续的普通问答，最靠近底部的回复先派发。"""
+    if "DRIFOX_FIRST_PAINT_BATCHES" in os.environ or os.getenv("DRIFOX_SESSION_SCENE") == "0":
+        return 0
+    import sys
+
+    from app.widgets.card_render_core import _qt_renderer_enabled
+    from app.widgets.history_scene import can_reserve
+    from app.widgets.servo_view import _canvas_options
+
+    batches = window._message_batch
+    if len(batches) <= window._initial_visible_batch_count or window.__dict__.get("_message_search_query"):
+        return 0
+    if not _canvas_options(sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS")) or _qt_renderer_enabled():
+        return 0
+    if not window.chat_container.devicePixelRatioF().is_integer() or not window._is_lazy_render_page_active():
+        return 0
+    # 不提高原配额，也不提前建工具、图片或链接卡。最多触及一个共享表面。
+    limit = min(8, window._effective_max_rendered_cards())
+    if limit < 2:
+        return 0
+    pairs = 0
+    for i in range(len(batches) - 1, 0, -2):
+        user, reply = batches[i - 1], batches[i]
+        if (
+            len(user) != 1 or len(reply) != 1 or not isinstance(user[0], dict) or not isinstance(reply[0], dict)
+            or user[0].get("role") != "user" or not isinstance(user[0].get("content"), str)
+            or user[0].get("_image_attachments") or not can_reserve(reply[0])
+        ):
+            break
+        pairs += 1
+        if pairs >= limit:
+            break
+    return pairs * 2 if pairs >= 2 else 0
+
+
+def _bank_page(window, viewport, start, depth):
+    """把首屏保护区之外的一张已验收页面交给会话，再借同一个宿主页准备远端。"""
+    from app.main_widget import _defer_placeholder_layout
+    from app.widgets.history_scene import can_reserve
+
+    above, _ = window._restore_batch_margins(*viewport)
+    # 绝不触碰恢复圈。会话场景保存的是同一个等高槽位的真实像素。
+    for index in range(start - above - 1, max(-1, start - depth - 1), -1):
+        cards = window._batch_cards[index]
+        batch = window._message_batch[index]
+        if not cards or len(cards) != 1 or len(batch) != 1 or not can_reserve(batch[0]):
+            continue
+        card = cards[0]
+        if not window._is_widget_alive(card) or window._batch_must_stay_loaded(index):
+            continue
+        view = card.__dict__.get("viewer")
+        if (
+            view is None or sip.isdeleted(view) or view.__dict__.get("_history_frame_verified") is False
+            or not card.visibleRegion().isEmpty() or not window._batch_fully_rendered(cards)
+            or not view._is_js_ready or view._band_pending is not None or card.underMouse() or card.hasFocus()
+            or view.__dict__.get("_has_charts") or view.__dict__.get("_exporting_image")
+            or view.page().__dict__.get("_history_cover") is not None
+            or card.error or not view.__dict__.get("_settled_canvas")
+            or view._image_y or view.hasFocus() or view.page().selectedText()
+        ):
+            continue
+        control = view.__dict__.get("_canvas_visibility")
+        parked = control is not None and control.has_snapshot()
+        if view._image.isNull():
+            if not parked or control._frozen is None or not control._frozen.matches(view):
+                continue
+        elif not parked and view._image_generation != view._frame_generation:
+            continue
+        with _defer_placeholder_layout(window):
+            window._unload_batch(index)
+        slot = window._batch_placeholders.get(index)
+        scene = window.chat_container.__dict__.get("_session_scene")
+        if slot is not None and scene is not None and id(slot) in scene.store.items:
+            scene.prepared += 1
+            return True
+        return False
+    return False
+
+
+def seed_history(chat):
+    owner = ref(chat)
+    token = chat._history_seed_token = object()
+    count = len(chat._message_batch)
+    owner_body = ref(chat.chat_container)
+
+    def advance(remaining, retries=45):
+        window = owner()
+        if (
+            window is None
+            or sip.isdeleted(window)
+            or window.__dict__.get("_history_seed_token") is not token
+            or len(window._message_batch) != count
+            or not window._history_drag_full
+            or window.chat_container is not owner_body()
+            or window._has_recent_user_scroll_input()
+            or window.__dict__.get("_thumb_dragging")
+        ):
+            return
+        # 建立历史范围和收到宿主能力握手的顺序不固定。只在主窗口就绪、
+        # 首屏提交且闲置时启动，限次等待，换会话或用户输入立即撤销。
+        if (
+            not window._is_lazy_render_page_active()
+            or window._loading_session
+            or window._pending_lazy_cards
+            or window._is_virtual_recycling
+            or window._is_jump_in_flight()
+            or not window._is_view_at_bottom()
+            or window._history_first_paint_gate().is_waiting
+        ):
+            if retries:
+                # 配额耗尽或交互取消时仍由上面的守卫退出。等候本轮懒队列交回页面。
+                delay = 16 if window.chat_container.__dict__.get("_frame_budget") and window._pending_lazy_cards else 64
+                QTimer.singleShot(delay, lambda: advance(remaining, retries - 1))
+            return
+        batches = window._message_batch
+        # 短正文混排时再多准备一个网页，不跨越两个四页脚本组。
+        reserve = window.chat_container.__dict__.get("_seed_reserve", 0)
+        body = window.chat_container
+        bank = bool(body.__dict__.get("_session_replay") and history_frames_enabled()
+                    and not window.__dict__.get("_message_search_query") and body.devicePixelRatioF().is_integer())
+        full = window._rendered_card_count >= min(6 + reserve, window._effective_max_rendered_cards())
+        if full and not bank:
+            return
+        viewport = window._viewport_batch_range()
+        if not viewport:
+            if retries:
+                QTimer.singleShot(32, lambda: advance(remaining, retries - 1))
+            return
+        # 单拍至多一张网页，每轮只看相邻的两个槽位。
+        start = viewport[0]
+        depth = window._virtual_buffer_batches() + 2 * reserve
+        if bank:
+            # 最多额外推进八对问答，遇到复杂交互或配额耗尽即停。
+            depth += 16
+        for idx in range(start - 1, max(-1, start - depth - 1), -1):
+            if window._batch_cards[idx] is not None:
+                continue
+            if len(batches[idx]) != 1 or batches[idx][0].get("role") not in ("assistant", "user"):
+                break
+            if bank:
+                from app.widgets.history_scene import can_reserve
+
+                slot = window._batch_placeholders.get(idx)
+                scene = body.__dict__.get("_session_scene")
+                if slot is not None and scene is not None and id(slot) in scene.store.items:
+                    continue
+                if batches[idx][0].get("role") == "assistant":
+                    if not can_reserve(batches[idx][0]) or (scene is not None and scene.prepared >= 8):
+                        return
+                    if full and not _bank_page(window, viewport, start, depth):
+                        if retries:
+                            QTimer.singleShot(16, lambda: advance(remaining, retries - 1))
+                        return
+            window._expand_history_at(idx)
+            ph = window._batch_placeholders.get(idx)
+            if ph is None or not window._is_widget_alive(ph):
+                break
+            anchor = window.chat_layout.indexOf(ph)
+            if anchor < 0:
+                break
+            if reserve and idx > 0:
+                # 保留一张独立的估高槽，避免首次滚轮在替换同拍又切开整段历史。
+                window._expand_history_at(idx - 1)
+                anchor = window.chat_layout.indexOf(ph)
+            # 已通过首屏、交互和配额检查。复用正常懒队列，跳过新消息的合并等待。
+            window._seeding_history = window.chat_container.__dict__.get("_frame_budget", False)
+            try:
+                window._restore_pending_placeholder_batches([(idx, anchor)])
+            finally:
+                window.__dict__.pop("_seeding_history", None)
+            webpage = batches[idx][0].get("role") == "assistant"
+            remaining -= int(webpage)
+            if remaining:
+                # 原生用户气泡不占网页名额，同一拍可继续准备相邻的回复。
+                if not webpage and window.chat_container.__dict__.get("_frame_budget"):
+                    QTimer.singleShot(0, lambda: advance(remaining, retries))
+                else:
+                    QTimer.singleShot(16, lambda: advance(remaining, retries))
+            break
+
+    # 等真正的画布能力事件，避免在旧宿主和后台会话上轮询。
+    def start():
+        window, container = owner(), owner_body()
+        if window is None or container is None or window.__dict__.get("_history_seed_token") is not token:
+            return
+        from app.widgets.history_scene import mixed_rows
+
+        reserve = 0
+        if container.__dict__.get("_scene_replay"):
+            reserve = 1 + int(mixed_rows(window._message_batch[-24:]))
+        container._seed_reserve = reserve
+        extra = 8 if container.__dict__.get("_session_replay") and history_frames_enabled() else 0
+        QTimer.singleShot(32, lambda: advance(5 + reserve + extra))
+
+    body = chat.chat_container
+    if body.__dict__.get("_servo_paired_surface"):
+        start()
+    else:
+        body._servo_seed_ready = start
+
+
+def continue_input(chat, direction, motion):
+    """每次输入最多补一张网页。新输入、换向、换会话或隐藏都会取消。"""
+    owner = ref(chat)
+    body = ref(chat.chat_container)
+
+    def advance():
+        window = owner()
+        if (
+            window is None
+            or sip.isdeleted(window)
+            or window.__dict__.get("_history_motion") is not motion
+            or window.chat_container is not body()
+            or window._is_virtual_recycling
+            or not window._history_drag_full
+            or window._is_jump_in_flight()
+            or window.__dict__.get("_thumb_dragging")
+            or not window._is_lazy_render_page_active()
+            or not window._has_recent_user_scroll_input()
+        ):
+            return
+        if window._pending_lazy_cards:
+            # 等真实队列清空后再续取。只有当前输入可以保留一个回调，不轮询、不积压。
+            if window.chat_container.__dict__.get("_retained_handoff"):
+                window._after_history_drain = advance
+            return
+        window._restore_placeholders_in_viewport(ahead=direction)
+
+    QTimer.singleShot(0, advance)

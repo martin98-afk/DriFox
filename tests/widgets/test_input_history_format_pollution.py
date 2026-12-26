@@ -134,3 +134,41 @@ def test_mentions_preserve_block_text_and_unknown_objects(qapp):
     assert "[[a.txt]]" not in area.toPlainText()
     area.redo()
     assert area.toPlainText().endswith("\ufffc[[a.txt]]")
+
+
+def test_multiline_draft_skips_slash_offset_scan(qapp, monkeypatch):
+    area = SendableTextEdit()
+    calls = []
+    area.setPlainText("/cmd 参数\n" + "正文🚀\n" * 1000)
+    area.moveCursor(QTextCursor.End)
+    monkeypatch.setattr(area, "_plain_offset_from_doc", lambda pos: calls.append(pos) or pos)
+    area.insertPlainText("好")
+    assert not calls
+    assert area._slash_trigger_pos == -1
+
+
+def test_file_first_draft_expands_only_once_per_edit(qapp, monkeypatch):
+    area = SendableTextEdit()
+    area.insert_file_mention("a.txt")
+    area.insertPlainText("🚀\n" * 1000)
+    area.insert_assistant_mention("助手")
+    before = area.toPlainText()
+    calls = []
+    expand = area._expand_mention_objects
+    monkeypatch.setattr(area, "_expand_mention_objects", lambda: calls.append(True) or expand())
+    drafts = []
+    area.draftTextChanged.connect(drafts.append)
+    area.insertPlainText("字")
+    assert drafts == [before + "字"]
+    assert calls == [True]
+
+
+def test_plain_draft_matches_qt_unicode_and_table_boundaries(qtbot):
+    from PyQt5.QtWidgets import QTextEdit
+
+    area = SendableTextEdit()
+    qtbot.addWidget(area)
+    area.setHtml("<p>🚀&nbsp;A<br>B</p><table><tr><td>X</td><td>Y</td></tr></table>")
+    assert area.toPlainText() == QTextEdit.toPlainText(area)
+    area.setPlainText("段落\u2029软换行\u2028不换行空格\xa0\n🎯")
+    assert area.toPlainText() == QTextEdit.toPlainText(area)

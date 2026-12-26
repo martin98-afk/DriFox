@@ -46,26 +46,26 @@ _MAX_CONSOLIDATE_ENTRIES = 4
 _TAIL_CHECK_W = 16  # 尾部校验窗口：检测流式收尾对末尾消息的原地补写
 _consolidate_cache_local = threading.local()
 
-# ── TLS 投影失效登记表 ──────────────────────────────────────
-# _consolidate_cache_local 是 threading.local：主线程（如 ChatSession.release_messages
-# / messages.setter）无法直清 worker 线程 TLS 里的旧投影。被释放/替换的列表其缓存
-# key（id(list), …）永不再被查询 → 登记失效 id，各线程在下次 consolidate 入口
-# 无条件按登记 id 剔除**自己 TLS** 里命中条目（与传入列表无关：真实序列传入的
-# 是重载后的新列表，id 已不同）。登记不随单线程消费删除（worker A 清掉后
-# worker B 的同 id 条目仍需清），容量封顶 _PENDING_INVALIDATE_MAX 防无限增长；
-# 超限时 set.pop() 任意挤出兜底（无序，非 FIFO），极端场景退回旧滞留行为，
-# 单条登记 16B 无害。id 复用误剔最坏多一次
-# 毫秒级重算，结果恒正确，无害。
-_pending_invalidate: set = set()      # 元素 (id(list), len(list))
+# 每个线程只处理上次检查后新增的失效记录。避免列表地址被反复复用时，
+# 新建的投影也被旧记录逐次清除。工作线程长时间不活跃而错过记录时整批失效。
+_pending_invalidate: collections.OrderedDict[int, int] = collections.OrderedDict()
 _invalidate_lock = threading.Lock()
+_invalidation_version = 0
 _PENDING_INVALIDATE_MAX = 256
 
-def invalidate_consolidate_cache(messages: list) -> None:
-    """登记一个已失效的消息列表，各线程下次 consolidate 入口剔除其 TLS 投影。"""
+
+def invalidate_consolidate_cache(messages: list, *, release: bool = False) -> None:
+    """登记跨线程失效。会话释放时立即清理当前线程，其他线程在下次读取时清理。"""
+    global _invalidation_version
+    key = id(messages)
     with _invalidate_lock:
-        if len(_pending_invalidate) >= _PENDING_INVALIDATE_MAX:
-            _pending_invalidate.pop()
-        _pending_invalidate.add((id(messages), len(messages)))
+        _invalidation_version += 1
+        _pending_invalidate[key] = _invalidation_version
+        _pending_invalidate.move_to_end(key)
+        if len(_pending_invalidate) > _PENDING_INVALIDATE_MAX:
+            _pending_invalidate.popitem(last=False)
+    if release:
+        _purge_invalidated(_get_consolidate_cache())
 
 
 def _weak_owner_ref(owner: Any) -> Optional["weakref.ReferenceType"]:
@@ -169,10 +169,15 @@ def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_f
         owner_ref: 宿主弱引用探针（可 None）
     """
     entries = _get_consolidate_cache()["_entries"]
+    previous = entries.pop(cache_key, None)
+    if len(entries) >= _MAX_CONSOLIDATE_ENTRIES:
+        _, previous = entries.popitem(last=False)
+    if previous is not None:
+        # 追加、重算或淘汰后，旧投影不再能通过会话列表定位，立即移除估算器中的引用。
+        from app.core.infra.token_estimator import discard_message_tokens
+
+        discard_message_tokens({id(previous[2])})
     entries[cache_key] = (list_len, tail_features, result, owner_ref)
-    entries.move_to_end(cache_key)
-    if len(entries) > _MAX_CONSOLIDATE_ENTRIES:
-        entries.popitem(last=False)  # FIFO 逐出最旧条目
 
 
 # ==========
@@ -416,6 +421,25 @@ def _sanitize_tool_args(args: Any) -> Any:
     return args
 
 
+def _tool_result_preview(text: str, limit: int = 300) -> str:
+    """只清理预览范围，跨边界的标记也要完整移除，结果等于先全量清理再截取。"""
+    if len(text) <= limit:
+        return _sanitize_rendering_string(text)
+    # 每次删除标记后，补足预览并额外查看最长标记的尾部。
+    offset = 0
+    pieces = []
+    lookahead = max(map(len, _SENSITIVE_MARKERS)) - 1
+    while match := _SANITIZE_PATTERN.search(text, offset, offset + limit + lookahead):
+        if match.start() >= offset + limit:
+            break
+        if match.start() > offset:
+            pieces.append(text[offset : match.start()])
+            limit -= match.start() - offset
+        offset = match.end()
+    pieces.append(text[offset : offset + limit])
+    return "".join(pieces)
+
+
 def _sanitize_result(result: Any) -> str:
     """
     清理工具结果中的渲染敏感标记。
@@ -500,6 +524,11 @@ def ensure_content_blocks(content: Any) -> List[Dict[str, Any]]:
                             echarts=item.get("echarts"),
                         )
                     )
+                elif item_type == "context_activity":
+                    from app.core.context.activity import clean_activity
+
+                    if event := clean_activity(item.get("event")):
+                        blocks.append({"type": "context_activity", "_output_phase": "process", "event": event})
                 elif item_type == "custom":
                     # 自定义内容块：{ "type": "custom", "custom_type": "<type>", "data": {...} }
                     custom_type = item.get("custom_type", "")
@@ -607,7 +636,12 @@ def content_to_markdown(content: Any) -> str:
     blocks = content if isinstance(content, list) else ensure_content_blocks(content)
     for block in blocks:
         block_type = block.get("type")
-        if block_type == "custom":
+        if block_type == "context_activity":
+            from app.core.context.activity import activity_label, clean_activity
+
+            if event := clean_activity(block.get("event")):
+                parts.append(activity_label(event))
+        elif block_type == "custom":
             # 调用注册渲染器获取 HTML
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
             custom_type = block.get("custom_type", "")
@@ -716,7 +750,7 @@ def content_to_markdown(content: Any) -> str:
             elif _hide_payload:
                 result_escaped = ""
             else:
-                result_escaped = _sanitize_result(result_raw)[:300]
+                result_escaped = _tool_result_preview(result_raw)
 
             success = bool(block.get("success", True))
             tool_call_id = block.get("tool_call_id", "")
@@ -961,6 +995,12 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         ]
         if tool_calls:
             normalized["tool_calls"] = tool_calls
+        if isinstance(message.get("_context_activity"), list):
+            from app.core.context.activity import clean_activity
+
+            events = [event for item in message["_context_activity"][-8:] if (event := clean_activity(item))]
+            if events:
+                normalized["_context_activity"] = events
         if message.get("_output_phase") in ("process", "final", "stop_continuation"):
             normalized["_output_phase"] = message["_output_phase"]
         # DeepSeek V4 thinking mode: 保留 reasoning_content
@@ -1080,6 +1120,11 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     # 保留 _hook_event 标记，确保能通过 save/load 持久化
     if "_hook_event" in message:
         normalized["_hook_event"] = message["_hook_event"]
+        if message["_hook_event"] == "SessionStart" and message.get("_handoff_received") is True:
+            normalized["_handoff_received"] = True
+            handoff_content = message.get("_handoff_content")
+            if isinstance(handoff_content, str) and handoff_content.strip():
+                normalized["_handoff_content"] = handoff_content
     else:
         # 迁移旧数据：为 user 角色的 hook 格式消息补上 _hook_event。
         # include_team_mail=True（Bug11）：TeamMail 是 user 角色，历史数据
@@ -1093,24 +1138,33 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     return normalized
 
 
-def _purge_invalidated(messages: list) -> None:
-    """消费失效登记：剔除**本线程 TLS** 中命中登记 id 的条目（同 id 不同长度一并清）。
+def _purge_invalidated(cache: dict) -> None:
+    """清理当前线程的原始消息和规范化投影，保留其余会话的缓存。"""
+    last = cache.get("version", 0)
+    if last == _invalidation_version:
+        return
+    from app.core.infra.token_estimator import clear_session_token_caches, discard_message_tokens
 
-    与传入列表无关：真实序列传入的是重载后的新列表（id 已不同），
-    传入仅作为触发时机。登记项不被消费删除——worker A 清掉后 worker B
-    的同 id 条目仍需清理；容量由 _PENDING_INVALIDATE_MAX 封顶。
-    """
+    entries = cache["_entries"]
     with _invalidate_lock:
-        pending = set(_pending_invalidate)
-    if not pending:
+        version = _invalidation_version
+        reset = version - last > _PENDING_INVALIDATE_MAX
+        stale = set()
+        for key, stamp in reversed(_pending_invalidate.items()):
+            if stamp <= last:
+                break
+            stale.add(key)
+    cache["version"] = version
+    if reset:
+        entries.clear()
+        clear_session_token_caches(keep_text_estimates=True)
         return
-    pids = {pid for pid, _plen in pending}
-    entries = _get_consolidate_cache()["_entries"]
-    stale = [k for k in entries if k[0] in pids]
-    if not stale:
-        return
-    for key in stale:
-        del entries[key]
+    for cache_key in list(entries):
+        if cache_key[0] in stale:
+            normalized = entries.pop(cache_key)[2]
+            stale.add(id(normalized))
+    discard_message_tokens(stale)
+
 
 def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -> List[Dict[str, Any]]:
     """
@@ -1130,10 +1184,9 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
     """
     if messages is None:
         return []
-    if _pending_invalidate:  # GIL 下布尔检查原子，空集合零成本
-        _purge_invalidated(messages)
-
-    entries = _get_consolidate_cache()["_entries"]
+    cache = _get_consolidate_cache()
+    _purge_invalidated(cache)
+    entries = cache["_entries"]
     cache_key = (id(messages), _msg_head_key(messages))
     n = len(messages)
 
@@ -1142,7 +1195,7 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
         # [B1] 宿主探针失效检查：宿主已释放 → 条目即刻剔除（视为未命中）
         cached_owner_ref = cached[3]
         if cached_owner_ref is not None and cached_owner_ref() is None:
-            del entries[cache_key]
+            # 由 _set_consolidate_cache 在重算后统一移除旧投影和相应的估算缓存。
             cached = None
     if cached is not None:
         cached_n, cached_tail, cached_norm = cached[0], cached[1], cached[2]

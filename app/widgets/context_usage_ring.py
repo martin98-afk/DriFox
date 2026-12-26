@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 
-from PyQt5.QtCore import QPoint, QRectF, Qt, QTimer
+from PyQt5.QtCore import QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QWidget
 
 from app.utils.design_tokens import Colors
 from app.widgets.context_usage_tooltip import ContextBreakdownTooltip
+from app.widgets.usage_feedback import position_usage_tip
 
 
 class ContextUsageRing(QWidget):
@@ -34,6 +35,7 @@ class ContextUsageRing(QWidget):
         self._requests = 0
         self._cache_data = {}
 
+        self.setAccessibleName("上下文占用")
         self.setFixedSize(22, 22)
         self.setMouseTracking(True)
 
@@ -68,14 +70,15 @@ class ContextUsageRing(QWidget):
         percent: int,
         used_tokens: int,
         budget_tokens: int,
-        compaction: dict = None,
+        compaction: dict | None = None,
         normal_tokens: int = 0,
         compacted_tokens: int = 0,
-        breakdown: list = None,
+        breakdown: list | None = None,
         pruned_tokens: int = 0,
     ):
 
         self._percent = max(0, min(100, int(percent)))
+        self.setAccessibleDescription(f"已用 {used_tokens} / {budget_tokens} tokens，{self._percent}%")
         self._used_tokens = used_tokens
         self._budget_tokens = budget_tokens
         self._normal_tokens = normal_tokens
@@ -112,6 +115,7 @@ class ContextUsageRing(QWidget):
         cache_hits: int = 0,
         cache_misses: int = 0,
         requests: int = 0,
+        cache_unknown: int = 0,
     ):
         self._cache_hit_rate = max(0.0, min(1.0, hit_rate))
         self._cache_per_request_hit_rate = max(0.0, min(1.0, per_request_hit_rate))
@@ -133,6 +137,7 @@ class ContextUsageRing(QWidget):
             "cache_hits": self._cache_hits,
             "cache_misses": self._cache_misses,
             "requests": self._requests,
+            "cache_unknown": cache_unknown,
         }
 
         self._rebuild_tooltip()
@@ -145,6 +150,7 @@ class ContextUsageRing(QWidget):
             return
         self._tooltip.set_data(
             {
+                "empty": not (self._budget_tokens or self._percent or self._breakdown or self._cache_data),
                 "used_tokens": self._used_tokens,
                 "budget_tokens": self._budget_tokens,
                 "percent": self._percent,
@@ -163,82 +169,22 @@ class ContextUsageRing(QWidget):
         if self._tooltip_obj.isVisible():
             self._position_tooltip()
 
-    def _calc_tooltip_pos(self, size) -> tuple:
-        """按触发控件位置计算气泡左上角：窗口下半部向上弹，上半部向下弹"""
-        widget_global = self.mapToGlobal(QPoint(0, 0))
-        widget_center_x = widget_global.x() + self.width() // 2
-        pos_width = max(size.width(), 1)
-        window = self.window()
-        window_center = window.y() + window.height() / 2
-        if widget_global.y() > window_center:
-            x = widget_center_x - pos_width // 2
-            y = widget_global.y() - size.height() - 4
-        else:
-            x = widget_center_x - pos_width // 2
-            y = widget_global.y() + self.height() + 4
-        screen_geom = self.screen().geometry() if self.screen() else QApplication.primaryScreen().geometry()
-        if x < screen_geom.left():
-            x = screen_geom.left() + 5
-        if x + pos_width > screen_geom.right():
-            x = screen_geom.right() - pos_width - 5
-        if y < screen_geom.top():
-            y = screen_geom.top() + 5
-        if y + size.height() > screen_geom.bottom():
-            y = screen_geom.bottom() - size.height() - 5
-        return x, y
-
     def _position_tooltip(self):
-        # 先稳定尺寸再算坐标：set_data 刚重建 legend，布局可能还停在中间态
-        self._tooltip_obj.prepare_for_show()
-        x, y = self._calc_tooltip_pos(self._tooltip_obj.size())
-        self._tooltip_obj.move(x, y)
+        tip = self._tooltip
+        tip.prepare_for_show()
+        position_usage_tip(self, tip)
 
     def _show_tooltip(self):
-        # 每次显示前刷新 tooltip 数据，确保主题色/字体等与当前主题同步。
-        # force=True：隐藏态 _refresh 会短路，不强制则 adjustSize() 拿到的是
-        # 空内容尺寸，定位后 showEvent 才填充放大 → 首次 hover 错位。
-        self._ensure_tooltip()
+        tip = self._ensure_tooltip()
         self._rebuild_tooltip(force=True)
-
-        # 即使没有会话 / 模型配置，也给出一个轻量提示，避免「hover 圆环却毫无反馈」。
-        # 仅当「既没有预算、也没有占比、也没有明细、也没有缓存」时，构造空状态引导文案。
-        if self._budget_tokens <= 0 and self._percent <= 0 and not self._breakdown and not self._cache_data:
-            # 空状态覆盖 _rebuild_tooltip 设置的数据（同样需要 force，定位前尺寸必须真实）
-            self._tooltip.set_data(
-                {
-                    "used_tokens": 0,
-                    "budget_tokens": 0,
-                    "percent": 0,
-                    "ring_color": self._ring_color.name(),
-                    "compaction": {},
-                    "normal_tokens": 0,
-                    "compacted_tokens": 0,
-                    "breakdown": [],
-                    "cache": {},
-                    "empty": True,
-                },
-                force=True,
-            )
-
-        # show 前把尺寸定死：递归 polish + 激活布局后再取尺寸，否则子控件
-        # QSS 字体未生效时 adjustSize() 偏小，定位后 show 才变大 → 位置错 + 闪烁
-        self._tooltip.prepare_for_show()
-        tip_size = self._tooltip.size()
-
-        # tooltip 定位：紧贴 widget 上方或下方显示
-        x, y = self._calc_tooltip_pos(tip_size)
-
-        # 预创建原生窗口句柄，确保 move 直接作用于 HWND，
-        # 避免 hide() 后 show() 新建窗口时 WM 在默认位置闪一帧。
-        self._tooltip.winId()
-        self._tooltip.move(x, y)
-        self._tooltip.show()
-
-        # showEvent 里 _refresh 会触发 QSS polish 并 adjustSize；polish 前后字体
-        # 度量不同（QSS font-size 不反映到 polish 前的 sizeHint），show 后的真实
-        # 尺寸可能与定位用的尺寸不一致 → 用最终尺寸同帧重校正一次位置。
-        final_size = self._tooltip.size()
-        if (final_size.width(), final_size.height()) != (tip_size.width(), tip_size.height()):
+        if tip.isVisible():
+            return
+        # 首帧前完成字体度量和定位，避免气泡在指针下方闪现。
+        tip.winId()
+        self._position_tooltip()
+        before = tip.size()
+        tip.show()
+        if tip.size() != before:
             self._position_tooltip()
 
     @staticmethod
@@ -290,25 +236,32 @@ class ContextUsageRing(QWidget):
         self._rebuild_tooltip()
         self.update()
 
-    def enterEvent(self, event):
+    def enterEvent(self, a0):
         self._tooltip_timer.start(300)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, a0):
         self._tooltip_timer.stop()
         if self._tooltip_obj is not None:
             self._tooltip_obj.hide()
 
-    def wheelEvent(self, event):
-        event.ignore()
+    def hideEvent(self, a0):
+        self._tooltip_timer.stop()
+        if self._tooltip_obj is not None:
+            self._tooltip_obj.hide()
+        super().hideEvent(a0)
 
-    def paintEvent(self, event):
+    def wheelEvent(self, a0):
+        if a0 is not None:
+            a0.ignore()
+
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
         w = self.width()
         h = self.height()
-        margin = 2
-        stroke_w = 2.5
+        margin = 3
+        stroke_w = 2.0
 
         # === 水填效果：缓存命中率 ===
         if self._cache_hit_rate >= 0.05:
@@ -334,7 +287,7 @@ class ContextUsageRing(QWidget):
                 grad.setColorAt(0.0, QColor(248, 113, 113, 160))
                 grad.setColorAt(1.0, QColor(248, 113, 113, 60))
 
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(grad)
             painter.drawRect(
                 int(inner_rect.left()), int(inner_rect.bottom() - fill_h), int(inner_rect.width()), int(fill_h) + 1

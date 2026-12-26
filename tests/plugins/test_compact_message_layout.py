@@ -41,7 +41,7 @@ def test_load_choose_reload_unload(qapp, qtbot, monkeypatch, tmp_path, output_co
     reg.unload_plugin(NAME)
 
 
-def test_plugin_host_imports_only_capability_entry():
+def test_plugin_host_imports_only_sdk_capabilities_and_settings_controls():
     import ast
 
     for file in (PATH / 'ui').glob('*.py'):
@@ -49,7 +49,11 @@ def test_plugin_host_imports_only_capability_entry():
             if isinstance(node, ast.Import):
                 assert all(not alias.name.startswith('app.') for alias in node.names), file
             elif isinstance(node, ast.ImportFrom) and (node.module or '').startswith('app.'):
-                assert node.module == 'app.plugins.sdk' and [n.name for n in node.names] == ['caps_for'], file
+                assert node.module == "app.plugins.sdk", file
+                allowed = {"caps_for"}
+                if file.name == "settings.py":
+                    allowed.update({"BodyLabel", "CaptionLabel", "RadioButton", "StrongBodyLabel"})
+                assert {alias.name for alias in node.names} <= allowed, file
 
 
 def test_dynamic_summaries(qapp, monkeypatch):

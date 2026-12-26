@@ -1,9 +1,11 @@
 """消息底部面板共用的高度过渡与键盘折叠按钮。"""
-from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
+
+from PyQt5.QtCore import QAbstractAnimation, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout
 
 from app.utils.design_tokens import Animations, BorderRadius, Colors, font_size_css, qcolor_from_token
+from app.utils.motion import retarget
 from app.utils.utils import get_font_family_css, get_icon
 
 
@@ -52,17 +54,18 @@ class InlinePanelHeader(QFrame):
 
     clicked = pyqtSignal()
 
-    def __init__(self, title, icon, parent=None, *, summary_beside_title=False):
+    def __init__(self, title, icon, parent=None, *, summary_beside_title=True):
         super().__init__(parent)
         self.setObjectName("inlinePanelHeader")
         self.setCursor(Qt.PointingHandCursor)
         self._icon = icon
         self._title = title
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 5, 6, 5)
+        layout.setContentsMargins(10, 4, 10, 4)
         layout.setSpacing(8)
         self._icon_label = QLabel(self)
-        self._icon_label.setFixedSize(16, 16)
+        self._icon_label.setFixedSize(24, 24)
+        self._icon_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(self._icon_label)
         self._title_label = QLabel(title, self)
         self._title_label.setObjectName("sectionTitle")
@@ -72,6 +75,10 @@ class InlinePanelHeader(QFrame):
         self._extra_label = QLabel(self)
         self._extra_label.setObjectName("sectionSummary")
         layout.addWidget(self._extra_label)
+        # QLabel 默认 LinksAccessibleByMouse 会为富文本摘要建文本控制，
+        # 点击摘要文字被它接管而不再冒泡到 header 的 mouseReleaseEvent。
+        for label in (self._icon_label, self._title_label, self._extra_label):
+            label.setTextInteractionFlags(Qt.NoTextInteraction)
         if summary_beside_title:
             self._extra_label.setMinimumWidth(1)
             layout.addStretch(1)
@@ -87,10 +94,10 @@ class InlinePanelHeader(QFrame):
 
     def set_extra(self, text, *, description=None):
         self._extra_label.setText(text)
-        if description is not None:
-            self._extra_label.setToolTip(description)
-            self._extra_label.setAccessibleName(description)
-            self.disclosure.setAccessibleDescription(description)
+        summary = text if description is None else description
+        self._extra_label.setToolTip(summary)
+        self._extra_label.setAccessibleName(summary)
+        self.disclosure.setAccessibleDescription(summary)
 
     def set_expanded(self, expanded):
         tip = ("折叠" if expanded else "展开") + self._title
@@ -108,15 +115,24 @@ class InlinePanelHeader(QFrame):
     def refresh_style(self):
         Colors.refresh()
         self._icon_label.setVisible(bool(self._icon))
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
         if self._icon:
-            self._icon_label.setPixmap(get_icon(self._icon).pixmap(16, 16))
-        rule = qcolor_from_token(Colors.TEXT_SECONDARY)
+            pixmap = get_icon(self._icon).pixmap(16, 16)
+            if not pixmap.isNull():
+                painter = QPainter(pixmap)
+                painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+                painter.fillRect(pixmap.rect(), accent)
+                painter.end()
+            self._icon_label.setPixmap(pixmap)
+            self._icon_label.setStyleSheet(
+                f"background: rgba({accent.red()}, {accent.green()}, {accent.blue()}, 18);"
+                f" border: none; border-radius: {BorderRadius.SM};"
+            )
         self.setStyleSheet(f"""
-            QFrame#inlinePanelHeader {{ background: transparent; border: none;
-                border-top: 1px solid rgba({rule.red()}, {rule.green()}, {rule.blue()}, 40); }}
-            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.SM}; }}
+            QFrame#inlinePanelHeader {{ background: transparent; border: none; }}
+            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.MD}; }}
             QLabel {{ border: none; background: transparent; {get_font_family_css()} }}
-            QLabel#sectionTitle {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(13)}; font-weight: 600; }}
+            QLabel#sectionTitle {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(12)}; font-weight: 500; }}
             QLabel#sectionSummary {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
             QPushButton {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)};
                 background: transparent; border: 1px solid transparent; border-radius: {BorderRadius.SM}; padding: 2px 6px; }}
@@ -128,6 +144,7 @@ class InlinePanelHeader(QFrame):
 class DisclosureMotion(QObject):
     """只在过渡期间限制内容高度；数据重建或反向时从当前帧继续。"""
 
+    toggleRequested = pyqtSignal()
     progressChanged = pyqtSignal(float)
 
     def __init__(self, body, changed, settled=None):
@@ -135,14 +152,12 @@ class DisclosureMotion(QObject):
         self._body = body
         self._changed = changed
         self._settled = settled
+        self.toggling = False
         self._expanded = not body.isHidden()
         self._progress = float(self._expanded)
         self._natural_max = body.maximumHeight()
         self._anim = QVariantAnimation(self)
-        self._anim.setStartValue(0.0)
-        self._anim.setEndValue(1.0)
         self._anim.valueChanged.connect(self._frame)
-        self._anim.finished.connect(self._finish)
 
     def _natural_height(self):
         return min(self._natural_max, max(0, self._body.sizeHint().height()))
@@ -154,11 +169,16 @@ class DisclosureMotion(QObject):
         self._anim.stop()
         self._expanded = expanded
         host = body.parentWidget()
-        if not animate or not host or not host.isVisible() or not Animations.motion_enabled():
+        # 手动开合（含减少动效）先记录阅读位置，数据恢复不改变跟底意图。
+        self.toggling = bool(host and host.isVisible())
+        if animate and self.toggling:
+            self.toggleRequested.emit()
+        if not animate or not self.toggling or not Animations.motion_enabled():
             self._finish()
             return
         self._from_h = start
-        self._to_h = self._natural_height() if expanded else 0
+        natural = self._natural_height()
+        self._to_h = natural if expanded else 0
         self._from_p = self._progress
         if start == self._to_h and self._progress == float(expanded):
             self._finish()
@@ -167,10 +187,17 @@ class DisclosureMotion(QObject):
         body.show()
         self._changed()
         duration = Animations.ENTER_MS if expanded else Animations.EXIT_MS
-        fraction = max(abs(float(expanded) - self._from_p), abs(start - self._to_h) / max(1, self._natural_height(), start))
-        self._anim.setDuration(max(1, round(duration * min(1.0, fraction))))
-        self._anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if expanded else Animations.EASE_EXIT))
-        self._anim.start()
+        fraction = max(abs(float(expanded) - self._from_p), abs(start - self._to_h) / max(1, natural, start))
+        # 从当前实测高度重新插值。参数设置阶段不能把上一段的时间进度送入新曲线。
+        if not retarget(
+            self._anim,
+            0.0,
+            1.0,
+            duration=round(duration * min(1.0, fraction)),
+            curve=Animations.EASE_ENTER if expanded else Animations.EASE_EXIT,
+            on_finished=self._finish,
+        ):
+            self._finish()
 
     def _frame(self, value):
         self._progress = self._from_p + (float(self._expanded) - self._from_p) * value
@@ -192,6 +219,7 @@ class DisclosureMotion(QObject):
         if self._settled is not None:
             self._settled(self._expanded)
         self._changed()
+        self.toggling = False
 
 
 class InlinePanelSection(QFrame):
@@ -202,6 +230,8 @@ class InlinePanelSection(QFrame):
     def __init__(self, content, title, icon, *, collapsed, parent):
         super().__init__(parent)
         self.content = content
+        if hasattr(content, "inline_tab"):
+            self.inline_tab = content.inline_tab
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -220,6 +250,10 @@ class InlinePanelSection(QFrame):
         if hasattr(content, "summaryChanged"):
             content.summaryChanged.connect(self._refresh_summary)
         self._refresh_summary()
+
+    def set_tabbed(self, tabbed):
+        self.header.setVisible(not tabbed)
+        self.motion.set_expanded(tabbed or not self.collapsed, animate=False)
 
     def _refresh_summary(self):
         getter = getattr(self.content, "panel_summary", None)

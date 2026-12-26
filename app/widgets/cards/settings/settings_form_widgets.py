@@ -4,14 +4,14 @@
 从 mcp_setting_card.py 抽出的公共位（#34 链桥解耦）：两符号曾住在 mcp_setting_card，
 hook_setting_card 顶层 import 它会连带拉起 mcp SDK 全家桶（app.tools.mcp_tools，
 cum ~600ms）——通用控件住在功能卡里是结构异味，收敛到此轻量模块
-（仅依赖 qfluentwidgets/QtWidgets，零主程序内部包），双方各自 import 本模块。
+（仅依赖 QtWidgets，零主程序内部包），双方各自 import 本模块。
 """
 
 from typing import Tuple
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QHBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, ComboBox
+from app.ui import BodyLabel, ComboBox
 
 
 class NoWheelComboBox(ComboBox):

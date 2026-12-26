@@ -3,15 +3,19 @@
 
 状态机本体在 ``app/widgets/history_first_paint.py``（只认宿主采集的状态），
 本 Mixin 只做宿主胶水：给遮罩找父控件、采集「屏内落地度 + 首屏几何 + 贴底」、
-揭示时补一次贴底。仅在历史重建路径（``_display_current_session`` 非缓存分支）
-启用；缓存恢复 / 空会话 / 实时输出 / 上翻历史一律不经过这里。
+揭示时补一次贴底。仅历史重建等待首屏，驻留恢复直接过渡。
 """
+
 from __future__ import annotations
 
 from loguru import logger
+from PyQt5 import sip
+from PyQt5.QtCore import QProcess
+from PyQt5.QtGui import QPixmap
 
 from app.widgets.conversation.constants import STREAM_BOTTOM_EVENT_DRIVEN
-from app.widgets.history_first_paint import HistoryFirstPaintGate
+from app.widgets.history_first_paint import HistoryFirstPaintGate, capture_chat_frame
+from app.widgets.servo_features import session_rows_enabled
 
 
 def _message_card_cls():
@@ -29,11 +33,6 @@ def _message_card_cls():
 
 class HistoryFirstPaintMixin:
     # ── 历史会话首屏一次揭示（2026-11-28）──────────────────────────
-    # 状态机本体在 app/widgets/history_first_paint.py（只认宿主采集的状态），
-    # 本类只负责三件事：给遮罩找父控件、采集「屏内落地度 + 首屏几何 + 贴底」、
-    # 揭示时补一次贴底。仅在历史重建路径（_display_current_session 非缓存分支）
-    # 启用；缓存恢复 / 空会话 / 实时输出 / 上翻历史一律不经过这里。
-
     def _history_first_paint_gate(self) -> HistoryFirstPaintGate:
         """惰性装配首屏揭示状态机（无属性依赖，可安全用于 __new__ 测试桩）。"""
         gate = self.__dict__.get("_history_first_paint_controller")
@@ -54,10 +53,24 @@ class HistoryFirstPaintMixin:
         except (AttributeError, RuntimeError):
             return None
 
-    def _begin_history_first_paint(self, session_id) -> None:
+    def _capture_session_frame(self, target_id: str) -> QPixmap | None:
+        """在旧卡片摘除前取一帧。连续切换时不把未排好的中间会话带到下一屏。"""
+        if self.__dict__.get("_displayed_session_id") in (None, target_id):
+            return None
+        try:
+            if self._history_first_paint_gate().is_waiting:
+                return None
+            viewport = self._history_first_paint_cover_parent()
+            if viewport is not None:
+                return capture_chat_frame(viewport)
+        except Exception as exc:
+            logger.debug(f"[first-paint] 跳过旧会话快照: {exc}")
+        return None
+
+    def _begin_history_first_paint(self, session_id, previous_frame: QPixmap | None = None) -> None:
         """历史重建开始：上罩并等待首屏就绪。失败一律静默（不得影响会话显示）。"""
         try:
-            self._history_first_paint_gate().begin(session_id)
+            self._history_first_paint_gate().begin(session_id, previous_frame)
         except Exception as exc:  # noqa: BLE001 — 观感增强失败不得影响加载主链
             logger.debug(f"[first-paint] 开始等待失败: {exc}")
 
@@ -89,6 +102,9 @@ class HistoryFirstPaintMixin:
             if getattr(self, "_user_intentionally_away_from_bottom", False):
                 return
             self._scroll_to_bottom(sticky_ms=600)
+            watch = getattr(self.chat_container, "_servo_scroll_watch", None)
+            if watch is not None and self.chat_container.__dict__.get("_adaptive_rows"):
+                watch.close_opening(self._history_first_paint_gate())
         except (AttributeError, RuntimeError):
             pass
 
@@ -133,9 +149,15 @@ class HistoryFirstPaintMixin:
         except (AttributeError, RuntimeError, TypeError):
             layout_height = 0
 
+        from app.widgets.history_span import HistorySpan
+
+        visible_placeholder = False
         visible_cards = 0
         pending_cards = 0
         offscreen_pending = False
+        opening_pending = False
+        opening_ready = False
+        opening_launch = False
         unrendered_cards = 0
         signature = []
         card_cls = _message_card_cls()
@@ -143,10 +165,33 @@ class HistoryFirstPaintMixin:
             for index in range(layout.count()):
                 item = layout.itemAt(index)
                 widget = item.widget() if item is not None else None
+                if isinstance(widget, HistorySpan):
+                    # 只算与视口有实际交集的占位。屏外历史继续按需加载。
+                    if widget.y() < viewport_bottom and widget.y() + widget.height() > viewport_top:
+                        visible_placeholder = True
+                        pending_cards += 1
+                        unrendered_cards += 1
+                    continue
                 if not isinstance(widget, card_cls):
                     continue
                 top = int(widget.y())
                 height = int(widget.height())
+                # 首组共享同一表面，尺寸到达与正文提交可以相隔多拍。只让在途的首组
+                # 退出两拍快揭路径，分开计算启动与排版时长，滚轮始终可以接管。
+                handle = widget.__dict__.get("_opening_cover")
+                cover = handle() if handle else None
+                awaiting = cover is not None and not sip.isdeleted(cover) and not cover.isHidden()
+                opening_pending |= awaiting
+                if handle and not opening_ready:
+                    viewer = widget.__dict__.get("viewer")
+                    opening_ready = bool(getattr(viewer, "_is_js_ready", False))
+                    if awaiting and not opening_ready and not opening_launch and session_rows_enabled():
+                        process = getattr(viewer, "_process", None)
+                        opening_launch = (
+                            isinstance(process, QProcess) and not sip.isdeleted(process)
+                            and not getattr(process, "remote", False) and not getattr(process, "retiring", False)
+                            and process.state() in (QProcess.Starting, QProcess.Running)
+                        )
                 if top + height < viewport_top or top > viewport_bottom:
                     if not offscreen_pending:
                         offscreen_pending = not widget.is_layout_height_settled()
@@ -157,7 +202,7 @@ class HistoryFirstPaintMixin:
                 # 原地不动 —— 只有屏幕位置才是用户真正看到的「稳定」。
                 signature.append((id(widget), height, top - viewport_top))
                 try:
-                    settled = bool(widget.is_layout_height_settled())
+                    settled = not awaiting and bool(widget.is_layout_height_settled())
                 except (AttributeError, RuntimeError):
                     settled = False
                 if settled:
@@ -214,16 +259,24 @@ class HistoryFirstPaintMixin:
             and self._is_widget_alive(pinned)
             and viewport_top == max(0, min(bar.maximum(), pinned.y() - self.__dict__.get("_jump_reading_offset", 0)))
         )
+        if visible_placeholder and (at_bottom or at_reading_position):
+            # 一屏放得下时滚动条不会发 valueChanged。复用滚动同步，在布局遍历结束后补建。
+            if not self._scroll_sync_timer.isActive():
+                self._scroll_sync_timer.start(0)
         return {
             "session_id": session_id,
             "at_reading_position": at_reading_position,
             "visible_cards": visible_cards,
             "pending_cards": pending_cards,
             "offscreen_pending": offscreen_pending,
-            "settled_bottom_viewport": fills_bottom,
+            "settled_bottom_viewport": fills_bottom and not opening_pending,
+            "opening_pending": opening_pending,
+            "opening_ready": opening_ready,
+            "opening_launch": opening_launch,
             "unrendered_cards": unrendered_cards,
             "at_bottom": at_bottom,
-            "away": away,
+            # 恢复阅读位置也会设置 away。用户主动滚动会解除定位锁，届时才应立即撤罩。
+            "away": away and pinned is None,
             # 屏内几何：揭示后用户看到的就是这几张卡，它们的屏幕位置不变才算稳定
             "visible_geometry": (viewport_height, tuple(signature)),
             # 整屏内容高度：屏外卡片落高会改它；揭示时它必须已静止（否则顶走可见内容）

@@ -120,6 +120,8 @@ class _FakeEngine:
             return cb(*args)
         return None
 
+    _emit = emit
+
 
 def _wait_idle_init(mw, qtbot) -> None:
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
@@ -228,6 +230,75 @@ def _seed_session(mw, sid: str, title: str, messages: list) -> None:
     mw.history_manager.flush()
 
 
+@pytest.mark.parametrize("entry", ["startup", "startup_early", "project", "new_chat"])
+def test_first_send_preserves_draft_workbench(flow, monkeypatch, entry):
+    """首发保留新建页的插件页、动态页签和选中项，切走后仅本会话能恢复。"""
+    from PyQt5.QtWidgets import QLabel
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    tm, mw, qtbot = flow["tm"], flow["mw"], flow["qtbot"]
+    tm.resize(1500, 800)
+    panel = tm.workbench_panel
+    registry = UIPluginRegistry.get_instance()
+    plugin = "test-draft-workbench"
+    page_id = "draft-files"
+    preview_id = registry._plugin_tab_key(plugin, "preview")
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    if entry in ("startup", "startup_early"):
+        # ui_app 默认直接登记窗口。还原 main.py 先挂草稿、再延迟建会话的顺序。
+        monkeypatch.setattr(tm, "_windows", [])
+        monkeypatch.setattr(tm, "_window_to_index", {})
+        tm.adopt_draft_window(mw)
+        if entry == "startup":
+            mw._create_new_session(defer_session_start_hook=True)
+    elif entry == "project":
+        mw._on_project_selected("工作台测试项目")
+    else:
+        _seed_session(mw, "wb-previous", "已有对话", [{"role": "user", "content": "之前的问题"}])
+        flow["seeded"].add("wb-previous")
+        assert tm._bind_session("wb-previous") is mw
+        assert tm.enter_new_chat() is mw
+    registry.register_workbench_tab(plugin, page_id, "文件", QLabel)
+    try:
+        tm.set_workbench_visible(True, animate=False, auto=False)
+        assert tm.open_workbench_tab(page_id)
+        files = panel._plugin_widgets[page_id]
+        preview = QLabel("预览内容")
+        assert registry.open_workbench_plugin_tab(plugin, "preview", "预览", preview)
+        assert panel.current_tab_id() == preview_id
+        before = list(panel._tab_order)
+        if entry == "startup_early":
+            mw._create_new_session(defer_session_start_hook=True)
+        sid = tm._current_view_session_id()
+        flow["seeded"].add(sid)
+        mw._on_send_clicked("保留工作台")
+        qtbot.waitUntil(lambda: bool(flow["engines"][sid].sent))
+        assert tm.is_workbench_visible()
+        assert panel._tab_order == before
+        assert panel.current_tab_id() == preview_id
+        assert panel._plugin_widgets[page_id] is files
+        qtbot.waitUntil(lambda: panel._stack.currentWidget() is preview and preview.isVisible())
+        assert panel._scope == registry._resolve_tab_scope() == sid
+        assert not tm.collapse_workbench_if_auto()
+
+        assert tm.enter_new_chat() is mw
+        flow["seeded"].add(tm._current_view_session_id())
+        assert not tm.is_workbench_visible()
+        assert page_id not in panel._tab_order and not panel.has_card_tab(preview_id)
+        assert tm.activate_session_window(sid)
+        qtbot.waitUntil(lambda: panel.current_tab_id() == preview_id)
+        assert tm.is_workbench_visible()
+        assert page_id in panel._tab_order
+        assert panel._stack.currentWidget() is preview
+    finally:
+        registry.close_workbench_plugin_tab(plugin, "preview")
+        registry.unregister_workbench_tabs(plugin)
+        tm.set_workbench_visible(False, animate=False)
+        if tm._draft_window is mw:
+            tm.promote_draft(mw)
+
+
 def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
     from app.core.conversation.activity import ActivityState
 
@@ -290,6 +361,47 @@ def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
     assert mw._is_streaming is False
 
 
+def test_switch_model_after_reopening_session_changes_next_request(flow, monkeypatch):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    configs = {
+        "old-provider": {"provider_name": "Old", "模型名称": "old-model", "API_URL": "https://old.invalid"},
+        "new-provider": {"provider_name": "New", "模型名称": "new-model", "API_URL": "https://new.invalid"},
+    }
+    monkeypatch.setattr(mw, "_valid_configs", configs)
+    monkeypatch.setattr(mw, "_load_model_configs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mw, "_update_balance_display", lambda: None)
+    monkeypatch.setattr(mw.cfg, "set", lambda *args, **kwargs: None)
+
+    manager = mw.session_manager
+    original = manager.create_new_session()
+    sid = original.session_id
+    flow["seeded"].add(sid)
+    original.metadata["model"] = {"config_id": "old-provider", "model_name": "old-model"}
+    original.messages = [{"role": "user", "content": "已有对话"}]
+    mw.history_manager.save_session(
+        messages=original.messages, title="模型切换", session_id=sid, metadata=original.metadata
+    )
+    mw.history_manager.flush()
+
+    # 新建草稿会使原会话留在缓存里，重新打开历史时会构造同 ID 的新对象。
+    draft = manager.create_new_session()
+    flow["seeded"].add(draft.session_id)
+    mw._switch_to_session_by_id(sid)
+    assert manager.get_current_session() is not original
+    mw._on_model_selected_from_popup("new-provider", "new-model")
+    mw._on_send_clicked("换模型后继续")
+    engine = flow["engines"][sid]
+    qtbot.waitUntil(lambda: bool(engine.sent))
+
+    request = engine.sent[-1][1]["_llm_config"]
+    assert (request["config_id"], request["模型名称"], request["API_URL"]) == (
+        "new-provider",
+        "new-model",
+        "https://new.invalid",
+    )
+    assert [s for s in manager.get_all_sessions() if s.session_id == sid] == [manager.get_current_session()]
+
+
 def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -297,7 +409,10 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
     flow["history_sids"].add(sid_a)
-    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    sa.messages = [
+        {"role": "user", "content": "问题 A"},
+        {"role": "assistant", "content": "回答 A", "elapsed": 12.5, "_identity": {"name": "前一轮助手"}},
+    ]
     mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
     mw.history_manager.flush()
     mw._display_current_session()
@@ -330,8 +445,9 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     assert svc.activity(sid_a) is None
     record = mw.history_manager.get_session_by_session_id(sid_a, cache_messages=False)
     assert record is not None
-    contents = [m.get("content") for m in (record.get("messages") or [])]
-    assert "最终回答" in contents
+    replies = {m.get("content"): m for m in record["messages"] if m.get("role") == "assistant"}
+    assert replies["回答 A"]["elapsed"] == 12.5
+    assert replies["最终回答"]["elapsed"] >= 0
 
     # 切回 A（已完成）：展示来自历史库的最新消息
     mw._switch_to_session_by_id(sid_a)
@@ -340,6 +456,17 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     assert cur is not None and cur.session_id == sid_a
     assert "最终回答" in [m.get("content") for m in cur.messages]
     assert mw._is_streaming is False
+    from app.widgets.message_card import _format_elapsed
+
+    reply_batches = [i for i, batch in enumerate(mw._message_batch) if batch and batch[0]["role"] == "assistant"]
+    assert len(reply_batches) == 2
+    for batch_idx, reply in zip(reply_batches, (replies["回答 A"], replies["最终回答"]), strict=True):
+        if mw._batch_cards[batch_idx] is None:
+            assert mw._restore_batch_ui(batch_idx)
+        card = next(card for card in mw._batch_cards[batch_idx] if card.role == "assistant")
+        label = card._footer_elapsed_label
+        assert label is not None and not label.isHidden()
+        assert label.text() == _format_elapsed(reply["elapsed"])
 
 
 def test_background_and_foreground_streams_run_concurrently(flow):
@@ -462,6 +589,39 @@ def test_parallel_limit_queues_and_auto_dispatches(flow):
         svc.policy.max_parallel_runs = old_limit
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_project_switch_from_conversation_has_immediate_home(flow, monkeypatch, streaming):
+    """已有对话切到其他项目，当帧提供首页，后台流继续收消息。"""
+    mw, tm, qtbot = flow["mw"], flow["tm"], flow["qtbot"]
+    origin = mw._current_project
+    monkeypatch.setattr(type(mw), "_WELCOME_STARTUP_MERGE_S", 0)
+    monkeypatch.setattr(mw, "_first_run_enabled", False)
+    sid = "switch-project-source"
+    _seed_session(mw, sid, "切换前", [{"role": "user", "content": "旧项目的问题"}])
+    flow["seeded"].add(sid)
+    assert tm._bind_session(sid) is mw
+    qtbot.waitUntil(lambda: mw.input_area.updatesEnabled() and not mw._welcome_layout_active)
+    if streaming:
+        assert mw.backend.send_message_to_engine("继续回答")
+        assert mw._is_streaming
+
+    try:
+        tm._on_new_session_in_workspace("切换后", "")
+        flow["history_sids"].add(mw._current_session_id)
+        assert mw._current_project == "切换后" and mw._current_session_id != sid
+        assert mw.input_area.updatesEnabled() and mw._welcome_footer.showing_home
+        assert mw._welcome_card_cache[mw._window_id].viewer.isVisible()
+        if streaming:
+            engine = flow["engines"][sid]
+            assert engine.is_streaming and not engine.stop_calls
+            engine.emit("content_received", "继续输出")
+            engine.emit("stream_finished", "已完成")
+            qtbot.waitUntil(lambda: flow["svc"].activity(sid) is None)
+            assert mw._welcome_footer.showing_home
+    finally:
+        mw._on_project_selected(origin)
+
+
 def test_new_chat_while_streaming_keeps_stream_uninterrupted(flow):
     """流式中点「新建会话」（真实入口 tm.enter_new_chat）：旧会话转后台继续流，
     不得 stop_streaming 打断；新会话绑定 UI 且窗口状态复位为空闲。"""
@@ -574,7 +734,7 @@ def test_history_panel_switch_keeps_stream_and_row_has_project_icon(flow):
 
 def test_handoff_new_session_keeps_worktree_and_pending_queue(flow):
     """交接（handoff → _handle_action_new）：新会话继承当前工作树（不回主仓库），
-    且保留用户待发（排队）消息；普通新建仍回主仓库并清队列。"""
+    且保留用户待发（排队）消息；普通新建回主仓库且旧队列仍属于原会话。"""
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
     )
@@ -588,9 +748,9 @@ def test_handoff_new_session_keeps_worktree_and_pending_queue(flow):
     old_svc = cls.__dict__.get("_worktree_service")
     cls._worktree_service = staticmethod(lambda: _FakeWtSvc())
     try:
-        queued = [{"id": "q1", "text": "排队消息"}]
-        mw._pending_message_queue = list(queued)
         old_sid = mw.session_manager.get_current_session().session_id
+        queued = [{"id": "q1", "text": "排队消息", "session_id": old_sid}]
+        mw._pending_message_queue = [dict(entry) for entry in queued]
         flow["history_sids"].add(old_sid)
 
         mw._handle_action_new({})
@@ -600,11 +760,13 @@ def test_handoff_new_session_keeps_worktree_and_pending_queue(flow):
         flow["history_sids"].add(new_sid)
         assert new_sid != old_sid
         assert calls == [], "交接新建不得调 on_session_loaded({}) 回主仓库（应留在原工作树）"
-        assert mw._pending_message_queue == queued, "交接新建不得清空待发消息队列"
+        queued[0]["session_id"] = new_sid
+        assert mw._pending_entries_for(new_sid) == queued
+        assert not mw._pending_entries_for(old_sid)
 
-        # 对照：普通新建仍回主仓库 + 清空待发队列
+        # 普通新建时待发消息留在原会话。
         calls.clear()
-        mw._pending_message_queue = list(queued)
+        mw._pending_message_queue = [dict(entry) for entry in queued]
         mw._create_new_session(close_history=True, force_in_place=True)
         qtbot.wait(60)
         flow["history_sids"].add(mw.session_manager.get_current_session().session_id)
@@ -737,6 +899,154 @@ def test_handoff_action_bundle_from_background_session_continues_in_new_session(
         assert "继续完成" in eng_new.sent[0][0]
         assert len(engine_a.sent) == count_before, "源会话不得收到继续指令（后台循环续跑）"
         assert engine_a.is_streaming is False, "源会话应被交接 interrupt 定向停止"
+    finally:
+        queue.clear(wid)
+
+
+def test_handoff_action_from_background_session_keeps_current_view(flow, monkeypatch, tmp_path):
+    """后台会话触发 handoff：新会话留在后台继续，当前查看的会话不被切走。"""
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    from types import SimpleNamespace
+
+    from app.core.conversation.action_queue import get_action_queue
+    from tests.plugins.test_handoff_plugin_hooks import _load_hook
+
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    sa.originating_project = "UI测试项目"
+    sa.metadata["project"] = "UI测试项目"
+    sa.metadata["model"] = {"config_id": "cfg", "model_name": "ui-test-model", "provider_name": "test"}
+    mw.history_manager.save_session(
+        messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目", metadata=sa.metadata
+    )
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+
+    # 切到 B：A 留在窗口内作为后台会话；A 本轮随后正常结束。
+    _seed_session(
+        mw, "ui-flow-bg-handoff-b", "会话B",
+        [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}],
+    )
+    flow["seeded"].add("ui-flow-bg-handoff-b")
+    mw._switch_to_session_by_id("ui-flow-bg-handoff-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-bg-handoff-b"
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(80)
+
+    hook = _load_hook("inject_handoff.py")
+    monkeypatch.setattr(hook, "_data_dir", lambda: tmp_path)
+
+    def trigger(name, context, **kwargs):
+        if name != "SessionStart":
+            return []
+        output = hook.hook(name, context)
+        return [SimpleNamespace(success=True, output=output, status_message="")]
+
+    monkeypatch.setattr(backend, "_hook_manager", SimpleNamespace(trigger_event=trigger))
+
+    wid = str(mw._window_id)
+    queue = get_action_queue()
+    queue.clear(wid)
+    try:
+        assert queue.enqueue(wid, "handoff", {
+            "expected_session_id": sid_a,
+            "source_request_id": "rid-a",
+            "title": "交接延续",
+            "content": "## 任务目标\n继续核对 HANDOFF-1",
+            "text": "继续完成「会话A」会话的交接任务。",
+        })
+        queue.settle_handoff(wid, sid_a, "rid-a", completed=True)
+        mw._drain_action_queue()
+        qtbot.wait(250)
+
+        assert mw.session_manager.get_current_session().session_id == "ui-flow-bg-handoff-b"
+        assert backend._ui_session_id == "ui-flow-bg-handoff-b", "后台交接不得把当前查看的会话切走"
+        new_sids = [sid for sid in engines if sid not in (sid_a, "ui-flow-bg-handoff-b")]
+        assert len(new_sids) == 1, engines.keys()
+        new_sid = new_sids[0]
+        flow["history_sids"].add(new_sid)
+        eng_new = engines[new_sid]
+        assert eng_new.sent and "继续完成" in eng_new.sent[0][0]
+        assert len(engine_a.sent) == 1, "源会话不得收到继续指令"
+        rec = mw.history_manager.get_session_by_session_id(new_sid, cache_messages=False)
+        assert rec and rec.get("project") == "UI测试项目", rec
+        assert rec.get("metadata", {}).get("model", {}).get("model_name") == "ui-test-model"
+        handoff_msgs = [m for m in (rec.get("messages") or []) if m.get("_handoff_received")]
+        assert handoff_msgs and handoff_msgs[0].get("_handoff_content", "").startswith("## 任务目标")
+    finally:
+        queue.clear(wid)
+
+
+def test_handoff_action_from_current_session_switches_to_new_session(flow, monkeypatch, tmp_path):
+    """当前查看的会话触发 handoff：仍自动切到新交接会话并发送继续指令。"""
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    from types import SimpleNamespace
+
+    from app.core.conversation.action_queue import get_action_queue
+    from tests.plugins.test_handoff_plugin_hooks import _load_hook
+
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    sa.originating_project = "UI测试项目"
+    sa.metadata["project"] = "UI测试项目"
+    mw.history_manager.save_session(
+        messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目", metadata=sa.metadata
+    )
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(80)
+
+    hook = _load_hook("inject_handoff.py")
+    monkeypatch.setattr(hook, "_data_dir", lambda: tmp_path)
+
+    def trigger(name, context, **kwargs):
+        if name != "SessionStart":
+            return []
+        output = hook.hook(name, context)
+        return [SimpleNamespace(success=True, output=output, status_message="")]
+
+    monkeypatch.setattr(backend, "_hook_manager", SimpleNamespace(trigger_event=trigger))
+    wid = str(mw._window_id)
+    queue = get_action_queue()
+    queue.clear(wid)
+    try:
+        assert queue.enqueue(wid, "handoff", {
+            "expected_session_id": sid_a,
+            "source_request_id": "rid-a",
+            "title": "交接延续",
+            "content": "## 任务目标\n前台交接",
+            "text": "继续完成「会话A」会话的交接任务。",
+        })
+        queue.settle_handoff(wid, sid_a, "rid-a", completed=True)
+        mw._drain_action_queue()
+        qtbot.wait(250)
+
+        new_sid = mw.session_manager.get_current_session().session_id
+        flow["history_sids"].add(new_sid)
+        assert new_sid != sid_a
+        assert backend._ui_session_id == new_sid
+        eng_new = engines.get(new_sid)
+        assert eng_new is not None and eng_new.sent and "继续完成" in eng_new.sent[0][0]
+        assert len(engine_a.sent) == 1, "源会话不得收到继续指令"
     finally:
         queue.clear(wid)
 

@@ -36,6 +36,8 @@ def describe(items):
             labels[item.name] = (cn or item.name or '工具', bool(cn), file_target)
         actions.setdefault(labels[item.name], []).append(item)
     if not actions:
+        if any(item.kind == 'context_activity' for item in items):
+            return '执行过程 · 上下文处理'
         thoughts = sum(item.kind == 'reasoning' for item in items)
         return f'思考 {thoughts} 次' if thoughts else '消息详情'
     ranked = sorted(actions.items(), key=lambda pair: -len(pair[1]))

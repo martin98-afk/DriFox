@@ -194,6 +194,87 @@ class TestProcessTeamTaskHookEvent:
         assert kwargs.get("hook_event") is None
         assert kwargs.get("user_text") == "你好"
 
+    def test_background_member_mail_passes_engine_hook_event(self, monkeypatch):
+        """会话化：后台成员走 send_to_session 时必须传引擎认的 _hook_event。
+
+        send_to_session 的 **extra 原样进 engine.send_message，而引擎 pop 的是
+        _hook_event；传 hook_event 会被静默忽略 → _mail_was_responded 永假 →
+        邮件回滚 pending 后立刻重跑（死循环）。
+        """
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from app.main_widget import OpenAIChatToolWindow
+
+        captured = {}
+
+        def _fake_send(sid, content, **kwargs):
+            captured.update(sid=sid, content=content, kwargs=kwargs)
+            return "req-1"
+
+        tm = MagicMock()
+        win = SimpleNamespace(
+            _window_id="w1",
+            _current_session_id="leader-sid",
+            _team_mail_ctx={},
+            backend=SimpleNamespace(send_to_session=_fake_send),
+        )
+        win._get_team_manager = lambda: tm
+        mail = {"id": "m1", "body": "请完成登录功能", "from_agent": "leader", "from_window": "w0"}
+
+        from PyQt5.QtCore import QTimer
+
+        win._team_processing_sessions = {"member-sid"}
+        win.backend.session_snapshot = lambda sid: {"queued": 1}
+        win._delayed_team_mail_lock_guard = OpenAIChatToolWindow._delayed_team_mail_lock_guard.__get__(win)
+        callbacks = []
+        monkeypatch.setattr(QTimer, "singleShot", lambda delay, callback: callbacks.append(callback))
+        OpenAIChatToolWindow._process_team_task(win, mail, "member-sid")
+        assert len(callbacks) == 1
+        callbacks.pop()()
+        assert "member-sid" in win._team_mail_ctx
+        tm.mark_mail_pending.assert_not_called()
+
+        assert captured["sid"] == "member-sid"
+        assert captured["kwargs"].get("_hook_event") == "TeamMail", (
+            f"后台成员邮件必须传引擎识别的 _hook_event，实际 {captured['kwargs']}"
+        )
+        assert "hook_event" not in captured["kwargs"], "不得再传引擎不识别的 hook_event 键"
+
+
+class TestActionQueueBackgroundSendHookEvent:
+    """动作队列定向后台会话：hook_event / ephemeral 必须随消息透传。"""
+
+    def test_background_send_forwards_hook_event(self):
+        from types import SimpleNamespace
+
+        from app.main_widget import OpenAIChatToolWindow
+
+        captured = {}
+
+        def _fake_send(sid, text, **kwargs):
+            captured.update(sid=sid, text=text, kwargs=kwargs)
+            return "rid-1"
+
+        win = SimpleNamespace(
+            backend=SimpleNamespace(send_to_session=_fake_send),
+            _action_session_matches=lambda payload: False,
+            _session_in_window=lambda sid: True,
+        )
+        payload = {
+            "text": "⏰ 定时任务触发：检查进度",
+            "expected_session_id": "member-sid",
+            "hook_event": "SessionSend",
+            "ephemeral": False,
+        }
+        OpenAIChatToolWindow._handle_action_send(win, payload)
+
+        assert captured["sid"] == "member-sid"
+        assert captured["kwargs"].get("_hook_event") == "SessionSend", (
+            f"后台定向发送必须把 hook_event 转成 _hook_event，实际 {captured['kwargs']}"
+        )
+        assert captured["kwargs"].get("_ephemeral") is False
+
 
 # ═══════════════════════════════════════════════════════════════
 # R3 防御：get_team_first_question 跳过邮件内容

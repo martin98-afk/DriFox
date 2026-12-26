@@ -1,20 +1,5 @@
 # -*- coding: utf-8 -*-
-"""InputGlowUnderlay 光晕性能观测量契约测试。
-
-背景：`_paint_inner_halo` 每帧要画 42 层描边圆角矩形，原实现每层新建
-`QColor` + `QPen`（输入时每次重绘 = 84 个临时对象）。包 A 的两项优化把这两处
-都做了短路，本文件锁住行为，防止后续重构悄悄退回去：
-
-1. **QPen 复用**：同 (颜色, alpha) 必须命中同一个 QPen 实例。
-2. **set_color 失效**：换色后旧色 pen 不能再被复用（否则光晕停在旧主题色）。
-3. **高度变化必然重绘**：胶囊高度任何变化都必须重绘。底层
-   `_position_input_glow_underlay` 每拍无条件 setGeometry（尺寸随胶囊高度变），
-   resize 自身就会重绘；曾有的 ≤2px 容忍带只是把 `_pill_h` 基准提前挪走，
-   绘制次数不变、零收益，已删除。
-
-这些是「可观测的性能契约」，不是像素级视觉断言 —— 光晕外观由人工目视验收，
-这里只锁「不该干的活没干」。
-"""
+"""输入框外阴影、焦点环、画笔缓存与尺寸变化重绘。"""
 
 import sys
 
@@ -59,8 +44,7 @@ def _make_counting_underlay(app):
     w.resize(460, 220)
     w.show()
     app.processEvents()
-    # 让 has_visible_glow() 为真，否则 paintEvent 直接 return（计数仍会 +1，
-    # 但为了真正跑到绘制路径这里还是点亮环境光）。
+    # 同时覆盖焦点环的绘制路径。
     w.set_glow(0, 0, 128, 42)
     app.processEvents()
     w.paint_calls = 0
@@ -251,3 +235,100 @@ class TestPillGeometryRepaint:
             app.processEvents()
 
         assert w.paint_calls == 20, f"20 轮 1px 抖动应绘制 20 次，实际 {w.paint_calls}"
+
+
+def test_shadow_and_focus_ring_stay_outside_editor(qtbot):
+    w = _make_underlay()
+    qtbot.addWidget(w)
+    w.resize(224, 124)
+    w.set_pill_geometry(12, 12, 200, 100)
+    w.set_color(QColor("#2563eb"))
+
+    def sample():
+        image = w.grab().toImage()
+        ratio = image.devicePixelRatioF()
+        return [image.pixelColor(round(x * ratio), round(60 * ratio)).alpha() for x in (11, 14, 110)]
+
+    shadow, inside, center = sample()
+    assert shadow > 0 and inside == center == 0
+    w.set_glow(0, 0, 30, 4)
+    focus, inside, center = sample()
+    assert focus > shadow and inside == center == 0
+
+
+def test_steady_glow_reuses_pixels_and_drops_cache_when_hidden(qtbot):
+    w = _make_underlay()
+    qtbot.addWidget(w)
+    w.resize(224, 124)
+    w.set_pill_geometry(12, 12, 200, 100)
+    w.show()
+    w.set_glow(42, 4, 30, 8)
+    direct = w.grab().toImage()
+    assert w.grab().toImage() == direct
+    cached = w._ring_image
+    assert cached is not None
+    assert w.grab().toImage() == direct and w._ring_image is cached
+    w.set_color(QColor("#2563eb"), dark=True)
+    assert w.grab().toImage() != direct
+    w.grab()
+    w.hide()
+    assert w._ring_image is None
+
+
+def test_focus_reversal_before_first_tick_cancels_glow(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    w = _make_underlay()
+    qtbot.addWidget(w)
+    w.animate_glow_to(0, 0, 24, 3)
+    w.animate_glow_to(0, 0, 0, 0)
+    assert w._glow_anim.state() == w._glow_anim.Stopped
+    assert w._ambient_alpha == 0
+
+
+def test_send_fade_reverses_and_respects_reduced_motion(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.stop_button import SendStopButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    button = SendStopButton()
+    qtbot.addWidget(button)
+    button.set_send_enabled(False)
+    button.show()
+    button.set_send_enabled(True)
+    button._fade.setCurrentTime(button._fade.duration() // 2)
+    progress = button._activation
+    assert 0 < progress < 1
+    button.set_send_enabled(False)
+    assert button._activation == progress
+    button.set_stop_mode()
+    assert button.is_stop_mode() and button._activation == 1
+    button.set_send_mode()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    button.set_send_enabled(False)
+    assert button._activation == 0
+    assert button._fade.state() == button._fade.Stopped
+
+
+def test_resize_reuses_outline_without_rescaling_corners(qtbot):
+    w = _make_underlay()
+    qtbot.addWidget(w)
+    w.set_glow(42, 4, 30, 8)
+    w.resize(420, 120)
+    w.set_pill_geometry(12, 12, 396, 96)
+    first = w.grab().toImage()
+    cache = w._ring_image
+    w.resize(860, 208)
+    w.set_pill_geometry(12, 12, 836, 184)
+    second = w.grab().toImage()
+    assert cache is not None and w._ring_image is cache
+    assert cache.width() < first.width() // 2
+    for x in (0, -48):
+        for y in (0, -48):
+            def corner(image):
+                return image.copy(image.width() + x if x else 0, image.height() + y if y else 0, 48, 48)
+
+            assert corner(first) == corner(second)
+    assert second.pixelColor(second.width() // 2, 11).alpha() > 0
+    assert second.pixelColor(second.width() // 2, second.height() // 2).alpha() == 0

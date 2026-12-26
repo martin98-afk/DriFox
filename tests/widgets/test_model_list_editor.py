@@ -283,7 +283,8 @@ class TestEditorBulkAdd:
     def test_add_tokens_skips_duplicates(self, editor):
         added = editor._add_tokens(["model-a", "new-1", "new-1"])
         assert added == 1
-        assert editor.get_models() == ["model-a", "model-b", "new-1"]
+        assert editor.get_models() == ["new-1", "model-a", "model-b"]
+        assert editor.listWidget.currentRow() == 0
 
     def test_paste_event_bulk_import(self, editor, monkeypatch):
         """Ctrl+V 批量粘贴（模拟 keyPressEvent 路径）"""
@@ -531,12 +532,12 @@ def card(qapp, monkeypatch):
 
 def _stub_infobar(monkeypatch):
     """InfoBar 弹到 TabManagerWindow 上，测试环境没有主窗口，替换为收集器"""
-    import qfluentwidgets
+    import app.ui as desktop_ui
 
     shown = []
     for name in ("success", "warning", "error", "info"):
         monkeypatch.setattr(
-            qfluentwidgets.InfoBar,
+            desktop_ui.InfoBar,
             name,
             staticmethod(lambda title, content, shown=shown, **kw: shown.append((name, title, content))),
         )
@@ -576,11 +577,10 @@ class TestFetchTupleUnpack:
         assert card._filtered_out_models == []
 
 
-class TestFetchSuccessInjectsCandidates:
-    """波8 重写：拉取结果不再弹三选，改为整体注入候选区"""
+class TestFetchSuccess:
+    """直接合入主列表，保留用户手工添加和关闭的模型。"""
 
-    def test_no_dialog_and_results_go_to_candidates(self, card, monkeypatch):
-        """核验：不再构造 ChoiceDialog，结果进候选区"""
+    def test_no_dialog_and_new_models_at_top(self, card, monkeypatch):
         import app.widgets.common_dialogs as cd_mod
 
         called = {"dialog": False}
@@ -596,29 +596,27 @@ class TestFetchSuccessInjectsCandidates:
         card._on_fetch_success(["remote-1", "keep-1"])
 
         assert called["dialog"] is False, "波8 起不再弹三选弹窗"
-        assert "remote-1" in card.modelListEditor.get_candidate_models(), "拉取结果应进候选区"
-        assert "keep-1" not in card.modelListEditor.get_candidate_models(), "已在主列表的不进候选"
-        assert card.modelListEditor.get_models() == ["keep-1"], "候选注入不改主列表"
+        editor = card.modelListEditor
+        assert editor.get_models() == ["remote-1", "keep-1"]
+        assert editor._row_of("remote-1").switch.isChecked()
+        assert not {"keep-1", "remote-1"}.intersection(editor.get_candidate_models())
 
-    def test_fetch_meta_written_after_candidates(self, card, monkeypatch):
-        """波7 状态元数据：候选注入完成后写入"""
+    def test_fetch_meta_written_after_merge(self, card, monkeypatch):
         _stub_infobar(monkeypatch)
         card._fetch_meta = {}
         card._on_fetch_success(["m1"])
         assert card._fetch_meta.get("status") == "ok"
         assert card._fetch_meta.get("ts")
 
-    def test_default_missing_warns_but_keeps_list(self, card, monkeypatch):
-        """拉取结果含已关闭模型 → 仍进候选区（关闭模型不过滤，可找回）"""
+    def test_fetch_keeps_disabled_model_and_manual_rows(self, card, monkeypatch):
         _stub_infobar(monkeypatch)
-        card.modelListEditor.set_models(["keep-1"])
-        card.modelListEditor._on_row_toggle("old-1", False)
-        card.modelListEditor.set_models(["keep-1"])  # 重装模拟关闭行已移出主列表
-
-        card._on_fetch_success(["new-1", "old-1"])
-
-        assert "old-1" in card.modelListEditor.get_candidate_models(), "关闭的模型不应被过滤出候选区"
-        assert card.modelListEditor.get_models() == ["keep-1"], "不得改主列表"
+        editor = card.modelListEditor
+        editor.set_models(["keep-1", "old-1"])
+        editor._row_of("old-1").switch.setChecked(False)
+        card._on_fetch_success(["new-1", "old-1", "new-1"])
+        assert editor.get_models() == ["new-1", "keep-1", "old-1"]
+        assert editor.get_disabled_models() == ["old-1"]
+        assert not editor._row_of("old-1").switch.isChecked()
 
 
 class TestSaveEmptyConfirm:

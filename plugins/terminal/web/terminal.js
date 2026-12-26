@@ -109,6 +109,9 @@ function attachTerminal(bridge) {
             // PowerShell 的命令高亮使用 ANSI 亮黄，白底下改用深琥珀色。
             theme.yellow = "#715000";
             theme.brightYellow = "#805a00";
+            // xterm 默认选中色是 30% 白，白底上几乎看不出选区；换成半透明蓝。
+            theme.selectionBackground = "rgba(0, 122, 255, 0.28)";
+            theme.selectionInactiveBackground = "rgba(0, 122, 255, 0.18)";
         }
         term.options.theme = theme;
         // PSReadLine 会分别为命令、参数、数字等指定颜色，按实际背景统一保证可读性。

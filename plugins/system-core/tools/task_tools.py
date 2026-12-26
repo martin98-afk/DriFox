@@ -2,32 +2,52 @@
 """
 系统工具插件 — 任务与待办（自包含实现）
 
-todowrite / todoread：待办状态**窗口级**（通用 services["window_state"]，
-key="todo"，每窗口独立）；无窗口上下文（测试等）回退 app.tools.task_state
-模块级兑底。ToolResult 携带 todos 字段回传 UI（UI 从工具结果联动）。
+todowrite / todoread：待办状态**会话级**（通用 services["window_state"]，
+键按 session_id 隔离：todo:<session_id>）；有窗口时状态在 ToolExecutor 的
+窗口容器里，插件热重载不丢；无窗口上下文（测试等）回退本模块模块级兜底。
+ToolResult 携带 todos 字段回传 UI（UI 从工具结果/窗口容器投影）。
 """
 import json
 from typing import Dict, List
 
 from app.plugins.sdk import ToolResult
 from app.plugins.sdk import ToolResult
-from app.tools.task_state import get_todos as _module_get_todos
-from app.tools.task_state import set_todos as _module_set_todos
+
+# 无窗口上下文（测试等）回退的模块级待办
+_module_todo_list: List[Dict] = []
+
+
+def _module_get_todos() -> List[Dict]:
+    return list(_module_todo_list)
+
+
+def _module_set_todos(todos: List[Dict]) -> List[Dict]:
+    global _module_todo_list
+    _module_todo_list = list(todos)
+    return list(_module_todo_list)
+
+
+def todo_state_key(session_id) -> str:
+    """待办在窗口级 KV 容器中的键：按会话隔离（与 ui/todo_bridge.py 的 todo_key 一致）"""
+    sid = str(session_id or "").strip()
+    return f"todo:{sid}" if sid else "todo"
 
 GROUP_TODO = "任务与待办"
 
 
 def _todo_state(tool_ctx):
-    """窗口级待办状态接口：通用 services["window_state"]（key="todo"）。
+    """会话级待办状态接口：通用 services["window_state"]（键按 session_id 隔离）。
 
-    任何工具需要窗口隔离状态时都走同一容器（键值存取），无需为主程序加特制代码；
+    任何工具需要窗口级状态时都走同一容器（键值存取），无需为主程序加特制
+    代码；待办额外带 session_id 分段，避免同窗口多个会话互相串/互相清。
     无注入（直接调 impl 的测试/无窗口场景）回退模块级兑底。
     """
     ws = ((tool_ctx or {}).get("services") or {}).get("window_state")
     if ws and callable(ws.get("get")) and callable(ws.get("set")):
+        key = todo_state_key((tool_ctx or {}).get("session_id"))
         return {
-            "get": lambda: ws["get"]("todo", []) or [],
-            "set": lambda todos: ws["set"]("todo", todos),
+            "get": lambda: ws["get"](key, []) or [],
+            "set": lambda todos: ws["set"](key, todos),
         }
     return {"get": _module_get_todos, "set": _module_set_todos}
 
@@ -165,7 +185,7 @@ def register(registry):
         aliases=["TodoWrite", "todo_write"],
         preview=_preview_todowrite,
         summarize=_summarize_todo,
-        metadata={"protect": True, "ui_managed": True, "no_offload": True},  # 待办内容压缩时完整保留；UI 专属处理；结果小不落盘
+        metadata={"legacy_services": ("window_state",), "discovery_intent": "todo_write", "protect": True, "ui_managed": True, "no_offload": True},  # 待办内容压缩时完整保留；UI 专属处理；结果小不落盘
     )
     registry.register(
         "todoread", _TODOREAD_SCHEMA, impl=_todoread_impl,
@@ -174,6 +194,6 @@ def register(registry):
         aliases=["TodoRead", "todo_read"],
         render_mode="inline",
         preview=_preview_todoread,
-        metadata={"ui_managed": True, "no_prune": True, "no_offload": True},  # UI 专属；结果小且语义完整，截断/落盘都会破坏关键信息
+        metadata={"legacy_services": ("window_state",), "discovery_intent": "todo_read", "ui_managed": True, "no_prune": True, "no_offload": True},  # UI 专属；结果小且语义完整，截断/落盘都会破坏关键信息
         summarize=_summarize_todo,
     )

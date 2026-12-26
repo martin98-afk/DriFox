@@ -7,12 +7,13 @@ Python str hash 进程级随机化（PYTHONHASHSEED）→ 每次重启角色颜�
 
 - 同文本色相恒定
 - 关键角色色相锁死 md5 结果（防未来退回随机 hash）
-- set_capsule 不传 color 时胶囊样式使用稳定 hsl 色相
+- set_capsule 不传 color 时团队头像在展开和折叠时使用同一稳定色相
 """
 
 from unittest.mock import patch
 
 import pytest
+from PyQt5.QtGui import QColor
 
 from app.widgets.tab_panel import TabPanel, _stable_text_hue
 
@@ -51,13 +52,19 @@ class TestStableTextHue:
 class TestSetCapsuleStableColor:
     """set_capsule 不传 color 时走稳定色相"""
 
-    def test_capsule_style_uses_stable_hue(self, panel):
+    def test_member_avatar_uses_stable_hue(self, panel):
         idx = panel.add_tab("会话A")
         item = panel._items[idx]
+        item.set_team_mode(True)
         item.set_capsule("coder")
-        expected = "hsl(204, 65%, 50%)"
-        assert expected in item._capsule_label.styleSheet(), "胶囊样式应含 md5 锁定的色相"
-        assert item._capsule_color == expected, "紧凑态图标兜底色应同步稳定色相"
+        assert item._capsule_color == "hsl(204, 65%, 50%)"
+        # 角色色绘制在头像上，角色文字使用主题前景色。
+        expected = QColor.fromHsl(204, 166, 128).rgb()
+        for compact in (False, True):
+            item.set_compact(compact)
+            image = item._icon_widget.grab().toImage()
+            pixels = (image.pixel(x, y) for x in range(image.width()) for y in range(image.height()))
+            assert sum(color == expected for color in pixels) > 20
 
     def test_explicit_color_not_overridden(self, panel):
         """显式传 color 时不走 hash 兜底（原语义不变）"""

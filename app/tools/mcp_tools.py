@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from loguru import logger
 
+from app.tools import mcp_recovery
 from app.tools.result import ToolResult
 
 if TYPE_CHECKING:
@@ -32,15 +33,6 @@ def __getattr__(name: str):
     """兼容插件显式导入旧版透出的 SDK 名称，访问时才加载传输模块。"""
     from importlib import import_module
 
-    # 首次导入串行化：避免与插件加载/后台预热线程并发首导 mcp 而死锁
-    # （见 app/core/services/mcp_sdk_bootstrap.py）
-    try:
-        from app.core.services.mcp_sdk_bootstrap import ensure_warmup
-
-        ensure_warmup()
-    except Exception:
-        pass
-
     modules = {
         "mcp_types": ("mcp", "types"),
         "ClientSession": ("mcp.client.session", "ClientSession"),
@@ -51,6 +43,15 @@ def __getattr__(name: str):
     }
     if name not in modules:
         raise AttributeError(name)
+    # 首次导入串行化：避免与插件加载/后台预热线程并发首导 mcp 而死锁
+    # （见 app/core/services/mcp_sdk_bootstrap.py）
+    try:
+        from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+        ensure_warmup()
+    except Exception:
+        pass
+
     module, attr = modules[name]
     value = getattr(import_module(module), attr)
     globals()[name] = value
@@ -622,7 +623,7 @@ def _plugin_name_from_source(config: dict) -> str:
     """从 config["_source"]（.mcp.json 路径）反推插件名，取不到返回空串。"""
     source = config.get("_source", "")
     if source and source.endswith(".json"):
-        return Path(source).parent.name
+        return Path(source.replace("\\", "/")).parent.name
     return ""
 
 
@@ -722,6 +723,8 @@ class MCPServerConnection:
         # 状态机（供 UI 指示灯直接消费）
         self.state: str = MCPState.CONNECTING
         self.last_error: str = ""
+        self.recovery_target: int | None = None
+        self.recovery_attempted: int | None = None
         self.updated_at: float = time.time()
         # 持久 Task 管理（__aenter__/__aexit__ 在同一 Task 中）
         self._task: Optional[asyncio.Task] = None
@@ -801,6 +804,60 @@ class MCPServerConnection:
         return self.config.get("enabled", True)
 
 
+def _mcp_enabled() -> bool:
+    from app.utils.config import Settings
+
+    return bool(Settings.get_instance().mcp_enabled.value)
+
+
+def _connection_feedback(name: str, error: str, *, on_demand: bool, config=None) -> str:
+    """只向助手和提示条发送可操作的说明，避免回显 URL、凭据或子进程输出。"""
+    if "用户拒绝" in error or "安全策略拒绝" in error:
+        return "MCP 启动请求已被拒绝，请停止尝试，等待用户主动要求。"
+    if "配置已变更" in error or "启动已取消" in error:
+        return "MCP 配置已变更或启动已取消，请停止尝试。"
+    if "无法完成启动确认" in error:
+        return "未完成启动确认，请用户在桌面检查 MCP 设置，暂勿重试。"
+
+    recovery = mcp_recovery.Recovery.for_server(config) if mcp_recovery.auth_failure(error) else None
+    detail = error.casefold()
+    if recovery:
+        hint = {
+            "oauth": "需要重新授权。请在浏览器完成授权，成功后会重新连接。",
+            "key": "请在申请页获取 API Key，回到此服务填写。保存后会重新连接。",
+            "input": "请在服务设置中填写 API Key，保存后会重新连接。",
+        }[recovery.action]
+    elif "环境变量未设置" in error:
+        hint = "请检查服务需要的环境变量。"
+    elif any(key in detail for key in ("凭据", "授权", "401", "403", "unauthorized", "forbidden")):
+        hint = "请检查密钥或重新授权。"
+    elif any(key in detail for key in ("超时", "timeout", "timed out")):
+        hint = "连接超时，请检查网络和服务是否正常运行。"
+    elif any(key in detail for key in ("no such file", "enoent", "启动命令", "找不到")):
+        hint = "请检查启动命令和程序安装路径。"
+    else:
+        hint = "请检查服务配置和运行状态。"
+    if on_demand or recovery:
+        try:
+            from app.widgets.mcp_confirm_bar import notify_connection_failure
+
+            if recovery:
+                notify_connection_failure(name, hint, recovery)
+            else:
+                notify_connection_failure(name, hint)
+        except Exception as exc:
+            logger.debug(f"[MCP] 无法显示连接提示：{exc}")
+    if recovery:
+        return (
+            f"MCP「{name}」连接失败。{hint}请用户点击桌面授权提示，未看到提示时在「能力管理 → MCP」检查。"
+            "不要在聊天中索取密钥。等待用户完成操作，勿重复连接或重放业务调用。"
+        )
+    return (
+        f"MCP「{name}」连接失败。{hint}请告知用户在「能力管理 → MCP」中检查，"
+        "不要在聊天中索取密钥。等用户确认修复后再重试，可先继续其他工作。"
+    )
+
+
 class MCPClientManager:
     """
     MCP 客户端管理器（全局单例）
@@ -843,6 +900,8 @@ class MCPClientManager:
         # enabled=false），但连接本身可用 tool_execute 中转调用；
         # _connect_all / disconnect_missing 的孤儿清理必须豁免它。
         self._ephemeral: set = set()
+        # 只在本次运行中索引已成功连接过的按需工具，不保留参数和连接配置。
+        self._discovery_index: dict[str, tuple[int, tuple]] = {}
         # 全局 connect_all 去重：多窗口同时启动时只允许一次全量连接
         self._connect_all_running = False
         # 全量连接正在占用的服务器名（登记进 _busy_names，
@@ -1076,7 +1135,9 @@ class MCPClientManager:
                 latest is None
                 or latest.get("_source") != source
                 or latest.get("type", "stdio") != conn.server_type
+                or not _mcp_enabled()
                 or latest.get("enabled", True) != conn.enabled
+                or latest.get("onDemand", False) != conn.config.get("onDemand", False)
                 or derive_gate_key("mcp", conn.name, latest) != key
             ):
                 raise PermissionError("等待确认期间 MCP 配置已变更，请按当前配置重新开启")
@@ -1481,6 +1542,7 @@ class MCPClientManager:
         注意：无论成败，conn 都会登记进 self._connections，
         以便 UI 能读到 CONNECTING / FAILED 状态（而不是一律显示"未连接"）。
         """
+        target = mcp_recovery.fingerprint(config)
         # 兜底解析插件路径占位符（防御旧缓存 / 热重载竞态 / UI 直增未展开的情况）
         config = _resolve_plugin_paths(config)
 
@@ -1493,11 +1555,21 @@ class MCPClientManager:
         # 响应当成"读流里的异常消息"而非抛错，最终挂到 90 秒超时才失败。
         # 直接说清楚去哪儿填，比等超时好。
         _cred = config.get("credential")
-        if isinstance(_cred, dict) and _cred and not get_credential(
+        reject = ""
+        if mcp_recovery.managed(config) and (config.get("auth") or {}).get("type") == "oauth":
+            from app.core.mcp_oauth import McpOAuthManager
+
+            plugin = _plugin_name_from_source(config)
+            if plugin:
+                token, expiry, refresh = McpOAuthManager.get_instance().peek_expiry(plugin, name)
+                if not token or (expiry is not None and expiry <= time.time() and not refresh):
+                    reject = "授权已过期" if token else "未授权"
+        elif isinstance(_cred, dict) and _cred and not get_credential(
             _plugin_name_from_source(config), config.get("name", "")
         ):
             label = _cred.get("label") or "Key"
-            reject = f"未配置凭据：请在设置 → MCP 连接器中为本服务器填写「{label}」"
+            reject = f"未配置凭据：请在能力管理 → MCP 中为本服务器填写「{label}」"
+        if reject:
             logger.warning(f"[MCP] 拒绝启动服务器 '{name}': {reject}")
             conn = MCPServerConnection(name, config)
             conn.set_state(MCPState.FAILED, reject)
@@ -1541,6 +1613,7 @@ class MCPClientManager:
                 return False, reject
 
         conn = MCPServerConnection(name, config)
+        conn.recovery_target = target
         conn._disconnect_event = asyncio.Event()
         conn._ready_event = asyncio.Event()
         conn._connect_error = None
@@ -1858,6 +1931,15 @@ class MCPClientManager:
         if not conn or not conn.session:
             return ToolResult(False, error=f"MCP 服务器 '{server_name}' 未连接。请用 mcp_manage 的 list 核对服务名，再用 enable 请求启动。")
 
+        def failed(message):
+            if mcp_recovery.auth_failure(message):
+                cfg = next((s for s in self._configured_servers() if s.get("name") == server_name), None)
+                if cfg and getattr(conn, "recovery_target", None) == mcp_recovery.fingerprint(cfg):
+                    hint = _connection_feedback(server_name, message, on_demand=not cfg.get("enabled", True), config=cfg)
+                    return ToolResult(False, error=hint + " 原操作结果未确认，请勿自动重复执行。")
+                return ToolResult(False, error="MCP 凭据无效，请用户检查授权。请勿自动重复执行。")
+            return ToolResult(False, error=message)
+
         # session 有 Task 亲和性，必须在 lifespan Task 内调用。
         # call_tool_sync 已在后台循环的独立 Task 里跑本协程，此处再经队列
         # 中转一次，让真正的 session.call_tool 落到 lifespan Task 上执行。
@@ -1867,11 +1949,33 @@ class MCPClientManager:
                 current = self.nested_target(prefixed_name)
                 if not current or session is not expected[1] or current[1][1] is not session or current[1][2] is not expected[2]:
                     return ToolResult(False, error="审批期间 MCP 工具已变更")
+            if not _mcp_enabled():
+                return ToolResult(False, error="MCP 总开关已关闭")
+            # 已冻结的工具列表、排队调用都不能越过用户后来关闭的服务。
+            source = getattr(conn, "config", {}).get("_source")
+            if source:
+                current_cfg = next((s for s in self._configured_servers() if s.get("name") == server_name), None)
+                if not current_cfg or current_cfg.get("_source") != source or not (
+                    current_cfg.get("enabled", True)
+                    or (current_cfg.get("onDemand") is True and server_name in self.ephemeral_names())
+                ):
+                    return ToolResult(False, error="MCP 服务已关闭或配置已变更")
             result = await session.call_tool(tool_name, arguments)
             output, images = self._split_tool_content(result)
 
+            # 有些状态接口将连接失败作为普通文本返回，即使 isError 为 false。
+            # 仅处理状态查询的明确失败前缀，不把日志、搜索结果或正文中的报错误判为调用失败。
+            if tool_name in ("get_addon_status", "get_connection_status", "get_status", "get_health", "health_check"):
+                if re.match(
+                    r"^\s*(?:error (?:checking|getting) (?:[\w -]{1,48} )?status:\s*)?"
+                    r"(?:could not connect to|failed to connect to|unable to connect to|connection refused)\b",
+                    output[:256], re.I,
+                ) and not images:
+                    if not mcp_recovery.auth_failure(output):
+                        return ToolResult(False, error=output, data={"mcp_target_unavailable": True})
+                    return failed(output)
             if result.isError:
-                return ToolResult(False, error=output)
+                return failed(output)
             return ToolResult(True, content=output, image_data=images or None)
 
         try:
@@ -1886,7 +1990,7 @@ class MCPClientManager:
             raise
         except Exception as e:
             logger.error(f"[MCP] 调用工具 '{prefixed_name}' 失败: {e}")
-            return ToolResult(False, error=f"MCP 工具调用失败: {e}")
+            return failed(str(e)) if mcp_recovery.auth_failure(e) else ToolResult(False, error=f"MCP 工具调用失败: {e}")
 
     # ── 辅助方法 ──────────────────────────────────────
 
@@ -1938,8 +2042,8 @@ class MCPClientManager:
         with self._lock:
             return set(self._ephemeral)
 
-    def enable_ephemeral(self, name: str) -> Tuple[bool, object]:
-        """临时开启一个已配置但关闭的服务器（阻塞到连上或失败）
+    def enable_ephemeral(self, name: str, *, recovery=None) -> Tuple[bool, object]:
+        """临时开启按需服务器，或重试连接已启用的服务器（阻塞到连上或失败）
 
         与 UI 开关的区别：**不写 config.enabled**，只在内存连接表里建立连接，
         并登记进 _ephemeral。因此：
@@ -1956,21 +2060,26 @@ class MCPClientManager:
 
             pm = PluginManager.get_instance()
             servers = pm.get_mcp_servers() if pm.is_initialized() else []
-        except Exception as e:
-            return False, f"读取 MCP 配置失败: {e}"
+        except Exception:
+            return False, "读取 MCP 配置失败，请检查能力管理中的 MCP 设置。"
         config = next((s for s in servers if s.get("name") == name), None)
         if config is None:
             return False, f"未找到名为 '{name}' 的 MCP 服务器配置（用 action=\"list\" 查看可用服务器名）"
 
+        if not _mcp_enabled():
+            return False, "MCP 总开关已关闭，请在能力管理中启用。"
+        if recovery is not None and not recovery.valid(config):
+            return False, "MCP 恢复请求已过期或配置已变更。"
         already_enabled = bool(config.get("enabled", True))
+        if not already_enabled and config.get("onDemand") is not True:
+            return False, f"服务器 '{name}' 已关闭。请在能力管理中选择「按需」或「常连」。"
         with self._lock:
             conn = self._connections.get(name)
             connected = conn is not None and conn.session is not None and conn.state == MCPState.CONNECTED
-            tools = list(conn.tools) if conn is not None else []
-        if connected:
+        if connected and recovery is None:
             if already_enabled:
                 return False, (
-                    f"'{name}' 已是常驻开启状态，它的工具已在当前工具列表中，直接调用即可（无需临时开启）。"
+                    f"'{name}' 已是常驻开启状态。未列出的工具可按服务名用 tool_search 查询。"
                 )
             with self._lock:
                 self._ephemeral.add(name)
@@ -1987,15 +2096,29 @@ class MCPClientManager:
         with self._lock:
             self._ephemeral.add(name)
         try:
-            try:
-                success, error = self._run_async(self._connect_single(name, config), timeout=None)
-            except Exception as e:
-                success, error = False, str(e)
+            # 仅重试远程握手，不重放已发出的工具操作，也不重复拉起本地进程。
+            success, error = False, ""
+            for attempt in range(2):
+                try:
+                    success, error = self._run_async(self._connect_single(name, config), timeout=None)
+                except Exception as e:
+                    success, error = False, str(e)
+                if success or attempt or recovery or not mcp_recovery.retryable(config, error):
+                    break
+                time.sleep(0.35)
+                latest = next((s for s in self._configured_servers() if s.get("name") == name), None)
+                if latest != config or not mcp_recovery.managed(latest):
+                    error = "配置已变更"
+                    break
             if not success:
                 with self._lock:
                     self._ephemeral.discard(name)
-                msg = error or "连接失败"
-                return False, msg
+                    failed = self._connections.get(name)
+                    if failed is not None and mcp_recovery.managed(config):
+                        failed.recovery_attempted = mcp_recovery.fingerprint(config)
+                if recovery:
+                    return False, "更新凭据后仍无法连接，请检查服务状态。"
+                return False, _connection_feedback(name, str(error or ""), on_demand=not already_enabled, config=config)
             # 配置层本就开启的服务器：救活后归常驻，不留在临时集合里
             if already_enabled:
                 with self._lock:
@@ -2003,6 +2126,14 @@ class MCPClientManager:
             with self._lock:
                 conn = self._connections.get(name)
                 schemas = self._schemas_of(conn) if conn is not None else []
+                if not already_enabled:
+                    self._discovery_index[name] = (
+                        self._discovery_key(config),
+                        tuple(
+                            (fn["name"], (fn.get("description") or "")[:120])
+                            for fn in (schema["function"] for schema in schemas[:256])
+                        ),
+                    )
             logger.info(f"[MCP] '{name}' 临时开启成功，{len(schemas)} 个工具待中转调用")
             return True, schemas
         finally:
@@ -2015,7 +2146,7 @@ class MCPClientManager:
             if name not in self._ephemeral:
                 return False, (
                     f"'{name}' 不是临时开启的服务器，本工具不能关闭它。"
-                    f"如需关闭常驻服务器，请用户在「设置 → MCP 连接器」中操作。"
+                    f"如需关闭常驻服务器，请用户在「能力管理 → MCP」中设置连接方式。"
                 )
         with self._busy_lock:
             if name in self._busy_names:
@@ -2033,6 +2164,26 @@ class MCPClientManager:
                 self._ephemeral.discard(name)
         logger.info(f"[MCP] '{name}' 临时开启已关闭")
         return True, ""
+
+    _discovery_key = staticmethod(mcp_recovery.fingerprint)
+
+    def get_discovery_status(self) -> list[dict]:
+        """离线提示只用于匹配，不作为已连接的可执行工具返回。"""
+        if not _mcp_enabled():
+            return []
+        configured = {s["name"]: s for s in self._configured_servers() if s.get("name")}
+        with self._lock:
+            index = self._discovery_index.copy()
+        result = []
+        for row in self.get_status():
+            name = row["name"]
+            if row["connected"] or name not in configured or not (row["onDemand"] or row["enabled"]):
+                continue
+            entry = index.get(name)
+            if row["onDemand"] and entry and entry[0] == self._discovery_key(configured[name]):
+                row["search_terms"] = entry[1]
+            result.append(row)
+        return result
 
     def _configured_servers(self) -> List[dict]:
         """配置侧的 MCP 服务器全集（含从未建连的）。
@@ -2161,6 +2312,7 @@ class MCPClientManager:
         with self._lock:
             items = list(self._connections.items())
             ephemeral = set(self._ephemeral)
+            attempted = {name: getattr(conn, "recovery_attempted", None) for name, conn in items}
         for name, conn in items:
             seen.add(name)
             busy = name in busy_names or conn.state == MCPState.CONNECTING
@@ -2179,8 +2331,8 @@ class MCPClientManager:
                 }
             )
         # 配置有、连接表无 → 从未建连（多为 enabled=false 被 _connect_all 跳过）
-        for cfg in self._configured_servers():
-            name = cfg.get("name", "")
+        configured = {s["name"]: s for s in self._configured_servers() if s.get("name")}
+        for name, cfg in configured.items():
             if not name or name in seen:
                 continue
             status.append(
@@ -2202,6 +2354,10 @@ class MCPClientManager:
         with self._lock:
             probes = dict(self._probes)
         for item in status:
+            current = configured.get(item["name"])
+            if current:
+                item["enabled"] = bool(current.get("enabled", True))
+            item["onDemand"] = bool(current and not item["enabled"] and current.get("onDemand") is True)
             probe = probes.get(item["name"]) or {}
             item["probe_state"] = probe.get("state", "")
             item["probe_error"] = probe.get("detail", "")
@@ -2214,6 +2370,17 @@ class MCPClientManager:
             elif probe.get("state") == "unreachable" and item["enabled"]:
                 item["state"] = MCPState.FAILED
                 item["error"] = probe.get("detail", "")
+            # 启动或后台探活已失败，但本次尚未由助手请求恢复时才提示一次。
+            if (
+                current and item["state"] in (MCPState.FAILED, MCPState.AUTH_EXPIRED)
+                and mcp_recovery.remote(current) and mcp_recovery.managed(current)
+                and attempted.get(item["name"]) != mcp_recovery.fingerprint(current)
+                and (mcp_recovery.retryable(current, item["error"]) or (
+                    (item["state"] == MCPState.AUTH_EXPIRED or mcp_recovery.auth_failure(item["error"]))
+                    and mcp_recovery.Recovery.for_server(current)
+                ))
+            ):
+                item["can_recover"] = True
         return status
 
     # ── 引用计数（多窗口生命周期）──────────────────────

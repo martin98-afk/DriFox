@@ -3,7 +3,7 @@
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
-from qfluentwidgets import InfoBar, PrimaryPushButton, PushButton, ScrollArea, TransparentPushButton
+from app.ui import InfoBar, PrimaryPushButton, PushButton, ScrollArea, TransparentPushButton
 
 from app.utils.config import Settings
 from app.utils.design_tokens import Colors, font_size_css

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""system-subagent 会话卡（full 容器浮动卡）与服务门面
+"""system-subagent 会话卡（右侧浮动卡）与服务门面
 
 覆盖：卡片可离线构造并 load（迁移后 import/基类契约完好）；服务 show 的
 toggle 语义（未显示才显式、已显示只刷数据）与失败降级。
@@ -13,7 +13,6 @@ import sys
 import pytest
 
 pytest.importorskip("PyQt5.QtWidgets")
-pytest.importorskip("qfluentwidgets")
 
 _PKG = "system_subagent_ui_pkg"
 
@@ -57,6 +56,21 @@ def card(qapp):
     from PyQt5.QtCore import QCoreApplication, QEvent
 
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_long_assignment_only_opens_on_click(card):
+    description = "请核对 <build> 的长任务说明\n" * 100 + "保留这行"
+    card.load("t1", "build", [], {"task_description": description, "model_name": "example/model"})
+    assert not card._brief.toolTip() and not card._model_lbl.toolTip()
+    assert card._full_task.isHidden()
+    card._read_task.click()
+    card._update_summary_bar()
+    assert card._read_task.isChecked() and card._brief.isHidden()
+    assert not card._full_task.isHidden() and card._full_task.text() == description
+    assert not card._full_task.toolTip() and not card._model_lbl.toolTip()
+    card.load("t2", "build", [], {"task_description": "追问" * 100})
+    assert card._full_task.isHidden() and not card._brief.isHidden()
+    assert not card._brief.toolTip()
 
 
 def test_card_loads_logs_and_summary(card):
@@ -197,6 +211,26 @@ def test_service_hide_uses_registry():
     assert registry.calls == [("hide", CARD_ID)]
 
 
+def test_session_card_registered_as_workbench_tab():
+    """子代理会话卡走工作台 tab（right 容器），不再以 full 覆盖对话区。"""
+    init_path = os.path.join(os.path.abspath("."), "plugins", "system-subagent", "ui", "__init__.py")
+    src = open(init_path, encoding="utf-8").read()
+    import ast
+
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "register_floating_card":
+            kw = {
+                k.arg: getattr(k.value, "id", None) or getattr(k.value, "value", None)
+                for k in node.keywords
+                if k.arg in ("card_id", "container")
+            }
+            assert kw.get("card_id") in (CARD_ID, "CARD_ID")
+            assert kw.get("container") == "right"
+            return
+    pytest.fail("未找到 register_floating_card 声明")
+
+
 class _FakeFacade:
     """窗口服务门面桩：给出当前会话最近任务。"""
 
@@ -268,9 +302,9 @@ def test_recover_rebuilds_webview_after_hard_release(card, monkeypatch):
 
     # 守卫命中：不重灌数据（仍绑定原任务）
     assert card._task_id == "t1"
-    # 但 WebView 必须重建且渲染链已执行（_load_html 写临时文件为渲染发生物证）
+    # 但 WebView 必须重建且渲染链已执行（_render_logs 灌回原日志）
     assert card._web_view is not None
-    assert card._tmp_files, "守卫命中分支应触发 _render_logs 重灌日志区"
+    assert "开始" in card._build_html(), "守卫命中分支应触发 _render_logs 重灌日志区"
 
     # _web_view 存活时再次恢复：不重复创建（不闪屏不重载）
     kept = card._web_view
@@ -294,6 +328,107 @@ def test_result_is_failure_distinguishes_states():
     assert f("执行出错: The read operation timed out", "", "finished") is True
     assert f("正常结果", "", "finished") is False
     assert f("", "", "running") is False
+
+
+def test_thread_history_is_merged_with_follow_up_logs(card):
+    """追问生成新 turn 后，卡片仍显示同一 thread 的前序日志。"""
+    from types import SimpleNamespace
+
+    history_pages = [
+        [
+            {
+                "seq": 1,
+                "kind": "ai_response",
+                "payload": {"type": "ai_response", "content": "第一轮", "timestamp": 1},
+            },
+            {
+                "seq": 2,
+                "kind": "status",
+                "payload": "finished",
+            },
+            {
+                "seq": 3,
+                "kind": "ai_response",
+                "payload": {"type": "ai_response", "content": "第二轮", "timestamp": 2},
+            },
+        ],
+        [],
+    ]
+
+    def history(*_args):
+        return history_pages.pop(0)
+
+    facade = SimpleNamespace(thread_store=SimpleNamespace(history=history))
+    merged = card._merge_thread_logs(
+        facade,
+        "session-1",
+        "thread-1",
+        [{"type": "ai_response", "content": "第二轮", "timestamp": 2}],
+    )
+
+    assert [item["content"] for item in merged] == ["第一轮", "第二轮"]
+
+
+def test_message_blocks_do_not_repeat_logged_result(card):
+    """日志已经包含最终回复时，不再把摘要结果追加一遍。"""
+    card._logs = [{"type": "ai_response", "content": "最终回复", "timestamp": 1}]
+    card._summary = {"status": "finished", "result": "最终回复"}
+
+    blocks = card._logs_to_message_blocks()
+
+    assert [block["text"] for block in blocks if block["type"] == "text"] == ["最终回复"]
+    assert all("执行结果" not in block.get("text", "") for block in blocks)
+
+
+def test_polling_starts_even_when_summary_lacks_status(card):
+    """summary 缺 status（运行中分支）也要启动轮询，否则卡片停在「已完成」不刷新。"""
+    card.load(
+        "t1",
+        "coder",
+        [],
+        {"tool_call_count": 0, "elapsed_seconds": 0},
+        lambda: {"found": True, "logs": [], "summary": {}, "status": "running"},
+    )
+
+    assert card._poll_timer is not None
+
+
+def test_recover_merges_top_level_status_into_summary(card, monkeypatch):
+    """恢复时顶层 status 并入 summary，卡片按运行中状态启动轮询。"""
+    facade = _FakeFacade(
+        {
+            "found": True,
+            "task_id": "t9",
+            "agent_name": "explore",
+            "logs": [],
+            "summary": {"tool_call_count": 0},
+            "status": "running",
+        }
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "sess-1"))
+
+    card._recover_for_current_session()
+
+    assert card._summary.get("status") == "running"
+    assert card._poll_timer is not None
+
+
+def test_message_blocks_merge_tool_call_with_result(card):
+    """tool_call 与随后的 tool_result 合并成一个工具块，不再多出空框。"""
+    card._logs = [
+        {"type": "tool_call", "content": "read", "args": {"file_path": "/tmp/a.py"}, "timestamp": 1},
+        {"type": "tool_result", "content": "read", "result": "file body", "success": True, "timestamp": 2},
+        {"type": "tool_call", "content": "bash", "args": {"command": "ls"}, "timestamp": 3},
+    ]
+    card._summary = {"status": "running"}
+
+    tools = [block for block in card._logs_to_message_blocks() if block["type"] == "tool_result"]
+
+    assert len(tools) == 2
+    assert tools[0]["arguments"] == {"file_path": "/tmp/a.py"}
+    assert tools[0]["result"] == "file body"
+    assert tools[1]["name"] == "bash"
+    assert tools[1]["result"] == ""
 
 def test_build_html_renders_failure_when_result_is_error_string(card):
     """历史伪成功数据在会话卡不再显示 ✅（截图场景回归）。"""
@@ -344,7 +479,7 @@ def test_thread_card_sends_to_current_thread_and_rejects_session_switch(card, mo
 
 def test_card_theme_controls_and_targeted_reply(card, monkeypatch):
     from types import SimpleNamespace
-    from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton, Theme, setTheme, qconfig
+    from app.ui import ComboBox, LineEdit, PrimaryPushButton, Theme, setTheme, qconfig
 
     previous = qconfig.theme
     try:

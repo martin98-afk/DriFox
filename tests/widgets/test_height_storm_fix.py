@@ -65,6 +65,22 @@ class TestEmptyReportBlackout:
         assert w._empty_report_blocked_until == 0.0
         assert w._document_height == 500
 
+    def test_short_text_releases_blackout_without_changing_height(self):
+        from types import SimpleNamespace
+
+        w = self._make_stub()
+        page = SimpleNamespace(_dom_text_len=0)
+        w.__dict__["_page"] = page
+        w._markdown_text = "短回复"
+        for _ in range(3):
+            w._on_height_reported(39)
+        assert w._empty_report_blocked_until > 0
+        w.__dict__.pop("_last_reported_target", None)
+        page._dom_text_len = 3
+        w._on_height_reported(39)
+        assert w._empty_report_blocked_until == 0
+        assert w._last_reported_target == 41
+
     def test_large_height_never_blackouts(self):
         """正常高度（≥40）无论连报多少次都不触发拉黑。"""
         w = self._make_stub()

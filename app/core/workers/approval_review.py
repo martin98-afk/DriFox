@@ -17,6 +17,7 @@ from PyQt5.QtCore import QRunnable, pyqtSlot
 
 from app.core.modelmeta.provider_profile import resolve_extra_headers
 from app.core.workers.error_handler import create_api_call_with_retry
+from app.plugins.contracts.request_control import RequestControl
 
 # decision 白名单：白名单外一律视为解析失败（宁回落人工，不猜）
 _REVIEW_DECISIONS = ("allow", "deny")
@@ -225,15 +226,14 @@ class ApprovalReviewTask(QRunnable):
                 )
 
             try:
-                raw = create_api_call_with_retry(
-                    client,
-                    create_task,
-                    # 审批场景收紧：单次短输出调用，失败快速回落人工，
-                    # 不能继承主对话默认的 15 次 × 5s 重试节奏
-                    max_retries=1,
-                    retry_delay=2.0,
-                    cancel_check=self.cancel_check,
-                )
+                # 单次请求含读取共用审核时限，失败回落人工。
+                with RequestControl(self.cancel_check, self.timeout, attempts=1).activate():
+                    raw = create_api_call_with_retry(
+                        client,
+                        create_task,
+                        max_retries=1,
+                        cancel_check=self.cancel_check,
+                    )
             finally:
                 # 审核是短命任务，client 不关就每次审核泄一个连接池（对齐 chat_worker
                 # _close_http_client：openai __del__ 会同步 close，留在 gc 里可能落主线程）

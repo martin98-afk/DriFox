@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import QLabel, QWidget
 def window(qapp, monkeypatch):
     from app import main_widget
     from app.core.infra.usage_service import UsageService
+    from app.widgets.composer_buttons import EffortButton
 
     def save(item, value, *, save):
         assert save
@@ -32,8 +33,8 @@ def window(qapp, monkeypatch):
     )
     win._load_model_configs = Mock()
     win._update_balance_display = Mock()
-    win._settings_effort_label = QLabel()
-    win.effort_btn = QWidget()
+    win.effort_btn = EffortButton(win)
+    win._settings_effort_label = win.effort_btn.label
     return win
 
 
@@ -46,7 +47,8 @@ def test_apply_updates_current_config_and_input_effort(window):
     config = window._get_current_model_config()
     assert config["温度"] == 0.4
     assert config["思考等级"] == "high"
-    assert window._settings_effort_label.text() == "high"
+    assert window._settings_effort_label.text() == "深入"
+    assert "high" in window.effort_btn.toolTip()
 
     picker._on_params_changed('{"思考模式": false}')
     assert window.effort_btn.isHidden()
@@ -89,3 +91,61 @@ def test_query_model_config_keeps_model_overrides(window):
         cfg = window._resolve_model_config_by_query(query, show_error=False)
         assert resolve_context_limit(cfg) == 1000000, query
     assert resolve_context_limit(window._resolve_provider_config("Test", "model")) == 1000000
+
+
+@pytest.mark.parametrize("raw", ["model", "provider/model", "router/team/model"])
+def test_composer_shortens_only_visible_model_name(window, raw):
+    window._current_model_name = raw
+    window._valid_configs["id"]["模型名称"] = "fallback"
+    window.cfg.llm_model_overrides.value = {f"Test||{raw}": {"温度": 0.17}}
+    window.current_model_btn = QWidget(window)
+    window._model_btn_text = QLabel(window.current_model_btn)
+    window._update_first_run_progress = Mock()
+    window._update_model_selector_btn()
+
+    assert window._model_btn_text.text() == "model"
+    assert raw in window.current_model_btn.toolTip()
+    assert window._current_model_name == raw
+    for config in (window._get_current_model_config(), window._get_session_model_config()):
+        assert config["模型名称"] == raw
+        assert config["温度"] == 0.17
+
+
+def test_effort_cycle_saves_raw_model_levels(window):
+    window.cfg.llm_model_overrides.value["Test||model"].update({"思考模式": True, "思考等级": "low"})
+    window._update_settings_effort_btn()
+    assert window._settings_effort_label.text() == "轻量"
+    for raw, title in (("high", "深入"), ("low", "轻量")):
+        window._cycle_effort_level()
+        assert window._get_current_model_config()["思考等级"] == raw
+        assert window._settings_effort_label.text() == title
+        assert raw in window.effort_btn.toolTip()
+
+
+def test_effort_meter_transitions_and_custom_levels(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.composer_buttons import EffortButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    button = EffortButton(None)
+    qtbot.addWidget(button)
+    levels = ["none", "low", "custom", "high", "xhigh"]
+    button.set_level("low", levels)
+    assert button._amount == 1
+    button.show()
+    button.set_level("xhigh", levels)
+    motion = button._transition
+    motion.setCurrentTime(motion.duration() // 2)
+    progress = button._amount
+    assert 1 < progress < 4
+    button.set_level("custom", levels)
+    assert button._amount == progress
+    assert button.label.text() == "custom"
+    button.hide()
+    assert motion.state() == motion.Stopped and button._amount == 2
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    button.show()
+    button.set_level("none", levels)
+    assert button._amount == 0 and motion.state() == motion.Stopped
+    assert button.label.text() == "关闭"

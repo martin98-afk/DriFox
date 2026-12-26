@@ -50,6 +50,7 @@ _CSP = (
     "img-src data:; form-action 'none'; base-uri 'none';\">"
 )
 
+
 class WebUIPage(QWidget):
     """插件 Web 页基类。
 
@@ -133,14 +134,32 @@ class WebUIPage(QWidget):
 
     def document(self) -> str:
         return (
-            '<!DOCTYPE html><html style="color-scheme:' + tokens.color_scheme() + '"><head>'
+            '<!DOCTYPE html><html style="color-scheme:'
+            + tokens.color_scheme()
+            + '"><head>'
             + _CSP
             + '<meta charset="utf-8">'
-            + '<style id="theme">' + tokens.theme_block() + "</style>"
-            + "<style>" + kit_css.STYLE + "\n" + self._page_style() + "</style></head><body>"
+            + '<style id="theme">'
+            + tokens.theme_block()
+            + "</style>"
+            + "<style>"
+            + kit_css.STYLE
+            + "\n"
+            + self._page_style()
+            + "</style></head><body>"
             + '<main id="root"></main>'
             + '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>'
-            + "<script>" + kit_js.SCRIPT + "\n" + self._page_script() + "</script>"
+            # Servo 会在前面插入 WebChannel 脚本。按实际脚本起始行换算到 view.js。
+            + "<script>((offset)=>{window.addEventListener('error',e=>{"
+            + "window.__trialLoadError=[e.message,e.lineno-offset];});"
+            + "window.addEventListener('unhandledrejection',e=>{"
+            + "window.__trialLoadError=[String(e.reason)];});})"
+            + f"((new Error()).lineNumber+{kit_js.SCRIPT.count(chr(10))});</script>"
+            + "<script>"
+            + kit_js.SCRIPT
+            + "\n"
+            + self._page_script()
+            + "</script>"
             + "</body></html>"
         )
 
@@ -149,8 +168,10 @@ class WebUIPage(QWidget):
     def _create_view(self) -> None:
         self._view = WebView(self)
         self._layout.addWidget(self._view, 1)
-        self._channel = QWebChannel(self)
+        # 通道和定时器与该文档的视图一起回收，避免反复挂起积累旧桥。
+        self._channel = QWebChannel(self._view)
         self._bridge = WebUIBridge(self)
+        self._bridge.setParent(self._channel)
         self._channel.registerObject(CHANNEL_OBJECT, self._bridge)
         self._view.page().setWebChannel(self._channel)
         self._view.loadFinished.connect(self._on_load_finished)
@@ -165,6 +186,8 @@ class WebUIPage(QWidget):
         self._loading = False
         self._pending_load = False
         view, self._view = self._view, None
+        if self._bridge is not None:
+            self._bridge.reset()
         self._bridge = None
         self._channel = None
         try:
@@ -230,6 +253,11 @@ class WebUIPage(QWidget):
         """向页面推事件；同轮次同名事件只保留最后一份"""
         if self._bridge is not None:
             self._bridge.emit(event, payload)
+
+    def emit_rows(self, event: str, *, base: int, rev: int, rows: dict[str, Any]) -> None:
+        """已握手的文档接收行增量。重建时由 build 发送最新快照。"""
+        if self._ready and self._bridge is not None:
+            self._bridge.emit_rows(event, base=base, rev=rev, rows=rows)
 
     def refresh_style(self) -> None:
         """主题/字号变更：只改写 CSS 变量，不重建文档（不闪、不重启管道）"""

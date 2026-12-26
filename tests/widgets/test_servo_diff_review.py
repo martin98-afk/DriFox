@@ -4,15 +4,21 @@ import json
 from pathlib import Path
 
 import pytest
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import QApplication, QTextEdit, QWidget
 
 from app.utils.diff_html import DiffHtmlGenerator, ToolPayloadHtmlGenerator
 from app.utils.diff_viewer import DiffViewerWindow
+from app.utils.input_context import read_context
 from app.widgets.cards.settings.diff_viewer_card import DiffViewerCard
 from app.widgets.diff_review_bridge import ReviewBridge
 from app.widgets.diff_review_tab import DiffReviewView
 from app.widgets.servo_view import servo_host_path
+
+
+class ContextInput(QTextEdit):
+    files_dropped = pyqtSignal(list)
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -20,7 +26,9 @@ def test_review_actions_in_servo(qtbot, tmp_path, monkeypatch):
     host = QWidget()
     qtbot.addWidget(host)
     owner = QWidget(host)
-    owner.input_area = QTextEdit(owner)
+    owner.input_area = ContextInput(owner)
+    added = []
+    owner.input_area.files_dropped.connect(added.extend)
     owner._current_session_id = "chat"
     host.get_current_window = lambda: owner
     view = DiffReviewView(owner, tmp_path, lambda parent: ReviewBridge(host, owner, "chat", parent))
@@ -56,11 +64,66 @@ def test_review_actions_in_servo(qtbot, tmp_path, monkeypatch):
         document.getElementById('btn-unified').click();
         const note=document.querySelector('textarea'); note.value='补充边界检查';
         note.dispatchEvent(new Event('input')); document.querySelector('[type=submit]').click()""")
-    qtbot.waitUntil(lambda: "补充边界检查" in owner.input_area.toPlainText())
-    assert "新版第 1 行" in owner.input_area.toPlainText()
-    assert "> new\n补充边界检查" in owner.input_area.toPlainText()
+    qtbot.waitUntil(lambda: len(added) == 1)
+    assert owner.input_area.toPlainText() == ""
+    content = read_context(added[0]) or ""
+    assert "新版第 1 行" in content
+    assert "> new\n补充边界检查" in content
     assert opened and source.samefile(opened[0])
     assert QApplication.clipboard().text() == "a.py"
+
+
+@pytest.mark.parametrize("lazy", [True, False], ids=["lazy", "preloaded"])
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_review_switches_files_in_one_layout(qtbot, tmp_path, lazy):
+    host = QWidget()
+    qtbot.addWidget(host)
+    view = DiffReviewView(host, tmp_path, lambda parent: ReviewBridge(host, host, "chat", parent))
+    view.resize(720, 360)
+    view.show()
+    report = DiffHtmlGenerator.generate_html_report(
+        "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-x\n+y\n"
+        "--- a/lib/b.py\n+++ b/lib/b.py\n@@ -9 +15 @@\n-before\n+print('</script>&')\n",
+        default_view="split",
+        lazy_load=lazy,
+        light=False,
+    )
+
+    def evaluate(script):
+        results = []
+        view.runJavaScript(script, results.append)
+        qtbot.waitUntil(lambda: bool(results), timeout=5000)
+        return results[0]
+
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.load_report(report)
+    qtbot.waitUntil(lambda: evaluate("!!document.querySelector('.line-action')"), timeout=10000)
+    assert evaluate("document.querySelector('#file-0 .diff-split').offsetHeight > 0")
+    assert evaluate("document.querySelector('#file-1').offsetHeight") == 0
+    evaluate("document.querySelector('.path-picker').click()")
+    assert evaluate("document.querySelector('.file-menu').offsetHeight > 0")
+    evaluate("document.querySelector('[data-target=file-1]').click()")
+    assert evaluate("document.querySelector('.path-file').textContent") == "b.py"
+    assert evaluate("document.querySelector('#file-0').offsetHeight") == 0
+    assert evaluate("document.querySelector('#file-1 .diff-split').offsetHeight > 0")
+    code = evaluate("document.querySelector('#file-1 .ds-side:last-child .ds-code').textContent")
+    assert code == "print('</script>&')"
+    evaluate("""document.querySelector('#file-1 .ds-side:last-child .line-action').click();
+        document.querySelector('textarea').value = '保留草稿';
+        document.querySelector('#btn-unified').click();
+        document.querySelector('[data-target=file-0]').click()""")
+    assert evaluate("document.querySelector('#file-0 .diff-unified').offsetHeight > 0")
+    assert evaluate("document.querySelector('#file-1').offsetHeight") == 0
+    evaluate("document.querySelector('[data-target=file-1]').click()")
+    assert evaluate("document.querySelector('#file-1 .diff-unified textarea').value") == "保留草稿"
+    assert evaluate("document.querySelector('.review-note strong').textContent") == "新版第 15 行"
+    assert evaluate("document.querySelectorAll('.review-note').length") == 1
+
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.load_report(DiffHtmlGenerator.generate_html_report(""))
+    assert evaluate("document.querySelector('.empty-state').offsetHeight > 0")
+    assert evaluate("document.querySelectorAll('.view-bar').length") == 0
+
 
 @pytest.mark.parametrize("window", [False, True], ids=["card", "dialog"])
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -88,7 +151,7 @@ def test_preview_link_copy_and_document_cleanup(qtbot, tmp_path, monkeypatch, wi
     first = Path(view.url().toLocalFile())
 
     def click_file():
-        evaluate("document.querySelector('.fh-path').click()")
+        evaluate("document.querySelector('.open-source').click()")
         return bool(opened)
 
     qtbot.waitUntil(click_file, timeout=5000)

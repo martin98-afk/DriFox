@@ -49,7 +49,7 @@ def test_card_renders_all_field_rows(qapp, schema_env):
 
 def test_card_is_single_expand_card(qapp, schema_env):
     """一插件一项：整个 schema 合并为一张 ExpandSettingCard"""
-    from qfluentwidgets import ExpandSettingCard
+    from app.ui import ExpandSettingCard
 
     card = PluginConfigCard("plug-ui")
     assert isinstance(card, ExpandSettingCard)
@@ -83,7 +83,7 @@ def test_bool_field_persists_on_toggle(qapp, schema_env):
 
 def test_password_field_uses_password_line_edit(qapp, schema_env):
     """password 字段使用 PasswordLineEdit（继承 QLineEdit.Password echoMode）"""
-    from qfluentwidgets import PasswordLineEdit
+    from app.ui import PasswordLineEdit
 
     card = PluginConfigCard("plug-ui")
     assert isinstance(card._rows["secret"], PasswordLineEdit)
@@ -258,7 +258,7 @@ def test_select_without_options_rejects_schema():
 def test_rich_types_render(qapp, rich_schema):
     """select/number/textarea 渲染为对应控件"""
     from PyQt5.QtWidgets import QTextEdit
-    from qfluentwidgets import SpinBox
+    from app.ui import SpinBox
 
     from app.widgets.cards.settings.plugin_config_card import SelectComboRow
 

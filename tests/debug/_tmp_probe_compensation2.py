@@ -52,7 +52,7 @@ mw.OpenAIChatToolWindow._on_message_card_height_changed = _patched
 
 
 def build():
-    from qfluentwidgets import SingleDirectionScrollArea
+    from app.ui import SingleDirectionScrollArea
 
     win = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
     for key, value in {

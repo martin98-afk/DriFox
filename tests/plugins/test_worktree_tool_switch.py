@@ -101,6 +101,29 @@ class TestActionSwitchCarriesCtxSession:
         args = fake.switchRequested.emit.call_args[0]
         assert args == (os.path.abspath(str(wt)), "s-42", "project", "", "")
 
+    def test_additional_workspace_routes_create_switch_and_remove(self, tools, repo_with_worktree, tmp_path):
+        mod, fake = tools
+        fake.workspaceSwitchRequested = Mock()
+        root, wt = repo_with_worktree
+        main = tmp_path / "docs"
+        main.mkdir()
+        ctx = dict(workdir=str(main), project="demo", session_id="s", window_id="w", additional_workspaces=[str(root)])
+        result = mod._worktree_manage_impl(ctx, action="switch", path=str(wt))
+        assert result.success, result.error
+        fake.workspaceSwitchRequested.emit.assert_called_once_with("demo", str(root), str(wt), "w", "s")
+        result = mod._worktree_manage_impl(
+            ctx, action="create", path=str(root), branch_name="test/extra", description="附加仓库"
+        )
+        assert result.success, result.error
+        assert fake.workspaceSwitchRequested.emit.call_args.args[1:3] == (
+            str(root), str(root / ".worktrees" / "test-extra")
+        )
+        fake.switchRequested.emit.assert_not_called()
+        ctx["additional_workspaces"] = [str(wt)]
+        result = mod._worktree_manage_impl(ctx, action="remove", path=str(wt), force=True)
+        assert not result.success and "附加工作区" in result.error
+        assert wt.is_dir()
+
     def test_create_passes_session_id(self, tools, repo_with_worktree):
         mod, fake = tools
         root, _wt = repo_with_worktree
@@ -230,7 +253,9 @@ class TestReceiverRoutesByWindow:
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
         ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s-gone", "project", "w1")
-        svc.switch_to_worktree.assert_called_once_with(win1, "D:/wt", scope="project", project="项目B")
+        svc.switch_to_worktree.assert_called_once_with(
+            win1, "D:/wt", scope="project", session_id="s-gone", project="项目B"
+        )
 
     def test_receiver_unknown_project_keeps_window_current(self, ui_module, monkeypatch):
         """解析不到项目时保持旧行为（不传 project，由 service 用窗口当前项目）。"""

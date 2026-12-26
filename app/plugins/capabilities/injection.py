@@ -1,0 +1,390 @@
+"""能力依赖的局部生命周期。只在注册表锁内选取绑定，锁外调用插件。"""
+
+from __future__ import annotations
+
+import inspect
+import threading
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+from typing import Any
+from weakref import ref
+
+from loguru import logger
+
+from app.plugins.capabilities.pool import CapabilityPool
+from app.plugins.capabilities.scope import PluginScope
+from app.plugins.contracts.capabilities import InjectedCapabilities, InjectionHandle
+
+Cleanup = Callable[[], object]
+Setup = Callable[[InjectedCapabilities], Cleanup | None]
+
+_ui_loading = threading.local()
+
+
+@contextmanager
+def defer_ui_injections():
+    """嵌套加载共用队列。最外层 UI 加载锁释放后，只启动仍有效的依赖。"""
+    if getattr(_ui_loading, "pending", None) is not None:
+        yield
+        return
+    pending = _ui_loading.pending = []
+    try:
+        yield
+    finally:
+        del _ui_loading.pending
+        for plugin, callback in pending:
+            try:
+                callback()
+            except Exception:
+                logger.exception(f"[Capability] {plugin} 注册后更新依赖失败")
+
+
+def defer_activation(effect) -> bool:
+    """注册表锁内调用。依赖与服务在工具/运行时试载提交、UI 注册成功后才生效。"""
+    pending = effect.scope.pending_setups
+    if pending is not None:
+        pending[effect._activate] = None
+        return True
+    if (queue := getattr(_ui_loading, "pending", None)) is not None:
+        queue.append((effect.plugin, effect._activate))
+        return True
+    return False
+
+
+def refresh_services(registry, effects, *, withdrawing=False) -> None:
+    """用当前线程的显式栈传播服务变化。下游通知和上游收尾都在锁外执行。"""
+    if not effects:
+        return
+    if (queue := getattr(_ui_loading, "pending", None)) is not None:
+        queue.append(("service", lambda: refresh_services(registry, effects, withdrawing=withdrawing)))
+        return
+    state = registry._loading
+    if (stack := getattr(state, "service_stack", None)) is not None:
+        if withdrawing:
+            stack.extend(reversed(effects))
+        else:
+            # 同层多个提供者可能汇入同一个消费方。先等同层发布完成，再核对一次。
+            state.service_pending.update(effects)
+        return
+    stack = state.service_stack = list(reversed(effects))
+    pending = state.service_pending = {}
+    visits = {}
+    try:
+        while stack or pending:
+            if not stack:
+                stack.extend(reversed(pending))
+                pending.clear()
+            item = stack.pop()
+            try:
+                if callable(item):
+                    item()  # 下游释放后再继续上游清理
+                else:
+                    visits[item] = visits.get(item, 0) + 1
+                    # 多个不同依赖各自上下线一次属于正常传播，不应按单项反馈循环处理。
+                    if isinstance(item, _Injection) and visits[item] > max(16, 2 * len(item.ids)):
+                        logger.error(f"[Capability] {item.plugin} 服务依赖反复触发，停止该功能")
+                        item.dispose()
+                    else:
+                        item.refresh()
+            except Exception:
+                logger.exception("[Capability] 更新服务依赖失败，继续处理其它功能")
+    finally:
+        del state.service_stack, state.service_pending
+
+
+def _ids(names: Iterable[str]) -> tuple[str, ...]:
+    ids = (names,) if isinstance(names, str) else tuple(names)
+    if not all(isinstance(cid, str) and cid for cid in ids):
+        raise ValueError("能力 ID 必须是非空字符串")
+    return tuple(dict.fromkeys(ids))
+
+
+def inject(
+    pool: CapabilityPool, required: Iterable[str], setup: Setup, *, optional: Iterable[str] = ()
+) -> InjectionHandle:
+    """登记一个依赖项集合。缺少实现时等待，权限或入口有误则立即拒绝。"""
+    if pool._scope is None:
+        raise RuntimeError("只有绑定插件的能力池能登记依赖")
+    if not callable(setup):
+        raise TypeError("setup 必须可调用")
+    ids = _ids(required)
+    extras = tuple(cid for cid in _ids(optional) if cid not in ids)
+    if not ids and not extras:
+        raise ValueError("至少需要一个有效的能力 ID")
+    effect = _Injection(pool, ids, extras, setup)
+    effect.start()
+    return _Handle(effect)
+
+
+class _Handle:
+    """保留旧的 stop() 调用习惯，不让外部持有的句柄延长插件和窗口的寿命。"""
+
+    def __init__(self, effect: _Injection) -> None:
+        self._ref = ref(effect)
+
+    def __call__(self) -> None:
+        if effect := self._ref():
+            effect.dispose()
+
+    def snapshot(self) -> dict[str, Any]:
+        if effect := self._ref():
+            return effect.snapshot()
+        return {"status": "disposed"}
+
+    def retry(self) -> bool:
+        effect = self._ref()
+        return effect is not None and effect.refresh(retry=True)
+
+
+class _Injection:
+    def __init__(self, pool: CapabilityPool, ids: tuple[str, ...], optional: tuple[str, ...], setup: Setup) -> None:
+        self.pool = pool
+        assert pool._scope is not None
+        self.scope = pool._scope
+        self.plugin = pool._plugin
+        self.registry = pool._registry
+        self.required = ids
+        self.ids = ids + optional
+        self.setup = setup
+        self.bindings: tuple | None = None
+        self.cleanup: Cleanup | None = None
+        self.withdraw: Cleanup | None = None
+        self.running = self.dirty = self.closed = False
+        self.error_type = ""
+        self._post: Callable[[Callable[[], None]], bool] | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.registry._lock:
+            if self.closed or self.scope.closed:
+                return {"status": "disposed"}
+            if self not in self.scope.effects:
+                status = "pending"
+            elif self.running:
+                status = "updating"
+            elif self.error_type:
+                status = "failed"
+            else:
+                status = "active" if self.bindings is not None else "waiting"
+            allowed = self.pool._allowed()
+            return {
+                "plugin": self.plugin,
+                "surface": self.pool._surface,
+                "status": status,
+                "required": list(self.required),
+                "optional": list(self.ids[len(self.required) :]),
+                "missing": [cid for cid in self.required if cid not in allowed],
+                "error_type": self.error_type,
+            }
+
+    def start(self) -> None:
+        if self.pool._surface == "ui" or self.scope.surface == "ui":
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError("UI 能力依赖须在主线程登记")
+            from app.utils.info_bar_guard import install_guard, post_to_main
+
+            install_guard()
+            self._post = post_to_main
+        with self.registry._lock:
+            visible = []
+            for cid in self.ids:
+                status = self.pool.status(cid)
+                if cid not in self.required and status in ("undeclared", "restricted"):
+                    continue
+                if status not in ("available", "unavailable"):
+                    raise self.pool._denied(cid)
+                visible.append(cid)
+            self.ids = tuple(visible)
+            self.dispose = self.pool.on_dispose(self._close)
+            if defer_activation(self):
+                return
+        self._activate(initial=True)
+
+    def _activate(self, *, initial: bool = False) -> None:
+        with self.registry._lock:
+            if self.closed or self.scope.closed:
+                return
+            self.scope.effects[self] = None
+            for cid in self.ids:
+                self.registry._effects.setdefault((cid, self.pool._surface), {})[self] = None
+            self.running = self.dirty = True
+        try:
+            # 直接登记保留同步抛错契约。延迟启动时调用者已经拿到句柄，失败可局部重试。
+            self._drain(initial=initial)
+        except Exception:
+            self.dispose()
+            raise
+
+    def _close(self) -> None:
+        with self.registry._lock:
+            self.closed = True
+            self.scope.effects.pop(self, None)
+            pending = self.scope.pending_setups
+            if pending is not None:
+                pending.pop(self._activate, None)
+                return
+            for cid in self.ids:
+                key = (cid, self.pool._surface)
+                group = self.registry._effects.get(key)
+                if group is None:
+                    continue
+                group.pop(self, None)
+                if not group:
+                    del self.registry._effects[key]
+        self.refresh()
+
+    def refresh(self, *, retry: bool = False) -> bool:
+        # 多次变更合并为一次核对，setup 或 cleanup 反向更改注册时不递归调用。
+        with self.registry._lock:
+            if retry and (not self.error_type or self.running or self.closed or self.scope.closed):
+                return False
+            self.dirty = True
+            if self.running:
+                return True
+            self.running = True
+        if self._post and threading.current_thread() is not threading.main_thread():
+            if not self._post(self._drain):
+                with self.registry._lock:
+                    self.running = False
+                logger.warning(f"[Capability] {self.plugin} 无可用的主线程，跳过 UI 依赖更新")
+                return False
+        else:
+            self._drain()
+        return True
+
+    def _drain(self, *, initial: bool = False) -> None:
+        for _ in range(16):
+            with self.registry._lock:
+                if not self.dirty:
+                    self.running = False
+                    return
+                self.dirty = False
+                self.error_type = ""
+            try:
+                if self._update():
+                    return  # 等待更下游的依赖先结束，期间 running 仍为 True。
+            except Exception as exc:
+                # 不保留异常或 traceback，避免绑定上旧插件、局部数据和宿主。
+                self.error_type = type(exc).__name__
+                if initial:
+                    with self.registry._lock:
+                        self.running = False
+                    raise
+                logger.exception(f"[Capability] {self.plugin} 初始化依赖 {self.ids} 失败")
+        # 插件每次启动都替换自己的依赖时，终止反馈循环，避免占满事件线程。
+        logger.error(f"[Capability] {self.plugin} 反复更改自身依赖 {self.ids}，停止该功能")
+        self.dispose()
+        self._stop()
+        with self.registry._lock:
+            self.running = False
+
+    def _resume(self) -> None:
+        self._stop()
+        self._drain()
+
+    def _stop(self) -> None:
+        withdraw, self.withdraw = self.withdraw, None
+        if withdraw is not None:
+            withdraw()
+        previous, self.cleanup = self.cleanup, None
+        self.bindings = None
+        if previous is not None:
+            try:
+                previous()
+            except Exception:
+                logger.exception(f"[Capability] {self.plugin} 清理依赖 {self.ids} 失败")
+
+    def _update(self) -> bool | None:
+        """返回 True 仅表示已将本次清理和后续核对移到服务通知栈。"""
+        with self.registry._lock:
+            pool = self.pool
+            allowed = pool._allowed()
+            missing = [cid for cid in self.required if cid not in allowed]
+            denied = any(pool.status(cid) != "unavailable" for cid in missing)
+            # 可选项缺失时仍能启动。用 ID 和注册对象共同标识本次绑定，值为 None 也算可用。
+            desired = None
+            if not self.closed and not self.scope.closed and not missing:
+                desired = tuple((cid, pool._providers[cid]) for cid in self.ids if cid in allowed)
+        if denied and not self.closed:
+            self.dispose()
+        if self.bindings == desired:
+            return
+        if self.withdraw is not None and (stack := getattr(self.registry._loading, "service_stack", None)) is not None:
+            withdraw, self.withdraw = self.withdraw, None
+            self.dirty = True
+            stack.append(self._resume)
+            withdraw()
+            return True
+        self._stop()
+        if desired is None or self.dirty or self.closed:
+            return
+        values = pool.require(*(cid for cid, _ in desired))
+        with self.registry._lock:
+            if self.dirty or self.closed or self.scope.closed:
+                return
+            # 回调可能重入宿主，或后台的通知尚未送达。本次不得混入前后两代实现。
+            allowed = pool._allowed()
+            if desired != tuple((cid, pool._providers[cid]) for cid in self.ids if cid in allowed):
+                self.dirty = True
+                return
+        # 每次启动独占清理栈。setup 分步申请资源时，后一步失败不能遗留前面的订阅。
+        activation = PluginScope(self.plugin)
+        try:
+            ready = InjectedCapabilities(values, activation.on_dispose)
+            exports = ready._exports = {}
+            try:
+                cleanup = self.setup(ready)
+            except SystemExit as exc:
+                raise RuntimeError("插件初始化依赖时请求退出") from exc
+            finally:
+                ready._exports = None
+            if cleanup is not None:
+                if inspect.iscoroutine(cleanup):
+                    cleanup.close()
+                if not callable(cleanup) or inspect.iscoroutinefunction(cleanup):
+                    raise TypeError("setup 应返回同步清理函数或 None")
+                activation.on_dispose(cleanup)
+            if exports and not (self.closed or self.dirty or self.scope.closed):
+                from app.plugins.capabilities.services import publish
+
+                self.withdraw = publish(pool, exports)
+        except BaseException:
+            activation.close()
+            raise
+        self.bindings, self.cleanup = desired, activation.close
+
+
+class BoundResource:
+    """宿主已创建的资源随授权或实现失效而关闭，不会自行重建。"""
+
+    def __init__(self, ctx, cap_id: str, cleanup: Cleanup):
+        self.plugin = ctx.plugin
+        self._registry = ctx.registry
+        self._key = (cap_id, ctx.surface)
+        self._check = getattr(ctx, "check_access", None)
+        self._cleanup = cleanup
+        self._scope = getattr(ctx, "scope", None) or ctx.registry.scope_for(ctx.plugin, ctx.surface)
+        with self._registry._lock:
+            if self._check:
+                self._check()
+            self.close = self._scope.on_dispose(self._release)
+            if self._check:
+                self._scope.effects[self] = None
+                self._registry._effects.setdefault(self._key, {})[self] = None
+
+    def refresh(self):
+        if self._check is None:
+            return
+        try:
+            self._check()
+        except PermissionError:
+            self.close()
+
+    def _release(self):
+        with self._registry._lock:
+            self._scope.effects.pop(self, None)
+            group = self._registry._effects.get(self._key)
+            if group is not None:
+                group.pop(self, None)
+                if not group:
+                    del self._registry._effects[self._key]
+        self._cleanup()

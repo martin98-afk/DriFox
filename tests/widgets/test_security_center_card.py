@@ -504,10 +504,12 @@ def test_open_backup_dir_reuses_cross_platform_helper(isolated_cfg):
 
 
 def test_approval_group_defaults(isolated_cfg):
-    """默认：人工审批 / 超时 120s / 超时拒绝 / 模型跟随主模型"""
+    """默认人工审批持续等待，设置正数超时后默认拒绝，模型跟随主模型。"""
+    from app.tools.sandbox import read_approval_policy
+
     card = _make_card()
     assert card.approval_mode_combo.currentData() == "manual"
-    assert card.approval_timeout_spin.value() == 120
+    assert card.approval_timeout_spin.value() == read_approval_policy(isolated_cfg)["timeout_sec"] == 0
     assert card.approval_timeout_action_combo.currentData() == "deny"
     assert card.approval_model_combo.currentData() == ""
 
@@ -585,24 +587,25 @@ def test_backup_group_separate_from_delete(isolated_cfg):
     assert card.backup_limit_spin.parent() is not None
 
 
-def test_data_group_height_tracks_exempt_items(isolated_cfg):
+def test_data_group_height_tracks_exempt_items(isolated_cfg, qtbot):
     """折叠组内添加条目后高度必须增长（回归：sizeHint 滞后致内容截断）"""
     from PyQt5.QtTest import QTest
 
     card = _make_card()
     group = card._data_group
     group.setExpand(True)
-    QTest.qWait(120)
-    s0 = group.spaceWidget.height()
+    # 实际高度由动画逐帧更新，等到展开结束再量基准。
+    qtbot.waitUntil(lambda: group.height() == group.card.height() + group.viewLayout.sizeHint().height())
+    s0 = group.height() - group.card.height()
     assert s0 > 0
     card._add_path_entry("delete_exempt", "h1")
     card._add_path_entry("delete_exempt", "h2")
     QTest.qWait(120)
-    s1 = group.spaceWidget.height()
+    s1 = group.height() - group.card.height()
     assert s1 >= s0 + 60, f"加 2 条后高度未增长: {s0} -> {s1}"
     card._remove_path_entry("delete_exempt", 0)
     QTest.qWait(120)
-    s2 = group.spaceWidget.height()
+    s2 = group.height() - group.card.height()
     assert s2 < s1, f"删除条目后高度未回落: {s1} -> {s2}"
 
 

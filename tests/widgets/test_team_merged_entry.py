@@ -389,7 +389,6 @@ class TestTeamMemberEnter:
 
         mock_create.assert_called_once(), "应从 record 创建会话"
         mock_init.assert_called_once(), "应初始化加载的会话"
-        win.backend.reset_session_state.assert_called_once()
 
     def test_on_team_member_selected_enters_session(self):
         """成员直选：_on_team_member_selected → _load_session_from_record。"""

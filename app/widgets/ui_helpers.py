@@ -22,12 +22,13 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
 from app.utils.color_parse import parse_color as _parse_color_shared
-from app.utils.design_tokens import Colors, font_size_css
+from app.utils.design_tokens import Animations, Colors, font_size_css
+from app.utils.motion import retarget
 from app.utils.utils import get_icon
 from app.widgets import MessageCard
 from app.widgets.elided_label import _ElidedLabel
@@ -710,7 +711,9 @@ def read_backup_files(backup_path: str) -> tuple:
     return old_content, new_content, backup_file
 
 
-def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_path=None) -> str:
+def generate_diff_html(
+    old_content: str, new_content: str, backup_file, *, file_path=None, light: bool | None = None
+) -> str:
     """
     生成 diff HTML 报告
 
@@ -735,10 +738,12 @@ def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_
     )
 
     diff_output = "".join(diff)
-    return DiffHtmlGenerator.generate_html_report(diff_output, "")
+    return DiffHtmlGenerator.generate_html_report(diff_output, "", light=light)
 
 
-def generate_multi_file_diff_html(operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False) -> str:
+def generate_multi_file_diff_html(
+    operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False, light: bool | None = None
+) -> str:
     """
     为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
 
@@ -753,6 +758,7 @@ def generate_multi_file_diff_html(operations: list, *, working_tree: bool = Fals
     from pathlib import Path
 
     from app.utils.diff_html import DiffHtmlGenerator
+    from app.widgets.diff_snapshot import SnapshotPair, SnapshotReport, snapshot_digest
 
     # 同一文件多次修改时，用首次编辑前与末次编辑后的快照保留回合净差异。
     snapshots = {}
@@ -764,13 +770,28 @@ def generate_multi_file_diff_html(operations: list, *, working_tree: bool = Fals
             snapshots[path] = (first, before.with_suffix(".after.bak"))
 
     diff_parts = []
+    pairs = {}
     for path, (before, after) in snapshots.items():
         try:
-            old = before.read_text(encoding="utf-8", errors="replace")
+            original = before.read_bytes()
+            old = original.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
             target = Path(path) if working_tree or (fallback_to_disk and not after.exists()) else after
             destination = path
             try:
-                new = target.read_text(encoding="utf-8", errors="replace")
+                current = target.read_bytes()
+                new = current.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+                if (
+                    not working_tree
+                    and target == after
+                    and Path(path).is_absolute()
+                    and (original or before.name.endswith(".empty.bak"))
+                    and current
+                    and "\0" not in old
+                    and "\0" not in new
+                    and "\ufffd" not in old
+                    and "\ufffd" not in new
+                ):
+                    pairs[path] = SnapshotPair(before, after, snapshot_digest(original), snapshot_digest(current))
             except FileNotFoundError:
                 if not working_tree:
                     raise
@@ -782,7 +803,8 @@ def generate_multi_file_diff_html(operations: list, *, working_tree: bool = Fals
         diff_parts.extend(diff)
 
     combined_diff = "".join(diff_parts)
-    return DiffHtmlGenerator.generate_html_report(combined_diff, "")
+    html = DiffHtmlGenerator.generate_html_report(combined_diff, "", light=light)
+    return SnapshotReport(html, pairs) if pairs else html
 
 
 # ==================== Node Preview 辅助 ====================
@@ -1166,7 +1188,7 @@ def create_new_session_state(old_session_manager=None, old_chat_engine=None) -> 
     # 延迟导入避免循环依赖
     from app.core import SessionManager
 
-    session_manager = SessionManager()
+    session_manager = old_session_manager if isinstance(old_session_manager, SessionManager) else SessionManager()
     session_manager.create_new_session()
     new_session = session_manager.get_current_session()
     new_session_id = new_session.session_id
@@ -1665,6 +1687,8 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
             if _is_hook_message_ui(msg):
                 continue
 
+            for event in msg.get("_context_activity") or ():
+                assistant_card.update_context_activity(event, history=True)
             # 处理思考内容：独立 reasoning 块（不再拼进 text 协议串）。
             # 🐛 旧实现拼接 "<think>…</think>\n\n正文" 进 append_text：思考卡混在
             # text 块 wrapper 内（home=CONTENT），v2 简洁模式靠 _v2AfterPatch 把
@@ -1673,6 +1697,10 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
             # 独立 reasoning 块走 v2 patchBlocks 保序，与工具块按到达顺序交错。
             reasoning_content = msg.get("reasoning_content", "")
             content = msg.get("content", "")
+            if not immediate_render and isinstance(content, str):
+                from app.widgets.card_render_core import prewarm_history_lexer
+
+                prewarm_history_lexer(content)
             if reasoning_content:
                 assistant_card.append_reasoning(
                     reasoning_content, defer_render=True, force_new_block=True
@@ -2141,7 +2169,7 @@ def delete_widgets_from_layout(widgets_to_remove: list, chat_layout, call_cleanu
     [PERF] 布局成员一次性建索引：原实现对每个待删 widget 都从头线性扫描
     ``chat_layout``（O(n×m)）。批量回收场景下（``_recycle_out_of_view_batches``
     一次传入几十张卡）卡片数上千时是滚动卡顿的隐性来源。
-    改为先建一次 ``id(widget)`` 索引集合，整体降为 O(n+m)。
+    大批量先建一次成员快照，小批量交给 Qt 查询，避免逐项跨越 Python / Qt 边界。
     """
     # 🐛 焦点摘除必须先于任何 hide()：焦点在待删子树内时 hide() 会触发
     # Qt 焦点链自动转移 + 滚动区自动滚动（视口瞬跳，见辅助函数注释）。
@@ -2149,12 +2177,15 @@ def delete_widgets_from_layout(widgets_to_remove: list, chat_layout, call_cleanu
 
     deleted = 0
     # 一次性快照布局成员（removeWidget 会改变布局索引，故必须预先建索引）
-    layout_member_ids = set()
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        w = item.widget() if item is not None else None
-        if w is not None:
-            layout_member_ids.add(id(w))
+    if len(widgets_to_remove) <= 6 and callable(getattr(chat_layout, "indexOf", None)):
+        layout_member_ids = {id(w) for w in widgets_to_remove if is_widget_alive(w) and chat_layout.indexOf(w) >= 0}
+    else:
+        layout_member_ids = set()
+        for i in range(chat_layout.count()):
+            item = chat_layout.itemAt(i)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                layout_member_ids.add(id(w))
 
     for widget in widgets_to_remove:
         if not is_widget_alive(widget):
@@ -2208,7 +2239,6 @@ def create_assistant_card_widget(
     config_id: str = None,
     on_action=None,
     on_context_action=None,
-    on_tool_diff=None,
     on_open_file=None,
     on_save_file=None,
     on_branch=None,
@@ -2231,7 +2261,6 @@ def create_assistant_card_widget(
         config_id: 服务商配置 UUID（用于精确导航）
         on_action: 动作回调
         on_context_action: 上下文动作回调
-        on_tool_diff: 工具差异回调
         on_save_file: 保存文件回调
         on_branch: 页脚「分支」按钮回调（以该条助手消息为界开新会话）
         immediate_render: 是否立即创建 QWebEngineView。流式输出需要 True；
@@ -2255,14 +2284,16 @@ def create_assistant_card_widget(
     card._round_index = round_index
     if immediate_render:
         # 流式输出需要立即渲染，否则内容无处写入
-        card.ensure_rendered()
+        scene = getattr(parent, "__dict__", {}).get("_session_scene")
+        if scene is not None and source_message is None:
+            scene.render_stream(card)
+        else:
+            card.ensure_rendered()
 
     if on_action:
         card.actionRequested.connect(on_action)
     if on_context_action:
         card.contextActionRequested.connect(on_context_action)
-    if on_tool_diff:
-        card.toolDiffRequested.connect(on_tool_diff)
     if on_open_file:
         card.openFileRequested.connect(on_open_file)
     if on_save_file:
@@ -2313,7 +2344,6 @@ class _TitleMenuChevron(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._icon = get_icon("展开")
-        self._hover = False
         self._pressed = False
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setCursor(Qt.PointingHandCursor)
@@ -2322,20 +2352,16 @@ class _TitleMenuChevron(QWidget):
         """程序化触发（与 QAbstractButton.click 同义，供菜单入口/测试复用）。"""
         self.clicked.emit()
 
-    def enterEvent(self, event):
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
     def leaveEvent(self, event):
-        self._hover = False
-        self._pressed = False
-        self.update()
+        if self._pressed:
+            self._pressed = False
+            self.update()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._pressed = True
+            self.update()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -2343,6 +2369,7 @@ class _TitleMenuChevron(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self._pressed:
             self._pressed = False
+            self.update()
             if self.rect().contains(event.pos()):
                 self.clicked.emit()
             event.accept()
@@ -2352,11 +2379,12 @@ class _TitleMenuChevron(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        if self._hover:
+        if self._pressed:
             painter.setPen(Qt.NoPen)
             painter.setBrush(_parse_color_shared(Colors.HOVER_BG))
             painter.drawRoundedRect(self.rect(), 4, 4)
-        painter.setOpacity(0.85 if self._hover else 0.55)
+        progress = getattr(self.parentWidget(), "_hover_progress", 0.0)
+        painter.setOpacity(1.0 if self._pressed else 0.55 + 0.30 * progress)
         side = self.ICON_SIZE
         target = QRect(0, 0, side, side)
         target.moveCenter(self.rect().center())
@@ -2406,7 +2434,9 @@ class TitleEditWidget(QWidget):
         self._menu_click_timer.setSingleShot(True)
         self._menu_click_timer.setInterval(self.MENU_CLICK_DELAY_MS)
         self._menu_click_timer.timeout.connect(self.menuRequested.emit)
-        self._hover = False  # 显示态鼠标悬停在标题文字/箭头上（绘胶囊底）
+        self._hover_progress = 0.0
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.valueChanged.connect(self._set_hover_progress)
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -2461,6 +2491,18 @@ class TitleEditWidget(QWidget):
         if self.minimumHeight() != height or self.maximumHeight() != height:
             self.setFixedHeight(height)
 
+    def _hover_rect(self) -> QRect:
+        return self._label.geometry().united(self._menu_btn.geometry()).adjusted(-2, 2, 2, -2)
+
+    def _set_hover_progress(self, progress: float):
+        self._hover_progress = progress
+        self.update(self._hover_rect())
+
+    def hideEvent(self, event):
+        self._hover_anim.stop()
+        self._hover_progress = 0.0
+        super().hideEvent(event)
+
     def eventFilter(self, obj, event):
         etype = event.type()
         if etype == QEvent.FontChange and obj in (self._label, self._edit):
@@ -2468,10 +2510,12 @@ class TitleEditWidget(QWidget):
         elif etype in (QEvent.Enter, QEvent.Leave) and obj in (self._label, self._menu_btn):
             # 文字与箭头都是下拉按钮的命中区：任一悬停就给整枚胶囊上 hover 底。
             # 两者之间移动会先发 Leave 再发 Enter，同轮合并后不会闪烁。
-            hover = etype == QEvent.Enter
-            if hover != self._hover:
-                self._hover = hover
-                self.update()
+            target = float(etype == QEvent.Enter and self._label.isVisible())
+            if not retarget(
+                self._hover_anim, self._hover_progress, target,
+                duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255,
+            ):
+                self._set_hover_progress(target)
         elif etype == QEvent.MouseButtonDblClick and obj is self._label:
             # 双击标题文字 = 窗口最大化（拖动过滤器接管），取消待发的单击菜单。
             self._menu_click_timer.stop()
@@ -2485,10 +2529,10 @@ class TitleEditWidget(QWidget):
         且与左侧透明底的项目/分支不齐）。悬停底保留，点击区的可发现性不丢。
         只画到箭头右缘，行尾空白（拖动窗口区）不跟着变色。
         """
-        if self._hover and self._label.isVisible():
-            rect = self._label.geometry().united(self._menu_btn.geometry())
-            rect.adjust(-2, 2, 2, -2)
+        if self._hover_progress and self._label.isVisible():
+            rect = self._hover_rect()
             painter = QPainter(self)
+            painter.setOpacity(self._hover_progress)
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setPen(Qt.NoPen)
             radius = rect.height() / 2
@@ -2509,6 +2553,9 @@ class TitleEditWidget(QWidget):
 
     def setReadOnly(self, readonly: bool):
         """True = 显示模式（QLabel + 下拉箭头），False = 编辑模式（QLineEdit）"""
+        if not readonly:
+            self._hover_anim.stop()
+            self._set_hover_progress(0.0)
         self._label.setVisible(readonly)
         self._menu_btn.setVisible(readonly)
         self._edit.setVisible(not readonly)

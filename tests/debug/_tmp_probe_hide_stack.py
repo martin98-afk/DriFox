@@ -26,7 +26,7 @@ def _on_value_changed(v):
     print(f"!!! valueChanged({v}) stack:")
     for fr in stack[:-1]:
         fn = fr.filename.replace("\\", "/")
-        if "/app/" in fn or "/tests/" in fn or "qfluentwidgets" in fn or "/PyQt5/" in fn:
+        if "/app/" in fn or "/tests/" in fn or "app.ui" in fn or "/PyQt5/" in fn:
             print(f"    {fn.split('/')[-1]}:{fr.lineno} in {fr.name}")
 
 

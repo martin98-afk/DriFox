@@ -7,7 +7,7 @@
    实现判定完全一致——这里把旧实现作为 oracle 逐字保留，用于对照。
 2. 初始渲染量由 RENDER_CHUNK(200) 降为 INITIAL_RENDER_COUNT 后，
    _filtered_items 仍必须是全量匹配结果，不能因少建 widget 而丢结果。
-3. 懒加载：滚动/键盘向下时能继续追加，直到渲染完 _filtered_items。
+3. 滚动和键盘导航能覆盖全部结果，挂载数量不随位置增长。
 """
 
 import fnmatch
@@ -19,7 +19,6 @@ from PyQt5.QtWidgets import QApplication
 
 from app.widgets.cards.floating.file_mention_card import (
     INITIAL_RENDER_COUNT,
-    MAX_RENDERED_ITEMS,
     _scan_tree,
     FileMentionCard,
     FileMentionItemWidget,
@@ -267,21 +266,21 @@ class TestLazyRender:
         assert len(card._filtered_items) == expected
         assert card._rendered_count == INITIAL_RENDER_COUNT
 
-    def test_keyboard_navigation_extends_render(self):
-        """键盘一路向下时可持续追加，最终能浏览到全量（旧行为保持）"""
-        _ensure_qapp()
+    def test_keyboard_navigation_covers_every_row(self, qtbot):
+        """逐项按下方向键，应遍历 300 个条目且只建立一屏控件。"""
         card = self._make_card(300)
+        qtbot.addWidget(card)
+        card.show()
         expected = self._search_all(card, 300)
-
-        steps = 0
-        while card._rendered_count < len(card._filtered_items) and steps < 100:
-            card._selected_index = len(card._item_widgets) - 1
-            if not card.select_next():
-                card._extend_render()
-            steps += 1
-
-        assert len(card._item_widgets) == expected
-        assert len(card._item_widgets) <= MAX_RENDERED_ITEMS
+        pool = set(card._item_widgets)
+        for i in range(1, expected):
+            assert card._selected_index == i
+            row = card._item_widgets[i - card._window_start]
+            assert row._selected and row.item_data == card._filtered_items[i]
+            assert card.select_next() is (i < expected - 1)
+        assert len(pool) == INITIAL_RENDER_COUNT and pool == set(card._item_widgets)
+        assert not card.grab().isNull()
+        card.hide()
 
     def test_precise_search_renders_hit(self):
         """精确搜索命中唯一项时，该项必须进入渲染（不受渲染上限影响）"""
@@ -432,23 +431,27 @@ class TestScrollAndFlashRegression:
         card._filter_timer.stop()
         card._do_filter_and_render()
 
-    def test_incremental_render_preserves_lazy_count(self):
-        _ensure_qapp()
+    def test_incremental_render_preserves_window(self, qtbot, qapp):
         card = self._make_card()
+        qtbot.addWidget(card)
+        card.show()
         self._load_and_render(card)
+        qapp.processEvents()
         assert len(card._item_widgets) == INITIAL_RENDER_COUNT
+        card.select_edge(first=False)
+        qapp.processEvents()
+        bar = card._scroll_area.verticalScrollBar()
+        value = bar.value()
+        pool = list(card._item_widgets)
+        assert value == bar.maximum() > 0
+        assert pool[-1]._selected and pool[-1].item_data["name"] == "f199.py"
 
-        # 模拟滚动懒加载两批
-        card._extend_render()
-        card._extend_render()
-        deep = len(card._item_widgets)
-        assert deep > INITIAL_RENDER_COUNT
-
-        # FS 增量更新重入：同 query 再次过滤渲染（条目集不变）
         self._load_and_render(card, "f")
-
-        assert len(card._item_widgets) == deep, "已渲染 widget 不应被销毁重建"
-        assert card._rendered_count == deep, "懒加载渲染量不应被重置回初始值"
+        qapp.processEvents()
+        assert bar.value() == value
+        assert card._item_widgets == pool
+        assert pool[-1]._selected and pool[-1].item_data["name"] == "f199.py"
+        card.hide()
 
     def test_scroll_suppresses_hover_selection(self):
         _ensure_qapp()
@@ -496,8 +499,8 @@ class TestScrollAndFlashRegression:
         w2 = FileMentionItemWidget(dict(data), "")
         assert not w2._path_label._hl_queries
 
-    def test_session_items_filtered_by_project(self, monkeypatch):
-        """会话搜索只显示当前项目：project 透传存储层，切换项目缓存立即失效"""
+    def test_session_items_global_ignores_project(self, monkeypatch):
+        """会话搜索全局化：忽略当前项目，project 固定传 None，跨项目会话都展示"""
         _ensure_qapp()
         calls = []
 
@@ -506,7 +509,7 @@ class TestScrollAndFlashRegression:
                 calls.append(project)
                 assert limit >= 1000, "搜索池应覆盖历史全量而非最近 30 条"
                 return [
-                    {"session_id": "s1", "title": "项目内会话", "project": project or "", "updated_at": "t"},
+                    {"session_id": "s1", "title": "项目内会话", "project": "ProjA", "updated_at": "t"},
                     {"session_id": "s2", "title": "他项目会话", "project": "Other", "updated_at": "t"},
                 ]
 
@@ -518,7 +521,7 @@ class TestScrollAndFlashRegression:
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 
         card = self._make_card(10)
-        del card._collect_session_items  # 摘除 _make_card 的 mock，走真实方法验证 project 透传
+        del card._collect_session_items  # 摘除 _make_card 的 mock，走真实方法验证存储层调用
         card.show_card("/tmp", "", project="ProjA")
         # show_card 对新 root_dir 走异步扫描分支（QTimer 延迟加载），
         # 测试环境无事件循环，手动置缓存就绪后同步加载
@@ -527,18 +530,19 @@ class TestScrollAndFlashRegression:
         card._filter_timer.stop()
         card._do_filter_and_render()
 
-        assert calls and calls[-1] == "ProjA", "project 应透传到存储层"
+        assert calls and calls[-1] is None, "全局搜索不应把项目传给存储层"
         entries = [i for i in card._filtered_items if i.get("type") == "session"]
-        assert [i["name"] for i in entries] == ["项目内会话"], "应只保留当前项目会话"
+        assert {i["name"] for i in entries} == {"项目内会话", "他项目会话"}, "应展示全部项目会话"
+        by_name = {i["name"]: i for i in entries}
+        assert by_name["项目内会话"]["description"] == "ProjA · t", "全局结果应带项目名便于区分"
 
-        # 切换项目：TTL 内也必须重拉且传新值
+        # 切换项目：全局池不变，仍传 None
         card.show_card("/tmp", "", project="ProjB")
         card._filter_timer.stop()
         card._do_filter_and_render()
-        assert calls[-1] == "ProjB"
-        assert len(calls) >= 2, "项目切换后不得命中旧缓存"
+        assert calls[-1] is None
 
-        # 未注入项目（空串）→ None → 全局，旧行为兼容
+        # 未注入项目（空串）→ 同样全局
         card.show_card("/tmp", "", project="")
         card._filter_timer.stop()
         card._do_filter_and_render()
@@ -634,7 +638,7 @@ class TestSessionCacheAsyncRefresh:
         card._session_cache_at = 0.0  # show_card 强制失效形态
 
         items = card._collect_session_items()
-        assert calls and calls[0] == "ProjA", "强制失效必须同步重拉"
+        assert calls and calls[0] is None, "强制失效必须同步重拉（全局搜索）"
         assert items[0]["name"] == "新数据", "不得返回旧缓存"
         assert card._session_refreshing is False, "同步路径不应起后台线程"
 

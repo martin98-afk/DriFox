@@ -168,7 +168,7 @@ def _run_scene(mode: str, out_path: str) -> None:
 
         settings = Settings.get_instance()
         try:
-            from qfluentwidgets import setFontFamilies, setTheme, Theme
+            from app.ui import setFontFamilies, setTheme, Theme
 
             setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)
             setFontFamilies([settings.llm_font_family.value])

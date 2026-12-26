@@ -158,6 +158,7 @@ def test_registry_dispatches_only_visible_cards(monkeypatch):
                 raise AssertionError("未实现协议的卡片不应被调用")
             calls.append((self.name, project))
 
+    reg._floating_cards = {}  # __new__ 跳过了注册表初始化，本例仅覆盖普通浮动卡。
     reg._card_widget_instances = {
         "win_a": {
             "visible_ok": _Widget("visible_ok", True),

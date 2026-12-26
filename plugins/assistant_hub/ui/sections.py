@@ -5,11 +5,12 @@
 MemorySection（全局/项目/日志）→ ExperienceSection（经验）。
 
 视觉基调（对齐原版纸张风）：细边框卡 + 12px 圆角 + 小字 hint + 大量留白；
-去 emoji，统一 FluentIcon / 文字标签。
+去 emoji，统一 AppIcon / 文字标签。
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import (
@@ -48,7 +49,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
+from app.plugins.sdk import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
 
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css, global_font_family, readable_text_on, scale_font_size
 
@@ -1101,6 +1102,7 @@ class _PersonaChip(QFrame):
         fm = QFont(self._desc.font())
         fm.setPixelSize(scale_font_size(10))
         metrics = QFontMetrics(fm)
+        self.setToolTip(persona.get("description", ""))
         self._desc.setText(_elide_lines(persona.get("description", ""), metrics, 118, 2))
         self._desc.setFixedHeight(metrics.lineSpacing() * 2)
         self._desc.setWordWrap(False)  # 兑底：已手动折行，禁自动折行防溢出
@@ -1111,7 +1113,7 @@ class _PersonaChip(QFrame):
 
     def _apply_style(self) -> None:
         border = Colors.TEXT_ACCENT if self._selected else Colors.BORDER
-        bg = "rgba(245, 158, 11, 0.07)" if self._selected else "transparent"
+        bg = Colors.SELECTED_BG if self._selected else "transparent"
         self.setStyleSheet(
             f"""
             QFrame#personaChip {{
@@ -1195,6 +1197,24 @@ class _NewPersonaChip(QFrame):
         self.clicked.emit()
 
 
+def _clear_rows(layout: QLayout) -> None:
+    # takeAt 不会隐藏子控件，延迟销毁前不能与新行一起参与首帧合成或接收点击。
+    while layout.count():
+        widget = layout.takeAt(0).widget()
+        if widget is not None:
+            widget.hide()
+            widget.deleteLater()
+
+
+def _avatar_version(path: str) -> int | None:
+    if path:
+        try:
+            return Path(path).stat().st_mtime_ns
+        except OSError:
+            pass
+    return None
+
+
 class AboutSection(_Section):
     """人格选择（chips，含「纯净助手」）。UI 只切换不改写；新增人格走 persona-creator 技能。"""
 
@@ -1211,7 +1231,7 @@ class AboutSection(_Section):
         chips_row.setSpacing(12)
         self._chips_row = chips_row
         self._chips: List[_PersonaChip] = []
-        self._personas = personas  # 调用方已包含 none（纯净助手）
+        self._chip_key = None
         self._current_pid = current_pid
         self.body().addWidget(chips_host)
         self.rebuild_chips(personas)
@@ -1225,12 +1245,15 @@ class AboutSection(_Section):
 
     def rebuild_chips(self, personas: List[dict]) -> None:
         """全量重建人格 chips（人格数据/头像变更后刷新，保留当前选中态）。"""
-        self._personas = personas
-        while self._chips_row.count():
-            item = self._chips_row.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
+        # 重开页面时保留同一批控件、焦点和头像。磁盘同路径换图、主题及字号变化仍需刷新。
+        key = (
+            [(dict(p), _avatar_version(p.get("avatar_path", ""))) for p in personas],
+            global_font_family(), scale_font_size(10), Colors.TEXT_PRIMARY, Colors.TEXT_MUTED,
+            Colors.BORDER, Colors.TEXT_ACCENT, Colors.SELECTED_BG,
+        )
+        if key == self._chip_key:
+            return
+        _clear_rows(self._chips_row)
         self._chips = []
         for p in personas:
             chip = _PersonaChip(p)
@@ -1240,6 +1263,7 @@ class AboutSection(_Section):
         new_chip = _NewPersonaChip()
         new_chip.clicked.connect(self.createPersonaRequested.emit)
         self._chips_row.addWidget(new_chip)
+        self._chip_key = key
         self.set_persona(self._current_pid)
 
 
@@ -1373,11 +1397,7 @@ class PinnedSection(_Section):
 
         UI 永远以盘上数据重绘（宿主写盘后回调本方法），增删改即时可见。
         """
-        while self._pin_list.count():
-            item = self._pin_list.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
+        _clear_rows(self._pin_list)
         for pid, content in items:
             row = QFrame()
             h = QHBoxLayout(row)
@@ -1719,14 +1739,14 @@ class SectionEditDialog(MaskDialogBase):
 class MemorySection(_Section):
     """记忆分区：开关 + 状态 + 全局记忆/项目记忆/工作日志查看 + 清除。
 
-    记忆体系照抄 WorkBuddy：全局 MEMORY.md（跨项目）+ 项目 .drifox/memory/（笔记+日志），
-    模型经 memory_read/memory_write 自主读写；UI 只做查看与清理。
+    模型经 memory_read/memory_write 读写。用户可以跨层搜索、查看、整理与清理。
     """
 
     toggleMemory = pyqtSignal(bool)
     viewGlobal = pyqtSignal()
     viewProject = pyqtSignal()
     viewDaily = pyqtSignal()
+    searchRequested = pyqtSignal()
     clearAll = pyqtSignal()
     limitsChanged = pyqtSignal(int, int)
     restoreRequested = pyqtSignal()
@@ -1856,7 +1876,7 @@ class MemorySection(_Section):
         self._project_row.clicked.connect(self.viewProject.emit)
         self._wrap_v.addWidget(self._project_row)
 
-        self._daily_row = _RowItem("工作日志", "按天记录的详细过程")
+        self._daily_row = _RowItem("执行日志", "按天记录结论和验证结果")
         self._daily_row.clicked.connect(self.viewDaily.emit)
         self._wrap_v.addWidget(self._daily_row)
 
@@ -1866,6 +1886,11 @@ class MemorySection(_Section):
         # 清除记忆
         clear_row = QHBoxLayout()
         clear_row.setContentsMargins(0, 4, 0, 0)
+        self._search_btn = QPushButton("搜索记忆")
+        self._search_btn.setStyleSheet(_btn_style())
+        self._search_btn.setToolTip("搜索全局记忆、当前项目记忆和执行日志，包括已归档的日志")
+        self._search_btn.clicked.connect(self.searchRequested.emit)
+        clear_row.addWidget(self._search_btn)
         clear_row.addStretch()
         clear_btn = QPushButton("清除记忆")
         clear_btn.setStyleSheet(_btn_style(danger=True))
@@ -1943,11 +1968,7 @@ class MemorySection(_Section):
         usage=各区已用字符、quotas=各区配额；两者都给时卡片底部显示「已用 / 配额」。
         """
         self._sections = [dict(s) for s in (sections or [])]
-        while self._chips_row.count():
-            item = self._chips_row.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
+        _clear_rows(self._chips_row)
         self._sections_empty_row.setHidden(bool(self._sections))
         if self._sections:
             # 隐藏项的 geometry 会滞留旧值（实测 480px），配合外层 adjustSize 会撑出空白
@@ -2162,11 +2183,7 @@ class ExperienceSection(_Section):
             self._hint.setText("已启用：助手可在对话中自主回忆/记录经验（recall/record_experience 工具）。")
 
     def reload_categories(self, docs: List[Dict[str, Any]]) -> None:
-        while self._chips_row.count():
-            item = self._chips_row.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
+        _clear_rows(self._chips_row)
         self._empty.setVisible(not docs)
         for doc in docs:
             cat = str(doc.get("category") or "")
@@ -2252,7 +2269,7 @@ class _ToolModeChip(QFrame):
 
     def _apply_style(self) -> None:
         border = Colors.TEXT_ACCENT if self._selected else Colors.BORDER
-        bg = "rgba(245, 158, 11, 0.07)" if self._selected else "transparent"
+        bg = Colors.SELECTED_BG if self._selected else "transparent"
         self.setStyleSheet(
             f"""
             QFrame#toolModeChip {{

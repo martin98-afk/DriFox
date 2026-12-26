@@ -32,15 +32,15 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.plugins.sdk import (
     IconWidget,
-    SmoothScrollDelegate,
+    install_fast_wheel,
     StrongBodyLabel,
     TransparentPushButton,
     TransparentToolButton,
     isDarkTheme,
 )
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import caps_for
 from loguru import logger
 
@@ -57,7 +57,7 @@ from .scanner import (
     _release_memory_light,
 )
 
-icons = caps_for("ui.icons", plugin="system-cleaner", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="system-cleaner", surface="ui") or AppIcon
 
 
 # ── 主题色/字体辅助 ──────────────────────────────────────
@@ -102,27 +102,6 @@ def _adjust_color(hex_color: str, amount: int) -> str:
         return f"#{r:02x}{g:02x}{b:02x}"
     except ValueError:
         return hex_color
-
-
-def _own_qss(widget):
-    """把控件从 qfluentwidgets 样式管理器摘除：本卡 QSS 由插件完全接管
-
-    背景（2026-12-02 实测）：PushButton / StrongBodyLabel 构造时注册进
-    qfw styleSheetManager。主题切换走 setTheme(lazy=True)，不可见控件只置
-    dirty-qss；卡片重新显示时宿主补刷 refresh_style 写入本卡 QSS，但同一轮
-    首次 paint 触发框架的 DirtyStyleSheetWatcher，用 BUTTON/LABEL 的 qss
-    整段覆盖（按钮退化成透明原生样式、灰底黑字），dirty 清零后无人再刷。
-    摘除注册后 watcher 不再介入，插件每轮 refresh_style 独占写入。
-    """
-    if widget is None:
-        return widget
-    try:
-        from qfluentwidgets.common.style_sheet import styleSheetManager
-
-        styleSheetManager.deregister(widget)
-    except Exception:
-        pass
-    return widget
 
 
 # ══════════════════════════════════════════════════════════
@@ -263,7 +242,7 @@ _MEM_GAUGE_DANGER = 0.85
 
 # 内存大号数字统一样式（构建期与主题刷新共用，避免两处漂移）
 _MEM_VALUE_QSS = (
-    "color: {accent}; background: transparent; font-size: 24px; font-weight: 700; letter-spacing: 0.5px; {font_qss}"
+    "color: {ink}; background: transparent; font-size: 23px; font-weight: 600; {font_qss}"
 )
 
 
@@ -400,7 +379,7 @@ class SystemCleanerCard(QWidget):
             pass
         try:
             if hasattr(self, "_mem_value"):
-                self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(accent=accent, font_qss=font_qss))
+                self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(ink=tc, font_qss=f"font-family: '{ff}';" if ff else ""))
         except RuntimeError:
             pass
         try:
@@ -473,46 +452,16 @@ class SystemCleanerCard(QWidget):
     # ── 按钮样式工厂 ──
 
     def _mem_release_btn_style(self, accent: str, fs: int, is_dark: bool = True) -> str:
-        _disabled_text = "rgba(255,255,255,0.5)" if is_dark else "rgba(0,0,0,0.4)"
-        _disabled_bg = "rgba(128,128,128,0.3)" if is_dark else "rgba(0,0,0,0.12)"
-        hi = _adjust_color(accent, 24)
-        lo = _adjust_color(accent, -28)
-        _fg = _on_accent_text(accent)
+        bg = "rgba(255,255,255,.07)" if is_dark else "rgba(255,255,255,.9)"
         return f"""
         QPushButton {{
-            background: qlineargradient(
-                x1:0, y1:0, x2:1, y2:1,
-                stop:0 {_adjust_color(accent, 12)},
-                stop:0.55 {accent},
-                stop:1 {lo}
-            );
-            color: {_fg};
-            border: none;
-            border-radius: 17px;
-            font-size: {max(10, fs - 2)}px;
-            font-weight: 600;
-            padding: 0 16px;
+            background: {bg}; color: {accent};
+            border: 1px solid rgba(128,138,158,.28); border-radius: 8px;
+            font-size: {max(12, fs - 1)}px; font-weight: 500; padding: 0 14px;
         }}
-        QPushButton:hover {{
-            background: qlineargradient(
-                x1:0, y1:0, x2:1, y2:1,
-                stop:0 {hi},
-                stop:0.55 {_adjust_color(accent, 12)},
-                stop:1 {accent}
-            );
-        }}
-        QPushButton:pressed {{
-            background: qlineargradient(
-                x1:0, y1:0, x2:1, y2:1,
-                stop:0 {accent},
-                stop:0.55 {lo},
-                stop:1 {_adjust_color(lo, -12)}
-            );
-        }}
-        QPushButton:disabled {{
-            background: {_disabled_bg};
-            color: {_disabled_text};
-        }}
+        QPushButton:hover, QPushButton:focus {{ border-color: {accent}; }}
+        QPushButton:pressed {{ background: rgba(130,140,155,.16); }}
+        QPushButton:disabled {{ color: rgba(128,128,128,.7); }}
         """
 
     def _clean_cache_btn_style(self, accent: str, fs: int, is_dark: bool = True) -> str:
@@ -523,24 +472,17 @@ class SystemCleanerCard(QWidget):
         _fg = _on_accent_text(accent)
         return f"""
         QPushButton {{
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 {hi}, stop:0.5 {accent}, stop:1 {lo});
+            background: {accent};
             color: {_fg};
             border: none;
-            border-radius: 12px;
-            font-size: {max(11, fs - 1)}px;
+            border-radius: 8px;
+            font-size: {max(12, fs - 1)}px;
             font-weight: 600;
             letter-spacing: 1px;
             padding: 13px 0;
         }}
-        QPushButton:hover {{
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 {_adjust_color(hi, 12)}, stop:0.5 {hi}, stop:1 {accent});
-        }}
-        QPushButton:pressed {{
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 {accent}, stop:0.5 {lo}, stop:1 {_adjust_color(lo, -14)});
-        }}
+        QPushButton:hover {{ background: {hi}; }}
+        QPushButton:pressed {{ background: {lo}; }}
         QPushButton:disabled {{
             background: {_disabled_bg};
             color: {_disabled_color};
@@ -601,7 +543,7 @@ class SystemCleanerCard(QWidget):
         self._scroll.setWidget(self._content)
         # 背景透明（用户要求）：不刷等价实底，放弃滚动 blit 优化。
         # 本卡片仅 8 行缓存项，滚动量极小，全视口重绘代价可接受。
-        SmoothScrollDelegate(self._scroll)  # 平滑滚动（与主程序同款引擎）
+        install_fast_wheel(self._scroll)  # 平滑滚动（与主程序同款引擎）
         root.addWidget(self._scroll, 1)
 
         self._build_memory_row()
@@ -624,7 +566,6 @@ class SystemCleanerCard(QWidget):
 
         self._header_title = StrongBodyLabel("系统清理", header)
         self._header_title.setStyleSheet(f"color: {_tc}; background: transparent;")
-        _own_qss(self._header_title)
         hly.addWidget(self._header_title)
 
         self._spinner = _Spinner(header)
@@ -683,19 +624,18 @@ class SystemCleanerCard(QWidget):
         self._mem_label.setStyleSheet(f"color: {init_tcs}; background: transparent; font-size: {max(11, fs - 3)}px;")
         # 文字列吸收多余宽度，避免按钮被推离右缘
         self._mem_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        grid.addWidget(self._mem_label, 0, 1, Qt.AlignLeft | Qt.AlignBottom)
+        grid.addWidget(self._mem_label, 0, 1, Qt.AlignBottom)
 
         self._mem_value = QLabel("获取中…", hero)
-        self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(accent=self._ctx_accent, font_qss=""))
+        self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(ink=_ctx_text_color({}), font_qss=""))
         self._mem_value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        grid.addWidget(self._mem_value, 1, 1, Qt.AlignLeft | Qt.AlignTop)
+        grid.addWidget(self._mem_value, 1, 1, Qt.AlignTop)
 
         self._mem_release_btn = TransparentPushButton("释放内存", hero)
         self._mem_release_btn.setCursor(Qt.PointingHandCursor)
         self._mem_release_btn.setFixedHeight(34)
         self._mem_release_btn.setMinimumWidth(112)
         self._mem_release_btn.setStyleSheet(self._mem_release_btn_style(self._ctx_accent, fs, isDarkTheme()))
-        _own_qss(self._mem_release_btn)
         self._mem_release_btn.clicked.connect(self._on_memory_release)
         grid.setColumnStretch(0, 0)
         grid.setColumnStretch(1, 1)
@@ -752,8 +692,8 @@ class SystemCleanerCard(QWidget):
             grid.setColumnStretch(1, 1)
             grid.setColumnStretch(2, 0)
         grid.addWidget(self._gauge, 0, 0, 2, 1, Qt.AlignVCenter)
-        grid.addWidget(self._mem_label, 0, 1, Qt.AlignLeft | Qt.AlignBottom)
-        grid.addWidget(self._mem_value, 1, 1, Qt.AlignLeft | Qt.AlignTop)
+        grid.addWidget(self._mem_label, 0, 1, Qt.AlignBottom)
+        grid.addWidget(self._mem_value, 1, 1, Qt.AlignTop)
 
     def _apply_hero_style(self):
         """英雄卡玻璃质感：半透明底 + 细描边 + 大圆角（跟随主题）"""
@@ -792,7 +732,6 @@ class SystemCleanerCard(QWidget):
         self._clean_cache_btn.setCursor(Qt.PointingHandCursor)
         self._clean_cache_btn.setMinimumHeight(46)
         self._clean_cache_btn.setStyleSheet(self._clean_cache_btn_style(self._ctx_accent, fs, isDarkTheme()))
-        _own_qss(self._clean_cache_btn)
         self._clean_cache_btn.clicked.connect(self._on_clean_cache_clicked)
         btn_layout.addWidget(self._clean_cache_btn)
 
@@ -973,8 +912,6 @@ class SystemCleanerCard(QWidget):
 
     def _refresh_memory(self):
         mem = _get_process_memory()
-        accent = self._ctx_accent
-        self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(accent=accent, font_qss=""))
         if hasattr(self, "_gauge"):
             self._gauge.set_ratio(0.0 if mem is None else mem / _MEM_GAUGE_CAP)
         if mem is None:

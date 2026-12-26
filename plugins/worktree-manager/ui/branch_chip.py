@@ -212,10 +212,10 @@ class BranchChip(QFrame):
         return p
 
     def mousePressEvent(self, event) -> None:
-        """按下只记录起点；松开未拖拽才展开左侧边栏中的工作树。
+        """按下只记录起点；松开未拖拽才弹出工作树切换菜单。
 
         标题栏拖窗（_TopRowDragFilter）靠按下后的移动发起系统拖动；按下瞬间
-        打开工作树会把拖动误当成点击。
+        打开菜单会把拖动误当成点击。
         """
         if event.button() == Qt.LeftButton:
             self._press_global_pos = event.globalPos()
@@ -235,8 +235,22 @@ class BranchChip(QFrame):
         if (event.globalPos() - press_pos).manhattanLength() > QApplication.startDragDistance():
             return
         try:
-            show = _caps("ui.card.show")
-            if show is not None:
-                show("worktree-manager")
+            self._open_worktree_menu()
         except Exception:
-            logger.exception("[BranchChip] 打开工作树页失败")
+            logger.exception("[BranchChip] 打开工作树切换菜单失败")
+
+    def _open_worktree_menu(self) -> None:
+        """弹出工作树切换菜单（列表点选切换，底部「管理工作树」才开插件页）。"""
+        try:
+            from .branch_menu import WorktreeMenu
+        except ImportError:
+            from branch_menu import WorktreeMenu
+
+        self._worktree_menu = WorktreeMenu(self, self._host(), on_manage=self._show_worktree_page)
+        self._worktree_menu.open()
+
+    def _show_worktree_page(self) -> None:
+        """打开工作树插件页。"""
+        show = _caps("ui.card.show")
+        if show is not None:
+            show("worktree-manager")

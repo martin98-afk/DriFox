@@ -65,6 +65,7 @@ def _hosted_welcome_card(app, width=900, height=700):
 
 
 def test_welcome_preview_hides_viewer_and_keeps_height(_qt_app):
+    UIPluginRegistry.get_instance().register_welcome_tab("test", "report", "报告", lambda ctx: "")
     card, scroll = _hosted_welcome_card(_qt_app)
     try:
         assert card.viewer is not None, "欢迎卡片 viewer 未创建"

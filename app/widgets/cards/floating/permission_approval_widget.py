@@ -29,8 +29,11 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from qfluentwidgets import Action, CheckableMenu, MenuAnimationType
+from PyQt5.QtWidgets import QAction as Action
+from app.ui.menus import CheckableMenu
 
+from app.utils.app_icon import AppIcon
+from app.utils.color_parse import parse_color
 from app.utils.design_tokens import (
     BorderRadius,
     CardStyles,
@@ -40,7 +43,7 @@ from app.utils.design_tokens import (
     scale_font_size,
 )
 from app.utils.scroll_tuning import install_fast_wheel
-from app.utils.utils import get_font_family_css, get_unified_font
+from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.card_container import CardContainer
 
 # 风险档位
@@ -166,7 +169,7 @@ class PermissionApprovalWidget(QWidget):
         # 因为默认值未重置而顺延成下一个（可能是另一个工具）的授权范围。
         # 这是安全默认的一部分：每次审批都从最小范围（当前工具）开始。
         self._remember_scope = REMEMBER_TOOL
-        self._scope_btn.setText(f"{_SCOPE_LABELS[REMEMBER_TOOL]} ▾")
+        self._scope_btn.setText(_SCOPE_LABELS[REMEMBER_TOOL])
         from datetime import datetime
 
         self._request_time = datetime.now().strftime("%H:%M:%S")
@@ -185,7 +188,7 @@ class PermissionApprovalWidget(QWidget):
         self._review_note = ""
         # 作用域一并复位：避免清理后残留的会话级选中被下一次请求继承
         self._remember_scope = REMEMBER_TOOL
-        self._scope_btn.setText(f"{_SCOPE_LABELS[REMEMBER_TOOL]} ▾")
+        self._scope_btn.setText(_SCOPE_LABELS[REMEMBER_TOOL])
         self.stop_countdown()
         self._decided = True  # 清理后不再允许 emit
         self.setVisible(False)
@@ -339,7 +342,8 @@ class PermissionApprovalWidget(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
 
-        self._meta_toggle = QPushButton("▸ 详情")
+        self._meta_toggle = QPushButton(get_icon("chevron-right"), "详情")
+        self._meta_toggle.setIconSize(QSize(14, 14))
         self._meta_toggle.setObjectName("papMetaToggle")
         self._meta_toggle.setCursor(Qt.PointingHandCursor)
         self._meta_toggle.setFlat(True)
@@ -388,7 +392,10 @@ class PermissionApprovalWidget(QWidget):
         self._preview_btn.clicked.connect(self._on_preview)
         lay.addWidget(self._preview_btn)
 
-        self._scope_btn = QPushButton(f"{_SCOPE_LABELS[REMEMBER_TOOL]} ▾")
+        self._scope_btn = QPushButton(_SCOPE_LABELS[REMEMBER_TOOL])
+        self._scope_btn.setIcon(get_icon("展开"))
+        self._scope_btn.setIconSize(QSize(14, 14))
+        self._scope_btn.setLayoutDirection(Qt.RightToLeft)
         self._scope_btn.setObjectName("papSecondary")
         self._scope_btn.setCursor(Qt.PointingHandCursor)
         self._scope_btn.setFixedHeight(26)
@@ -429,8 +436,7 @@ class PermissionApprovalWidget(QWidget):
         self._title_label.setText(title)
         self._title_label.setFont(get_unified_font(12, True))
 
-        icon, risk_text = self._risk_visual()
-        self._risk_icon.setText(icon)
+        _, risk_text = self._risk_visual()
         self._source_label.setText(f"{risk_text} · {self._source_text}")
 
         self._cmd_label.setText(self._format_arguments())
@@ -479,10 +485,10 @@ class PermissionApprovalWidget(QWidget):
     def _risk_visual(self) -> tuple:
         """风险档位 → (图标, 文案)。色值由 _apply_card_style 单独取（每次 refresh）"""
         if self._risk == RISK_DANGER:
-            return "⚠️", "危险操作"
+            return AppIcon.WARNING, "危险操作"
         if self._risk == RISK_WARN:
-            return "⚡", "需要确认"
-        return "●", "权限请求"
+            return AppIcon.WARNING, "需要确认"
+        return AppIcon.INFO, "权限请求"
 
     def _risk_color(self) -> str:
         if self._risk == RISK_DANGER:
@@ -548,7 +554,10 @@ class PermissionApprovalWidget(QWidget):
         Colors.refresh()
         risk_color = self._risk_color()
         self.setStyleSheet(CardStyles.floating("PermissionApprovalWidget", alpha=250, border=risk_color))
-        self._risk_icon.setStyleSheet(f"color:{risk_color};background:transparent;{font_size_css(12)}")
+        icon, _ = self._risk_visual()
+        tint = Colors.REALTIME_TEXT_SECONDARY if self._risk == RISK_INFO else risk_color
+        self._risk_icon.setPixmap(icon.icon(color=parse_color(tint)).pixmap(16, 16))
+        self._risk_icon.setStyleSheet("background:transparent;")
         self._title_label.setStyleSheet(f"color:{Colors.REALTIME_TEXT};background:transparent;{get_font_family_css()}")
         self._source_label.setStyleSheet(
             f"QLabel#papSource {{ color:{risk_color}; background:{Colors.REALTIME_TAG_BG};"
@@ -673,7 +682,7 @@ class PermissionApprovalWidget(QWidget):
     def _toggle_meta(self) -> None:
         visible = not self._meta_label.isVisible()
         self._meta_label.setVisible(visible)
-        self._meta_toggle.setText("▾ 详情" if visible else "▸ 详情")
+        self._meta_toggle.setIcon(get_icon("展开" if visible else "chevron-right"))
         self.updateGeometry()
         self._emit_height_changed()
 
@@ -699,18 +708,7 @@ class PermissionApprovalWidget(QWidget):
         档位禁用（删除类不给会话级豁免）；最后一项仅作说明性占位——删除类
         不给会话级豁免，故永远禁用。
 
-        用 `qfluentwidgets.CheckableMenu` 而非原生 `QMenu` 或 `RoundMenu`：
-        - 原生 `QMenu` 不跟随主题，深色主题下是白底系统样式，与卡片割裂
-          （用户反馈"记住的弹窗样式很丑"）。
-        - `RoundMenu` 跟随主题，但其 item delegate 无勾选指示器，
-          `setCheckable`/`setChecked` 渲染零像素差异（实测选中态不可见）。
-        - `CheckableMenu` = RoundMenu + CheckIndicatorMenuItemDelegate（默认
-          indicatorType 即 CHECK），既跟随主题又能显示当前选中项。
-
-        ⚠ 选中回传必须走 `Action.triggered` 信号：`CheckableMenu`/`RoundMenu`
-        覆写了 `exec`/`exec_`，它们是**非阻塞 show + 信号驱动**且恒返回 None，
-        没有原生 `QMenu.exec_()` 的"返回被触发 action"语义。靠返回值判断选中项
-        会静默失效（三个作用域全部点了没反应，作用域恒为 tool）。
+        复用带主题的圆角菜单。原生 QAction 管理勾选、禁用和触发。
         """
         menu = CheckableMenu(parent=self)
         act_tool = Action("当前工具", menu)
@@ -749,18 +747,13 @@ class PermissionApprovalWidget(QWidget):
     def _show_remember_menu(self) -> None:
         """弹出作用域选择菜单：选中仅更新按钮显示，不立即执行（执行统一走「允许」）
 
-        `exec_` 只负责弹出并做进出场动画（非阻塞，见 `_build_remember_menu` 注释）；
-        选中结果由菜单项自身的 `triggered` 信号回传，此处不读返回值。
-
-        弹出方向固定为 **向上**（PULL_UP）+ 锚在按钮**上边缘**：审批卡位于聊天区
-        底部，向下弹（默认 DROP_DOWN）会盖住卡片正文与「拒绝/允许」按钮，用户在
-        选作用域时看不到自己要批的是什么，而向上弹只占用消息区空白高度。
+        菜单向上弹出，避免遮住审批按钮。
         """
         menu = self._build_remember_menu()
-        menu.exec_(
-            self._scope_btn.mapToGlobal(self._scope_btn.rect().topLeft()),
-            aniType=MenuAnimationType.PULL_UP,
-        )
+        pos = self._scope_btn.mapToGlobal(self._scope_btn.rect().topLeft())
+        pos.setY(pos.y() - menu.sizeHint().height())
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(pos)
 
     def _set_scope(self, scope: str) -> None:
         """更新所选作用域并同步按钮文案（当前选中什么就显示什么）"""
@@ -771,7 +764,7 @@ class PermissionApprovalWidget(QWidget):
         if scope == REMEMBER_SESSION and self._risk == RISK_DANGER:
             return
         self._remember_scope = scope
-        self._scope_btn.setText(f"{_SCOPE_LABELS[scope]} ▾")
+        self._scope_btn.setText(_SCOPE_LABELS[scope])
 
     def _decide(self, decision: str, remember: str, reason: str = "") -> None:
         """统一出口：危险操作防误触闸门 + 防重复 emit + 清理定时器

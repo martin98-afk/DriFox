@@ -1,11 +1,13 @@
 """聊天会话的临时差异审阅页。"""
 
+from collections.abc import Callable
 import hashlib
+from typing import cast
 import weakref
 from pathlib import Path
 
 from PyQt5 import sip
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, Qt, pyqtBoundSignal
 from PyQt5.QtWebChannel import QWebChannel
 
 from app.utils.diff_review_html import review_document
@@ -17,20 +19,36 @@ from app.widgets.servo_view import ServoView, chat_servo_owner
 class DiffReviewView(ServoView):
     """工作台共用的差异渲染器。只有对话审阅页提供行评论桥接。"""
 
-    def __init__(self, parent, project_root, bridge_factory=ClipboardBridge, *, review=True):
+    def __init__(
+        self, parent, project_root, bridge_factory: Callable[[QWebChannel], ClipboardBridge] = ClipboardBridge
+    ):
         # 本地文档统一并入全局聊天共享宿主，避免每个差异页各起独立 Servo 进程。
-        # 共享宿主只接受透明本地页：页面自带实色背景，透明宿主下视觉不变。
         super().__init__(parent, transparent=True, chat_owner=chat_servo_owner(parent))
-        self._review = review
-        self.setAttribute(Qt.WA_TranslucentBackground, review)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.channel = QWebChannel(self)
         self.bridge = bridge_factory(self.channel)
         self.bridge.project_root = Path(project_root) if project_root else None
         self.channel.registerObject("review", self.bridge)
         self.transport = LocalDocumentTransport(self, self.channel, "connectDiffReview")
 
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride and getattr(self, "_has_diff", False):
+            if (
+                event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
+                and event.key()
+                in (Qt.Key.Key_F, Qt.Key.Key_G, Qt.Key.Key_Plus, Qt.Key.Key_Equal, Qt.Key.Key_Minus, Qt.Key.Key_0)
+            ) or (
+                event.modifiers() == Qt.KeyboardModifier.AltModifier and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down)
+            ):
+                event.accept()
+                return True
+        return super().event(event)
+
     def load_report(self, html):
-        self.setHtml(review_document(html, review=self._review) if html else "")
+        self._has_diff = bool(html and 'id="diff-scroll"' in html)
+        if isinstance(self.bridge, ReviewBridge):
+            self.bridge.bind_report(html)
+        self.setHtml(review_document(html) if html else "")
         self.transport.bind_document(self.url())
 
 
@@ -40,6 +58,8 @@ class DiffReviewTab(DiffReviewView):
         session_id = owner._current_session_id
         # 消息审阅仍按内容去重；插件连续选文件时复用同一会话、项目下的预览页。
         identity = ("preview", preview_slot) if preview_slot else hashlib.sha256(html.encode()).digest()
+        if snapshots := getattr(html, "snapshots", None):
+            identity = (identity, tuple(snapshots.items()))
         key = (session_id, str(project_root or ""), identity)
         reports = getattr(owner, "_diff_review_tabs", None)
         if reports is None:
@@ -54,12 +74,14 @@ class DiffReviewTab(DiffReviewView):
                 label = f"{title} · {suffix}"
             tab = cls(host, owner, session_id, html, label, project_root)
             reports[key] = tab
-            tab.destroyed.connect(lambda: reports.pop(key, None) if reports.get(key) is tab else None)
+            cast(pyqtBoundSignal, tab.destroyed).connect(
+                lambda: reports.pop(key, None) if reports.get(key) is tab else None
+            )
         elif preview_slot:
             tab.title = title
             tab.load_report(html)
         if not host.is_workbench_visible():
-            host.set_workbench_visible(True)
+            host.set_workbench_visible(True, auto=True)
         tab.mount(activate=True)
         return tab
 
@@ -99,5 +121,5 @@ class DiffReviewTab(DiffReviewView):
             return
         self.closed = True
         if not sip.isdeleted(self.panel):
-            self.panel.close_card_tab(self.tab_id)
+            self.panel.close_card_tab(self.tab_id, user=True)
         self.deleteLater()

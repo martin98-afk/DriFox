@@ -27,8 +27,8 @@ input { flex:1; min-width:0; padding:0 4px; outline:none }
 #notice { background:var(--ink); color:var(--surface); position:absolute; z-index:5; top:4px; left:8px; max-width:calc(100% - 16px); padding:6px 12px; border-radius:8px; pointer-events:none; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 #notice:empty { display:none }
 .nav { padding:4px 8px 7px; height:45px; gap:2px; background:var(--surface); border-bottom:1px solid var(--border) }
-.nav>button { padding:0 6px }
-#omnibox { height:33px; margin:0 5px; padding:0 1px 0 10px; flex:1; background:var(--wash); border-radius:16px; border:1px solid transparent; font-size:.95em }
+.nav>button { padding:0 6px; min-height:30px; border-radius:8px }
+#omnibox { height:33px; min-width:0; margin:0 5px; padding:0 1px 0 10px; flex:1; background:var(--wash); border-radius:16px; border:1px solid transparent; font-size:.95em }
 #omnibox:focus-within,.search:focus-within,textarea:focus { border-color:var(--accent); background:var(--surface); box-shadow:0 0 0 3px var(--tint) }
 #protocol { color:var(--muted); margin-right:4px }
 #protocol svg { width:14px }
@@ -48,7 +48,8 @@ h1 { font-size:32px; line-height:1.2; font-weight:600; letter-spacing:-1.5px; ma
 .search input { font-size:1.08em; height:36px }
 #go,button.primary { background:var(--ink); color:var(--surface); border-radius:10px; height:34px; min-width:34px }
 #go:hover,button.primary:hover { background:var(--ink); opacity:.85 }
-#quick { justify-content:center; margin:18px auto 32px; gap:10px; font-size:.9em; color:var(--muted) }
+#quick { justify-content:center; margin:18px auto 32px; gap:10px; font-size:.95em; color:var(--ink) }
+#quick button { min-height:32px; border-radius:8px }
 #recent { text-align:left }
 h3 { font-size:.87em; color:var(--muted); font-weight:500; padding:0 9px; margin:0 0 9px }
 #recent button,.row { width:100%; justify-content:flex-start; gap:12px; height:40px; min-width:0 }

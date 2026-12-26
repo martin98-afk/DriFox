@@ -390,10 +390,12 @@ def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, com
         })()""")
         assert dims and dims[0] == "false" and dims[4:] == [0, 0], dims
         assert abs(dims[1] + 2 - view.height()) <= 2
-        assert abs(dims[2] + view._image_y) <= 1
-        assert 0 < dims[3] <= view._image.height() / view.devicePixelRatioF() + 1
-        # 页面坐标需加上实际绘制的分段起点，再映射到卡片，才能与 Qt 页脚比较。
-        bottom = view.mapTo(card, QPoint()).y() + view._image_y + dims[3]
+        # 合成器平移时 DOM 保持原位，只有 CSS 分段会移动 body。
+        native = getattr(view, "_plane_active", False)
+        assert abs(dims[2] + (0 if native else view._image_y)) <= 1
+        image_tail = dims[3] - (view._image_y if native else 0)
+        assert 0 < image_tail <= view._image.height() / view.devicePixelRatioF() + 1
+        bottom = view.mapTo(card, QPoint()).y() + view._image_y + image_tail
         footer = card._footer_bar.mapTo(card, QPoint()).y()
         assert 0 <= footer - bottom < 32, (footer, bottom, dims, view._image_y)
         assert abs(card.height() - card.sizeHint().height()) <= 2
@@ -487,7 +489,8 @@ def test_long_reply_keeps_alignment_and_tail_after_tab_release(ui_app, qtbot):
         view = reply.viewer
         assert view._is_js_ready and view._image_y > 0 and view._band_pending is None
         tail = view._run_js_sync("document.querySelector('#content-placeholder strong')?.getBoundingClientRect().bottom")
-        assert tail and abs(view.height() - view._image_y - tail) < 32
+        offset = 0 if getattr(view, "_plane_active", False) else view._image_y
+        assert tail and abs(view.height() - offset - tail) < 32
         assert not reply._layout_height_pinned
 
     try:
@@ -509,3 +512,38 @@ def test_long_reply_keeps_alignment_and_tail_after_tab_release(ui_app, qtbot):
         stack.removeWidget(other)
         other.deleteLater()
         _reset_to_empty_session(mw)
+
+
+@pytest.mark.ui
+def test_timeline_summary_and_statuses(ui_app, qtbot, compact_output_plugin):
+    """成功和失败状态点贴在各自工具图标右上角，短标题仍可查看原始摘要。"""
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    for i, success in enumerate((True, False)):
+        card.append_tool_result(
+            tool_call_id=f"step-{i}", tool_name="shell", arguments={"command": "pwd"}, result="result", success=success
+        )
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
+    js = card.viewer._run_js_sync
+    qtbot.waitUntil(lambda: bool(js("document.querySelector('.dfx-group-fail') !== null")))
+    assert js("document.querySelector('.dfx-group-overview').innerText") == "执行过程 · 2 次操作"
+    assert js("document.querySelector('.dfx-group-fail').innerText") == "1 次失败"
+    assert js("document.querySelector('.dfx-group-button').title.includes('失败')")
+    assert js("getComputedStyle(document.querySelector('.dfx-group-label')).display") == "none"
+    assert js("Array.from(document.querySelectorAll('.tool-status-badge'), b => b.getAttribute('aria-label'))") == [
+        "已完成",
+        "失败",
+    ]
+    assert js("""
+        Array.from(document.querySelectorAll('.dfx-group-items .tool-result-icon > .tool-status-badge'), badge => {
+            const icon = badge.parentElement.getBoundingClientRect();
+            const dot = badge.getBoundingClientRect();
+            return dot.width === 7 && dot.height === 7 &&
+                Math.abs(dot.right - icon.right - 2) < 1 && Math.abs(dot.top - icon.top + 2) < 1;
+        })
+    """) == [True, True]
+    card.finish_streaming()

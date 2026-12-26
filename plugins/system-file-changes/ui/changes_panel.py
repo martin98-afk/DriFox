@@ -1,28 +1,105 @@
 """回复末尾的文件变更清单。"""
 
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 from PyQt5 import sip
-from PyQt5.QtCore import QSize, Qt, QThreadPool, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
-from qfluentwidgets import InfoBar
+from PyQt5.QtCore import QPointF, QSize, Qt, QThreadPool, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import QPainter, QPen, QPolygonF
+from PyQt5.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from app.plugins.sdk import (
-    BorderRadius,
+    Animations,
     Colors,
     ElidedLabel,
-    is_light_theme,
+    InfoBar,
+    InlinePanelStyle as Style,
     TabManagerWindow,
-    font_size_css,
-    get_font_family_css,
-    get_icon,
+    is_light_theme,
     pool_for,
+    qcolor_from_token,
+    retarget,
 )
-from app.widgets.ui_helpers import generate_multi_file_diff_html, show_diff_viewer
+from app.widgets.diff_report_task import DiffReportQueue
 
 from .snapshots import compute_review_task
 from .undo import ChangesUndoReview
+
+
+class _FileGlyph(QWidget):
+    """文件轮廓和代码标记，使用行内次要文字色。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = qcolor_from_token(Colors.REALTIME_TEXT_SECONDARY)
+        painter.setPen(QPen(color, 1.25, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for points in (
+            [(2.5, 7), (2.5, 2), (3.5, 1), (9, 1), (13.5, 5.5), (13.5, 14), (12.5, 15), (10.5, 15)],
+            [(9, 1), (9, 5.5), (13.5, 5.5)],
+            [(3.5, 9.5), (1.5, 11.5), (3.5, 13.5)],
+            [(6.5, 9.5), (8.5, 11.5), (6.5, 13.5)],
+        ):
+            painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
+
+
+class _FileChevron(QWidget):
+    """只重绘行尾的 14px，避免鼠标经过每一行时来回设置样式表。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(14, 16)
+        self.progress = 0.0
+        self._slide = None
+
+    def point(self, active):
+        if self._slide is None:
+            self._slide = QVariantAnimation(self)
+            self._slide.valueChanged.connect(self._move)
+        target = float(active)
+        if not retarget(
+            self._slide,
+            self.progress,
+            target,
+            epsilon=0.01,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+        ):
+            self._move(target)
+
+    def _move(self, value):
+        self.progress = value
+        self.update()
+
+    def hideEvent(self, event):
+        if self._slide is not None:
+            self._slide.stop()
+        self.progress = 0.0
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = qcolor_from_token(Colors.TEXT_ACCENT if self.progress else Colors.REALTIME_TEXT_SECONDARY)
+        painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if self.progress and Animations.motion_enabled():
+            painter.translate(2 * self.progress, 0)
+        painter.drawPolyline(QPolygonF([QPointF(5, 4.5), QPointF(8.5, 8), QPointF(5, 11.5)]))
 
 
 class _FileChangeRow(QFrame):
@@ -42,8 +119,8 @@ class _FileChangeRow(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 3, 6, 3)
-        row.setSpacing(6)
+        Style.layout_row(row)
+        row.addWidget(_FileGlyph(self))
         directory_text = str(display.parent) if display.parent != Path(".") else ""
         self._directory = ElidedLabel(directory_text, self, elide_mode=Qt.ElideRight)
         self._directory.setObjectName("directory")
@@ -80,21 +157,30 @@ class _FileChangeRow(QFrame):
         self._added.setObjectName("added")
         self._removed = QLabel(f"−{change['deletions']}", self)
         self._removed.setObjectName("removed")
-        self._chevron = QLabel("›", self)
-        self._chevron.setObjectName("chevron")
-        self._chevron.setFixedWidth(12)
-        self._chevron.setAlignment(Qt.AlignCenter)
+        self._added.setVisible(bool(change["additions"]))
+        self._removed.setVisible(bool(change["deletions"]))
+        self._chevron = _FileChevron(self)
+        self.setAccessibleName(str(display))
         row.addWidget(self._added, 0)
         row.addWidget(self._removed, 0)
         row.addWidget(self._chevron, 0)
 
+    def update_change(self, change):
+        # 同一文件后续编辑可能只更新快照路径。点击要用新快照，焦点和控件保持不变。
+        self._change = change
+        for label, key, prefix in ((self._added, "additions", "+"), (self._removed, "deletions", "−")):
+            value = change[key]
+            if label.text() != f"{prefix}{value}":
+                label.setText(f"{prefix}{value}")
+                label.setVisible(bool(value))
+
     def enterEvent(self, event):
         super().enterEvent(event)
-        self._chevron.setStyleSheet(f"color: {Colors.TEXT_ACCENT}; background: transparent;")
+        self._chevron.point(True)
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._chevron.setStyleSheet("")  # 清空内联样式，回落到面板 QSS
+        self._chevron.point(False)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
@@ -103,7 +189,9 @@ class _FileChangeRow(QFrame):
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
-            self.activated.emit(self._change)
+            if not event.isAutoRepeat():
+                self.activated.emit(self._change)
+            event.accept()
             return
         super().keyPressEvent(event)
 
@@ -123,19 +211,24 @@ class FileChangesPanel(QFrame):
         self.undo_view = None
         self.setObjectName("changesBody")
         body_layout = QVBoxLayout(self)
-        body_layout.setContentsMargins(10, 3, 10, 8)
+        body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(4)
+        self._row_timer = QTimer(self)
+        self._row_timer.setSingleShot(True)
+        self._row_timer.timeout.connect(self._append_rows)
+        self._row_root = None
+        self._reports = None
         self.files = QGridLayout()
         self.files.setColumnStretch(0, 1)
         self.files.setHorizontalSpacing(8)
-        self.files.setVerticalSpacing(4)
+        self.files.setVerticalSpacing(1)
         body_layout.addLayout(self.files)
         self.more = QPushButton(self)
         self.more.setObjectName("moreFiles")
         self.more.setCursor(Qt.PointingHandCursor)
         self.more.clicked.connect(self.toggle_files)
         self.footer = QGridLayout()
-        self.footer.setContentsMargins(0, 0, 0, 0)
+        self.footer.setContentsMargins(0, 0, 7, 3)
         self.footer.setSpacing(2)
         self.footer.setColumnStretch(0, 1)
         body_layout.addLayout(self.footer)
@@ -172,30 +265,22 @@ class FileChangesPanel(QFrame):
         self.refresh_style()
 
     def refresh_style(self):
-        self._added_color, self._removed_color = ("#217348", "#ac4046") if is_light_theme() else ("#83c9a0", "#eb9699")
+        light = is_light_theme()
+        self._added_color, self._removed_color = ("#217348", "#ac4046") if light else ("#84d5a5", "#ee9290")
         self.summaryChanged.emit()
         self.setStyleSheet(f"""
-            QFrame#changesBody {{ background: {Colors.CARD_BG_DIM}; border: none;
-                                  border-radius: {BorderRadius.MD}; }}
-            QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;
-                      {get_font_family_css()} {font_size_css(12)}; }}
-            QLabel#directory {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
-            QLabel#added, QLabel#removed {{ {font_size_css(11)}; }}
+            QFrame#changesBody {{ background: transparent; border: none; }}
+            {Style.row_css("fileChangeRow")}
+            QLabel {{ {Style.text_css()} border: none; }}
+            QLabel#directory {{ {Style.text_css(secondary=True)} }}
+            QLabel#added, QLabel#removed {{ {Style.text_css(secondary=True)} }}
             QLabel#added {{ color: {self._added_color}; }}
             QLabel#removed {{ color: {self._removed_color}; }}
-            QLabel#chevron {{ color: {Colors.TEXT_MUTED}; {font_size_css(13)}; }}
-            QFrame#fileChangeRow {{ background: transparent; border: 1px solid transparent;
-                                    border-radius: {BorderRadius.SM}; }}
-            QFrame#fileChangeRow:hover {{ background: {Colors.HOVER_BG}; }}
-            QFrame#fileChangeRow:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-            QToolButton, QPushButton#moreFiles {{ color: {Colors.TEXT_SECONDARY}; border: 1px solid transparent;
-                border-radius: {BorderRadius.SM}; padding: 3px 5px; background: transparent; {font_size_css(11)}; }}
-            QToolButton:hover, QPushButton#moreFiles:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
-            QToolButton:focus, QPushButton#moreFiles:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-            QToolButton:disabled {{ color: {Colors.TEXT_MUTED}; }}
+            {Style.action_css("QToolButton")}
         """)
+        Style.style_more(self.more, self.expanded)
         for button, _, icon, _ in self._actions:
-            button.setIcon(get_icon(icon))
+            button.setIcon(Style.icon(icon))
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         # 依据当前主题与字体的实际按钮宽度切换，避免放大字体或窄分栏时撑宽气泡。
         self._label_width = sum(button.sizeHint().width() for button, *_ in self._actions) + 26
@@ -225,27 +310,44 @@ class FileChangesPanel(QFrame):
         self.heightChanged.emit()
 
     def set_changes(self, rows, host, sid):
+        rebound = self.host is not host or self.session_id != sid
+        if rebound and self._reports is not None:
+            self._reports.clear()
         self.host, self.session_id = host, sid
-        if self.rows == rows:
+        if not rebound and self.rows == rows:
             return
         self.rows = rows
         self.summaryChanged.emit()
         self._render_rows()
 
+    def inline_tab(self):
+        if self.rows:
+            summary = self.panel_summary()
+            return dict(
+                title="更改",
+                icon="差异对比",
+                count=str(len(self.rows)),
+                extra=summary["diff"],
+                summary=summary["description"],
+            )
+
     def panel_summary(self):
         count = len(self.rows)
         additions = sum(row["additions"] for row in self.rows)
         deletions = sum(row["deletions"] for row in self.rows)
+        diff = (
+            f'<span style="color: {self._added_color}">+{additions}</span>'
+            f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
+        )
         return {
-            "html": (
-                f'{count} 个文件&nbsp;&nbsp; <span style="color: {self._added_color}">+{additions}</span>'
-                f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
-            ),
+            "html": f"{count} 个文件&nbsp;&nbsp; {diff}",
+            "diff": diff,
             "description": f"{count} 个文件，新增 {additions} 行，删除 {deletions} 行",
         }
 
     def toggle_files(self):
         self.expanded = not self.expanded
+        Style.style_more(self.more, self.expanded)
         self._render_rows()
 
     def _session_workdir(self):
@@ -263,21 +365,54 @@ class FileChangesPanel(QFrame):
         return self.host._get_current_workdir()
 
     def _render_rows(self):
-        while self.files.count():
-            widget = self.files.takeAt(0).widget()
+        self._row_timer.stop()
+        root = self._session_workdir()
+        limit = len(self.rows) if self.expanded else min(3, len(self.rows))
+        # 后台统计刷新和开合都保留相同的前缀。更新统计时不重建已有的文件行。
+        keep = 0
+        geometry_changed = False
+        if self._row_root == root:
+            for index in range(min(limit, self.files.count())):
+                row = self.files.itemAt(index).widget()
+                change = self.rows[index]
+                if row._change["path"] != change["path"]:
+                    break
+                if row._change is not change:
+                    row.update_change(change)
+                keep += 1
+        self._row_root = root
+        while self.files.count() > keep:
+            widget = self.files.takeAt(self.files.count() - 1).widget()
             widget.hide()
             widget.deleteLater()
-        root = self._session_workdir()
-        visible_rows = self.rows if self.expanded else self.rows[:3]
-        for index, change in enumerate(visible_rows):
+            geometry_changed = True
+        self.more.setVisible(len(self.rows) > 3)
+        text = "收起" if self.expanded else f"展开其余 {max(0, len(self.rows) - 3)} 个文件"
+        if self.more.text() != text:
+            self.more.setText(text)
+            geometry_changed = True
+        if geometry_changed:
+            self._fit_actions(self.width())
+        if keep < limit:
+            self._append_rows()
+        elif geometry_changed:
+            self._notify_height()
+
+    def _append_rows(self):
+        # 小清单一次可用。大批量更改分帧建行，下一拍只读取最新数据。
+        deadline = perf_counter() + 0.003
+        root = self._row_root
+        limit = len(self.rows) if self.expanded else min(3, len(self.rows))
+        for index in range(self.files.count(), limit):
+            change = self.rows[index]
             path = Path(change["path"])
             display = path.relative_to(root) if root and path.is_relative_to(root) else path
             row = _FileChangeRow(path, display, change, self)
             row.activated.connect(self._open_row_diff)
             self.files.addWidget(row, index, 0, 1, 3)
-        self.more.setVisible(len(self.rows) > 3)
-        self.more.setText("收起" if self.expanded else f"展开其余 {len(self.rows) - 3} 个文件")
-        self._fit_actions(self.width())
+            if index >= 5 and index + 1 < limit and perf_counter() >= deadline:
+                self._row_timer.start(1)
+                break
         self._notify_height()
 
     def _is_current(self):
@@ -292,15 +427,17 @@ class FileChangesPanel(QFrame):
 
     def _open_row_diff(self, change):
         """单行点击：只渲染该文件的回合净差异。"""
-        if not self._is_current():
-            return
-        html = generate_multi_file_diff_html(change["operations"], fallback_to_disk=True)
-        show_diff_viewer(self.host, html, title=Path(change["path"]).name)
+        self._queue_diff(change["operations"], Path(change["path"]).name)
 
     def view_changes(self):
-        if self._is_current():
-            html = generate_multi_file_diff_html(self._operations(), fallback_to_disk=True)
-            show_diff_viewer(self.host, html)
+        self._queue_diff(self._operations(), "差异审阅")
+
+    def _queue_diff(self, operations, title):
+        if not self._is_current():
+            return
+        if self._reports is None:
+            self._reports = DiffReportQueue(self)
+        self._reports.request(self.host, self.session_id, operations, title=title)
 
     def undo_changes(self):
         if not self._is_current():
@@ -372,6 +509,9 @@ class FileChangesPanel(QFrame):
             InfoBar.warning("审查启动失败", "请检查子代理配置。", parent=self.host.window())
 
     def deactivate(self):
+        self._row_timer.stop()
+        if self._reports is not None:
+            self._reports.clear()
         if self.undo_view is not None and not sip.isdeleted(self.undo_view):
             self.undo_view.close_review()
         self.host = None

@@ -71,7 +71,7 @@ class NestedCalls:
             or entry.metadata.get("_plugin_root_kind") != "system"
         ):
             return False
-        if entry.team_only and (name not in visible or not self.worker.tool_executor._check_team_member()):
+        if entry.team_only and (name not in visible or not self.worker.tool_executor._check_team_member(self.worker.session_id)):
             return False
         if entry.metadata.get("resolve_call") and name not in visible:
             return False
@@ -79,7 +79,7 @@ class NestedCalls:
 
     def _scope(self):
         visible = self._visible()
-        denied = self.worker.tool_executor._denied_tools_for_call()
+        denied = self.worker.tool_executor._denied_tools_for_call(None, self.worker.session_id)
         wrapper = self.registry.get(self.forward) if self.dynamic and self.forward in visible else None
         if (
             not wrapper
@@ -119,6 +119,22 @@ class NestedCalls:
                 if keyword in n.lower() or keyword in text.lower():
                     rows.append({"name": n, "description": text[:200]})
             rows.sort(key=lambda row: (keyword != row["name"].lower(), keyword not in row["name"].lower(), row["name"]))
+            if not rows or rows[0]["name"].lower() != keyword:
+                # 编排查询也复用本地索引，结果限定在当前已过滤的调用范围。
+                from app.tools.capability_index import CapabilityIndex
+
+                local = CapabilityIndex.local(self.registry.list, self.registry.version())
+                visible_by_name = {fn["name"]: fn for fn in visible_tools}
+                ranked = []
+                for _, n in local.rank(keyword[:512], CapabilityIndex(()), use_dense=False):
+                    if n not in visible_by_name:
+                        continue
+                    fn = visible_by_name[n]
+                    ranked.append({"name": n, "description": (fn.get("description") or "")[:200]})
+                    if len(ranked) == 20:
+                        break
+                seen = {row["name"] for row in ranked}
+                rows = ranked + [row for row in rows if row["name"] not in seen]
             return rows[:20]
         if not isinstance(name, str) or not name:
             raise ValueError("工具名必须为非空字符串")
