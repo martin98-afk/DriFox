@@ -209,6 +209,7 @@ if __name__ == "__main__":
             "drifox-zero/tests/test_async_restart.py",
             "drifox-zero/tests/test_async_directory.py",
             "drifox-zero/tests/test_standalone_loop.py",
+            "drifox-zero/tests/test_native_ready.py",
             "drifox-zero/tests/test_event_delivery.py",
             "drifox-zero/tests/test_async_lifecycle.py",
         ],

@@ -2,7 +2,7 @@
   "name": "fox-runtime",
   "display_name": {"zh": "Fox Runtime"},
   "description": "用 Fox AgentEngine 驱动主对话，复用会话、模型流、工具审批与历史。",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "capabilities": ["storage.data_dir"],
   "type": "system",
   "api_version": 2,

@@ -595,9 +595,11 @@ def _project_write(host: Any):
 
 
 def _team_member_open(host: Any):
-    """只允许跳转到当前团队成员，不开放整个历史库、归档或恢复团队的权限。"""
+    """允许访问同队成员。跨团队跳转必须和当前会话中真实来信的完整路由相符。"""
 
-    def open_member(session_id: str, *, label: str = "", run_id: str = "", expected_session_id: str = "") -> bool:
+    def open_member(
+        session_id: str, *, label: str = "", run_id: str = "", expected_session_id: str = "", mail_id: str = ""
+    ) -> bool:
         from ..dependencies import teams, tools_team_members
 
         session = host.session_manager.get_current_session()
@@ -606,8 +608,23 @@ def _team_member_open(host: Any):
             return False
         manager = teams()
         team = tools_team_members.session_team_meta(session).get("run_id") or manager.get_member_run_id(current)
-        if not team or (run_id and run_id != team) or (not session_id and "@" not in label):
+        if not team or (not session_id and "@" not in label):
             return False
+        if run_id and run_id != team:
+            if not mail_id or not session_id or current != expected_session_id:
+                return False
+            route = {
+                "id": mail_id, "from_window": session_id, "from_run_id": run_id,
+                "to_window": current, "to_run_id": team,
+            }
+            if not any(
+                isinstance(msg, dict) and msg.get("_hook_event") == "TeamMail"
+                and isinstance(envelope := msg.get("_team_mail"), dict)
+                and all(envelope.get(k) == v for k, v in route.items())
+                for msg in reversed(getattr(session, "messages", ()) or ())
+            ):
+                return False
+            team = run_id
 
         def candidates():
             for member in manager.get_members(run_id=team) or ():

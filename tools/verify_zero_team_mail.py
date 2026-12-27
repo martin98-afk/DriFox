@@ -158,9 +158,9 @@ def drive_team_mail(root, chat, tm, wait):
     path = root / "plugins/system-team/ui/mail_quote.py"
     source = path.read_text()
     first = quotes()[0][0]
-    assert 'description="成员来信"' in source
+    assert 'description = "成员来信"' in source
     try:
-        write(path, source.replace('description="成员来信"', 'description="团队来信"'))
+        write(path, source.replace('description = "成员来信"', 'description = "团队来信"'))
         yield from repaint(first, "团队来信")
         dump("reloaded")
     finally:

@@ -3633,7 +3633,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     if audit := self._runtime_audit():
                         from . import runtime_audit
 
-                        runtime_audit.result(audit, q["tool_call_id"], "question", True, self._pending_answer)
+                        runtime_audit.result(audit, question_result["tool_call_id"], "question", True, self._pending_answer)
                         runtime_audit.project(audit, "ingest", [question_result], [question_result], policy="question")
                     response_sequence = self._build_response_message_sequence([question_result])
                     current_messages.extend(response_sequence)
@@ -3708,6 +3708,8 @@ class OpenAIChatWorker(dispatch.Worker):
                             from . import runtime_audit
 
                             for row in original_results:
+                                if not isinstance(row, dict):
+                                    continue
                                 runtime_audit.result(
                                     audit, row.get("tool_call_id", ""), row.get("name", ""), row.get("success", True),
                                     row.get("content", ""), row.get("raw_content"), row.get("artifacts"),
@@ -6119,6 +6121,7 @@ class OpenAIChatWorker(dispatch.Worker):
 
     def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
         audit = self._runtime_audit()
+        target = ""
         if audit:
             from .runtime_audit import scope, targets
 
@@ -6169,8 +6172,8 @@ class OpenAIChatWorker(dispatch.Worker):
             )
             return True
 
-        if nested and self.permission_check_callback:
-            # 子调用按实际参数重新检查，缓存不可覆盖显式拒绝。
+        if (nested or sandbox_verdict == "confirm") and self.permission_check_callback:
+            # 沙箱要求确认也不能绕过工具本身的显式拒绝。
             permission_result = self.permission_check_callback(tool_name, arguments)
             if permission_result not in ("allow", "ask"):
                 permission_result = "deny"
@@ -6409,10 +6412,17 @@ class OpenAIChatWorker(dispatch.Worker):
     def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None, deadline=None):
         """执行单个工具调用。"""
         audit = self._runtime_audit()
+        extra = {}
         if audit:
-            from . import runtime_audit
+            from .runtime_audit import scope
 
-            granted = audit.consume(tool_call_id, tool_name, runtime_audit.scope(self, arguments, tool_name))
+            granted = audit.consume(tool_call_id, tool_name, scope(self, arguments, tool_name))
+
+            # PreToolUse 返回后、真正执行前再次核验。仅在当前调用栈中持有许可。
+            def valid_target(target_name, params):
+                return audit.validate(granted, tool_name, scope(self, params, target_name))
+
+            extra["_runtime_target"] = valid_target
         # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
         self._backup_delete_targets(arguments)
 
@@ -6435,13 +6445,6 @@ class OpenAIChatWorker(dispatch.Worker):
         trigger_hooks = self._should_run_hook(pre_ev)
         from ...dependencies import tools_registry
 
-        extra = {}
-        if audit:
-            # PreToolUse 返回后、真正执行前再次核验。仅在当前调用栈中持有许可。
-            def valid_target(target_name, params):
-                return audit.validate(granted, tool_name, runtime_audit.scope(self, params, target_name))
-
-            extra["_runtime_target"] = valid_target
         batch = self.__dict__.get("_read_batch")
         if batch and tool_call_id in batch.calls:
             extra["_explicit_read"] = batch
@@ -6491,6 +6494,8 @@ class OpenAIChatWorker(dispatch.Worker):
         result_content = str(result) if result else ""
         success = bool(getattr(result, "success", True)) if result else False
         if audit and expected is not None:
+            from . import runtime_audit
+
             runtime_audit.result(
                 audit, tool_call_id, tool_name, success, result_content, getattr(result, "content", None),
                 getattr(result, "artifacts", None),

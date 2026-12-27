@@ -14,6 +14,7 @@ class _Request:
     expires: float
     ready: threading.Event = field(default_factory=threading.Event)
     decision: tuple[bool, str] | None = None
+    revoked: bool = False
 
 
 class TeamPermissions:
@@ -26,11 +27,20 @@ class TeamPermissions:
     def _active(self, request: _Request) -> bool:
         team = self._team
         return (
-            team.is_team_member(request.member)
+            not request.revoked
+            and team.is_team_member(request.member)
             and team.get_member_run_id(request.member) == request.run
             and team.get_leader_window_id(run_id=request.run) == request.leader
             and team.is_team_member(request.leader)
         )
+
+    def invalidate_changed(self):
+        """在成员表变更的同一把锁内撤销，原会话立即重新入队也不能复用旧请求。"""
+        with self._team._data_lock:
+            for request in self._pending.values():
+                if not self._active(request):
+                    request.revoked = True
+                    request.ready.set()
 
     def request(self, member: str, *, deliver, cancelled, deadline: float) -> tuple[bool, str] | None:
         """返回 None 时执行原审批流程。已入队的非 Leader 绝不回落到人工或自动同意。"""
@@ -70,7 +80,7 @@ class TeamPermissions:
                 self._pending.pop(token, None)
 
     def decide(self, actor: str, request_id: str, decision: str, reason: str) -> None:
-        if decision not in ("allow", "deny") or not isinstance(reason, str):
+        if decision not in ("allow", "deny") or not isinstance(reason, str) or not reason.strip():
             raise ValueError("审批必须明确传入 allow 或 deny 和文字理由")
         if not isinstance(request_id, str) or not request_id:
             raise ValueError("缺少审批请求编号")

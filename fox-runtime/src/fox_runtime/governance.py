@@ -131,6 +131,19 @@ class RunJournal:
         )
         self.db.execute("CREATE INDEX IF NOT EXISTS by_session ON runs(session,seq)")
 
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS experience (run TEXT PRIMARY KEY, profile TEXT, fast INTEGER, "
+            "passed INTEGER, sends INTEGER, tokens INTEGER, elapsed INTEGER)"
+        )
+        self.db.execute("CREATE INDEX IF NOT EXISTS by_profile ON experience(profile)")
+
+    def experience(self, profile):
+        with self.lock:
+            return self.db.execute(
+                "SELECT fast,passed,sends,tokens,elapsed FROM experience JOIN runs USING(run) "
+                "WHERE profile=? ORDER BY seq DESC", (profile,)
+            ).fetchall()
+
     def close(self):
         with self.lock:
             self.db.close()
@@ -149,7 +162,18 @@ class RunJournal:
                 "INSERT INTO runs(session,run,body) VALUES(?,?,?) ON CONFLICT(run) DO UPDATE SET body=excluded.body",
                 (record["session"], record["run_id"], blob),
             )
-            self.db.execute("DELETE FROM runs WHERE seq <= (SELECT seq FROM runs ORDER BY seq DESC LIMIT 1 OFFSET 512)")
+            learning = next((e for e in reversed(record["events"]) if e["kind"] == "learning"), None)
+            if learning:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO experience VALUES(?,?,?,?,?,?,?)",
+                    (record["run_id"], learning["profile"], learning["fast"], learning["passed"],
+                     learning["sends"], learning["tokens"], learning["elapsed_ms"]),
+                )
+            deleted = self.db.execute(
+                "DELETE FROM runs WHERE seq <= (SELECT seq FROM runs ORDER BY seq DESC LIMIT 1 OFFSET 512)"
+            )
+            if deleted.rowcount:
+                self.db.execute("DELETE FROM experience WHERE run NOT IN (SELECT run FROM runs)")
 
     def get(self, run_id):
         with self.lock:

@@ -1305,6 +1305,8 @@ class ToolExecutor:
             "denied_tools": self._denied_tools_for_call(hook_context, session_id),
         }
 
+        if (hook_context or {}).get("is_subagent_call"):
+            ctx["is_subagent_call"] = True
         is_search = plugin_name == "assistant_hub" and getattr(reg, "name", "") == "tool_search"
         if is_search or (plugin_name == "system-interact" and getattr(reg, "name", "") == "mcp_manage"):
             from ..toolkit.tool_loading import can_discover

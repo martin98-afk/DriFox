@@ -28,7 +28,8 @@ def message(injected=False, legacy=False):
         item["_team_mail"] = dict(MAIL)
     if injected:
         item["content"] = _format_hook_output(
-            "TeamMail", TEXT + "\n\n（以上是系统自动注入的团队成员任务邮件，请根据上下文酌情处理）",
+            "TeamMail",
+            TEXT + "\n\n（以上是系统自动注入的团队成员任务邮件，请根据上下文酌情处理）",
             wrap_system_reminder=False,
         )
         item.update(_hook_injected=True, _delivery_id="team-mail:letter-1")
@@ -96,6 +97,7 @@ def test_normal_user_and_malformed_legacy_mail_are_untouched():
 def test_envelope_excludes_body_and_local_fields():
     assert messages.team_mail_envelope({**MAIL, "body": "原文", "result": "内容", "other": 1}) == MAIL
 
+
 def test_open_member_checks_active_recipient_run_and_ambiguous_historical_labels(monkeypatch):
     from plugins.qt_frontend import dependencies
     from plugins.qt_frontend.capabilities import history_core
@@ -137,6 +139,15 @@ def test_open_member_checks_active_recipient_run_and_ambiguous_historical_labels
     select.reset_mock()
     assert navigate("historical-member-0001")
     select.assert_called_once_with("historical-member-0001")
+    select.reset_mock()
+    cross = dict(MAIL, id="cross-1", from_window="other-team-0001", from_run_id="team-B")
+    host.session_manager.get_current_session.return_value.messages = [dict(message(), _team_mail=cross)]
+    link = {"run_id": "team-B", "expected_session_id": RECEIVER}
+    assert not navigate("other-team-0001", mail_id="made-up", **link)
+    assert not navigate("other-team-0001", **link)
+    assert not navigate(SENDER, mail_id="cross-1", **link)
+    assert navigate("other-team-0001", mail_id="cross-1", **link)
+    select.assert_called_once_with("other-team-0001")
 
 
 def test_team_quote_uses_shared_presentation_but_dispatches_to_member(monkeypatch):
@@ -155,7 +166,7 @@ def test_team_quote_uses_shared_presentation_but_dispatches_to_member(monkeypatc
     rendered = team["render_team_mail_quote"](meta)
     assert rendered.partition("</style>")[0] == child["render_subagent_mail_quote"](meta).partition("</style>")[0]
     assert "成员来信" in rendered and "成员会话" in rendered and "子会话" not in rendered
-    assert "data-type=\"team-open-session\"" in rendered and "subagent-open-session" not in rendered
+    assert 'data-type="team-open-session"' in rendered and "subagent-open-session" not in rendered
     assert "&lt;script&gt;" in rendered and "<script>" not in rendered
     token = html.unescape(re.search(r'data-content="([^"]*)"', rendered)[1])
     assert "body" not in json.loads(token)
@@ -172,6 +183,19 @@ def test_team_quote_uses_shared_presentation_but_dispatches_to_member(monkeypatc
     team["handle_open_session"](json.dumps({**json.loads(token), "from_run_id": "team-B"}), {"main_widget": view})
     navigate.assert_not_called()
     warning.assert_called_once()
+    external = team["render_team_mail_quote"](dict(meta, from_agent="user", label="user@1234"))
+    assert "成员会话" not in external and "发起会话" in external
+    crossing = team["render_team_mail_quote"](dict(meta, from_run_id="team-B"))
+    assert "跨团队来信" in crossing
+    cross_token = html.unescape(re.search(r'data-content="([^"]*)"', crossing)[1])
+    team["handle_open_session"](cross_token, {"main_widget": view})
+    navigate.assert_called_once_with(
+        SENDER, label="", run_id="team-B", expected_session_id=RECEIVER, mail_id=MAIL["id"]
+    )
+    review = team["render_team_mail_quote"](
+        dict(meta, review={"tool": "read", "arguments": {"path": "notes.txt"}, "workdir": "/project"})
+    )
+    assert "权限申请" in review and "notes.txt" in review and "成员会话" in review and 'data-expanded="false"' in review
 
 
 @pytest.mark.parametrize("injected", [False, True])

@@ -1325,7 +1325,7 @@ def _team_task_impl(
 def _review_permission(tool_ctx, request_id="", decision="", reason=""):
     """审批者取自运行时绑定的执行会话，模型不能指定成员、工具参数或长期授权。"""
     actor = _resolve_window_id(tool_ctx)
-    if not actor or actor != tool_ctx.get("session_id"):
+    if not actor or actor != tool_ctx.get("session_id") or tool_ctx.get("is_subagent_call"):
         return ToolResult(False, error="只有当前团队的 Leader 会话可以审批")
     manager = _get_team_manage()
     if manager is None:

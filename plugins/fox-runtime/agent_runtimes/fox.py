@@ -10,7 +10,8 @@ import orjson
 
 from drifox_zero.sdk import AgentTurn, caps_for
 from fox_runtime import AgentEngine, AssistantResponse, RunStatus, ToolCall
-from fox_runtime.governance import BoundAudit, RunJournal
+from fox_runtime.adaptive import AdaptiveAudit, DelegatedLease
+from fox_runtime.governance import RunJournal
 from loguru import logger
 
 
@@ -84,7 +85,8 @@ class _BoundTurn:
 class FoxRuntime:
     id = "fox-runtime"
     label = "Fox Runtime"
-    description = "主智能体循环、运行事件及逐轮上下文用量"
+    description = "主对话、工具租约、证据验收与本地执行策略学习"
+    delegate = staticmethod(DelegatedLease)
 
     def run(self, turn: AgentTurn) -> None:
         journal, parent = None, ""
@@ -99,7 +101,7 @@ class FoxRuntime:
                     logger.debug("[Fox Runtime] 未提供持久化目录，本轮只保留内存审计")
             except OSError, sqlite3.Error:
                 logger.warning("[Fox Runtime] 无法打开审计库，本轮只保留内存审计")
-        audit = BoundAudit(turn.session_id, turn.turn_id, parent)
+        audit = AdaptiveAudit(turn.session_id, turn.turn_id, parent, journal)
         turn.bind_audit(audit)
         port = _BoundTurn(turn, audit)
         status = "failed"

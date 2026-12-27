@@ -1402,6 +1402,16 @@ def extract_team_quote_meta(message: dict) -> dict | None:
     if not header or not (body := text[header.end() :].strip()):
         return None
     meta = team_mail_envelope(message.get("_team_mail"))
+    if meta.get("id", "").startswith("approval_"):
+        # 审批指令只交给 Leader。展示投影提供结构化参数，不复制令牌、提示或成员上下文。
+        parts = body.split("\n", 2)
+        body = parts[0]
+        try:
+            payload = json.loads(parts[2]) if len(parts) == 3 else None
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("arguments"), dict):
+            meta["review"] = {key: payload.get(key) for key in ("tool", "arguments", "workdir")}
     event = message.get("_delivery_id") or (f"team-mail:{meta['id']}" if "id" in meta else user_turn_id(message))
     return {**meta, "label": header[1], "body": body, "event_id": str(event or "")}
 

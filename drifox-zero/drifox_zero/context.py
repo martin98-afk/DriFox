@@ -136,8 +136,12 @@ class Context:
         """同步释放已登记的资源，等待异步挂载结束。"""
         import asyncio
 
+        from ._darwin_ready import stop_wake
+
         if not self._async_forks:
             self.dispose()
+            if self._async_parent is None:
+                stop_wake(asyncio.get_running_loop())
             return
         forks = tuple(self._async_forks)
         current = asyncio.current_task()
@@ -147,6 +151,8 @@ class Context:
             raise RuntimeError("插件不能等待自身卸载")
         self.dispose()
         errors = await asyncio.gather(*(f.settle() for f in forks), return_exceptions=True)
+        if self._async_parent is None:
+            stop_wake(asyncio.get_running_loop())
         if failures := [e for e in errors if isinstance(e, BaseException)]:
             raise BaseExceptionGroup("异步插件卸载失败", failures)
 

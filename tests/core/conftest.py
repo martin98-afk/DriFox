@@ -42,6 +42,8 @@ def isolated_tools(monkeypatch):
 
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    # 临时注册表只使用用例显式注册的工具。首次取 schema 不应把全局预热标记留在另一个注册表上。
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
     return registry
 
 

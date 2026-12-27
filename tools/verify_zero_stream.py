@@ -17,7 +17,8 @@ _CHUNKS = 40
 
 @contextmanager
 def loopback(
-    project, root, *, handoff=False, subagent=False, mailbox=False, team_mail=False, context=False, chunks_count=_CHUNKS
+    project, root, *, handoff=False, subagent=False, mailbox=False, team_mail=False, team=False,
+    context=False, chunks_count=_CHUNKS
 ):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     requests = []
@@ -27,6 +28,11 @@ def loopback(
 
         delegate = ContextRun(project, root)
         shutil.copy2(project / "tools/verify_zero_context.py", root / "tools")
+    elif team:
+        from tools.verify_zero_team import TeamRun
+
+        delegate = TeamRun(root)
+        shutil.copy2(project / "tools/verify_zero_team.py", root / "tools")
     elif team_mail:
         from tools.verify_zero_team_mail import TeamMail
 
@@ -48,6 +54,8 @@ def loopback(
         interval = 0.01 if subagent or context else 4.0 / chunks_count
 
         def tool_request(self, request):
+            if team:
+                return delegate.tool_request(self, request)
             if delegate is not None:
                 return delegate.tool_request(self, request.get("messages", []))
             return None
@@ -217,6 +225,11 @@ def drive_stream(app, root):
         from tools.verify_zero_context import drive_context
 
         yield from drive_context(app, root, chat, tm, wait)
+        return
+    if (root / "tools/verify_zero_team.py").exists():
+        from tools.verify_zero_team import drive_team
+
+        yield from drive_team(root, chat, tm, wait)
         return
     if (root / "tools/verify_zero_team_mail.py").exists():
         from tools.verify_zero_team_mail import drive_team_mail

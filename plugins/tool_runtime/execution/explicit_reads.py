@@ -329,7 +329,43 @@ def verified_readback(worker, path):
     return None
 
 
-def prepare_reads(worker, messages):
+# 为运行时提供候选输入。只识别直接宾语，写入目标、目录及文件内容中的路径均不参与。
+_MERGE = re.compile(rf"^(?:请\s*)?(?:合并|汇合|联结|拼接|汇总|(?:please\s+)?merge\s+)\s*"
+                    rf"({_ITEM}){_JOIN}({_ITEM})(?:{_JOIN}({_ITEM}))?(?:{_JOIN}({_ITEM}))?"
+                    r"(?=\s*(?:$|[，,。！!\n]|\.(?:\s|$)))", re.I)
+_SOURCE = re.compile(rf"^(?:请\s*)?(?:从\s*({_ITEM})\s*(?:获取|提取|读出|查找|读取)|"
+                     rf"(?:按|按照|根据|依据|参考)\s*({_ITEM})\s*(?:把|将|修改|调整|更新|修复|修正|计算|合并|生成))", re.I)
+_RELATION = re.compile(rf"(?:[，。；,;]\s*(?:再|然后)?(?:按|根据|依据)\s*({_ITEM})(?=\s|的|中|里)|"
+                       rf"(?:修改|调整|更新|修复|修正)\s*({_ITEM})(?=中|里|的|\s)|"
+                       rf"(?:计算|读取|合并)(?:修好后|更新后|修改后)?\s*({_ITEM})(?=\s*(?:中|里|的))|"
+                       rf"从\s*({_ITEM})\s*(?:转移到|迁移到|移至|转给)\s*({_ITEM})(?=[，。；,;]|\s|$))", re.I)
+
+
+def compound_paths(text):
+    if not isinstance(text, str) or not text or len(text) > 512:
+        return ()
+    text = text.strip()
+    if any(c in text for c in ("\n", "?", "？", "“", '"', "'")) or re.search(
+        r"示例|假设|例如|举例|伪代码|方案|思路|演示|只给|计划|等候|不读|排除|跳过|勿|无法|权限|禁止|请先|"
+        r"不要(?:读|打开|使用|调|访问)|只需解释|\b(?:example|skip|omit|exclude|private|ignore|plan)\b", text, re.I
+    ):
+        return ()
+    # 仅放行明确的计算结果分支，保留读取条件、隐私声明和否定祈使句。
+    sanitized = re.sub(r"否则(?=返回\s*[a-zA-Z_\d]+[。，,；;\s])", "", text)
+    sanitized = re.sub(r"不要(?:改|修改|覆盖|更改)(?:输入|源文件|原文件)(?:文件)?(?=[。；，,;]|$)", "", sanitized)
+    names = _request(sanitized, _MERGE, _SOURCE)
+    if not names:
+        return ()
+    inputs = [p for p in names if p]
+    for match in _RELATION.finditer(text):
+        inputs.extend(x for x in match.groups() if x)
+    paths = tuple(dict.fromkeys(x.strip("\x60").removeprefix("./") for x in inputs))
+    if len(paths) > 4 or any(_PRIVATE.search(p) or ".." in p or not p.isascii() for p in paths):
+        return ()
+    return paths
+
+
+def prepare_reads(worker, messages, *, compound=False):
     """仅准备调用。任何条件不满足时仍由模型决策，不自行打开文件或拼接上下文。"""
     if not worker.session_messages or not worker.tools or not worker.tool_executor or not messages:
         return None
@@ -347,7 +383,11 @@ def prepare_reads(worker, messages):
     if not isinstance(text, str) or len(text) > 512:
         return None
     search = requested_search(text)
-    if search:
+    if compound:
+        paths, target = compound_paths(text), None
+        if not paths or search:
+            return None
+    elif search:
         paths, target = (search[0],), None
     else:
         if ".py" in text and _INDIRECT.search(text):
@@ -425,9 +465,9 @@ def prepare_reads(worker, messages):
     return ReadBatch(entry, root, sid, calls)
 
 
-def queue_reads(worker, messages):
+def queue_reads(worker, messages, *, compound=False):
     try:
-        batch = prepare_reads(worker, messages)
+        batch = prepare_reads(worker, messages, compound=compound) if compound else prepare_reads(worker, messages)
     except OSError, ValueError, RuntimeError, AttributeError, KeyError, TypeError:
         # 可选工具快照或插件元数据不完整时，不让预读中断原有模型循环。
         return None

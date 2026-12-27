@@ -8,6 +8,22 @@ ACTION = "team-open-session"
 KIND = "team_mail"
 
 
+def _review_body(review):
+    """只展示工具及本次参数。折叠时保留简短可辨的工具和目标。"""
+    arguments = review["arguments"]
+    title = f"`{review['tool']}`"
+    path = arguments.get("path")
+    if isinstance(path, str) and path:
+        title += " · " + path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    lines = [title]
+    for key, value in arguments.items():
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        lines.append(f"{key}  {text}")
+    if review.get("workdir"):
+        lines.append(f"工作目录  {review['workdir']}")
+    return "\n".join(lines)
+
+
 def render_team_mail_quote(data, context=None):
     if not isinstance(data, dict) or not data.get("body"):
         return ""
@@ -18,16 +34,32 @@ def render_team_mail_quote(data, context=None):
     # 新邮件用完整 ID，历史邮件只在所属团队内尝试唯一匹配其旧标签。
     keys = ("label", "from_window", "from_run_id", "to_window", "to_run_id")
     route = {key: str(data[key]) for key in keys if data.get(key)}
+    cross = route.get("from_run_id") and route.get("to_run_id") and route["from_run_id"] != route["to_run_id"]
+    external = data.get("from_agent") == "user" or label.startswith("user@")
+    if cross and data.get("id"):
+        route["mail_id"] = str(data["id"])
     token = json.dumps(route, ensure_ascii=False, separators=(",", ":"))
+    review = data.get("review")
+    description = "成员来信"
+    if review:
+        description = "权限申请"
+        body = _review_body(review)
+    elif external:
+        description = "发起会话"
+    elif cross:
+        description = "跨团队来信"
+    # 原始发起会话不是团队成员，已有抽屉返回入口。
+    link = not external and (route.get("from_window") or "@" in label)
     identity = str(data.get("event_id") or json.dumps([token, body]))
     return render_agent_quote(
         label=label,
         body=body,
-        kind="team",
-        description="成员来信",
+        kind="approval" if review else "team",
+        description=description,
+        collapsed=bool(review),
         identity="team:" + identity,
         action=ACTION,
-        token=token if route.get("from_window") or "@" in label else "",
+        token=token if link else "",
         link_label="成员会话",
         standalone=bool(data.get("standalone")),
     )
@@ -39,7 +71,7 @@ def handle_open_session(content, ctx=None):
 
     try:
         route = json.loads(content)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return
     if not isinstance(route, dict) or not all(isinstance(value, str) for value in route.values()):
         return
@@ -53,11 +85,17 @@ def handle_open_session(content, ctx=None):
     runs = {route[key] for key in ("from_run_id", "to_run_id") if route.get(key)}
     try:
         navigate = pool["team.member.open"] if "team.member.open" in pool else None
-        if navigate and len(runs) <= 1 and navigate(
-            sender,
-            label="" if sender else route.get("label", ""),
-            run_id=next(iter(runs), ""),
-            expected_session_id=route.get("to_window", ""),
+        cross = len(runs) > 1
+        if (
+            navigate
+            and (not cross or route.get("mail_id"))
+            and navigate(
+                sender,
+                label="" if sender else route.get("label", ""),
+                run_id=route.get("from_run_id") or route.get("to_run_id", ""),
+                **({"mail_id": route["mail_id"]} if cross else {}),
+                expected_session_id=route.get("to_window", ""),
+            )
         ):
             return
     except Exception:

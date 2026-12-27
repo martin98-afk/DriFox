@@ -26,7 +26,7 @@ _QUOTE_CSS = """
 .smp-quote .smp-head, .smp-quote .smp-body {
     font-size: max(8px, calc(1em - 2px));
 }
-.smp-quote[data-kind="question"] { --smp-tint: var(--accent-warm); }
+.smp-quote[data-kind="question"], .smp-quote[data-kind="approval"] { --smp-tint: var(--accent-warm); }
 .smp-quote[data-kind="final"] { --smp-tint: var(--success); }
 .smp-quote .smp-head { position: relative; }
 .smp-quote .smp-head, .smp-quote .cm-collapsible__summary {
@@ -176,6 +176,7 @@ def render_agent_quote(
     link_label: str,
     answered: bool | None = None,
     standalone: bool = False,
+    collapsed: bool = False,
 ) -> str:
     """输出可在消息视图中原位更新的引用，标题折叠和右侧操作互相独立。"""
     who = escape(label)
@@ -187,7 +188,7 @@ def render_agent_quote(
             else '<span class="smp-tag">待回复</span>'
         )
     body_html = _render_inline_body(body)
-    expanded = "false" if len(body) > 160 or body.count("\n") >= 4 else "true"
+    expanded = "false" if collapsed or len(body) > 160 or body.count("\n") >= 4 else "true"
     first_line = body.partition("\n")[0].strip()
     first_line = _INLINE.sub(lambda part: part[1] or part[2], first_line)
     preview = escape(first_line[:80] + ("…" if len(first_line) > 80 else ""))

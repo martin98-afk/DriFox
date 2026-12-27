@@ -462,6 +462,7 @@ class TeamManager:
 
             if stale_ids:
                 data["members"] = members
+                self.permissions.invalidate_changed()
             # 🛡️ T18：失效窗口的顶层 team_members 快照同步清理（兜底——
             # 异常关闭未走 leave_team 的窗口 wid 会残留，快照累积膨胀）。
             tm_changed = self._cleanup_team_members_snapshot(data, active)
@@ -506,6 +507,7 @@ class TeamManager:
         with self._data_lock:
             data = self._get_team_data(team_name)
             data["leader_window_id"] = window_id
+            self.permissions.invalidate_changed()
             self._save_team_data(team_name)
         return bool(window_id)
 
@@ -651,6 +653,7 @@ class TeamManager:
             if model_profile:
                 snap_entry["model_profile"] = str(model_profile).strip().lower()
             data["team_members"][window_id] = snap_entry
+            self.permissions.invalidate_changed()
             self._save_team_data(team_name)
         self._mailbox_dir(team_name, window_id).mkdir(parents=True, exist_ok=True)
         self._notify_membership_changed(window_id)
@@ -730,6 +733,7 @@ class TeamManager:
                                 }
                             else:
                                 data["team_members"] = {}
+                self.permissions.invalidate_changed()
                 self._save_team_data(team_name, save_now=save_now)
 
         # 清理邮箱目录（后台线程，主线程不再同步阻塞在磁盘删除上）
