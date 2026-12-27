@@ -89,6 +89,7 @@ def _plugin_read(host: Any):
         pm = extensions_manager()
         return {
             "get": pm.get_plugin,
+            "list": pm.list_plugins,
             "enabled": pm.get_enabled_plugins,
             "is_enabled": pm.is_enabled,
         }

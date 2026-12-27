@@ -8,6 +8,8 @@ from weakref import ref
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer
 
+from . import frontend_actions
+
 
 _LAYOUT = "service.desktop-studio:layout"
 
@@ -40,18 +42,47 @@ def _design(factory):
 class _Connection:
     """原会话永远由桌面拥有。私有会话仍通过原来的三个能力操作。"""
 
-    def __init__(self, ready, close, attach, *, history=False, teams=False):
+    def __init__(self, ready, close, attach, *, history=False, teams=False, features=()):
         if history:
             ready["session.library"]()
         self._teams = ready["team.read"] if teams else None
+        self.features = frontend_actions.supported(features)
+        self._panels = []
         self._ready = ready
         self._active = ready["session.active"] if attach else None
         self.current = self._active("open")["session_id"] if self._active else ""
         self.exit = close
         self._subscriptions = set()
         self._closed = False
+        self.web = None
         self.design_name = ""
         self.design = {}
+
+    def desktop(self, action, **params):
+        self._live()
+        return frontend_actions.invoke(self, action, params)
+
+    def panel(self, panel, parent):
+        self._live()
+        if "ui.panels" not in self.features:
+            raise PermissionError("需要 ui.panels")
+        frame = self._ready["ui.panels"]("create", panel=panel, parent=parent)
+        if self._closed:
+            frame.deleteLater()
+            raise RuntimeError("前端已退出")
+        self._panels = [item for item in self._panels if not sip.isdeleted(item)]
+        self._panels.append(frame)
+        return frame
+
+    def web_chat(self, view):
+        """新版 Web 模板显式接入，既有 Qt 和自绘前端仍保留原来的交还行为。"""
+        from .web_chat import WebChat
+
+        self._live()
+        if self.web is not None:
+            raise RuntimeError("本前端已接入网页交互")
+        self.web = WebChat(view, self)
+        return self.web
 
     def _live(self):
         if self._closed:
@@ -59,6 +90,14 @@ class _Connection:
 
     def state(self, session_id="", *, query="snapshot", **params):
         self._live()
+        if query == "pending":
+            if "session.approval" not in self.features:
+                raise PermissionError("需要 session.approval")
+            if self._active and session_id == self.current:
+                return self._ready["session.approval"]("pending", session_id=session_id)
+            snap = self.state(session_id)
+            request = snap.get("pending")
+            return dict(request, session_id=session_id, request_id=snap.get("request_id")) if request else None
         if query == "teams":
             if self._teams is None:
                 raise PermissionError("请声明 team.read 并启用 teams")
@@ -79,6 +118,15 @@ class _Connection:
     def command(self, action, *, session_id="", **params):
         self._live()
         if self._active and session_id == self.current:
+            if action in ("permission", "answer") and "session.approval" in self.features:
+                return self._ready["session.approval"](
+                    "respond",
+                    session_id=session_id,
+                    request_id=params.get("request_id"),
+                    call_id=params.get("call_id"),
+                    decision=params.get("decision") if action == "permission" else "answer",
+                    text=params.get("reason", "") if action == "permission" else params.get("answer", ""),
+                )
             if action == "open":
                 return self.state(session_id)
             if action == "stop" and "request_id" not in params:
@@ -105,13 +153,24 @@ class _Connection:
 
     def retire(self):
         self._closed = True
+        if self.web is not None:
+            self.web.close()
+        for frame in self._panels:
+            if not sip.isdeleted(frame):
+                frame.hide()
+                frame.deleteLater()
+        self._panels.clear()
         for release in tuple(self._subscriptions):
             release()
 
 
-def register_chat_frontend(registry, pool, name, command, factory, *, attach=False, history=False, teams=False):
+def register_chat_frontend(
+    registry, pool, name, command, factory, *, attach=False, history=False, teams=False, features=()
+):
     """仅在用户执行命令时挂载。factory(parent, api) 创建全新的根视图。"""
     needs = [_LAYOUT, "session.command", "session.state", "session.events"]
+    features = frontend_actions.supported(features)
+    needs.extend(features)
     if attach:
         needs.append("session.active")
     if history:
@@ -138,7 +197,7 @@ def register_chat_frontend(registry, pool, name, command, factory, *, attach=Fal
                 if current is link and not link._closed:
                     close()
 
-            link = _Connection(ready, exit_view, attach, history=history, teams=teams)
+            link = _Connection(ready, exit_view, attach, history=history, teams=teams, features=features)
             current = link
             try:
                 link.design_name, link.design = _design(factory)
@@ -154,7 +213,13 @@ def register_chat_frontend(registry, pool, name, command, factory, *, attach=Fal
             root = view() if view else None
             if root is None or sip.isdeleted(root):
                 return False
-            if current is not None and current._active and not current._closed:
+            if (
+                current is not None
+                and current._active
+                and not current._closed
+                and current.web is None
+                and "session.approval" not in current.features
+            ):
                 try:
                     pending = current._active("attention", session_id=current.current)
                 except PermissionError:

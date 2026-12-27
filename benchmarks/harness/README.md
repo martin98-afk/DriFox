@@ -1,5 +1,7 @@
 # benchmarks/harness — 跨 harness 同题跑分
 
+[六端长推理与多轮交付实测](LONG_RUNTIME.md)加入 Pi、DSH、Claude Code，列出五题验收得分、各次交付的变化，以及六端都答对的四题用了多少轮。
+
 [Fox Runtime、HanaAgent 与 Codex 的 DeepSeek V4.1 Flash 实测](CROSS_RUNTIME.md)用五道多文件难题比较整题全对率、160 项隐藏验收、端到端耗时和逐请求 token，另附可离线复核的交付物。
 
 [同一模型下的四种会话模式](TEAM_MODES.md)比较单会话、多子会话、独立线程和智能体团队的真实桌面耗时、用量和交付正确性。

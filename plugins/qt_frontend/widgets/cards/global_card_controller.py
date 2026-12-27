@@ -265,16 +265,8 @@ class GlobalCardController:
             host = getattr(self._tab_manager, "_settings_fullwindow_host", None)
             self._settings_popup = LLMSettingsCard(host if host is not None else self._tab_manager)
             self._settings_popup.setVisible(False)
-            self._settings_popup.configChanged.connect(self.on_settings_config_changed)
+            self._connect_settings_page()
             self._settings_popup.closed.connect(lambda: self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID))
-            self._settings_popup.closed.connect(self._close_inline_provider_view)
-
-            # 连接服务商添加/编辑信号：设置页内切换，不弹全局卡（对齐 codefox 一页式）
-            self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_inline)
-            self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_inline)
-            self._settings_popup.llmProviderCard.presetPicked.connect(self._inline_provider_wall_pick)
-            self._settings_popup.providerInlineLeaveRequested.connect(self._close_inline_provider_view)
-            self._settings_popup.providerInlineBackRequested.connect(self._provider_inline_back)
             # 注册到 CardManager 与全局容器（system_card=True 仅做全局互斥，不隐藏输入区）
             mgr = self._card_manager
             mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "settings", self._settings_popup, system_card=True)
@@ -293,6 +285,31 @@ class GlobalCardController:
     # ───────────────────────────────────────────────────────────
     # 显示入口
     # ───────────────────────────────────────────────────────────
+
+    def _connect_settings_page(self):
+        self._settings_popup.configChanged.connect(self.on_settings_config_changed)
+        self._settings_popup.closed.connect(self._close_inline_provider_view)
+
+        # 连接服务商添加/编辑信号：设置页内切换，不弹全局卡（对齐 codefox 一页式）
+        self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_inline)
+        self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_inline)
+        self._settings_popup.llmProviderCard.presetPicked.connect(self._inline_provider_wall_pick)
+        self._settings_popup.providerInlineLeaveRequested.connect(self._close_inline_provider_view)
+        self._settings_popup.providerInlineBackRequested.connect(self._provider_inline_back)
+
+    @classmethod
+    def embedded_settings(cls, parent, manager, tab):
+        """独立控制器仅连接页内动作，不占用全局卡片 ID 和原窗口的编辑状态。"""
+        from .settings.llm_settings_card import LLMSettingsCard
+
+        controller = cls(manager, None)
+        page = controller._settings_popup = LLMSettingsCard(parent)
+        page._embedded_controller = controller
+        controller._connect_settings_page()
+        page.rebuild_plugin_cards()
+        page.set_fullwindow_mode(True)
+        page._open_nav_page(tab)
+        return page
 
     def _defer_settings_request(self, action) -> bool:
         """拖动或重入时保留最后一次显式打开意图，预热完成不能代替显示。"""
