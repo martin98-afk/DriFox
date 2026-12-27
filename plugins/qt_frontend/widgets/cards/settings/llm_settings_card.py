@@ -3027,7 +3027,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 {
                     # 页面标题已是「供应商」，区块不再重复一层标题
                     "title": "",
-                    "desc": "选择供应商即可将其设为默认供应商。",
+                    "desc": "添加模型服务后，点击已配置的供应商即可设为默认。",
                     "rows": [
                         {
                             "type": "providers",
@@ -6077,7 +6077,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             full_w = getattr(self, "_nav_full_width", 0) or nav.width() or 160
             anim = getattr(self, "_nav_anim", None)
             target = 0 if collapsed else full_w
-            if not animate or not Animations.motion_enabled():
+            # 隐藏的设置卡可能由搜索或插件先行切页。此时直接落到目标宽度，
+            # 不给尚未显示、随时可能销毁的窗口挂动画回调。
+            parent = nav.parentWidget()
+            if not animate or (parent is not None and not parent.isVisible()) or not Animations.motion_enabled():
                 if anim is not None:
                     anim.stop()
                 nav.setFixedWidth(full_w)
@@ -6841,6 +6844,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         #   - 关闭设置卡 / 互斥切卡（CardManager 直接 hide 本卡）→ True
         #   - 工作台撑满只 hide 宿主 _settings_fullwindow_host（本卡被动隐藏）
         #     → 外层 hideEvent 的 WA_WState_Hidden 为 False
+        anim = self.__dict__.get("_nav_anim")
+        if anim is not None and anim.state() == QPropertyAnimation.Running:
+            self._set_nav_collapsed(anim.endValue() == 0, animate=False)
         super().hideEvent(event)
         self._hidden_by_self_or_ancestor_explicit_hide = bool(
             self.testAttribute(Qt.WA_WState_Hidden)

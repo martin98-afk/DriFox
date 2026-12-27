@@ -20,7 +20,7 @@ from drifox_zero.sdk import (
     use,
 )
 from loguru import logger
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QFrame,
@@ -358,16 +358,17 @@ class _KeyCapturePopup(QWidget):
 
     key_captured = pyqtSignal(str)
 
-    def __init__(self, parent: Optional[QWidget] = None, font_size: int = 14):
+    def __init__(self, parent: Optional[QWidget] = None, font_size: int = 14, command: str = ""):
         super().__init__(parent)
-        self._font_size = font_size
+        self._finished = False
+        self._command = command
         self._setup_ui()
+        self.update_font_size(font_size)
 
     def _setup_ui(self):
         self.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setFixedSize(240, 68)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -382,54 +383,60 @@ class _KeyCapturePopup(QWidget):
             }
         """)
         fl = QVBoxLayout(frame)
-        fl.setContentsMargins(20, 12, 20, 12)
+        fl.setContentsMargins(14, 10, 14, 10)
+        fl.setSpacing(4)
 
         # 覆盖层始终深色背景，白色文字；与深浅主题无关
-        hint = QLabel("按下快捷键组合…", frame)
-        hint.setObjectName("captureHint")
-        hint.setAlignment(Qt.AlignCenter)
-        hint.setStyleSheet(f"color: white; font-size: {self._font_size}px; font-weight: 500; background: transparent;")
-        fl.addWidget(hint)
+        self._hint = QLabel(frame)
+        self._hint.setObjectName("captureHint")
+        self._hint.setTextFormat(Qt.PlainText)
+        self._hint.setAlignment(Qt.AlignCenter)
+        fl.addWidget(self._hint)
 
-        esc_fs = max(8, self._font_size - 2)
-        esc = QLabel("Esc 取消", frame)
-        esc.setObjectName("captureEsc")
-        esc.setAlignment(Qt.AlignCenter)
-        esc.setStyleSheet(f"color: rgba(255,255,255,0.4); font-size: {esc_fs}px; background: transparent;")
-        fl.addWidget(esc)
-
+        self._esc = QLabel("按下组合键，Esc 取消", frame)
+        self._esc.setObjectName("captureEsc")
+        self._esc.setAlignment(Qt.AlignCenter)
+        fl.addWidget(self._esc)
         layout.addWidget(frame)
 
     def update_font_size(self, font_size: int):
-        """动态更新字号（由卡片在主题切换后调用）"""
-        self._font_size = font_size
-        hint = self.findChild(QLabel, "captureHint")
-        esc = self.findChild(QLabel, "captureEsc")
-        if hint:
-            hint.setStyleSheet(f"color: white; font-size: {font_size}px; font-weight: 500; background: transparent;")
-        if esc:
-            esc_fs = max(8, font_size - 2)
-            esc.setStyleSheet(f"color: rgba(255,255,255,0.4); font-size: {esc_fs}px; background: transparent;")
+        self._hint.setStyleSheet(f"color: white; font-size: {font_size}px; font-weight: 500; background: transparent;")
+        esc_fs = max(11, font_size - 2)
+        self._esc.setStyleSheet(f"color: #c9cbd6; font-size: {esc_fs}px; background: transparent;")
+        self.ensurePolished()
+        title = f"设置 /{self._command} 的快捷键" if self._command else "设置快捷键"
+        title_width = self._hint.fontMetrics().horizontalAdvance(title) + 40
+        width = max(240, self._esc.sizeHint().width() + 40, min(360, title_width))
+        if self.parentWidget():
+            width = min(width, max(160, self.parentWidget().width() - 16))
+        self._hint.setText(self._hint.fontMetrics().elidedText(title, Qt.ElideMiddle, width - 36))
+        self._hint.setAccessibleName(title)
+        self.setFixedSize(width, max(68, self.layout().sizeHint().height()))
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._finished = False
         self.grabKeyboard()
 
     def hideEvent(self, event):
         self.releaseKeyboard()
         super().hideEvent(event)
+        if not self._finished:
+            self._finished = True
+            self.key_captured.emit("")
 
     def keyPressEvent(self, event):
         key = event.key()
         mods = event.modifiers()
         if key in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta):
             return
-        if key == Qt.Key_Escape:
-            self.key_captured.emit("")
-            self.close()
+        if event.isAutoRepeat():
             return
-        seq = QKeySequence(int(mods) | key)
-        self.key_captured.emit(seq.toString(QKeySequence.PortableText))
+        self._finished = True
+        shortcut = "" if key == Qt.Key_Escape else QKeySequence(int(mods) | key).toString(QKeySequence.PortableText)
+        # 先释放键盘，再由冲突确认框接管回车和 Esc。
+        self.hide()
+        self.key_captured.emit(shortcut)
         self.close()
 
 
@@ -785,6 +792,10 @@ class ShortcutManagerCard(QWidget):
             hly.addWidget(tl)
             hly.addStretch(1)
 
+        self._edit_hint = QLabel("回车修改", header)
+        self._edit_hint.setStyleSheet(f"color: {_text_color(True)}; background: transparent;")
+        self._edit_hint.hide()
+        hly.addWidget(self._edit_hint)
         self._search = QLineEdit(header)
         self._search.setPlaceholderText("搜索命令或快捷键")
         self._search.setAccessibleName("搜索命令或快捷键")
@@ -796,6 +807,9 @@ class ShortcutManagerCard(QWidget):
             f" padding: {self._search_padding}; color: {_text_color()};"
         )
         self._search.textChanged.connect(self._on_search)
+        self._search.installEventFilter(self)
+        self._search.returnPressed.connect(self._edit_unique_match)
+        self._search.setToolTip("可搜索 /命令、说明或快捷键。只剩一项时按回车修改，Esc 清空搜索。")
         hly.addWidget(self._search, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
@@ -890,6 +904,10 @@ class ShortcutManagerCard(QWidget):
     def eventFilter(self, obj, event):
         from PyQt5.QtCore import QEvent
 
+        if obj is self._search and event.type() == QEvent.KeyPress and self._search.text().strip():
+            if event.key() == Qt.Key_Escape:
+                self._search.clear()
+                return True
         if not self._embedded and obj is self.window() and event.type() == QEvent.Resize:
             self.updateGeometry()
         return super().eventFilter(obj, event)
@@ -915,6 +933,13 @@ class ShortcutManagerCard(QWidget):
 
     # ── 搜索过滤 ──
 
+    def _edit_unique_match(self):
+        if not self._search.text().strip() or self._capture_popup is not None:
+            return
+        matches = [row for row in self._rows if not row.isHidden()]
+        if len(matches) == 1:
+            self._on_edit(matches[0]._cmd_name)
+
     def _on_search(self, text: str):
         # 只切换可见性，不在每次按键时重建控件、查询自定义文件。
         query = "".join(text.casefold().split())
@@ -923,6 +948,7 @@ class ShortcutManagerCard(QWidget):
             match = query in row.search_index
             row.setVisible(match)
             matches += match
+        self._edit_hint.setVisible(bool(query) and matches == 1)
         self._empty.setText("没有匹配的命令或快捷键" if query else "暂无命令数据")
         self._empty.setVisible(not matches)
 
@@ -994,21 +1020,25 @@ class ShortcutManagerCard(QWidget):
         self._pending_cmd = cmd_name
         edit_btn = self._find_edit_button(cmd_name)
 
-        popup = _KeyCapturePopup(self.window(), font_size=self._cached_font_size)
+        popup = _KeyCapturePopup(self.window(), font_size=getattr(self, "_cached_font_size", 14), command=cmd_name)
         popup.key_captured.connect(self._on_key_captured)
 
-        if edit_btn is not None:
-            popup.setVisible(True)
-            btn_global = edit_btn.mapToGlobal(edit_btn.rect().center())
-            popup.move(btn_global.x() - popup.width() // 2, btn_global.y() - popup.height() - 8)
-        else:
-            parent_win = self.window()
-            if parent_win:
-                center = parent_win.mapToGlobal(parent_win.rect().center())
-                popup.move(center.x() - popup.width() // 2, center.y() - popup.height() // 2)
-            popup.setVisible(True)
-
+        # 靠右的编辑按钮常贴着窗口边缘。首行上方空间不足时在按钮下方录入。
+        host = self.window()
+        bounds = QRect(host.mapToGlobal(QPoint()), host.size()).adjusted(8, 8, -8, -8)
+        anchor = edit_btn or self._search
+        rect = QRect(anchor.mapToGlobal(QPoint()), anchor.size())
+        x = rect.right() - popup.width() + 1
+        y = rect.top() - popup.height() - 6
+        if y < bounds.top():
+            y = rect.bottom() + 6
+        popup.move(
+            max(bounds.left(), min(x, bounds.right() - popup.width() + 1)),
+            max(bounds.top(), min(y, bounds.bottom() - popup.height() + 1)),
+        )
         self._capture_popup = popup
+        popup.setAttribute(Qt.WA_DeleteOnClose)
+        popup.show()
 
     def _find_edit_button(self, cmd_name: str):
         for row in self._rows:
@@ -1018,11 +1048,9 @@ class ShortcutManagerCard(QWidget):
 
     def _on_key_captured(self, key_str: str):
         self._capture_popup = None
+        cmd_name, self._pending_cmd = self._pending_cmd, ""
         if not key_str:
             return
-
-        cmd_name = self._pending_cmd
-        self._pending_cmd = ""
 
         cmd_info = None
         for c in self._all_commands:

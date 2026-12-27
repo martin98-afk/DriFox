@@ -1780,7 +1780,7 @@ class SubAgentManager:
                 finished.append(task_id)
         return finished
 
-    def cancel_all(self, reason="Task cancelled: window closed"):
+    def cancel_all(self, reason="Task cancelled: window closed", *, persist=True):
         """取消所有运行中的子智能体任务 + 停止 Stall 检测器
 
         用于窗口关闭时清理当前窗口的所有子智能体任务，防止线程泄漏。
@@ -1811,6 +1811,10 @@ class SubAgentManager:
                     executor.set_log_store_callback(None)
                 if self.thread_store is not None:
                     executor.thread_store = None
+                if not persist:
+                    # 主动停用插件时能力已撤销。下一代服务在取得新授权后再对账。
+                    continue
+                if self.thread_store is not None:
                     if not self.thread_store.finish(task_id, "cancelled", error_msg):
                         # 线程已成功提交终态，只有 UI 回调尚未处理。
                         continue

@@ -885,6 +885,7 @@ class ShareHistoryCard(QWidget):
         # 清空按钮
         self._clear_btn = TransparentToolButton(AppIcon.DELETE, header)
         self._clear_btn.setEnabled(False)
+        self._clear_btn.hide()
         self._clear_btn.setToolTip("清空全部记录")
         self._clear_btn.setAccessibleName("清空全部记录")
         self._clear_btn.clicked.connect(self._on_clear_all)
@@ -1026,7 +1027,7 @@ class ShareHistoryCard(QWidget):
     def _render_records(self, records: List[Dict[str, Any]], update_search: bool = True, *, position=None):
         total = len(self._all_records)
         self._clear_btn.setEnabled(bool(total and self._loaded and not self._query and self._worker is None))
-        self._clear_btn.setToolTip("先清除搜索条件，再清空全部记录" if self._query else "清空全部记录")
+        self._clear_btn.setVisible(bool(total) and not self._query)
         self._status_lb.setText(f"{len(records)} / {total}" if self._query else f"共 {total} 条")
         empty = "没有匹配的分享记录" if total else "暂无分享记录\n分享会话或导出项目后，记录将出现在这里"
         self._content.set_records(
@@ -1117,7 +1118,8 @@ class ShareHistoryCard(QWidget):
         reply = QMessageBox.question(
             parent or self,
             "确认清空",
-            f"确定要清空全部 {len(self._all_records)} 条分享记录吗？\n只删除记录，不删除本地文件，也不会撤销已分享的链接。此操作不可撤销。",
+            f"确定要清空全部 {len(expected)} 条分享记录吗？\n"
+            "只删除记录，不删除本地文件，也不会撤销已分享的链接。此操作不可撤销。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )

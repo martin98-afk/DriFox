@@ -356,7 +356,7 @@ class ContextBreakdownTooltip(QWidget):
         # 空状态：未选择会话 / 模型（刚进入软件时常见），给出友好引导而非空白
         if data.get("empty"):
             self._set_pct_text("—", self._text_primary)
-            self._usage.setText("未选择会话或模型")
+            self._usage.setText("开始对话后，可在这里查看用量。")
             self._bar.refresh_theme()
             self._bar.set_segments([])
             self._rebuild_legend([])
@@ -373,7 +373,7 @@ class ContextBreakdownTooltip(QWidget):
         breakdown: List[Dict] = data.get("breakdown", []) or []
 
         # 占比文字（变色）
-        self._set_pct_text(f"{percent}%", ring_color)
+        self._set_pct_text(f"{percent}%" if budget else "—", ring_color)
         budget_txt = f"{budget:,}" if budget else "—"
         self._usage.setText(f"已用 {used:,} / {budget_txt} tokens")
 

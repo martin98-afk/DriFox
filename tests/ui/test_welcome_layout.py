@@ -407,6 +407,7 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
         ui_capture(ui_app["tm"], "draft")
         choose("草稿乙")
         assert editor.toPlainText() == "第二份" and not window._attachments
+        monkeypatch.setattr(window, "_needs_first_provider", lambda: False)
         QTest.keyClick(editor, Qt.Key_Return)
         warning = window._missing_model_warning
         assert warning.isVisible() and not editor.send_btn.is_stop_mode()
@@ -684,3 +685,39 @@ def test_home_completions_and_plugin_share_anchor(ui_app, qtbot, monkeypatch, tm
     finally:
         registry.unload_plugin(owner)
         area.clear()
+
+
+@pytest.mark.ui
+def test_first_send_goes_straight_to_provider_setup(ui_app, qtbot, monkeypatch, ui_capture):
+    """未配置供应商时，不必经过空的模型列表。返回对话后仍由用户决定是否发送。"""
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window, "_get_session_model_config", lambda *_: None)
+    window._create_new_session()
+    window._show_initial_welcome()
+    editor = window.input_area
+    editor.setPlainText("请总结这份文件")
+    attachment = str(Path(__file__).resolve())
+    window._on_files_dropped([attachment])
+    try:
+        qtbot.waitUntil(window._attach_container.isVisible)
+        QTest.mouseClick(editor.send_btn, Qt.LeftButton)
+        warning = window._missing_model_warning
+        action = next(b for b in warning.findChildren(QPushButton) if b.text() == "添加供应商")
+        ui_capture(tm, "setup-action")
+        QTest.mouseClick(action, Qt.LeftButton)
+        qtbot.waitUntil(lambda: tm._settings_fullwindow_active)
+        card = tm._settings_fullwindow_card
+        assert card._current_tab == "provider" and card._provider_view_request == "wall"
+        assert not window._model_selector_visible()
+        section = card.providerWebSection
+        qtbot.waitUntil(lambda: section._content_height > 0 and not section._waiting_for_content, timeout=10000)
+        ui_capture(tm, "setup-wall", delay=800)
+        card._nav_back_btn.click()
+        qtbot.waitUntil(tm._settings_fullwindow_host.isHidden)
+        assert editor.toPlainText() == "请总结这份文件" and window._attachments == [attachment]
+        assert editor.send_btn._send_enabled and not editor.send_btn.is_stop_mode()
+    finally:
+        window._clear_input_area()
+        window._clear_attachments()

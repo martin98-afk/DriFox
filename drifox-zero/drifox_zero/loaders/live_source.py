@@ -530,7 +530,7 @@ def _doc_value(node: ast.stmt | None) -> str | None:
     raise ValueError("文档字符串节点已改变")
 
 
-def _replace(item: Change, codes, undo, *, versioned=False):
+def _replace(item: Change, codes, undo, *, previous_globals=None):
     owner, name, before, after = item.owner, item.name, item.before, item.after
     if isinstance(after, ast.ClassDef):
         from drifox_zero.live import rebuild
@@ -621,10 +621,10 @@ def _replace(item: Change, codes, undo, *, versioned=False):
         if not isinstance(fn, types.FunctionType) or fn.__globals__ is not vars(item.module):
             raise ValueError(f"{qualname} 由外部实现，不能替换")
         reference = fn
-        if versioned:
+        if previous_globals is not None:
             from ._versions import preserve
 
-            fn = preserve(fn, undo)
+            fn = preserve(fn, undo, previous_globals)
         else:
             fn = getattr(fn, "__drifox_dispatch__", fn)
         old_code = fn.__code__
@@ -998,14 +998,14 @@ def _apply_batch(name, directory, paths, reload, record, epoch):
         record.update(files=len(snapshots), definitions=len(changes))
         from drifox_zero import turns
 
-        versioned = bool(bundled()[name]["system_services"].get("turn_bound") and turns.has_sessions())
-        if versioned:
+        namespaces = {}
+        if bundled()[name]["system_services"].get("turn_bound") and turns.has_sessions():
             from ._versions import protect_globals
 
-            protect_globals(changes, undo)
+            namespaces = protect_globals(changes, undo)
         for item, codes in changes:
             try:
-                _replace(item, codes, undo, versioned=versioned)
+                _replace(item, codes, undo, previous_globals=namespaces.get(item.module))
             except Exception:
                 node = item.after or item.before
                 reason = "definition_rejected"

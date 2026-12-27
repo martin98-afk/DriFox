@@ -4,7 +4,8 @@ import json
 import os
 import time
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, QPointF, Qt
+from PyQt5.QtGui import QInputMethodEvent, QWheelEvent
 from PyQt5.QtTest import QTest
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
@@ -61,11 +62,21 @@ def test_process_ui(qapp, tmp_path):
         QTest.keyClick(widget, Qt.Key_Space)
         wait_for(marker.exists)
         marker.unlink()
+        # 等待下一帧前暂存的输入必须在切换时丢弃。
+        widget._timer.stop()
+        QTest.mouseClick(widget, Qt.LeftButton)
+        widget._timer.stop()
+        assert widget._events
         write(entry, ENTRY.format(parent=os.getpid(), effect="os._exit(37)"))
         assert registry.reload_plugin(name, tmp_path)
-        wait_for(lambda: widget._generation == 2)
+        wait_for(lambda: controller.snapshot()["generation"] == 2)
+        widget._timer.start(20)
+        wait_for(lambda: widget._generation == 2 and widget._frame is not None)
+        assert not marker.exists() and not widget._events
         QTest.mouseClick(widget, Qt.LeftButton)
-        wait_for(lambda: controller.snapshot()["generation"] == 1 and widget._generation == 1)
+        wait_for(
+            lambda: controller.snapshot()["generation"] == 1 and widget._generation == 1 and widget._frame is not None
+        )
         assert not marker.exists()
         QTest.mouseClick(widget, Qt.LeftButton)
         wait_for(marker.exists)
@@ -88,6 +99,46 @@ def test_process_ui(qapp, tmp_path):
             widget.close()
         registry.unload_plugin(name)
     assert not controller.snapshot()["ready"]
+
+
+def test_remote_input_requires_visible_generation(qapp, tmp_path):
+    registry = UIPluginRegistry()
+    manifest = tmp_path / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir()
+    write(manifest, json.dumps({"ui_process": {"windows": [{"id": "input"}]}}))
+    entry = tmp_path / "ui/__init__.py"
+    entry.parent.mkdir()
+    receipt = tmp_path / "receipt"
+    write(entry, f"""
+from pathlib import Path
+from PyQt5.QtWidgets import QLineEdit
+class Input(QLineEdit):
+    def wheelEvent(self, event):
+        Path({str(receipt)!r}).write_bytes((self.text() + str(event.angleDelta().y())).encode())
+def register_ui(registry):
+    registry.register_window("remote-input", "input", Input)
+""")
+    widget = None
+    try:
+        assert registry.load_plugin("remote-input", tmp_path)
+        widget = registry._windows["input"].widget_class()
+        widget.resize(160, 40)
+        widget.show()
+        QTest.mouseClick(widget, Qt.LeftButton)
+        assert not widget._events
+        wait_for(lambda: widget._frame is not None)
+        commit = QInputMethodEvent()
+        commit.setCommitString("中文")
+        qapp.sendEvent(widget, commit)
+        wheel = QWheelEvent(QPointF(8, 8), QPointF(8, 8), QPoint(), QPoint(0, -120),
+                            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        qapp.sendEvent(widget, wheel)
+        wait_for(receipt.exists)
+        assert receipt.read_text(encoding="utf-8") == "中文-120"
+    finally:
+        if widget:
+            widget.close()
+        registry.unload_plugin("remote-input")
 
 
 def test_ui_process_rejects_duplicate_ids_before_launch(qapp, tmp_path):

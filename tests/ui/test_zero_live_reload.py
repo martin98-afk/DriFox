@@ -46,7 +46,7 @@ def test_desktop_and_im_continue_while_editing_qt():
     result = verify(stream=True)
     assert 0 < result["before"] <= result["at_reload"] < result["delivered"]
     assert result["service_recovered_while_streaming"]
-    assert result["parallel_versions"]
+    assert result["parallel_versions"] and result["parallel_stored"]
     assert result["service_process_crash_contained"]
     assert result["im"] == result["delivered"]
     assert result["stored"] and result["im_stored"] and result["distinct_sessions"]

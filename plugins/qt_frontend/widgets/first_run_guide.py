@@ -64,19 +64,22 @@ class FirstRunGuide(ScrollArea):
         intro.addSpacing(7)
         self.primary = PrimaryPushButton(hero)
         self.primary.clicked.connect(self._advance)
-        intro.addWidget(self.primary, 0, Qt.AlignLeft)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addWidget(self.primary)
+        self.skip = TransparentPushButton("稍后设置", hero)
+        self.skip.setToolTip("先进入首页，之后可在输入框下方选择模型")
+        self.skip.clicked.connect(self.finished)
+        actions.addWidget(self.skip)
+        actions.addStretch()
+        intro.addLayout(actions)
         hero_layout.addLayout(intro, 1)
         logo = QLabel(hero)
         logo.setPixmap(QIcon(":/icons/drifox.ico").pixmap(60, 60))
         hero_layout.addWidget(logo, 0, Qt.AlignVCenter)
         layout.addWidget(hero)
 
-        header = QHBoxLayout()
-        header.addWidget(_label("账户与安全", "heading"), 1)
-        self.skip = TransparentPushButton("跳过引导", column)
-        self.skip.clicked.connect(self.finished)
-        header.addWidget(self.skip)
-        layout.addLayout(header)
+        layout.addWidget(_label("账户与安全（可稍后设置）", "heading"))
         panel = QFrame()
         panel.setObjectName("guidePanel")
         rows = QVBoxLayout(panel)
@@ -88,11 +91,13 @@ class FirstRunGuide(ScrollArea):
         self.account_status, self.account_button = self._row(rows, "network", "账户云同步", "配置同步")
         self.account_button.clicked.connect(self.openAccount)
         security_hint, security_button = self._row(rows, "shield-check", "工具安全", "安全中心")
-        security_hint.setText("设置文件与命令的沙箱检查，选择人工或 AI 审批。")
+        security_hint.setText("设置读写文件、执行命令前的检查和审批方式。")
         security_button.clicked.connect(self.openSecurity)
-        mode_hint, mode_button = self._row(rows, "plug", "插件启动模式", "恢复正常" if safe_mode.is_safe_mode() else "安全模式")
+        mode_hint, mode_button = self._row(
+            rows, "plug", "插件启动模式", "恢复正常模式" if safe_mode.is_safe_mode() else "切换到安全模式"
+        )
         mode_hint.setText(
-            "安全模式 · 本次仅加载系统插件。" if safe_mode.is_safe_mode() else "正常模式 · 加载系统插件和已启用的用户插件。"
+            "安全模式 · 本次仅加载系统插件。" if safe_mode.is_safe_mode() else "正常模式 · 可重启并临时停用用户插件来排查问题。"
         )
         mode_button.clicked.connect(self._choose_startup_mode)
         layout.addWidget(panel)
@@ -155,20 +160,20 @@ class FirstRunGuide(ScrollArea):
 
     def _refresh_preferences(self):
         modes = {
-            secret_store.MODE_KEYRING: "系统钥匙串 · 本机凭据库存储，云端私有仓库同步明文。",
+            secret_store.MODE_KEYRING: "本机使用系统钥匙串。开启云同步后，密钥以明文上传。",
             secret_store.MODE_PASSWORD: "密码加密 · 换设备后可用同一密码解锁密钥。",
-            secret_store.MODE_NONE: "不加密 · API Key 明文保存在配置文件并同步到私有云仓库。",
+            secret_store.MODE_NONE: "API Key 以明文保存在本机。开启云同步后，私有仓库也会保存明文密钥。",
         }
         mode = self.cfg.secret_mode.value
         hint = modes.get(mode, "选择供应商密钥的保存方式。")
         if mode == secret_store.MODE_KEYRING and not secret_store.SecretStore().available:
-            hint = "本机钥匙串不可用，密钥将以明文保存并同步到私有云仓库。可改用密码加密。"
+            hint = "钥匙串不可用，密钥将在本机以明文保存。开启云同步后也会上传明文，可改用密码加密。"
         self.key_status.setText(hint)
         connected = self.cfg.personal_cloud_connected.value
         if connected:
             hint, action = "已连接云账户，可在个人信息中管理同步。", "管理同步"
         else:
-            hint, action = "可选 · 使用 Gitee 或 GitHub 同步用户偏好。", "配置同步"
+            hint, action = "可通过 Gitee 或 GitHub 同步偏好和供应商配置，包括 API Key。", "配置同步"
         self.account_status.setText(hint)
         self.account_button.setText(action)
         self.account_button.setAccessibleName(f"账户云同步，{action}")
@@ -179,9 +184,9 @@ class FirstRunGuide(ScrollArea):
         if model:
             hint, action = f"当前聊天模型 · {model}", "开始对话"
         elif has_provider:
-            hint, action = "供应商已连接，选择一个模型即可开始对话。", "选择模型"
+            hint, action = "已添加供应商。选择聊天模型后就可以发消息了。", "选择模型"
         else:
-            hint, action = "连接聊天模型，开始你的第一段对话。", "添加供应商"
+            hint, action = "选择模型服务，登录或填写 API Key。已有 API 地址可选「自定义供应商」。", "添加供应商"
         self.model_status.setText(hint)
         self.primary.setText(action)
         self.skip.setVisible(not model)

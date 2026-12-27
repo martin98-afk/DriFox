@@ -179,7 +179,8 @@ class BrowserWindowCard(QWidget):
         self._header = 84
         self._dock = 0
         self._design_mode = DesignMode(self)
-        self.setMinimumSize(360, 320)
+        # 工作台可以收窄至 320px，卡片比宿主宽会裁掉最右侧的菜单和关闭按钮。
+        self.setMinimumSize(320, 320)
         self._stack = QStackedWidget(self)
         self._shell = BrowserShell(self)
         self._inspector = Inspector(self._shell)

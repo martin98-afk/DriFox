@@ -5910,19 +5910,22 @@
       save.type = "submit";
       const errorText = el("p", "", "dri-schedule-error");
       errorText.setAttribute("role", "alert");
-      const cancel = button3("取消", () => schedules(null, botId, destination));
+      const fromDraft = destination && editing?.prompt && !editing.id;
+      const cancel = button3("取消", () => fromDraft ? dialog.close() : schedules(null, botId, destination));
       const actions = el("div", "", "dri-schedule-actions");
       actions.append(cancel, save);
       form.append(label4("名称", name), label4("发送给", target), label4("任务内容", prompt), label4("何时执行", kind), when, errorText, actions);
       form.noValidate = true;
       const clearError = () => {
         errorText.textContent = "";
+        actions.before(errorText);
         form.querySelector("[aria-invalid]")?.removeAttribute("aria-invalid");
       };
       form.addEventListener("input", clearError);
       form.addEventListener("change", clearError);
       const invalid = (field, message) => {
         errorText.textContent = message;
+        (field.closest("fieldset") || field.closest("label")).after(errorText);
         field.setAttribute("aria-invalid", "true");
         field.focus();
       };

@@ -17,11 +17,7 @@ from plugins.conversation_engine.core.conversation.chat_session import ChatSessi
 from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
-@pytest.fixture(autouse=True)
-def _fresh_service():
-    ConversationService.reset_instance()
-    yield
-    ConversationService.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_conversation_service")
 
 
 def _make_backend():

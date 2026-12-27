@@ -7,7 +7,7 @@ from weakref import WeakKeyDictionary
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QTimer, QVariantAnimation, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPixmap
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ..utils.app_icon import AppIcon
 
@@ -168,7 +168,11 @@ class InfoBarManager(QObject):
         bottom = self.position == InfoBarPosition.BOTTOM
         # 窗口改宽/改高时直接跟住宿主，避免跟手操作拖尾。
         animate = (entering is not None or compact) and parent.isVisible()
+        # 无边框窗口的标题栏会在布局切换时置顶，顶部通知需避开其按钮。
+        title_bar = getattr(parent, "titleBar", None)
         offset = 14
+        if not bottom and isinstance(title_bar, QWidget) and title_bar.isVisibleTo(parent):
+            offset = max(offset, title_bar.geometry().bottom() + 7)
         previous = None
         limit = max(120, parent.width() - 28)
         for bar in group:

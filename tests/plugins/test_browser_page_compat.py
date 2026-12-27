@@ -64,8 +64,12 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
-def test_browser_view_injects_intersection_observer_for_remote_pages(qtbot):
+def test_browser_view_injects_intersection_observer_for_remote_pages(qtbot, monkeypatch):
     browser_view = _load_browser_view()
+    # 新版 Servo 原生提供 IntersectionObserver。单独标记脚本是否注入，验证本地与远程边界。
+    monkeypatch.setattr(
+        browser_view, "_PAGE_COMPAT_SCRIPT", "window.__compatLoaded = true;\n" + browser_view._PAGE_COMPAT_SCRIPT
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
@@ -78,7 +82,7 @@ def test_browser_view_injects_intersection_observer_for_remote_pages(qtbot):
         view.loadFinished.connect(loaded.append)
         view.setHtml("<!doctype html><title>local</title><p>local</p>")
         qtbot.waitUntil(lambda: bool(loaded), timeout=30000)
-        assert _eval(view, qtbot, "typeof IntersectionObserver") == "undefined"
+        assert _eval(view, qtbot, "typeof window.__compatLoaded") == "undefined"
 
         loaded.clear()
         view.setUrl(QUrl(f"http://127.0.0.1:{server.server_port}/"))
@@ -87,6 +91,7 @@ def test_browser_view_injects_intersection_observer_for_remote_pages(qtbot):
             lambda: _eval(view, qtbot, "window.__log && window.__log.near !== null"),
             timeout=6000,
         )
+        assert _eval(view, qtbot, "window.__compatLoaded") is True
         first = _eval(view, qtbot, "JSON.stringify(window.__log)")
         assert '"io":"function"' in first
         assert '"near":true' in first

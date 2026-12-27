@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from functools import lru_cache
-from types import FunctionType
+from types import CodeType, FunctionType
 
 from .. import turns
 
@@ -39,7 +39,7 @@ def _dispatcher(count, kind):
     return namespace["factory"](*([None] * count)).__code__
 
 
-def preserve(fn, undo, namespace=None):
+def preserve(fn, undo, namespace):
     """原引用仍可调用。新代码写入独立函数，每一代共享一份旧函数。"""
     if not turns.has_sessions():
         return fn
@@ -69,18 +69,30 @@ def preserve(fn, undo, namespace=None):
             fn.__signature__ = inspect.signature(fn)
         undo.callback(setattr, fn, "__code__", fn.__code__)
         fn.__code__ = code
-    turns.remember(impl, _clone(impl, namespace if namespace is not None else impl.__globals__.copy()), undo=undo)
+    turns.remember(impl, _clone(impl, namespace), undo=undo)
     return impl
 
 
+def _uses_global(code, names):
+    if not names.isdisjoint(code.co_names):
+        return True
+    return any(isinstance(item, CodeType) and _uses_global(item, names) for item in code.co_consts)
+
+
 def protect_globals(changes, undo):
-    """常量变化也会影响未改动的旧方法。在更新前复制该模块的全局绑定。"""
+    """每个模块每次发布只复制一次旧表，避免批量更新时逐函数复制整张全局表。"""
     groups = {}
     for item, _ in changes:
-        if item.owner is item.module and not isinstance(vars(item.module).get(item.name), FunctionType):
-            groups.setdefault(item.module, set()).add(item.name)
+        names = groups.setdefault(item.module, set())
+        if item.owner is item.module and (
+            item.after is None or not isinstance(vars(item.module).get(item.name), FunctionType)
+        ):
+            names.add(item.name)
+    namespaces = {module: vars(module).copy() for module in groups}
     for module, names in groups.items():
-        namespace = vars(module).copy()
+        if not names:
+            continue
+        namespace = namespaces[module]
         candidates = list(namespace.values())
         for obj in tuple(candidates):
             if isinstance(obj, type) and obj.__module__ == module.__name__:
@@ -89,9 +101,11 @@ def protect_globals(changes, undo):
             if isinstance(fn, (classmethod, staticmethod)):
                 fn = fn.__func__
             if isinstance(fn, property):
-                fn = fn.fget
+                candidates.extend((fn.fget, fn.fset, fn.fdel))
+                continue
             if not isinstance(fn, FunctionType) or fn.__globals__ is not vars(module):
                 continue
             actual = getattr(fn, "__drifox_dispatch__", fn)
-            if not names.isdisjoint(actual.__code__.co_names):
+            if _uses_global(actual.__code__, names):
                 preserve(fn, undo, namespace)
+    return namespaces

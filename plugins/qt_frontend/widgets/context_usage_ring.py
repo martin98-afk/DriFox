@@ -2,7 +2,7 @@
 
 from PyQt5.QtCore import QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QAbstractButton
 
 from ..utils.design_tokens import Animations, Colors, qcolor_from_token
 from ..utils.motion import retarget
@@ -10,7 +10,7 @@ from .context_usage_tooltip import ContextBreakdownTooltip
 from .usage_feedback import position_usage_tip
 
 
-class ContextUsageRing(QWidget):
+class ContextUsageRing(QAbstractButton):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._percent = 0
@@ -38,6 +38,10 @@ class ContextUsageRing(QWidget):
         self._cache_data = {}
 
         self.setAccessibleName("上下文占用")
+        self.setAccessibleDescription("暂无用量数据")
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.clicked.connect(self._show_tooltip)
         self.setFixedSize(22, 22)
         self.setMouseTracking(True)
 
@@ -81,7 +85,10 @@ class ContextUsageRing(QWidget):
 
         previous_budget = self._budget_tokens
         self._percent = max(0, min(100, int(percent)))
-        self.setAccessibleDescription(f"已用 {used_tokens} / {budget_tokens} tokens，{self._percent}%")
+        if budget_tokens:
+            self.setAccessibleDescription(f"已用 {used_tokens} / {budget_tokens} tokens，{self._percent}%")
+        else:
+            self.setAccessibleDescription(f"已用 {used_tokens} tokens" if used_tokens else "暂无用量数据")
         self._used_tokens = used_tokens
         self._budget_tokens = budget_tokens
         self._normal_tokens = normal_tokens
@@ -167,11 +174,21 @@ class ContextUsageRing(QWidget):
         # 缓存统计紧跟用量更新，不再重复构建图例、压缩明细和堆叠条。
         tip = self._tooltip_obj
         if tip is not None:
-            if not tip.update_cache_stats(self._cache_data):
+            if self._empty() or not tip.update_cache_stats(self._cache_data):
                 self._rebuild_tooltip()
             elif tip.isVisible():
                 position_usage_tip(self, tip)
         self.update()
+
+    def _empty(self) -> bool:
+        # 切换到空白会话时，缓存统计是字段齐全、数值全零的字典。
+        return not (
+            self._budget_tokens
+            or self._used_tokens
+            or self._percent
+            or self._breakdown
+            or any(self._cache_data.values())
+        )
 
     def _rebuild_tooltip(self, force: bool = False):
         # [PERF T35] 未构造则早退：set_usage 2Hz 调用本方法，tooltip 未 hover
@@ -180,7 +197,7 @@ class ContextUsageRing(QWidget):
             return
         self._tooltip.set_data(
             {
-                "empty": not (self._budget_tokens or self._percent or self._breakdown or self._cache_data),
+                "empty": self._empty(),
                 "used_tokens": self._used_tokens,
                 "budget_tokens": self._budget_tokens,
                 "percent": self._percent,
@@ -205,6 +222,7 @@ class ContextUsageRing(QWidget):
         position_usage_tip(self, tip)
 
     def _show_tooltip(self):
+        self._tooltip_timer.stop()
         tip = self._ensure_tooltip()
         self._rebuild_tooltip(force=True)
         if tip.isVisible():
@@ -256,18 +274,31 @@ class ContextUsageRing(QWidget):
     def enterEvent(self, a0):
         self._tooltip_timer.start(300)
 
-    def leaveEvent(self, a0):
+    def _hide_tooltip(self):
         self._tooltip_timer.stop()
         if self._tooltip_obj is not None:
             self._tooltip_obj.hide()
+
+    def leaveEvent(self, a0):
+        self._hide_tooltip()
+
+    def focusOutEvent(self, event):
+        self._hide_tooltip()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.click()
+        elif event.key() == Qt.Key_Escape and self._tooltip_obj is not None and self._tooltip_obj.isVisible():
+            self._hide_tooltip()
+        else:
+            super().keyPressEvent(event)
 
     def hideEvent(self, a0):
         if self._arc_motion is not None:
             self._arc_motion.stop()
         self._shown_percent = float(self._percent)
-        self._tooltip_timer.stop()
-        if self._tooltip_obj is not None:
-            self._tooltip_obj.hide()
+        self._hide_tooltip()
         super().hideEvent(a0)
 
     def wheelEvent(self, a0):
@@ -282,6 +313,20 @@ class ContextUsageRing(QWidget):
         h = self.height()
         margin = 3
         stroke_w = 2.0
+
+        if self.hasFocus():
+            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+
+        # 没有可画的进度和缓存水位时显示信息图标，避免空环看起来像单选框。
+        if not self._shown_percent and self._cache_hit_rate < 0.05:
+            ink = qcolor_from_token(Colors.TEXT_SECONDARY)
+            painter.setPen(QPen(ink, 1.5))
+            painter.drawEllipse(QRectF(3, 3, 16, 16))
+            painter.setPen(QPen(ink, 1.8, Qt.SolidLine, Qt.RoundCap))
+            painter.drawPoint(11, 7)
+            painter.drawLine(11, 11, 11, 15)
+            return
 
         # === 水填效果：缓存命中率 ===
         if self._cache_hit_rate >= 0.05:

@@ -47,3 +47,29 @@ def test_history_caption_reads_once_and_resets(qtbot, monkeypatch):
     assert js(reset) is True
     js("state.motion = false; startCaptionSlide(testRow)")
     assert js(reset) is True
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_branch_suffix_stays_outside_clipped_title(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    title = "请给一份本周工作总结的示例并列出后续安排"
+    records = [
+        {"session_id": "original", "project": "示例", "title": title},
+        {"session_id": "fork", "project": "示例", "title": title + " [分支]"},
+    ]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(240, 460)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.branch-caption')") is True, timeout=10000)
+    js("window.forkButton = host.querySelector('.branch-caption'); window.forkRow = forkButton.parentNode")
+    assert js("forkButton.getAttribute('aria-label')") == records[1]["title"]
+    assert js("forkButton.querySelector('.caption-text').textContent") == title
+    assert js("forkButton.clientWidth - forkButton.querySelector('.caption').clientWidth") > 25
+    assert js("host.querySelectorAll('.pick:not(.branch-caption)').length") >= 1
+    js("updateRow(forkRow, {...forkRow._item, title:'已重命名'})")
+    assert js("forkButton.classList.contains('branch-caption')") is False
+    assert js("forkButton.querySelector('.caption-text').textContent") == "已重命名"

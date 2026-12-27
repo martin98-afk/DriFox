@@ -76,7 +76,11 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(second.run(asyncio.run, self.read(3)), middle)
         worker, = self.worker._retained
         del first
-        worker.process.join(3)
+        # 退役线程自己负责 join。并发 join 同一进程会争用 waitpid，先确认快照已由该线程释放。
+        deadline = time.monotonic() + 3
+        while Path(worker.temp.name).exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(Path(worker.temp.name).exists())
         self.assertFalse(worker.process.is_alive())
         self.assertEqual(asyncio.run(self.read(3)), new)
 

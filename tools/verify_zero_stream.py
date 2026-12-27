@@ -336,6 +336,9 @@ def drive_stream(app, root):
     yield from wait(lambda: (data / "delivered").exists(), "IM complete", 18)
     yield from wait(lambda: extra_id in live.VERSION_PROOF, "new session used new implementation")
     assert live.VERSION_PROOF == {extra_id}, live.VERSION_PROOF
+    # 工作线程进入收尾方法时可能还未投递终态。提前断开订阅会取消尚未完成的请求。
+    yield from wait(lambda: any(e["type"] in ("run_finished", "run_stopped") for e in updates), "parallel completion")
+    assert updates[-1]["type"] == "run_finished" and updates[-1]["ok"], updates[-1]
     disconnect()
     response = (data / "outbox").read_text()
     assert response.strip() == expected
@@ -366,7 +369,8 @@ def drive_stream(app, root):
     write(root / "expected.txt", expected)
     desktop_turn = check_turn(session, "请回复本地验收消息")
     im_turn = check_turn(im_session, "测试后台独立会话")
-    assert desktop_turn != im_turn
+    parallel_turn = check_turn(extra_id, "新版并行验收")
+    assert len({desktop_turn, im_turn, parallel_turn}) == 3
     assert registry._service_scopes.get("zero-loopback") is adapter and not adapter.closed
     assert box is chat.input_area and chat.backend is backend and backend.selected_session_id == session
     assert registry._service_scopes.get("system-im") is im and not im.closed
@@ -389,6 +393,7 @@ def drive_stream(app, root):
                 stored=stored(session),
                 im=len(response),
                 im_stored=stored(im_session),
+                parallel_stored=stored(extra_id),
                 service_recovered_while_streaming=True,
                 parallel_versions=True,
                 service_process_crash_contained=True,

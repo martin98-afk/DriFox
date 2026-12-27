@@ -21,7 +21,7 @@ from plugins.qt_frontend.widgets.cards.settings import plugin_settings_page as p
 
 
 class _FakePM:
-    """最小 PluginManager 替身：页面只用到 is_initialized / list_plugins / is_enabled"""
+    """设置页与其主题加载器共用的插件管理器替身。"""
 
     def __init__(self, plugins, enabled):
         self._plugins = plugins
@@ -29,6 +29,11 @@ class _FakePM:
 
     def is_initialized(self) -> bool:
         return True
+
+    def get_theme_paths(self):
+        from plugins.qt_frontend.utils.theme_manager import _BUILTIN_THEMES_DIR
+
+        return [_BUILTIN_THEMES_DIR]
 
     def list_plugins(self):
         return list(self._plugins)
@@ -172,6 +177,26 @@ def test_search_by_plugin_name_and_field_label(env, qapp):
     page._apply_filter()
     visible = [r._entry.info.name for r in page._rows if not r.isHidden()]
     assert visible == ["browser"]
+
+
+def test_hidden_plugin_match_can_be_revealed_without_retyping(env, qtbot):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload(force=True)
+    page._search.setText("语音 Key")
+    page._apply_filter()
+    assert page.selected_plugin() == "voice-reply"
+    page._type_combo.setCurrentIndex(page._type_keys.index("tools"))
+    page._search.setText("browser")
+    page._apply_filter()
+    assert not page._visible_names and "1 个" in page._empty_text.text()
+    assert page._reset.text() == "显示匹配的插件"
+    assert page._result_count.text() == "显示 0 / 1 个匹配项"
+    page._reset.click()
+    assert page._search.text() == "browser"
+    assert page._filter == "all" and page._type_filter is None
+    assert page._visible_names == {"browser"} and page.selected_plugin() == "browser"
+    assert not page._search_timer.isActive()
 
 
 def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
@@ -438,6 +463,29 @@ def test_settings_search_routes_to_matching_plugin(env, qtbot, fresh_ui_registry
     else:
         card._nav_buttons["plugins"].click()
     assert card.showing_plugin_settings("browser")
+    assert card._nav_frame.isHidden()
+    assert card.__dict__.get("_nav_anim") is None
+
+
+def test_hide_during_plugin_navigation_finishes_layout(env, qtbot, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    card._set_active_page("plugins")
+    anim = card._nav_anim
+    assert anim.state() == anim.Running
+    card.hide()
+    assert anim.state() == anim.Stopped
+    assert card._nav_frame.isHidden()
+    assert card._nav_frame.maximumWidth() == card._nav_full_width
+    card.show()
+    card._exit_fullwidth_mode()
+    qtbot.waitUntil(lambda: anim.state() == anim.Stopped)
+    assert card._nav_frame.isVisible() and card._nav_frame.width() == card._nav_full_width
 
 
 def test_type_combo_filters_by_component(env, qapp):
@@ -479,6 +527,14 @@ def test_detail_shows_config_form_for_schema_plugin(env, qapp):
     assert any("在线 Key" in t for t in texts)
 
 
+def test_permission_summary_distinguishes_service_group_and_unknown():
+    level, summary = page_mod._permission_description("service.demo:query")
+    assert level == "high" and "demo" in summary
+    assert page_mod._permission_description("not.registered")[0] == "unknown"
+    assert page_mod._permission_description("no_such_group.*")[0] == "unknown"
+    assert page_mod._permission_description("*")[0] == "high"
+
+
 def test_detail_without_schema_has_permissions_and_about(env, qapp):
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)
@@ -494,8 +550,10 @@ def test_detail_without_schema_has_permissions_and_about(env, qapp):
     about_body = detail._pages["about"].widget()
     assert about_body is not None
     # 权限页渲染能力 id（browser 声明 ui.notify）
-    texts = [w.text() for w in perms_body.findChildren(page_mod.BodyLabel)]
-    assert "ui.notify" in texts
+    labels = perms_body.findChildren(page_mod.CaptionLabel, "permCap")
+    assert "ui.notify" in [w.text() for w in labels]
+    descriptions = perms_body.findChildren(page_mod.BodyLabel, "permSummary")
+    assert any(w.text() == "在应用内显示通知" and w.toolTip() for w in descriptions)
 
 
 @pytest.fixture()

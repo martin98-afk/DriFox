@@ -102,6 +102,40 @@ def _models_row(card):
     raise AssertionError("schema 缺少 models 行")
 
 
+def test_custom_provider_is_independent_of_first_template(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
+
+    preset, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(preset)
+    card = mod.ProviderEditWebCard(provider_name="", provider_info={}, is_new=True)
+    qtbot.addWidget(card)
+    custom = card._provider_type
+    assert "自定义" in custom
+    assert not card._form["api_url"] and not card._models
+    assert card._auth_type() == "none"
+    rows = {r["key"]: r for r in card._schema()["sections"][0]["rows"]}
+    assert rows["pe:field:provider_type"]["options"][0]["value"] == custom
+    assert not rows["pe:field:api_key"]["buttons"]
+    card._write_value("pe:field:api_key", "sample")
+    assert card._auth_type() == "bearer"
+    generation = card._fetch_generation
+    card._write_value("pe:field:provider_type", "DeepSeek")
+    assert card._form["api_url"] == "https://api.deepseek.com"
+    assert card._form["api_key"] == ""
+    card._write_value("pe:field:api_key", "another-sample")
+    card._write_value("pe:field:provider_type", custom)
+    card._accept_fetch(generation, ["stale"], ["removed"], "")
+    assert not card._models and not card._filtered_out_models
+    assert not card._form["api_url"] and not card._form["api_key"]
+    card._write_value("pe:field:api_url", "http://127.0.0.1:8000/v1")
+    card._dispatch("pe:model:add:local-chat")
+    with qtbot.waitSignal(card.saved) as saved:
+        card._on_save()
+    name, data = saved.args
+    assert name == custom and data["认证方式"] == "none"
+    assert data["模型名称"] == "local-chat" and data["API_KEY"] == ""
+
+
 def test_provider_model_unified_list_schema_and_actions(qapp, monkeypatch):
     card, _fake = _provider_card(monkeypatch)
     row = _models_row(card)

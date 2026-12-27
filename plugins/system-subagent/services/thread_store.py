@@ -186,6 +186,19 @@ class AgentThreadStore:
         self.execute(f"CREATE TABLE IF NOT EXISTS {self.closed} (thread_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
         self.ready = True
 
+    def recover_retired_service(self, task_store):
+        """仅在新服务第一次绑定时执行。旧服务撤权后无法用旧连接记录取消状态。"""
+        self.ensure()
+        rows = self.execute(
+            f"SELECT turn_id FROM {self.turns} WHERE owner=? AND status IN ('running','paused','stopping')",
+            (self.owner,),
+        )
+        reason = "子代理服务已停用，原任务已取消"
+        for row in rows:
+            turn_id = row["turn_id"]
+            if self.finish(turn_id, "cancelled", reason):
+                task_store.update_status(turn_id, "cancelled", error=reason)
+
     def is_closed(self, thread_id):
         return bool(self.execute(f"SELECT 1 FROM {self.closed} WHERE thread_id=?", (thread_id,)))
 

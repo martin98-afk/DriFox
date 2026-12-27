@@ -234,6 +234,24 @@ def drive_mailbox(app, root, chat, tm, wait):
     def headers():
         return [b["data"] for b in blocks(panel._message_card) if b.get("custom_type") == "subagent_turn"]
 
+    def visible_turns(*states):
+        # set_content 更新数据早于 Servo 排版。实际卡片要在下一轮仍在等待时就显示分隔线。
+        expected = [[f"第 {n} 轮", text, state] for n, (text, state) in enumerate(zip((TASK, FOLLOW), states), 1)]
+        script = """JSON.stringify(Array.from(document.querySelectorAll('.subagent-turn'), el => {
+            const rect = el.getBoundingClientRect();
+            const fields = ['.st-number', '.st-prompt', '.st-state'].map(s => el.querySelector(s)?.textContent);
+            return [fields, rect.top, rect.bottom, el.querySelector('.st-line')?.getBoundingClientRect().width];
+        }))"""
+        deadline = time.monotonic() + 6
+        while True:
+            raw = yield from dom(panel._message_card, script)
+            rows = json.loads(raw) if raw else []
+            if [r[0] for r in rows] == expected and all(r[2] > r[1] and r[3] > 0 for r in rows):
+                assert all(a[2] < b[1] for a, b in zip(rows, rows[1:])), rows
+                return
+            assert time.monotonic() < deadline, (expected, rows)
+            yield 50
+
     data = root / "data"
     box = chat.input_area
     previous = root / "mailbox-first.json"
@@ -260,6 +278,7 @@ def drive_mailbox(app, root, chat, tm, wait):
         yield from wait(lambda: len(headers()) == 2, "restore both turns")
         assert [h["prompt"] for h in headers()] == [TASK, FOLLOW], headers()
         assert [h["status"] for h in headers()] == ["finished", "finished"]
+        yield from visible_turns("已完成", "已完成")
         yield 1500
         assert_replies(*pairs)
         assert not chat._is_streaming
@@ -402,12 +421,14 @@ def drive_mailbox(app, root, chat, tm, wait):
     panel = yield from open_quote()
     yield from wait(lambda: len(headers()) == 1, "first turn")
     assert headers()[0]["prompt"] == TASK, headers()
+    yield from visible_turns("已完成")
     panel._message.setText(FOLLOW)
     QTest.mouseClick(panel._apply_button, Qt.LeftButton)
     yield from wait(lambda: (data / "followup").exists() and len(headers()) == 2, "followup")
     assert [h["prompt"] for h in headers()] == [TASK, FOLLOW], headers()
     assert [h["status"] for h in headers()] == ["finished", "running"]
-    yield 550
+    yield from visible_turns("已完成", "执行中")
+    yield 180
     assert tm.grab().save(str(root / "stage-turn-running.png"))
     # 第二轮正在等模型返回。连续两次保存服务源码，不得取消任务或留下一条假运行记录。
     registry = CapabilityRegistry.get_instance()
@@ -435,17 +456,11 @@ def drive_mailbox(app, root, chat, tm, wait):
     current = registry._service_scopes["system-subagent"]
     assert current._service_sources[service_file] == source_revision(service_file.read_bytes())
     assert chat._subagent_service().manager.get_task_logs(running[0])["status"] == "finished"
-    yield 500
+    yield from visible_turns("已完成", "已完成")
+    yield 250
     assert tm.grab().save(str(root / "stage-turns.png"))
     assert [h["number"] for h in headers()] == [1, 2]
     assert CHECKED in panel._message_card.get_plain_text()
-    titles = yield from dom(
-        panel._message_card,
-        "JSON.stringify(Array.from(document.querySelectorAll('.subagent-turn'), el => el.textContent))",
-    )
-    titles = json.loads(titles)
-    assert len(titles) == 2 and TASK in titles[0] and FOLLOW in titles[1], titles
-    assert all("已完成" in title for title in titles)
     pairs.append((CHECKED, CLOSED))
     assert_replies(*pairs)
     all_steps = json.loads((data / "mailbox.json").read_bytes())

@@ -1312,8 +1312,10 @@ store.start("remote", "remote", "session", "session", "", "explore", "检查", "
 report = store.publish("remote", "report", "进展")
 assert store.claim(report)
 assert store.finish("remote", "finished", "结果")
+store.start("working", "working", "other", "other", "", "explore", "仍在执行", "", "model")
 print("REPORT " + report, flush=True)
 sys.stdin.readline()
+assert store.find_turn("other", "working")["status"] == "running"
 assert len(store.deliveries("session")) == 2
 db.close()
 """
@@ -1325,6 +1327,8 @@ db.close()
     ) as proc:
         try:
             report = next(line.strip().split()[1] for line in proc.stdout if line.startswith("REPORT "))
+            store.recover_retired_service(runtime.SubAgentTaskStore(store.db))
+            assert store.find_turn("other", "working")["status"] == "running"
             assert not store.pending_session_ids()
             assert not store.deliveries("session")
             assert not store.claim(report)
@@ -1411,3 +1415,44 @@ def test_parent_shutdown_archives_before_executor_leaves_request(store, manager,
     assert not worker.isRunning()
     assert [(e["kind"], e["terminal"]) for e in store.deliveries("session")] == [("final", "cancelled")]
     assert manager._task_store.get("active")["status"] == "cancelled"
+
+
+def test_reenable_reconciles_revoked_service_without_cancelling_other_processes(store, manager, monkeypatch):
+    peer = AgentThreadStore(store.db, f"{os.getpid()}@0")
+    peer.ensure()
+    store.ensure()
+    peer.start("peer", "peer", "other", "other", "", "remote", "", "", "model")
+    entered, release = Event(), Event()
+
+    def respond(self, messages, *args):
+        entered.set()
+        assert release.wait(5)
+        return "迟到的结果", [], ""
+
+    monkeypatch.setattr(runtime.SubAgentExecutor, "_make_api_call", respond)
+    ref = {}
+    assert manager.execute_task("old", "explore", "等待", session_id="session", executor_ref=ref)
+    worker = ref["executor"]
+    try:
+        assert entered.wait(5)
+        # 旧服务卸载时已经失去 storage.db。不能靠卸载回调写入，也不能等 PID 消失。
+        with monkeypatch.context() as revoked:
+            revoked.setattr(store, "finish", lambda *a: pytest.fail("试图使用已撤销的数据库能力"))
+            manager.cancel_all("服务已停用", persist=False)
+        assert not manager.get_running_tasks()
+        assert worker._log_store_callback is None and worker.thread_store is None
+        new_store = AgentThreadStore(store.db, store.owner)
+        new_store.recover_retired_service(manager._task_store)
+        new_store.recover_retired_service(manager._task_store)
+        assert new_store.find_turn("session", "old")["status"] == "cancelled"
+        assert manager._task_store.get("old")["status"] == "cancelled"
+        assert peer.find_turn("other", "peer")["status"] == "running"
+        assert [e["terminal"] for e in new_store.deliveries("session")] == ["cancelled"]
+        new_store.start("next", "old", "session", "session", "old", "explore", "继续", "", "model")
+        other_window = AgentThreadStore(store.db, store.owner)
+        assert other_window.find_turn("session", "next")["status"] == "running"
+    finally:
+        release.set()
+        worker.wait(5000)
+    assert not worker.isRunning()
+    assert manager._task_store.get("old")["status"] == "cancelled"

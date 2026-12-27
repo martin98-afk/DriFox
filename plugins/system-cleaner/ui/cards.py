@@ -45,7 +45,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .cleaner import _CacheItemRow, _ElidedLabel, _on_accent_text, _styled_cleaner_confirm, _styled_cleaner_info
+from .cleaner import _CacheItemRow, _ElidedLabel, _on_accent_text, _styled_cleaner_confirm
 from .icons import svg_pixmap
 from .scanner import (
     CACHE_DEFS,
@@ -267,6 +267,7 @@ class SystemCleanerCard(QWidget):
         self._clean_thread: Optional[QThread] = None
         self._clean_worker: Optional[_CleanWorker] = None
         self._is_scanning = False
+        self._scanned_root = None
         self._last_clean_time: Optional[str] = None
         self._last_mem_release_time: Optional[str] = None
         self._cache_rows: Dict[str, _CacheItemRow] = {}
@@ -965,7 +966,8 @@ class SystemCleanerCard(QWidget):
         self._refresh_btn.setEnabled(False)
 
         self._cleanup_scan()
-        w = _ScanWorker(drifox)
+        self._scanned_root = drifox.absolute()
+        w = _ScanWorker(self._scanned_root)
         t = QThread()  # 无 parent：卡片销毁不析构运行中线程，生命周期由 finished→deleteLater 链接管
         w.moveToThread(t)
         t.started.connect(w.run)
@@ -995,6 +997,7 @@ class SystemCleanerCard(QWidget):
     def _on_scan_error(self, err: str):
         self._is_scanning = False
         self._refresh_btn.setEnabled(True)
+        self._scanned_root = None
         self._clean_cache_btn.setText("扫描失败，请刷新")
         self._set_status("扫描失败")
         logger.error(f"[SystemCleaner] 扫描失败: {err}")
@@ -1002,7 +1005,7 @@ class SystemCleanerCard(QWidget):
     # ── 缓存清理 ──
 
     def _on_clean_cache_clicked(self):
-        if self._is_cleaning or self._is_scanning:
+        if self._is_cleaning or self._is_scanning or self._scanned_root is None:
             return
 
         selected = []
@@ -1036,8 +1039,9 @@ class SystemCleanerCard(QWidget):
         self._start_cache_clean(selected, total_size)
 
     def _start_cache_clean(self, selected: list, total_size: int):
-        drifox = _drifox_dir()
-        if drifox is None:
+        drifox = self._scanned_root
+        if drifox is None or drifox != _drifox_dir().absolute():
+            self._async_scan(force=True)
             return
 
         self._is_cleaning = True
@@ -1073,21 +1077,14 @@ class SystemCleanerCard(QWidget):
         self._refresh_btn.setEnabled(True)
 
         total_freed = sum(freed.values())
-        self._clean_cache_btn.setText(f"清理完成，释放 {_format_size(total_freed)}")
-        self._set_status("")
-
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
         self._last_clean_time = now
-        self._last_clean_lb.setText(f"上次清理: {now}")
+        result = "部分未删除" if total_freed < self._clean_total_size else "清理完成"
+        self._last_clean_lb.setText(f"{result} · 已释放 {_format_size(total_freed)}")
+        self._last_clean_lb.setToolTip(f"{now}  {self._last_clean_lb.text()}")
 
         self._async_scan(force=True)
         self._refresh_memory()
-
-        QTimer.singleShot(3000, self._reset_cache_clean_btn)
-
-    def _reset_cache_clean_btn(self):
-        if not self._is_cleaning:
-            self._update_cache_button()
 
     def _on_clean_error(self, err: str):
         self._is_cleaning = False
@@ -1100,15 +1097,15 @@ class SystemCleanerCard(QWidget):
     # ── 辅助 ──
 
     def _update_cache_button(self):
-        if self._is_cleaning or self._is_scanning:
+        if self._is_cleaning or self._is_scanning or self._scanned_root is None:
             return
 
-        sizes = [row.get_contribution() for row in self._cache_rows.values() if row.get_contribution()]
+        sizes = [size for row in self._cache_rows.values() if (size := row.get_contribution())]
         self._count_lb.setText(f"已选 {len(sizes)} / {len(self._cache_rows)} 项")
         self._clean_cache_btn.setEnabled(bool(sizes))
         if sizes:
             text = f"清理所选 · {_format_size(sum(sizes))}"
-        elif any(row._checkbox.isEnabled() for row in self._cache_rows.values()):
+        elif any(row.can_clean() for row in self._cache_rows.values()):
             text = "请勾选要清理的项目"
         else:
             text = "暂无可清理的文件"

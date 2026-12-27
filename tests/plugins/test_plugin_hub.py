@@ -172,7 +172,10 @@ def _open_positions(hub, qtbot, row="", *, hover=False):
 def test_compact_action_gaps_are_inert(studio, qtbot):
     js = studio.js
     studio.page.setFixedWidth(401)
-    qtbot.waitUntil(lambda: js("window.innerWidth") == 401)
+    # Servo 先更新视口，随后才会触发 resize 并重排卡片。等实际双列布局再取悬停坐标。
+    qtbot.waitUntil(
+        lambda: js("window.innerWidth === 401 && document.querySelectorAll('.hub-row')[1]?.children.length === 2")
+    )
     studio.point(".hub-open .hub-title")
     qtbot.waitUntil(lambda: js("document.querySelector('.hub-actions').offsetWidth") > 0)
     buttons = js("""Array.from(document.querySelector('.hub-actions').children, b=>{
@@ -371,6 +374,18 @@ def test_focus_transfer_dismisses_menu_and_pin_does_not_open(hub, qtbot):
     hub.api["set_pinned"].assert_called_once_with("test-card", True)
     hub.reg.toggle_floating_card.assert_not_called()
     assert hub.page.isVisible()
+
+
+def test_hub_search_combines_plugin_id_and_title(hub, qtbot):
+    js = hub.js
+    js("search.input.value = '  TEST-WIN   窗口 '; search.input.dispatchEvent(new Event('input'))")
+    titles = "Array.from(document.querySelectorAll('.hub-open .hub-title'), node => node.textContent)"
+    qtbot.waitUntil(lambda: js(titles) == ["B 窗口"])
+    js("search.input.value = '卡片 test-win'; search.input.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js(titles) == [])
+    assert not js("document.querySelector('.hub-empty').hidden")
+    js("search.input.value = ''; search.input.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: len(js(titles)) == 3)
 
 
 def test_pin_and_unpin_in_place_including_after_reopening(hub, qtbot, monkeypatch):

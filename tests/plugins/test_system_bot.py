@@ -1537,10 +1537,10 @@ def test_schedule_from_group_draft(bot, qtbot):
     assert js("return new Date(root.querySelector('input[type=datetime-local]').value).getTime() > Date.now()")
     assert js("return root.querySelector('.dri-schedule-error').textContent") == ""
     js("root.querySelector('.dri-schedule-actions button[type=button]').click();return true")
-    qtbot.waitUntil(lambda: bool(js("return !root.querySelector('.dri-schedule-editor')")))
+    qtbot.waitUntil(lambda: bool(js("return !root.querySelector('.pi-settings[open]')")))
     assert js("return input.value") == "整理周报"
     assert not c.data["schedules"]
-    js("""root.querySelector('.pi-settings').close();root.getElementById('dri-schedule').click();return true""")
+    js("root.getElementById('dri-schedule').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-editor form')")))
     js("""const form=root.querySelector('.dri-schedule-editor form');
         const kind=form.querySelectorAll('select')[1];kind.value='every';kind.dispatchEvent(new Event('change'));

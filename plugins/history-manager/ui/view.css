@@ -189,11 +189,11 @@ html, body { overflow: hidden; }
     min-width: 0;
     padding: 0 6px;
     gap: 5px;
-    color: var(--text-secondary);
+    color: var(--accent);
+    cursor: pointer;
     border-radius: 6px;
 }
 #root .tree-body .new-in-project:hover, #root .tree-body .new-in-project:focus-visible {
-    color: var(--accent);
     background: var(--hover);
 }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
@@ -364,6 +364,17 @@ html, body { overflow: hidden; }
     mask-image: none;
 }
 .tree-body .caption-text { display: inline-block; }
+#root .tree-body .pick.branch-caption::after {
+    content: "分支";
+    flex: none;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: .84em;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--accent);
+    background: var(--selected);
+}
 /* Servo 不支持 mask-image。用同一主题的细线提示长标题的阅读位置，不盖住末字。 */
 .tree-body .caption[data-slide] { position: relative; }
 .tree-body .caption[data-slide]::after {

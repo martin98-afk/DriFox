@@ -876,7 +876,7 @@ class SettingsWebPage(QWidget):
         self._content_height = content
         self._content_width = self.width()
         self._apply_height()
-        if self._search_target:
+        if self.__dict__.get("_search_target"):
             self._reveal_search_target()
 
     def _outer_area(self) -> QAbstractScrollArea | None:

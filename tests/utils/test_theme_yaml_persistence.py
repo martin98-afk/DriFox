@@ -53,6 +53,15 @@ def _write_yaml(tmp_path: Path, body: str) -> Path:
     return p
 
 
+def test_ephemeral_preview_keeps_only_memory_cache(monkeypatch, cache_env):
+    monkeypatch.setenv("DRIFOX_EPHEMERAL_THEME_CACHE", "1")
+    ThemeManager._store_yaml_agg_entry("preview", {"id": "test"})
+    assert ThemeManager._load_yaml_agg()["preview"]["id"] == "test"
+    assert ThemeManager._yaml_agg_timer is None
+    ThemeManager._flush_yaml_agg()
+    assert not ThemeManager._yaml_agg_path().exists()
+
+
 def test_first_run_without_cache_parses_normally(cache_env):
     """首启（无聚合缓存）：正常解析，结果正确，内存表入条目"""
     p = _write_yaml(cache_env, _YAML_BODY)

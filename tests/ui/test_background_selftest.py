@@ -77,6 +77,15 @@ def test_history_search(ui_app, qtbot, ui_capture):
         assert page._rows_cache is not None and sid in page._rows_cache[1]
         qtbot.waitUntil(lambda: _history_titles_visible(panel), timeout=5000)
         ui_capture(panel, "history-startup", delay=0)
+        assert panel._history_search_btn.isVisible() and not panel._history_search_btn.icon().isNull()
+        qtbot.mouseClick(panel._history_search_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: tm.focusWidget() is page.view.focusProxy())
+        editor = tm.focusWidget()
+        qtbot.waitUntil(lambda: editor.testAttribute(Qt.WA_InputMethodEnabled))
+        qtbot.keyClick(editor, Qt.Key.Key_Escape)
+        qtbot.waitUntil(lambda: not editor.testAttribute(Qt.WA_InputMethodEnabled))
+        window.input_area.setFocus()
+        qtbot.waitUntil(lambda: tm.focusWidget() is not page.view.focusProxy())
         picked = []
 
         def select_search():
@@ -99,8 +108,8 @@ def test_history_search(ui_app, qtbot, ui_capture):
             timer.stop()
         assert picked, "更多菜单缺少搜索会话入口"
         qtbot.waitUntil(lambda: tm.focusWidget() is page.view.focusProxy())
-        qtbot.wait(180)
         editor = tm.focusWidget()
+        qtbot.waitUntil(lambda: editor.testAttribute(Qt.WA_InputMethodEnabled))
         event = QInputMethodEvent()
         event.setCommitString("复盘")
         QApplication.sendEvent(editor, event)

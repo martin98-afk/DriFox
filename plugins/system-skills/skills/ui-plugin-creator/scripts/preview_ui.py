@@ -242,6 +242,7 @@ def main() -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         with tempfile.TemporaryDirectory(prefix="drifox-preview-") as data:
             os.environ["DRIFOX_DATA_DIR"] = data
+            os.environ["DRIFOX_EPHEMERAL_THEME_CACHE"] = "1"
             preview(root, name, out, args.entry)
     except (OSError, ImportError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
         parser.error(str(exc))

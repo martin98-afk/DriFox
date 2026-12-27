@@ -78,3 +78,15 @@ def test_switch_mode_requires_explicit_restart(guide, monkeypatch, safe):
     monkeypatch.setattr(ConfirmDialog, "exec_", lambda dialog: dialog.confirmed.emit())
     button.click()
     restart.assert_called_once_with(**{("drop_args" if safe else "extra_args"): [onboarding.safe_mode.SAFE_MODE_FLAG]})
+
+
+def test_setup_actions_stay_together_on_narrow_window(guide, qtbot):
+    guide.resize(420, 560)
+    guide.show()
+    qtbot.waitUntil(guide.skip.isVisible)
+    assert guide.primary.parentWidget() is guide.skip.parentWidget()
+    assert guide.findChildren(onboarding.TransparentPushButton) == [guide.skip]
+    assert guide.primary.geometry().right() < guide.skip.geometry().left()
+    assert guide.skip.visibleRegion().boundingRect().width() == guide.skip.width()
+    guide.update_progress(True, "聊天模型")
+    assert guide.skip.isHidden() and guide.primary.text() == "开始对话"

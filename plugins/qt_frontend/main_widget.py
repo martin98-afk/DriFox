@@ -8156,9 +8156,45 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._ensure_model_selector_card_content()
         self._model_selector_card.prepare_view()
 
-    def _open_model_selector_for_draft(self):
-        # 通知在主窗口上。切换会话或打开设置后，不能弹出后台会话的选模框。
-        if self.current_model_btn.isVisible() and not self._model_selector_visible():
+    def _needs_first_provider(self) -> bool:
+        # 已保存的供应商在启动期间可能还没有进入可用列表。
+        return not self._valid_configs and not self.cfg.llm_saved_providers.value
+
+    def _show_missing_model_warning(self) -> None:
+        from .qt.controls import PrimaryPushButton
+        from .qt.info_bar import InfoBarIcon
+
+        draft = self._input_draft_key()
+        first = self._needs_first_provider()
+        warning = getattr(self, "_missing_model_warning", None)
+        if self._qt_widget_alive(warning) and warning.isVisible():
+            if warning.property("draftKey") == draft and warning.property("firstProvider") == first:
+                return
+            warning.close()
+
+        warning = self._missing_model_warning = InfoBar(
+            InfoBarIcon.WARNING,
+            "消息未发送",
+            "先添加模型供应商，草稿会保留。" if first else "请先选择聊天模型，草稿会保留。",
+            parent=TabManagerWindow.get_instance() or self.window(),
+            duration=7000,
+            position=InfoBarPosition.TOP,
+        )
+        warning.setProperty("draftKey", draft)
+        warning.setProperty("firstProvider", first)
+        choose = PrimaryPushButton("添加供应商" if first else "选择模型", warning)
+        warning.addWidget(choose)
+        choose.clicked.connect(warning.close)
+        choose.clicked.connect(lambda: self._open_model_selector_for_draft(draft))
+        warning.show()
+
+    def _open_model_selector_for_draft(self, draft: str) -> None:
+        # 通知挂在主窗口。切换项目、会话或进入设置后不再替旧草稿打开选模框。
+        if not self.current_model_btn.isVisible() or self._input_draft_key() != draft:
+            return
+        if self._needs_first_provider():
+            self._on_add_provider_from_card()
+        elif not self._model_selector_visible():
             self.current_model_btn.click()
 
     def _toggle_model_selector_card(self):
@@ -11719,12 +11755,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             bar = InfoBar(
                 InfoBarIcon.INFORMATION,
                 "工具已更新",
-                "正在执行的任务仍使用旧版。新对话可使用新版工具。",
+                "当前任务仍用旧版，新对话可用新版。",
                 position=InfoBarPosition.TOP,
                 duration=8000,
                 parent=parent,
             )
             bar.setProperty("toolReloadNotice", True)
+            bar.titleLabel.setWordWrap(False)
             mute = PushButton("不再提醒", bar)
             mute.setAccessibleName("不再提醒工具更新")
             bar.contentLabel.setToolTip("历史记录中的工具调用可能与新版不同。")
@@ -23780,25 +23817,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # - 云端端点无 key 时请求发出后服务端返回 401，走现有错误处理
         llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or ""))
         if not llm_config:
-            warning = getattr(self, "_missing_model_warning", None)
-            if OpenAIChatToolWindow._qt_widget_alive(warning) and warning.isVisible():
-                return
-            from .qt.controls import PrimaryPushButton
-            from .qt.info_bar import InfoBarIcon
-
-            warning = self._missing_model_warning = InfoBar(
-                InfoBarIcon.WARNING,
-                "消息未发送",
-                "请先选择模型或添加供应商。",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=7000,
-                position=InfoBarPosition.TOP,
-            )
-            choose = PrimaryPushButton("选择模型", warning)
-            warning.addWidget(choose)
-            choose.clicked.connect(warning.close)
-            choose.clicked.connect(self._open_model_selector_for_draft)
-            warning.show()
+            self._show_missing_model_warning()
             return
 
         # 检查当前模型是否支持视觉（effective：声明_支持图像非空时以声明为准，P1-9 批 d）

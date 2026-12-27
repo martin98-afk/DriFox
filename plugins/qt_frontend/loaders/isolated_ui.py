@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
-from PyQt5.QtGui import QImage, QKeyEvent, QMouseEvent, QPainter
+from PyQt5.QtGui import QImage, QInputMethodEvent, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from drifox_zero.loaders._entrypoint import call_entry, check_health
@@ -51,13 +51,31 @@ class _Views:
         widget = self.widgets[key]
         widget.resize(width, height)
         for kind, a, b, flags, buttons, mods in events:
-            if kind in (QEvent.KeyPress, QEvent.KeyRelease):
+            if kind == QEvent.InputMethod:
+                target = widget.focusWidget() or widget
+                event = QInputMethodEvent()
+                event.setCommitString(b, flags, buttons)
+            elif kind in (QEvent.KeyPress, QEvent.KeyRelease):
                 target = widget.focusWidget() or widget
                 event = QKeyEvent(QEvent.Type(kind), a, Qt.KeyboardModifiers(mods), b)
             else:
                 point = QPoint(a, b)
                 target = widget.childAt(point) or widget
                 local = target.mapFrom(widget, point) if target is not widget else point
+                if kind == QEvent.Wheel:
+                    pixel, angle, phase, inverted = flags
+                    event = QWheelEvent(
+                        QPointF(local),
+                        QPointF(target.mapToGlobal(local)),
+                        QPoint(*pixel),
+                        QPoint(*angle),
+                        Qt.MouseButtons(buttons),
+                        Qt.KeyboardModifiers(mods),
+                        Qt.ScrollPhase(phase),
+                        inverted,
+                    )
+                    QApplication.sendEvent(target, event)
+                    continue
                 if kind == QEvent.MouseButtonPress:
                     target.setFocus()
                 event = QMouseEvent(
@@ -81,6 +99,8 @@ def _serve(channel, directory, config):
     import select
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    os.chdir(directory)
+    sys.dont_write_bytecode = True
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
     owner, ids = config
@@ -144,6 +164,7 @@ class RemoteWidget(QWidget):
     def __init__(self, parent=None, **context):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
+        self.setAttribute(Qt.WA_InputMethodEnabled)
         self._frame = self._future = self._generation = None
         self._events = []
         self._timer = QTimer(self)
@@ -178,7 +199,10 @@ class RemoteWidget(QWidget):
             return
         changed = status["generation"] != self._generation
         if changed:
+            # 等新进程的首帧到达再接收输入，避免用户看着旧按钮却点击了新操作。
             self._events.clear()
+            self._frame = None
+            self.update()
             self._generation = status["generation"]
         events, self._events = self._events, []
         self._timer.setInterval(30 if events else 125)
@@ -193,22 +217,40 @@ class RemoteWidget(QWidget):
         )
 
     def _input(self, event):
-        if len(self._events) >= 64:
+        if self._frame is None or len(self._events) >= 64:
+            return
+        if isinstance(event, QInputMethodEvent):
+            # 预编辑由本地输入法负责，只传已确认文本及替换范围。
+            text = event.commitString()
+            if len(text) > 4096:
+                event.ignore()
+                return
+            if text or event.replacementLength():
+                self._events.append(
+                    [int(event.type()), 0, text, event.replacementStart(), event.replacementLength(), 0]
+                )
+                self._timer.start(15)
             return
         if isinstance(event, QKeyEvent):
             fields = event.key(), event.text()[:512], 0, 0
         else:
+            if isinstance(event, QWheelEvent):
+                pixel, angle = event.pixelDelta(), event.angleDelta()
+                flags = [[pixel.x(), pixel.y()], [angle.x(), angle.y()], int(event.phase()), event.inverted()]
+                event.accept()
+            else:
+                flags = int(event.button())
             fields = (
                 event.x() * min(_WIDTH, self.width()) // max(self.width(), 1),
                 event.y() * min(_HEIGHT, self.height()) // max(self.height(), 1),
-                int(event.button()),
+                flags,
                 int(event.buttons()),
             )
         self._events.append([int(event.type()), *fields, int(event.modifiers())])
         self._timer.start(15)
 
     mousePressEvent = mouseReleaseEvent = mouseDoubleClickEvent = mouseMoveEvent = _input
-    keyPressEvent = keyReleaseEvent = _input
+    keyPressEvent = keyReleaseEvent = wheelEvent = inputMethodEvent = _input
 
     def paintEvent(self, event):
         painter = QPainter(self)

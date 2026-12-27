@@ -30,18 +30,29 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .pr-catalog-refresh { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; }
 
 .pr-catalog-refresh[disabled] { opacity: .55; }
+.pr-methods { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 38px; }
+.pr-methods[hidden], .pr-catalog[hidden] { display: none; }
+.pr-methods button {
+    background: transparent; padding: 6px 12px; border: 0; border-radius: var(--r-sm);
+    font: inherit; font-size: .9em; color: var(--text-secondary); cursor: pointer;
+}
+.pr-methods button:hover { background: var(--hover); color: var(--text); }
+.pr-methods button[aria-pressed=true] {
+    color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); font-weight: 600;
+}
+.pr-methods button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* 工具栏：搜索框在列表/供应商墙间保持同一位置 */
 .pr-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .pr-toolbar > .action { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
 .pr-toolbar > .action[hidden], .pr-toolbar[hidden] { display: none; }
 .pr-toolbar > .pr-custom:not([hidden]) + .action { margin-left: 0; }
-@media (max-width: 550px) {
-    .pr-toolbar .pr-search { flex: 1 1 100%; min-width: 0; }
+@media (max-width: 570px) {
+    .pr-toolbar .pr-search { flex: 1 1 100%; min-width: 0; max-width: none; }
     .pr-toolbar .pr-summary { margin-right: auto; }
 }
 .pr-empty .action { display: block; margin: 12px auto 0; color: var(--accent); }
-.pr-search { position: relative; flex: 0 1 360px; min-width: 190px; }
+.pr-search { position: relative; flex: 1 1 190px; min-width: 190px; max-width: 360px; }
 .pr-search .input { width: 100%; flex: none; height: 34px; padding-left: 32px; padding-right: 30px; border-radius: var(--r-sm); }
 .pr-summary { flex: 0 0 auto; font-size: .8em; color: var(--text-muted); white-space: nowrap; }
 .pr-primary {
@@ -318,6 +329,42 @@ function makeProviders(row) {
     catalogBar.appendChild(catalogBtn);
     app.appendChild(catalogBar);
 
+    // 与模板分组共用 key。只展示当前注册表中实际存在的类别。
+    const methods = el('div', 'pr-methods');
+    methods.setAttribute('role', 'group');
+    methods.setAttribute('aria-label', '筛选供应商模板');
+    app.appendChild(methods);
+    const methodNames = new Map([
+        ['OAuth', '账号登录'], ['API', 'API Key'], ['Coding Plan', '编程套餐'], ['本地', '本地模型']
+    ]);
+    let method = '';
+    function syncMethods() {
+        const choices = [['', '全部']];
+        for (const [key, label] of methodNames) {
+            if (wallGroups.some(group => group.key === key && group.items?.length)) choices.push([key, label]);
+        }
+        if (!choices.some(([key]) => key === method)) method = '';
+        methods.replaceChildren();
+        for (const [key, label] of choices) {
+            const button = el('button', '', label);
+            button.type = 'button';
+            button.dataset.method = key;
+            button.setAttribute('aria-pressed', String(method === key));
+            button.onclick = () => {
+                if (method === key) return;
+                method = key;
+                for (const other of methods.children) {
+                    other.setAttribute('aria-pressed', String(other === button));
+                }
+                clearTimeout(timer);
+                keyword = input.value;
+                renderWall();
+            };
+            methods.appendChild(button);
+        }
+        methods.hidden = view !== 'wall' || choices.length < 2;
+    }
+
     function renderCatalog() {
         catalogDot.dataset.status = catalog.busy ? 'loading' : (catalog.dot || 'off');
         catalogLabel.textContent = catalog.label || '模型缓存';
@@ -553,11 +600,15 @@ function makeProviders(row) {
             return;
         }
         let matched = 0;
-        const total = wallGroups.reduce((n, g) => n + ((g.items || []).length), 0);
-        for (const group of wallGroups) {
-            const items = (group.items || []).filter((it) => !q || matches(
-                [it.name, it.caption, group.label, it.custom ? '自定义 API 地址 Base URL OpenAI 兼容 本地模型' : ''].join(' '), q
-            ));
+        const source = method ? wallGroups.filter(group => group.key === method) : wallGroups;
+        const total = source.reduce((n, g) => n + (g.items || []).length, 0);
+        const words = q.replace(/api\s*key/g, 'api key').split(/\s+/);
+        for (const group of source) {
+            const items = (group.items || []).filter(it => {
+                const terms = [it.name, it.caption, group.label, methodNames.get(group.key),
+                    it.custom ? '自定义 API 地址 Base URL OpenAI 兼容 本地模型' : ''].join(' ');
+                return words.every(word => matches(terms, word));
+            });
             if (!items.length) continue;
             matched += items.length;
             const section = el('section', 'pr-wall-group');
@@ -600,9 +651,16 @@ function makeProviders(row) {
             ? '匹配 ' + matched + ' / ' + total + ' 个供应商模板'
             : (total + ' 个供应商模板');
         if (!wallRoot.children.length) {
-            wallRoot.appendChild(el('div', 'pr-empty', q
-                ? '没有找到匹配「' + keyword.trim() + '」的供应商模板'
-                : '暂无可添加的供应商'));
+            const empty = el('div', 'pr-empty', '没有匹配的供应商模板');
+            const reset = el('button', 'action small', method ? '在全部模板中搜索' : '清空搜索');
+            reset.type = 'button';
+            reset.onclick = () => {
+                if (method) methods.firstElementChild.click();
+                else clear.click();
+                input.focus();
+            };
+            empty.appendChild(reset);
+            wallRoot.appendChild(empty);
         }
         fitAll(wallRoot);
         reportHeight();
@@ -674,6 +732,8 @@ function makeProviders(row) {
         if (view !== 'form') searches[view] = input.value;
         if (timer) { clearTimeout(timer); timer = null; }
         view = target;
+        catalogBar.hidden = target === 'wall';
+        syncMethods();
         listRoot.hidden = target !== 'list';
         wallRoot.hidden = target !== 'wall';
         formRoot.hidden = target !== 'form';
@@ -759,7 +819,10 @@ function makeProviders(row) {
     PROVIDER_RENDERERS[row.key] = function (next) {
         next = next || {};
         groups = (next.groups || []).slice();
-        if (next.wall_groups) wallGroups = next.wall_groups.slice();
+        if (next.wall_groups) {
+            wallGroups = next.wall_groups.slice();
+            syncMethods();
+        }
         if (next.empty) emptyText = next.empty;
         if (next.total_text != null) totalText = next.total_text;
         if (next.search_placeholder) row.search_placeholder = next.search_placeholder;

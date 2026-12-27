@@ -43,10 +43,18 @@ def _click_new_page(card, qtbot, path):
     servo = view.focusProxy() or view
     assert isinstance(servo, ServoView)
     qtbot.waitUntil(lambda: servo.isVisible() and view.title() == "click probe", timeout=15000)
-    ready = []
-    view.page().runJavaScript("document.readyState === 'complete' && window.hits === 0", ready.append)
-    qtbot.waitUntil(lambda: bool(ready))
-    assert ready == [True]
+    # Servo 在文档仍处于 interactive 时就可能回报标题，等本次导航完成后再验点击前状态。
+    qtbot.waitUntil(lambda: not current._entry["loading"], timeout=10000)
+    # 标题在解析 <head> 时就会出现，等目标按钮完成布局和事件绑定后只点一次。
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    qtbot.waitUntil(
+        lambda: _run_js_sync(
+            view, "document.readyState === 'complete' && document.elementFromPoint(50, 50)?.id === 'b'"
+        ) is True,
+        timeout=5000,
+    )
+    assert _run_js_sync(view, "window.hits") == 0
     qtbot.mouseClick(servo, Qt.LeftButton, pos=QPoint(50, 50))
     # 点击与 JS 查询经过不同的异步通道。只发送一次点击，等待对应 DOM 事件交付。
     results = []

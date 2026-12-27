@@ -226,7 +226,7 @@ def test_search_entire_share_history_and_clear_scope(qtbot, tmp_path, monkeypatc
     monkeypatch.setattr(ui.InfoBar, "error", Mock())
     card._search_input.setText("paperworks 2026-12 501")
     assert card._status_lb.text() == "1 / 502"
-    assert not card._clear_btn.isEnabled()
+    assert card._clear_btn.isHidden() and not card._clear_btn.isEnabled()
     card._clear_btn.click()
     confirm.assert_not_called()
     qtbot.keyClick(card._search_input, Qt.Key_Escape)

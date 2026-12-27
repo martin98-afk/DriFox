@@ -1317,6 +1317,15 @@ function memberDescription(item) {
     return [item.desc, item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
 }
 
+// 把默认的标题后缀移到裁切区域外。保留原始标题供搜索、读屏、重命名和拖拽使用。
+function chatCaption(button, item) {
+    const suffix = ' [分支]';
+    const title = item.title || '';
+    const tagged = item.kind !== 'member' && title.length > suffix.length && title.endsWith(suffix);
+    button.classList.toggle('branch-caption', tagged);
+    return tagged ? title.slice(0, -suffix.length) : title;
+}
+
 function updateRow(node, item) {
     const parts = node._parts;
     if (!parts) return false;
@@ -1338,8 +1347,9 @@ function updateRow(node, item) {
     if (parts.title !== item.title) {
         b.setAttribute('aria-label', item.title);
         parts.title = item.title;
-        parts.captionText.textContent = item.title;
-        parts.captionText.dataset.full = item.title;
+        const title = chatCaption(b, item);
+        parts.captionText.textContent = title;
+        parts.captionText.dataset.full = title;
         parts.captionText._fitSig = '';
         if (node._slide) stopCaptionSlide(node);
     }
@@ -1656,7 +1666,7 @@ function renderChat(node,item) {
     b.removeAttribute('title');
     b.setAttribute('aria-description', item.desc || '');
     const caption = el('span', 'caption');
-    const captionText = fit(item.title, 'caption-text', true);
+    const captionText = fit(chatCaption(b, item), 'caption-text', true);
     caption.append(captionText);
     let detail = null;
     if (item.zone === 'search') {

@@ -222,7 +222,7 @@ def _make_colors_from_context(ctx: dict) -> dict:
         "border": border,
         "text": _qcolor("text_primary", "#000000", "#ffffff"),
         "text_secondary": _qcolor("text_secondary", "#666666", "#aaaaaa"),
-        "card_bg": _parse_theme_color(bg) if bg else QColor(33, 33, 38),
+        "card_bg": _parse_theme_color(bg) if bg else QColor("#212126" if is_dark else "#ffffff"),
         "is_dark": is_dark,
         "font_family": ctx.get("font_family") or QApplication.font().family(),
         "font_size": ctx.get("font_size", 14),
@@ -738,7 +738,15 @@ class FileTreeCard(QWidget):
         self._root_label.setMinimumWidth(36)
         self._root_label.elide_mode = Qt.ElideLeft
 
-        # 按文件名筛选（⌘F 或点按钮展开输入行）
+        # 即使工作区已有文件，也无需先找到能唤出右键菜单的空白区域。
+        self._create_btn = TransparentToolButton(icons.ADD, self._tree_header)
+        self._create_btn.setFixedSize(26, 26)
+        self._create_btn.setAccessibleName("新建文件或文件夹")
+        self._create_btn.setToolTip("在工作区根目录新建文件或文件夹")
+        self._create_btn.clicked.connect(self._show_create_menu)
+        self._create_btn.setEnabled(False)
+
+        # 按文件名筛选（快捷键或点按钮展开输入行）
         self._search_btn = TransparentToolButton(icons.SEARCH, self._tree_header)
         self._search_btn.setFixedSize(26, 26)
         shortcut = QKeySequence(QKeySequence.Find).toString(QKeySequence.NativeText)
@@ -768,6 +776,7 @@ class FileTreeCard(QWidget):
         self._workspace.currentIndexChanged.connect(self._select_workspace)
         head.addWidget(self._workspace, 1)
         head.addWidget(self._root_label, 1)
+        head.addWidget(self._create_btn)
         head.addWidget(self._search_btn)
         head.addWidget(self._quick_btn)
         head.addWidget(self._refresh_btn)
@@ -890,14 +899,20 @@ class FileTreeCard(QWidget):
         self._search_bar.hide()
         self._tree_view.setFocus()
 
+    _SEARCH_HELP = "↑↓ 选择 · 回车查看 · Esc 退出"
+
     def _move_search_result(self, step: int) -> None:
         """沿可见顺序跳过仅因子项匹配而出现的父目录。"""
         tree = self._tree_view
         current = tree.currentIndex()
         move = tree.indexBelow if step > 0 else tree.indexAbove
+        # 无选择时从首项开始，不能把路径中的父目录当成文件名命中。
+        if not current.isValid():
+            move = tree.indexBelow
         index = move(current) if current.isValid() else self._proxy_model.index(0, 0)
+        needle = self._search_pattern.lower()
         while index.isValid():
-            if self._search_pattern.lower() in index.data().lower():
+            if needle in (index.data() or "").lower():
                 tree.setCurrentIndex(index)
                 tree.scrollTo(index)
                 return
@@ -938,8 +953,8 @@ class FileTreeCard(QWidget):
             self._proxy_model.set_search_text("")
             self._search_edit.set_feedback("", "", digits=7)
             return
-        self._search_hint.setText("↑↓ 选择 · 回车查看 · Esc 退出")
         matches, dirs = self._quick_loaded_matches(pattern)
+        self._search_hint.setText(self._SEARCH_HELP if matches else "正在查找文件和文件夹…")
         self._proxy_model.set_loaded_matches(pattern, matches, dirs)
         self._loaded_match_count = len(matches)
         self._search_edit.set_feedback(f"{len(matches)}…", f"已加载内容匹配 {len(matches)} 项，正在检索", digits=7)
@@ -1050,7 +1065,9 @@ class FileTreeCard(QWidget):
         self._search_edit.set_feedback(
             f"{count}+" if more else str(count), f"匹配{'至少' if more else ''} {count} 项", digits=7
         )
-        if not count:
+        if count:
+            self._search_hint.setText(self._SEARCH_HELP)
+        else:
             self._search_hint.setText("未找到匹配项，试试更短的文件名" if not more else "已扫描范围内没有匹配项")
         self._queue_search_dirs(dirs, limit=_SEARCH_AUTO_DIRS)
 
@@ -1349,6 +1366,7 @@ class FileTreeCard(QWidget):
                 self._show_placeholder("正在加载文件树...")
                 self._stack.setCurrentIndex(1)
         self._project_root = root
+        self._create_btn.setEnabled(bool(root))
         self._root_label.setText(root)
         self._tree_view.project_root = root
         self._watcher.set_root(root)
@@ -1406,7 +1424,7 @@ class FileTreeCard(QWidget):
             f"}}"
             f"{scrollbar_style}"
         )
-        ph_color = "rgba(255,255,255,0.4)" if is_dark else "rgba(0,0,0,0.4)"
+        ph_color = self._colors["text_secondary"].name()
         placeholder_style = (
             f"color: {ph_color}; background: transparent; font-family: '{font_family}'; font-size: {font_size}px;"
         )
@@ -1463,7 +1481,10 @@ class FileTreeCard(QWidget):
         self._search_bar.setStyleSheet(search_style)
         self._search_edit.setFixedHeight(max(32, font_size + 18))
         secondary = self._colors.get("text_secondary", QColor(150, 150, 150))
-        self._search_hint.setStyleSheet(f"color: {secondary.name()}; padding: 0 4px 3px;")
+        self._search_hint.setStyleSheet(
+            f"color: {secondary.name()}; font-size: {max(12, font_size - 2)}px; padding: 0 4px 3px;"
+        )
+        self._create_btn.setIcon(icons.ADD.icon(color=secondary))
         self._search_btn.setIcon(icons.SEARCH.icon(color=secondary))
         self._refresh_btn.setIcon(icons.SYNC.icon(color=secondary))
         self._quick_btn.setIcon(
@@ -1487,6 +1508,17 @@ class FileTreeCard(QWidget):
         # 占位页主题色
         self._placeholder.setStyleSheet(placeholder_style)
         self._ph_page.setStyleSheet("background: transparent;")
+        # 独立卡片的主题可能和宿主默认主题不同，空目录操作跟随当前文件树。
+        create_style = (
+            f"QAbstractButton {{ color: {tc_hex}; background: transparent; border: 1px solid transparent;"
+            f" border-radius: 6px; padding: 5px 13px; font-size: {font_size}px; }}"
+            f"QAbstractButton:hover {{ background: {hover_bg}; }}"
+            f"QAbstractButton:pressed {{ background: {accent_tint}; }}"
+            f"QAbstractButton:focus {{ border-color: {accent.name()}; }}"
+        )
+        for button, icon in ((self._new_file, icons.DOCUMENT), (self._new_folder, icons.FOLDER_ADD)):
+            button.setStyleSheet(create_style)
+            button.setIcon(icon.icon(color=self._colors["text"]))
         self._stack.setStyleSheet("background: transparent;")
         self._split.setStyleSheet(split_style)
         # handle 样式下沉到 handle 自身（与主程序同口径，避免 splitter 子树 repolish）
@@ -2088,87 +2120,80 @@ class FileTreeCard(QWidget):
 
     # ── 新建文件/文件夹 ──
 
+    def _show_create_menu(self):
+        root = self._project_root
+        if not root:
+            return
+        menu = QMenu(self._create_btn)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        self._style_menu(menu)
+        color = self._colors["text"]
+        for icon, label, create in (
+            (icons.DOCUMENT, "新建文件…", self._create_new_file),
+            (icons.FOLDER_ADD, "新建文件夹…", self._create_new_dir),
+        ):
+            action = menu.addAction(_menu_icon(icon, color), label)
+            action.triggered.connect(lambda _, create=create: create(root))
+        menu.adjustSize()
+        self._round_menu(menu)
+        menu.popup(self._create_btn.mapToGlobal(QPoint(0, self._create_btn.height() + 4)))
+
     def _create_new_file(self, parent_path: str):
-        name, ok = QInputDialog.getText(
-            self.window(),
-            "新建文件",
-            "请输入文件名:",
-        )
-        if not ok or not name.strip():
-            return
-        name = name.strip()
-        if "/" in name or "\\" in name:
-            _styled_message_box(
-                self._colors,
-                QMessageBox.Warning,
-                "无效名称",
-                "文件名不能包含路径分隔符",
-                QMessageBox.Ok,
-                QMessageBox.Ok,
-                parent_widget=self.window(),
-            )
-            return
-
-        new_path = os.path.join(parent_path, name)
-        if os.path.exists(new_path):
-            _styled_message_box(
-                self._colors,
-                QMessageBox.Warning,
-                "创建失败",
-                f"「{name}」已存在",
-                QMessageBox.Ok,
-                QMessageBox.Ok,
-                parent_widget=self.window(),
-            )
-            return
-
-        try:
-            Path(new_path).touch()
-            logger.info(f"[FileTree] 新建文件: {new_path}")
-            self._refresh_dir_in_model(parent_path)
-        except Exception as e:
-            logger.error(f"[FileTree] 新建文件失败: {e}")
+        self._create_entry(parent_path, directory=False)
 
     def _create_new_dir(self, parent_path: str):
-        name, ok = QInputDialog.getText(
-            self.window(),
-            "新建文件夹",
-            "请输入文件夹名:",
-        )
-        if not ok or not name.strip():
-            return
+        self._create_entry(parent_path, directory=True)
+
+    def _create_entry(self, parent_path: str, *, directory: bool):
+        from .scanner import _should_show
+
+        kind = "文件夹" if directory else "文件"
+        name, ok = QInputDialog.getText(self.window(), f"新建{kind}", f"请输入{kind}名")
         name = name.strip()
-        if "/" in name or "\\" in name:
+        if not ok or not name:
+            return
+
+        def warn(reason: str):
             _styled_message_box(
                 self._colors,
                 QMessageBox.Warning,
-                "无效名称",
-                "文件夹名不能包含路径分隔符",
+                f"无法新建{kind}",
+                reason,
                 QMessageBox.Ok,
                 QMessageBox.Ok,
                 parent_widget=self.window(),
             )
+
+        if name in {".", ".."} or "/" in name or "\\" in name or Path(name).drive:
+            warn(f"请输入单个{kind}名，不要包含路径。")
             return
 
-        new_path = os.path.join(parent_path, name)
-        if os.path.exists(new_path):
-            _styled_message_box(
-                self._colors,
-                QMessageBox.Warning,
-                "创建失败",
-                f"「{name}」已存在",
-                QMessageBox.Ok,
-                QMessageBox.Ok,
-                parent_widget=self.window(),
-            )
-            return
-
+        path = Path(parent_path) / name
         try:
-            os.mkdir(new_path)
-            logger.info(f"[FileTree] 新建文件夹: {new_path}")
-            self._refresh_dir_in_model(parent_path)
-        except Exception as e:
-            logger.error(f"[FileTree] 新建文件夹失败: {e}")
+            if directory:
+                path.mkdir()
+            else:
+                path.touch(exist_ok=False)
+        except FileExistsError:
+            warn(f"「{name}」已存在，请换个名字。")
+            return
+        except PermissionError:
+            warn("没有权限写入这个文件夹，请选择其他位置。")
+            return
+        except (OSError, ValueError) as exc:
+            warn(f"创建「{name}」失败。{exc}")
+            return
+
+        self._refresh_dir_in_model(parent_path)
+        if not _should_show(name, directory):
+            self._notify(f"已创建「{name}」。文件树默认隐藏此项。", kind="info", title="文件树")
+        elif self._search_pattern and self._search_pattern.lower() not in name.lower():
+            self._notify(f"已创建「{name}」。按 Esc 退出筛选后查看。", kind="info", title="文件树")
+        else:
+            # 右键在尚未展开的目录中新建时，沿用预览定位的逐层加载逻辑。
+            self._pending_reveal_path = str(path)
+            self._pending_reveal_scanned.clear()
+            self._advance_pending_reveal()
 
     def _refresh_dir_in_model(self, dir_path: str):
         """刷新模型中的单个目录（同步重扫）"""
@@ -2956,14 +2981,14 @@ class FileTreeCard(QWidget):
         # 引用即收起全局面板：写入会把对话视图切回来，遮罩留着反而挡路
         self._close_global_preview()
 
-    def _notify(self, message: str, kind: str = "warning") -> None:
+    def _notify(self, message: str, kind: str = "warning", *, title: str = "引用到输入框") -> None:
         """轻提示（ui.notify 不可用时只记日志，不弹原生框打断）"""
         try:
             from drifox_zero.sdk import caps_for
 
             notify = caps_for("ui.notify", plugin="file-tree", surface="ui")
             if notify is not None:
-                notify("引用到输入框", message, kind=kind)
+                notify(title, message, kind=kind)
                 return
         except Exception:
             pass

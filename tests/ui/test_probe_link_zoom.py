@@ -43,7 +43,23 @@ def test_link_click_and_ctrl_wheel(ui_app, qtbot):
         assert current is not None and current is not card
         view = current._current_view()
         servo = view.focusProxy() or view
-        qtbot.waitUntil(lambda: servo.isVisible() and view.title() == "local link probe", timeout=15000)
+        # 标题到达时页面可能还全白。等灰色链接实际出现在点击位置，只发一次点击。
+        def link_visible():
+            if not servo.isVisible() or view.title() != "local link probe":
+                return False
+            frame = servo.grab().toImage()
+            point = QPoint(50, 50) * frame.devicePixelRatio()
+            return frame.rect().contains(point) and frame.pixelColor(point).name() == "#cccccc"
+
+        qtbot.waitUntil(link_visible, timeout=15000)
+        from ui_plugin_system_browser.control_server import _run_js_sync
+
+        qtbot.waitUntil(
+            lambda: _run_js_sync(
+                view, "document.readyState === 'complete' && document.elementFromPoint(50, 50)?.id === 'go'"
+            ) is True,
+            timeout=5000,
+        )
         qtbot.mouseClick(servo, Qt.LeftButton, pos=QPoint(50, 50))
         qtbot.waitUntil(lambda: view.title() == "next", timeout=15000)
         # Ctrl+wheel 缩放

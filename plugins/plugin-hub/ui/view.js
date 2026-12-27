@@ -56,7 +56,11 @@ function sameRow(a, b) {
         a.tiles.every((tile, i) => sameTile(tile, b.tiles[i]) && tile.pinned === b.tiles[i].pinned));
 }
 function tiles() {
-    const visible = entries.filter(item => !query || `${item.title} ${item.plugin} ${item.kind}`.toLowerCase().includes(query));
+    const words = query.split(/\s+/);
+    const visible = !query ? entries : entries.filter(item => {
+        const text = [item.title, item.plugin, item.kind].join(' ').toLowerCase();
+        return words.every(word => text.includes(word));
+    });
     return [{id:'create-plugin', create:true, title:'创建插件'}, ...visible];
 }
 function groupedRows(items) {

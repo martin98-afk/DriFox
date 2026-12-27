@@ -18,6 +18,7 @@ from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 from .web_settings_page import SettingsWebPage
 
 _PROVIDER_ICON_CACHE: dict = {}
+_CUSTOM_PROVIDER = "自定义（OpenAI 兼容）"
 
 
 def _provider_icon_uri(provider_name: str) -> str:
@@ -117,6 +118,7 @@ class ProviderEditWebCard(QWidget):
 
     saved = pyqtSignal(str, dict)  # provider_name, provider_info
     closed = pyqtSignal()
+    _fetchDone = pyqtSignal(int, list, list, str)
     fetchSuccess = pyqtSignal(list)
     fetchFailed = pyqtSignal(str)
     loginSuccess = pyqtSignal(str, str)  # api_key, info
@@ -142,6 +144,7 @@ class ProviderEditWebCard(QWidget):
         self._fetched_models = []
         self._filtered_out_models = []
         self._fetch_meta = {}
+        self._fetch_generation = 0
         self._login_generation = 0
         self._login_running = False
         self._login_cancel = None
@@ -163,6 +166,7 @@ class ProviderEditWebCard(QWidget):
             )
             layout.addWidget(self._section)
 
+        self._fetchDone.connect(self._accept_fetch)
         self.fetchSuccess.connect(self._on_fetch_success)
         self.fetchFailed.connect(self._on_fetch_failed)
         self.loginSuccess.connect(self._on_login_success)
@@ -191,9 +195,9 @@ class ProviderEditWebCard(QWidget):
                 }
                 template = dict(self.provider_info)
             else:
-                names = provider_registry.ProviderRegistry.get_instance().names()
-                self._provider_type = names[0] if names else ""
-                template = constants.provider_default_config(self._provider_type) or {}
+                # 手动接入不能拿排序第一的服务商充当默认端点。
+                self._provider_type = _CUSTOM_PROVIDER
+                template = {}
         else:
             self._provider_type = str(
                 self.provider_info.get("provider_name") or self.provider_name or ""
@@ -204,7 +208,7 @@ class ProviderEditWebCard(QWidget):
         current_model = self.provider_info.get("模型名称", self._template.get("模型名称", ""))
         saved_models = self.provider_info.get("模型列表", [])
         models = list(saved_models) if isinstance(saved_models, list) else []
-        if not models:
+        if not models and self._provider_type != _CUSTOM_PROVIDER:
             merged = constants.get_merged_provider_models()
             key = self._provider_type
             if key in merged:
@@ -268,7 +272,7 @@ class ProviderEditWebCard(QWidget):
                     "title": "供应商",
                     "options": [
                         {"value": n, "label": n}
-                        for n in provider_registry.ProviderRegistry.get_instance().names()
+                        for n in dict.fromkeys([_CUSTOM_PROVIDER, *provider_registry.ProviderRegistry.get_instance().names()])
                     ],
                 }
             )
@@ -291,13 +295,14 @@ class ProviderEditWebCard(QWidget):
                 "placeholder": "用于区分同服务商的多个配置",
             }
         )
-        preset_urls = get_preset_urls(self._provider_type)
+        custom = self._provider_type == _CUSTOM_PROVIDER
+        preset_urls = [] if custom else get_preset_urls(self._provider_type)
         rows.append(
             {
                 "type": "input",
                 "key": "pe:field:api_url",
                 "title": "API URL",
-                "placeholder": (preset_urls or [""])[0],
+                "placeholder": "例如 https://example.com/v1" if custom else (preset_urls or [""])[0],
                 "mono": True,
                 # 多端点（国内/国际/编码套餐）从下拉直接切换；单端点或无声明仍是普通输入框
                 "suggestions": preset_urls if len(preset_urls) > 1 else [],
@@ -311,7 +316,7 @@ class ProviderEditWebCard(QWidget):
                     "action": "pe:abort" if self._login_running else "pe:login",
                 }
             )
-        else:
+        elif not custom:
             key_buttons.append({"label": "获取 API KEY", "action": "pe:getkey"})
         rows.append(
             {
@@ -319,7 +324,7 @@ class ProviderEditWebCard(QWidget):
                 "key": "pe:field:api_key",
                 "title": "API Key",
                 "password": True,
-                "placeholder": "粘贴 Key 或点右侧登录",
+                "placeholder": "无需认证的服务可留空" if custom else "粘贴 API Key 或使用右侧操作",
                 "buttons": key_buttons,
             }
         )
@@ -495,6 +500,9 @@ class ProviderEditWebCard(QWidget):
             if field in ("auto_refresh", "health_check"):
                 self._form[field] = str(value).lower() == "true"
                 return
+            if field in ("api_key", "api_url", "capability") and self._form.get(field) != value:
+                self._fetch_generation += 1
+                self._fetch_meta = {}
             self._form[field] = value
             return
         if key.startswith("pe:extra:"):
@@ -513,7 +521,14 @@ class ProviderEditWebCard(QWidget):
             return
         self._provider_type = name
         self._form["provider_type"] = name
-        template = constants.provider_default_config(name) or {}
+        custom = name == _CUSTOM_PROVIDER
+        template = {} if custom else constants.provider_default_config(name) or {}
+        # 选择另一家供应商时，不把上一个端点的密钥带入新的请求。
+        if self._login_running:
+            self._abort_login()
+        self._form["api_key"] = ""
+        self._fetch_generation += 1
+        self._fetch_meta = {}
         self._form["api_url"] = template.get("API_URL", "")
         self._form["config_name"] = name
         self._form["capability"] = self._provider_capability()
@@ -521,7 +536,7 @@ class ProviderEditWebCard(QWidget):
             f.key: str(self.provider_info.get(f.key, "") or "")
             for f in self._extra_fields_of(name)
         }
-        merged = constants.get_merged_provider_models().get(name, []) or []
+        merged = [] if custom else constants.get_merged_provider_models().get(name, []) or []
         models = list(merged)
         default_model = template.get("模型名称", "")
         if default_model and default_model not in models:
@@ -641,6 +656,11 @@ class ProviderEditWebCard(QWidget):
 
     # ── 获取模型 ────────────────────────────────────
 
+    def _auth_type(self) -> str:
+        if self._provider_type == _CUSTOM_PROVIDER:
+            return "bearer" if str(self._form["api_key"] or "").strip() else "none"
+        return get_auth_type(self._provider_type, self.provider_info.get("认证方式", ""))
+
     def _on_fetch_models(self) -> None:
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow
@@ -649,6 +669,8 @@ class ProviderEditWebCard(QWidget):
         api_url = str(self._form["api_url"] or "").strip()
         api_key = str(self._form["api_key"] or "").strip()
         provider_name = self._provider_type
+        self._fetch_generation += 1
+        generation = self._fetch_generation
 
         p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
         hook = p.capabilities.get("models_hook") if p else None
@@ -664,15 +686,14 @@ class ProviderEditWebCard(QWidget):
                 "认证方式": get_auth_type(provider_name, self.provider_info.get("认证方式", "")),
             }
             threading.Thread(
-                target=self._do_fetch_thread, args=(hook, hook_config), daemon=True
+                target=self._do_fetch_thread, args=(generation, hook, hook_config), daemon=True
             ).start()
             return
 
-        if not api_url or (
-            not api_key and str(self.provider_info.get("认证方式", "") or "").lower() != "none"
-        ):
+        fetch_auth = self._auth_type()
+        if not api_url or (not api_key and fetch_auth.lower() != "none"):
             InfoBar.warning(
-                "提示", "请先填写 API URL 和 Key", parent=parent, duration=2000,
+                "无法获取模型", "请填写 API URL" if not api_url else "请填写 API Key", parent=parent, duration=3000,
                 position=InfoBarPosition.BOTTOM,
             )
             return
@@ -681,7 +702,6 @@ class ProviderEditWebCard(QWidget):
             "获取中", "正在获取模型列表...", parent=parent, duration=3000,
             position=InfoBarPosition.BOTTOM,
         )
-        fetch_auth = get_auth_type(provider_name, self.provider_info.get("认证方式", ""))
         fetch_capability = str(self._form["capability"] or "chat")
 
         def do_fetch():
@@ -689,9 +709,9 @@ class ProviderEditWebCard(QWidget):
 
             return fetch_provider_models(api_url, api_key, provider_name, fetch_auth, fetch_capability)
 
-        threading.Thread(target=self._do_fetch_thread, args=(do_fetch,), daemon=True).start()
+        threading.Thread(target=self._do_fetch_thread, args=(generation, do_fetch), daemon=True).start()
 
-    def _do_fetch_thread(self, fetch_func, *args) -> None:
+    def _do_fetch_thread(self, generation: int, fetch_func, *args) -> None:
         import time
 
         time.sleep(0.1)
@@ -699,7 +719,7 @@ class ProviderEditWebCard(QWidget):
             result = fetch_func(*args)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ProviderEditWeb] 获取模型列表失败: {e}")
-            self._emit_if_alive("fetchFailed", str(e))
+            self._emit_if_alive("_fetchDone", generation, [], [], str(e))
             return
         if self._disposed:
             return
@@ -707,12 +727,17 @@ class ProviderEditWebCard(QWidget):
             models, removed = (list(result[0]), list(result[1]) if len(result) > 1 else [])
         else:
             models, removed = list(result), []
-        self._fetched_models = models
+        self._emit_if_alive("_fetchDone", generation, models, removed, "")
+
+    def _accept_fetch(self, generation: int, models: list, removed: list, error: str) -> None:
+        # 回到界面线程后再核对，切换供应商或修改连接时丢弃上一请求的结果。
+        if self._disposed or generation != self._fetch_generation:
+            return
         self._filtered_out_models = removed
         if models:
-            self._emit_if_alive("fetchSuccess", models)
+            self.fetchSuccess.emit(models)
         else:
-            self._emit_if_alive("fetchFailed", "")
+            self.fetchFailed.emit(error)
 
     def _on_fetch_success(self, models: list) -> None:
         if self._disposed:
@@ -854,10 +879,10 @@ class ProviderEditWebCard(QWidget):
         self._emit_if_alive("loginSuccess", result["api_key"], result.get("info", ""))
 
     def _on_login_success(self, api_key: str, info: str) -> None:
-        if self._disposed:
+        if self._disposed or not self._login_running:
             return
         self._reset_login_btn()
-        self._form["api_key"] = api_key
+        self._write_value("pe:field:api_key", api_key)
         self._section.push_value("pe:field:api_key", api_key)
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow
@@ -887,14 +912,18 @@ class ProviderEditWebCard(QWidget):
         """保存：取值/判空/组字典交给 provider_save_plan（与原卡同一链路）"""
         from ....dependencies import provider_save_plan
 
+        if self._provider_type == _CUSTOM_PROVIDER and not str(self._form["api_url"] or "").strip():
+            from ....qt.info_bar import InfoBar
+
+            InfoBar.warning("尚未保存", "请填写自定义供应商的 API URL。", parent=self.window())
+            return
+
         plan = provider_save_plan.build_provider_save_plan(
             form_values={
                 "api_url": self._form["api_url"],
                 "api_key": self._form["api_key"],
                 "model": str(self.provider_info.get("模型名称", "") or "").strip(),
-                "auth_type": get_auth_type(
-                    self._provider_type, self.provider_info.get("认证方式", "")
-                ),
+                "auth_type": self._auth_type(),
                 "capability_type": str(self._form["capability"] or "chat"),
                 "name": self._form["config_name"],
                 "models": list(self._models),

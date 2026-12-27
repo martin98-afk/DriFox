@@ -108,6 +108,27 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(middle.run(scale), 3)
         self.assertEqual(turns.Version().run(label), "c5")
 
+    def test_shared_module_snapshot_covers_nested_reads_and_property_setters(self):
+        from drifox_zero import turns
+
+        source = SOURCE.replace("return CAPTION", "return (lambda: CAPTION)()").replace(
+            "self.raw = value + 1", "self.raw = value + len(CAPTION)"
+        )
+        self.make_file("view.py", source)
+        self.assertTrue(self.refresh(self.path))
+        self.info["system_services"]["turn_bound"] = True
+        old = turns.Version()
+        view = self.view.View()
+        self.make_file("view.py", source.replace('"a"', '"new"').replace("n*k", "n+k").replace("1, *, k=2", "3, *, k=2"))
+        self.assertTrue(self.refresh(self.path))
+        old.run(setattr, view, "number", 5)
+        self.assertEqual(old.run(view.label), "a7")
+        self.assertEqual(old.run(view.scale), 2)
+        view.number = 5
+        self.assertEqual(view.label(), "new9")
+        self.assertEqual(view.scale(), 5)
+        self.assertEqual(len({id(fn.__globals__) for fn in old._previous.values()}), 1)
+
     def test_lazy_import_uses_published_snapshot_before_first_use(self):
         from drifox_zero import turns
 

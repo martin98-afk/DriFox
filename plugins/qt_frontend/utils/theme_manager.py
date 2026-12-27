@@ -187,6 +187,9 @@ class ThemeManager:
             if ThemeManager._yaml_agg_cache is None:
                 ThemeManager._yaml_agg_cache = {}
             ThemeManager._yaml_agg_cache[sig] = parsed
+            # 一次性预览的临时目录随进程清理，无需启动延迟落盘线程。
+            if os.environ.get("DRIFOX_EPHEMERAL_THEME_CACHE") == "1":
+                return
             ThemeManager._yaml_agg_dirty.add(sig)
             if ThemeManager._yaml_agg_timer is None:
                 timer = threading.Timer(0.5, ThemeManager._flush_yaml_agg)

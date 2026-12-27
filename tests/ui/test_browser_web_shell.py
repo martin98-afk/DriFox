@@ -463,3 +463,49 @@ def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_capture):
+    card, shell = browser
+    card.resize(320, 500)
+    qtbot.waitUntil(lambda: shell("window.innerWidth") == 320)
+    assert shell("document.getElementById('menu').getBoundingClientRect().right <= innerWidth")
+    card.open_panel("downloads")
+    qtbot.waitUntil(lambda: shell("document.activeElement.id") == "filter")
+    assert shell("document.getElementById('panel').scrollWidth <= document.getElementById('panel').clientWidth")
+    ui_capture(card, "downloads-narrow")
+    shell("""
+        window.oldFilter = document.getElementById("filter");
+        oldFilter.value = "report";
+        oldFilter.setSelectionRange(2, 4);
+        document.querySelector('.record-controls button').click();
+    """)
+    qtbot.waitUntil(lambda: shell("document.getElementById('filter') !== window.oldFilter"))
+    assert shell("document.getElementById('filter').value") == "report"
+    assert shell("document.getElementById('filter').selectionStart") == 2
+    assert shell("document.getElementById('filter').selectionEnd") == 4
+    card.dismiss()
+    card.focus_address()
+    qtbot.waitUntil(lambda: shell("document.activeElement.id") == "address")
+    opened = []
+    monkeypatch.setattr(card, "_navigate_to_url", opened.append)
+    shell("""
+        window.receive("records", ["history", [
+            {title:"示例一",url:"https://first.invalid/"},
+            {title:"示例二",url:"https://second.invalid/"}
+        ],""]);
+        document.getElementById("address").value = "示例";
+        document.getElementById("address").dispatchEvent(new Event("input"));
+    """)
+    qtbot.waitUntil(lambda: shell("document.querySelectorAll('#panel .item').length") == 2)
+    editor = card._shell.focusProxy() or card._shell
+    qtbot.keyClick(editor, Qt.Key_Down)
+    qtbot.waitUntil(lambda: shell("document.querySelector('.key-active')?.id") == "suggest-1")
+    qtbot.keyClick(editor, Qt.Key_Up)
+    qtbot.waitUntil(lambda: shell("document.querySelector('.key-active')?.id") == "suggest-2")
+    assert shell("document.getElementById('address').value") == "示例"
+    ui_capture(card, "history-suggestions")
+    qtbot.keyClick(editor, Qt.Key_Return)
+    qtbot.waitUntil(lambda: opened == ["https://second.invalid/"])
+    qtbot.waitUntil(lambda: not card._panel)
+    assert not shell("document.getElementById('address').hasAttribute('aria-activedescendant')")

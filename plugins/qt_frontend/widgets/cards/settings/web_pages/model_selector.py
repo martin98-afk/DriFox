@@ -668,6 +668,7 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     if (!reset) return;
   }
   if (reset) input.value = '';
+  const wasEmpty = !groups.length;
   if (providers) {
     selected = null;
     version = revision;
@@ -700,7 +701,7 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
   if (reset) reportedH = 0;
   layout(false);
   filter(reset || !!providers, reset);
-  if ((reset || providers) && byId('ppage').hidden) focusPicker();
+  if ((reset || (providers && (wasEmpty || !groups.length))) && byId('ppage').hidden) focusPicker();
 };
 function focusPicker() {
   const target = groups.length ? input : list.querySelector('#empty button');

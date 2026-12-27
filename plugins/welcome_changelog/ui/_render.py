@@ -20,6 +20,8 @@ from drifox_zero.sdk import scale_font_size
 
 from . import _fetcher
 
+RETRY_ACTION = "changelog-retry"
+
 _TAG_FONT_PX = scale_font_size(12)
 _TINY_FONT_PX = scale_font_size(10)
 
@@ -34,24 +36,33 @@ def render_changelog(ctx: Dict[str, Any]) -> str:
     last_error = state.get("last_error")
     loading = state.get("loading")
 
+    if releases is not None:
+        if not releases:
+            return '<div class="welcome-empty">暂时还没有发布记录。</div>'
+        return _render_body(releases)
     if last_error:
-        return _render_error(last_error)
-    if not releases:
-        # 缓存未命中 → 触发拉取（幂等：缓存有效会立即派发刷新，这里进不到）
+        notice = _render_error(last_error)
+    else:
         if not loading:
             _fetcher.start_fetch()
-        return _render_loading()
-    return _render_body(releases)
-
-
-def _render_loading() -> str:
-    return '<div class="welcome-empty">📜 正在从 GitHub Releases 拉取更新日志...</div>'
+        notice = '<div class="welcome-empty">正在加载更新日志…</div>'
+    previous = state.get("previous")
+    return notice + (_render_body(previous) if previous else "")
 
 
 def _render_error(msg: str) -> str:
     return (
-        f'<div class="welcome-empty">⚠️ 加载更新日志失败：{escape(msg)}'
-        '<br><span style="opacity:0.7">检查网络后切换 mode 重试</span></div>'
+        "<style>"
+        ".cl-status{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;"
+        "border-radius:12px;background:var(--accent-soft);border:1px solid var(--accent-border-weak)}"
+        ".cl-status span{flex:1 1 190px;line-height:1.55}"
+        ".cl-status .cl-retry{font:inherit;color:var(--accent-text);background:transparent;"
+        "cursor:pointer;border:1px solid currentColor;border-radius:8px;padding:5px 12px}"
+        ".cl-status .cl-retry:hover,.cl-status .cl-retry:focus-visible{background:var(--accent-soft-strong)}"
+        "</style>"
+        f'<div class="cl-status" role="status"><span>{escape(msg)}</span>'
+        f'<button type="button" class="cl-retry context-tag" data-type="{RETRY_ACTION}" '
+        'data-content="retry">重新加载</button></div>'
     )
 
 

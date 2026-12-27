@@ -45,7 +45,7 @@ from ....qt.config import isDarkTheme
 
 from loguru import logger
 
-from drifox_zero.capabilities.catalog import CATALOG, expand
+from drifox_zero.capabilities.catalog import expand, get as capability_spec
 from ....dependencies import plugin_display
 from drifox_zero.kernel import COMPONENT_ORDER
 from ....dependencies import plugin_config_registry
@@ -79,6 +79,49 @@ _MODEL_USE_CAPS = frozenset(
 _TYPE_COMBO_MAX_VISIBLE_ITEMS = 10
 _STATE_RANK = {"missing": 0, "unconfigured": 1, "ok": 2, "none": 3}
 _LEVEL_CN = {"low": "低", "medium": "中", "high": "高", "none": "无"}
+
+
+# 面向用户的短标题。等级与完整说明仍由能力发布方提供。
+_PERMISSION_TITLES = {
+    "plugin.config.read": "读取这个插件的设置",
+    "plugin.config.write": "修改这个插件的设置",
+    "storage.data_dir": "获取插件数据目录的位置",
+    "ui.notify": "在应用内显示通知",
+    "ui.icons": "使用当前主题的图标",
+    "ui.events": "接收和发送界面事件，例如切换主题或对话报错",
+    "ui.card.show": "显示悬浮卡片",
+    "file.open": "打开本地文件，或接管文件的打开方式",
+    "task.background": "在后台运行任务",
+    "window.workbench": "访问工作台页面，打开、更新或关闭插件的标签页",
+    "window.host": "访问应用主窗口",
+    "window.current": "获取当前窗口的会话、项目和工作目录等信息",
+    "input.read": "读取输入框里的文字和附件列表",
+    "input.write": "向输入框写入文字",
+    "provider.list": "查看供应商和模型数量，不含密钥和网址",
+    "model.enumerate": "查看可选模型和支持的功能",
+    "model.config": "读取完整模型配置，包括明文 API 密钥",
+    "model.config_for": "查找并读取指定模型的配置，包括明文 API 密钥",
+    "config.read": "读取应用的非敏感设置，不含密钥",
+    "tool.read": "查看已注册工具的信息",
+    "session.read": "读取会话编号和消息记录",
+    "session.send": "发送消息并发起对话，可能产生模型费用",
+    "engine.session": "创建对话，可能产生模型费用",
+    "net.http": "向网络发送请求，可能将数据发往外部",
+}
+
+
+def _permission_description(cap: str) -> tuple[str, str]:
+    """按宿主目录解析服务声明和通配符，未登记的权限不能等同于无风险。"""
+    spec = capability_spec(cap)
+    if spec is not None:
+        return spec.level.value, spec.summary
+    if cap == "*" or cap.endswith(".*"):
+        names = expand([cap])
+        if names:
+            levels = {spec.level.value for name in names if (spec := capability_spec(name)) is not None}
+            highest = next((level for level in ("high", "medium", "low", "none") if level in levels), "unknown")
+            return highest, f"包含 {len(names)} 项能力，标记显示其中最高的风险等级。"
+    return "unknown", "在当前版本的能力目录中找不到这项权限。"
 
 
 @dataclass
@@ -135,7 +178,9 @@ class PluginEntry:
             terms.append(schema.title)
             for item in schema.form_fields:
                 terms.extend((item.label, item.key, item.description, item.collapsed_group))
-        return any(keyword in str(text).casefold() for text in terms if text)
+        # 可把插件名、字段名分开输入，例如「语音 Key」。不索引用户填写的值。
+        index = "\n".join(str(text).casefold() for text in terms if text)
+        return all(word in index for word in keyword.split())
 
 
 class _PluginListRow(QWidget):
@@ -341,8 +386,8 @@ _PAINT_RULES = {
     "resultCount": "secondary",
     "emptyTitle": "primary",
     "emptyDetail": "secondary",
-    "permCap": "primary",
-    "permSummary": "secondary",
+    "permCap": "secondary",
+    "permSummary": "primary",
 }
 
 
@@ -638,24 +683,26 @@ class _PluginDetailView(QWidget):
         if not caps:
             return _EmptyHint(
                 "此插件未声明任何能力",
-                "未声明即无法调用宿主能力；插件需要什么就在 manifest 的 capabilities 里列什么。",
+                "此插件没有申请使用 DriFox 提供的能力。",
             )
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setContentsMargins(2, 4, 8, 12)
         layout.setSpacing(6)
-        layout.addWidget(CaptionLabel(f"共 {len(caps)} 项能力，按 manifest 声明授权", body))
+        header = CaptionLabel(f"插件声明了 {len(caps)} 项权限，左侧标记表示风险等级。", body)
+        header.setWordWrap(True)
+        layout.addWidget(header)
         for cap in caps:
-            spec = CATALOG.get(cap)
-            level = getattr(spec.level, "value", spec.level) if spec is not None else "none"
-            level_cn = _LEVEL_CN.get(str(level).lower(), str(level))
+            level, summary = _permission_description(cap)
+            level_cn = _LEVEL_CN.get(level, "未知")
             color_token = {"high": "ERROR", "medium": "WARNING", "low": "SUCCESS"}.get(str(level).lower(), "TEXT_MUTED")
             row = QWidget(body)
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(0, 3, 0, 3)
             row_layout.setSpacing(10)
             badge = CaptionLabel(level_cn, row)
-            badge.setFixedWidth(28)
+            badge.setMinimumWidth(max(34, badge.sizeHint().width() + 10))
+            badge.setAccessibleName(f"风险等级：{level_cn}")
             badge.setAlignment(Qt.AlignCenter)
             badge.setObjectName("permBadge")
             badge.setProperty("colorToken", color_token)
@@ -663,14 +710,18 @@ class _PluginDetailView(QWidget):
             text_box = QVBoxLayout()
             text_box.setContentsMargins(0, 0, 0, 0)
             text_box.setSpacing(1)
-            cap_label = BodyLabel(cap, row)
-            cap_label.setObjectName("permCap")
-            text_box.addWidget(cap_label)
-            summary = spec.summary if spec is not None else "未在能力目录登记（插件自建能力，宿主不做语义校验）"
-            hint = CaptionLabel(summary, row)
+            hint = BodyLabel(_PERMISSION_TITLES.get(cap, summary), row)
             hint.setObjectName("permSummary")
+            hint.setTextFormat(Qt.PlainText)
             hint.setWordWrap(True)
+            hint.setToolTip(summary)
             text_box.addWidget(hint)
+            cap_label = CaptionLabel(cap, row)
+            cap_label.setObjectName("permCap")
+            cap_label.setTextFormat(Qt.PlainText)
+            cap_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            cap_label.setWordWrap(True)
+            text_box.addWidget(cap_label)
             row_layout.addLayout(text_box, 1)
             layout.addWidget(row)
         layout.addStretch(1)
@@ -793,6 +844,7 @@ class PluginSettingsPage(QWidget):
         self._entries: List[PluginEntry] = []
         self._rows: List[_PluginListRow] = []
         self._keyword = ""
+        self._excluded_matches = 0
         self._filter = "configured"
         self._current: Optional[str] = None
         self._reveal_name = None
@@ -904,7 +956,7 @@ class PluginSettingsPage(QWidget):
         self._empty_text.setObjectName("emptyTitle")
         empty_layout.addWidget(self._empty_text, 0, Qt.AlignCenter)
         self._reset = PushButton("清除筛选", self._empty)
-        self._reset.clicked.connect(self._reset_filters)
+        self._reset.clicked.connect(self._recover_empty_search)
         empty_layout.addWidget(self._reset, 0, Qt.AlignCenter)
         empty_layout.addStretch()
         self._detail = _PluginDetailView(self._detail_frame)
@@ -1251,8 +1303,13 @@ class PluginSettingsPage(QWidget):
         self._type_combo.setCurrentIndex(keys.index(self._type_filter))
         self._type_combo.blockSignals(False)
 
-    def _reset_filters(self) -> None:
-        self._search.clear()
+    def _recover_empty_search(self) -> None:
+        # 有匹配却被条件挡住时只解除筛选，避免用户必须重新输入。
+        self._reset_filters(keep_query=self._excluded_matches > 0)
+
+    def _reset_filters(self, *, keep_query: bool = False) -> None:
+        if not keep_query:
+            self._search.clear()
         with QSignalBlocker(self._type_combo), QSignalBlocker(self._status_combo):
             self._type_combo.setCurrentIndex(0)
             self._status_combo.setCurrentIndex(self._status_combo.findData("all"))
@@ -1264,11 +1321,16 @@ class PluginSettingsPage(QWidget):
     def _apply_filter(self, *, refresh_detail: bool = False) -> None:
         self._search_timer.stop()  # 回车、清空和切换筛选已包含最新输入
         self._keyword = self._search.text().strip().casefold()
-        matches = [e.info.name for e in self._entries if self._match_filter(e) and e.matches(self._keyword)]
+        candidates = [e for e in self._entries if e.matches(self._keyword)] if self._keyword else self._entries
+        matches = [e.info.name for e in candidates if self._match_filter(e)]
+        self._excluded_matches = len(candidates) - len(matches) if self._keyword else 0
         self._visible_names = set(matches)
         for row in self._rows:
             row.setVisible(row._entry.info.name in self._visible_names)
-        self._result_count.setText(f"{len(matches)} 个结果")
+        count = f"{len(matches)} 个结果"
+        if self._excluded_matches:
+            count = f"显示 {len(matches)} / {len(candidates)} 个匹配项"
+        self._result_count.setText(count)
         self._result_count.setVisible(bool(self._keyword or self._type_filter))
         if matches:
             self._select(self._current if self._current in self._visible_names else matches[0], force=refresh_detail)
@@ -1276,7 +1338,12 @@ class PluginSettingsPage(QWidget):
             self._current = None
             self._selection.reset()
             self._detail.hide()
-            self._empty_text.setText("没有匹配的插件" if self._entries else "尚未加载插件")
+            if self._excluded_matches:
+                self._empty_text.setText(f"有 {self._excluded_matches} 个匹配的插件被筛选条件隐藏")
+                self._reset.setText("显示匹配的插件")
+            else:
+                self._empty_text.setText("没有匹配的插件" if self._entries else "尚未加载插件")
+                self._reset.setText("清除筛选")
             self._reset.setVisible(bool(self._entries))
             self._empty.show()
         self._update_counts()

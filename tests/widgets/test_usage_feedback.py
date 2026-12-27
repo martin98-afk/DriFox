@@ -1,6 +1,6 @@
 """两种用量浮层的首帧、控件复用和进度过渡。"""
 
-from PyQt5.QtCore import QAbstractAnimation, QPoint, QRect
+from PyQt5.QtCore import QAbstractAnimation, QPoint, QRect, Qt
 from PyQt5.QtGui import QColor
 
 from plugins.qt_frontend.utils.motion import Animations
@@ -66,6 +66,36 @@ def test_plan_percentages_do_not_cover_progress_or_reset(qtbot, qapp):
     assert not ring._hide_timer.isActive() and tip.isVisible()
     ring.clear()
     assert not tip.isVisible() and not ring.accessibleDescription()
+
+
+def test_context_details_open_without_hover_and_reset(qtbot):
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    ring.show()
+    ring.set_cache_stats()
+    assert ring._tooltip_obj is None
+    qtbot.mouseClick(ring, Qt.LeftButton)
+    tip = ring._tooltip
+    qtbot.addWidget(tip)
+    assert tip.isVisible() and tip._pct.text() == "—"
+    assert not ring._tooltip_timer.isActive()
+    ring.set_usage(12, 120, 1000)
+    assert tip._pct.text() == "12%"
+    qtbot.keyClick(ring, Qt.Key_Escape)
+    assert not tip.isVisible()
+    for key in (Qt.Key_Return, Qt.Key_Space):
+        qtbot.keyClick(ring, key)
+        assert tip.isVisible()
+        qtbot.keyClick(ring, Qt.Key_Escape)
+        assert not tip.isVisible()
+    ring.set_cache_stats(hit_rate=0.8, requests=1)
+    ring.set_usage(0, 0, 0)
+    ring.set_cache_stats()
+    qtbot.keyClick(ring, Qt.Key_Return)
+    assert tip._pct.text() == "—" and "开始对话" in tip._usage.text()
+    assert "0 / 0" not in ring.accessibleDescription()
+    ring.hide()
+    assert not tip.isVisible()
 
 
 def test_context_updates_reuse_rows_and_stay_on_screen(qtbot, qapp):

@@ -139,3 +139,44 @@ def test_repo_probed_schedules_meta_after_mount(page_mod):
     assert "QTimer.singleShot(0" in src
     assert "_schedule_meta_load" in src
     assert "read_all_worktree_meta" not in src
+
+
+def test_workdir_actions_follow_directory_and_git_probe(page_mod, qtbot, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    opener, copy, feedback = Mock(return_value=True), Mock(return_value=True), Mock()
+    caps = {"file.open": {"open": opener}, "ui.clipboard.write": copy}
+    monkeypatch.setattr(page_mod, "_caps", caps.get)
+    monkeypatch.setattr(page_mod, "_show_infobar", feedback)
+    card = page_mod.WorkdirCard("", None)
+    qtbot.addWidget(card)
+    card.show()
+    assert card._open_dir.isHidden() and card._copy_dir.isHidden()
+    assert card._git_tag.isHidden() and card._turns.isHidden()
+    card.set_workdir(str(tmp_path))
+    card.set_is_git(True)
+    assert card._turns.isVisible()
+    folder = tmp_path / "第二个 工作区"
+    folder.mkdir()
+    card.set_workdir(str(folder))
+    assert card._turns.isHidden() and card._git_tag.isHidden()
+    card.set_is_git(False)
+    assert card._git_tag.isVisible()
+    assert card._open_dir.isVisible() and card._copy_dir.isVisible()
+    assert str(folder) in card._copy_dir.toolTip()
+    card._open_dir.click()
+    card._copy_dir.click()
+    opener.assert_called_once_with(str(folder))
+    copy.assert_called_once_with(str(folder))
+    assert "已复制" in feedback.call_args.args[1]
+    folder.rmdir()
+    card._open_dir.click()
+    assert "不存在" in feedback.call_args.args[1] and opener.call_count == 1
+    caps.clear()
+    card.set_workdir(str(tmp_path))
+    card._open_dir.click()
+    assert "无法打开" in feedback.call_args.args[1]
+    card._copy_dir.click()
+    assert "复制失败" in feedback.call_args.args[1]
+    card.set_workdir("")
+    assert card._git_tag.isHidden() and card._copy_dir.isHidden()

@@ -23,6 +23,8 @@
     "window.workbench",
     "ui.events",
     "ui.card.show",
+    "file.open",
+    "ui.clipboard.write",
     "workdir.write",
     "project.workdir",
     "branch.refresh",

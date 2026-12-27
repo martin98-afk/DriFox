@@ -80,9 +80,7 @@ class Managers:
         if parent is None:
             return None
         first = self.module is None
-        if first:
-            self.module = load_manager_module()
-        module = self.module
+        module = load_manager_module() if first else self.module
         manager = module.create_manager(caps=self.pool, parent=parent)
         db = self.pool["storage.db"]
         store = module.SubAgentTaskStore(db)
@@ -91,6 +89,10 @@ class Managers:
         manager.set_task_store(store)
         if db is not None:
             manager.thread_store = AgentThreadStore(db, module.SubAgentExecutor.process_id)
+            if first:
+                # 一个服务托管所有窗口。新开窗口不能清理其他窗口的在途任务。
+                manager.thread_store.recover_retired_service(store)
+        self.module = module
         # 统一命令同时负责可靠投递和空闲唤醒。后台会话始终按原连接定向。
         manager.set_session_send(partial(self.pool["session.send"], window_id=scope_id))
         self.active[scope_id] = manager, parent.on_close(lambda: self.drop(scope_id))
@@ -100,22 +102,22 @@ class Managers:
             self.delivery.start()
         return manager
 
-    def drop(self, scope_id):
+    def drop(self, scope_id, *, persist=True):
         pair = self.active.pop(scope_id, None)
         if pair:
             manager, disconnect = pair
             disconnect()
             try:
-                manager.cancel_all("父会话连接已关闭")
+                manager.cancel_all("父会话连接已关闭", persist=persist)
             finally:
                 self._release(scope_id)
         if not self.active:
             self.delivery.stop()
 
-    def close(self):
+    def close(self, *, persist=True):
         self.closed = True
         for scope_id in tuple(self.active):
-            self.drop(scope_id)
+            self.drop(scope_id, persist=persist)
 
 
 def register_services(pool):
@@ -124,7 +126,7 @@ def register_services(pool):
         # 服务撤销后数据库能力会立即失效。宿主停止时先归档仍在等待模型的任务。
         events = ready.branch("ui.events")
         events["ui.events"]()["subscribe"]("plugin.host.stopping", lambda _: managers.close())
-        ready.on_dispose(managers.close)
+        ready.on_dispose(partial(managers.close, persist=False))
         ready.provide("service.system-subagent:runtime", managers.get)
 
     pool.inject(

@@ -109,3 +109,40 @@ def test_shortcut_filter_preserves_rows_and_matches_displayed_text(qtbot, monkey
     card._search.clear()
     assert card._rows == [first, second]
     assert not first.isHidden() and not second.isHidden()
+
+
+def test_shortcut_search_edits_only_unique_match_and_escape_cancels(qtbot, monkeypatch):
+    from PyQt5.QtCore import QPoint, QRect, Qt
+
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    card._all_commands = [
+        {"name": "new", "description": "新建会话", "shortcut": "Ctrl+N"},
+        {"name": "new-window", "description": "新建窗口", "shortcut": ""},
+    ]
+    card.resize(550, 360)
+    card._render_list()
+    card.show()
+    field = card._search
+    field.setText("/new")
+    qtbot.keyClick(field, Qt.Key_Return)
+    assert card._capture_popup is None and not card._edit_hint.isVisible()
+    field.setText("Ctrl + N")
+    qtbot.waitUntil(card._edit_hint.isVisible)
+    qtbot.keyClick(field, Qt.Key_Return)
+    popup = card._capture_popup
+    assert popup.isVisible() and card._pending_cmd == "new"
+    assert "/new" in popup._hint.text() and "Esc" in popup._esc.text()
+    assert QRect(card.mapToGlobal(QPoint()), card.size()).contains(popup.geometry())
+    qtbot.keyClick(popup, Qt.Key_Escape)
+    assert card._capture_popup is None and not card._pending_cmd
+    assert field.text() == "Ctrl + N"
+    qtbot.keyClick(field, Qt.Key_Escape)
+    assert not field.text() and all(row.isVisible() for row in card._rows)
+    qtbot.mouseClick(card._rows[1].edit_btn, Qt.LeftButton)
+    assert card._pending_cmd == "new-window"
+    card._capture_popup.close()
+    assert not card._pending_cmd and card._capture_popup is None
