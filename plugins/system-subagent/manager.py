@@ -731,10 +731,12 @@ class SubAgentManager:
         """由服务入口绑定父连接，投递时还需精确指定会话。"""
         self._session_send = send
 
-    def deliver_parent_events(self):
+    def deliver_parent_events(self) -> bool:
+        """返回是否仍有本连接待交付的来信。用户手动停止后留待下次输入的信不阻止换代。"""
         store = self.thread_store
         if store is None or self._current_session is None or self._session_storage is None:
-            return
+            return False
+        pending = False
         # [并发会话] 投递驱动覆盖「当前会话 + 收件箱有未确认投递的所有会话」：
         # 只轮询当前会话会让后台会话（无头继续跑）的子代理事件永久滞留收件箱。
         sids: list = []
@@ -753,6 +755,7 @@ class SubAgentManager:
                     sids.append(sid)
         except Exception as exc:  # noqa: BLE001 - 旧 store 无该方法时退化为只投当前会话
             logger.debug(f"[SubAgentManager] pending_session_ids 不可用: {exc}")
+            pending = True
         for sid in sids:
             try:
                 if self._parent_session and not self._parent_session.owns(sid):
@@ -760,18 +763,21 @@ class SubAgentManager:
                 target = self._parent_session.get_current_session(sid) if self._parent_session else (
                     cur if sid == cur_sid else None
                 )
-                self._deliver_session_events(sid, target)
+                if self._deliver_session_events(sid, target):
+                    pending = True
             except Exception as exc:  # noqa: BLE001 - 单会话投递失败不拦其它会话
+                pending = True
                 logger.warning(f"[SubAgentManager] 会话 {sid[:8]} 通知投递失败: {exc}")
+        return pending
 
-    def _deliver_session_events(self, sid: str, current) -> None:
+    def _deliver_session_events(self, sid: str, current) -> bool:
         """只确认主会话真实保存的消息，允许目标会话在后台继续。"""
         store = self.thread_store
         if store is None or self._session_storage is None:
-            return
+            return False
         pending = store.deliveries(sid)
         if not pending:
-            return
+            return False
 
         # 入队、出现在内存、真正保存到父会话是三个时刻，只有最后一步可确认。
         from drifox_zero.sdk import normalize_message
@@ -871,6 +877,8 @@ class SubAgentManager:
             else:
                 store.extend_lease(key)
             break
+        # 本轮刚确认的记录下一轮自然消失。只要还在投递或等保存，就保留当前服务实例。
+        return any(event["event_id"] not in deferred for event in pending)
 
     def _suppress_delivery(self, event: Dict[str, Any], activity_ts: Optional[float], session_id: str = "") -> bool:
         """终态事件补投门槛（只在收件箱通道生效）。

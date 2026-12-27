@@ -49,6 +49,30 @@ class ServiceModuleTests(unittest.TestCase):
         self.assertEqual(ctx["store:read"](), 9)
         self.manager.close()
 
+    def test_session_keeps_direct_service_and_unload_revokes_all_versions(self):
+        from drifox_zero import turns
+
+        def source(number):
+            self.entry.write_bytes(
+                f"def read(): return {number}\ndef apply(ctx): ctx.provide('read', read)\n".encode()
+            )
+
+        source(1)
+        ctx = self.manager.start()
+        old = turns.Version()
+        source(2)
+        self.manager.reload("store")
+        middle = turns.Version()
+        source(3)
+        self.manager.reload("store")
+        read = ctx["store:read"]
+        self.assertEqual([old.run(read), middle.run(read), read()], [1, 2, 3])
+        self.manager.unload("store")
+        with self.assertRaises(PermissionError):
+            old.run(read)
+        self.manager.enable("store")
+        self.assertEqual(old.run(ctx["store:read"]), 3)
+
     def test_failed_registration_drops_new_children_only(self):
         data = self.services / "data"
         data.mkdir()

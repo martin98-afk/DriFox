@@ -374,6 +374,8 @@ def drive_stream(app, root):
     assert box.send_btn.toolTip() == "运行中热更"
     yield 150
     tm.grab().save(str(root / "stage-stream-finished.png"))
+    # 新进程没有当前 Qt 进程的验收变量。交给 stdio/HTTP 前恢复临时注入的探针。
+    write(business, business_body)
     write(target, source)
     yield from wait(lambda: box.height() == 44 and box._agent_combo.width() == 75, "restore")
     write(

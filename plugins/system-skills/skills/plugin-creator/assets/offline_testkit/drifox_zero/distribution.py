@@ -18,6 +18,12 @@ def configure(directory: str | Path, *, mode: str | None = None) -> None:
     """在首次装配前选择分发根与入口。未选择入口时保留完整目录供开发工具读取。"""
     global _root, _mode
     path = Path(directory).resolve(strict=True)
+    # PyInstaller 在 macOS 将 Python 数据文件放在 Resources，Frameworks 中只保留链接。
+    # 源码快照、预编译文件名、监听与提交复核都需要同一个物理路径。
+    if path.name == "Frameworks" and path.parent.name == "Contents":
+        resources = path.parent / "Resources"
+        if (path / "plugins").resolve() == resources / "plugins":
+            path = resources
     if path == _root and (mode is None or mode == _mode):
         return
     if (_root is not None and _root != path) or _mode is not None or installed.cache_info().currsize:

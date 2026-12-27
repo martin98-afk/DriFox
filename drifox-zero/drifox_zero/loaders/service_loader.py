@@ -262,6 +262,23 @@ def _load(reg, plugin, *, standalone=False):
     return _load_batch(reg, [plugin], standalone=standalone)
 
 
+def defer_source_reload(plugin, resume) -> bool:
+    """只合并原目录、同一清单的源码保存。授权或来源改变时必须立即处理。"""
+    revision = getattr(plugin, "_manifest_revision", None)
+    if not revision:
+        return False
+    reg = CapabilityRegistry.get_instance()
+    with reg._lock:
+        scope = reg._service_scopes.get(plugin.name)
+        if scope is None or getattr(scope, "_service_revision", None) != revision or not scope._reload_holds:
+            return False
+        sources = scope._service_sources
+    root = plugin.path.resolve() / "services"
+    if not sources or not all(path.is_relative_to(root) for path in sources):
+        return False
+    return scope.defer_reload(resume)
+
+
 def active_sources(plugin):
     """监听线程只借用已提交代的路径和摘要。锁忙、来源或清单不明时保留通知。"""
     reg = CapabilityRegistry.get_instance()

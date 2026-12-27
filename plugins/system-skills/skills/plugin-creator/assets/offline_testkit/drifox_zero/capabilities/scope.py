@@ -76,6 +76,8 @@ class CleanupStack:
 class PluginScope(CleanupStack):
     # 直接挂载的 Context 可在依赖就绪后发布自己的服务，嵌套挂载继承相同的依赖前提。
     source_bindings: tuple = ()
+    _reload_holds: int = 0
+    _resume_reload: Callable[[], None] | None = None
 
     def __init__(self, plugin: str, surface: str = "") -> None:
         super().__init__(plugin)
@@ -98,6 +100,40 @@ class PluginScope(CleanupStack):
     @pending_setups.setter
     def pending_setups(self, value: dict[Callable[[], None], None] | None) -> None:
         self._pending_setups = value
+
+    def hold_reload(self) -> Callable[[], None]:
+        """子作用域只可延后自身服务的源码更新。卸载、替换和撤权始终优先。"""
+        root = self
+        while isinstance(root, BranchScope):
+            root = root.parent
+        if root.surface != "services":
+            raise RuntimeError("只有服务入口能延后源码更新")
+        with root._lock:
+            if self.closed:
+                raise RuntimeError("插件已卸载")
+            root._reload_holds += 1
+
+        def release():
+            with root._lock:
+                root._reload_holds -= 1
+                if root._reload_holds:
+                    return
+                resume, root._resume_reload = root._resume_reload, None
+            if resume is not None and not root.closed:
+                resume()
+
+        try:
+            return self.on_dispose(release)
+        except RuntimeError:
+            release()
+            raise
+
+    def defer_reload(self, resume: Callable[[], None]) -> bool:
+        with self._lock:
+            if self.closed or not self._reload_holds:
+                return False
+            self._resume_reload = resume
+            return True
 
     def restrict(self, declared: frozenset[str] | None) -> None:
         """注册表锁内调用。仅持有旧许可的弱引用，不保留池、宿主或历史清单链。"""

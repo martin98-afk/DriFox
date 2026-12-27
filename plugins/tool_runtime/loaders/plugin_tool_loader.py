@@ -879,7 +879,7 @@ class PluginToolWatcher:
             from drifox_zero import turns
 
             def uses_previous(snapshot):
-                return any(snapshot.get(name) is entry for name, entry in previous.items())
+                return any(snapshot._tools.get(name) is entry for name, entry in previous.items())
 
             cleanup.callback(turns.retire_when_unused, registry, uses_previous, _dispose, previous.values(), registry.list())
             return True

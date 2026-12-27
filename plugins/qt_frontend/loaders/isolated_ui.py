@@ -104,6 +104,7 @@ class Controller(Supervisor):
     def __init__(self, name, path, layout, runtime):
         spec = {"actions": ["frame"], "health_interval_ms": 2000}
         super().__init__(SimpleNamespace(name=name, path=path, manifest={"service_process": spec}, runtime=runtime))
+        self._versioned = False
         self.layout = layout
         self.owner = name
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ui-frame")

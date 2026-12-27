@@ -423,6 +423,12 @@ class CapabilityPool(Mapping):
             raise RuntimeError("只有绑定插件的能力池能登记清理动作")
         return self._scope.on_dispose(callback)
 
+    def hold_reload(self) -> Callable[[], None]:
+        """延后本服务的源码热更新，返回可提前调用的幂等释放函数。"""
+        if self._scope is None:
+            raise RuntimeError("未绑定服务作用域")
+        return self._scope.hold_reload()
+
     def provide(self, cap_id: str, action: Callable[..., Any]) -> Callable[[], None]:
         """按清单发布本插件的服务，返回可提前撤销的幂等函数。"""
         from drifox_zero.capabilities.services import publish

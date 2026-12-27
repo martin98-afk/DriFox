@@ -60,6 +60,26 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.manager.reload_changed("worker"), ("worker",))
         return self.wait()
 
+    def test_three_stateless_workers_keep_session_identity_and_retire(self):
+        from drifox_zero import turns
+
+        first = turns.Version()
+        original = first.run(asyncio.run, self.read(3))
+        self.save(SOURCE.replace("n + 1", "n + 2"))
+        second = turns.Version()
+        middle = second.run(asyncio.run, self.read(3))
+        self.save(SOURCE.replace("n + 1", "n + 3"))
+        new = asyncio.run(self.read(3))
+        self.assertEqual([original[1], middle[1], new[1]], [4, 5, 6])
+        self.assertEqual(len({original[0], middle[0], new[0]}), 3)
+        self.assertEqual(first.run(asyncio.run, self.read(3)), original)
+        self.assertEqual(second.run(asyncio.run, self.read(3)), middle)
+        worker, = self.worker._retained
+        del first
+        worker.process.join(3)
+        self.assertFalse(worker.process.is_alive())
+        self.assertEqual(asyncio.run(self.read(3)), new)
+
     def test_crash_timeout_health_and_retry(self):
         pid, value = asyncio.run(self.read(3))
         self.assertNotEqual(pid, os.getpid())

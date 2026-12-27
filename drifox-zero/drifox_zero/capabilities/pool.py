@@ -279,6 +279,10 @@ class CapabilityPool(Mapping):
         ):
             check = self._access_check(legacy, cap_id, binding)
         value = None if provider is None else self._call(provider, check)
+        if self._surface == "runtime" and not legacy and self._registry is not None and _function(value):
+            from drifox_zero.turns import route
+
+            value = route(binding, value)
         # 元数据读取和包装可触发插件的属性访问器。先在锁外完成，最后一道检查之后只写缓存。
         # 自管任务仍在入队和交付时复核，保留其已卸载时的 RuntimeError 契约。
         if self._scope is not None and cap_id not in _SELF_GUARDED:
@@ -422,6 +426,12 @@ class CapabilityPool(Mapping):
         if self._scope is None:
             raise RuntimeError("只有绑定插件的能力池能登记清理动作")
         return self._scope.on_dispose(callback)
+
+    def hold_reload(self) -> Callable[[], None]:
+        """延后本服务的源码热更新，返回可提前调用的幂等释放函数。"""
+        if self._scope is None:
+            raise RuntimeError("未绑定服务作用域")
+        return self._scope.hold_reload()
 
     def provide(self, cap_id: str, action: Callable[..., Any]) -> Callable[[], None]:
         """按清单发布本插件的服务，返回可提前撤销的幂等函数。"""

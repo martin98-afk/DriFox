@@ -2315,16 +2315,38 @@ class PluginHostService:
         self._run_components(work, batch)
         return True
 
+    def _retain_service_paths(self, work):
+        if work.source_paths:
+            self._merge_source_paths({work.name: work.source_paths})
+        else:
+            # 等待期间，随后抵达的定向修改不能缩窄整包请求的检查范围。
+            self.__dict__.setdefault("_pending_source_paths", {})[work.name] = None
+
+    def _resume_component_reload(self, target, path):
+        if self.__dict__.get("_reload_stopped"):
+            return
+        previous = self.__dict__.get("_watch_request")
+        try:
+            self._watch_request = (target, path)
+            self._schedule_debounced_reload(*target, delay=1)
+        finally:
+            self._watch_request = previous
+
+    def _wait_for_service(self, work):
+        from drifox_zero.loaders.service_loader import defer_source_reload
+
+        target, path = (work.name, "services"), work.plugin.path
+        if not defer_source_reload(work.plugin, lambda: dispatch.post(lambda: self._resume_component_reload(target, path))):
+            return False
+        self._retain_service_paths(work)
+        return True
+
     def _wait_for_turn(self, work, component):
         # 每个插件和组件只保留一项，重试时从磁盘取最新内容，并复核目录和授权。
         waiting = self.__dict__.setdefault("_turn_waiting", {})
         key = work.name, component
         if component == "services":
-            if work.source_paths:
-                self._merge_source_paths({work.name: work.source_paths})
-            else:
-                # 整包请求等待回合结束期间，随后抵达的定向修改不能缩窄检查范围。
-                self.__dict__.setdefault("_pending_source_paths", {})[work.name] = None
+            self._retain_service_paths(work)
         start = not waiting
         waiting[key] = work.plugin.path
         if not start:
@@ -2342,12 +2364,7 @@ class PluginHostService:
                 return
             self._turn_waiting = {}
             for target, path in waiting.items():
-                previous = self.__dict__.get("_watch_request")
-                try:
-                    self._watch_request = (target, path)
-                    self._schedule_debounced_reload(*target, delay=1)
-                finally:
-                    self._watch_request = previous
+                self._resume_component_reload(target, path)
 
         dispatch.call_later(120, resume)
 
@@ -2386,6 +2403,8 @@ class PluginHostService:
             ctx = ReloadContext(work.name, target, comp, work.is_new_plugin)
             if comp == "services":
                 ctx.source_paths = work.source_paths
+                if enabled and not work.is_new_plugin and self._wait_for_service(work):
+                    continue
             bound = enabled and (
                 comp in {
                     "model_adapters", "loop_policies", "storages", "serializers", "tools",

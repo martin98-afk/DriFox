@@ -13,17 +13,31 @@ child_session = use("service.tool_runtime:child_session")
 
 
 class Managers:
-    def __init__(self, pool):
+    def __init__(self, pool, hold_reload):
         self.pool = pool
+        self._hold_reload = hold_reload
+        self._holds = {}
         self.module = None
         self.active = {}
         self.closed = False
         self.delivery = MainTimer(self._deliver, 1000, repeat=True)
 
+    def _started(self, scope_id, *_):
+        if scope_id in self.active and scope_id not in self._holds:
+            self._holds[scope_id] = self._hold_reload()
+
+    def _release(self, scope_id):
+        release = self._holds.pop(scope_id, None)
+        if release is not None:
+            release()
+
     def _deliver(self):
-        for manager, _ in tuple(self.active.values()):
+        for scope_id, (manager, _) in tuple(self.active.items()):
             try:
-                manager.deliver_parent_events()
+                # 结束信号早于父会话的保存回执。等收件箱交付完成再允许服务换代。
+                pending = manager.deliver_parent_events()
+                if not pending and scope_id in self._holds and not manager.get_running_tasks():
+                    self._release(scope_id)
             except Exception:
                 logger.exception("[system-subagent] 父会话通知暂缓投递")
 
@@ -80,6 +94,7 @@ class Managers:
         # 统一命令同时负责可靠投递和空闲唤醒。后台会话始终按原连接定向。
         manager.set_session_send(partial(self.pool["session.send"], window_id=scope_id))
         self.active[scope_id] = manager, parent.on_close(lambda: self.drop(scope_id))
+        manager.task_started.connect(partial(self._started, scope_id))
         manager.start_stall_detector()
         if not self.delivery.active:
             self.delivery.start()
@@ -90,7 +105,10 @@ class Managers:
         if pair:
             manager, disconnect = pair
             disconnect()
-            manager.cancel_all("父会话连接已关闭")
+            try:
+                manager.cancel_all("父会话连接已关闭")
+            finally:
+                self._release(scope_id)
         if not self.active:
             self.delivery.stop()
 
@@ -102,7 +120,7 @@ class Managers:
 
 def register_services(pool):
     def provide(ready):
-        managers = Managers(ready)
+        managers = Managers(ready, pool.hold_reload)
         # 服务撤销后数据库能力会立即失效。宿主停止时先归档仍在等待模型的任务。
         events = ready.branch("ui.events")
         events["ui.events"]()["subscribe"]("plugin.host.stopping", lambda _: managers.close())

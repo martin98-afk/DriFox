@@ -45,6 +45,30 @@ def remember(key, previous):
             version._previous.setdefault(key, previous)
 
 
+def advance(previous, current, action):
+    """版本键使用注册项身份。卸载后即使同名重装也不会重新获得旧实现。"""
+    if previous is current or not _sessions:
+        return
+    with _lock:
+        for version in list(_sessions):
+            version._previous[current] = version._previous.pop(previous, action)
+
+
+def route(key, action):
+    """版本选择发生在实际调用时，仍由能力池在外层逐次检查授权。"""
+    from inspect import iscoroutinefunction
+
+    if iscoroutinefunction(action):
+        @wraps(action)
+        async def invoke(*args, **kwargs):
+            return await resolve(key, action)(*args, **kwargs)
+    else:
+        @wraps(action)
+        def invoke(*args, **kwargs):
+            return resolve(key, action)(*args, **kwargs)
+    return invoke
+
+
 def retire_when_unused(key, matches, callback, *args):
     """资源由仍引用它的会话共同保留，最后一个快照消失时只释放一次。"""
     from weakref import finalize
