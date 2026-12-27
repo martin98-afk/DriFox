@@ -1001,7 +1001,7 @@ class TestInjectTeamContext:
         assert "经典团队" in out
         assert "你的角色" not in out
 
-    def test_legacy_string_agents_supported(self, tmp_path):
+    def test_legacy_string_agents_supported(self, monkeypatch):
         """旧模板 agents 为纯字符串列表时兼容：不崩溃、角色描述为空。"""
         from plugins.tool_runtime.team import team_manager as tm_mod
 
@@ -1016,9 +1016,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import plugins.tool_runtime.team.team_manager as tm_module
-
-        tm_module.TeamManager.get_instance = staticmethod(lambda: _FakeTM())
+        monkeypatch.setattr(tm_mod.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
         out = hook("SessionStart", {"is_team_member": True, "window_id": "win_01"})
         assert "旧格式团队" in out
@@ -1037,7 +1035,7 @@ class TestTeamListMembersRoleDesc:
         """构造插件 impl 的 tool_ctx（含团队窗口上下文）"""
         return {"team_window_id": window_id, "team_agent_name": agent_name}
 
-    def _make_tm(self, template=None, members=None):
+    def _make_tm(self, monkeypatch, template=None, members=None):
         from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
@@ -1054,14 +1052,15 @@ class TestTeamListMembersRoleDesc:
             def get_member_task_summary(self, window_id):
                 return {"status": "idle", "subject": ""}
 
-        tm_mod.TeamManager.get_instance = staticmethod(lambda: _FakeTM(template, members))
-        return tm_mod.TeamManager.get_instance()
+        manager = _FakeTM(template, members)
+        monkeypatch.setattr(tm_mod.TeamManager, "get_instance", staticmethod(lambda: manager))
 
-    def test_members_with_role_desc_shown(self, tmp_path):
+    def test_members_with_role_desc_shown(self, monkeypatch):
         """模板上下文含角色描述时，成员行下方显示角色描述。"""
         subagent = _load_subagent_tools()
 
-        tm = self._make_tm(
+        self._make_tm(
+            monkeypatch,
             template={
                 "name": "t",
                 "description": "经典团队",
@@ -1083,11 +1082,12 @@ class TestTeamListMembersRoleDesc:
         assert "build@win_02" in content
         assert "负责编码实现" in content
 
-    def test_members_without_role_desc_omitted(self, tmp_path):
+    def test_members_without_role_desc_omitted(self, monkeypatch):
         """无角色描述（手动加入成员/旧模板）时不显示角色行，兼容。"""
         subagent = _load_subagent_tools()
 
-        tm = self._make_tm(
+        self._make_tm(
+            monkeypatch,
             template={
                 "name": "t",
                 "description": "旧团队",
@@ -1101,11 +1101,12 @@ class TestTeamListMembersRoleDesc:
         assert "build@win_01" in content
         assert "角色:" not in content
 
-    def test_no_template_still_lists_members(self, tmp_path):
+    def test_no_template_still_lists_members(self, monkeypatch):
         """未加载模板（手动加入团队）时仍能列出成员，不显示角色描述。"""
         subagent = _load_subagent_tools()
 
-        tm = self._make_tm(
+        self._make_tm(
+            monkeypatch,
             template=None,
             members=[
                 {"window_id": "win_01", "agent_name": "build"},

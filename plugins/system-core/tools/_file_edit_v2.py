@@ -635,6 +635,8 @@ def _validate(path: Path, before: str, after: str):
 
 def commit(ctx, path, expected, data):
     """版本凭据绑定提交用的原始字节，不能用事后再次读取的工作区代替。"""
+    if validate := ctx.get("_validate_edit"):
+        validate(path, expected, data)
     history = ctx.get("edit_history")
     if history is None:
         _write(path, expected, data)

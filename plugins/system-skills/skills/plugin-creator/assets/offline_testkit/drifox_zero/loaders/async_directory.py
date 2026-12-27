@@ -26,6 +26,7 @@ class Directory:
         self.current = self.step = None
         self.worker = None
         self.errors = []
+        self.dependents = None
 
     def _on_loop(self, callback, *args):
         try:
@@ -38,6 +39,19 @@ class Directory:
             self.loop.call_soon_threadsafe(callback, *args)
 
     def retire(self, run):
+        run.signal.set()
+        # 调用方已关闭作用域。没有异步资源、上下游或异常时，无需再创建空任务。
+        if (
+            not run.tasks
+            and not run.stack
+            and not run.errors
+            and not run.dependencies
+            and not run.dependents
+            and not run.ctx._async_forks
+        ):
+            run.ctx._scope.execution = None
+            return
+
         async def close():
             task = asyncio.current_task()
             self.cleaning.add(task)
@@ -48,7 +62,6 @@ class Directory:
             if run.errors:
                 raise ExceptionGroup("插件任务失败", run.errors)
 
-        run.signal.set()
         self.pending.add(_schedule(self.loop, close(), eager=not run.tasks))
 
     async def drain(self):
@@ -162,7 +175,7 @@ class Directory:
             begin(ctx)
         return True
 
-    def _read(self, action, names):
+    def _read(self, action, names, capture):
         manager = self.manager
         if action == "start":
             plugins = manager._scan()
@@ -172,7 +185,7 @@ class Directory:
         for name in dict.fromkeys(names):
             if not isinstance(name, str):
                 raise TypeError("插件名必须为字符串")
-            info = None if action == "unload" else manager._read(name)
+            info = None if action == "unload" else manager._read(name, capture=capture)
             if info is None:
                 if plugins.pop(name, None) is None:
                     continue
@@ -190,6 +203,8 @@ class Directory:
         if len(self.expected) != 1:
             return bool(self.expected)
         info = self.expected[0]
+        if info.name in self.snapshots:
+            return False
         sources = candidates[info.name]._service_inputs
         folder = info.path / "services"
         if not sources or any(file.parent != folder for file in sources):
@@ -239,6 +254,48 @@ class Directory:
         finally:
             self.step = None
 
+    def _plan(self, action, plugins, changed):
+        manager = self.manager
+        if manager.ctx.closed:
+            raise RuntimeError("管理器已关闭")
+        # 只改已激活服务源码。清单、禁用状态和已提交的计划必须仍然匹配。
+        if action in ("reload", "changes") and len(changed) == 1:
+            name = changed[0]
+            current, previous = plugins.get(name), manager._plugins.get(name)
+            scope = manager.ctx.registry._service_scopes.get(name)
+            if (
+                current
+                and previous
+                and scope is not None
+                and not scope.closed
+                and current._manifest_digest
+                and current._manifest_digest == previous._manifest_digest
+                and not current.disabled_by_user
+                and not previous.disabled_by_user
+                and not previous.load_blocked
+                and name in manager._order
+                and _same_config(current.manifest, previous.manifest)
+            ):
+                return None, manager._order, [current], set()
+        return manager._plan(plugins, changed)
+
+    def _affected(self, active, stage, removed):
+        # 反向索引只存插件名。可选依赖和暂时缺失的服务同样参与更新。
+        if self.dependents is None:
+            index = {}
+            for name, scope in active.items():
+                for owner in getattr(scope, "inject_owners", ()):
+                    index.setdefault(owner, set()).add(name)
+            self.dependents = index
+        dirty = removed | {p.name for p in stage}
+        queue = list(dirty)
+        while queue:
+            for name in self.dependents.get(queue.pop(), ()):
+                if name not in dirty:
+                    dirty.add(name)
+                    queue.append(name)
+        return dirty
+
     async def update(self, action, names=()):
         self._check()
         manager = self.manager
@@ -253,8 +310,11 @@ class Directory:
                 manager._disabled.update(names)
             elif action == "enable":
                 manager._disabled.difference_update(names)
-            plugins, changed = await asyncio.to_thread(self._read, action, names)
-            reasons, order, stage, removed = manager._plan(plugins, changed)
+            # 取消线程等待时，迟到的扫描结果只能写入本批局部对象。
+            snapshots = {} if len(names) == 1 else None
+            plugins, changed = await asyncio.to_thread(self._read, action, names, snapshots)
+            self.snapshots = snapshots or {}
+            reasons, order, stage, removed = self._plan(action, plugins, changed)
             reg = manager.ctx.registry
             if (
                 action in ("start", "changes")
@@ -263,17 +323,16 @@ class Directory:
                 and manager._accept_config(stage[0])
             ):
                 stage = []
+            previous = {}
             if stage or removed:
                 # 试载受影响的注入链，避免上游先提交、下游异步初始化失败造成半更新。
-                dirty = removed | {p.name for p in stage}
                 active = reg._service_scopes
-                while downstream := {
-                    name
-                    for name, scope in active.items()
-                    if name not in dirty and dirty.intersection(getattr(scope, "inject_owners", ()))
-                }:
-                    dirty.update(downstream)
-                self.expected = [plugins[name] for name in order if name in dirty and name not in removed]
+                dirty = self._affected(active, stage, removed)
+                if reasons is None:
+                    self.expected = [plugins[name] for name in sorted(dirty, key=manager._order.__getitem__)]
+                    previous = {name: getattr(active[name], "inject_owners", ()) for name in dirty}
+                else:
+                    self.expected = [plugins[name] for name in order if name in dirty and name not in removed]
                 steps = _batch_steps(
                     reg, self.expected, standalone=True, remove=removed, owner=manager.ctx, runtime=self
                 )
@@ -285,7 +344,18 @@ class Directory:
                 finally:
                     steps.close()
                     self.expected = ()
-            manager._install(plugins, order, reasons)
+            if reasons is None:
+                if manager.ctx.closed:
+                    raise RuntimeError("管理器已关闭")
+                manager._plugins = plugins
+                if any(
+                    owners != getattr(reg._service_scopes.get(name), "inject_owners", ())
+                    for name, owners in previous.items()
+                ):
+                    self.dependents = None
+            else:
+                manager._install(plugins, order, reasons)
+                self.dependents = None
         except BaseException as exc:
             manager._disabled = disabled
             await self.drain()
@@ -299,6 +369,7 @@ class Directory:
         else:
             await self.drain()
         finally:
+            self.snapshots = {}
             self.current = None
             manager._updating.release()
             self.idle.set()

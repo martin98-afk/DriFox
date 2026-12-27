@@ -48,5 +48,19 @@ Temporary chats stay in memory. Inspect the archive with `python -m tools.fox_au
 from the DriFox checkout. The standalone `FoxRuntimeHost` API supports separate
 tools, permissions and storage for other embedding applications.
 
-See the [plugin contract](../docs/plugins/runtime-engines.md) and
-[paired benchmark](../benchmarks/harness/FOX_GOVERNANCE.md).
+The DriFox binding enables adaptive execution when selected. The host can
+reuse a verified read snapshot within a turn, prefetch named inputs, compact
+redundant tool results on send, check delivery receipts and request one
+bounded correction. Each built-in child has its own tool allowlist and lease
+scope. Standard chat still streams through DriFox. A draft subject to an
+outstanding delivery check may wait until verification finishes.
+
+For matching file tasks the local journal compares prefetch with model-led
+tool selection. It ranks the last 24 matching observations by receipt success,
+then elapsed time, requests and metered usage. Explicit user corrections can
+revise the previous linked outcome. A matching write receipt proves the bytes
+were saved. Logical correctness still requires task-specific verification.
+
+See the [plugin contract](../docs/plugins/runtime-engines.md),
+[adaptive benchmark](../benchmarks/harness/FOX_ADAPTIVE.md) and
+[earlier governance benchmark](../benchmarks/harness/FOX_GOVERNANCE.md).

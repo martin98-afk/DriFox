@@ -1374,46 +1374,40 @@ class OpenAIChatWorker(dispatch.Worker):
             # 🆕 主动检查团队待处理邮件（不依赖 QFileSystemWatcher）
             if not include_team_mail:
                 return
-            window_id = getattr(backend, "_window_id", None)
-            if window_id:
-                from ...dependencies import teams
+            from ...dependencies import teams
+            from ..conversation.backend import _format_hook_output
+            from ..conversation.message_content import team_mail_content, team_mail_envelope
 
-                tm = teams()
-                pending = tm.get_pending_tasks(window_id)
-                if pending:
-                    mail = pending[0]
-
-                    from ..conversation.backend import _format_hook_output
-                    from ..conversation.message_content import team_mail_envelope
-
-                    task_desc = mail.get("body", mail.get("subject", ""))
-                    if mail.get("team_task_id"):
-                        task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
-                    from_agent = mail.get("from_agent", "?")
-                    from_window = mail.get("from_window", "?")
-                    from ...dependencies import tools_team_members
-
-                    sender_id = tools_team_members.member_label(from_agent, from_window)
-                    content = (
-                        f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n"
-                        f"{task_desc}\n\n"
-                        f"（以上是系统自动注入的团队成员任务邮件，请根据上下文酌情处理）"
-                    )
-                    hook_content = _format_hook_output("TeamMail", content, wrap_system_reminder=False)
-                    msg = {
-                        "role": "user",
-                        "content": hook_content,
-                        "_hook_event": "TeamMail",
-                        "_team_mail": team_mail_envelope(mail),
-                        "_hook_injected": True,
-                        "_delivery_id": f"team-mail:{mail['id']}",
-                        "_delivery_session_id": self.session_id,
-                    }
-
-                    self._append_injected_messages_transactional([msg], session_messages_target)
-                    tm.mark_mail_running(mail["id"], window_id)
-
-                    logger.info(f"[TeamMail] Worker 注入团队邮件: #{mail['id']} from [{sender_id}]")
+            # 同一后台可并行运行多个成员，不能消费前台会话或同窗口其他成员的邮件。
+            sid = str(getattr(self, "session_id", "") or "")
+            member = sid or getattr(backend, "_window_id", "")
+            if not member:
+                return
+            tm = teams()
+            if sid and not tm.is_team_member(sid):
+                return
+            pending = tm.get_pending_tasks(member)
+            if not pending:
+                return
+            mail = pending[0]
+            text = team_mail_content(mail, injected=True)
+            msg = {
+                "role": "user",
+                "content": _format_hook_output("TeamMail", text, wrap_system_reminder=False),
+                "_hook_event": "TeamMail",
+                "_team_mail": team_mail_envelope(mail),
+                "_hook_injected": True,
+                "_delivery_id": f"team-mail:{mail['id']}",
+                "_delivery_session_id": sid,
+            }
+            if tm.mark_mail_running(mail["id"], member) is False:
+                return
+            try:
+                self._append_injected_messages_transactional([msg], session_messages_target)
+            except Exception:
+                tm.mark_mail_pending(mail["id"], member)
+                raise
+            logger.info(f"[TeamMail] Worker 注入团队邮件: #{mail['id']} → {member[:8]}")
         except Exception as e:
             if 'q' in locals() and 'queue_messages' in locals() and not committed:
                 from ..conversation.backend import _requeue_hook_messages
@@ -1437,6 +1431,8 @@ class OpenAIChatWorker(dispatch.Worker):
         输出为空（`/cmd`、`/skill` 提示词不注入）。剥净同时保证降级直注入
         路径不把传输键写进会话。
         """
+        if strategy := self.__dict__.get("_runtime_strategy"):
+            strategy.invalidate()
         # 必须在任何降级 return 之前剥净：无 hook_manager 时消息直接原样注入。
         pending_ctx = msg.pop("_interject_pending_ctx", None) or {}
         import os
@@ -3025,6 +3021,7 @@ class OpenAIChatWorker(dispatch.Worker):
             raise RuntimeError("同一工作线程已有运行中的主对话")
         runtime = getattr(self, "agent_runtime", None) or BUILTIN
         self._agent_turn = turn
+        self._runtime_strategy = None
         from .runtime_audit import active_turn
 
         token = active_turn.set(turn) if runtime is not BUILTIN else None
@@ -3041,6 +3038,7 @@ class OpenAIChatWorker(dispatch.Worker):
             if token is not None:
                 active_turn.reset(token)
             self._agent_turn = None
+            self._runtime_strategy = None
             turn.close()
 
     def run(self):
@@ -3231,6 +3229,23 @@ class OpenAIChatWorker(dispatch.Worker):
                     from ...dependencies import explicit_reads
 
                     self._read_batch = explicit_reads.queue_reads(self, current_messages)
+                strategy = self._runtime_strategy
+                if strategy is None and hasattr(self._runtime_audit(), "plan"):
+                    from .runtime_strategy import Strategy
+
+                    strategy = self._runtime_strategy = Strategy(self._runtime_audit())
+                    eligible = (
+                        not self._read_batch and self._loop_round_count == 1 and not self._stop_hook_active
+                        and resolve_context_budget(self.llm_config) >= 16384
+                    )
+                    if strategy.begin(self, eligible=eligible) and eligible:
+                        from ...dependencies import explicit_reads
+
+                        self._read_batch = explicit_reads.queue_reads(self, current_messages, compound=True)
+                        if not self._read_batch:
+                            strategy.fallback()
+                if strategy and (self._has_pending_interject() or self._stop_hook_active):
+                    strategy.invalidate()
                 review = getattr(self._session_events, "review", None)
                 evidence = getattr(self._session_events, "evidence", None)
                 if self._read_batch:
@@ -3239,7 +3254,8 @@ class OpenAIChatWorker(dispatch.Worker):
                 else:
                     _llm_t0 = time.monotonic()
                     held = not self._stop_hook_active and bool(
-                        (review and review.needs_proof(self._session_events))
+                        (strategy and strategy.needs_check())
+                        or (review and review.needs_proof(self._session_events))
                         or (evidence and evidence.needs_check(self._session_events, self))
                     )
                     self._hold_delivery = held
@@ -3299,6 +3315,8 @@ class OpenAIChatWorker(dispatch.Worker):
                     tool_args_pending = False
                 elif tool_calls_found and self._has_pending_interject():
                     logger.info("[Interject] 收到用户插话，跳过当前响应请求的工具执行")
+                    if strategy:
+                        strategy.invalidate()
                     interject_tool_results = self._skip_tool_calls_for_interject()
                     tool_args_pending = False
                 # ====== 实时上下文占用更新（每轮 API 调用后）======
@@ -3379,6 +3397,8 @@ class OpenAIChatWorker(dispatch.Worker):
                             answer = evidence.check(events, self, draft)
                         elif review:
                             answer = review.check(events, draft)
+                        if strategy and answer is not None and answer == draft and not events.steering:
+                            answer = strategy.check(events, answer)
                         if self._is_cancelled:
                             self._cancel_with_stop_hook(current_messages, current_session_messages)
                             return
@@ -5653,6 +5673,19 @@ class OpenAIChatWorker(dispatch.Worker):
         readback = getattr(review, "readback", False) and not self._stop_hook_active
         for call in tool_calls:
             resolved = registry.resolve_forwarded_call(call)
+            strategy = self.__dict__.get("_runtime_strategy")
+            if strategy and strategy.active and strategy.audit.corrected:
+                fn = resolved["function"]
+                params = fn.get("arguments", {})
+                if isinstance(params, str):
+                    try:
+                        params = json.loads(params)
+                    except ValueError:
+                        params = None
+                if not isinstance(params, dict) or not strategy.correction_allowed(
+                    fn["name"], params, registry.get(fn["name"])
+                ):
+                    return self._skip_tool_calls_for_interject("验收阶段只允许补齐未执行的目标，已跳过额外操作。")
             if resolved is not call or resuming or readback:
                 from ...dependencies import tool_loading
                 from ...dependencies import tool_names as _tool_names_service
@@ -6136,6 +6169,20 @@ class OpenAIChatWorker(dispatch.Worker):
             audit.decide(tool_call_id, tool_name, target, state, deadline=deadline)
         return allowed
 
+    def _reuse_human_approval(self, tool_name):
+        if not self._permission_cache.is_allowed(tool_name):
+            return False
+        session = str(getattr(self, "session_id", "") or "")
+        if not session:
+            return True
+        from ...dependencies import teams
+
+        try:
+            return teams().permissions.allows_cached_approval(session)
+        except Exception:
+            # 查不到归属时仍须重新走策略判定。
+            return False
+
     def _host_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
         """
         权限检查。返回 False 表示取消/已处理（调用方应 return None），
@@ -6148,7 +6195,7 @@ class OpenAIChatWorker(dispatch.Worker):
         if tool_name in tools_registry().team_only_tools():
             return True
 
-        # 沙箱检查（L1）：deny 直接拒；confirm 强制走审批弹窗（绕过工具名缓存）
+        # 沙箱检查（L1）：deny 直接拒；confirm 强制走本次审批（绕过工具名缓存）
         sandbox_verdict = self._sandbox_verdict(tool_name, arguments)
         if sandbox_verdict == "deny":
             logger.info(f"[Sandbox] tool={tool_name} 被沙箱拦截")
@@ -6183,7 +6230,7 @@ class OpenAIChatWorker(dispatch.Worker):
             permission_result = "ask"
         elif not self.permission_check_callback:
             return True
-        elif self._permission_cache.is_allowed(tool_name):
+        elif self._reuse_human_approval(tool_name):
             logger.info(f"[Permission] 使用缓存: tool={tool_name}")
             return True
         else:
@@ -6213,12 +6260,12 @@ class OpenAIChatWorker(dispatch.Worker):
             return True  # 已处理，继续对话（工具不会真正执行）
 
         if permission_result == "ask":
-            # 串行化用户交互：同一时间只有一个工具需要用户确认
+            # 同一会话串行请求审批，避免并发调用覆盖审批上下文
             with self._permission_serializer:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("等待子工具审批超时")
                 # 再次检查缓存（可能已被其他线程处理）
-                if not nested and sandbox_verdict != "confirm" and self._permission_cache.is_allowed(tool_name):
+                if not nested and sandbox_verdict != "confirm" and self._reuse_human_approval(tool_name):
                     return True
                 # 审核上下文（供 AI 审批 prompt 使用）：构造放在 emit 前、锁内，
                 # 保证宿主读到的上下文与本次请求匹配；失败不阻断（返回 None）
@@ -6423,6 +6470,8 @@ class OpenAIChatWorker(dispatch.Worker):
                 return audit.validate(granted, tool_name, scope(self, params, target_name))
 
             extra["_runtime_target"] = valid_target
+            if (strategy := self.__dict__.get("_runtime_strategy")) and expected is None:
+                extra["_runtime_strategy"] = strategy
         # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
         self._backup_delete_targets(arguments)
 

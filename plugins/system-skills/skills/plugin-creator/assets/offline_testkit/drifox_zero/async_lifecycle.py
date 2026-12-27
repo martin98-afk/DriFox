@@ -7,6 +7,7 @@ import inspect
 import sys
 from typing import Any
 
+from ._darwin_ready import wake_ready
 from .context import _UNSET, _changed_keys, _config_snapshot, _names
 
 
@@ -90,8 +91,12 @@ def _schedule(loop, coroutine, *, eager=True):
     # 保留调用者安装的任务工厂及第三方事件循环的调度约定。
     if eager and loop.get_task_factory() is None and isinstance(loop, asyncio.BaseEventLoop):
         options: dict[str, Any] = {"eager_start": True}
-        return loop.create_task(coroutine, **options)
-    return loop.create_task(coroutine)
+        task = loop.create_task(coroutine, **options)
+    else:
+        task = loop.create_task(coroutine)
+    if sys.platform == "darwin" and not task.done():
+        wake_ready(loop)
+    return task
 
 
 class Execution:
@@ -127,6 +132,8 @@ class Execution:
         task = asyncio.create_task(coroutine)
         self.tasks[task] = bool(cancel)
         task.add_done_callback(self._done)
+        if sys.platform == "darwin" and self.ctx._scope.pending_setups is not None:
+            wake_ready(task.get_loop())
         return task
 
     def _done(self, task):
@@ -445,8 +452,10 @@ class AsyncFork:
             self._active = None
             try:
                 await run.close()
+                if run.errors:
+                    raise ExceptionGroup("候选插件任务失败", run.errors)
             except Exception as exc:
-                self.error = exc
+                self.error = ExceptionGroup("插件初始化与回滚均失败", [self.error, exc])
             if epoch == self._epoch:
                 self.status = "failed"
                 return

@@ -109,6 +109,33 @@ def test_overlay_paint_draws_pre_rendered_dot(overlay_mod, qapp, monkeypatch):
         overlay.hide()
         overlay.deleteLater()
 
+def test_project_ring_rotates_inside_small_badge_alongside_session(overlay_mod, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+
+    overlay = overlay_mod.RunStateOverlay()
+    qtbot.addWidget(overlay)
+    overlay.resize(60, 32)
+    overlay.set_items([
+        {"kind": "running", "right": 12, "y": 4, "w": 11, "h": 11},
+        {"kind": "running", "right": 12, "y": 17, "w": 14, "h": 14},
+    ])
+
+    def render(phase):
+        overlay._phase = phase
+        image = QImage(60, 32, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        overlay.render(image)
+        return image
+
+    first = render(0)
+    assert first.pixelColor(47, 9).alpha() > 0
+    assert first.pixelColor(49, 9).alpha() == 0  # 不覆盖右侧计数
+    assert first.pixelColor(34, 24).alpha() > 0  # 会话环仍为 14px
+    quarter = render(overlay_mod._FRAME_COUNT // 4)
+    assert first.copy(37, 4, 11, 11) != quarter.copy(37, 4, 11, 11)
+
+
 def test_overlay_clips_paint_to_scroll_viewport(overlay_mod, qapp, monkeypatch):
     """圆点部分滚出滚动容器时，覆盖层只画裁剪框内部分，不压到页脚。"""
     from PyQt5.QtCore import Qt

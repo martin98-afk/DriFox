@@ -137,11 +137,23 @@ class RunJournal:
         )
         self.db.execute("CREATE INDEX IF NOT EXISTS by_profile ON experience(profile)")
 
+    def reject(self, session, run):
+        """Only explicit feedback on the latest linked run may revise its provisional outcome."""
+        with self.lock, self.db:
+            return bool(
+                self.db.execute(
+                    "UPDATE experience SET passed=0 WHERE run=? AND run=(SELECT run FROM runs "
+                    "WHERE session=? ORDER BY seq DESC LIMIT 1)",
+                    (run, session),
+                ).rowcount
+            )
+
     def experience(self, profile):
         with self.lock:
             return self.db.execute(
                 "SELECT fast,passed,sends,tokens,elapsed FROM experience JOIN runs USING(run) "
-                "WHERE profile=? ORDER BY seq DESC", (profile,)
+                "WHERE profile=? ORDER BY seq DESC",
+                (profile,),
             ).fetchall()
 
     def close(self):
@@ -166,8 +178,15 @@ class RunJournal:
             if learning:
                 self.db.execute(
                     "INSERT OR REPLACE INTO experience VALUES(?,?,?,?,?,?,?)",
-                    (record["run_id"], learning["profile"], learning["fast"], learning["passed"],
-                     learning["sends"], learning["tokens"], learning["elapsed_ms"]),
+                    (
+                        record["run_id"],
+                        learning["profile"],
+                        learning["fast"],
+                        learning["passed"],
+                        learning["sends"],
+                        learning["tokens"],
+                        learning["elapsed_ms"],
+                    ),
                 )
             deleted = self.db.execute(
                 "DELETE FROM runs WHERE seq <= (SELECT seq FROM runs ORDER BY seq DESC LIMIT 1 OFFSET 512)"

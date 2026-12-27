@@ -7,10 +7,10 @@ from contextlib import nullcontext
 
 import pytest
 
-from benchmarks.harness.fox_live import CASES, MODEL, clean_request, fixture, upstream
+from benchmarks.harness.fox_live import CASES, EXTRA, MODEL, clean_request, fixture, upstream
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", CASES + EXTRA)
 @pytest.mark.parametrize("seed", [29, 73])
 def test_fixtures_are_deterministic(case, seed):
     task, files, answer, expected, forbidden = fixture(case, seed)

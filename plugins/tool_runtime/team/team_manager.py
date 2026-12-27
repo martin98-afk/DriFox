@@ -2683,8 +2683,9 @@ class TeamManager:
                 return "idle"
             return member.get("runtime_status", "idle")
 
-    def mark_mail_running(self, mail_id: str, window_id: str, team_name: str = DEFAULT_TEAM):
-        self._update_mail_status(mail_id, window_id, "running", team_name)
+    def mark_mail_running(self, mail_id: str, window_id: str, team_name: str = DEFAULT_TEAM) -> bool:
+        """监听器和 worker 都可能读到同一份 pending 快照，只有抢到的消费者可投递。"""
+        return self._update_mail_status(mail_id, window_id, "running", team_name)
 
     def mark_mail_done(self, mail_id: str, window_id: str, result: str, team_name: str = DEFAULT_TEAM):
         self._update_mail_status(mail_id, window_id, "done", team_name, result)
@@ -2710,7 +2711,7 @@ class TeamManager:
         status: str,
         team_name: str = DEFAULT_TEAM,
         result: str = "",
-    ):
+    ) -> bool:
         """更新邮件状态（mark_mail_running/done 共用）。
 
         🛡️ F5（T4 Bug6）：read-modify-write 持 _data_lock，防止多线程
@@ -2722,6 +2723,10 @@ class TeamManager:
             if mail_file.exists():
                 mail = self._read_json(mail_file)
                 if mail:
+                    if status == "running" and (
+                        mail.get("status") != "pending" or not self._is_current_assignment(mail, window_id, team_name)
+                    ):
+                        return False
                     if mail.get("status") != status:
                         mail.setdefault("status_history", []).append({"status": status, "at": time.time()})
                     mail["status"] = status
@@ -2730,3 +2735,5 @@ class TeamManager:
                     self._write_mail(team_name, window_id, mail)
                     if status == "done" and team_name == self.DEFAULT_TEAM and mail.get("origin_session"):
                         self._record_origin_reply(mail, result)
+                    return True
+            return False

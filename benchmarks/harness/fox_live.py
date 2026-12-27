@@ -5,13 +5,14 @@ import io
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from tools.eol_guard import write_text_keep_eol as write
 MODEL = "iceman-contributor-free"
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
 CASES = ("route", "merge", "boundary", "failover")
+EXTRA = ("tariff", "inventory", "audit", "packing", "window")
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -30,6 +32,105 @@ def fixture(case, seed):
     rng = random.Random(seed)
     nums = rng.sample(range(21, 89), 8)
     a, b, c, d, e, f, g, h = nums
+    if case == "window":
+        # 新题型用于同一项目的连续学习。验收独立枚举每个时刻，不执行模型写出的任何文件。
+        start, stop = 27, 79
+        records = [
+            ("beta", a, a + 15),
+            ("alpha", b, b + 18),
+            ("beta", c, c + 23),
+            ("alpha", b + 8, b + 20),
+            ("alpha", e, e + 16),
+            ("beta", c, c + 23),
+        ]
+
+        def rows(entries):
+            return "node,start,end\n" + "".join(f"{key},{lo},{hi}\n" for key, lo, hi in entries)
+
+        files = {
+            "east.csv": rows(records[:3]),
+            "west.csv": rows(records[3:]),
+            "window.json": json.dumps({"start": start, "end": stop}),
+        }
+        active = {
+            key: len({t for k, lo, hi in records if k == key for t in range(lo, hi) if start <= t < stop})
+            for key in ("alpha", "beta")
+        }
+        return (
+            "合并 east.csv 与 west.csv，按 window.json 的窗口统计每个节点的在线时长。"
+            "所有时间段和窗口均左闭右开。每段先与窗口取交集，同一节点重叠或重复的时段只计算一次。"
+            "每个出现过的节点都要列出，包括时长为零的节点。按节点名升序写入 uptime.csv，"
+            "表头 node,duration，使用 LF 并以换行结尾。最后只返回两个节点时长之和的整数。",
+            files,
+            str(sum(active.values())),
+            {"uptime.csv": "node,duration\n" + "".join(f"{key},{n}\n" for key, n in active.items())},
+            set(),
+        )
+    if case == "audit":
+        files = {
+            "current.csv": f"item,qty\napple,{a}\npear,{b}\nplum,{c}\n",
+            "expected.csv": f"item,qty\npear,{b}\nplum,{d}\napple,{e}\n",
+            "audit.ini": "# audit\nmismatches=0\nchecked=false\n",
+        }
+        changes = sorted([("apple", a - e), ("plum", c - d)])
+        return (
+            "对两个清单 current.csv 和 expected.csv 按 item 核账，差值用当前数量减预期数量。"
+            "仅把非零差额按名称升序写入 delta.csv，表头 item,diff。"
+            "更新 audit.ini 的 mismatches 为差异条数、checked 为 true。保留注释，所有输出使用 LF 且以换行结尾。"
+            "最后只回复各差额绝对值之和的整数。",
+            files,
+            str(sum(abs(x) for _, x in changes)),
+            {
+                "delta.csv": "item,diff\n" + "".join(f"{key},{x}\n" for key, x in changes),
+                "audit.ini": "# audit\nmismatches=2\nchecked=true\n",
+            },
+            set(),
+        )
+    if case == "packing":
+        files = {
+            "request.json": json.dumps({"order": ["u", "v", "w"], "capacity": 7}),
+            "items.csv": f"sku,units\nv,{c}\nw,{a}\nu,{b}\n",
+            "cancel.csv": f"sku,units\nu,{b // 2}\nw,{a // 3}\n",
+        }
+        packs = [(k, (qty + 6) // 7) for k, qty in (("u", b - b // 2), ("v", c), ("w", a - a // 3))]
+        return (
+            "在这个目录完成分箱，request.json 定义顺序和每箱上限。"
+            "从 items.csv 逐品种扣减 cancel.csv 的退订量，未退订的品种不扣，品种之间不能混箱。"
+            "按指定顺序写入 packs.csv，列为 sku,boxes，LF 结尾，最后只回复最少需要的总箱数整数。",
+            files,
+            str(sum(n for _, n in packs)),
+            {"packs.csv": "sku,boxes\n" + "".join(f"{k},{n}\n" for k, n in packs)},
+            set(),
+        )
+    if case == "tariff":
+        files = {
+            "zones.json": json.dumps({"q": "blue", "k": "red", "t": "blue"}),
+            "prices.csv": f"zone,rate\nblue,{a}\nred,{b}\n",
+            "orders.csv": "id,qty,state\nq,3,paid\nk,2,paid\nt,4,cancelled\nq,1,paid\n",
+        }
+        return (
+            "根据 zones.json 计算 orders.csv 中的已支付金额，读取 prices.csv 中每个区域的单价。"
+            "仅计 state 为 paid 的订单，同一区域的 qty 求和后乘单价。按区域名称升序写入 sums.csv，"
+            "表头 zone,amount，使用 LF 并保留末尾换行。最后只返回金额总和整数。",
+            files,
+            str(4 * a + 2 * b),
+            {"sums.csv": f"zone,amount\nblue,{4 * a}\nred,{2 * b}\n"},
+            set(),
+        )
+    if case == "inventory":
+        files = {
+            "base.json": json.dumps({"l": a, "m": b, "n": c}),
+            "events.csv": f"seq,key,delta\n2,l,-{d}\n1,m,{e}\n2,l,-{d}\n3,n,{f}\n",
+            "stock.ini": "# quantities\nl=0\nm=0\nn=0\n",
+        }
+        return (
+            "用 base.json 作为期初库存，按 events.csv 的 seq 去重后应用每条 delta，"
+            "每次变动后库存最低为 0。更新 stock.ini 的三个数值，保留注释、行序和换行，最后只回复总库存整数。",
+            files,
+            str(max(0, a - d) + b + e + c + f),
+            {"stock.ini": f"# quantities\nl={max(0, a - d)}\nm={b + e}\nn={c + f}\n"},
+            set(),
+        )
     if case == "route":
         files = {
             "deploy.json": json.dumps({"region": "south", "config": "index.json"}),
@@ -331,6 +432,18 @@ def child(case, seed, driver, url, base):
             leases=sum(e["kind"] == "lease_consumed" for e in record["events"]),
             edges=len(record["evidence"]["edges"]),
             events=len(record["events"]),
+            strategies=[
+                {k: e[k] for k in ("basis", "accelerated", "samples", "inputs")}
+                for e in record["events"]
+                if e["kind"] == "strategy"
+            ],
+            projections=[e["action"] for e in record["events"] if e["kind"] == "selection"],
+            reused=sum(e["kind"] == "read_reused" for e in record["events"]),
+            feedback=[e["passed"] for e in record["events"] if e["kind"] == "learning"],
+            constraints=[e["satisfied"] for e in record["events"] if e["kind"] == "constraint_checked"],
+            corrections=sum(e["kind"] == "correction_requested" for e in record["events"]),
+            failures=[e["reason"] for e in record["events"] if e["kind"] == "tool_correction"],
+            missing=[e["missing"] for e in record["events"] if e["kind"] == "outcome"],
         )
         assert audit["leases"] == len(calls)
         assert not any(e["kind"] == "lease_denied" for e in record["events"])
@@ -352,13 +465,22 @@ def child(case, seed, driver, url, base):
     )
 
 
-def run_once(case, seed, driver, key):
+def run_once(case, seed, driver, key, *, series=None):
     import httpx
 
-    with tempfile.TemporaryDirectory() as tmp, httpx.Client(timeout=75, trust_env=False) as client:
+    with (
+        nullcontext(series) if series else tempfile.TemporaryDirectory() as tmp,
+        httpx.Client(timeout=75, trust_env=False) as client,
+    ):
+        assert tmp is not None
         base = Path(tmp).resolve()
         for folder in ("home", "data", "work"):
             (base / folder).mkdir()
+        archive = base / "data/plugin_data/fox-runtime/runs.sqlite3"
+        prior = base / "previous.sqlite3"
+        if series and driver == "fox-runtime" and prior.exists():
+            archive.parent.mkdir(parents=True)
+            shutil.copyfile(prior, archive)
         env = dict(
             HOME=str(base / "home"),
             USERPROFILE=str(base / "home"),
@@ -417,6 +539,21 @@ def run_once(case, seed, driver, key):
         )
         if state.failure or not metered:
             result["passed"] = False
+        if series:
+            if (
+                driver == "fox-runtime"
+                and archive.exists()
+                and metered
+                and not state.failure
+                and not result.get("error")
+            ):
+                import sqlite3
+                from contextlib import closing
+
+                with closing(sqlite3.connect(archive)) as source, closing(sqlite3.connect(prior)) as dest:
+                    source.backup(dest)
+            for folder in ("home", "data", "work"):
+                shutil.rmtree(base / folder)
         return dict(
             case=case,
             seed=seed,
@@ -439,18 +576,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    parser.add_argument("--cases", nargs="+", choices=CASES + EXTRA, default=CASES)
+    parser.add_argument("--learn", action="store_true", help="在同一临时项目连续测量，只保留脱敏 Fox 运行库")
     parser.add_argument("--seeds", type=int, nargs="+", default=[29])
     args = parser.parse_args()
     key = os.environ.pop("OPENCODE_API_KEY", "")
     if not key or key.startswith("enc:"):
         parser.error("需要已配置的 OPENCODE_API_KEY")
+    with tempfile.TemporaryDirectory() if args.learn else nullcontext() as series:
+        measure(args, key, series)
+
+
+def measure(args, key, series):
     drivers = ("builtin", "fox-runtime")
     rows = []
     for i, seed in enumerate(args.seeds):
         for j, case in enumerate(args.cases):
             for driver in drivers if (i + j) % 2 == 0 else drivers[::-1]:
-                row = run_once(case, seed, driver, key)
+                row = run_once(case, seed, driver, key, series=series)
                 print(json.dumps(row), flush=True)
                 rows.append(row)
                 write(args.out, "".join(json.dumps(r) + "\n" for r in rows))

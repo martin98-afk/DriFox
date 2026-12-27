@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 from .capabilities import catalog
 from .capabilities.pool import CapabilityDenied, CapabilityPool, _ServiceView, _guard_call
 from .capabilities.registry import CapabilityRegistry
-from .capabilities.scope import PluginScope
+from .capabilities.scope import PluginScope, TrialSetups
 
 if TYPE_CHECKING:
     from .async_lifecycle import AsyncFork
@@ -48,7 +48,7 @@ class Service:
         pass
 
 
-class _Registration(dict):
+class _Registration(TrialSetups):
     """直接挂载的嵌套插件各有独立身份，最外层入口负责统一提交。"""
 
     def __init__(self, scope: PluginScope):
@@ -104,6 +104,20 @@ class Context:
     def on_dispose(self, callback: Callable) -> Callable:
         return self._scope.on_dispose(callback)
 
+    def on_rollback(self, callback: Callable) -> None:
+        """登记自己产生的副作用的撤销动作。提交时解除，正常卸载不会执行。"""
+        if not callable(callback) or (self._execution is None and inspect.iscoroutinefunction(callback)):
+            raise TypeError("同步试载只能登记同步回调，异步试载可登记同步或异步回调")
+        with self.registry._lock:
+            pending = self._scope.pending_setups
+            if self.closed or not isinstance(pending, TrialSetups):
+                raise RuntimeError("只能在试载中登记补偿动作")
+            undo = pending.compensation(callback)
+            if self._execution is None:
+                self.on_dispose(undo)
+            else:
+                self._execution.register(undo)
+
     _absent: tuple[str, ...] = ()
     _bound = None
     _isolated = None
@@ -136,8 +150,12 @@ class Context:
         """同步释放已登记的资源，等待异步挂载结束。"""
         import asyncio
 
+        from ._darwin_ready import stop_wake
+
         if not self._async_forks:
             self.dispose()
+            if self._async_parent is None:
+                stop_wake(asyncio.get_running_loop())
             return
         forks = tuple(self._async_forks)
         current = asyncio.current_task()
@@ -147,6 +165,8 @@ class Context:
             raise RuntimeError("插件不能等待自身卸载")
         self.dispose()
         errors = await asyncio.gather(*(f.settle() for f in forks), return_exceptions=True)
+        if self._async_parent is None:
+            stop_wake(asyncio.get_running_loop())
         if failures := [e for e in errors if isinstance(e, BaseException)]:
             raise BaseExceptionGroup("异步插件卸载失败", failures)
 
@@ -346,8 +366,10 @@ class Context:
                     notify = commit()
                     for previous in retiring:
                         previous.closed = True
+                released = pending.seal()
                 if commit_hook is not None:
                     commit_hook()
+            del released
         finally:
             for scope in pending.scopes:
                 scope.pending_setups = None

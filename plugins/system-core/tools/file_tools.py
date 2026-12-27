@@ -504,7 +504,40 @@ def _requested_symbols(names):
     return list(dict.fromkeys(n.strip() for n in names))
 
 
+def _text_result(text, data):
+    if not callable(ToolResult):
+        raise RuntimeError("未加载工具结果契约")
+    return ToolResult(True, content=text, data=data)
+
+
+def _read_stamp(path, owner):
+    # 只在本轮复用普通小文件。权限、挂载、链接或元数据变化均失效。
+    try:
+        if path.is_symlink() or path.resolve(strict=True) != path:
+            return None
+        info = path.stat()
+        if info.st_nlink != 1 or info.st_size > 65536 or not stat.S_ISREG(info.st_mode):
+            return None
+        if not info.st_ino or not os.access(path, os.R_OK):
+            return None
+        return owner, path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except OSError, RuntimeError:
+        return None
+
+
 def _read_impl(tool_ctx, **kwargs):
+    if tool_ctx.get("_read_memo") and set(kwargs) == {"path"} and isinstance(kwargs["path"], str):
+        try:
+            root = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
+            lock = _edit_engine.lock(_resolve(root, kwargs["path"]))
+        except OSError, RuntimeError, ValueError:
+            return _read_text_or_media(tool_ctx, **kwargs)
+        with lock:
+            return _read_text_or_media(tool_ctx, **kwargs)
+    return _read_text_or_media(tool_ctx, **kwargs)
+
+
+def _read_text_or_media(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
     show_line_numbers = kwargs.get("show_line_numbers", False)
@@ -595,6 +628,16 @@ def _read_impl(tool_ctx, **kwargs):
         if read_end < startline:
             return ToolResult(False, error="endline 必须大于或等于 startline")
         _record_mtime(tool_ctx, full_path)
+        memo = tool_ctx.get("_read_memo") if set(kwargs) == {"path"} and not tool_ctx.get("structured_result") else None
+        stamp = _read_stamp(full_path, owner) if memo else None
+        if stamp and callable(memo) and (latest := engine.latest(owner, full_path)):
+            cached = memo((stamp, latest[0]))
+            if isinstance(cached, tuple) and len(cached) == 2:
+                with full_path.open("rb") as stream:
+                    info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) == stamp[2:]:
+                    text, fields = cached
+                    return _text_result(text, dict(fields))
         raw = _snapshot_bytes(full_path)
         decoded = None
         if raw is not None:
@@ -639,7 +682,10 @@ def _read_impl(tool_ctx, **kwargs):
         data = {"ref": ref, "path": str(full_path), "text": body, "next_startline": end_idx + 1 if has_more else None}
         if tool_ctx.get("structured_result"):
             data["line_count"] = len(content_slice)
-        return ToolResult(True, content=f"{header}\n{body}", data=data)
+        content = f"{header}\n{body}"
+        if stamp and callable(memo) and ref and not has_more and stamp == _read_stamp(full_path, owner):
+            memo((stamp, ref), (content, dict(data)))
+        return _text_result(content, data)
     except Exception as e:
         return ToolResult(False, error=f"Read error: {str(e)}")
 

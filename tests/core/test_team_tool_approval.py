@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
 from queue import Queue
-from threading import Event
+from threading import Event, RLock
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -72,7 +72,19 @@ def test_two_teams_decide_simultaneous_requests_out_of_order(team):
 
 
 @pytest.mark.parametrize(
-    "event", ["leave", "handover", "remove", "timeout", "cancel", "rejoin", "handover_back", "leader_rejoins"]
+    "event",
+    [
+        "leave",
+        "handover",
+        "remove",
+        "timeout",
+        "cancel",
+        "rejoin",
+        "handover_back",
+        "leader_rejoins",
+        "changed_role",
+        "role_restored",
+    ],
 )
 def test_revoked_requests_never_execute_or_replay(team, event):
     inbox, stopped = Queue(), Event()
@@ -92,6 +104,10 @@ def test_revoked_requests_never_execute_or_replay(team, event):
         if event in ("remove", "rejoin"):
             team.leave_team("build-one")
             if event == "rejoin":
+                team.join_team("build-one", "build", run_id="one")
+        if event in ("changed_role", "role_restored"):
+            team.join_team("build-one", "plan", run_id="one")
+            if event == "role_restored":
                 team.join_team("build-one", "build", run_id="one")
         if event == "cancel":
             stopped.set()
@@ -248,3 +264,110 @@ def test_member_approval_binds_to_exact_call_and_public_view(team, change):
     assert meta["review"]["arguments"]["args"][0]["token"] == "[已隐藏]"
     assert meta["review"]["workdir"] == "/project"
     assert "request_id" not in meta["body"] and "team_review_permission" not in json.dumps(meta)
+
+
+@pytest.mark.parametrize("scope", ["session", "round"])
+def test_member_cannot_reuse_human_approval_after_join(team, scope):
+    backend = Mock()
+    worker = worker_for("standalone", backend)
+    getattr(worker._permission_cache, f"allow_{scope}")("read")
+    assert not check(worker)
+    team.join_team("standalone", "plan", run_id="one")
+
+    def deliver(text, **kwargs):
+        assert not decide("leader-one", kwargs["team_mail"]["id"], "deny").error
+        return True
+
+    backend.deliver_internal_message.side_effect = deliver
+    assert "完成核对" in check(worker)[0]["content"]
+    assert backend.deliver_internal_message.call_count == 1
+    assert not any(c.args[0] == "permission_approval_requested" for c in worker._emit_with_callback.call_args_list)
+
+
+def test_delayed_dispatch_cannot_post_to_replaced_leader(team, monkeypatch):
+    from plugins.conversation_engine import dependencies
+
+    def post(callback):
+        assert len(team.permissions._pending) == 1
+        team.set_leader_window_id("review-one")
+        team.set_leader_window_id("leader-one")
+        callback()
+
+    dispatch = Mock(wraps=dependencies.dispatch)
+    dispatch.is_owner_thread.return_value = False
+    dispatch.post.side_effect = post
+    monkeypatch.setattr(dependencies, "dispatch", dispatch)
+    backend = Mock()
+    worker = worker_for("build-one", backend)
+    assert check(worker)[0]["success"] is False
+    dispatch.post.assert_called_once()
+    backend.deliver_internal_message.assert_not_called()
+    assert not team.permissions._pending
+
+
+@pytest.mark.parametrize("event", ["run_finished", "run_stopped", "expired", "consumed"])
+def test_review_between_last_drain_and_leader_finish(team, isolated_conversation_service, monkeypatch, event):
+    """最后一次排空之后才到的申请，到达空闲边界应续一次，停止或过期则移除。"""
+    from plugins.conversation_engine import dependencies
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.workers.team_review import review_member_tool
+
+    sid = "leader-one"
+    session = ChatSession()
+    backend = ChatBackend.__new__(ChatBackend)
+    backend._internal_delivery_lock = RLock()
+    backend._internal_delivery_pending = set()
+    backend._hook_message_queue = Queue()
+    backend._service = service = isolated_conversation_service
+    backend._session_by_id = lambda target: session if target == sid else None
+    backend._persist_internal_delivery = lambda current: True
+    backend._internal_delivery_is_busy = lambda target: True
+    backend.get_session_workdir = lambda target: "/project"
+    sent = Event()
+    original = backend.deliver_internal_message
+
+    def deliver(*args, **kw):
+        accepted = original(*args, **kw)
+        sent.set()
+        return accepted
+
+    backend.deliver_internal_message = deliver
+
+    def start(target, text, **kw):
+        assert target == sid
+        assert not decide(sid, kw["_delivery_id"].split(":")[1]).error
+        return "request"
+
+    backend.send_to_session = Mock(side_effect=start)
+    dispatch = Mock(wraps=dependencies.dispatch)
+    dispatch.is_owner_thread.return_value = True
+    dispatch.post.side_effect = lambda fn: fn()
+    monkeypatch.setattr(dependencies, "dispatch", dispatch)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            review_member_tool,
+            SimpleNamespace(_backend=backend),
+            "build-one",
+            "read",
+            {"path": "notes.txt"},
+            cancelled=lambda: False,
+            deadline=time.monotonic() + (0.25 if event == "expired" else 1.5),
+        )
+        assert sent.wait(1)
+        assert backend._hook_message_queue.qsize() == 1
+        backend._internal_delivery_is_busy = lambda target: False
+        if event == "consumed":
+            item = backend._hook_message_queue.get_nowait()
+            backend._hook_message_queue.task_done()
+            service.publish(sid, "run_finished")
+            assert not decide(sid, item["_team_mail"]["id"]).error
+        elif event != "expired":
+            service.publish(sid, event)
+        approved, reason = future.result(timeout=1)
+    assert approved is (event in ("run_finished", "consumed")), reason
+    assert backend.send_to_session.call_count == int(event == "run_finished")
+    assert not backend._hook_message_queue.unfinished_tasks and backend._hook_message_queue.empty()
+    assert not backend._internal_delivery_pending
+    assert not team.permissions._pending
+    assert not service._runtimes.get(sid) or not service._runtimes[sid].subscriptions

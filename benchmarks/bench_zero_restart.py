@@ -29,8 +29,16 @@ const apply=async(ctx,n)=>{
         retired.push(n)
     })
 }
+const resident=Number(process.argv[2])
+const saved=[]
 let fork,previous
 try{
+    for(let i=0;i<resident;i++){
+        const peer=join(dir,"peer"+i+".mjs")
+        writeFileSync(peer,"export default {async apply(ctx){ctx.provide('peer"+i+"',()=>"+i+")}}")
+        await root.use((await import(pathToFileURL(peer).href)).default)
+        saved.push(root.get("peer"+i))
+    }
     for(let n=0;n<=120;n++){
         if(disk)writeFileSync(file,"export default {async apply(ctx){await Promise.resolve();ctx.provide('read',()=>"+n+")}}")
         const start=performance.now()
@@ -46,6 +54,10 @@ try{
         assert.equal(root.get("read")(),n)
         if(!disk)assert.equal(retired.length,n)
         if(n>20)samples.push(elapsed)
+    }
+    for(let i=0;i<resident;i++){
+        assert.equal(root.get("peer"+i),saved[i])
+        assert.equal(saved[i](),i)
     }
     await root.fiber.dispose()
     assert.equal(root.get("read"),undefined)
@@ -85,7 +97,7 @@ async def restart():
     return samples
 
 
-async def directory():
+async def directory(resident=0):
     from drifox_zero import PluginManager
 
     samples = []
@@ -96,7 +108,18 @@ async def directory():
         manifest.parent.mkdir(parents=True)
         entry.parent.mkdir()
         manifest.write_bytes(b'{"name":"sample","capabilities":["service.sample:read"]}')
+        for i in range(resident):
+            peer = Path(d) / f"peer{i}"
+            (peer / ".drifox-plugin").mkdir(parents=True)
+            (peer / "services").mkdir()
+            (peer / ".drifox-plugin/plugin.json").write_bytes(
+                json.dumps({"name": peer.name, "capabilities": [f"service.{peer.name}:read"]}).encode()
+            )
+            (peer / "services/__init__.py").write_bytes(
+                f"async def apply(ctx): ctx.provide('read',lambda:{i})".encode()
+            )
         manager = PluginManager(d)
+        saved = []
         try:
             for n in range(121):
                 entry.write_bytes(
@@ -107,19 +130,22 @@ async def directory():
                     await manager.reload_async("sample")
                 else:
                     await manager.start_async()
+                    saved = [manager.ctx[f"peer{i}:read"] for i in range(resident)]
                 elapsed = (perf_counter_ns() - start) / 1e6
                 assert manager.ctx["sample:read"]() == n
                 if n > 20:
                     samples.append(elapsed)
+            for i, read in enumerate(saved):
+                assert read() == i and manager.ctx[f"peer{i}:read"]() == i
         finally:
             await manager.aclose()
     return samples
 
 
-def measure(name, project, *, disk, runner):
+def measure(name, project, *, disk, runner, resident=0):
     mode = "disk" if disk else "restart"
     if name == "cordis":
-        command = ["node", "--input-type=module", "-e", NODE, mode]
+        command = ["node", "--input-type=module", "-e", NODE, mode, str(resident)]
     else:
         script = """import sys,json
 sys.path.insert(0,"drifox-zero")
@@ -128,7 +154,7 @@ from bench_zero_restart import restart,directory
 from asyncio import run
 if sys.argv[2]=="runner":
     from drifox_zero import run
-print(json.dumps(run(directory() if sys.argv[3]=="disk" else restart())))"""
+print(json.dumps(run(directory(int(sys.argv[4])) if sys.argv[3]=="disk" else restart())))"""
         command = [
             sys.executable,
             "-I",
@@ -139,6 +165,7 @@ print(json.dumps(run(directory() if sys.argv[3]=="disk" else restart())))"""
             str(Path(__file__).resolve().parent),
             "runner" if runner and name == "zero" else "default",
             mode,
+            str(resident),
         ]
     return [json.loads(subprocess.check_output(command, cwd=project, text=True, timeout=60))]
 
@@ -246,7 +273,10 @@ if __name__ == "__main__":
     parser.add_argument("--disk", action="store_true", help="测量真实文件加载、替换到可调用的耗时")
     parser.add_argument("--runner", action="store_true", help="使用独立宿主默认入口")
     parser.add_argument("--stress", action="store_true", help="连续替换一千次，每十次拒绝一个版本")
+    parser.add_argument("--resident", type=int, default=0, help="额外常驻的真实目录插件数量，配合 --disk")
     args = parser.parse_args()
+    if args.resident < 0 or (args.resident and (not args.disk or args.stress)):
+        parser.error("--resident 需配合 --disk 使用，数量必须非负")
     if args.stress:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "drifox-zero"))
         from drifox_zero import run
@@ -256,4 +286,7 @@ if __name__ == "__main__":
             ["node", "--input-type=module", "-e", STRESS_NODE], cwd=args.cordis_project, check=True, timeout=60
         )
         sys.exit()
-    compare(partial(measure, disk=args.disk, runner=args.runner), ("disk" if args.disk else "restart",), args)
+    label = "disk" if args.disk else "restart"
+    if args.resident:
+        label += f"/{args.resident}"
+    compare(partial(measure, disk=args.disk, runner=args.runner, resident=args.resident), (label,), args)

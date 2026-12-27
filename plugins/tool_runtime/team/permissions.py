@@ -9,6 +9,7 @@ from uuid import uuid4
 @dataclass
 class _Request:
     member: str
+    role: str
     leader: str
     run: str
     expires: float
@@ -30,9 +31,24 @@ class TeamPermissions:
             not request.revoked
             and team.is_team_member(request.member)
             and team.get_member_run_id(request.member) == request.run
+            and team.get_member_agent_name(request.member) == request.role
             and team.get_leader_window_id(run_id=request.run) == request.leader
             and team.is_team_member(request.leader)
         )
+
+    def can_deliver(self, token: str) -> bool:
+        """排队转到事件循环期间，成员可能已离开、改任或换队。"""
+        with self._team._data_lock:
+            req = self._pending.get(token)
+            return req is not None and not req.ready.is_set() and time.monotonic() < req.expires and self._active(req)
+
+    def allows_cached_approval(self, session: str) -> bool:
+        """仅普通会话和当前 Leader 能复用人工授权，成员加入团队前的授权不能带入。"""
+        team = self._team
+        with team._data_lock:
+            return not team.is_team_member(session) or session == team.get_leader_window_id(
+                run_id=team.get_member_run_id(session)
+            )
 
     def invalidate_changed(self):
         """在成员表变更的同一把锁内撤销，原会话立即重新入队也不能复用旧请求。"""
@@ -56,7 +72,7 @@ class TeamPermissions:
                 return False, "所属团队没有可用的 Leader"
             role = team.get_member_agent_name(member)
             token = "approval_" + uuid4().hex
-            request = _Request(member, leader, run, deadline)
+            request = _Request(member, role, leader, run, deadline)
             self._pending[token] = request
 
         try:

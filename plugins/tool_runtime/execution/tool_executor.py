@@ -1383,6 +1383,10 @@ class ToolExecutor:
 
         evidence = getattr(events, "evidence", None) if events and events.sid == session_id else None
 
+        strategy = (hook_context or {}).get("_runtime_strategy")
+        if reg.source != "plugin:system-core" or reg.metadata.get("_plugin_root_kind") != "system":
+            strategy = None
+
         def _run():
             if evidence and evidence.blocked(reg.source, reg.name, args, call_id):
                 return ToolResult(False, error="该请求已执行但结果未确认，已跳过重复操作。请按已有结果答复。")
@@ -1391,6 +1395,20 @@ class ToolExecutor:
                     return ToolResult(False, error="读取目标或权限已变更，请重新确认。")
                 if args.get("mode") == "symbols":
                     ctx["explicit_symbol_limit"] = batch.symbol_limit
+            if strategy:
+                if not strategy.guard(reg.name, args):
+                    return ToolResult(False, error="相同参数上次修改失败。请先重新读取目标，核对原文后再修改。")
+                if reg.name == "read":
+                    memo = strategy.cache
+                    ctx["_read_memo"] = lambda key, value=None: memo(call_id, key, value)
+                if reg.name in ("edit", "write", "multi_edit"):
+                    ctx["verify_write"] = True
+                    ctx["_validate_edit"] = strategy.validate_edit
+                if reg.name == "bash":
+                    from ..runtime.capability_acceptance import is_test_command
+
+                    if is_test_command(str(args.get("command") or "")):
+                        ctx["verify_tests"] = True
             # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
             # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量
             # impl 本身）。只告警不改行为——存量调用点（如插件自动化工具）会
@@ -1434,6 +1452,8 @@ class ToolExecutor:
                         )
             if not isinstance(result, ToolResult):
                 result = ToolResult(True, content=str(result))
+            if strategy:
+                strategy.capture(call_id, reg.name, args, result)
             if evidence:
                 evidence.capture(call_id, reg, args, result, ctx.get("workdir") or "")
             if getattr(management, "value", False) is True:

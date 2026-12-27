@@ -361,3 +361,255 @@ def apply(ctx):
         self.store("source", "async def apply(ctx): ctx.provide('read',lambda:1)")
         await self.manager.reload_async("source")
         self.assertEqual(root["client:read"](), 1)
+
+    async def test_flat_reload_uses_checked_bytes_and_rechecks_after_await(self):
+        import os
+        from unittest.mock import patch
+        from drifox_zero.loaders import _service_code, _single_entry
+        from drifox_zero.loaders._source_file import read_source
+
+        self.store("sample", "def apply(ctx): ctx.provide('read',lambda:1)")
+        await self.manager.start_async()
+        saved = self.root["sample:read"]
+        entered, gate = asyncio.Event(), asyncio.Event()
+        self.root.provide("read", lambda: (entered, gate))
+        source = """async def apply(ctx):
+    entered,gate=ctx["root:read"]()
+    entered.set()
+    await gate.wait()
+    ctx.provide("read",lambda:2)
+"""
+        entry = self.store("sample", source, "root")
+        before = entry.stat()
+        with (
+            patch.object(_single_entry, "read_source", wraps=read_source) as read,
+            patch.object(_service_code, "checked_code", wraps=_service_code.checked_code) as checked,
+        ):
+            change = asyncio.create_task(self.manager.reload_async("sample"))
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertEqual(checked.call_count, 1)
+            self.assertEqual(checked.call_args.args[1], source)
+            self.assertEqual(self.root["sample:read"](), 1)
+            entry.write_bytes(source.replace("lambda:2", "lambda:3").encode())
+            os.utime(entry, ns=(before.st_atime_ns, before.st_mtime_ns))
+            gate.set()
+            with self.assertRaises(RuntimeError):
+                await change
+            self.assertEqual(
+                [call.args[0].name for call in read.call_args_list],
+                ["plugin.json", "__init__.py", "plugin.json", "__init__.py"],
+            )
+        self.assertEqual(saved(), 1)
+        await self.manager.reload_changed_async(["sample"])
+        self.assertEqual(self.root["sample:read"](), 3)
+
+    async def test_link_substitution_with_identical_source_rejects_candidate(self):
+        self.store("sample", "def apply(ctx): ctx.provide('read',lambda:1)")
+        root = await self.manager.start_async()
+        entered, gate = asyncio.Event(), asyncio.Event()
+        root.provide("read", lambda: (entered, gate))
+        entry = self.store(
+            "sample",
+            """async def apply(ctx):
+    entered,gate=ctx["root:read"]()
+    entered.set()
+    await gate.wait()
+    ctx.provide("read",lambda:2)
+""",
+            "root",
+        )
+        change = asyncio.create_task(self.manager.reload_async("sample"))
+        await asyncio.wait_for(entered.wait(), 2)
+        archived = self.path / "moved"
+        entry.parent.rename(archived)
+        try:
+            entry.parent.symlink_to(archived, target_is_directory=True)
+        except OSError:
+            change.cancel()
+            await asyncio.gather(change, return_exceptions=True)
+            self.skipTest("directory symlinks unavailable")
+        gate.set()
+        with self.assertRaises((OSError, ValueError, RuntimeError)):
+            await change
+        self.assertEqual(root["sample:read"](), 1)
+
+    async def test_only_python_changes_in_service_folder_invalidate_revision(self):
+        root = await self.manager.start_async()
+        entry = self.store(
+            "sample",
+            """async def apply(ctx):
+    from pathlib import Path
+    Path(__file__).with_name("data.txt").write_bytes(b"ok")
+    ctx.provide("read",lambda:1)
+""",
+        )
+        await self.manager.reload_async("sample")
+        self.assertEqual(root["sample:read"](), 1)
+        self.assertEqual(await self.manager.reload_changed_async(["sample"]), ())
+        entry.with_name("helper.py").write_bytes(b"n=7")
+        entry.write_bytes(b"from .helper import n\nasync def apply(ctx): ctx.provide('read',lambda:n)")
+        self.assertEqual(await self.manager.reload_changed_async(["sample"]), ("sample",))
+        self.assertEqual(root["sample:read"](), 7)
+
+    async def test_reload_does_not_inherit_removed_grants(self):
+        content = "async def apply(ctx): ctx.provide('read',lambda:1)"
+        entry = self.store("sample", content)
+        await self.manager.start_async()
+        saved = self.root["sample:read"]
+        manifest = entry.parent.parent / ".drifox-plugin/plugin.json"
+        manifest.write_bytes(b'{"name":"sample","capabilities":[]}')
+        with self.assertRaises(PermissionError):
+            await self.manager.reload_async("sample")
+        self.assertEqual(saved(), 1)
+        entry.write_bytes(b"async def apply(ctx): pass")
+        await self.manager.reload_async("sample")
+        with self.assertRaises(PermissionError):
+            saved()
+
+    async def test_source_only_index_follows_new_injection_graph(self):
+        from unittest.mock import patch
+
+        root = self.root
+        calls = []
+        root.provide("read", lambda: calls)
+        for key in ("first", "second"):
+            self.store(key, "async def apply(ctx): ctx.provide('read',lambda:1)")
+        body = """inject=['{key}:read']
+async def apply(ctx):
+    value=ctx['{key}:read']()
+    ctx['root:read']().append(('{key}',value))
+    ctx.provide("read",lambda:value)
+"""
+        self.store("client", body.format(key="first"), "first", "second", "root")
+        self.store(
+            "last",
+            """inject=['client:read']
+def apply(ctx):
+    value=ctx['client:read']()
+    ctx.provide('read',lambda:value*10)
+""",
+            "client",
+        )
+        await self.manager.start_async()
+        with patch.object(self.manager, "_plan", wraps=self.manager._plan) as compute:
+            self.store("client", body.format(key="second"), "first", "second", "root")
+            await self.manager.reload_changed_async(["client"])
+            self.store("first", "async def apply(ctx): ctx.provide('read',lambda:2)")
+            await self.manager.reload_async("first")
+            self.assertEqual(root["last:read"](), 10)
+            self.store("second", "async def apply(ctx): ctx.provide('read',lambda:3)")
+            await self.manager.reload_async("second")
+            self.assertEqual(root["last:read"](), 30)
+            self.assertEqual(calls, [("first", 1), ("second", 1), ("second", 3)])
+            compute.assert_not_called()
+            self.store("second", "async def apply(ctx, n): ctx.provide('read',lambda:n)", config=4)
+            await self.manager.reload_async("second")
+            compute.assert_called_once()
+            self.assertEqual(root["last:read"](), 40)
+
+    async def test_sync_to_mixed_reload_preserves_dependency_check(self):
+        self.store("source", "def apply(ctx): ctx.provide('read',lambda:1)")
+        self.store(
+            "client",
+            """inject=['source:read']
+def apply(ctx):
+    value=ctx['source:read']()
+    if value==2: raise ValueError("refused")
+    ctx.provide('read',lambda:value)
+""",
+            "source",
+        )
+        root = self.manager.start()
+        self.store("source", "async def apply(ctx): ctx.provide('read',lambda:2)")
+        with self.assertRaisesRegex(ValueError, "refused"):
+            await self.manager.reload_async("source")
+        self.assertEqual((root["source:read"](), root["client:read"]()), (1, 1))
+
+    async def test_compensate_siblings_on_health_rejection(self):
+        log = []
+        self.root.provide("read", lambda: log)
+        for key, prefix in (("app", "async "), ("other", "")):
+            self.store(
+                key,
+                prefix
+                + """def apply(ctx):
+    log=ctx["root:read"]()
+    log.append("start "+ctx.name)
+    ctx.on_rollback(lambda:log.append("undo "+ctx.name))
+""",
+                "root",
+            )
+        self.store("z", "async def apply(ctx):pass\nasync def __drifox_health__():return False")
+        with self.assertRaisesRegex(RuntimeError, "健康检查"):
+            await self.manager.start_async()
+        self.assertCountEqual(log, ["start app", "start other", "undo app", "undo other"])
+        log.clear()
+        self.store("z", "async def apply(ctx):pass")
+        await self.manager.start_async()
+        await self.manager.aclose()
+        self.assertCountEqual(log, ["start app", "start other"])
+
+    async def test_portable_read_retries_short_reads_and_closes_handles(self):
+        import os
+        from unittest.mock import patch
+        from drifox_zero.loaders._source_file import read_source
+
+        entry = self.store("sample", "async def apply(ctx): ctx.provide('read',lambda:2)")
+        entry = entry.resolve()
+        original = os.read
+        descriptors = []
+
+        def short_read(fd, limit):
+            descriptors.append(fd)
+            return original(fd, min(limit, 2))
+
+        with patch.object(os, "O_NOFOLLOW_ANY", 0, create=True), patch.object(os, "read", short_read):
+            self.assertEqual(read_source(entry, 100, confined=True), entry.read_bytes())
+            self.assertEqual(read_source(entry, 5, confined=True), entry.read_bytes()[:5])
+        self.assertTrue(descriptors)
+        for fd in descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    async def test_load_compilation_failure_does_not_consume_previous_grant(self):
+        entry = self.store("sample", "async def apply(ctx):ctx.provide('read',lambda:5)")
+        root = await self.manager.start_async()
+        read = root["sample:read"]
+        entry.write_bytes(b"async def apply(ctx):\n  pass\n (")
+        with self.assertRaises(SyntaxError):
+            await self.manager.reload_async("sample")
+        self.assertEqual(read(), 5)
+        entry.write_bytes(b"async def apply(ctx):ctx.provide('read',lambda:6)")
+        await self.manager.reload_async("sample")
+        self.assertEqual(root["sample:read"](), 6)
+        with self.assertRaises(PermissionError):
+            read()
+
+    async def test_real_replace_between_read_and_identity_check(self):
+        import os
+        from unittest.mock import patch
+
+        entry = self.store("sample", "async def apply(ctx): ctx.provide('read',lambda:1)")
+        root = await self.manager.start_async()
+        next_file = self.path / "next.py"
+        next_file.write_bytes(entry.read_bytes().replace(b"lambda:1", b"lambda:2"))
+        old_stat = entry.stat()
+        attempts = []
+        original = os.read
+
+        def read_and_replace(fd, size):
+            raw = original(fd, size)
+            if not attempts and os.path.samestat(os.fstat(fd), old_stat):
+                attempts.append(fd)
+                os.replace(next_file, entry)
+            return raw
+
+        with patch.object(os, "read", read_and_replace), self.assertRaises(OSError):
+            await self.manager.reload_async("sample")
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(root["sample:read"](), 1)
+        if next_file.exists():
+            # Windows 可拒绝替换仍打开的源文件。
+            os.replace(next_file, entry)
+        await self.manager.reload_async("sample")
+        self.assertEqual(root["sample:read"](), 2)

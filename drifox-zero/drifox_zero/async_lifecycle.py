@@ -132,7 +132,7 @@ class Execution:
         task = asyncio.create_task(coroutine)
         self.tasks[task] = bool(cancel)
         task.add_done_callback(self._done)
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and self.ctx._scope.pending_setups is not None:
             wake_ready(task.get_loop())
         return task
 
@@ -452,8 +452,10 @@ class AsyncFork:
             self._active = None
             try:
                 await run.close()
+                if run.errors:
+                    raise ExceptionGroup("候选插件任务失败", run.errors)
             except Exception as exc:
-                self.error = exc
+                self.error = ExceptionGroup("插件初始化与回滚均失败", [self.error, exc])
             if epoch == self._epoch:
                 self.status = "failed"
                 return

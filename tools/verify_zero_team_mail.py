@@ -13,6 +13,9 @@ BUSY = "请顺便检查标题折叠后，右侧的会话按钮能否正常打开
 ACK = "标题折叠和会话跳转可以独立使用。"
 BG = "新版引用已经接入。请核对历史回放。"
 BGA = "历史回放验证完成。"
+HOLD = "先检查引用样式，完成前等我补充一条。"
+FOLLOW = "补充核对图标尺寸。"
+OTHER = "请同时核对另一位成员的草稿。"
 
 
 class TeamMail:
@@ -26,6 +29,16 @@ class TeamMail:
         handler.chunks = 4
         if "对话标题助手" in body or "根据对话生成标题" in body:
             handler.reply = "检查成员会话切换"
+        elif FOLLOW in body:
+            handler.reply = "图标尺寸已核对。"
+        elif HOLD in body:
+            write(self.root / "holding", "1")
+            start = monotonic()
+            while not (self.root / "resume").exists() and monotonic() - start < 12:
+                sleep(0.025)
+            handler.reply = "已检查引用样式。"
+        elif OTHER in body:
+            handler.reply = "草稿已核对。"
         elif BG in body:
             handler.reply = BGA
         elif BUSY in body:
@@ -136,8 +149,13 @@ def drive_team_mail(root, chat, tm, wait):
         assert not (root / "leaked").exists()
         reverse = chat.backend.session_store.get_full_messages(by["plan"])
         assert [m["_team_mail"]["from_window"] for m in reverse if m.get("_hook_event") == "TeamMail"] == [leader]
+        expected = json.loads((root / "interleaved").read_text())
+        for role, ids in expected.items():
+            stored = chat.backend.session_store.get_full_messages(by[role])
+            assert [m["_team_mail"]["id"] for m in stored if m.get("_hook_event") == "TeamMail"] == ids
         report = json.loads(previous.read_bytes())
-        write(root / "result.json", json.dumps(dict(report, restarted=True, deliveries=len(routes) + 1)))
+        count = len(routes) + 1 + sum(map(len, expected.values()))
+        write(root / "result.json", json.dumps(dict(report, restarted=True, deliveries=count)))
         return
     with patch.object(ConfirmDialog, "exec_", lambda obj: obj.confirmed.emit()):
         chat._handle_team_load("default-team")
@@ -185,6 +203,7 @@ def drive_team_mail(root, chat, tm, wait):
     yield from wait(
         lambda: any(ACK in c.get_plain_text() for c in cards()) and not chat._is_streaming, "team busy complete"
     )
+    assert [m["body"] for _, m in quotes()].count(PLAIN) == 1
     yield from check(BUSY, by["review"], "busy")
     send("build", "leader", BG)
     yield from wait(
@@ -208,6 +227,27 @@ def drive_team_mail(root, chat, tm, wait):
     dump("history")
     assert [m["body"] for c, m in quotes()] == [PLAIN, BUSY, BG], quotes()
     yield from check(BG, by["build"], "background")
+
+    # 当前成员处理第一封信时切走，新会话仍可收信，旧会话也要按原顺序收到补充。
+    first = send("plan", "build", HOLD)
+    yield from wait(lambda: (root / "holding").exists() and chat._team_processing, "build handling")
+    tm._select_team_member(by["review"])
+    yield from wait(lambda: chat._current_session_id == by["review"], "switch during delivery")
+    assert not chat._team_processing and chat._current_team_mail is None
+    other = send("plan", "review", OTHER)
+    second = send("leader", "build", FOLLOW)
+
+    def done(role, ids):
+        mails = manager.get_mailbox_mails(by[role])
+        return all(any(m["id"] == token and m["status"] == "done" for m in mails) for token in ids)
+
+    yield from wait(lambda: done("review", [other]) and ready(OTHER), "independent member")
+    assert by["build"] in chat._team_processing_sessions
+    write(root / "resume", "1")
+    yield from wait(lambda: done("build", [first, second]), "background turn finished")
+    assert chat._current_session_id == by["review"] and not chat._team_processing_sessions
+    yield from check(OTHER, by["plan"], "switched")
+    write(root / "interleaved", json.dumps({"build": [first, second], "review": [other]}))
     chat.history_manager.flush()
     write(
         root / "result.json",
@@ -219,7 +259,8 @@ def drive_team_mail(root, chat, tm, wait):
                 "idle": True,
                 "busy": True,
                 "background": True,
-                "navigation": 4,
+                "navigation": 5,
+                "switch_during_delivery": True,
                 "reverse": True,
             }
         ),

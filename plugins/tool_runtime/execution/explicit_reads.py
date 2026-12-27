@@ -334,6 +334,7 @@ _MERGE = re.compile(rf"^(?:请\s*)?(?:合并|汇合|联结|拼接|汇总|(?:plea
                     rf"({_ITEM}){_JOIN}({_ITEM})(?:{_JOIN}({_ITEM}))?(?:{_JOIN}({_ITEM}))?"
                     r"(?=\s*(?:$|[，,。！!\n]|\.(?:\s|$)))", re.I)
 _SOURCE = re.compile(rf"^(?:请\s*)?(?:从\s*({_ITEM})\s*(?:获取|提取|读出|查找|读取)|"
+                     rf"(?:用|使用|以)\s*({_ITEM})\s*(?:作为|为依据|为基础|计算|补充|更新)|"
                      rf"(?:按|按照|根据|依据|参考)\s*({_ITEM})\s*(?:把|将|修改|调整|更新|修复|修正|计算|合并|生成))", re.I)
 _RELATION = re.compile(rf"(?:[，。；,;]\s*(?:再|然后)?(?:按|根据|依据)\s*({_ITEM})(?=\s|的|中|里)|"
                        rf"(?:修改|调整|更新|修复|修正)\s*({_ITEM})(?=中|里|的|\s)|"
@@ -347,12 +348,30 @@ def compound_paths(text):
     text = text.strip()
     if any(c in text for c in ("\n", "?", "？", "“", '"', "'")) or re.search(
         r"示例|假设|例如|举例|伪代码|方案|思路|演示|只给|计划|等候|不读|排除|跳过|勿|无法|权限|禁止|请先|"
-        r"不要(?:读|打开|使用|调|访问)|只需解释|\b(?:example|skip|omit|exclude|private|ignore|plan)\b", text, re.I
+        r"不要(?:读|打开|使用|调|访问)|只需解释|不需(?:要)?读|无需|不应|别|禁止|在此之前|允许|仅处理|仅支持|许可|"
+        r"不准|保密|私有|受限|不看|不打开|不触碰|不能|待命|推迟|忽略|不要动|只处理|暂缓|不涉及|"
+        r"\b(?:example|skip|omit|exclude|private|ignore|plan)\b(?!\.)", text, re.I
     ):
         return ()
     # 仅放行明确的计算结果分支，保留读取条件、隐私声明和否定祈使句。
     sanitized = re.sub(r"否则(?=返回\s*[a-zA-Z_\d]+[。，,；;\s])", "", text)
+    sanitized = re.sub(r"(保留|添加|补上|使用)末尾(?=换行)", r"\1", sanitized)
     sanitized = re.sub(r"不要(?:改|修改|覆盖|更改)(?:输入|源文件|原文件)(?:文件)?(?=[。；，,;]|$)", "", sanitized)
+    # 数值条件不得包含工具动作、路径或权限描述，不能把读取条件变为无条件读取。
+    sanitized = re.sub(
+        r"(?<=[，,。；;])若\s*[a-zA-Z_][a-zA-Z_0-9]*\s*(?:不足|超限|小于\s*\d+|大于\s*\d+|为负|为零)"
+        r"则(?:只|仅)?(?:取|返回|计算|设为|置为|保留|转移|分配|扣减)(?:到|至)?(?:剩余?|上限|下限)?\s*-?\d+(?=[。，,；;]|$)",
+        "", sanitized
+    )
+    # 选择范围限制只能缩小候选集。先读句首点名的索引，其余选择由模型依据原始要求完成。
+    scoped = re.sub(r"(?<=[。；;])只读取(?:对应|匹配|所选|指定)(?:地区|区域|项目|记录|条目|分区|组|文件)[。；;]", "", sanitized)
+    if scoped != sanitized:
+        source = _request(scoped, _SOURCE)
+        if not source or not source[0] or not re.search(r"索引|目录映射|路由表",text):
+            return ()
+        if not source[0].isascii() or ".." in source[0]:
+            return ()
+        return (source[0].strip("\x60").removeprefix("./"),)
     names = _request(sanitized, _MERGE, _SOURCE)
     if not names:
         return ()
@@ -363,6 +382,16 @@ def compound_paths(text):
     if len(paths) > 4 or any(_PRIVATE.search(p) or ".." in p or not p.isascii() for p in paths):
         return ()
     return paths
+
+
+def test_invocation(args):
+    """补测只允许原生工具能验证的测试运行器，不能串接其他命令。"""
+    from ..runtime.capability_acceptance import is_test_command
+
+    command = args.get("command")
+    if not isinstance(command, str) or not re.fullmatch(r"[a-zA-Z0-9._:/ =-]+", command):
+        return False
+    return is_test_command(command)
 
 
 def prepare_reads(worker, messages, *, compound=False):

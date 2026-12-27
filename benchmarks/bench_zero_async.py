@@ -6,7 +6,7 @@ import subprocess
 import sys
 from functools import partial
 from pathlib import Path
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
 
 
 NODE = """
@@ -49,7 +49,11 @@ const plugin = async (ctx,log=events) => {
         return async () => {await Promise.resolve(); log.push("release")}
     })
 }
-const count=Number(process.argv[2])
+const count=Number(process.argv[2]), interval=Number(process.argv[3])
+const clock=process.argv[4]==="cpu" ? ()=>{
+    const {user,system}=process.cpuUsage()
+    return (user+system)/1000
+} : ()=>performance.now()
 async function batch(){
     const rows = Array.from({length:count},()=>[])
     const forks = rows.map(log=>root.use(ctx=>plugin(ctx,log)))
@@ -59,7 +63,8 @@ async function batch(){
 }
 for (let i=0; i<120; ++i) {
     events.length=0
-    const start=performance.now()
+    if(interval)await new Promise(resolve=>setTimeout(resolve, interval))
+    const start=clock()
     let rows
     if(count===1){
         const fork=root.use(ctx=>plugin(ctx))
@@ -69,7 +74,7 @@ for (let i=0; i<120; ++i) {
     }else{
         rows=await batch()
     }
-    samples.push(performance.now()-start)
+    samples.push(clock()-start)
     for(const row of rows)assert.deepEqual(row, ["abort","done","release"])
 }
 await root.fiber.dispose()
@@ -82,7 +87,7 @@ console.log(JSON.stringify(samples.slice(20)))
 """
 
 
-async def tcp():
+async def tcp(*, interval=0, cpu=False):
     async def echo(reader, writer):
         try:
             while data := await reader.read(1024):
@@ -102,13 +107,13 @@ async def tcp():
             assert data == b"\x01"
 
         try:
-            return await zero(exchange)
+            return await zero(exchange, interval=interval, cpu=cpu)
         finally:
             writer.close()
             await writer.wait_closed()
 
 
-async def zero(exchange=None, count=1):
+async def zero(exchange=None, count=1, *, interval=0, cpu=False):
     from drifox_zero import Context
 
     root = Context()
@@ -138,9 +143,12 @@ async def zero(exchange=None, count=1):
         ctx.task(work)
         await ctx.effect_async(setup)
 
+    clock = process_time_ns if cpu else perf_counter_ns
     for _ in range(120):
         events.clear()
-        start = perf_counter_ns()
+        if interval:
+            await asyncio.sleep(interval / 1000)
+        start = clock()
         if count == 1:
             fork = await root.plugin_async(plugin)
             await fork.dispose()
@@ -149,17 +157,18 @@ async def zero(exchange=None, count=1):
             rows = [[] for _ in range(count)]
             forks = await asyncio.gather(*(root.plugin_async(plugin, row) for row in rows))
             await asyncio.gather(*(fork.dispose() for fork in forks))
-        samples.append((perf_counter_ns() - start) / 1e6)
+        samples.append((clock() - start) / 1e6)
         for row in rows:
             assert row == ["abort", "done", "release"], row
     await root.adispose()
     return samples[20:]
 
 
-def measure(name, project, *, standalone=False, network=False, runner=False, count=1):
+def measure(name, project, *, standalone=False, network=False, runner=False, count=1, interval=0, cpu=False):
     mode = "tcp" if network else "local"
+    unit = "cpu" if cpu else "wall"
     if name == "cordis":
-        command = ["node", "--input-type=module", "-e", NODE, mode, str(count)]
+        command = ["node", "--input-type=module", "-e", NODE, mode, str(count), str(interval), unit]
     else:
         script = """import sys, json, asyncio
 sys.path.insert(0,"drifox-zero")
@@ -172,7 +181,8 @@ if sys.argv[2] == "standalone":
 run = asyncio.run
 if sys.argv[2] == "runner":
     from drifox_zero import run
-print(json.dumps(run(tcp() if sys.argv[3] == 'tcp' else zero(count=int(sys.argv[4])), loop_factory=factory)))"""
+opts=dict(interval=int(sys.argv[5]),cpu=sys.argv[6]=='cpu')
+print(json.dumps(run(tcp(**opts) if sys.argv[3] == 'tcp' else zero(count=int(sys.argv[4]),**opts), loop_factory=factory)))"""
         command = [
             sys.executable,
             "-I",
@@ -184,6 +194,8 @@ print(json.dumps(run(tcp() if sys.argv[3] == 'tcp' else zero(count=int(sys.argv[
             ("runner" if runner else "standalone" if standalone else "default") if name == "zero" else "default",
             mode,
             str(count),
+            str(interval),
+            unit,
         ]
     data = json.loads(subprocess.check_output(command, cwd=project, text=True, timeout=30))
     return [data]
@@ -198,14 +210,30 @@ if __name__ == "__main__":
     parser.add_argument("--concurrency", type=int, default=1, help="同批挂载和释放的独立插件数（只支持非 TCP 场景）")
     loop.add_argument("--standalone", action="store_true", help="仅当前 Zero 使用可选独立循环")
     parser.add_argument("--tcp", action="store_true", help="每次挂载增加一次本机 TCP 往返，连接预先建立")
+    parser.add_argument("--interval-ms", type=int, default=0, help="每次计时前空闲指定毫秒数")
+    parser.add_argument("--cpu", action="store_true", help="记录进程 CPU 时间")
     args = parser.parse_args()
+    if args.interval_ms < 0:
+        parser.error("空闲时间不能为负")
     if args.concurrency < 1 or (args.concurrency != 1 and args.tcp):
         parser.error("并发数必须为正，TCP 单连接使用并发数 1")
     label = "tcp" if args.tcp else "async"
     if args.concurrency > 1:
         label += f"/{args.concurrency}"
+    if args.interval_ms:
+        label += f"/idle-{args.interval_ms}ms"
+    if args.cpu:
+        label += "/cpu"
     compare(
-        partial(measure, standalone=args.standalone, network=args.tcp, runner=args.runner, count=args.concurrency),
+        partial(
+            measure,
+            standalone=args.standalone,
+            network=args.tcp,
+            runner=args.runner,
+            count=args.concurrency,
+            interval=args.interval_ms,
+            cpu=args.cpu,
+        ),
         (label,),
         args,
     )

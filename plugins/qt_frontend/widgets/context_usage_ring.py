@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 
+from math import sin, tau
+
 from PyQt5.QtCore import QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QAbstractButton
@@ -7,7 +9,10 @@ from PyQt5.QtWidgets import QAbstractButton
 from ..utils.design_tokens import Animations, Colors, qcolor_from_token
 from ..utils.motion import retarget
 from .context_usage_tooltip import ContextBreakdownTooltip
-from .usage_feedback import position_usage_tip
+from .usage_feedback import USAGE_RING_RADIUS, USAGE_RING_SIZE, position_usage_tip
+
+
+_MIN_WATER_RATE = 0.05
 
 
 class ContextUsageRing(QAbstractButton):
@@ -27,6 +32,11 @@ class ContextUsageRing(QAbstractButton):
         self._breakdown = []
 
         self._cache_hit_rate = 0.0
+        self._water_level = 0.0
+        self._wave_phase = 0.0
+        self._wave_timer = QTimer(self)
+        self._wave_timer.setInterval(50)
+        self._wave_timer.timeout.connect(self._step_water)
         self._cache_per_request_hit_rate = 0.0
         self._cache_total_input_hit_rate = 0.0
         self._cache_read_tokens = 0
@@ -42,7 +52,7 @@ class ContextUsageRing(QAbstractButton):
         self.setFocusPolicy(Qt.TabFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.clicked.connect(self._show_tooltip)
-        self.setFixedSize(22, 22)
+        self.setFixedSize(USAGE_RING_SIZE, USAGE_RING_SIZE)
         self.setMouseTracking(True)
 
         # [PERF T35] tooltip 懒创建：ContextBreakdownTooltip 构造含 13 处
@@ -171,6 +181,7 @@ class ContextUsageRing(QAbstractButton):
             "cache_unknown": cache_unknown,
         }
 
+        self._sync_water()
         # 缓存统计紧跟用量更新，不再重复构建图例、压缩明细和堆叠条。
         tip = self._tooltip_obj
         if tip is not None:
@@ -178,6 +189,22 @@ class ContextUsageRing(QAbstractButton):
                 self._rebuild_tooltip()
             elif tip.isVisible():
                 position_usage_tip(self, tip)
+        self.update()
+
+    def _sync_water(self):
+        if self._cache_hit_rate >= _MIN_WATER_RATE and self.isVisible() and Animations.motion_enabled():
+            if not self._wave_timer.isActive():
+                self._wave_timer.start()
+        else:
+            self._wave_timer.stop()
+            self._water_level = self._cache_hit_rate
+            self._wave_phase = 0.0
+
+    def _step_water(self):
+        # 只插值绘制水位，命中率数字和颜色始终按最新统计显示。
+        delta = self._cache_hit_rate - self._water_level
+        self._water_level += delta if abs(delta) < 0.005 else delta * 0.35
+        self._wave_phase = (self._wave_phase + tau / 44) % tau
         self.update()
 
     def _empty(self) -> bool:
@@ -294,7 +321,13 @@ class ContextUsageRing(QAbstractButton):
         else:
             super().keyPressEvent(event)
 
+    def showEvent(self, a0):
+        super().showEvent(a0)
+        self._sync_water()
+
     def hideEvent(self, a0):
+        self._wave_timer.stop()
+        self._water_level = self._cache_hit_rate
         if self._arc_motion is not None:
             self._arc_motion.stop()
         self._shown_percent = float(self._percent)
@@ -309,29 +342,30 @@ class ContextUsageRing(QAbstractButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        w = self.width()
-        h = self.height()
-        margin = 3
         stroke_w = 2.0
+        cx, cy = self.width() / 2, self.height() / 2
+        radius = USAGE_RING_RADIUS - stroke_w / 2
+        rect = QRectF(cx - radius, cy - radius, 2 * radius, 2 * radius)
 
         if self.hasFocus():
             painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1))
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
 
         # 没有可画的进度和缓存水位时显示信息图标，避免空环看起来像单选框。
-        if not self._shown_percent and self._cache_hit_rate < 0.05:
+        if not self._shown_percent and self._cache_hit_rate < _MIN_WATER_RATE:
             ink = qcolor_from_token(Colors.TEXT_SECONDARY)
-            painter.setPen(QPen(ink, 1.5))
-            painter.drawEllipse(QRectF(3, 3, 16, 16))
-            painter.setPen(QPen(ink, 1.8, Qt.SolidLine, Qt.RoundCap))
-            painter.drawPoint(11, 7)
-            painter.drawLine(11, 11, 11, 15)
+            painter.setPen(QPen(ink, stroke_w))
+            painter.drawEllipse(rect)
+            painter.translate(cx, cy)
+            painter.setPen(QPen(ink, 2, Qt.SolidLine, Qt.RoundCap))
+            painter.drawPoint(0, -5)
+            painter.drawLine(0, 0, 0, 5)
             return
 
         # === 水填效果：缓存命中率 ===
-        if self._cache_hit_rate >= 0.05:
-            inner_rect = QRectF(margin + 1, margin + 1, w - 2 * (margin + 1), h - 2 * (margin + 1))
-            fill_h = inner_rect.height() * self._cache_hit_rate
+        if self._cache_hit_rate >= _MIN_WATER_RATE:
+            inner_rect = rect.adjusted(1, 1, -1, -1)
+            surface = inner_rect.bottom() - inner_rect.height() * self._water_level
 
             # 裁剪到圆形区域
             clip_path = QPainterPath()
@@ -353,14 +387,19 @@ class ContextUsageRing(QAbstractButton):
             fill.setAlpha(60)
             grad.setColorAt(1.0, fill)
 
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(grad)
-            painter.drawRect(QRectF(inner_rect.left(), inner_rect.bottom() - fill_h, inner_rect.width(), fill_h))
-
+            water = QPainterPath()
+            water.moveTo(inner_rect.bottomLeft())
+            amplitude = 1.2 if self._wave_timer.isActive() else 0.0
+            for i in range(17):
+                t = i / 16
+                y = surface + amplitude * sin(tau * t - self._wave_phase)
+                water.lineTo(inner_rect.left() + t * inner_rect.width(), y)
+            water.lineTo(inner_rect.bottomRight())
+            water.closeSubpath()
+            painter.fillPath(water, grad)
             painter.setClipping(False)
 
         # === 背景轨道 ===
-        rect = self.rect().adjusted(margin, margin, -margin, -margin)
         start_angle = 90 * 16
         track_pen = QPen(self._track_color, stroke_w)
         painter.setPen(track_pen)

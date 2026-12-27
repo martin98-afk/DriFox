@@ -299,7 +299,13 @@ class RunStateOverlay(QWidget):
             if frames is None:
                 frames = _frames(kind, dpr)
                 frames_by_kind[kind] = frames
-            painter.drawPixmap(rect.topLeft(), frames[phase])
+            frame = frames[phase]
+            if rect.width() == _DOT and rect.height() == _DOT:
+                painter.drawPixmap(rect.topLeft(), frame)
+            else:
+                # 项目计数小环复用同一相位，按实际占位缩放，不能盖住相邻数字。
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                painter.drawPixmap(rect, frame, QRectF(frame.rect()))
         painter.end()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 回调

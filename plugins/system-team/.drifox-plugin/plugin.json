@@ -7,7 +7,7 @@
   "display_name": {
     "zh": "内置团队工具"
   },
-  "description": "DriFox 内置团队工具：组建/加入团队、派发任务邮件与成员查询",
+  "description": "DriFox 内置团队工具：组建和管理团队、派发任务、成员会话与 Leader 工具审批",
   "version": "1.0.0",
   "author": {
     "name": "DriFoxx Team"

@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Iterable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache, wraps
 from pathlib import Path
 from threading import Lock
@@ -26,6 +26,7 @@ class PluginInfo:
     disabled_by_user: bool = False
     blocked_reason: str = ""
     revision: bytes = b""
+    _manifest_digest: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def load_blocked(self):
@@ -61,6 +62,8 @@ def _exclusive_update(method):
                 getattr(scope, "async_directory", False) for scope in self.ctx.registry._service_scopes.values()
             ):
                 raise RuntimeError("目录包含异步插件，请使用对应的异步更新方法")
+            if self._directory_runtime is not None:
+                self._directory_runtime.dependents = None
             return method(self, *args, **kwargs)
         finally:
             self._updating.release()
@@ -99,7 +102,7 @@ class PluginManager:
         for name in topo_order(self._plugins, deps):
             yield self._plugins[name]
 
-    def _read(self, name: str):
+    def _read(self, name: str, *, capture=None):
         if self.ctx.closed:
             raise RuntimeError("管理器已关闭")
         if self.directory is None:
@@ -108,11 +111,19 @@ class PluginManager:
             raise ValueError(f"非法插件名 {name}")
         path = self.directory / name
         manifest = path / ".drifox-plugin/plugin.json"
-        if not path.is_dir() or not manifest.is_file() or not (path / "services/__init__.py").is_file():
-            return None
-        if path.is_symlink() or not manifest.resolve().is_relative_to(path) or (path / "services").is_symlink():
-            raise ValueError(f"插件路径超出指定目录 {name}")
-        raw = read_source(manifest, 256 * 1024 + 1)
+        snapshot = None
+        if capture is not None:
+            from .loaders._single_entry import SingleEntry
+
+            snapshot = SingleEntry.capture(path)
+        if snapshot is None:
+            if not path.is_dir() or not manifest.is_file() or not (path / "services/__init__.py").is_file():
+                return None
+            if path.is_symlink() or not manifest.resolve().is_relative_to(path) or (path / "services").is_symlink():
+                raise ValueError(f"插件路径超出指定目录 {name}")
+            raw = read_source(manifest, 256 * 1024 + 1)
+        else:
+            raw = snapshot.raw
         if len(raw) > 256 * 1024:
             raise ValueError(f"服务清单太大 {name}")
         info = json.loads(raw)
@@ -133,13 +144,22 @@ class PluginManager:
                 from .loaders.process_service import snapshot_files
 
                 files = snapshot_files(path)
+            elif snapshot is not None and capture is not None:
+                capture[name] = snapshot
+                yield "services/__init__.py", snapshot.digest
+                return
             else:
                 files = ((file, read_source(file)) for file in self._service_files(path))
             for file, data in files:
                 yield file.relative_to(path).as_posix(), hashlib.blake2b(data, digest_size=16).digest()
 
         return PluginInfo(
-            name, path, info, disabled_by_user=name in self._disabled, revision=_source_revision(sources())
+            name,
+            path,
+            info,
+            disabled_by_user=name in self._disabled,
+            revision=_source_revision(sources()),
+            _manifest_digest=hashlib.blake2b(raw, digest_size=16).digest(),
         )
 
     @staticmethod

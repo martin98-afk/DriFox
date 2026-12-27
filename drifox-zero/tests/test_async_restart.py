@@ -78,3 +78,86 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
             await fork.update({"n": 2})
         self.assertEqual((self.root["read"](), self.root["taken"]()), (1, "other"))
         self.assertEqual(fork.config, {"n": 1})
+
+    async def test_external_write_compensated_on_failure_and_cancel_only(self):
+        import tempfile
+        from pathlib import Path
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "version"
+        log = []
+
+        async def service(ctx, n):
+            old = path.read_bytes() if path.exists() else b""
+
+            async def restore():
+                await asyncio.sleep(0)
+                path.write_bytes(old)
+                log.append(("restore", n))
+
+            ctx.on_rollback(restore)
+            ctx.on_rollback(lambda: log.append(("rejected", n)))
+            path.write_bytes(str(n).encode())
+            if n == 2:
+                raise ValueError("version")
+            if n == 3:
+                self.entered.set()
+                await self.release.wait()
+            ctx.provide("read", lambda: n)
+
+        fork = await self.root.plugin_async(service, 1)
+        with self.assertRaises(ValueError):
+            await fork.update(2)
+        self.assertEqual(path.read_bytes(), b"1")
+        task = asyncio.create_task(fork.update(3))
+        await asyncio.wait_for(self.entered.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(path.read_bytes(), b"1")
+        self.assertEqual(self.root["service:read"](), 1)
+        await fork.update(4)
+        await fork.dispose()
+        self.assertEqual(path.read_bytes(), b"4")
+        self.assertEqual(log, [("rejected", 2), ("restore", 2), ("rejected", 3), ("restore", 3)])
+
+    async def test_rollback_only_during_trial_and_releases_captures(self):
+        import gc
+        import weakref
+
+        with self.assertRaises(RuntimeError):
+            self.root.on_rollback(lambda: None)
+
+        class Resource:
+            pass
+
+        refs = []
+
+        def service(ctx):
+            resource = Resource()
+            refs.append(weakref.ref(resource))
+            ctx.on_rollback(lambda: refs.append(resource))
+            ctx.provide("read", lambda: 1)
+
+        fork = self.root.plugin(service)
+        gc.collect()
+        self.assertIsNone(refs[0]())
+        fork.dispose()
+        self.assertEqual(len(refs), 1)
+
+    async def test_report_initial_and_compensation_failures_together(self):
+        async def service(ctx):
+            async def fail():
+                raise OSError("restore")
+
+            ctx.on_rollback(fail)
+            ctx.on_rollback(lambda: self.closed.append(1))
+            ctx.provide("read", lambda: 1)
+            raise ValueError("load")
+
+        with self.assertRaises(ExceptionGroup) as raised:
+            await self.root.plugin_async(service)
+        self.assertEqual([str(e) for e in raised.exception.exceptions], ["load", "restore"])
+        self.assertEqual(self.closed, [1])
+        self.assertIsNone(self.root.get("service:read"))
+        self.assertFalse(self.root._async_forks)

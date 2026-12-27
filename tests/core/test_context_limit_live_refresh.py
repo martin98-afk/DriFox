@@ -302,6 +302,51 @@ def test_ring_rejects_obsolete_snapshot(change, monkeypatch):
     assert window.context_usage_ring.set_usage.call_args.args[1] == 500
 
 
+@pytest.mark.parametrize("live_usage", [True, False])
+def test_new_session_resets_cache_and_keeps_initial_snapshot(qtbot, budget_from_config, live_usage):
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.context_usage_ring import ContextUsageRing
+
+    engine, session = _make_engine(system_prompt="system prompt " * 300, budget_fn=budget_from_config)
+    session.messages = []
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    window.context_usage_ring = ring
+    window._is_destroyed = window._is_streaming = False
+    window._worker_actually_busy = lambda: False
+    window._current_assistant_card = None
+    window.session_manager = engine._session_manager
+    window._get_current_model_config = lambda: _cfg(128000)
+    window.backend = MagicMock()
+    window.backend.worker_state.return_value = None
+    window.backend.get_last_cache_stats.return_value = None
+    window._gen_thread_pool = MagicMock()
+    window._ctx_usage_inflight = window._ctx_usage_pending = False
+    window._ctx_usage_gen = window._last_context_refresh_time = 0
+
+    window.session_manager.get_current_session.return_value = SimpleNamespace(session_id="old")
+    window._refresh_context_usage_indicator()
+    window._on_ctx_usage_ready(1, "old", {"used_tokens": 8000, "budget_tokens": 10000, "percent": 80}, "")
+    if live_usage:
+        window._ctx_usage_session_id = "old"  # 上一轮还收到了实时 API 用量
+    ring.set_cache_stats(hit_rate=0.86, requests=2)
+    ring._show_tooltip()
+    qtbot.addWidget(ring._tooltip)
+    assert ring._tooltip._cache_row.isVisible()
+
+    window.session_manager.get_current_session.return_value = session
+    window._refresh_context_usage_indicator()
+    assert ring._empty() and not ring._tooltip._cache_row.isVisible()
+    assert window._gen_thread_pool.start.call_count == 2
+    snapshot = engine.get_context_usage_snapshot(session, _cfg(128000))
+    window._on_ctx_usage_ready(window._ctx_usage_gen, session.session_id, snapshot, "")
+    window._refresh_context_usage_indicator(force=True)
+    assert ring._used_tokens == snapshot["used_tokens"] > 0
+    assert ring._budget_tokens == snapshot["budget_tokens"] > 0
+    assert not ring._tooltip._cache_row.isVisible()
+
+
 def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
     from plugins.conversation_engine.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer

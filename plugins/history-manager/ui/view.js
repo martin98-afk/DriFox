@@ -972,6 +972,7 @@ let pointerHoverRow = null;
 
 function clearPointerHover() {
     if (!pointerHoverRow) return;
+    if (pointerHoverRow.classList.contains('project')) syncToolbarLayout();
     pointerHoverRow.classList.remove('pointer-hover');
     pointerHoverRow = null;
 }
@@ -1097,8 +1098,12 @@ function scheduleResizeColumns(delay = 64) {
         drifox.rpc('resize_columns', {rows}).catch(() => { resizeColumnsSig = ''; });
     }, delay);
 }
-host.addEventListener('focusin', () => scheduleResizeColumns(0));
-host.addEventListener('focusout', () => scheduleResizeColumns(0));
+function syncToolbarLayout() {
+    scheduleResizeColumns(0);
+    scheduleRunStateOverlay();
+}
+host.addEventListener('focusin', syncToolbarLayout);
+host.addEventListener('focusout', syncToolbarLayout);
 
 // ── 运行状态圆点：动画交给 Qt 覆盖层播放预渲染帧（见 run_state_overlay.py）──
 // Servo 无合成器：Web 内 CSS 动画每帧整幅重绘回读、steps 低频又只有 2.5~5 帧/秒。
@@ -1113,7 +1118,7 @@ let runStateAnimTimer = 0;
 function runStateOverlayState() {
     // 可见范围取滚动容器 host：行被 overflow 裁掉时 getBoundingClientRect 仍会返回
     // host 外的位置，覆盖层是整页透明窗、不受 Web 裁剪，不裁剪就会画到页头/页脚上。
-    const nodes = host.querySelectorAll('.run-state.running, .run-state.waiting');
+    const nodes = host.querySelectorAll('.run-state.running, .run-state.waiting, .state-count.running .state-dot');
     if (!nodes.length) return {items: []};
     const view = host.getBoundingClientRect();
     const items = [];
@@ -1124,7 +1129,7 @@ function runStateOverlayState() {
             || r.right <= view.left || r.left >= view.right) continue;
         items.push({
             kind: node.classList.contains('waiting') ? 'waiting' : 'running',
-            ...(node.closest('.chat-side')
+            ...(node.closest('.chat-side, .project-state-counts')
                 ? {right: Math.round((window.innerWidth - r.right) * 100) / 100}
                 : {x: Math.round(r.left * 100) / 100}),
             y: Math.round(r.top * 100) / 100,
@@ -1230,7 +1235,7 @@ let hoveredToolbarRow = null;
 function trackHoveredToolbar(row) {
     if (row === hoveredToolbarRow) return;
     hoveredToolbarRow = row;
-    scheduleResizeColumns(0);
+    syncToolbarLayout();
 }
 host.addEventListener('pointerover', e => {
     scheduleSessionPreview(e.buttons || e.target.closest?.('.chat-actions') ? null :

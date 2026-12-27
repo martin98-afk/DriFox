@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from ..utils.color_parse import parse_color as _parse_color_shared
 from ..utils.design_tokens import font_size_css
 from ..utils.appearance import get_font_family_css
-from .usage_feedback import UsageBar, position_usage_tip
+from .usage_feedback import USAGE_RING_RADIUS, USAGE_RING_SIZE, UsageBar, position_usage_tip
 
 # 各层对应的标签和颜色基调
 LAYER_CONFIG = [
@@ -271,7 +271,7 @@ class CodingPlanRing(QWidget):
 
         # 样式参数
         self._track_color = self._compute_track_color()
-        self._size = 26  # 比 ContextUsageRing(22) 稍大以容纳三层
+        self._size = USAGE_RING_SIZE
         self.setFixedSize(self._size, self._size)
         self.setMouseTracking(True)
 
@@ -436,7 +436,7 @@ class CodingPlanRing(QWidget):
 
         # — 外层两个圆环（加粗） —
         ring_params = [
-            {"radius": 9.5, "stroke": 3.0, "key": "rolling"},
+            {"radius": USAGE_RING_RADIUS - 1.5, "stroke": 3.0, "key": "rolling"},
             {"radius": 6.5, "stroke": 2.5, "key": "weekly"},
         ]
 

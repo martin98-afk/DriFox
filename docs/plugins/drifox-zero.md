@@ -34,7 +34,9 @@
 
 独立宿主可以使用 [异步目录接口](../../drifox-zero/README.md#从目录加载异步插件)。同一批同步和异步服务共用能力池与候选表，入口通过后再发布。用 `await manager.start_async()` 启动，`await manager.reload_changed_async(names)` 定向更新，退出时用 `await manager.aclose()` 等待清理。直接异步挂载的配置重启也保留旧实例至候选提交。独立进程可用 `drifox_zero.run(main())`，已有循环直接等待异步接口。Qt 和现有同步目录入口保持原有调用方式。
 
-复测方法、失败恢复及适用范围见[异步目录和重启对照](../../benchmarks/zero-next.md)及[上一轮 Cordis 4 对照](../../benchmarks/zero-cordis.md)。
+独立引擎在清单及启停状态不变时复用依赖顺序。相同目录的单文件快照在提交前仍检查原始内容。候选若必须先申请外部资源，可用 [`ctx.on_rollback` 登记补偿动作](../../drifox-zero/README.md#试载失败时补偿外部操作)。仅撤销该次试载取得的资源，避免覆盖其他实例的改动。
+
+最新结果见[原生 asyncio 与磁盘换代实测](../../benchmarks/zero-speed.md)。此前的复测步骤、失败恢复及适用范围见[异步目录和重启对照](../../benchmarks/zero-next.md)及[上一轮 Cordis 4 对照](../../benchmarks/zero-cordis.md)。
 
 ### 定向撤权与重试
 

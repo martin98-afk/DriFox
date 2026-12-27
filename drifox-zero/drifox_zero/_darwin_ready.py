@@ -66,9 +66,14 @@ def _active(loop):
 
 def wake_ready(loop):
     # 只读 CPython 的选择器类型和就绪队列，不改策略、任务工厂、调度顺序或套接字。
-    if (sys.platform != "darwin" or sys.implementation.name != "cpython"
-            or type(loop) is not asyncio.SelectorEventLoop or loop.get_debug()
-            or loop.get_task_factory() is not None or not getattr(loop, "_ready", None)):
+    if (
+        sys.platform != "darwin"
+        or sys.implementation.name != "cpython"
+        or type(loop) is not asyncio.SelectorEventLoop
+        or loop.get_debug()
+        or loop.get_task_factory() is not None
+        or not getattr(loop, "_ready", None)
+    ):
         return
     selector = getattr(loop, "_selector", None)
     if type(selector) is not getattr(selectors, "KqueueSelector", None):
@@ -79,7 +84,7 @@ def wake_ready(loop):
         return
     try:
         _local.wake = weakref.ref(_Wake(loop, selector))
-    except (OSError, ValueError, RuntimeError):
+    except OSError, ValueError, RuntimeError:
         # 描述符不足或平台不支持该通知时，继续使用原有调度。
         return
 

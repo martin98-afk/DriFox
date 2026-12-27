@@ -307,7 +307,7 @@ html, body { overflow: hidden; }
 .tree-body.motion .section-caret { transition: transform 140ms ease-out; }
 
 /* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
-   符号为静态小号（不挂 .run-state，避免被 Qt 覆盖层按 14px 帧重画）；
+   运行中小环由 Qt 覆盖层按 11px 播放，等待和出错保留静态小点；
    hover/聚焦时摘要让位给置顶/更多/新建按钮，与 .project > .tool 显隐联动。 */
 #root .tree-body .project-state-counts {
     flex: none;
@@ -332,6 +332,9 @@ html, body { overflow: hidden; }
     height: 11px;
     border: 1.7px solid var(--border);
     border-top-color: var(--accent);
+}
+html.run-state-overlay #root .tree-body:not(.run-state-scrolling):not(.run-state-animating) .state-count.running .state-dot {
+    border-color: transparent;
 }
 #root .tree-body .state-count.waiting .state-dot { background: #f59e0b; }
 #root .tree-body .state-count.error .state-dot { background: var(--danger); }

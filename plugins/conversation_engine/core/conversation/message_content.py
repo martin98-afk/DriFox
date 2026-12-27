@@ -1382,6 +1382,40 @@ _TEAM_HEADER = re.compile(r"^📨\s*(?:\*\*)?来自\s*\[([^\]\n]+)\]\s*的任务
 _TEAM_INSTRUCTION = "（以上是系统自动注入的团队成员任务邮件，请根据上下文酌情处理）"
 
 
+# ── 团队邮件正文注入上限 ──
+# 单封邮件正文（含团队任务前缀）超过上限即截断：保留头尾，模型可通过
+# team_task(read_mail) 按页读取完整正文，避免依赖成员不一定拥有的文件 read 工具。
+# 0 = 不截断（回退开关）。实测 709 条邮件：限 4000 省 19.9%，限 3000 省 28.6%。
+_TEAM_MAIL_INJECT_MAX = 4000
+_TEAM_MAIL_HEAD_KEEP = 3200
+_TEAM_MAIL_TAIL_KEEP = 800
+
+
+def _clip_team_mail_desc(task_desc: str, mail: dict) -> str:
+    """按注入上限截断邮件正文，并给出可用工具分页读取的邮件编号。"""
+    limit = _TEAM_MAIL_INJECT_MAX
+    if not limit or len(task_desc) <= limit:
+        return task_desc
+    head = task_desc[: _TEAM_MAIL_HEAD_KEEP]
+    tail = task_desc[-_TEAM_MAIL_TAIL_KEEP :]
+    read_hint = f'team_task(action="read_mail", task_id="{mail.get("id", "")}")'
+    return (
+        f"{head}\n\n...[邮件正文已截断，完整内容可调用 {read_hint} 分页读取]...\n\n{tail}"
+    )
+
+
+def team_mail_content(mail: dict, *, injected: bool = False) -> str:
+    """成员前台、后台和工作线程兜底共用收信格式和分页读取入口。"""
+    from ...dependencies import tools_team_members
+
+    sender = tools_team_members.member_label(mail.get("from_agent", "?"), mail.get("from_window", "?"))
+    body = mail.get("body", mail.get("subject", ""))
+    if mail.get("team_task_id"):
+        body = f"[团队任务 {mail['team_task_id']}]\n{body}"
+    text = f"📨 **来自 [{sender}] 的任务邮件：**\n\n{_clip_team_mail_desc(body, mail)}"
+    return f"{text}\n\n{_TEAM_INSTRUCTION}" if injected else text
+
+
 def team_mail_envelope(mail: Any) -> dict:
     """只带会话路由字段。模型仍收到原来的短标签，正文不在信封里重复落库。"""
     if not isinstance(mail, dict):

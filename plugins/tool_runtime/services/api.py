@@ -113,7 +113,7 @@ def _executors():
 def _explicit_reads():
     from ..execution import explicit_reads
 
-    return exports(explicit_reads, "queue_reads", "verified_readback")
+    return exports(explicit_reads, "queue_reads", "verified_readback", "compound_paths", "test_invocation")
 
 
 def _facets():

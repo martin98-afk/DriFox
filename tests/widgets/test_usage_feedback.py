@@ -68,6 +68,50 @@ def test_plan_percentages_do_not_cover_progress_or_reset(qtbot, qapp):
     assert not tip.isVisible() and not ring.accessibleDescription()
 
 
+def test_usage_rings_have_same_outer_extent(qtbot):
+    context, plan = ContextUsageRing(), CodingPlanRing()
+    for ring in (context, plan):
+        qtbot.addWidget(ring)
+        ring.setAttribute(Qt.WA_TranslucentBackground)
+    plan.set_usage(rolling={"percent": 50}, weekly={"percent": 60}, monthly={"percent": 75})
+    assert context.size() == plan.size()
+
+    def bounds(ring):
+        image = ring.grab().toImage()
+        xs = [x for x in range(image.width()) if image.pixelColor(x, image.height() // 2).alpha()]
+        return min(xs), max(xs)
+
+    assert bounds(context) == bounds(plan)
+    context.set_usage(50, 500, 1000)
+    assert bounds(context) == bounds(plan)
+
+
+def test_cache_water_moves_only_while_visible_and_enabled(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    ring.show()
+    ring.set_usage(20, 200, 1000)
+
+    def water():
+        return ring.grab(QRect(6, 6, 10, 10)).toImage()
+
+    empty = water()
+    ring.set_cache_stats(hit_rate=0.6)
+    first = water()
+    qtbot.waitUntil(lambda: water() != first, timeout=1000)
+    ring.hide()
+    assert not ring._wave_timer.isActive()
+    ring.show()
+    assert ring._wave_timer.isActive()
+    ring.set_cache_stats()
+    assert not ring._wave_timer.isActive()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    ring.set_cache_stats(hit_rate=0.6)
+    assert not ring._wave_timer.isActive()
+    assert water() != empty
+
+
 def test_context_details_open_without_hover_and_reset(qtbot):
     ring = ContextUsageRing()
     qtbot.addWidget(ring)

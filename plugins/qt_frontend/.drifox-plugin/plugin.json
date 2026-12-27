@@ -703,7 +703,7 @@
       },
       "team.member.open": {
         "level": "medium",
-        "summary": "从当前成员会话进入同一团队的指定成员会话",
+        "summary": "打开同队成员会话，跨团队仅能进入当前实际来信的发件人会话",
         "surfaces": [
           "ui"
         ]

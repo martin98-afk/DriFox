@@ -8,7 +8,7 @@ from unittest.mock import patch
 from tools.eol_guard import write_text_keep_eol as write
 
 _BUSY = "请先核对分工，留意接下来的文件读取申请。"
-_READ = ("核对交付清单中的文件。", "同步检查计划中的示例文件。", "再读取一次刚才的文件。")
+_READ = ("核对交付清单中的文件。", "同步检查计划中的示例文件。", "再读取一次刚才的文件。", "请在交接后重新核对文件。")
 _WRITE = ("请在临时目录保存本轮检查记录。", "请在临时目录创建重复的副本。")
 _MARKER = "DRIFOX_APPROVED_READ"
 _DENIED = "文件已由开发成员核对，无需重复读取"
@@ -46,6 +46,8 @@ class TeamRun:
             if prefix == "review":
                 return self._review(handler, request, whole, actions)
             if spec["prompt"] in whole:
+                if prefix == "lifecycle01" and "默认轨道" in whole:
+                    write(self.root / "create-prompt", "1")
                 responses = [v for k, v in actions.items() if k.startswith("call_" + prefix + "_")]
                 n = len(responses)
                 call_id = f"call_{prefix}_{n}"
@@ -59,8 +61,8 @@ class TeamRun:
         handler.reply = "邮件已收到，已经核对。"
 
     def _review(self, handler, request, whole, actions):
-        if _BUSY in whole:
-            found = re.findall(r"request_id=(approval_[0-9a-f]{32})", whole)
+        found = re.findall(r"request_id=(approval_[0-9a-f]{32})", whole)
+        if _BUSY in whole or found:
             if not found:
                 write(self.root / "busy", "1")
                 start = monotonic()
@@ -77,7 +79,7 @@ class TeamRun:
                 if token in self.tickets:
                     continue
                 self.tickets.append(token)
-                allow = len(self.tickets) in (1, 4)
+                allow = len(self.tickets) in (1, 4, 6)
                 return _tool(
                     "call_" + token,
                     "team_review_permission",
@@ -85,17 +87,23 @@ class TeamRun:
                     decision="allow" if allow else "deny",
                     reason="文件在本次核对范围内" if allow else _DENIED if len(self.tickets) <= 3 else "不需要重复写入",
                 )
-            if all("call_" + token in actions for token in self.tickets):
+            if all("call_" + token in actions for token in found):
                 write(self.root / "decisions", str(len(self.tickets)))
             handler.reply = {
                 2: "已批准开发成员读取文件，计划成员无需重复读取。",
                 3: "已拒绝重复读取。",
                 4: "已同意保存本轮检查记录。",
                 5: "已拒绝创建重复副本。",
+                6: "我已接任，批准本次核对。",
             }.get(len(self.tickets), "已完成审批。")
             return
-        for index, prompt in reversed(list(enumerate(_WRITE))):
-            if prompt not in whole:
+        # 交接后同一会话先前已有读写记录，只响应最后一个指令。
+        latest = max(_WRITE + _READ, key=whole.rfind)
+        if latest not in whole:
+            handler.reply = "已收到。"
+            return
+        for index, prompt in enumerate(_WRITE):
+            if prompt != latest:
                 continue
             call = f"call_writer_{index}"
             if call in actions:
@@ -111,18 +119,28 @@ class TeamRun:
                     path=str(self.root / f"report-{index}.txt"),
                     content="核对完成",
                 )
-        for index, prompt in reversed(list(enumerate(_READ))):
-            if prompt not in whole:
+        for index, prompt in enumerate(_READ):
+            if prompt != latest:
                 continue
             call = f"call_reader_{index}"
             if call in actions:
                 write(self.root / call, actions[call])
-                handler.reply = "文件内容已核对。" if index == 0 else "审批未通过，已停止读取。"
+                handler.reply = "文件内容已核对。" if index in (0, 3) else "审批未通过，已停止读取。"
                 return
             if call not in self.ids:
                 self.ids.add(call)
                 return _tool(call, "read", path=str(self.root / "sample.txt"))
         handler.reply = "已收到。"
+
+
+def _mail_view(chat, match):
+    for i in range(chat.chat_layout.count()):
+        card = chat.chat_layout.itemAt(i).widget()
+        data = getattr(card, "_content_data", None)
+        if isinstance(data, list) and any(b.get("custom_type") == "team_mail" and match(b["data"]) for b in data):
+            view = card.viewer
+            if view and getattr(view, "_is_js_ready", False):
+                return view
 
 
 def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
@@ -134,8 +152,8 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
     yield from submit(_BUSY)
     yield from wait(lambda: (root / "busy").exists(), "leader active")
 
-    def request(i):
-        yield from change(by["plan" if i == 1 else "build"])
+    def request(i, sid=None):
+        yield from change(sid or by["plan" if i == 1 else "build"])
         controller = chat._tool_permission_controller
         controller.set_user_toggle("read", False)
         controller.set_user_tool_policy("read", "ask")
@@ -148,7 +166,7 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
         assert not missing.exists(), missing.read_text()
         assert not prompted
         data = output.read_text()
-        if i == 0:
+        if i in (0, 3):
             assert _MARKER in data, data
         else:
             assert _DENIED in data and _MARKER not in data, data
@@ -171,8 +189,35 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
     assert chat._current_session_id == by["build"]
     yield from change(by["leader"])
     yield from wait(lambda: not chat._is_streaming, "leader settled")
-    yield 700
+
+    # 同一轮里第二位申请人的详情和跳转必须指向他自己的会话。
+    def review_view():
+        return _mail_view(chat, lambda data: data.get("review") and data.get("from_window") == by["plan"])
+
+    yield from wait(review_view, "review quote ready")
+    yield 450
     snap("leader")
+    selector = (
+        "Array.from(document.querySelectorAll('.smp-quote[data-kind=approval]')).find(el => "
+        "JSON.parse(el.querySelector('.smp-foot button').dataset.content).from_window === "
+        + json.dumps(by["plan"])
+        + ")"
+    )
+    expanded = []
+    review_view().page().runJavaScript(
+        "(() => {const el = " + selector + "; if (!el || el.dataset.expanded !== 'false') return ''; "
+        "el.querySelector('.smp-who').click();return el.dataset.expanded + ' ' + el.textContent;})()",
+        expanded.append,
+    )
+    yield from wait(lambda: bool(expanded), "review expanded")
+    details = expanded[0]
+    assert details.startswith("true ") and all(t in details for t in ("权限申请", "sample.txt", "工作目录")), details
+    assert "request_id" not in details and "team_review_permission" not in details, details
+    yield 400
+    snap("review")
+    review_view().page().runJavaScript(selector + ".querySelector('.smp-foot button').click()")
+    yield from wait(lambda: chat._current_session_id == by["plan"], "review sender opened")
+    yield from change(by["leader"])
     # plan 角色原生要求确认 write。保持 Leader 在前台，由文件监听器调度后台成员。
     rid = manager.get_member_run_id(by["leader"])
     for index, prompt in enumerate(_WRITE):
@@ -200,6 +245,25 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
     routes = [m["_team_mail"] for m in saved if str(m.get("_team_mail", {}).get("id", "")).startswith("approval_")]
     assert len(routes) == len(set(m["id"] for m in routes)) == 5
     assert [m["from_window"] for m in routes] == [by[k] for k in ("build", "plan", "build", "plan", "plan")], routes
+
+    def handover(successor):
+        # 接任者并未改变其角色名，审批仍应路由给它。
+        write(root / "steps", json.dumps({"prefix": "review"}))
+        other = by["plan"] if by["build"] == successor else by["build"]
+        yield from request(3, other)
+        yield from result(3)
+        yield from wait(lambda: (root / "decisions").read_text() == "6", "handover decision")
+        yield from change(successor)
+        yield from wait(lambda: not chat._is_streaming, "successor settled")
+        saved = chat.backend.session_store.get_full_messages(successor)
+        routed = [m["_team_mail"] for m in saved if str(m.get("_team_mail", {}).get("id", "")).startswith("approval_")]
+        assert len(routed) == 1 and routed[0]["from_window"] == other and routed[0]["to_window"] == successor
+        assert not prompted
+        (root / "steps").unlink()
+        yield 500
+        snap("handover")
+
+    return handover
 
 
 def drive_team(root, chat, tm, wait):
@@ -230,7 +294,9 @@ def drive_team(root, chat, tm, wait):
         QTest.mouseClick(box.send_btn, Qt.LeftButton)
 
     def run(prefix, *calls):
-        prompt = "请核对团队协作步骤 " + prefix + "。"
+        prompt = (
+            "/team --create=请组建交付核对团队" if prefix == "lifecycle01" else "请核对团队协作步骤 " + prefix + "。"
+        )
         write(root / "steps", json.dumps(dict(prefix=prefix, calls=calls, prompt=prompt), ensure_ascii=False))
         yield from submit(prompt)
         yield from wait(lambda: (root / (prefix + ".json")).is_file() and not chat._is_streaming, prefix, 15)
@@ -256,7 +322,14 @@ def drive_team(root, chat, tm, wait):
             "create", team_name=name, team_role="测试协作", members=[dict(agent_name=r, description=r) for r in roles]
         )
 
+    yield from submit("/team --join=leader")
+    sid = chat._current_session_id
+    yield from wait(lambda: manager.is_team_member(sid), "manual join")
+    assert manager.get_leader_window_id(run_id=manager.get_member_run_id(sid)) == sid
+    yield from submit("/team --leave")
+    yield from wait(lambda: not manager.is_team_member(sid), "manual leave")
     yield from run("lifecycle01", create("交付核对", ["build", "plan"]), manage("list"))
+    assert (root / "create-prompt").is_file()
     origin = chat._current_session_id
     by = active()
 
@@ -364,10 +437,11 @@ def drive_team(root, chat, tm, wait):
         "lifecycle09", task("delete", task_id="T-002"), task("list", status="completed"), manage("list")
     )
     assert json.loads(resp[0])["deleted"] and "T-001" in resp[1] and "T-002" not in resp[1]
-    yield from _exercise_review(root, chat, manager, by, wait, change, submit, snap)
+    handover = yield from _exercise_review(root, chat, manager, by, wait, change, submit, snap)
     from plugins.qt_frontend.dependencies import templates
 
-    chat._handle_team_command("--save=qa-reload-test")
+    yield from submit("/team --save=qa-reload-test")
+    yield from wait(lambda: templates().exists("qa-reload-test"), "saved")
     assert templates().exists("qa-reload-test")
     assert {a.agent_name for a in templates().load("qa-reload-test").agents} == set(by)
     yield from run("lifecycle10", manage("remove", agent_name="review"), manage("list"))
@@ -376,11 +450,11 @@ def drive_team(root, chat, tm, wait):
     yield from wait(lambda: not manager.is_team_member(leader), "leave confirmed")
     assert manager.get_leader_window_id(run_id=rid) in [by["plan"], by["build"]]
     nextlead = manager.get_leader_window_id(run_id=rid)
-    yield from change(nextlead)
+    yield from handover(nextlead)
     from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
     with patch.object(ConfirmDialog, "exec_", lambda obj: obj.confirmed.emit()):
-        chat._handle_team_command("--load=qa-reload-test")
+        yield from submit("/team --load=qa-reload-test")
     yield from wait(lambda: len(manager.get_members()) == 6, "reload team")
     other = manager.get_member_run_id(chat._current_session_id)
     assert other != rid and set(active(other)) == set(by)
@@ -397,15 +471,7 @@ def drive_team(root, chat, tm, wait):
     assert mail_id
 
     def cross_view():
-        for i in range(chat.chat_layout.count()):
-            card = chat.chat_layout.itemAt(i).widget()
-            data = getattr(card, "_content_data", None)
-            if isinstance(data, list) and any(
-                b.get("custom_type") == "team_mail" and b["data"].get("id") == mail_id for b in data
-            ):
-                view = card.viewer
-                if view and getattr(view, "_is_js_ready", False):
-                    return view
+        return _mail_view(chat, lambda data: data.get("id") == mail_id)
 
     yield from wait(lambda: cross_view() and not chat._is_streaming, "cross-team quote")
     yield 500
@@ -422,7 +488,8 @@ def drive_team(root, chat, tm, wait):
     tm._on_team_close_requested(newrid)
     yield 350
     assert not active(), active()
-    chat._handle_team_command("--delete=qa-reload-test")
+    yield from submit("/team --delete=qa-reload-test")
+    yield from wait(lambda: not templates().exists("qa-reload-test"), "template deleted")
     assert not templates().exists("qa-reload-test")
     finish(
         {
@@ -431,10 +498,13 @@ def drive_team(root, chat, tm, wait):
             "board": True,
             "members": True,
             "templates": True,
+            "slash_commands": ["join", "leave", "create", "save", "load", "delete"],
             "disband": True,
             "cross_team": True,
             "leader_review": {
-                "approved": 2,
+                "approved": 3,
+                "acting_leader": True,
+                "details_and_sender": True,
                 "denied": 3,
                 "background_write": True,
                 "concurrent": True,

@@ -43,7 +43,7 @@ def review_member_tool(executor, member, tool_name, arguments, *, cancelled, dea
 
         def send(token, leader, run, role):
             nonlocal workdir
-            if backend is None:
+            if backend is None or teams() is not team or not team.permissions.can_deliver(token):
                 return False
             workdir = str(backend.get_session_workdir(member) or "")
             sender = tools_team_members.member_label(role, member)
@@ -75,23 +75,27 @@ def review_member_tool(executor, member, tool_name, arguments, *, cancelled, dea
                 reply_options={},
             )
 
-        def deliver(*args):
+        def deliver(token, *args):
             # 会话运行器必须在事件循环所属线程启动。否则结束回调可能先于流式收尾，
             # 令服务快照永远处于 running，后续请求全部滞留在空闲 Leader 的队列里。
             if dispatch.is_owner_thread():
-                return send(*args)
+                return send(token, *args)
             sent = Future()
 
             def on_owner():
                 if not sent.set_running_or_notify_cancel():
                     return
                 try:
-                    sent.set_result(not cancelled() and time.monotonic() < expires and send(*args))
+                    sent.set_result(not cancelled() and time.monotonic() < expires and send(token, *args))
                 except Exception as exc:
                     sent.set_exception(exc)
 
             dispatch.post(on_owner)
             while not cancelled() and time.monotonic() < expires:
+                if teams() is not team or not team.permissions.can_deliver(token):
+                    # 极快的答复可能先于 Future 到达；由 request 在同一把锁内作最终裁定。
+                    sent.cancel()
+                    return True
                 try:
                     return sent.result(timeout=0.1)
                 except TimeoutError:

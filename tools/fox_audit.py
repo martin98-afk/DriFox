@@ -38,6 +38,13 @@ def summary(row):
         used=sum(e["kind"] == "lease_consumed" for e in events),
         denied=sum(e.get("decision") == "denied" or e["kind"] == "lease_denied" for e in events),
         evidence_edges=len(row["evidence"]["edges"]),
+        strategy=next((e["basis"] for e in events if e["kind"] == "strategy"), None),
+        accelerated=next((e["accelerated"] for e in events if e["kind"] == "strategy"), None),
+        reused=sum(e["kind"] == "read_reused" for e in events),
+        corrected=sum(e["kind"] in ("correction_requested", "tool_correction") for e in events),
+        gaps=next((e["missing"] for e in events if e["kind"] == "outcome"), []),
+        prior_rejected=any(e["kind"] == "feedback_rejected" for e in events),
+        receipt_check=next((e["passed"] for e in events if e["kind"] == "learning"), None),
     )
 
 

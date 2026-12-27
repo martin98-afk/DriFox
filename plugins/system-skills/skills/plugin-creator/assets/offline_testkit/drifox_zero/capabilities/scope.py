@@ -74,6 +74,36 @@ class CleanupStack:
                 logger.exception(f"[Capability] 插件 {self.plugin} 释放资源失败，继续清理")
 
 
+class TrialSetups(dict):
+    """补偿动作挂在原有清理栈上，只有试载失败才会取到回调。"""
+
+    published = False
+    _undo: dict[object, Callable] | None = None
+
+    def compensation(self, action):
+        if self.published:
+            raise RuntimeError("试载已经提交")
+        if self._undo is None:
+            self._undo = {}
+        actions = self._undo
+        key = object()
+        actions[key] = action
+
+        def undo():
+            if (callback := actions.pop(key, None)) is not None:
+                return callback()
+
+        return undo
+
+    def seal(self):
+        # 提交的临界区只解除回调，保留强引用至锁外，避免在注册表锁内运行析构器。
+        self.published = True
+        if self._undo:
+            keep = tuple(self._undo.values())
+            self._undo.clear()
+            return keep
+
+
 class PluginScope(CleanupStack):
     # 直接挂载的 Context 可在依赖就绪后发布自己的服务，嵌套挂载继承相同的依赖前提。
     source_bindings: tuple = ()

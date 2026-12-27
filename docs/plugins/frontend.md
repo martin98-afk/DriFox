@@ -110,6 +110,14 @@ export async function connect(url, token) {
 6. 收到 `run_finished` 或 `run_stopped` 后，最后一次保存可能仍在进行。修改配置、清空或关闭之前可查 `(await client.status(sid)).busy`。收到 `session_busy` 时再检查状态，避免旧操作误改新一轮。历史不可用会返回 `session_unavailable`。
 7. 同一个网关运行期只保留最近 1,024 条发送回执。相同会话内复用请求 ID 但改变内容或能力会被拒绝。重启进程或超过保留范围后，要先对照历史再决定是否重发。
 
+### 本机团队会话与来信
+
+团队成员各自拥有会话。会话消息中的 `_team_mail` 信封保存邮件编号、收发会话 ID 和两端的团队运行 ID。空闲时，成员来信开启一轮新对话。运行时插入的来信跟随实际读取顺序出现在工具步骤间，不增加一轮用户发言。展示投影与路由字段不会加入模型的工具参数。
+
+本机界面通过 `team.member.open` 打开发件人的会话。调用时传入完整的发件会话 ID、`expected_session_id`（收件会话）和 `run_id`（发件团队）。跨团队时还需传入 `mail_id`，宿主会核对当前会话中这封信的收发身份。仅有历史短标签的来信要在同一团队内唯一匹配后才能跳转。发起者可通过团队抽屉返回原会话。
+
+Qt 中，团队和子代理插件都通过 SDK 的 `render_agent_quote` 渲染引用。审批申请在展示时只使用结构化工具信息，折叠时保留工具和目标文件。成员的工具确认由团队内部处理，前端无需代答。普通会话和 Leader 自己的工具确认沿用原交互流程。
+
 ## 本机插件如何替换界面
 
 分发根内的受信任插件可以用 `system_services.modes` 选择启动模式，用 `implements` 为某个角色声明实现。使用方在 `uses` 声明需要的角色，调用 `drifox_zero.application.optional` 按角色解析。一个启动模式下，同一角色有两个提供者时会拒绝启动。详见[独立角色测试](../../tests/plugins/test_frontend_contract.py)。
@@ -128,6 +136,10 @@ export async function connect(url, token) {
 .venv/bin/python tools/verify_zero_reload.py --handoff --backend-python .venv-server/bin/python --artifacts /tmp/drifox-handoff
 .venv/bin/python tools/verify_zero_reload.py --context --artifacts /tmp/drifox-context
 .venv/bin/python tools/verify_zero_reload.py --mailbox --artifacts /tmp/drifox-mailbox
+.venv/bin/python tools/verify_zero_reload.py --team-mail --artifacts /tmp/drifox-team-mail
+.venv/bin/python tools/verify_zero_reload.py --team --artifacts /tmp/drifox-team
 ```
+
+`--team-mail` 实际点击引用，检查来信位置、双向跳转、草稿、热重载与重启恢复。`--team` 验证建团、成员增减、任务依赖和转派、通信和看板、并发审批、展开申请并跳转到对应成员、后台文件写入、模板、跨团队跳转、交接和解散。
 
 前两项分别移除和保留 Qt 插件源码，检查运行过程中没有导入 Qt。`--handoff` 验证同一会话从 Qt 交给标准输入输出客户端，再交给 HTTP 客户端，最后回到 Qt。`--context` 在同一轮中修改上下文长度与压缩比例，检查实际续请求中的摘要、工具结果和桌面用量。`--mailbox` 检查并发收信、工具间的位置、切换会话、界面热重载、任务收尾后的服务更新、两轮任务的显示与进程重启后的历史恢复。完整客户端示例见[跨进程验收脚本](../../tests/fixtures/frontend_client.mjs)。

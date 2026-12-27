@@ -8,6 +8,10 @@ from ..utils.motion import Animations, retarget
 from ..utils.theme_manager import theme_manager
 
 
+USAGE_RING_SIZE = 26
+USAGE_RING_RADIUS = 11.0  # 含外圈描边
+
+
 class UsageBar(QWidget):
     """数值立即生效。仅同组数据变化时，在条内平滑移动分界线。"""
 

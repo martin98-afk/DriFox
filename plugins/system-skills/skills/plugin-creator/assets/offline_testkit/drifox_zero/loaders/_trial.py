@@ -4,9 +4,10 @@ from collections import ChainMap
 from copy import copy
 
 from ..capabilities.catalog import service_owner
+from ..capabilities.scope import TrialSetups
 
 
-class ServiceSetups(dict):
+class ServiceSetups(TrialSetups):
     def __init__(self):
         super().__init__()
         self.injections = []

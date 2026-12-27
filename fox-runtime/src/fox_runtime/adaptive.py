@@ -11,7 +11,7 @@ from .governance import BoundAudit, reference
 
 
 def select_plan(history):
-    """Prefer verified outcomes, then fewer requests, tokens and wall time. Occasionally retest."""
+    """Prefer verified outcomes, then wall time, requests and tokens. Occasionally retest."""
     if not history:
         return True, "cold"
     if not history[0][1]:
@@ -19,16 +19,19 @@ def select_plan(history):
     if len(history) % 8 == 3:
         return not history[0][0], "compare"
 
+    window = history[:24]
+    metered = all(row[3] for row in window if row[1])
+
     def score(samples):
         passed = [item for item in samples if item[1]]
         return (
             len(passed) / len(samples),
-            -median(r[2] for r in passed) if passed else 0,
-            -median(r[3] for r in passed) if passed and all(r[3] for r in passed) else 0,
             -median(r[4] for r in passed) if passed else 0,
+            -median(r[2] for r in passed) if passed else 0,
+            -median(r[3] for r in passed) if passed and metered else 0,
         )
 
-    arms = [[row for row in history[:24] if bool(row[0]) == arm] for arm in (False, True)]
+    arms = [[row for row in window if bool(row[0]) == arm] for arm in (False, True)]
     if not all(arms):
         return bool(history[0][0]), "retain"
     return score(arms[1]) >= score(arms[0]), "measured"
@@ -50,14 +53,33 @@ class AdaptiveAudit(BoundAudit):
         self.errors = {}
         self.facts = {}
         self.corrected = False
+        self.refused = False
         self.format_ok = True
         self.attempted = False
         self.interrupted = False
         self.total_usage = 0
         self.receipts = 0
         self.sends = 0
-        self.recent_failure = ""
+        self.committed = set()
         self.projected = set()
+
+    def decide(self, cid, name, target, state, *, deadline=None):
+        if state != "approved":
+            self.refused = True
+        super().decide(cid, name, target, state, deadline=deadline)
+
+    def reject_previous(self):
+        if self.journal and self.parent:
+            try:
+                if self.journal.reject(self.session, self.parent):
+                    self._event("feedback_rejected", previous=self.parent)
+            except sqlite3.Error:
+                self._event("learning_unavailable")
+
+    def preserve_return(self, consistent):
+        with self.lock:
+            self._event("constraint_checked", rule="original_branch", satisfied=consistent)
+        return consistent
 
     def plan(self, profile, candidates, required, tests):
         self.required = set(required)
@@ -98,6 +120,7 @@ class AdaptiveAudit(BoundAudit):
             if kind == "write":
                 if success:
                     self.tested = False
+                    self.committed.add(target)
                     self.errors.pop(target, None)
                 self.writes[target] = success and verification is True
             elif kind == "test":
@@ -107,7 +130,6 @@ class AdaptiveAudit(BoundAudit):
                 else:
                     self.failed_tests.add(target)
             if failure:
-                self.recent_failure = failure
                 if kind == "write":
                     self.errors[target] = signature
                 self._event("tool_correction", call=reference(cid), reason=failure)
@@ -115,7 +137,24 @@ class AdaptiveAudit(BoundAudit):
             if verification is True:
                 self.receipts += 1
             if kind in ("write", "test"):
-                self._event("verification", call=reference(cid), category=kind, verified=verification is True and success)
+                self._event(
+                    "verification", call=reference(cid), category=kind, verified=verification is True and success
+                )
+
+    def allow_correction(self, kind, target=""):
+        """Corrections may fill gaps but never repeat committed effects or acquire new authority."""
+        with self.lock:
+            if self.interrupted or not self.corrected:
+                return True
+            if self.refused:
+                return False
+            if kind == "read":
+                return True
+            if kind == "test":
+                return self.tests and not self.tested and not self.failed_tests
+            if kind == "write":
+                return target in self.required and target not in self.committed
+            return False
 
     def repeat_failed(self, target, signature):
         with self.lock:
@@ -159,7 +198,7 @@ class AdaptiveAudit(BoundAudit):
         missing = self.gaps()
         self._event("acceptance", missing=missing, verified=self.receipts)
         if missing and claimed and not self.interrupted:
-            if not self.corrected:
+            if not self.corrected and not self.refused:
                 self.corrected = True
                 self._event("correction_requested", reasons=missing)
                 return "retry"
@@ -169,11 +208,26 @@ class AdaptiveAudit(BoundAudit):
     def finish(self, status):
         with self.lock:
             self._event("outcome", missing=self.gaps(), verified=self.receipts, status=status)
-            if (self.profile and self.attempted and self.sends and not self.interrupted
-                    and status == "completed" and (self.required or self.tests or self.writes)):
+            if (
+                self.profile
+                and self.attempted
+                and self.sends
+                and not self.interrupted
+                and not self.refused
+                and status == "completed"
+                and (self.required or self.tests or self.writes)
+            ):
                 passed = not self.gaps() and self.receipts > 0
-                self._event("learning", profile=self.profile, fast=self.fast, passed=passed, sends=self.sends,
-                            tokens=self.total_usage, elapsed_ms=(time.monotonic_ns() - self.start) // 1_000_000)
+                self._event(
+                    "learning",
+                    profile=self.profile,
+                    fast=self.fast,
+                    passed=passed,
+                    basis="host_receipts",
+                    sends=self.sends,
+                    tokens=self.total_usage,
+                    elapsed_ms=(time.monotonic_ns() - self.start) // 1_000_000,
+                )
             super().finish(status)
 
 
@@ -183,13 +237,15 @@ class DelegatedLease:
     def __init__(self, session, task, role, allowed):
         self.identity = (session, task, role)
         self.allowed = frozenset(allowed)
+        self.used = set()
         self.audit = BoundAudit(session, task)
         self.audit.agent_id = reference(role)
         self.audit.run_id = uuid4().hex
 
     def begin(self, identity, cid, name, scope):
-        if self.audit.closed or self.identity != identity or name not in self.allowed or not cid:
+        if self.audit.closed or self.identity != identity or name not in self.allowed or not cid or cid in self.used:
             return False
+        self.used.add(cid)
         self.audit.request(cid, name, scope)
         return True
 

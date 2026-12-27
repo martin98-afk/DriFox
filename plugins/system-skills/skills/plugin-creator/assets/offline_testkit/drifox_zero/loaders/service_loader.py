@@ -30,21 +30,29 @@ class _Source(importlib.machinery.SourceFileLoader):
         self.scope = scope
 
     def exec_module(self, module):
+        self._execute(module, None)
+
+    def _execute(self, module, snapshot):
         if self.scope.closed:
             raise ImportError("服务组件已卸载")
         requested = Path(self.path)
-        path = requested.resolve(strict=True)
-        if requested.is_symlink() or not path.is_relative_to(self.plugin.path.resolve() / "services"):
-            raise ImportError("服务入口超出插件目录")
+        if snapshot is None:
+            path = requested.resolve(strict=True)
+            if requested.is_symlink() or not path.is_relative_to(self.plugin.path.resolve() / "services"):
+                raise ImportError("服务入口超出插件目录")
+            raw = read_source(path)
+        else:
+            if requested != snapshot.entry:
+                raise ImportError("试载路径与发现时不一致")
+            path, raw = requested, snapshot.source
         # 遵循 Python 源文件的编码声明，检查和编译共用同一份文本。
-        raw = read_source(path)
         code = _service_code.checked_code(path, importlib.util.decode_source(raw), self.plugin)
         if code is None:
             raise ImportError(f"服务源码未能生成代码对象 {path.name}")
         # 试载结束后不跟踪延迟导入，避免把整包源码挂在长寿命的作用域上。
         inputs = getattr(self.scope, "_service_inputs", None)
         if inputs is not None:
-            inputs[requested] = path, _service_code.revision(raw)
+            inputs[requested] = path, snapshot.digest if snapshot is not None else _service_code.revision(raw)
         vars(module)["__drifox_runtime_scope__"] = self.scope
         if self.scope.closed:
             raise ImportError("服务组件已卸载")
@@ -84,7 +92,7 @@ class _Packages:
         return spec
 
     @classmethod
-    def stage(cls, plugin, scope):
+    def stage(cls, plugin, scope, *, snapshot=None):
         key = f"_drifox_services_{scope.generation}"
         path = plugin.path / "services" / "__init__.py"
         loader = _Source(key, path, plugin, scope)
@@ -113,7 +121,7 @@ class _Packages:
                 sys.meta_path.insert(0, cls)
             cls.loaded[key] = plugin, scope, modules
             sys.modules[key] = module
-        loader.exec_module(module)
+        loader._execute(module, snapshot)
         return module
 
 
@@ -147,7 +155,8 @@ def _stage(reg, plugin, scope, *, standalone, surface, runtime=None):
 
         stage(plugin, pool, scope)
         return
-    module = _Packages.stage(plugin, scope)
+    snapshot = runtime.snapshots.get(plugin.name) if runtime is not None else None
+    module = _Packages.stage(plugin, scope) if snapshot is None else _Packages.stage(plugin, scope, snapshot=snapshot)
     if runtime is not None and runtime.stage(module, scope, pool, plugin):
         return
     if hasattr(module, "apply"):
@@ -158,7 +167,7 @@ def _stage(reg, plugin, scope, *, standalone, surface, runtime=None):
         # 插件可以保留和修改收到的配置，不能反向改写用于下一次比对的清单。
         args = [deepcopy(plugin.manifest["config"])] if "config" in plugin.manifest else []
         fork = ctx.plugin(module, *args, name=plugin.name)
-        if runtime is not None and (fork.required or fork.optional):
+        if standalone and (fork.required or fork.optional):
             from ..capabilities.catalog import service_owner
 
             scope.inject_owners = {service_owner(ctx._id(key)) for key in (*fork.required, *fork.optional)}
@@ -248,6 +257,11 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
         for plugin in plugins:
             scope = candidates[plugin.name]
             inputs, scope._service_inputs = scope._service_inputs, None
+            snapshot = runtime.snapshots.get(plugin.name) if runtime is not None else None
+            if snapshot is not None:
+                snapshot.verify(plugin.name)
+                if inputs.pop(snapshot.entry, None) != (snapshot.entry, snapshot.digest):
+                    raise RuntimeError(f"{plugin.name} 入口快照已失效")
             for requested, (path, digest) in inputs.items():
                 if (
                     requested.is_symlink()
@@ -282,6 +296,8 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
                 reg._runtime_scopes.discard(scope)
                 reg._service_scopes.pop(scope.plugin, None)
             reg._service_scopes.update(candidates)
+            released = [scope.pending_setups.seal() for scope in candidates.values()]
+        del released
     except BaseException:
         with reg._lock:
             reg._runtime_scopes.difference_update(candidates.values())

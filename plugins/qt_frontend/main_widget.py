@@ -245,15 +245,6 @@ _TITLE_TRIGGER_HOOK_EVENTS = frozenset({"TeamMail", "SessionSend"})
 # 仍受 session.title.commit 的 50 字上限约束。
 _TITLE_FALLBACK_MAX_CHARS = 30
 
-# ── 团队邮件正文注入上限 ──
-# 单封邮件正文（含团队任务前缀）超过上限即截断：保留头尾，模型可通过
-# team_task(read_mail) 按页读取完整正文，避免依赖成员不一定拥有的文件 read 工具。
-# 0 = 不截断（回退开关）。实测 709 条邮件：限 4000 省 19.9%，限 3000 省 28.6%。
-_TEAM_MAIL_INJECT_MAX = 4000
-_TEAM_MAIL_HEAD_KEEP = 3200
-_TEAM_MAIL_TAIL_KEEP = 800
-
-
 def _short_reply_height(batch, area) -> int:
     """只为数段明确无需折行的纯文字预留高度。其余内容沿用保守估算。"""
     if len(batch) != 1 or not isinstance(batch[0], dict) or batch[0].get("role") != "assistant":
@@ -304,19 +295,6 @@ def _chat_layout_geometry(layout):
         if widget is not None:
             rect = widget.geometry()
             yield widget, rect.top(), rect.height()
-
-
-def _clip_team_mail_desc(task_desc: str, mail: dict) -> str:
-    """按注入上限截断邮件正文，并给出可用工具分页读取的邮件编号。"""
-    limit = _TEAM_MAIL_INJECT_MAX
-    if not limit or len(task_desc) <= limit:
-        return task_desc
-    head = task_desc[: _TEAM_MAIL_HEAD_KEEP]
-    tail = task_desc[-_TEAM_MAIL_TAIL_KEEP :]
-    read_hint = f'team_task(action="read_mail", task_id="{mail.get("id", "")}")'
-    return (
-        f"{head}\n\n...[邮件正文已截断，完整内容可调用 {read_hint} 分页读取]...\n\n{tail}"
-    )
 
 
 def _mw_attr(widget, name, default=None):
@@ -1728,12 +1706,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._team_injected_by_session: dict = {}  # session_id → [{% mail_id, mail, injected_at}]
         self._team_known_ids: dict = {}  # session_id → set(mail_id)（区分新邮件/状态写回）
         self._team_pending_recheck: set = set()  # 冷却期内待重检的成员会话 id
-        # 兼容旧字段（当前绑定会话的邮件处理状态投影；外部脚本/测试仍可读写）
-        self._team_processing: bool = False  # 串行处理锁（当前绑定成员会话）
         self._known_mail_ids: set = set()  # 已知邮箱邮件 id 快照（当前绑定成员会话）
         self._team_stop_times: dict[str, float] = {}
         self._injected_team_mails: list = []  # 当前绑定会话流式中注入的团队邮件
-        self._current_team_mail = None  # 当前绑定会话正在处理的任务邮件上下文
         self._team_agent_name: str = ""  # 团队模式下的 agent 名称（当前会话投影），空=非团队模式
         self._team_name: str = ""  # 团队名（TeamManager 模板名，当前会话投影），空=非团队模式
         self._team_run_id: str = ""  # 团队运行标识（当前会话投影），空=非团队模式
@@ -6029,6 +6004,33 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             session.metadata = meta
         meta["model"] = {"config_id": cid, "model_name": model, "provider_name": provider_name}
 
+    # 旧接口始终投影当前会话。切换成员时不能把上一位成员的锁或正在处理的来信带过去。
+    @property
+    def _team_processing(self) -> bool:
+        return _mw_team_member_id(self) in _mw_attr(self, "_team_processing_sessions", ())
+
+    @_team_processing.setter
+    def _team_processing(self, active: bool) -> None:
+        sessions = self.__dict__.setdefault("_team_processing_sessions", set())
+        mid = _mw_team_member_id(self)
+        if active:
+            sessions.add(mid)
+        else:
+            sessions.discard(mid)
+
+    @property
+    def _current_team_mail(self):
+        return _mw_attr(self, "_team_mail_ctx", {}).get(_mw_team_member_id(self))
+
+    @_current_team_mail.setter
+    def _current_team_mail(self, context) -> None:
+        contexts = self.__dict__.setdefault("_team_mail_ctx", {})
+        mid = _mw_team_member_id(self)
+        if context is None:
+            contexts.pop(mid, None)
+        else:
+            contexts[mid] = context
+
     def _team_current_session_id(self) -> str:
         """当前 UI 绑定会话 id（空串=无）。"""
         return _mw_team_current_session_id(self)
@@ -6937,41 +6939,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         tm = self._get_team_manager()
         mid = str(member_id or _mw_team_member_id(self))
 
-        task_desc = mail.get("body", mail.get("subject", ""))
-        if mail.get("team_task_id"):
-            task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
-        task_desc = _clip_team_mail_desc(task_desc, mail)
-        from_agent = mail.get("from_agent", "?")
-        from_window = mail.get("from_window", "?")
-        from .dependencies import tools_team_members
-
-        sender_id = tools_team_members.member_label(from_agent, from_window)
-
-        content = (
-            f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n"
-            f"{task_desc}\n\n"
-            f"（以上是系统自动注入的团队成员任务邮件，请根据上下文酌情处理）"
-        )
+        content = engine_messages.team_mail_content(mail, injected=True)
         hook_content = session_hooks.format_hook_output("TeamMail", content, wrap_system_reminder=False)
 
         team_mail = engine_messages.team_mail_envelope(mail)
         delivery = getattr(self.backend, "deliver_internal_message", None)
-        accepted = bool(
-            callable(delivery)
-            and mid
-            and delivery(
-                hook_content,
-                event_id=f"team-mail:{mail['id']}",
-                hook_event="TeamMail",
-                expected_session_id=mid,
-                team_mail=team_mail,
-            )
-        )
-        if not accepted:
-            # 兼容尚未升级的后端桩/测试替身：回退旧 hook 队列语义
-            try:
-                from .dependencies import session_hooks
-
+        if tm.mark_mail_running(mail["id"], mid) is False:
+            return
+        try:
+            if callable(delivery):
+                accepted = delivery(
+                    hook_content,
+                    event_id=f"team-mail:{mail['id']}",
+                    hook_event="TeamMail",
+                    expected_session_id=mid,
+                    team_mail=team_mail,
+                )
+            else:
+                # 旧版后端没有定向投递能力时才使用兼容队列。
                 accepted = self.backend.queue_hook(
                     {
                         "role": "user",
@@ -6981,15 +6966,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         "_hook_injected": True,
                         "_delivery_id": f"team-mail:{mail['id']}",
                         "_delivery_session_id": mid,
-                    },
+                    }
                 )
-            except Exception:
-                accepted = False
+        except Exception:
+            logger.exception(f"[TeamMail] 投递失败 #{mail['id']}")
+            accepted = False
         if not accepted:
-            logger.warning(f"[TeamMail] hook 队列拒绝邮件 #{mail['id']}，保持 pending 等待重试")
+            tm.mark_mail_pending(mail["id"], mid)
+            self._schedule_pending_recheck(mid)
             return
-
-        tm.mark_mail_running(mail["id"], mid)
 
         _mw_team_injected_list(self, mid).append(
             {
@@ -6998,25 +6983,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 "injected_at": time.time(),
             }
         )
-        logger.info(f"[TeamMail] 流式注入团队邮件: #{mail['id']} from [{sender_id}] → {str(mid)[:8]}")
+        logger.info(f"[TeamMail] 流式注入团队邮件: #{mail['id']} → {str(mid)[:8]}")
 
     def _process_team_task(self, mail: dict, member_id=None):
         """处理任务邮件：标记运行中，走对应成员会话的发送路径。"""
         tm = self._get_team_manager()
         mid = str(member_id or _mw_team_member_id(self))
-        tm.mark_mail_running(mail["id"], mid)
-
-        task_desc = mail.get("body", mail.get("subject", ""))
-        if mail.get("team_task_id"):
-            task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
-        task_desc = _clip_team_mail_desc(task_desc, mail)
+        user_msg = engine_messages.team_mail_content(mail)
+        if tm.mark_mail_running(mail["id"], mid) is False:
+            # 另一消费者已抢先处理，释放本次预置的本地锁，不能回滚他人的邮件。
+            _mw_attr(self, "_team_processing_sessions", set()).discard(mid)
+            if _mw_team_is_bound_member(self, mid):
+                self._team_processing = False
+            return
         from_agent = mail.get("from_agent", "?")
-        from_window = mail.get("from_window", "?")
-        from .dependencies import tools_team_members
-
-        sender_id = tools_team_members.member_label(from_agent, from_window)
-        user_msg = f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n{task_desc}"
-
         team_mail = engine_messages.team_mail_envelope(mail)
         ctx = {"mail": mail, "from_agent": from_agent}
         ctxs = _mw_attr(self, "_team_mail_ctx", None)
@@ -7034,7 +7014,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             from PyQt5.QtCore import QTimer as _QTimer
 
-            _QTimer.singleShot(1500, lambda m=mid: self._delayed_team_mail_lock_guard(m))
+            _QTimer.singleShot(1500, lambda m=mid, c=ctx: self._delayed_team_mail_lock_guard(m, c))
             return
 
         # 后台成员会话：经统一服务向该会话提交消息（无头运行 + 活动条可见）
@@ -7053,7 +7033,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         from PyQt5.QtCore import QTimer as _QTimer
 
-        _QTimer.singleShot(1500, lambda m=mid: self._delayed_team_mail_lock_guard(m))
+        _QTimer.singleShot(1500, lambda m=mid, c=ctx: self._delayed_team_mail_lock_guard(m, c))
 
     def _rollback_team_mail_processing(self, member_id=None):
         """团队邮件处理被拦截（未进入流式）时复位锁 + 回滚 pending（Bug2）。"""
@@ -7077,11 +7057,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._current_team_mail = None
             self._team_processing = False
 
-    def _delayed_team_mail_lock_guard(self, member_id=None):
-        """延迟兜底（Bug2 防线 2）：1.5s 后锁仍持有且未在运行 → 复位。"""
+    def _delayed_team_mail_lock_guard(self, member_id=None, expected=None):
+        """1.5s 后只检查原来的投递，旧定时器不能释放下一封信的锁。"""
         if getattr(self, "_is_destroyed", False):
             return
         mid = str(member_id or _mw_team_member_id(self))
+        if expected is not None and _mw_attr(self, "_team_mail_ctx", {}).get(mid) is not expected:
+            return
         processing = _mw_attr(self, "_team_processing_sessions", None)
         held = bool(processing and mid in processing)
         if not held and _mw_team_is_bound_member(self, mid) and _mw_attr(self, "_team_processing", False):
@@ -7139,51 +7121,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             processing.discard(mid)
         if _mw_team_is_bound_member(self, mid):
             self._team_processing = False
-        self._check_and_process_pending(mid)
 
     def _on_team_session_terminal(self, session_id: str, event_name: str = ""):
-        """后台成员会话 run 终态（backend 回调）：收尾该会话的团队邮件并续跑下一封。"""
+        """后台终态和前台按同样的顺序收尾。下一封只在本轮所有来信结算后才启动。"""
         mid = str(session_id or "")
         if not mid:
             return
-        try:
-            tm = self._get_team_manager()
-        except Exception:
-            return
-        # 仅团队会话（成员/正在处理的邮件）才走收尾
         processing = _mw_attr(self, "_team_processing_sessions", None) or set()
-        running = []
-        try:
-            running = tm.get_running_tasks(mid) or []
-        except Exception:
-            running = []
-        if mid not in processing and not running:
+        if mid not in processing and not self._get_team_manager().get_running_tasks(mid):
             return
-        ctxs = _mw_attr(self, "_team_mail_ctx", None)
-        ctx = ctxs.pop(mid, None) if isinstance(ctxs, dict) else None
-        tracked = set()
-        if ctx and ctx.get("mail"):
-            tracked.add(ctx["mail"].get("id"))
-            self._finalize_single_team_mail(ctx["mail"], member_id=mid)
-        try:
-            self._finalize_injected_team_mails(mid)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[TeamMail] 后台会话注入邮件收尾失败: {e}")
-            tracked = set()
-        # 兜底：仍未收尾的 running 邮件
-        for mail in running:
-            if mail.get("id") in tracked:
-                continue
-            try:
-                self._finalize_single_team_mail(mail, member_id=mid)
-            except Exception:
-                pass
-        if processing is not None:
-            processing.discard(mid)
-        try:
-            self._check_and_process_pending(mid)
-        except Exception:
-            pass
+        self._on_task_stream_finished(mid)
+        self._finalize_injected_team_mails(mid)
 
     def _mail_was_responded(self, session, mail) -> bool:
         """判断邮件是否被 LLM 实际响应过（修复 T23：收尾不误标 done）。
@@ -7217,10 +7165,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
                 content = engine_messages.content_to_text(content)
             text = str(content)
-            if (mail_id and mail_id in text) or (
-                (target_sender in text or full_sender in text) and "任务邮件" in text
-            ):
+            if mail_id and mail_id in text:
                 marker_idx = i
+                continue
+            if (target_sender in text or full_sender in text) and "任务邮件" in text:
+                # 无信封的历史消息还要核对正文，不能让同一发件人的旧回复确认新邮件。
+                meta = engine_messages.extract_team_quote_meta(msg)
+                if meta and meta["label"] in (target_sender, full_sender):
+                    expected = engine_messages.team_mail_content(mail).partition("\n\n")[2].strip()
+                    if expected and meta["body"] == expected:
+                        marker_idx = i
         if marker_idx < 0:
             return False
         for msg in session.messages[marker_idx + 1 :]:
@@ -8991,9 +8945,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         session_id = session.session_id
         previous = self.__dict__.get("_ctx_usage_session_id")
+        # 新建会话没有实时 API 回调；在节流和单飞判断前就切换归属，避免重复清空新快照。
+        self._ctx_usage_session_id = session_id
         if previous is not None and previous != session_id:
             ring.set_usage(0, 0, 0)
-            force = True
+            self._refresh_cache_stats()  # 不等快照返回，旧会话的水位和浮层立即失效
             self._ctx_usage_empty_retries = 0
             force = True
 
@@ -25513,15 +25469,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         QTimer.singleShot(0, self._update_branch)
 
 
-        # 团队任务：流式完成后清理邮件状态 + 注入 Stop 提示
-        if _mw_attr(self, "_current_team_mail", None):
-            self._on_task_stream_finished()
-        else:
-            # 🆕 流式结束（非团队任务场景），检查流式过程中是否有新到达的团队邮件
-            # 被 _is_streaming 守卫拦住，现在重新触发处理
-            self._check_and_process_pending()
-
-        # 🆕 流式结束：标记流式中 hook 注入的团队邮件为已完成
+        # 先释放本轮任务邮件，再处理同轮注入的信。只有后者会拉起下一封，
+        # 避免把刚启动的新邮件当成本轮未回复的旧信回滚。
+        self._on_task_stream_finished()
         self._finalize_injected_team_mails()
 
         self._focus_input_if_active()

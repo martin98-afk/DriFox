@@ -830,6 +830,8 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 | `sync.register` | **high** | 登记插件同步目录。按插件归属注销，监听随启停更新；重新启用后继续使用已保存的同步基准 |
 | `team.read` | low | 团队成员 / 角色 / 运行状态（只读门面，写操作不可见） |
 | `team.send` | medium | 向团队成员派发任务邮件（写对方邮箱） |
+| `team.manage` | **high** | 管理团队与任务。成员工具审批由执行上下文提供当前 Leader 的身份，每个请求只允许一次决定 |
+| `team.member.open` | medium | UI 从当前会话进入同队成员或经过邮箱核验的跨团队发件人会话 |
 | `team.session` | **high** | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） |
 
 自绘设置页可在清单顶层声明 `"config_keys": ["provider", "state"]`。这些键不生成自动配置卡。`write(key, value)` 与 `write({"provider": "one", "state": {}})` 都会先校验全部键，再合并保存一次，成功后逐键发布 `plugin.config.changed`。`read(key, default)` 读取单项，`read()` 可同时读取表单生效值和已保存的自管键。读写仍需分别声明对应的配置能力。
