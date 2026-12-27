@@ -73,9 +73,9 @@ def _accepts_tool_context(impl: Callable) -> bool:
         return True
 
 
-def _has_tool_hooks(backend, event: str) -> bool:
+def _has_tool_hooks(manager, event: str) -> bool:
     """按事件实时判断。旧宿主未提供查询方法时仍完整执行钩子。"""
-    if not backend or not (manager := backend.hook_manager):
+    if not manager:
         return False
     check = getattr(manager, "has_event_rules", None)
     return not callable(check) or check(event) is not False
@@ -519,14 +519,12 @@ class ToolExecutor:
             current_message_text: 末条用户消息文本。execute() PreToolUse 段已算过同一值时
                 直接传入复用；None（外部调用方）时保持旧路径就地重扫。
         """
-        if not enabled:
-            return
-        if not _has_tool_hooks(self._backend, "PostToolUse"):
+        if not enabled or not self._backend or not _has_tool_hooks(self._backend.hook_manager, "PostToolUse"):
             return
 
         # 获取 session_id
         local_session_id = str(session_id or self._session_id or "")
-        if self._backend and self._backend.session_manager:
+        if self._backend.session_manager:
             session = self._backend.get_current_session(local_session_id or None)
             if session:
                 local_session_id = session.session_id or ""
@@ -966,7 +964,7 @@ class ToolExecutor:
         # trigger_hooks=False 时整体跳过（引擎 HookPolicy.NONE）。
         # 仅有 PostToolUse 时，由它自行提取最近用户消息。
         current_message_text = None
-        if trigger_hooks and _has_tool_hooks(self._backend, "PreToolUse"):
+        if trigger_hooks and self._backend and _has_tool_hooks(self._backend.hook_manager, "PreToolUse"):
             _normalized_input = _hook_tool_input(args, pre=True)
 
             # 调用方 hook context 覆盖（如 subagent 传入 current_role="subagent"）

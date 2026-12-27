@@ -133,7 +133,6 @@ def test_repeated_code_blocks_share_toolbar_styles():
 
 
 def test_history_lexer_preparation_is_bounded_and_only_for_deferred_code(monkeypatch):
-    from concurrent.futures import Future
     from unittest.mock import Mock
 
     from plugins.qt_frontend.widgets import card_render_core as core
@@ -141,9 +140,10 @@ def test_history_lexer_preparation_is_bounded_and_only_for_deferred_code(monkeyp
 
     monkeypatch.setattr(core, "_LEXER_CACHE", {})
     monkeypatch.setattr(core, "_lexer_warmup", None)
-    pending = Future()
-    submit = Mock(return_value=pending)
-    monkeypatch.setattr(core._RENDER_POOL, "submit", submit)
+    pool = Mock()
+    submit = pool.tryStart
+    submit.return_value = True
+    monkeypatch.setattr(core.QThreadPool, "globalInstance", lambda: pool)
     code = "```python\nprint('你好')\n```"
     card = Mock(_output_mode=None)
 
@@ -157,8 +157,11 @@ def test_history_lexer_preparation_is_bounded_and_only_for_deferred_code(monkeyp
     submit.assert_not_called()
     render(code)
     render(code)
-    submit.assert_called_once_with(core._get_lexer_cached, "python")
-    pending.set_result(None)
+    submit.assert_called_once()
+    load = Mock()
+    monkeypatch.setattr(core, "_get_lexer_cached", load)
+    submit.call_args.args[0]()
+    load.assert_called_once_with("python")
     core._LEXER_CACHE["python"] = object()
     render(code)
     assert submit.call_count == 1
@@ -186,3 +189,19 @@ def test_history_lexer_worker_preserves_markup_and_copy_text(monkeypatch):
     core._lexer_warmup.result(timeout=5)
     assert core._wrap_code_blocks_with_copy_button_web(html) == expected
     assert len(loads) == 1 and loads[0] != threading.get_ident()
+
+
+def test_history_lexer_skips_busy_pool_and_retries(monkeypatch):
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    pool = Mock()
+    pool.tryStart.side_effect = [False, True]
+    monkeypatch.setattr(core.QThreadPool, "globalInstance", lambda: pool)
+    monkeypatch.setattr(core, "_LEXER_CACHE", {})
+    monkeypatch.setattr(core, "_lexer_warmup", None)
+    core.prewarm_history_lexer("```js\nfoo()")
+    assert core._lexer_warmup is None
+    core.prewarm_history_lexer("```js\nfoo()")
+    assert pool.tryStart.call_count == 2 and core._lexer_warmup is not None

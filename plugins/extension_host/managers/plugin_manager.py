@@ -98,7 +98,8 @@ def _resolve_system_plugin_dir() -> Path:
     """
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        return Path(meipass) / "plugins"
+        # macOS 的 Frameworks/plugins 指向 Resources/plugins。索引和监听必须使用同一路径。
+        return (Path(meipass) / "plugins").resolve()
     return Path(__file__).resolve().parent.parent.parent.parent / "plugins"
 
 
@@ -109,7 +110,7 @@ def _assert_writable_plugin_target(path: Path) -> None:
     if not meipass:
         return
     target = Path(path).resolve()
-    if target.is_relative_to(Path(meipass).resolve()):
+    if target.is_relative_to(Path(meipass).resolve()) or target.is_relative_to(_resolve_system_plugin_dir()):
         logger.warning(f"[PluginManager] 打包版分发目录只读，拒绝写入: {target}")
         raise PermissionError(f"打包版分发目录只读: {target}")
 
@@ -348,6 +349,8 @@ class PluginInfo:
     def components(self) -> dict:
         """插件包含的组件声明"""
         components = self.manifest.get("components", {})
+        if "ui_process" in self.manifest:
+            return {"ui": True} if components.get("ui") else {}
         if "service_process" in self.manifest:
             return {"services": True} if components.get("services") else {}
         return components
@@ -1129,7 +1132,7 @@ class PluginManager:
         return self._merge_discovered(groups["system"], groups["claude"], groups["user"], self._allow_user_override())
 
     def _activate_discovery(self, plugin: PluginInfo):
-        if not plugin.load_blocked and not plugin.disabled_by_user and "service_process" not in plugin.manifest:
+        if not plugin.load_blocked and not plugin.disabled_by_user and not {"service_process", "ui_process"}.intersection(plugin.manifest):
             ensure_deps_on_path(plugin.path)
         self._register_config_schema(plugin.name, plugin.manifest, plugin.path)
 
@@ -2118,7 +2121,14 @@ class PluginManager:
             # 防止 manifest 声明了实际不存在的组件（如 browser 声明 commands
             # 但无 commands/ 目录）导致热更新触发全量命令重载
             manifest["components"] = _detect_components(plugin_dir)
-            if "service_process" in manifest:
+            prior = self._plugins.get(plugin_name)
+            if prior and "ui_process" in prior.manifest and "ui_process" not in manifest:
+                raise PermissionError("独立 UI 不能在运行时撤掉进程隔离")
+            if "ui_process" in manifest:
+                if "service_process" in manifest or (prior and "service_process" in prior.manifest):
+                    raise PermissionError("独立 UI 和服务需要分开声明")
+                manifest["components"] = {"ui": manifest["components"].get("ui", False)}
+            elif "service_process" in manifest:
                 # 禁止目录自动探测把独立服务的附带模块作为 UI、工具等宿主入口执行。
                 manifest["components"] = {"services": manifest["components"].get("services", False)}
             elif (prior := self._plugins.get(plugin_name)) and "service_process" in prior.manifest:

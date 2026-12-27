@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 
@@ -33,11 +35,22 @@ def trusted_path(directory: Path) -> bool:
     """只有分发根下的原始目录有资格发布宿主级接口，清单 type 或同名副本不能提权。"""
     base = root() / "plugins"
     try:
+        if not directory.name.isidentifier() or directory.name.startswith("_"):
+            return False
+        if os.name == "posix":
+            # 只解析一次允许链接的分发根。每个下级节点都要当场核对类型，不能缓存授权。
+            if directory.parent != base and directory.parent != base.resolve(strict=True):
+                return False
+            return (
+                stat.S_ISDIR(directory.lstat().st_mode)
+                and stat.S_ISDIR((directory / "services").lstat().st_mode)
+                and stat.S_ISREG((directory / "services/__init__.py").lstat().st_mode)
+                and stat.S_ISDIR((directory / ".drifox-plugin").lstat().st_mode)
+                and stat.S_ISREG((directory / ".drifox-plugin/plugin.json").lstat().st_mode)
+            )
         actual = directory.resolve(strict=True)
         return (
-            directory.name.isidentifier()
-            and not directory.name.startswith("_")
-            and actual == base.resolve() / directory.name
+            actual == base.resolve() / directory.name
             and not directory.is_symlink()
             and (directory / "services/__init__.py").resolve(strict=True) == actual / "services/__init__.py"
             and (directory / ".drifox-plugin/plugin.json").resolve(strict=True) == actual / ".drifox-plugin/plugin.json"

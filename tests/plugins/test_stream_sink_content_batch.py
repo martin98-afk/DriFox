@@ -262,3 +262,19 @@ def test_finished_call_always_delivers_full_arguments(mod, chunks):
     assert mod.OpenAIChatStreamSink().consume(events, ctx) == (True, False)
     assert ctx.current_tool_calls["w"]["function"]["arguments"] == ("".join(chunks) or "{}")
     assert not ctx.waiting_tool_params and not ctx.tool_calls_buffer
+
+
+def test_new_call_id_takes_precedence_over_reused_index(mod):
+    ctx = _Ctx()
+    events = [
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="a", name="read", index=0),
+        mod.StreamEvent(type="tool_args_delta", index=0, text='{"path":"a"}'),
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="b", name="read", index=0),
+        mod.StreamEvent(type="tool_args_delta", index=0, text='{"path":"b"}'),
+        mod.StreamEvent(type="finish", finish_reason="tool_calls"),
+    ]
+    assert mod.OpenAIChatStreamSink().consume(events, ctx) == (True, False)
+    assert {k: v["function"]["arguments"] for k, v in ctx.current_tool_calls.items()} == {
+        "a": '{"path":"a"}',
+        "b": '{"path":"b"}',
+    }

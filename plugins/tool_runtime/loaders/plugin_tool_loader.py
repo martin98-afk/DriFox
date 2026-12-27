@@ -876,7 +876,12 @@ class PluginToolWatcher:
                 _CROSS_ROOT_OVERRIDES.pop(plugin_name, None)
             if old_overrides - names:
                 self._restore_lower_roots(rank)
-            cleanup.callback(_dispose, previous.values(), registry.list())
+            from drifox_zero import turns
+
+            def uses_previous(snapshot):
+                return any(snapshot.get(name) is entry for name, entry in previous.items())
+
+            cleanup.callback(turns.retire_when_unused, registry, uses_previous, _dispose, previous.values(), registry.list())
             return True
 
     def on_tools_reloaded(self, listener: Callable[[], None]) -> None:

@@ -1127,6 +1127,7 @@ class UIPluginRegistry:
         # （standalone unload，无后续 load）的过期条目不会泄漏给其他插件的加载。
         self._pending_card_restore: list[tuple[str, str, str]] = []
         # P2-2：UI 目录 mtime 签名（静默写入兑底轮询用）
+        self._isolated_ui: dict = {}
         self._ui_signatures: dict = {}
         self._signature_watch_started = False
         # ── 热重载槽位轨迹（精准刷新溯源）──
@@ -5631,6 +5632,27 @@ class UIPluginRegistry:
         # 记录插件根路径：fence 渲染器的 assets 以插件根为基准声明，
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
         old_path = self._plugin_paths.get(plugin_name)
+        try:
+            from .dependencies import extensions_manager
+
+            info = extensions_manager().get_plugin(plugin_name)
+            if info is not None and info.path == plugin_path:
+                manifest = info.manifest
+            else:
+                import json
+                from drifox_zero.loaders._source_file import read_manifest_bytes
+
+                path = plugin_path / ".drifox-plugin/plugin.json"
+                manifest = json.loads(read_manifest_bytes(path)) if path.exists() else {}
+            if "ui_process" in manifest:
+                from .loaders.isolated_ui import mount
+
+                return mount(self, plugin_name, plugin_path, manifest["ui_process"], getattr(info, "runtime", None))
+            if plugin_name in self._isolated_ui:
+                raise PermissionError("不能在重载期间取消 UI 进程隔离")
+        except Exception as exc:
+            logger.error(f"[UIPluginRegistry] {plugin_name} 无法确认 UI 隔离配置，保留原版本 {exc}")
+            return False
 
         from drifox_zero.loaders._entrypoint import call_entry, execute_entry
         from .loaders.webview_imports import preflight_children, restore_ui_package, ui_package
@@ -5839,6 +5861,8 @@ class UIPluginRegistry:
         """
         from loguru import logger
 
+        if controller := self._isolated_ui.pop(plugin_name, None):
+            controller.close()
         # 原逻辑以 ``not in _loaded_plugins`` 为前置拦截；但 config_schema 的
         # 自动设置卡（E1）在扫描阶段即注册，独立于 ui/ 组件加载——gateway 平台
         # 插件无 ui/ 目录、从不在 _loaded_plugins，卸载时若仅凭此拦截会零清理，
@@ -6746,6 +6770,9 @@ class UIPluginRegistry:
         self._window_main_widgets.clear()
         self._context_providers.clear()
         self._welcome_refresh_pending = False
+        for controller in self._isolated_ui.values():
+            controller.close()
+        self._isolated_ui.clear()
         self._ui_signatures.clear()
         self._signature_watch_started = False
         self._pending_card_restore.clear()

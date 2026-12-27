@@ -367,6 +367,9 @@ def test_initial_history_keeps_distant_batches_as_restorable_slots(monkeypatch):
     win = _make_win(batch_count=6, visible_start=0)
     win.session_manager = MagicMock()
     win._visible_batch_end = 6
+    win._loading_session = True
+    win._pending_lazy_cards = []
+    win._lazy_batch_timer_active = False
     win._reset_bottom_follow = MagicMock()
     win._first_paint_batch_count = lambda: 2
     win.chat_layout = MagicMock()
@@ -378,6 +381,7 @@ def test_initial_history_keeps_distant_batches_as_restorable_slots(monkeypatch):
     monkeypatch.setattr(QTimer, "singleShot", lambda *args: None)
 
     win._load_message_batch(initial=True)
+    assert not win._loading_session
     assert [call.args[0] for call in win._install_batch_placeholder.call_args_list] == [0, 1, 2, 3]
     calls = win._render_message_to_card.call_args_list
     assert [(c.kwargs["batch_offset"], len(c.args[0])) for c in calls] == [(1, 1), (4, 2)]

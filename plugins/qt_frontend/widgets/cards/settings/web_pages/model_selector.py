@@ -123,6 +123,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .tick,.info,#clear,#close { justify-content:center; flex:none; color:var(--muted) }
 .tick { width:var(--indent); color:var(--blue) }
+.tick svg path { stroke:var(--blue) }
 .price { flex:none; width:var(--cost); text-align:right; font-variant-numeric:tabular-nums;
   color:var(--muted); overflow-wrap:anywhere; font-size:.875em; padding-left:2px }
 .caps { flex:none; width:var(--features); padding:0 6px; color:var(--muted); gap:6px; justify-content:flex-end }

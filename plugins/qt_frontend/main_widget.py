@@ -13336,7 +13336,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.__dict__.pop("_history_thumb_grip", None)
         self.__dict__.pop("_held_thumb_value", None)
         # 初始化 batch_cards：每个batch对应一个卡片列表，None表示已回收
-        self._batch_cards = [None for _ in self._message_batch]
+        self._batch_cards = [None] * len(self._message_batch)
         # 重建 user 前缀和缓存（用于 O(1) 的 round_index 计算）
         self._build_user_prefix_cache()
         self._visible_batch_end = len(self._message_batch)
@@ -21223,7 +21223,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._message_batch = engine_messages.group_messages_for_display(
                 session.messages, compaction_cache=getattr(session, "compaction_cache", None)
             )
-            self._batch_cards = [None for _ in self._message_batch]
+            self._batch_cards = [None] * len(self._message_batch)
             self._build_user_prefix_cache()
             if self._message_batch:
                 self._visible_batch_end = len(self._message_batch)
@@ -22316,30 +22316,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 限制单行估高，避免超长样本占用过多滑块行程。
         step = min(step, max(96, self.chat_scroll_area.viewport().height() // 2), max(1, 8_000_000 // end))
         # 发新消息后可见窗口可能已推进，先排除布局里实际存在的批次。
-        occupied = [i for i in range(end) if self._batch_cards[i] or i in self._batch_placeholders]
+        from itertools import islice
+
+        occupied = {i for i in self._batch_placeholders if 0 <= i < end}
+        # 首屏的历史前缀通常全为空槽，避免逐项进入 Python 做字典查询。
+        if any(islice(self._batch_cards, end)):
+            occupied.update(i for i, cards in enumerate(islice(self._batch_cards, end)) if cards)
         runs = []
         first = 0
-        for idx in occupied:
+        for idx in sorted(occupied):
             if first < idx:
                 runs.append((first, idx))
             first = idx + 1
         if first < end:
             runs.append((first, end))
-        for first, stop in reversed(runs):
-            after = self._batch_placeholders.get(stop)
-            if after is None and stop < len(self._batch_cards) and self._batch_cards[stop]:
-                after = self._batch_cards[stop][0]
-            layout_index = max(0, self.chat_layout.indexOf(after)) if after is not None else 0
-            # 分段保留布局高度，松手时只拆开视口附近的行。
-            chunk = 2048
-            for start in reversed(range(first, stop, chunk)):
-                self._insert_history_span(start, min(stop, start + chunk), step, layout_index)
-        self._visible_batch_start = 0
-        self._history_drag_full = True
-        self.__dict__.pop("_history_motion", None)
-        self.__dict__.pop("_history_travel", None)
-        self.__dict__.pop("_after_history_drain", None)
-        self.chat_layout.activate()
+        with _defer_placeholder_layout(self):
+            for first, stop in reversed(runs):
+                after = self._batch_placeholders.get(stop)
+                if after is None and stop < len(self._batch_cards) and self._batch_cards[stop]:
+                    after = self._batch_cards[stop][0]
+                layout_index = max(0, self.chat_layout.indexOf(after)) if after is not None else 0
+                # 分段保留布局高度，松手时只拆开视口附近的行。
+                chunk = 2048
+                for start in reversed(range(first, stop, chunk)):
+                    self._insert_history_span(start, min(stop, start + chunk), step, layout_index)
+            self._visible_batch_start = 0
+            self._history_drag_full = True
+            self.__dict__.pop("_history_motion", None)
+            self.__dict__.pop("_history_travel", None)
+            self.__dict__.pop("_after_history_drain", None)
         from .widgets.history_prefetch import seed_history
 
         seed_history(self)
@@ -22447,6 +22452,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _on_message_group_toggle(self):
         """在折叠改变布局前，以点击时的阅读位置决定是否继续贴底。"""
+        # 键盘或面板按钮可能在首屏遮罩退出前触发。让位给当前操作，避免整段动画被挡住，
+        # 也避免稍后揭罩再次贴底，覆盖用户选择的阅读位置。
+        card = self.sender()
+        if isinstance(card, MessageCard) and card.isVisible() and self.chat_container.isAncestorOf(card):
+            self._cancel_history_first_paint()
         # 让手动开合的每一帧共用一次布局和滚动修正，避免先预抬滚动条再移动卡片。
         batch = self._ensure_height_batch()
         if batch is not None:
@@ -22786,17 +22796,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
             if prepared is None:
-                restored = create_session_from_record(session_record, messages, title)
+                snapshot = create_session_from_record(session_record, messages, title)
                 prepared_history = None
-                if messages and not is_short_cached_history(session_record):
-                    # 同步入口也复用刚恢复的规范消息，避免建卡和提问刻度二次规范化。
-                    # 后续若被运行中的会话替换或追加消息，显示入口的 matches 会丢弃旧索引。
-                    from .widgets.ui_helpers import prepare_history_display
-
-                    prepared_history = prepare_history_display(restored, consolidated=True, scan_tool_args=False)
             else:
-                _, restored, prepared_history = prepared
-            restored = self.backend.resolve_session_for_runner(restored)
+                _, snapshot, prepared_history = prepared
+            restored = self.backend.resolve_session_for_runner(snapshot)
+            if (
+                prepared is None
+                and restored is snapshot
+                and messages
+                and not is_short_cached_history(session_record)
+                and session_id not in self.__dict__.get("_kept_session_tabs", {})
+            ):
+                # 只索引需要重建的规范快照。驻留卡片直接复用，运行中的会话以 runner 为准。
+                # 项目或团队回调若追加消息，显示入口的 matches 会丢弃旧索引。
+                from .widgets.ui_helpers import prepare_history_display
+
+                prepared_history = prepare_history_display(restored, consolidated=True, scan_tool_args=False)
             self._merge_record_metadata_into_session(restored, session_record)
             session_id, title = restored.session_id, restored.name
             messages = restored.messages

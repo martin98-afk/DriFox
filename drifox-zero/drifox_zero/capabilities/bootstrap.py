@@ -200,19 +200,33 @@ def reload_system(name: str, *, enabled: bool = True, _candidate=None, _entry_on
                 raise RuntimeError(f"{name} 注册期间服务已换代")
             if enabled:
                 _check_contracts(registry, updates)
-                if _entry_only and bundled()[name]["system_services"].get("turn_bound"):
-                    from drifox_zero import turns
+            from drifox_zero import turns
 
-                    if turns.active():
-                        if _candidate is None or not _candidate.extension:
-                            raise RuntimeError("回合期间入口再次保存")
-                        for group, batch in updates.items():
-                            old = registry._service_batches.get(group)
-                            if old is not None:
-                                if old.entries.keys() - batch.entries.keys():
-                                    raise RuntimeError("回合期间不能移除已有服务")
-                                batch.entries.update(old.entries)
-                                batch.aliases.update(old.aliases)
+            # 仅用 pin/release 的调用方没有会话快照。入口增量必须在提交时再次验证，
+            # 保留所有已启动面的绑定，避免同一回合观察到不同版本或意外断开旧订阅。
+            if enabled and _entry_only and bundled()[name]["system_services"].get("turn_bound"):
+                if not turns.versioned_owners():
+                    if _candidate is None or not _candidate.extension:
+                        raise RuntimeError("回合期间入口再次保存")
+                    for group, update in updates.items():
+                        old = registry._service_batches.get(group)
+                        if old is not None:
+                            if old.entries.keys() - update.entries.keys():
+                                raise RuntimeError("回合期间不能移除已有服务")
+                            update.entries.update(old.entries)
+                            update.aliases.update(old.aliases)
+            previous = registry._service_batches.get((name, "runtime"))
+            if previous is not None and turns.has_sessions():
+                batch = updates.get((name, "runtime"))
+                for key, entry in previous.entries.items():
+                    route = (generation, key[0])
+                    if batch is None or key not in batch.entries:
+                        turns.invalidate(route)
+                    else:
+                        # runtime 的 provider 只解出已登记函数。授权仍在实际调用时复核。
+                        turns.remember(route, entry.provider(None))
+                if _entry_only and _candidate is not None and _candidate.extension and batch is not None:
+                    batch.entries.update(previous.entries)
             probe = module is not None and "__drifox_health__" in vars(module)
             if probe:
                 before = {key: registry._service_batches.get(key) for key in updates}

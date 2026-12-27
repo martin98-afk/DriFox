@@ -417,6 +417,9 @@ def _take_session_hooks(q: queue.Queue, session_id: str, *, cancelling: bool = F
             elif cancelling and not (
                 isinstance(item, dict) and (item.get("_interject") is True or item.get("_hook_event") == "TeamMail")
             ):
+                # 与取消时回收插话在同一把锁下标记，期间不会误取其他会话的信。
+                if target and item.get("_subagent_mail"):
+                    item["_defer_until_send"] = True
                 kept.append(item)
             else:
                 taken.append(item)
@@ -1960,7 +1963,6 @@ class OpenAIChatWorker(dispatch.Worker):
         from ..conversation.backend import _ack_hook_messages
 
         sid = str(getattr(self, "session_id", "") or "")
-        self._defer_unread_mail()
         leftover = _take_session_hooks(q, sid, cancelling=True)
         recovered = []
         for item in leftover:

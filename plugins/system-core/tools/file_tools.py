@@ -26,7 +26,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import operator
-from itertools import islice, takewhile
+from itertools import chain, islice, takewhile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -1409,7 +1409,7 @@ def _grep_impl(tool_ctx, **kwargs):
             if isinstance(candidates_text, tuple) and candidates_text else required_bytes
         )
         single_file = search_root.is_file()
-        path_filter = include if include and ("/" in include or os.sep in include) else None
+        path_filter = include if include and ("/" in include or os.sep in include) else ""
         files_truncated = False
         skipped = False
 
@@ -1533,7 +1533,7 @@ def _grep_impl(tool_ctx, **kwargs):
             if files_truncated:
                 content = f"已扫描前 {max_files} 个候选文件，未找到匹配" + cut_marker
             data = {"text": content, "truncated": files_truncated} if structured or files_truncated else None
-            if structured and files_only:
+            if data is not None and structured and files_only:
                 data["items"] = []
             return ToolResult(True, content=content, data=data)
         preview = "".join(chunks)
@@ -1606,10 +1606,18 @@ def _list_impl(tool_ctx, **kwargs):
         if not target.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
         display = _display_path(workdir, target, path)
-        # DirEntry 复用目录枚举提供的类型信息，排序和当前页展示不再对每项单独 stat。
+        # 普通文件只保留名字。先按原名排，再稳定地按 casefold 排，保证同名折叠时的分页顺序。
+        files, others = [], []
         with os.scandir(target) as iterator:
-            items = sorted(iterator, key=lambda p: (p.is_file(), p.name.casefold(), p.name))
-        entries = (("[DIR] " if p.is_dir() else "") + p.name for p in items)
+            for entry in iterator:
+                if entry.is_file():
+                    files.append(entry.name)
+                else:
+                    others.append(entry)
+        files.sort()
+        files.sort(key=str.casefold)
+        others.sort(key=lambda p: (p.name.casefold(), p.name))
+        entries = chain((("[DIR] " if p.is_dir() else "") + p.name for p in others), files)
         return _path_page(entries, f"目录: {display}", kwargs, structured=tool_ctx.get("structured_result"))
     except Exception as e:
         return ToolResult(False, error=f"List error: {str(e)}")
@@ -1777,10 +1785,10 @@ def _scan_repo_impl(tool_ctx, **kwargs):
         if not 0 <= depth_limit <= 32 or not 1 <= budget <= 1000:
             return ToolResult(False, error="max_depth 范围为 0–32，max_entries 范围为 1–1000")
         # 广度优先，先展示根层；限制整个扫描的返回量。
-        pending = deque([(target, 0)])
+        pending = deque([(target, 0, "")])
         lines = [f"# {display}"]
         while pending:
-            folder, depth = pending.popleft()
+            folder, depth, prefix = pending.popleft()
             if depth == depth_limit:
                 continue
             try:
@@ -1795,10 +1803,11 @@ def _scan_repo_impl(tool_ctx, **kwargs):
                 if len(lines) > budget:
                     lines.append("… 达到 max_entries，请指定子目录继续扫描")
                     return ToolResult(True, content="\n".join(lines))
-                entry_path = Path(entry.path)
-                lines.append(entry_path.relative_to(target).as_posix() + ("/" if directory else ""))
+                # BFS 队列携带已知相对目录，避免为每个文件重复构造和拆解完整路径。
+                relative = prefix + entry.name + ("/" if directory else "")
+                lines.append(relative)
                 if directory and depth + 1 < depth_limit and not entry.is_symlink() and not entry.is_junction():
-                    pending.append((entry_path, depth + 1))
+                    pending.append((entry.path, depth + 1, relative))
         return ToolResult(True, content="\n".join(lines))
     except Exception as e:
         return ToolResult(False, error=f"ScanRepo error: {str(e)}")

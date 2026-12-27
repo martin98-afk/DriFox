@@ -144,6 +144,8 @@ html, body { overflow: hidden; }
 .tree-body .list-item + .list-item { border-top: none; }
 /* 导航和项目名为第一层，会话标题降半档。高亮绝不改变行高和命中范围。 */
 #root .tree-body .pick { font-size: .94em; font-weight: 400; }
+.tree-body .history.pointer-hover, .tree-body .archived.pointer-hover,
+.tree-body .project.pointer-hover { background: var(--hover); }
 /* 当前会话只用柔和底色区分，不改变标题字重或缩进。 */
 #root .tree-body .current {
     background: var(--hover);
@@ -349,6 +351,21 @@ html, body { overflow: hidden; }
     mask-image: none;
 }
 .tree-body .caption-text { display: inline-block; }
+/* Servo 不支持 mask-image。用同一主题的细线提示长标题的阅读位置，不盖住末字。 */
+.tree-body .caption[data-slide] { position: relative; }
+.tree-body .caption[data-slide]::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 25%;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    opacity: .38;
+    transform: translateX(var(--read-position));
+    pointer-events: none;
+}
 /* 时间和按钮叠在同一格，由较宽者决定列宽。状态点在右侧独立列，移入时不挪动 Qt 覆盖层。 */
 #root .tree-body .chat-side {
     flex: none;

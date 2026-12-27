@@ -5,6 +5,7 @@ import threading
 from statistics import median
 from time import perf_counter_ns
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 from plugins.assistant_hub.tools import tool_search_tools as search
@@ -15,6 +16,7 @@ from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 def measure(label, count, operation, verify, repeats):
     times = []
+    result = None
     for _ in range(13):
         start = perf_counter_ns()
         for _ in range(repeats):
@@ -36,7 +38,7 @@ def main():
     mgr._ephemeral = set()
     mgr._connected = True
     executor = ToolExecutor.__new__(ToolExecutor)
-    executor._builtin_tools = SimpleNamespace(_mcp_manager=mgr)
+    executor._builtin_tools = cast(Any, SimpleNamespace(_mcp_manager=mgr))
     with patch.object(ToolRegistry, "_instance", registry), patch.object(search, "_tool_api", return_value={}):
         for size in (100, 10000):
             tools = [
@@ -44,7 +46,7 @@ def main():
                 for i in range(size)
             ]
             conn = MCPServerConnection("docs", {"enabled": True})
-            conn.session = object()
+            conn.session = cast(Any, object())
 
             def refresh():
                 conn.tools = tools

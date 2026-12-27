@@ -27,6 +27,9 @@ def test_opaque_cover_stops_clipping_before_crossfade(qtbot, monkeypatch):
     assert cover.testAttribute(Qt.WA_OpaquePaintEvent)
     cover.fade_out(cover.hide)
     assert not cover.testAttribute(Qt.WA_OpaquePaintEvent)
+    cover._fade_anim.setCurrentTime(cover._fade_anim.duration() // 2)
+    cover.apply_theme()
+    assert not cover.testAttribute(Qt.WA_OpaquePaintEvent)
     cover._fade_anim.setCurrentTime(cover._fade_anim.duration())
     assert cover.isHidden()
 
@@ -79,3 +82,40 @@ def test_hover_only_schedules_for_clipped_titles(qtbot, monkeypatch):
     label.resize(900, 28)
     assert not label._is_scrolling() and not label._scroll_delay_timer.isActive()
     assert label._scroll_offset == 0
+
+
+def test_initial_history_range_preserves_existing_card_and_placeholder(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QScrollArea
+
+    from plugins.qt_frontend.widgets import history_prefetch
+    from tests.widgets.test_history_jump_chunked_load import _make_win
+
+    monkeypatch.setattr(history_prefetch, "seed_history", lambda _: None)
+    win = _make_win(batch_count=10, visible_start=9)
+    win._estimate_batch_height = lambda _: 120
+    area = win.chat_scroll_area = QScrollArea()
+    qtbot.addWidget(area)
+    host = win.chat_container = QWidget()
+    area.setWidget(host)
+    layout = win.chat_layout = QVBoxLayout(host)
+    first, second, last = QWidget(host), QWidget(host), QWidget(host)
+    win._batch_cards[2] = [first, second]
+    win._batch_cards[9] = [last]
+    layout.addWidget(first)
+    layout.addWidget(second)
+    win._insert_history_span(5, 6, 120, 2)
+    existing = win._batch_placeholders[5]
+    layout.addWidget(last)
+    win._prepare_history_drag_range()
+    win._prepare_history_drag_range()
+    slots = win._batch_placeholders
+    assert [layout.itemAt(i).widget() for i in range(layout.count())] == [
+        slots[0],
+        first,
+        second,
+        slots[3],
+        existing,
+        slots[6],
+        last,
+    ]
+    assert {i: getattr(span, "_history_span", (1,))[0] for i, span in slots.items()} == {0: 2, 3: 2, 5: 1, 6: 3}

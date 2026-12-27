@@ -1381,3 +1381,33 @@ def test_turn_headers_ordered_within_session_even_without_logs(store):
     assert [(r["turn_id"], r["prompt"], r["status"]) for r in store.turn_headers("session", "first")] == [
         ("first", "question", "finished"), ("another", "follow", "running"),
     ]
+
+
+def test_parent_shutdown_archives_before_executor_leaves_request(store, manager, monkeypatch):
+    entered, release = Event(), Event()
+
+    def respond(self, messages, *args):
+        entered.set()
+        assert release.wait(5)
+        return "迟到的结果", [], ""
+
+    monkeypatch.setattr(runtime.SubAgentExecutor, "_make_api_call", respond)
+    ref = {}
+    assert manager.execute_task("active", "explore", "等待关闭", session_id="session", executor_ref=ref)
+    worker = ref["executor"]
+    try:
+        assert entered.wait(5)
+        manager.cancel_all("父会话连接已关闭")
+        assert store.lookup("session", "active")["status"] == "cancelled"
+        assert manager._task_store.get("active")["status"] == "cancelled"
+        assert not manager.get_running_tasks()
+        # 旧任务退出时数据库能力可能已经被撤销，终态不能依赖工作线程退出后回写。
+        assert worker._log_store_callback is None
+        assert worker.thread_store is None
+        manager.cancel_all("重复关闭")
+    finally:
+        release.set()
+        worker.wait(5000)
+    assert not worker.isRunning()
+    assert [(e["kind"], e["terminal"]) for e in store.deliveries("session")] == [("final", "cancelled")]
+    assert manager._task_store.get("active")["status"] == "cancelled"

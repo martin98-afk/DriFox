@@ -137,6 +137,7 @@ def test_initial_history_range(qapp, qtbot, monkeypatch):
         start = perf_counter()
         win._prepare_history_drag_range()
         samples.append((perf_counter() - start) * 1000)
+        assert sizes and set(sizes) == {49}
         assert layout.count() == 49
         assert sorted(win._batch_placeholders) == list(range(0, 99990, 2048))
         area.close()

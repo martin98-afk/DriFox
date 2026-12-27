@@ -252,6 +252,9 @@ def test_entry_extension_pins_old_bindings_and_blocks_replacement(system_entry):
         write(entry, version)
         live_source.prepare_changes(ENGINE, folder, [entry])
         assert not live_source.during_turn(ENGINE, [entry])
+        with pytest.raises(RuntimeError, match="回合期间入口再次保存"):
+            live_source.refresh(ENGINE, folder, [entry])
+        assert reg._entries[COMMAND, "runtime"] is prior
         version = body.replace(
             'services.provide("session_command", _command)',
             'services.provide("session_command", _command)\n        services.provide("demo", lambda: 5)',

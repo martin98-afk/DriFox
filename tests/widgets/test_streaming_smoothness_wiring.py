@@ -353,9 +353,10 @@ class TestHeightTickAlignment:
             tick = int(line.split("=")[1].strip())
         assert tick <= 50, f"STREAM_HEIGHT_TICK_MS 默认值应 <=50ms（R4-A 20Hz 回环口径），实际 {tick}"
         # 防抖不得硬编码成另一拍：tick 降频后防抖仍须复用 DEBOUNCE 常量保持单帧
-        assert (
-            "timer.setInterval(STREAM_HEIGHT_DEBOUNCE_MS)" in card_text
-        ), "防抖须复用 STREAM_HEIGHT_DEBOUNCE_MS，不得另立硬编码节拍"
+        debounce = card_text.split("def _stream_height_timer(", 1)[1].split("return timer", 1)[0]
+        assert "timer.setInterval(STREAM_HEIGHT_DEBOUNCE_MS)" in debounce, (
+            "防抖须复用 STREAM_HEIGHT_DEBOUNCE_MS，不得另立硬编码节拍"
+        )
         assert "setInterval(32)" not in card_text, "旧 32ms 防抖应已移除"
         assert "setInterval(40)" not in card_text, "旧 40ms 防抖应已移除"
 

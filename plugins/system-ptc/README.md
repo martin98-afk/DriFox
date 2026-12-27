@@ -144,6 +144,8 @@ return rows.map((r, i) => ({path: found.items[i], ok: r.ok, result: r.ok ? r.tex
 
 ### 本机基准
 
+单独测量连续输出、中文及 emoji、超限预览可使用 `--only output`，详见[脚本输出对照与原始样本](../../benchmarks/harness/PTC_OUTPUT.md)。
+
 在仓库根目录运行以下命令。基准使用真实 Worker、工具注册表、自动允许的审批回调和 QuickJS 子进程。脚本样本不会发起模型请求。
 
 ```bash

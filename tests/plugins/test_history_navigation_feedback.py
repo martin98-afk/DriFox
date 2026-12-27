@@ -73,3 +73,16 @@ def test_history_press_keeps_current_and_geometry(qtbot, monkeypatch, motion):
         input('');
         return [small, selected, empty, list.items.length, resultIndex(list.items)];
     })()""") == [[71, True, True], [True, True], ["", "0 条", True], 160, 0]
+    assert js("""(() => {
+        const node = host.querySelector('.result-detail');
+        const full = '😀保留关键词和完整原文，缩窄后不能截断半个字';
+        node.dataset.full = full;
+        node.dataset.query = '保留';
+        node.style.width = '90px';
+        fitAll(host);
+        const narrow = [node.textContent.endsWith('…'), node.querySelector('mark')?.textContent,
+            node.scrollWidth <= node.clientWidth + 1, node.dataset.full === full];
+        node.style.width = '800px';
+        fitAll(host);
+        return [narrow, node.textContent === full];
+    })()""") == [[True, "保留", True, True], True]

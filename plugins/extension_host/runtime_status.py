@@ -107,13 +107,14 @@ class PluginRuntime:
             cleanup = self._cleanup.copy()
             transition = self._transition
             worker = self._process() if self._process is not None else None
-        if worker is not None and "services" in components and "service_process" in plugin.manifest:
+        component = "ui" if "ui_process" in plugin.manifest else "services"
+        if worker is not None and component in components and ("service_process" in plugin.manifest or component == "ui"):
             status = worker.snapshot()
             if status["pending"]:
-                components["services"] = "loading"
+                components[component] = "loading"
             elif status["error"]:
-                components["services"] = "retained" if status["ready"] else "failed"
-                issues["services"] = "独立服务异常 " + status["error"]
+                components[component] = "retained" if status["ready"] else "failed"
+                issues[component] = ("独立 UI 异常 " if component == "ui" else "独立服务异常 ") + status["error"]
         if not enabled or reason:
             inactive = "stopping" if transition == "stopping" else "stopped"
             components = dict.fromkeys(components, inactive if not enabled else "blocked")

@@ -34,6 +34,7 @@ from PyQt5.QtCore import (
     QRect,
     QSize,
     QThread,
+    QThreadPool,
     QTimer,
     QTimerEvent,
     QUrl,
@@ -322,10 +323,21 @@ def prewarm_history_lexer(text: str) -> None:
     language = text[start + 3 : end].strip()
     if language not in _LEXER_GUARDS or language in _LEXER_CACHE:
         return
+    # 首次 submit 可能在切换会话的主线程里等 Python 工作线程启动。
+    # 预热只借空闲的 Qt 线程，繁忙时不排队，也不占用 Markdown 正文渲染池。
+    pending = concurrent.futures.Future()
+
+    def warm():
+        try:
+            pending.set_result(_get_lexer_cached(language))
+        except Exception as exc:
+            pending.set_exception(exc)
+
     try:
-        _lexer_warmup = _RENDER_POOL.submit(_get_lexer_cached, language)
+        if QThreadPool.globalInstance().tryStart(warm):
+            _lexer_warmup = pending
     except RuntimeError:
-        pass  # 线程池已关闭，正式绘制仍能按需构造。
+        pass  # 退出中，正式绘制仍能按需构造。
 
 
 def _get_lexer_cached(lang: str):

@@ -75,6 +75,7 @@ def test_resize_completion_waits_for_drag_and_discards_old_width(window, qtbot):
     window._set_chat_splitter_drag(window._splitter, True)
     with patch.object(window, "_force_relayout", wraps=window._force_relayout) as layout:
         window._deferred_resize_complete(old)
+        window._set_resize_drag_active(window._bottom_slot_handle, False)
         window._deferred_resize_complete(old)
         layout.assert_not_called()
         window._splitter.setSizes([old[0] + 30, old[1] - 30, *old[2:]])

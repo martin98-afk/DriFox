@@ -259,7 +259,8 @@ class _FirstPaintCover(QLabel):
             )
             # 等待时底色始终铺满，旧快照淡去无需连带重绘底下整棵消息树。
             self.ensurePolished()
-            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, self._background.alpha() == 255)
+            opaque = self._background.alpha() == 255 and not hasattr(self, "_fade_anim")
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
             self.update()
         except Exception:
             pass  # 主题系统未就绪：保持上一次样式，不阻塞加载

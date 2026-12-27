@@ -85,7 +85,10 @@ def _resolve(cid: str, name: str = ""):
             raise PermissionError(f"{name} 已停用")
         if cid not in _grants(name):
             raise PermissionError(f"{name} 未声明运行时依赖 {cid}")
-    return registry.build_pool(host=None, surface="runtime", plugin=name, declared={cid})[cid]
+    from . import turns
+
+    live = registry.build_pool(host=None, surface="runtime", plugin=name, declared={cid})[cid]
+    return turns.resolve((registry._bootstrap_token, cid), live)
 
 
 def service(cid: str):
@@ -124,7 +127,11 @@ class _Link:
         return pool
 
     def __call__(self, *args, **kwargs):
-        return self._bind()[self._cid](*args, **kwargs)
+        from . import turns
+
+        live = self._bind()[self._cid]
+        action = turns.resolve((self._registry, self._cid), live)
+        return action(*args, **kwargs)
 
     def __getattr__(self, key):
         if key.startswith("_"):

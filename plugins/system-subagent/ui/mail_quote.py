@@ -2,7 +2,7 @@
 """子代理给主智能体消息的正文「内联引用段」渲染与点击动作。
 
 只负责展示：不改变 session.messages 的 role="user" 上下文身份（喂模型、reasoning 配对、
-邮箱投递确认照旧）。视觉采用文档流内边条引用样式：透明底、无卡片外框、2px 引导线、弱化眉题。
+邮箱投递确认照旧）。状态、代理名与会话入口共用标题行，正文在下方独立排版。
 """
 from __future__ import annotations
 
@@ -19,52 +19,72 @@ _VERB_LABELS = {
     "final": "任务完成",
 }
 
-# 纯 CSS 内联在引用段末尾的 <style> 块内，随正文卡片主题样式表本身重渲染刷新：
-# 颜色全部取自宿主文档表自带的 --text / --accent / --success / --accent-warm。
+# 取宿主的主题变量和根字号，切换主题或调整字体时无需重建引用段。
 _QUOTE_CSS = """
 .smp-quote {
-    margin: 16px 0 6px 0;
-    padding: 4px 0 4px 14px;
-    border-left: 2px solid color-mix(in srgb, var(--accent) 38%, transparent);
-    background: transparent;
-    font-size: var(--dfx-font-size, 14px);
-    line-height: 1.75;
+    --smp-tone: var(--accent);
+    --smp-ink: color-mix(in srgb, var(--smp-tone) 52%, var(--text));
+    margin: 14px 0 8px;
+    padding: 10px 14px;
+    border: 1px solid color-mix(in srgb, var(--smp-tone) 18%, transparent);
+    border-radius: var(--r-md, 10px);
+    background: color-mix(in srgb, var(--smp-tone) 5%, transparent);
+    font-size: var(--dfx-font-size, 1rem);
+    color: var(--text);
 }
-.smp-quote.smp-q { border-left-color: color-mix(in srgb, var(--accent-warm) 58%, transparent); }
-.smp-quote.smp-f { border-left-color: color-mix(in srgb, var(--success) 48%, transparent); }
+.smp-quote.smp-q { --smp-tone: var(--accent-warm); }
+.smp-quote.smp-f { --smp-tone: var(--success); }
 .smp-quote .smp-head {
-    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px;
-    margin: 0 0 4px 0;
-    font-size: calc(var(--dfx-font-size, 14px) - 1px);
-    line-height: 1.45;
-    color: var(--text-muted);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px;
+    margin-bottom: 4px; font-size: 0.9em; line-height: 1.45;
 }
-.smp-quote .smp-who { font-weight: 600; color: var(--text); font-size: calc(var(--dfx-font-size, 14px) - 1px); opacity: 0.86; }
-.smp-quote .smp-verb { color: var(--text-muted); }
-.smp-quote .smp-tag { font-size: calc(var(--dfx-font-size, 14px) - 1px); color: var(--accent-warm); font-weight: 500; margin-left: 4px; }
-.smp-quote .smp-tag.answered { color: var(--text-muted); }
+.smp-quote .smp-who {
+    display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+    overflow-wrap: anywhere; font-weight: 600;
+}
+/* Servo 中内联 SVG 可能只显示圆底，状态符号直接由 CSS 绘制。 */
+.smp-quote .smp-icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    flex: none; width: 1.6em; height: 1.6em; line-height: 1;
+    border-radius: 50%; color: var(--smp-ink);
+    background: color-mix(in srgb, var(--smp-tone) 15%, transparent);
+}
+.smp-quote[data-kind="report"] .smp-icon::before {
+    content: ""; width: 0.2em; height: 0.2em; border-radius: 50%;
+    background: currentColor; box-shadow: -0.34em 0 currentColor, 0.34em 0 currentColor;
+}
+.smp-quote[data-kind="question"] .smp-icon::before {
+    content: "?"; font-weight: 700;
+}
+.smp-quote[data-kind="final"] .smp-icon::before {
+    content: ""; width: 0.67em; height: 0.32em; margin-bottom: 0.16em;
+    border-left: 0.14em solid; border-bottom: 0.14em solid; transform: rotate(-45deg);
+}
+.smp-quote .smp-verb { color: var(--smp-ink); white-space: nowrap; }
+.smp-quote .smp-tag {
+    padding: 1px 6px; border-radius: 6px; color: var(--smp-ink);
+    background: color-mix(in srgb, var(--smp-tone) 14%, transparent);
+    font-size: 0.92em; font-weight: 500; white-space: nowrap;
+}
+.smp-quote .smp-tag.answered { color: var(--text-muted); background: var(--row-hover); }
 .smp-quote .smp-body {
-    margin: 0; color: var(--text); opacity: 0.88;
-    font-size: var(--dfx-font-size, 14px); line-height: 1.75;
-    white-space: pre-wrap; overflow-wrap: anywhere;
+    line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .smp-quote .smp-body code {
-    font-family: var(--dfx-mono-font, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: calc(var(--dfx-font-size, 14px) - 1px);
-    background: var(--row-hover, rgba(127, 127, 127, 0.1));
-    border-radius: 4px; padding: 1px 5px;
+    font-family: var(--dfx-font-mono, monospace); font-size: 0.93em;
+    padding: 1px 5px; border-radius: 4px;
 }
-.smp-quote .smp-foot { margin-top: 5px; font-size: calc(var(--dfx-font-size, 14px) - 1px); line-height: 1.5; }
+.smp-quote .smp-foot { margin-left: auto; white-space: nowrap; }
 .smp-quote .smp-foot .context-tag {
-    display: inline; padding: 0; margin: 0; border: 0; border-radius: 0;
-    background: transparent; font-weight: 400; font-size: inherit;
-    color: var(--text-muted); text-decoration: none; cursor: pointer;
+    padding: 2px 6px; margin: 0 -6px 0 0; border: 0; border-radius: 6px;
+    background: transparent; color: var(--text-muted); cursor: pointer;
+    font-weight: 400; font-size: inherit; vertical-align: baseline;
 }
 .smp-quote .smp-foot .context-tag:hover {
-    background: transparent; color: var(--accent-text, var(--accent));
-    text-decoration: underline;
+    background: var(--row-hover); color: var(--text);
 }
 """
+
 def _clean_meta(data: Any) -> Dict[str, str]:
     if not isinstance(data, dict):
         return {}
@@ -122,22 +142,22 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
     # data-content 仅放可安全穿越 console.log('pywebview_action:context|||..|||..') 的 ID token，
     # 不放包含中文/%/||| 的 JSON（JS 侧不做 encodeURIComponent）。
     open_token = meta["turn_id"] or meta["thread_id"] or meta["event_id"]
-    foot = ""
+    session_link = ""
     if open_token:
         safe_token = escape(open_token, quote=True)
-        foot = (
-            '<div class="smp-foot">'
+        session_link = (
+            '<span class="smp-foot">'
             f'<span class="context-tag" data-type="{ACTION_NAME}" data-action="{ACTION_NAME}" '
             f'data-content="{safe_token}" title="在右侧查看该子代理的运行过程">查看子会话 ↗</span>'
-            '</div>'
+            '</span>'
         )
     return (
         f"<style>{_QUOTE_CSS}</style>"
         f'<div class="{cls}" data-kind="{escape(kind, quote=True)}">'
-        f'<div class="smp-head"><span class="smp-who">{who}</span>'
-        f'<span class="smp-verb">· {verb}</span>{tag_html}</div>'
-        f'<div class="smp-body">{body_html}</div>'
-        f"{foot}</div>"
+        '<div class="smp-head"><span class="smp-who">'
+        f'<span class="smp-icon" aria-hidden="true"></span>{who}</span>'
+        f'<span class="smp-verb">· {verb}</span>{tag_html}{session_link}</div>'
+        f'<div class="smp-body">{body_html}</div></div>'
     )
 
 

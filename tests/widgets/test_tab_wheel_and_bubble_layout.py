@@ -160,10 +160,10 @@ def test_compact_picker_keeps_count_and_model_suffix(page, qtbot):  # noqa: F811
     js("input.value='model-1'; input.oninput()")
     for width in (420, 318):
         card.resize(width, 450)
-        qtbot.waitUntil(
-            lambda: js("document.body.clientWidth") == width
-            and js("document.querySelector('header .price').offsetWidth") == (50 if width == 420 else 36)
-        )
+        # Servo 的窗口尺寸先改变，resize 事件随后才应用对应的布局。
+        qtbot.waitUntil(lambda: js("document.body.clientWidth") == width)
+        qtbot.waitUntil(lambda: js("document.body.classList.contains('compact')") == (width == 318))
+        qtbot.waitUntil(lambda: js("document.body.classList.contains('tight')"))
         assert js("""(() => {
             const name = visible[0].node.querySelector('.text');
             const title = byId('title');

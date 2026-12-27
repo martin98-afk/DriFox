@@ -239,29 +239,45 @@ class SelectionAgent:
                 return ()
             # 同一轮也可能热重载或切换权限。仅当当前候选及模型可见契约一致时复用排序。
             pool = {}
-            used = 0
+            signatures = []
+            used = 2  # 候选 JSON 数组的方括号
 
             def append_candidates(batch):
                 nonlocal used
                 previous = len(pool)
                 for row in batch:
+                    if len(pool) == 16:
+                        break
                     identity = (row[0], row[1], row[2]["name"])
                     if identity in pool:
                         continue
                     brief = _brief(row, len(pool) + 1, self.failed)
-                    size = len(json.dumps(brief, ensure_ascii=False, separators=(",", ":")))
+                    encoded = json.dumps(brief, ensure_ascii=False, separators=(",", ":"))
+                    size = len(encoded) + bool(pool)
                     if used + size > 6200:
                         continue
                     pool[identity] = brief
+                    signatures.append((identity, encoded))
                     used += size
-                    if len(pool) == 16:
-                        break
                 return len(pool) > previous
 
             append_candidates(rows)
-            key = (tuple(steps), discover, json.dumps(list(pool.values()), ensure_ascii=False, separators=(",", ":")))
-            if key in self.cache:
-                return self.cache[key]
+            key = (tuple(steps), discover, tuple(signatures))
+            if cached := self.cache.get(key):
+                queries, expected, selection = cached
+                if not queries:
+                    return selection
+                # 追加检索也受插件热重载和实时权限影响。仅重跑本地索引，不重放模型或工具调用。
+                initial, initial_size = pool.copy(), used
+                for step, query in queries:
+                    if cancelled():
+                        return ()
+                    append_candidates(recall(step, query))
+                if tuple(signatures) == expected:
+                    return selection
+                self.cache.pop(key, None)
+                pool, used = initial, initial_size
+                del signatures[len(pool) :]
             if page != 1:
                 return ()
             rounds, total, seconds = _LIMITS[self.mode]
@@ -274,6 +290,7 @@ class SelectionAgent:
                 return cancelled() or time.monotonic() >= deadline
 
             draft = []
+            lookups = []
             # 普通 search 的追加召回允许放宽原检索条件。同一关键词可用于不同步骤。
             seen = {(i, step.strip()) for i, step in enumerate(steps, 1)} if discover else set()
             for n in range(rounds):
@@ -311,6 +328,7 @@ class SelectionAgent:
                             continue
                         seen.add((step, query))
                         if not stopped():
+                            lookups.append((step, query))
                             rows.extend(recall(step, query))
                     # 仅在新候选实际装得下时发起下一次请求，保留先前编号。
                     if append_candidates(rows):
@@ -331,7 +349,7 @@ class SelectionAgent:
                 if stopped():
                     return ()
                 selection = tuple(chosen.values())
-                self.cache[key] = selection
+                self.cache[key] = (tuple(lookups), tuple(signatures), selection)
                 return selection
             return ()
         except Exception as exc:

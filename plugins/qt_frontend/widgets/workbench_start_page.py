@@ -438,6 +438,7 @@ _START_JS = r"""
       entries = [];
     }
     searchRows.clear();
+    changedTiles.clear();
     managerDirty = gridDirty = true;
     renderAll();
   };
@@ -491,9 +492,12 @@ _START_JS = r"""
   }
 
   // 宿主替换清单时一次性重建。管理页内的隐藏、恢复和排序只改动对应的卡片。
-  var tiles = new Map();
+  var tiles = new Map(), changedTiles = new Set();
   function renderGrid() {
-    if (!gridDirty) return;
+    if (!gridDirty) {
+      if (changedTiles.size) syncTiles();
+      return;
+    }
     gridDirty = false;
     var grid = $('grid'), items = entries.filter(function (e) { return !e.hidden; });
     grid.innerHTML = items.map(tileHtml).join('');
@@ -502,23 +506,29 @@ _START_JS = r"""
     $('empty').style.display = items.length ? 'none' : 'block';
   }
 
-  function syncTile(entry) {
-    if (gridDirty) return;
-    var grid = $('grid'), tile = tiles.get(entry);
-    if (entry.hidden) {
-      if (tile) tile.remove();
-    } else {
-      if (!tile) {
-        var tmp = document.createElement('div');
-        tmp.innerHTML = tileHtml(entry);
-        tile = tmp.firstElementChild;
-        tiles.set(entry, tile);
+  // 管理期间只更新可见列表和偏好。返回时逆序合并同一项的多次改动，
+  // 后一张可见卡已就位，即使连续移动、隐藏和恢复也能作为插入锚点。
+  function syncTiles() {
+    var grid = $('grid'), next = null;
+    for (var i = entries.length - 1; i >= 0; i--) {
+      var entry = entries[i], tile = tiles.get(entry);
+      if (changedTiles.has(entry)) {
+        if (entry.hidden) {
+          if (tile && tile.parentNode) tile.remove();
+        } else {
+          if (!tile) {
+            var tmp = document.createElement('div');
+            tmp.innerHTML = tileHtml(entry);
+            tile = tmp.firstElementChild;
+            tiles.set(entry, tile);
+          }
+          if (tile.parentNode !== grid || tile.nextElementSibling !== next) grid.insertBefore(tile, next);
+        }
       }
-      var next = entries.indexOf(entry) + 1;
-      while (next < entries.length && entries[next].hidden) next++;
-      grid.insertBefore(tile, tiles.get(entries[next]) || null);
+      if (!entry.hidden) next = tile;
     }
-    $('empty').style.display = grid.firstElementChild ? 'none' : 'block';
+    changedTiles.clear();
+    $('empty').style.display = next ? 'none' : 'block';
   }
 
   function updateCount() {
@@ -596,7 +606,10 @@ _START_JS = r"""
     var state = resultWindow;
     if (!state) return;
     var list = state.list, step = state.step;
-    var top = list.scrollTop, height = list.clientHeight;
+    // 新输入定位到首行。大目录一定铺满 fitPopup 写入的高度，先挂行再复位滚动，
+    // 避免在替换轨道和创建行之间强制同步排版。
+    var top = target === 0 ? 0 : list.scrollTop;
+    var height = parseFloat(list.style.maxHeight) || list.clientHeight;
     if (target != null && target < hits.length) {
       var y = target * step;
       if (y < top) top = list.scrollTop = y;
@@ -626,6 +639,7 @@ _START_JS = r"""
     }
     for (var i = start; i < end; i++) mount(i);
     mount(keep);
+    if (target === 0) list.scrollTop = 0;
   }
 
   function renderSearch(pop, q) {
@@ -928,7 +942,7 @@ _START_JS = r"""
       var e = findEntry(eye.getAttribute('data-eye'));
       if (!e) return;
       e.hidden = !e.hidden;
-      syncTile(e);
+      if (!gridDirty) changedTiles.add(e);
       eye.closest('.mrow').classList.toggle('off', e.hidden);
       eye.title = eyeLabel(e);
       eye.setAttribute('aria-label', eye.title);
@@ -941,7 +955,7 @@ _START_JS = r"""
     function moved(row, from, to) {
       var entry = entries.splice(from, 1)[0];
       entries.splice(to, 0, entry);
-      syncTile(entry);
+      if (!gridDirty) changedTiles.add(entry);
       savePrefs();
       row.classList.add('just-moved');
     }

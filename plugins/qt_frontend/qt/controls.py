@@ -1,6 +1,7 @@
 """桌面基础控件。业务自定义的样式优先，控件只刷新自己仍在使用的默认样式。"""
 
 from functools import lru_cache
+from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from PyQt5 import sip
@@ -36,6 +37,9 @@ from PyQt5.QtWidgets import (
 from .config import isDarkTheme, qconfig
 from .icon import ThemeIcon, as_icon
 from .selection import CheckBox as CheckBox, RadioButton as RadioButton
+
+if TYPE_CHECKING:
+    from ..utils.motion import HoverMotion
 
 
 def setFont(widget, fontSize=14, weight=None):
@@ -155,41 +159,44 @@ class PushButton(_ButtonStyle, QPushButton):
         self._init_style()
 
 
-class _TransparentHover:
-    """透明按钮仅在自身范围内淡入底色，保留原生按下、选中和键盘反馈。"""
+def _start_hover(button: "TransparentPushButton | TransparentToolButton"):
+    # 设置、历史和侧栏会批量创建按钮，只有指针实际经过才安装动效。
+    if button._tint_motion is None and button.isEnabled() and button.styleSheet() == button._default_sheet:
+        from ..utils.motion import HoverMotion
 
+        button._tint_motion = HoverMotion(button)
+        button._tint_motion.set_hovered(True)
+
+
+def _paint_hover_tint(button: "TransparentPushButton | TransparentToolButton"):
+    """只在透明按钮内淡入底色，保留原生按下、选中和键盘反馈。"""
+    progress = button._tint_motion.progress if button._tint_motion is not None else 0
+    if progress and button.isEnabled() and not button.isDown() and not button.isChecked():
+        if button.styleSheet() == button._default_sheet:
+            from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+
+            painter = QPainter(button)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setOpacity(progress)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
+            radius = min(ControlMetrics.RADIUS, button.height() / 2, button.width() / 2)
+            painter.drawRoundedRect(QRectF(button.rect()), radius, radius)
+            painter.end()
+
+
+class TransparentPushButton(PushButton):
     transparent = True
     _paint_hover = True
-    _tint_motion = None
+    _tint_motion: "HoverMotion | None" = None
 
-    def enterEvent(self, event):
-        # 设置、历史和侧栏会批量创建按钮，只有指针实际经过才安装动效。
-        if self._tint_motion is None and self.isEnabled() and self.styleSheet() == self._default_sheet:
-            from ..utils.motion import HoverMotion
+    def enterEvent(self, a0):
+        _start_hover(self)
+        super().enterEvent(a0)
 
-            self._tint_motion = HoverMotion(self)
-            self._tint_motion.set_hovered(True)
-        super().enterEvent(event)
-
-    def paintEvent(self, event):
-        progress = self._tint_motion.progress if self._tint_motion is not None else 0
-        if progress and self.isEnabled() and not self.isDown() and not self.isChecked():
-            if self.styleSheet() == self._default_sheet:
-                from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
-
-                painter = QPainter(self)
-                painter.setRenderHint(QPainter.Antialiasing)
-                painter.setOpacity(progress)
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
-                radius = min(ControlMetrics.RADIUS, self.height() / 2, self.width() / 2)
-                painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
-                painter.end()
-        super().paintEvent(event)
-
-
-class TransparentPushButton(_TransparentHover, PushButton):
-    pass
+    def paintEvent(self, a0):
+        _paint_hover_tint(self)
+        super().paintEvent(a0)
 
 
 class PrimaryPushButton(PushButton):
@@ -208,8 +215,18 @@ class ToolButton(_ButtonStyle, QToolButton):
         self._init_style()
 
 
-class TransparentToolButton(_TransparentHover, ToolButton):
-    pass
+class TransparentToolButton(ToolButton):
+    transparent = True
+    _paint_hover = True
+    _tint_motion: "HoverMotion | None" = None
+
+    def enterEvent(self, a0):
+        _start_hover(self)
+        super().enterEvent(a0)
+
+    def paintEvent(self, a0):
+        _paint_hover_tint(self)
+        super().paintEvent(a0)
 
 
 class PrimaryToolButton(ToolButton):

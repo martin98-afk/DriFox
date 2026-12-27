@@ -1,0 +1,94 @@
+"""把已有函数引用接到会话版本。未修改的函数没有额外调用开销。"""
+
+from __future__ import annotations
+
+import inspect
+from functools import lru_cache
+from types import FunctionType
+
+from .. import turns
+
+
+def _clone(fn, namespace):
+    result = FunctionType(fn.__code__, namespace, fn.__name__, fn.__defaults__, fn.__closure__)
+    result.__kwdefaults__ = fn.__kwdefaults__
+    result.__qualname__ = fn.__qualname__
+    result.__dict__.update(vars(fn))
+    return result
+
+
+@lru_cache(maxsize=32)
+def _dispatcher(count, kind):
+    # 只用数量生成占位闭包。赋值 __code__ 时 CPython 要求闭包大小不变。
+    names = ", ".join(f"cell{i}" for i in range(count))
+    namespace = {}
+    prefix, result = {
+        "sync": ("", "return "),
+        "async": ("async ", "return await "),
+        "generator": ("", "return (yield from "),
+    }[kind]
+    end = ")" if kind == "generator" else ""
+    exec(
+        f"def factory({names}):\n"
+        f"    {prefix}def route(*args, **kwargs):\n"
+        f"        if False: ({names})\n"
+        f"        {result}dispatch(*args, **kwargs){end}\n"
+        "    return route\n", namespace,
+    )
+    return namespace["factory"](*([None] * count)).__code__
+
+
+def preserve(fn, undo, namespace=None):
+    """原引用仍可调用。新代码写入独立函数，每一代共享一份旧函数。"""
+    if not turns.has_sessions():
+        return fn
+    if inspect.isasyncgenfunction(fn):
+        raise ValueError("会话存续时不能安全替换异步生成器")
+    if hasattr(fn, "__drifox_dispatch__"):
+        impl = fn.__drifox_dispatch__
+    else:
+        impl = _clone(fn, fn.__globals__)
+        key = f"_drifox_call_{id(fn):x}"
+        if key in fn.__globals__:
+            raise RuntimeError("分派名称冲突")
+
+        def dispatch(*args, **kwargs):
+            return turns.resolve(impl, impl)(*args, **kwargs)
+
+        kind = "async" if inspect.iscoroutinefunction(fn) else "generator" if inspect.isgeneratorfunction(fn) else "sync"
+        code = _dispatcher(len(fn.__closure__ or ()), kind).replace(co_names=(key,))
+        undo.callback(fn.__globals__.pop, key, None)
+        fn.__globals__[key] = dispatch
+        undo.callback(delattr, fn, "__drifox_dispatch__")
+        fn.__drifox_dispatch__ = impl
+        if not hasattr(fn, "__signature__"):
+            undo.callback(delattr, fn, "__signature__")
+            fn.__signature__ = inspect.signature(fn)
+        undo.callback(setattr, fn, "__code__", fn.__code__)
+        fn.__code__ = code
+    turns.remember(impl, _clone(impl, namespace if namespace is not None else impl.__globals__))
+    return impl
+
+
+def protect_globals(changes, undo):
+    """常量变化也会影响未改动的旧方法。在更新前复制该模块的全局绑定。"""
+    groups = {}
+    for item, _ in changes:
+        if item.owner is item.module and not isinstance(vars(item.module).get(item.name), FunctionType):
+            groups.setdefault(item.module, set()).add(item.name)
+    for module, names in groups.items():
+        namespace = vars(module).copy()
+        candidates = list(namespace.values())
+        for obj in tuple(candidates):
+            if isinstance(obj, type) and obj.__module__ == module.__name__:
+                candidates.extend(vars(obj).values())
+        for fn in candidates:
+            if isinstance(fn, (classmethod, staticmethod)):
+                fn = fn.__func__
+            if isinstance(fn, property):
+                fn = fn.fget
+            if not isinstance(fn, FunctionType) or fn.__globals__ is not vars(module):
+                continue
+            actual = getattr(fn, "__drifox_dispatch__", fn)
+            if not names.isdisjoint(actual.__code__.co_names):
+                preserve(fn, undo, namespace)

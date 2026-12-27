@@ -525,11 +525,7 @@ class ConsoleMonitorPage(QObject):
                     return
                 # 短历史也会先上报空骨架。只为能确认有纯文字的历史保留占位，
                 # 避免 77 → 13 → 77 的往返布局。工具折叠、分隔线和真实短行照常提交。
-                if (
-                    target is not None
-                    and target._is_history
-                    and any(map(str.isalnum, target._cold_history_excerpt()))
-                ):
+                if target is not None and target._is_history and any(map(str.isalnum, target._cold_history_excerpt())):
                     return
             # 第 4 字段：卡片内用户阅读标志。翻转才发信号：reportHeight 高频
             # （流式 ~30ms/条），布尔去重后信号量与用户滚动行为同阶，宿主侧零轮询成本。

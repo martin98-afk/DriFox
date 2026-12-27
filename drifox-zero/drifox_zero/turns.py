@@ -45,6 +45,22 @@ def remember(key, previous):
             version._previous.setdefault(key, previous)
 
 
+def retire_when_unused(key, matches, callback, *args):
+    """资源由仍引用它的会话共同保留，最后一个快照消失时只释放一次。"""
+    from weakref import finalize
+
+    class Lease:
+        pass
+
+    lease = Lease()
+    with _lock:
+        for version in list(_sessions):
+            previous = version._previous.get(key)
+            if previous is not None and matches(previous):
+                version._previous[object()] = lease
+    finalize(lease, callback, *args).atexit = False
+
+
 def invalidate(key):
     """停用和撤权立即生效，不得借历史版本恢复已卸载插件。"""
     with _lock:
@@ -97,6 +113,12 @@ def release(owner, key):
 def active():
     with _lock:
         return bool(_active)
+
+
+def versioned_owners():
+    # 兼容仅提供 pin/release 的外部调用方，不能假设其线程已经携带会话版本。
+    with _lock:
+        return all(callable(getattr(owner, "session_version", None)) for owner in list(_active))
 
 
 def busy():

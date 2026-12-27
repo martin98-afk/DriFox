@@ -2734,7 +2734,6 @@ class MessageCard(SimpleCardWidget):
             self._build_footer_bar(main)
         self._apply_card_style()
 
-
     @cached_property
     def _elapsed_timer(self) -> QTimer:
         timer = QTimer(self)
@@ -4238,9 +4237,11 @@ class MessageCard(SimpleCardWidget):
         # [F2] 高度追踪 tick 中间拍跳过 auto-scroll IPC：逐拍 setFixedHeight 的
         # 回环里再逐拍 runJavaScript 是纯浪费（JS 侧 _dfxAppendStreamText 文本
         # 追加时已同步卡内滚底）；落定拍（value≈target）不跳过，收敛姿态由它保底。
+        tick = self.__dict__.get("_stream_height_tick")
         _tick_intermediate = (
             self._streaming
-            and self._stream_height_tick.isActive()
+            and tick is not None
+            and tick.isActive()
             and abs(getattr(self, "_target_viewer_height", 0) - value) > STREAM_HEIGHT_TRACK_EPSILON
         )
         if (

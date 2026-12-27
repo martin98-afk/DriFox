@@ -174,3 +174,31 @@ def test_repairing_partial_manifest_retries_queued_sources(delivery):
     timers.pop()()
     assert seen == [{path, manifest}]
     assert not host._pending_source_paths
+
+
+def test_shared_service_waits_for_both_turns(delivery, monkeypatch, qtbot):
+    """注册表支持并发换代时，共享服务的普通业务修改仍须等待最后一个回合。"""
+    from drifox_zero import turns
+
+    host, name, save, seen, queued, timers = delivery
+    catalog = {**distribution.bundled(), name: {"system_services": {"turn_bound": True}}}
+    monkeypatch.setattr(distribution, "bundled", lambda: catalog)
+    turns.pin(host, "desktop")
+    turns.pin(host, "im")
+    try:
+        first = save("first.py")
+        host._deliver_watcher_batch(*queued.pop())
+        timers.pop()()
+        assert not seen and (name, "services") in host._turn_waiting
+        turns.release(host, "desktop")
+        second = save("second.py")
+        host._deliver_watcher_batch(*queued.pop())
+        timers.pop()()
+        assert not seen and not timers
+    finally:
+        turns.release(host, "desktop")
+        turns.release(host, "im")
+    qtbot.waitUntil(lambda: len(timers) == 1)
+    timers.pop()()
+    assert seen == [{first, second}]
+    assert not host._turn_waiting and not host._pending_source_paths

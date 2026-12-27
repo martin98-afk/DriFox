@@ -2377,8 +2377,9 @@ class PluginHostService:
                 comp in {"model_adapters", "loop_policies", "storages", "serializers", "tools"}
                 or (comp == "services" and bundled().get(work.name, {}).get("system_services", {}).get("turn_bound"))
             )
-            # 注册表按会话保留旧快照。共享服务会原地替换定义，仍须通过回合内增量检查。
-            publication = turns.publication(concurrent=comp != "services") if bound else nullcontext(True)
+            # 共享服务使用会话分派，组件使用写时快照。只串行化提交，不等待其它回合结束。
+            concurrent = comp != "services" or turns.versioned_owners()
+            publication = turns.publication(concurrent=concurrent) if bound else nullcontext(True)
             with publication as safe:
                 if not safe:
                     from drifox_zero.loaders.live_source import during_turn

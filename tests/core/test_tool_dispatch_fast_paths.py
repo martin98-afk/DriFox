@@ -28,8 +28,10 @@ def test_builtin_tools_only_project_required_legacy_services():
         proxy = SimpleNamespace(register=partial(registry.register, source=f"plugin:{module.split('.')[0]}"))
         import_module(f"plugins.{module}").register(proxy)
     for name in ("bash", "websearch", "webfetch", "skill", "manage_skill", "question"):
-        assert registry.get(name).metadata["legacy_services"] == ()
-    assert registry.get("mcp_manage").metadata["legacy_services"] == ("mcp",)
+        entry = registry.get(name)
+        assert entry and entry.metadata["legacy_services"] == ()
+    manager = registry.get("mcp_manage")
+    assert manager and manager.metadata["legacy_services"] == ("mcp",)
 
 
 def test_context_detection_matches_signature():
@@ -47,7 +49,7 @@ def test_context_detection_matches_signature():
     def custom(**kwargs):
         return kwargs
 
-    custom.__signature__ = inspect.signature(modern)
+    custom.__dict__["__signature__"] = inspect.signature(modern)
 
     class Callable:
         def __call__(self, tool_ctx):
@@ -98,7 +100,7 @@ def test_named_mcp_only_materializes_matches_and_rechecks_connection(mgr, monkey
     assert rows == [{"type": "function", "function": fn}]
     assert expected == (name, conn.session, tool)
     monkeypatch.setattr(search, "_tool_api", lambda kind: {})
-    ctx = {"services": {"mcp": mgr}}
+    ctx: dict = {"services": {"mcp": mgr}}
     result = search._search_impl(ctx, tool_names=[name])
     assert result.success and "find entries" in result.content and '"key"' in result.content
     ctx["allow_deferred"] = lambda n: n != name

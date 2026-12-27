@@ -54,6 +54,12 @@ def test_medium_picker_reaches_end_and_keeps_columns(page, qtbot):  # noqa: F811
     card, js = page
     card.set_providers_data([("示例", [f"示例 {i}" for i in range(80)], True)], "示例", "示例 40")
     qtbot.waitUntil(lambda: js("visible.length===80"))
+    assert js("""(() => {
+        point(visible[40]);
+        document.documentElement.style.setProperty('--accent','#cf467a');
+        const row=list.querySelector('.model[aria-selected=true]');
+        return getComputedStyle(row.querySelector('.tick path')).stroke===getComputedStyle(row).color;
+    })()""")
     js("point(visible[79])")
     assert js("""(() => {
         const cell=active.node.querySelector('.price'), head=document.querySelector('header .price');

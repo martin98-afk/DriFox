@@ -9,6 +9,29 @@ import pytest
 ft = import_module("plugins.system-core.tools.file_tools")
 
 
+def test_directory_order_and_breadth_first_paths(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    for name in ("beta", "alpha"):
+        folder = root / name
+        folder.mkdir()
+        (folder / "main.py").touch()
+    for name in ("a.py", "A.py", "Z.py", "b.py"):
+        (root / name).touch()
+    # 大小写不敏感的文件系统可能只保留 a.py 和 A.py 之一。
+    files = sorted((p.name for p in root.iterdir() if p.is_file()), key=lambda n: (n.casefold(), n))
+    ctx = {"workdir": str(tmp_path), "structured_result": True}
+    page = ft._list_impl(ctx, path="source", offset=1, limit=2)
+    assert page.data == {"items": ["[DIR] beta", files[0]], "next_offset": 3}
+    assert ft._list_impl(ctx, path="source", offset=3).data["items"] == files[1:]
+    tree = ft._scan_repo_impl(ctx, path="source", max_depth=2)
+    assert tree.content.splitlines()[1:] == [
+        *sorted([*files, "alpha/", "beta/"], key=lambda n: (n.casefold(), n)),
+        "alpha/main.py",
+        "beta/main.py",
+    ]
+
+
 def test_read_uses_grep_line_numbers(tmp_path):
     (tmp_path / "example.py").write_bytes(b"first\nneedle\nlast\n")
     (tmp_path / "skip.txt").write_bytes(b"needle\n")

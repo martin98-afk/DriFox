@@ -243,15 +243,27 @@ def test_quote_html_reflects_inline_quote_design_and_escaping():
     out = renderer_mod.render_subagent_mail_quote(data, None)
 
     assert 'class="smp-quote' in out
-    assert "border-left" in out and "var(--accent" in out
-    assert "var(--text)" in out
-    assert "background:" not in out or "background: transparent" in out
+    head = out.split('<div class="smp-head">', 1)[1].split('</div>', 1)[0]
+    assert 'class="smp-icon"' in head
+    assert 'class="smp-foot"' in head and "查看子会话" in head
+    assert out.count('class="context-tag"') == 1
+    assert out.index('class="smp-head"') < out.index('class="smp-body"')
     assert "<script>" not in out and "&lt;script&gt;" in out
     assert "代码探索" in out
     assert "向你提问" in out
     assert 'data-type="subagent-open-session"' in out
     raw = out.split('data-content="', 1)[1].split('"', 1)[0]
     assert html.unescape(raw) == "turn-xyz"
+
+
+def test_quote_status_icons_do_not_depend_on_inline_svg():
+    mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
+    for kind in ("report", "question", "final"):
+        out = mod.render_subagent_mail_quote(_mail(kind=kind)["_subagent_mail"])
+        head = out.split('<div class="smp-head">', 1)[1].split('</div>', 1)[0]
+        assert '<svg' not in head
+        assert '<span class="smp-icon" aria-hidden="true">' in head
+        assert f'[data-kind="{kind}"] .smp-icon::before' in out
 
 
 def test_quote_html_uses_inherits_body_font_and_no_duplicated_tail_tag():

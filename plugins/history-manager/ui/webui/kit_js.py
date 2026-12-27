@@ -132,54 +132,85 @@ function highlightInto(node, text, query) {
         pos = idx + q.length;
     }
 }
+// 同一批摘要使用相同字体。只在离屏画布量候选字符串，不用每个前缀都改一次真实行。
+let summaryContext;
+function fitSummary(full, width, ctx) {
+    if (ctx.measureText(full).width <= width) return full;
+    const chars = Array.from(full.slice(0, 480)).slice(0, 240);
+    let lo = 0, hi = chars.length;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const text = chars.slice(0, mid).join('').trimEnd() + '…';
+        if (ctx.measureText(text).width <= width) lo = mid;
+        else hi = mid - 1;
+    }
+    return chars.slice(0, lo).join('').trimEnd() + '…';
+}
+function fitText(node, query, width, ctx) {
+    if (!node.hasAttribute('data-full')) node.setAttribute('data-full', node.textContent || '');
+    const full = node.getAttribute('data-full') || '';
+    const q = query != null ? query : node.getAttribute('data-query') || '';
+    const fade = node.hasAttribute('data-fade');
+    const w = width != null ? width : (fade ? 0 : node.clientWidth);
+    // fade 节点不截断也不量宽度：文本/查询词没变就跳过（resize 时零 DOM 写入）
+    const sig = full + '\u0001' + q + (fade ? '' : '\u0001' + w);
+    if (node._fitSig === sig) return;
+    node._fitSig = sig;
+    node.setAttribute('data-query', q);
+    if (fade) {
+        // data-fade：不截断不加省略号，右侧由 CSS 渐隐遮罩处理（hover 时滑动显示全文）
+        if (q) highlightInto(node, full, q);
+        else if (node.firstElementChild || node.textContent !== full) node.textContent = full;
+        return;
+    }
+    if (ctx && w > 0) {
+        const shown = fitSummary(full, w, ctx);
+        if (q) highlightInto(node, shown, q);
+        else if (node.firstElementChild || node.textContent !== shown) node.textContent = shown;
+        return;
+    }
+    let text = full;
+    let lead = '';
+    if (q) {
+        const idx = text.toLowerCase().indexOf(q.toLowerCase());
+        if (idx > 36) { text = text.slice(idx - 12); lead = '…'; }
+    }
+    const shown = lead + text;
+    node.textContent = shown;
+    // 非 fade（普通数据列表）按实测宽度二分截断，尾部补省略号
+    if (w > 0 && node.scrollWidth > w + 1) {
+        let lo = 0;
+        let hi = Math.min(shown.length, 240);
+        while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            node.textContent = shown.slice(0, mid).trimEnd() + '…';
+            if (node.scrollWidth <= w + 1) lo = mid;
+            else hi = mid - 1;
+        }
+        node.textContent = shown.slice(0, lo).trimEnd() + '…';
+    }
+    if (q) highlightInto(node, node.textContent, q);
+}
 function fitAll(root) {
-    // Servo 不支持 text-overflow。先批量读取宽度，每轮统一写入候选、
-    // 再读实际排版，避免为每个摘要的每次二分分别强制布局。
-    const entries = [];
-    for (const node of (root || document).querySelectorAll('[data-fit]')) {
-        const full = node.dataset.full ?? node.textContent;
-        const q = node.dataset.query || '';
-        const fade = node.hasAttribute('data-fade');
-        const width = fade ? 0 : node.clientWidth;
-        const sig = full + '\u0001' + q + (fade ? '' : '\u0001' + width + '/' + node.clientHeight);
-        if (node._fitSig === sig) continue;
-        entries.push({node, full, q, fade, width, sig});
-    }
-    const summaries = [];
-    for (const entry of entries) {
-        const {node, full, q, fade} = entry;
-        node._fitSig = entry.sig;
-        if (!node.hasAttribute('data-full')) node.dataset.full = full;
-        if (fade) {
-            // 保留完整标题供悬停滑动，宽度变化时无需重新写入。
-            if (q) highlightInto(node, full, q);
-            else if (node.firstElementChild || node.textContent !== full) node.textContent = full;
-        } else {
-            if (node.textContent !== full || node.firstElementChild) node.textContent = full;
-            summaries.push(entry);
+    const nodes = (root || document).querySelectorAll('[data-fit]');
+    // 先批量读宽度再逐个写：读写交替会让每个节点各触发一次强制布局
+    const widths = new Array(nodes.length);
+    for (let i = 0; i < nodes.length; i += 1) widths[i] = nodes[i].hasAttribute('data-fade') ? 0 : nodes[i].clientWidth;
+    const summary = (root || document).querySelector('.result-detail');
+    let ctx = null;
+    if (summary) {
+        if (summaryContext === undefined) {
+            try { summaryContext = document.createElement('canvas').getContext('2d'); }
+            catch (_) { summaryContext = null; }
+        }
+        const font = getComputedStyle(summary).font;
+        if (font && summaryContext) {
+            ctx = summaryContext;
+            if (ctx.font !== font) ctx.font = font;
         }
     }
-    let pending = summaries.filter(e => e.width && e.node.scrollWidth > e.width);
-    for (const e of pending) {
-        e.chars = Array.from(e.full.slice(0, 480)).slice(0, 240);
-        e.lo = 0;
-        e.hi = e.chars.length;
-    }
-    while (pending.length) {
-        for (const e of pending) {
-            e.mid = Math.ceil((e.lo + e.hi) / 2);
-            e.node.textContent = e.chars.slice(0, e.mid).join('').trimEnd() + '…';
-        }
-        pending = pending.filter(e => {
-            if (e.node.scrollWidth <= e.width) e.lo = e.mid;
-            else e.hi = e.mid - 1;
-            return e.lo < e.hi;
-        });
-    }
-    for (const e of summaries) {
-        const text = e.chars ? e.chars.slice(0, e.lo).join('').trimEnd() + '…' : e.full;
-        if (e.q) highlightInto(e.node, text, e.q);
-        else if (e.node.textContent !== text) e.node.textContent = text;
+    for (let i = 0; i < nodes.length; i += 1) {
+        fitText(nodes[i], undefined, widths[i], ctx && nodes[i].classList.contains('result-detail') ? ctx : null);
     }
 }
 let fitTimer = null;

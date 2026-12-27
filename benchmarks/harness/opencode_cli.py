@@ -46,8 +46,11 @@ class FreeCLI:
     def __init__(self, model):
         require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*-free", model), "仅限显式指定的免费模型")
         self.model = "opencode/" + model
-        self.cli = shutil.which("opencode")
-        require(self.cli, "请将官方 opencode CLI 加入 PATH")
+        key = os.environ.pop("OPENCODE_API_KEY", "").strip()
+        require(not key.startswith("enc:"), "请提供已解锁的 OpenCode API Key")
+        cli = shutil.which("opencode")
+        require(cli, "请将官方 opencode CLI 加入 PATH")
+        self.cli = str(Path(cli).resolve())
         self.tmp = TemporaryDirectory()
         self.work = Path(self.tmp.name) / "work"
         self.work.mkdir()
@@ -71,7 +74,7 @@ class FreeCLI:
         }
 
         # 只向官方 CLI 传递显式提供的 OpenCode 凭据，不继承其他服务商变量。
-        if key := os.environ.pop("OPENCODE_API_KEY", ""):
+        if key:
             self.env["OPENCODE_API_KEY"] = key
 
     def close(self):
@@ -101,7 +104,12 @@ class FreeCLI:
                 if "Free usage limit reached" in log.read_text(errors="replace"):
                     raise RuntimeError("OpenCode 免费用量已达上限") from None
             raise RuntimeError("OpenCode CLI 超时") from None
-        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        if "Free usage limit reached" in proc.stdout or "Free usage limit reached" in proc.stderr:
+            raise RuntimeError("OpenCode 免费用量已达上限")
+        try:
+            events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        except ValueError:
+            raise ValueError("CLI 事件流格式错误") from None
         require(not proc.returncode and not any(e["type"] == "error" for e in events), "OpenCode CLI 请求失败")
         require(not any(e["type"] == "tool_use" for e in events), "CLI 不允许执行本地工具")
         finishes = [e["part"] for e in events if e["type"] == "step_finish"]
@@ -114,4 +122,5 @@ class FreeCLI:
             completion_tokens=tokens["output"] + tokens.get("reasoning", 0),
             prompt_tokens_details={"cached_tokens": cache["read"]},
         )
+        require(usage["prompt_tokens"] > 0 and usage["completion_tokens"] > 0, "CLI 未返回有效用量")
         return decision(text, turn), usage

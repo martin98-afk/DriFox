@@ -59,6 +59,8 @@ def test_todo_collapse_keeps_reply_and_footer_in_sync(ui_app, qtbot, monkeypatch
     card.installEventFilter(watch)
     try:
         panel._collapse_btn.click()
+        # 主动开合应立即接管显示，不能等首屏遮罩自然消失后才绘制终态。
+        assert not mw._history_first_paint_gate().cover_visible()
         qtbot.waitUntil(panel._list_wrap.isHidden)
         qtbot.waitUntil(lambda: bool(frames and frames[-1][-1] == panel.height()))
         assert any(panel.height() < h < opened for *_, h in frames)

@@ -48,6 +48,8 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
             requests.append(self.path)
             if len(requests) == 2 and not (subagent or mailbox or context):
                 write(root / "both-started", "yes")
+            if len(requests) == 3:
+                write(root / "third-started", "yes")
             return super().do_POST()
 
     for name in ("fake_llm.py", "verify_zero_stream.py"):
@@ -60,7 +62,7 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
         version="1.0.0",
         api_version=2,
         components=dict(services=True),
-        capabilities=["service.system-im:register_platform", "service.system-im:sessions"],
+        capabilities=["service.system-im:register_platform", "service.system-im:sessions", "session.background"],
     )
     write(plugin / ".drifox-plugin/plugin.json", json.dumps(manifest))
     shutil.copy2(project / "tests/ui/fixtures/zero_loopback.py", plugin / "services/__init__.py")
@@ -104,7 +106,7 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
             server.shutdown()
             thread.join(timeout=3)
     if not subagent and not mailbox and not context:
-        assert requests == ["/v1/chat/completions"] * (4 if handoff else 2), requests
+        assert requests == ["/v1/chat/completions"] * (5 if handoff else 3), requests
 
 
 def resume_in_js(project, root, env, python):
@@ -207,10 +209,20 @@ def drive_stream(app, root):
         return
     box.insertPlainText("请回复本地验收消息")
     assert box.send_btn.isEnabled()
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtTest import QTest
+    import sys
 
-    QTest.mouseClick(box.send_btn, Qt.LeftButton)
+    if getattr(sys, "frozen", False):
+        from PyQt5.QtCore import QEvent, QPointF, Qt
+        from PyQt5.QtGui import QMouseEvent
+
+        for kind, buttons in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+            event = QMouseEvent(kind, QPointF(box.send_btn.rect().center()), Qt.LeftButton, buttons, Qt.NoModifier)
+            app.sendEvent(box.send_btn, event)
+    else:
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtTest import QTest
+
+        QTest.mouseClick(box.send_btn, Qt.LeftButton)
     yield from wait(
         lambda: (
             chat._is_streaming and chat._current_assistant_card and chat._current_assistant_card._stream_text_snapshot()
@@ -266,16 +278,23 @@ def drive_stream(app, root):
     assert registry._entries["session.background", "ui"] is background
     assert registry.has("service.conversation_engine:stream_probe", "runtime")
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
-    import sys
-
-    business = root / "plugins" / engine / "core/conversation/service.py"
-    live = sys.modules["plugins.conversation_engine.core.conversation.service"]
+    business = root / "plugins" / engine / "core/workers/chat_worker.py"
+    live = sys.modules["plugins.conversation_engine.core.workers.chat_worker"]
     assert business in _sources
     business_body = business.read_text(encoding="utf-8")
-    write(business, business_body + "\nTURN_PROBE = 1\n")
-    host = PluginHostService.get_instance()
-    yield from wait(lambda: (engine, "services") in getattr(host, "_turn_waiting", {}), "business edit held")
-    write(business, business_body + "\nTURN_PROBE = 2\n")
+    live.VERSION_PROOF = set()
+    marker = "    def _finish_turn_snapshot(self):"
+    assert marker in business_body
+    write(business, business_body.replace(marker, marker + "\n        VERSION_PROOF.add(self.session_id)"))
+    yield from wait(lambda: reload_status(engine).get("generation", 0) > receipt["generation"], "business changed")
+    assert chat._is_streaming and not (data / "delivered").exists()
+    pool = registry.build_pool(host=chat, surface="ui", plugin="zero-loopback", declared={"session.background"})
+    extra = pool["session.background"]("version-check")
+    extra_id = extra["info"]()["session_id"]
+    updates = []
+    disconnect = extra["send"]("新版并行验收", updates.append)
+    yield from wait(lambda: (root / "third-started").exists(), "parallel request started")
+    assert chat._is_streaming and not (data / "delivered").exists()
     updated = (
         source.replace("发送（Enter）", "运行中热更")
         .replace("new_height = max(44, min(300, content_height))", "new_height = max(77, min(300, content_height))")
@@ -290,14 +309,16 @@ def drive_stream(app, root):
     yield from wait(lambda: worker.snapshot()["error"], "isolated candidate died")
     assert worker._current.process.pid == pid and worker._current.process.is_alive() and chat._is_streaming
     write(probe_entry, clean_probe)
-    assert not hasattr(live, "TURN_PROBE")
+    assert session not in live.VERSION_PROOF
     trace("progress", len(partial), len(card._stream_text_snapshot()), box.height())
     tm.grab().save(str(root / "stage-stream-live.png"))
     yield from wait(lambda: not chat._is_streaming, "finish", 18)
     assert card.get_plain_text().strip() == expected
     yield from wait(lambda: worker.snapshot()["generation"] > 1, "isolated service recovered")
     yield from wait(lambda: (data / "delivered").exists(), "IM complete", 18)
-    yield from wait(lambda: getattr(live, "TURN_PROBE", None) == 2, "latest business edit committed")
+    yield from wait(lambda: extra_id in live.VERSION_PROOF, "new session used new implementation")
+    assert live.VERSION_PROOF == {extra_id}, live.VERSION_PROOF
+    disconnect()
     response = (data / "outbox").read_text()
     assert response.strip() == expected
     storage = backend.session_store
@@ -308,7 +329,7 @@ def drive_stream(app, root):
         messages = storage.get_full_messages(sid)
         return any(m["role"] == "assistant" and m["content"] == expected for m in messages)
 
-    yield from wait(lambda: stored(session) and stored(im_session), "persisted")
+    yield from wait(lambda: stored(session) and stored(im_session) and stored(extra_id), "persisted")
 
     def check_turn(sid, prompt):
         messages = [
@@ -348,7 +369,7 @@ def drive_stream(app, root):
                 im=len(response),
                 im_stored=stored(im_session),
                 service_recovered_while_streaming=True,
-                business_switched_after_turns=True,
+                parallel_versions=True,
                 service_process_crash_contained=True,
                 distinct_sessions=True,
                 distinct_turns=True,

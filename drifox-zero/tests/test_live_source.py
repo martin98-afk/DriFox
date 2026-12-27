@@ -86,6 +86,28 @@ class SourceTests(unittest.TestCase):
 
         return live_source.refresh("example", self.directory, files, reload)
 
+    def test_existing_callback_follows_session_across_multiple_publications(self):
+        from drifox_zero import turns
+
+        self.info["system_services"]["turn_bound"] = True
+        old = turns.Version()
+        view = self.view.View()
+        label = view.label
+        scale = view.scale
+        for caption, number in (("b", 3), ("c", 4)):
+            self.make_file("view.py", SOURCE.replace('"a"', f'"{caption}"').replace("k=2", f"k={number}")
+                           .replace("self.raw + 1", f"self.raw + {number}"))
+            self.assertTrue(self.refresh(self.path))
+            self.assertEqual(label(), caption + str(number + 1))
+            self.assertEqual(old.run(label), "a2")
+            self.assertEqual(old.run(scale), 2)
+            self.assertEqual(scale(), number)
+            if caption == "b":
+                middle = turns.Version()
+        self.assertEqual(middle.run(label), "b4")
+        self.assertEqual(middle.run(scale), 3)
+        self.assertEqual(turns.Version().run(label), "c5")
+
     def test_lazy_import_uses_published_snapshot_before_first_use(self):
         from drifox_zero import turns
 
@@ -123,7 +145,10 @@ def __drifox_health__(): return True
         live_source.track("example", self.directory)
         old = module.Data()
         old.payload = {"items": [8]}
+        from drifox_zero import turns
+
         handle = LiveObject(old)
+        session = turns.Version()
         new = source[:source.index("class Data")] + """class Data(Other):
     LIVE_SCHEMA = 2
     __slots__ = ("count",)
@@ -148,6 +173,9 @@ def __drifox_health__(): return False
         self.assertTrue(self.refresh(self.extra))
         self.assertEqual(handle.current.value(), 12)
         self.assertIs(type(handle.current), module.Data)
+        self.assertIs(session.run(lambda: handle.current), old)
+        self.assertEqual(module.closed, ["new"])
+        del session
         self.assertEqual(module.closed, ["new", "old"])
 
     def test_save_before_watcher_is_detected_and_does_not_leave_same_second_bytecode(self):

@@ -1796,6 +1796,16 @@ class SubAgentManager:
                     executor.cancel(error_msg)
                 except TypeError:
                     executor.cancel()
+                # 此后执行器可能仍阻塞在网络调用。由连接在撤销存储能力前完成结算，
+                # 晚到的线程回调不得覆盖取消状态或再写入已经关闭的数据库。
+                self._settled_tasks.add(task_id)
+                if hasattr(executor, "set_log_store_callback"):
+                    executor.set_log_store_callback(None)
+                if self.thread_store is not None:
+                    executor.thread_store = None
+                    if not self.thread_store.finish(task_id, "cancelled", error_msg):
+                        # 线程已成功提交终态，只有 UI 回调尚未处理。
+                        continue
                 self._finished_tasks[task_id] = {
                     "result": "",
                     "error": error_msg,
@@ -1816,7 +1826,8 @@ class SubAgentManager:
                     logs,
                     session_id=task_session_id,
                 )
-                # 发送完成信号让 UI 知道
+                # 先摘掉执行器，避免同步的归档订阅者把 cancelled 改写为 finished。
+                self._running_tasks.pop(task_id, None)
                 try:
                     self.task_finished.emit(task_id, "")
                 except Exception:

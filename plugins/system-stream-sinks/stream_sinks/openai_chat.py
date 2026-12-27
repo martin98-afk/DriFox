@@ -312,9 +312,10 @@ class OpenAIChatStreamSink:
                 # 1. 优先用 raw_id 匹配现有 buffer
                 if raw_id and raw_id in ctx.tool_calls_buffer:
                     tc_id = raw_id
-                # 2. 否则用 index 映射回真实 id（处理 qwen 等 id 缺失场景）
-                elif tc_index is not None and tc_index in ctx.tool_calls_index_to_id:
-                    tc_id = ctx.tool_calls_index_to_id[tc_index]
+                # 不同调用可能复用 index。新 ID 携带工具名时独立建表，
+                # 只有缺失 ID 的后续片段才回退到 index（如 Qwen）。
+                elif not raw_id and tc_index is not None:
+                    tc_id = ctx.tool_calls_index_to_id.get(tc_index)
 
                 # ⚠️ 关键修复（2026-06-25 qwen 工具永远卡在"接收参数中"）：
                 # 修复前代码 `elif self._tool_calls_buffer: tc_id = next(reversed(...))`

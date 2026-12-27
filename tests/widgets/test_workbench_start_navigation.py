@@ -337,7 +337,9 @@ def test_search_resize_keeps_keyboard_target_and_actions_visible(start_page, qtb
     page, _, js = start_page
     page.set_entries([dict(key=f"workbench:{i}", kind="workbench", id=str(i), title=f"工具 {i}") for i in range(count)])
     qtbot.waitUntil(lambda: not page._push_pending)
+    # Servo 先更新 innerHeight，随后派发 resize。等页面完成本次事件后再断言第一帧布局。
     js("""for(let i=0;i<5;i++) key('ArrowDown');
+        window.addEventListener('resize',()=>{window.resizedHeight=innerHeight;});
         window.fits=()=>{
             const active=document.getElementById(box.getAttribute('aria-activedescendant'));
             const list=document.getElementById('popResults').getBoundingClientRect();
@@ -347,7 +349,7 @@ def test_search_resize_keeps_keyboard_target_and_actions_visible(start_page, qtb
                    panel.querySelector('#pluginHits + .pop-label').getBoundingClientRect().top>=list.bottom;
         }""")
     page.resize(310, 286)
-    qtbot.waitUntil(lambda: js("innerHeight===286"))
+    qtbot.waitUntil(lambda: js("window.resizedHeight===286"))
     assert js("fits()")
     assert js("""(() => {
         const list=document.getElementById('popResults');
@@ -355,7 +357,7 @@ def test_search_resize_keeps_keyboard_target_and_actions_visible(start_page, qtb
         return Math.abs(Math.round(list.clientHeight/step)*step-list.clientHeight)<1;
     })()""")
     page.resize(450, 740)
-    qtbot.waitUntil(lambda: js("innerHeight===740"))
+    qtbot.waitUntil(lambda: js("window.resizedHeight===740"))
     assert js("fits() && document.getElementById('popResults').clientHeight>=260")
     with qtbot.waitSignal(page.pluginRequested, timeout=3000) as signal:
         js("key('Enter')")
@@ -391,9 +393,30 @@ def test_manager_middle_row_can_cross_origin_and_cancel(start_page, qtbot):
     for destination, offset in ((0, 4), (5, 36), (1, 4)):
         js(f"pointer(document,'pointermove',topY+{destination}*stride+{offset})")
         qtbot.waitUntil(lambda: js(f"list.children[{destination}].classList.contains('wds-placeholder')"))
-    qtbot.waitUntil(lambda: js("""Array.from(list.children).slice(0,7).every(
-        (item,i)=>Math.abs(item.getBoundingClientRect().top-topY-i*stride)<1)"""))
+    qtbot.waitUntil(
+        lambda: js("""Array.from(list.children).slice(0,7).every(
+        (item,i)=>Math.abs(item.getBoundingClientRect().top-topY-i*stride)<1)""")
+    )
     with qtbot.assertNotEmitted(page.prefsChanged, wait=50):
         js("key('Escape')")
     assert js("""list.children[3]===middle && list.scrollHeight===initial &&
         !document.querySelector('.wds-shift,.wds-dragging,.wds-placeholder')""")
+
+
+def test_manager_merges_visibility_and_order_before_grid_return(start_page):
+    _, _, js = start_page
+    js("""window.grid=document.getElementById('grid');
+        window.original=Array.from(grid.children);
+        document.getElementById('manageBtn').click();
+        window.rows=Array.from(document.querySelectorAll('#mgrList .eye'));
+        rows[0].click(); rows[1].click(); rows[0].click();
+        window.moveItem=(i,key)=>rows[i].dispatchEvent(new KeyboardEvent(
+            'keydown',{key,altKey:true,bubbles:true,cancelable:true}));
+        moveItem(0,'ArrowDown');moveItem(0,'ArrowDown');moveItem(3,'ArrowUp');""")
+    assert js("document.querySelector('#mgrList .eye')===rows[1]")
+    assert js("original.every((t,i)=>t===grid.children[i])")
+    js("document.getElementById('mgrDone').click()")
+    assert js("""(() => {
+        const shown=Array.from(document.querySelectorAll('#mgrList .mrow:not(.off)'));
+        return shown.length===grid.children.length && shown.every((r,i)=>r.dataset.key===grid.children[i].dataset.key);
+    })()""")

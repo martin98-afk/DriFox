@@ -103,7 +103,10 @@ class Managers:
 def register_services(pool):
     def provide(ready):
         managers = Managers(ready)
+        # 服务撤销后数据库能力会立即失效。宿主停止时先归档仍在等待模型的任务。
+        events = ready.branch("ui.events")
+        events["ui.events"]()["subscribe"]("plugin.host.stopping", lambda _: managers.close())
         ready.on_dispose(managers.close)
         ready.provide("service.system-subagent:runtime", managers.get)
 
-    pool.inject(["plugin.config.read", "model.config", "model.config_for", "storage.db", "session.send"], provide)
+    pool.inject(["plugin.config.read", "model.config", "model.config_for", "storage.db", "session.send", "ui.events"], provide)

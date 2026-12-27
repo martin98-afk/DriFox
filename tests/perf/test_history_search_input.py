@@ -49,3 +49,24 @@ def test_history_search_input(qtbot, monkeypatch):
             assert result[1:] == [count, True]
             samples.append(result[0])
         print(f"5000 条历史，{term!r} 中位 {median(samples):.2f} ms，最大 {max(samples):.2f} ms")
+
+    # 单独测入列、摘要省略和高亮后的布局，避免把 90 ms 的防抖等待计入渲染。
+    for term, count in (("99", 95), ("en", 5000)):
+        samples = []
+        for _ in range(9):
+            result = js(f"""(() => {{
+                const input = term => {{
+                    search.input.value = term;
+                    search.input.dispatchEvent(new Event('input'));
+                }};
+                input('5');
+                fitAll(host);
+                const start = performance.now();
+                input('{term}');
+                fitAll(host);
+                const height = host.scrollHeight;
+                return [performance.now() - start, list.items.length, host.querySelectorAll('.result-detail').length];
+            }})()""")
+            assert result[1] == count and 0 < result[2] < 40
+            samples.append(result[0])
+        print(f"含排版 {term!r} 中位 {median(samples):.2f} ms，最大 {max(samples):.2f} ms，挂载 {result[2]} 行")

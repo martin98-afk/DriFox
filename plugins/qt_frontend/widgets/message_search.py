@@ -352,7 +352,8 @@ class MessageSearchBar(QFrame):
             return
         self._layout_mode = mode
         self.result_label.setVisible(width >= 280)
-        self._lens.setVisible(not compact)
+        if self._lens is not None:
+            self._lens.setVisible(not compact)
         margin = 4 if compact else 8
         self.layout().setContentsMargins(margin, 4, margin, 4)
         self.layout().setSpacing(2 if compact else 5)
@@ -492,7 +493,8 @@ class MessageSearchBar(QFrame):
 
     def refresh_theme(self) -> None:
         self.input._sync_style()
-        self._lens.setIcon(get_icon("Search"))
+        if self._lens is not None:
+            self._lens.setIcon(get_icon("Search"))
         self.close_button.setIcon(get_icon("关闭"))
         self.next_button.setIcon(get_icon("展开"))
         self.previous_button.setIcon(get_icon("折叠"))

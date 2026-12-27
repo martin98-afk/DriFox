@@ -554,8 +554,8 @@ def register(registry):
         """场景 6c：reload_plugin 精准重载单插件（更新/安装路径），不波及他插件
 
         回归：此前更新路径调 scan_now 全量重扫——装/改一个插件同样
-        卸载并重载全部工具。reload_plugin 只注销目标插件旧工具 →
-        恢复被覆盖的 system 同名工具 → 重注册目标插件当前模块。
+        卸载并重载全部工具。reload_plugin 在临时表试载目标插件，
+        成功后一次发布新定义，保留无关插件的注册对象。
         """
         system_root, user_root = self._setup_user_root(tmp_path, monkeypatch)
         from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
@@ -604,9 +604,10 @@ def register(registry):
         finally:
             unsubscribe()
 
-        # 1) 不暴露中间状态，观察者一次收到完整的新定义。
+        # 1) 订阅时立即收到当前表，重载只发布一次完整的新定义。
         after = reg.snapshot()
-        assert len(published) == 1 and published[0] == after
+        assert len(published) == 2
+        assert published[0] == before and published[1] == after
         assert after.keys() == before.keys() | {"readme"}
         # 2) 旧表中仅目标插件的条目被替换。
         assert {name for name, old in before.items() if old is not after[name]} == pre_loaded

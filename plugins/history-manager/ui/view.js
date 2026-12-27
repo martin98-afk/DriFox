@@ -312,11 +312,8 @@ function fit(text, cls, fade) {
 }
 
 // 会话/项目标题 hover 滑动：溢出时按超出量平移内层文本展示全文。
-// Servo 无合成器，CSS transition 会逐帧整幅重绘；改为 JS 低帧步进（约 12fps），
-// 每步只挪一小段，停下时也不持续耗帧。
-// 节奏参数：约 36 步走完一趟、每步 80ms（原 22 步 × 70ms 速度过快读不全文字）。
+// Servo 每次平移都可能重绘页面。按实际经过时间插值，单程最多 36 步，迟到的帧直接跳过。
 const CAPTION_SLIDE_STEPS = 36;
-const CAPTION_SLIDE_INTERVAL_MS = 80;
 // 悬停后先静置一小段再滑动：鼠标快速划过列表时不该每行都闪一下（对齐 _ElidedLabel）
 const CAPTION_SLIDE_START_DELAY_MS = 300;
 let slidingRow = null;
@@ -325,29 +322,44 @@ function startCaptionSlide(row) {
     if (!state.motion || document.hidden || host.classList.contains('run-state-scrolling')) return;
     slidingRow = row;
     // 先等待悬停意图。快速划过只取消计时器，不读尺寸也不强制布局。
-    const slide = {text: null, timer: null};
+    const slide = {box: null, text: null, timer: null};
     row._slide = slide;
-    const valid = () => row._slide === slide && row.isConnected && !document.hidden && state.motion;
+    const valid = () => row.isConnected && !document.hidden && state.motion;
     slide.timer = window.setTimeout(() => {
+        if (row._slide !== slide) return;
         if (!valid()) return stopCaptionSlide(row);
         const box = row.querySelector('.caption');
         const text = row.querySelector('.caption-text');
         if (!box || !text) return stopCaptionSlide(row);
         const overflow = text.scrollWidth - box.clientWidth;
         if (overflow <= 2) return stopCaptionSlide(row);
+        slide.box = box;
         slide.text = text;
-        const step = Math.max(3, Math.ceil(overflow / CAPTION_SLIDE_STEPS));
-        let pos = 0, dir = 1;
+        const duration = Math.max(300, Math.min(2880, overflow * 24));
+        const interval = Math.max(50, Math.ceil(duration / CAPTION_SLIDE_STEPS));
+        let start = performance.now(), returning = false, previous = 0;
         const tick = () => {
+            if (row._slide !== slide) return;
             if (!valid() || !text.isConnected) return stopCaptionSlide(row);
-            pos = Math.min(overflow, pos + dir * step);
-            // 读完一趟回到标题开头，静置指针不再循环触发 Servo 整页重绘。
-            if (pos <= 0) return stopCaptionSlide(row);
-            text.style.transform = 'translateX(-' + pos + 'px)';
-            if (pos === overflow) dir = -1;
-            slide.timer = window.setTimeout(tick, pos === overflow ? 480 : CAPTION_SLIDE_INTERVAL_MS);
+            const t = Math.max(0, Math.min(1, (performance.now() - start) / duration));
+            // 两端轻缓起停，正文保持接近匀速。尺寸只在起步时读取一次。
+            const progress = t + t * (1 - t) * (t - 0.5);
+            const pos = Math.round(overflow * (returning ? 1 - progress : progress));
+            if (returning && !pos) return stopCaptionSlide(row);
+            if (pos !== previous) {
+                if (!previous) box.dataset.slide = '';
+                // 指示线占裁切盒的 1/4，水平行程为自身宽度的三倍。
+                box.style.setProperty('--read-position', (300 * pos / overflow) + '%');
+                text.style.transform = 'translateX(-' + pos + 'px)';
+                previous = pos;
+            }
+            if (t === 1) {
+                returning = true;
+                start = performance.now() + 480;
+            }
+            slide.timer = window.setTimeout(tick, t === 1 ? 480 + interval : interval);
         };
-        tick();
+        slide.timer = window.setTimeout(tick, interval);
     }, CAPTION_SLIDE_START_DELAY_MS);
 }
 
@@ -356,6 +368,10 @@ function stopCaptionSlide(row) {
     if (!slide) return;
     if (slidingRow === row) slidingRow = null;
     window.clearTimeout(slide.timer);
+    if (slide.box) {
+        slide.box.removeAttribute('data-slide');
+        slide.box.style.removeProperty('--read-position');
+    }
     if (slide.text) slide.text.style.transform = '';
     row._slide = null;
 }
@@ -363,6 +379,11 @@ function stopCaptionSlide(row) {
 document.addEventListener('visibilitychange', () => {
     if (document.hidden && slidingRow) stopCaptionSlide(slidingRow);
 });
+function cancelCaptionSlide() {
+    if (slidingRow) stopCaptionSlide(slidingRow);
+}
+window.addEventListener('resize', cancelCaptionSlide);
+window.addEventListener('blur', cancelCaptionSlide);
 
 // 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点 / 出错红点
 function stateBadge(state) {

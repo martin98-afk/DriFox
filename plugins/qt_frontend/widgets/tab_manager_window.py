@@ -1619,7 +1619,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(100)
         self._resize_timer.timeout.connect(self._on_resize_finished)
-        self._splitter_drag_active = False
+        self._resize_drag_owner = None
         self._resize_waiting_for_drag = False
 
         # ── splitter 拖拽/动画防抖：松手后 ~120ms 落定折叠态 + 恢复节流 ──
@@ -6195,7 +6195,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 交点联动由应用级过滤器接管，不会再向把手派发按下和释放。
         if splitter is not self._splitter:
             return
-        self._set_resize_drag_active(active)
+        self._set_resize_drag_active(splitter, active)
         if active:
             owner = self._content_area.currentWidget()
             self._sidebar_drag_owner = owner if hasattr(owner, "_set_sidebar_drag_live") else None
@@ -8922,11 +8922,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if obj is getattr(self, "_bottom_slot_handle", None):
             kind = event.type()
             if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-                self._set_resize_drag_active(True)
+                self._set_resize_drag_active(obj, True)
             elif (kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton) or kind in (
-                QEvent.UngrabMouse, QEvent.Hide, QEvent.WindowDeactivate
+                QEvent.UngrabMouse,
+                QEvent.Hide,
+                QEvent.WindowDeactivate,
             ):
-                self._set_resize_drag_active(False)
+                self._set_resize_drag_active(obj, False)
             if kind in (QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide):
                 self._sync_bottom_slot_divider()
             elif kind == QEvent.Paint:
@@ -9030,10 +9032,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return True
         return False
 
-    def _set_resize_drag_active(self, active: bool) -> None:
+    def _set_resize_drag_active(self, source: QWidget, active: bool) -> None:
         """拖动分栏时暂缓窗口缩放的收尾，释放后按最新几何收拢一次。"""
-        self._splitter_drag_active = active
-        if not active and self._resize_waiting_for_drag:
+        if active:
+            self._resize_drag_owner = source
+            return
+        if self._resize_drag_owner is not source:
+            return
+        self._resize_drag_owner = None
+        if self._resize_waiting_for_drag:
             self._resize_waiting_for_drag = False
             # 先让把手处理完释放事件，丢弃按下前的宽度快照。新一轮缩放由自身定时器收尾。
             QTimer.singleShot(0, lambda: self._deferred_resize_complete(None))
@@ -9088,7 +9095,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         # 缩放结束的 100ms 防抖可能落在下一次拖动中。此时恢复工作台宽度会让
         # 底部面板一帧收到两次 resize，交点拖动也会被旧的水平尺寸拉回。
-        if self._splitter_drag_active:
+        if self._resize_drag_owner is not None:
             self._resize_waiting_for_drag = True
             return
         # 两拍之间若工作台已开合，旧布局的左右栏宽度都已失效。

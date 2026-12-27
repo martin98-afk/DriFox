@@ -17,9 +17,9 @@ class ServiceError(RuntimeError):
     """单次调用被插件拒绝，通信仍然正常。"""
 
 
-def snapshot_files(root):
+def snapshot_files(root, component="services"):
     """管理器比对与进程试载使用相同的目录边界、文件顺序和读取上限。"""
-    services = root / "services"
+    services = root / component
     if services.is_symlink() or root.is_symlink():
         raise PermissionError("服务目录不允许链接")
     files = []
@@ -41,15 +41,15 @@ def snapshot_files(root):
         yield file, data
 
 
-def _copy(root, target):
-    for file, data in snapshot_files(root):
+def _copy(root, target, component):
+    for file, data in snapshot_files(root, component):
         output = target / file.relative_to(root)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(data)
 
 
 class _Worker:
-    def __init__(self, path, ids, timeout):
+    def __init__(self, path, ids, timeout, *, entry=None, component="services"):
         import multiprocessing
         import socket
 
@@ -60,10 +60,10 @@ class _Worker:
         self.temp = tempfile.TemporaryDirectory(prefix="drifox-service-")
         self.channel, child = socket.socketpair()
         self.process = multiprocessing.get_context("spawn").Process(
-            target=serve, args=(child, self.temp.name, ids), daemon=True, name=f"service-{path.name}"
+            target=entry or serve, args=(child, self.temp.name, ids), daemon=True, name=f"{component}-{path.name}"
         )
         try:
-            _copy(path, Path(self.temp.name))
+            _copy(path, Path(self.temp.name), component)
             self.process.start()
             child.close()
             self._receive(time.monotonic() + timeout)
@@ -177,6 +177,9 @@ class Supervisor:
                     self._ready.clear()
                 threading.Thread(target=self._prepare, name="service-prepare", daemon=True).start()
 
+    def _start_worker(self):
+        return _Worker(self.path, self.ids, self.timeout)
+
     def _prepare(self):
         while True:
             with self._state:
@@ -186,7 +189,7 @@ class Supervisor:
             candidate = retired = None
             error = ""
             try:
-                candidate = _Worker(self.path, self.ids, self.timeout)
+                candidate = self._start_worker()
                 with self._calls:
                     with self._state:
                         if self._closed:

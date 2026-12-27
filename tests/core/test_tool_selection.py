@@ -355,3 +355,26 @@ def test_no_extra_request_when_recall_cannot_fit(setup):
     agent.choose(["库存"], rows, lambda *_: [large(9)], page=1, discover=False, cancelled=lambda: False)
     assert 0 < len(lab.inputs[0]["candidates"]) < len(rows)
     assert agent.requests == 1
+
+
+@pytest.mark.parametrize("change", ["contract", "permission", "long_name"])
+def test_cached_recall_rechecks_visible_results(setup, change):
+    lab = setup
+    agent = lab.events.selection
+    agent.mode = "precise"
+    lab.responses = ['{"search":[{"step":1,"query":"stock"}]}', '{"pick":[1]}']
+    fn = {"name": "a" * 129, "description": "查询库存"}
+    visible = [(1, "tool", fn, "safe", 1, 0)]
+
+    def choose(page):
+        return agent.choose(["库存"], [], lambda *_: visible, page=page, discover=True, cancelled=lambda: False)
+
+    assert choose(1) == choose(2) == ((1, "tool", fn["name"]),)
+    if change == "permission":
+        visible.clear()
+    elif change == "contract":
+        fn["description"] = "修改库存"
+    else:
+        fn["name"] = "a" * 128 + "b"
+    assert choose(2) == ()
+    assert agent.requests == 2 and not agent.cache
