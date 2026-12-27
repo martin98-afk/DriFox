@@ -260,3 +260,32 @@ def test_manifest_swapped_to_fifo_at_open_fails_without_waiting(tmp_path, monkey
         patch.setattr(os, "open", swap_at_open)
         with pytest.raises(OSError, match="普通文件"):
             _manifest_bytes(path)
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "oversize", "pipe"])
+def test_discovery_and_entry_guard_share_manifest_limits(tmp_path, kind, monkeypatch):
+    from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
+    from plugins.extension_host.managers.plugin_manager import _load_manifest_file
+
+    path = tmp_path / ".drifox-plugin/plugin.json"
+    path.parent.mkdir()
+    source = '{"name":"test","module_prefixes":["demo"]}'
+    write(path, source)
+    assert read_manifest_module_prefixes(tmp_path) == ["demo"]
+    if kind == "oversize":
+        write(path, source + " " * (256 * 1024))
+    elif kind == "pipe":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("当前环境不支持命名管道")
+        path.unlink()
+        os.mkfifo(path)
+        monkeypatch.setattr(type(path), "read_text", lambda *a, **kw: pytest.fail("不应打开管道"))
+    else:
+        item = path if kind == "file" else path.parent
+        peer = item.rename(tmp_path / "redirect")
+        try:
+            item.symlink_to(peer, target_is_directory=kind == "directory")
+        except OSError:
+            pytest.skip("当前环境不支持符号链接")
+    assert _load_manifest_file(path) is None
+    assert read_manifest_module_prefixes(tmp_path) == []

@@ -14,6 +14,8 @@ from __future__ import annotations
 import threading
 from typing import Dict, Optional, Tuple
 
+from drifox_zero import turns
+
 from ..contracts.loop_policy import SCOPE_MAIN, SCOPE_SUBAGENT, LoopPolicy
 
 # 各 scope 的默认策略 id（由系统插件 plugins/system-loop-policies/loop_policies/*.py 注册）
@@ -58,6 +60,7 @@ class LoopPolicyRegistry:
             self._active[target_scope] = policy_id
             return True
 
+    @turns.reader
     def get_active(self, scope: str = SCOPE_MAIN) -> LoopPolicy:
         with self._lock:
             active_id = self._active.get(scope, _SCOPE_DEFAULTS[SCOPE_MAIN])
@@ -81,6 +84,7 @@ class LoopPolicyRegistry:
             return BuiltInDefaultLoopPolicy()
         return item[0]
 
+    @turns.reader
     def policies(self, scope: Optional[str] = None) -> Dict[str, LoopPolicy]:
         with self._lock:
             if scope is None:

@@ -224,7 +224,7 @@ def _make_colors_from_context(ctx: dict) -> dict:
         "text_secondary": _qcolor("text_secondary", "#666666", "#aaaaaa"),
         "card_bg": _parse_theme_color(bg) if bg else QColor(33, 33, 38),
         "is_dark": is_dark,
-        "font_family": ctx.get("font_family", "Microsoft YaHei"),
+        "font_family": ctx.get("font_family") or QApplication.font().family(),
         "font_size": ctx.get("font_size", 14),
     }
 
@@ -887,7 +887,7 @@ class FileTreeCard(QWidget):
             self._search_edit.set_feedback("", "", digits=7)
             return
         matches, dirs = self._quick_loaded_matches(pattern)
-        self._proxy_model.set_search_text(pattern, matches, dirs)
+        self._proxy_model.set_loaded_matches(pattern, matches, dirs)
         self._loaded_match_count = len(matches)
         self._search_edit.set_feedback(f"{len(matches)}…", f"已加载内容匹配 {len(matches)} 项，正在检索", digits=7)
         self._queue_search_dirs(dirs)
@@ -1315,7 +1315,7 @@ class FileTreeCard(QWidget):
         self._set_tree_root(self._workspace.set_paths(ctx.get("project_name", ""), paths))
 
         tc = _ctx_text_color(ctx)
-        font_family = ctx.get("font_family", "Microsoft YaHei")
+        font_family = self._colors["font_family"]
         font_size = ctx.get("font_size", 14)
 
         is_dark = ctx.get("is_dark", True)

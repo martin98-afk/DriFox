@@ -428,3 +428,39 @@ class TestViewExpandedStatePreserved:
         finally:
             view.deleteLater()
             QApplication.processEvents()
+
+
+def test_loaded_filter_uses_model_paths_until_disk_results(tmp_path, monkeypatch, qtbot):
+    (tmp_path / "Test.txt").touch()
+    (tmp_path / "other.md").touch()
+    card = FileTreeCard()
+    qtbot.addWidget(card)
+    card._source_model.set_project(str(tmp_path), _scan_dir(tmp_path))
+    proxy = card._proxy_model
+    calls = []
+    normalize = proxy._path_key
+    monkeypatch.setattr(proxy, "_path_key", lambda path: calls.append(path) or normalize(path))
+    card._search_edit.setText("test")
+    card._search_timer.stop()
+    assert proxy.rowCount() == 1 and proxy.index(0, 0).data() == "Test.txt"
+    assert not calls
+    proxy.set_match_results([os.path.join(str(tmp_path), ".", "other.md")], [])
+    assert proxy.rowCount() == 1 and proxy.index(0, 0).data() == "other.md"
+    card._search_edit.clear()
+    assert proxy.rowCount() == 2
+
+
+def test_one_lookup_repairs_sibling_positions_after_refresh(tmp_path):
+    model = FileTreeModel()
+    for title in ("b", "c", "d"):
+        (tmp_path / title).mkdir()
+    model.set_project(str(tmp_path), _scan_dir(tmp_path))
+    siblings = list(model._root_entries)
+    (tmp_path / "a").mkdir()
+    model.refresh_root(_scan_dir(tmp_path))
+    assert model._index_for_node(siblings[-1]).row() == 3
+    assert [item.row_hint for item in siblings] == [1, 2, 3]
+    (tmp_path / "a").rmdir()
+    model.refresh_root(_scan_dir(tmp_path))
+    assert model._index_for_node(siblings[0]).row() == 0
+    assert [item.row_hint for item in siblings] == [0, 1, 2]

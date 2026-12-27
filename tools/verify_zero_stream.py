@@ -65,6 +65,17 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
     write(plugin / ".drifox-plugin/plugin.json", json.dumps(manifest))
     shutil.copy2(project / "tests/ui/fixtures/zero_loopback.py", plugin / "services/__init__.py")
 
+    if not (subagent or mailbox or context):
+        probe = root / "data/plugins/isolated-probe"
+        (probe / ".drifox-plugin").mkdir(parents=True)
+        (probe / "services").mkdir()
+        write(probe / ".drifox-plugin/plugin.json", json.dumps(dict(
+            name="isolated-probe", version="1.0.0", api_version=2, components=dict(services=True),
+            capabilities=["service.isolated-probe:pid"], service_process={"actions": ["pid"]},
+        )))
+        write(probe / "services/__init__.py",
+              'import os\ndef register_services(pool): pool.provide("service.isolated-probe:pid", os.getpid)\n')
+
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as server:
         config = {
             "General": {"UseSystemKeyring": False, "SecretMode": "none", "AutoCheckUpdate": False},
@@ -227,6 +238,14 @@ def drive_stream(app, root):
     previous = registry._service_modules[engine]
     generation = reload_status(engine).get("generation", 0)
     yield from wait(lambda: (root / "both-started").exists(), "both requests in flight")
+    worker = registry._service_scopes["isolated-probe"].worker
+    yield from wait(lambda: worker.snapshot()["ready"], "isolated process started")
+    pid = worker._current.process.pid
+    assert pid and pid != os.getpid()
+    # 在两个真实回合内保存会导致进程直接退出的服务模块。
+    probe_entry = root / "data/plugins/isolated-probe/services/__init__.py"
+    clean_probe = probe_entry.read_text()
+    write(probe_entry, "import os\nos._exit(37)\n")
     background = registry._entries["session.background", "ui"]
     write(entry, incomplete)
     yield from wait(lambda: reload_status(engine).get("error_type") == "ServiceContractError", "partial entry rejected")
@@ -247,6 +266,16 @@ def drive_stream(app, root):
     assert registry._entries["session.background", "ui"] is background
     assert registry.has("service.conversation_engine:stream_probe", "runtime")
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
+    import sys
+
+    business = root / "plugins" / engine / "core/conversation/service.py"
+    live = sys.modules["plugins.conversation_engine.core.conversation.service"]
+    assert business in _sources
+    business_body = business.read_text(encoding="utf-8")
+    write(business, business_body + "\nTURN_PROBE = 1\n")
+    host = PluginHostService.get_instance()
+    yield from wait(lambda: (engine, "services") in getattr(host, "_turn_waiting", {}), "business edit held")
+    write(business, business_body + "\nTURN_PROBE = 2\n")
     updated = (
         source.replace("发送（Enter）", "运行中热更")
         .replace("new_height = max(44, min(300, content_height))", "new_height = max(77, min(300, content_height))")
@@ -258,11 +287,17 @@ def drive_stream(app, root):
     assert partial.startswith(before) and chat._is_streaming and len(partial) < len(expected)
     assert box.height() == 77 and chat._current_assistant_card is card
     yield from wait(lambda: len(card._stream_text_snapshot()) > len(partial), "next piece")
+    yield from wait(lambda: worker.snapshot()["error"], "isolated candidate died")
+    assert worker._current.process.pid == pid and worker._current.process.is_alive() and chat._is_streaming
+    write(probe_entry, clean_probe)
+    assert not hasattr(live, "TURN_PROBE")
     trace("progress", len(partial), len(card._stream_text_snapshot()), box.height())
     tm.grab().save(str(root / "stage-stream-live.png"))
     yield from wait(lambda: not chat._is_streaming, "finish", 18)
     assert card.get_plain_text().strip() == expected
+    yield from wait(lambda: worker.snapshot()["generation"] > 1, "isolated service recovered")
     yield from wait(lambda: (data / "delivered").exists(), "IM complete", 18)
+    yield from wait(lambda: getattr(live, "TURN_PROBE", None) == 2, "latest business edit committed")
     response = (data / "outbox").read_text()
     assert response.strip() == expected
     storage = backend.session_store
@@ -313,6 +348,8 @@ def drive_stream(app, root):
                 im=len(response),
                 im_stored=stored(im_session),
                 service_recovered_while_streaming=True,
+                business_switched_after_turns=True,
+                service_process_crash_contained=True,
                 distinct_sessions=True,
                 distinct_turns=True,
                 reply_metadata_preserved=True,

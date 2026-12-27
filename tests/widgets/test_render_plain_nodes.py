@@ -17,6 +17,11 @@ from plugins.qt_frontend.widgets.render.block_render import _thread_markdown
         "| 甲 | 乙 |\n|---|---|\n| 文本 | a & b |\n| A | **加粗** |",
         "<em>标签</em> &amp; &#123; 与 <https://example.org> 后缀",
         "普通段落\n\n```py\nprint(1)\n```\n\n尾行 `a < b`",
+        "- 甲\n- 乙 **强调** [链接](url) & 🦊\n+ 丙\n* 丁 \n\n    缩进续行",
+        "- 一\n- 二\n\n- 三\n- 四\n\n1. 五\n\n- 六",
+        "- 项目\n- - -\n- 下一行\n\n- 一级\n    - 二级\n- 一级",
+        "- 说明\n- # 标题\n- 1. 编号\n- [ref]: /url\n\n- 引用 [ref]",
+        "- 左 | 右\n- --- | ---\n- 字段 | 值\n\n- 首行\n续行\n- 末尾",
         "    缩进代码\n\n收尾 \x02wzxhzdk:0\x03",
     ],
 )
@@ -65,3 +70,21 @@ def test_code_placeholders_do_not_run_inline_patterns(monkeypatch):
     assert not inputs
     assert "<code>ok</code>" in md.reset().convert("行内 `ok`")
     assert inputs
+
+
+def test_single_line_paragraphs_skip_block_probes(monkeypatch):
+    md = _thread_markdown().reset()
+    full = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5")
+    header = md.parser.blockprocessors["hashheader"]
+    seen = []
+    original = header.test
+
+    def track(parent, block):
+        seen.append(block)
+        return original(parent, block)
+
+    monkeypatch.setattr(header, "test", track)
+    source = "简介\n\n- 普通内容\n- 带 **强调** 的内容\n- # 标题\n- 1. 次级\n\n附录\n----\n\n[注][id]\n\n[id]: /x"
+    assert md.convert(source) == full.convert(source)
+    assert "# 标题" in seen
+    assert "普通内容" not in seen and "简介" not in seen

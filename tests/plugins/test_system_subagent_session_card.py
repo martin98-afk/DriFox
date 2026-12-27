@@ -585,3 +585,28 @@ def test_turn_renderer_escapes_prompt_and_status():
     assert "<img" not in html and "subagent-turn" in html
     data["status"] = 'a"><script>bad</script>'
     assert "<script>" not in mod.render_turn(data)
+
+
+def test_reopen_finished_task_refreshes_turns_added_while_hidden(card, monkeypatch):
+    from types import SimpleNamespace
+
+    turns = [{"turn_id": "t1", "prompt": "初次", "status": "finished"}]
+    store = SimpleNamespace(
+        history=lambda *_: [], turn_headers=lambda *_: list(turns), find_turn=lambda *_: {"thread_id": "th"}
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (SimpleNamespace(thread_store=store), "s"))
+    summary = {"thread_id": "th", "status": "finished"}
+    card.load("t1", "coder", [], summary, lambda: {"found": True, "logs": [], "summary": summary})
+    card._bound_session_id = "s"
+    card.hideEvent(None)
+    turns.append({"turn_id": "t2", "prompt": "补充核对", "status": "running"})
+    card._recover_for_current_session()
+    blocks = card._logs_to_message_blocks()
+    assert [b["data"]["number"] for b in blocks if b.get("custom_type") == "subagent_turn"] == [1, 2]
+    assert card._task_id == "t1"
+    card._start_polling()
+    assert card._poll_timer is not None
+    turns[1] = {**turns[1], "status": "finished"}
+    card._poll_update()
+    assert card._poll_timer is None
+    assert card._logs[-1]["data"]["status"] == "finished"

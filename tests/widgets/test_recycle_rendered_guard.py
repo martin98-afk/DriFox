@@ -197,6 +197,7 @@ def test_unload_batch_mixed_batch_is_atomic(qapp):
 
 def _make_restore_win(vp_range):
     win = _make_win()
+    win.chat_container = QWidget()
     win._is_virtual_recycling = False
     win._message_batch = [[{"role": "assistant", "content": "x"}] for _ in range(10)]
     win._batch_cards = [None] * 10

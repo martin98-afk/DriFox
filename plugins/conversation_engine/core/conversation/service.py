@@ -22,6 +22,8 @@ from typing import Any, Callable, Optional
 
 from loguru import logger
 
+from drifox_zero import turns
+
 from . import events as ev
 from .activity import ActivityListener, ActivityRow, ActivityTable
 from .runtime import RuntimePolicy, SessionRuntime, SessionSubscription
@@ -162,7 +164,10 @@ class ConversationService:
                 rt.refresh_idle(self._clock())
             dispatches, deliveries = self._pump_locked()
         if run is not None:
-            self._stop_run(session_id, run.request_id, runner)
+            try:
+                self._stop_run(session_id, run.request_id, runner)
+            finally:
+                turns.release(self, (session_id, run.request_id))
         with self._lock:
             self._release_runtime_locked(session_id)
         self._flush_deferred_hooks()
@@ -611,6 +616,7 @@ class ConversationService:
             rt.run_active = True
             rt.current_request_id = req.request_id
             rt.refresh_idle(now)
+            turns.pin(self, (sid, req.request_id))
             self._running[sid] = req
             payload = {"request_id": req.request_id, "title": req.title, "project": req.project}
             if req.extra.get("_hook_injected") and req.extra.get("_delivery_id"):
@@ -623,7 +629,8 @@ class ConversationService:
         return dispatches, deliveries
 
     def _finish_run_locked(self, session_id: str) -> None:
-        self._running.pop(session_id, None)
+        if run := self._running.pop(session_id, None):
+            turns.release(self, (session_id, run.request_id))
         rt = self._runtimes.get(session_id)
         if rt is not None:
             rt.run_active = False
@@ -663,19 +670,32 @@ class ConversationService:
                 except Exception:  # noqa: BLE001 - 订阅者异常隔离
                     logger.exception("[ConversationService] 订阅者回调失败")
 
+    def session_version(self, session_id):
+        """在首次派发时确定版本。空白页和仅查看历史的订阅不提前绑定。"""
+        with self._lock:
+            runtime = self._runtimes.get(session_id)
+            if runtime is None:
+                return None
+            if runtime.version is None:
+                runtime.version = turns.Version()
+            return runtime.version
+
     def _dispatch_all(self, dispatches: list[tuple[str, PendingRequest]]) -> None:
+        if dispatches and turns.defer_start(self._dispatch_all, dispatches):
+            return
         for session_id, req in dispatches:
             with self._lock:
                 rt = self._runtimes.get(session_id)
                 runner = rt.runner if rt is not None else None
                 # 锁外派发前复核：期间被 stop/forget 收掉的请求不得再打到（可能已清理的）runner
                 still_current = bool(rt is not None and rt.run_active and rt.current_request_id == req.request_id)
-            if not still_current:
+                version = self.session_version(session_id) if still_current else None
+            if version is None:
                 continue
             start = getattr(runner, "start", None)
             if callable(start):
                 try:
-                    ok = start(req)
+                    ok = version.run(start, req)
                 except Exception:  # noqa: BLE001 - 会话 runner 异常要收口状态、释放并行槽
                     logger.exception("[ConversationService] 会话 runner 启动 run 失败")
                     ok = False
@@ -702,7 +722,7 @@ class ConversationService:
                     )
                 continue
             try:
-                dispatcher(session_id, req)
+                version.run(dispatcher, session_id, req)
             except Exception:  # noqa: BLE001 - 派发失败要收口状态、释放并行槽
                 logger.exception("[ConversationService] 派发 run 失败")
                 self.publish(

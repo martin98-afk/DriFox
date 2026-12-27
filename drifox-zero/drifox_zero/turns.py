@@ -1,0 +1,132 @@
+"""回合与共享代码的切换边界。不在执行用户代码时持锁。"""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+from threading import RLock
+from weakref import WeakKeyDictionary, WeakSet
+
+_lock = RLock()
+_active = WeakKeyDictionary()
+_switching = False
+_waiting = []
+_current = ContextVar("drifox_session_version", default=None)
+_sessions = WeakSet()
+
+
+class Version:
+    """只持有本会话开始后被替换的定义。运行时和最后一个执行分支释放后即可回收。"""
+
+    __slots__ = ("_previous", "__weakref__")
+
+    def __init__(self):
+        self._previous = {}
+        with _lock:
+            _sessions.add(self)
+
+    def run(self, fn, /, *args, **kwargs):
+        with _current.set(self):
+            return fn(*args, **kwargs)
+
+
+def current():
+    return _current.get()
+
+
+def resolve(key, latest):
+    version = _current.get()
+    return latest if version is None else version._previous.get(key, latest)
+
+
+def remember(key, previous):
+    """写时保留同一份旧值。连续发布时，各会话只保留自己首次看到的版本。"""
+    with _lock:
+        for version in list(_sessions):
+            version._previous.setdefault(key, previous)
+
+
+def invalidate(key):
+    """停用和撤权立即生效，不得借历史版本恢复已卸载插件。"""
+    with _lock:
+        for version in list(_sessions):
+            version._previous.pop(key, None)
+
+
+def has_sessions():
+    return bool(_sessions)
+
+
+def reader(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        return method(resolve(self, self), *args, **kwargs)
+
+    return read
+
+
+def preserve_registry(registry, fields):
+    if not _sessions:
+        return
+    from copy import copy
+
+    with _lock:
+        readers = [version for version in list(_sessions) if registry not in version._previous]
+        if not readers:
+            return
+        snapshot = copy(registry)
+        for key in fields:
+            setattr(snapshot, key, copy(getattr(registry, key)))
+        for version in readers:
+            version._previous[registry] = snapshot
+
+
+def pin(owner, key):
+    with _lock:
+        _active.setdefault(owner, set()).add(key)
+
+
+def release(owner, key):
+    with _lock:
+        keys = _active.get(owner)
+        if keys:
+            keys.discard(key)
+            if not keys:
+                del _active[owner]
+
+
+def active():
+    with _lock:
+        return bool(_active)
+
+
+def busy():
+    with _lock:
+        return bool(_active) or _switching
+
+
+def defer_start(callback, *args):
+    """恰在切换过程中派发的请求等到提交或回滚后，再由会话服务复核请求 ID。"""
+    with _lock:
+        if not _switching:
+            return False
+        _waiting.append((callback, args))
+        return True
+
+
+@contextmanager
+def publication(*, concurrent=False):
+    global _switching
+    with _lock:
+        accepted = not _switching and (concurrent or not _active)
+        if accepted:
+            _switching = True
+    try:
+        yield accepted
+    finally:
+        if accepted:
+            with _lock:
+                _switching = False
+                queue = _waiting[:]
+                _waiting.clear()
+            for callback, args in queue:
+                callback(*args)

@@ -49,7 +49,7 @@ class QuestionPreview:
 def question_identity(msg):
     """历史提问的时间戳、文本摘要与标题原文，兼容已有书签。"""
     content = msg.get("content")
-    text = engine_messages.content_to_text(content)
+    text = content if isinstance(content, str) else engine_messages.content_to_text(content)
     stamp = msg.get("ts_ms") or msg.get("timestamp", "")
     digest = blake2s(text.encode("utf-8", errors="replace"), digest_size=12).hexdigest()
     return f"{stamp}/{digest}", text
@@ -139,10 +139,13 @@ def question_previews(messages):
     rows = []
     occurrences = Counter()
     orphan = False
+    # 一次快照只解析一次服务成员，下次刷新仍从能力池取最新实现。
+    is_hook = engine_messages.is_hook_message
+    user_turn_id = engine_messages.user_turn_id
     for msg in messages:
         role = msg.get("role")
         if role == "user":
-            if engine_messages.is_hook_message(msg):
+            if is_hook(msg):
                 # 流式 hook 注入的团队邮件不进刻度；它触发的回复也不得挂到
                 # 上一个真实提问的预览里（否则预览显示的是邮件轮次的回复）。
                 # 非流式的普通任务邮件不走此分支，照常生成刻度行。
@@ -151,9 +154,9 @@ def question_previews(messages):
                 continue
             orphan = False
             content = msg.get("content")
-            turn_id = engine_messages.user_turn_id(msg)
+            turn_id = user_turn_id(msg)
             if turn_id:
-                text = engine_messages.content_to_text(content)
+                text = content if isinstance(content, str) else engine_messages.content_to_text(content)
                 key = f"turn:{turn_id}"
             else:
                 identity, text = question_identity(msg)

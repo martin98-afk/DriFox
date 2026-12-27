@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Dict
 
-from .blocks import BlockRender
+from .blocks import KIND_CUSTOM, BlockRender
 
 # 每卡缓存上限。普通消息 block 数实测最多 11（全库统计），但活动长文本会按
 # 闭合段拆成稳定块（96k 纯段落约 400 段），上限必须覆盖一整条长消息，否则
@@ -53,6 +53,11 @@ class BlockCache:
         self._items.move_to_end(key)
         while len(self._items) > self._max:
             self._items.popitem(last=False)
+
+    def invalidate_custom(self) -> None:
+        # 自定义块的指纹只包含数据，不含渲染器版本。其余正文、工具等继续复用。
+        for key in [key for key, item in self._items.items() if item.kind == KIND_CUSTOM]:
+            del self._items[key]
 
     def clear(self) -> None:
         self._items.clear()

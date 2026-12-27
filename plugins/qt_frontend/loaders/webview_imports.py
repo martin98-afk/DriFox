@@ -5,7 +5,6 @@ from functools import cached_property
 from hashlib import sha256
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
-from stat import S_ISREG
 import sys
 from types import CodeType, ModuleType
 from weakref import WeakValueDictionary
@@ -91,8 +90,17 @@ class _PluginSourceLoader(SourceFileLoader):
     _compiled: WeakValueDictionary[tuple[str, str, bytes, type], CodeType] = WeakValueDictionary()
 
     def get_code(self, fullname):
+        from drifox_zero.loaders._source_file import read_source
+
         path = self.get_filename(fullname)
-        return self.compile_source(fullname, path, self.get_data(path))
+        source = Path(path)
+        # 预检与真正导入都要验证，避免检查后重定向到另一插件的目录。
+        policy = getattr(sys.modules.get(fullname.partition(".")[0]), _POLICY, None)
+        if policy is not None:
+            relative = source.absolute().relative_to(policy.ui_path.absolute())
+            if ".." in relative.parts or any((policy.ui_path / part).is_symlink() for part in relative.parents):
+                raise ImportError(f"UI 子模块目录不可信: {path}")
+        return self.compile_source(fullname, path, read_source(source))
 
     def compile_source(self, fullname, path, source, prepared: CodeType | None = None):
         # UI 入口传入已审计的 str，子模块读取原始 bytes。编码声明对两者的处理方式不同。
@@ -192,9 +200,6 @@ def preflight_children(modules: dict) -> list[CodeType]:
         loader = getattr(child, "__loader__", None)
         if isinstance(loader, _PluginSourceLoader):
             try:
-                # 旧路径可能已变成管道或设备，预检不能在 UI 线程等待特殊文件。
-                if not S_ISREG(Path(loader.path).stat().st_mode):
-                    raise ImportError(f"子模块路径不再是普通文件: {loader.path}")
                 # 使用独立 loader，不能改写当前版本持有的 _code。
                 codes.append(_PluginSourceLoader(key, loader.path).get_code(key))
             except FileNotFoundError:

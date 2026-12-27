@@ -45,6 +45,14 @@ def test_failed_preflight_preserves_instance(loaded, broken):
     assert registry.is_loaded(NAME) and registry.updates == [1]
 
 
+def test_relative_plugin_root_keeps_nested_imports(loaded, monkeypatch):
+    registry, root = loaded
+    monkeypatch.chdir(root.parent)
+    write_text_keep_eol(root / "ui/nested/value.py", "version = 2")
+    assert registry.reload_plugin(NAME, root.relative_to(root.parent))
+    assert registry.updates[-1] == 2
+
+
 def test_nested_same_size_edit_and_rollback(loaded):
     registry, root = loaded
     original = sys.modules[MODULE]
@@ -363,3 +371,21 @@ def test_frozen_child_skips_interpreter_and_oversized_source(loaded, monkeypatch
             worker.submit(prep.prepare_changes, [(2, str(path))], ui=True, ui_root=root / "ui").result(timeout=5)
             assert (path in prep._pending) == (size == prep._MAX_BYTES)
             assert registry.reload_plugin(NAME, root) and registry.updates[-1] == 7
+
+
+@pytest.mark.parametrize("redirect", ["entry", "child", "parent"])
+def test_symlink_replacement_preserves_active_ui(loaded, redirect):
+    registry, root = loaded
+    original = sys.modules[MODULE]
+    target = root / {"entry": "ui/__init__.py", "child": "ui/nested/value.py", "parent": "ui/nested"}[redirect]
+    outside = root / target.name
+    target.rename(outside)
+    try:
+        target.symlink_to(outside, target_is_directory=outside.is_dir())
+    except OSError:
+        pytest.skip("当前环境不支持创建符号链接")
+    assert not registry.reload_plugin(NAME, root)
+    assert registry.updates == [1] and sys.modules[MODULE] is original
+    target.unlink()
+    outside.rename(target)
+    assert registry.reload_plugin(NAME, root)

@@ -163,3 +163,51 @@ def test_payload_eviction_and_isolation(sample, monkeypatch):
     assert store.size == 136 and b"aaaa" not in store._payloads
     assert store.issue(owner, path, b"xxxx", [(1, 1)] * 4) is None
     assert store.size == 136
+
+
+def test_snapshot_indexes_follow_actual_payload_lifetime(sample, monkeypatch):
+    path, ctx = sample
+    engine = ft._edit_engine
+    store, owner = engine.state(ctx)
+    raw = b"def f(): pass\n"
+    spans = [(1, 1, "f")]
+    monkeypatch.setattr(engine, "MAX_CACHE", len(raw) + 64)
+    assert store.issue(owner, path, raw, [(1, 1)])
+    store.remember_python_spans(raw, spans)
+    tag = store.fingerprint(raw)
+    assert store.python_spans(raw) == tuple(spans)
+    assert store._fingerprints == {raw: tag}
+    assert store.issue(owner, path, b"other", [(1, 1)])
+    # 淘汰后才完成的索引或哈希计算不能把已释放的正文重新挂回缓存。
+    store.remember_python_spans(raw, spans)
+    assert store.fingerprint(raw) == tag
+    assert raw not in store._fingerprints and store.python_spans(raw) is None
+
+
+def test_cache_sharing_never_transfers_visibility(sample):
+    path, ctx = sample
+    path = path.with_suffix(".py")
+    path.write_bytes(b"def first(): return 1\ndef last(): return 2\n")
+    a, b = ({**ctx, "session_id": sid} for sid in ("a", "b"))
+    first = ft._read_impl(a, path=path.name, mode="symbols", symbols=["first"])
+    last = ft._read_impl(b, path=path.name, mode="symbols", symbols=["last"])
+    assert first.success and last.success
+    assert "first" not in last.content and "last" not in first.content
+    for ref in (first.data["ref"], last.data["ref"], None):
+        result = ft._edit_impl(b, path=path.name, ref=ref, oldString="return 1", newString="return 3")
+        assert not result.success
+    assert path.read_bytes() == b"def first(): return 1\ndef last(): return 2\n"
+
+
+def test_grep_does_not_parse_filename_as_matching_lines(sample):
+    path, ctx = sample
+    path = path.with_name("demo\n1:not-a-match.txt")
+    try:
+        path.write_bytes(b"before\nactual\n")
+    except OSError:
+        pytest.skip("当前文件系统不支持文件名含换行")
+    output = ft._grep_impl(ctx, path=path.name, pattern="actual")
+    assert output.success and path.name + "#" in output.content
+    store, owner = ft._edit_engine.state(ctx)
+    ref = output.data["refs"][path.name]
+    assert store.find(owner, path, ref).visible == ((2, 2),)

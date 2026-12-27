@@ -58,7 +58,7 @@ emit(rows);
 
 `parallel` 只并发执行注册时声明 `ptc_parallel` 的安全只读工具，当前为 `read`、`list`、`glob`、`grep`，最多 8 路。混入不允许并行的调用会在对应结果中返回 `parallel_not_allowed`，同批其他安全项继续执行。工具在审批期间被替换仍会中止整批。调用预算或回传预算不足时，结果末尾用一条错误记录汇总未执行项，并附从 0 开始的 `start_index` 与 `skipped_count`。
 
-`tools.batch(name, argsList, options)` 对同一工具一次提交多组参数，减少脚本与宿主之间的往返。默认 `concurrency` 为自动模式，安全只读工具最多并行 8 路，其他工具按序执行。显式设为 `1` 可强制串行。显式设为大于 `1` 时，会并发执行同一工具的调用，即使工具没有 `ptc_parallel` 标记。每项仍单独经过会话可见性、参数校验、Hook 和权限审批。写入或 Bash 任务可能互相影响，只对彼此独立的任务使用。按输入顺序返回 `{ok,error,data,text}` 结果。预算不足时末尾追加一条错误汇总，含从 0 开始的 `start_index` 与 `skipped_count`，避免为大量未执行项重复生成错误行。`settle:false` 会在失败批次后停止提交后续任务并抛出首个错误，异常的 `results` 包含已返回的整批行，`completed` 只含成功项。并行波次中其他任务可能已经完成。
+`tools.batch(name, argsList, options)` 对同一工具一次提交多组参数，减少脚本与宿主之间的往返。默认 `concurrency` 为自动模式，安全只读工具最多并行 8 路，其他工具按序执行。显式设为 `1` 可强制串行。显式设为大于 `1` 时，会并发执行同一工具的调用，即使工具没有 `ptc_parallel` 标记。每项仍单独经过会话可见性、参数校验、Hook 和权限审批。写入或 Bash 任务可能互相影响，只对彼此独立的任务使用。按输入顺序返回 `{ok,error,data,text}` 结果。预算不足时末尾追加一条错误汇总，含从 0 开始的 `start_index` 与 `skipped_count`，避免为大量未执行项重复生成错误行。`settle:false` 会在失败批次后停止提交后续任务并抛出首个错误，异常的 `results` 包含已返回的整批行，`completed` 只含成功项。并行波次中其他任务可能已经完成。单批内复用线程池，每组结束后检查预算和停止条件。批次执行中若已注册的本地工具被替换，后续调用中止，已执行项不会自动重放。
 
 ```js
 const rows = await tools.batch('read', paths.map(path => ({path})));
@@ -96,7 +96,7 @@ emit({head: a.text.slice(0, 80), hits: b.text.length});
 
 `description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。`tools.artifact(path, description)` 和 `tools.artifact({path, description})` 等价。批量登记可用已启用的 `tools.show_artifacts({items})`。
 
-`emit` 和 `text` 共用一个输出位置，优先于 `return`。调用一次直接返回该值；多次调用按顺序追加为 JSON 数组，例如 `emit('a'); emit({b:1})` 返回 `["a",{"b":1}]`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具调用预算用量、目录查询数、工具耗时、桥接请求与回传字节数、拒绝回传字节数、最终输出字节数、emit 快照大小和压缩估算。
+`emit` 和 `text` 共用一个输出位置，优先于 `return`。调用一次直接返回该值；多次调用按顺序追加为 JSON 数组，例如 `emit('a'); emit({b:1})` 返回 `["a",{"b":1}]`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具调用预算用量、目录查询数、工具耗时、桥接请求与回传字节数、拒绝回传字节数、最终输出字节数、emit 快照大小和压缩估算。输出和快照大小均按 UTF-8 字节计量。
 
 ```js
 const page = tools.glob({pattern: 'plugins/system-ptc/**/*.py', limit: 20});
@@ -110,8 +110,17 @@ emit({rows, next: page.next_offset});
 
 - `tools.glob({pattern, path?, offset?, limit?, include_hidden?, max_entries?})`、`tools.list({path?, offset?, limit?})` 返回 `{items, next_offset}`。`glob` 给出路径，`list` 给出目录项名称，目录带 `[DIR] ` 前缀。下一页传 `offset: next_offset`，结束为 `null`。`include_hidden` 让通配符匹配点文件与点目录（`.drifox*`、`.worktrees`、`.git` 等仍排除，`.drifox-plugin` 插件清单目录例外可见）。`max_entries` 限制扫描目录项；超出时返回已扫描部分，末尾提示不完整并在 `data.truncated` 标记。
 - `tools.read({path, startline?, endline?, show_line_numbers?})` 返回 `{text, next_startline}`。一次至多 500 行，下一页用 `startline: next_startline`，结束为 `null`。只支持文本，正文沿用内置工具的行末处理，不适合按字节统计。
-- `tools.readAll/globAll/listAll` 返回 `{kind, value, count, truncated, next, error}`。`readAll` 的 `value` 是文本，`globAll/listAll` 的 `value` 是数组。旧字段仍可在脚本中读取，但序列化输出只包含统一字段。页间遇到可恢复错误时保留已读内容，`error` 附错误码与消息，`next` 指向失败页的起始位置，可修正参数后续读。
-- `tools.grep({pattern, path?, include?, context?, files_only?, max_matches?, max_files?})` 返回 `{text}`，默认取 100 处、最多 500 处；默认跳过 `.worktrees`、`.drifox*`、`logs`，要搜这些目录需显式传 `path`。`max_files` 限制候选文件数；超出时只扫描前 N 个，末尾提示不完整并在 `data.truncated` 标记。大仓库务必限定 `path`。
+- `tools.readAll/globAll/listAll` 返回 `{kind, value, count, truncated, next, error}`。`readAll` 的 `value` 是文本，`globAll/listAll` 的 `value` 是数组。旧字段仍可在脚本中读取，但序列化输出只包含统一字段。多行文本页超过 1 MiB 时，`readAll` 会从同一行缩页重读，每次至少减半。每次读取均重新审批并占用调用预算。单行仍超限、被拒绝或预算耗尽时不会继续缩页。`globAll` 达到 `max_entries` 后会翻完已扫描部分，在 `truncated` 和 `error.code=scan_limit` 中说明扫描不完整。此时即使 `next=null` 也应缩小范围或提高扫描预算后从头扫描。页间遇到其他可恢复错误时保留已读内容，`error` 附错误码与消息，`next` 指向失败页的起始位置，可修正参数后续读。
+- `tools.grep({pattern, path?, include?, context?, files_only?, max_matches?, max_files?})` 返回 `{text, truncated, refs?}`。默认 100 处、最多 500 处，`files_only:true` 时按文件计数并返回完整路径数组 `items`，无匹配时为空数组。命中上限、候选文件上限或展示长度导致结果不全时，`truncated` 为真。默认跳过 `.worktrees`、`.drifox*`、`logs`，要搜这些目录需显式传 `path`。大仓库请限定搜索范围。
+
+一次脚本可先检索再批量读取，保留每个失败项。下面的例子只取每份文件的前 5 行。
+
+```js
+const found = tools.grep({pattern: '^def build', include: '*.py', files_only: true});
+if (found.truncated) return {partial: true, paths: found.items};
+const rows = await tools.batch('read', found.items.map(path => ({path, endline: 5})));
+return rows.map((r, i) => ({path: found.items[i], ok: r.ok, result: r.ok ? r.text : r.error}));
+```
 
 ## 执行边界
 

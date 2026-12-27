@@ -92,3 +92,84 @@ def analyze(path, module_name, previous, source, old):
     snapshot, edits, codes, rejection = result
     changes = tuple(live_source._Edit(parents, name, _unpack(a), _unpack(b)) for parents, name, a, b in edits)
     return live_source._Prepared(previous, source, snapshot, changes, codes, time.monotonic() + 10, rejection=rejection)
+
+
+def _service_in_worker(engine, source, filename, optimize):
+    import marshal
+    import sys
+
+    sys.path.insert(0, engine)
+    try:
+        from drifox_zero.loaders import _service_code
+    finally:
+        sys.path.pop(0)
+    return marshal.dumps(_service_code.analyze(source, filename, optimize))
+
+
+def _compile_service(source, filename, optimize):
+    from drifox_zero.loaders import _service_code
+
+    result = _isolated(
+        len(source),
+        _service_in_worker,
+        str(Path(_service_code.__file__).resolve().parents[2]),
+        source,
+        filename,
+        optimize,
+    )
+    return result if result is not None else _service_code.analyze(source, filename, optimize)
+
+
+def prepare_service_files(root, changed, active=None):
+    """优先准备事件指向的源码，剩余名额给上一代实际加载的文件。"""
+    from importlib.util import decode_source
+
+    from drifox_zero.loaders import _service_code
+    from drifox_zero.loaders._source_file import read_source
+
+    # 长时间未编辑时缓存可能已过期。剩余名额给上代实际导入的文件，不遍历整包。
+    pending = sorted(changed)
+    if active and len(pending) < 8:
+        from itertools import islice
+
+        pending.extend(islice((path for path in active if path not in changed), 8 - len(pending)))
+    identical = set()
+    for path in pending[:8]:
+        if path.suffix != ".py" or not path.is_relative_to(root) or ".." in path.parts:
+            continue
+        try:
+            if path.is_symlink() or path.resolve() != path or path.stat().st_size > _service_code.MAX_BYTES:
+                continue
+            raw = read_source(path, _service_code.MAX_BYTES + 1)
+            if len(raw) > _service_code.MAX_BYTES:
+                continue
+            if active and active.get(path) == _service_code.revision(raw):
+                identical.add(path)
+            if len(raw) >= 4096:
+                _service_code.prepare(path, decode_source(raw), compiler=_compile_service)
+        except OSError, SyntaxError, UnicodeError, LookupError, ValueError:
+            # 文件可能尚未写完，正式加载时按当时的字节给出诊断。
+            continue
+    return identical
+
+
+def prepare_services(plugin, events) -> bool:
+    """只在已发布文件原样保存、无重试且清单仍有效时允许消重。"""
+    from drifox_zero.loaders import service_loader
+
+    if plugin is None or "service_process" in plugin.manifest or len(events) > 16:
+        return False
+    active = service_loader.active_sources(plugin)
+    changed = {Path(filename) for kind, filename in events if kind != 3}
+    identical = prepare_service_files(plugin.path.resolve() / "services", changed, active)
+    return bool(
+        active
+        and changed
+        and changed <= identical
+        and active.keys() <= identical
+        and not plugin.manifest.get("module_prefixes")
+        and not plugin.manifest.get("reload_paths")
+        and plugin.manifest_matches_disk()
+        and plugin.runtime.snapshot(plugin, not plugin.disabled_by_user, frozenset())["state"] == "active"
+        and service_loader.active_sources(plugin) is active
+    )

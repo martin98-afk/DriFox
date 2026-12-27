@@ -14,6 +14,8 @@ from __future__ import annotations
 import threading
 from typing import Any, Dict, Optional, Tuple
 
+from drifox_zero import turns
+
 from loguru import logger
 
 from ..contracts.dialogue_engine import EngineFactory
@@ -39,17 +41,20 @@ class EngineRegistry:
             for k in dead:
                 del self._factories[k]
 
+    @turns.reader
     def get_factory(self, slot: str) -> Optional[EngineFactory]:
         with self._lock:
             item = self._factories.get(slot)
         return item[0] if item else None
 
+    @turns.reader
     def get_source(self, slot: str) -> str:
         """获取槽位的注册来源（plugin:<name> / "" 表示内置；无注册时返回 ""）"""
         with self._lock:
             item = self._factories.get(slot)
         return item[1] if item else ""
 
+    @turns.reader
     def factories(self) -> Dict[str, EngineFactory]:
         with self._lock:
             return {k: v[0] for k, v in self._factories.items()}

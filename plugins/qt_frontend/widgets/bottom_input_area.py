@@ -57,7 +57,7 @@ from ..qt.controls import ComboBox, TextEdit, TransparentToolButton
 from ..qt.icon import IconWidget
 from ..utils.app_icon import AppIcon
 
-from ..utils.motion import retarget
+from ..utils.motion import HoverMotion, retarget
 from ..utils.scroll_tuning import install_fast_wheel
 
 from .composer_surface import update_outline
@@ -112,11 +112,44 @@ def _widget_desc(widget) -> str:
     return f"{type(widget).__name__}({widget.objectName() or '-'})"
 
 
-# 正文中的附件引用占位符：[[basename]]
-# 这是附件的 **文本表示**，服务于所有纯文本通道（toPlainText、输入历史、
-# 发送文本构建、反向同步扫描）。屏幕上的呈现由下面的 inline object 胶囊负责，
-# 二者由 SendableTextEdit.toPlainText() 双向对齐。
-_PLACEHOLDER_RE = re.compile(r"\[\[([^\]]*)\]\]")
+# 也消耗未闭合的 [[...，避免在日志或数组中从每个 [[ 重扫到文末。
+_PLACEHOLDER_CANDIDATE = re.compile(r"\[\[([^\]]*+)(\]\])?")
+
+
+def placeholder_matches(text: str):
+    if "[[" in text:
+        for match in _PLACEHOLDER_CANDIDATE.finditer(text):
+            if match[2]:
+                yield match
+
+
+def placeholder_names(text: str) -> list[str]:
+    return [match[1] for match in placeholder_matches(text)]
+
+
+def strip_placeholders(text: str) -> str:
+    pieces = []
+    pos = 0
+    for match in placeholder_matches(text):
+        pieces.append(text[pos:match.start()])
+        pos = match.end()
+    if not pos:
+        return text
+    pieces.append(text[pos:])
+    return "".join(pieces)
+
+
+def _qt_spans(text, spans):
+    """顺序把不重叠的 Python 区间换成 Qt UTF-16 坐标，表情符号占两格。"""
+    prev = offset = 0
+    for start, end, value in spans:
+        if start < prev:
+            continue
+        offset += len(text[prev:start].encode("utf-16-le", "surrogatepass")) // 2
+        stop = offset + len(text[start:end].encode("utf-16-le", "surrogatepass")) // 2
+        yield offset, stop, value
+        prev, offset = end, stop
+
 
 # 输入框「必然超过 maxHeight」的快速判据（见 _adjust_height_to_content）。
 # 输入框 maxHeight=300、上下 padding 14，即最多容纳 286px 正文；字号 15px。
@@ -1082,29 +1115,23 @@ class SendableTextEdit(TextEdit):
             block = block.next()
         return max(0, self.document().characterCount() - 1)
 
-    def _command_mention_at(self, doc_pos: int) -> Optional[str]:
-        """doc_pos 所在 fragment 是命令胶囊时返回命令名，否则 None"""
-        if doc_pos < 0:
+    def _mention_at(self, doc_pos: int, kind: int, prop: int) -> Optional[str]:
+        """普通退格不遍历段落。仅在对象字符处核对所在段的格式和边界。"""
+        doc = self.document()
+        if doc_pos < 0 or doc.characterAt(doc_pos) != _OBJECT_REPLACEMENT:
             return None
-        block = self.document().begin()
-        while block.isValid():
-            if block.position() > doc_pos:
+        it = doc.findBlock(doc_pos).begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid() and frag.position() <= doc_pos < frag.position() + frag.length():
+                if self._is_mention_frag(frag) and frag.charFormat().objectType() == kind:
+                    return frag.charFormat().stringProperty(prop) or ""
                 break
-            it = block.begin()
-            while not it.atEnd():
-                frag = it.fragment()
-                if not frag.isValid():
-                    it += 1
-                    continue
-                if frag.position() <= doc_pos < frag.position() + frag.length():
-                    if self._is_mention_frag(frag):
-                        fmt = frag.charFormat()
-                        if fmt.objectType() == _COMMAND_MENTION_TYPE:
-                            return fmt.stringProperty(_COMMAND_MENTION_NAME_PROP) or ""
-                    return None
-                it += 1
-            block = block.next()
+            it += 1
         return None
+
+    def _command_mention_at(self, doc_pos: int) -> Optional[str]:
+        return self._mention_at(doc_pos, _COMMAND_MENTION_TYPE, _COMMAND_MENTION_NAME_PROP)
 
     def _is_known_command_token(self, name: str) -> bool:
         """命令名是否已知（精确或剥 display_name 后缀后匹配），与
@@ -1179,34 +1206,13 @@ class SendableTextEdit(TextEdit):
         ins.setPosition(check_pos + 1, QTextCursor.KeepAnchor)
         # 干净 charFormat：防胶囊格式残留污染解封后的文本
         ins.insertText(full, QTextCharFormat())
-        new_pos = check_pos + len(full) if backspace else check_pos
+        new_pos = ins.position() if backspace else check_pos
         cursor.setPosition(new_pos)
         self.setTextCursor(cursor)
         return True
 
     def _file_mention_at(self, doc_pos: int) -> Optional[str]:
-        """doc_pos 所在 fragment 是文件胶囊时返回绝对路径，否则 None"""
-        if doc_pos < 0:
-            return None
-        block = self.document().begin()
-        while block.isValid():
-            if block.position() > doc_pos:
-                break
-            it = block.begin()
-            while not it.atEnd():
-                frag = it.fragment()
-                if not frag.isValid():
-                    it += 1
-                    continue
-                if frag.position() <= doc_pos < frag.position() + frag.length():
-                    if self._is_mention_frag(frag):
-                        fmt = frag.charFormat()
-                        if fmt.objectType() == _FILE_MENTION_TYPE:
-                            return fmt.stringProperty(_FILE_MENTION_PATH_PROP) or ""
-                    return None
-                it += 1
-            block = block.next()
-        return None
+        return self._mention_at(doc_pos, _FILE_MENTION_TYPE, _FILE_MENTION_PATH_PROP)
 
     def _unfold_file_mention_if_at_cursor(self, backspace: bool) -> bool:
         """光标紧贴文件胶囊按 Backspace/Delete 时解封为 "@相对路径"
@@ -1242,15 +1248,14 @@ class SendableTextEdit(TextEdit):
         full = "@" + rel.replace("\\", "/")
         # @ 前不是单词边界（中文紧邻、句读）时补一个空格：否则
         # _on_at_trigger_check 的边界判定拒绝这个 @，卡片不会重开
-        text = TextEdit.toPlainText(self)
-        if check_pos > 0 and text[check_pos - 1] not in (" ", "\n", "\t", "\r"):
+        if check_pos > 0 and self.document().characterAt(check_pos - 1) not in " \n\t\r\u2028\u2029\xa0":
             full = " " + full
         ins = QTextCursor(self.document())
         ins.setPosition(check_pos)
         ins.setPosition(check_pos + 1, QTextCursor.KeepAnchor)
         # 干净 charFormat：防胶囊格式残留污染解封后的文本
         ins.insertText(full, QTextCharFormat())
-        new_pos = check_pos + len(full) if backspace else check_pos
+        new_pos = ins.position() if backspace else check_pos
         cursor.setPosition(new_pos)
         self.setTextCursor(cursor)
         return True
@@ -1800,7 +1805,7 @@ class SendableTextEdit(TextEdit):
         # perf: 复用调用方传入的 text（None 时自取，其他调用点行为不变）
         if text is None:
             text = self.toPlainText()
-        current = _PLACEHOLDER_RE.findall(text)
+        current = placeholder_names(text)
         last = self._last_placeholder_names
 
         # 程序化改文本：只校准基线
@@ -1936,43 +1941,30 @@ class SendableTextEdit(TextEdit):
         """
         doc = self.document()
         spans: list[tuple[int, int]] = []
-        block = doc.begin()
-        while block.isValid():
-            it = block.begin()
-            while not it.atEnd():
-                frag = it.fragment()
-                if frag.isValid():
-                    fmt = frag.charFormat()
-                    if (
-                        fmt.objectType() == _FILE_MENTION_TYPE
-                        and (fmt.stringProperty(_FILE_MENTION_PATH_PROP) or "") == path
-                    ):
-                        spans.append((frag.position(), frag.position() + frag.length()))
-                it += 1
-            block = block.next()
+        match = doc.find(_OBJECT_REPLACEMENT)
+        while not match.isNull():
+            if self._file_mention_at(match.selectionStart()) == path:
+                spans.append((match.selectionStart(), match.selectionEnd()))
+            match = doc.find(_OBJECT_REPLACEMENT, match)
 
         if not spans:
             return False
 
-        last = doc.characterCount() - 1
+        cursor = QTextCursor(doc)
         # 守卫：删除会同步触发 textChanged → _sync_placeholder_removals，
         # 不抑制的话这次程序化删除会被误判成「用户删了引用」，反过来再删一遍附件。
         self._syncing_attachments = True
         try:
             # 从后往前删：前面的 span 位置不会因删除而偏移
+            cursor.beginEditBlock()
             for start, end in reversed(spans):
-                cursor = QTextCursor(doc)
                 cursor.setPosition(start)
-                stop = end
-                # 连胶囊后紧跟的一个空格一起删，避免正文里留下一串空格
-                probe = QTextCursor(doc)
-                probe.setPosition(end)
-                probe.setPosition(min(end + 1, last), QTextCursor.KeepAnchor)
-                if probe.selectedText() == " ":
-                    stop = end + 1
+                # 连胶囊后紧跟的一个空格一起删。
+                stop = end + int(doc.characterAt(end) == " ")
                 cursor.setPosition(stop, QTextCursor.KeepAnchor)
                 cursor.removeSelectedText()
         finally:
+            cursor.endEditBlock()
             self._syncing_attachments = False
         return True
 
@@ -1995,7 +1987,8 @@ class SendableTextEdit(TextEdit):
         且转换后 toPlainText() 重新展开为同样的 [[basename]] / @名字，
         快照不变。
         """
-        name_colors = self._collect_assistant_name_colors()
+        raw = super().toPlainText()
+        name_colors = self._collect_assistant_name_colors() if "@" in raw else {}
         if not attachments and not name_colors:
             return
         # basename → 待消耗路径队列（同名文件按占位符出现顺序逐个消耗）
@@ -2005,9 +1998,8 @@ class SendableTextEdit(TextEdit):
 
         # 此刻文档内无胶囊对象，super().toPlainText() 与重写版等价且更省事；
         # 文件占位符与 @名字 两种模式不重叠，span 可在同一份文本上收集
-        raw = super().toPlainText()
         spans: list[tuple[int, int, QTextCharFormat]] = []
-        for m in _PLACEHOLDER_RE.finditer(raw):
+        for m in placeholder_matches(raw):
             queue = queues.get(m.group(1))
             if queue:
                 # 正序消耗：正文第 N 个同名占位符 ↔ 附件列表第 N 个同名路径
@@ -2018,18 +2010,19 @@ class SendableTextEdit(TextEdit):
             return
 
         # 从后往前替换：前面的 span 位置不会因替换而偏移
-        spans.sort(key=lambda s: s[0], reverse=True)
-        doc = self.document()
+        spans.sort(key=lambda s: s[0])
+        cursor = QTextCursor(self.document())
+        syncing = self._syncing_attachments
         self._syncing_attachments = True
+        cursor.beginEditBlock()
         try:
-            for start, end, fmt in spans:
-                cursor = QTextCursor(doc)
+            for start, end, fmt in reversed(list(_qt_spans(raw, spans))):
                 cursor.setPosition(start)
                 cursor.setPosition(end, QTextCursor.KeepAnchor)
-                # 占位符整体换成一枚 U+FFFC；原文本自带的尾随空格保持不动
                 cursor.insertText(_OBJECT_REPLACEMENT, fmt)
         finally:
-            self._syncing_attachments = False
+            cursor.endEditBlock()
+            self._syncing_attachments = syncing
 
     def _collect_assistant_name_colors(self) -> dict[str, str]:
         """从 @ 提及提供者拉取 名字→颜色 映射（历史恢复胶囊还原用）
@@ -2096,7 +2089,7 @@ class SendableTextEdit(TextEdit):
         """
         self._sync_attachments_enabled = bool(enabled)
         if enabled:
-            self._last_placeholder_names = _PLACEHOLDER_RE.findall(self.toPlainText())
+            self._last_placeholder_names = placeholder_names(self.toPlainText())
 
     def _schedule_detail_sync(self):
         """detail 参数同步防抖调度（参考命令卡片列表刷新方式）
@@ -3043,36 +3036,11 @@ class SendableTextEdit(TextEdit):
         self._image_revisions.clear()
         super().clear()
 
-    @staticmethod
-    def _context_menu_stylesheet() -> str:
-        """右键菜单样式：与 TabPanel / 卡片菜单同款视觉，运行时插值跟随主题色"""
-        return f"""
-            QMenu {{
-                background-color: {Colors.CARD_BG_SOLID};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 6px 20px;
-                border-radius: 4px;
-                color: {Colors.TEXT_PRIMARY};
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QMenu::item:selected {{
-                background: {Colors.HOVER_BG};
-            }}
-            QMenu::item:disabled {{
-                color: {Colors.TEXT_MUTED};
-            }}
-        """
-
     def contextMenuEvent(self, event):
         """Phase E：接管输入框右键菜单——cut/copy/paste（按可用性置灰）+ 追加插件项"""
-        from PyQt5.QtWidgets import QMenu
+        from .rounded_menu import ActionMenu
 
-        menu = QMenu(self)
-        menu.setStyleSheet(self._context_menu_stylesheet())
+        menu = ActionMenu(self)
         # 禁用态走 Qt 自身判据：空选区时 cut/copy 无意义，剪贴板无可用内容时 paste 无意义
         has_selection = self.textCursor().hasSelection()
         cut_act = menu.addAction("剪切")
@@ -3092,7 +3060,7 @@ class SendableTextEdit(TextEdit):
                 builder(menu)
             except Exception:
                 pass
-        menu.exec_(event.globalPos())
+        menu.exec_once(event.globalPos())
 
     def closeEvent(self, event):
         """关闭时摘除拖放 OLE 注册，避免析构后 drop target 回调 COM failfast。"""
@@ -3386,8 +3354,9 @@ class PlaceholderHighlighter(QSyntaxHighlighter):
         self.rehighlight()
 
     def highlightBlock(self, text: str):
-        for match in _PLACEHOLDER_RE.finditer(text):
-            self.setFormat(match.start(), match.end() - match.start(), self._fmt)
+        spans = ((m.start(), m.end(), self._fmt) for m in placeholder_matches(text))
+        for start, end, fmt in _qt_spans(text, spans):
+            self.setFormat(start, end - start, fmt)
 
 
 class AttachmentChip(QFrame):
@@ -3927,14 +3896,39 @@ class AttachmentOverflowChip(QLabel):
         Colors.refresh()
         self.setFixedHeight(self._CHIP_HEIGHT)
         self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} {font_size_css(12)}"
-            f" background: transparent; border: 1px dashed {Colors.BORDER};"
-            f" border-radius: {self._CHIP_HEIGHT // 2}px; padding: 0 8px;"
-        )
+        self._hover = HoverMotion(self)
+        self.refresh_theme()
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
         self.set_counts(count, total)
+
+    def refresh_theme(self):
+        self._accent = qcolor_from_token(Colors.INPUT_FOCUS_BORDER)
+        self._border = qcolor_from_token(Colors.BORDER)
+        self.update()
+        set_style_sheet_if_changed(
+            self,
+            f"color: {Colors.INPUT_TEXT}; {get_font_family_css()} {font_size_css(12)}"
+            " background: transparent; border: 1px solid transparent; padding: 0 8px;",
+        )
+
+    def paintEvent(self, event):
+        progress = max(self._hover.progress, float(self.hasFocus()))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        radius = rect.height() / 2
+        painter.setPen(QPen(self._border, 1, Qt.DashLine))
+        painter.drawRoundedRect(rect, radius, radius)
+        if progress:
+            painter.setOpacity(progress)
+            fill = QColor(self._accent)
+            fill.setAlpha(30)
+            painter.setBrush(fill)
+            painter.setPen(QPen(self._accent, 1.5 if self.hasFocus() else 1))
+            painter.drawRoundedRect(rect, radius, radius)
+        painter.end()
+        super().paintEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):

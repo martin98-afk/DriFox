@@ -615,10 +615,15 @@ class UIEngine(BaseEngine):
         from ....dependencies import tool_loading
 
         snap = self._get_tools_snapshot(session_id)
-        tools = tool_loading.fit_tool_budget(snap["tools"], llm_config or {}, snap.get("pins"))
+        cache = snap.setdefault("_budget_cache", {})
+        tools = tool_loading.fit_tool_budget(snap["tools"], llm_config or {}, snap.get("pins"), snapshot_cache=cache)
         if tools is snap["tools"]:
             return snap
-        return {**snap, "tools": tools, "hash": _tools_schema_hash(tools)}
+        # 按投影对象复用指纹。预发送线程与用量快照并发时只替换完整记录。
+        cached = cache.get("fingerprint")
+        if not cached or cached[0] is not tools:
+            cache["fingerprint"] = cached = tools, _tools_schema_hash(tools)
+        return {**snap, "tools": tools, "hash": cached[1]}
 
     def get_session_tools_schema(self, session_id: str = "", llm_config: Optional[Dict] = None) -> List[Dict]:
         """本轮发送用工具 schema（会话内冻结）。

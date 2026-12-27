@@ -16,6 +16,8 @@ import threading
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
+from drifox_zero import turns
+
 from loguru import logger
 
 from ..contracts.context_policy import ContextBudgetResolver, ContextTier
@@ -136,16 +138,19 @@ class ContextPolicyRegistry:
         with self._lock:
             self._resolvers = {k: v for k, v in self._resolvers.items() if v[1] != source}
 
+    @turns.reader
     def resolve_chain(self, stage: str) -> List[ContextTier]:
         """按 order 升序返回该 stage 生效的 tier 链。"""
         return self.resolve_policy(stage)[1]
 
+    @turns.reader
     def resolve_policy(self, stage: str) -> tuple[Optional[ContextBudgetResolver], list[ContextTier]]:
         """同一次快照选定预算和各层。只在选中对应策略时替代声明过的内置层。"""
         plan = self.describe(stage)
         return plan.resolver, plan.chain
 
     @property
+    @turns.reader
     def layout(self) -> PipelineLayout:
         with self._lock:
             return self._layout
@@ -160,6 +165,7 @@ class ContextPolicyRegistry:
             self._layout = layout
         return True
 
+    @turns.reader
     def describe(self, stage: str, layout: PipelineLayout | None = None) -> PipelinePlan:
         with self._lock:
             tiers = self._tiers.copy()
@@ -218,9 +224,11 @@ class ContextPolicyRegistry:
         chain = ordered_tiers([t for t in candidates if t.id not in inactive], layout.order)
         return PipelinePlan(resolver, chain, reason, inactive, tiers, resolvers)
 
+    @turns.reader
     def get_budget_resolver(self) -> Optional[ContextBudgetResolver]:
         return self.describe("send").resolver
 
+    @turns.reader
     def projects_requests(self) -> bool:
         """整次请求（包括工具续轮）由激活的上下文插件投影。"""
         return bool(getattr(self.get_budget_resolver(), "request_projection", False))
@@ -232,6 +240,7 @@ class ContextPolicyRegistry:
                 return True
             return False
 
+    @turns.reader
     def tiers(self) -> Dict[str, ContextTier]:
         with self._lock:
             return {k: v[0] for k, v in self._tiers.items()}

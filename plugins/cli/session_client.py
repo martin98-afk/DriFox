@@ -23,6 +23,12 @@ class SessionClient:
     def get_current_session(self):
         return session_state(self._key, "get_current_session")
 
+    def session_removal_busy(self, session_id):
+        return session_state(self._key, "session_removal_busy", session_id)
+
+    def owns_session(self, session_id):
+        return session_state(self._key, "owns_session", session_id)
+
     def get_session_storage(self):
         return active_storage()
 
@@ -36,5 +42,6 @@ class SessionClient:
     stop_streaming = partialmethod(_send, "stop_streaming")
     send_message_to_engine = partialmethod(_send, "send_message_to_engine")
     create_session = partialmethod(_send, "create_session")
+    forget_session = partialmethod(_send, "forget_session")
     set_current_session = partialmethod(_send, "set_current_session")
     deny_tool_permission = partialmethod(_send, "deny_tool_permission")

@@ -98,3 +98,96 @@ def test_dense_build_in_background():
     while corpus.dense.matrix is None and perf_counter() < deadline:
         sleep(0.02)
     assert corpus.rank("人民币换欧元现在划算吗", empty)[0] == ("tool", "test158")
+
+
+@pytest.mark.perf
+def test_selective_intersection_matches_full_scoring(monkeypatch):
+    """相同目录和排序器，只关闭倒排表跳读，逐项核对候选次序与浮点分数。"""
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+
+    def entries(kind, size):
+        for i in range(size):
+            text = "查询工单状态" if i % 2 else "归档状态"
+            if i % 5011 == 1:
+                text += " 发票 ZX900"
+            yield kind, f"item_{i:05}", ("invoiceLookup",) if i == 7 else (), "", text
+
+    local = CapabilityIndex(entries("tool", 30000))
+    remote = CapabilityIndex(entries("mcp", 10000))
+    original = CapabilityIndex._intersect
+    visits = []
+
+    def intersect(postings, positions):
+        visits.append((len(postings), len(positions)))
+        return original(postings, positions)
+
+    def run(query, strict):
+        relevance = {}
+        order = local.rank(
+            query, remote, strict=strict, relevance=relevance, feedback={("mcp", "item_00001"): 0.3}, use_dense=False
+        )
+        return order, relevance
+
+    for query, strict in [
+        ("查询 ZX900", True),
+        ("ZX900 工单", True),
+        ("查询发票", False),
+        ("query invo", True),
+        ("查询 missingword", True),
+    ]:
+        visits.clear()
+        samples = [[], []]
+        for i in range(10):
+            results = {}
+            for mode in (i % 2, 1 - i % 2):
+                impl = intersect if mode else lambda postings, positions: postings
+                monkeypatch.setattr(CapabilityIndex, "_intersect", staticmethod(impl))
+                start = perf_counter()
+                results[mode] = run(query, strict)
+                samples[mode].append((perf_counter() - start) * 1000)
+            assert results[0] == results[1]
+        assert visits and all(size > 256 and count < 20 for size, count in visits)
+        print(f"{query} scan_ms={median(samples[0]):.4f} selective_ms={median(samples[1]):.4f}")
+
+
+@pytest.mark.perf
+def test_exact_lookup_filters_only_matching_tools(monkeypatch):
+    """别名热查只取原名，旧 MCP 适配器仍要遍历名称，但无需逐个进入角色过滤器。"""
+    registry = ToolRegistry()
+    api = {"get": registry.get, "version": registry.version, "list": registry.list}
+    monkeypatch.setattr(search, "_tool_api", lambda kind: api)
+    monkeypatch.setattr(search, "normalize_tool_name", lambda s: s)
+    tools = []
+    with registry.notify_batch():
+        for i in range(10000):
+            name = f"op_{i}"
+            fn = {"name": name, "parameters": {"type": "object"}}
+            assert registry.register(
+                name, {"function": fn}, aliases=["alias_" + name], danger="safe", source="plugin:test"
+            )
+            tools.append({"function": {**fn, "name": "mcp__test__" + name}})
+
+    class Service:
+        def get_tool_schemas(self, **kw):
+            return tools
+
+    checked = []
+    ctx = {"services": {"mcp": Service()}, "allow_deferred": lambda name: checked.append(name) or True}
+    search._alias_index.cache_clear()
+    try:
+        for query in ("op_9999", "alias_op_9999", "mcp__test__op_9999"):
+            times = []
+            target = query.removeprefix("alias_")
+            for _ in range(32):
+                checked.clear()
+                start = perf_counter()
+                result = search._search_impl(ctx, tool_names=[query])
+                times.append((perf_counter() - start) * 1000)
+                assert result.success and f"## {target}\n" in result.content
+                assert [n for n in checked if n != "mcp_manage"] == [target]
+            print(f"{query} cold_ms={times[0]:.4f} warm_ms={median(times[1:]):.4f}")
+        assert search._alias_index.cache_info().misses == 1
+    finally:
+        search._alias_index.cache_clear()

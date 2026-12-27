@@ -120,14 +120,21 @@ function readAll(options = {}) {
     if (!Number.isInteger(startline) || startline < 1) throw new Error('readAll 的 startline 必须是正整数');
     const parts = [];
     let cursor = startline, saved = 0, next = null, error = null;
+    let pageSize = 500;
     while (saved < maxLines) {
-        const want = Math.min(500, maxLines - saved);
+        const want = Math.min(pageSize, maxLines - saved);
         const args = {path, startline: cursor, endline: cursor + want - 1};
         if (options.show_line_numbers) args.show_line_numbers = true;
         let page;
         try {
             page = tools.read(args);
         } catch (cause) {
+            // 仅对宿主明确拒收的多行文本页缩页。每次至少减半，仍逐次走审批和预算。
+            if (cause.code === 'result_too_large' && cause.line_count > 1 && cause.line_count <= want) {
+                const ratio = Math.min(0.5, 0.9 * cause.limit_bytes / cause.original_bytes);
+                pageSize = Math.max(1, Math.floor(cause.line_count * ratio));
+                continue;
+            }
             error = {code:cause.code || 'tool_error', message:String(cause.message || cause)};
             next = cursor;
             break;
@@ -143,17 +150,17 @@ function readAll(options = {}) {
     const value = parts.join('\\n');
     return pagedResult('text', value, saved, next !== null, next, {text:value, lines:saved, next_startline:next}, error);
 }
-function globAll(options = {}) {
+function pathPages(name, options) {
     const {total = 500, limit = 500, ...rest} = options;
-    if (!rest.pattern) throw new Error('globAll 需要 pattern');
-    if (!Number.isInteger(total) || total < 1) throw new Error('globAll 的 total 必须是正整数');
+    if (name === 'glob' && !rest.pattern) throw new Error('globAll 需要 pattern');
+    if (!Number.isInteger(total) || total < 1) throw new Error(name + 'All 的 total 必须是正整数');
     const perPage = Number.isInteger(limit) && limit > 0 ? Math.min(500, limit) : 500;
     const items = [];
     let offset = rest.offset ?? 0, next = null, error = null;
     while (items.length < total) {
         let page;
         try {
-            page = tools.glob({...rest, offset, limit: Math.min(perPage, total - items.length)});
+            page = tools[name]({...rest, offset, limit: Math.min(perPage, total - items.length)});
         } catch (cause) {
             error = {code:cause.code || 'tool_error', message:String(cause.message || cause)};
             next = offset;
@@ -161,33 +168,17 @@ function globAll(options = {}) {
         }
         items.push(...(page.items || []));
         next = page.next_offset ?? null;
-        if (next === null || next <= offset || items.length >= total) break;
-        offset = next;
-    }
-    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next}, error);
-}
-function listAll(options = {}) {
-    const {total = 500, limit = 500, ...rest} = options;
-    if (!Number.isInteger(total) || total < 1) throw new Error('listAll 的 total 必须是正整数');
-    const perPage = Number.isInteger(limit) && limit > 0 ? Math.min(500, limit) : 500;
-    const items = [];
-    let offset = rest.offset ?? 0, next = null, error = null;
-    while (items.length < total) {
-        let page;
-        try {
-            page = tools.list({...rest, offset, limit: Math.min(perPage, total - items.length)});
-        } catch (cause) {
-            error = {code:cause.code || 'tool_error', message:String(cause.message || cause)};
-            next = offset;
-            break;
+        // 仍可翻完已扫描的部分。游标耗尽仅表示本次扫描结果用完，不代表目录完整。
+        if (page.truncated) {
+            error = {code:'scan_limit', message:'扫描未完成，请缩小范围或提高 max_entries 后从头扫描'};
         }
-        items.push(...(page.items || []));
-        next = page.next_offset ?? null;
         if (next === null || next <= offset || items.length >= total) break;
         offset = next;
     }
-    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next}, error);
+    return pagedResult('items', items, items.length, !!error || next !== null, next, {items, next_offset:next}, error);
 }
+function globAll(options = {}) { return pathPages('glob', options); }
+function listAll(options = {}) { return pathPages('list', options); }
 function budget() {
     const info = unwrap(__ptc_remember_limits(request('budget', null, {})));
     info.pending_calls = __pending.size;
@@ -420,39 +411,6 @@ function serializeOutput(value) {
         throw error;
     }
 }
-function __utf8Length(value) {
-    let bytes = 0;
-    for (const character of value) {
-        const code = character.codePointAt(0);
-        bytes += code <= 0x7F ? 1 : code <= 0x7FF ? 2 : code <= 0xFFFF ? 3 : 4;
-    }
-    return bytes;
-}
-function __progressSnapshot(serialized) {
-    const limit = __ptc_progress_limit;
-    const originalBytes = __utf8Length(serialized);
-    if (originalBytes + 256 <= limit) {
-        return JSON.stringify({truncated:false, original_bytes:originalBytes, limit_bytes:limit, value:JSON.parse(serialized)});
-    }
-    let chars = Math.max(1, Math.floor((limit - 256) / 4));
-    while (chars > 0) {
-        let head = serialized.slice(0, chars);
-        let tail = serialized.slice(-chars);
-        if (/[\\uD800-\\uDBFF]$/.test(head)) head = head.slice(0, -1);
-        if (/^[\\uDC00-\\uDFFF]/.test(tail)) tail = tail.slice(1);
-        const event = {
-            truncated:true,
-            original_bytes:originalBytes,
-            limit_bytes:limit,
-            preview:head + '\\n…\\n' + tail,
-            preview_omitted_bytes:Math.max(0, originalBytes - __utf8Length(head) - __utf8Length(tail)),
-        };
-        const payload = JSON.stringify(event);
-        if (__utf8Length(payload) <= limit) return payload;
-        chars = Math.floor(chars / 2);
-    }
-    return JSON.stringify({truncated:true, original_bytes:originalBytes, limit_bytes:limit});
-}
 let emitted = false, emittedParts = [], emitCount = 0;
 function __emittedOutput() {
     return emitCount > 1 ? '[' + emittedParts.join(',') + ']' : emittedParts[0];
@@ -464,7 +422,7 @@ function emit(value) {
     emittedParts.push(serialized);
     emitCount++;
     // 硬超时可能直接结束子进程，提前把有限的进度摘要交给父进程。
-    if (!__uncheckedControls.size) __progress(__progressSnapshot(serialized));
+    if (!__uncheckedControls.size) __progress(serialized);
 }
 function text(value) { emit(String(value)); }
 function image(block) {
@@ -594,15 +552,28 @@ def _bounded_output(result, limit):
     encoded = result.encode()
     if len(encoded) <= limit:
         return encoded
+    return _preview(encoded, limit, message=f"输出截断，预算约 {(limit + 1023) // 1024} KiB，请缩小范围或先聚合")
+
+
+def _progress_snapshot(serialized: str, limit: int) -> bytes:
+    """在隔离进程中按 UTF-8 字节计量。复用 emit 已序列化的 JSON，不逐字符计数或重新解析。"""
+    encoded = serialized.encode()
+    if len(encoded) + 256 > limit:
+        return _preview(encoded, limit)
+    prefix = f'{{"truncated":false,"original_bytes":{len(encoded)},"limit_bytes":{limit},"value":'
+    return prefix.encode() + encoded + b"}"
+
+
+def _preview(encoded: bytes, limit: int, **extra) -> bytes:
     info = {
         "truncated": True,
         "original_bytes": len(encoded),
         "limit_bytes": limit,
-        "message": f"输出截断，预算约 {(limit + 1023) // 1024} KiB，请缩小范围或先聚合",
+        **extra,
         "preview": "",
         "preview_omitted_bytes": len(encoded),
     }
-    piece_bytes = 2048
+    piece_bytes = min(2048, max(0, (len(encoded) - 1) // 2))
     while True:
         head = encoded[:piece_bytes].decode("utf-8", "ignore")
         tail = encoded[-piece_bytes:].decode("utf-8", "ignore") if piece_bytes else ""
@@ -653,17 +624,12 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None, boot=None):
         def progress(frame):
             if not isinstance(frame, str):
                 return
-            payload = frame.encode("utf-8", "replace")
-            snapshot_limit = min(output_limit, 8 * 1024)
-            if len(payload) > snapshot_limit:
-                payload = _bounded_output(frame, snapshot_limit)
-            pipe.send_bytes(b"~" + payload)
+            pipe.send_bytes(b"~" + _progress_snapshot(frame, min(output_limit, 8 * 1024)))
 
         vm = quickjs.Context()
         # QuickJS time limits disable Python callbacks; the parent enforces the deadline and kills this process.
         vm.set_memory_limit(64 * 1024 * 1024)
         vm.set_max_stack_size(256 * 1024)
-        vm.set("__ptc_progress_limit", min(output_limit, 8 * 1024))
         vm.add_callable("__call", call)
         vm.add_callable("__image", image)
         vm.add_callable("__artifact", artifact_frame)

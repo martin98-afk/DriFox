@@ -142,9 +142,7 @@ def _inline_definition(entry, forwarder):
         return ""
     if len(schema) > 280 or "<" in schema or ">" in schema:
         return ""
-    return (
-        f'若符合请求，直接用 tool_execute(tool_name="{entry.name}", arguments=参数对象)，无需再检索。参数定义 {schema}'
-    )
+    return schema
 
 
 def suggest(worker, events):
@@ -323,17 +321,24 @@ def suggest(worker, events):
         serial=serial,
         relevance=relevance,
     )
-    # 只有一个确定的本地路由时才省去查询。选择、学习、审批和执行仍经过原有链路。
+    # 整条链路唯一、且仅缺一个短只读定义时，随首轮提示交付，仍由宿主逐项审批。
     if (
-        len(parts) == len(coding) == len(matched) == len(candidates) == 1
+        (serial or len(parts) == 1)
+        and len(parts) == len(coding) == len(matched) == len(candidates)
         and not extra
         and not (advice and (advice.hints or advice.reflection))
-        and (entry := candidates.get(matched[0]))
+        and len(missing := [name for name in matched if name not in tools]) == 1
+        and (entry := candidates.get(missing[0]))
         and reg.get(entry.name) is entry
         and can_discover("tool_execute", events.sid, denied)
         and (definition := _inline_definition(entry, reg.get("tool_execute")))
     ):
-        return definition
+        route = f'tool_execute(tool_name="{entry.name}", arguments=参数对象)'
+        if not serial:
+            return f"若符合请求，直接用 {route}，无需再检索。参数定义 {definition}"
+        hint = " → ".join(matched) + f'。按授权用 tool_execute(tool_name="{entry.name}")，参数定义 {definition}'
+        if len(hint) <= 329:
+            return hint
     if advice and advice.hints:
         candidates = advice.hints
     elif advice and not serial:

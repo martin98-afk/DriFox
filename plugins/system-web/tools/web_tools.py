@@ -126,7 +126,7 @@ _WEBSEARCH_SCHEMA = {
     "type": "function",
     "function": {
         "name": "websearch",
-        "description": "网络搜索",
+        "description": "关键词搜网页。已有网址需读正文用 webfetch。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -423,7 +423,7 @@ def register(registry):
         aliases=["WebSearch", "web_search", "SearchWeb"],
         preview=_preview_websearch,
         summarize=make_summarize_from_preview(_preview_websearch),
-        metadata={"permission_arg": "query", "discovery_intent": "web_search"},
+        metadata={"legacy_services": (), "permission_arg": "query", "discovery_intent": "web_search"},
     )
     registry.register(
         "webfetch",
@@ -438,6 +438,7 @@ def register(registry):
         preview=_preview_webfetch,
         summarize=make_summarize_from_preview(_preview_webfetch),
         metadata={
+            "legacy_services": (),
             "permission_arg": "url",
             "discovery_intent": "web_fetch",
             "preview_target": _webfetch_preview_target,

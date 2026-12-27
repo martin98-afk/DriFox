@@ -2137,7 +2137,7 @@ class CapabilityActions:
                 self._skills_cache = []
         return self._skills_cache
 
-    def _skills_schema(self) -> dict:
+    def _skills_schema(self, *, overview: bool = False) -> dict:
         groups = build_skill_groups(self._ensure_skills())
         enabled = set(self.cfg.llm_enabled_skills.value or [])
         items = []
@@ -2166,6 +2166,10 @@ class CapabilityActions:
                     "items": rows,
                 }
             )
+
+        # 总览仅检索分组及启用状态，避免为不可见的徽标再次枚举技能和估算 token。
+        if overview:
+            return {"sections": [{"rows": [{"type": "groups", "key": "skills", "groups": items}]}]}
 
         if not items:
             rows = [

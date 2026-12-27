@@ -128,6 +128,10 @@ def drive_services(root, chat, registry, report):
     for key, path in _inspection_files(root).items():
         write(path, (root / f"original-{key}.txt").read_text(encoding="utf-8"))
     yield from wait(lambda: cid in probe and hasattr(existing, "_monitor_button"))
+    from drifox_zero.loaders.live_source import reload_status
+
+    receipt = reload_status("qt_frontend")
+    report["inspection_reload"] = {key: receipt[key] for key in ("views_ms", "elapsed_ms", "prepared")}
     assert existing is settings.pluginSettingsPage and existing._search.text() == "zero-consumer"
     yield 300
     assert existing._monitor_button.isVisible()

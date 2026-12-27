@@ -547,7 +547,7 @@ def _get_dir_icon() -> QIcon:
 # ══════════════════════════════════════════════════════════
 
 
-@dataclass
+@dataclass(slots=True)
 class _FileNode:
     """文件树数据节点"""
 
@@ -557,6 +557,7 @@ class _FileNode:
     children: Optional[List["_FileNode"]] = None
     loaded: bool = False
     parent_node: Optional["_FileNode"] = None
+    row_hint: int = -1
 
 
 # ══════════════════════════════════════════════════════════
@@ -575,6 +576,7 @@ class FileTreeModel(QAbstractItemModel):
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
         self._root_entries: List[_FileNode] = []
+        self._by_path: dict[str, _FileNode] = {}
         self._project_root: str = ""
         self._loading: set = set()  # 正在扫描/排队中的目录（normpath 归一）
         self._failed: set = set()  # 扫描失败过的目录（熔断：不再自动重试）
@@ -592,6 +594,7 @@ class FileTreeModel(QAbstractItemModel):
         """
         self.beginResetModel()
         self._project_root = os.path.normpath(project_root)
+        self._by_path.clear()
         self._root_entries = self._build_nodes(entries, None)
         self._loading.clear()
         self._failed.clear()  # 换了项目：旧根的标记全部失效
@@ -639,7 +642,7 @@ class FileTreeModel(QAbstractItemModel):
             return None
         new_path = os.path.join(os.path.dirname(old_path), new_name)
         node.name = new_name
-        node.path = new_path
+        self._move_branch(node, new_path)
         idx = self._index_for_node(node)
         if idx.isValid():
             self.dataChanged.emit(idx, idx, [Qt.DisplayRole, Qt.ToolTipRole])
@@ -656,14 +659,14 @@ class FileTreeModel(QAbstractItemModel):
             row = self._find_row_in_list(self._root_entries, node)
             if row >= 0:
                 self.beginRemoveRows(QModelIndex(), row, row)
-                self._root_entries.pop(row)
+                self._forget_branch(self._root_entries.pop(row))
                 self.endRemoveRows()
         elif parent.children is not None:
             parent_idx = self._index_for_node(parent)
             row = self._find_row_in_list(parent.children, node)
             if row >= 0:
                 self.beginRemoveRows(parent_idx, row, row)
-                parent.children.pop(row)
+                self._forget_branch(parent.children.pop(row))
                 self.endRemoveRows()
 
     def add_node(self, parent_path: str, entry) -> Optional[QModelIndex]:
@@ -678,13 +681,7 @@ class FileTreeModel(QAbstractItemModel):
         parent_idx = self._index_for_node(parent_node)
         insert_row = self._sorted_insert_pos(parent_node.children, entry)
         self.beginInsertRows(parent_idx, insert_row, insert_row)
-        new_node = _FileNode(
-            name=entry.name,
-            path=entry.path,
-            is_dir=entry.is_dir,
-            parent_node=parent_node,
-            loaded=False,
-        )
+        new_node = self._build_nodes([entry], parent_node, insert_row)[0]
         parent_node.children.insert(insert_row, new_node)
         self.endInsertRows()
         return self._index_for_node(new_node)
@@ -874,33 +871,30 @@ class FileTreeModel(QAbstractItemModel):
 
     # ── 内部辅助 ──
 
-    def _build_nodes(self, entries, parent) -> List[_FileNode]:
+    def _build_nodes(self, entries, parent, start=0) -> List[_FileNode]:
         nodes = []
-        for e in entries:
-            nodes.append(
-                _FileNode(
-                    name=e.name,
-                    path=e.path,
-                    is_dir=e.is_dir,
-                    parent_node=parent,
-                    loaded=False,
-                )
-            )
+        for row, entry in enumerate(entries, start):
+            node = _FileNode(entry.name, entry.path, entry.is_dir, parent_node=parent, row_hint=row)
+            # 路径通常已经规范化，索引复用原字符串，不为每一行常驻第二份长路径。
+            key = os.path.normpath(entry.path)
+            self._by_path[entry.path if key == entry.path else key] = node
+            nodes.append(node)
         return nodes
 
     def _insert_children(self, node: _FileNode, parent_idx: QModelIndex, entries):
-        children = self._build_nodes(entries, node)
-        if not children:
+        if not entries:
             node.children = []
             return
-        self.beginInsertRows(parent_idx, 0, len(children) - 1)
-        node.children = children
+        self.beginInsertRows(parent_idx, 0, len(entries) - 1)
+        node.children = self._build_nodes(entries, node)
         self.endInsertRows()
 
     def _clear_children(self, node: _FileNode, parent_idx: QModelIndex):
         if node.children:
             count = len(node.children)
             self.beginRemoveRows(parent_idx, 0, count - 1)
+            for child in node.children:
+                self._forget_branch(child)
             node.children = None
             self.endRemoveRows()
 
@@ -917,28 +911,38 @@ class FileTreeModel(QAbstractItemModel):
         - 删除已消失条目、插入新增条目（按 scanner 排序规则定位）
         - 新增目录节点 loaded=False，展开时走懒加载
         """
-        new_keys = {(e.name, e.is_dir) for e in entries}
+        # 文件内容变化也会触发目录监听。名称与类型无变化时，不分配整份差异表。
+        if isinstance(entries, (list, tuple)) and len(container) == len(entries):
+            for node, entry in zip(container, entries):
+                if node.name != entry.name or node.is_dir != entry.is_dir:
+                    break
+            else:
+                return
+
+        # 扫描结果按文件名和类型唯一。逆序检查旧行时同时移除保留项，剩余项即新增。
+        pending = {(e.name, e.is_dir): e for e in entries}
 
         # 合并相邻删除，逆序提交。保留未变化的节点、持久索引和展开状态。
         end = len(container)
         while end:
             start = end
-            while start and (container[start - 1].name, container[start - 1].is_dir) not in new_keys:
+            while start:
+                node = container[start - 1]
+                if pending.pop((node.name, node.is_dir), None) is not None:
+                    break
                 start -= 1
             if start != end:
                 self.beginRemoveRows(parent_idx, start, end - 1)
+                for child in container[start:end]:
+                    self._forget_branch(child)
                 del container[start:end]
                 self.endRemoveRows()
             end = start - 1 if start else 0
 
         # 一次归并新增项，整段插入只触发一轮视图布局。相同排序键仍排在原行之后。
-        existing = {(c.name, c.is_dir) for c in container}
-        additions = []
-        for entry in entries:
-            key = (entry.name, entry.is_dir)
-            if key not in existing:
-                additions.append(entry)
-                existing.add(key)
+        if not pending:
+            return
+        additions = list(pending.values())
 
         def order(item):
             return not item.is_dir, item.name.lower()
@@ -956,32 +960,28 @@ class FileTreeModel(QAbstractItemModel):
                 limit = order(container[row])
                 while stop < len(additions) and order(additions[stop]) < limit:
                     stop += 1
-            nodes = self._build_nodes(additions[first:stop], parent_node)
-            self.beginInsertRows(parent_idx, row, row + len(nodes) - 1)
+            self.beginInsertRows(parent_idx, row, row + stop - first - 1)
+            nodes = self._build_nodes(additions[first:stop], parent_node, row)
             container[row:row] = nodes
             self.endInsertRows()
             row += len(nodes)
             first = stop
 
     def _find_node(self, norm_path: str) -> Optional[_FileNode]:
-        target = os.path.normpath(norm_path)
-        for entry in self._root_entries:
-            result = self._find_node_recursive(entry, target)
-            if result:
-                return result
-        return None
+        return self._by_path.get(os.path.normpath(norm_path))
 
-    def _find_node_recursive(self, node: _FileNode, target: str) -> Optional[_FileNode]:
-        path = os.path.normpath(node.path)
-        if path == target:
-            return node
-        # 只沿目标所在的目录链向下找，避免每展开一行就遍历此前加载的所有文件。
-        if node.children and target.startswith(path + os.sep):
-            for child in node.children:
-                result = self._find_node_recursive(child, target)
-                if result:
-                    return result
-        return None
+    def _forget_branch(self, node: _FileNode) -> None:
+        self._by_path.pop(os.path.normpath(node.path), None)
+        for child in node.children or ():
+            self._forget_branch(child)
+
+    def _move_branch(self, node: _FileNode, path: str) -> None:
+        # 已展开的后代仍是原来的节点，目录改名后路径和查找表需一起更新。
+        self._by_path.pop(os.path.normpath(node.path), None)
+        node.path = path
+        self._by_path[os.path.normpath(path)] = node
+        for child in node.children or ():
+            self._move_branch(child, os.path.join(path, child.name))
 
     def _index_for_node(self, node: _FileNode) -> QModelIndex:
         if node is None:
@@ -999,10 +999,15 @@ class FileTreeModel(QAbstractItemModel):
 
     @staticmethod
     def _find_row_in_list(lst: List[_FileNode], node: _FileNode) -> int:
+        # 批量增删后，多个展开目录会在同一次布局中查询父索引。
+        # 首次失配时顺带修复同级位置，避免每个目录各自从头查找。
+        row = node.row_hint
+        if 0 <= row < len(lst) and lst[row] is node:
+            return row
         for i, item in enumerate(lst):
-            if item is node:
-                return i
-        return -1
+            item.row_hint = i
+        row = node.row_hint
+        return row if 0 <= row < len(lst) and lst[row] is node else -1
 
     @staticmethod
     def _sorted_insert_pos(children: List[_FileNode], entry) -> int:
@@ -1036,6 +1041,7 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.setFilterRole(Qt.DisplayRole)
         self._search_text = ""
+        self._loaded_only = False
         self._match_paths: set = set()  # 命中项（normcase 路径）
         self._match_dirs: set = set()  # 命中项的祖先目录（normcase 路径）
 
@@ -1048,7 +1054,19 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         self._search_text = (text or "").strip()
         self.set_match_results(matches, dirs)
 
+    def set_loaded_matches(self, text: str, matches: set, dirs: set) -> None:
+        """即时命中直接来自树节点，路径与节点完全相同，无需逐键两次归一化。"""
+        self._search_text = text
+        if self._loaded_only and matches == self._match_paths and dirs == self._match_dirs:
+            return
+        self._loaded_only = True
+        self._match_paths = matches
+        self._match_dirs = dirs
+        self.invalidateFilter()
+
     def set_match_results(self, match_paths, match_dirs) -> None:
+        # 磁盘索引可能来自不同的路径拼写，仍统一大小写和分隔符。
+        self._loaded_only = False
         self._match_paths = {self._path_key(p) for p in match_paths}
         self._match_dirs = {self._path_key(p) for p in match_dirs}
         self.invalidateFilter()
@@ -1064,7 +1082,8 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         rows = source_parent.internalPointer().children if source_parent.isValid() else model._root_entries
         if not rows or not 0 <= source_row < len(rows):
             return False
-        key = self._path_key(rows[source_row].path)
+        path = rows[source_row].path
+        key = path if self._loaded_only else self._path_key(path)
         return key in self._match_paths or key in self._match_dirs
 
 

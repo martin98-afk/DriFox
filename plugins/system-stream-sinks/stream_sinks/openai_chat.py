@@ -11,7 +11,7 @@
 - Gemini thought_signature：随 tool_call_done 透传
 - 截断/过滤/空响应检测（length/content_filter/异常空流 → StreamInterruptedError）
 - 超长 arguments JSON 解析：>1000 字符跳过逐块解析，避免 O(n²) 异常开销
-- 流式结束回收期：超 60 秒或重试 10 次放弃解析，保留原始 arguments
+- 流结束时保留完整 arguments，由 worker 一次校验并反馈
 - 流式 RSS 增量 > 200MB 自适应 GC + 流结束 final gc.collect
 - batch 阈值：reasoning 20 字/80ms、content 30 字/80ms（性能优化）
 - 工具调用出现时强制冲刷内容批处理（避免内容排队到工具执行后才出现）
@@ -61,7 +61,7 @@ class OpenAIChatStreamSink:
         last_progress_ts / last_est_len / last_line_est /
         is_cancelled / streaming_rss_base / mem_total_chunks_logged /
         current_response / stream_lock / last_ttft_ms /
-        llm_req_t0 / max_param_retry_count / mem_diag_enabled /
+        llm_req_t0 / mem_diag_enabled /
         token_update_callback / accumulated_tokens / stream
       - 回调：tool_start_callback
       - 工具集合：DEFERRED_PREVIEW_TOOLS
@@ -87,8 +87,6 @@ class OpenAIChatStreamSink:
         # Qwen/DashScope 流式 tool_calls：chunk 2+ 会清空 tc.id，用 index→id 映射回真实 id
         ctx.tool_calls_index_to_id = {}
         line_counters: dict[str, StreamingLineCounter] = {}
-        tool_calls_found = False
-        tool_args_pending = True
         reasoning_started_this_call = False  # 本轮 API 调用是否已发射 thinking_started
         _reasoning_batch = ""  # 批量积累 reasoning，减少信号频率
         _reasoning_batch_time = time.time()  # 上次发射时间
@@ -285,8 +283,6 @@ class OpenAIChatStreamSink:
 
             # ---------- tool_call_begin：首 chunk 带 id+name（含可能空 arguments） ----------
             if etype == "tool_call_begin":
-                tool_calls_found = True
-
                 # 📊 TTFT：纯工具调用（模型不吐正文/思考）的首个内容事件就是这里。
                 # 漏记时该次调用只有 elapsed_ms 落盘，下游按「总耗时 − 首 token 延迟」
                 # 算生成速度会把 prefill/排队时间全算进生成段（长上下文实测 8~35s），
@@ -409,8 +405,6 @@ class OpenAIChatStreamSink:
 
             # ---------- tool_args_delta：后续 chunk 仅 arguments（可能含 name / id 清空） ----------
             if etype == "tool_args_delta":
-                tool_calls_found = True
-
                 # 🔧 同 tool_call_begin：出现 tool args 即强制冲刷内容批处理
                 _flush_content_batch()
 
@@ -450,21 +444,19 @@ class OpenAIChatStreamSink:
                 raw_args = buffer["function"]["arguments"]
                 if name and raw_args:
                     args_len = len(raw_args)
-                    # 短参数收齐后立即交给 UI 展示实参。长参数只在流结束时做完整解析。
+                    # 短对象仅在可能闭合时预览。保留 buffer 到流结束，防止后续
+                    # 片段被丢弃，或仅凭合法前缀就执行了写操作。
                     parsed = False
-                    if args_len <= 1000:
+                    if args_len <= 1000 and args_delta and raw_args.rstrip().endswith("}"):
                         try:
                             parsed_args = json.loads(raw_args)
-                        except json.JSONDecodeError:
+                        except ValueError:
                             pass
                         else:
-                            parsed = True
-                            tool_args_pending = False
-                            ctx.current_tool_calls[tc_id]["function"]["arguments"] = raw_args
-                            ctx.current_tool_calls[tc_id]["_args_parsed"] = True
-                            ctx.tool_calls_buffer.pop(tc_id, None)
-                            line_counters.pop(tc_id, None)
-                            ctx.emit("tool_args_updated", tc_id, name, parsed_args)
+                            if isinstance(parsed_args, dict):
+                                parsed = True
+                                line_counters.pop(tc_id, None)
+                                ctx.emit("tool_args_updated", tc_id, name, parsed_args)
 
                     if not parsed:
                         # 每个调用独立消费新增片段。节流只影响推送，最后一包不受时间门槛限制。
@@ -486,13 +478,6 @@ class OpenAIChatStreamSink:
                             ctx.last_est_len[tc_id] = args_len
                             ctx.last_line_est[tc_id] = lines
                             ctx.emit("tool_args_updated", tc_id, name, progress_args)
-                        if tc_id not in ctx.waiting_tool_params:
-                            ctx.waiting_tool_params[tc_id] = {
-                                "buffer": buffer,
-                                "attempt_count": 0,
-                                "first_failure_time": time.time() if args_len <= 1000 else None,
-                            }
-                        ctx.waiting_tool_params[tc_id]["attempt_count"] += 1
 
                 chunk_count += 1
                 _check_mem_diag()
@@ -536,101 +521,15 @@ class OpenAIChatStreamSink:
         # 跨线程信号传递由 Qt 的 QueuedConnection 自动处理，无需手动 processEvents
         # QCoreApplication.processEvents()
 
-        # 处理等待完整参数的 tool_calls（超长 arguments 场景）
-        # 在所有 chunk 接收完成后，再次尝试解析仍处于等待状态的 tool_calls
-        # 性能优化：使用 update 代替创建临时集合
-        all_pending_ids = set(ctx.tool_calls_buffer.keys())
-        all_pending_ids.update(ctx.waiting_tool_params.keys())
-
-        for tc_id in list(all_pending_ids):
-            buffer = ctx.tool_calls_buffer.get(tc_id)
-            waiting_info = ctx.waiting_tool_params.get(tc_id)
-
-            # 如果 buffer 存在，优先使用 buffer
-            if not buffer and waiting_info:
-                buffer = waiting_info["buffer"]
-
-            if buffer and buffer["function"]["name"] and buffer["function"]["arguments"]:
-                args_str = buffer["function"]["arguments"]
-
-                # 无论 tc_id 是否已存在，都尝试解析 JSON
-                # fix: 已存在的 tc_id 也必须尝试解析，否则 tool_args_pending 无法设为 False
-                if tc_id in ctx.current_tool_calls:
-                    # 先更新 arguments
-                    ctx.current_tool_calls[tc_id]["function"]["arguments"] = args_str
-
-                try:
-                    # 尝试 JSON 解析（参数完整时应当成功）
-                    parsed_args = json.loads(args_str)
-                    tool_args_pending = False
-                    if tc_id not in ctx.current_tool_calls:
-                        ctx.current_tool_calls[tc_id] = {
-                            "id": buffer["id"],
-                            "type": buffer.get("type", "function"),
-                            "function": {
-                                "name": buffer["function"]["name"],
-                                "arguments": args_str,
-                            },
-                            "thought_signature": buffer.get("thought_signature"),
-                            "_args_parsed": True,
-                        }
-                    else:
-                        ctx.current_tool_calls[tc_id]["_args_parsed"] = True
-                    # 从等待队列中移除
-                    ctx.waiting_tool_params.pop(tc_id, None)
-                    ctx.tool_calls_buffer.pop(tc_id, None)
-                except json.JSONDecodeError as e:
-                    # JSON 仍然解析失败，记录详细错误信息
-                    if tc_id in ctx.tool_calls_buffer:
-                        ctx.tool_calls_buffer.pop(tc_id, None)
-
-                    # 检查是否超过最大重试次数
-                    attempt_count = waiting_info.get("attempt_count", 0) if waiting_info else 0
-                    first_time = waiting_info.get("first_failure_time", 0) if waiting_info else 0
-                    wait_duration = time.time() - first_time if first_time else 0
-
-                    # 超过 60 秒或超过 10 次尝试，放弃解析
-                    # fix: 放弃解析时也设置 tool_args_pending = False，避免无限循环
-                    if wait_duration > 60 or attempt_count >= ctx.max_param_retry_count:
-                        logger.warning(
-                            f"[ToolCall] ⚠️ JSON 解析超时/超限，保留原始 arguments: "
-                            f"tool={buffer['function']['name']}, "
-                            f"args_len={len(args_str)}, "
-                            f"attempt_count={attempt_count}, "
-                            f"wait_duration={wait_duration:.1f}s, "
-                            f"error={str(e)}, "
-                            f"preview='{args_str[:100]}...'"
-                        )
-                        # 保留原始 arguments 字符串，让后续处理决定如何处理
-                        if tc_id not in ctx.current_tool_calls:
-                            ctx.current_tool_calls[tc_id] = {
-                                "id": buffer["id"],
-                                "type": buffer.get("type", "function"),
-                                "function": {
-                                    "name": buffer["function"]["name"],
-                                    "arguments": args_str,  # 保留原始字符串
-                                },
-                                "thought_signature": buffer.get("thought_signature"),
-                            }
-                        # fix: 放弃解析时标记参数不再 pending，允许继续执行
-                        tool_args_pending = False
-                        ctx.waiting_tool_params.pop(tc_id, None)
-                    else:
-                        # 还在等待中，保持在等待队列
-                        if tc_id not in ctx.waiting_tool_params:
-                            ctx.waiting_tool_params[tc_id] = {
-                                "buffer": buffer,
-                                "attempt_count": attempt_count + 1,
-                                "first_failure_time": first_time,
-                            }
-
-        # fix: 所有待处理项都处理完毕后，如果没有任何剩余等待项，标记 args_pending = False
-        if tool_calls_found and not ctx.tool_calls_buffer and not ctx.waiting_tool_params:
-            tool_args_pending = False
-            # 确保所有已识别的 tool call 都有原始 arguments（防止参数被跳过导致为空字符串）
-            for tc in ctx.current_tool_calls.values():
-                if not tc["function"]["arguments"] and tc.get("id") in all_pending_ids:
-                    tc["function"]["arguments"] = "{}"
+        # 一次响应结束后不会再有属于本次调用的增量。把完整原文交给 worker
+        # 统一校验、无损修复或按 ID 回错，禁止为等待同一参数再次请求模型。
+        for tc_id, buffer in ctx.tool_calls_buffer.items():
+            call = ctx.current_tool_calls.get(tc_id)
+            if call is not None:
+                call["function"]["arguments"] = buffer["function"]["arguments"] or "{}"
+        ctx.tool_calls_buffer.clear()
+        ctx.waiting_tool_params.clear()
+        tool_calls_found = bool(ctx.current_tool_calls)
 
         # 流式结束后清理 index→id 临时映射（仅流处理期间需要）
         ctx.tool_calls_index_to_id = {}
@@ -681,7 +580,7 @@ class OpenAIChatStreamSink:
             if freed_count > 100:
                 logger.debug(f"[MEM] 流式结束 gc.collect() 释放了 {freed_count} 个对象")
 
-        return (tool_calls_found, tool_args_pending)
+        return (tool_calls_found, False)
 
 
 def register(registry):

@@ -9,12 +9,15 @@ user 根可覆盖 system 根同名实现（user > system，对齐 provider_loade
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import sys
 import threading
 import time
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import CodeType
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from weakref import ReferenceType, ref
 
@@ -22,7 +25,9 @@ from loguru import logger
 
 from drifox_zero.capabilities.scope import PluginScope
 from drifox_zero.loaders._entrypoint import call_entry, execute_entry
+from drifox_zero.loaders._source_file import read_source
 from .. import dependencies
+from . import tool_preflight
 from ._roots import (
     _ROOT_KIND_PRIORITY,
     _ROOT_KIND_SYSTEM,
@@ -117,6 +122,39 @@ def _is_item_enabled(plugin_name: str, component: str, item_id: str) -> bool:
     except Exception as e:
         logger.warning(f"[RuntimeLoader] 细项启停检查失败，默认加载 {plugin_name}:{component}:{item_id} ({e})")
         return True
+
+
+# 只复用本进程编译的代码。不能缓存权限判定、模块、对象或注册回调。
+# 同组件其它入口仍要重新执行，保留注册顺序、撤权和用户覆盖语义。
+_code_lock = threading.Lock()
+_recent_code: OrderedDict[Path, tuple[bytes, CodeType]] = OrderedDict()
+
+
+def _runtime_code(path: Path, digest: bytes, size: int, prepared: CodeType | None, compile_input) -> CodeType:
+    if prepared is None:
+        with _code_lock:
+            cached = _recent_code.get(path)
+            if cached is not None and cached[0] == digest:
+                _recent_code.move_to_end(path)
+                return cached[1]
+    code = prepared if prepared is not None else compile(compile_input, str(path), "exec")
+    if 4096 <= size <= 128 * 1024:
+        with _code_lock:
+            _recent_code[path] = (digest, code)
+            _recent_code.move_to_end(path)
+            if len(_recent_code) > 16:
+                _recent_code.popitem(last=False)
+    return code
+
+
+def _entry_paths(directory: Path) -> tuple[Path, ...]:
+    if directory.is_symlink():
+        raise PermissionError(f"运行时组件目录不能是链接 {directory.name}")
+    try:
+        # glob 会吞掉权限等读取错误，不能因此把仍在工作的入口当成已删除。
+        return tuple(sorted(p for p in directory.iterdir() if p.match("*.py") and not p.name.startswith("_")))
+    except FileNotFoundError:
+        return ()
 
 
 class _Offer(NamedTuple):
@@ -218,6 +256,10 @@ def _publish_registry(registry, before, staged) -> bool:
     with registry._lock:
         if any(not _same_registry_state(getattr(registry, key), before[key]) for key in changed):
             return False
+        if changed:
+            from drifox_zero import turns
+
+            turns.preserve_registry(registry, registry.reload_fields)
         for key in changed:
             setattr(registry, key, getattr(staged, key))
         return True
@@ -253,6 +295,8 @@ class RuntimeComponentLoader:
         # （对齐 ProviderWatcher.scan_now 的 _scan_lock 模式）
         self._scan_lock = threading.Lock()
         self._module_journal: Optional[dict] = None
+        self._trial_sources: dict[Path, bytes] = {}
+        self._trial_dirs: dict[Path, tuple[Path, ...]] = {}
         # 记录曾尝试注册的实现（含被高优先级根遮蔽者）。恢复时只执行确有空缺的文件。
         self._offers: dict[Path, _Offer] = {}
         self._modules: dict[str, dict[str, Any]] = {}
@@ -321,13 +365,18 @@ class RuntimeComponentLoader:
                     continue
                 for plugin_dir in _ordered_plugin_dirs(root):
                     comp = plugin_dir / self._comp_dir
-                    if not comp.is_dir():
+                    if not comp.is_dir() or comp.is_symlink():
                         continue
                     name = aliases.get(plugin_dir, plugin_dir.name)
                     if not self._selected(plugin_dir, name) or not self._enabled(name):
                         continue
-                    for py in sorted(comp.glob("*.py")):
-                        if not py.name.startswith("_") and self._load_module(py, name, kind):
+                    try:
+                        entries = _entry_paths(comp)
+                    except OSError as exc:
+                        logger.warning(f"[RuntimeLoader] 跳过不可读的组件目录 {comp}: {exc}")
+                        continue
+                    for py in entries:
+                        if self._load_module(py, name, kind):
                             loaded.add(name)
             return loaded
 
@@ -412,6 +461,9 @@ class RuntimeComponentLoader:
         for path, (name, origin, _, _) in tuple(self._offers.items()):
             if name == plugin_name and origin == kind:
                 del self._offers[path]
+        from drifox_zero import turns
+
+        turns.invalidate(self._registry)
         unregister = getattr(self._registry, self._unregister_attr)
         unregister(source)
         self._sources.discard(source)
@@ -475,6 +527,10 @@ class RuntimeComponentLoader:
             staged._scope_changes = self._scope_changes
             staged._offers = self._offers.copy()
             staged._modules = {owner: entries.copy() for owner, entries in self._modules.items()}
+            from ..managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            selected = pm.get_plugin(plugin_name) if pm.is_initialized() else None
             try:
                 if not staged._reload_into_registry(plugin_name):
                     return False
@@ -487,6 +543,10 @@ class RuntimeComponentLoader:
                             staged_registry.set_active(key, scope)
                 elif isinstance(active, str):
                     staged_registry.set_active(active)
+                # register 可运行任意同步回调。发布前重读整组入口，不能混用前后两次保存。
+                if not staged._trial_current(pm, plugin_name, selected):
+                    logger.warning(f"[RuntimeLoader] 试载期间入口或清单已变化，保留当前版本: {plugin_name}")
+                    return False
                 if not _publish_registry(registry, before, staged_registry):
                     logger.warning(f"[RuntimeLoader] 注册表已变化，保留当前版本: {plugin_name}")
                     return False
@@ -511,6 +571,25 @@ class RuntimeComponentLoader:
                     else:
                         sys.modules[name] = previous
 
+    def _trial_current(self, pm, name, selected) -> bool:
+        if selected is not None:
+            if self._trial_dirs:
+                if not pm.component_is_current(selected, self._comp_dir):
+                    return False
+            elif pm.get_plugin(name) is not selected or (
+                getattr(selected, "_manifest_revision", None) and not selected.manifest_matches_disk()
+            ):
+                return False
+        try:
+            if any(_entry_paths(directory) != paths for directory, paths in self._trial_dirs.items()):
+                return False
+            return all(
+                not path.parent.is_symlink() and hashlib.sha256(read_source(path)).digest() == digest
+                for path, digest in self._trial_sources.items()
+            )
+        except OSError:
+            return False
+
     def _reload_into_registry(self, plugin_name: str) -> bool:
         assert self._module_journal is not None
         source = f"plugin:{plugin_name}"
@@ -528,8 +607,13 @@ class RuntimeComponentLoader:
                     continue
                 if not self._selected(directory, plugin_name):
                     continue
-                for py in sorted((directory / self._comp_dir).glob("*.py")):
-                    if not py.name.startswith("_") and not self._load_module(py, plugin_name, _root_kind(root)):
+                component = directory / self._comp_dir
+                try:
+                    paths = self._trial_dirs[component] = _entry_paths(component)
+                except OSError:
+                    return False
+                for py in paths:
+                    if not self._load_module(py, plugin_name, _root_kind(root)):
                         return False
         self._restore_displaced(removed_rank, removed)
         return True
@@ -539,7 +623,13 @@ class RuntimeComponentLoader:
         # + register 入口检查 + 危险 import 审计，共享单次 ast.parse（原为 3 次）。
         # require_register=True 强制 register 入口。
         try:
-            source = py.read_text(encoding="utf-8")
+            if py.parent.is_symlink():
+                raise PermissionError("不能通过链接读取运行时入口")
+            raw = read_source(py)
+            digest = hashlib.sha256(raw).digest()
+            source = tool_preflight.decode_entry(raw)
+            if self._module_journal is not None:
+                self._trial_sources[py] = digest
         except (OSError, UnicodeDecodeError) as e:
             logger.warning(f"[RuntimeLoader] 读取 {py} 失败: {e}")
             return False
@@ -550,12 +640,18 @@ class RuntimeComponentLoader:
         # 摘除（热重载 purge 按声明）与放行不对称，重载后共享模块进不了 sys.modules。
         from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
 
+        from ..managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        selected = pm.get_plugin(plugin_name) if self._module_journal is not None and pm.is_initialized() else None
+        prefixes = selected.module_prefixes if selected is not None else read_manifest_module_prefixes(py.parent.parent)
+        prepared = tool_preflight.take_code(py, source)
         guard, compile_input = guard_plugin_source(
             source,
             py,
             require_register=True,
             component=f"RuntimeLoader:{self._comp_dir}",
-            allowed_sys_modules=read_manifest_module_prefixes(py.parent.parent),
+            allowed_sys_modules=prefixes,
             plugin_dir=py.parent.parent,
         )
         if guard.syntax_error or guard.rejected_writes or not guard.has_register:
@@ -572,8 +668,13 @@ class RuntimeComponentLoader:
         base = mod_name = f"drifox_rt_{self._comp_dir}_{plugin_name}_{py.stem}"
         mod = None
         try:
-            code = compile(compile_input, str(py), "exec")
-            del compile_input
+            code = _runtime_code(py, digest, len(raw), prepared, compile_input)
+            del compile_input, raw
+            if selected is not None and (
+                selected.path != py.parent.parent or not pm.component_is_current(selected, self._comp_dir)
+            ):
+                logger.warning(f"[RuntimeLoader] 执行前发现插件状态或清单变化，跳过 {py}")
+                return False
             suffix = 0
             owned = self._modules.get(plugin_name, {})
             while mod_name in sys.modules and (mod_name not in owned or sys.modules[mod_name] is not owned[mod_name]):

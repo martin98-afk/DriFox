@@ -265,6 +265,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
+| `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
 | `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |
 | `ui.widgets.edge_navigator` | 在插件视口创建带预览和书签的刻度导航控件 | ui |
 | `engine.session` / `engine.stack` | 创建引擎会话（消耗 token）/ 执行栈工厂 | ui |

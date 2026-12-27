@@ -17,7 +17,7 @@ from __future__ import annotations
 import weakref
 from typing import List, Optional
 
-from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QVariantAnimation
+from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import (
     QColor,
     QCursor,
@@ -90,6 +90,7 @@ class TabHoverCard(QWidget):
         self._anchor_ref: Optional["weakref.ref"] = None
         self._panel_ref: Optional["weakref.ref"] = None
         self._anchor_tl = QPoint(0, 0)
+        self._row_rect = None
         self._lines: List[str] = []
         self._theme: dict = {}
         self._reveal = 1.0
@@ -102,8 +103,31 @@ class TabHoverCard(QWidget):
 
     # ── 对外接口 ──────────────────────────────────────────
 
-    def show_for(self, anchor: QWidget, panel: QWidget, payload: dict) -> None:
+    def show_for_row(self, view: QWidget, top: int, bottom: int, payload: dict, directory: str = "") -> None:
+        """Web 虚拟列表用视口内的行矩形定位，无需逐行创建 Qt 控件。"""
+        from ..dependencies import git_worktree, project_meta
+
+        row = QRect(0, top, view.width(), bottom - top).intersected(view.rect())
+        if row.isEmpty() or not view.isVisible():
+            self.hide_card()
+            return
+        data = dict(payload)
+        project = data.get("project")
+        if project:
+            data["color"] = project_meta.get_project_color(project, alpha=255)
+        detector = git_worktree.GitWorktreeDetector
+        if directory and (root := detector.detect_git(directory)):
+            data["branch"] = detector.get_current_branch(root) or "HEAD"
+            data["worktree"] = root if detector.is_worktree(root) else f"{project or root} / 主工作树"
+        elif directory:
+            data["worktree"] = directory
+        else:
+            data["branch_label"] = "未设置工作目录"
+        self.show_for(view, view, data, row_rect=row)
+
+    def show_for(self, anchor: QWidget, panel: QWidget, payload: dict, *, row_rect: QRect | None = None) -> None:
         """在 anchor 行右侧（紧贴 panel 右缘）显示卡片。"""
+        self._row_rect = row_rect
         self._payload = dict(payload or {})
         self._anchor_ref = weakref.ref(anchor)
         self._panel_ref = weakref.ref(panel)
@@ -250,13 +274,14 @@ class TabHoverCard(QWidget):
         panel = self._panel_ref() if self._panel_ref is not None else None
         if anchor is None or panel is None:
             return
-        tl = anchor.mapToGlobal(QPoint(0, 0))
+        row = self._row_rect or anchor.rect()
+        tl = anchor.mapToGlobal(row.topLeft())
         self._anchor_tl = tl
         # 水平：紧贴侧边栏右缘。窗口坐标含四周 _SHADOW 的阴影留白，必须减去，
         # 否则视觉边缘比侧栏多出 9px（看着"没贴上"）。
         x = self._sidebar_right_x(panel) + _GAP - _SHADOW
         inner_h = self.height() - 2 * _SHADOW
-        y = tl.y() - _SHADOW + (anchor.height() - inner_h) // 2
+        y = tl.y() - _SHADOW + (row.height() - inner_h) // 2
 
         screen = QApplication.screenAt(QPoint(x, y)) or QApplication.primaryScreen()
         if screen is not None:
@@ -264,7 +289,9 @@ class TabHoverCard(QWidget):
             y = max(avail.top() + 6, min(y, avail.bottom() - 6 - self.height()))
             if x + self.width() > avail.right() - 6:
                 # 右侧空间不足（超窄窗口）：退到行的右缘
-                x = min(avail.right() - 6 - self.width(), tl.x() + anchor.width() + _GAP - _SHADOW)
+                x = min(avail.right() - 6 - self.width(), tl.x() + row.width() + _GAP - _SHADOW)
+                if self._row_rect is not None and tl.x() - self.width() >= avail.left():
+                    x = tl.x() - self.width() - _GAP + _SHADOW
         self.move(int(x), int(y))
 
     # ── 收起兜底 ──────────────────────────────────────────
@@ -280,11 +307,12 @@ class TabHoverCard(QWidget):
         cursor = QCursor.pos()
         if self.frameGeometry().contains(cursor):
             return
-        if not anchor.rect().contains(anchor.mapFromGlobal(cursor)):
+        row = self._row_rect or anchor.rect()
+        if not row.contains(anchor.mapFromGlobal(cursor)):
             self.hide_card()
             return
         # 锚点位移（列表滚动 / 主窗口移动）→ 跟随重定位
-        new_tl = anchor.mapToGlobal(QPoint(0, 0))
+        new_tl = anchor.mapToGlobal(row.topLeft())
         if new_tl != self._anchor_tl:
             self._place()
 
@@ -401,7 +429,7 @@ class TabHoverCard(QWidget):
             text = branch
         else:
             painter.setPen(self._c_muted)
-            text = "非 Git 仓库"
+            text = payload.get("branch_label") or "非 Git 仓库"
         painter.drawText(
             QPointF(value_x, icon_rect.center().y() + self._fm_body.ascent() / 2 - 1),
             self._fm_body.elidedText(text, Qt.ElideMiddle, int(card.right() - _PAD - value_x)),

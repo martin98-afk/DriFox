@@ -11,6 +11,8 @@ from __future__ import annotations
 import threading
 from typing import Dict, Optional, Tuple
 
+from drifox_zero import turns
+
 from ..contracts.storage import SessionStorageEngine
 
 
@@ -27,6 +29,7 @@ class StorageRegistry:
             self._engines[engine.id] = (engine, source)
 
     @property
+    @turns.reader
     def engines(self) -> Dict[str, SessionStorageEngine]:
         """已注册引擎只读视图（冷启动探测用：空=尚未加载任何插件引擎）"""
         with self._lock:
@@ -47,6 +50,7 @@ class StorageRegistry:
                 return True
             return False
 
+    @turns.reader
     def get_active(self) -> SessionStorageEngine:
         with self._lock:
             item = self._engines.get(self._active) or self._engines.get("sqlite")

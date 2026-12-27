@@ -86,6 +86,70 @@ class SourceTests(unittest.TestCase):
 
         return live_source.refresh("example", self.directory, files, reload)
 
+    def test_lazy_import_uses_published_snapshot_before_first_use(self):
+        from drifox_zero import turns
+
+        self.info["system_services"]["turn_bound"] = True
+        self.enterContext(patch.object(sys, "meta_path", list(sys.meta_path)))
+        live_source.track_sources()
+        self.make_file("other.py", "size = ???")
+        turns.pin(self, "one")
+        try:
+            spec = live_source._TurnFinder.find_spec("plugins.example.other", [str(self.directory)])
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.assertEqual(module.size, 1)
+            self.assertIsNone(live_source._TurnFinder.find_spec("plugins.example.other", [str(self.directory.parent)]))
+        finally:
+            turns.release(self, "one")
+
+    def test_handle_migrates_bases_slots_and_rolls_back_health(self):
+        from drifox_zero.live import LiveObject
+        from drifox_zero.loaders._entrypoint import HealthCheckError
+
+        source = """closed = []
+class Base: pass
+class Other:
+    def value(self): return 3
+class Data(Base):
+    LIVE_SCHEMA = 1
+    def dump_live(self): return self.payload
+    def close_live(self): closed.append("old")
+def __drifox_health__(): return True
+"""
+        self.make_file("other.py", source)
+        module = self.load(self.extra)
+        live_source._sources.pop(self.extra)
+        live_source.track("example", self.directory)
+        old = module.Data()
+        old.payload = {"items": [8]}
+        handle = LiveObject(old)
+        new = source[:source.index("class Data")] + """class Data(Other):
+    LIVE_SCHEMA = 2
+    __slots__ = ("count",)
+    @classmethod
+    def restore_live(cls, version, data):
+        obj = cls()
+        obj.count = data["items"].pop() + version
+        return obj
+    def value(self): return self.count + super().value()
+    def close_live(self): closed.append("new")
+def __drifox_health__(): return False
+"""
+        self.make_file("other.py", new)
+        live_source.prepare_changes("example", self.directory, [self.extra])
+        with self.assertRaises(HealthCheckError):
+            self.refresh(self.extra)
+        self.assertIs(handle.current, old)
+        self.assertIs(module.Data, type(old))
+        self.assertEqual(old.payload, {"items": [8]})
+        self.assertEqual(module.closed, ["new"])
+        self.make_file("other.py", new.replace("return False", "return True"))
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual(handle.current.value(), 12)
+        self.assertIs(type(handle.current), module.Data)
+        self.assertEqual(module.closed, ["new", "old"])
+
     def test_save_before_watcher_is_detected_and_does_not_leave_same_second_bytecode(self):
         live_source.clear()
         self.info["system_services"]["refresh"] = "sync"
@@ -383,6 +447,41 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(unchanged(self.path))
         self.assertTrue(self.refresh(self.path))
         self.assertTrue(unchanged(self.path))
+
+    def test_large_batch_prepares_only_changes_and_keeps_transaction_atomic(self):
+        peers = [self.make_file(f"peer{i}.py", "number = 1\n") for i in range(12)]
+        self.info["reload_paths"].update({p.name: "services" for p in peers})
+        live_source.track("example", self.directory)
+        self.assertTrue(live_source.prepare_changes("example", self.directory, peers))
+        self.make_file("other.py", "size = 2\n")
+        self.make_file(peers[-1].name, "number = ")
+        files = [*peers, self.extra]
+        self.assertFalse(live_source.prepare_changes("example", self.directory, files))
+        self.assertEqual(set(live_source._prepared), {peers[-1], self.extra})
+        with self.assertRaises(SyntaxError):
+            self.refresh(*files)
+        self.assertEqual(self.extra_module.size, 1)
+        self.make_file(peers[-1].name, "number = 2\n")
+        live_source.prepare_changes("example", self.directory, [peers[-1]])
+        self.assertTrue(self.refresh(peers[-1]))
+        self.assertEqual(self.extra_module.size, 2)
+        self.assertFalse(live_source._retry)
+
+    def test_batch_compilation_and_read_budget_remain_bounded(self):
+        paths = [self.make_file(f"peer{i}.py", "number = 1\n") for i in range(12)]
+        self.info["reload_paths"].update({p.name: "services" for p in paths})
+        live_source.track("example", self.directory)
+        for path in paths:
+            self.make_file(path.name, "number = 2\n")
+        with patch.object(live_source, "_analyze", wraps=live_source._analyze) as analyze:
+            self.assertFalse(live_source.prepare_changes("example", self.directory, paths))
+            self.assertEqual(analyze.call_count, live_source._MAX_FILES)
+            self.assertEqual(len(live_source._prepared), live_source._MAX_FILES)
+        with patch.object(live_source, "_read_source") as read:
+            self.assertFalse(live_source.prepare_changes("example", self.directory, paths * 12))
+            read.assert_not_called()
+        self.assertTrue(self.refresh(*paths))
+        self.assertEqual(live_source.reload_status("example")["files"], len(paths))
 
     def test_repair_reuses_prior_analysis_and_prepares_expired_siblings(self):
         for expired in (False, True):

@@ -53,6 +53,23 @@ class ConversationNodePreview(QWidget):
         super().showEvent(event)
         self.refreshRequested.emit()
 
+    def hideEvent(self, event):
+        self._hovered_index = -1
+        self._hide_preview_tip()
+        super().hideEvent(event)
+
+    def _start_x(self) -> int:
+        return self.width() - 8 - (len(self._nodes) - 1) * self._spacing
+
+    def _node_at(self, pos: QPoint) -> int:
+        if not self._nodes or abs(pos.y() - self.height() // 2) > 6:
+            return -1
+        offset = pos.x() - self._start_x()
+        index = (offset + self._spacing // 2) // self._spacing
+        if 0 <= index < len(self._nodes) and abs(offset - index * self._spacing) <= 6:
+            return index
+        return -1
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -61,15 +78,16 @@ class ConversationNodePreview(QWidget):
             return
 
         center_y = self.height() // 2
-        total_width = (len(self._nodes) - 1) * self._spacing
-        start_x = self.width() - total_width - 8
-        end_x = start_x + total_width
+        start_x = self._start_x()
+        end_x = self.width() - 8
+        # 超长会话的起点可能在视口左侧数十万像素以外，先裁剪再交给 Qt。
+        left = max(-4, start_x)
 
         if len(self._nodes) > 1:
             base_pen = QPen(self._COLOR_LINE)
             base_pen.setWidth(1)
             painter.setPen(base_pen)
-            painter.drawLine(start_x, center_y, end_x, center_y)
+            painter.drawLine(left, center_y, end_x, center_y)
 
             if self._progress_position >= 0:
                 clamped_progress = min(max(float(self._progress_position), 0.0), len(self._nodes) - 1)
@@ -78,16 +96,22 @@ class ConversationNodePreview(QWidget):
                 active_pen = QPen(self._COLOR_LINE_PROGRESS)
                 active_pen.setWidth(2)
                 painter.setPen(active_pen)
-                painter.drawLine(start_x, center_y, int(progress_x), center_y)
+                painter.drawLine(left, center_y, max(left, int(progress_x)), center_y)
 
                 glow_pen = QPen(self._COLOR_LINE_PROGRESS)
                 glow_pen.setWidth(3)
                 painter.setPen(glow_pen)
-                segment_start = max(start_x, int(progress_x) - 6)
+                segment_start = max(left, int(progress_x) - 6)
                 segment_end = min(end_x, int(progress_x) + 6)
-                painter.drawLine(segment_start, center_y, segment_end, center_y)
+                if segment_end >= segment_start:
+                    painter.drawLine(segment_start, center_y, segment_end, center_y)
 
-        for i in range(len(self._nodes)):
+        # 半径之外再留一个像素给抗锯齿边缘。
+        dirty = event.rect()
+        margin = self._node_radius + 1
+        first = max(0, (dirty.left() - margin - start_x + self._spacing - 1) // self._spacing)
+        stop = min(len(self._nodes), (dirty.right() + margin - start_x) // self._spacing + 1)
+        for i in range(first, stop):
             x = start_x + i * self._spacing
 
             if i == self._selected_index:
@@ -107,17 +131,7 @@ class ConversationNodePreview(QWidget):
         if not self._nodes:
             return
 
-        center_y = self.height() // 2
-        total_width = (len(self._nodes) - 1) * self._spacing
-        start_x = self.width() - total_width - 8
-
-        new_hovered = -1
-        for i in range(len(self._nodes)):
-            x = start_x + i * self._spacing
-            if abs(event.x() - x) <= 6 and abs(event.y() - center_y) <= 6:
-                new_hovered = i
-                break
-
+        new_hovered = self._node_at(event.pos())
         if new_hovered != self._hovered_index:
             self._hovered_index = new_hovered
             if new_hovered >= 0:
@@ -159,11 +173,14 @@ class ConversationNodePreview(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self._hovered_index >= 0:
-            self.nodeClicked.emit(self._hovered_index)
+        if event.button() == Qt.LeftButton:
+            index = self._node_at(event.pos())
+            if index >= 0:
+                self.nodeClicked.emit(index)
         super().mousePressEvent(event)
 
     def clear_nodes(self):
+        self._hide_preview_tip()
         self._session_version = None
         self._nodes.clear()
         self._selected_index = -1
@@ -181,15 +198,13 @@ class ConversationNodePreview(QWidget):
         self._nodes.extend(preview for preview, _timestamp in node_data)
 
     def set_visible_node(self, index: int):
-        if 0 <= index < len(self._nodes):
-            self._visible_index = index
-        else:
-            self._visible_index = -1
-        self.update()
+        current = index if 0 <= index < len(self._nodes) else -1
+        if self._visible_index != current:
+            self._visible_index = current
+            self.update()
 
     def set_progress_position(self, position: float):
-        if not self._nodes:
-            self._progress_position = -1.0
-        else:
-            self._progress_position = min(max(float(position), 0.0), len(self._nodes) - 1)
-        self.update()
+        current = min(max(float(position), 0.0), len(self._nodes) - 1) if self._nodes else -1.0
+        if self._progress_position != current:
+            self._progress_position = current
+            self.update()

@@ -63,6 +63,7 @@
 - `InlinePanelHeader`
 - `InlinePanelStyle`
 - `LineEdit`
+- `LiveObject`
 - `LocalDocumentTransport`
 - `LoopDecision`
 - `LoopState`

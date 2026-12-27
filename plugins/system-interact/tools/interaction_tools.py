@@ -37,7 +37,7 @@ _SKILL_SCHEMA = {
                 "name": {"type": "string", "description": "技能名，如 drifox-help；插件技能可写成 plugin:skill"},
                 "reference": {
                     "type": "string",
-                    "description": "可选：技能目录内的相对文件路径，如 references/workflow.md、scripts/run.py、examples/demo/README.md；只给文件名时也按 references/ 查找。只要主正文时省略此参数。",
+                    "description": "技能内相对路径，裸文件名也查 references/。读主正文时省略。",
                 },
             },
             "required": ["name"],
@@ -293,10 +293,8 @@ _MCP_MANAGE_SCHEMA = {
     "function": {
         "name": "mcp_manage",
         "description": (
-            "管理 MCP 服务器。list(默认)=全部(含关闭)与状态；enable=临时开启并返回工具定义，"
-            "用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 调用；disable=关闭临时服务器。"
-            "常连服务未列出的工具请用 tool_search 搜索。按需服务用完必须 disable（不自动超时）。"
-            "已关闭的服务不可启动。"
+            "MCP 默认 list 查全部状态。已连接用 tool_search。按需服务 enable 获取定义后用 tool_execute，"
+            "用完必须 disable，不自动超时。已关闭的服务不可启动。"
         ),
         "parameters": {
             "type": "object",
@@ -304,7 +302,6 @@ _MCP_MANAGE_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["list", "enable", "disable"],
-                    "description": "list=全部(默认)；enable=临时开启；disable=关闭临时的",
                 },
                 "page": _PAGE,
                 "name": {
@@ -514,7 +511,7 @@ def register(registry):
         aliases=["Skill"],
         preview=_preview_skill,
         summarize=_summarize_skill,
-        metadata={"discovery_intent": "load_skill", "protect": True, "permission_arg": "name", "no_prune": True, "no_offload": True},  # 技能内容完整保留；权限按技能名；结果小且语义完整
+        metadata={"legacy_services": (), "discovery_intent": "load_skill", "protect": True, "permission_arg": "name", "no_prune": True, "no_offload": True},  # 技能内容完整保留；权限按技能名；结果小且语义完整
     )
     registry.register(
         "manage_skill", _MANAGE_SKILL_SCHEMA, impl=_manage_skill_impl,
@@ -523,7 +520,7 @@ def register(registry):
         aliases=["ListSkills", "listSkills", "ManageSkill", "skillmanage"],
         preview=_preview_manage_skill,
         summarize=make_summarize_from_preview(_preview_manage_skill),
-        metadata={"no_offload": True},  # 服务器列表小且结构化，落盘无收益
+        metadata={"legacy_services": (), "no_offload": True},  # 服务器列表小且结构化，落盘无收益
     )
     registry.register(
         "mcp_manage", _MCP_MANAGE_SCHEMA, impl=_mcp_manage_impl,
@@ -532,5 +529,5 @@ def register(registry):
         aliases=["mcp_list_servers", "McpListServers", "McpManage", "mcp_list"],
         preview=_preview_mcp_manage,
         summarize=make_summarize_from_preview(_preview_mcp_manage),
-        metadata={"discovery_intent": "manage_mcp", "no_offload": True},  # 服务器列表小且结构化，落盘无收益
+        metadata={"legacy_services": ("mcp",), "discovery_intent": "manage_mcp", "no_offload": True},  # 服务器列表小且结构化，落盘无收益
     )

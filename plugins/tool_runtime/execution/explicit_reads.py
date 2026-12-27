@@ -17,10 +17,12 @@ _PATH = (
 )
 _ITEM = rf"(?:`{_PATH}`|{_PATH})"
 _JOIN = r"\s*(?:、|和|与|及|and\s+)\s*"
+# 只在读取和比较的宾语中接受逗号列表。避免把“写到”等后续操作的路径算作来源。
+_LIST_JOIN = r"\s*(?:[,，]\s*(?:and\s+)?|、|和|与|及|and\s+)\s*(?!写入|写到|另存|输出|保存|生成|覆盖|删除)"
+_LIST_END = r"(?=\s*(?:$|[。！!\n]|\.(?:\s|$)|[,，](?!\s*(?:and\s+)?[^\s,，、。！]*[./\\])))"
 _FILES = rf"({_ITEM})" + rf"(?:{_JOIN}({_ITEM}))?" * 3
-_REQUEST = re.compile(
-    rf"^(?:请\s*)?(?:读取|阅读|查看|(?:please\s+)?read\s+)\s*{_FILES}(?=$|[，。！,!\n]|\.\s|\.$)", re.I
-)
+_READ_LIST = rf"({_ITEM})" + rf"(?:{_LIST_JOIN}({_ITEM}))?" * 3
+_REQUEST = re.compile(rf"^(?:请\s*)?(?:读取|阅读|查看|(?:please\s+)?read\s+)\s*{_READ_LIST}{_LIST_END}", re.I)
 # 路径必须紧跟取数指令。目的文件、示例和后续散文中的路径不参与预读。
 _READ_FIELDS = re.compile(
     rf"^(?:请\s*)?(?:查(?:看|询)?|读取|读出|提取|汇总)\s*{_FILES}\s*(?:中|里|内)?的\s*[\w-]+", re.I
@@ -28,8 +30,8 @@ _READ_FIELDS = re.compile(
 # 明确要求对照多个已点名文件时，只预读比较对象。单文件和省略路径的情况交给模型。
 _COMPARE = re.compile(
     rf"^(?:请|帮我|请帮我)?\s*(?:对比|比较|核对|比对|(?:please\s+)?compare\s+)\s*"
-    rf"({_ITEM}){_JOIN}({_ITEM})(?:{_JOIN}({_ITEM}))?(?:{_JOIN}({_ITEM}))?"
-    r"(?=\s*(?:[，。！,!\n]|的|中|里|$|\.$))",
+    rf"({_ITEM}){_LIST_JOIN}({_ITEM})(?:{_LIST_JOIN}({_ITEM}))?(?:{_LIST_JOIN}({_ITEM}))?"
+    rf"(?:{_LIST_END}|(?=\s*(?:的|中|里)))",
     re.I,
 )
 _ORDERED = re.compile(rf"^(?:请\s*)?按(?:照)?\s*{_FILES}\s*的?顺序\s*(?:读取|读出|提取|汇总)", re.I)
@@ -67,7 +69,7 @@ _LISTING = re.compile(
 )
 _RESTRICTED = re.compile(
     r"同意|征得|稍等|不准|不许|不允许|只有在|才可以|不可读|脱敏|隐私|敏感|密钥|密码|凭据|口令|"
-    r"\b(?:consent|approval|redact\w*|masking|sensitive|only the|first line|last line|without|don['’]?t)\b|"
+    r"\b(?:consent|approval|redact\w*|masking|sensitive|only the|first line|last line|(?:first|last)\s+\d+\s+lines?|without|don['’]?t)\b|"
     r"权限|创建时间|修改时间|大小|元数据|属性|行号范围|仅限本地|不要联网|先列|先检查|先判断|"
     r"暂缓|等等|等我|别读|别用|别打开|别搜索|别把|不得|仅在|须先|先取得|等一下|稍后|等到|待我|暂不|暂时|禁止|请勿|先征求|限制|只允许|若|否则|仅查看|末尾|"
     r"(?:最后|前|第|后)\s*[\d一二三四五六七八九十]+\s*(?:行|段|页|字|句|列|节|章)|"
@@ -137,8 +139,12 @@ def _request(text, *patterns):
     if not match:
         return ()
 
+    # “Return only the …”限定回答格式。单独检查其余限制，不能豁免读取范围或授权条件。
+    restricted_text = text
+    if match.re is _COMPARE:
+        restricted_text = re.sub(r"\b(return|output|reply with)\s+only the\b", r"\1 the", text, flags=re.I)
     if (
-        _RESTRICTED.search(text)
+        _RESTRICTED.search(restricted_text)
         or _non_action(text)
         or _PRIVATE.search(text)
         or any(_PRIVATE.search(value.strip("`")) for value in match.groups() if value)
@@ -152,7 +158,10 @@ def requested_paths(text):
     names = _request(text, _REQUEST, _READ_FIELDS, _ORDERED, _TRANSFER, _CHANGE)
     if not names and (compared := _request(text, _COMPARE)):
         if not re.search(
-            "文件名|路径|格式|时间|字节数|哈希|摘要值|校验和|属性|不读|别访问|filename|paths?|hash", text, re.I
+            r"文件名|路径|格式|时间|字节数|哈希|摘要值|校验和|属性|不读|别访问|filename|paths?|hash|metadata|timestamps?"
+            r"|\b(?:sizes?|names?|modified|headers?|lines?|columns?|bytes?)\b",
+            text,
+            re.I,
         ):
             names = compared
     if not names and isinstance(text, str) and len(text) <= 512 and _FIX_SOURCE.match(text.strip()):
@@ -166,6 +175,14 @@ def requested_paths(text):
 
 # 大文件必须明确点名符号，沿用 read 的 AST 定位、唯一性检查及可编辑区间。
 _SYMBOL = r"[A-Za-z_][A-Za-z_0-9]{0,79}(?:\.[A-Za-z_][A-Za-z_0-9]{0,79}){0,3}"
+# 限同一文件、2–4 个显式定义。要求名称列表有明确终点，不把后文变量一并送入工具。
+_NAMED = rf"(\x60{_SYMBOL}\x60|{_SYMBOL})(?:\(\))?"
+_PYTHON_GROUP = re.compile(
+    rf"^(?:请|帮我|请帮我)?\s*(?:读取|查看|阅读|检查|比较|对比)\s*({_ITEM})\s*"
+    rf"(?:(?:中|里|内)的?|的)\s*(?:函数|方法|类)?\s*{_NAMED}{_JOIN}{_NAMED}"
+    rf"(?:{_JOIN}{_NAMED})?(?:{_JOIN}{_NAMED})?\s*"
+    r"(?:(?:这?[两二三四234]个)?(?:函数|方法|类|定义))?(?=的|[，。！,!\n]|$)"
+)
 _PYTHON_TARGET = re.compile(
     rf"^(?:请|帮我|请帮我)?\s*(?:读取|查看|阅读|检查|修复|修正|修补|优化|修改)\s*({_ITEM})\s*"
     rf"(?:(?:中|里|内)的?|的)\s*(?:函数|方法|类)?\s*(`{_SYMBOL}`|{_SYMBOL})(?:\(\))?\s*"
@@ -173,15 +190,21 @@ _PYTHON_TARGET = re.compile(
 )
 
 
+_INDIRECT = re.compile("调用方|使用方|引用|调用点|示例|假设|只查|仅查|只搜|仅搜|别访问")
+
+
 def _python_target(text):
-    found = _request(text, _PYTHON_TARGET)
+    found = _request(text, _PYTHON_GROUP, _PYTHON_TARGET)
     if not found:
         return None
-    path, symbol = (v.strip("`") for v in found)
-    # 不能把“查找引用/调用方”扩成自动读取定义，后文中的路径不参与预读。
-    if not path.endswith(".py") or re.search("调用方|使用方|引用|调用点|示例|假设|只查|仅查|只搜|仅搜|别访问", text):
+    path, *names = (v.strip("\x60") for v in found if v)
+    if not path.endswith(".py"):
         return None
-    return path.removeprefix("./"), symbol
+    # 配置字段、普通变量列表仍按文件请求处理。只有明确要求定义时才改用 AST。
+    group = len(found) > 2
+    if group and not re.search(r"函数|方法|类|定义|实现|\(\)", text):
+        return None
+    return path.removeprefix("./"), list(dict.fromkeys(names)), group
 
 
 def _lookup(text):
@@ -321,9 +344,16 @@ def prepare_reads(worker, messages):
     ):
         return None
     text = msg.get("content")
+    if not isinstance(text, str) or len(text) > 512:
+        return None
     search = requested_search(text)
-    paths = (search[0],) if search else requested_paths(text)
-    target = None if search else _python_target(text)
+    if search:
+        paths, target = (search[0],), None
+    else:
+        if ".py" in text and _INDIRECT.search(text):
+            return None
+        target = _python_target(text)
+        paths = () if target and target[2] else requested_paths(text)
     symbol_only = bool(target and not paths)
     if target and symbol_only:
         paths = (target[0],)
@@ -385,7 +415,7 @@ def prepare_reads(worker, messages):
         if target and paths == (target[0],) and (size > remaining or symbol_only):
             if size > _MAX_SEARCH_BYTES:
                 return None
-            args.update(mode="symbols", symbols=[target[1]])
+            args.update(mode="symbols", symbols=target[1])
         elif size > remaining:
             return None
         elif search:

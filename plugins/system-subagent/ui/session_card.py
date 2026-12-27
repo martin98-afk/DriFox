@@ -733,14 +733,21 @@ class SubAgentSessionCard(BaseSettingsCard):
         # ── 如果任务还在运行且提供了 logs_provider，启动定时轮询 ──
         self._start_polling()
 
+    def _has_active_turn(self) -> bool:
+        # 从早先的来信打开线程时，所选任务可能已经结束，后续轮次仍在执行。
+        return any(
+            row.get("type") == "turn" and row["data"].get("status") in _ACTIVE_STATUSES
+            for row in self._logs
+        )
+
     def _start_polling(self):
-        """启动定时轮询（幂等）：任务未到终态且已提供 logs_provider 时生效"""
+        """启动定时轮询（幂等）：线程还有未结束的任务且已提供 logs_provider 时生效。"""
         if self._poll_timer is not None:
             return
         if self._logs_provider is None:
             return
         status = str(self._summary.get("status", "") or "")
-        if status and status not in _ACTIVE_STATUSES:
+        if status and status not in _ACTIVE_STATUSES and not self._has_active_turn():
             return
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3000)  # 3 秒轮询（减少卡顿）
@@ -814,6 +821,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             # （摘要栏在、日志区空）。_logs/_summary 内存态仍在，全量重灌即可。
             if self._web_view is None:
                 self._ensure_web_view()
+                if self._logs_provider is not None:
+                    self._poll_update()
                 self._render_logs()
             return
         try:
@@ -879,7 +888,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     self._last_log_count = len(logs)
                     self._result_appended = bool(summary.get("result") or summary.get("error"))
                     self._render_logs()
-                    if status not in _ACTIVE_STATUSES:
+                    if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                         self._stop_polling()
                     else:
                         self._auto_scroll_latest()
@@ -891,7 +900,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             ):
                 self._summary = summary
                 self._update_summary_bar()
-                if status not in _ACTIVE_STATUSES:
+                if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                     self._stop_polling()
                 return
 
@@ -942,7 +951,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._auto_scroll_latest()
 
         # 如果任务完成，停止轮询
-        if status not in _ACTIVE_STATUSES:
+        if status not in _ACTIVE_STATUSES and not self._has_active_turn():
             self._stop_polling()
 
     def _auto_scroll_latest(self):

@@ -67,6 +67,36 @@ def test_compact_schema_prioritizes_existing_batch_paths():
     assert [item["function"]["name"] for item in ordered] == ["programmatic", "read", "bash", "custom"]
 
 
+def test_single_projection_uses_live_entry_without_full_scan(monkeypatch):
+    reg = ToolRegistry.get_instance()
+    _register("old", metadata={"superseded_by": "new"})
+    _register("new")
+    _register("send_parent")
+    old, new, parent = (reg.get(name).schema for name in ("old", "new", "send_parent"))
+    assert compact_tool_schemas([old, new]) == [new]
+    monkeypatch.setattr(reg, "list", lambda: pytest.fail("单工具不应扫描注册表"))
+    assert compact_tool_schemas([parent]) == []
+    assert compact_tool_schemas([parent], is_subagent_call=True) == [parent]
+    assert compact_tool_schemas([old]) == [old]
+    reg.unregister("old")
+    _register("old", metadata={"superseded_by": "old"})
+    assert compact_tool_schemas([old]) == []
+
+
+def test_subset_projection_does_not_scan_hidden_tools_or_defer_to_absent_replacements(monkeypatch):
+    reg = ToolRegistry.get_instance()
+    _register("legacy", metadata={"superseded_by": "modern"})
+    for name in ("modern", "read", "other", "hidden"):
+        _register(name)
+    old, new, read, other = (reg.get(name).schema for name in ("legacy", "modern", "read", "other"))
+    monkeypatch.setattr(reg, "list", lambda: pytest.fail("局部投影不应扫描注册表"))
+    assert compact_tool_schemas([old, other, read]) == [read, old, other]
+    assert compact_tool_schemas([old, other, new, read]) == [read, other, new]
+    reg.unregister("legacy")
+    _register("legacy")
+    assert compact_tool_schemas([old, new]) == [old, new]
+
+
 class TestSchemaCacheInvalidation:
     """P6：缓存失效"""
 

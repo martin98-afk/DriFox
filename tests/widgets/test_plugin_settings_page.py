@@ -119,7 +119,20 @@ def test_live_migration_preserves_existing_widgets_and_rolls_back(env, qapp):
         page.refresh_live(undo=undo)
         undo.commit()
     assert page._detail is detail and page._search.text() == "git"
-    assert page._panes.parentWidget() is page._settings_body
+    # 迁移不应对侧栏或详情设置卡换父对象，监控页返回后还原列表状态。
+    assert page._panes.parentWidget() is page and page._settings_body is None
+    assert page._sidebar.parentWidget() is page and page._detail_frame.parentWidget() is page
+    page.show()
+    page._open_monitor()
+    assert page._monitor.isVisible() and not page._detail_frame.isVisible()
+    assert not page.list_hidden() and not page._sidebar.isVisible()
+    page.set_list_visible(False)
+    page._close_monitor()
+    assert page.list_hidden() and page._detail_frame.isVisible()
+    page.set_list_visible(True)
+    page._open_monitor()
+    page._close_monitor()
+    assert page._sidebar.isVisible() and page._detail is detail and page._search.text() == "git"
     assert page._sidebar_layout.itemAt(0).layout().count() == 2
     page.deleteLater()
 

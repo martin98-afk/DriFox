@@ -94,7 +94,10 @@ def file_revision(events):
     if len(events) > 128:
         return None
     files = {}
-    for _, path in events:
+    for kind, path in events:
+        # 删除后可能已经出现同名替代文件，仍要让宿主重新确认组件和来源。
+        if kind == 3:
+            return None
         if path in files:
             continue
         try:
@@ -117,11 +120,13 @@ class RecentChanges:
             return False
         now = time.time()
         previous = self.revisions.get(key)
-        if len(self.revisions) >= 1024:
-            self.revisions.clear()
-        self.revisions[key] = (now, revision)
-        if previous and now - previous[0] < 10 and previous[1] == revision:
+        # 同次批量保存可能随后逐文件补发。仅忽略上一批已覆盖的版本，
+        # 不缩小原记录，也不因重复通知不断续期。新路径、改写、删除均放行。
+        if previous and 0 <= now - previous[0] < 10 and revision.items() <= previous[1].items():
             return True
+        if len(self.revisions) >= 1024 and key not in self.revisions:
+            self.revisions.pop(next(iter(self.revisions)))
+        self.revisions[key] = (now, revision)
         return bool(
             installed_at
             and 0 <= now - installed_at < 10

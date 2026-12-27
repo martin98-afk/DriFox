@@ -134,6 +134,9 @@ BILLING_PATTERNS = [
     "top up your credits",
     "payment required",
     "billing hard limit",
+    # 部分网关把套餐耗尽也标为 rate_limit_error。只匹配套餐提示，保留短时限流重试。
+    "token plan 用量上限",
+    "token plan用量上限",
     "exceeded your current quota",
     "exceeded_current_quota",
     "quota exceeded",

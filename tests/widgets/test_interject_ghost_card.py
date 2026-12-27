@@ -313,3 +313,45 @@ def test_delete_message_handles_ghost_interject_card():
     assert "withdraw_interject" in src, "删除幽灵插话卡必须同步摘除队列条目"
     assert "_remove_interject_ghost_card" in src, "删除幽灵插话卡必须移除 UI 卡片"
     assert "_withdraw_interject_to_input" not in src, "删除语义不回填输入框（撤回才回填）"
+
+
+def test_mail_before_interject_stays_on_original_reply(qapp):
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    before, user, after = [MessageCard(parent=container, role=role) for role in ("assistant", "user", "assistant")]
+    for index, card in enumerate((before, user, after), 1):
+        card._message_index = index
+        layout.addWidget(card)
+    before._turn_id = "initial"
+    before._content_data = [{"type": "text", "text": "处理第一项"}]
+    after._content_data = []
+    user._turn_id = "interject"
+    user._interject_pending = True
+    win = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
+    win.chat_layout = layout
+    win._current_assistant_card = after
+    win._sync_batch_structures = MagicMock()
+    win._register_new_cards_into_batches = MagicMock()
+    win._batch_cards = [None, [before], [user], [after]]
+    messages = [
+        {"role": "user", "content": "开始", "_turn_id": "initial"},
+        {"role": "assistant", "content": "处理第一项"},
+        {"role": "user", "content": "来信", "_hook_event": "SubAgentMessage",
+         "_hook_injected": True, "_delivery_id": "d1",
+         "_subagent_mail": {"kind": "report", "event_id": "d1", "body": "来信"}},
+        {"role": "user", "content": "请继续", "_turn_id": "interject"},
+    ]
+    try:
+        # 只在实际消费时绑定用户插话卡，不能拿预写占位当成真实轮次边界。
+        pending = [*messages[:-2], dict(messages[-1], _interject_pending=True)]
+        assert not win._reconcile_injected_interject_cards(pending)
+        assert user._interject_pending
+        assert win._reconcile_injected_interject_cards(messages)
+        assert not win._reconcile_injected_interject_cards(messages)
+        assert [b.get("_delivery_id") or b.get("text") for b in before._content_data] == ["处理第一项", "d1"]
+        assert not after._content_data
+    finally:
+        container.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)

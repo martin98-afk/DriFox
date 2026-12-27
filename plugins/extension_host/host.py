@@ -41,6 +41,8 @@ class _ReloadBatch:
     targets: dict[str, set[tuple[str, str]]]
     current: _ComponentWork | None = None
     deadline: float = 0.0
+    preparing: bool = False
+    prepared: str | None = None
 
     def __bool__(self) -> bool:
         return self.current is not None or bool(self.targets)
@@ -784,6 +786,10 @@ class PluginHostService:
         from watchfiles import DefaultFilter
 
         class _PluginWatchFilter(DefaultFilter):
+            # watchfiles 默认也屏蔽 .pyd。只对 services 下的原生文件开放事件。
+            ignore_entity_patterns = tuple(
+                r"\.py[co]$" if item == r"\.py[cod]$" else item for item in DefaultFilter.ignore_entity_patterns
+            )
             # 额外排除的目录段（任意层级命中即忽略其下全部变更）
             _EXTRA_SKIP_DIRS = {
                 "deps",
@@ -817,8 +823,6 @@ class PluginHostService:
             _EXTRA_SKIP_EXTS = (
                 ".pyc",
                 ".pyo",
-                ".pyd",
-                ".so",
                 ".egg-info",
                 ".log",
                 ".tmp",
@@ -836,6 +840,8 @@ class PluginHostService:
                         norm = norm[len(prefix) :].partition("/")[2]
                         break
                 if any(seg in self._EXTRA_SKIP_DIRS for seg in norm.split("/")):
+                    return False
+                if norm.endswith((".so", ".pyd", ".dylib", ".dll")) and not norm.startswith("services/"):
                     return False
                 if norm.endswith(self._EXTRA_SKIP_EXTS):
                     return False
@@ -912,6 +918,7 @@ class PluginHostService:
 
             # 只读路径和清单。注册、卸载、权限变更一律交给主线程。
             try:
+                from drifox_zero.loaders import _service_code
                 from drifox_zero.loaders.live_source import expire_prepared, missed_changes, track_sources
 
                 if warmup is not None:
@@ -945,6 +952,7 @@ class PluginHostService:
                     # 静默时也能收口抑制期，不必等下一次编辑来唤醒 pending。
                     expire_pending()
                     expire_prepared()
+                    _service_code.expire()
                     if not changes:
                         if self._watcher_pending_reload and not self._watcher_suppressed():
                             self.consume_watcher_pending()
@@ -1035,11 +1043,22 @@ class PluginHostService:
         self._dispatch_watcher_changes(pending_changes, prefixes)
         return True
 
+    def reload_idle_ms(self) -> int | None:
+        """供界面安排启动维护。准备、排队和提交期间返回 0，尚无变更时返回 None。"""
+        if self.__dict__.get("_reload_pending") or self.__dict__.get("_watch_preparing"):
+            return 0
+        last = self.__dict__.get("_last_reload_activity")
+        return max(0, int((time.monotonic() - last) * 1000)) if last is not None else None
+
     def _dispatch_watcher_changes(self, changes, prefixes):
+        self._watch_preparing = True
         try:
             self._emit_precise_known_changes(changes, prefixes)
         except Exception:
             logger.exception("[PluginHost] 插件变更批次解析失败，继续监听")
+        finally:
+            self._last_reload_activity = time.monotonic()
+            self._watch_preparing = False
 
     def _identify_new_plugin_names(self, changes) -> set[str]:
         """只探测扫描器认可的直接子目录，不沿未知路径向上查找任意清单。"""
@@ -1126,6 +1145,11 @@ class PluginHostService:
         self._pending_reload_targets = set()
         self._pending_source_paths = {}
         self._pending_watch_roots = {}
+        self._turn_waiting = {}
+        self._pending_preflight = {}
+        compiler = self.__dict__.pop("_batch_compiler", None)
+        if compiler is not None:
+            compiler.close()
         self._reload_batch = None
         stop = self._plugin_watcher_stop
         if stop is not None:
@@ -1286,6 +1310,7 @@ class PluginHostService:
         started = time.monotonic()
         requests = []
         sources = {}
+        preflight = {}
         # 手动重扫也可能切换来源。先检查旧路径是否还属于该插件，不能只在未命中时补扫。
         if isinstance(prefixes, reload_events.PathIndex) and not self._watch_index_current(prefixes):
             prefixes = self._build_plugin_path_index()
@@ -1297,6 +1322,17 @@ class PluginHostService:
                 group = groups.setdefault(name, {})
                 for component, events in additions.items():
                     group.setdefault(component, []).extend(events)
+        from drifox_zero.distribution import bundled
+
+        # 只对实际改到 Python 源码的插件计数。随包源码和普通入口有独立的候选缓存，
+        # 文档、资源或其它插件的大批安装不能让一次大模块编辑退回 Qt 线程编译。
+        on_watcher = threading.current_thread() is self._plugin_watcher_thread
+        queued = False
+        if on_watcher:
+            from .loaders.batch_preflight import collect, needs_queue, prepare_group
+
+            queued = stop is not None and isinstance(prefixes, reload_events.PathIndex) and needs_queue(groups)
+        remaining = {True: 8, False: 8}
         for name, group in sorted(groups.items()):
             if "" in group and self._confirm_plugin_root_deleted(name, prefixes, group[""]):
                 requests.append((name, ""))
@@ -1304,46 +1340,24 @@ class PluginHostService:
             group.pop("", None)
             # 先消重再做语法分析。大批安装不在监听线程逐插件编译，避免阻塞后续事件。
             components = {c for c, events in group.items() if not self._is_watcher_duplicate(name, c, events)}
-            if len(groups) <= 8 and threading.current_thread() is self._plugin_watcher_thread:
-                from .loaders.tool_preflight import prepare_changes
-
-                if "services" in components:
-                    from drifox_zero.distribution import bundled, root as distribution_root
-                    from drifox_zero.loaders import live_source
-
-                    try:
-                        if name in bundled():
-                            paths = {Path(path) for _, path in group["services"]}
-                            from .loaders.source_preflight import analyze
-
-                            unchanged = live_source.prepare_changes(
-                                name, distribution_root() / "plugins" / name, paths, analyze=analyze
-                            )
-                            # 仅过滤纯修改。增删、清单和混合批次仍要完整核对组件及授权。
-                            if unchanged and set(group) == {"services"} and all(k == 2 for k, _ in group["services"]):
-                                continue
-                    except Exception as exc:
-                        logger.debug("[PluginHost] {} 的源码预处理跳过，加载时重新检查: {}", name, exc)
-                if "ui" in components:
-                    from .managers.plugin_manager import PluginManager
-
-                    # 预编译是可选优化。索引正在切换时仍须交付本批全部事件。
-                    try:
-                        plugin = PluginManager.get_instance().get_plugin(name)
-                        root = plugin.path / "ui" if plugin is not None else None
-                        prepare_changes(group["ui"], ui=True, ui_root=root)
-                    except Exception as exc:
-                        logger.debug("[PluginHost] {} 的 UI 预处理跳过，加载时重新检查: {}", name, exc)
-                if "tools" in components:
-                    try:
-                        prepare_changes(group["tools"])
-                    except Exception as exc:
-                        logger.debug("[PluginHost] {} 的工具预处理跳过，加载时重新检查: {}", name, exc)
-            if "services" in components:
-                from drifox_zero.distribution import bundled
-
-                if name in bundled():
-                    sources[name] = tuple({Path(path) for _, path in group["services"]})
+            system_source = "services" in components and name in bundled()
+            if on_watcher:
+                root = prefixes.paths[name] if isinstance(prefixes, reload_events.PathIndex) else None
+                # 按文件而非插件数分配候选名额，避免多入口插件挤出前面插件的候选。
+                count = sum(kind != 3 and str(path).endswith(".py") for c in components for kind, path in group[c])
+                defer = queued and bool(components - {"services", "__manifest__"})
+                if count and not defer and (count <= remaining[system_source] or remaining[system_source] == 8):
+                    remaining[system_source] = max(0, remaining[system_source] - count)
+                    if prepare_group(name, root, components, group):
+                        continue
+                elif count and root is not None:
+                    if files := collect(root, group, components):
+                        preflight[name] = (root, files)
+            if system_source:
+                sources[name] = tuple({Path(path) for _, path in group["services"]})
+            elif "__manifest__" in components and name in bundled() and isinstance(prefixes, reload_events.PathIndex):
+                # 监听器只改清单也必须重新发布服务；空路径保留给手动整包核查。
+                sources[name] = (prefixes.paths[name] / ".drifox-plugin/plugin.json",)
             if "tools" in components:
                 reload_events.filter_tools(name, group, prefixes)
                 if "tools" not in group:
@@ -1386,7 +1400,11 @@ class PluginHostService:
                         for name, part in requests
                         if name in prefixes.paths and part and part != "__manifest__"
                     }
-                self._watch_batch_ready.emit(stop, tuple(requests), structural, sources, roots, started)
+                args = (stop, tuple(requests), structural, sources, roots, started)
+                if preflight:
+                    self._watch_batch_ready.emit(*args, preflight)
+                else:
+                    self._watch_batch_ready.emit(*args)
         return bool(groups or new_names)
 
     def _merge_source_paths(self, sources):
@@ -1398,7 +1416,9 @@ class PluginHostService:
                 if (files := pending.setdefault(name, set())) is not None:
                     files.update(paths)
 
-    def _deliver_watcher_batch(self, stop, requests, structural: bool, sources=None, roots=None, started=None) -> None:
+    def _deliver_watcher_batch(
+        self, stop, requests, structural: bool, sources=None, roots=None, started=None, preflight=None
+    ) -> None:
         """主线程统一收齐后再开定时器。保持原来的单组件通知与顺序。"""
         if stop is not self._plugin_watcher_stop or stop.is_set():
             return
@@ -1423,6 +1443,14 @@ class PluginHostService:
                         if pending.get(name) is not None:
                             pending.pop(name, None)
                     self._merge_source_paths({name: sources[name]})
+                if preflight and name in preflight:
+                    directory, files = preflight.pop(name)
+                    jobs = self.__dict__.setdefault("_pending_preflight", {})
+                    old = jobs.get(name)
+                    if old and old[0] == directory:
+                        for part, paths in old[1].items():
+                            files[part] = set(sorted(paths | files.get(part, set()))[:16])
+                    jobs[name] = (directory, files)
                 self._watch_request = (key, root)
                 self._hot_reload_requested.emit(name, component)
         finally:
@@ -1535,6 +1563,7 @@ class PluginHostService:
         annotated = dict(result)
         annotated["_event_seq"] = seq
         annotated["_plugin_name"] = plugin_name
+        self._last_reload_activity = time.monotonic()
         self.plugin_changed.emit(annotated)
 
     def _infer_plugin_changed_action(self, plugin_name: str) -> str:
@@ -1638,6 +1667,44 @@ class PluginHostService:
                     self.__dict__.get("_pending_source_paths", {}).pop(name, None)
         return group
 
+    def _prepare_batch_target(self, batch, name):
+        """保留队首以合并新保存。每个目标最多等待一次，避免持续保存饿死后续插件。"""
+        job = self.__dict__.get("_pending_preflight", {}).pop(name, None)
+        if batch.prepared == name:
+            batch.prepared = None
+            return False
+        if not job:
+            return False
+        from .loaders.batch_preflight import BatchCompiler
+        from .managers.plugin_manager import PluginManager
+
+        root, files = job
+
+        def resume():
+            if self._reload_batch is batch and batch.preparing:
+                batch.preparing = False
+                batch.prepared = name
+                self._do_debounced_reload()
+
+        try:
+            plugin = PluginManager.get_instance().get_plugin(name)
+            if plugin is None or plugin.path != root or plugin_inactive(plugin):
+                return False
+            if "service_process" in plugin.manifest:
+                files.pop("services", None)
+                if not files:
+                    return False
+            compiler = self.__dict__.get("_batch_compiler")
+            if compiler is None:
+                compiler = self._batch_compiler = BatchCompiler()
+            post = dispatch.post
+            batch.preparing = True
+            compiler.submit(name, root, files, lambda: post(resume))
+        except Exception:
+            batch.preparing = False
+            logger.exception("[PluginHost] 无法启动批量预编译，继续常规加载")
+        return batch.preparing
+
     def _do_debounced_reload(self):
         """在安全的组件边界让出事件循环，已经开始的插件再次保存时排入下一批。"""
         if self.__dict__.get("_reload_stopped"):
@@ -1646,12 +1713,17 @@ class PluginHostService:
         self._reload_pending = True
         self._last_reload_at = time.time()
         batch = self.__dict__.get("_reload_batch")
+        if batch and batch.preparing:
+            return
         if not batch:
             batch = self._reload_batch = self._take_reload_batch()
         batch.deadline = time.perf_counter() + self._RELOAD_BUDGET_MS / 1000
         try:
             while batch and self._reload_batch is batch:
                 work = batch.current
+                if not work and (self.__dict__.get("_pending_preflight") or batch.prepared is not None):
+                    if self._prepare_batch_target(batch, next(reversed(batch.targets))):
+                        break
                 name, group = (work.name, set()) if work else batch.targets.popitem()
                 if not name:
                     self.emit_plugin_changed(self.reload_plugin_subsystems())
@@ -1664,6 +1736,8 @@ class PluginHostService:
                     if work:
                         batch.current = None
                         if not self._resume_components(batch, work):
+                            if time.perf_counter() >= batch.deadline:
+                                break
                             continue
                         result = work.result
                     elif (self._NEW_PLUGIN_SENTINEL, name) in group:
@@ -1684,7 +1758,7 @@ class PluginHostService:
             # 插件回调可能在本次循环里关闭、重启宿主。旧批次不得修改新计时器。
             if self._reload_batch is batch:
                 self._reload_pending = bool(batch or self._pending_reload_targets)
-                if self._reload_pending:
+                if self._reload_pending and not batch.preparing:
                     self._arm_reload_timer(1)
                 self._rebuild_watcher_prefixes()
 
@@ -2228,16 +2302,70 @@ class PluginHostService:
         self._run_components(work, batch)
         return True
 
+    def _wait_for_turn(self, work, component):
+        # 每个插件和组件只保留一项，重试时从磁盘取最新内容，并复核目录和授权。
+        waiting = self.__dict__.setdefault("_turn_waiting", {})
+        key = work.name, component
+        if component == "services":
+            if work.source_paths:
+                self._merge_source_paths({work.name: work.source_paths})
+            else:
+                # 整包请求等待回合结束期间，随后抵达的定向修改不能缩窄检查范围。
+                self.__dict__.setdefault("_pending_source_paths", {})[work.name] = None
+        start = not waiting
+        waiting[key] = work.plugin.path
+        if not start:
+            return
+
+        def resume():
+            from drifox_zero import turns
+
+            if self.__dict__.get("_turn_waiting") is not waiting or self.__dict__.get("_reload_stopped"):
+                return
+            if not waiting:
+                return
+            if turns.busy():
+                dispatch.call_later(120, resume)
+                return
+            self._turn_waiting = {}
+            for target, path in waiting.items():
+                previous = self.__dict__.get("_watch_request")
+                try:
+                    self._watch_request = (target, path)
+                    self._schedule_debounced_reload(*target, delay=1)
+                finally:
+                    self._watch_request = previous
+
+        dispatch.call_later(120, resume)
+
     def _run_components(self, work: _ComponentWork, batch: _ReloadBatch | None) -> None:
         from drifox_zero.kernel import ReloadContext
         from .managers.plugin_manager import PluginManager
 
+        from contextlib import nullcontext
+
+        from drifox_zero import turns
+        from drifox_zero.distribution import bundled
+
         registry = self._component_registry()
         pm = PluginManager.get_instance()
         runtime = getattr(work.plugin, "runtime", None)
+        ran_callback = False
         while work.remaining:
             # 组件回调可能在同一帧内同步停用或换掉当前插件，不能继续运行旧清单。
             if plugin_inactive(work.plugin) or pm.get_plugin(work.name) is not work.plugin:
+                return
+            component_start = time.perf_counter() if batch is not None else 0.0
+            # 回调可能同步写清单，下一项即使仍在同一时间片，也不能沿用旧授权。
+            if (
+                ran_callback
+                and getattr(work.plugin, "_manifest_revision", None)
+                and not work.plugin.manifest_matches_disk()
+            ):
+                if self.__dict__.get("_reload_pending"):
+                    self._schedule_debounced_reload(work.name, "__manifest__", delay=1)
+                elif runtime is not None:
+                    runtime.issue("manifest", "注册期间清单改变，已中止剩余入口，请重新加载")
                 return
             comp = work.remaining.pop(0)
             enabled = work.plugin.has_component(comp) and pm.is_component_enabled(work.name, comp)
@@ -2245,8 +2373,23 @@ class PluginHostService:
             ctx = ReloadContext(work.name, target, comp, work.is_new_plugin)
             if comp == "services":
                 ctx.source_paths = work.source_paths
-            token = runtime.begin(comp) if runtime is not None and enabled else None
-            outcome = registry.reload(ctx)
+            bound = enabled and (
+                comp in {"model_adapters", "loop_policies", "storages", "serializers", "tools"}
+                or (comp == "services" and bundled().get(work.name, {}).get("system_services", {}).get("turn_bound"))
+            )
+            # 注册表按会话保留旧快照。共享服务会原地替换定义，仍须通过回合内增量检查。
+            publication = turns.publication(concurrent=comp != "services") if bound else nullcontext(True)
+            with publication as safe:
+                if not safe:
+                    from drifox_zero.loaders.live_source import during_turn
+
+                    if comp != "services" or not during_turn(work.name, work.source_paths):
+                        self._wait_for_turn(work, comp)
+                        continue
+                self.__dict__.get("_turn_waiting", {}).pop((work.name, comp), None)
+                token = runtime.begin(comp) if runtime is not None and enabled else None
+                outcome = registry.reload(ctx)
+                ran_callback = True
             if runtime is not None:
                 if enabled:
                     # 0 个智能体是成功的空集；广播附带的 hooks/commands 位并非加载回执。
@@ -2261,7 +2404,9 @@ class PluginHostService:
             if batch is not None and work.remaining:
                 if self._reload_batch is not batch:
                     return
-                if time.perf_counter() >= batch.deadline:
+                # 单个入口不可抢占。剩余预算连刚完成的组件都容不下时，先让 Qt 处理输入。
+                now = time.perf_counter()
+                if batch.deadline - now <= now - component_start:
                     batch.current = work
                     return
 
@@ -2340,6 +2485,10 @@ class PluginHostService:
 
             if previous_components is None:
                 if pm.rescan_plugin(plugin_name) is False:
+                    # 尚未进入源码事务，live_source 没有机会登记重试。等下次有效保存，
+                    # 不自行轮询半写的清单。手动整包请求的范围仍优先于单个文件。
+                    if source_paths and not self.__dict__.get("_reload_stopped"):
+                        self._merge_source_paths({plugin_name: source_paths})
                     return result
                 self._apply_gate_changes(pm, plugin_name)
             _t_rescan_done = time.perf_counter()
@@ -2361,6 +2510,8 @@ class PluginHostService:
                 return result
             if plugin_rescanned is not None and plugin_before is not None and plugin_inactive(plugin_before):
                 component = "__manifest__"
+                # 停用期间可能有未交付的源码更新，恢复时仍需核查整个插件。
+                source_paths = ()
             switched = (
                 plugin_before is not None
                 and plugin_rescanned is not None
@@ -2451,7 +2602,9 @@ class PluginHostService:
                 source_paths = ()
             elif source_paths and component == "__manifest__":
                 # 共享源码和清单同批保存时，既保留失败后的精确重试范围，也要重新发布服务入口。
-                source_paths = (*source_paths, plugin.path / ".drifox-plugin/plugin.json")
+                manifest_path = plugin.path / ".drifox-plugin/plugin.json"
+                if manifest_path not in source_paths:
+                    source_paths = (*source_paths, manifest_path)
             work = _ComponentWork(
                 plugin_name, plugin, [c for c in requested if c in _KC], result,
                 bool(removed_components.get("agents")), is_new_plugin, source_paths=source_paths,

@@ -1,0 +1,104 @@
+"""独立服务进程协议。父进程只接收有限长度的 JSON，不反序列化子进程对象。"""
+
+import importlib.util
+import inspect
+import json
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+
+_LIMIT = 4 * 1024 * 1024
+
+
+def encode(value):
+    data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    if len(data) > _LIMIT:
+        raise ValueError("服务消息超过 4 MiB")
+    return struct.pack("!I", len(data)) + data
+
+
+def receive(channel, deadline=None):
+    def read(length):
+        data = bytearray(length)
+        view = memoryview(data)
+        while view:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("独立服务超时")
+                channel.settimeout(remaining)
+            count = channel.recv_into(view)
+            if not count:
+                raise EOFError("独立服务已退出")
+            view = view[count:]
+        return data
+
+    (size,) = struct.unpack("!I", read(4))
+    if size > _LIMIT:
+        raise ValueError("服务消息超过 4 MiB")
+    return json.loads(read(size))
+
+
+class _Exports:
+    def __init__(self):
+        self.actions = {}
+
+    def provide(self, cid, callback):
+        if not isinstance(cid, str) or not callable(callback) or cid in self.actions:
+            raise TypeError("独立服务声明无效")
+        self.actions[cid] = callback
+
+    def provide_many(self, actions):
+        for cid, callback in actions.items():
+            self.provide(cid, callback)
+
+
+def serve(channel, directory, ids):
+    from ._entrypoint import call_entry, check_health
+
+    os.chdir(directory)
+    sys.dont_write_bytecode = True
+    services = Path(directory) / "services"
+    spec = importlib.util.spec_from_file_location("_isolated_services", services / "__init__.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("无独立服务入口")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    exports = _Exports()
+    try:
+        spec.loader.exec_module(module)
+        call_entry(module.register_services, exports)
+        if set(exports.actions) != set(ids):
+            raise ValueError("服务和清单不一致")
+        channel.sendall(encode([True, None]))
+    except BaseException as exc:
+        channel.sendall(encode([False, type(exc).__name__]))
+        return
+    while True:
+        try:
+            op, args, kwargs = receive(channel)
+        except OSError, EOFError:
+            return
+        try:
+            result = None
+            if op == "health":
+                check_health(module)
+            elif op == "dump":
+                if hasattr(module, "dump_live"):
+                    result = [module.LIVE_SCHEMA, module.dump_live()]
+            elif op == "restore":
+                result = module.restore_live(*args)
+                if result is not True:
+                    raise ValueError("状态恢复未确认")
+            else:
+                result = exports.actions[op](*args, **kwargs)
+                if inspect.iscoroutine(result):
+                    import asyncio
+
+                    result = asyncio.run(result)
+            data = encode([True, result])
+        except BaseException as exc:
+            data = encode([False, type(exc).__name__])
+        channel.sendall(data)

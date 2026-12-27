@@ -242,3 +242,23 @@ def test_long_write_flushes_throttled_tail(mod, monkeypatch):
     mod.OpenAIChatStreamSink().consume(events, ctx)
     updates = [args[-1] for event, args in ctx.emitted if event == "tool_args_updated"]
     assert [p["_add_lines"] for p in updates] == [1, 3]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ['{"path":"file",}'],
+        ['{"path":"file","content":"partial'],
+        ['{"path":"file"}', ' {"path":"another"}'],
+        ['{"path":"file","content":"', "x" * 2048, '"}'],
+        [],
+    ],
+)
+def test_finished_call_always_delivers_full_arguments(mod, chunks):
+    ctx = _Ctx()
+    events = [mod.StreamEvent(type="tool_call_begin", tool_call_id="w", name="write", index=0)]
+    events.extend(mod.StreamEvent(type="tool_args_delta", index=0, text=text) for text in chunks)
+    events.append(mod.StreamEvent(type="finish", finish_reason="tool_calls"))
+    assert mod.OpenAIChatStreamSink().consume(events, ctx) == (True, False)
+    assert ctx.current_tool_calls["w"]["function"]["arguments"] == ("".join(chunks) or "{}")
+    assert not ctx.waiting_tool_params and not ctx.tool_calls_buffer

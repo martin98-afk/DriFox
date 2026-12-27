@@ -49,19 +49,41 @@ html, body { overflow: hidden; }
     font-size: .82em;
     color: var(--text-secondary);
 }
-.search-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 数量固定在左侧，快捷键在窄侧栏让位给检索范围或正文搜索状态。 */
+.search-summary, .search-shortcuts { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.search-summary { flex: 1; min-width: 0; overflow: hidden; }
+.result-count {
+    flex: none;
+    color: var(--text);
+    font-weight: var(--fw-medium);
+    font-variant-numeric: tabular-nums;
+}
+.result-context { overflow: hidden; text-overflow: ellipsis; }
+.search-shortcuts kbd {
+    font: inherit;
+    line-height: 1.25;
+    min-width: 1.6em;
+    text-align: center;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 3px;
+}
+@media (max-width: 250px) {
+    .search-shortcuts { display: none; }
+}
 #root .clear-status, #root .tree-head .filtered {
     flex: none;
     color: var(--accent);
     background: var(--hover);
 }
 #root .clear-status:hover { background: var(--selected); }
-#root .tree-body .key-active {
-    background-color: var(--hover);
-    box-shadow: inset 0 0 0 1px var(--accent);
+/* 键盘选中和工作台搜索使用同一条强调色竖线，避免焦点框挤到双行文字。 */
+#root .tree-body .list-item.key-active {
+    background: var(--selected);
 }
 .result-lines {
     flex: 1;
+    padding-left: 3px;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -128,11 +150,13 @@ html, body { overflow: hidden; }
     background: color-mix(in srgb, var(--text) 7%, transparent);
 }
 /* 点选后在行内给出短促的强调色反馈，不移动文字和右侧操作列。 */
+#root .tree-body .key-active .pick,
 #root .tree-body .opening .pick, #root .tree-body .opening .member-row { position: relative; }
 #root .tree-body .list-item.opening {
     background: var(--selected);
     background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
+.tree-body .key-active .pick::before,
 .tree-body .opening .pick::before, .tree-body .opening .member-row::before {
     content: "";
     position: absolute;
@@ -144,8 +168,9 @@ html, body { overflow: hidden; }
     border-radius: 2px;
     background: var(--accent);
 }
+.tree-body.motion .key-active .pick::before,
 .tree-body.motion .opening .pick::before, .tree-body.motion .opening .member-row::before {
-    animation: history-press 120ms ease-out;
+    animation: history-press var(--dur-hover) var(--ease-hover);
 }
 @keyframes history-press {
     from { transform: scaleY(.35); }

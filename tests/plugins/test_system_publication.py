@@ -181,3 +181,86 @@ def test_manual_reload_retires_even_an_identical_factory(system_entry):
     assert pool[BACKGROUND] is not saved
     with pytest.raises(CapabilityDenied):
         saved("route")
+
+
+def test_health_sees_publication_and_failure_restores_old_handles(system_entry):
+    from drifox_zero.loaders._entrypoint import HealthCheckError
+
+    reg, folder, entry, body = system_entry
+    pool = reg.build_pool(plugin="im-probe", host=None, declared={BACKGROUND}, surface="ui")
+    history = []
+    pool.inject(BACKGROUND, lambda ready: history.append(ready[BACKGROUND]))
+    old = pool[BACKGROUND]
+    prior = reg._service_modules[ENGINE]
+    entries = reg._entries.copy()
+    changed = body.replace('background", background_session)', 'background", lambda host: lambda: 5)')
+    changed += """
+def __drifox_health__():
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    reg = CapabilityRegistry.get_instance()
+    reg.probed = reg.build_pool(plugin="probe", host=None, declared={"session.background"}, surface="ui")["session.background"]()
+    return False
+"""
+    write(entry, changed)
+    with pytest.raises(HealthCheckError):
+        live_source.refresh(ENGINE, folder, [entry])
+    assert reg.probed == 5 and reg._service_modules[ENGINE] is prior
+    assert reg._entries == entries and history == [old]
+    assert pool[BACKGROUND] is old
+    write(entry, changed.replace("return False", "return True"))
+    assert live_source.refresh(ENGINE, folder, [entry])
+    assert pool[BACKGROUND]() == 5 and len(history) == 2
+
+
+def test_turn_bound_release_and_reentrant_dispatch(monkeypatch):
+    from weakref import WeakKeyDictionary
+
+    from drifox_zero import turns
+    from plugins.conversation_engine.core.conversation import events
+    from plugins.conversation_engine.core.conversation.service import ConversationService
+
+    monkeypatch.setattr(turns, "_active", WeakKeyDictionary())
+    calls = []
+    service = ConversationService(dispatcher=lambda sid, req: calls.append(sid))
+    with turns.publication() as acquired:
+        assert acquired
+        first = service.send("chat", "one")
+        service.send("im", "two")
+        service.send("cancel", "three")
+        service.forget_session("cancel")
+        assert calls == []
+    assert calls == ["chat", "im"]
+    with turns.publication() as acquired:
+        assert not acquired
+    service.publish("chat", events.RUN_FINISHED, {"request_id": "stale"})
+    service.forget_session("im")
+    assert turns.busy()
+    service.publish("chat", events.RUN_FINISHED, {"request_id": first})
+    assert not turns.busy()
+
+
+def test_entry_extension_pins_old_bindings_and_blocks_replacement(system_entry):
+    from drifox_zero import turns
+
+    reg, folder, entry, body = system_entry
+    prior = reg._entries[COMMAND, "runtime"]
+    turns.pin(reg, "request")
+    try:
+        version = body.replace(
+            'services.provide("session_command", _command)', 'services.provide("session_command", _state)'
+        )
+        write(entry, version)
+        live_source.prepare_changes(ENGINE, folder, [entry])
+        assert not live_source.during_turn(ENGINE, [entry])
+        version = body.replace(
+            'services.provide("session_command", _command)',
+            'services.provide("session_command", _command)\n        services.provide("demo", lambda: 5)',
+        )
+        write(entry, version)
+        live_source.prepare_changes(ENGINE, folder, [entry])
+        assert live_source.during_turn(ENGINE, [entry])
+        assert live_source.refresh(ENGINE, folder, [entry])
+        assert reg._entries[COMMAND, "runtime"] is prior
+        assert reg.has("service.conversation_engine:demo", "runtime")
+    finally:
+        turns.release(reg, "request")

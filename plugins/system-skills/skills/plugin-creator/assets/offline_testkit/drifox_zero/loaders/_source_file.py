@@ -25,3 +25,23 @@ def read_source(path: Path, limit: int = -1) -> bytes:
         ):
             raise OSError(f"读取期间源码仍在保存 {path.name}")
     return source
+
+
+def read_entry_text(path: Path) -> str:
+    """工具与 UI 入口按同一规则读取。保留 UTF-8 和通用换行语义。"""
+    if path.parent.is_symlink():
+        raise PermissionError(f"入口目录不能是符号链接 {path.parent.name}")
+    return read_source(path).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_manifest_bytes(path: Path) -> bytes:
+    """发现与入口复核使用相同的文件身份检查和大小限制。"""
+    if path.parent.is_symlink():
+        raise PermissionError("插件清单目录不能是符号链接")
+    try:
+        raw = read_source(path, 256 * 1024 + 1)
+    except PermissionError as exc:
+        raise PermissionError("无法核实插件清单是原始普通文件") from exc
+    if len(raw) > 256 * 1024:
+        raise ValueError("清单文件超过上限 256KB，拒载")
+    return raw

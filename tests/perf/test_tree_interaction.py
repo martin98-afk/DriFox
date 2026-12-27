@@ -110,3 +110,22 @@ def test_tree_search_discovery(qtbot, qapp, tmp_path):
         f"展开及监听 {(ticks[-1] - ticks[0]) * 1000:.2f} ms"
     )
     qtbot.waitUntil(lambda: card._worker_thread is None)
+
+
+def test_wide_directory_navigation(qapp, tmp_path):
+    """末尾目录已经展开时，视图询问子行的父索引，并按路径定位其他目录。"""
+    cards = import_module("plugins.file-tree.ui.cards")
+    model = cards.FileTreeModel()
+    entries = [cards._DirEntry(f"dir{i:05}", str(tmp_path / f"dir{i:05}"), True) for i in range(12000)]
+    model.set_project(str(tmp_path), entries)
+    folder = entries[-1].path
+    model.populate_children(folder, [cards._DirEntry("item", str(tmp_path / entries[-1].name / "item"), False)])
+    child = model.index(0, 0, model.index(len(entries) - 1, 0))
+    times = []
+    for _ in range(7):
+        start = perf_counter()
+        for entry in entries[-32:]:
+            assert model.find_node(entry.path).name == entry.name
+            assert child.parent().row() == len(entries) - 1
+        times.append((perf_counter() - start) * 1000)
+    print(f"1.2 万个目录末尾的 32 次定位和父索引查询 中位 {median(times):.3f} ms")

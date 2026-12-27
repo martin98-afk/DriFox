@@ -325,7 +325,13 @@ class Worker:
             return
         self._worker_stop.clear()
         self._worker_running = True
-        self._worker_thread = threading.Thread(target=self._execute, name=type(self).__name__, daemon=True)
+        from drifox_zero import turns
+
+        version = turns.current()
+        self._worker_thread = threading.Thread(
+            target=version.run if version else self._execute, args=(self._execute,) if version else (),
+            name=type(self).__name__, daemon=True,
+        )
         try:
             self._worker_thread.start()
         except BaseException:

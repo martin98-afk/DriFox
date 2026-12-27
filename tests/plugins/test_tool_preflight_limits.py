@@ -166,3 +166,27 @@ def test_large_entry_falls_back_to_host_analysis_without_losing_checks(entries, 
             assert prep.take_code(path, source) is not None
             assert not guard.guard_plugin_module(source, path)
     assert attempts == ([] if frozen else [1])
+
+
+def test_discovery_and_tool_loader_reject_non_regular_entries(entries, monkeypatch):
+    import os
+
+    from plugins.extension_host.managers.plugin_manager import _tool_status
+
+    path = entries[0]
+    for entry in entries:
+        entry.unlink()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(path)
+    else:
+        try:
+            write(path.parent.parent / "other.py", ENTRY)
+            path.symlink_to(path.parent.parent / "other.py")
+        except OSError:
+            pytest.skip("当前环境不支持创建符号链接")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", lambda *args: pytest.fail("不应打开异常入口"))
+        patch.setattr(type(path), "read_text", lambda *args, **kw: pytest.fail("不应读取异常入口"))
+        assert _tool_status(path.parent) is None
+        with pytest.raises(PermissionError):
+            loader._load_module("invalid-entry", path, strict=True)

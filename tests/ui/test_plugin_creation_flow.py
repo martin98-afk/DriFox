@@ -93,7 +93,10 @@ def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock
         )
         qtbot.waitUntil(lambda: bool(status))
         assert status[0] and page.isVisible()
-        assert chat.input_area.hasFocus()
+        # 离屏切换会话后 Qt 可能没有活动窗口。始终校验窗口内的焦点，活动时也校验全局焦点。
+        assert chat.input_area.window().focusWidget() is chat.input_area
+        if ui_app["app"].activeWindow() is not None:
+            assert chat.input_area.hasFocus()
         draft = chat.input_area.toPlainText()
         assert draft.startswith("保留我的草稿\n/ui-plugin-studio")
         assert "润色" in draft and "preview_ui.py" not in draft

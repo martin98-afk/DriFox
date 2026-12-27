@@ -209,3 +209,64 @@ def test_reload_never_overwrites_a_concurrently_replaced_module(providers, monke
     finally:
         if sys.modules.get(key) is foreign:
             del sys.modules[key]
+
+
+@pytest.mark.parametrize("change", ["entry", "manifest", "disabled"])
+def test_provider_changed_during_registration_retains_previous_generation(
+    providers, plugin_reload_host, monkeypatch, change
+):
+    svc, root, reg, _ = providers
+    pm, _ = plugin_reload_host
+    previous = reg.get("alpha")
+    module = sys.modules["_plugin_provider_probe_alpha"]
+    entry = root / "providers/alpha.py"
+    manifest = root / ".drifox-plugin/plugin.json"
+    write_text_keep_eol(entry, _source("alpha", "v2"))
+    register = loader._ProviderRegistryProxy.register
+
+    def mutate(proxy, provider, source=""):
+        if provider.name == "alpha":
+            if change == "entry":
+                write_text_keep_eol(entry, _source("alpha", "v3"))
+            elif change == "manifest":
+                write_text_keep_eol(manifest, '{"name":"probe","capabilities":["session.read"]}')
+            else:
+                monkeypatch.setattr(pm, "is_component_enabled", lambda *args: False)
+        return register(proxy, provider, source)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loader._ProviderRegistryProxy, "register", mutate)
+        assert not svc._do_single_reload("probe", "providers")["providers"]
+        assert reg.get("alpha") is previous and sys.modules["_plugin_provider_probe_alpha"] is module
+    if change != "disabled":
+        assert svc._do_single_reload("probe", "providers")["providers"]
+        assert reg.get("alpha").default_model == ("v3" if change == "entry" else "v2")
+
+
+def test_provider_preflight_rechecks_policy_and_latest_bytes(providers, monkeypatch):
+    from plugins.extension_host.loaders import tool_preflight
+
+    svc, root, reg, _ = providers
+    alpha = root / "providers/alpha.py"
+    events = {"providers": [(2, str(alpha))]}
+    monkeypatch.setattr(tool_preflight, "_pending", {})
+    padding = "# filler\n" * 600
+    write_text_keep_eol(alpha, _source("alpha", "v2") + padding)
+    tool_preflight.prepare_runtime(root, {"providers"}, events)
+    assert alpha in tool_preflight._pending
+    write_text_keep_eol(alpha, _source("alpha", "v3") + padding)
+    assert svc._do_single_reload("probe", "providers")["providers"]
+    assert reg.get("alpha").default_model == "v3" and alpha not in tool_preflight._pending
+    write_text_keep_eol(alpha, _source("alpha", "v4") + padding + "import sys\nsys.modules['bad_key'] = None\n")
+    tool_preflight.prepare_runtime(root, {"providers"}, events)
+    assert not svc._do_single_reload("probe", "providers")["providers"]
+    assert reg.get("alpha").default_model == "v3" and "bad_key" not in sys.modules
+
+
+def test_stale_manifest_prevents_provider_execution(providers, monkeypatch):
+    _, root, reg, watcher = providers
+    original = reg.get("alpha")
+    write_text_keep_eol(root / ".drifox-plugin/plugin.json", '{"name":"probe","api_version":2}')
+    monkeypatch.setattr(loader, "execute_entry", lambda *_: pytest.fail("清单过期后仍执行入口"))
+    assert not watcher.reload_plugin("probe")
+    assert reg.get("alpha") is original

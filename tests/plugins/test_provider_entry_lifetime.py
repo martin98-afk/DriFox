@@ -22,8 +22,8 @@ def view():
     return pool_for(surface="tool")
 
 pool = view()
-record = pool["session.read"]
-pool.on_dispose(lambda: record("retire", {version}))
+# 退出时读取能力已撤销。登记在有效作用域内拿到的清理函数。
+pool.on_dispose(pool["session.read"]("acquire", {version}))
 pool.inject("session.read", lambda ready: ready["session.read"]("start", {version}))
 {"raise RuntimeError('exec')" if fail == "exec" else ""}
 
@@ -59,6 +59,8 @@ def env(plugin_reload_host, monkeypatch):
     events = []
 
     def record(action, n):
+        if action == "acquire":
+            return lambda: record("retire", n)
         events.append((action, n, watcher._scan_lock.locked()))
         if action == "start":
             return lambda: record("stop", n)
@@ -81,6 +83,7 @@ def test_failed_trial_never_starts_and_independent_edit_preserves_siblings(env, 
     old, sibling = reg.get("a"), reg.get("b")
     first = old.balance_fetcher({})
     saved = first["process.start"]
+    saved_read = first["session.read"]
     resident = caps.build_pool(plugin=_NAME, surface="tool", host=None)
     write(folder / "a.py", _entry("a", 3, fail))
     assert not watcher.reload_plugin(_NAME)
@@ -93,6 +96,8 @@ def test_failed_trial_never_starts_and_independent_edit_preserves_siblings(env, 
     assert old.balance_fetcher({}) is None and not first
     with pytest.raises(CapabilityDenied, match="卸载"):
         saved()
+    with pytest.raises(CapabilityDenied, match="卸载"):
+        saved_read("acquire", 1)
     live = reg.get("a").balance_fetcher({})
     watcher.unload_plugin(_NAME)
     assert not live and not caps._effects

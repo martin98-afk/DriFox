@@ -70,6 +70,22 @@ def test_delayed_completion_cannot_overwrite_new_resize(window):
     assert window._resize_timer.isActive() and window._tab_panel._auto_collapse_suppressed
 
 
+def test_resize_completion_waits_for_drag_and_discards_old_width(window, qtbot):
+    old = window._splitter.sizes()
+    window._set_chat_splitter_drag(window._splitter, True)
+    with patch.object(window, "_force_relayout", wraps=window._force_relayout) as layout:
+        window._deferred_resize_complete(old)
+        window._deferred_resize_complete(old)
+        layout.assert_not_called()
+        window._splitter.setSizes([old[0] + 30, old[1] - 30, *old[2:]])
+        current = window._splitter.sizes()
+        assert old != current
+        window._set_chat_splitter_drag(window._splitter, False)
+        qtbot.waitUntil(lambda: layout.called)
+        layout.assert_called_once()
+        assert window._splitter.sizes() == current
+
+
 def test_unchanged_splitter_is_not_reapplied(window):
     sizes = window._splitter.sizes()
     with patch.object(window._splitter, "setSizes", wraps=window._splitter.setSizes) as apply:

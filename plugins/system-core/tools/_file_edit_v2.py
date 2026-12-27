@@ -52,7 +52,7 @@ class Snapshot(NamedTuple):
 
 
 class Store:
-    protocol = 7
+    protocol = 8
 
     def __init__(self):
         self.refs: OrderedDict[str, Snapshot] = OrderedDict()
@@ -60,6 +60,37 @@ class Store:
         self.size = 0
         # 相同原始字节只计一次，权限仍由各自的 owner/path/visible/windows 决定。
         self._payloads: dict[bytes, tuple[bytes, int]] = {}
+        # 只关联仍在快照池中的不可变字节，不缓存路径、正文、AST 或编辑权限。
+        self._fingerprints: dict[bytes, str] = {}
+        self._python_spans: OrderedDict[bytes, tuple] = OrderedDict()
+
+    def fingerprint(self, raw: bytes) -> str:
+        with _GUARD:
+            cached = self._fingerprints.get(raw)
+        if cached is not None:
+            return cached
+        tag = hashlib.blake2s(raw, digest_size=2).hexdigest()
+        with _GUARD:
+            if shared := self._payloads.get(raw):
+                self._fingerprints[shared[0]] = tag
+        return tag
+
+    def python_spans(self, raw: bytes):
+        with _GUARD:
+            spans = self._python_spans.get(raw)
+            if spans is not None:
+                self._python_spans.move_to_end(raw)
+            return spans
+
+    def remember_python_spans(self, raw: bytes, spans):
+        # 极端嵌套可能产生大量很长的限定名。只保留四份小索引。
+        if len(spans) > 4096 or sum(len(name) for _, _, name in spans) > 65536:
+            return
+        with _GUARD:
+            if shared := self._payloads.get(raw):
+                self._python_spans[shared[0]] = tuple(spans)
+                if len(self._python_spans) > 4:
+                    self._python_spans.popitem(last=False)
 
     def _retain(self, key: str, item: Snapshot):
         raw, count = self._payloads.get(item.raw, (item.raw, 0))
@@ -72,6 +103,8 @@ class Store:
             raw, count = self._payloads[old.raw]
             if count == 1:
                 del self._payloads[raw]
+                self._fingerprints.pop(raw, None)
+                self._python_spans.pop(raw, None)
                 self.size -= len(raw)
             else:
                 self._payloads[raw] = raw, count - 1
@@ -194,7 +227,7 @@ def state(ctx: dict) -> tuple[Store, tuple]:
             previous = store
             store = Store()
             if (
-                getattr(previous, "protocol", None) in (4, 5, 6, 7)
+                getattr(previous, "protocol", None) in (4, 5, 6, 7, 8)
                 and isinstance(getattr(previous, "refs", None), OrderedDict)
                 and isinstance(getattr(previous, "pending", None), OrderedDict)
                 and isinstance(getattr(previous, "size", None), int)

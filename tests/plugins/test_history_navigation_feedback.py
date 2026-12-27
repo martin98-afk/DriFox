@@ -57,3 +57,19 @@ def test_history_press_keeps_current_and_geometry(qtbot, monkeypatch, motion):
         lambda: js("""Array.from(host.querySelectorAll('.result-detail'))
         .some(n => n.textContent === '… 101 进展 · DriFox')""")
     )
+    # 缩小到一百条以内，再清空和恢复。检查实际挂载行数和键盘目标。
+    assert js("""(() => {
+        const input = term => {
+            search.input.value = term;
+            search.input.dispatchEvent(new Event('input'));
+        };
+        input('会话 1');
+        const small = [list.items.length, list.isVirtual(), host.querySelectorAll('.pick').length < 61];
+        search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown'}));
+        const active = host.querySelector('.key-active');
+        const selected = [active._item.id === list.items[1].id, !!activeKey];
+        input('无匹配记录');
+        const empty = [activeKey, resultCount.textContent, shortcuts.hidden];
+        input('');
+        return [small, selected, empty, list.items.length, resultIndex(list.items)];
+    })()""") == [[71, True, True], [True, True], ["", "0 条", True], 160, 0]

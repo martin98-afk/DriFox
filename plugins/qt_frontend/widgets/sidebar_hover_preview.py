@@ -52,6 +52,7 @@ class HoverPreviewOverlay(QWidget):
         self._content: QWidget | None = None
         self._slide: QVariantAnimation | None = None
         self._target_w = 0
+        self._requested_w = 0
         self._current_w = 0  # 当前呈现宽度（动画逐帧更新，sync_to_window 用）
         self.hide()
 
@@ -69,7 +70,9 @@ class HoverPreviewOverlay(QWidget):
         ww, wh = win.width(), win.height()
         top = self._titlebar_h + self.EDGE_INSET
         h = max(0, min(self.MAX_HEIGHT, wh - top - self.EDGE_INSET))
-        w = max(0, min(int(w), ww - self.EDGE_INSET))
+        # 独立于窗口临时裁剪保存动画进度，缩窄后再次拉宽可恢复原宽。
+        self._requested_w = int(w)
+        w = max(0, min(self._requested_w, ww - self.EDGE_INSET))
         local_x = (ww - self.EDGE_INSET - w) if self._side == "right" else self.EDGE_INSET
         g = win.mapToGlobal(QPoint(local_x, top))
         self._current_w = w
@@ -85,7 +88,7 @@ class HoverPreviewOverlay(QWidget):
         c = self._content
         if c is None:
             return
-        target = max(1, self._target_w)
+        target = max(1, min(self._target_w, self.parentWidget().width() - self.EDGE_INSET))
         if self._side == "right":
             c.setGeometry(self._current_w - target, 0, target, h)
         else:
@@ -99,7 +102,7 @@ class HoverPreviewOverlay(QWidget):
     def sync_to_window(self) -> None:
         """主窗口 move/resize 后重定位（保持当前宽度；动画期每帧自跟随，无需调用）。"""
         if self.isVisible():
-            self._place_at_width(self._current_w)
+            self._place_at_width(self._requested_w)
 
     def set_content(self, widget: QWidget, *, target_width: int | None = None) -> None:
         """把侧栏外层 frame 挂入浮层（reveal 手动定位，见 _layout_content）。"""
@@ -125,7 +128,7 @@ class HoverPreviewOverlay(QWidget):
         闪现成独立顶层窗口一帧。parent 交调用方 reparent。"""
         if self._slide is not None:
             self._slide.stop()
-        self._current_w = 0
+        self._current_w = self._requested_w = 0
         self._content = None
 
     # ── 显隐（fade 语义保留为直切，动画走 slide_in/slide_out 几何滑入滑出） ──
@@ -146,9 +149,19 @@ class HoverPreviewOverlay(QWidget):
         anim = getattr(self, "_slide", None)
         if anim is None:
             anim = QVariantAnimation(self)
-            anim.valueChanged.connect(lambda v: self._place_at_width(int(v)))
+            anim.valueChanged.connect(self._on_frame)
             self._slide = anim
         return anim
+
+    def _on_frame(self, value):
+        width = round(value)
+        if width != self._requested_w:
+            self._place_at_width(width)
+
+    def _duration(self, full_ms, distance):
+        # 快速反向只走剩余路程，保留极短过渡，避免在边缘慢慢磨完一个完整周期。
+        fraction = min(1.0, abs(distance) / max(1, self._target_w))
+        return max(Animations.PRESS_MS, round(full_ms * fraction))
 
     def slide_in(self, target_w: int, on_done=None) -> None:
         """滑入到 target_w（ENTER_MS + EASE_ENTER），**从当前宽度续接**
@@ -165,7 +178,7 @@ class HoverPreviewOverlay(QWidget):
             self._slide_anim(),
             float(self._current_w),
             float(self._target_w),
-            duration=Animations.ENTER_MS,
+            duration=self._duration(Animations.ENTER_MS, self._target_w - self._current_w),
             curve=Animations.EASE_ENTER,
             on_finished=on_done,
         ):
@@ -182,7 +195,7 @@ class HoverPreviewOverlay(QWidget):
             self._slide_anim(),
             float(self._current_w),
             0.0,
-            duration=Animations.EXIT_MS,
+            duration=self._duration(Animations.EXIT_MS, self._current_w),
             curve=Animations.EASE_EXIT,
             on_finished=on_done,
         ):

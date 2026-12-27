@@ -203,7 +203,9 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     （热重载内容不更新）——直接读文件编译最可靠。
     """
     try:
-        source = path.read_text(encoding="utf-8")
+        from drifox_zero.loaders._source_file import read_entry_text
+
+        source = read_entry_text(path)
     except (OSError, SyntaxError, UnicodeError) as e:
         if strict:
             raise

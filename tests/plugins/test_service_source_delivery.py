@@ -124,3 +124,53 @@ def test_explicit_manifest_before_file_event_still_checks_entire_plugin(delivery
     host._deliver_watcher_batch(*queued.pop())
     timers.pop()()
     assert seen[-1] == {next_file}
+
+
+def test_watcher_manifest_alone_does_not_scan_unrelated_source(delivery):
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    host, name, _, seen, queued, timers = delivery
+    path = PluginManager.get_instance().get_plugin(name).path / ".drifox-plugin/plugin.json"
+    assert host._emit_precise_known_changes([(2, str(path))], host._build_plugin_path_index())
+    host._deliver_watcher_batch(*queued.pop())
+    timers.pop()()
+    assert seen == [{path}] and not host._pending_source_paths
+    host._reload_single_plugin(name, "__manifest__")
+    assert seen[-1] == set()
+
+
+def test_turn_waiting_full_refresh_cannot_be_narrowed_by_a_new_save(delivery, monkeypatch):
+    from types import SimpleNamespace
+
+    from drifox_zero import turns
+    from plugins.extension_host import host as host_module
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    host, name, save, seen, queued, timers = delivery
+    resumes = []
+    monkeypatch.setattr(host_module, "dispatch", SimpleNamespace(call_later=lambda delay, fn: resumes.append(fn)))
+    monkeypatch.setattr(turns, "busy", lambda: False)
+    plugin = PluginManager.get_instance().get_plugin(name)
+    host._wait_for_turn(SimpleNamespace(name=name, plugin=plugin, source_paths=()), "services")
+    save("late.py")
+    host._deliver_watcher_batch(*queued.pop())
+    resumes.pop()()
+    timers.pop()()
+    assert seen == [set()] and not host._pending_source_paths
+
+
+def test_repairing_partial_manifest_retries_queued_sources(delivery):
+    host, name, save, seen, queued, timers = delivery
+    path = save("a.py")
+    manifest = path.parent.parent / ".drifox-plugin/plugin.json"
+    original = manifest.read_text()
+    write(manifest, "{")
+    host._deliver_watcher_batch(*queued.pop())
+    timers.pop()()
+    assert not seen
+    write(manifest, original)
+    assert host._emit_precise_known_changes([(2, str(manifest))], host._build_plugin_path_index())
+    host._deliver_watcher_batch(*queued.pop())
+    timers.pop()()
+    assert seen == [{path, manifest}]
+    assert not host._pending_source_paths

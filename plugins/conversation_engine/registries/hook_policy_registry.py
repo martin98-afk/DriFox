@@ -18,6 +18,8 @@ from __future__ import annotations
 import threading
 from typing import Dict, Optional, Tuple
 
+from drifox_zero import turns
+
 from ..contracts.hook_policy import (
     SCOPE_MAIN,
     SCOPE_SUBAGENT,
@@ -71,6 +73,7 @@ class HookPolicyRegistry:
             self._active[target_scope] = policy_id
             return True
 
+    @turns.reader
     def get_active(self, scope: str = SCOPE_MAIN) -> HookPolicy:
         """取某 scope 当前激活的策略对象
 
@@ -86,6 +89,7 @@ class HookPolicyRegistry:
             raise RuntimeError(f"未加载任何 HookPolicy 插件（scope={scope}），请确认 system 插件已启用")
         return item[0]
 
+    @turns.reader
     def policies(self, scope: Optional[str] = None) -> Dict[str, HookPolicy]:
         with self._lock:
             if scope is None:

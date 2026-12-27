@@ -173,6 +173,11 @@ class IntentIndex:
             self.axes[axis].append((index << 8) | len(axes))
 
     def similar(self, vector):
+        # 单个意图的倒排表中每个文档只出现一次，无需构建重叠计数字典。
+        if len(vector) == 1:
+            for packed in self.axes.get(next(iter(vector)), ()):
+                yield packed >> 8, 1 / math.sqrt(packed & 255)
+            return
         hits = {}
         for axis in sorted(vector):
             for packed in self.axes.get(axis, ()):

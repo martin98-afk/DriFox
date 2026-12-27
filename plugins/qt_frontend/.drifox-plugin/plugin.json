@@ -345,6 +345,13 @@
           "ui"
         ]
       },
+      "ui.session_preview": {
+        "level": "low",
+        "summary": "创建随页面销毁、可锚定到列表行的会话预览卡",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "ui.icons": {
         "level": "low",
         "summary": "主题图标集（AppIcon 接口）",

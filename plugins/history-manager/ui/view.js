@@ -54,6 +54,15 @@ const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
 // 快捷切换在单独的列表中进行，退出时还原原树的折叠和滚动位置。
 let searchTop = null;
 let activeKey = '';
+let activePosition = -1;
+
+// 方向键连发时沿用上一行的位置。正文命中或状态推送重排行后按稳定键重新定位。
+function resultIndex(rows) {
+    if (!activeKey) return -1;
+    const current = rows[activePosition];
+    if (current && rowKey(current) === activeKey) return activePosition;
+    return rows.findIndex(item => rowKey(item) === activeKey);
+}
 let statusFilter = '';
 let contentStatus = '';
 let contentRunning = false;
@@ -85,7 +94,13 @@ const searchInfo = el('div', 'search-info');
 const clearStatus = control('清除状态筛选', null, () => setStatusFilter(''), 'clear-status');
 const summary = el('span', 'search-summary');
 summary.setAttribute('role', 'status');
-searchInfo.append(clearStatus, summary);
+const resultCount = el('span', 'result-count');
+const resultContext = el('span', 'result-context');
+summary.append(resultCount, resultContext);
+const shortcuts = el('span', 'search-shortcuts');
+const enterLabel = el('span');
+shortcuts.append(el('kbd', null, '↑↓'), '选择', el('kbd', null, '↵'), enterLabel);
+searchInfo.append(clearStatus, summary, shortcuts);
 searchInfo.hidden = true;
 let renderedFootTab = null;
 let renderedHintTab = null;
@@ -143,7 +158,7 @@ search.input.addEventListener('keydown', e => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || searchTop === null) return;
     const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
     if (!step && e.key !== 'Enter') return;
-    const index = list.items.findIndex(item => rowKey(item) === activeKey);
+    const index = resultIndex(list.items);
     if (index < 0) return;
     e.preventDefault();
     if (!step) {
@@ -151,6 +166,7 @@ search.input.addEventListener('keydown', e => {
         return;
     }
     const next = Math.max(0, Math.min(list.items.length - 1, index + step));
+    activePosition = next;
     activeKey = rowKey(list.items[next]);
     revealResult(next);
     syncActiveResult();
@@ -245,7 +261,8 @@ const list = kit.list(host, {
     render: renderRow,
     equal: sameTreeItem,
     revision: () => visualRevision,
-    virtualThreshold: 100,
+    // 输入时结果数量频繁跨过阈值。搜索始终只挂载可见行，保留视口和可复用的节点。
+    virtualThreshold: () => searchTop === null ? 100 : 0,
     // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
     onRender: () => {
         scheduleResizeColumns();
@@ -254,6 +271,7 @@ const list = kit.list(host, {
     },
 });
 host.addEventListener('scroll', () => {
+    clearSessionPreview();
     clearPress();
     if (slidingRow) stopCaptionSlide(slidingRow);
     host.classList.add('scrolling');
@@ -634,7 +652,14 @@ function searchRows() {
         }
         if (seen.has(row.id)) return;
         seen.add(row.id);
-        const item = {...row, title, desc, project, rank, term:query, bodyHit:!!hit,
+        // 普通会话使用固定字段快照，避免每个按键为数千行逐个枚举属性。
+        // 团队成员、临时会话和归档保留各自的额外字段。
+        const item = !member && !archive && !row.temp && !row.team ? {
+            id:row.id, session_id:row.session_id, title, desc, project, branch:row.branch,
+            team:row.team, members:row.members, selected:row.selected, pinned:row.pinned,
+            state:row.state, unread:row.unread, meta:row.meta, rank, term:query, bodyHit:!!hit,
+            projectName:info.name, contextLabel:parent.branch, kind:'history', flat:true, zone:'search',
+        } : {...row, title, desc, project, rank, term:query, bodyHit:!!hit,
             projectName:parent.temp ? '临时会话' : info.name, contextLabel:member ? parent.title : parent.branch,
             kind:archive ? 'archived' : member ? 'member' : 'history', flat:true, zone:'search'};
         groups[rank].push(item);
@@ -653,8 +678,10 @@ function searchRows() {
     clearStatus.firstChild.textContent = statusFilter ? statusNames[statusFilter] + ' ×' : '';
     filterButton.classList.toggle('filtered', !!statusFilter);
     const scope = filtered ? nameOf(state.filter) : query || statusFilter ? '' : archive ? '已归档' : '最近';
-    const hint = results.length ? contentStatus || '↑↓ 选择  ↵ ' + (archive ? '操作' : '打开') : '';
-    summary.textContent = [scope, results.length + ' 条', hint].filter(Boolean).join(' · ');
+    resultCount.textContent = results.length + ' 条';
+    resultContext.textContent = (results.length && contentStatus) || scope;
+    shortcuts.hidden = !results.length || !!contentStatus || !!statusFilter;
+    enterLabel.textContent = archive ? '操作' : '打开';
     if (!results.length) {
         const short = query && query.length < 3 && !archive;
         const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
@@ -879,6 +906,44 @@ function rowHeight() {
     return rowHeightPx;
 }
 
+// 会话预览由 Qt 绘制，避免被 Web 视口裁切。快速扫过不读布局也不跨桥。
+let previewRow = null;
+let previewTimer = null;
+function clearSessionPreview() {
+    if (!previewRow) return;
+    if (previewTimer !== null) window.clearTimeout(previewTimer);
+    else drifox.rpc('session_preview', {}).catch(report);
+    previewTimer = null;
+    previewRow = null;
+}
+function showSessionPreview() {
+    const node = previewRow;
+    if (!node) return;
+    if (!node.isConnected || document.hidden || drag) return clearSessionPreview();
+    const item = node._item;
+    const rect = node.getBoundingClientRect();
+    const clip = host.getBoundingClientRect();
+    const top = Math.round(Math.max(rect.top, clip.top));
+    const bottom = Math.round(Math.min(rect.bottom, clip.bottom));
+    if (bottom <= top) return clearSessionPreview();
+    previewTimer = null;
+    const row = {id:item.id, title:item.title, project:item.project, state:item.state,
+        role:item.kind === 'member' ? '团队成员' : item.team ? '团队' : item.kind === 'archived' ? '已归档' : ''};
+    drifox.rpc('session_preview', {row, top, bottom}).catch(report);
+}
+function scheduleSessionPreview(node) {
+    if (node === previewRow) return;
+    clearSessionPreview();
+    if (!node || drag || document.hidden) return;
+    previewRow = node;
+    previewTimer = window.setTimeout(showSessionPreview, 800);
+}
+document.addEventListener('pointerdown', clearSessionPreview, true);
+document.addEventListener('keydown', clearSessionPreview, true);
+document.addEventListener('visibilitychange', clearSessionPreview);
+window.addEventListener('blur', clearSessionPreview);
+window.addEventListener('resize', clearSessionPreview);
+
 // ── 指针 hover 补偿 ───────────────────────────────
 // 点击归档等操作移除行后，Servo 不随 DOM 变更重算 :hover 链：指针下的新行
 // 不显示按钮（光标形状也停在旧元素上）。记下最后指针坐标，draw 后按坐标给
@@ -919,7 +984,7 @@ function draw() {
     const searching = searchTop !== null;
     searchInfo.hidden = !searching;
     if (!searching) filterButton.classList.remove('filtered');
-    const activeIndex = searching && activeKey ? list.items.findIndex(item => rowKey(item) === activeKey) : -1;
+    const activeIndex = searching ? resultIndex(list.items) : -1;
     limitedProjects.clear();
     const rows = searching ? searchRows() : archive
         ? state.rows.filter(r => !filtered || r.project === state.filter)
@@ -932,7 +997,7 @@ function draw() {
     const height = rowHeight();
     // 虚拟列表只比较已挂载节点，交给 kit.list 即可。折叠动效需要完整旧键集合。
     const prevByKey = new Map();
-    if (!list.isVirtual() || expandMotion) {
+    if ((!searching && !list.isVirtual()) || expandMotion) {
         for (const it of list.items) prevByKey.set(rowKey(it), it);
     }
     const reused = prevByKey.size ? rows.map(item => {
@@ -960,10 +1025,12 @@ function draw() {
         else positions.push(index);
     });
     list.update(shown, height);
+    if (previewRow && !previewRow.isConnected) clearSessionPreview();
     if (folds.size || movingRows.length) syncFoldRows();
     if (searching) {
         // 异步正文命中或实时状态插入行时，跟随原来选中的会话，避免回车误开别的行。
-        const index = shown.findIndex(item => rowKey(item) === activeKey);
+        const index = resultIndex(shown);
+        activePosition = index;
         if (index >= 0 && activeIndex >= 0 && activeIndex !== index) revealResult(index);
         syncActiveResult();
     }
@@ -1156,9 +1223,12 @@ function trackHoveredToolbar(row) {
     scheduleResizeColumns(0);
 }
 host.addEventListener('pointerover', e => {
+    scheduleSessionPreview(e.buttons || e.target.closest?.('.chat-actions') ? null :
+        e.target.closest?.('.list-item.history, .list-item.member, .list-item.archived'));
     trackHoveredToolbar(e.target.closest?.('.list-item.project, .list-item.label') || null);
 }, {passive:true});
 host.addEventListener('pointerleave', () => {
+    clearSessionPreview();
     pointerAt = null;
     clearPointerHover();
     trackHoveredToolbar(null);
@@ -1222,13 +1292,17 @@ function setRowState(node, b, parts, item) {
     setUnread(b, parts, item);
 }
 
+function memberDescription(item) {
+    return [item.desc, item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
+}
+
 function updateRow(node, item) {
     const parts = node._parts;
     if (!parts) return false;
     const b = parts.b;
     if (parts.kind === 'member') {
-        const tip = [item.name, item.desc].filter(Boolean).join(' · ');
-        if (b.title !== tip) b.title = tip;
+        if (node._item.desc !== item.desc || node._item.session_id !== item.session_id)
+            b.setAttribute('aria-description', memberDescription(item));
         setRowState(node, b, parts, item);
         return true;
     }
@@ -1248,8 +1322,7 @@ function updateRow(node, item) {
         parts.captionText._fitSig = '';
         if (node._slide) stopCaptionSlide(node);
     }
-    const tip = [item.title, item.project, item.branch, item.desc].filter(Boolean).join(' · ');
-    if (b.title !== tip) b.title = tip;
+    if (node._item.desc !== item.desc) b.setAttribute('aria-description', item.desc || '');
     const meta = formatMeta(item.meta);
     if (parts.time.textContent !== meta) parts.time.textContent = meta;
     setRowState(node, b, parts, item);
@@ -1273,6 +1346,14 @@ function chatRecycleKey(item, node) {
 function renderRow(node, item) {
     const prev = node._item;
     if (pressRow === node && prev && prev.id !== item.id) clearPress();
+    if (node === previewRow && prev) {
+        if (rowKey(prev) !== rowKey(item)) clearSessionPreview();
+        else if (previewTimer === null && (prev.state !== item.state || prev.title !== item.title ||
+            prev.project !== item.project)) {
+            // kit.list 在 render 返回后才换绑 _item。
+            window.queueMicrotask(showSessionPreview);
+        }
+    }
     // 仅滚动回收会让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
     if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
@@ -1407,7 +1488,8 @@ function renderRow(node, item) {
         const b = control(item.name,null,() => {
             selectResult(item, node);
         },'member-row');
-        b.title = [item.name,item.desc,item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
+        b.removeAttribute('title');
+        b.setAttribute('aria-description', memberDescription(item));
         b.lastChild.dataset.fit = '';
         b.lastChild.dataset.query = query;
         const memberState = stateBadge(item.state);
@@ -1545,14 +1627,15 @@ function renderChat(node,item) {
             selectResult(cur, node);
         }
     }, item.pinned || item.path || item.flat ? 'pick' : 'pick indent');
-    b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
+    b.removeAttribute('title');
+    b.setAttribute('aria-description', item.desc || '');
     const caption = el('span', 'caption');
     const captionText = fit(item.title, 'caption-text', true);
     caption.append(captionText);
     let detail = null;
     if (item.zone === 'search') {
         const lines = el('span', 'result-lines');
-        detail = fit(searchDetail(item), 'result-detail', true);
+        detail = fit(searchDetail(item), 'result-detail', false);
         lines.append(caption, detail);
         b.replaceChild(lines, b.lastChild);
     } else b.replaceChild(caption, b.lastChild);

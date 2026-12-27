@@ -17,8 +17,8 @@ def source(revision, path):
     return subprocess.check_output(["git", "show", f"{revision}:{path.as_posix()}"], cwd=ROOT)
 
 
-def load(path):
-    spec = importlib.util.spec_from_file_location("file_tools_bench", path)
+def load(path, name="file_tools_bench"):
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ImportError(str(path))
     mod = importlib.util.module_from_spec(spec)
@@ -27,6 +27,9 @@ def load(path):
 
 
 def main():
+    from drifox_zero import configure
+
+    configure(ROOT)
     from loguru import logger
     from plugins.tool_runtime.execution.tool_executor import _brief_args
     from tools.eol_guard import write_text_keep_eol as save
@@ -43,7 +46,8 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         old = Path(td) / "old"
         old.mkdir()
-        for f in (rel / "file_tools.py", rel / "_file_read_v2.py", rel / "_file_edit_v2.py", rel / "_path_utils.py"):
+        for name in ("file_tools.py", "_file_read_v2.py", "_file_edit_v2.py", "_path_utils.py", "_tool_desc.py"):
+            f = rel / name
             save(old / f.name, source(baseline, f).decode())
         a = load(old / "file_tools.py")
         b = load(ROOT / rel / "file_tools.py")
@@ -80,6 +84,19 @@ def main():
             v, w = (statistics.median(t[2:]) for t in ts)
             print(f"{label:24s}  {v:8.4f}ms -> {w:8.4f}ms  {(w / v - 1) * 100:+.1f}%", flush=True)
 
+        def cold_symbols(module, *, outline=False):
+            # 每个样本独立窗口状态，保留操作系统文件缓存，分开测首次解析和同一快照内的复用。
+            state = {}
+            isolated = {**ctx, "services": {"window_state": {"get": state.get, "set": state.__setitem__}}}
+            if outline:
+                index = module._read_impl(isolated, path="sample.py", mode="outline")
+                assert index.success and "f2499" in index.content
+            result = module._read_impl(isolated, path="sample.py", mode="symbols", symbols=["f2499"])
+            assert result.success and result.data["ref"] and result.content.endswith("return 2499")
+            return result
+
+        bench("cold_symbols_1", cold_symbols)
+        bench("cold_outline_then_symbol", lambda m: cold_symbols(m, outline=True))
         for count in (0, 1, 100, 300):
             names = [f"f{x}" for x in range(count)]
             bench(
@@ -96,6 +113,10 @@ def main():
         bench("grep_sparse_60", lambda m: m._grep_impl(ctx, path="sparse", pattern="needle"))
         bench("grep_sparse_paths_60", lambda m: m._grep_impl(ctx, path="sparse", pattern="needle", files_only=True))
         bench("grep_nomatch_60", lambda m: m._grep_impl(ctx, path="sparse", pattern="missing"))
+        bench("grep_alternatives_60", lambda m: m._grep_impl(ctx, path="sparse", pattern="missing|needle|absent"))
+        bench("grep_alt_dense_120", lambda m: m._grep_impl(ctx, path="grep", pattern="missing|needle"))
+        bench("grep_word_60", lambda m: m._grep_impl(ctx, path="sparse", pattern=r"\bneedle\b"))
+        bench("grep_regex_miss_60", lambda m: m._grep_impl(ctx, path="sparse", pattern=r"^\s*missing\s+"))
         target = Path(td) / "edit.txt"
         before = "".join(f"line{i:04}=original\n" for i in range(500)).encode()
         edits = [dict(oldString=f"line{i:04}=original", newString=f"line{i:04}=changed") for i in range(500)]
@@ -110,7 +131,7 @@ def main():
         log_args = {"edits": [{"oldString": "A" * 1000, "newString": "B" * 1000} for _ in range(500)]}
         oldexec = old / "oldexec.py"
         save(oldexec, source(baseline, Path("plugins/tool_runtime/execution/tool_executor.py")).decode())
-        a = load(oldexec)._brief_args
+        a = load(oldexec, "plugins.tool_runtime.execution._bench_old")._brief_args
         b = _brief_args
         bench("batch_log_preview_500", lambda f: f(log_args), 101)
 

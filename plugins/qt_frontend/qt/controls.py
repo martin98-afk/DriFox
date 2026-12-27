@@ -1,6 +1,7 @@
 """桌面基础控件。业务自定义的样式优先，控件只刷新自己仍在使用的默认样式。"""
 
 from functools import lru_cache
+from weakref import WeakValueDictionary
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
@@ -52,17 +53,25 @@ class _Styled:
         qconfig.themeChanged.connect(self._sync_style)
 
     def _sync_style(self):
+        self._apply_default_style()
+
+    def _apply_default_style(self, sheets=None):
         # 设置卡热更新会销毁旧控件，主题通知可能已排队，取色期间也可能完成销毁。
         if sip.isdeleted(self):
             return
-        if self._default_sheet is not None and self.styleSheet() != self._default_sheet:
+        current = self.styleSheet()
+        if self._default_sheet is not None and current != self._default_sheet:
             return
-        from ..utils.design_tokens import Colors
+        style = sheets.get(type(self)) if sheets is not None else None
+        if style is None:
+            from ..utils.design_tokens import Colors
 
-        style = self._style(Colors)
+            style = self._style(Colors)
+            if sheets is not None:
+                sheets[type(self)] = style
         if sip.isdeleted(self):
             return
-        if self.styleSheet() != style:
+        if current != style:
             self.setStyleSheet(style)
         self._default_sheet = style
 
@@ -146,28 +155,8 @@ class PushButton(_ButtonStyle, QPushButton):
         self._init_style()
 
 
-class TransparentPushButton(PushButton):
-    transparent = True
-
-
-class PrimaryPushButton(PushButton):
-    primary = True
-
-
-class ToolButton(_ButtonStyle, QToolButton):
-    def __init__(self, icon=None, parent=None):
-        if isinstance(icon, QWidget):
-            parent, icon = icon, None
-        super().__init__(parent)
-        if icon is not None:
-            self.setIcon(icon)
-        self.setIconSize(QSize(16, 16))
-        self.setCursor(Qt.PointingHandCursor)
-        self._init_style()
-
-
-class TransparentToolButton(ToolButton):
-    """默认工具按钮仅在自身范围内淡入底色，保留原生按下、选中和键盘反馈。"""
+class _TransparentHover:
+    """透明按钮仅在自身范围内淡入底色，保留原生按下、选中和键盘反馈。"""
 
     transparent = True
     _paint_hover = True
@@ -197,6 +186,30 @@ class TransparentToolButton(ToolButton):
                 painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
                 painter.end()
         super().paintEvent(event)
+
+
+class TransparentPushButton(_TransparentHover, PushButton):
+    pass
+
+
+class PrimaryPushButton(PushButton):
+    primary = True
+
+
+class ToolButton(_ButtonStyle, QToolButton):
+    def __init__(self, icon=None, parent=None):
+        if isinstance(icon, QWidget):
+            parent, icon = icon, None
+        super().__init__(parent)
+        if icon is not None:
+            self.setIcon(icon)
+        self.setIconSize(QSize(16, 16))
+        self.setCursor(Qt.PointingHandCursor)
+        self._init_style()
+
+
+class TransparentToolButton(_TransparentHover, ToolButton):
+    pass
 
 
 class PrimaryToolButton(ToolButton):
@@ -230,6 +243,10 @@ def _field_colors(base, text, focus):
     return base, hover, edge, readable_text_on(focus)
 
 
+# 只登记表单控件，避免主题切换时为下拉框内部的视图、滚动条等逐一构造 Python 包装。
+_fields = WeakValueDictionary()
+
+
 class _Field(_Styled):
     _selector = "QLineEdit"
 
@@ -257,12 +274,22 @@ class _Field(_Styled):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._init_style()
+        _fields[id(self)] = self
 
 
 def refresh_field_styles(root):
     """同为深色或浅色的主题互切时，Qt 的 themeChanged 不会发射。"""
-    for field in root.findChildren((LineEdit, TextEdit, SpinBox, ComboBox)):
-        field._sync_style()
+    # 仅本轮共享内置控件的样式。插件子类可能按实例生成，换肤后也必须重新取色。
+    sheets = {}
+    builtins = (LineEdit, PasswordLineEdit, SearchLineEdit, TextEdit, SpinBox, ComboBox, EditableComboBox)
+    # 换肤回调可能重建表单。只遍历快照，按当前父子关系判定，避免访问已删除的 Qt 对象。
+    for field in list(_fields.values()):
+        if sip.isdeleted(field) or field is root or not root.isAncestorOf(field):
+            continue
+        if type(field) in builtins:
+            field._apply_default_style(sheets)
+        else:
+            field._sync_style()
 
 
 def _draw_chevron(painter, rect, *, up, color, size=4):

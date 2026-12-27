@@ -109,6 +109,11 @@ def _msg_feature(msg: Any):
             msg.get("_hook_event", ""),
             msg.get("_hook_injected", False),
             msg.get("_interject_pending", False),
+            (
+                (mail.get("pending"), mail.get("starts_reply"), mail.get("answered"))
+                if isinstance(mail := msg.get("_subagent_mail"), dict)
+                else None
+            ),
             msg.get("model_name", ""),
             msg.get("provider_name", ""),
             msg.get("config_id", ""),
@@ -1503,6 +1508,7 @@ def group_messages_for_display(
     from .subagent_quote import (
         QUOTE_HOOK_EVENTS as _SUBAGENT_QUOTE_HOOK_EVENTS,
         make_quote_projection as _subagent_quote_projection,
+        is_pending_mail,
     )
 
     canonical_messages = messages if consolidated else consolidate_messages(messages or [])
@@ -1589,8 +1595,7 @@ def group_messages_for_display(
         if role == "user" and (
             msg.get("_subagent_mail") or (msg.get("_hook_event") in _SUBAGENT_QUOTE_HOOK_EVENTS and _is_hook_message(msg))
         ):
-            envelope = msg.get("_subagent_mail")
-            if isinstance(envelope, dict) and envelope.get("pending"):
+            if is_pending_mail(msg):
                 continue
             meta = extract_subagent_quote_meta(msg)
             if meta is not None:

@@ -1,19 +1,26 @@
 """在工作台选择要随消息一起撤销的文件改动。"""
 
+import sys
 from functools import partial
 from pathlib import Path
+from time import monotonic
 
 from PyQt5 import sip
-from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
+from PyQt5.QtCore import QRect, QSignalBlocker, Qt, pyqtSignal
+from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
 
 from ..qt.controls import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton, StrongBodyLabel
 from ..qt.config import qconfig
-from ..utils.design_tokens import Colors, ControlMetrics, font_size_css, get_unified_scrollbar_style
+from ..utils.design_tokens import Colors, ControlMetrics, font_size_css, get_unified_scrollbar_style, qcolor_from_token
+from ..utils.motion import Animations, LoopTimer
 from ..utils.theme_manager import is_light_theme
+from ._bounded_caches import _BoundedLRUCache
 from .diff_report_task import DiffReportTask
 from .diff_review_tab import DiffReviewView
+from .diff_snapshot import snapshot_digest
 from .ui_helpers import generate_diff_html
+from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
 
 def _file_state(path):
@@ -24,7 +31,7 @@ def _file_state(path):
     return stat.st_size, stat.st_mtime_ns, stat.st_ino
 
 
-def _build_preview(target, backup, current_state, backup_state, light):
+def _build_preview(target, backup, current_state, backup_state, light, cache):
     # 排队期间文件可能已变大或已被替换。沿用打开时的大小限制和状态快照。
     if _file_state(target) != current_state or _file_state(backup) != backup_state:
         raise OSError("文件状态已变化")
@@ -34,7 +41,52 @@ def _build_preview(target, backup, current_state, backup_state, light):
         return ""
     if b"\x00" in current or b"\x00" in before:
         raise UnicodeError
-    return generate_diff_html(current.decode(), before.decode(), target, file_path=target, light=light)
+    # 同尺寸、同时间戳也可能已经改写。读完两份文件后只复用内容完全相同的差异报告。
+    key = target, light, snapshot_digest(current), snapshot_digest(before)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    html = generate_diff_html(current.decode(), before.decode(), target, file_path=target, light=light)
+    if html and sys.getsizeof(html) <= 4 * 1024 * 1024:
+        cache[key] = html
+    return html
+
+
+class _PreviewNotice(BodyLabel):
+    """差异预览与会话加载共用等待提示。告警不播放动效。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._busy = False
+        self._clock = LoopTimer(self, 60, self._tick)
+
+    def set_busy(self, busy):
+        self._busy = busy
+        if busy and Animations.motion_enabled():
+            self._clock.start()
+        else:
+            self._clock.stop()
+        self.update()
+
+    def _dots_rect(self):
+        return QRect(
+            (self.width() - DOTS_WIDTH) // 2, self.height() // 2 - self.fontMetrics().height() - 12, DOTS_WIDTH + 2, 14
+        )
+
+    def _tick(self):
+        self.update(self._dots_rect())
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._busy:
+            return
+        dots = self._dots_rect()
+        if dots.top() < 0 or not dots.intersects(event.rect()):
+            return
+        phase = monotonic() * 1000 / PERIOD_MS % 1 if self._clock.active else None
+        painter = QPainter(self)
+        paint_waiting_dots(painter, qcolor_from_token(Colors.TEXT_ACCENT), dots.x(), dots.center().y(), phase)
+        painter.end()
 
 
 class FileUndoReview(QWidget):
@@ -55,6 +107,8 @@ class FileUndoReview(QWidget):
             self.first_operations.setdefault(op["file_path"], op)
         self.states = {}
         self.closed = False
+        # 同一窗口的构建任务串行执行，缓存仅由工作线程访问，最多保留三份报告。
+        self._preview_cache = _BoundedLRUCache(3)
         self._running_preview = None
         self._requested_preview = None
         self._waiting_for_page = False
@@ -93,7 +147,7 @@ class FileUndoReview(QWidget):
         layout.addWidget(self.preview_title)
         self.preview = DiffReviewView(self, root)
         self.preview.loadFinished.connect(self._page_loaded)
-        self.notice = BodyLabel(self)
+        self.notice = _PreviewNotice(self)
         self.notice.setTextFormat(Qt.PlainText)
         self.notice.setWordWrap(True)
         self.notice.setAlignment(Qt.AlignCenter)
@@ -166,6 +220,8 @@ class FileUndoReview(QWidget):
         if self.closed:
             return
         self.closed = True
+        self._preview_cache = None
+        self.notice.set_busy(False)
         self._requested_preview = None
         if self.owner.__dict__.get("_pending_file_undo") is self:
             self.owner._pending_file_undo = None
@@ -215,10 +271,11 @@ class FileUndoReview(QWidget):
         self.select_all.setEnabled(bool(total))
         self.restore.setEnabled(bool(count))
 
-    def _show_notice(self, text):
+    def _show_notice(self, text, *, busy=False):
         # 提交校验的警告优先，迟到的预览不能盖掉它。
         self._requested_preview = None
         self._waiting_for_page = False
+        self.notice.set_busy(busy)
         self.notice.setText(text)
         self.pages.setCurrentWidget(self.notice)
 
@@ -246,8 +303,10 @@ class FileUndoReview(QWidget):
             self._show_notice("备份较大，省略文本差异预览。")
             return
 
-        self._show_notice("正在生成差异预览…")
-        build = partial(_build_preview, target, backup, current_state, backup_state, is_light_theme())
+        self._show_notice("正在生成差异预览", busy=True)
+        build = partial(
+            _build_preview, target, backup, current_state, backup_state, is_light_theme(), self._preview_cache
+        )
         self._requested_preview = DiffReportTask(build, self._preview_done)
         self._start_preview()
 
@@ -277,6 +336,7 @@ class FileUndoReview(QWidget):
             return
         self._waiting_for_page = False
         if ok:
+            self.notice.set_busy(False)
             self.pages.setCurrentWidget(self.preview)
         else:
             self._show_notice("无法加载差异预览，请重新选择文件。")

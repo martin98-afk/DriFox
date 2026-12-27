@@ -176,11 +176,13 @@ class HeightCommitBatch:
                         # 气泡 + 页脚（页脚模型胶囊拉伸成竖条的画面畸变）
                         confirmed = viewer.__dict__.get("_confirmed_toggle_height") == height
                         previous_height = viewer.height() if confirmed and follow else None
+                        pinned = card.__dict__.get("_layout_height_pinned")
                         write_viewer_height(card, height)
                         # 换行或折叠后子控件已变矮，父卡若仍占旧高度，视口会落在正文下方。
                         # 和混排首帧一样，先从内到外传播，再统一激活列表并恢复阅读位置。
                         reserved = viewer.__dict__.get("_frame_budget") and viewer.__dict__.get("_reserve_rows")
-                        if confirmed or reserved or viewer.__dict__.get("_reflow_frame") is not None:
+                        # 刚解除占位的历史卡也要在本拍传递正文高度，否则父布局会读到 40px 骨架。
+                        if pinned or confirmed or reserved or viewer.__dict__.get("_reflow_frame") is not None:
                             self._activate_card_layouts(viewer.parentWidget())
                         if confirmed and follow:
                             viewer.align_fold_frame_to_bottom(previous_height)

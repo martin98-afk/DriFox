@@ -93,9 +93,11 @@ def run(directory, seconds, count, output):
                 time.sleep(0.01)
             verify_history(full_messages(sid), count)
             backend.create_session(trigger_hook=False)
-            sessions = backend.get_all_sessions()
-            old = next(i for i, session in enumerate(sessions) if session.session_id == sid)
-            require(backend.delete_session(old) and storage.delete(sid), "无法释放已完成的会话")
+            # CLI 客户端按 ID 释放会话。只清理本次隔离工作区内已经完成、验证并落盘的任务。
+            require(backend.owns_session(sid) and not backend.session_removal_busy(sid), "会话不可释放")
+            require(storage.delete(sid), "无法清理已完成的会话记录")
+            backend.forget_session(sid)
+            require(not backend.owns_session(sid), "未释放会话运行时")
             app.processEvents()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             iteration += 1

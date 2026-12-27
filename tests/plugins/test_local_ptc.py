@@ -20,8 +20,7 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
     from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
-    for attr in ("_alias_map_cache", "_alias_map_version", "_reverse_map", "_reverse_version"):
-        monkeypatch.setattr(ToolNameMapper, attr, getattr(ToolNameMapper, attr))
+    monkeypatch.setattr(ToolNameMapper, "_alias_snapshot", None)
     reg = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", reg)
     root = Path(__file__).resolve().parents[2] / "plugins"
@@ -46,6 +45,20 @@ def invoke(worker, code, timeout=10):
     rows = worker._execute_all_tools()
     assert len(rows) == 1 and rows[0]["tool_call_id"] == "p", rows
     return rows[0]["content"]
+
+
+def test_search_then_read_without_parsing_display_text(worker):
+    output = invoke(
+        worker,
+        """
+        const found = tools.grep({pattern:'^def hello',include:'*.py',files_only:true});
+        if (found.truncated) throw Error('incomplete');
+        const rows = await tools.batch('read',found.items.map(path=>({path,startline:2})));
+        const small = tools.grep({pattern:'=',files_only:true,max_matches:1});
+        return [found.items, rows.map(r=>r.ok?r.text:r.error), small.items, small.truncated];
+        """,
+    )
+    assert json.loads(output) == [["a.py"], ["def hello(): pass"], ["b.py"], False]
 
 
 def test_pipeline(worker, monkeypatch):
@@ -543,6 +556,54 @@ def test_helpers_and_budget(worker, tmp_path):
     assert isinstance(data["remaining"], int) and data["ms"] is True, output
 
 
+def test_read_all_resizes_oversize_pages_without_dropping_rows(worker, tmp_path):
+    lines = [f"{i}:" + "中" * 1000 for i in range(600)]
+    (tmp_path / "wide.txt").write_bytes("\n".join(lines).encode())
+    calls = []
+    worker.permission_check_callback = lambda name, args: calls.append((name, args.copy())) or "allow"
+    output = invoke(
+        worker,
+        """
+        const r = tools.readAll({path:'wide.txt'});
+        return [r.count,r.truncated,r.error,r.value.split('\\n').every((s,i)=>s===i+':'+'中'.repeat(1000))];
+    """,
+    )
+    assert json.loads(output) == [600, False, None, True]
+    assert [a["startline"] for n, a in calls if n == "read"] == [1, 1, 251, 501]
+    calls.clear()
+    (tmp_path / "single.txt").write_bytes(b"x" * (1024 * 1024))
+    output = invoke(worker, "return tools.readAll({path:'single.txt'})")
+    page = json.loads(output)
+    assert page["truncated"] and page["error"]["code"] == "result_too_large" and page["next"] == 1
+    assert [n for n, _ in calls] == ["programmatic", "read"]
+
+
+def test_glob_all_scan_limit_is_not_eof(worker, tmp_path):
+    for i in range(8):
+        (tmp_path / f"part{i}.txt").write_bytes(b"ok")
+    output = invoke(
+        worker,
+        """
+        const partial = tools.globAll({pattern:'*.txt',limit:2,max_entries:5});
+        const full = tools.globAll({pattern:'*.txt',limit:2});
+        const list = tools.listAll({limit:3});
+        return {partial,full,list};
+    """,
+    )
+    result = json.loads(output)
+    partial = result["partial"]
+    assert partial["truncated"] and partial["error"]["code"] == "scan_limit"
+    assert partial["next"] is None
+    # 扫描预算先于排序生效，文件系统枚举顺序不一定是完整排序的前缀。
+    assert 3 <= partial["count"] <= 5
+    assert len(set(partial["value"])) == partial["count"]
+    assert set(partial["value"]) < set(result["full"]["value"])
+    for key, count in (("full", 8), ("list", 10)):
+        page = result[key]
+        assert page["count"] == len(set(page["value"])) == count
+        assert not page["truncated"] and page["error"] is None and page["next"] is None
+
+
 def test_error_location_and_last_emit(worker):
     out = invoke(worker, "const a = null;\nconst b = a.missing;\nemit({step:1});\n")
     assert "第 2 行" in out and "a.missing" in out, out
@@ -958,6 +1019,26 @@ def _run_local(impl, code, **kwargs):
     return impl(ctx, code, "独立脚本回归", **kwargs)
 
 
+def test_multibyte_trace_and_progress(worker):
+    impl = ToolRegistry.get_instance().get("programmatic").impl
+    result = _run_local(impl, "emit('中🙂'); emit({v:tools.read({path:'b.py'}).text})")
+    assert result.success and json.loads(result.content) == ["中🙂", {"v": "ok"}]
+    stats = result.data
+    assert stats["emits"] == 2 and stats["last_emit_original_bytes"] == len(b'{"v":"ok"}')
+    assert stats["final_output_bytes"] == len(result.content.encode())
+    assert stats["estimated_bytes_reduced"] == max(0, stats["bridge_response_bytes"] - len(result.content.encode()))
+
+    failed = _run_local(impl, "// max_output_tokens: 256\nemit('中🙂'.repeat(5000)); throw Error('bad')")
+    assert not failed.success and failed.data["last_emit_truncated"]
+    snapshot = failed.error.rsplit("KiB）：", 1)[1]
+    assert len(snapshot.encode()) <= 1024
+    info = json.loads(snapshot)
+    assert info["original_bytes"] == failed.data["last_emit_original_bytes"] == 35002
+    head, tail = info["preview"].split("\n…\n")
+    assert head.startswith('"中🙂') and tail.endswith('中🙂"')
+    assert info["preview_omitted_bytes"] == 35002 - len((head + tail).encode())
+
+
 def test_launcher_reuses_only_clean_parent(local_runner):
     import psutil
 
@@ -1087,7 +1168,9 @@ def test_launcher_does_not_start_for_cancelled_script(worker):
 def test_nested_read_skips_display_hash_but_keeps_edit_reference(worker, monkeypatch, tmp_path):
     expose(worker, "edit")
     read = ToolRegistry.get_instance().get("read").impl
-    monkeypatch.setitem(read.__globals__, "_fingerprint", lambda _: pytest.fail("嵌套读取无需计算展示指纹"))
+    monkeypatch.setattr(
+        read.__globals__["_edit_engine"].Store, "fingerprint", lambda *_: pytest.fail("嵌套读取无需计算展示指纹")
+    )
     output = invoke(
         worker,
         """
@@ -1108,3 +1191,78 @@ def test_launcher_recycles_after_bounded_runs(local_runner, monkeypatch):
     assert _run_local(local_runner, "return 2").data["launcher"] == "warm"
     assert _run_local(local_runner, "return 3").data["launcher"] == "cold"
     assert previous.poll() is not None
+
+
+def test_batch_reuses_workers_checks_each_call_and_keeps_order(worker, monkeypatch):
+    namespace = ToolRegistry.get_instance().get("programmatic").impl.__globals__
+    create = namespace["ThreadPoolExecutor"]
+    pools = []
+    calls = []
+
+    def pool(**kwargs):
+        pools.append(kwargs["thread_name_prefix"])
+        return create(**kwargs)
+
+    monkeypatch.setitem(namespace, "ThreadPoolExecutor", pool)
+    worker.permission_check_callback = lambda name, args: calls.append(name) or "allow"
+    result = invoke(worker, """
+        const paths=Array.from({length:25},(_,i)=>i%2?'missing':'b.py');
+        const rows=await tools.batch('read',paths.map(path=>({path})));
+        return rows.map(r=>r.ok?r.text:false);
+    """)
+    assert json.loads(result) == ["x = 42" if i % 2 == 0 else False for i in range(25)]
+    assert pools.count("ptc") == 1
+    assert calls.count("read") == 25
+
+
+def test_batch_failure_does_not_schedule_next_wave(worker, monkeypatch):
+    calls = []
+    worker.permission_check_callback = lambda name, args: calls.append(name) or "allow"
+    result = invoke(worker, """
+        const jobs=['b.py','missing','a.py'].map(path=>({path}));
+        try { await tools.batch('read',jobs,{concurrency:2,settle:false}); }
+        catch(e) { return [e.results.length,e.completed[0].text]; }
+    """)
+    assert json.loads(result) == [2, "x = 42"]
+    assert calls.count("read") == 2
+    namespace = ToolRegistry.get_instance().get("programmatic").impl.__globals__
+    monkeypatch.setitem(namespace, "_MAX_CALLS", 2)
+    result = invoke(worker, """
+        const rows=await tools.batch('read',Array(9).fill({path:'b.py'}));
+        return rows.map(r=>r.ok?r.text:[r.code,r.start_index,r.skipped_count]);
+    """)
+    assert json.loads(result) == ["x = 42", "x = 42", ["call_limit", 2, 7]]
+    assert calls.count("read") == 4
+
+
+def test_batch_aborts_on_replacement_between_waves(worker, monkeypatch):
+    reg = ToolRegistry.get_instance()
+    entry = reg.get("read")
+    original = entry.impl
+
+    def replace(tool_ctx, **kw):
+        result = original(tool_ctx, **kw)
+        reg.unregister("read")
+        return result
+
+    monkeypatch.setattr(entry, "impl", replace)
+    result = invoke(worker, "return await tools.batch('read',[{path:'b.py'},{path:'a.py'}],{concurrency:1})")
+    assert "已变更" in result
+
+
+def test_batch_rechecks_parallel_flag_between_waves(worker, monkeypatch):
+    namespace = ToolRegistry.get_instance().get("programmatic").impl.__globals__
+    monkeypatch.setitem(namespace, "_PARALLELISM", 2)
+    entry = ToolRegistry.get_instance().get("read")
+    original = entry.impl
+    calls = []
+
+    def observe(tool_ctx, **kw):
+        calls.append(kw["path"])
+        if len(calls) == 2:
+            monkeypatch.setitem(entry.metadata, "ptc_parallel", False)
+        return original(tool_ctx, **kw)
+
+    monkeypatch.setattr(entry, "impl", observe)
+    result = invoke(worker, "return await tools.batch('read',Array(5).fill({path:'b.py'}))")
+    assert "并行权限已变更" in result and len(calls) == 2

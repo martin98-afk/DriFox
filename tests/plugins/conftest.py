@@ -63,3 +63,14 @@ def isolated_secret_store(monkeypatch):
     _MemorySecretStore.data = {}
     monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore", _MemorySecretStore)
     return _MemorySecretStore
+
+
+@pytest.fixture(autouse=True)
+def preserve_capability_runtime(monkeypatch):
+    """隔离重置单例的测试。已加载的序列化器与其他插件仍属于原来的授权代。"""
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    if CapabilityRegistry._instance is not None:
+        monkeypatch.setattr(CapabilityRegistry, "_instance", CapabilityRegistry._instance)
+        monkeypatch.setattr(bootstrap, "_READY", dict(bootstrap._READY))

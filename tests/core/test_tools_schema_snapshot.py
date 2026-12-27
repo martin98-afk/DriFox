@@ -178,3 +178,34 @@ def test_restart_restores_order_but_never_restores_a_stale_tool():
     assert request(resumed, [_tool("read")]) == [_tool("read")]
     resumed.metadata["prompt_tool_order_v1"] = {"scope": [], "order": [None]}
     assert request(resumed, updated) == updated
+
+
+def test_budget_projection_reuses_only_same_frozen_catalog_and_effective_limit(monkeypatch):
+    from plugins.tool_runtime.toolkit import tool_loading
+
+    tools = [_tool("tool_search"), _tool("tool_execute"), _tool("read"), _tool("bash", "word " * 4000)]
+    engine = _engine(_FakeAgentMgr(tools))
+    snapshots = {sid: dict(tools=copy.deepcopy(tools), pins=set(), hash=sid) for sid in ("a", "b")}
+    monkeypatch.setattr(engine, "_get_tools_snapshot", snapshots.__getitem__)
+    fits = []
+    fit = tool_loading._fit_tools
+
+    def track(items, pins, model, budget):
+        fits.append((model, budget))
+        return fit(items, pins, model, budget)
+
+    monkeypatch.setattr(tool_loading, "_fit_tools", track)
+    small = dict(context_limit=4096, model="gpt-4")
+    original = engine.get_session_tools_schema("a", small)
+    assert len(original) == 3
+    original[0]["function"]["parameters"]["properties"]["bad"] = {}
+    again = engine.get_session_tools_schema("a", dict(small, temperature=0.5))
+    assert not again[0]["function"]["parameters"]["properties"] and len(fits) == 1
+    assert engine.get_session_tools_schema("b", small) == again and len(fits) == 2
+    assert engine.get_session_tools_schema("a", small) == again and len(fits) == 2
+    engine.get_session_tools_schema("a", dict(small, model="gpt-4o"))
+    assert len(fits) == 3
+    assert engine.get_session_tools_schema("a", dict(context_limit=128000, model="gpt-4o")) == tools
+    assert len(fits) == 4 and fits[-1][1] > fits[-2][1]
+    snapshots["b"]["pins"].add("bash")
+    assert len(engine.get_session_tools_schema("b", small)) == 4 and len(fits) == 5

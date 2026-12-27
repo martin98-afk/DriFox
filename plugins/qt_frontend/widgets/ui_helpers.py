@@ -593,7 +593,7 @@ def is_short_cached_history(record):
     return bool(messages) and len(messages) < 200
 
 
-def prepare_history_display(session, *, consolidated=False):
+def prepare_history_display(session, *, consolidated=False, scan_tool_args=True):
     """从同一规范快照构建历史回复批次和提问预览。"""
     from ..dependencies import engine_messages
     from .question_edge_navigator import question_previews
@@ -607,7 +607,8 @@ def prepare_history_display(session, *, consolidated=False):
     )
     if consolidated:
         batches = RestoredHistoryBatches(batches)
-    if isinstance(batches, RestoredHistoryBatches):
+    # 同步切换不遍历所有工具参数。未预检的批次仍在真正建卡时独立深拷贝。
+    if scan_tool_args and isinstance(batches, RestoredHistoryBatches):
         batches.prepare_tool_copies(i for i, batch in enumerate(batches) if batch[0]["role"] != "user")
     return PreparedHistory(
         session, session._messages_version, len(session.messages), batches, question_previews(messages)

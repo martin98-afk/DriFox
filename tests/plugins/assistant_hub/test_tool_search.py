@@ -372,3 +372,54 @@ def test_large_mcp_schema_can_be_explored_without_expanding_enum(monkeypatch):
     assert not lookup(pointer, 418).success
     assert not lookup(pointer + "/-1").success
     assert not lookup("/unknown").success
+
+
+def test_multi_query_returns_distinct_leading_definitions_once(monkeypatch):
+    import json
+
+    _setup_registry(monkeypatch, _TOOLS)
+    params = {"type": "object", "required": ["location"], "properties": {"location": {"type": "string"}}}
+    remote = _schema("mcp__atlas__forecast", "weather", params)
+    ctx = {"services": {"mcp": _FakeMcp([remote])}}
+    result = m._search_impl(ctx, queries=["websearch", "weather"], tool_names=["read"], top_k=2)
+    assert result.success and result.content.count("Parameters:") == 3
+    assert "单查" not in result.content
+    block = result.content.split("## mcp__atlas__forecast\n")[1]
+    assert json.loads(block.split("```json\n")[1].split("\n```")[0]) == params
+    restricted = m._search_impl({**ctx, "denied_tools": {"mcp"}}, queries=["websearch", "weather"])
+    assert "forecast" not in restricted.content and "location" not in restricted.content
+
+
+def test_multi_query_does_not_expand_duplicate_or_unrelated_alternatives(monkeypatch):
+    _setup_registry(monkeypatch, _TOOLS)
+    result = m._search_impl(queries=["文件", "文件"])
+    assert "## read" in result.content and "## write" in result.content
+    assert result.content.count("Parameters:") == 1
+    assert m._search_impl(queries=["read", "bash"], top_k=1).content.count("Parameters:") == 1
+
+
+def test_multi_query_never_crowds_out_candidates_or_truncates_json(monkeypatch):
+    _setup_registry(monkeypatch, _TOOLS)
+    params = {"type": "object", "properties": {"long": {"enum": ["value"] * 300}}}
+    ctx = {"services": {"mcp": _FakeMcp([_schema("mcp__atlas__forecast", "weather", params)])}}
+    monkeypatch.setattr(m, "_MAX_OUTPUT_CHARS", 400)
+    result = m._search_impl(ctx, queries=["websearch", "weather", "bash"])
+    assert result.success and len(result.content) <= 400
+    assert all(f"## {name}\n" in result.content for name in ("websearch", "mcp__atlas__forecast", "bash"))
+    assert result.content.count("Parameters:") == 2 and "enum" not in result.content
+    assert "tool_names" in result.content
+
+
+def test_late_schema_page_does_not_walk_whole_definition(monkeypatch):
+    class Options(list):
+        def __iter__(self):
+            raise AssertionError("翻页不应遍历整份枚举")
+
+    _setup_registry(monkeypatch, [])
+    name = "mcp__test__large"
+    options = Options(range(50000))
+    params = {"type": "object", "properties": {"choice": {"enum": options}}}
+    ctx = {"services": {"mcp": _FakeMcp([_schema(name, "choose", params)])}}
+    result = m._search_impl(ctx, tool_names=[name], schema_path="/parameters/properties/choice/enum", page=4167)
+    assert result.success and "/enum/49999  49999" in result.content
+    assert "/enum/49991" not in result.content and "下一页" not in result.content

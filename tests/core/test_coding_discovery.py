@@ -197,8 +197,7 @@ for _tool, _queries in {
 def coding(lab, monkeypatch, tmp_path):
     from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
-    for attr in ("_alias_map_cache", "_alias_map_version", "_reverse_map", "_reverse_version"):
-        monkeypatch.setattr(ToolNameMapper, attr, getattr(ToolNameMapper, attr))
+    monkeypatch.setattr(ToolNameMapper, "_alias_snapshot", None)
     monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir: [])
     lab.setting.value = False
     lab.ex._workdir = str(tmp_path)
@@ -532,3 +531,20 @@ def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatc
     assert len(seen) == 2 and "capability-discovery" not in str(seen[0])
     assert approvals == ["read"]
     assert any(m.get("_hook_event") == "vision_inject" for m in seen[1])
+
+
+def test_one_missing_short_definition_in_coding_sequence(coding, monkeypatch):
+    schemas = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute", "grep", "read")]
+    query = "先快速熟悉项目结构，然后搜索项目代码，然后打开 src/main.py"
+    entry = coding.reg.get("scan_repo")
+    note = _hint(coding, query, schemas)
+    assert "scan_repo → grep → read" in note
+    assert 'tool_execute(tool_name="scan_repo"' in note and "tool_search(" not in note
+    assert json.loads(note.split("参数定义 ", 1)[1].splitlines()[0]) == entry.schema["function"]["parameters"]
+    assert not _hint(coding, query, [*schemas, entry.schema])
+    assert "参数定义 " not in _hint(coding, query, schemas[:2])
+    with monkeypatch.context() as mp:
+        mp.setitem(entry.metadata, "_plugin_root_kind", "user")
+        assert "参数定义 " not in _hint(coding, query, schemas)
+    coding.denied.add("scan_repo")
+    assert "scan_repo" not in _hint(coding, query, schemas)

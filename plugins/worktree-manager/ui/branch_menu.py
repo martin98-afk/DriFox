@@ -47,7 +47,6 @@ from drifox_zero.sdk import (
 _MENU_WIDTH = 284
 _MAX_ROWS = 7
 _CHECK_ROLE = Qt.ItemDataRole.UserRole + 1
-_LOCAL_BRANCH_ROLE = Qt.ItemDataRole.UserRole + 2
 _DETACHED = "(detached)"
 _PENDING_CREATES: list = []
 _PENDING_SWITCHES: set = set()
@@ -368,6 +367,7 @@ class WorktreeMenu(QWidget):
         self._can_switch_branch = bool(main and main["current"])
         self.new_worktree.setEnabled(bool(self._repo_root))
         self._group.hide()
+        self._local_branches = []
         self.list.clear()
         for entry in self._entries:
             item = QListWidgetItem(get_icon("folder"), entry["label"], self.list)
@@ -393,21 +393,21 @@ class WorktreeMenu(QWidget):
             return
         self._branch_loader = None
         checked_out = {entry["branch"] for entry in self._entries}
-        # 入列前填齐角色，避免每个分支触发多次模型变更和布局失效。
-        template = QListWidgetItem(get_icon("分支"), "")
-        template.setSizeHint(QSize(0, self._row_height))
-        if not self._can_switch_branch:
+        names = [name for name in branches if name not in checked_out]
+        icon = get_icon("分支")
+        if self._can_switch_branch:
+            self._local_branches = names
+            self.list.append_names(names, icon, self._row_height)
+        elif names:
+            # 子工作树中保留逐行禁用原因，键盘和鼠标均不能触发切换。
+            template = QListWidgetItem(icon, "")
+            template.setSizeHint(QSize(0, self._row_height))
             template.setFlags(Qt.ItemFlag.NoItemFlags)
-        for branch in branches:
-            if branch in checked_out:
-                continue
-            item = QListWidgetItem(template)
-            item.setText(branch)
-            item.setData(_LOCAL_BRANCH_ROLE, branch)
-            if not self._can_switch_branch:
+            for branch in names:
+                item = QListWidgetItem(template)
+                item.setText(branch)
                 item.setToolTip(f"请先回到主仓库，再切换到 {branch}")
-            self.list.addItem(item)
-        if self.list.count() > len(self._entries) and not self._can_switch_branch:
+                self.list.addItem(item)
             self._group.show()
         self._filter(self.search.text())
 
@@ -467,12 +467,15 @@ class WorktreeMenu(QWidget):
             return
         if not (item.flags() & Qt.ItemFlag.ItemIsEnabled):
             return
-        self.close()
-        branch = item.data(_LOCAL_BRANCH_ROLE)
-        if branch:
-            _switch_local_branch(self._host, self._repo_root, branch)
+        # 搜索只隐藏行。切换前核对本批 Git 结果，绝不把工作树的显示标签用作分支名。
+        index = self.list.row(item) - len(self._entries)
+        if index >= 0:
+            if index < len(self._local_branches) and self._local_branches[index] == item.text():
+                self.close()
+                _switch_local_branch(self._host, self._repo_root, self._local_branches[index])
             return
         path = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        self.close()
         if not path or self._host is None:
             return
         switcher = getattr(self._host, "_switch_to_worktree", None)

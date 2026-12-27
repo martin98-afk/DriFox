@@ -41,15 +41,16 @@ def _defer_automatic_full_gc() -> Callable[[], None]:
 
 
 class StartupFreezeTimer(QTimer):
-    """保留启动八秒的下限，短暂观察输入，最多额外等四秒。随主窗销毁。"""
+    """保留启动八秒的下限，短暂观察输入和插件重载，最多额外等四秒。随主窗销毁。"""
 
     START_MS = 8000
     QUIET_MS = 400
     MAX_WAIT_MS = 4000
 
-    def __init__(self, window, callback: Callable[[], None]):
+    def __init__(self, window, callback: Callable[[], None], *, reload_idle_ms: Callable[[], int | None] | None = None):
         super().__init__(window)
         self._callback = callback
+        self._reload_idle_ms = reload_idle_ms
         self._current_window = window.get_current_window
         self._elapsed = QElapsedTimer()
         self._last_input = 0
@@ -86,6 +87,11 @@ class StartupFreezeTimer(QTimer):
         if app.mouseButtons() != Qt.MouseButton.NoButton or getattr(active, "_is_streaming", False):
             self._last_input = elapsed
         wait = self.QUIET_MS - (elapsed - self._last_input)
+        # 只在启动维护计时器触发时取样，避免为每次保存增加 Qt 信号或重启定时器。
+        if self._reload_idle_ms is not None and remaining > 0:
+            idle = self._reload_idle_ms()
+            if idle is not None:
+                wait = max(wait, self.QUIET_MS - idle)
         if wait > 0 and remaining > 0:
             self.start(min(wait, remaining))
             return

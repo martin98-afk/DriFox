@@ -190,16 +190,29 @@ def test_anthropic_error_status_and_backoff(protocols, monkeypatch, status, labe
         worker._close_http_client()
 
 
-def test_anthropic_quota_exhausted_429_fails_fast_with_error_card(protocols, monkeypatch):
-    """Anthropic/Kimi 的 429 额度耗尽不属于瞬时限速：重试只会让报错卡片长时间不出现。
-    一次尝试后应立即发 [配额不足] 报错，交给 UI 报错卡片展示。"""
-    worker = worker_for(config("anthropic_messages"))
+@pytest.mark.parametrize(
+    ("protocol", "code", "detail"),
+    [
+        ("anthropic_messages", "exceeded_current_quota_error", "You've reached your 5-hour usage limit"),
+        (
+            "anthropic_messages",
+            "rate_limit_error",
+            "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)",
+        ),
+        ("anthropic_messages", "rate_limit_error", "已达到Token Plan用量上限"),
+        ("openai_chat", "FreeUsageLimitError", "Free usage limit reached. Free models work in OpenCode."),
+    ],
+    ids=["quota-code", "plan-exhausted", "plan-exhausted-compact", "free-exhausted"],
+)
+def test_quota_exhausted_429_fails_fast_with_error_card(protocols, monkeypatch, protocol, code, detail):
+    """额度耗尽应一次尝试后立即发 [配额不足]，交给 UI 报错卡片展示。"""
+    worker = worker_for(config(protocol))
     messages = []
     sent = []
     delays = []
     worker.error_occurred.connect(messages.append)
     worker.retry_status.connect(lambda *args: delays.append(args))
-    quota = {"error": {"type": "exceeded_current_quota_error", "message": "You've reached your 5-hour usage limit"}}
+    quota = {"error": {"type": code, "message": detail}}
 
     def send(_transport, request):
         sent.append(request)
@@ -208,7 +221,7 @@ def test_anthropic_quota_exhausted_429_fails_fast_with_error_card(protocols, mon
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
     monkeypatch.setattr(time, "sleep", lambda _: None)
     try:
-        with pytest.raises(RuntimeError) as caught:
+        with pytest.raises(openai.RateLimitError if protocol == "openai_chat" else RuntimeError) as caught:
             worker._make_api_call(MESSAGES, use_cache=False)
         worker._handle_error(caught.value)
         assert len(sent) == 1

@@ -1,6 +1,7 @@
 """已发现插件的进程内装卸回执。只保存组件名和诊断摘要，不持有入口、异常或宿主。"""
 
 from threading import Lock
+from weakref import ref
 
 
 def gate_reason(plugin) -> str:
@@ -25,6 +26,11 @@ class PluginRuntime:
         self._results: dict[str, str] = {}
         self._issues: dict[str, str] = {}
         self._cleanup: dict[str, str] = {}
+        self._process = None
+
+    def observe_process(self, worker):
+        with self._lock:
+            self._process = ref(worker)
 
     def request(self, enabled: bool):
         """写入开关不等于已装卸，主线程完成分派或报告失败后才结束等待。"""
@@ -70,6 +76,8 @@ class PluginRuntime:
             if component == "dispatch":
                 self._transition = ""
             self._pending.pop(component, None)
+            if component == "services":
+                self._process = None
             self._results.pop(component, None)
             self._issues.pop(component, None)
             if error:
@@ -80,6 +88,7 @@ class PluginRuntime:
     def reset(self, cleanup: dict[str, str] | None = None):
         with self._lock:
             self._transition = ""
+            self._process = None
             self._pending.clear()
             self._issues.clear()
             self._results.clear()
@@ -97,6 +106,14 @@ class PluginRuntime:
             issues = {k: v for k, v in self._issues.items() if k in eligible or k in ("manifest", "dispatch")}
             cleanup = self._cleanup.copy()
             transition = self._transition
+            worker = self._process() if self._process is not None else None
+        if worker is not None and "services" in components and "service_process" in plugin.manifest:
+            status = worker.snapshot()
+            if status["pending"]:
+                components["services"] = "loading"
+            elif status["error"]:
+                components["services"] = "retained" if status["ready"] else "failed"
+                issues["services"] = "独立服务异常 " + status["error"]
         if not enabled or reason:
             inactive = "stopping" if transition == "stopping" else "stopped"
             components = dict.fromkeys(components, inactive if not enabled else "blocked")

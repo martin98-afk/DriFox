@@ -207,7 +207,7 @@ def theme_snapshot() -> Tuple[str, bool]:
     body = "; ".join(f"{name}: {value}" for name, value in pairs)
     css = f":root {{ {body}; }}"
     if not motion:
-        css += ".start .pcard:hover { transform:none } .start * { transition:none !important }"
+        css += ".start .pcard:hover { transform:none } .start * { transition:none !important; animation:none !important }"
     return css, dark
 
 
@@ -243,7 +243,7 @@ _START_HTML = """
       <span class="mgr-count" id="mgrCount" role="status"></span>
       <button type="button" class="done-btn" id="mgrDone">完成</button>
     </div>
-    <div class="mgr-hint">拖动排序 · 点眼睛隐藏 / 恢复</div>
+    <div class="mgr-hint">拖动或 Alt + ↑↓ 排序 · 点眼睛隐藏 / 恢复</div>
     <ul class="mgr-list" id="mgrList"></ul>
     <div class="mgr-foot"><button type="button" class="linkbtn" id="mgrReset">恢复默认</button></div>
   </div>
@@ -285,16 +285,27 @@ button{font-family:inherit}
   border-radius:4px;padding:1px 5px;line-height:1.4}
 
 .pop{position:absolute;top:calc(100% + 5px);left:0;right:0;z-index:20;display:none;
-  background:var(--surface);border:1px solid var(--border);border-radius:10px;
+  background:linear-gradient(var(--surface),var(--surface)),var(--surface);
+  border:1px solid var(--border);border-radius:10px;
   box-shadow:0 12px 30px rgba(0,0,0,.22);padding:5px}
-.pop.open{display:block}
-.pop-results{position:relative;max-height:min(360px,40vh);overflow-y:auto;overscroll-behavior:contain}
+.pop.open{display:block;animation:open-results var(--feedback,120ms) ease-out}
+@keyframes open-results{from{opacity:.78}to{opacity:1}}
+.result-track{position:relative}
+.result-track .pop-item{position:absolute;left:0}
+#hitCount{margin-left:6px;color:var(--text-2);font-variant-numeric:tabular-nums}
+@media (max-height:260px){
+  .pop.searching>.pop-label,.pop.searching #pluginHits>.pop-label{display:none}
+}
+.pop-results{position:relative;min-height:0;max-height:min(360px,40vh);overflow-y:auto;overscroll-behavior:contain}
 .pop-label{font-size:var(--fs-10-5);color:var(--text-3);padding:5px 8px 3px}
 .pop-item{appearance:none;border:0;background:transparent;width:100%;text-align:left;
   display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;
   font-size:var(--fs-12-5);color:var(--text);cursor:pointer}
 .pop-item:hover{background:var(--hover)}
-.pop-item.sel{background:var(--selected);box-shadow:inset 3px 0 var(--accent)}
+.pop-item.sel{background:linear-gradient(var(--accent),var(--accent)) 2px center / 3px 1.15em no-repeat var(--selected);
+  animation:point-result var(--feedback,120ms) ease-out}
+.pop-item.sel .pop-ic{color:var(--accent)}
+@keyframes point-result{from{background-size:3px .55em}to{background-size:3px 1.15em}}
 .pop-item>span:nth-child(2){min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pop-item,.ghost-btn{transition:background-color var(--feedback,120ms) ease-out}
 .pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible,.linkbtn:focus-visible{
@@ -339,13 +350,17 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 .done-btn{appearance:none;border:0;font-family:inherit;font-size:var(--fs-12);font-weight:500;
   color:var(--accent);background:var(--selected);padding:4px 10px;border-radius:7px;cursor:pointer}
 .mgr-hint{font-size:var(--fs-11);color:var(--text-3);margin:2px 0 9px}
-.mgr-list{list-style:none;margin:0;padding:2px 2px 2px 0;flex:1;min-height:0;overflow:auto;
+.mgr-list{position:relative;list-style:none;margin:0;padding:2px 2px 2px 0;flex:1;min-height:0;overflow:auto;
   display:flex;flex-direction:column;gap:6px}
 .mrow{display:flex;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--divider);
   border-radius:9px;background:var(--surface);font-size:var(--fs-12-5);cursor:grab;
   user-select:none;-webkit-user-select:none;touch-action:none;
   flex:0 0 auto;transition:border-color var(--feedback,120ms) ease-out}
-.mrow:hover,.mrow:focus-within{border-color:var(--accent)}
+.mrow:hover,.mrow:focus-within,.mgr-list .wds-placeholder{border-color:var(--accent)}
+.mgr-list .wds-placeholder{background:var(--selected)}
+.mrow:focus-within .grip,.mrow.wds-dragging .grip{color:var(--accent)}
+@keyframes mgr-settle{from{background:var(--selected);border-color:var(--accent)}}
+.mrow.just-moved{animation:mgr-settle var(--reorder-ms,180ms) ease-out}
 .mrow .mpic,.mrow .mname{transition:opacity var(--feedback,120ms) ease-out}
 .mrow .grip{display:inline-flex;align-items:center;color:var(--text-2);cursor:grab;padding:2px 0;opacity:1}
 .mrow .mpic{width:24px;height:24px;border-radius:7px;background:var(--hover);color:var(--accent);
@@ -366,6 +381,8 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 @media (prefers-reduced-motion:reduce){
   *{transition:none!important}
   .pcard:hover{transform:none}
+  .pop.open,.pop-item.sel{animation:none}
+  .mrow.just-moved{animation:none}
 }
 """
 
@@ -433,10 +450,15 @@ _START_JS = r"""
 
   window.__startApplyTheme = function (css, dark) {
     searchRows.clear();
+    resultWindow = null;
+    resultStep = 0;
     var style = $('theme');
     if (style) style.textContent = css;
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-    if (popRequested) renderPop();
+    if (popRequested) {
+      if ($('popResults')) $('popResults').style.maxHeight = '';
+      renderPop();
+    }
   };
 
   function send(action) {
@@ -461,18 +483,42 @@ _START_JS = r"""
            '<img class="ic d' + inv + '" src="' + esc(e.dark || '') + '" alt="">';
   }
 
+  function tileHtml(e) {
+    return '<button type="button" class="pcard" data-key="' + esc(e.key) + '" title="打开 ' + esc(e.title) + '">' +
+      '<span class="pic">' + iconHtml(e) + '</span>' +
+      '<span class="pname">' + esc(e.title) + '</span>' +
+    '</button>';
+  }
+
+  // 宿主替换清单时一次性重建。管理页内的隐藏、恢复和排序只改动对应的卡片。
+  var tiles = new Map();
   function renderGrid() {
     if (!gridDirty) return;
     gridDirty = false;
-    var grid = $('grid');
-    var items = entries.filter(function (e) { return !e.hidden; });
-    grid.innerHTML = items.map(function (e) {
-      return '<button type="button" class="pcard" data-key="' + esc(e.key) + '" title="打开 ' + esc(e.title) + '">' +
-        '<span class="pic">' + iconHtml(e) + '</span>' +
-        '<span class="pname">' + esc(e.title) + '</span>' +
-      '</button>';
-    }).join('');
+    var grid = $('grid'), items = entries.filter(function (e) { return !e.hidden; });
+    grid.innerHTML = items.map(tileHtml).join('');
+    tiles.clear();
+    items.forEach(function (entry, i) { tiles.set(entry, grid.children[i]); });
     $('empty').style.display = items.length ? 'none' : 'block';
+  }
+
+  function syncTile(entry) {
+    if (gridDirty) return;
+    var grid = $('grid'), tile = tiles.get(entry);
+    if (entry.hidden) {
+      if (tile) tile.remove();
+    } else {
+      if (!tile) {
+        var tmp = document.createElement('div');
+        tmp.innerHTML = tileHtml(entry);
+        tile = tmp.firstElementChild;
+        tiles.set(entry, tile);
+      }
+      var next = entries.indexOf(entry) + 1;
+      while (next < entries.length && entries[next].hidden) next++;
+      grid.insertBefore(tile, tiles.get(entries[next]) || null);
+    }
+    $('empty').style.display = grid.firstElementChild ? 'none' : 'block';
   }
 
   function updateCount() {
@@ -493,7 +539,7 @@ _START_JS = r"""
         '<span class="grip">' + ((window.WebDragSort && window.WebDragSort.gripHtml) || '<span class="wds-grip"></span>') + '</span>' +
         '<span class="mpic">' + iconHtml(e) + '</span>' +
         '<span class="mname">' + esc(e.title) + '</span>' +
-        '<button type="button" class="eye" data-eye="' + esc(e.key) + '" title="' +
+        '<button type="button" class="eye" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" data-eye="' + esc(e.key) + '" title="' +
           esc(eyeLabel(e)) + '" aria-label="' + esc(eyeLabel(e)) + '">' +
           (e.hidden ? ICON_EYE_OFF : ICON_EYE) + '</button>' +
       '</li>';
@@ -543,10 +589,49 @@ _START_JS = r"""
   // 仅本次下拉中复用条目。清单、主题切换和收起都会释放旧图标。
   var searchRows = new Map();
 
+  // 大目录仅挂载可视行、上下缓冲和键盘目标。网页搜索始终在滚动区域外。
+  var resultWindow = null, resultStep = 0;
+
+  function mountResults(target) {
+    var state = resultWindow;
+    if (!state) return;
+    var list = state.list, step = state.step;
+    var top = list.scrollTop, height = list.clientHeight;
+    if (target != null && target < hits.length) {
+      var y = target * step;
+      if (y < top) top = list.scrollTop = y;
+      else if (y + step > top + height) top = list.scrollTop = y + step - height;
+    }
+    var start = Math.max(0, Math.floor(top / step) - 4);
+    var end = Math.min(hits.length, Math.ceil((top + height) / step) + 4);
+    var keep = target == null ? sel : target;
+    state.rows.forEach(function (row, i) {
+      if (i === keep || (i >= start && i < end)) return;
+      row.remove();
+      state.rows.delete(i);
+      options[i] = null;
+    });
+    function mount(i) {
+      if (i >= hits.length || options[i]) return;
+      var tmp = document.createElement('div');
+      tmp.innerHTML = hitHtml(hits[i], i);
+      var row = tmp.firstElementChild;
+      row.style.top = (i * step) + 'px';
+      row.style.height = step + 'px';
+      row.setAttribute('aria-posinset', i + 1);
+      row.setAttribute('aria-setsize', options.length);
+      state.track.appendChild(row);
+      state.rows.set(i, row);
+      options[i] = row;
+    }
+    for (var i = start; i < end; i++) mount(i);
+    mount(keep);
+  }
+
   function renderSearch(pop, q) {
     if (!pop.classList.contains('searching')) {
       pop.className = 'pop open searching';
-      pop.innerHTML = '<div id="pluginHits"><div class="pop-label">插件</div>' +
+      pop.innerHTML = '<div id="pluginHits"><div class="pop-label">插件<span id="hitCount"></span></div>' +
         '<div class="pop-results" id="popResults"></div><div class="pop-divider"></div></div>' +
         '<div class="pop-label">网页</div>' +
         '<button type="button" class="pop-item" role="option" tabindex="-1">' +
@@ -561,7 +646,33 @@ _START_JS = r"""
     text.textContent = '在浏览器中搜索“' + q + '”';
     web.id = 'hit-' + hits.length;
     web.setAttribute('data-pick', hits.length);
+    web.setAttribute('aria-posinset', hits.length + 1);
+    web.setAttribute('aria-setsize', hits.length + 1);
     $('pluginHits').hidden = !hits.length;
+    var count = $('hitCount');
+    if (count.textContent !== String(hits.length)) count.textContent = hits.length;
+    // 连续输入同一批插件共有的前缀时，仅更新网页搜索文案和键盘目标。
+    var previous = resultWindow;
+    if (previous && previous.items.length === hits.length &&
+        hits.every(function (entry, i) { return entry === previous.items[i]; })) return previous.slots;
+    resultWindow = null;
+    list.onscroll = null;
+    if (hits.length > 128) {
+      var track = document.createElement('div');
+      track.className = 'result-track';
+      if (!resultStep) {
+        var font = parseFloat(getComputedStyle(list).getPropertyValue('--fs-12-5')) || 13;
+        resultStep = Math.max(28, Math.ceil(font * 1.5) + 12);
+      }
+      track.style.height = (hits.length * resultStep) + 'px';
+      list.replaceChildren(track);
+      var slots = new Array(hits.length + 1);
+      slots[hits.length] = web;
+      resultWindow = {list:list, track:track, step:resultStep, rows:new Map(), items:hits, slots:slots};
+      list.onscroll = function () { if (resultWindow && resultWindow.list === list) mountResults(); };
+      return slots;
+    }
+    if (searchRows.size + hits.length > 256) searchRows.clear();
     var missing = hits.filter(function (entry) { return !searchRows.has(entry); });
     if (missing.length) {
       var tmp = document.createElement('div');
@@ -584,11 +695,20 @@ _START_JS = r"""
 
   var FOOT = '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
 
-  function fitRecentList() {
-    if (!$('pop').classList.contains('recents')) return;
-    var list = $('popResults'), foot = $('pop').querySelector('.pop-foot');
-    var available = window.innerHeight - list.getBoundingClientRect().top - foot.offsetHeight - 14;
-    list.style.maxHeight = Math.max(48, Math.min(360, available)) + 'px';
+  // 只在展开或几何变化时测量。标题、网页操作和键盘提示留在结果滚动区之外。
+  function fitPopup() {
+    var pop = $('pop'), list = $('popResults');
+    if (!list) return;
+    if (!hits.length) { list.style.maxHeight = ''; return; }
+    var bounds = pop.getBoundingClientRect(), reserved = bounds.height - list.getBoundingClientRect().height;
+    var available = Math.min(360, Math.floor(window.innerHeight - bounds.top - reserved - 8));
+    // 插件列表等高，按整行收口，避免最后一行只露出半截字。推荐列表含分组标题。
+    if (pop.classList.contains('searching')) {
+      var step = resultWindow ? resultWindow.step : list.firstElementChild.getBoundingClientRect().height;
+      available = Math.min(available, window.innerHeight * 0.4);
+      if (step > 0) available = Math.max(1, Math.floor(available / step)) * step;
+    }
+    list.style.maxHeight = Math.max(1, available) + 'px';
   }
 
   function renderPop() {
@@ -607,19 +727,22 @@ _START_JS = r"""
     if (q) {
       options = renderSearch(pop, q);
     } else {
+      resultWindow = null;
       searchRows.clear();
       pop.innerHTML = recentHtml() + FOOT;
       pop.className = 'pop open recents';
       options = pop.querySelectorAll('.pop-item');
     }
     $('q').setAttribute('aria-expanded', 'true');
-    if (!q) fitRecentList();
+    if (hits.length && !$('popResults').style.maxHeight) fitPopup();
     selectHit(sel);
   }
 
   // 搜索结果变化后才重建列表。方向键只移动当前项，并且只滚动弹层。
   function selectHit(index) {
-    var prev = options[sel], row = options[index];
+    var prev = options[sel];
+    if (resultWindow) mountResults(index);
+    var row = options[index];
     if (!row) return;
     if (prev && prev !== row) {
       prev.classList.remove('sel');
@@ -630,7 +753,7 @@ _START_JS = r"""
     row.setAttribute('aria-selected', 'true');
     $('q').setAttribute('aria-activedescendant', row.id);
     // 推荐和搜索共用键盘导航。网页搜索操作和键盘提示始终在滚动区域外。
-    if (index === hits.length) return;
+    if (resultWindow || index === hits.length) return;
     var list = $('popResults');
     if (index === 0) { list.scrollTop = 0; return; }
     var top = row.offsetTop, end = top + row.offsetHeight;
@@ -641,7 +764,10 @@ _START_JS = r"""
   function renderAll() {
     if ($('app').classList.contains('managing')) { renderManager(); return; }
     renderGrid();
-    if (popRequested) renderPop();
+    if (popRequested) {
+      if ($('popResults')) $('popResults').style.maxHeight = '';
+      renderPop();
+    }
   }
 
   // ── 交互 ──
@@ -649,6 +775,7 @@ _START_JS = r"""
   function hidePop(waiting) {
     // 历史异步返回前可能没有任何推荐。失焦或 Esc 后的迟到结果不能重新展开。
     searchRows.clear();
+    resultWindow = null;
     popRequested = waiting === true;
     sel = 0;
     hits = [];
@@ -702,7 +829,11 @@ _START_JS = r"""
     input.addEventListener('click', requestPop);
     input.addEventListener('blur', function () { hidePop(); });
     window.addEventListener('blur', function () { hidePop(); });
-    window.addEventListener('resize', fitRecentList);
+    window.addEventListener('resize', function () {
+      if (!$('pop').classList.contains('open')) return;
+      fitPopup();
+      selectHit(sel);
+    });
     input.addEventListener('keydown', function (ev) {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
@@ -797,7 +928,7 @@ _START_JS = r"""
       var e = findEntry(eye.getAttribute('data-eye'));
       if (!e) return;
       e.hidden = !e.hidden;
-      gridDirty = true;
+      syncTile(e);
       eye.closest('.mrow').classList.toggle('off', e.hidden);
       eye.title = eyeLabel(e);
       eye.setAttribute('aria-label', eye.title);
@@ -806,26 +937,42 @@ _START_JS = r"""
       savePrefs();
     });
 
-    // 管理列表拖拽排序：复用系统级 WebDragSort（浮起 + 占位槽 + FLIP 补位）
-    mgrSort = window.WebDragSort.attach($('mgrList'), {
+    var managerList = $('mgrList');
+    function moved(row, from, to) {
+      var entry = entries.splice(from, 1)[0];
+      entries.splice(to, 0, entry);
+      syncTile(entry);
+      savePrefs();
+      row.classList.add('just-moved');
+    }
+    managerList.addEventListener('animationend', function (ev) {
+      if (ev.animationName === 'mgr-settle') ev.target.classList.remove('just-moved');
+    });
+    managerList.addEventListener('keydown', function (ev) {
+      if (!ev.altKey || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.isComposing ||
+          (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') || mgrSort.isDragging()) return;
+      var row = ev.target.closest('.mrow');
+      if (!row) return;
+      ev.preventDefault();
+      var from = Array.prototype.indexOf.call(managerList.children, row);
+      var to = from + (ev.key === 'ArrowUp' ? -1 : 1);
+      var other = managerList.children[to];
+      if (!other) return;
+      // 只挪邻行，正在操作的按钮留在原文档里，焦点和读屏上下文均可延续。
+      managerList.insertBefore(other, to < from ? row.nextSibling : row);
+      moved(row, from, to);
+      var top = row.offsetTop, bottom = top + row.offsetHeight;
+      if (top < managerList.scrollTop) managerList.scrollTop = top;
+      else if (bottom > managerList.scrollTop + managerList.clientHeight)
+        managerList.scrollTop = bottom - managerList.clientHeight;
+    });
+
+    mgrSort = window.WebDragSort.attach(managerList, {
       itemSelector: '.mrow',
       ignoreSelector: '[data-eye]',
       edgeScroll: true,
-      onReorder: function (info) {
-        var rows = info.order || [];
-        var byKey = {};
-        entries.forEach(function (e) { byKey[e.key] = e; });
-        var next = [];
-        for (var i = 0; i < rows.length; i++) {
-          var e = byKey[rows[i].getAttribute('data-key')];
-          if (e) next.push(e);
-        }
-        if (next.length === entries.length && !sameOrder(next, entries)) {
-          entries = next;
-          gridDirty = true;
-          savePrefs();
-        }
-      },
+      uniformRows: true,
+      onReorder: function (info) { moved(info.row, info.from, info.to); },
     });
 
     document.addEventListener('keydown', function (ev) {
@@ -845,15 +992,6 @@ _START_JS = r"""
       }
     });
   }
-
-  function sameOrder(a, b) {
-    if (a.length !== b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i].key !== b[i].key) return false;
-    }
-    return true;
-  }
-
 
   bind();
 })();

@@ -19,6 +19,7 @@
   "capabilities": [
     "service.history-manager:history",
     "ui.icons",
+    "ui.session_preview",
     "session.history",
     "task.background",
     "session.history.write",

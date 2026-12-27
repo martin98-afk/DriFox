@@ -941,9 +941,14 @@ class PluginSettingsPage(QWidget):
         self._size_sidebar()
 
     def set_list_visible(self, visible: bool) -> None:
-        self._sidebar.setVisible(visible)
+        if "_monitor_list_visible" in vars(self):
+            self._monitor_list_visible = visible
+        else:
+            self._sidebar.setVisible(visible)
 
     def list_hidden(self) -> bool:
+        if "_monitor_list_visible" in vars(self):
+            return not self._monitor_list_visible
         return self._sidebar.isHidden()
 
     def adopt_page_header(self, back_btn: QWidget, title: QWidget) -> None:
@@ -1019,27 +1024,11 @@ class PluginSettingsPage(QWidget):
     def refresh_live(self, *, undo) -> None:
         """迁移旧布局，不重跑构造器，不销毁正在编辑的设置卡。"""
         if "_settings_body" not in self.__dict__:
-            outer = self.layout()
-            index = outer.indexOf(self._panes)
-            if index < 0:
+            # 旧版的两栏直接挂在本页。改父控件会让全部设置卡重新计算样式和安装事件过滤器。
+            if self.layout().indexOf(self._panes) < 0:
                 raise RuntimeError("插件设置主体不在原布局中")
-            body = QWidget(self)
-            wrapper = QVBoxLayout(body)
-            wrapper.setContentsMargins(0, 0, 0, 0)
-
-            def restore_body():
-                wrapper.removeItem(self._panes)
-                outer.removeWidget(body)
-                outer.insertLayout(index, self._panes, 1)
-                body.hide()
-                body.deleteLater()
-                del self._settings_body
-
-            self._settings_body = body
-            undo.callback(restore_body)
-            outer.removeItem(self._panes)
-            wrapper.addLayout(self._panes)
-            outer.insertWidget(index, body, 1)
+            self._settings_body = None
+            undo.callback(delattr, self, "_settings_body")
         if "_monitor_button" not in self.__dict__:
             sidebar = self._sidebar_layout
             position = sidebar.indexOf(self._search)
@@ -1076,14 +1065,25 @@ class PluginSettingsPage(QWidget):
             self._monitor.back.connect(self._close_monitor)
             self._monitor.openPlugin.connect(lambda name: self.select_plugin(name, "about"))
             self.layout().addWidget(self._monitor, 1)
-        self._settings_body.hide()
+        if self._settings_body is not None:
+            self._settings_body.hide()
+        elif "_monitor_list_visible" not in vars(self):
+            self._monitor_list_visible = not self._sidebar.isHidden()
+            self._sidebar.hide()
+            self._detail_frame.hide()
+            self.layout().setStretchFactor(self._panes, 0)
         self._monitor.show()
         self._monitor._search.setFocus()
 
     def _close_monitor(self) -> None:
         if self._monitor is not None and not self._monitor.isHidden():
             self._monitor.hide()
-            self._settings_body.show()
+            if self._settings_body is not None:
+                self._settings_body.show()
+            else:
+                self.layout().setStretchFactor(self._panes, 1)
+                self._detail_frame.show()
+                self._sidebar.setVisible(vars(self).pop("_monitor_list_visible"))
             self._monitor_button.setFocus()
 
     def _retry_plugin(self, name: str) -> None:

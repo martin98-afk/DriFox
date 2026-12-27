@@ -31,6 +31,8 @@ class Mailbox:
         self.steps = []
         self.requests = 0
         self.reported = threading.Event()
+        self.before_tool = ""
+        self.after_tool = ""
 
     def mark(self, step):
         self.steps.append(step)
@@ -87,8 +89,25 @@ class Mailbox:
                     self.wait_for("continue")
                 handler.reply = IDLE_READ
             elif PROGRESS in body:
+                if self.before_tool:
+                    position = next(i for i, m in enumerate(messages) if PROGRESS in str(m.get("content")) and m.get("role") == "user")
+                    assert messages[position-1].get("tool_call_id") == self.before_tool, messages[position-1].keys()
+                    assert "复核" in str(messages[position-1].get("content"))
+                    if not self.after_tool:
+                        call = tool("list", {"path": "复核"})
+                        self.after_tool = call["id"]
+                        return call
+                    assert any(m.get("tool_call_id") == self.after_tool and "通过.txt" in str(m.get("content")) for m in messages[position+1:])
                 self.mark("read")
                 handler.reply = READ
+            elif (self.data / "desktop").exists():
+                # 正文还在流式生成时收信，下一步仍是本次请求里的工具。
+                handler.send_delta({"content": "等待子任务。"})
+                write(self.data / "tool-begin", "yes")
+                self.wait_for("pending")
+                call = tool("list", {"path": "."})
+                self.before_tool = call["id"]
+                return call
             else:
                 self.reported.wait(5)
                 time.sleep(1.25)
@@ -104,6 +123,8 @@ class Mailbox:
         if TASK not in body:
             return None
         if "report" not in self.steps:
+            if (self.data / "desktop").exists():
+                self.wait_for("tool-begin")
             self.mark("report")
             return tool("send_parent", {"kind": "report", "message": PROGRESS})
         if "idle_report" not in self.steps:
@@ -144,6 +165,12 @@ def drive_mailbox(app, root, chat, tm, wait):
             for card in cards()
         ]
 
+    def dom(card, expr):
+        result = []
+        card.viewer.page().runJavaScript(expr, result.append)
+        yield from wait(lambda: bool(result), "chat DOM")
+        return result[0]
+
     def assert_replies(*pairs):
         assert timeline() == [[body] for body, _ in pairs], timeline()
         for card, (body, reply) in zip(cards(), pairs, strict=True):
@@ -152,6 +179,12 @@ def drive_mailbox(app, root, chat, tm, wait):
             assert reply in card.get_plain_text(), card.get_plain_text()[-160:]
             if body == PROGRESS:
                 assert raw.index("等待子任务") < raw.index(body), raw[-500:]
+                sequence = [
+                    b.get("name") if b.get("type") == "tool_result" else b.get("custom_type")
+                    for b in blocks(card) if b.get("type") in ("tool_result", "custom")
+                ]
+                assert sequence == ["subagent", "list", "subagent_mail", "list"], sequence
+                assert all(b.get("success", True) for b in blocks(card) if b.get("type") == "tool_result")
             if body == QUESTION:
                 assert raw.index(body) < raw.index("subagent_thread") < raw.index(reply), raw[-500:]
                 question = next(b["data"] for b in blocks(card) if b.get("custom_type") == "subagent_mail")
@@ -159,6 +192,9 @@ def drive_mailbox(app, root, chat, tm, wait):
         assert box.toPlainText() == "未发送的草稿"
 
     data = root / "data"
+    fixture = data / "workspaces" / (chat._current_project or "默认项目") / "复核"
+    fixture.mkdir(parents=True, exist_ok=True)
+    write(fixture / "通过.txt", "本地验收")
     write(data / "desktop", "yes")
     box = chat.input_area
     box.insertPlainText(START)
@@ -167,11 +203,20 @@ def drive_mailbox(app, root, chat, tm, wait):
     sid = chat.backend.selected_session_id
     box.insertPlainText("未发送的草稿")
     first = chat._current_assistant_card
-    yield from wait(lambda: not chat._is_streaming, "parent idle", 12)
+    yield from wait(lambda: any(
+        m.get("_subagent_mail", {}).get("pending") for m in chat.backend.get_current_session().messages
+    ), "queued during stream")
+    assert timeline() == [[]], timeline()
+    write(data / "pending", "yes")
+    yield from wait(lambda: not chat._is_streaming, "parent idle", 15)
     assert READ in first.get_plain_text(), first.get_plain_text()[-160:]
     pairs = [(PROGRESS, READ)]
     assert_replies(*pairs)
     yield 450
+    order = yield from dom(first, """
+        JSON.stringify(Array.from(document.querySelectorAll('.dfx-group-overview,.smp-body'), el => el.textContent))
+    """)
+    assert json.loads(order) == ["执行过程 · 2 次操作", PROGRESS, "执行过程 · 1 次操作"], order
     assert tm.grab().save(str(root / "stage-mail-inline.png"))
     facade = chat._subagent_service()
     manager = facade.manager
@@ -266,12 +311,6 @@ def drive_mailbox(app, root, chat, tm, wait):
     assert all(not m["_subagent_mail"].get("pending") for m in delivered)
     assert delivered[2]["_subagent_mail"]["answered"]
 
-    def dom(card, expr):
-        result = []
-        card.viewer.page().runJavaScript(expr, result.append)
-        yield from wait(lambda: bool(result), "chat DOM")
-        return result[0]
-
     label = yield from dom(cards()[-2], "document.querySelector('.smp-tag')?.textContent")
     assert label == "已回复", label
     clicked = yield from dom(
@@ -324,5 +363,5 @@ def drive_mailbox(app, root, chat, tm, wait):
     write(root / "result.json", json.dumps(dict(
         steps=steps, deliveries=len(delivered), draft=True, same_session=True, reloaded=True,
         switches=switches, background=True, order=True, turns=len(headers()), total_deliveries=len(pairs),
-        answered=True, opened_from_quote=True,
+        answered=True, opened_from_quote=True, between_tools=True,
     )))

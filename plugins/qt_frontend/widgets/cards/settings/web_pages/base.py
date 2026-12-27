@@ -1034,7 +1034,7 @@ function highlightTextNodes(root, query) {
 // 控件复核，字体替换、字号取整或画布不可用时仍由实际布局决定。
 let fitContext;
 function estimateFit(entries) {
-    if (entries.length < 8) return;
+    if (entries.length < 8 && !entries.some(e => e.refit)) return;
     if (fitContext === undefined) {
         try { fitContext = document.createElement('canvas').getContext('2d'); }
         catch (_) { fitContext = null; }
@@ -1051,15 +1051,26 @@ function estimateFit(entries) {
             !['normal','0px'].includes(style.wordSpacing) || style.textTransform !== 'none') continue;
         if (font !== style.font) fitContext.font = font = style.font;
         // 宽度变化时先在画布上试排，避免先把已省略的文字全部展开、再缩回原样。
-        if (!original && fitContext.measureText(e.shown.slice(0, 480)).width <= width + 1) continue;
+        const natural = fitContext.measureText(e.shown.slice(0, 480)).width;
+        if (!original && natural <= width + 1) continue;
         e.chars = Array.from(e.shown.slice(0, 480)).slice(0, 240);
         let lo = 0, hi = e.chars.length;
+        // 二分中已经测得当前前缀和更长前缀的界限。只在这个宽度区间内复用结果。
+        // 末尾字形可能比省略号窄。完整标题一旦能放下，必须先尝试恢复原文。
+        let minWidth = 0, nextWidth = natural - 1;
         while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
             const text = e.chars.slice(0, mid).join('').trimEnd() + '…';
-            if (fitContext.measureText(text).width <= width) lo = mid;
-            else hi = mid - 1;
+            const measured = fitContext.measureText(text).width;
+            if (measured <= width) {
+                lo = mid;
+                minWidth = Math.max(minWidth, measured);
+            } else {
+                hi = mid - 1;
+                nextWidth = Math.min(nextWidth, measured);
+            }
         }
+        if (lo && lo < e.chars.length) e.range = {minWidth, nextWidth};
         e.estimate = e.chars.slice(0, lo).join('').trimEnd() + '…';
     }
 }
@@ -1080,10 +1091,18 @@ function fitAll(root, force = false) {
         const full = node.getAttribute('data-full') || node.textContent || '';
         const query = (node.getAttribute('data-query') || '').trim();
         const previous = node.__lastFit;
-        const reuse = !force && previous && previous.full === full && previous.width === node.clientWidth &&
-            previous.text === node.textContent &&
-            (previous.revision === fitRevision || previous.style === fitStyle(node));
-        if (reuse) previous.revision = fitRevision;
+        const width = node.clientWidth;
+        const sameText = !force && previous && previous.full === full && previous.text === node.textContent;
+        const refit = sameText && previous.width !== width;
+        const range = previous?.range;
+        // 画布只给出候选。字体、内边距变化或真实排版溢出时仍重新测量。
+        const reuse = sameText && (!refit || (range && width >= range.minWidth &&
+            width < range.nextWidth && node.scrollWidth <= width + 1)) &&
+            ((!refit && previous.revision === fitRevision) || previous.style === fitStyle(node));
+        if (reuse) {
+            previous.revision = fitRevision;
+            previous.width = width;
+        }
         if (reuse && previous.query === query) continue;
         const index = query ? full.toLowerCase().indexOf(query.toLowerCase()) : -1;
         // 搜索结果保留命中前的上下文，不能从一个代理对的中间开始。
@@ -1094,7 +1113,7 @@ function fitAll(root, force = false) {
             continue;
         }
         const shown = start ? '…' + full.slice(start) : full;
-        entries.push({node, full, query, shown, start});
+        entries.push({node, full, query, shown, start, refit});
     }
     // 同一段省略文字只需更新匹配颜色。先读完所有宽度，再统一写入。
     estimateFit(entries);
@@ -1136,9 +1155,10 @@ function fitAll(root, force = false) {
         if (query) highlightInto(node, node.textContent, query);
     }
     // 高度回报、折叠和父级布局会重复触发 ResizeObserver。只重测宽度或内容变化的项。
-    for (const {node, full, query, start} of entries) {
+    for (const {node, full, query, start, range, estimate} of entries) {
+        const text = node.textContent;
         node.__lastFit = {full, query, start, revision:fitRevision, style:fitStyle(node),
-            width:node.clientWidth, text:node.textContent};
+            width:node.clientWidth, text, range: text === estimate ? range : null};
     }
 }
 

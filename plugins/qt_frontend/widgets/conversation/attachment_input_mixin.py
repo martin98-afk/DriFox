@@ -18,6 +18,7 @@ from PyQt5.QtCore import QTimer, Qt
 from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
+    strip_placeholders,
 )
 from .helpers import image_path_to_data_uri as _image_path_to_data_uri
 
@@ -276,12 +277,27 @@ class AttachmentInputMixin:
         page = self._attachment_page = min(getattr(self, "_attachment_page", 0), pages - 1)
         visible = self._attachments[page * size : (page + 1) * size]
         rendered, overflow_chip = self._rendered_chips()
-        # 连续追加只补末尾。切页、删除或失去翻页按钮时再重建。
-        if rendered != visible[: len(rendered)] or (overflow_chip and (pages == 1 or rendered != visible)):
-            self._clear_attachment_chips()
-            rendered, overflow_chip = [], None
-        for path in visible[len(rendered):]:
-            self._render_attachment_chip(path)
+        if rendered != visible or (overflow_chip and pages == 1):
+            # 仅摘下布局项。保留仍在本页的控件、焦点和正在解码的缩略图。
+            kept = {}
+            more = None
+            while self._attach_layout.count():
+                item = self._attach_layout.takeAt(0)
+                chip = item.widget()
+                if chip is overflow_chip and pages > 1:
+                    more = item
+                elif isinstance(chip, AttachmentChip) and chip.filepath in visible:
+                    kept[chip.filepath] = item
+                else:
+                    chip.hide()
+                    chip.deleteLater()
+            for path in visible:
+                if path in kept:
+                    self._attach_layout.addItem(kept.pop(path))
+                else:
+                    self._render_attachment_chip(path)
+            if more is not None:
+                self._attach_layout.addItem(more)
         if pages > 1:
             if overflow_chip is None:
                 overflow_chip = AttachmentOverflowChip(total - size, total, self._attach_container)
@@ -352,7 +368,7 @@ class AttachmentInputMixin:
         attachments = self._attachments if attachments is None else attachments
         if not attachments:
             # 无附件时，清除文本中残留的 [[...]] 占位符
-            return re.sub(r"\[\[[^\]]*\]\]", "", user_text).replace("  ", " ").strip()
+            return strip_placeholders(user_text).replace("  ", " ").strip()
 
         # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
         import ntpath
@@ -391,7 +407,7 @@ class AttachmentInputMixin:
             user_text = "\n".join(parts)
 
         # 第三轮：清除残留的 [[xxx]] 占位符（不匹配任何附件）
-        user_text = re.sub(r"\[\[[^\]]*\]\]", "", user_text)
+        user_text = strip_placeholders(user_text)
         # 压缩占位符替换/清除产生的连续水平空白（保留换行，路径多行结构不动）
         user_text = re.sub(r"[^\S\n]{2,}", " ", user_text).strip()
 

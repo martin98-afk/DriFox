@@ -150,7 +150,7 @@ def _open_card_menu(monkeypatch, viewer):
     from plugins.qt_frontend.widgets import card_viewers
 
     menu = _FakeMenu()
-    monkeypatch.setattr(card_viewers, "QMenu", lambda _parent: menu)
+    monkeypatch.setattr(card_viewers, "ActionMenu", lambda _parent: menu)
     card_viewers.CodeWebViewer._show_context_menu(viewer, None)
     return menu
 

@@ -41,7 +41,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import sys
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -52,6 +51,7 @@ from loguru import logger
 
 # 组件探测规则表（单一事实源在 kernel.KNOWN_COMPONENTS，此处只定义物理探测谓词）
 from drifox_zero.kernel import KNOWN_COMPONENTS, plugin_inactive
+from drifox_zero.loaders._source_file import read_entry_text, read_manifest_bytes as _manifest_bytes
 
 # 插件平台声明与 deps 统一加载（设计：docs/superpowers/specs/2026-08-27-plugin-platform-deps-design.md）
 from drifox_zero.deps_loader import check_platform, ensure_deps_on_path
@@ -66,7 +66,8 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # [T26/H2] 插件发现缓存 schema 版本：缓存结构变化时递增（整体失效）
 # v6 重新解析错误类型的 api_version，避免沿用早期缓存中的兼容授权。
-_DISCOVERY_CACHE_SCHEMA_VERSION = 6
+# v7 不复用可能来自符号链接或非普通文件的旧清单及入口记录。
+_DISCOVERY_CACHE_SCHEMA_VERSION = 7
 
 
 def _normalize_plugin_name(raw: object, fallback: str) -> Optional[str]:
@@ -125,7 +126,7 @@ def _tool_entry(path: Path, version: tuple[int, ...]) -> bool | None:
     if prepared is not None:
         return prepared.entry
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = ast.parse(read_entry_text(path), filename=str(path))
     except (SyntaxError, UnicodeDecodeError):
         return None
     return any(
@@ -185,25 +186,6 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
         (d / "budget_resolvers").exists() and any((d / "budget_resolvers").glob("*.py"))
     ),
 }
-
-
-# P1-2：插件清单文件大小上限（防超大 manifest 拖垮加载/解析）
-_MANIFEST_MAX_BYTES = 256 * 1024
-
-
-def _manifest_bytes(path: Path) -> bytes:
-    """读取有上限的同一份字节，避免 stat 后文件被替换导致超量读取。"""
-    # 直接检查打开的描述符。POSIX 上即使清单被临时替换为 FIFO，也不会阻塞事件循环。
-    def open_manifest(name: str, flags: int) -> int:
-        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
-
-    with open(path, "rb", opener=open_manifest) as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise OSError("清单不是普通文件")
-        raw = stream.read(_MANIFEST_MAX_BYTES + 1)
-    if len(raw) > _MANIFEST_MAX_BYTES:
-        raise ValueError("清单文件超过上限 256KB，拒载")
-    return raw
 
 
 def _load_manifest_file(manifest_path: Path):
@@ -325,6 +307,12 @@ class PluginInfo:
     # 仅进程内的新扫描结果可用于跨事件循环继续装载，不从发现缓存继承授权凭证。
     _manifest_revision: tuple[Path, bytes] | None = field(default=None, repr=False, compare=False)
 
+    @property
+    def module_prefixes(self) -> tuple[str, ...]:
+        """只使用发现阶段已验证的清单，避免试载期间从磁盘读入新授权。"""
+        raw = self.manifest.get("module_prefixes")
+        return tuple(p for p in raw if isinstance(p, str) and p.strip()) if isinstance(raw, list) else ()
+
     def manifest_matches_disk(self) -> bool:
         """分片期间文件通知可能尚未送达，恢复前核对有效清单的来源与内容。"""
         if self._manifest_revision is None:
@@ -359,7 +347,10 @@ class PluginInfo:
     @property
     def components(self) -> dict:
         """插件包含的组件声明"""
-        return self.manifest.get("components", {})
+        components = self.manifest.get("components", {})
+        if "service_process" in self.manifest:
+            return {"services": True} if components.get("services") else {}
+        return components
 
     def has_component(self, name: str) -> bool:
         """检查插件是否声明了某组件"""
@@ -899,7 +890,9 @@ class PluginManager:
                 for folder in (".drifox-plugin", ".claude-plugin"):
                     path = os.path.join(child.path, folder, "plugin.json")
                     try:
-                        st = os.stat(path)
+                        st = os.lstat(path)
+                        if os.path.islink(os.path.dirname(path)):
+                            continue
                     except OSError:
                         continue
                     manifests.append((path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
@@ -1136,7 +1129,7 @@ class PluginManager:
         return self._merge_discovered(groups["system"], groups["claude"], groups["user"], self._allow_user_override())
 
     def _activate_discovery(self, plugin: PluginInfo):
-        if not plugin.load_blocked and not plugin.disabled_by_user:
+        if not plugin.load_blocked and not plugin.disabled_by_user and "service_process" not in plugin.manifest:
             ensure_deps_on_path(plugin.path)
         self._register_config_schema(plugin.name, plugin.manifest, plugin.path)
 
@@ -1613,6 +1606,17 @@ class PluginManager:
             return None
         enabled = self.is_enabled(name) and not plugin.disabled_by_user
         return plugin.runtime.snapshot(plugin, enabled, self.disabled_keys())
+
+    def component_is_current(self, plugin: PluginInfo, component: str) -> bool:
+        """执行入口和发布前复核归属与加载条件。有本轮扫描凭据时再核对磁盘内容。"""
+        return (
+            self.get_plugin(plugin.name) is plugin
+            and not plugin_inactive(plugin)
+            and self.is_enabled(plugin.name)
+            and plugin.name not in self._get_disabled_set()
+            and self.is_component_enabled(plugin.name, component)
+            and (plugin._manifest_revision is None or plugin.manifest_matches_disk())
+        )
 
     def load_ui_if_current(self, name: str, path: Path) -> bool:
         """分帧等待后重验来源和开关，不能把刚停用或已替换的插件挂回界面。"""
@@ -2114,6 +2118,11 @@ class PluginManager:
             # 防止 manifest 声明了实际不存在的组件（如 browser 声明 commands
             # 但无 commands/ 目录）导致热更新触发全量命令重载
             manifest["components"] = _detect_components(plugin_dir)
+            if "service_process" in manifest:
+                # 禁止目录自动探测把独立服务的附带模块作为 UI、工具等宿主入口执行。
+                manifest["components"] = {"services": manifest["components"].get("services", False)}
+            elif (prior := self._plugins.get(plugin_name)) and "service_process" in prior.manifest:
+                raise PermissionError("独立服务不能在运行时撤掉进程隔离")
             # 唯一入口暂时写坏时，不能把解析失败当作删除，旧工具交给事务加载器保护。
             old = self._plugins.get(plugin_name)
             if (

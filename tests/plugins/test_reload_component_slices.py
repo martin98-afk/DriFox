@@ -240,3 +240,48 @@ def test_revocation_is_applied_before_next_component_even_without_watch_event(sp
             saved()
     finally:
         reg.clear()
+
+
+def test_same_slice_rechecks_manifest_after_plugin_callback(split, monkeypatch):
+    pm, svc, calls, scans, _, timers = split
+    monkeypatch.setattr(svc, "_RELOAD_BUDGET_MS", 500)
+    path = pm.get_plugin(_NAME).path / ".drifox-plugin/plugin.json"
+    changed = '{"name":"split-demo","capabilities":["session.read"]}'
+
+    def first(ctx):
+        calls.append(ctx.component)
+        if path.read_text() != changed:
+            write(path, changed)
+        return True
+
+    get_reloader_registry().register("commands", first)
+    timers.pop()()
+    assert calls == ["commands"] and len(timers) == 1
+    timers.pop()()
+    assert scans == [_NAME, _NAME]
+    assert calls == ["commands", *_COMPONENTS]
+    assert pm.get_plugin(_NAME).manifest["capabilities"] == ["session.read"]
+    assert not timers
+
+
+def test_slow_component_yields_before_budget_overrun(split, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.extension_host import host
+
+    _, svc, calls, scans, signals, timers = split
+    now = [0.0]
+    monkeypatch.setattr(host, "time", SimpleNamespace(perf_counter=lambda: now[0], time=host.time.time))
+    monkeypatch.setattr(svc, "_RELOAD_BUDGET_MS", 6)
+
+    def slow(ctx):
+        calls.append(ctx.component)
+        now[0] += 0.004
+        return True
+
+    get_reloader_registry().register("commands", slow)
+    timers.pop()()
+    assert calls == ["commands"] and len(timers) == 1 and not signals
+    timers.pop()()
+    assert calls == list(_COMPONENTS) and scans == [_NAME]
+    assert len(signals) == 1 and not timers

@@ -63,12 +63,12 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMenu,
     QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
+from .rounded_menu import ActionMenu
 from ..qt.controls import (
     TransparentToolButton,
 )
@@ -522,6 +522,14 @@ class ConsoleMonitorPage(QObject):
                 if self.__dict__.get("_history_cover") is not None:
                     return
                 if target is not None and len(target._markdown_text or "") > 200:
+                    return
+                # 短历史也会先上报空骨架。只为能确认有纯文字的历史保留占位，
+                # 避免 77 → 13 → 77 的往返布局。工具折叠、分隔线和真实短行照常提交。
+                if (
+                    target is not None
+                    and target._is_history
+                    and any(map(str.isalnum, target._cold_history_excerpt()))
+                ):
                     return
             # 第 4 字段：卡片内用户阅读标志。翻转才发信号：reportHeight 高频
             # （流式 ~30ms/条），布尔去重后信号量与用户滚动行为同阶，宿主侧零轮询成本。
@@ -13282,32 +13290,7 @@ class CodeWebViewer(ServoView):
 
     def _show_context_menu(self, pos):
         """显示大模型卡片右键菜单：查看差异、复制"""
-        from ..utils.design_tokens import Colors
-
-        menu = QMenu(self)
-        menu.setStyleSheet(f"""
-            QMenu {{
-                background-color: {Colors.CARD_BG_SOLID};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 8px 32px 8px 12px;
-                color: {Colors.TEXT_PRIMARY};
-                font-size: {scale_font_size(13)}px;
-                {get_font_family_css()}
-            }}
-            QMenu::item:selected {{
-                background-color: {Colors.HOVER_BG};
-                border-radius: 4px;
-            }}
-            QMenu::separator {{
-                height: 1px;
-                background-color: {Colors.BORDER};
-                margin: 4px 8px;
-            }}
-        """)
+        menu = ActionMenu(self)
 
         # 菜单接管焦点时网页选区可能消失；复制和引用共用打开菜单时的快照。
         try:
@@ -13375,7 +13358,7 @@ class CodeWebViewer(ServoView):
             parent = parent.parent()
         return None
 
-    def _inject_plugin_context_actions(self, menu: QMenu, context: dict):
+    def _inject_plugin_context_actions(self, menu: ActionMenu, context: dict):
         """注入消息卡片右键菜单插件项（Phase D，target="message_card"）
 
         action_func 返回 False 表示"处理完成关菜单"——与现有菜单项行为对齐：
@@ -14705,6 +14688,7 @@ class PlainTextViewer(QWidget):
         # 气泡宽度自适应：未换行内容理想宽度（ChatGPT 式紧凑气泡），
         # 由 MessageCard.sync_width 按容器宽度注入上限
         # PyQt5 未导出 QWIDGETSIZE_MAX，16777215 即其值（未 sync 前的不限制初始态）
+        self._natural_measure = None
         self._width_cap = 16777215 if initial_cap is None else max(60, int(initial_cap))
         # [PERF] “超高”单调缓存：全文档实测高度撞上 MAX_HEIGHT 上限时的最大确认宽度（0=未确认）。
         # 文档高度在某宽度撞上限后，宽度变窄只会行数更多、高度更高，故后续宽度 ≤ 该值时
@@ -14847,6 +14831,7 @@ class PlainTextViewer(QWidget):
     def refresh_theme(self):
         """主题切换后刷新文本颜色"""
         self._apply_text_style()
+        self._natural_measure = None
         # [PERF] 字体/字号可能随主题设置变化 → 行数结论失效，清除“超高”缓存待重测
         self._tall_cap = 0
         self._stream_base_w = None  # 字体变化 → 折行/宽度结论失效，增量基线作废
@@ -14868,6 +14853,7 @@ class PlainTextViewer(QWidget):
             # 复现须整体回退本改动
             self.text_edit.setPlainText(self._text + text)
         self._text += text
+        self._natural_measure = None
         # 追加纯文本后分段与文档不再对应，测量回退纯文本（用户卡不走流式，仅防御）
         self._segments = None
         # 🐛 内部滚动条「发送后默认置底」（2026-11-15 真机）：上面用 End 位置的
@@ -14955,6 +14941,7 @@ class PlainTextViewer(QWidget):
         路径项渲染为内联附件胶囊（与输入框同款），text 仍是纯文本口径。"""
         self._text = text
         self._segments = segments
+        self._natural_measure = None
         # [PERF] 文本被整体替换（可能变短）→ “超高”结论不再必然成立，失效单调缓存
         self._tall_cap = 0
         self._stream_base_w = None  # 宽度自适应语义随文本重置，待全量重定基线
@@ -15079,6 +15066,13 @@ class PlainTextViewer(QWidget):
         # 依据二（字符阈值）：字符数达“必然超高”阈值，最乐观排版也撞上限。
         # 12 万字符实测：每步 2 次全文档布局 ~1.4s → O(1)，消除 resize 卡死。
         cap = self._width_cap
+        # 短消息已按自然宽度定型，拖动分隔条时只要仍放得下就无需重建测量文档。
+        # 显示后字体可能与构造期不同，文本版本、字体、缩放和实际尺寸都要一致。
+        if self._natural_measure is not None:
+            if cap >= self.width() and self._natural_measure == self._measurement_key(natural=True):
+                self._sync_scrollbar_policy(self.height())
+                return
+            self._natural_measure = None
         if cap < 100000:  # 排除 16777215 初始未限宽态（几何不代表真实窗口）
             tall_cached = bool(self._tall_cap) and cap <= self._tall_cap
             if tall_cached or len(self._text) >= self._definitely_tall_chars():
@@ -15117,6 +15111,7 @@ class PlainTextViewer(QWidget):
         # 先测内容在 cap 宽下的总高度：仍超过约 3 行 → 内容多，用满上限拉宽；
         # 短消息（≤ 2-3 行）才按最长单行收缩，避免窄气泡被迫多行换行
         doc.setTextWidth(self._width_cap)
+        unwrapped = not self._segments and bool(self._text)
         if doc.size().height() > 3.0 * fm.lineSpacing():
             bubble_w = self._width_cap
         else:
@@ -15129,6 +15124,8 @@ class PlainTextViewer(QWidget):
             block = doc.begin()
             while block.isValid():
                 layout = block.layout()
+                if layout is None or layout.lineCount() != 1:
+                    unwrapped = False
                 if layout is not None:
                     for i in range(layout.lineCount()):
                         longest = max(longest, layout.lineAt(i).naturalTextWidth())
@@ -15182,13 +15179,16 @@ class PlainTextViewer(QWidget):
         # 尺寸未变也要同步策略：隐藏态/旧窄宽排版残留导致的自锁在显示后尺寸不变，
         # 只有策略翻转才能让 viewport 恢复全宽并让 QTextEdit 按全宽重排。
         self._sync_scrollbar_policy(h)
-        if self.__dict__.get("_fixed_history") and not self._segments and self.size() == QSize(bubble_w, h):
-            self._settled_measure = self._measurement_key()
+        if not self._segments and self.size() == QSize(bubble_w, h):
+            if unwrapped and bubble_w < cap and h < self.MAX_HEIGHT:
+                self._natural_measure = self._measurement_key(natural=True)
+            if self.__dict__.get("_fixed_history"):
+                self._settled_measure = self._measurement_key()
 
-    def _measurement_key(self):
+    def _measurement_key(self, *, natural=False):
         doc = self.text_edit.document()
         return (
-            doc.revision(), doc.defaultFont(), doc.documentMargin(), self._width_cap,
+            doc.revision(), doc.defaultFont(), doc.documentMargin(), None if natural else self._width_cap,
             self.width(), self.height(), self.logicalDpiX(), self.logicalDpiY(), self.devicePixelRatioF(),
         )
 
@@ -15264,32 +15264,7 @@ class PlainTextViewer(QWidget):
 
     def _show_context_menu(self, pos):
         """显示用户卡片右键菜单：复制、撤销、删除"""
-        from ..utils.design_tokens import Colors
-
-        menu = QMenu(self.text_edit)
-        menu.setStyleSheet(f"""
-            QMenu {{
-                background-color: {Colors.CARD_BG_SOLID};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 8px 32px 8px 12px;
-                color: {Colors.TEXT_PRIMARY};
-                font-size: {scale_font_size(13)}px;
-                {get_font_family_css()}
-            }}
-            QMenu::item:selected {{
-                background-color: {Colors.HOVER_BG};
-                border-radius: 4px;
-            }}
-            QMenu::separator {{
-                height: 1px;
-                background-color: {Colors.BORDER};
-                margin: 4px 8px;
-            }}
-        """)
+        menu = ActionMenu(self.text_edit)
 
         # 复制
         copy_action = menu.addAction(get_icon("复制"), "复制")
@@ -15306,7 +15281,7 @@ class PlainTextViewer(QWidget):
         delete_action = menu.addAction(get_icon("删除"), "删除")
         delete_action.triggered.connect(lambda: self._request_delete())
 
-        menu.exec_(self.text_edit.mapToGlobal(pos))
+        menu.exec_once(self.text_edit.mapToGlobal(pos))
 
     def _copy_to_clipboard(self, copy_selection: bool = True):
         """复制内容到剪贴板

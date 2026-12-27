@@ -11,6 +11,8 @@ from __future__ import annotations
 import threading
 from typing import Dict, Optional, Tuple
 
+from drifox_zero import turns
+
 from ..contracts.message_serializer import MessageSerializer
 
 _DEFAULT_ID = "openai"
@@ -35,6 +37,7 @@ class SerializerRegistry:
             for k in dead:
                 del self._serializers[k]
 
+    @turns.reader
     def resolve(self, serializer_id: Optional[str] = None) -> MessageSerializer:
         """按 id 取序列化器；无该 id 回退 "openai"；仍无抛错（调用方引导加载系统插件）。
 
@@ -67,6 +70,7 @@ class SerializerRegistry:
             return BuiltInPassthroughSerializer()
         return item[0]
 
+    @turns.reader
     def serializers(self) -> Dict[str, MessageSerializer]:
         with self._lock:
             return {k: v[0] for k, v in self._serializers.items()}

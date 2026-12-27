@@ -123,6 +123,7 @@ class PluginScope(CleanupStack):
                 "parent": getattr(getattr(self, "parent", None), "generation", None),
                 "resources": len(self._callbacks),
                 "trial": self.pending_setups is not None,
+                **({"process": self.worker.snapshot()} if hasattr(self, "worker") else {}),
                 "closed": self.closed,
             }
 

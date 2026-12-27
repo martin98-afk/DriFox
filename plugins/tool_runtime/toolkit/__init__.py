@@ -416,6 +416,14 @@ def _session_schemas(result: List[Dict], builtin_tools, session_id: str, project
         ctx: Dict[str, Any] = {"session_id": session_id}
         if projection is not None:
             ctx["tool_projection"] = projection
+            # 仅在建立主会话快照时传递接管开关，逐次权限检查不需要读取配置。
+            try:
+                from ..dependencies import base_settings
+
+                ctx["ai_capability_management"] = base_settings().ai_capability_management.value is True
+            except Exception:
+                # 配置未就绪也必须继续执行会话权限过滤。
+                pass
         result = ToolRegistry.get_instance().apply_schema_filters(result, ctx)
     except Exception as e:
         logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")
@@ -424,11 +432,18 @@ def _session_schemas(result: List[Dict], builtin_tools, session_id: str, project
 
 def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False) -> List[Dict]:
     """投影本次调用的工具，并把高频编排路径稳定放在 schema 前部。"""
+    if not schemas:
+        return []
+    registry = ToolRegistry.get_instance()
+    # 嵌套调用会在审批前后分别复核单项，不为此复制整个注册表。
+    if len(schemas) == 1:
+        name = schemas[0]["function"]["name"]
+        if not is_subagent_call and name == "send_parent":
+            return []
+        entry = registry.get(name)
+        return [] if entry and entry.metadata.get("superseded_by") == name else list(schemas)
     visible = {schema["function"]["name"] for schema in schemas}
-    hidden = {
-        entry.name for entry in ToolRegistry.get_instance().list()
-        if entry.metadata.get("superseded_by") in visible
-    }
+    hidden = registry.superseded_names(visible)
     if not is_subagent_call and "send_parent" in visible:
         hidden.add("send_parent")
     projected = [schema for schema in schemas if schema["function"]["name"] not in hidden]
@@ -441,13 +456,8 @@ def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False)
         "edit": 50,
         "multi_edit": 60,
     }
-    return [
-        schema
-        for _, schema in sorted(
-            enumerate(projected),
-            key=lambda item: (priority.get(item[1]["function"]["name"], 100), item[0]),
-        )
-    ]
+    projected.sort(key=lambda schema: priority.get(schema["function"]["name"], 100))
+    return projected
 
 
 def _shallow_clone_schemas(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

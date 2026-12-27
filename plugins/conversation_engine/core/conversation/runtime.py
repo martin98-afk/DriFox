@@ -70,6 +70,7 @@ class SessionRuntime:
         "last_active_at",
         "idle_since",
         "runner",
+        "version",
     )
 
     def __init__(self, session_id: str, now: float) -> None:
@@ -84,6 +85,7 @@ class SessionRuntime:
         self.idle_since: Optional[float] = now
         # 引擎绑定（P2：ChatEngine / OpenAIChatWorker 等）；P1 阶段可为 None
         self.runner: object | None = None
+        self.version = None
 
     @property
     def pinned(self) -> bool:

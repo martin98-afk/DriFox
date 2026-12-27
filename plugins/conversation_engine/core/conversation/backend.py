@@ -640,6 +640,8 @@ class ChatBackend:
                 if busy or reply_options is None:
                     return True
                 # 最后一次排空之后才入队，或原进程在写入占位后退出。此时由空闲会话接手。
+                if delivery_id in self.deferred_mail(session_id):
+                    return True
                 self._take_pending_delivery(session_id, delivery_id)
                 self._internal_delivery_pending.discard(delivery_id)
                 if pending:
@@ -775,6 +777,16 @@ class ChatBackend:
                 session.bump_messages_version()
                 self._persist_internal_delivery(session)
                 break
+
+    def deferred_mail(self, session_id: str) -> set[str]:
+        """本进程已停止的请求留下的未读信。下一次真实发送取走后自动失效。"""
+        q = self._hook_message_queue
+        with q.mutex:
+            return {
+                item["_delivery_id"] for item in q.queue
+                if isinstance(item, dict) and item.get("_defer_until_send")
+                and item.get("_delivery_session_id") == session_id and item.get("_delivery_id")
+            }
 
     def _take_pending_delivery(self, session_id, delivery_id):
         """接管仅属目标会话的未消费条目，不影响其他会话或插话的次序。"""

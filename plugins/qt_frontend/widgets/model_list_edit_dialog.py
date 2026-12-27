@@ -15,7 +15,18 @@
 from collections import Counter, deque
 from time import perf_counter
 
-from PyQt5.QtCore import QEvent, QPersistentModelIndex, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import (
+    QEvent,
+    QItemSelection,
+    QItemSelectionModel,
+    QPersistentModelIndex,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -24,7 +35,6 @@ from PyQt5.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
-    QMenu,
     QPushButton,
     QSizePolicy,
     QStyle,
@@ -48,6 +58,7 @@ from ..utils.motion import Animations, retarget
 from ..utils.appearance import get_font_family_css
 from .capability_badges import ModelCapabilityBadges, cap_badge_colors
 from .choice_list import ChoiceSearch
+from .rounded_menu import ActionMenu
 from .inline_disclosure import DisclosureButton, DisclosureMotion
 from .flow_layout import FlowLayout  # noqa: F401  （候选区/外部沿用导入路径）
 
@@ -259,6 +270,8 @@ class _ModelRowWidget(QWidget):
         for lbl, key in zip(self.price_labels, ("input", "output", "cache_read", "cache_write")):
             lbl.setText(_fmt_price(cost.get(key)))
         old = self.badges
+        if old._caps == caps:
+            return
         # 原位替换：铅笔紧跟胶囊，新徽章必须插回同一位置（sub_label 之后）
         pos = self._meta_row.indexOf(old) if old is not None else 1
         if pos < 0:
@@ -378,6 +391,25 @@ class _ModelRowDelegate(QStyledItemDelegate):
     """快速滚动时先绘制模型名，下一拍补齐价格、能力与开关。"""
 
     needsRows = pyqtSignal()
+
+    _retiring = None
+
+    def recycle(self, item, row):
+        # setItemWidget 注册的是持久编辑器。通过委托收回它，避免迁移子控件、
+        # 重刷整行样式，也不干涉 Qt 对普通删除和模型重置的处理。
+        self._retiring = row
+        try:
+            self.parent().closePersistentEditor(item)
+            return self._retiring is None
+        finally:
+            self._retiring = None
+
+    def destroyEditor(self, editor, index):
+        if editor is self._retiring:
+            editor.hide()
+            self._retiring = None
+        else:
+            super().destroyEditor(editor, index)
 
     def paint(self, painter, option, index):
         view = self.parent()
@@ -855,18 +887,24 @@ class ModelListEditorWidget(QWidget):
             self._build_row_for(item)
         return item
 
-    def _build_row_for(self, item: QListWidgetItem):
+    def _build_row_for(self, item: QListWidgetItem, row=None):
         """为已入列的 item 构建并挂载行控件（行位置由 item 决定，与建行顺序无关）"""
         name = str(item.data(Qt.UserRole) or "")
-        row = _ModelRowWidget(
-            name,
-            self._caps_for(name),
-            enabled=name not in self._disabled,
-            on_toggle=self._on_row_toggle,
-            on_edit_caps=self._on_row_edit_caps,
-            # 直接使用最终父控件，避免 setItemWidget 再迁移整棵子树并重刷样式。
-            parent=self.listWidget.viewport(),
-        )
+        caps = self._caps_for(name)
+        if row is not None:
+            row.model_name = name
+            row.name_label.set_full_text(name)
+            row.update_caps(caps)
+            row.set_enabled_state(name not in self._disabled)
+        else:
+            row = _ModelRowWidget(
+                name,
+                caps,
+                enabled=name not in self._disabled,
+                on_toggle=self._on_row_toggle,
+                on_edit_caps=self._on_row_edit_caps,
+                parent=self.listWidget.viewport(),
+            )
         row.setToolTip(self._tooltip_for(name))
         row.set_duplicate(name in self._duplicate_names)
         # 行容器横向 Expanding：跟随 viewport 拉满（防窄窗口下挤压叠印）
@@ -917,18 +955,20 @@ class ModelListEditorWidget(QWidget):
                 bounds = view.visualItemRect(item)
                 y = min(y - 1, bounds.top() - 1) if at_end else max(y + 1, bounds.bottom() + 1)
         if candidates:
-            self._build_rows_batch(candidates)
+            self._build_rows_batch(candidates, rect)
         else:
             self._row_build_timer.stop()
-        if not rect.isEmpty():
-            self._trim_rows(rect)
+            if not rect.isEmpty():
+                self._trim_rows(rect)
 
-    def _trim_rows(self, rect):
-        """按挂载顺序释放远端控件，保留数据项、选中态、键盘焦点和视口邻行。"""
+    def _trim_rows(self, rect, *, reuse=False):
+        """按需取回一行或分批释放多余控件，保留选中态、键盘焦点和视口邻行。"""
         limit = max(_ROW_CACHE_LIMIT, rect.height() // _ROW_H + _DEFER_ROW_THRESHOLD)
         mounted = self._mounted_rows
+        if reuse:
+            limit -= 1
         if len(mounted) <= limit:
-            return
+            return None
         view = self.listWidget
         keep = rect.adjusted(0, -2 * _ROW_H, 0, 2 * _ROW_H)
         focus = self.focusWidget()
@@ -949,13 +989,19 @@ class ModelListEditorWidget(QWidget):
             ):
                 mounted.append(index)
                 continue
-            view.removeItemWidget(item)
+            if row.switch.isDown() or row.caps_btn.isDown():
+                mounted.append(index)
+                continue
             self._pending_rows.append(item)
+            if reuse and view.itemDelegate().recycle(item, row):
+                return row
+            view.removeItemWidget(item)
             budget -= 1
         if not budget and len(mounted) > limit:
             self._schedule_row_build()
+        return None
 
-    def _build_rows_batch(self, candidates=None):
+    def _build_rows_batch(self, candidates=None, rect=None):
         """按当前视口或指定的队列顺序挂载行控件，数据始终完整。"""
         # 视口路径直接给出要挂载的行，只有手动消费队列时才需要排序。
         if candidates is None and self._pending_order_dirty:
@@ -966,7 +1012,9 @@ class ModelListEditorWidget(QWidget):
         for item in candidates if candidates is not None else self._pending_rows[:_ROW_BUILD_BATCH]:
             built.add(id(item))
             if self.listWidget.row(item) >= 0:
-                self._build_row_for(item)
+                # 每次只取一个，单行超出预算时其余旧控件留给下一拍。
+                row = self._trim_rows(rect, reuse=True) if rect is not None else None
+                self._build_row_for(item, row)
             if perf_counter() >= deadline:
                 break
         self._pending_rows = [item for item in self._pending_rows if id(item) not in built]
@@ -1123,27 +1171,7 @@ class ModelListEditorWidget(QWidget):
             self.listWidget.setCurrentItem(item)
         names = self._selected_names()
         n = len(names)
-        menu = QMenu(self)
-        menu.setStyleSheet(f"""
-            QMenu {{
-                background: {Colors.CARD_BG.format(alpha=235)};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 6px 20px;
-                border-radius: 4px;
-                color: {Colors.TEXT_PRIMARY};
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QMenu::item:selected {{
-                background: {Colors.HOVER_BG};
-            }}
-            QMenu::item:disabled {{
-                color: {Colors.TEXT_MUTED};
-            }}
-        """)
+        menu = ActionMenu(self)
         suffix = f" ({n})" if n else ""
         act_enable = menu.addAction(f"启用所选{suffix}")
         act_enable.triggered.connect(lambda: self._batch_set_enabled(names, True))
@@ -1162,7 +1190,7 @@ class ModelListEditorWidget(QWidget):
         act_all.triggered.connect(self._select_all)
         act_invert = menu.addAction("反选")
         act_invert.triggered.connect(self._invert_selection)
-        menu.exec_(self.listWidget.viewport().mapToGlobal(pos))
+        menu.exec_once(self.listWidget.viewport().mapToGlobal(pos))
 
     def _select_all(self):
         """全选（含被过滤隐藏的行？不含：setSelected 对隐藏项无效，与用户视觉一致）"""
@@ -1170,10 +1198,21 @@ class ModelListEditorWidget(QWidget):
 
     def _invert_selection(self):
         """反选：可见行取反，隐藏行不参与（用户只能反选看得见的）"""
-        for i in range(self.listWidget.count()):
-            item = self.listWidget.item(i)
-            if not item.isHidden():
-                item.setSelected(not item.isSelected())
+        view = self.listWidget
+        model = view.model()
+        selection = QItemSelection()
+        start = None
+        # 按连续可见区间一次提交，保留隐藏行的原选择和当前焦点。
+        count = view.count()
+        for i in range(count + 1):
+            if i < count and not view.isRowHidden(i):
+                if start is None:
+                    start = i
+            elif start is not None:
+                selection.select(model.index(start, 0), model.index(i - 1, 0))
+                start = None
+        if not selection.isEmpty():
+            view.selectionModel().select(selection, QItemSelectionModel.Toggle)
 
     def _batch_set_enabled(self, names: list, enabled: bool):
         """批量启停：一次性改关闭集 + 逐行同步开关态（不重建列表）。

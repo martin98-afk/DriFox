@@ -110,13 +110,20 @@ class PluginManager:
             raise ValueError(f"能力声明格式有误 {name}")
         if not isinstance(components, dict) or not isinstance(components.get("services", True), bool):
             raise ValueError(f"组件声明格式有误 {name}")
-        # 同秒等长保存也需要重载。只读取本插件的 Python 文件，不执行扫描到的模块。
+        # 同秒等长保存也需要重载。独立服务同时追踪原生扩展和随包数据。
         revision = hashlib.blake2b(digest_size=16)
-        for file in sorted((path / "services").rglob("*.py")):
-            if file.is_symlink() or not file.resolve().is_relative_to(path / "services"):
-                raise ValueError(f"服务源码不在插件目录内 {file}")
-            revision.update(file.relative_to(path).as_posix().encode())
-            revision.update(hashlib.blake2b(read_source(file), digest_size=16).digest())
+        if "service_process" in info:
+            from .loaders.process_service import snapshot_files
+
+            for file, data in snapshot_files(path):
+                revision.update(file.relative_to(path).as_posix().encode())
+                revision.update(hashlib.blake2b(data, digest_size=16).digest())
+        else:
+            for file in sorted((path / "services").rglob("*.py")):
+                if file.is_symlink() or not file.resolve().is_relative_to(path / "services"):
+                    raise ValueError(f"服务源码不在插件目录内 {file}")
+                revision.update(file.relative_to(path).as_posix().encode())
+                revision.update(hashlib.blake2b(read_source(file), digest_size=16).digest())
         return PluginInfo(name, path, info, disabled_by_user=name in self._disabled, revision=revision.digest())
 
     def _accept_config(self, info: PluginInfo) -> bool:

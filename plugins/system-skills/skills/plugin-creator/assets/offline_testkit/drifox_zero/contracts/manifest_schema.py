@@ -145,13 +145,15 @@ def read_manifest_data(plugin_dir) -> dict:
     """读取插件 manifest JSON 对象；缺失/读失败/非对象 → 空 dict。"""
     import json
 
+    from drifox_zero.loaders._source_file import read_manifest_bytes
+
     base = Path(plugin_dir)
     for sub in _MANIFEST_DIRS:
         path = base / sub / "plugin.json"
         if not path.exists():
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(read_manifest_bytes(path).decode("utf-8"))
         except Exception:
             return {}
         return data if isinstance(data, dict) else {}

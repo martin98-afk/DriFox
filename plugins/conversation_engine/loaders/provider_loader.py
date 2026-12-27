@@ -36,6 +36,7 @@ from loguru import logger
 
 from drifox_zero.capabilities.scope import PluginScope
 from drifox_zero.loaders._entrypoint import call_entry, execute_entry
+from drifox_zero.loaders._source_file import read_entry_text, read_source
 from ..dependencies import roots as _roots_service
 from ..registries.provider_registry import ProviderRegistry
 
@@ -235,6 +236,12 @@ def _rollback_provider_modules(journal: dict) -> None:
             sys.modules[key] = prior
 
 
+def _provider_bytes(path: Path, limit: int = -1) -> bytes:
+    if path.parent.is_symlink():
+        raise PermissionError("服务商目录不能是符号链接")
+    return read_source(path, limit)
+
+
 def _load_module(
     plugin_name: str,
     path: Path,
@@ -243,6 +250,7 @@ def _load_module(
     strict: bool = False,
     source: str | None = None,
     journal: dict | None = None,
+    selected=None,
 ):
     """加载服务商插件模块（唯一模块名，避免命名冲突；显式 compile 绕过 pyc 缓存）"""
     mod_name = f"_plugin_provider_{plugin_name}_{path.stem}"
@@ -254,7 +262,7 @@ def _load_module(
     # 服务商约定与 tool 一致：必须 register(registry)。
     try:
         if source is None:
-            source = path.read_text(encoding="utf-8")
+            source = read_entry_text(path)
     except (OSError, UnicodeDecodeError) as e:
         if strict:
             raise
@@ -267,12 +275,20 @@ def _load_module(
     # purge 按声明）与放行不对称，重载后共享模块进不了 sys.modules。
     from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
 
+    # 候选只提供语法事实和代码。当前清单、已有模块归属仍须在执行前重新检查。
+    code = None
+    if strict:
+        from ..dependencies import tool_preflight
+
+        code = tool_preflight.take_code(path, source)
     guard, compile_input = guard_plugin_source(
         source,
         path,
         require_register=True,
         component="ProviderLoader",
-        allowed_sys_modules=read_manifest_module_prefixes(path.parent.parent),
+        allowed_sys_modules=(
+            selected.module_prefixes if selected is not None else read_manifest_module_prefixes(path.parent.parent)
+        ),
         plugin_dir=path.parent.parent,
     )
     if guard.syntax_error or guard.rejected_writes or not guard.has_register:
@@ -298,8 +314,15 @@ def _load_module(
     # 在顶层语句执行前绑定真实清单名。目录名不等于清单名时也不能走内置全量授权。
     module.__dict__["__drifox_runtime_scope__"] = scope
     try:
-        code = compile(compile_input, str(path), "exec")
+        if code is None:
+            code = compile(compile_input, str(path), "exec")
         del compile_input
+        if selected is not None:
+            from ..dependencies import extensions_manager
+
+            manager = extensions_manager()
+            if selected.path != path.parent.parent or not manager.component_is_current(selected, "providers"):
+                raise ImportError(f"{plugin_name} 服务商入口的清单已失效")
         if sys.modules.get(mod_name) is not prior or (prior is None and mod_name in sys.modules):
             raise ImportError(f"服务商模块在编译期间被替换: {mod_name}")
         if journal is not None:
@@ -332,12 +355,15 @@ def _run_register(
     strict=False,
     source: str | None = None,
     journal: dict | None = None,
+    selected=None,
 ) -> Set[str]:
     """执行单个 providers/*.py 的 register(registry)，返回注册成功的服务商名集合"""
     scope = PluginScope(plugin_name)
     scope.pending_setups = {}
     pending[scope] = {}
-    module = _load_module(plugin_name, py_path, scope=scope, strict=strict, source=source, journal=journal)
+    module = _load_module(
+        plugin_name, py_path, scope=scope, strict=strict, source=source, journal=journal, selected=selected
+    )
     if module is None:
         return set()
     register_fn = getattr(module, "register", None)
@@ -465,6 +491,8 @@ class _ProviderIndex:
         if any(path.parent != folder for _, path in paths):
             return None, {}
         # 只有直接子文件可以独立更新。辅助文件也参与比较，避免复用依赖已变的入口。
+        if folder.is_symlink():
+            raise PermissionError("服务商目录不能是符号链接")
         sources = {}
         remaining = 2 * 1024 * 1024
         # 使用枚举时的文件类型。逐字节核对全部摘要，只为实际重载的入口解码。
@@ -474,12 +502,12 @@ class _ProviderIndex:
                     continue
                 if not file.is_file(follow_symlinks=False):
                     return None, {}
-                with open(file.path, "rb") as stream:
-                    raw = stream.read(remaining + 1)
+                path = Path(file.path)
+                raw = read_source(path, remaining + 1)
                 remaining -= len(raw)
                 if remaining < 0:
                     return None, {}
-                sources[Path(file.path)] = raw
+                sources[path] = raw
         if any(path not in sources for _, path in paths):
             raise RuntimeError("服务商目录在读取期间变化")
         digests = {path: sha256(source).digest() for path, source in sources.items()}
@@ -745,6 +773,10 @@ class ProviderWatcher:
             journal = {}
             rank = _roots_service.ROOT_KIND_PRIORITY.get(_roots_service.root_kind(self._root_of_plugin(plugin_name)), 0)
             try:
+                from ..dependencies import extensions_manager
+
+                manager = extensions_manager()
+                selected = manager.get_plugin(plugin_name) if manager.is_initialized() else None
                 paths = [
                     (Path(root), path)
                     for root in self._roots
@@ -757,10 +789,13 @@ class ProviderWatcher:
                 registered = {name for names in keep.values() for name in names}
                 candidate = self._registry.stage_reload(source, before, registered)
                 roots = {n: root for n, root in self._root_tracker.items() if n not in old_names or n in registered}
+                checked = {}
                 for root, path in paths:
                     if keep and (path in keep or path not in self._indexes[plugin_name].entries):
                         # 文件集合与所有辅助源码均已核对，非入口无需重复执行加载器。
                         continue
+                    raw = sources[path] if path in sources else _provider_bytes(path)
+                    checked[path] = index.digests[path] if index else sha256(raw).digest()
                     names = _run_register(
                         candidate,
                         plugin_name,
@@ -769,12 +804,9 @@ class ProviderWatcher:
                         roots,
                         pending=pending,
                         strict=True,
-                        source=(
-                            sources[path].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-                            if path in sources
-                            else None
-                        ),
+                        source=raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"),
                         journal=journal,
+                        selected=selected,
                     )
                     registered.update(names)
                     if index and names:
@@ -796,6 +828,11 @@ class ProviderWatcher:
                     raise RuntimeError(f"{plugin_name} 服务商入口在试载期间被替换")
                 if any(scope.closed for scope in pending):
                     raise RuntimeError(f"{plugin_name} 服务商入口在试载期间已卸载")
+                # register 可重入，不能把注册期间已被替换的文件或旧授权发布给读者。
+                if any(sha256(_provider_bytes(path)).digest() != digest for path, digest in checked.items()):
+                    raise RuntimeError(f"{plugin_name} 服务商入口在注册期间再次保存")
+                if selected is not None and not manager.component_is_current(selected, "providers"):
+                    raise RuntimeError(f"{plugin_name} 服务商清单或启用状态在注册期间改变")
                 self._registry.publish_reload(source, before, candidate)
             except Exception:
                 _rollback_provider_modules(journal)

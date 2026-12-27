@@ -1,4 +1,4 @@
-"""监听线程预编译工具入口和 UI 源文件。加载器复读源码，按当前权限检查入口。"""
+"""监听线程预编译工具、运行时入口和 UI 源文件。加载器复读源码，按当前权限检查入口。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import NamedTuple
 from loguru import logger
 
 from drifox_zero.loaders import _ast_guard
+from drifox_zero.loaders._source_file import read_source
 
 _MAX_FILES = 8
 _MAX_BYTES = 256 * 1024
@@ -46,7 +47,8 @@ def close_compiler() -> None:
 def _isolated(size, fn, *args):
     """大文件的 AST 和编译共用同一个独立解释器。仅传递本进程现场生成的结果。"""
     if (
-        size < 32 * 1024
+        # 入口还要遍历语法树。中等大小的密集定义也会长时间占用主解释器。
+        size < (16 * 1024 if fn is _entry_data else 32 * 1024)
         or getattr(sys, "frozen", False)
         or getattr(_compiler, "disabled", False)
         or threading.current_thread() is threading.main_thread()
@@ -159,14 +161,48 @@ def expire_pending() -> None:
                     del _pending[path]
 
 
+def decode_entry(raw: bytes) -> str:
+    """与原入口读取的 UTF-8 和通用换行语义一致。"""
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def prepare_runtime(root: Path, components, group) -> None:
+    """只准备当前目录下实际由运行时加载器扫描的一级入口，跨组件共享限额。"""
+    from .runtime_component_loader import _LOADER_SPECS
+
+    targets = components.intersection(_LOADER_SPECS)
+    if "providers" in components:
+        targets.add("providers")
+    if not targets or sum(len(group[key]) for key in targets) > _MAX_FILES * 2:
+        return
+    seen = set()
+    for component in sorted(targets):
+        directory = root / component
+        if directory.is_symlink():
+            continue
+        for kind, filename in group[component]:
+            path = Path(filename)
+            if kind == 3 or path.parent != directory or path.suffix != ".py" or path.name.startswith("_"):
+                continue
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                _prepare(path)
+            except Exception as exc:
+                logger.debug("[PluginHost] 运行时入口预编译失败，加载时重新检查 {}: {}", path, exc)
+            if len(seen) >= _MAX_FILES:
+                return
+
+
 def _prepare(path: Path, *, ui: bool = False) -> None:
     stamp = path.lstat()
     if not stat.S_ISREG(stamp.st_mode) or not 4096 <= stamp.st_size <= _MAX_BYTES:
         return
-    with path.open(encoding="utf-8") as file:
-        source = file.read(_MAX_BYTES + 1)
-    if len(source) > _MAX_BYTES or version_of(stamp) != version_of(path.stat()):
+    raw = read_source(path, _MAX_BYTES + 1)
+    if len(raw) > _MAX_BYTES or version_of(stamp) != version_of(path.stat()):
         return
+    source = decode_entry(raw)
     filename = str(path)
     prepared = _isolated(stamp.st_size, _entry_data, source, filename, ui, sys.flags.optimize, _ast_guard.__file__)
     if prepared is not None:
@@ -195,8 +231,7 @@ def _prepare_child(path: Path, root: Path) -> None:
         return
     if not path.resolve().is_relative_to(root.resolve()):
         return
-    with path.open("rb") as file:
-        raw = file.read(_MAX_BYTES + 1)
+    raw = read_source(path, _MAX_BYTES + 1)
     if len(raw) > _MAX_BYTES or version_of(stamp) != version_of(path.stat()):
         return
     try:

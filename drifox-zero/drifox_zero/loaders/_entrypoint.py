@@ -6,6 +6,24 @@ from types import CodeType, ModuleType
 from typing import Any
 
 
+class HealthCheckError(RuntimeError):
+    """新版没有通过同步、只读的发布检查。"""
+
+
+def check_health(module):
+    callback = vars(module).get("__drifox_health__")
+    if callback is None:
+        return
+    try:
+        result = callback()
+        if inspect.iscoroutine(result) or inspect.isgenerator(result):
+            result.close()
+        if result is not True:
+            raise HealthCheckError("健康检查必须同步返回 True")
+    except (Exception, SystemExit) as exc:
+        raise HealthCheckError(f"{module.__name__} 发布健康检查失败") from exc
+
+
 def execute_entry(code: CodeType, module: ModuleType) -> None:
     try:
         exec(code, module.__dict__)

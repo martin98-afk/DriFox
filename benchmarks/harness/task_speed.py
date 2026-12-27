@@ -183,6 +183,7 @@ def run_task(model, case, seed, root):
     from plugins.cli.entry import _init_headless_backend
     from plugins.cli.cli_oneshot import run_oneshot
     from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
     from plugins.tool_runtime.toolkit.result import ToolResult
 
     logger.remove()
@@ -194,7 +195,8 @@ def run_task(model, case, seed, root):
     if not backend or not transport or transport.id != "anthropic_messages":
         raise RuntimeError("未加载测试通道")
     create = transport.create_stream
-    execute = backend.tool_executor.execute
+    # 每题独立进程。CLI 只持有 SessionClient，限制本进程中的所有执行器实例。
+    execute = ToolExecutor.execute
     calls, requests = [], []
     url, key = os.environ["ANTHROPIC_BASE_URL"], os.environ["ANTHROPIC_API_KEY"]
 
@@ -238,7 +240,7 @@ def run_task(model, case, seed, root):
     route_reads = set()
     route = {"router.json", json.loads(files["router.json"])["default"]} if case == "route" else set()
 
-    def restricted(tool_name, args, **kwargs):
+    def restricted(executor, tool_name, args, *pos, **kwargs):
         name = str(args.get("path", "."))
         if name == "/synthetic/work" or name.startswith("/synthetic/work/"):
             name = name.removeprefix("/synthetic/work").removeprefix("/") or "."
@@ -256,7 +258,7 @@ def run_task(model, case, seed, root):
             return ToolResult(False, error="仅允许操作本题相关文件，禁止外部操作")
         if "path" in args and tool_name not in ("todoread", "todowrite", "tool_search"):
             args = {**args, "path": str(target.relative_to(work))}
-        result = execute(tool_name, args, **kwargs)
+        result = execute(executor, tool_name, args, *pos, **kwargs)
         if route and tool_name in ("read", "grep") and result.success:
             route_reads.add(target.name)
         return result
@@ -271,7 +273,7 @@ def run_task(model, case, seed, root):
         jsonl=True,
         workdir=str(work),
     )
-    with patch.object(transport, "create_stream", measured), patch.object(backend.tool_executor, "execute", restricted):
+    with patch.object(transport, "create_stream", measured), patch.object(ToolExecutor, "execute", restricted):
         start = time.perf_counter()
         status = run_oneshot(backend, args)
         seconds = time.perf_counter() - start

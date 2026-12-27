@@ -848,6 +848,19 @@ def _input_write(host: Any):
     return write
 
 
+def _ui_session_preview(host: Any):
+    """列表提供行坐标与会话信息，预览由宿主绘制，可跨出 Web 视口。"""
+
+    def create(owner):
+        from ..widgets.tab_hover_card import TabHoverCard
+
+        card = TabHoverCard()
+        owner.destroyed.connect(card.deleteLater)
+        return card
+
+    return create
+
+
 def _ui_edge_navigator(host: Any):
     def create(viewport, *, item_unit="项", accessible_name="条目刻度"):
         from ..widgets.edge_navigator import EdgeNavigator
@@ -1523,6 +1536,7 @@ def register(registry) -> None:
     registry.register("window.events", _window_events, surface="ui", owner="qt_frontend")
     registry.register("theme.read", _theme_read, surface="ui", owner="qt_frontend")
     registry.register("ui.icons", _ui_icons, surface="ui", owner="qt_frontend")
+    registry.register("ui.session_preview", _ui_session_preview, surface="ui", owner="qt_frontend")
     registry.register("input.subscribe", _input_subscribe, surface="ui", owner="qt_frontend")
     registry.register("input.read", _input_read, surface="ui", owner="qt_frontend")
     registry.register("input.write", _input_write, surface="ui", owner="qt_frontend")

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 from contextlib import ExitStack
+from functools import lru_cache
 from threading import RLock
 from types import ModuleType
 
 from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.registry import CapabilityRegistry, _ProviderBatch
 from drifox_zero.distribution import bundled, read_system, root, surfaces
-from drifox_zero.loaders._entrypoint import call_entry, execute_entry
+from drifox_zero.loaders._entrypoint import call_entry, check_health, execute_entry
 from drifox_zero.loaders._source_file import read_source
 
 _lock = RLock()
@@ -113,6 +114,12 @@ def _check_contracts(registry, updates):
                 raise ServiceContractError(surface, cid, key[0])
 
 
+@lru_cache(maxsize=12)
+def _compile_entry(source, filename):
+    # 缓存只保留代码，不复用模块、服务、闭包或授权。按实际字节匹配同秒、同长度的覆盖保存。
+    return compile(source, filename, "exec", dont_inherit=True)
+
+
 def _entry(name: str, candidate=None) -> ModuleType:
     directory = root() / "plugins" / name
     read_system(directory)
@@ -123,7 +130,8 @@ def _entry(name: str, candidate=None) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     # 不依赖 mtime 的秒级精度。入口既不覆盖已发布模块，也不在试载时对外执行注册。
     if candidate is None:
-        code = compile(read_source(source), str(source), "exec", dont_inherit=True)
+        data = read_source(source)
+        code = (_compile_entry if len(data) <= 64 * 1024 else _compile_entry.__wrapped__)(data, str(source))
     else:
         code = candidate.entry_code
         if code is None or code.co_filename != str(source) or read_source(source) != candidate.source:
@@ -192,12 +200,43 @@ def reload_system(name: str, *, enabled: bool = True, _candidate=None, _entry_on
                 raise RuntimeError(f"{name} 注册期间服务已换代")
             if enabled:
                 _check_contracts(registry, updates)
+                if _entry_only and bundled()[name]["system_services"].get("turn_bound"):
+                    from drifox_zero import turns
+
+                    if turns.active():
+                        if _candidate is None or not _candidate.extension:
+                            raise RuntimeError("回合期间入口再次保存")
+                        for group, batch in updates.items():
+                            old = registry._service_batches.get(group)
+                            if old is not None:
+                                if old.entries.keys() - batch.entries.keys():
+                                    raise RuntimeError("回合期间不能移除已有服务")
+                                batch.entries.update(old.entries)
+                                batch.aliases.update(old.aliases)
+            probe = module is not None and "__drifox_health__" in vars(module)
+            if probe:
+                before = {key: registry._service_batches.get(key) for key in updates}
+                disabled = name in registry._service_disabled
             registry.replace_services(
                 updates, generation=generation, cleanup=cleanup, retain_identical=_entry_only and _candidate is not None
             )
             if module is not None:
                 registry._service_modules[name] = module
                 registry._service_disabled.discard(name)
+                if probe:
+                    # 仅受信的同步自检可观察已切换的真实表。依赖回调和其它线程尚未看到候选。
+                    try:
+                        check_health(module)
+                    except BaseException:
+                        cleanup.pop_all()
+                        registry.replace_services(before, generation=generation, cleanup=ExitStack())
+                        if prior is None:
+                            registry._service_modules.pop(name, None)
+                        else:
+                            registry._service_modules[name] = prior
+                        if disabled:
+                            registry._service_disabled.add(name)
+                        raise
             else:
                 registry._service_modules.pop(name, None)
                 registry._service_disabled.add(name)

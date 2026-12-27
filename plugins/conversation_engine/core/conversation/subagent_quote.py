@@ -22,6 +22,11 @@ _LEGACY_THREAD = re.compile(r"\(thread_id=([^,)\s]+),\s*turn_id=([^)\s]+)\)")
 _LEGACY_TASK_ID = re.compile(r"\(id:\s*([^)]*)\)")
 
 
+def is_pending_mail(message: dict) -> bool:
+    mail = message.get("_subagent_mail")
+    return isinstance(mail, dict) and mail.get("pending") is True
+
+
 def clean_quote_envelope(raw: Any) -> Optional[Dict[str, Any]]:
     """清洗投递信封；缺干净正文时返回 None（由调用方回落到文本解析）。"""
     if not isinstance(raw, dict):

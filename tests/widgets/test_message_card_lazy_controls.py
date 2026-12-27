@@ -112,3 +112,41 @@ def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, monkeypatch):
     card._refresh_footer_stats()
     assert visible_texts() == ["demo", "·", "3s", "·", "C", "·", "B"]
     assert card._footer_bar.findChildren(QLabel) == labels
+
+
+def test_history_card_only_builds_clocks_when_resuming(card):
+    names = {"_anim_timer", "_elapsed_timer", "_retry_clock", "_height_anim", "_streaming_live_timer"}
+    names.update({"_stream_height_timer", "_stream_height_tick"})
+    card.set_meta_info(elapsed=3.0)
+    card.show()
+    card.hide()
+    card.finish_streaming(history=True)
+    assert names.isdisjoint(vars(card))
+    card.resume_elapsed_tracking()
+    elapsed = card._elapsed_timer
+    assert elapsed.isActive() and elapsed.interval() == 1000
+    card.set_meta_info(elapsed=4.0)
+    assert not elapsed.isActive()
+    card.show()
+    card.start_retry_anim("超时", 1, 3, 2)
+    retry = card._anim_timer
+    assert retry.isActive() and retry.interval() == 200
+    card.resume_elapsed_tracking()
+    assert elapsed is card._elapsed_timer and elapsed.isActive()
+    card.cleanup()
+    assert not elapsed.isActive() and not retry.isActive()
+
+
+def test_height_and_live_clocks_keep_intervals_and_stop_on_cleanup(card):
+    from plugins.qt_frontend.widgets.card_render_core import STREAM_HEIGHT_DEBOUNCE_MS, STREAM_HEIGHT_TICK_MS
+
+    assert card._stream_height_timer.isSingleShot()
+    assert card._stream_height_timer.interval() == STREAM_HEIGHT_DEBOUNCE_MS
+    assert card._stream_height_tick.interval() == STREAM_HEIGHT_TICK_MS
+    assert card._streaming_live_timer.isSingleShot()
+    timers = (card._stream_height_timer, card._stream_height_tick, card._streaming_live_timer)
+    for timer in timers:
+        assert timer.parent() is card
+        timer.start()
+    card.cleanup()
+    assert all(not timer.isActive() for timer in timers)

@@ -33,6 +33,29 @@ def test_symbols_read_reports_outline_hint_for_unknown_name(tmp_path):
     assert "first" in result.error and "Box" in result.error
 
 
+def test_read_symbol_reports_qualified_candidates_and_duplicate_ranges(tmp_path):
+    source = "class A:\n    def run(self): pass\nclass B:\n    def run(self): pass\ndef f(): pass\ndef f(): pass\n"
+    (tmp_path / "mod.py").write_bytes(source.encode())
+    ctx = {"workdir": str(tmp_path)}
+    missing = ft._read_impl(ctx, path="mod.py", mode="symbols", symbols=["run"])
+    assert not missing.success and "A.run(2-2)" in missing.error and "B.run(4-4)" in missing.error
+    duplicate = ft._read_impl(ctx, path="mod.py", mode="symbols", symbols=["f"])
+    assert not duplicate.success and "5-5" in duplicate.error and "6-6" in duplicate.error
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r", "\r\n"])
+def test_symbol_ranges_include_decorators_and_preserve_line_endings(tmp_path, ending):
+    source = ending.join(["# 注释", "@register(", "    flag=True,", ")", "async def job():", "    pass", "# end"])
+    path = tmp_path / "job.py"
+    path.write_bytes(source.encode())
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._read_impl(ctx, path=path.name, mode="symbols", symbols=["job"])
+    assert result.success
+    assert result.data["text"] == "[job · 2-6]\n" + source[source.index("@") : source.index("# end")].rstrip()
+    store, owner = ft._edit_engine.state(ctx)
+    assert store.find(owner, path, result.data["ref"]).visible == ((2, 6),)
+
+
 def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 30)
     for name in ("one", "two", "three"):
@@ -48,7 +71,14 @@ def test_grep_context_merges_overlaps_and_marks_matches(tmp_path):
     (tmp_path / "a.py").write_bytes(b"one\r\nhit\r\nthree\r\nhit\r\nfive")
     found = ft._grep_impl({"workdir": str(tmp_path)}, path="a.py", pattern="^hit$", context=1)
     fingerprint = hashlib.blake2s((tmp_path / "a.py").read_bytes(), digest_size=2).hexdigest()
-    assert found.content.splitlines() == [f"匹配文件: a.py#{fingerprint} [ref={found.data['refs']['a.py']}]", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
+    assert found.content.splitlines() == [
+        f"匹配文件: a.py#{fingerprint} [ref={found.data['refs']['a.py']}]",
+        "1-one",
+        "2:hit",
+        "3-three",
+        "4:hit",
+        "5-five",
+    ]
 
 
 @pytest.mark.parametrize("files_only", [False, True])
@@ -67,7 +97,9 @@ def test_grep_global_limit_probes_one_more_hit(tmp_path, monkeypatch, files_only
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=1)
     assert visited == ["a", "b"] and "结果未全部展示" in result.content
     fingerprint = hashlib.blake2s(b"hit\n", digest_size=2).hexdigest()
-    assert result.content.splitlines()[0] == ("a" if files_only else f"匹配文件: a#{fingerprint} [ref={result.data['refs']['a']}]")
+    assert result.content.splitlines()[0] == (
+        "a" if files_only else f"匹配文件: a#{fingerprint} [ref={result.data['refs']['a']}]"
+    )
     assert ("1:hit" in result.content) is not files_only
 
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=3)
@@ -183,9 +215,18 @@ def test_symbols_parse_once_and_reject_ambiguous_names(tmp_path, monkeypatch):
     ctx = {"workdir": str(tmp_path)}
     assert ft._read_impl(ctx, path=file.name, mode="outline").success
     assert ft._read_impl(ctx, path=file.name, mode="symbols", symbols=["b"]).success
-    assert len(calls) == 2
+    assert len(calls) == 1
     ambiguous = ft._read_impl(ctx, path=file.name, mode="symbols", symbols=["a"])
     assert not ambiguous.success and "不唯一" in ambiguous.error
+    assert len(calls) == 1
+    # 即使替换后大小、时间戳未变，也不能按路径复用符号。
+    import os
+
+    before = file.stat()
+    file.write_bytes(file.read_bytes().replace(b"def b", b"def c"))
+    os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert not ft._read_impl(ctx, path=file.name, mode="symbols", symbols=["b"]).success
+    assert len(calls) == 2
 
 
 def test_read_and_grep_share_fingerprint_and_ref_bytes(tmp_path, monkeypatch):
@@ -344,3 +385,101 @@ def test_outline_without_symbols_does_not_imply_empty_file(tmp_path):
     assert "TIMEOUT" not in result.content
     raw = ft._read_impl({**ctx, "structured_result": True}, path="settings.py", mode="outline")
     assert raw.data["text"] == "无可定位的函数或类"
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"^\s*def sample\w+\(",
+        r"\bresult\s*=",
+        r"^abcd?X",
+        r"abcd(?#note)*X",
+        r"abcd{0,2}X",
+        r"abc|unrelated",
+        r"(?i)SAMPLE",
+        r"(?x)^abc d",
+        "文档标题.*",
+        r"^abc$",
+    ],
+)
+@pytest.mark.parametrize("options", [{}, {"files_only": True}, {"context": 1, "max_matches": 2}])
+def test_regex_prefilter_preserves_matches(tmp_path, monkeypatch, pattern, options):
+    ctx = {"workdir": str(tmp_path)}
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 5)
+    (tmp_path / "main.py").write_bytes(
+        "\ufeff  def sample2():\r\nresult = 1\rabcX\nunrelated\n文档标题 1\nabc\nabcd\n".encode()
+    )
+    (tmp_path / "other.py").write_bytes(b"def sample\n# result invalid\nxabc\n")
+    fast = ft._grep_impl(ctx, pattern=pattern, **options)
+    monkeypatch.setattr(ft, "_grep_required_text", lambda _: None)
+    monkeypatch.setattr(ft, "_grep_required_prefix", lambda _: None)
+    monkeypatch.setattr(ft, "_grep_alternatives", lambda _: ())
+    slow = ft._grep_impl(ctx, pattern=pattern, **options)
+    assert fast.success and slow.success and fast.content == slow.content
+    assert fast.data == slow.data
+
+
+@pytest.mark.parametrize("size", [5, 37, 65536])
+@pytest.mark.parametrize("pattern", ["foo|中文|bar", "bar|bar", "foo|foobar|bar", r"\bfoo\b", r"^\s*foo\b"])
+@pytest.mark.parametrize("options", [{}, {"files_only": True}, {"max_matches": 3}, {"context": 1}])
+def test_grep_candidate_lines_equal_full_regex(tmp_path, monkeypatch, size, pattern, options):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", size)
+    ctx = {"workdir": str(tmp_path)}
+    data = "\ufeffnone\r\nbar foo\r中文\u2028foo\nfoobar\nfoo\n" + "skip\n" * 51 + "中文\n" + "x" * 250 + "bar\nfoo"
+    (tmp_path / "log.txt").write_bytes(data.encode())
+    (tmp_path / "more.txt").write_bytes(b"other\n" * 300 + b"\xff\n foo\nbar\nfoo\n")
+    result = ft._grep_impl(ctx, pattern=pattern, **options)
+    for helper in ("_grep_required_text", "_grep_required_prefix", "_grep_alternatives"):
+        monkeypatch.setattr(ft, helper, lambda _: None)
+    control = ft._grep_impl(ctx, pattern=pattern, **options)
+    assert result.success and control.success
+    assert (result.content, result.data) == (control.content, control.data)
+
+
+def test_alternative_file_probe_handles_long_lines_and_chunk_boundaries(monkeypatch):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 5)
+    stream = StringIO("abc目标词" + "x" * 10000)
+    assert ft._contains_alternative(stream, ("absent", "目标词"))
+    assert stream.tell() == 10
+    assert ft._contains_alternative(StringIO("abc"), ("b", "c"))
+    assert not ft._contains_alternative(StringIO("ab\nc"), ("abc", "cd"))
+
+
+def test_grep_relative_include_matches_root_and_descendants(tmp_path):
+    ctx = {"workdir": str(tmp_path), "structured_result": True}
+    for path in ["a.py", "src/b.py", "src/lib/c.py", "src/lib/d.txt", "src/.git/skip.py"]:
+        target = tmp_path / path
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_bytes(b"hit\n")
+
+    def hits(include, **options):
+        out = ft._grep_impl(ctx, pattern="hit", include=include, files_only=True, **options)
+        assert out.success, out.error
+        return [ft.Path(item).as_posix() for item in out.data["items"]]
+
+    assert hits("**/*.py") == hits("*.py") == ["a.py", "src/b.py", "src/lib/c.py"]
+    assert hits("src/**/*.py") == ["src/b.py", "src/lib/c.py"]
+    assert hits("src/*.py") == ["src/b.py"]
+    assert hits("**/*.py", path="src", recursive=False) == ["src/b.py"]
+    assert not ft._grep_impl(ctx, pattern="hit", files_only="false").success
+
+
+def test_outline_does_not_authorize_unseen_body(tmp_path):
+    ctx = {"workdir": str(tmp_path)}
+    path = tmp_path / "source.py"
+    source = b"def one():\n    return 17\n\ndef two():\n    return 42\n"
+    path.write_bytes(source)
+    outline = ft._read_impl(ctx, path=path.name, mode="outline")
+    assert outline.success and "two" in outline.content and "return" not in outline.content
+    assert "[ref=" not in outline.content and not outline.data.get("ref")
+    for args in (
+        {"oldString": "return 42", "newString": "return 0"},
+        {"edits": [{"start_line": 5, "text": "    pass"}]},
+    ):
+        assert not ft._edit_impl(ctx, path=path.name, **args).success
+        assert path.read_bytes() == source
+    body = ft._read_impl(ctx, path=path.name, mode="symbols", symbols=["one"])
+    assert body.success and body.data["ref"]
+    assert not ft._edit_impl(ctx, path=path.name, oldString="return 42", newString="return 0").success
+    assert ft._edit_impl(ctx, path=path.name, oldString="return 17", newString="return 19").success
+    assert path.read_bytes() == source.replace(b"17", b"19")

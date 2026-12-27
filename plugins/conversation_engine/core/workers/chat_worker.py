@@ -405,6 +405,29 @@ def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str
             usage["input_includes_cache_write"] = True
     return usage
 
+
+def _take_session_hooks(q: queue.Queue, session_id: str, *, cancelling: bool = False) -> list:
+    """在队列锁内只取走本会话的条目。其他 worker 随时都能读到自己的完整队列。"""
+    taken, kept = [], []
+    with q.mutex:
+        for item in q.queue:
+            target = item.get("_delivery_session_id") if isinstance(item, dict) else None
+            if target and target != session_id:
+                kept.append(item)
+            elif cancelling and not (
+                isinstance(item, dict) and (item.get("_interject") is True or item.get("_hook_event") == "TeamMail")
+            ):
+                kept.append(item)
+            else:
+                taken.append(item)
+        if taken:
+            q.queue.clear()
+            q.queue.extend(kept)
+            q.not_full.notify_all()
+    # 保留 unfinished_tasks，消费者提交后统一确认，失败则将原件放回。
+    return taken
+
+
 class OpenAIChatWorker(dispatch.Worker):
     content_received = dispatch.Event()
     reasoning_content_received = dispatch.Event()  # DeepSeek thinking mode
@@ -1257,24 +1280,7 @@ class OpenAIChatWorker(dispatch.Worker):
             if q is None:
                 return
 
-            msgs = []
-            while True:
-                try:
-                    msgs.append(q.get_nowait())
-                except queue.Empty:
-                    break
-            original_msgs = list(msgs)
-            deferred_msgs = [
-                msg
-                for msg in original_msgs
-                if msg.get("_delivery_session_id") and msg.get("_delivery_session_id") != self.session_id
-            ]
-            if deferred_msgs:
-                from ..conversation.backend import _requeue_hook_messages
-
-                _requeue_hook_messages(q, deferred_msgs)
-            deferred_ids = {id(msg) for msg in deferred_msgs}
-            queue_messages = [msg for msg in original_msgs if id(msg) not in deferred_ids]
+            queue_messages = _take_session_hooks(q, getattr(self, "session_id", ""))
             msgs = list(queue_messages)
             # 即使 PluginChanged 净零合并后不再注入，也必须确认所有已取出的
             # queue 项。这里不能用过滤后的 msgs 长度，否则 queue.join 永远
@@ -1308,6 +1314,7 @@ class OpenAIChatWorker(dispatch.Worker):
             injected: List[Dict] = []
             for original in msgs:
                 m = dict(original)
+                m.pop("_defer_until_send", None)
                 is_interject = m.pop("_interject", None) is True
                 m.pop("_interject_text", None)
                 interject_paths = m.pop("_interject_image_paths", None)
@@ -1542,37 +1549,7 @@ class OpenAIChatWorker(dispatch.Worker):
         # 会被下一对话 _inject_pending_hook_messages 重复消费），与
         # _cancel_with_stop_hook 尾部排空同语义。
         if getattr(self, "_is_cancelled", False) and hook_q is not None and not hook_q.empty():
-            leftover: List[Dict] = []
-            while True:
-                try:
-                    leftover.append(hook_q.get_nowait())
-                except queue.Empty:
-                    break
-            recovered: List[Dict] = []
-            kept: List[Dict] = []
-            for m in leftover:
-                if isinstance(m, dict) and m.get("_interject") is True:
-                    if self._hook_message_for_other_session(m):
-                        kept.append(m)  # 别的会话的插话：放回队列等它的 worker 消费
-                    else:
-                        recovered.append(m)
-                elif isinstance(m, dict) and m.get("_hook_event") == "TeamMail":
-                    if self._hook_message_for_other_session(m):
-                        kept.append(m)
-                    continue  # 取消上下文的 TeamMail 丢弃，防下一对话重复消费
-                else:
-                    kept.append(m)
-            from ..conversation.backend import _ack_hook_messages, _requeue_hook_messages
-
-            _requeue_hook_messages(hook_q, kept)
-            _ack_hook_messages(hook_q, len(leftover) - len(kept))
-            if recovered and backend is not None:
-                try:
-                    backend.stash_recovered_interjects(recovered)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[HookManager] 取消路径回收插话失败: {e}")
-            if recovered:
-                logger.info(f"[Interject] 已取消，回收 {len(recovered)} 条未消费插话（不续跑）")
+            self._reclaim_pending_interjects_on_exit()
             return False
         if hook_q is not None and not hook_q.empty() and self._has_consumable_hook_messages(hook_q):
             from ...contracts.loop_policy import LoopDecision, LoopState
@@ -1617,6 +1594,7 @@ class OpenAIChatWorker(dispatch.Worker):
                 logger.warning("[LoopPolicy] 策略拒绝退出前续轮，维持完成路径")
             else:
                 logger.info("[LoopPolicy] 退出前续轮将超出 max_rounds，维持完成路径")
+            self._defer_unread_mail()
         # 策略拒绝续轮时保留队列，消息等到下一次真实 API 请求前再注入。
         # 否则会进入会话历史却永远没有对应模型响应，可靠收件箱投递也无法确认。
         return False
@@ -1635,31 +1613,12 @@ class OpenAIChatWorker(dispatch.Worker):
             if q is None:
                 return
 
-            msgs = []
-            while True:
-                try:
-                    msgs.append(q.get_nowait())
-                except queue.Empty:
-                    break
-
-            # 并发会话：异会话的 PreToolUse 输出放回队列，等本会话 worker 消费
-            deferred = [
-                m
-                for m in msgs
-                if m.get("_delivery_session_id") and m.get("_delivery_session_id") != self.session_id
-            ]
-            if deferred:
-                from ..conversation.backend import _requeue_hook_messages
-
-                _requeue_hook_messages(q, deferred)
-            deferred_ids = {id(m) for m in deferred}
-            own = [m for m in msgs if id(m) not in deferred_ids]
-            for m in own:
-                m.pop("_delivery_session_id", None)
-            if own:
+            msgs = _take_session_hooks(q, getattr(self, "session_id", ""))
+            if msgs:
+                # 传输字段只从副本移除，事务失败时队列仍保留原始路由。
+                own = [{k: v for k, v in msg.items() if k != "_delivery_session_id"} for msg in msgs]
                 self._append_injected_messages_transactional(own, session_messages_target)
                 logger.debug(f"[HookManager] Injected {len(own)} pretool msgs from queue")
-            msgs = own
             from ..conversation.backend import _ack_hook_messages
 
             _ack_hook_messages(q, len(msgs))
@@ -1967,6 +1926,18 @@ class OpenAIChatWorker(dispatch.Worker):
         # （SubAgentFinished 等通知）保留放回，供下一对话正常消费（通知语义不变）。
         self._reclaim_pending_interjects_on_exit()
 
+    def _defer_unread_mail(self) -> None:
+        """停止或超限后，收件箱重试不得把同一批未读通知当作新一轮输入。"""
+        backend = getattr(getattr(self, "tool_executor", None), "_backend", None)
+        q = getattr(backend, "_hook_message_queue", None)
+        sid = getattr(self, "session_id", None)
+        if q is None or not sid:
+            return
+        with q.mutex:
+            for item in q.queue:
+                if isinstance(item, dict) and item.get("_delivery_session_id") == sid and item.get("_subagent_mail"):
+                    item["_defer_until_send"] = True
+
     def _reclaim_pending_interjects_on_exit(self) -> int:
         """退出前把 hook 队列中的未消费插话回收进 backend stash
 
@@ -1986,40 +1957,20 @@ class OpenAIChatWorker(dispatch.Worker):
         q = getattr(backend, "_hook_message_queue", None) if backend is not None else None
         if q is None:
             return 0
-        leftover: List[Dict] = []
-        while True:
-            try:
-                leftover.append(q.get_nowait())
-            except queue.Empty:
-                break
-        recovered: List[Dict] = []
-        kept: List[Dict] = []
-        for item in leftover:
-            if not isinstance(item, dict):
-                kept.append(item)
-            elif item.get("_interject") is True:
-                if self._hook_message_for_other_session(item):
-                    kept.append(item)  # 别的会话的插话：放回队列等它的 worker 消费
-                else:
-                    if not item.get("_delivery_session_id"):
-                        sid = str(getattr(self, "session_id", "") or "")
-                        if sid:
-                            item = {**item, "_delivery_session_id": sid}
-                    recovered.append(item)
-            elif item.get("_hook_event") == "TeamMail":
-                if self._hook_message_for_other_session(item):
-                    kept.append(item)
-                    continue
-                forget = getattr(backend, "forget_internal_delivery", None)
-                if callable(forget):
-                    forget(item.get("_delivery_id", ""))
-                continue
-            else:
-                kept.append(item)
-        from ..conversation.backend import _ack_hook_messages, _requeue_hook_messages
+        from ..conversation.backend import _ack_hook_messages
 
-        _requeue_hook_messages(q, kept)
-        _ack_hook_messages(q, len(leftover) - len(kept))
+        sid = str(getattr(self, "session_id", "") or "")
+        self._defer_unread_mail()
+        leftover = _take_session_hooks(q, sid, cancelling=True)
+        recovered = []
+        for item in leftover:
+            if item.get("_interject") is True:
+                if sid and not item.get("_delivery_session_id"):
+                    item = {**item, "_delivery_session_id": sid}
+                recovered.append(item)
+            elif callable(forget := getattr(backend, "forget_internal_delivery", None)):
+                forget(item.get("_delivery_id", ""))
+        _ack_hook_messages(q, len(leftover))
         if recovered:
             try:
                 backend.stash_recovered_interjects(recovered)
@@ -4769,6 +4720,7 @@ class OpenAIChatWorker(dispatch.Worker):
 
     def _fail_limit(self, messages: list, code: str, reason: str) -> None:
         """保留已完成的工具结果，错误终态同时驱动引擎收尾与 CLI 非零退出。"""
+        self._defer_unread_mail()
         logger.warning(f"[WorkerLimit] {code} {reason}")
         self._emit_with_callback("finished_with_messages", self.finished_with_messages, messages)
         self._clear_pending_response_state()
@@ -5595,6 +5547,7 @@ class OpenAIChatWorker(dispatch.Worker):
             approved_calls.append(resolved)
         if not approved_calls:
             return denied
+        order = {call["id"]: i for i, call in enumerate(tool_calls)} if denied else {}
         tool_calls = approved_calls
         names = [tc["function"]["name"] for tc in tool_calls]
         try:
@@ -5611,7 +5564,10 @@ class OpenAIChatWorker(dispatch.Worker):
         except Exception:
             serial = len(tool_calls) == 1 or "question" in names
         results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
-        return denied + results if denied and results is not None else results
+        if not denied or results is None:
+            return results
+        # 中转被拒和已执行的结果交错时，仍与模型原始请求逐项对齐。
+        return sorted(denied + results, key=lambda row: order[row["tool_call_id"]])
 
     def _skip_tool_calls_for_interject(self, reason="用户插话，已跳过本次工具调用") -> List[Dict]:
         """为插话到达后尚未执行的工具调用生成配对结果，保证 API 轨迹合法。"""
@@ -5682,23 +5638,9 @@ class OpenAIChatWorker(dispatch.Worker):
                 return []
 
             tool_name = tc["function"]["name"]
-            arguments = tc["function"]["arguments"]
             tool_call_id = tc["id"]
-            raw_args = tc["function"]["arguments"]
             round_id = f"round_{id(tc)}"
-            original_args_str = arguments
-
-            # ====== JSON 参数解析 ======
-            if isinstance(arguments, str):
-                parsed, err_result = self._parse_tool_arguments(arguments, tool_name, raw_args, tool_call_id, round_id)
-                if parsed is None:
-                    if err_result:
-                        results.append(err_result)
-                    continue
-                arguments = parsed
-
-            # ====== 检查必需参数 ======
-            result = self._check_required_args(tool_name, arguments, tool_call_id, round_id, original_args_str)
+            arguments, result = self._prepare_tool_arguments(tc, round_id)
             if result is not None:
                 results.append(result)
                 continue
@@ -5746,53 +5688,38 @@ class OpenAIChatWorker(dispatch.Worker):
         """
         # ====== Phase 1: 预处理（串行） ======
         tasks = []  # [(index, tool_name, call_id, args, round_id), ...]
-        pre_results = []  # 预处理阶段产生的错误结果
+        # 原始下标就是结果槽位，参数错误、拒绝及乱序完成的任务使用同一顺序。
+        slots = [None] * len(tool_calls)
 
         for idx, tc in enumerate(tool_calls):
             if self._is_cancelled or self._tool_execution_cancelled:
                 self._emit_cancelled_tool_result(tc)
-                return pre_results  # 返回已经收集的错误结果
+                return [row for row in slots if row is not None]
 
             tool_name = tc["function"]["name"]
-            arguments_str = tc["function"]["arguments"]
             tool_call_id = tc["id"]
             round_id = f"round_{id(tc)}"
-            original_args_str = arguments_str
-
-            # JSON 参数解析
-            if isinstance(arguments_str, str):
-                parsed, err_result = self._parse_tool_arguments(
-                    arguments_str, tool_name, arguments_str, tool_call_id, round_id
-                )
-                if parsed is None:
-                    if err_result:
-                        pre_results.append(err_result)
-                    continue
-                arguments = parsed
-            else:
-                arguments = arguments_str
-
-            # 检查必需参数
-            result = self._check_required_args(tool_name, arguments, tool_call_id, round_id, original_args_str)
+            arguments, result = self._prepare_tool_arguments(tc, round_id)
             if result is not None:
-                pre_results.append(result)
+                slots[idx] = result
                 continue
 
             tasks.append((idx, tool_name, tool_call_id, arguments, round_id))
 
         if not tasks:
-            return pre_results
+            return slots
 
         # ====== Phase 2: 并行执行 ======
         # 使用模块级共享线程池 —— 避免每次调用都创建/销毁 ThreadPoolExecutor 的开销
         # 共享池 max_workers=8（上限），lazy 创建线程，空闲时不消耗 OS 线程资源
-        parallel_results = []
         executor = _SHARED_TOOL_POOL
+
+        from contextvars import copy_context
 
         future_map = {}
         for idx, tool_name, tool_call_id, arguments, round_id in tasks:
             future = executor.submit(
-                self._execute_one_tool_parallel,
+                copy_context().run, self._execute_one_tool_parallel,
                 tool_name,
                 tool_call_id,
                 arguments,
@@ -5817,66 +5744,51 @@ class OpenAIChatWorker(dispatch.Worker):
             for future in done:
                 original_idx = future_map[future]
                 try:
-                    result = future.result()
-                    if result is not None:
-                        parallel_results.append((original_idx, result))
+                    slots[original_idx] = future.result()
                 except concurrent.futures.CancelledError:
                     pass  # 被取消的任务，忽略
                 except Exception as e:
                     logger.error(f"[ToolCall] 并行工具执行异常: {e}")
+                    tc = tool_calls[original_idx]
+                    slots[original_idx] = {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": tc["function"]["name"],
+                        "success": False,
+                        "content": "工具执行状态未知，请核对实际结果，勿直接重复操作。",
+                        "round_id": f"round_{id(tc)}",
+                    }
 
-        # 按原始索引排序，保持结果顺序稳定
-        parallel_results.sort(key=lambda x: x[0])
-        all_results = pre_results + [r[1] for r in parallel_results]
-        return all_results
+        return [row for row in slots if row is not None]
 
-    def _parse_tool_arguments(self, arguments_str, tool_name, raw_args, tool_call_id, round_id):
-        """
-        解析工具参数的 JSON。
-
-        Returns:
-            Tuple[dict, dict|None]: (parsed_args, error_result)
-            - parsed_args: 解析后的参数字典
-            - error_result: 解析失败时的错误结果字典，成功时为 None
-        """
-        try:
-            return json.loads(arguments_str), None
-        except json.JSONDecodeError as e:
-            # JSON 解析失败，尝试智能修复
-            fixed_args = tool_call_parser.smart_parse_arguments(arguments_str, tool_name)
-            if fixed_args is not None:
-                logger.info(f"[ToolCall] ✓ JSON 智能修复成功: tool={tool_name}, args={list(fixed_args.keys())}")
-                return fixed_args, None
-            if not arguments_str or not arguments_str.strip():
-                return {}, None
-            # 二次修复尝试
-            retry_fixed = tool_call_parser.smart_parse_arguments(arguments_str, tool_name)
-            if retry_fixed is not None:
-                logger.info(f"[ToolCall] ✓ 二次 JSON 修复成功: tool={tool_name}, args_len={len(arguments_str)}")
-                return retry_fixed, None
-            # 对于 write/edit 工具尝试原始提取
-            if tool_name in ("write", "edit"):
-                extracted = _extract_tool_args_from_raw(arguments_str, tool_name)
-                if extracted:
-                    logger.info(f"[ToolCall] ✓ 原始参数提取成功: tool={tool_name}, keys={list(extracted.keys())}")
-                    return extracted, None
-            # 彻底失败
-            error_result = self._build_json_parse_error(tool_name, raw_args, tool_call_id, round_id, str(e))
-            return None, error_result
+    def _prepare_tool_arguments(self, tc, round_id):
+        """串行、并行共用。非对象和无法完整解析的调用也必须按原 ID 返回失败。"""
+        fn = tc["function"]
+        tool_name, tool_call_id = fn["name"], tc["id"]
+        raw = arguments = fn["arguments"]
+        reason = "参数必须是 JSON 对象"
+        if isinstance(raw, str):
+            try:
+                arguments = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                arguments = tool_call_parser.smart_parse_arguments(raw, tool_name)
+                if arguments is not None:
+                    # 历史序列化只接受标准 JSON，保留实际执行参数，避免下一轮看到空对象。
+                    fn["arguments"] = json.dumps(arguments).decode()
+                reason = f"{exc}。请重新提交完整参数"
+        if not isinstance(arguments, dict):
+            preview = raw if isinstance(raw, str) else type(raw).__name__
+            return None, self._build_json_parse_error(tool_name, preview, tool_call_id, round_id, reason)
+        return arguments, self._check_required_args(tool_name, arguments, tool_call_id, round_id)
 
     def _build_json_parse_error(self, tool_name, raw_args, tool_call_id, round_id, error_msg):
         """构建 JSON 解析失败的错误结果并发射信号"""
-        logger.warning(
-            f"[ToolCall] ⚠️ JSON 解析失败且无法修复，tool={tool_name}, error={error_msg}, preview='{raw_args[:200]}...'"
-        )
+        logger.warning(f"[ToolCall] 参数解析失败，tool={tool_name}, error={error_msg}")
         preview_args = {"_raw_args": raw_args[:500], "_status": "parse_failed"}
         self._emit_tool_started(tool_call_id, tool_name, preview_args, round_id)
         from ...dependencies import usage_hint
 
-        message = (
-            f"[参数错误] JSON 格式无效: {error_msg}\n"
-            f"工具: {tool_name}\n原始内容(前500字): {raw_args[:500]}..."
-        )
+        message = f"[参数错误] {tool_name} 未执行。{error_msg}"
         hint = usage_hint.build_usage_hint(tool_name)
         if hint:
             message = f"{message}\n\n{hint}"
@@ -5893,12 +5805,13 @@ class OpenAIChatWorker(dispatch.Worker):
             "tool_call_id": tool_call_id,
             "name": tool_name,
             "arguments": {"_raw_args": raw_args[:500]},
+            "trace_phases": self._take_tool_phases(tool_call_id),
             "content": error_result["error"],
             "success": False,
             "round_id": round_id,
         }
 
-    def _check_required_args(self, tool_name, arguments, tool_call_id, round_id, original_args_str):
+    def _check_required_args(self, tool_name, arguments, tool_call_id, round_id):
         """检查必需参数，缺失则返回错误结果，否则返回 None"""
         required_args = self.tool_executor._get_required_args(tool_name) or []
         missing_args = [p for p in required_args if p not in arguments]
@@ -5915,12 +5828,17 @@ class OpenAIChatWorker(dispatch.Worker):
                 "content": None,
                 "error": content,
             }
+            self._emit_tool_started(tool_call_id, tool_name, arguments, round_id)
             self._emit_with_callback(
                 "tool_result_received", self.tool_result_received, tool_call_id, tool_name, arguments, error_result
             )
             return {
                 "role": "tool",
                 "tool_call_id": tool_call_id,
+                "name": tool_name,
+                "arguments": arguments,
+                "trace_phases": self._take_tool_phases(tool_call_id),
+                "success": False,
                 "content": content,
                 "round_id": round_id,
             }
@@ -6083,6 +6001,7 @@ class OpenAIChatWorker(dispatch.Worker):
                 {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
+                    "name": tool_name,
                     "success": False,
                     "content": f"Error: blocked by security center (sandbox): {arguments}",
                     "round_id": round_id,
@@ -6122,6 +6041,7 @@ class OpenAIChatWorker(dispatch.Worker):
                 {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
+                    "name": tool_name,
                     "success": False,
                     "content": f"Error: Tool '{tool_name}' is disabled (set tool_toggles to enable)",
                     "round_id": round_id,
@@ -6198,6 +6118,7 @@ class OpenAIChatWorker(dispatch.Worker):
                         {
                             "role": "tool",
                             "tool_call_id": tool_call_id,
+                            "name": tool_name,
                             "success": False,
                             "content": deny_msg,
                             "round_id": round_id,
@@ -6511,7 +6432,10 @@ class OpenAIChatWorker(dispatch.Worker):
                 )
             except Exception as e:
                 logger.warning(f"[ToolCall] 权限检查失败: {e}")
-                return {"role": "tool", "tool_call_id": tool_call_id, "content": "权限检查失败，本次调用已停止"}
+                return {
+                    "role": "tool", "tool_call_id": tool_call_id, "name": tool_name, "success": False,
+                    "content": "权限检查失败，本次调用已停止", "round_id": round_id,
+                }
             finally:
                 # ⚠️ finally：权限检查抛异常也要记下这一段的耗时
                 self._mark_tool_phase(tool_call_id, "perm")
@@ -6773,93 +6697,6 @@ class OpenAIChatWorker(dispatch.Worker):
             )
         else:
             self._emit_with_callback("error_occurred", self.error_occurred, f"[未知错误] {error_msg}")
-
-
-def _extract_tool_args_from_raw(raw_str: str, tool_name: str) -> dict:
-    """
-    从无法解析的原始 JSON 字符串中，针对文件操作工具提取关键参数。
-
-    适用于 LLM 生成的 write/edit/patch 等工具的 arguments 字符串，
-    当标准 JSON 解析和 smart_parse_arguments 都失败时使用。
-    通过精确的字符串搜索提取 path、content、oldString、newString 等字段。
-
-    Args:
-        raw_str: 原始 arguments 字符串
-        tool_name: 工具名称
-
-    Returns:
-        提取的参数字典，提取失败返回空 dict
-    """
-    import re as _re
-
-    result = {}
-
-    # 提取 path 字段
-    path_match = _re.search(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"', raw_str)
-    if path_match:
-        result["path"] = path_match.group(1)
-
-    # 提取 filePath 字段（如果 path 没找到）
-    if "path" not in result:
-        fp_match = _re.search(r'"filePath"\s*:\s*"((?:[^"\\]|\\.)*)"', raw_str)
-        if fp_match:
-            result["path"] = fp_match.group(1)
-
-    # 提取 content 字段（write 工具）
-    # 策略：找到 "content": " 然后找到其对应的闭合 "，
-    # 对于超长 content，从 content 开始到字符串末尾提取，
-    # 然后移除末尾多余的 JSON 后缀（如 ", "path": ...})
-    if tool_name == "write":
-        content_start = raw_str.find('"content"')
-        if content_start >= 0:
-            colon = raw_str.find(":", content_start)
-            if colon >= 0:
-                # 找到 content 值的起始引号
-                first_quote = raw_str.find('"', colon)
-                if first_quote >= 0:
-                    content_begin = first_quote + 1
-                    # 尝试找闭合引号（考虑转义）
-                    content_end = -1
-                    i = content_begin
-                    while i < len(raw_str):
-                        if raw_str[i] == "\\" and i + 1 < len(raw_str):
-                            i += 2  # 跳过转义序列
-                        elif raw_str[i] == '"':
-                            content_end = i
-                            break
-                        else:
-                            i += 1
-                    if content_end > content_begin:
-                        result["content"] = raw_str[content_begin:content_end]
-
-    # 提取 operations 数组（hashline edit 工具）
-    if tool_name == "edit":
-        ops_start = raw_str.find('"operations"')
-        if ops_start >= 0:
-            colon = raw_str.find(":", ops_start)
-            if colon >= 0:
-                arr_start = raw_str.find("[", colon)
-                if arr_start >= 0:
-                    # 找匹配的 ]（考虑嵌套）
-                    depth = 0
-                    arr_end = -1
-                    for i in range(arr_start, len(raw_str)):
-                        if raw_str[i] == "[":
-                            depth += 1
-                        elif raw_str[i] == "]":
-                            depth -= 1
-                            if depth == 0:
-                                arr_end = i + 1
-                                break
-                    if arr_end > arr_start:
-                        try:
-                            import json
-
-                            result["operations"] = json.loads(raw_str[arr_start:arr_end])
-                        except json.JSONDecodeError:
-                            pass
-
-    return result
 
 
 def _compact_process_heap():

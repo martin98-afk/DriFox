@@ -162,6 +162,36 @@ def _decision(text, available):
     return ids, data.get("search")
 
 
+def _clear_local_choice(steps, rows, discover):
+    """单步沿用原阈值。多步仅在每步有明确首选、且候选未被单项限额裁掉时省去委派。"""
+    if not rows:
+        return False
+    # search 也可能收到一组精确原生名。只认每步的可见首选，别名或不完整名称仍需比较。
+    if not discover and steps:
+        first = {}
+        for step, kind, fn, _, _, weight in rows:
+            first.setdefault(step, (kind, fn["name"], weight))
+        if all(
+            i in first and first[i][0] in ("tool", "mcp") and first[i][1] == query and first[i][2] >= 0
+            for i, query in enumerate(steps, 1)
+        ):
+            return True
+    if not 1 <= len(steps) <= 4:
+        return False
+    winners = set()
+    for step in range(1, len(steps) + 1):
+        choices = [row for row in rows if row[0] == step]
+        if not choices or choices[0][5] < 0:
+            return False
+        if len(choices) > 1 and not choices[0][4] > 1.4 * choices[1][4] > 0:
+            return False
+        if len(steps) > 1 and choices[0][4] <= 0:
+            return False
+        winners.add((choices[0][1], choices[0][2]["name"]))
+    # search 多条通常是同一意图的不同说法。discover 要能为每步独立提供候选。
+    return len(winners) == (len(steps) if discover else 1)
+
+
 @dataclass
 class SelectionAgent:
     turn: str
@@ -203,15 +233,37 @@ class SelectionAgent:
         started = time.monotonic()
         before = self.requests
         try:
-            key = (tuple(steps), discover)
+            if len(steps) > 8 or (page != 1 and not self.cache):
+                return ()
+            if self.mode == "auto" and not self.failed and _clear_local_choice(steps, rows, discover):
+                return ()
+            # 同一轮也可能热重载或切换权限。仅当当前候选及模型可见契约一致时复用排序。
+            pool = {}
+            used = 0
+
+            def append_candidates(batch):
+                nonlocal used
+                previous = len(pool)
+                for row in batch:
+                    identity = (row[0], row[1], row[2]["name"])
+                    if identity in pool:
+                        continue
+                    brief = _brief(row, len(pool) + 1, self.failed)
+                    size = len(json.dumps(brief, ensure_ascii=False, separators=(",", ":")))
+                    if used + size > 6200:
+                        continue
+                    pool[identity] = brief
+                    used += size
+                    if len(pool) == 16:
+                        break
+                return len(pool) > previous
+
+            append_candidates(rows)
+            key = (tuple(steps), discover, json.dumps(list(pool.values()), ensure_ascii=False, separators=(",", ":")))
             if key in self.cache:
                 return self.cache[key]
-            if page != 1 or len(steps) > 8:
+            if page != 1:
                 return ()
-            if self.mode == "auto" and not self.failed and len(steps) == 1 and rows and rows[0][5] >= 0:
-                # 过滤后单一目标或首选显著领先时走本地路径。
-                if len(rows) == 1 or rows[0][4] > 1.4 * rows[1][4] > 0:
-                    return ()
             rounds, total, seconds = _LIMITS[self.mode]
             # 首屏为空时必须先改写再比较，允许两次推理共用精准模式的等待预算。
             if self.mode == "auto" and not rows:
@@ -221,22 +273,13 @@ class SelectionAgent:
             def stopped():
                 return cancelled() or time.monotonic() >= deadline
 
-            pool = {}
             draft = []
-            seen = set()
+            # 普通 search 的追加召回允许放宽原检索条件。同一关键词可用于不同步骤。
+            seen = {(i, step.strip()) for i, step in enumerate(steps, 1)} if discover else set()
             for n in range(rounds):
                 if stopped() or self.requests >= total:
                     break
-                for row in rows:
-                    pool.setdefault((row[0], row[1], row[2]["name"]), row)
-                candidates = []
-                used = 0
-                for i, row in enumerate(pool.values(), 1):
-                    brief = _brief(row, i, self.failed)
-                    used += len(json.dumps(brief, ensure_ascii=False))
-                    if used > 6200 or i > 16:
-                        break
-                    candidates.append(brief)
+                candidates = list(pool.values())
                 can_search = n + 1 < rounds and self.requests + 1 < total and len(candidates) < 16
                 payload = dict(
                     task=self.task, steps=[s[:160] for s in steps], candidates=candidates, can_search=can_search
@@ -246,7 +289,7 @@ class SelectionAgent:
                     payload["review"] = "独立核对已有选择的参数和用途，必要时更正编号。"
                 messages = [
                     {"role": "system", "content": _RULE},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
                 ]
                 self.requests += 1
                 text = _bounded_call(self.config, self.sid, messages, stopped, deadline)
@@ -261,12 +304,16 @@ class SelectionAgent:
                         step, query = item.get("step"), item.get("query")
                         if type(step) is not int or not 1 <= step <= len(steps):
                             continue
-                        if not isinstance(query, str) or not 0 < len(query.strip()) <= 96 or query in seen:
+                        if not isinstance(query, str) or not 0 < len(query.strip()) <= 96:
                             continue
-                        seen.add(query)
+                        query = query.strip()
+                        if (step, query) in seen:
+                            continue
+                        seen.add((step, query))
                         if not stopped():
-                            rows.extend(recall(step, query.strip()))
-                    if any((row[0], row[1], row[2]["name"]) not in pool for row in rows):
+                            rows.extend(recall(step, query))
+                    # 仅在新候选实际装得下时发起下一次请求，保留先前编号。
+                    if append_candidates(rows):
                         continue
                     if not ids:
                         return ()
@@ -277,7 +324,7 @@ class SelectionAgent:
                     chosen.setdefault(item[0], item)
                 if not chosen:
                     # 明确弃选有别于超时、格式错误等本地降级。
-                    return None if rows and not queries else ()
+                    return None if candidates and not queries else ()
                 if self.mode == "deep" and not draft and n + 1 < rounds and self.requests < total:
                     draft = ids
                     continue

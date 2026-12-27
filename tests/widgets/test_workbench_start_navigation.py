@@ -295,3 +295,105 @@ def test_search_reuses_rows_and_reindexes_after_filtering(start_page, qtbot):
     with qtbot.waitSignal(page.pluginRequested, timeout=3000) as signal:
         js("panel.querySelector('#hit-9').click()")
     assert signal.args == ["workbench", "10"]
+
+
+def test_manager_keyboard_move_keeps_focus_order_and_hidden(start_page, qtbot):
+    page, _, js = start_page
+    js("""document.getElementById('manageBtn').click();
+        window.list=document.getElementById('mgrList');
+        window.eye=list.querySelector('.eye');eye.focus();
+        window.moveItem=(key,altKey=true)=>eye.dispatchEvent(new KeyboardEvent(
+            'keydown',{key,altKey,bubbles:true,cancelable:true}));""")
+    with qtbot.assertNotEmitted(page.prefsChanged, wait=50):
+        js("moveItem('ArrowUp');moveItem('ArrowDown',false)")
+    with qtbot.waitSignal(page.prefsChanged, timeout=1600) as signal:
+        js("moveItem('ArrowDown')")
+    assert signal.args[0][:3] == ["workbench:1", "workbench:0", "workbench:2"]
+    assert signal.args[1] == ["workbench:1"]
+    assert js("document.activeElement===eye && list.children[1].contains(eye)")
+    with qtbot.waitSignal(page.prefsChanged, timeout=1600):
+        js("moveItem('ArrowUp')")
+    assert js("document.activeElement===eye && list.firstElementChild.contains(eye)")
+
+
+def test_manager_drag_layout_reads_and_cleanup(start_page, qtbot):
+    _, _, js = start_page
+    _begin_sort(js)
+    reads = js("""(() => {
+        const proto=Element.prototype, read=proto.getBoundingClientRect;
+        let calls=0;
+        proto.getBoundingClientRect=function(){calls++;return read.call(this)};
+        try {pointer(document,'pointermove',topY+310);}
+        finally {proto.getBoundingClientRect=read;}
+        return calls;
+    })()""")
+    assert reads <= 2
+    js("pointer(document,'pointerup',topY+310)")
+    assert js("list.children[6]===row && Array.from(list.children).every(x=>!x.style.transform && !x.style.top)")
+
+
+@pytest.mark.parametrize("count", [80, 600])
+def test_search_resize_keeps_keyboard_target_and_actions_visible(start_page, qtbot, count):
+    page, _, js = start_page
+    page.set_entries([dict(key=f"workbench:{i}", kind="workbench", id=str(i), title=f"工具 {i}") for i in range(count)])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    js("""for(let i=0;i<5;i++) key('ArrowDown');
+        window.fits=()=>{
+            const active=document.getElementById(box.getAttribute('aria-activedescendant'));
+            const list=document.getElementById('popResults').getBoundingClientRect();
+            const r=active.getBoundingClientRect(), footer=panel.querySelector('.pop-foot').getBoundingClientRect();
+            return active.dataset.pick==='5' && r.top>=list.top-1 && r.bottom<=list.bottom+1 &&
+                   footer.bottom<=innerHeight && footer.top>=list.bottom &&
+                   panel.querySelector('#pluginHits + .pop-label').getBoundingClientRect().top>=list.bottom;
+        }""")
+    page.resize(310, 286)
+    qtbot.waitUntil(lambda: js("innerHeight===286"))
+    assert js("fits()")
+    assert js("""(() => {
+        const list=document.getElementById('popResults');
+        const step=panel.querySelector('.sel').getBoundingClientRect().height;
+        return Math.abs(Math.round(list.clientHeight/step)*step-list.clientHeight)<1;
+    })()""")
+    page.resize(450, 740)
+    qtbot.waitUntil(lambda: js("innerHeight===740"))
+    assert js("fits() && document.getElementById('popResults').clientHeight>=260")
+    with qtbot.waitSignal(page.pluginRequested, timeout=3000) as signal:
+        js("key('Enter')")
+    assert signal.args == ["workbench", "5"]
+
+
+def test_manager_returns_to_same_tiles_and_picks_the_new_order(start_page, qtbot):
+    page, _, js = start_page
+    js("""window.manage=()=>document.getElementById('manageBtn').click();
+        window.done=()=>document.getElementById('mgrDone').click();
+        window.grid=document.getElementById('grid');
+        window.lastTile=grid.lastElementChild;
+        manage();document.querySelector('.eye').click();done();""")
+    assert js("grid.lastElementChild===lastTile && grid.children.length===118 && !tile.isConnected")
+    js("manage();document.querySelector('.eye').click();done()")
+    assert js("grid.firstElementChild===tile && grid.children.length===119")
+    _begin_sort(js)
+    js("pointer(document,'pointermove',topY+133);pointer(document,'pointerup',topY+133);done()")
+    assert js("grid.children[1]===tile && grid.firstElementChild.dataset.key==='workbench:2'")
+    with qtbot.waitSignal(page.pluginRequested, timeout=3000) as signal:
+        js("grid.firstElementChild.click()")
+    assert signal.args == ["workbench", "2"]
+
+
+def test_manager_middle_row_can_cross_origin_and_cancel(start_page, qtbot):
+    page, _, js = start_page
+    _begin_sort(js)
+    js("""pointer(document,'pointercancel',topY+4);
+        window.middle=list.children[3];window.initial=list.scrollHeight;
+        window.stride=list.children[1].getBoundingClientRect().top-topY;
+        pointer(middle,'pointerdown',topY+3*stride+4);""")
+    # 向下越过目标行中心，向上回到目标行中心之前。
+    for destination, offset in ((0, 4), (5, 36), (1, 4)):
+        js(f"pointer(document,'pointermove',topY+{destination}*stride+{offset})")
+        qtbot.waitUntil(lambda: js(f"list.children[{destination}].classList.contains('wds-placeholder')"))
+    qtbot.waitUntil(lambda: js("""Array.from(list.children).slice(0,7).every(
+        (item,i)=>Math.abs(item.getBoundingClientRect().top-topY-i*stride)<1)"""))
+    with qtbot.assertNotEmitted(page.prefsChanged, wait=50):
+        js("key('Escape')")
+    assert js("""list.children[3]===middle && list.scrollHeight===initial &&
+        !document.querySelector('.wds-shift,.wds-dragging,.wds-placeholder')""")

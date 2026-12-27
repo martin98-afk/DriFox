@@ -11,6 +11,7 @@
 
 LLM 永远看到 DriFox 原生名，此映射器只在系统内部使用。
 """
+
 from typing import Dict, List, Optional
 
 
@@ -37,22 +38,13 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
 
     # 运行时补充别名（register_alias 写入，叠加在 registry 之上）
     _extra_aliases: Dict[str, List[str]] = {}
-    # 正向映射缓存（PERF T32）：注册表实例、注册版本或额外别名变动时重建
-    _alias_map_cache: Optional[Dict[str, List[str]]] = None
-    _alias_map_version: Optional[tuple] = None
-    _extra_alias_version: int = 0  # register_alias 自增（不经过 registry version）
-    # 反向映射缓存（registry 版本变化时失效）
-    _reverse_map: Optional[Dict[str, str]] = None
-    _reverse_version: Optional[tuple] = None
+    _extra_alias_version: int = 0
+    # 两个方向一起发布，避免并发重载时读到上一版映射和下一版版本号。
+    _alias_snapshot: Optional[tuple[tuple, Dict[str, List[str]], Dict[str, str]]] = None
 
     @classmethod
-    def _alias_map_cached(cls) -> Dict[str, List[str]]:
-        """获取别名映射缓存（内部快路径，返回共享引用，调用方只读不得改写）。
-
-        [PERF T32] 旧 _build_alias_map() 每次调用都全量重建（遍历 registry +
-        重建 dict），to_native/is_known 每次调用各触发一次 → 别名解析 O(N²)。
-        现按注册表实例、注册版本和额外别名版本 惰性重建一次，后续调用 O(1) 命中。
-        """
+    def _maps(cls):
+        """同一次批量查询共用一个注册表版本。下次调用仍复核注册表和额外别名。"""
         try:
             from . import _ensure_plugin_tools_loaded
             from .registry import ToolRegistry
@@ -63,15 +55,14 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
         except Exception:
             registry, version = None, -1
         key = (registry, version, cls._extra_alias_version)
-        cache = cls._alias_map_cache
-        if cache is not None and cls._alias_map_version == key:
+        cache = cls._alias_snapshot
+        if cache is not None and cache[0] == key:
             return cache
         try:
             result: Dict[str, List[str]] = {}
             for reg in registry.list() if registry is not None else ():
-                aliases = list(reg.aliases)
-                if aliases:
-                    result[reg.name] = aliases
+                # 空别名也要占住原生名，避免被别的插件的别名截走。
+                result[reg.name] = list(reg.aliases)
             for name, aliases in cls._extra_aliases.items():
                 result.setdefault(name, [])
                 for a in aliases:
@@ -79,62 +70,43 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
                         result[name].append(a)
         except Exception:
             result = {name: list(aliases) for name, aliases in cls._extra_aliases.items()}
-        cls._alias_map_cache = result
-        cls._alias_map_version = key
-        return result
-
-    @classmethod
-    def _build_alias_map(cls) -> Dict[str, List[str]]:
-        """从 registry 聚合全部工具的别名映射（拷贝语义：调用方可安全改写）
-
-        公开面（ALIAS_MAP / 外部调用）走本方法，与缓存隔离污染；
-        内部热路径请用 _alias_map_cached()。
-        """
-        return {name: list(aliases) for name, aliases in cls._alias_map_cached().items()}
-
-    @classmethod
-    def _reverse(cls) -> Dict[str, str]:
-        """构建反向映射（带 registry 版本缓存）"""
-        aliases_by_tool = cls._alias_map_cached()
-        version = cls._alias_map_version
-        if cls._reverse_map is not None and cls._reverse_version == version:
-            return cls._reverse_map
         reverse: Dict[str, str] = {}
-        for native, aliases in aliases_by_tool.items():
+        for native, aliases in result.items():
             for alias in aliases:
                 reverse[alias] = native
                 reverse.setdefault(alias.lower(), native)
-        cls._reverse_map = reverse
-        cls._reverse_version = version
-        return reverse
+        snapshot = key, result, reverse
+        cls._alias_snapshot = snapshot
+        return snapshot
 
+    @classmethod
+    def _build_alias_map(cls) -> Dict[str, List[str]]:
+        """公开面返回独立副本。"""
+        return {name: list(aliases) for name, aliases in cls._maps()[1].items()}
+
+    @staticmethod
+    def _resolve(name, aliases, reverse):
+        if not name:
+            return name
+        if name in aliases:
+            return name
+        lower = name.lower()
+        if lower in aliases:
+            return lower
+        return reverse.get(name) or reverse.get(lower, name)
 
     @classmethod
     def to_native(cls, name: str) -> str:
-        """将任意已知工具名转换为 DriFox 原生名
-
-        如果已经是原生名或未知名，原样返回。
-        """
+        """原生名优先，其次精确别名和忽略大小写的别名，未知名原样返回。"""
         if not name:
             return name
+        _, aliases, reverse = cls._maps()
+        return cls._resolve(name, aliases, reverse)
 
-        name_lower = name.lower()
-
-        # 快速路径：已经是原生名
-        if name_lower in cls._alias_map_cached():
-            return name_lower
-
-        reverse = cls._reverse()
-
-        # 精确匹配（保留大小写，如 "Read" → "read"）
-        if name in reverse:
-            return reverse[name]
-
-        # 不区分大小写匹配（如 "ReAd" → "read"）
-        if name_lower in reverse:
-            return reverse[name_lower]
-
-        return name  # 未知名，原样返回
+    @classmethod
+    def native_names(cls, names) -> set[str]:
+        _, aliases, reverse = cls._maps()
+        return {cls._resolve(name, aliases, reverse) for name in names}
 
     @classmethod
     def to_claude_style(cls, name: str) -> str:
@@ -159,14 +131,15 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
             return name
 
         # 先归一化到 DriFox 原生名
-        native = cls.to_native(name)
+        _, mapping, reverse = cls._maps()
+        native = cls._resolve(name, mapping, reverse)
 
         # 快速路径：原生名本身就是 Claude Code 风格（如 "mcp__xxx"）
         if native.startswith("mcp__"):
             return native
 
         # 查找别名映射中该原生名的第一个别名（通常是 Claude Code 风格）
-        aliases = cls._alias_map_cached().get(native, [])
+        aliases = mapping.get(native, [])
         if aliases:
             return aliases[0]  # 第一个别名：如 "edit" → "Edit", "read" → "Read"
 
@@ -189,8 +162,9 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
         """
         if not name:
             return False
-        native = cls.to_native(name)
-        if native in cls._alias_map_cached():
+        _, mapping, reverse = cls._maps()
+        native = cls._resolve(name, mapping, reverse)
+        if native in mapping:
             return True
         # MCP 工具（动态发现，运行时注入）
         if native.startswith("mcp__"):
@@ -205,7 +179,5 @@ class ToolNameMapper(metaclass=_ToolNameMapperMeta):
             cls._extra_aliases[native_lower] = []
         if alias not in cls._extra_aliases[native_lower]:
             cls._extra_aliases[native_lower].append(alias)
-        # 双保险：版本自增（供未来基于版本的判定）+ 直接失效两处缓存
         cls._extra_alias_version += 1
-        cls._alias_map_cache = None
-        cls._reverse_map = None
+        cls._alias_snapshot = None

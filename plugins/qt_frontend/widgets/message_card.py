@@ -662,24 +662,9 @@ class MessageCard(SimpleCardWidget):
         self._footer_provider_cost_ema: Dict[str, float] = {}
         self._footer_provider_slow_streak: Dict[str, int] = {}
         self._footer_provider_blocked: set = set()
-        # 耗时实时计时器
-        self._elapsed_timer = QTimer(self)
-        self._elapsed_timer.timeout.connect(self._update_elapsed_display)
+        # 历史卡片不启动流式节拍，计时器和动画在首次使用时随卡创建。
         self._elapsed_start_time: Optional[float] = None
-        self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(200)
-        self._anim_timer.timeout.connect(self._update_retry_status_bar)
-        self._retry_clock = QElapsedTimer()
-        self._height_anim = QVariantAnimation(self)
-        # 插值时长占位（见下：随即被 setDuration(0) 覆盖，实际长度由每轮动画
-        # 自行设置 —— 结束态收敛用 FINISH_HEIGHT_ANIM_MS，其余为 0 禁用插值）
-        self._height_anim.setDuration(Animations.EXIT_MS)
-        self._height_anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._height_anim.valueChanged.connect(self._apply_viewer_height)
-        self._height_anim.stateChanged.connect(self._on_height_anim_state_changed)
-        self._is_height_animating = False  # 动画期间抑制重复报告
-        # 禁用 Python 端的动画，依赖 JS 动画控制高度
-        self._height_anim.setDuration(0)  # 设置为0相当于禁用插值
+        self._is_height_animating = False
         self._target_viewer_height = 40
         self._last_applied_viewer_height = 40
         # 高度语义标记：True = viewer 高度靠 JS 异步上报（CodeWebViewer），
@@ -700,12 +685,6 @@ class MessageCard(SimpleCardWidget):
         # 不断送来"当前中间高度"，若照单全收会把追踪打断成锯齿（stop → 防抖 →
         # 重启）。故追踪期间一律吞掉上报，落定时由 tick 主动校正。
         self._stream_height_anim_active = False
-        # 追踪节拍器：流式高度增长的连续化。目标值（_target_viewer_height）可
-        # 随时被新上报更新，tick 每拍朝它按比例逼近 —— 天然 retarget，无动画
-        # stop/start 抖动。parent=self：随卡片销毁。
-        self._stream_height_tick = QTimer(self)
-        self._stream_height_tick.setInterval(STREAM_HEIGHT_TICK_MS)
-        self._stream_height_tick.timeout.connect(self._stream_height_tick_step)
         # [T30] 每拍逼近比例：流式 0.45；结束态 FINISH 窗口换成更缓的 0.28
         # （丝绸尾音，与页面内 CSS 过渡/FLIP 的 200~220ms 同量级收尾）。
         self._height_track_factor = STREAM_HEIGHT_TRACK_FACTOR
@@ -715,18 +694,6 @@ class MessageCard(SimpleCardWidget):
         self._last_height_delta = 0
         # 自写高度回环抑制窗口截止时刻（monotonic，0 = 无窗口）：见 _SELF_WRITE_GUARD_S
         self._viewer_write_guard_until = 0.0
-        # 🆕 流式高度防抖：减少频繁 height report 导致的 viewer resize 抖动
-        # [T29] 80 → 32ms：目标值进入追踪的频率。追踪 tick 已把"应用"
-        # 侧的节拍连续化，防抖只负责合并同一窗口内的上报，不再需要独自扛
-        # 削峰 —— 拉长只会平白增加"文字已出、目标未到"的滞后。
-        self._stream_height_timer = QTimer(self)
-        self._stream_height_timer.setSingleShot(True)
-        # [T28/P0-2] 与 card_render_core.STREAM_HEIGHT_TICK_MS 对齐单一节拍，
-        # 消除 30/32/40 三层互质节拍的漂移叠加。
-        # [T34→P1步骤4] 演化为独立常量 STREAM_HEIGHT_DEBOUNCE_MS：追踪 tick
-        # 降频 33ms 后防抖仍保持 16ms 单帧，只降追踪拍频率、不增加上报滞后。
-        self._stream_height_timer.setInterval(STREAM_HEIGHT_DEBOUNCE_MS)
-        self._stream_height_timer.timeout.connect(self._apply_debounced_height)
         self._debounced_target_height = 40
         self._theme = self._build_theme(role, error)
         self._base_bg = self._theme["bg"]
@@ -806,10 +773,6 @@ class MessageCard(SimpleCardWidget):
         # [E6] 流式协议状态机增量检测状态（append_text 首批懒建；流重置/finish/cleanup 置 None）
         self._proto_state: Optional[dict] = None
         self._pending_content: str | list | None = None
-        # 首段直接渲染，后续从活动块合并刷新。
-        self._streaming_live_timer = QTimer(self)
-        self._streaming_live_timer.setSingleShot(True)
-        self._streaming_live_timer.timeout.connect(self._flush_streaming_live)
         # 用户气泡只承载正文。助手气泡还会追加内嵌面板，正文需要独立容器。
         self._viewer_container = MessageBubble("right", self) if role == "user" else QWidget(self)
         self._viewer_layout = QVBoxLayout(self._viewer_container)
@@ -1269,7 +1232,7 @@ class MessageCard(SimpleCardWidget):
         # 耗时
         if elapsed is not None:
             self._set_footer_streaming(False)
-            self._elapsed_timer.stop()
+            self._stop_existing_timer("_elapsed_timer")
             self._elapsed_start_time = None
             if self._footer_bar is not None:
                 try:
@@ -1737,7 +1700,7 @@ class MessageCard(SimpleCardWidget):
     def _update_elapsed_display(self):
         """实时更新耗时显示 + 插件页脚信息项（流式跟随刷新）"""
         if self._elapsed_start_time is None:
-            self._elapsed_timer.stop()
+            self._stop_existing_timer("_elapsed_timer")
             return
         # [V1] 可见性门控：隐藏 tab 跳过 label setText（空转），
         # elapsed 基于 _elapsed_start_time 绝对时间戳计算，恢复后数值依然准确。
@@ -2773,6 +2736,62 @@ class MessageCard(SimpleCardWidget):
 
 
     @cached_property
+    def _elapsed_timer(self) -> QTimer:
+        timer = QTimer(self)
+        timer.timeout.connect(self._update_elapsed_display)
+        return timer
+
+    @cached_property
+    def _anim_timer(self) -> QTimer:
+        timer = QTimer(self)
+        timer.setInterval(200)
+        timer.timeout.connect(self._update_retry_status_bar)
+        return timer
+
+    @cached_property
+    def _retry_clock(self) -> QElapsedTimer:
+        return QElapsedTimer()
+
+    @cached_property
+    def _height_anim(self) -> QVariantAnimation:
+        # 页面自行过渡高度，保留显式使用 Qt 插值的入口。
+        anim = QVariantAnimation(self)
+        anim.setDuration(0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.valueChanged.connect(self._apply_viewer_height)
+        anim.stateChanged.connect(self._on_height_anim_state_changed)
+        return anim
+
+    @cached_property
+    def _stream_height_tick(self) -> QTimer:
+        timer = QTimer(self)
+        timer.setInterval(STREAM_HEIGHT_TICK_MS)
+        timer.timeout.connect(self._stream_height_tick_step)
+        return timer
+
+    @cached_property
+    def _stream_height_timer(self) -> QTimer:
+        # 上报合并保持单帧防抖，与高度追踪的刷新频率分开。
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(STREAM_HEIGHT_DEBOUNCE_MS)
+        timer.timeout.connect(self._apply_debounced_height)
+        return timer
+
+    @cached_property
+    def _streaming_live_timer(self) -> QTimer:
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._flush_streaming_live)
+        return timer
+
+    def _stop_existing_timer(self, name: str) -> None:
+        # 隐藏、复用和历史收尾时不能为了停表而实例化它。
+        timer = self.__dict__.get(name)
+        if timer is not None:
+            timer.stop()
+
+    @cached_property
     def resize_placeholder(self) -> QFrame:
         if self.role == "user":
             raise AttributeError("用户气泡没有拖动占位控件")
@@ -2976,7 +2995,7 @@ class MessageCard(SimpleCardWidget):
         self._retrying = False
         self.error = False  # 重试成功后清除错误状态
         try:
-            self._anim_timer.stop()
+            self._stop_existing_timer("_anim_timer")
         except RuntimeError:
             return
         self._apply_card_style()
@@ -3016,7 +3035,7 @@ class MessageCard(SimpleCardWidget):
 
     def stop_retry_anim(self):
         """停止重试状态提示。"""
-        self._anim_timer.stop()
+        self._stop_existing_timer("_anim_timer")
         self._retrying = False
         self.error = False
         if self._error_card is not None:
@@ -3269,7 +3288,7 @@ class MessageCard(SimpleCardWidget):
             self._set_footer_streaming(False, animate=False)
             self._dismiss_waiting_indicator()
             self._retrying = False
-            self._anim_timer.stop()
+            self._stop_existing_timer("_anim_timer")
             self._show_error_card(error_message)
             # 检测深浅色模式，选择合适背景
             try:
@@ -3349,11 +3368,11 @@ class MessageCard(SimpleCardWidget):
     def _apply_group_height(self, h):
         """用户开合工具区或分组后，直接采用页面已落位的高度。"""
         self._reset_collapse_guard()
-        self._stream_height_timer.stop()
+        self._stop_existing_timer("_stream_height_timer")
         self._cancel_pending_shrink()
         if self._stream_height_anim_active:
             self._stop_stream_height_track()
-        self._height_anim.stop()
+        self._stop_existing_timer("_height_anim")
         self._target_viewer_height = min(h, self.viewer.body_max_height_cap())
         # 限高查看页可能迟报开合前的 scrollHeight。整卡改按排版高度上报，
         # 允许图片、图表等在折叠后立即撑开正文。
@@ -3444,7 +3463,7 @@ class MessageCard(SimpleCardWidget):
             # 大台阶不能等插值：当前视口会裁掉整行正文。复用统一的 snap 阈值，
             # 仅小步增长留给下方的合并追踪，避免对每个高度回报同步 resize。
             if target_height - current_height >= STREAM_HEIGHT_SNAP_GAP_PX:
-                self._stream_height_timer.stop()
+                self._stop_existing_timer("_stream_height_timer")
                 if self._stream_height_anim_active:
                     self._stop_stream_height_track()
                 self._target_viewer_height = target_height
@@ -3512,7 +3531,7 @@ class MessageCard(SimpleCardWidget):
         # 若每次立即 resize viewer 会导致卡片高度持续跳动、主滚动区不稳定。
         # 防抖后只有最后一次高度在 80ms 窗口到期后被应用，大幅减少 resize 频率。
         if self._streaming:
-            if self._height_anim.state() == QVariantAnimation.Running:
+            if "_height_anim" in self.__dict__ and self._height_anim.state() == QVariantAnimation.Running:
                 self._height_anim.stop()
             self._debounced_target_height = target_height
             if not self._stream_height_timer.isActive():
@@ -3540,7 +3559,7 @@ class MessageCard(SimpleCardWidget):
 
         # 非流式小变化（<10px）→ 立即跳转避免闪烁
         if abs(target_height - current_height) < 10:
-            if self._height_anim.state() == QVariantAnimation.Running:
+            if "_height_anim" in self.__dict__ and self._height_anim.state() == QVariantAnimation.Running:
                 self._height_anim.stop()
             self._apply_viewer_height(target_height)
             return
@@ -3887,9 +3906,9 @@ class MessageCard(SimpleCardWidget):
     def _snap_viewer_height(self, target: int) -> None:
         # 与常规大变化路径同口径：先停掉会写回旧高度的动画/追踪/挂起，
         # 再跳过容器动画落地（避免下一帧被 FINISH 缓动弹回）。
-        if self._height_anim.state() == QVariantAnimation.Running:
+        if "_height_anim" in self.__dict__ and self._height_anim.state() == QVariantAnimation.Running:
             self._height_anim.stop()
-        self._stream_height_timer.stop()
+        self._stop_existing_timer("_stream_height_timer")
         self._cancel_pending_shrink()
         if self._stream_height_anim_active:
             self._stop_stream_height_track()
@@ -4019,7 +4038,7 @@ class MessageCard(SimpleCardWidget):
                 return False
             if self.__dict__.get("_queued_height_batch") is not None or getattr(self, "_pending_viewer_height", None) is not None:
                 return False
-            tick = getattr(self, "_stream_height_tick", None)
+            tick = self.__dict__.get("_stream_height_tick")
             if tick is not None and tick.isActive():
                 return False
             applied = int(getattr(self, "_last_applied_viewer_height", 40) or 40)
@@ -4220,7 +4239,8 @@ class MessageCard(SimpleCardWidget):
         # 回环里再逐拍 runJavaScript 是纯浪费（JS 侧 _dfxAppendStreamText 文本
         # 追加时已同步卡内滚底）；落定拍（value≈target）不跳过，收敛姿态由它保底。
         _tick_intermediate = (
-            self._stream_height_tick.isActive()
+            self._streaming
+            and self._stream_height_tick.isActive()
             and abs(getattr(self, "_target_viewer_height", 0) - value) > STREAM_HEIGHT_TRACK_EPSILON
         )
         if (
@@ -4504,7 +4524,7 @@ class MessageCard(SimpleCardWidget):
         super().enterEvent(event)
 
     def hideEvent(self, event):
-        self._anim_timer.stop()
+        self._stop_existing_timer("_anim_timer")
         if self.role == "user" and self._user_action_btns is not None:
             self._user_action_btns.hide()
         super().hideEvent(event)
@@ -5232,43 +5252,39 @@ class MessageCard(SimpleCardWidget):
         self._pending_welcome_md = welcome_md
         self.ensure_rendered()
 
-    def rerender_custom_blocks(self, plugin_name: str = "") -> bool:
-        """插件热重载后重绘该插件渲染的自定义内容块（custom block）
-
-        已渲染消息的 HTML 是加载时刻的快照：content renderer 的 render_func
-        在 content_to_markdown 时执行一次，热重载不会自动重绘。本方法
-        检测本卡片是否包含属于该插件的 custom 块（plugin_name 为空 = 全部），
-        命中则用最新 render_func 重新生成 markdown 并刷新视图；未命中零开销。
-
-        Returns:
-            True 表示已重绘；False 表示本卡片无该插件的 custom 块（无需处理）。
-        """
+    def rerender_custom_blocks(self, plugin_name: str = "", *, changed_types: frozenset[str] | None = None) -> bool:
+        """重新绘制已挂载的自定义块。显式类型集合包含已卸载的类型，空字符串匹配全部。"""
         blocks = getattr(self, "_content_data", None)
-        if self.role != "assistant" or not blocks:
+        if self.role != "assistant" or not blocks or not self._lazy_rendered or self.viewer is None:
             return False
-        # [E6] 热重载撞流式（罕见）：读权威方固化防 pending 丢进 content_to_markdown
-        self._solidify_text_blocks()
-        blocks = self._content_data
-        from ..ui_plugin_registry import UIPluginRegistry
-
-        registry = UIPluginRegistry.get_instance()
-        hit = False
         for block in blocks:
             if not isinstance(block, dict) or block.get("type") != "custom":
                 continue
-            custom_type = block.get("custom_type", "")
-            if not custom_type:
+            kind = block.get("custom_type")
+            if not isinstance(kind, str) or not kind:
                 continue
-            info = registry.get_content_renderer(custom_type)
-            if info is not None and (not plugin_name or info.plugin_name == plugin_name):
-                hit = True
-                break
-        if not hit:
+            if changed_types is not None:
+                if "" in changed_types or kind in changed_types:
+                    break
+            else:
+                from ..ui_plugin_registry import UIPluginRegistry
+
+                info = UIPluginRegistry.get_instance().get_content_renderer(kind)
+                if info is not None and (not plugin_name or info.plugin_name == plugin_name):
+                    break
+        else:
             return False
+        # 只有命中的消息需要固化流式片段。未挂载的卡片首次展示时自然使用最新入口。
+        self._solidify_text_blocks()
+        viewer = self.viewer
         rendered = content_to_markdown(blocks)
-        if not self._lazy_rendered:
-            # 懒渲染尚未执行：无需主动重绘，下次 ensure_rendered 自然用新 render_func
-            return True
+        # 渲染器可能同步切换会话或回收视图，旧结果不能交给另一张卡片。
+        if self.viewer is not viewer or self._content_data is not blocks or not self._lazy_rendered:
+            return False
+        self._height_cache.clear()
+        cache = getattr(self.viewer, "_block_cache", None)
+        if cache is not None:
+            cache.invalidate_custom()
         if hasattr(self.viewer, "_markdown_text"):
             self.viewer._markdown_text = rendered
             # 内容整体替换：失效差量渲染缓存，强制全量渲染建立新基线（同 set_content）
@@ -5575,7 +5591,7 @@ class MessageCard(SimpleCardWidget):
                 self.viewer._fence_text_streaming = _fence_unclosed
             if was_thinking and getattr(self.viewer, "_render_v2", True) is False:
                 self.viewer._needs_full_render = True
-            self._streaming_live_timer.stop()
+            self._stop_existing_timer("_streaming_live_timer")
             # <think> 已闭合或无 think 标签：恢复正常渲染
             self.viewer._think_text_streaming_started = False
             # 恢复 _thinking_finalized：避免 _render_markdown_to_html 误剥离
@@ -6131,7 +6147,7 @@ class MessageCard(SimpleCardWidget):
         # 避免后续 reasoning 内容合并进已完成的旧思考块导致多轮思考堆积顶部。
         self._active_thinking_block = self._content_data[-1]
         # 结束上一块的定时刷新。
-        self._streaming_live_timer.stop()
+        self._stop_existing_timer("_streaming_live_timer")
         # 新一轮思考开始，仅重置 streaming 标志。
         # _thinking_finalized 留在 True（上一轮已完成），直到新 reasoning chunk 到达
         # （append_reasoning 首 chunk）才置为 False，防止在两轮之间的窗口期，
@@ -6536,7 +6552,7 @@ class MessageCard(SimpleCardWidget):
         # （下一轮思考由 start_new_thinking_block 创建新块并重新登记）。
         self._active_thinking_block = None
         # 完成态会读取整块，取消待发的预览刷新。
-        self._streaming_live_timer.stop()
+        self._stop_existing_timer("_streaming_live_timer")
         # 保持原始 content 用于 block-key 计算，确保与 _inject_think_cards
         # （通过 _build_incremental_md）产生的 key 一致。
         # 否则每次 _perform_update → reorganizeContent 会因 key 不匹配
@@ -7204,12 +7220,10 @@ class MessageCard(SimpleCardWidget):
             if not history and self._context_activity_running():
                 self.update_context_activity({"kind": "interrupted"})
             self._dismiss_waiting_indicator()
-            self._streaming_live_timer.stop()
-            # [PERF] 先停 20fps 流式脉冲动画：它会周期性 update() 整卡（重绘
-            # 渐变边框/流动光点），与紧随其后的最终全量渲染抢主线程。
-            # 这里只停定时器，不改任何状态标记（仍由下方 stop_streaming_anim 收尾）。
+            self._stop_existing_timer("_streaming_live_timer")
+            # 先停重试状态刷新，状态标记仍由 stop_streaming_anim 收尾。
             try:
-                self._anim_timer.stop()
+                self._stop_existing_timer("_anim_timer")
             except RuntimeError:
                 pass
             # [兜底] 停页脚耗时计时器：finish_streaming 是所有流式收尾路径的必经点
@@ -7219,7 +7233,7 @@ class MessageCard(SimpleCardWidget):
             # 正常路径 set_meta_info 已先停过，此处幂等；工具迭代的重启由
             # _on_stream_started 的 _elapsed_start_time is None 守卫负责，行为不变。
             try:
-                self._elapsed_timer.stop()
+                self._stop_existing_timer("_elapsed_timer")
                 self._elapsed_start_time = None
             except RuntimeError:
                 pass
@@ -7228,7 +7242,8 @@ class MessageCard(SimpleCardWidget):
             # [T29] 流式追踪落定：防抖/追踪都停，避免结束后的非流式收敛与
             # 追踪 tick 双写 viewer 高度（追踪的 _target_viewer_height 是流式
             # 旧目标，结束后应交回 FINISH 窗口的缓动路径）。
-            if self._stream_height_anim_active or self._stream_height_tick.isActive():
+            tick = self.__dict__.get("_stream_height_tick")
+            if self._stream_height_anim_active or (tick is not None and tick.isActive()):
                 self._stop_stream_height_track()
             # 🆕 打开结束态高度缓动窗口：坞态归位 + 最终重排后卡片高度会一次收敛
             # 数百 px，交由 _update_height 缓动（只服务一次，消费或超时即失效）。
@@ -7236,7 +7251,7 @@ class MessageCard(SimpleCardWidget):
             interrupted = force_dock_off and isinstance(self.viewer, CodeWebViewer) and self.viewer._render_v2
             if interrupted:
                 # 停止后页面直接提交最终排版，不能再让 Qt 从旧高度缓动追赶。
-                self._stream_height_timer.stop()
+                self._stop_existing_timer("_stream_height_timer")
                 self._finish_height_anim_until = self._dock_collapse_until = 0.0
                 self._finish_height_anim_left = 0
             elif not history:

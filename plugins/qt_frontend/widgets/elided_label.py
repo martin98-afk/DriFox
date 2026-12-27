@@ -32,6 +32,9 @@ _SCROLL_SPEED_PX_S = 45.0  # 基准速度（px/s）
 _SCROLL_MAX_TRAVERSE_S = 8.0  # 超长文本提速，保证一趟不超过 8 秒
 _SCROLL_EDGE_PAUSE_S = 0.9  # 到两端各停一下，首尾读得清
 
+# 只有不含组合字符、双向控制和上下文变形的常见路径才适合截取两端测量。
+_SIMPLE_PATH = re.compile(r"[ -~\u4e00-\u9fff\u3000-\u3002\uff01-\uff5e]+")
+
 
 def _to_single_line(text: str) -> str:
     """把含控制字符的文本归一成单行（控制字符替成空格，长度不变）
@@ -69,12 +72,13 @@ class _ElidedLabel(QLabel):
         super().__init__(text, parent)
         self._full_text = text
         self._single_line = _to_single_line(text)
+        self._edge_text = None
         self._elide_mode = elide_mode  # 省略方式（标题/预览用 Middle，角色名用 Right）
         self._hl_query = ""
         self._hl_queries: List[str] = []  # 多关键字高亮
         self._hl_color = ""
         # ── 全文宽度缓存（避免每拍 horizontalAdvance 全文重测）──
-        # 失效点三处缺一不可：setText / setHighlights / FontChange 事件。
+        # 全文按普通文本测量，仅文本或字体变化时失效。
         # **不要在 resizeEvent 里清**：文本宽度与控件宽度无关，清掉反而让每次
         # resize 都重测全文；宽度变化已由 _last_elided_w 短路判定覆盖。
         self._full_text_w: int | None = None
@@ -106,6 +110,8 @@ class _ElidedLabel(QLabel):
         if text != self._full_text:
             self._full_text = text
             self._single_line = _to_single_line(text)
+            self._edge_text = None
+            self._full_text_w = None
             if not self._hover_scroll:
                 self.setToolTip(text)
         elif (
@@ -139,7 +145,6 @@ class _ElidedLabel(QLabel):
         self._hl_queries = list(queries)
         self._hl_query = queries[0] if queries else ""  # 主查询用于省略锚定
         self._hl_color = color
-        self._full_text_w = None  # 高亮态可能切富文本渲染，全文宽度需重测
         self._last_elided_w = -1  # 渲染分支变了，同宽度也要重算
         self._reset_scroll()  # 富文本高亮与自绘滚动互斥，进高亮态先停滚
         self._update_elided()
@@ -147,15 +152,24 @@ class _ElidedLabel(QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_elided()
-        # 注意：不在这里停滚。hover 弹出关闭按钮等会让标题变窄 → 恰好是本控件
-        # resize；停掉就再也滚不起来。宽度变化由滚动 tick 重算可滚距离抵消。
+        # 拉宽到能显示完整标题时立即退出自绘，不能等端点停留的 900 ms。
+        # 悬停弹出关闭按钮后变窄则按正常延迟起滚，已有动画不重启。
+        if self._hovering and self._hover_scroll:
+            self._sync_hover_scroll()
 
     # ── hover 滚动播放 ────────────────────────────────────
 
     def enterEvent(self, event):
         super().enterEvent(event)
         self._hovering = True
-        if not self._hover_scroll_allowed():
+        if self._hover_scroll:
+            self._sync_hover_scroll()
+
+    def _sync_hover_scroll(self):
+        if not self._hover_scroll_allowed() or self.text() == self._single_line:
+            self._reset_scroll()
+            return
+        if self._is_scrolling() or (self._scroll_delay_timer is not None and self._scroll_delay_timer.isActive()):
             return
         self._ensure_scroll_timers()
         self._scroll_delay_timer.start(_SCROLL_START_DELAY_MS)
@@ -396,8 +410,27 @@ class _ElidedLabel(QLabel):
 
     def _plain_elide(self, width: int) -> str:
         """标准省略（默认 ElideMiddle；角色名等前缀有辨识度的文本可改 ElideRight）"""
-        fm = self.fontMetrics()
-        return fm.elidedText(self._single_line, self._elide_mode, width)
+        if self._full_text_w is not None and self._full_text_w < width:
+            return self._single_line
+        return self._elide_edges(self.fontMetrics(), self._elide_mode, width)
+
+    def _elide_edges(self, fm, mode, width):
+        """拖动分栏时只排版可能露出的两端，靠近截取边界就交回 Qt 全文处理。"""
+        text = self._single_line
+        if len(text) > 192 and mode != Qt.ElideNone:
+            if self._edge_text is None:
+                self._edge_text = text[:64] + text[-64:] if _SIMPLE_PATH.fullmatch(text) else ""
+            if self._edge_text:
+                sample = self._edge_text
+                if mode == Qt.ElideLeft:
+                    sample = sample[-64:]
+                elif mode == Qt.ElideRight:
+                    sample = sample[:64]
+                result = fm.elidedText(sample, mode, width)
+                # 任一端最多取 60 字，两端各留出字形连写与字距调整所需的上下文。
+                if len(result) <= 60:
+                    return result
+        return fm.elidedText(text, mode, width)
 
     def _elide_highlight_aware(self, width: int) -> str:
         """高亮感知的智能省略 — 确保匹配内容始终可见
@@ -428,12 +461,12 @@ class _ElidedLabel(QLabel):
             return fm.elidedText(actual_match, Qt.ElideRight, width)
 
         # 策略 1：尝试 ElideLeft（匹配靠右时生效）
-        elided_left = fm.elidedText(text, Qt.ElideLeft, width)
+        elided_left = self._elide_edges(fm, Qt.ElideLeft, width)
         if actual_match.lower() in elided_left.lower():
             return elided_left
 
         # 策略 2：尝试 ElideRight（匹配靠左时生效）
-        elided_right = fm.elidedText(text, Qt.ElideRight, width)
+        elided_right = self._elide_edges(fm, Qt.ElideRight, width)
         if actual_match.lower() in elided_right.lower():
             return elided_right
 

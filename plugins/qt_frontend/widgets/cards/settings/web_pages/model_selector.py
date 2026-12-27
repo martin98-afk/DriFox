@@ -25,13 +25,12 @@ def theme() -> str:
     transitions = "" if motion == "1" else (
         "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
     )
+    # 与设置页面和工作台共用当前主题，亮色主题也跟随用户配置的强调色。
     palette = (
         "--paper:var(--surface);--band:var(--sunken);--line:var(--border);--ink:var(--text);"
         "--muted:var(--text-secondary);--blue:var(--accent);--picked:var(--selected);--over:var(--hover);"
-        "--field:var(--sunken);--stroke:var(--border);color-scheme:dark"
-        if _is_dark() else
-        "--paper:#fff;--band:#f1f6fc;--line:#dfe9f5;--ink:#192e48;--muted:#4f647e;"
-        "--blue:#154fc5;--picked:#e4efff;--over:#f0f5fc;--field:#fff;--stroke:#becfe4;color-scheme:light"
+        "--field:var(--sunken);--stroke:var(--border);"
+        + ("color-scheme:dark" if _is_dark() else "color-scheme:light")
     )
     # 追加在 _font_css 之后：同选择器后写生效，只影响本卡片
     return (
@@ -61,7 +60,7 @@ body { display:flex; flex-direction:column; color:var(--ink); line-height:1.3;
 button,input { font:inherit; color:inherit; background:transparent; padding:0; border:0; min-width:0 }
 button { cursor:pointer; border-radius:var(--r-control) }
 .action, .gedit, .textbtn, #close, #clear, #pclose, footer > label {
-  transition:background-color .12s ease-out, border-color .12s ease-out, color .12s ease-out }
+  transition:background-color var(--hover-ms) ease-out, border-color var(--hover-ms) ease-out, color var(--hover-ms) ease-out }
 .action:active, .gedit:active, .textbtn:active { background:var(--picked); color:var(--blue) }
 button:focus-visible { outline:2px solid var(--blue); outline-offset:-2px }
 button:hover { background:var(--over) }
@@ -75,7 +74,9 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 #title,#pinned { grid-column:1; display:flex; align-items:center; gap:6px; font-size:1.05em;
   font-weight:650; white-space:nowrap; overflow:hidden; padding-left:2px; text-align:left }
 #count,.count { font-weight:500; color:var(--muted); margin-left:8px; font-size:.86em }
-#count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px }
+#count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px;
+  font-variant-numeric:tabular-nums; transition:background-color var(--hover-ms) ease-out,color var(--hover-ms) ease-out }
+#count.filtered { color:var(--blue); background:var(--picked) }
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
 #list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px var(--pad) }
@@ -93,7 +94,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
   align-items:center; justify-content:center; font-size:.72em; font-weight:650;
   background:var(--picked); color:var(--blue) }
 .group b,#pinned b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600 }
-.arrow { font-size:.83em; color:var(--muted); transition:transform .12s ease-out }
+.arrow { font-size:.83em; color:var(--muted); transition:transform var(--hover-ms) ease-out }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
 #pinned { padding-left:6px; color:var(--blue) }
 .count { margin-left:0 }
@@ -102,17 +103,17 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .windowed .model { position:absolute; left:0; height:2.1em }
 .windowed .price { line-height:1.12; max-height:2.24em; overflow:hidden }
 .model { width:100%; min-height:2.1em; padding:0 var(--pad); text-align:left;
-  display:grid; align-items:center; transition:background-color .12s ease-out;
+  display:grid; align-items:center; transition:background-color var(--hover-ms) ease-out;
   grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) }
 /* 搜索框保留输入焦点。短线表示键盘目标，勾选始终表示已生效的模型。 */
 .model.pointed {
   background:linear-gradient(var(--blue),var(--blue)) 4px center / 3px 1.15em no-repeat var(--over);
-  animation:point-row .12s ease-out }
+  animation:point-row var(--hover-ms) ease-out }
 @keyframes point-row { from { background-size:3px .55em } to { background-size:3px 1.15em } }
 .model:active { background-color:var(--picked) }
 .model[aria-selected=true] { background-color:var(--picked); color:var(--blue) }
 @media (prefers-reduced-motion:reduce) {
-  .model { transition:none }
+  #count,.model { transition:none }
   .model.pointed { animation:none }
 }
 .model[aria-selected=true] .name { font-weight:650 }
@@ -148,7 +149,8 @@ footer { border-top:1px solid var(--line); background:var(--band); padding:8px v
 .action span { display:none }
 .action:hover { background:var(--picked); color:var(--blue) }
 footer > label { flex:1; min-width:0; padding-right:6px; color:var(--muted) }
-footer > label:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px rgba(49,104,219,.13); color:var(--blue) }
+footer > label { transition:border-color var(--hover-ms) ease-out,box-shadow var(--hover-ms) ease-out }
+footer > label:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px var(--picked); color:var(--blue) }
 input { flex:1; outline:none; width:100%; height:100%; color:var(--ink) }
 input::placeholder { color:var(--muted) }
 #keys { display:none; font-size:.86em; color:var(--muted); white-space:nowrap; margin-left:4px; gap:5px }
@@ -156,11 +158,17 @@ kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid v
 #tip { position:absolute; z-index:2; border-radius:8px; background:var(--paper); border:1px solid var(--stroke);
   pointer-events:none; max-width:90%; white-space:pre-wrap; overflow-wrap:anywhere; padding:8px 12px }
 .tight { --cost:50px; --features:76px; --pad:11px; --tail:28px }
-.tight #keys,.small #unit { display:none }
+.tight #keys,.tight #unit { display:none }
+.tight #count { flex:none; margin-left:0; padding:1px 5px }
+.tight #title { font-size:1em }
 .tight .action { padding:0 6px }
-.compact { --cost:46px; --features:70px; --indent:18px; --tail:26px }
-.compact #unit { display:none }
-.small { --features:auto }
+/* 保留三列价格与能力图标，给型号末尾的版本号留出空间。 */
+.compact { --cost:36px; --features:58px; --pad:6px; --indent:15px; --tail:20px }
+.compact .caps { gap:2px; padding:0 2px }
+.compact .badge svg { width:16px; height:16px }
+.compact .price { font-size:11px }
+.compact #title { font-size:min(1em, 15px); gap:4px }
+.small { --features:52px }
 .small .action em { display:none }
 .narrow { --cost:30px; --features:0px }
 .narrow .caps,.narrow header > .caps { display:none }
@@ -201,9 +209,9 @@ body.in-params > #list { pointer-events:none }
 .pfield input[type=text], .pfield input[type=password], .pfield input[type=number], .pfield select {
   flex:1; min-width:0; height:2em; padding:0 8px; border:1px solid var(--stroke);
   border-radius:var(--r-control); background:var(--field); color:var(--ink); font:inherit; font-size:.94em;
-  outline:none; transition:border-color .12s, box-shadow .12s }
+  outline:none; transition:border-color var(--hover-ms), box-shadow var(--hover-ms) }
 .pfield input:focus, .pfield select:focus {
-  border-color:var(--blue); box-shadow:0 0 0 3px rgba(49,104,219,.13) }
+  border-color:var(--blue); box-shadow:0 0 0 3px var(--picked) }
 .pfield input[type=number] { -moz-appearance:textfield }
 .pfield input[type=number]::-webkit-outer-spin-button,
 .pfield input[type=number]::-webkit-inner-spin-button { -webkit-appearance:none; margin:0 }
@@ -215,9 +223,9 @@ body.in-params > #list { pointer-events:none }
 .pchoose { flex:1; width:100%; height:2em; padding:0 24px 0 8px; border:1px solid var(--stroke);
   border-radius:var(--r-control); background:var(--field); color:var(--ink); font:inherit; font-size:.94em;
   text-align:left; cursor:pointer; position:relative; overflow:hidden; white-space:nowrap;
-  text-overflow:ellipsis; transition:border-color .12s, box-shadow .12s }
+  text-overflow:ellipsis; transition:border-color var(--hover-ms), box-shadow var(--hover-ms) }
 .pchoose:focus, .pchoose[aria-expanded="true"] { border-color:var(--blue);
-  box-shadow:0 0 0 3px rgba(49,104,219,.13) }
+  box-shadow:0 0 0 3px var(--picked) }
 .pchoose::after { content:''; position:absolute; right:9px; top:50%; width:5px; height:5px;
   border-right:1.6px solid var(--muted); border-bottom:1.6px solid var(--muted);
   transform:translateY(-70%) rotate(45deg); pointer-events:none }
@@ -228,7 +236,7 @@ body.in-params > #list { pointer-events:none }
   display:flex; align-items:center; justify-content:center; border:0; background:transparent;
   border-radius:5px; color:var(--muted); cursor:pointer; padding:0 }
 .pcaret:hover { background:var(--over); color:var(--blue) }
-.pcaret svg { width:12px; height:12px; transition:transform .14s }
+.pcaret svg { width:12px; height:12px; transition:transform var(--hover-ms) }
 .pcaret[aria-expanded="true"] svg { transform:rotate(180deg) }
 .pmenu { position:absolute; left:0; right:0; top:calc(100% + 4px); z-index:3;
   background:var(--paper); border:1px solid var(--stroke); border-radius:8px; padding:4px;
@@ -240,11 +248,11 @@ body.in-params > #list { pointer-events:none }
 .pmenu button:hover, .pmenu button.on { background:var(--picked); color:var(--blue) }
 .pmenu em { font-style:normal; font-size:.9em; color:var(--muted); font-variant-numeric:tabular-nums }
 .pswitch { flex:none; width:var(--switch-w); height:var(--switch-h); border-radius:var(--switch-h);
-  position:relative; cursor:pointer; transition:background-color .12s ease-out; border:0; padding:0;
+  position:relative; cursor:pointer; transition:background-color var(--hover-ms) ease-out; border:0; padding:0;
   background:rgba(119,127,141,.46) }
 .pswitch::after { content:''; position:absolute; top:3px; left:3px; width:calc(var(--switch-h) - 6px);
   height:calc(var(--switch-h) - 6px); border-radius:50%; background:#fff;
-  transition:transform .12s ease-out, background-color .12s ease-out }
+  transition:transform var(--hover-ms) ease-out, background-color var(--hover-ms) ease-out }
 .pswitch[aria-checked=true] { background:var(--accent) }
 .pswitch[aria-checked=true]::after {
   transform:translateX(calc(var(--switch-w) - var(--switch-h))); background:var(--switch-knob) }
@@ -257,7 +265,7 @@ body.in-params > #list { pointer-events:none }
   background:linear-gradient(to right, var(--accent) var(--value), var(--stroke) var(--value)) }
 .ptrack::after { content:''; position:absolute; left:var(--value); top:50%; width:14px; height:14px;
   transform:translate(-50%,-50%); border-radius:50%; background:var(--accent); border:2px solid var(--paper);
-  box-shadow:0 1px 3px rgba(0,0,0,.24); transition:box-shadow .12s ease-out }
+  box-shadow:0 1px 3px rgba(0,0,0,.24); transition:box-shadow var(--hover-ms) ease-out }
 .pslider:hover .ptrack::after, .pslider:focus-within .ptrack::after {
   box-shadow:0 0 0 2px var(--accent) }
 .prange b { flex:none; width:2.7em; text-align:right; font-size:.9em; font-weight:500; color:var(--muted) }
@@ -276,7 +284,8 @@ _BODY = """<body>
 <header>
   <div id="title">选择模型<span id="count"></span><span id="unit">$/M</span></div>
   <button id="pinned" hidden></button>
-  <span class="price">输入</span><span class="price">输出</span><span class="price">缓存读</span>
+  <span class="price" title="输入 $/M">输入</span><span class="price" title="输出 $/M">输出</span>
+  <span class="price" title="缓存读 $/M">缓存读</span>
   <span class="caps">能力</span>
   <button id="close" aria-label="关闭"></button>
 </header>
@@ -381,8 +390,8 @@ function reportHeight() {
 function layout(measure = true) {
   const width = document.body.clientWidth;
   // 按像素判定：em 会随字号漂移，16px 时曾把 482 宽误判成窄档，价格列被压掉。
-  document.body.classList.toggle('tight', width < 420);
-  document.body.classList.toggle('compact', width < 360);
+  document.body.classList.toggle('tight', width < 478);
+  document.body.classList.toggle('compact', width < 406);
   document.body.classList.toggle('small', width < 300);
   document.body.classList.toggle('narrow', width < 240);
   syncHeader();
@@ -407,12 +416,21 @@ function unmountRow(item) {
   recentRows.set(item, row);
   if (recentRows.size > 96) recentRows.delete(recentRows.keys().next().value);
 }
-function mountRows() {
+function mountRows(fromTop = false) {
   if (!windowed || window.innerWidth <= 1) return;
-  const area = list.getBoundingClientRect();
+  // 搜索总从顶部开始。按列表最大高度和最小字号预留一屏半，
+  // 忽略分组头只会多挂几行，避免先写占位高度再逐组强制测量。
+  let remaining = Math.ceil(1.5 * 368 / (2.1 * 13));
+  const area = fromTop ? null : list.getBoundingClientRect();
   const ranges = [];
   for (const g of groups) {
     if (g.section.hidden || g.body.hidden || !g.matches.length) continue;
+    if (fromTop) {
+      const end = Math.min(remaining, g.matches.length);
+      remaining -= end;
+      if (end || g.mounted.size) ranges.push({g, start:0, end});
+      continue;
+    }
     const box = g.body.getBoundingClientRect();
     const step = box.height / g.matches.length;
     if (!step) continue;
@@ -459,26 +477,29 @@ function reveal(item, center) {
   else return false;
   return true;
 }
-function point(item, ensureVisible = true) {
+function point(item, ensureVisible = true, fromTop = false) {
   // 方向键移动到同一屏内已挂载的行时，只改新旧两处焦点。筛选和跨屏仍同步挂载。
   const moved = item && ensureVisible && reveal(item, false);
   const previous = active;
   active = item;
-  if (!ensureVisible || !item?.node || moved) mountRows();
+  if (!ensureVisible || !item?.node || moved) mountRows(fromTop);
   if (previous && previous.node && previous !== item) previous.node.classList.remove('pointed');
   if (item) {
     if (item.node) item.node.classList.add('pointed');
-    input.setAttribute('aria-activedescendant', 'row-' + item.model.id);
-  } else input.removeAttribute('aria-activedescendant');
+    const id = 'row-' + item.model.id;
+    if (input.getAttribute('aria-activedescendant') !== id) input.setAttribute('aria-activedescendant', id);
+  } else if (previous) input.removeAttribute('aria-activedescendant');
 }
 function filter(reset, center = false) {
   const query = input.value.trim().toLowerCase();
-  byId('clear').hidden = !input.value;
+  const clear = byId('clear'), count = byId('count'), empty = byId('empty');
+  if (clear.hidden !== !input.value) clear.hidden = !input.value;
   visible = [];
   let total = 0;
   for (const g of groups) {
     if (reset && g.body.hidden) g.body.hidden = false;
-    g.head.setAttribute('aria-expanded', String(!g.body.hidden));
+    const expanded = String(!g.body.hidden);
+    if (g.head.getAttribute('aria-expanded') !== expanded) g.head.setAttribute('aria-expanded', expanded);
     const all = g.name.includes(query);
     const matches = [];
     for (const item of g.rows) {
@@ -500,16 +521,21 @@ function filter(reset, center = false) {
     g.matches = matches;
     g.range = null;
     if (!g.body.hidden) for (const item of matches) visible.push(item);
-    g.section.hidden = !matches.length;
+    if (g.section.hidden !== !matches.length) g.section.hidden = !matches.length;
     if (g.count.textContent !== String(matches.length)) g.count.textContent = matches.length;
     total += matches.length;
   }
-  byId('count').textContent = total;
-  byId('empty').hidden = total > 0;
-  if (reset) list.scrollTop = 0;
-  if (center && selected) reveal(selected, true);
-  // 搜索已回到列表起点，首条命中无需再测一轮位置。
-  point(query && reset ? visible[0] : null, false);
+  // 相同结果不重建计数节点。输入框保留焦点，只有筛选状态切换才改变底色。
+  if (count.textContent !== String(total)) count.textContent = total;
+  count.classList.toggle('filtered', !!query);
+  if (empty.hidden !== (total > 0)) empty.hidden = total > 0;
+  const fromTop = reset && !(center && selected);
+  if (center && selected) {
+    if (reset) list.scrollTop = 0;
+    reveal(selected, true);
+  }
+  point(query && reset ? visible[0] : null, false, fromTop);
+  if (fromTop) list.scrollTop = 0;
   syncHeader();
   reportHeight();
 }
@@ -628,10 +654,11 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
   if (providers) {
     selected = null;
     version = revision;
-    windowed = providers.reduce((n, p) => n + p.models.length, 0) > 96;
+    windowed = providers.reduce((n, p) => n + p.models.length, 0) > 48;
     list.classList.toggle('windowed', windowed);
     recentRows.clear();
     active = null;
+    input.removeAttribute('aria-activedescendant');
     list.replaceChildren();
     groups = providers.map(build);
     const empty = add(list, 'div', '');
@@ -664,10 +691,13 @@ pinned.onclick = () => fold(stuck);
 list.onscroll = () => {syncHeader(); mountRows()};
 window.onresize = layout;
 list.onmouseover = e => {
-  const help = e.target.closest('.help');
-  if (!help) { tip.hidden = true; return; }
+  const help = e.target.closest('.help, .name .text');
+  if (!help || (!help.dataset.tip && help.scrollWidth <= help.clientWidth)) {
+    tip.hidden = true;
+    return;
+  }
   const box = help.getBoundingClientRect();
-  tip.textContent = help.dataset.tip;
+  tip.textContent = help.dataset.tip || help.textContent;
   tip.hidden = false;
   tip.style.left = Math.max(4, box.right - tip.offsetWidth) + 'px';
   tip.style.top = (box.bottom + tip.offsetHeight < list.getBoundingClientRect().bottom ? box.bottom : Math.max(0, box.top - tip.offsetHeight)) + 'px';

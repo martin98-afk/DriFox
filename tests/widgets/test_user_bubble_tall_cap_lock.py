@@ -54,12 +54,11 @@ def test_real_tall_content_still_capped():
     """真·内容超高（窄 cap 下长文本多行撞限）：缓存仍记录，快速路径保持有效。"""
     v = PlainTextViewer()
     # 大字体 + 窄 cap：宽度用满仍多行 → 真·超高
-    v.text_edit.setStyleSheet(
-        v.text_edit.styleSheet().replace("font-size: 18px", "font-size: 40px")
-    )
+    v.text_edit.setStyleSheet("QTextEdit { font-size: 40px; }")
+    v.text_edit.ensurePolished()
     v.set_width_cap(360)
     v.set_text("这是一段用来验证超高缓存的超长用户消息。" * 12)
-    _flush(qapp)
+    _flush()
 
     assert v.height() == PlainTextViewer.MAX_HEIGHT, "真超高应撞 MAX_HEIGHT"
     assert v._tall_cap >= 360, f"真超高应记录缓存，实际 _tall_cap={v._tall_cap}"

@@ -115,15 +115,32 @@ def project_tools(
     return kept
 
 
-def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> list[dict]:
+def fit_tool_budget(
+    tools: list[dict], config: dict, pins: set[str] | None, *, snapshot_cache: dict | None = None
+) -> list[dict]:
     """只从冻结的按需快照延后加载。显式固定项和搜索入口优先，保持定义和相对次序。"""
     if pins is None or not config or not can_defer(s["function"]["name"] for s in tools):
         return tools
     from ..dependencies import budget as _budget_service
-    from ..dependencies import base_tokens
 
     model = str(config.get("模型名称") or config.get("model") or "gpt-4")
     budget = _budget_service.resolve_context_budget(config) // 4
+    if snapshot_cache is None:
+        return _fit_tools(tools, pins, model, budget)
+
+    # 仅冻结快照可复用。每份快照只留一种投影，解析器的有效窗口仍逐次重算。
+    key = model, budget, frozenset(pins)
+    previous = snapshot_cache.get("projection")
+    if previous and previous[0] is tools and previous[1] == key:
+        return previous[2]
+    selected = _fit_tools(tools, pins, model, budget)
+    snapshot_cache["projection"] = tools, key, selected
+    return selected
+
+
+def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> list[dict]:
+    from ..dependencies import base_tokens
+
     if base_tokens.count_tools_tokens(tools, model) <= budget:
         return tools
     # read 是已授权会话的基础入口，预算收缩时仍直接提供定义。只筛选现有快照，不补回禁用工具。

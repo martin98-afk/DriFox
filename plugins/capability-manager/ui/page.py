@@ -646,7 +646,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         if tab in ("tools", "agents"):
             return self._components(tab, overview)
         if tab == "skills":
-            rows = self._skills_schema()["sections"][0]["rows"]
+            rows = self._skills_schema(overview=overview)["sections"][0]["rows"]
             return {
                 "groups": rows[-1].get("groups", []),
                 "summary": rows[0]["text"] if rows[0]["type"] == "badge" else "0/0 · ~0 tokens",

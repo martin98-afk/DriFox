@@ -1619,6 +1619,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(100)
         self._resize_timer.timeout.connect(self._on_resize_finished)
+        self._splitter_drag_active = False
+        self._resize_waiting_for_drag = False
 
         # ── splitter 拖拽/动画防抖：松手后 ~120ms 落定折叠态 + 恢复节流 ──
         # 超时回调合并折叠态落定 + _tab_panel.set_resizing(False)。
@@ -6193,6 +6195,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 交点联动由应用级过滤器接管，不会再向把手派发按下和释放。
         if splitter is not self._splitter:
             return
+        self._set_resize_drag_active(active)
         if active:
             owner = self._content_area.currentWidget()
             self._sidebar_drag_owner = owner if hasattr(owner, "_set_sidebar_drag_live") else None
@@ -6523,9 +6526,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _select_team_member(self, member_id: str):
         """点击团队抽屉成员卡片：切到该成员会话（统一视图绑定）。"""
         sid = str(member_id or "")
-        if not sid or sid == self._current_view_session_id():
-            return
-        self._bind_session(sid)
+        # 再点当前成员也要取消上一次尚未完成的跳转。
+        if sid and not self.defer_session_activation(sid, member=True) and sid != self._current_view_session_id():
+            self._bind_session(sid)
 
     def _show_team_member_menu(self, member_id: str, pos: QPoint):
         index = self._team_member_index(member_id)
@@ -6814,7 +6817,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             return ""
 
-    def defer_session_activation(self, session_id: str, message_id: str = "") -> bool:
+    def defer_session_activation(
+        self, session_id: str, message_id: str = "", *, after_bind=None, member: bool = False
+    ) -> bool:
         """仅交互导航可延后绑定。分支、交接和插件同步调用仍能立即取得目标会话。"""
         view = self._single_view()
         if not view or not session_id:
@@ -6823,6 +6828,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         pending = view.__dict__.get("_pending_history_load")
         if pending is not None and pending.session_id == session_id and pending.on_ready is not None:
             pending.message_id = message_id
+            pending.after_bind = after_bind
             return True
         view._pending_history_load = None
         view._loading_session_id = ""
@@ -6837,13 +6843,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         if is_short_cached_history(record):
             return False
+        # 新成员刚建立即可输入，首轮以内的草稿切换保持同步。长会话仍交给后台。
+        if member and not record.get("messages") and record.get("message_count", 0) in (0, 1):
+            return False
 
         def revision(item):
             return tuple(item.get(key) for key in ("last_time", "message_count", "title", "name", "project"))
 
         initial = revision(record)
 
-        def activate(prepared, message_id):
+        def activate(prepared, request):
             if _sip.isdeleted(self) or self._single_view() is not view:
                 return
             latest = history.peek_session_record(session_id)
@@ -6852,13 +6861,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 读取期间发生重命名、项目移动或新消息落盘，按最新索引重取。
             # 活跃会话在绑定时会从 runner 取实时内容，持续流式更新不能反复重读。
             if revision(latest) != initial and not view._session_is_running(session_id):
-                if self.defer_session_activation(session_id, message_id):
+                if self.defer_session_activation(session_id, request.message_id, after_bind=request.after_bind, member=member):
                     return
                 prepared = None
-            if self._bind_session(session_id, prepared=prepared) is not None and message_id:
-                view._jump_to_history_message(message_id)
+            if self._bind_session(session_id, prepared=prepared) is None:
+                return
+            if request.message_id:
+                view._jump_to_history_message(request.message_id)
+            if request.after_bind is not None:
+                request.after_bind()
 
-        view._kick_load_history_messages({}, session_id, on_ready=activate, message_id=message_id)
+        view._kick_load_history_messages(
+            {}, session_id, on_ready=activate, message_id=message_id, after_bind=after_bind
+        )
         return True
 
     def _bind_session(self, session_id: str, *, activate: bool = True, prepared=None):
@@ -7520,10 +7535,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not sid:
             return
         try:
-            self._bind_session(sid)
+            if self.defer_session_activation(sid, after_bind=self._show_active_history):
+                return
+            if self._bind_session(sid) is not None:
+                self._show_active_history()
         except Exception as e:
             logger.warning(f"[TabManagerWindow] 切换会话失败: {e}")
-        # 2) 展开左侧历史会话卡（非 toggle；不可见时才调用）
+
+    def _show_active_history(self):
+        """绑定完成后才展开历史会话卡，避免误开在原会话的工作台。"""
         registry = None
         try:
             from ..ui_plugin_registry import UIPluginRegistry
@@ -8901,6 +8921,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return True
         if obj is getattr(self, "_bottom_slot_handle", None):
             kind = event.type()
+            if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._set_resize_drag_active(True)
+            elif (kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton) or kind in (
+                QEvent.UngrabMouse, QEvent.Hide, QEvent.WindowDeactivate
+            ):
+                self._set_resize_drag_active(False)
             if kind in (QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide):
                 self._sync_bottom_slot_divider()
             elif kind == QEvent.Paint:
@@ -9004,6 +9030,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return True
         return False
 
+    def _set_resize_drag_active(self, active: bool) -> None:
+        """拖动分栏时暂缓窗口缩放的收尾，释放后按最新几何收拢一次。"""
+        self._splitter_drag_active = active
+        if not active and self._resize_waiting_for_drag:
+            self._resize_waiting_for_drag = False
+            # 先让把手处理完释放事件，丢弃按下前的宽度快照。新一轮缩放由自身定时器收尾。
+            QTimer.singleShot(0, lambda: self._deferred_resize_complete(None))
+
     def _on_resize_finished(self):
         """resize 结束后恢复布局 + 绘制 + 强制收拢
 
@@ -9051,6 +9085,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         _tab_panel = getattr(self, "_tab_panel", None)
         if _tab_panel is not None and sip.isdeleted(_tab_panel):
+            return
+        # 缩放结束的 100ms 防抖可能落在下一次拖动中。此时恢复工作台宽度会让
+        # 底部面板一帧收到两次 resize，交点拖动也会被旧的水平尺寸拉回。
+        if self._splitter_drag_active:
+            self._resize_waiting_for_drag = True
             return
         # 两拍之间若工作台已开合，旧布局的左右栏宽度都已失效。
         if (

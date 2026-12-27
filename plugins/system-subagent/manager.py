@@ -808,6 +808,8 @@ class SubAgentManager:
         saved_messages = (self._session_storage().get(sid) or {}).get("messages") or []
         saved = received(saved_messages)
         live = received(current.messages) if current is not None else set()
+        deferred_mail = getattr(self._parent_session, "deferred_mail", None)
+        deferred = deferred_mail(sid) if callable(deferred_mail) else set()
         # 会话最后一次活动时间：事件早于它说明用户在该任务结束后又继续说过话，
         # 打开这类历史会话只标记已读，不补发。
         activity_ts = self._last_activity_ts(saved_messages)
@@ -827,6 +829,10 @@ class SubAgentManager:
                     store.acknowledge(key)
                 else:
                     store.hold_live(key)
+                continue
+            if key in deferred:
+                # 用户停止或策略限额留下的信仍有效，等下次真实请求读取，避免反复抢租约。
+                store.hold_live(key)
                 continue
             if key in waiting:
                 # 预写占位不是 worker 的阅读回执。忙时继续等，空闲时可立即重新调度。

@@ -18,6 +18,7 @@
     "service.extension_host:manager",
     "service.extension_host:plugin_config_store",
     "service.extension_host:roots",
+    "service.extension_host:tool_preflight",
     "service.foundation:configuration",
     "service.foundation:constants",
     "service.foundation:dispatch",
@@ -70,6 +71,7 @@
     "service.tool_runtime:usage_hint"
   ],
   "system_services": {
+    "turn_bound": true,
     "sdk": {
       "BudgetResult": "context_policy.BudgetResult",
       "BuildSystemPromptEvent": "hook_policy.BuildSystemPromptEvent",

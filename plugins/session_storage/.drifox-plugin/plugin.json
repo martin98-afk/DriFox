@@ -22,6 +22,7 @@
     "service.tool_runtime:teams"
   ],
   "system_services": {
+    "turn_bound": true,
     "sdk": {
       "format_relative_time": "session_preview.format_relative_time",
       "get_message_preview": "session_preview.get_message_preview"

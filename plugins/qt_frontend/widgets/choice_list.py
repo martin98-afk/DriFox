@@ -19,7 +19,7 @@ from .composer_buttons import ComposerButton
 
 
 class ChoiceSearch(QLineEdit):
-    """菜单搜索。焦点只改变描边，候选数与清除键不挤动输入文字。"""
+    """菜单搜索。候选数与清除键预留固定位置，焦点和数字的反馈只涉及绘制。"""
 
     def __init__(self, placeholder, parent):
         super().__init__(parent)
@@ -29,6 +29,8 @@ class ChoiceSearch(QLineEdit):
         self.setFixedHeight(max(ControlMetrics.HEIGHT, scale_font_size(13) + 18))
         self._lens = get_icon("Search")
         self._count = ""
+        self._digits = 0
+        self._badge_width = 0
         self._count_level = 1.0
         self._count_anim = QVariantAnimation(self)
         self._count_anim.valueChanged.connect(self._set_count_level)
@@ -55,9 +57,9 @@ class ChoiceSearch(QLineEdit):
         """支持分阶段搜索。数字区预留固定宽度，状态变化只过渡文字。"""
         self.clear_button.setVisible(bool(self.text()))
         self.setAccessibleDescription(description)
-        width = self.fontMetrics().horizontalAdvance("8" * digits) + 44
-        if self.textMargins().right() != width:
-            self.setTextMargins(24, 0, width, 0)
+        if digits != self._digits:
+            self._digits = digits
+            self._reserve_count()
         if self._count != label:
             self._count = label
             # 连续输入不重复拉低透明度，最新结果始终可读。
@@ -75,6 +77,24 @@ class ChoiceSearch(QLineEdit):
                 )
         self.update()
 
+    def _reserve_count(self):
+        # 数字字体可能非等宽，预留最宽字形，连同两侧留白及清空按钮。
+        metrics = self.fontMetrics()
+        width = max(metrics.horizontalAdvance(d) for d in "0123456789") * self._digits
+        self._badge_width = max(22, width + 12)
+        self._sync_margins()
+
+    def _sync_margins(self):
+        # 极窄面板优先保留输入、清除和无障碍说明，不能把光标挤出内容区。
+        right = 38 + (self._badge_width if self.width() >= self._badge_width + 104 else 0)
+        if self.textMargins().right() != right:
+            self.setTextMargins(24, 0, right, 0)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.FontChange and getattr(self, "_digits", 0):
+            self._reserve_count()
+
     def _set_count_level(self, value):
         self._count_level = value
         width = self.textMargins().right()
@@ -83,6 +103,7 @@ class ChoiceSearch(QLineEdit):
     def resizeEvent(self, a0):
         super().resizeEvent(a0)
         self.clear_button.move(self.width() - 31, (self.height() - 28) // 2)
+        self._sync_margins()
 
     def _set_level(self, value):
         self._focus_level = value
@@ -94,7 +115,7 @@ class ChoiceSearch(QLineEdit):
             self._focus_level,
             target,
             epsilon=1 / 255,
-            duration=Animations.HOVER_MS if self.isVisible() else 0,
+            duration=round(Animations.HOVER_MS * abs(target - self._focus_level)) if self.isVisible() else 0,
             curve=Animations.EASE_HOVER,
         ):
             self._set_level(target)
@@ -129,12 +150,20 @@ class ChoiceSearch(QLineEdit):
             painter.setPen(QPen(accent))
             painter.drawRoundedRect(rect, radius, radius)
         self._lens.paint(painter, 9, (self.height() - 14) // 2, 14, 14)
-        painter.setPen(qcolor_from_token(Colors.TEXT_SECONDARY))
-        painter.setOpacity(self._count_level)
-        right = self.width() - (34 if self.text() else 10)
-        painter.drawText(
-            QRect(0, 0, right, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._count
-        )
+        if self._count and self.textMargins().right() > 38:
+            right = self.width() - (34 if self.text() else 8)
+            height = min(self.height() - 6, painter.fontMetrics().height() + 4)
+            width = max(22, painter.fontMetrics().horizontalAdvance(self._count) + 12)
+            if right - width >= 28:
+                badge = QRectF(right - width, (self.height() - height) / 2, width, height)
+                tint = qcolor_from_token(Colors.TEXT_ACCENT)
+                tint.setAlpha(round(16 + 22 * self._focus_level))
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(tint)
+                painter.drawRoundedRect(badge, height / 2, height / 2)
+                painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
+                painter.setOpacity(self._count_level)
+                painter.drawText(badge, Qt.AlignCenter, self._count)
         painter.end()
         super().paintEvent(a0)
 
@@ -146,6 +175,12 @@ class _ChoiceRow(QStyledItemDelegate):
         super().__init__(parent)
         self._checked_role = parent.checked_role
         self.shared_icon = QIcon()
+        self.row_height = 0
+
+    def sizeHint(self, option, index):
+        if self.row_height:
+            return QSize(0, self.row_height)
+        return super().sizeHint(option, index)
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
@@ -209,6 +244,7 @@ class ChoiceList(QListWidget):
         """同图标的纯文字列表一次交给 Qt。搜索直接沿用输入数据，不逐行取回。"""
         self.clear()
         self._choice_delegate.shared_icon = icon
+        self._choice_delegate.row_height = 0
         self.addItems(names)
         if 0 <= checked < len(names):
             item = self.item(checked)
@@ -217,6 +253,21 @@ class ChoiceList(QListWidget):
         self._watch_rows()
         self._search_rows = [(name.casefold(), i == checked) for i, name in enumerate(names)]
         self._last_filter = ""
+
+    def append_names(self, names: list[str], icon: QIcon, row_height: int):
+        """在已有选项后批量添加同图标的普通行，保留前面行的选中状态与独立图标。"""
+        if not names:
+            return
+        rows = self._search_rows
+        previous = self._last_filter
+        self._choice_delegate.shared_icon = icon
+        self._choice_delegate.row_height = row_height
+        self.addItems(names)
+        if rows is not None and len(rows) + len(names) == self.count():
+            # rowsInserted 已使旧索引失效。新行默认可见，有筛选词时必须核对原有行的隐藏态。
+            rows.extend((name.casefold(), False) for name in names)
+            self._search_rows = rows
+            self._last_filter = "" if previous == "" else None
 
     def _watch_rows(self):
         if not self._index_connected:
@@ -288,7 +339,7 @@ class ChoiceList(QListWidget):
             self._slide,
             start,
             after.center().y(),
-            duration=Animations.HOVER_MS,
+            duration=round(Animations.HOVER_MS * min(1.0, abs(after.center().y() - start) / after.height())),
             curve=Animations.EASE_HOVER,
             on_finished=self._snap_mark,
         ):

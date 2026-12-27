@@ -52,11 +52,15 @@ class NestedCalls:
             raise InterruptedError("上一工具已请求结束当前回合")
 
     def _visible(self):
-        return {ToolNameMapper.to_native(t["function"]["name"]) for t in self.worker.tools if t.get("function")}
+        return ToolNameMapper.native_names(t["function"]["name"] for t in self.worker.tools if t.get("function"))
 
     def _filtered(self, schemas):
         ctx = {"session_id": self.worker.session_id, "nested_call": True}
         return compact_tool_schemas(self.registry.apply_schema_filters(schemas, ctx))
+
+    def _still_visible(self, name, schema):
+        # 过滤器可能替换整个列表。留下其他定义不代表原目标通过了过滤。
+        return any(item.get("function", {}).get("name") == name for item in self._filtered([schema]))
 
     def _allowed(self, name, entry, visible, denied):
         if name in denied or name == self.parent.name:
@@ -85,7 +89,7 @@ class NestedCalls:
             not wrapper
             or not callable(wrapper.metadata.get("resolve_call"))
             or wrapper.name in denied
-            or not self._filtered([wrapper.schema])
+            or not self._still_visible(wrapper.name, wrapper.schema)
         ):
             wrapper = None
         return visible, denied, wrapper
@@ -140,13 +144,13 @@ class NestedCalls:
             raise ValueError("工具名必须为非空字符串")
         entry = self.registry.get(name)
         if allowed(name, entry):
-            if entry and self._filtered([entry.schema]):
+            if entry and self._still_visible(name, entry.schema):
                 return entry.schema["function"]
             if (
                 not entry
                 and (manager := self._mcp())
                 and (target := manager.nested_target(name))
-                and self._filtered([{"type": "function", "function": target[0]}])
+                and self._still_visible(name, {"type": "function", "function": target[0]})
             ):
                 return target[0]
         raise PermissionError(f"子工具不可用：{name}")
@@ -212,7 +216,7 @@ class NestedCalls:
             if not target:
                 raise PermissionError(f"MCP 工具不可用：{name}")
             fn, expected = target
-        if not self._filtered([{"type": "function", "function": fn}]):
+        if not self._still_visible(name, {"type": "function", "function": fn}):
             raise PermissionError(f"子工具不可用：{name}")
         normalize = self.parent.metadata.get("normalize_nested_args")
         if normalize:
@@ -239,7 +243,7 @@ class NestedCalls:
             or (forwarded and current_wrapper is not wrapper)
             or (not forwarded and name not in current)
             or not self._allowed(name, entry, current, denied)
-            or not self._filtered([{"type": "function", "function": fn}])
+            or not self._still_visible(name, {"type": "function", "function": fn})
         ):
             raise PermissionError(f"审批期间工具已变更：{name}")
         if name == "question":

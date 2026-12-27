@@ -2,11 +2,19 @@
 
 同一题单、同一 prompt、同一判分器，只换 harness，用来回答「同一模型下，不同 agent harness 的完成率差多少」。
 
+[文件编辑与失败恢复基准](EDIT_RECOVERY.md)提供七个编辑场景、三模型配对、逐字节验收和本地性能对照。
+
 [文件任务实测与逐题用量](FILE_TASKS.md)记录两个模型、七项文件任务的耗时、回复验收及工具基准。
 
 同一模型在不同 DriFox 版本上的真实耗时、用量和严格完成率见[单任务配对测试](TASK_SPEED.md)。长期运行、压缩质量与交接验收见[可靠性测试说明](RELIABILITY.md)。
 
 两个 MiniMax 模型的小文件任务逐题数据见[冷启动实测](EXPLICIT_READS.md)，包含格式错误、请求上限和变慢的样本。
+
+[工具检索和请求量对照](TOOL_DISCOVERY.md)记录了大目录检索的一致性检查、预读边界和七项离线任务的请求量。
+
+[文件工具与注册表基准](TOOL_PATHS.md)记录了分页、搜索、工具投影和整轮回放的对照数据。
+
+[多符号读取与多词检索](SYMBOL_SEARCH.md)给出按名预读、同名纠错、稀疏及密集命中对照，也说明了真实模型测试的限制。
 
 ## 固定题的请求次数和用量
 
@@ -17,9 +25,11 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/perf/test_harness_
 .venv/bin/python -m benchmarks.harness.efficiency search
 ```
 
-可选题目为 `answer`、`read`、`parallel`、`search`、`edit`。提供 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY` 后，显式加 `--live --model 模型名` 才会产生模型费用。只在受信任的源码和内置插件下运行。默认不发送工作目录原路径，目录中只有合成文件和应用自动生成的项目配置。拒绝命令与题目以外的写入。
+可选题目为 `answer`、`read`、`parallel`、`compare`、`symbols`、`search`、`edit`。提供 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY` 后，显式加 `--live --model 模型名` 才会产生模型费用。只在受信任的源码和内置插件下运行。默认不发送工作目录原路径，目录中只有合成文件和应用自动生成的项目配置。拒绝命令与题目以外的写入。
 
-实测模式通过本机回环服务把工具和消息转换为非流式 Anthropic Messages 请求。每轮的 `system` 和 `tools` 为字符数，`input` 和 `output` 为接口用量，`cached` 已计入输入。按所有轮次输入和输出之和统计用量，不按价格折算。`passed` 去除界面的计划和追问标签后核对答案，`strict_passed` 同时要求原始回答符合格式。两版都通过同一判分标准才比较成功任务耗时。请将回放、付费回环和原生流式三类数据分开报告。
+用 `--opencode-free deepseek-v4.1-flash-free --max-requests 3` 可单独测试 OpenCode 的 Chat Completions 接口。仅接受以 `-free` 结尾的模型 ID。设置 `OPENCODE_API_KEY` 时使用官方推理接口，否则尝试匿名 Zen 接口。请先核对[官方模型与价格](https://opencode.ai/docs/console/models/)，免费路由的可用性和限额会变化。脚本不读取本机应用凭据，不降级到付费模型。直接 HTTP 测试的 `requests` 包含失败请求，`rounds` 只记录已解析的响应。每题请求上限默认为 7，可用 `--max-requests` 降低。
+
+`--live` 模式通过本机回环服务把工具和消息转换为非流式 Anthropic Messages 请求。每轮的 `system` 和 `tools` 为字符数，`input` 和 `output` 为接口用量，`cached` 已计入输入。按所有轮次输入和输出之和统计用量，不按价格折算。`passed` 去除界面的计划和追问标签后核对答案，`strict_passed` 同时要求原始回答符合格式。两版都通过同一判分标准才比较成功任务耗时。请将回放、付费回环和原生流式三类数据分开报告。
 
 ## 长工具任务的请求量与耗时
 

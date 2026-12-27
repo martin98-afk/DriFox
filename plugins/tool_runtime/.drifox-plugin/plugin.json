@@ -51,6 +51,7 @@
     "service.system-subagent:runtime"
   ],
   "system_services": {
+    "turn_bound": true,
     "sdk": {
       "CapabilityIndex": "capability_index.CapabilityIndex",
       "DANGER_SAFE": "tool_classifier.DANGER_SAFE",

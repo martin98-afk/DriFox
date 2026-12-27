@@ -11,6 +11,110 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+<a id="runtime-card-save-20261227"></a>
+
+### 2026-12-27 · 运行时入口连续保存和消息卡分批刷新
+
+固定同一工作树的两份副本。对照组恢复 `2855eedf7` 的运行时加载器，关闭运行时预编译，恢复该版本的消息卡刷新和服务商刷新分支。其余宿主和监听逻辑保持一致。每侧三个独立进程，交替运行，丢弃每个进程首轮后分别计算 P50 和 P95，再取三个进程对应分位数的中位数。单位为 ms。Qt 离屏计时器周期 2 ms，每次操作取最大的心跳间隔，含起止边界。
+
+| 场景 | 指标 | 原 P50 | 新 P50 | 原 P95 | 新 P95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 运行时入口 | 主线程分派 | 78.392 | 4.750 | 152.633 | 19.595 |
+| 运行时入口 | 写盘至注册完成通知 | 106.199 | 50.907 | 187.372 | 96.680 |
+| 运行时入口 | 最大心跳间隔 | 78.521 | 6.798 | 154.147 | 20.678 |
+| 80 张消息卡 | 主线程通知回调 | 23.255 | 0.283 | 36.803 | 5.060 |
+| 80 张消息卡 | 全部提交刷新 | 23.263 | 23.730 | 36.813 | 72.395 |
+| 80 张消息卡 | 最大心跳间隔 | 23.263 | 3.762 | 36.813 | 38.223 |
+
+[运行时基准](../../tests/perf/test_runtime_save.py)用真实 watchfiles 和四个循环策略入口，每个有 1200 个辅助函数。每进程只改同一个入口 16 次，逐次核对四项版本。新组单次最大心跳间隔仍达 54.842 ms。插件的顶层执行和注册仍会占用提交线程。
+
+[消息卡基准](../../tests/perf/test_custom_block_reload.py)每进程刷新 11 次，使用真实 Qt 卡片和 Markdown 转换，每张卡的渲染回调占用约 0.25 ms，以计数器替代网页提交。分片缩短典型停顿，繁忙时全部提交的等待时间可能增加，心跳间隔 P95 也未改善。另用[单卡 Servo 测试](../../tests/ui/test_custom_renderer_reload.py)核对更新、卸载后的实际 DOM。
+
+整窗离屏压力测试中，固定副本各跑一次，输入区保存到可见的 P50 从 141.61 降到 97.78 ms，空闲心跳间隔 P95 也从 7.92 降到 3.80 ms。另一组未固定工作树的测试中，保存到可见的 P50 从 76.45 升到 99.57 ms。两组负载不同，不能据此推断整窗提速。快照之后补充了提示条查找范围和渲染期间更换视图的检查，功能回归覆盖最终工作树。
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -q -s tests/perf/test_runtime_save.py
+.venv/bin/python -m pytest -q -s tests/perf/test_custom_block_reload.py
+.venv/bin/python -m pytest -q -m ui tests/ui/test_custom_renderer_reload.py
+.venv/bin/python tools/verify_zero_reload.py --stress
+```
+
+<a id="ui-short-history-search-tree-20261227"></a>
+
+### 2026-12-27 · 短会话首屏、正文查找、文件树和表单交互
+
+短会话恢复时，Servo 偶尔先报告 11 px 的空页高度。对能够确认正文尚未到达的纯文本历史卡，保留占位到有效测量，再在同一批内从正文向父布局传递高度。真实短行、分隔线和显式折叠仍可立即缩小。用 [首屏回放](../../tests/ui/test_history_first_paint.py) 比较相邻采样中持续可见、已渲染的同一卡片，排除首次出现和移出视口。一次失败样本记录到 10 次超过 4 px 的位移，最大 27 px。修复后四次回放均为 0 次。这个指标只衡量位置稳定性。
+
+会话查找框沿用表单焦点线，透明文字和图标按钮共用悬停底色过渡。移出可反向过渡，隐藏时停止，关闭动效时直接到终态。自定义样式仍由控件维护。表单换肤只访问登记的存活控件，并按当前父子关系过滤。同一轮内复用同类内置控件的样式，插件子类独立计算。[交互回归](../../tests/widgets/test_ui_search_response.py) 覆盖中间帧、控件移除、换父级、跨节点匹配和文件树路径失效。
+
+#### 局部操作对照
+
+macOS，Qt offscreen，本机 Servo。同一份工作树快照分为两组，使用相同测试，每组启动三个独立进程，取进程内中位数的中位数。单位为毫秒。文件树两组同时包含筛选代理、增量合并等并行改动，结果反映这组改动的合计效果。
+
+| 操作 | 改前 | 改后 | 测量范围 |
+| --- | ---: | ---: | --- |
+| 1.2 万个目录中对末尾 32 项逐一定位并查询子项的父行 | 120.641 | 0.054 | 已载入模型，使用路径索引和校验过的行号，不含读盘与绘制 |
+| 在 1.2 万行文件树内筛选 | 29.17 | 10.71 | 含代理筛选和控件抓图，不含后台磁盘搜索 |
+| 在该树中增加再删除 200 行 | 19.01 | 7.54 | 增量同步和校验代理行数 |
+| 在 1.2 万个加粗匹配中定位首项 | 21.63 | 9.04 | Servo 内脚本，普通正文集齐当前 256 项高亮窗口即可停止遍历，工具块保留完整遍历 |
+| 240 个默认输入控件重复同步样式 | 5.579 | 0.554 | 已有控件重复刷新，不含整页重建 |
+
+复测时在项目根目录执行以下命令，使用独立测试数据目录。整窗心跳由 8 ms 定时器采样，不能换算成原生桌面帧率。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
+export DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -qs tests/perf/test_tree_interaction.py tests/perf/test_control_fluency.py tests/perf/test_chat_interaction_costs.py::test_repeat_find_in_detailed_reply
+.venv/bin/python -m pytest -q -m ui tests/ui/test_history_first_paint.py::test_first_paint_short_session
+.venv/bin/python benchmarks/bench_scene_fluency.py --scenes first_paint,switch,scroll,stream,history,layout,navigation --session-rounds 40 --stream-chars 48000 --rounds 2
+```
+
+
+<a id="batch-preflight-20261227"></a>
+
+### 2026-12-27 · 多插件保存时的主线程响应
+
+macOS arm64，CPython 3.14.6，PyQt5 offscreen。
+
+#### 固定批次对照
+
+[基准](../../tests/perf/test_bulk_plugin_preflight.py)将 12 个临时磁盘插件的 UI 入口同时交给监听循环，每个入口有 950 个辅助函数。每轮更改所有按钮提示并核对 12 次注册结果、主线程身份、提交顺序和预编译命中数。为保持批次边界一致，用队列代替操作系统事件源，保留实际文件、宿主、Qt 事件循环和 UI 注册表。另有[原生监听测试](../../tests/plugins/test_batch_preflight_queue.py)验证 1 个提供者和 8 个依赖方的顺序。
+
+三组使用相同快照。A 关闭预编译，B 只在监听线程准备前 8 个入口，C 使用默认按依赖顺序逐个准备。按 ABC、CAB、BCA 交替启动独立进程。每进程 6 批共 72 次提交，包括首次创建解释器。各项先在进程内统计，再取 3 个进程的中位数，最差值取所有进程中的最大值。单位为毫秒。
+
+| 观测 | A 同步 | B 前 8 个 | C 排队 |
+| --- | ---: | ---: | ---: |
+| 每进程预编译命中 | 0/72 | 48/72 | 72/72 |
+| 单插件主线程分派 P50 | 20.71 | 2.38 | 1.73 |
+| 单插件主线程分派 P95 | 52.63 | 37.51 | 4.06 |
+| 每批最大 Qt 心跳间隔的中位数 | 55.63 | 39.87 | 6.69 |
+| 全组最差 Qt 心跳间隔 | 141.23 | 191.63 | 19.57 |
+| 首个插件提交完成 P50 | 27.10 | 163.02 | 26.14 |
+| 整批完成 P50 | 368.99 | 289.86 | 330.22 |
+
+心跳为 2 ms 精确定时器。开始计时前已写完磁盘，计时从投递文件事件到最后一个插件发出结果通知。为隔离宿主分派，窗口广播替换为计数回调。排队组整批 P50 分别为 330.22、246.26、386.93 ms，不能据此认定整批始终更快。同期还有其它进程运行，机器负载与首次解释器创建会影响结果。早期实现只在前 8 个入口之后排队，在另一次较高负载的混合测试中观察到单次 53 ms 心跳间隔。单次导入、插件自定义注册和资源清理仍可能阻塞界面。
+
+#### 离屏桌面及依赖生命周期
+
+实际桌面入口在临时分发目录中使用原生文件监听。一次压力验证中，20 次输入区修改全部命中预处理，保存至提示更新 P50 为 95.92 ms，P95 为 116.30 ms。主线程源码提交 P95 为 3.42 ms。每轮最长心跳间隔 P95 为 9.96 ms，最大为 10.77 ms。50 次布局更新、50 次点击和 10 次故障回滚完成，5 个检查点均未保留旧按钮。另一次流式测试中，桌面与 IM 各交付并保存 640 字符，服务在流式期间恢复，业务实现于回合结束后切换。以上是集成观察，包含工作区同期改动，不能归因于批量调度器，也未测原生屏幕合成。
+
+本地 Cordis 3.18.1 与 DriFox 各预热 20 轮、测量 100 轮。128 个消费者下，双依赖停止与恢复的同步耗时 P50 为 DriFox 0.7355 ms、Cordis 17.6416 ms。三级服务发布与撤销为 DriFox 0.8999 ms、Cordis 11.2259 ms。两边分别校验初始化次数和资源释放。调用接口与运行时不同，结果只覆盖这两段同步序列，不能比较完整热重载速度、安全隔离或桌面交互。设计参考 [Cordis HMR 的变更范围与失败语义](https://github.com/cordiverse/cordis/issues/243)。
+
+#### 复测
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -q tests/plugins/test_batch_preflight_queue.py
+.venv/bin/python -m pytest -qs tests/perf/test_bulk_plugin_preflight.py
+.venv/bin/python tools/verify_zero_reload.py --stress
+.venv/bin/python tools/verify_zero_reload.py --stream
+.venv/bin/python benchmarks/bench_capability_cycles.py --cordis-project "$CORDIS_PROJECT"
+.venv/bin/python benchmarks/bench_plugin_service_chain.py --cordis-project "$CORDIS_PROJECT"
+```
+
+复测独立进程时分别指定 pytest 用例参数 `sync-0`、`first-eight-8` 和 `queued-12`。Cordis 对照需要将 `CORDIS_PROJECT` 指向本地已安装相应依赖的 Node 项目。
+
 <a id="ui-choice-drag-catalog-20261227"></a>
 
 ### 2026-12-27 · 选择控件、拖动与长列表
@@ -2611,6 +2715,12 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
 
 批次前缀表和反向索引在一次遍历中建立，随驻留会话保存和恢复。重复的轮次 ID 拒绝定位。旧消息有唯一时间戳时仍核对正文摘要，缺失或重复时间戳时按原来的时间戳、正文摘要和出现次数查找，最坏仍需线性扫描。
 
+### 切回运行中的会话
+
+后台续发时，回复卡可能先于提问写入会话。切回后，界面在收到提问、收到消息快照或流式结束时，把提问和原回复卡登记到同一轮。驻留的回复卡仍在、提问卡已回收时，复用刻度的原位补卡逻辑，不启动跳转。首问落库前切走的会话可以从运行中的引擎取回。
+
+离屏主窗口回归见 `tests/ui/test_question_bubble_recovery.py` 和 `tests/ui/test_kept_session_scroll_restore.py`。用可控引擎分别延后消息写入和通知，检查重复提问的轮次 ID、视口中的问答顺序、再次点击刻度后的卡片数量，以及连续切换后的流式更新。
+
 ### 刻度局部测量
 
 以 `358690489` 为基线，Qt offscreen，640 × 480 视口，每问一条 user、一条 assistant，10 万问合并为 25 格。按旧、新、新、旧顺序运行独立进程。表中为两次进程内中位数的范围，单位为毫秒。查找用空操作代替实际滚动，时间不含建卡、分页及网页排版。
@@ -3966,3 +4076,61 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
 ```
 
 整窗基准按 8 ms 计时器采样事件循环。从操作开始计时并保留首个间隔 `first_gap_ms`，避免漏掉同步建卡。旧基准忽略了首个间隔，比较时需在两边使用同一份采样脚本。心跳间隔反映主线程调度，无法据此推算显示器帧率或真实鼠标输入延迟。
+
+
+<a id="turn-process-20261227"></a>
+## 2026-12-27 回合隔离、服务进程与事件循环
+
+在 macOS、CPython 3.14.6、Qt offscreen 上，用 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m benchmarks.bench_isolated_services` 比较同一服务入口。入口人为等待 250 ms，模拟阻塞式初始化。每个独立宿主进程先测进程内插件，再测开启 `service_process` 的插件。运行 5 轮，每轮冷启动一次，热更新 5 次。表中是各轮中位数的中位数，单位 ms。就绪取 Qt 观察到服务完成的第一个节拍。
+
+| 场景 | 主线程返回 | 就绪 | 最长 Qt 事件间隔 |
+| --- | ---: | ---: | ---: |
+| 进程内冷启动 | 254.885 | 254.912 | 254.912 |
+| 独立服务冷启动 | 1.657 | 344.705 | 3.120 |
+| 进程内重载 | 253.924 | 253.953 | 253.953 |
+| 独立服务重载 | 0.653 | 335.697 | 2.970 |
+
+独立服务增加了进程启动和快照开销，首次请求要等就绪。同清单换代的准备期间，旧进程仍接收请求。间隔来自 1 ms Qt 定时器，未测显示器合成或真实帧率。早期测试出现后台线程与解释器同时关闭进程的退出异常，调整回收顺序后上述五轮退出日志均未再出现异常。
+
+使用同一份 `benchmarks.bench_system_publication` 和应用插件，对比本轮开始前的引擎副本与本轮工作树。按旧、新、新、旧、旧、新的顺序分别启动六个独立进程。下表取每组三轮 P50、P95 的中位数，单位 ms。方法与[上一轮](#system-publication-20261227)一致。
+
+| 场景 | 原 P50 | 新 P50 | 原 P95 | 新 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 对话引擎重复重载 | 0.654 | 0.318 | 0.983 | 0.548 |
+| 2,500 个函数的入口主线程提交 | 1.497 | 1.444 | 4.108 | 3.031 |
+| 同一大入口从后台准备到提交 | 16.707 | 17.364 | 19.281 | 21.997 |
+| 同一大入口每次更新的最长 Qt 事件间隔 | 1.713 | 1.597 | 4.370 | 4.563 |
+
+此前另一组交替测量中，对话引擎重复重载 P50 从 0.897 降至 0.503 ms。未改变的入口复用按源码字节和路径匹配的编译结果，模块和授权仍重新创建。大入口总时长和事件间隔尾部未稳定改善。共享工作树并行变动，数据不能用于推算整机首次启动时间或与 Cordis 的整体差距。
+
+`tools.verify_zero_reload --stream` 在隔离副本中使用真实 Qt 桌面、两个本机模型请求和 IM 回环。回合中拒绝漏注册服务、恢复新声明、连续保存两次共享实现、修改输入框，并使独立服务的候选进程直接退出再修复。桌面和 IM 分别完成并落库 640 字符，新共享实现等回合结束后才出现。另用 `drifox-zero/tests/test_process_service.py` 验证进程超时、退出、状态恢复失败、发布后周期检查失败和 macOS 上同名原生扩展替换。未覆盖真实平台账号、跨平台打包或任意第三方代码。
+
+<a id="ordinary-service-save-20261227"></a>
+## 2026-12-27 普通服务保存与 Qt 主线程分片
+
+在 macOS、CPython 3.14.6、Qt offscreen 下，从同一工作树快照制作两个隔离副本。A 恢复普通服务原来的同步检查及编译，关闭普通服务预处理和本次发布前复核，分片只看剩余时间是否已到零。B 使用本轮实现。其余宿主和基准保持一致。按 A、B、B、A、A、B 启动独立进程。表中分别取每侧三轮 P50、三轮 P95 的中位数，单位为 ms。
+
+| 指标 | A P50 | B P50 | A P95 | B P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 普通服务主线程分派 | 93.02 | 2.39 | 154.03 | 5.24 |
+| 每次保存期间最大 Qt 心跳间隔 | 94.96 | 3.68 | 155.70 | 6.60 |
+| 写盘到收到服务发布通知 | 123.25 | 47.65 | 185.03 | 58.30 |
+| 六个慢组件每批最大 Qt 心跳间隔 | 9.49 | 6.10 | 12.47 | 8.78 |
+| 六个慢组件整批耗时 | 26.70 | 32.31 | 31.68 | 40.42 |
+
+[普通服务基准](../../tests/perf/test_service_save.py)使用真实 watchfiles 和 2 ms Qt 精确定时器。入口与子模块各含 1,200 个函数，预热后每轮交替保存 20 次，通过能力池核对两个版本号。每次保存都执行注册，计时不含实际窗口的广播处理。主线程仍负责执行插件代码和最终的授权、文件复核。另一组在并行开发的工作树运行，主线程分派、最长心跳间隔和交付的 P95 分别为 7.47、10.03、55.04 ms。
+
+[组件分片基准](../../tests/perf/test_plugin_component_slices.py)用六个各暂停 3 ms 的回调模拟较慢组件。预算仍为 6 ms。刚结束的组件耗时超过剩余预算时提前让出事件循环。让出次数增加，整批耗时相应上升。单个组件内部仍不可抢占。
+
+本机 Itera 的 `@cordisjs/core` 3.18.1 与 DriFox 交替运行三轮，同步发布一项服务、绑定、调用、撤回并清理。每轮 121 次，取后 100 次，验证 1,024 个无关等待项没有被唤醒。128 个活跃消费者时，三轮 P50 / P95 的中位数为 DriFox 1.72 / 3.24 ms，Cordis 9.63 / 14.51 ms。语言与运行时不同，该对照不覆盖源码更新、异步任务、安全性和窗口绘制。
+
+整窗另用 `tools/verify_zero_reload.py --stress` 启动实际桌面入口、隔离用户数据。两次各 20 次大模块更新都命中预处理，50 次有效布局更新、50 次点击和 10 次回滚均通过。两次保存期间最大心跳间隔 P95 为 22.24、18.17 ms，峰值为 42.50、41.02 ms。第二次空闲窗口也出现 134.27 ms 的峰值。整窗包含同期其它改动，机器负载有波动，不能由此推断原生桌面的帧率或将所有长间隔归因于重载。
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -q -s tests/perf/test_service_save.py tests/perf/test_plugin_component_slices.py
+.venv/bin/python -m pytest -q -s tests/perf/test_plugin_services.py::test_service_restart_cost
+node tests/perf/bench_cordis_service.cjs /path/to/Itera
+.venv/bin/python tools/verify_zero_reload.py --stress
+.venv/bin/python -m pytest -q tests/ui/test_zero_live_reload.py::test_desktop_and_im_continue_while_editing_qt
+```

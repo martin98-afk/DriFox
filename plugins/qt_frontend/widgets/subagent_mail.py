@@ -25,8 +25,25 @@ def update_mail_custom_block(card: Any, delivery_id: str, meta: dict) -> bool:
         return False
     if block["data"] != meta:
         block["data"] = dict(meta)
-        _refresh_mail(card, card._content_data or card._pending_content, True)
+        _refresh_mail(card, getattr(card, "_content_data", None) or card._pending_content, True)
     return True
+
+
+def append_batch_tail_mail(cards, batch):
+    """按正式批次补齐插话之前的连续引用，不能跨工具或跨回复移动它们。"""
+    from ..utils.memory_governor import _is_sip_deleted
+
+    for card in reversed(cards or ()):
+        if _is_sip_deleted(card) or card.role != "assistant":
+            continue
+        start = len(batch)
+        while start and batch[start - 1].get("_subagent_quote"):
+            start -= 1
+        for message in batch[start:]:
+            meta = message.get("_quote_meta")
+            if meta and not meta.get("starts_reply"):
+                card.append_subagent_mail(meta, message.get("_quote_delivery_id", ""))
+        return
 
 
 def append_mail_custom_block(

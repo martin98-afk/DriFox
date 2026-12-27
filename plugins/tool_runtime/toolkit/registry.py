@@ -28,6 +28,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from drifox_zero import turns
+
 from loguru import logger
 
 # 工具危险级别（注册时必须显式声明）
@@ -298,8 +300,11 @@ class ToolRegistry:
                 raise RuntimeError("重载期间注册项已改变")
             if any(entry.source != source for entry in incoming.values()):
                 raise ValueError("工具来源与插件不一致")
+            turns.preserve_registry(self, ("_tools", "_schema_filters"))
             for name in old:
-                self.unregister(name)
+                del self._tools[name]
+                self._version += 1
+                self._notify_change()
             if incoming:
                 self._tools.update(incoming)
                 self._version += 1
@@ -323,6 +328,7 @@ class ToolRegistry:
 
     def unregister(self, name: str) -> bool:
         """注销工具。返回是否发生了变更。"""
+        turns.invalidate(self)
         with self._lock:
             if name not in self._tools:
                 return False
@@ -337,6 +343,7 @@ class ToolRegistry:
         运行时经能力池注册的工具不经过 PluginToolLoader 的工具名清单，
         卸载时只能按 source 反查，否则会留下指向已卸载插件代码的残留工具。
         """
+        turns.invalidate(self)
         with self._lock:
             names = [n for n, reg in self._tools.items() if reg.source == source]
             for name in names:
@@ -349,6 +356,7 @@ class ToolRegistry:
 
     def clear(self) -> None:
         """清空全部注册（测试用）"""
+        turns.invalidate(self)
         with self._lock:
             if not self._tools:
                 return
@@ -358,6 +366,7 @@ class ToolRegistry:
 
     # ========== 查询 ==========
 
+    @turns.reader
     def get(self, name: str) -> Optional[ToolRegistration]:
         with self._lock:
             return self._tools.get(name)
@@ -414,19 +423,37 @@ class ToolRegistry:
         except (ValueError, TypeError, KeyError):
             return call
 
+    @turns.reader
     def has(self, name: str) -> bool:
         with self._lock:
             return name in self._tools
 
+    @turns.reader
     def names(self) -> List[str]:
         with self._lock:
             return sorted(self._tools.keys())
 
+    @turns.reader
     def list(self) -> List[ToolRegistration]:
         """返回全部注册（副本，调用方可安全持有）"""
         with self._lock:
             return list(self._tools.values())
 
+    @turns.reader
+    def superseded_names(self, visible: set[str]) -> set[str]:
+        """在同一个注册版本内判断替代关系，只检查两个集合中较小的一方。"""
+        with self._lock:
+            if len(visible) < len(self._tools):
+                return {
+                    name for name in visible
+                    if (entry := self._tools.get(name)) and entry.metadata.get("superseded_by") in visible
+                }
+            return {
+                name for name, entry in self._tools.items()
+                if entry.metadata.get("superseded_by") in visible and name in visible
+            }
+
+    @turns.reader
     def schemas(self) -> List[Dict[str, Any]]:
         """返回全部 schema 副本（给 LLM 用）。
 
@@ -447,11 +474,13 @@ class ToolRegistry:
             out.append(s)
         return out
 
+    @turns.reader
     def snapshot(self) -> Dict[str, ToolRegistration]:
         """执行快照：工具执行前取用，热重载（unregister）不影响已启动调用。"""
         with self._lock:
             return dict(self._tools)
 
+    @turns.reader
     def version(self) -> int:
         with self._lock:
             return self._version
@@ -620,12 +649,14 @@ class ToolRegistry:
         self._agg_by_group = {g: frozenset(names) for g, names in by_group.items()}
         self._agg_version = version
 
+    @turns.reader
     def team_only_tools(self) -> frozenset:
         """全部团队专用工具名（供 schema 过滤）。返回不可变 frozenset（T32 缓存化）"""
         with self._lock:
             self._ensure_aggregates_locked()
             return self._agg_team_only
 
+    @turns.reader
     def provides_image_tools(self) -> frozenset:
         """提供视觉内容（截图/图片读取）的工具名集合（metadata["provides_image"]=True）。
 
@@ -637,6 +668,7 @@ class ToolRegistry:
             self._ensure_aggregates_locked()
             return self._agg_provides_image
 
+    @turns.reader
     def group_map(self) -> Dict[str, List[ToolRegistration]]:
         """按展示分组聚合（权限卡片用）。保持注册顺序，组内危险工具在前。"""
         groups: Dict[str, List[ToolRegistration]] = {}
@@ -647,6 +679,7 @@ class ToolRegistry:
             tools.sort(key=lambda r: 0 if r.danger == DANGER_DANGEROUS else 1)
         return groups
 
+    @turns.reader
     def tools_in_group(self, group: str) -> frozenset:
         """返回指定展示分组内的全部工具名（插件注册时声明的 group）。
 
@@ -658,6 +691,7 @@ class ToolRegistry:
             self._ensure_aggregates_locked()
             return self._agg_by_group.get(group, frozenset())
 
+    @turns.reader
     def keep_in_content_tools(self) -> frozenset:
         """始终展示在正文的工具名集合（消息卡片正文/工具区分区用）。
 
@@ -670,12 +704,14 @@ class ToolRegistry:
             self._ensure_aggregates_locked()
             return self._agg_keep_content
 
+    @turns.reader
     def dangerous_tools(self) -> frozenset:
         """全部危险工具名。返回不可变 frozenset（T32 缓存化）"""
         with self._lock:
             self._ensure_aggregates_locked()
             return self._agg_dangerous
 
+    @turns.reader
     def safe_tools(self) -> frozenset:
         """全部安全工具名。返回不可变 frozenset（T32 缓存化）"""
         with self._lock:
@@ -713,6 +749,7 @@ class ToolRegistry:
             if expected is None or self._schema_filters.get(owner) is expected:
                 self._schema_filters.pop(owner, None)
 
+    @turns.reader
     def apply_schema_filters(self, schemas: List[Dict[str, Any]], ctx: Optional[Dict[str, Any]] = None) -> List[Dict]:
         """依次应用全部过滤器；单个过滤器异常时跳过（不拖垮工具下发）。"""
         if not self._schema_filters:

@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
-from PyQt5.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt, pyqtBoundSignal, pyqtSignal
+from PyQt5.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt, QVariantAnimation, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPen, QPixmap, QWheelEvent
 from PyQt5.QtWidgets import (
     QAbstractButton,
@@ -19,8 +19,9 @@ from PyQt5.QtWidgets import (
 )
 
 from ..utils.color_parse import parse_color
-from ..utils.design_tokens import Colors, font_size_css, scale_font_size, scale_icon_size
 from ..utils.appearance import get_font_family_css, get_icon, get_unified_font
+from ..utils.design_tokens import Animations, Colors, font_size_css, scale_font_size, scale_icon_size
+from ..utils.motion import retarget
 from .project_tray import TrayMenu
 from .tab_panel import _stable_text_hue
 
@@ -168,6 +169,8 @@ def _card_size() -> QSize:
 class _MemberDelegate(QStyledItemDelegate):
     """自绘成员卡片，所有成员共用一个视图和一个 delegate。"""
 
+    indicator = 1.0
+
     def sizeHint(self, option, index):
         view = self.parent()
         return view.gridSize() if isinstance(view, QListView) else super().sizeHint(option, index)
@@ -185,10 +188,11 @@ class _MemberDelegate(QStyledItemDelegate):
             active,
             bool(option.state & QStyle.StateFlag.State_MouseOver),
             focused,
+            self.indicator,
         )
 
 
-def _paint_member_card(painter, bounds: QRect, member: Member, active: bool, hovered: bool, focused: bool):
+def _paint_member_card(painter, bounds: QRect, member: Member, active: bool, hovered: bool, focused: bool, indicator: float):
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     rect = bounds.adjusted(2, 1, -2, -1)
@@ -199,6 +203,12 @@ def _paint_member_card(painter, bounds: QRect, member: Member, active: bool, hov
 
     size = scale_icon_size(28)
     center = rect.center()
+    if active:
+        # 和历史搜索一致的短竖线，从中心展开，不挪动头像、文字或滚动位置。
+        height = round(rect.height() * 0.52 * indicator)
+        painter.setBrush(parse_color(Colors.TEXT_ACCENT))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(QRect(rect.x() + 3, center.y() - height // 2, 3, height), 1.5, 1.5)
     if rect.width() < size + 60:
         _avatar(painter, member, QRect(center.x() - size // 2, center.y() - size // 2, size, size))
         painter.restore()
@@ -242,6 +252,7 @@ class _LeaderButton(QAbstractButton):
         super().__init__(parent)
         self.member: Member | None = None
         self.active = False
+        self.indicator = 1.0
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -259,7 +270,9 @@ class _LeaderButton(QAbstractButton):
         if self.member is not None:
             painter = QPainter(self)
             try:
-                _paint_member_card(painter, self.rect(), self.member, self.active, self.underMouse(), self.hasFocus())
+                _paint_member_card(
+                    painter, self.rect(), self.member, self.active, self.underMouse(), self.hasFocus(), self.indicator
+                )
             finally:
                 painter.end()
 
@@ -420,6 +433,7 @@ class TeamMemberTray(QFrame):
         self._icon_key = None
         self._alert_id = ""
         self.queue_open = False
+        self._last_context = None
         self._width = 0
         self._available = 0
         head = QHBoxLayout(self)
@@ -463,7 +477,11 @@ class TeamMemberTray(QFrame):
         self.member_view = _MemberListView(self.strip)
         self.member_view.setObjectName("teamMemberList")
         self.member_view.setModel(self.model)
-        self.member_view.setItemDelegate(_MemberDelegate(self.member_view))
+        self._delegate = _MemberDelegate(self.member_view)
+        self.member_view.setItemDelegate(self._delegate)
+        self._indicator = QVariantAnimation(self)
+        self._indicator.valueChanged.connect(self._set_indicator)
+        self._active_row = -1
         self.member_view.clicked.connect(self._select_member)
         self.member_view.activated.connect(self._select_member)
         self.member_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -475,17 +493,37 @@ class TeamMemberTray(QFrame):
         if (team_id, members, current, collapsed) == (self.team_id, self.members, self.current, self.collapsed):
             return
         current_changed = current != self.current or self.collapsed != collapsed or team_id != self.team_id
+        animate = team_id == self.team_id and current != self.current and self.strip.isVisible()
         if team_id != self.team_id:
             bar = self.member_view.horizontalScrollBar()
             if bar is not None:
                 bar.setValue(0)
         self.team_id, self.members, self.current, self.collapsed = team_id, members, current, collapsed
         self._refresh(scroll_current=current_changed)
+        if current_changed:
+            self._indicator.stop()
+            self._set_indicator(1.0)
+            if animate and self.strip.isVisible() and retarget(
+                self._indicator, 0.35, 1.0, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=0.01
+            ):
+                self._set_indicator(0.35)
         for menu in self.findChildren(_MemberMenu):
             if menu.isVisible():
                 menu.refresh_members()
 
+    def _set_indicator(self, value: float):
+        self.leader.indicator = self._delegate.indicator = value
+        if self.leader.active:
+            self.leader.update()
+        elif self._active_row >= 0:
+            self.member_view.update(self.model.index(self._active_row, 0))
+
     def set_context(self, width: int, available: int, queue_open: bool):
+        # 输入区与插件重复同步可见性时，避免再次遍历成员和计算文字宽度。
+        context = (width, available, queue_open, self.pinned_window_id, self.devicePixelRatioF())
+        if self._last_context == context:
+            return
+        self._last_context = context
         scroll_current = width != self._width or queue_open != self.queue_open
         self._width = width
         self._available, self.queue_open = available, queue_open
@@ -525,11 +563,12 @@ class TeamMemberTray(QFrame):
         self.member_view.setVisible(bool(members))
         self.member_view.setAccessibleName(f"团队成员横向列表，共 {len(members)} 位成员")
         self.strip.setVisible(full)
-        if scroll_current and full and current != leader:
-            for index, member in enumerate(members):
-                if member.window_id == current.window_id:
-                    self.member_view.reveal_member(index)
-                    break
+        self._active_row = -1 if current == leader else members.index(current)
+        if not full:
+            self._indicator.stop()
+            self.leader.indicator = self._delegate.indicator = 1.0
+        elif scroll_current and self._active_row >= 0:
+            self.member_view.reveal_member(self._active_row)
         alerts = [m for m in self.members if m.window_id != current.window_id and m.state in ("question", "error")]
         self.alert.setVisible(bool(alerts))
         if alerts:
@@ -604,6 +643,9 @@ class TeamMemberTray(QFrame):
             _MemberMenu(self).open_above()
 
     def hideEvent(self, a0):
+        self._last_context = None
+        self._indicator.stop()
+        self.leader.indicator = self._delegate.indicator = 1.0
         for menu in self.findChildren(_MemberMenu):
             menu.close()
         super().hideEvent(a0)

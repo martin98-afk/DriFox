@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from drifox_zero.distribution import bundled
+from drifox_zero.live import LiveObject as LiveObject
 
 _SYMBOLS = {}
 _STABLE = set()
@@ -20,10 +21,12 @@ def _index_exports():
 
 
 _index_exports()
-__all__ = sorted(_SYMBOLS)
+__all__ = sorted([*_SYMBOLS, "LiveObject"])
 
 
 def sdk_stability(name: str) -> str:
+    if name == "LiveObject":
+        return "provisional"
     if name not in _SYMBOLS:
         return "unknown"
     return "stable" if name in _STABLE else "provisional"

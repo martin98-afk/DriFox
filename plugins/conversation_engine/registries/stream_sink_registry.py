@@ -14,6 +14,8 @@ from typing import Any, Dict, Optional, Tuple
 
 _DEFAULT_ID = "openai_chat"
 
+from drifox_zero import turns
+
 
 class StreamSinkRegistry:
     """流式接收器注册表：register 覆盖同名；resolve 按 id 取，无该 id 回退 openai_chat"""
@@ -34,6 +36,7 @@ class StreamSinkRegistry:
             for k in dead:
                 del self._sinks[k]
 
+    @turns.reader
     def resolve(self, sink_id: Optional[str] = None) -> Any:
         """按 id 取接收器；无该 id 回退 "openai_chat"；仍无返回 None（调用方报错）。"""
         requested = sink_id or _DEFAULT_ID
@@ -56,6 +59,7 @@ class StreamSinkRegistry:
             return None
         return item[0]
 
+    @turns.reader
     def sinks(self) -> Dict[str, Any]:
         with self._lock:
             return {k: v[0] for k, v in self._sinks.items()}

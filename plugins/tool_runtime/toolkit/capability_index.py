@@ -341,6 +341,54 @@ class CapabilityIndex:
                     if close not in _SYNONYMS:
                         yield from self.specific(close, use_dense=False)
 
+    @staticmethod
+    def _required_keys(segments, groups, required):
+        """AND 查询只需给最稀有必选词组的候选打分。保留所有同义词和前缀的并集。"""
+        smallest = None
+        bound = 257
+        while required:
+            bit = required & -required
+            required ^= bit
+            postings = [
+                segment.postings[term]
+                for term, mask in groups.items()
+                if mask & bit
+                for segment in segments
+                if term in segment.postings
+            ]
+            size = sum(map(len, postings))
+            if size < bound:
+                bound = size
+                smallest = bit
+        if smallest is None:
+            return None
+        return {
+            segment.keys[packed >> 8]
+            for term, mask in groups.items()
+            if mask & smallest
+            for segment in segments
+            for packed in segment.postings.get(term, ())
+        }
+
+    def _positions(self, keys):
+        # 同名跨来源时用 (kind, name) 复核，按目录原序取交集以保持并列排名。
+        return sorted(
+            packed >> 8
+            for key in keys
+            for packed in self.postings.get("!" + _normalize(key[1]), ())
+            if self.keys[packed >> 8] == key
+        )
+
+    @staticmethod
+    def _intersect(postings, positions):
+        start = 0
+        for index in positions:
+            start = bisect_left(postings, index << 8, start)
+            if start == len(postings):
+                break
+            if postings[start] >> 8 == index:
+                yield postings[start]
+
     def rank(
         self, query: str, other: CapabilityIndex, *, strict=False, feedback=None, use_dense=True, relevance=None
     ) -> list[tuple[str, str]]:
@@ -372,6 +420,9 @@ class CapabilityIndex:
         required = 0
         for bit in groups.values():
             required |= bit
+        # 小目录直接顺序扫描。大目录按需定位稀疏候选，文档频率仍用全表计算。
+        candidates = self._required_keys(segments, groups, required) if required and total >= 512 else None
+        positions = {}
         coverage = {}
         scores: dict[tuple[str, str], float] = {}
         # 同一个概念的中英文、别名和前缀只取最高分，避免双语描述重复加分。
@@ -385,6 +436,9 @@ class CapabilityIndex:
             rerank = focused and root in _ACTIONS
             if rerank and not scores:
                 break
+            if rerank and len(scores) <= 256:
+                # 聚焦查询的动作只重排已有对象，不能引入新候选。
+                candidates = scores
             best = {}
             for term, weight in variants:
                 df = sum(len(segment.postings.get(term, ())) for segment in segments)
@@ -392,22 +446,35 @@ class CapabilityIndex:
                 if not df or (rerank and df >= 0.9 * total):
                     continue
                 idf = math.log1p((total - df + 0.5) / (df + 0.5))
+                # 批量注册的同类工具常有相同词频和文长。仅复用本词上一项的基础分。
+                last_tf = last_length = -1
+                base_score = 0.0
                 for segment in segments:
-                    for packed in segment.postings.get(term, ()):
+                    postings = segment.postings.get(term, ())
+                    if candidates is not None and len(postings) > max(256, 16 * len(candidates)):
+                        if segment not in positions:
+                            positions[segment] = segment._positions(candidates)
+                        postings = self._intersect(postings, positions[segment])
+                    for packed in postings:
                         index, tf = packed >> 8, packed & 255
                         key = segment.keys[index]
                         if rerank and key not in scores:
                             continue
                         if required:
                             coverage[key] = coverage.get(key, 0) | groups.get(term, 0)
-                        norm = 1.2 * (0.4 + 0.6 * segment.lengths[index] / average)
-                        score = weight * idf * tf * 2.2 / (tf + norm)
-                        if term == key[1]:
-                            score *= 1.5
+                        length = segment.lengths[index]
+                        if tf != last_tf or length != last_length:
+                            norm = 1.2 * (0.4 + 0.6 * length / average)
+                            base_score = weight * idf * tf * 2.2 / (tf + norm)
+                            last_tf, last_length = tf, length
+                        score = base_score * 1.5 if term == key[1] else base_score
                         if score > best.get(key, 0):
                             best[key] = score
-            for key, score in best.items():
-                scores[key] = scores.get(key, 0.0) + score
+            if not scores:
+                scores = best
+            else:
+                for key, score in best.items():
+                    scores[key] = scores.get(key, 0.0) + score
         if required:
             scores = {key: value for key, value in scores.items() if coverage.get(key) == required}
         # 精确名称和别名最后处理，经验和语义均不能替换模型显式指定的目标。

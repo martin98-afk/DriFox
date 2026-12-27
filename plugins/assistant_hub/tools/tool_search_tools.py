@@ -24,7 +24,7 @@ from drifox_zero.sdk import CapabilityIndex, ToolResult, normalize_tool_name, to
 
 GROUP_TOOL_SEARCH = "工具搜索"
 
-# 搜索页优先展示一个定义。大参数树按 JSON Pointer 下钻，避免重复注入完整枚举。
+# 搜索页优先展示每个用途的首选定义。大参数树按 JSON Pointer 下钻，避免重复注入完整枚举。
 _MAX_OUTPUT_CHARS = 6000
 _DETAIL_CHARS = 3500
 _BRANCH_SIZE = 12
@@ -93,8 +93,27 @@ def _visible(entry, denied, in_team, allow=None):
     )
 
 
+@lru_cache(maxsize=1)
+def _alias_index(read, version):
+    """缓存本代的名称映射，绝不缓存权限、注册项或定义。"""
+    index = {}
+    for entry in read():
+        for alias in (entry.name, *(entry.aliases or ())):
+            key = alias.casefold()
+            # 绝大部分别名只有一个原名，大目录避免为每个名称都分配列表。
+            previous = index.get(key)
+            if previous is None:
+                index[alias if alias == key else key] = entry.name
+            elif isinstance(previous, str):
+                if previous != entry.name:
+                    index[key] = [previous, entry.name]
+            elif previous[-1] != entry.name:
+                previous.append(entry.name)
+    return index
+
+
 def _exact_local(api, names, denied, in_team, allow):
-    """原生名直接走注册表，只有缺失或别名才遍历一次，禁止模糊替换。"""
+    """原生名直接走注册表。别名只复核精确候选的可见性，多义时不代选。"""
     found = {}
     if not api:
         return found
@@ -108,23 +127,40 @@ def _exact_local(api, names, denied, in_team, allow):
         except KeyError, StopIteration:
             entry = None
         if entry is None:
-            missing[name.casefold()] = name
+            missing.setdefault(name.casefold(), []).append(name)
         elif _visible(entry, denied, in_team, allow):
             found[name] = entry.schema
-    if missing:
-        aliases = {}
-        for entry in api["list"]():
-            if not _visible(entry, denied, in_team, allow):
-                continue
-            if not get and entry.name in names:
-                found[entry.name] = entry.schema
-            for alias in (entry.name, *(entry.aliases or [])):
-                if key := missing.get(alias.casefold()):
-                    if key in aliases and aliases[key] is not entry.schema:
-                        aliases[key] = None
-                    else:
-                        aliases[key] = entry.schema
-        found.update({key: hit for key, hit in aliases.items() if hit is not None and key not in found})
+    if not missing:
+        return found
+
+    read = api["list"]
+    version = api["version"] if "version" in api else None
+    if get and callable(version):
+        index = _alias_index(read, version())
+        matches = {}
+        for key in missing:
+            targets = index.get(key, ())
+            for target in (targets,) if isinstance(targets, str) else targets:
+                matches[target] = None
+        candidates = (get(name) for name in matches)
+    else:
+        candidates = read()
+    aliases = {}
+    for entry in candidates:
+        if entry is None:
+            continue
+        # 注册表可能在取得索引后热更新。重新核对当前名称、别名和权限。
+        keys = {a.casefold() for a in (entry.name, *(entry.aliases or ()))} & missing.keys()
+        if not keys or not _visible(entry, denied, in_team, allow):
+            continue
+        if not get and entry.name in names:
+            found[entry.name] = entry.schema
+        for key in keys:
+            aliases[key] = entry.schema if key not in aliases else None
+    for key, hit in aliases.items():
+        if hit is not None:
+            for name in missing[key]:
+                found.setdefault(name, hit)
     return found
 
 
@@ -263,7 +299,7 @@ def _surface_alternative(ranked, relevance, learning, size, get, resolve, skip):
         learning.advice.alternative = chosen
 
 
-def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size, checks):
+def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size, checks, *, leaders=None):
     local, dynamic, get, items = _search_sources(ctx, schemas, denied, in_team, discover)
 
     def resolve(key):
@@ -294,7 +330,8 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
         if explore:
             _surface_alternative(ranked, relevance, learning, size, get, resolve, skip)
         # 只在没有可见结果时扩大一次。精确名不参与回退，不把近似命中当成定义。
-        if discover and not any(resolve(key) for key in ranked):
+        # 离线服务只能提示连接，不能当可执行工具交给学习器。其有效命中也不能被拼写回退丢弃。
+        if discover and not any((key[0] == "service" and key in items) or resolve(key) for key in ranked):
             ranked = list(dict.fromkeys((*local.expanded(step), *dynamic.expanded(step))))
         rankings.append(ranked)
         scores.append(relevance)
@@ -366,13 +403,17 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
             logger.debug(f"[tool_search] 跳过候选记录 {type(exc).__name__}")
             return results, more, ()
 
+    first_pass = True
     # 每个任务步骤优先获得一个候选；下一圈补充备选，同一能力只展示一次。
     while rankings:
         pending = []
         for step, ranking in rankings:
+            leading = first_pass
             for kind, name in ranking:
                 key = kind, name
                 if key in seen or (kind in ("tool", "mcp") and name in skip):
+                    # 同义查询已有首选，下一条只是备选，不能膨胀成第二份参数。
+                    leading = False
                     continue
                 if kind == "tool":
                     entry = get(name)
@@ -385,9 +426,12 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
                 if len(seen) > start:
                     if len(results) >= size:
                         return finish(True)
+                    if leading and leaders is not None and kind in ("tool", "mcp"):
+                        leaders.add(len(results))
                     results.append((step, kind, schema))
                 pending.append((step, ranking))
                 break
+        first_pass = False
         rankings = pending
     return finish(False)
 
@@ -396,7 +440,12 @@ def _discover_result(matches, more, page, steps, advice=None):
     recipe = advice.recipe if advice else ()
     if not matches:
         return ToolResult(True, content="未找到可用能力。请拆分任务、换关键词或用 mode=list 查看目录。")
-    lines = ["按步骤列出候选。未列出的工具先用 tool_names 单查，再用 tool_execute。技能先读，按实际结果衔接下一步。"]
+    lines = [
+        "按步骤核对候选。已列工具直接用，按需工具有参数定义就用 tool_execute，缺定义用 tool_names 批量查。技能先读，按实际结果衔接下一步。"
+    ]
+    # 每步只给首选附完整短定义。不要把截断的用途或部分参数当作调用契约。
+    remaining = 800 if page == 1 else 0
+    additions = []
     labels = {"tool": "工具", "mcp": "MCP", "skill": "技能", "agent": "子代理", "service": "待连接"}
     visible = {(step, kind, schema["function"]["name"]) for step, kind, schema in matches}
     reuse = recipe and all((1 if len(steps) == 1 else i, *key) in visible for i, key in enumerate(recipe, 1))
@@ -411,7 +460,7 @@ def _discover_result(matches, more, page, steps, advice=None):
             if not candidates and page > 1:
                 continue
             lines.append(f"步骤 {i} {step[:24]}" + ("" if candidates else "（本页无独立候选）"))
-        for kind, schema in candidates:
+        for index, (kind, schema) in enumerate(candidates):
             fn = schema["function"]
             name = fn["name"]
             route = schema.get("_route")
@@ -429,8 +478,30 @@ def _discover_result(matches, more, page, steps, advice=None):
             if advice and advice.alternative == (kind, name):
                 desc = "同类经验较少 · " + desc
             lines.append(f"{mark}[{labels[kind]}] {target} {desc}".rstrip())
+            params = fn.get("parameters")
+            if (
+                index == 0
+                and remaining > 0
+                and kind in ("tool", "mcp")
+                and not route
+                and desc == (fn.get("description") or "").strip()
+                and isinstance(params, dict)
+                and params.get("type") == "object"
+            ):
+                definition = _bounded_json(params, min(320, remaining - 6))
+                if definition and "<" not in definition and ">" not in definition:
+                    extra = "\n参数定义 " + definition
+                    additions.append((len(lines) - 1, extra))
+                    remaining -= len(extra)
     if more:
         lines.append(f"下一页 page={page + 1}")
+    # 为所有步骤和翻页提示预留空间，只插入完整参数。
+    if additions:
+        room = 2400 - sum(map(len, lines)) - len(lines) + 1
+        for index, extra in additions:
+            if len(extra) <= room:
+                lines[index] += extra
+                room -= len(extra)
     return ToolResult(True, content="\n".join(lines))
 
 
@@ -438,12 +509,16 @@ def _mcp_schemas(services: dict, allow=None) -> list:
     return [s for s in _connected_schemas(services) if not allow or allow(_fname(s))]
 
 
-def _connected_schemas(services: dict) -> list:
+def _connected_schemas(services: dict, requested=None) -> list:
     """查询当前连接（含临时开启）的工具快照，兼容旧 MCP 服务接口。"""
     mcp = services.get("mcp")
     if mcp is None:
         return []
     try:
+        if requested and callable(lookup := getattr(mcp, "get_named_tool_schemas", None)):
+            rows = lookup(requested, include_ephemeral=True)
+            if isinstance(rows, list):
+                return rows
         try:
             return mcp.get_tool_schemas(include_ephemeral=True) or []
         except TypeError:
@@ -509,13 +584,33 @@ def _fname(schema: dict) -> str:
     return (schema.get("function", {}) or {}).get("name", "")
 
 
-def _format_entry(schema: dict) -> list:
-    fn = schema.get("function", {}) or {}
-    lines = [f"## {fn.get('name', '?')}", (fn.get("description") or "（无描述）").strip()]
+def _bounded_json(node, budget):
+    """超过展示上限就停止编码，避免为枚举的一页展开数万个选项。"""
+    if budget <= 0 or (isinstance(node, (dict, list, str)) and len(node) > budget):
+        return None
+    chunks = []
+    try:
+        for part in json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).iterencode(node):
+            budget -= len(part)
+            if budget < 0:
+                return None
+            chunks.append(part)
+    except TypeError, ValueError, RecursionError:
+        return None
+    return "".join(chunks)
+
+
+def _format_entry(schema: dict) -> str | None:
+    fn = schema["function"]
+    title = f"## {fn['name']}\n" + (fn.get("description") or "（无描述）").strip()
     params = fn.get("parameters")
-    if params:
-        lines += ["", "Parameters:", "```json", json.dumps(params, ensure_ascii=False, separators=(",", ":")), "```"]
-    return lines
+    if len(title) > _DETAIL_CHARS:
+        return None
+    if not params:
+        return title
+    prefix = title + "\n\nParameters:\n```json\n"
+    text = _bounded_json(params, _DETAIL_CHARS - len(prefix) - 4)
+    return prefix + text + "\n```" if text is not None else None
 
 
 def _brief_desc(desc: str) -> str:
@@ -599,9 +694,11 @@ def _parameter_page(schema, path, page):
     except IndexError, KeyError, ValueError:
         raise ValueError("参数路径不存在，请用 tool_names 单查根定义。") from None
 
-    text = json.dumps(node, ensure_ascii=False, separators=(",", ":"))
+    text = (
+        _bounded_json(node, _DETAIL_CHARS) if isinstance(node, (dict, list)) else json.dumps(node, ensure_ascii=False)
+    )
     lines = [f"## {_fname(schema)}", _brief_desc(schema["function"].get("description")), f"定义路径 {path or '根'}"]
-    if len(text) <= _DETAIL_CHARS:
+    if text is not None and len(text) <= _DETAIL_CHARS:
         lines.extend(["```json", text, "```"])
     elif isinstance(node, (dict, list)):
         from itertools import islice
@@ -609,9 +706,14 @@ def _parameter_page(schema, path, page):
         start = (page - 1) * _BRANCH_SIZE
         if start >= len(node):
             raise ValueError("参数页码超出范围。")
-        items = node.items() if isinstance(node, dict) else enumerate(node)
+        end = start + _BRANCH_SIZE
+        # 大枚举通常是列表，直接取目标切片，翻到末页也只访问当前页。
+        if isinstance(node, list):
+            items = enumerate(node[start:end], start)
+        else:
+            items = islice(node.items(), start, end)
         lines.append("以下为摘要。保留 tool_names，用 schema_path 读取所需项，换路径从第 1 页开始。")
-        for key, value in islice(items, start, start + _BRANCH_SIZE):
+        for key, value in items:
             pointer = path + "/" + str(key).replace("~", "~0").replace("/", "~1")
             if isinstance(value, (dict, list)):
                 kind = value.get("type", "对象") if isinstance(value, dict) else "数组"
@@ -622,6 +724,7 @@ def _parameter_page(schema, path, page):
         if start + _BRANCH_SIZE < len(node):
             lines.append(f"下一页 page={page + 1}")
     else:
+        assert text is not None
         start = (page - 1) * _DETAIL_CHARS
         if start >= len(text):
             raise ValueError("参数页码超出范围。")
@@ -700,8 +803,16 @@ def _search_impl(tool_ctx=None, **kw):
     if len(names) > 20:
         return ToolResult(False, error="每次最多查询 20 个名称，请分批查询。")
     mcp_schemas = []
-    if "mcp" not in denied and (queries or any(n.startswith("mcp__") for n in names)):
-        mcp_schemas = [s for s in _mcp_schemas(services, allow) if not _denied_hit(_fname(s), denied)]
+    if "mcp" not in denied:
+        if queries:
+            mcp_schemas = [s for s in _mcp_schemas(services, allow) if not _denied_hit(_fname(s), denied)]
+        elif requested := {n for n in names if n.startswith("mcp__") and not _denied_hit(n, denied)}:
+            # 先缩小到精确名称，再跑宿主的逐项权限过滤。连接快照始终实时读取。
+            mcp_schemas = [
+                s
+                for s in _connected_schemas(services, requested)
+                if _fname(s) in requested and (not allow or allow(_fname(s)))
+            ]
     results: list = []
     candidates: list = []
     if names:
@@ -719,10 +830,12 @@ def _search_impl(tool_ctx=None, **kw):
 
     hint = "" if discover or not (queries or candidates) else _offline_hint(services, queries + tool_names, denied)
     detail_count = len(results)
+    extra_details = set()
     more = False
     caution = ""
     if queries:
         search_ctx = dict(tool_ctx or {})
+        leaders = set() if not discover and page == 1 and len(queries) > 1 else None
         steps = CapabilityIndex.intents(queries) if discover else queries
         if len(steps) > 8:
             return ToolResult(False, error="拆分后超过 8 步，请分批搜索。")
@@ -740,6 +853,7 @@ def _search_impl(tool_ctx=None, **kw):
                 page,
                 min(top_k, 8) if discover else top_k,
                 checks,
+                leaders=leaders,
             )
         except ValueError as exc:
             return ToolResult(False, error=str(exc))
@@ -748,9 +862,12 @@ def _search_impl(tool_ctx=None, **kw):
         if discover:
             output = _discover_result(matches, more, page, steps, advice)
             return ToolResult(True, content=caution + output.content) if caution else output
-        results.extend(schema for _, _, schema in matches)
         if matches:
+            # 精确项优先。翻页及选择器不确定时沿用只展开首条的策略。
+            if leaders and not caution:
+                extra_details = {detail_count + i for i in leaders if i > 0}
             detail_count += 1
+            results.extend(schema for _, _, schema in matches)
         elif not names and page == 1 and not hint:
             # 短关键词 AND 落空后，使用跨类型语义检索，只返回小页供核对。
             steps = CapabilityIndex.intents(queries)[:8]
@@ -782,10 +899,11 @@ def _search_impl(tool_ctx=None, **kw):
 
     # 已经精确查全的定义无需再提示单查，避免诱导模型重复检索。
     header = caution + "已列工具直接调用，其余用 tool_execute。"
-    if (queries and (len(results) > detail_count or more)) or candidates:
-        header += "仅缺参数时用 tool_names 单查定义。"
+    if (queries and (len(results) > detail_count + len(extra_details) or more)) or candidates:
+        header += "缺参数用 tool_names 一次查齐。"
     sections = [header, hint] if hint else [header]
-    used = len(header) + len(hint)
+    used = len(header) + len(hint) + (2 if hint else 0)
+    upgrades = []
     deferred = []
     for index, schema in enumerate(results):
         fn = schema["function"]
@@ -793,18 +911,20 @@ def _search_impl(tool_ctx=None, **kw):
         brief = f"## {name}\n{_brief_desc(fn.get('description', ''))}"
         if route := schema.get("_route"):
             brief += " → " + route.format(json.dumps(name, ensure_ascii=False))
-        entry = "\n".join(_format_entry(schema)) if index < detail_count and not route else brief
         exact_single = len(names) == 1 and not queries and len(results) == 1
-        if exact_single and (path or len(entry) > _DETAIL_CHARS):
+        entry = _format_entry(schema) if index < detail_count and not route and not path else brief
+        if exact_single and (path or entry is None):
             try:
                 entry = _parameter_page(schema, path, page)
             except ValueError as exc:
                 return ToolResult(False, error=str(exc))
-        elif len(entry) > _DETAIL_CHARS:
+        elif entry is None:
             entry = brief + "（用 tool_names 单查大型定义）"
         if not exact_single and used + len(entry) + 2 > _MAX_OUTPUT_CHARS:
             deferred.append(name)
             continue
+        if index in extra_details and not route:
+            upgrades.append((len(sections), schema))
         sections.append(entry)
         used += len(entry) + 2
     if more:
@@ -813,6 +933,19 @@ def _search_impl(tool_ctx=None, **kw):
         sections.append("用 tool_names 单独获取：" + "、".join(deferred[:10]))
     if candidates:
         sections.append("未找到：" + "、".join(candidates[:10]))
+    # 先给备选、未找到项和翻页留位。额外参数只整份加入，不挤掉别的候选。
+    if upgrades:
+        room = _MAX_OUTPUT_CHARS - sum(map(len, sections)) - 2 * (len(sections) - 1)
+        for pos, schema in upgrades:
+            full = _format_entry(schema)
+            if full is not None and (cost := len(full) - len(sections[pos])) <= room:
+                sections[pos] = full
+                room -= cost
+            else:
+                hint = "（用 tool_names 查参数）"
+                if len(hint) <= room:
+                    sections[pos] += hint
+                    room -= len(hint)
     return ToolResult(True, content="\n\n".join(sections))
 
 
@@ -858,7 +991,7 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "查缺失的工具定义。queries 按用途，tool_names 按名称，可一次查多个。查到后用 tool_execute。"
+            "缺定义时按用途查 queries 或批量查 tool_names。按需工具拿到参数后用 tool_execute。"
             "DriFox 用法查 drifox-help。"
         ),
         "parameters": {
@@ -883,7 +1016,7 @@ _SCHEMA = {
                 "tool_names": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "精确名，含别名或 MCP 全名",
+                    "description": "精确名、别名或 MCP 全名",
                 },
                 "group": {"type": "string", "description": "list 只看指定分组"},
                 "schema_path": {"type": "string", "description": "单查定义时按返回路径展开"},

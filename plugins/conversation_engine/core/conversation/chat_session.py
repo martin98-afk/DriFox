@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 
 from ..context.activity import handoff_content_from_message
+from .subagent_quote import is_pending_mail
 from .message_content import (
     _is_hook_message,
     consolidate_messages,
@@ -255,7 +256,11 @@ class ChatSession:
         return owned
 
     def get_context_messages(self) -> List[Dict[str, str]]:
-        return consolidate_messages(self.messages, owner=self)
+        messages = consolidate_messages(self.messages, owner=self)
+        # 预处理与来信可能并发。占位既不能提前进请求，也不能占用 worker 的投递号。
+        if any(map(is_pending_mail, messages)):
+            return [m for m in messages if not is_pending_mail(m)]
+        return messages
 
     def set_messages(self, messages: List[Dict], preserve_compaction: bool = False):
         # 赋值经 property setter，已自带 bump_messages_version（T33）

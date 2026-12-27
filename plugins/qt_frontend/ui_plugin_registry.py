@@ -984,6 +984,9 @@ class UIPluginRegistry:
     def __init__(self):
         # 加载/卸载互斥锁（见模块级 _serialized）：防安装路径与热重载路径并发
         self._load_lock = threading.RLock()
+        from .widgets.custom_refresh import CustomBlockRefresh
+
+        self._custom_refresh = CustomBlockRefresh()
         self._content_renderers: Dict[str, ContentRendererInfo] = {}
         # 消息文本内联标签渲染器：{tag_name(小写): TagRendererInfo}
         self._tag_renderers: Dict[str, TagRendererInfo] = {}
@@ -1266,6 +1269,11 @@ class UIPluginRegistry:
                     )
 
     # ---- 内部注册表操作（Task 2 起填充）----
+
+    def refresh_custom_blocks(self, plugin_name: str) -> None:
+        """只刷新该插件现有和刚卸载的内容类型。空插件名代表全量通知。"""
+        kinds = {key for key, info in self._content_renderers.items() if info.plugin_name == plugin_name}
+        self._custom_refresh.request(kinds if plugin_name else {""})
 
     def get_content_renderer(self, type_name: str) -> Optional[ContentRendererInfo]:
         return self._content_renderers.get(type_name)
@@ -5641,7 +5649,9 @@ class UIPluginRegistry:
             # exec 时已执行，事后 getattr 检查为时已晚）。此处拒绝 sys.modules
             # 污染 + 强制 register_ui 入口，拒载语义与 tool/runtime loader 对齐。
             try:
-                ui_source = ui_init.read_text(encoding="utf-8")
+                from drifox_zero.loaders._source_file import read_entry_text
+
+                ui_source = read_entry_text(ui_init)
             except OSError as e:
                 logger.error(f"[UIPluginRegistry] 读取 {ui_init} 失败: {e}")
                 return False
@@ -5859,7 +5869,8 @@ class UIPluginRegistry:
         from .dependencies import subagent_executor_registry
 
         subagent_executor_registry.SubAgentExecutorRegistry.get_instance().unregister_plugin(plugin_name)
-        # 清理 content renderers
+        # 清理前记录被移除的类型。新版本删掉渲染器时，已显示的块也要回到默认展示。
+        self._custom_refresh.retire(k for k, v in self._content_renderers.items() if v.plugin_name == plugin_name)
         self._content_renderers = {k: v for k, v in self._content_renderers.items() if v.plugin_name != plugin_name}
         # 清理 tag renderers
         self._tag_renderers = {k: v for k, v in self._tag_renderers.items() if v.plugin_name != plugin_name}
@@ -6680,6 +6691,8 @@ class UIPluginRegistry:
         # 否则 CommandManager 会留下指向旧插件闭包的命令。
         for command_name in list(self._ui_commands):
             self.unregister_ui_command(command_name)
+        self._custom_refresh.close()
+        self._custom_refresh = type(self._custom_refresh)()
         self._content_renderers.clear()
         self._tag_renderers.clear()
         self._fence_renderers.clear()

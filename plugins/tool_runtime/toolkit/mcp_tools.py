@@ -719,7 +719,7 @@ class MCPServerConnection:
         self.name = name
         self.config = config
         self.session: Optional[ClientSession] = None
-        self.tools: List[mcp_types.Tool] = []
+        self.tools = ()
         # 状态机（供 UI 指示灯直接消费）
         self.state: str = MCPState.CONNECTING
         self.last_error: str = ""
@@ -737,6 +737,18 @@ class MCPServerConnection:
         # （实测同 Task 9.8s 成功、跨 Task 30s 超时无响应）。
         # 所有 session 操作必须经此队列丢回 lifespan Task 执行。
         self._call_queue: Optional[asyncio.Queue] = None
+
+    @property
+    def tools(self) -> tuple:
+        return self._catalog[0]
+
+    @tools.setter
+    def tools(self, tools):
+        # list_tools 每次全量替换。序列与索引一起发布，不缓存会话、权限或生成的 schema。
+        items = tuple(tools)
+        index = {tool.name: tool for tool in items}
+        # 非规范目录可能同名。保留原始次序和全部候选，不能把歧义误判成唯一命中。
+        self._catalog = (items, index if len(index) == len(items) else None)
 
     def submit_call(self, coro_factory) -> "asyncio.Future":
         """把一个 session 调用提交给 lifespan Task 执行，返回 awaitable future。
@@ -859,6 +871,23 @@ def _connection_feedback(name: str, error: str, *, on_demand: bool, config=None)
         f"MCP「{name}」连接失败。{hint}请告知用户在「能力管理 → MCP」中检查，"
         "不要在聊天中索取密钥。等用户确认修复后再重试，可先继续其他工作。"
     )
+
+
+def matching_tools(conn, names):
+    """查当前目录，旧连接对象和含重复名称的目录沿用顺序匹配。"""
+    if isinstance(conn, MCPServerConnection):
+        items, index = conn._catalog
+        if index is not None:
+            for name in names:
+                tool = index.get(name)
+                if tool is not None and tool.name == name:
+                    yield tool
+            return
+    else:
+        items = conn.tools
+    for tool in items:
+        if tool.name in names:
+            yield tool
 
 
 class MCPClientManager:
@@ -1853,24 +1882,34 @@ class MCPClientManager:
             schemas.extend(server_schemas)
         return schemas
 
+    def _schema_for(self, conn: MCPServerConnection, tool) -> Dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": f"{self.TOOL_PREFIX}{conn.name}__{tool.name}",
+                "description": tool.description or f"MCP tool: {tool.name}",
+                "parameters": tool.inputSchema or {"type": "object", "properties": {}},
+            },
+        }
+
     def _schemas_of(self, conn: MCPServerConnection) -> List[Dict]:
-        """单个连接的工具 schema 列表（不做 enabled 过滤，由调用方决定）"""
+        return [self._schema_for(conn, tool) for tool in conn.tools]
+
+    def get_named_tool_schemas(self, names, *, include_ephemeral: bool = False) -> List[Dict]:
+        """按全名查询已连接工具。每台目标服务只查一次，不保留跨调用的连接或权限快照。"""
+        groups = {}
+        for name in names:
+            if parsed := self._parse_tool_name(name):
+                server, local = parsed
+                groups.setdefault(server, set()).add(local)
         schemas = []
-        for tool in conn.tools:
-            schemas.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": f"{self.TOOL_PREFIX}{conn.name}__{tool.name}",
-                        "description": tool.description or f"MCP tool: {tool.name}",
-                        "parameters": tool.inputSchema
-                        or {
-                            "type": "object",
-                            "properties": {},
-                        },
-                    },
-                }
-            )
+        with self._lock:
+            for server, wanted in groups.items():
+                conn = self._connections.get(server)
+                if not conn or not conn.session or not (conn.enabled or include_ephemeral and server in self._ephemeral):
+                    continue
+                if conn.name == server:
+                    schemas.extend(self._schema_for(conn, tool) for tool in matching_tools(conn, wanted))
         return schemas
 
     def get_tool_schemas_by_server(self, include_ephemeral: bool = False) -> Dict[str, List[Dict]]:
@@ -1904,9 +1943,9 @@ class MCPClientManager:
             conn = self._connections.get(server)
             if not conn or not conn.session or not (conn.enabled or server in self._ephemeral):
                 return None
-            for tool, schema in zip(conn.tools, self._schemas_of(conn)):
-                if tool.name == local and schema["function"]["name"] == name:
-                    return schema["function"], (name, conn.session, tool)
+            if conn.name == server:
+                for tool in matching_tools(conn, (local,)):
+                    return self._schema_for(conn, tool)["function"], (name, conn.session, tool)
         return None
 
     def call_tool_sync(self, prefixed_name: str, arguments: dict, timeout: float = 60, *, expected=None) -> ToolResult:

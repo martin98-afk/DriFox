@@ -11,6 +11,7 @@
     const sorter = window.WebDragSort.attach(listEl, {
         itemSelector: '.my-row',          // 可拖行
         handleSelector: '.my-grip',       // 可选；不传时整行可拖
+        uniformRows: true,                // 可选；仅限等高、无间隔元素的稳定列表
         ignoreSelector: '[data-eye]',     // 可选；这些区域内按下不启动拖拽
         onReorder: ({ row, order, from, to }) => {},
     });
@@ -56,9 +57,15 @@ STYLE = """/* 系统级 Web 拖拽排序：被拖行浮起 + 占位槽 + 相邻�
     list-style: none;
     border: 1px dashed var(--border, var(--divider, rgba(128, 128, 128, .45)));
     border-radius: var(--wds-placeholder-radius, 9px);
-    background: transparent;
+    background: var(--hover, transparent);
     box-sizing: border-box;
     pointer-events: none;
+}
+/* 等高列表的补位只过渡 transform。top 抵消占位槽移动，快速反向时沿用当前帧。 */
+.wds-shift {
+    position: relative;
+    top: var(--wds-step);
+    transform: translateY(calc(0px - var(--wds-step)));
 }
 """
 
@@ -110,6 +117,8 @@ SCRIPT = (
     function beginDrag(ev, row) {
       var rect = row.getBoundingClientRect();
       var next = row.nextSibling;
+      // 等高且只有直接行的列表可由槽位推算所有行的中心，不逐行强制排版。
+      var step = options.uniformRows ? rect.height + parseFloat(getComputedStyle(list).rowGap) : 0;
       var motion = getComputedStyle(list).getPropertyValue('--reorder-ms').trim() !== '0ms' &&
         !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
       var ph = document.createElement(row.tagName);
@@ -154,6 +163,11 @@ SCRIPT = (
         from: fromIndex,
         pointerId: ev.pointerId,
       };
+      if (step > 0) {
+        drag.step = step;
+        drag.rows = directRows();
+        drag.height = rect.height;
+      }
       // 移动到浮层之后再捕获指针，避免重挂节点时丢失捕获。
       try { row.setPointerCapture(ev.pointerId); } catch (e) {}
       window.addEventListener('blur', cancelDrag);
@@ -167,22 +181,40 @@ SCRIPT = (
 
     function placePlaceholder(clientY) {
       if (!drag) return;
-      var rows = directRows();
+      var rows = drag.rows || directRows();
       // 用布局坐标命中，补位动画的 transform 不改变插槽边界。
-      var ph = drag.ph, parent = ph.offsetParent;
-      var origin = ph.getBoundingClientRect().top - ph.offsetTop;
+      var ph = drag.ph, phTop = ph.getBoundingClientRect().top;
+      var parent = drag.step ? null : ph.offsetParent;
+      var origin = drag.step ? phTop - drag.slot * drag.step : phTop - ph.offsetTop;
       var lo = 0, hi = rows.length;
       while (lo < hi) {
         var mid = (lo + hi) >> 1, row = rows[mid];
-        var top = row.offsetParent === parent ? origin + row.offsetTop : row.getBoundingClientRect().top;
-        if (clientY < top + row.offsetHeight / 2) hi = mid;
+        var top = drag.step ? origin + (mid < drag.slot ? mid : mid + 1) * drag.step :
+          (row.offsetParent === parent ? origin + row.offsetTop : row.getBoundingClientRect().top);
+        if (clientY < top + (drag.height || row.offsetHeight) / 2) hi = mid;
         else lo = mid + 1;
       }
       if (lo === drag.slot) return;
-      var affected = rows.slice(Math.min(lo, drag.slot), Math.max(lo, drag.slot));
+      var first = Math.min(lo, drag.slot);
+      var affected = rows.slice(first, Math.max(lo, drag.slot));
       drag.slot = lo;
       function move() { list.insertBefore(ph, rows[lo] || null); }
       if (!drag.motion) { move(); return; }
+      if (drag.step) {
+        move();
+        affected.forEach(function (node, i) {
+          // 跨过占位槽的行只会偏移一格。反向跨回原侧时撤掉偏移。
+          var wasBelow = first + i >= drag.from;
+          var isBelow = first + i >= lo;
+          if (!drag.shifted.has(node)) {
+            drag.shifted.add(node);
+            node.style.transition = 'transform var(--reorder-ms,180ms) cubic-bezier(.33,1,.68,1)';
+            node.style.setProperty('--wds-step', (wasBelow ? drag.step : -drag.step) + 'px');
+          }
+          node.classList.toggle('wds-shift', wasBelow !== isBelow);
+        });
+        return;
+      }
       affected.forEach(function (node) { drag.shifted.add(node); });
       reorderWithFlip(list, affected, move);
     }
@@ -219,7 +251,13 @@ SCRIPT = (
       document.removeEventListener('pointercancel', onPointerCancel);
       var row = current.row;
       var ph = current.ph;
-      current.shifted.forEach(function (node) { node.style.transition = ''; });
+      current.shifted.forEach(function (node) {
+        node.style.transition = '';
+        if (current.step) {
+          node.classList.remove('wds-shift');
+          node.style.removeProperty('--wds-step');
+        }
+      });
       if (cancelled && (!current.next || current.next.parentNode === list)) {
         list.insertBefore(row, current.next);
         ph.remove();

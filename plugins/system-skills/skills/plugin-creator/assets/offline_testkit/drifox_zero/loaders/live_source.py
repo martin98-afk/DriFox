@@ -13,7 +13,8 @@ import types
 import zlib
 from contextlib import ExitStack
 from dataclasses import dataclass
-from importlib.util import cache_from_source, decode_source, resolve_name
+from importlib.machinery import PathFinder, SourceFileLoader
+from importlib.util import cache_from_source, decode_source, resolve_name, spec_from_file_location
 from pathlib import Path
 from threading import Lock, RLock
 from weakref import ReferenceType, WeakKeyDictionary, ref
@@ -108,11 +109,13 @@ class _Prepared:
     # 代码可编译，但与运行中的模块结构不兼容。尚未导入的模块仍可正常惰性加载。
     rejection: str = ""
     entry_code: types.CodeType | None = None
+    extension: bool = False
 
 
 _prepared: dict[Path, _Prepared] = {}
 _prepare_lock = Lock()
 _MAX_FILES = 8
+_MAX_EVENTS = 128
 _MAX_BYTES = 2 * 1024 * 1024
 _BATCH_BYTES = 4 * 1024 * 1024
 
@@ -131,6 +134,7 @@ def track(name: str, directory: Path, *, epoch=None) -> None:
     if name not in bundled() or not trusted_path(directory):
         return
     epoch = _epoch if epoch is None else epoch
+    directory = directory.resolve()
     paths = (*bundled()[name].get("reload_paths", {}), "services")
     for item in paths:
         base = directory / item
@@ -140,7 +144,7 @@ def track(name: str, directory: Path, *, epoch=None) -> None:
                 if path.suffix != ".py" or not path.is_file() or path.is_symlink():
                     continue
                 path = path.resolve()
-                if not path.is_relative_to(directory.resolve()) or path in _sources:
+                if not path.is_relative_to(directory) or path in _sources:
                     continue
                 data = zlib.compress(_read_source(path), 1)
                 with _lock:
@@ -151,8 +155,45 @@ def track(name: str, directory: Path, *, epoch=None) -> None:
                 logger.debug("无法留存插件源码 %s", path, exc_info=True)
 
 
+class _TurnSource(SourceFileLoader):
+    def __init__(self, name, filename, snapshot):
+        super().__init__(name, filename)
+        self.snapshot = snapshot
+
+    def get_code(self, fullname):
+        return self.source_to_code(zlib.decompress(self.snapshot), self.path)
+
+
+class _TurnFinder:
+    """回合中首次导入也只能看见已发布的 Python 源码。仅匹配受管目录的确切包名。"""
+
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        if not path or not fullname.startswith("plugins."):
+            return None
+        from drifox_zero import turns
+
+        if not turns.active():
+            return None
+        parts = fullname.split(".")
+        if len(parts) < 3 or not bundled().get(parts[1], {}).get("system_services", {}).get("turn_bound"):
+            return None
+        base = root().joinpath(*parts)
+        if str(base.parent) not in path:
+            return None
+        for filename in (base / "__init__.py", base.with_suffix(".py")):
+            snapshot = _sources.get(filename)
+            if snapshot is not None:
+                loader = _TurnSource(fullname, str(filename), snapshot)
+                return spec_from_file_location(fullname, filename, loader=loader)
+        return None
+
+
 def track_sources(*, refresh_only: bool = False) -> None:
     epoch = _epoch
+    with _lock:
+        if not getattr(sys, "frozen", False) and _TurnFinder not in sys.meta_path and PathFinder in sys.meta_path:
+            sys.meta_path.insert(sys.meta_path.index(PathFinder), _TurnFinder)
     for name, manifest in bundled().items():
         if epoch is not _epoch:
             return
@@ -180,6 +221,8 @@ def clear() -> None:
     global _epoch
     with _lock:
         _epoch = object()
+        if _TurnFinder in sys.meta_path:
+            sys.meta_path.remove(_TurnFinder)
         _sources.clear()
         _retry.clear()
         _introduced.clear()
@@ -339,6 +382,15 @@ def _same_definition(prev, node, lines):
     return ast.compare(prev, node)
 
 
+def _schema(node):
+    if isinstance(node, ast.ClassDef):
+        for member in node.body:
+            if _key(member) == ("LIVE_SCHEMA", "value") and isinstance(member.value, ast.Constant):
+                if type(member.value.value) is int:
+                    return member.value.value
+    return None
+
+
 def _diff(module_name, package, before, after, parents=(), *, lines=None):
     previous_doc, before = _doc(before)
     next_doc, after = _doc(after)
@@ -371,6 +423,9 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
         if kind != "class" and prev is not None and _same_definition(prev, node, lines):
             continue
         if kind == "class":
+            if not parents and (current := _schema(prev)) is not None and _schema(node) not in (None, current):
+                yield _Edit((), name, prev, node)
+                continue
             if (
                 not isinstance(prev, ast.ClassDef)
                 or not _same(prev.bases, node.bases)
@@ -477,6 +532,22 @@ def _doc_value(node: ast.stmt | None) -> str | None:
 
 def _replace(item: Change, codes, undo):
     owner, name, before, after = item.owner, item.name, item.before, item.after
+    if isinstance(after, ast.ClassDef):
+        from drifox_zero.live import rebuild
+
+        previous = vars(owner)[name]
+        if (not isinstance(previous, type) or previous.__module__ != owner.__name__
+                or previous.__qualname__ != name or vars(previous).get("LIVE_SCHEMA") != _schema(before)):
+            raise ValueError(f"运行时类与迁移基线不符 {name}")
+        namespace = {}
+        # 只执行明确要求重建的类，保留方法指向原模块的 globals 和新类的 __class__ 闭包。
+        exec(codes[name, after.lineno], vars(owner), namespace)
+        candidate = namespace[name]
+        if not isinstance(candidate, type) or vars(candidate).get("LIVE_SCHEMA") != _schema(after):
+            raise TypeError(f"迁移类声明无效 {name}")
+        rebuild(previous, candidate, undo)
+        _set(undo, owner, name, candidate)
+        return
     if name == "__doc__" and isinstance(before or after, ast.Expr):
         current = vars(owner).get(name)
         old_doc = _doc_value(before)
@@ -580,10 +651,67 @@ def _module_name(name, directory, path):
     return ".".join(("plugins", name, *parts))
 
 
+def during_turn(name, paths):
+    """回合中只允许独立新增运行时服务。缺项交给契约检查，不能撤掉既有绑定。"""
+    entry = root() / "plugins" / name / "services/__init__.py"
+    if set(paths) != {entry} or _retry.get(entry.parent.parent, set()) - {entry}:
+        return False
+    previous = _sources.get(entry)
+    if previous is None:
+        return False
+    with _prepare_lock:
+        plan = _prepared.get(entry)
+    if plan is None or plan.previous is not previous or not plan.entry_code:
+        return False
+    return plan.extension
+
+
+def _entry_extension(previous, source):
+    # 只有新增的直接声明可在回合内通过。拒绝把已有动作替换成其它回调后沿用旧实现。
+    from drifox_zero import turns
+
+    if previous is None or not turns.active() or len(source) > 65536:
+        return False
+
+    def split(data):
+        tree = ast.parse(data)
+        registrations = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Expr) or not isinstance(call := node.value, ast.Call):
+                continue
+            if (not isinstance(call.func, ast.Attribute) or call.func.attr != "provide"
+                    or not isinstance(call.func.value, ast.Name) or call.func.value.id != "services"
+                    or len(call.args) != 2 or call.keywords):
+                continue
+            key, callback = call.args
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                continue
+            if not isinstance(callback, ast.Name) and not (
+                isinstance(callback, ast.Lambda) and not callback.args.defaults and not callback.args.kw_defaults
+            ):
+                continue
+            if key.value in registrations:
+                return None, {}
+            registrations[key.value] = node
+        removed = set(registrations.values())
+        for parent in ast.walk(tree):
+            for field in ("body", "orelse", "finalbody"):
+                statements = getattr(parent, field, None)
+                if isinstance(statements, list):
+                    setattr(parent, field, [item for item in statements if item not in removed])
+        return tree, registrations
+
+    old, before = split(zlib.decompress(previous))
+    new, after = split(source)
+    return (old is not None and new is not None and ast.compare(old, new)
+            and all(ast.compare(before[key], after[key]) for key in before.keys() & after.keys()))
+
+
 def _prepare_entry(path, previous, source, compiler=None):
     # 入口单独试载，不需要为整个模块计算逐项替换计划。
     code = compiler(source, str(path)) if compiler else compile(source, str(path), "exec", dont_inherit=True)
-    return _Prepared(previous, source, zlib.compress(source, 1), (), {}, time.monotonic() + 10, entry_code=code)
+    return _Prepared(previous, source, zlib.compress(source, 1), (), {}, time.monotonic() + 10,
+                     entry_code=code, extension=_entry_extension(previous, source))
 
 
 # 仅独立编译解释器使用。宿主回调可修改 AST，宿主本地分析不得共享语法树。
@@ -621,12 +749,17 @@ def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
             first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
             wanted.add((".".join((*edit.parents, edit.name)), first))
     codes = {key: code for key, code in _codes(compiled) if key in wanted} if wanted else {}
+    for edit in edits:
+        if isinstance(node := edit.after, ast.ClassDef):
+            codes[edit.name, node.lineno] = compile(
+                ast.Module(body=[node], type_ignores=[]), str(path), "exec", dont_inherit=True
+            )
     return _Prepared(previous, source, zlib.compress(source, 1), edits, codes, time.monotonic() + 10)
 
 
 def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
     """在监听线程比较并预编译。仅整批共享源码与已提交版本完全相同时返回 True。"""
-    if not paths or len(paths) > _MAX_FILES:
+    if not paths or len(paths) > _MAX_EVENTS:
         return False
     if name != directory.name or name not in bundled() or not trusted_path(directory):
         return False
@@ -638,9 +771,17 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
     # _retry 按批整体替换。先处理新通知，历史路径只能使用剩余预算。
     retry = _retry.get(directory)
     pending = list(paths)
-    if retry and len(retry) <= _MAX_FILES:
-        pending.extend(sorted(retry.difference(paths))[: _MAX_FILES - len(pending)])
+    if retry and len(retry) <= _MAX_EVENTS:
+        pending.extend(sorted(retry.difference(paths))[: _MAX_EVENTS - len(pending)])
+    if len(pending) > _MAX_FILES:
+        # 批量保存经常夹带未改动的小文件。优先比较上次快照较大的模块，不为排序增加磁盘访问。
+        changed = set(paths)
+        pending.sort(key=lambda path: (path not in changed, -len(_sources.get(path, b"")), path))
+    read_budget = _MAX_FILES * _MAX_BYTES
+    slots = _MAX_FILES
     for path in pending:
+        if not slots or not read_budget:
+            break
         try:
             if path.suffix != ".py" or path.is_symlink():
                 continue
@@ -648,14 +789,18 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
             if not path.is_relative_to(directory):
                 continue
             previous = _sources.get(path)
-            if previous is None or not path.is_file() or path.stat().st_size > _MAX_BYTES:
+            limit = min(_MAX_BYTES, read_budget)
+            if previous is None or not path.is_file() or path.stat().st_size > limit:
                 continue
-            source = _read_source(path, _MAX_BYTES + 1)
-            if len(source) > _MAX_BYTES:
+            source = _read_source(path, limit + 1)
+            read_budget = max(0, read_budget - len(source))
+            if len(source) > limit:
                 continue
             with _prepare_lock:
                 cached = _prepared.get(path)
             if cached and cached.previous is previous and cached.source == source and cached.expires > time.monotonic():
+                slots -= 1
+                remaining = max(0, remaining - len(source))
                 continue
             old = zlib.decompress(previous)
             if old == source:
@@ -666,6 +811,7 @@ def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
             if size > min(_MAX_BYTES, remaining):
                 continue
             remaining -= size
+            slots -= 1
             try:
                 plan = (analyze or _analyze)(path, _module_name(name, directory, path), previous, source, old)
             except SyntaxError as exc:
@@ -861,6 +1007,12 @@ def _apply_batch(name, directory, paths, reload, record, epoch):
             _finish_stage(record, "views")
             _resolve(f"service.{name}:{action}")(tuple(item for item, _ in changes), undo)
             record["views"] = True
+        from drifox_zero.loaders._entrypoint import check_health
+
+        for module in dict.fromkeys(item.module for item, _ in changes):
+            if "__drifox_health__" in vars(module):
+                _finish_stage(record, "health")
+                check_health(module)
         if epoch is not _epoch:
             raise RuntimeError("源码更新期间宿主已停止")
         # 清单与插件共享源码同批保存时，只重试这一批路径，也必须按最新清单重建服务。

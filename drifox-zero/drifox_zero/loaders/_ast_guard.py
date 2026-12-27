@@ -108,7 +108,7 @@ def _find_sys_modules_writes_in_tree(tree: "ast.Module") -> List[SysModulesWrite
 
 
 def _scan_module_tree(
-    tree: ast.Module, entry_names: Set[str], source: str | None = None
+    tree: ast.Module, entry_names: Set[str], source: str | None = None, *, check_removals: bool = False
 ) -> Tuple[List[SysModulesWrite], bool]:
     """入口只看模块作用域。模块表写入检查覆盖所有函数和显式导入别名。"""
     has_register = _has_register_in_tree(tree, entry_names)
@@ -120,6 +120,12 @@ def _scan_module_tree(
     sys_names = {"sys"}
     tables = set()
     candidates = []
+    methods = {"update", "setdefault", "__setitem__", "clear", "popitem", "__ior__"}
+    contexts = (ast.Store,)
+    if check_removals:
+        # 普通服务的私有包由加载器统一回收。禁止借清理动作删除其它插件或宿主的模块。
+        methods.update(("pop", "__delitem__"))
+        contexts = (ast.Store, ast.Del)
     consts = _module_level_str_constants(tree)
     assigned = set()
     for node in ast.walk(tree):
@@ -136,9 +142,9 @@ def _scan_module_tree(
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "sys":
             tables.update(alias.asname or "modules" for alias in node.names if alias.name == "modules")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in {"update", "setdefault", "__setitem__", "clear", "popitem", "__ior__"}:
+            if node.func.attr in methods:
                 candidates.append(node)
-        elif isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, ast.Store):
+        elif isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, contexts):
             candidates.append(node)
 
     def is_table(expr: ast.AST) -> bool:
@@ -158,7 +164,7 @@ def _scan_module_tree(
             keys = None
             if method == "update":
                 keys = _dict_literal_keys(node, consts)
-            elif method in ("setdefault", "__setitem__") and node.args:
+            elif method in ("setdefault", "__setitem__", "pop", "__delitem__") and node.args:
                 key = _resolve_str_key(node.args[0], consts)
                 keys = None if key is None else (key,)
             writes.append(SysModulesWrite(node.lineno, method, keys))

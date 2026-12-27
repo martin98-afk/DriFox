@@ -135,6 +135,8 @@ def _make_manager_stub(visible: bool):
     tm._activity_strip = MagicMock()
     tm._activity_strip.session_at.side_effect = lambda i: {1: "sess-1"}.get(i, "")
     tm._bind_session = MagicMock()
+    tm.defer_session_activation.return_value = False
+    tm._show_active_history = TabManagerWindow._show_active_history.__get__(tm)
     tm._window_id = "GLOBAL"
     tm._card_manager = MagicMock()
     tm._card_manager.is_card_visible.return_value = visible

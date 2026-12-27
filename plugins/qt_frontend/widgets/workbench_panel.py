@@ -28,6 +28,7 @@ refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()
 import base64
 import mimetypes
 from bisect import bisect_left, bisect_right
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -130,7 +131,7 @@ def _plugin_icon_uris(plugin_name: str) -> Tuple[bool, str, str, bool]:
     light_path = cfg.get("light") or cfg.get("dark") or ""
     dark_path = cfg.get("dark") or cfg.get("light") or ""
     light = _read_icon_uri(light_path)
-    dark = _read_icon_uri(dark_path)
+    dark = light if light_path == dark_path else _read_icon_uri(dark_path)
     if not light and not dark:
         return False, "", "", False
     if not light:
@@ -139,6 +140,12 @@ def _plugin_icon_uris(plugin_name: str) -> Tuple[bool, str, str, bool]:
         dark = light
     invert = str(light_path) == str(dark_path)
     return True, light, dark, invert
+
+
+@lru_cache(maxsize=96)
+def _file_icon(path: str, mtime_ns: int, size: int) -> QIcon:
+    # 同一文件每次构造 QIcon 都会生成不同的 cacheKey，导致整行被误判为换图。
+    return QIcon(path)
 
 
 def _plugin_icon_qicon(plugin_name: str) -> QIcon:
@@ -153,7 +160,10 @@ def _plugin_icon_qicon(plugin_name: str) -> QIcon:
         cfg = (info.icon_config if info is not None else None) or {}
         theme = "light" if theme_manager.is_light_theme() else "dark"
         path = cfg.get(theme) or cfg.get("light") or cfg.get("dark") or ""
-        return QIcon(str(path)) if path else QIcon()
+        if not path:
+            return QIcon()
+        stat = Path(path).stat()
+        return _file_icon(str(path), stat.st_mtime_ns, stat.st_size)
     except Exception:  # noqa: BLE001
         return QIcon()
 
@@ -161,15 +171,42 @@ def _plugin_icon_qicon(plugin_name: str) -> QIcon:
 class _TabScrollArea(QScrollArea):
     """工作台页签的单行滚动容器。"""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._glide = QVariantAnimation(self)
+        self._glide.valueChanged.connect(self._scroll_frame)
+        self.horizontalScrollBar().rangeChanged.connect(self.stop_glide)
+
+    def stop_glide(self):
+        self._glide.stop()
+
+    def hideEvent(self, event):
+        self.stop_glide()
+        super().hideEvent(event)
+
+    def _scroll_frame(self, value):
+        self.horizontalScrollBar().setValue(round(value))
+
     def wheelEvent(self, event) -> None:
         bar = self.horizontalScrollBar()
         pixel = event.pixelDelta()
         delta = pixel.x() or pixel.y() or event.angleDelta().y() or event.angleDelta().x()
-        if delta and bar.maximum() > 0:
-            bar.setValue(bar.value() - delta)
-            event.accept()
+        if not delta or bar.maximum() <= 0:
+            super().wheelEvent(event)
             return
-        super().wheelEvent(event)
+        event.accept()
+        current = bar.value()
+        # 触控板自带惯性，高精度滚轮也要跟手。只对离散整格滚轮补间。
+        if not pixel.isNull() or event.phase() != Qt.NoScrollPhase or abs(delta) < 120 or not self.isVisible():
+            self.stop_glide()
+            bar.setValue(current - delta)
+            return
+        origin = current
+        if self._glide.state() and (self._glide.endValue() - current) * delta < 0:
+            origin = round(self._glide.endValue())
+        target = max(bar.minimum(), min(origin - delta, bar.maximum()))
+        if not retarget(self._glide, current, target, duration=Animations.HOVER_MS, curve=Animations.EASE_OUT):
+            bar.setValue(target)
 
 
 class _WorkbenchTabMenu(QMenu):
@@ -1179,7 +1216,7 @@ class WorkbenchPanel(QWidget):
 
     # ── 页签条构建（顺序 = _tab_order，与 stack 一致） ──
 
-    def _tab_icon(self, tab_id: str) -> QIcon:
+    def _tab_icon(self, tab_id: str, plugins=None) -> QIcon:
         """页签图标：开始页=指南针；插件页/插件卡片=所属插件的主题图标"""
         if tab_id in self._start_tabs:
             try:
@@ -1206,7 +1243,11 @@ class WorkbenchPanel(QWidget):
                     plugin_name = getattr(card_info, "plugin_name", "") or ""
                 except Exception:  # noqa: BLE001
                     plugin_name = ""
-        return _plugin_icon_qicon(plugin_name)
+        if plugins is None:
+            return _plugin_icon_qicon(plugin_name)
+        if plugin_name not in plugins:
+            plugins[plugin_name] = _plugin_icon_qicon(plugin_name)
+        return plugins[plugin_name]
 
     def _tab_specs(self) -> List[tuple]:
         """页签规格：按 _tab_order 给每个 tab 配标签（开始页 / 插件页 / 卡片页）"""
@@ -1237,7 +1278,8 @@ class WorkbenchPanel(QWidget):
         specs = self._tab_specs()
         spec_ids = [t for t, _ in specs]
         spec_labels = [label for _, label in specs]
-        spec_icons = [self._tab_icon(t).cacheKey() for t, _ in specs]
+        plugins: Dict[str, QIcon] = {}
+        spec_icons = [self._tab_icon(t, plugins).cacheKey() for t, _ in specs]
         if (
             not force
             and spec_ids == self._tab_ids
@@ -1458,6 +1500,7 @@ class WorkbenchPanel(QWidget):
             return super().eventFilter(obj, event)
         etype = event.type()
         if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            self._tab_scroll.stop_glide()
             self._end_tab_gesture()
             if obj not in self._tab_buttons:
                 return False
@@ -1809,6 +1852,7 @@ class WorkbenchPanel(QWidget):
         if getattr(self, "_tab_drag", None) is not None:
             # 拖拽/落位动画期间布局由拖拽逻辑接管，不能重算页签区宽度
             return
+        self._tab_scroll.stop_glide()
         self._tab_bar_layout.activate()
         hint = self._tab_bar_layout.sizeHint()
         self._tab_host.resize(max(0, hint.width()), self._tab_host.height())

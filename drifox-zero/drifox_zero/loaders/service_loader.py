@@ -14,7 +14,7 @@ from drifox_zero.capabilities.registry import CapabilityRegistry
 from drifox_zero.capabilities.scope import PluginScope
 from drifox_zero.distribution import bundled, inactive_services, primary_surface, trusted_path
 from drifox_zero.kernel import plugin_inactive
-from drifox_zero.loaders._ast_guard import contains_sys_modules_mutation
+from drifox_zero.loaders import _service_code
 from drifox_zero.loaders._entrypoint import call_entry, execute_entry
 from drifox_zero.loaders._source_file import read_source
 
@@ -35,11 +35,13 @@ class _Source(importlib.machinery.SourceFileLoader):
         if requested.is_symlink() or not path.is_relative_to(self.plugin.path.resolve() / "services"):
             raise ImportError("服务入口超出插件目录")
         # 遵循 Python 源文件的编码声明，检查和编译共用同一份文本。
-        source = importlib.util.decode_source(read_source(path))
-        if contains_sys_modules_mutation(source, self.plugin.manifest.get("module_prefixes") or (), self.plugin.path):
-            raise ImportError(f"服务组件不允许修改未声明的模块 {path.name}")
+        raw = read_source(path)
+        code = _service_code.checked_code(path, importlib.util.decode_source(raw), self.plugin)
+        # 试载结束后不跟踪延迟导入，避免把整包源码挂在长寿命的作用域上。
+        inputs = getattr(self.scope, "_service_inputs", None)
+        if inputs is not None:
+            inputs[requested] = path, _service_code.revision(raw)
         vars(module)["__drifox_runtime_scope__"] = self.scope
-        code = compile(source, str(path), "exec", dont_inherit=True)
         if self.scope.closed:
             raise ImportError("服务组件已卸载")
         execute_entry(code, module)
@@ -137,6 +139,11 @@ def _stage(reg, plugin, scope, *, standalone):
         options["declared"] = expand(plugin.manifest.get("capabilities", []))
     surface = "default" if standalone else primary_surface()
     pool = reg.runtime_pool(scope, plugin.name, surface, None, **options)
+    if "service_process" in plugin.manifest:
+        from .process_service import stage
+
+        stage(plugin, pool, scope)
+        return
     module = _Packages.stage(plugin, scope)
     if hasattr(module, "apply"):
         from copy import deepcopy
@@ -152,9 +159,12 @@ def _stage(reg, plugin, scope, *, standalone):
         call_entry(module.register_services, pool)
     else:
         raise TypeError(f"{plugin.name} 缺少 apply 或 register_services 入口")
+    from ._entrypoint import check_health
+
+    check_health(module)
 
 
-def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None):
+def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, current=None):
     """先验证所有候选入口，再一次性切换作用域。失败时之前的实例继续工作。"""
     from drifox_zero.capabilities.services import prepare_swap
 
@@ -163,6 +173,8 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None):
     candidates = {}
     plugins = tuple(plugins)
     changing = set(remove) | {plugin.name for plugin in plugins}
+    if current is not None and not all(current(plugin, "services") for plugin in plugins):
+        raise RuntimeError("服务试载前插件或授权已改变")
     with reg._lock:
         generation = reg._bootstrap_token
         # 单插件更新只取目标的前代。多插件更新保留原始注册顺序，以便逆序释放。
@@ -171,13 +183,46 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None):
             previous = {name: scope} if (scope := reg._service_scopes.get(name)) is not None else {}
         else:
             previous = {name: scope for name, scope in reg._service_scopes.items() if name in changing}
+        for plugin in plugins:
+            worker = getattr(previous.get(plugin.name), "worker", None)
+            if worker is not None and "service_process" not in plugin.manifest:
+                raise PermissionError("不能在线将独立服务降为进程内插件")
+            if (
+                worker is not None
+                and len(plugins) == 1
+                and not remove
+                and worker.path == plugin.path
+                and worker.manifest == plugin.manifest
+            ):
+                # 相同授权和契约保留代理。导入期间消费者仍可调用原进程，不会触发依赖重绑。
+                worker.reload()
+                return True
     try:
         for plugin in plugins:
             if plugin.name in candidates:
                 raise ValueError(f"重复的服务入口 {plugin.name}")
             scope = candidates[plugin.name] = PluginScope(plugin.name, "services")
             scope.pending_setups = {}
+            scope._service_inputs = {}
             _stage(reg, plugin, scope, standalone=standalone)
+        # 整批注册、健康检查完成后统一复核。后一个插件也可能改写先前入口或子模块。
+        for plugin in plugins:
+            scope = candidates[plugin.name]
+            inputs, scope._service_inputs = scope._service_inputs, None
+            for requested, (path, digest) in inputs.items():
+                if (
+                    requested.is_symlink()
+                    or requested.resolve(strict=True) != path
+                    or _service_code.revision(read_source(path)) != digest
+                ):
+                    raise RuntimeError(f"{plugin.name} 注册期间服务源码已改变，放弃本次发布")
+            if current is not None and not current(plugin, "services"):
+                raise RuntimeError(f"{plugin.name} 注册期间插件或授权已改变，放弃本次发布")
+            if getattr(plugin, "_manifest_revision", None):
+                if current is None and not plugin.manifest_matches_disk():
+                    raise RuntimeError(f"{plugin.name} 注册期间清单已改变，放弃本次发布")
+                scope._service_revision = plugin._manifest_revision
+                scope._service_sources = {path: digest for path, digest in inputs.values()}
         with reg._lock:
             if owner is not None and owner.closed:
                 raise RuntimeError("试载时管理器已关闭")
@@ -200,6 +245,7 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None):
         with reg._lock:
             reg._runtime_scopes.difference_update(candidates.values())
         for scope in reversed(candidates.values()):
+            scope._service_inputs = None
             scope.close()
         raise
     try:
@@ -214,6 +260,22 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None):
 
 def _load(reg, plugin, *, standalone=False):
     return _load_batch(reg, [plugin], standalone=standalone)
+
+
+def active_sources(plugin):
+    """监听线程只借用已提交代的路径和摘要。锁忙、来源或清单不明时保留通知。"""
+    reg = CapabilityRegistry.get_instance()
+    if not reg._lock.acquire(blocking=False):
+        return None
+    try:
+        scope = reg._service_scopes.get(plugin.name)
+        if scope is None or scope.closed or not getattr(scope, "_service_revision", None):
+            return None
+        if scope._service_revision == plugin._manifest_revision:
+            return scope._service_sources
+    finally:
+        reg._lock.release()
+    return None
 
 
 def is_loaded(name: str) -> bool:
@@ -248,7 +310,7 @@ def reload_services(name: str, plugin, *, manager=None, source_paths: tuple[Path
     if not enabled:
         _unload(reg, name)
         return True
-    return _load(reg, plugin)
+    return _load_batch(reg, [plugin], current=getattr(manager, "component_is_current", None))
 
 
 def start_services(manager, *, force=False) -> bool:

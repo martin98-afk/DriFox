@@ -18,30 +18,28 @@ _QUESTION_SCHEMA = {
     "type": "function",
     "function": {
         "name": "question",
-        "description": "需用户决定影响交付结果时提问。questions 可一次提交多个独立问题，每题可带选项。",
+        "description": "仅在需要用户决策时提问。独立问题一次提交，每题至多 4 个选项。",
         "parameters": {
             "type": "object",
             "properties": {
                 "questions": {
                     "type": "array",
-                    "description": "问题列表。每项 question+options(label+description)+multiple",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "question": {"type": "string", "description": "问题内容，尽量简洁"},
+                            "question": {"type": "string"},
                             "options": {
                                 "type": "array",
-                                "description": "选项列表(可选)。每项 label+description，最多 4 个",
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "label": {"type": "string", "description": "选项标题"},
-                                        "description": {"type": "string", "description": "选项描述(小字显示在标题下)"},
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string"},
                                     },
                                     "required": ["label"],
                                 },
                             },
-                            "multiple": {"type": "boolean", "description": "是否允许多选（可选，默认 false）"},
+                            "multiple": {"type": "boolean", "description": "允许多选，默认否"},
                         },
                         "required": ["question"],
                     },
@@ -284,5 +282,5 @@ def register(registry):
         preview=_preview_question,
         summarize=_summarize_question,
         keep_in_content=True,  # 提问卡常驻正文，不迁入工具折叠区
-        metadata={"interactive": True, "ui_managed": True, "no_prune": True, "no_offload": True},  # UI 弹窗交互，非纯工具执行；结果小且语义完整
+        metadata={"legacy_services": (), "interactive": True, "ui_managed": True, "no_prune": True, "no_offload": True},  # UI 弹窗交互，非纯工具执行；结果小且语义完整
     )

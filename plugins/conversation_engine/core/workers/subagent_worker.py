@@ -1866,17 +1866,23 @@ class SubAgentExecutor(dispatch.Worker):
                 try:
                     arguments = json.loads(arguments)
                 except json.JSONDecodeError:
-                    parsed = tool_call_parser.smart_parse_arguments(arguments, tool_name)
-                    if parsed is not None:
-                        arguments = parsed
-                        logger.info(f"[SubAgent] ✓ JSON 智能修复成功: tool={tool_name}")
-                    else:
-                        logger.warning(
-                            f"[SubAgent] ⚠️ JSON 解析失败且无法修复, tool={tool_name}, preview='{arguments[:200]}'"
-                        )
-                        arguments = {}
+                    arguments = tool_call_parser.smart_parse_arguments(arguments, tool_name)
+                    if arguments is not None:
+                        tc["function"]["arguments"] = json.dumps(arguments).decode()
 
             tool_call_id = tc["id"]
+            if not isinstance(arguments, dict):
+                # 禁止把损坏的调用退化为无参执行，尤其是所有参数都有默认值的工具。
+                message = "[参数错误] 工具未执行，请重新提交完整的 JSON 对象。"
+                self._tool_call_count += 1
+                self.tool_call_started.emit(self.task_id, tool_name, {})
+                self.tool_result_received.emit(self.task_id, tool_name, message, False)
+                self._add_log("tool_result", tool_name, {"result": message, "success": False})
+                tool_results.append({
+                    "role": "tool", "tool_call_id": tool_call_id, "name": tool_name,
+                    "content": message, "success": False, "round_id": f"round_{id(tc)}",
+                })
+                continue
 
             # 交互式工具（UI 弹窗，metadata["interactive"]=True）：子智能体不执行
             try:

@@ -203,6 +203,8 @@ class _FirstPaintCover(QLabel):
     def fade_out(self, finished: Callable[[], None]) -> None:
         # 新会话就绪即允许操作。直接绘制淡出，不再为每一帧申请全屏临时表面。
         self._stop_frame_animation()
+        # 从淡出的第一帧起就需要下层正文参与合成。
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         if (
             self._frame is not None
@@ -255,6 +257,9 @@ class _FirstPaintCover(QLabel):
                 f"#historyFirstPaintCover {{ background: transparent; color: {_hint_color()};"
                 f" font-size: {scale_font_size(13)}px; }}"
             )
+            # 等待时底色始终铺满，旧快照淡去无需连带重绘底下整棵消息树。
+            self.ensurePolished()
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, self._background.alpha() == 255)
             self.update()
         except Exception:
             pass  # 主题系统未就绪：保持上一次样式，不阻塞加载

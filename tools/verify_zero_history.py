@@ -49,7 +49,7 @@ def drive_history(app, root):
     def click(sid, stage):
         title = sessions[sid]
         js = """(() => {
-            const b = [...document.querySelectorAll('.pick')].find(x => x.title.split(' · ')[0] === %s);
+            const b = [...document.querySelectorAll('.pick')].find(x => (x.getAttribute('aria-label') || x.title.split(' · ')[0]) === %s);
             if (!b) return false;
             b.click();
             return true;

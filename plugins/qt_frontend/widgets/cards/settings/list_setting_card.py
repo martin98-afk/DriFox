@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List
 
@@ -28,31 +29,39 @@ _BUILTIN_GROUP = "内置技能"
 _USER_GROUP = "用户技能"
 
 
-def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None, is_system: bool = True) -> dict | None:
-    """解析技能目录，返回技能信息字典（与 utils._parse_skill_dir 逻辑一致）"""
+@lru_cache(maxsize=1024)
+def _skill_header(skill_file: Path, _signature: tuple) -> tuple[str, str]:
+    """只缓存名称与说明。刷新时重新枚举目录，文件被替换或改写就重读。"""
     import yaml
 
-    skill_file = skill_dir / "SKILL.md"
-    if not skill_file.exists():
-        skill_file = skill_dir / "skill.md"
-    if not skill_file.exists():
-        return None
+    content = skill_file.read_text(encoding="utf-8")
+    fallback = skill_file.parent.name
+    if content.startswith("---"):
+        try:
+            frontmatter = content.split("---", 2)[1]
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            meta = yaml.load(frontmatter, Loader=loader)
+            if isinstance(meta, dict):
+                name = meta.get("name")
+                description = meta.get("description")
+                return name if isinstance(name, str) else fallback, description if isinstance(description, str) else ""
+        except (yaml.YAMLError, ValueError):
+            pass
+    return fallback, ""
 
-    try:
-        content = skill_file.read_text(encoding="utf-8")
-        name = skill_dir.name
-        description = ""
 
-        if content.startswith("---"):
-            try:
-                frontmatter = content.split("---", 2)[1]
-                meta = yaml.safe_load(frontmatter)
-                if meta:
-                    name = meta.get("name", skill_dir.name)
-                    description = meta.get("description", "")
-            except Exception:
-                pass
-
+def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None, is_system: bool = True) -> dict | None:
+    for filename in ("SKILL.md", "skill.md"):
+        path = skill_dir / filename
+        try:
+            stat = path.stat()
+            name, description = _skill_header(
+                path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            )
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError):
+            return None
         return {
             "name": name,
             "description": description,
@@ -60,8 +69,7 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None, is_system:
             "is_system": is_system,
             "path": str(skill_dir),
         }
-    except Exception:
-        return None
+    return None
 
 
 def estimate_enabled_skills_tokens(enabled: List[str]) -> int:
@@ -88,7 +96,7 @@ def estimate_enabled_skills_tokens(enabled: List[str]) -> int:
 
 
 def discover_skills() -> List[dict]:
-    """扫描技能目录并解析 SKILL.md（约 90ms，可被外部提前预热）
+    """扫描技能目录，复用未变化的 SKILL.md 元数据
 
     插件路径优先（带插件上下文），旧路径兜底；同名技能按路径优先级去重。
     """
@@ -342,7 +350,7 @@ class SkillListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self.__initWidget()
 
     def _discover_skills(self):
-        """扫描技能目录并解析 SKILL.md（约 90ms，可被外部提前预热）
+        """扫描技能目录，复用未变化的 SKILL.md 元数据
 
         预热方式：外部（设置面板 showEvent 的空闲帧）先调一次本方法，
         用户点开卡片时就不必再等扫盘——`_ensure_items_built` 会看到

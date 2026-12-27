@@ -266,6 +266,8 @@ class HistoryPage(WebUIPage):
 
     def __init__(self, parent=None, context: dict | None = None):
         self.context = context or {}
+        self._session_preview = None
+        self._preview_dirs: dict[str, str] = {}
         self._tab = "history"
         self._filter = _FILTER_ALL
         self._preferences: dict[str, Any] = {
@@ -474,6 +476,7 @@ class HistoryPage(WebUIPage):
         self._sync_run_state_overlay()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt 回调
+        self._hide_session_preview()
         super().resizeEvent(event)
         # 侧栏拖动时逐帧 resize：只跟尺寸，不做 raise_（栈序未变，重复 raise 会强制重绘）
         self._sync_run_state_overlay(False)
@@ -494,6 +497,7 @@ class HistoryPage(WebUIPage):
             timer.start()
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        self._hide_session_preview()
         overlay = getattr(self, "_run_state_overlay", None)
         if overlay is not None:
             overlay.pause()
@@ -739,6 +743,7 @@ class HistoryPage(WebUIPage):
                 self._ui_rev = self.__dict__.get("_ui_rev", 0) + 1
             return rows
         self._member_lookup.clear()
+        self._preview_dirs = {}
         rows = []
         row_sids = []
         member_sids = []
@@ -807,6 +812,8 @@ class HistoryPage(WebUIPage):
             if run_id:
                 row_state = self._dominant_state(member_states) or row_state
             row_sid = str(record.get("session_id") or "")
+            if directory := record.get("worktree_path"):
+                self._preview_dirs[f"{run_id}:{project}" if run_id else row_sid] = str(directory)
             if row_sid:
                 row_index[row_sid] = len(rows)
             row_sids.append(row_sid)
@@ -984,6 +991,42 @@ class HistoryPage(WebUIPage):
                 if 0 <= top < bottom <= height and 0 < inset < width:
                     columns.append((top, bottom, inset))
             setter(tuple(columns))
+        return self._result(True)
+
+    def _hide_session_preview(self) -> None:
+        if self._session_preview is not None:
+            self._session_preview.hide_card()
+
+    def _discard_view(self) -> None:
+        self._hide_session_preview()
+        super()._discard_view()
+
+    def rpc_session_preview(self, row: dict | None = None, top: int = 0, bottom: int = 0) -> dict:
+        """只在指针停稳后取该行的工作目录，不随整张历史列表扫描仓库。"""
+        view = self._view
+        if not row or not self.isVisible() or view is None or self._active_menu is not None:
+            self._hide_session_preview()
+            return self._result(True)
+        if self._session_preview is None:
+            create = _api("ui.session_preview")
+            if not callable(create):
+                return self._result(False)
+            self._session_preview = create(self)
+        key = str(row.get("id") or "")
+        project = str(row.get("project") or "")
+        member = self._member_lookup.get(key) or {}
+        directory = str(member.get("worktree_path") or self._preview_dirs.get(key) or "")
+        if project and not directory:
+            roots = (_api("project.read") or {}).get("root_dirs")
+            if callable(roots):
+                directory = (roots([project]) or {}).get(project, "")
+        payload = {
+            "title": str(row.get("title") or ""),
+            "project": project,
+            "state": "streaming" if row.get("state") == "thinking" else row.get("state"),
+            "role": str(row.get("role") or ""),
+        }
+        self._session_preview.show_for_row(view, top, bottom, payload, directory)
         return self._result(True)
 
     def rpc_run_state_rects(self, items: list | None = None, clip: dict | None = None) -> dict:

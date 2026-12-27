@@ -13,6 +13,7 @@ from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtSign
 from PyQt5.QtGui import QColor, QKeyEvent, QPainter, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTextEdit
 
+from ..qt.controls import LineEdit
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from ..utils.motion import retarget
 from ..utils.appearance import get_icon
@@ -272,6 +273,13 @@ class _MatchCount(QLabel):
         painter.end()
 
 
+class _SearchInput(LineEdit):
+    """沿用表单焦点动画，紧凑搜索栏只调整字号和内边距。"""
+
+    def _style(self, c):
+        return super()._style(c) + f"QLineEdit {{ padding: 4px 6px 3px; {font_size_css(13)} }}"
+
+
 class MessageSearchBar(QFrame):
     """聊天消息列表上方的浮动搜索条。"""
 
@@ -293,7 +301,7 @@ class MessageSearchBar(QFrame):
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(5)
 
-        self.input = QLineEdit(self)
+        self.input = _SearchInput(self)
         self.input.setPlaceholderText("搜索当前会话消息")
         self.input.setAccessibleName("搜索当前会话消息")
         self.input.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -483,16 +491,14 @@ class MessageSearchBar(QFrame):
         self._describe_results()
 
     def refresh_theme(self) -> None:
+        self.input._sync_style()
+        self._lens.setIcon(get_icon("Search"))
         self.close_button.setIcon(get_icon("关闭"))
         self.next_button.setIcon(get_icon("展开"))
         self.previous_button.setIcon(get_icon("折叠"))
         self.setStyleSheet(
             f"QFrame#messageSearchBar {{ background: {Colors.CARD_BG.format(alpha=245)}; "
             f"border: 1px solid {Colors.BORDER}; border-radius: 9px; }}"
-            f"QLineEdit#messageSearchInput {{ color: {Colors.TEXT_PRIMARY}; "
-            f"background: {Colors.CARD_BG_DIM}; border: 1px solid {Colors.BORDER}; "
-            f"border-radius: 8px; padding: 4px 6px; {font_size_css(13)} }}"
-            f"QLineEdit#messageSearchInput:focus {{ border-color: {Colors.TEXT_ACCENT}; }}"
             f"QLabel {{ color: {Colors.TEXT_SECONDARY}; background: transparent; {font_size_css(12)} }}"
         )
 
@@ -602,6 +608,10 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     const tools = new Map(Array.from(root.querySelectorAll('.tool-block'), el => [el, !!el.querySelector('.result-row')]));
     const results = new Set(root.querySelectorAll('.result-row'));
     const args = new Set(root.querySelectorAll('.result-row .args-value'));
+    // 非工具正文仅需当前高亮窗口。每倍增一段才检查一次，稀疏文本不会反复扫描前缀。
+    // 匹配是转义后的字面量，已完整命中的前缀不受后续文本影响。
+    let checkpoint = tools.size ? Infinity : 512;
+    const required = Math.max(0, index - 128) + 256;
     walk: while ((node = walker.nextNode())) {
         const parent = node.parentElement;
         if (!parent || (args.has(parent) && parent.querySelector('details'))) continue;
@@ -619,6 +629,13 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         const source = node.data;
         parts.push({node, source, start: text.length, eligible: tool === target});
         text += source;
+        if (parts.length === checkpoint) {
+            checkpoint *= 2;
+            let found = 0;
+            while (found < required && re.test(text)) found++;
+            re.lastIndex = 0;
+            if (found === required) break;
+        }
     }
 
     // 每个文本节点独立替换，避免 Range.extractContents 拆开链接、丢失事件监听器。

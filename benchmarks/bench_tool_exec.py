@@ -190,7 +190,7 @@ def _timeit(fn, rounds: int, extra: dict | None = None, warmup: int = 2) -> dict
 # ============================== 各类度量 ==============================
 
 def bench_grep(file_tools, root: Path, rounds: int) -> dict:
-    """a1) grep 全目录扫描（真实并行路径：不设 max_matches）。"""
+    """a1) grep 全目录扫描（默认路径：不设 max_matches）。"""
     ctx = {"workdir": str(PROJECT_ROOT)}
     kwargs = {"pattern": r"def register\(", "path": str(root), "include": "*.py"}
 
@@ -458,6 +458,10 @@ def main() -> None:
     if bad:
         raise SystemExit(f"未知组: {bad}；可选 {GROUPS}")
 
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from drifox_zero import configure
+
+    configure(PROJECT_ROOT)
     if args.dir:
         search_root = Path(args.dir)
         if not search_root.is_absolute():

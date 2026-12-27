@@ -217,6 +217,17 @@ class TestAliasMapCache:
         assert "agg_ghost" not in ToolNameMapper.ALIAS_MAP
         assert ToolNameMapper.ALIAS_MAP["agg_alias_iso"] == ["AggAliasIso"]
 
+    def test_native_tool_without_alias_wins_until_unloaded(self):
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+
+        _reg("other_tool", aliases=["fetch_job", "FetchJob"])
+        _reg("fetch_job")
+        assert ToolNameMapper.is_known("fetch_job")
+        assert ToolNameMapper.to_native("fetch_job") == "fetch_job"
+        assert ToolNameMapper.native_names(["fetch_job", "FetchJob"]) == {"fetch_job", "other_tool"}
+        ToolRegistry.get_instance().unregister("fetch_job")
+        assert ToolNameMapper.native_names(["fetch_job", "FetchJob"]) == {"other_tool"}
+
     def test_register_alias_invalidates_cache(self):
         from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 

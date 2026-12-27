@@ -77,7 +77,7 @@ from ..utils.appearance import get_font_family_css, get_icon, get_unified_font
 from .cards.settings.personal_account_row import PersonalAccountRow
 from .elided_label import _ElidedLabel
 from .grid_menu import GridEntry, GridMenu
-from .rounded_menu import RoundedMenu
+from .rounded_menu import ActionMenu, RoundedMenu
 from .simple_hover_tooltip import install_hover_tooltip
 from .workspace_tree import (
     _SCROLLBAR_RESERVE,
@@ -2236,24 +2236,7 @@ def _build_plugin_context_menu(parent, kind: str, card_id: str, plugin_name: str
     handlers 把 QAction 映射到 (动作, 参数)：
       ("position", container) / ("popout", card_id) / ("pin", plugin_name)。
     """
-    menu = QMenu(parent)
-    menu.setStyleSheet(f"""
-        QMenu {{
-            background: {Colors.CARD_BG.format(alpha=180)};
-            border: 1px solid {Colors.BORDER};
-            border-radius: 6px;
-            padding: 4px;
-        }}
-        QMenu::item {{
-            padding: 6px 20px;
-            border-radius: 4px;
-            color: {Colors.TEXT_PRIMARY};
-            {get_font_family_css()} {font_size_css(13)}
-        }}
-        QMenu::item:selected {{
-            background: {Colors.HOVER_BG};
-        }}
-    """)
+    menu = ActionMenu(parent)
     handlers = {}
 
     def _bind(action, handler):
@@ -6039,8 +6022,7 @@ class TabPanel(QWidget):
         grp = self._team_groups.get(team_id)
         if grp is None:
             return
-        menu = QMenu(self)
-        menu.setStyleSheet(self._tab_menu_stylesheet())
+        menu = ActionMenu(self)
         toggle_action = menu.addAction("展开成员抽屉" if self.team_collapsed(team_id) else "收起成员抽屉")
         menu.addSeparator()
         new_task_action = menu.addAction("新建任务")
@@ -6048,7 +6030,7 @@ class TabPanel(QWidget):
         menu.addSeparator()
         close_action = menu.addAction("解散团队")
 
-        action = menu.exec_(global_pos)
+        action = menu.exec_once(global_pos)
         if action is None:
             return
         if action == toggle_action:
@@ -6060,12 +6042,11 @@ class TabPanel(QWidget):
             self.teamAddMemberRequested.emit(team_id)
         elif action == close_action:
             # 二级确认：首击不解散，弹确认菜单再点一次才 emit（防误触）
-            confirm = QMenu(self)
-            confirm.setStyleSheet(self._tab_menu_stylesheet())
+            confirm = ActionMenu(self)
             confirm_action = confirm.addAction("⚠ 确认解散团队")
             confirm.addSeparator()
             cancel_action = confirm.addAction("取消")
-            confirmed = confirm.exec_(global_pos)
+            confirmed = confirm.exec_once(global_pos)
             if confirmed == confirm_action:
                 self.teamCloseRequested.emit(team_id)
             elif confirmed == cancel_action:

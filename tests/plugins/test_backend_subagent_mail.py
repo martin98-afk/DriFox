@@ -4,6 +4,8 @@ import threading
 from queue import Queue
 from types import SimpleNamespace
 
+import pytest
+
 from plugins.conversation_engine.core.conversation.backend import ChatBackend
 from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
 
@@ -214,3 +216,50 @@ def test_answer_receipt_replaces_only_its_quote_and_survives_old_worker_snapshot
     assert public_delivery(merged[0])["mail"]["answered"]
     assert not public_delivery(merged[1])["mail"].get("answered")
     assert b._service.publish.call_args.args[1] == "subagent_mail_updated"
+
+
+@pytest.mark.parametrize("reason", ["cancel", "policy", "quota"])
+def test_idle_retry_respects_explicit_stop_until_next_send(monkeypatch, reason):
+    from unittest.mock import Mock
+
+    from plugins.conversation_engine.contracts.loop_policy import LoopDecision
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.foundation.infra.dispatch import Worker
+
+    b, sess, q = _mk_backend()
+    b.get_current_session = lambda sid: sess
+    b.send_to_session = Mock(return_value="unexpected")
+    deliver = _route_parent(monkeypatch, b)
+    assert deliver()
+    foreign = {"_delivery_id": "e2", "_delivery_session_id": "s2", "_subagent_mail": {"kind": "report"}}
+    q.put(dict(foreign))
+    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    Worker.__init__(worker)
+    worker.tool_executor = SimpleNamespace(_backend=b)
+    worker.session_id = "s1"
+    worker._is_cancelled = reason == "cancel"
+    worker._loop_round_count = 1
+    worker.llm_config = {}
+    worker._loop_policy_obj = SimpleNamespace(
+        max_rounds=lambda _: 1 if reason == "quota" else None,
+        should_continue=lambda _: LoopDecision.STOP,
+    )
+    assert not worker._drain_pending_hooks_before_exit([])
+    b._internal_delivery_is_busy = lambda sid: False
+    assert deliver() and deliver()
+    b.send_to_session.assert_not_called()
+    assert sess.messages[-1]["_subagent_mail"]["pending"]
+    assert q.qsize() == 2
+
+    # 下一次真实发送才读取，不把排队状态写进模型上下文。
+    worker._is_cancelled = False
+    worker._api_messages_cache = []
+    worker._append_to_api_cache = Mock()
+    messages = []
+    worker._inject_pending_hook_messages(messages, include_team_mail=False)
+    assert [m["_delivery_id"] for m in messages] == ["e1"]
+    assert not messages[0]["_subagent_mail"].get("pending")
+    assert not messages[0].get("_defer_until_send")
+    assert q.get_nowait() == foreign
+    q.task_done()
+    assert q.unfinished_tasks == 0

@@ -5,7 +5,7 @@ registerPage('capabilities', function (row) {
     let expandedServer='';
     const root = el('div','caps'), top = el('header','ca-top'), nav = el('nav','ca-nav'), main = el('div','ca-main');
     let tab = row.tab, data, request = 0, docRequest = 0, filter = '全部', selected = '', docPath = '', raw = false;
-    let detailPos = 0, skillCleanup = null;
+    let detailPos = 0, skillCleanup = null, filterList = null;
     // 返回列表 / 切换详情时的位置记忆（列表缓存仅在 DOM 渲染可见时更新，避免隐藏元素被浏览器清零）
     const listPosBag = {}, detailPosBag = {}, lastSelByTab = {};
     const isShownEl = n => !!(n && n.offsetWidth > 0 && n.offsetHeight > 0);
@@ -23,7 +23,14 @@ registerPage('capabilities', function (row) {
     const q = el('input','ca-query'); q.type='search'; q.setAttribute('aria-label','搜索能力');
     const title = el('strong','','能力管理');
     const search=el('div','ca-search'), hint=el('span','ca-hint');
-    hint.setAttribute('aria-hidden','true');search.append(q,hint);
+    const clearSearch=button('清空',()=>{q.value='';q.oninput();q.focus()},'ca-clear');
+    clearSearch.setAttribute('aria-label','清空搜索');
+    clearSearch.title='清空搜索 (Esc)';
+    function syncSearch(){
+        hint.hidden=!!q.value;
+        clearSearch.hidden=!q.value;
+    }
+    hint.setAttribute('aria-hidden','true');search.append(q,hint,clearSearch);
     const close=button('',()=>bridge.invoke('capability:close'),'ca-close');
     close.title='关闭能力管理';close.setAttribute('aria-label',close.title);
     top.setAttribute('data-drifox-titlebar', '');
@@ -81,6 +88,8 @@ registerPage('capabilities', function (row) {
         back.hidden=true;
         title.textContent='能力管理';
         const id=++request; ++docRequest;
+        filterList=null;
+        committed=null;
         if (!keep) {
             if(skillCleanup){skillCleanup();skillCleanup=null}
             q.value=keyword; filter=initialFilter; selected=''; docPath=''; raw=false; detailPos=0;
@@ -89,7 +98,7 @@ registerPage('capabilities', function (row) {
         }
         if(!keep)opened=false;
         tab=name;hint.textContent=tab==='overview'?'搜索全部能力  /':'搜索'+tabs[tab]+'  /';
-        hint.hidden=!!q.value;
+        syncSearch();
         nav.textContent='';nav.hidden=name==='overview';
         for(const [key,label] of Object.entries(tabs)){
             const b=button(label,()=>load(key),'ca-tab'); b.setAttribute('aria-pressed',String(key===name)); nav.append(b);
@@ -126,9 +135,12 @@ registerPage('capabilities', function (row) {
         }
         if(data&&tab!=='overview')updateMeter();
     };
+    function searchText(item){
+        return [item.label,item.id,item.detail,item.source,item.search,item.name,item.badge,item.desc].join(' ').toLowerCase();
+    }
     function match(item,keyword){
         if(!keyword)return true;
-        const haystack=[item.label,item.id,item.detail,item.source,item.search,item.name,item.badge,item.desc].join(' ').toLowerCase();
+        const haystack=searchText(item);
         return keyword.split(/\s+/).every(word=>haystack.includes(word));
     }
     function segments(label,options,current,change){
@@ -197,6 +209,7 @@ registerPage('capabilities', function (row) {
         ++request;
         ++docRequest;
         data=null;
+        filterList=null;
         tab='learning';
         nav.hidden=true;
         search.hidden=true;
@@ -776,67 +789,60 @@ registerPage('capabilities', function (row) {
 
         let activeReadKey='', detailBagFreeze=false;
 
-        function paintListOnly(key){
-            const chosenKey=key||lastSelByTab[tab]||'';
-            for(const b of list.querySelectorAll('.ca-name')){
-                const on=b.getAttribute('data-item-k')===chosenKey;
-                b.classList.toggle('selected',on);
-                b.classList.toggle('infocus',on);
-                b.setAttribute('aria-expanded','false');
+        // 每次只变更前后两行。条目 key 可能含引号等字符，不拼 CSS 选择器。
+        const buttons=new Map();
+        let marked=null;
+        function mark(button, expanded){
+            if(marked && marked!==button){
+                marked.classList.remove('selected','infocus');
+                marked.setAttribute('aria-expanded','false');
+                if(hooks)marked.closest('.ca-hook')?.classList.remove('is-sel');
             }
-            for(const c of list.querySelectorAll('.ca-hook')){
-                c.classList.toggle('is-sel',!!c.querySelector('.ca-name.selected'));
-            }
+            marked=button;
+            if(!button)return;
+            button.classList.add('selected','infocus');
+            button.setAttribute('aria-expanded',String(expanded));
+            if(hooks)button.closest('.ca-hook')?.classList.add('is-sel');
         }
         function writeDetailPos(keepPos){
             // 记录真正的 dbody 滚动位置（即便它还没完全伸展，记录我们也要的只是最后读到的那个值）
             if(activeReadKey) detailPosBag[activeReadKey]=keepPos;
         }
-        // 只跟踪真实用户滚轮手势引起的列表/详情位置变化：不受写入 DOM 或清空内容引发的滚动回执污染。
-        const LIST_TGT = 'list', DET_TGT = 'detail';
-        function capturePosLater(kind){
-            setTimeout(() => {
-                if(kind === LIST_TGT){
-                    // 列表当前仍在显示态才记入记忆库（若已进入详情变为隐藏，就在切详情前已经快照过一次、或用 closeDetail 缓存）
-                    if(list.isConnected && isShownEl(list) && isRenderedVisibleSafe(list)) listPosBag[tab] = list.scrollTop;
-                }else if(activeReadKey){
-                    if(dbody.isConnected){
-                        detailPosBag[activeReadKey] = dbody.scrollTop;
-                        detailPos = detailPosBag[activeReadKey];
+        // 连续滚动每帧只记录一次，惯性结束再补一次。旧详情不能覆盖新条目的阅读位置。
+        const listTab=tab;
+        function trackScroll(node, isDetail){
+            let frame=0, tail=0;
+            function capture(){
+                const key=activeReadKey;
+                if(frame)return;
+                frame=requestAnimationFrame(()=>{
+                    frame=0;
+                    if(!node.isConnected||tab!==listTab||!isShownEl(node))return;
+                    if(!isDetail)listPosBag[listTab]=node.scrollTop;
+                    else if(key && key===activeReadKey && !detailBagFreeze){
+                        detailPos=node.scrollTop;
+                        writeDetailPos(detailPos);
                     }
-                }
-            }, 0);
+                });
+            }
+            node.addEventListener('wheel',()=>{
+                const key=activeReadKey;
+                capture();
+                clearTimeout(tail);
+                tail=setTimeout(()=>{if(!isDetail||key===activeReadKey)capture()},120);
+            },{passive:true});
+            node.addEventListener('keydown',e=>{
+                if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key))capture();
+            });
         }
-        const isRenderedVisibleSafe = list => list.offsetParent !== null || list.getClientRects().length > 0;
-        const onWheelCapture = e => {
-            const insideList = list.contains(e.target);
-            const insideDetail = dbody.contains(e.target);
-            if(insideList && !isShownEl(list)) return;
-            if(insideDetail && !isShownEl(dbody)) return;
-            capturePosLater(insideDetail ? DET_TGT : LIST_TGT);
-            // 动画手势连续滚动：60ms 后再补记一次惯性终点
-            setTimeout(() => requestAnimationFrame(() => capturePosLater(insideDetail ? DET_TGT : LIST_TGT)), 120);
-        };
-        list.addEventListener('wheel', onWheelCapture, {passive:true});
-        dbody.addEventListener('wheel', onWheelCapture, {passive:true});
-        // 键盘 PageDown / 方向键引起的滚动也补上 tracking
-        const trackSigCapture = () => {
-            if(list.contains(document.activeElement) || document.activeElement === list) capturePosLater(LIST_TGT);
-            else if(dbodHasActive(dbody)) capturePosLater(DET_TGT);
-        };
-        split.addEventListener('keydown', e => {
-            if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key)) trackSigCapture();
-        });
-        function dbodHasActive(node){
-            if(!node || !isShownEl(node)) return false;
-            const a = document.activeElement;
-            return a === node || (a && node.contains(a));
-        }
+        trackScroll(list,false);
+        trackScroll(dbody,true);
         closeDetail=()=>{
+            ++docRequest;
+            if(activeReadKey && !detailBagFreeze) writeDetailPos(dbody.scrollTop);
             detailBagFreeze=true;
             // 1. 记录当前详情阅读位置；若从列表按钮触发时该列正可见也先同步列表位置
             if(list.isConnected && isShownEl(list)) listPosBag[tab]=list.scrollTop;
-            if(activeReadKey && !detailBagFreeze) writeDetailPos(dbody.scrollTop);
             const lastK=activeReadKey||lastSelByTab[tab]||'';
             if(lastK) lastSelByTab[tab]=lastK;
             const memoListTop=listPosBag[tab]||0;
@@ -850,22 +856,25 @@ registerPage('capabilities', function (row) {
             dtitle.textContent='';dtitle.title='';dright.textContent='';
             dbody.textContent='';dbody.className='ca-dbody is-placeholder';dbody.scrollTop=0;
             activeReadKey='';
-            paintListOnly(lastK);
+            mark(buttons.get(lastK),false);
 
             // 列表重新成为渲染态后立刻写回记忆中的位置（也就是滚轮在原页面停下的位置）
             list.scrollTop=memoListTop;
             listPosBag[tab]=memoListTop;
             requestAnimationFrame(() => {
-                if(!list.isConnected)return;
+                if(!list.isConnected||opened||listPosBag[tab]!==memoListTop)return;
                 list.scrollTop=memoListTop;
                 listPosBag[tab]=list.scrollTop;
             });
             detailBagFreeze=false;
         };
 
+        // 完整列表已挂载时按行筛选，直接搜索进入的局部列表仍按需创建。
+        const searchable=!servers && !keyword && filter==='全部' && data.groups.every(g=>g.items.length);
+        const sections=[];
         for(const g of data.groups||[]){
             const off=g.available===false||g.checked===false;
-            const terms=keyword.split(/\s+/).filter(w=>!match(g,w));
+            const terms=keyword?keyword.split(/\s+/).filter(w=>!match(g,w)):[];
             const items=g.items.filter(it=>terms.every(w=>match(it,w))&&accepts(it,g));
             if(!items.length&&(data.rows||g.items.length||!match(g,keyword)||filter!=='全部'))continue;
 
@@ -877,6 +886,8 @@ registerPage('capabilities', function (row) {
             if(off||tab!=='tools')caption.append(el('div','ca-note',gSub));
             head.append(caption);
             if(!servers)list.append(head);
+            const rows=[];
+            if(searchable)sections.push({g,head,rows,subtitle:caption.querySelector('.ca-note'),off});
 
             if(!hooks){
                 // 工具/智能体组总开关保持原样；hooks 各事件分组原本无总开关，后续逻辑也对齐不写 g.key
@@ -909,14 +920,7 @@ registerPage('capabilities', function (row) {
                     opened=true;
                     split.classList.add('opened');
                     split.classList.toggle('detail-view',narrow);
-                    for(const n of list.querySelectorAll('.ca-name')){
-                        const on = n===rowBtn;
-                        n.classList.toggle('selected',on);
-                        n.classList.toggle('infocus',on);
-                        n.setAttribute('aria-expanded',String(on));
-                    }
-                    for(const c of list.querySelectorAll('.ca-hook.is-sel'))c.classList.remove('is-sel');
-                    if(card)card.classList.add('is-sel');
+                    mark(rowBtn,true);
 
                     detailBagFreeze=true;
                     show(it,g,targetPos);
@@ -928,7 +932,7 @@ registerPage('capabilities', function (row) {
                 function writeVisualBodyPos(keyTop, topVal){
                     activeReadKey=keyTop;
                     const apply = () => {
-                        if(isShownEl(dbody)){
+                        if(activeReadKey===keyTop && dbody.isConnected && isShownEl(dbody)){
                             dbody.scrollTop=topVal||0;
                             detailPosBag[keyTop]=topVal||0;
                         }
@@ -938,6 +942,7 @@ registerPage('capabilities', function (row) {
                     requestAnimationFrame(apply);
                 }
                 const rowBtn=button('',()=>activate(false),'ca-name ca-grow');
+                buttons.set(it.key,rowBtn);
                 rowBtn._activate=activate;
                 rowBtn.setAttribute('data-item-k',it.key);
                 rowBtn.setAttribute('aria-expanded','false');
@@ -953,7 +958,6 @@ registerPage('capabilities', function (row) {
                     const meta=el('div','ca-line ca-meta');meta.append(it.statusNode);
                     rowBtn.append(meta);
                 }
-                rowBtn.classList.toggle('is-open',opened&&selected===it.key);
                 line.append(rowBtn);
                 if(tab==='tools'&&it.loading){
                     it.loadingNode=el('span','ca-tool-status');
@@ -988,10 +992,50 @@ registerPage('capabilities', function (row) {
                 }
 
                 // 窄屏点「返回」后 selected 仍是最后看过的项，列表用小圆点或高亮背景表示 current（不触发展开详情）
-                if(selected===it.key && !opened) rowBtn.classList.add('selected');
+                if(searchable)rows.push({it,host:card||line,rowBtn});
                 if(!first)first=rowBtn;
                 if(selected===it.key)chosen=rowBtn;
             }
+        }
+
+        if(searchable && first){
+            let empty;
+            filterList=keyword=>{
+                const words=keyword.split(/\s+/).filter(Boolean);
+                let pick;
+                for(const {g,head,rows,subtitle,off} of sections){
+                    const terms=words.filter(w=>!match(g,w));
+                    let count=0;
+                    for(const row of rows){
+                        const {it,host,rowBtn}=row;
+                        if(terms.length)row.index??=searchText(it);
+                        const show=terms.every(w=>row.index.includes(w));
+                        if(host.hidden===show)host.hidden=!show;
+                        if(show){count++;pick??=rowBtn}
+                    }
+                    const hidden=count===0;
+                    if(head.hidden!==hidden)head.hidden=hidden;
+                    if(count&&subtitle&&(hooks||!off)){
+                        const text=(hooks&&g.badge?g.key+' · ':'')+count+' 项';
+                        if(subtitle.textContent!==text)subtitle.textContent=text;
+                    }
+                }
+                split.classList.remove('opened','detail-view');
+                activeReadKey='';
+                if(!pick&&!empty){
+                    empty=el('div','ca-empty-text');
+                    empty.append(el('p','ca-note','没有匹配的条目'),button('显示全部',()=>{q.value='';q.oninput()}));
+                    list.append(empty);
+                }
+                if(empty)empty.hidden=!!pick;
+                list.scrollTop=0;
+                if(pick&&!narrow&&tab!=='skills'){
+                    pick._activate(true,detailPosBag[pick.getAttribute('data-item-k')]||0);
+                }else{
+                    mark(null,false);
+                    clearDetail(pick?'':'没有匹配的条目');
+                }
+            };
         }
 
         function renderStandardHead(it,g){
@@ -1228,8 +1272,7 @@ registerPage('capabilities', function (row) {
         // opened=true（详情内部开关、保存后跳转等）→ 显示当前选中详情并恢复位置；
         // opened=false（点返回后回到列表、首次进列表等）→ 只画列表不高亮滚动跳详情。
         if(opened||(!narrow&&tab!=='skills')){
-            const wantK=(lastSelByTab[tab]||selected||'').replace(/"/g,'');
-            const targetChosen=chosen||(wantK?list.querySelector('.ca-name[data-item-k="'+wantK+'"]'):null);
+            const targetChosen=chosen||buttons.get(lastSelByTab[tab]);
             const pick=targetChosen||first;
             const tKey=pick.getAttribute('data-item-k');
             pick._activate(true, detailPosBag[tKey]||0);
@@ -1240,7 +1283,7 @@ registerPage('capabilities', function (row) {
             detail.onfocusout=null;
             dtitle.textContent='';dtitle.title='';dright.textContent='';
             dbody.textContent='';dbody.className='ca-dbody is-placeholder';dbody.scrollTop=0;
-            paintListOnly(selected);
+            mark(buttons.get(selected),false);
         }
     }
 
@@ -1698,7 +1741,7 @@ registerPage('capabilities', function (row) {
     function showSavedHookInList(key){
         // 清空过滤与搜索，丢弃 loading 时的残留，让 selected 指向保存项时 keep=true 不会清空它
         selected = key; opened = true; detailPos = 0; docPath = ''; raw = false;
-        filter = '全部'; q.value = ''; hint.hidden = true;
+        filter = '全部'; q.value = ''; syncSearch();
         root.classList.remove('reading');
         if(tab !== 'hooks'){
             // 切到钩子页并保留下一帧选中态
@@ -1715,6 +1758,7 @@ registerPage('capabilities', function (row) {
 
 
     function draw(reset=false){
+        filterList=null;
         const prevList=main.querySelector('.ca-list');
         if(isShownEl(prevList) && tab !== 'overview') listPosBag[tab]=prevList.scrollTop;
         if(reset===true)listPosBag[tab]=0;
@@ -1737,7 +1781,7 @@ registerPage('capabilities', function (row) {
                 const keepT=targetTop;
                 requestAnimationFrame(() => {
                     const l=main.querySelector('.ca-list');
-                    if(l===newList && isShownEl(l)) l.scrollTop=keepT;
+                    if(l===newList && listPosBag[tab]===keepT && isShownEl(l)) l.scrollTop=keepT;
                 });
             }
         }
@@ -1870,7 +1914,22 @@ registerPage('capabilities', function (row) {
             const res=el('div','ca-ipresult',text);res.setAttribute('role','status');importHost.append(res);
         }
     }
-    q.oninput=()=>{hint.hidden=!!q.value;opened=false;listPosBag[tab]=0;selected='';lastSelByTab[tab]='';root.classList.remove('reading');draw(true)};
+    // 部分输入法只在 compositionend 暴露最终值，紧接的同值 input 无须重排。
+    let committed=null;
+    q.addEventListener('compositionend',()=>{
+        q.oninput();
+        committed=q.value;
+    });
+    q.oninput=e=>{
+        syncSearch();
+        if(e?.isComposing||!data)return;
+        const duplicate=e && committed===q.value;
+        committed=null;
+        if(duplicate)return;
+        opened=false;listPosBag[tab]=0;selected='';lastSelByTab[tab]='';root.classList.remove('reading');
+        if(filterList)filterList(q.value.trim().toLowerCase());
+        else draw(true);
+    };
     document.addEventListener('keydown',e=>{
         if(tab==='learning'){
             if(e.key==='Escape'&&!e.defaultPrevented){e.preventDefault();back.click()}
@@ -1880,7 +1939,10 @@ registerPage('capabilities', function (row) {
         if(!hookEditorOverlay&&!importState&&((e.key==='/'&&!e.target.matches('input,textarea'))||
             ((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='f'))){e.preventDefault();q.focus();q.select()}
         if(e.target===q&&e.key==='Enter'&&!e.isComposing){
-            e.preventDefault();main.querySelector('.ca-tile,.ca-name,.ca-server-head')?.click();return;
+            e.preventDefault();
+            main.querySelector('.ca-tile,.ca-list>.ca-entry:not([hidden])>.ca-name,'+
+                '.ca-hook:not([hidden]) .ca-name,.ca-server-head')?.click();
+            return;
         }
         if(e.key==='F5'){e.preventDefault();load(tab,true);return}
         if(e.key==='Escape'){

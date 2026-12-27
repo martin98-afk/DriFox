@@ -71,6 +71,73 @@ _tls = threading.local()
 _INLINE_SYNTAX = re.compile(r"[\\\x02\x03\[\x60*_<&\n]")
 
 
+class _SingleLineParagraphs:
+    """连续单行正文和 HTML 占位符共用一次分派，保留原行内和后处理链。"""
+
+    # 只接受无缩进的单行，排除标题、引用、列表、分隔线和引用定义的起始字符。
+    _line = re.compile(r"\n?[^\s\d#>+*\[\-_][^\n]*\Z")
+
+    def __init__(self, parser):
+        self._parser = parser
+
+    def test(self, parent, block):
+        # 列表处理器已拆出每一项。单行正文直接交回原段落处理器，保留紧凑列表、
+        # 松散列表和嵌套子节点的不同语义。空行与缩进代码仍走完整解析。
+        if parent.tag == "li":
+            return not block.startswith("\n") and self._line.match(block)
+        if parent is not self._parser.root or self._parser.state:
+            return False
+        # 原 EmptyBlockProcessor 会把段前空行补入上一个缩进代码块。
+        if block.startswith("\n") and len(parent) and parent[-1].tag == "pre":
+            return False
+        return self._line.match(block)
+
+    def run(self, parent, blocks):
+        from xml.etree.ElementTree import SubElement
+
+        if parent.tag == "li":
+            self._parser.blockprocessors["paragraph"].run(parent, blocks)
+            return
+        count = 0
+        for block in blocks:
+            if count and not self._line.match(block):
+                break
+            SubElement(parent, "p").text = block.removeprefix("\n")
+            count += 1
+        del blocks[:count]
+
+
+class _SimpleBulletList:
+    """顶层每项一行的紧凑列表。保留后续行内解析，复杂块交给标准列表处理器。"""
+
+    _item = re.compile(r"^[-+*] [^\s\d#>+*\[\-_]")
+
+    def __init__(self, parser):
+        self._parser = parser
+
+    def test(self, parent, block):
+        return (
+            parent is self._parser.root
+            and not self._parser.state
+            and (not len(parent) or parent[-1].tag not in ("ol", "ul"))
+            and block.startswith(("- ", "+ ", "* "))
+            and "|" not in block
+        )
+
+    def run(self, parent, blocks):
+        from xml.etree.ElementTree import SubElement
+
+        lines = blocks[0].split("\n")
+        # 验证完整块后才修改语法树。嵌套、续行、分隔线和引用定义必须原样回退。
+        if not all(self._item.match(line) for line in lines):
+            return False
+        blocks.pop(0)
+        listing = SubElement(parent, "ul")
+        for line in lines:
+            SubElement(listing, "li").text = line[2:]
+        return True
+
+
 class _PlainTextNodes:
     """块解析后，纯文字节点不必再逐条运行行内规则。"""
 
@@ -122,6 +189,8 @@ def _thread_markdown():
         from markdown import Markdown
 
         md = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5", safe=False)
+        md.parser.blockprocessors.register(_SingleLineParagraphs(md.parser), "drifox_paragraphs", 105)
+        md.parser.blockprocessors.register(_SimpleBulletList(md.parser), "drifox_bullets", 104)
         fences = md.preprocessors["fenced_code_block"]
         md.preprocessors.register(_BatchedFences(fences), "fenced_code_block", 25)
         # inline 的优先级为 20。保留原解析器处理所有可能包含语法的节点。

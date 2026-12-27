@@ -55,6 +55,32 @@ def _brief_args(args: Any, limit: int = _LOG_ARG_VALUE_LIMIT) -> str:
     return "{" + ", ".join(parts) + "}"
 
 
+def _accepts_tool_context(impl: Callable) -> bool:
+    """普通插件函数只检查形参，装饰器、自定义签名和可调用对象沿用反射。"""
+    if inspect.isfunction(impl) and not (
+        hasattr(impl, "__wrapped__") or hasattr(impl, "__signature__") or getattr(impl, "__text_signature__", None)
+    ):
+        code = impl.__code__
+        count = code.co_argcount + code.co_kwonlyargcount
+        if code.co_flags & inspect.CO_VARARGS:
+            count += 1
+        if code.co_flags & inspect.CO_VARKEYWORDS:
+            count += 1
+        return "tool_ctx" in code.co_varnames[:count]
+    try:
+        return "tool_ctx" in inspect.signature(impl).parameters
+    except (TypeError, ValueError):
+        return True
+
+
+def _has_tool_hooks(backend, event: str) -> bool:
+    """按事件实时判断。旧宿主未提供查询方法时仍完整执行钩子。"""
+    if not backend or not (manager := backend.hook_manager):
+        return False
+    check = getattr(manager, "has_event_rules", None)
+    return not callable(check) or check(event) is not False
+
+
 def _hook_tool_input(args: dict, *, pre: bool) -> dict:
     """为 Hook 单独补全字段别名，保留实际执行和记录使用的原参数。"""
     normalized = dict(args)
@@ -495,7 +521,7 @@ class ToolExecutor:
         """
         if not enabled:
             return
-        if not (self._backend and self._backend.hook_manager):
+        if not _has_tool_hooks(self._backend, "PostToolUse"):
             return
 
         # 获取 session_id
@@ -538,19 +564,20 @@ class ToolExecutor:
                     content = ""
             result_str = content or result.error or ""
             is_truncated = len(result_str) > _MAX_RESULT_LEN
-            # DriFoxx 自有格式（向后兼容）
-            context["result_content"] = result_str[:_MAX_RESULT_LEN]
+            # 三种兼容字段共用一次截取结果。
+            preview = result_str[:_MAX_RESULT_LEN]
+            context["result_content"] = preview
             context["result_truncated"] = is_truncated
             # Claude Code 兼容格式：tool_result dict
             context["tool_result"] = {
                 "success": result.success,
-                "content": result_str[:_MAX_RESULT_LEN],
+                "content": preview,
                 "truncated": is_truncated,
                 "has_error": bool(result.error),
                 "error": result.error or "",
             }
             # Claude Code 兼容字段：tool_output（第三方插件如 agent-memory 依赖此字段）
-            context["tool_output"] = result_str[:_MAX_RESULT_LEN]
+            context["tool_output"] = preview
             context["tool_output_truncated"] = is_truncated
 
         # 注入文件路径
@@ -937,10 +964,9 @@ class ToolExecutor:
 
         # Trigger PreToolUse hook（同步执行，支持跳过和输出回填）
         # trigger_hooks=False 时整体跳过（引擎 HookPolicy.NONE）。
-        # [Q2] Pre 段算出的末条用户消息在此初始化（条件块不满足时为空串），
-        # 供 Pre/Post 两段 hook 复用；条件不满足时两段 hook 均早退，不会消费该值。
-        current_message_text = ""
-        if trigger_hooks and self._backend and self._backend.hook_manager:
+        # 仅有 PostToolUse 时，由它自行提取最近用户消息。
+        current_message_text = None
+        if trigger_hooks and _has_tool_hooks(self._backend, "PreToolUse"):
             _normalized_input = _hook_tool_input(args, pre=True)
 
             # 调用方 hook context 覆盖（如 subagent 传入 current_role="subagent"）
@@ -1078,10 +1104,8 @@ class ToolExecutor:
 
         # MCP 工具调用：工具名以 "mcp__" 开头
         if tool_name.startswith("mcp__") and self._builtin_tools:
-            # MCP 分支在下方 PreToolUse 计算段之前返回，此处尚无
-            # current_message_text，传 None 让 _trigger_post_tool_use 走就地重扫兜底。
             return self._execute_mcp_tool(
-                tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages,
+                tool_name, args, trigger_hooks=trigger_hooks, current_message_text=current_message_text, hook_messages=hook_messages,
                 expected=expected,
                 projected_usage=(hook_context or {}).get("_projected_usage"),
                 session_id=local_session_id,
@@ -1413,11 +1437,7 @@ class ToolExecutor:
         if (hook_context or {}).get("is_subagent_call") and reg.name == "send_parent":
             ctx["parent_messenger"] = hook_context.get("parent_messenger")
 
-        # 签名检测：是否接受 tool_ctx（无法检测时尝试注入）
-        try:
-            has_ctx = "tool_ctx" in inspect.signature(impl).parameters
-        except (TypeError, ValueError):
-            has_ctx = True
+        has_ctx = _accepts_tool_context(impl)
 
         evidence = getattr(events, "evidence", None) if events and events.sid == session_id else None
 
@@ -1572,22 +1592,25 @@ class ToolExecutor:
             mcp_manager = self._builtin_tools._mcp_manager
         except AttributeError:
             return None
-        if not mcp_manager or not getattr(mcp_manager, "is_connected", False):
+        if mcp_manager is None:
             return None
+        # 已注册的精确名称属于本地插件，同名 MCP 必须通过全名调用。
+        from ..toolkit.registry import ToolRegistry
+
+        if ToolRegistry.get_instance().has(tool_name) or not getattr(mcp_manager, "is_connected", False):
+            return None
+
+        from ..toolkit.mcp_tools import matching_tools
 
         prefix = getattr(mcp_manager, "TOOL_PREFIX", "mcp__")
         matches: List[str] = []
-        for server_name, conn in mcp_manager._connections.items():
+        for server_name, conn in mcp_manager._connections.copy().items():
             if not getattr(conn, "session", None) or not getattr(conn, "enabled", True):
                 continue
-            for t in conn.tools:
-                full = f"{prefix}{server_name}__{t.name}"
-                # 接受两种入参形式：
-                # 1) 'server__tool'（缺前缀但带 server）
-                # 2) 'tool'（仅工具名，需在所有 server 中唯一）
-                stripped = full[len(prefix) :]
-                if tool_name == stripped or tool_name == t.name:
-                    matches.append(full)
+            server_prefix = f"{server_name}__"
+            names = (tool_name, tool_name[len(server_prefix) :]) if tool_name.startswith(server_prefix) else (tool_name,)
+            for tool in matching_tools(conn, names):
+                matches.append(f"{prefix}{server_name}__{tool.name}")
 
         if len(matches) == 1:
             return matches[0]

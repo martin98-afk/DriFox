@@ -134,3 +134,25 @@ def test_process_retirement_only_terminates_the_previous_generation(monkeypatch)
     jobs[0]()
     assert calls == ["old"]
     assert reg._records == {"a": ["new"]}
+
+
+def test_startup_idle_observes_watcher_and_delivery(plugin_reload_host, monkeypatch):
+    _, host = plugin_reload_host
+    clock = SimpleNamespace(monotonic=lambda: 30.0)
+    monkeypatch.setattr("plugins.extension_host.host.time", clock)
+    assert host.reload_idle_ms() is None
+
+    def prepare(*args):
+        assert host.reload_idle_ms() == 0
+
+    monkeypatch.setattr(host, "_emit_precise_known_changes", prepare)
+    host._dispatch_watcher_changes([], {})
+    clock.monotonic = lambda: 30.25
+    assert host.reload_idle_ms() == 250
+    host._reload_pending = True
+    assert host.reload_idle_ms() == 0
+    host._reload_pending = False
+    monkeypatch.setattr(host, "_replay_pending_config_cards", lambda: None)
+    monkeypatch.setattr(host, "_trigger_plugin_changed_hook", lambda *args: None)
+    host.emit_plugin_changed({}, "demo")
+    assert host.reload_idle_ms() == 0

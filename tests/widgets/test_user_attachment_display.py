@@ -143,7 +143,10 @@ def test_mixed_images_decode_failure_and_wrap(qtbot, tmp_path):
 
 
 def test_queue_edit_replaces_stale_snapshot():
-    host = SimpleNamespace(_pending_message_queue=[], _pending_message_seq=0, _refresh_queue_card=lambda: None)
+    host = SimpleNamespace(
+        _pending_message_queue=[], _pending_message_seq=0, _refresh_queue_card=lambda: None,
+        _get_session_model_config=lambda sid: {},
+    )
     meta = {"_input_attachments": ["file.pdf"], "_raw_input_text": "旧"}
     Window._enqueue_pending_message(host, "旧\nfile.pdf", [], input_meta=meta)
     entry = host._pending_message_queue[0]
@@ -157,8 +160,8 @@ def test_interject_snapshot_reaches_worker_and_card():
     messages = []
     shown = []
     host = SimpleNamespace(
-        _get_current_model_config=lambda: {}, session_manager=None,
-        backend=SimpleNamespace(_hook_message_queue=SimpleNamespace(put=messages.append)),
+        _get_session_model_config=lambda sid: {}, session_manager=None,
+        backend=SimpleNamespace(queue_hook=lambda message: messages.append(message) is None),
         _append_user_message=lambda text, **kwargs: shown.append(kwargs), _should_follow_bottom=lambda: False,
     )
     meta = {"_input_attachments": ["file.pdf"], "_raw_input_text": ""}

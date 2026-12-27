@@ -161,3 +161,109 @@ def test_injection_failure_restores_pre_written_message_state():
 
     assert [message["content"] for message in live] == ["原问题"]
     assert session[-1]["_interject_pending"] is True
+
+
+def _mail(sid, event):
+    return {
+        "role": "user", "content": event, "_delivery_id": event, "_hook_injected": True,
+        "_hook_event": "SubAgentMessage", "_delivery_session_id": sid,
+        "_subagent_mail": {"kind": "report", "event_id": event, "body": event},
+    }
+
+
+def test_worker_built_after_mail_prewrite_sees_it_once_at_consumption_boundary():
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+
+    worker = _worker()
+    session = ChatSession()
+    session.add_user_message("首条输入")
+    msg = _mail(worker.session_id, "a")
+    session.add_user_message(
+        "a", _delivery_id="a", _hook_injected=True, _hook_event="SubAgentMessage",
+        _subagent_mail={**msg["_subagent_mail"], "pending": True},
+    )
+    worker.tool_executor._backend._hook_message_queue.put(msg)
+    worker._live_messages = list(session.get_context_messages())
+    worker._live_session_messages = list(session.get_context_messages())
+    assert len(worker._live_messages) == 1
+    worker._inject_pending_hook_messages(worker._live_session_messages, include_team_mail=False)
+    assert session.messages[-1]["_subagent_mail"]["pending"]
+    assert [m["content"] for m in worker._live_messages] == ["首条输入", "a"]
+    assert [m["content"] for m in worker._api_cache_calls] == ["a"]
+    merged = merge_worker_messages(worker._live_session_messages, session.messages)
+    assert not merged[-1]["_subagent_mail"].get("pending")
+    session.set_messages(merged)
+    assert [m["content"] for m in session.get_context_messages()] == ["首条输入", "a"]
+
+
+def test_foreign_mail_never_disappears_even_during_another_workers_last_drain():
+    first = _worker()
+    second = _worker()
+    second.session_id = "session-2"
+    processed = []
+    first_body, second_body = [], []
+
+    def finish_second():
+        processed.append(True)
+        second._inject_pending_hook_messages(second_body, include_team_mail=False)
+
+    class Interleaved(queue.Queue):
+        def get_nowait(self):
+            item = super().get_nowait()
+            if not processed and item["_delivery_session_id"] == second.session_id:
+                # A 刚取出 B 的第一条消息时，B 执行退出前最后一次排空。
+                finish_second()
+            return item
+
+    q = Interleaved()
+    first.tool_executor._backend._hook_message_queue = q
+    second.tool_executor._backend._hook_message_queue = q
+    for target, event in [(second, "b1"), (first, "a1"), (second, "b2"), (first, "a2")]:
+        q.put(_mail(target.session_id, event))
+    first._inject_pending_hook_messages(first_body, include_team_mail=False)
+    if not processed:
+        finish_second()
+    assert [m["content"] for m in first_body] == ["a1", "a2"]
+    assert [m["content"] for m in second_body] == ["b1", "b2"]
+    assert q.empty() and q.unfinished_tasks == 0
+
+
+def test_pretool_failure_preserves_routing_for_both_sessions(monkeypatch):
+    worker = _worker()
+    q = worker.tool_executor._backend._pre_tool_message_queue
+    q.put(_mail(worker.session_id, "a"))
+    q.put(_mail("session-2", "b"))
+    monkeypatch.setattr(worker, "_append_to_api_cache", MagicMock(side_effect=RuntimeError("retry")))
+    worker._inject_pending_pretool_messages([])
+    assert q.unfinished_tasks == 2
+    assert [(m["content"], m["_delivery_session_id"]) for m in q.queue] == [("a", "session-1"), ("b", "session-2")]
+
+
+def test_parallel_session_workers_read_their_entire_mail_in_order():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    workers = [_worker() for _ in range(6)]
+    start = Barrier(len(workers))
+    shared = queue.Queue()
+    for i, worker in enumerate(workers):
+        worker.session_id = f"session-{i}"
+        worker.tool_executor._backend._hook_message_queue = shared
+
+    def consume(worker):
+        body = []
+        for n in range(16):
+            for i in range(3):
+                shared.put(_mail(worker.session_id, f"{worker.session_id}-{3 * n + i}"))
+            start.wait(timeout=10)
+            worker._inject_pending_hook_messages(body, include_team_mail=False)
+        return body, worker._api_cache_calls
+
+    with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+        results = list(pool.map(consume, workers))
+    for worker, (session, calls) in zip(workers, results):
+        expected = [f"{worker.session_id}-{i}" for i in range(48)]
+        assert [m["content"] for m in session] == expected
+        assert [m["content"] for m in calls] == expected
+    assert shared.empty() and shared.unfinished_tasks == 0

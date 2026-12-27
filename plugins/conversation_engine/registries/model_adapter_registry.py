@@ -10,6 +10,8 @@ from __future__ import annotations
 import threading
 from typing import Any, Dict, Optional, Tuple
 
+from drifox_zero import turns
+
 from loguru import logger
 
 from ..contracts.model_adapter import ModelAdapter
@@ -39,6 +41,7 @@ class ModelAdapterRegistry:
             for k in dead:
                 del self._adapters[k]
 
+    @turns.reader
     def resolve(self, llm_config: Dict[str, Any]) -> Optional[ModelAdapter]:
         """按 matches 优先级取最优。无注册或最高分=0 → 返回 None。
 
@@ -60,6 +63,7 @@ class ModelAdapterRegistry:
                 best, best_score = adapter, score
         return best
 
+    @turns.reader
     def adapters(self) -> Dict[str, ModelAdapter]:
         with self._lock:
             return {k: v[0] for k, v in self._adapters.items()}

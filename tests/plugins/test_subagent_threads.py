@@ -1357,6 +1357,14 @@ def test_busy_prewrite_is_not_a_receipt_and_idle_polled_again(store, manager):
     manager.deliver_parent_events()
     assert store.deliveries("session") and sent == []
     manager._engine_busy_getter = lambda sid: False
+    deferred = {key}
+    manager._parent_session = SimpleNamespace(
+        owns=lambda sid: True, get_current_session=lambda sid: manager._current_session(),
+        deferred_mail=lambda sid: deferred,
+    )
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and sent == []
+    deferred.clear()
     manager.deliver_parent_events()
     assert sent == [key]
     message["_subagent_mail"].pop("pending")
