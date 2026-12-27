@@ -74,6 +74,11 @@ class _Cover(QObject):
     def __init__(self, layer, target, margin):
         super().__init__(layer)
         self.layer, self.margin = layer, margin
+        # 原生窗口会在缩放时把标题栏提到最前。只跟踪同级标题栏，保留弹窗自身的层级。
+        bar = getattr(target, "titleBar", None)
+        self.bar = bar if isinstance(bar, QWidget) and bar.parentWidget() is target else None
+        if self.bar is not None:
+            self.bar.installEventFilter(self)
         target.installEventFilter(self)
         self.fit(target)
 
@@ -82,13 +87,21 @@ class _Cover(QObject):
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
-        if event is not None and event.type() == QEvent.Type.Resize and _alive(self.layer):
+        if event is None or not _alive(self.layer):
+            return False
+        if obj is self.bar:
+            if event.type() == QEvent.Type.ZOrderChange:
+                self.layer.raise_()
+        elif event.type() == QEvent.Type.Resize:
             self.fit(obj)
         return False
 
     def stop(self, target):
         if _alive(target) and _alive(self):
             target.removeEventFilter(self)
+        if self.bar is not None and _alive(self.bar) and _alive(self):
+            self.bar.removeEventFilter(self)
+        self.bar = None
 
 
 def _insert(layout, index, w, stretch=0, align=Qt.Alignment()):

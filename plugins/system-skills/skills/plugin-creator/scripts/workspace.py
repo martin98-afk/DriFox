@@ -87,7 +87,7 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
         root.rename(dest)
 
 
-def _check(dest: Path) -> list[str]:
+def _check(dest: Path, ui: str) -> list[str]:
     total = 0
     for p in dest.rglob("*"):
         if p.is_symlink() or p.is_junction() or not (p.is_dir() or p.is_file()):
@@ -106,6 +106,13 @@ def _check(dest: Path) -> list[str]:
     if any(not isinstance(value, str) or not value.strip() for value in manifest["capabilities"]):
         raise ValueError("capabilities 只接受非空的能力名")
     keys = _components([k for k, v in manifest["components"].items() if v is True])
+    if ui == "frontend":
+        if "ui" not in keys:
+            raise ValueError("独立前端需要 ui 组件")
+        required = {"service.desktop-studio:layout", "session.command", "session.state", "session.events"}
+        missing = required.difference(manifest["capabilities"])
+        if missing:
+            raise ValueError("独立对话前端清单缺少能力声明：" + "、".join(sorted(missing)))
     for key in keys:
         pattern = _PATHS[key]
         files = [
@@ -198,11 +205,11 @@ def workspace(
         drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
         _create(dest, keys, title or name, position, ui)
         if ui in _FULL_WINDOW:
-            return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查。"
+            return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查，保留 ui={ui} 参数。"
         return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
     if action == "check":
         try:
-            keys = _check(dest)
+            keys = _check(dest, ui)
         except SyntaxError as exc:
             raise ValueError(f"{exc.filename} 第 {exc.lineno} 行 {exc.msg}") from exc
         return f"{dest} 的 {', '.join(keys)} 已通过清单、入口和静态导入检查。尚未运行或安装。"

@@ -477,6 +477,8 @@ class Context:
         return remove
 
     def _accept_callbacks(self, changed):
+        if not self._acceptors and changed:
+            return None
         handlers = tuple(self._acceptors.items())
         if not any(fields is None for _, (fields, _) in handlers):
             # 先核对整个差集。混合变更需要重启时，不能先让一部分回调改写旧实例。
@@ -647,20 +649,22 @@ def _config_snapshot(config):
     """单独保存比较基线，允许调用方复用配置字典，不调用插件对象的拷贝钩子。"""
     if type(config) is not dict:
         return _UNSET
-    copied = {}
+    return _snapshot_value(config, {})
 
-    def snapshot(value):
-        if type(value) not in (dict, list):
-            return value
-        key = id(value)
-        if key not in copied:
-            copied[key] = _UNSET  # 循环引用不是 JSON 值，下一次更新按变更处理。
-            copied[key] = (
-                {k: snapshot(v) for k, v in value.items()} if type(value) is dict else [snapshot(v) for v in value]
-            )
-        return copied[key]
 
-    return snapshot(config)
+def _snapshot_value(value, copied):
+    # 模块函数递归，不让自引用闭包把每次更新的整份配置留到下一次循环 GC。
+    if type(value) is not dict and type(value) is not list:
+        return value
+    key = id(value)
+    if key not in copied:
+        copied[key] = _UNSET  # 循环引用不是 JSON 值，下一次更新按变更处理。
+        copied[key] = (
+            {k: _snapshot_value(v, copied) for k, v in value.items()}
+            if type(value) is dict
+            else [_snapshot_value(v, copied) for v in value]
+        )
+    return copied[key]
 
 
 def _same_config(left, right) -> bool:

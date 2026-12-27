@@ -137,6 +137,16 @@ def drive(app, root):
     assert first and first.text() == "first"
     yield 140
     assert tm.childAt(first.mapTo(tm, first.rect().center())) is first
+    # 缩放会使桌面重新抬起原生标题栏，整窗接管期间顶部仍应命中用户界面。
+    layer = first.parentWidget()
+    original_size = tm.size()
+    for width, height in ((1080, 755), (original_size.width(), original_size.height())):
+        tm.resize(width, height)
+        yield 240
+        assert layer and layer.size() == tm.size()
+        for x in (86, tm.width() - 24):
+            target = tm.childAt(x, 18)
+            assert target is layer or (target and layer.isAncestorOf(target)), type(target).__name__
     left = Qt.MouseButton.LeftButton
     point = QPointF(first.rect().center())
     for event, buttons in (

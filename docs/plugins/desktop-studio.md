@@ -10,9 +10,9 @@
 
 ### 自己设计整套聊天前端
 
-要自己设计输入框、消息气泡和会话列表时，可以直接说「做一个独立原生对话前端，自己创建所有控件，通过能力池收发真实消息，保留每个会话的草稿」。制作工具的 `guide` 和 `create` 使用 `ui="frontend"`。从空白 UI 目录起步，清单初始权限为空。参见[随包的独立前端指南](../../plugins/system-skills/skills/ui-plugin-creator/references/independent-frontend.md)。
+要自己设计输入框、消息气泡和会话列表时，可以直接说「做一个独立原生对话前端，自己创建所有控件，通过能力池收发真实消息，保留每个会话的草稿」。制作工具的 `guide` 和 `create` 使用 `ui="frontend"`。从空白 UI 目录起步，清单初始权限为空。用 `check` 检查草稿时也传入 `ui="frontend"`，这样会检查四个必要能力是否都已声明。参见[随包的独立前端指南](../../plugins/system-skills/skills/ui-plugin-creator/references/independent-frontend.md)。
 
-只用 `service.desktop-studio:layout` 挂载原生根视图。插件在其中创建全部新控件，原窗口和输入区保持原位。通过 `session.command` 新建、恢复、发送和停止，`session.state` 读取历史及当前快照，`session.events` 订阅变化。默认仅列出该插件的会话。已有普通聊天记录需要另行授权，详见[前端协议](frontend.md)。
+只用 `service.desktop-studio:layout` 挂载原生根视图。插件在其中创建全部新控件，原窗口和输入区保持原位。窗口缩放时，整窗覆盖层仍在原生标题栏上方。通过 `session.command` 新建、恢复、发送和停止，`session.state` 读取历史及当前快照，`session.events` 订阅变化。默认仅列出该插件的会话。已有普通聊天记录需要另行授权，详见[前端协议](frontend.md)。
 
 验证时在原窗口留一段未发送的草稿。用插件新建两个会话，分别发送不同内容，切回第一个追问，检查消息、流式正文、草稿和列表归属。退出视图要释放订阅和定时器。再次进入验证历史，确认原窗口的会话与草稿都未改变。关闭视图和卸载插件有不同的生命周期，卸载会释放该插件的后端运行环境。
 

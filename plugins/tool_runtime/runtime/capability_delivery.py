@@ -156,7 +156,11 @@ def non_action(text):
 
 
 def action_request(text):
-    return bool(text and len(text) <= 1024 and _REQUEST.search(text) and not non_action(text))
+    if not text or len(text) > 1024:
+        return False
+    # “不调用工具”本身不是执行要求。仅移除否定短语，仍核对同轮其它明确操作。
+    text = re.sub(r"(?:^|(?<=[\s，。！？；、,;!?]))请?不调用(?:任何)?工具", "", text)
+    return bool(_REQUEST.search(text) and not non_action(text))
 
 
 @dataclass

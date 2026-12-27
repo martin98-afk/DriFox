@@ -11,6 +11,34 @@ class UpdateTests(unittest.TestCase):
         self.root = Context()
         self.addCleanup(self.root.dispose)
 
+    def test_config_snapshot_releases_retired_objects_without_cyclic_gc(self):
+        import gc
+        import weakref
+
+        from drifox_zero.context import _UNSET, _config_snapshot
+
+        class Token:
+            pass
+
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            token = Token()
+            ref = weakref.ref(token)
+            shared = [token]
+            config = {"first": shared, "other": shared}
+            config["loop"] = config
+            snapshot = _config_snapshot(config)
+            self.assertIs(snapshot["first"], snapshot["other"])
+            self.assertIsNot(snapshot["first"], shared)
+            self.assertIs(snapshot["loop"], _UNSET)
+            config.clear()
+            del config, token, shared, snapshot
+            self.assertIsNone(ref())
+        finally:
+            if enabled:
+                gc.enable()
+
     def test_injected_and_nested_services_close_before_deferred_notifications(self):
         from drifox_zero.capabilities.injection import defer_injections
 

@@ -6,7 +6,7 @@
 2. 入口 `register_ui(registry)` 在 Qt 主线程调用。在入口内通过 `from drifox_zero.sdk import pool_for` 取得 `pool_for(surface="ui")`。通过 `registry.register_ui_command(命令名不含斜线, 描述, handler, owner=清单名, override_external=False)` 注册，handler 接收一个字符串参数。仅收到开启命令时调用 `stop = pool.inject(服务ID, setup)`。退出按钮、再次调用命令或卸载时调用并清空 stop。服务上线后 setup(ready) 被调用，它应返回布局服务给出的撤回函数。
 3. 在 setup 内取 `layout = ready["service.desktop-studio:layout"]`。`layout("mount", steps, widgets={"自定义种类": 工厂函数})` 返回撤回函数。steps 是依次执行的字典列表，操作失败整批撤回。每次挂载独立，控件 id 用简短英文标识符。整窗结构有三步。
    - 添加竖排根容器。op=add，kind=column，target=desktop，place=cover，id 自定，style.background 为 #RRGGBB 不透明背景。
-   - 添加自己实现的原生视图。op=add，kind 对应 widgets 字典中的键，target 为根容器 id，id 自定，stretch 为整数 1。工厂接收 (parent, options)，必须返回直接以 parent 为父对象的新 QWidget。布局和控件逻辑全部写在这个 QWidget 中。
+   - 添加自己实现的原生视图。op=add，kind 对应 widgets 字典中的键（必须是 Python 标识符，可用下划线，不能含连字符），target 为根容器 id，id 自定，stretch 为整数 1。工厂接收 (parent, options)，必须返回直接以 parent 为父对象的新 QWidget。布局和控件逻辑全部写在这个 QWidget 中。
    - 把原输入区移到根容器下方。先查 `layout("targets", "bottomContainer")["nodes"]`。若有 id 为 #bottomContainer 且 movable 为 true 的项，追加 op=move、id=#bottomContainer、target=根容器 id。使用原输入区，不复制文本，不调用私有宿主对象。未支持迁移时保留原位。
 4. 实现随窗口缩放的绘制和真实交互。给用户明显的退出按钮。控件 `retire_live(self)` 可在退出、切换会话或重建前停止定时器、清空对旧视图的引用。紧急快捷键 Ctrl+Alt+0 由宿主处理，退出后要允许重新打开。工厂可能被再次调用。不要在 paintEvent 中创建控件或启动定时器。
 5. 注意 Qt 的坐标重载。QPainter.drawLine 的四个坐标须为整数，浮点坐标请传两个 QPointF。退出动作先调用撤回函数，资源清理由宿主在卸载视图时调用 retire_live。不要先清空回调再尝试执行。工厂创建时记录视图是否在用，retire_live 时更新该标志。紧急退出后，下次开启先释放旧注入再建立新注入。需要检查句柄时看 snapshot() 的 status 值，active 时也有 missing 字段。模块由宿主管理，无需改动 sys.modules。

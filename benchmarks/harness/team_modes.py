@@ -110,7 +110,9 @@ def _handler(root, headers, gate, records, cap):
                     rec.update(_summarize(raw))
             except (httpx.HTTPError, OSError, ValueError) as exc:
                 rec["error"] = type(exc).__name__
-                write(root / "aborted", "transport")
+                with lock:
+                    if not (root / "aborted").exists():
+                        write(root / "aborted", "transport")
             finally:
                 rec["end"] = time.monotonic()
                 if marker.exists():
@@ -320,6 +322,8 @@ def run(mode, case, out, headers, *, timeout=180, cap=45, follow_up=False, chall
         )
         gate = secrets.token_urlsafe(24)
         with ThreadingHTTPServer(("127.0.0.1", 0), _handler(root, headers, gate, requests, cap)) as server:
+            # 等待尚未结束的转发线程退出再回收临时目录。计时以桌面端的截止时刻为准。
+            server.daemon_threads = False
             provider = {
                 "provider": "openai",
                 "provider_name": "openai",
