@@ -77,13 +77,14 @@ def route(key, action):
     if iscoroutinefunction(action):
 
         @wraps(action)
-        async def invoke(*args, **kwargs):
+        async def invoke_async(*args, **kwargs):
             return await resolve(key, action)(*args, **kwargs)
-    else:
 
-        @wraps(action)
-        def invoke(*args, **kwargs):
-            return resolve(key, action)(*args, **kwargs)
+        return invoke_async
+
+    @wraps(action)
+    def invoke(*args, **kwargs):
+        return resolve(key, action)(*args, **kwargs)
 
     return invoke
 

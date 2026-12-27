@@ -3,6 +3,9 @@
 由 `scripts/sync_offline_testkit.py` 从宿主导出。通过 `drifox_zero.sdk` 按需导入，签名可能变化，先在目标版本验证。原生 UI 见 `ui-plugin-creator/references/native-controls.md`。持有宿主状态或执行动作仍需对应的声明能力。
 
 - `Action`
+- `AgentRuntime`
+- `AgentStep`
+- `AgentTurn`
 - `AppIcon`
 - `BaseSettingsCard`
 - `BodyLabel`
@@ -202,6 +205,7 @@
 - `prepare_windows_encoding`
 - `project_tools`
 - `qrc_icon_data_uri`
+- `render_agent_quote`
 - `render_message`
 - `require_stream_finish`
 - `resolve_transport_target`

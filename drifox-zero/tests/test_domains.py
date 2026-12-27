@@ -91,3 +91,24 @@ class DomainTests(unittest.TestCase):
         gc.collect()
         self.assertFalse(root.registry._realms)
         self.assertEqual(len(root.registry._audited), 1)
+
+    def test_short_service_view_refreshes_without_reviving_old_grants(self):
+        root = self.root
+        remove = root.provide("a", lambda: 1)
+        root.provide("b", lambda: 2)
+        keys = ("service.root:a", "service.root:b")
+        pool = root._view(keys)
+        old, other = (pool[key] for key in keys)
+        remove()
+        self.assertIs(pool[keys[1]], other)
+        self.assertNotIn(keys[0], pool)
+        root.provide("a", lambda: 3)
+        self.assertEqual(pool[keys[0]](), 3)
+        with self.assertRaises(PermissionError):
+            old()
+        with root.registry._lock:
+            root._scope.restrict(frozenset(keys[:1]))
+        self.assertNotIn(keys[1], pool)
+        with self.assertRaises(PermissionError):
+            other()
+        self.assertEqual(pool[keys[0]](), 3)

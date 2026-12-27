@@ -210,20 +210,25 @@ def reload_system(name: str, *, enabled: bool = True, _candidate=None, _entry_on
                         raise RuntimeError("回合期间入口再次保存")
                     for group, update in updates.items():
                         old = registry._service_batches.get(group)
-                        if old is not None:
+                        if old is not None and update is not None:
                             if old.entries.keys() - update.entries.keys():
                                 raise RuntimeError("回合期间不能移除已有服务")
                             update.entries.update(old.entries)
                             update.aliases.update(old.aliases)
             previous = registry._service_batches.get((name, "runtime"))
             batch = updates.get((name, "runtime"))
-            if (previous is not None and batch is not None and _entry_only and _candidate is not None
-                    and _candidate.extension and turns.has_sessions()):
+            if (
+                previous is not None
+                and batch is not None
+                and _entry_only
+                and _candidate is not None
+                and _candidate.extension
+                and turns.has_sessions()
+            ):
                 batch.entries.update(previous.entries)
             probe = module is not None and "__drifox_health__" in vars(module)
-            if probe:
-                before = {key: registry._service_batches.get(key) for key in updates}
-                disabled = name in registry._service_disabled
+            before = {key: registry._service_batches.get(key) for key in updates} if probe else {}
+            disabled = name in registry._service_disabled
             registry.replace_services(
                 updates, generation=generation, cleanup=cleanup, retain_identical=_entry_only and _candidate is not None
             )

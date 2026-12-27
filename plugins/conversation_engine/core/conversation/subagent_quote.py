@@ -65,8 +65,8 @@ def public_mail_content(text: str, mail: dict | None) -> tuple[str, dict | None]
         reply = visible_reply(raw) or "无执行结果"
         if reply != raw:
             mail = {**mail, "body": reply}
-        if text.endswith(raw):
-            return (text if reply == raw else text[: -len(raw)] + reply), mail
+            if text.endswith(raw):
+                return text[: -len(raw)] + reply, mail
     return visible_reply(text) or "无执行结果", mail
 
 
@@ -256,7 +256,8 @@ def apply_delivery_to_session(session: Any, payload: Dict[str, Any]) -> bool:
             "_delivery_id": delivery_id,
             "_hook_injected": True,
         }
-        meta = clean_quote_envelope(payload.get("_subagent_mail"))
+        content, mail = public_mail_content(content, payload.get("_subagent_mail"))
+        meta = clean_quote_envelope(mail)
         if meta is not None:
             kwargs["_subagent_mail"] = meta
         session.add_user_message(content, **kwargs)

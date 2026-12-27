@@ -611,6 +611,9 @@ class CapabilityPool(Mapping):
         池实例可以有多个（每个 ctx 一个、host 无关调用点共用缓存池），
         "某插件在某 surface 用过某能力"全局只需记一行。
         """
+        # 审计按公开能力名去重。局部服务的代号仅参与路由，不能让长寿命的注册表留住租户标签。
+        if isinstance(cap_id, catalog.ScopedService):
+            cap_id = cap_id.logical
         reg = self._registry
         if reg is not None:
             key = (self._plugin, self._surface, cap_id)
@@ -631,3 +634,42 @@ class CapabilityPool(Mapping):
             logger.warning(msg)
         else:
             logger.info(msg)
+
+
+class _ServiceView(CapabilityPool):
+    """独立 Context 的小型服务视图，按入口版本懒刷新，不登记应用级清单缓存。"""
+
+    @classmethod
+    def from_services(cls, registry, scope, ids):
+        registry._ensure_open()
+        scope.has_service_grants = True
+        surface = scope.surface
+        return cls(
+            plugin=scope.plugin,
+            surface=surface,
+            host=None,
+            registry=registry,
+            scope=scope,
+            declared=frozenset(ids),
+            ungated=frozenset(),
+            providers={cid: entry for cid in ids if (entry := registry._entries.get((cid, surface))) is not None},
+        )
+
+    def _refresh(self, reg, scope) -> None:
+        with reg._lock:
+            if scope.closed or self._grant is None or self._grant.ceiling is not None or reg.UNGATED:
+                super()._refresh(reg, scope)
+                return
+            assert self._declared is not None
+            providers = {
+                cid: entry for cid in self._declared if (entry := reg._entries.get((cid, self._surface))) is not None
+            }
+            if self._values:
+                self._values = {
+                    cid: value
+                    for cid, value in self._values.items()
+                    if cid in providers and providers[cid] is self._providers.get(cid)
+                }
+            self._providers = providers
+            self._allowed_set = frozenset(providers)
+            self._surface_version = reg._surface_versions.get(self._surface, 0)

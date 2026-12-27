@@ -93,7 +93,9 @@ finally:
 
 目录插件在同一次 `manager.start()` 或 `manager.reload_changed(names)` 中换代时也遵守这一约定。例如，一个消费者把两个服务都列为可选依赖，两项服务一起更新时，它只会对完整的新组合重新初始化一次。移除其中一项时，它会收到剩下的那一项。服务替换前保存的调用不能访问新实例。
 
-这个保证覆盖直接发布到同一注册表的服务。由 `inject` 回调进一步派生的服务要等上游就绪后再启动。跨多次调用、异步任务和插件自行执行的外部操作没有跨批事务保证。
+同一批目录候选中，已经具备必需依赖的顶层 `inject` 和 `Context.inject` 入口会在提交前试运行。入口可以调用同批候选服务。任一入口或健康检查失败时，旧服务和旧绑定继续工作，候选资源被释放。请把需要提交后才生效的操作放进 `ctx.effect`。
+
+仍缺少必需项的回调、原始 `pool.inject` 订阅及本批以外的消费方在提交后按正常通知机制启动。这些回调后续失败不会撤销已提交的批次。跨批次、异步任务和插件自行执行的外部操作不具备事务保证。
 
 ### 按目录事件合并更新
 
@@ -114,6 +116,61 @@ def apply(ctx, config):
 
 未覆盖的字段、回调返回 `False`、源码或权限变化均走候选试载。回调收到完整新配置，应先验证再修改状态。引擎无法撤回回调已产生的外部副作用。桌面宿主仍由 `extension_host` 负责文件监听和设置管理。
 
+## 局部隔离和动态依赖
+
+独立宿主用 `root.isolate("db")` 为一项服务建立独立的发布和订阅空间。其余服务和事件仍共享。相同根下的 `root.isolate("db", label="team")` 可以加入同一个空间。标签应当可哈希。跨插件请使用带发布者的名字，例如 `root.isolate("storage:db", label="team")`。不传参数的 `isolate()` 仍创建完全独立的注册表。
+
+用 `fork.set_inject(["source:read"], optional=["log:write"])` 修改当前订阅。仅调整相同依赖的排列顺序时保留实例。必需服务缺失时进入 `waiting`，恢复后重新挂载。独立宿主可用 `root.snapshot()` 查看服务、订阅和直接挂载的异步插件，或用 `fork.snapshot()` 查看单个挂载的状态、缺失项及错误类型。诊断不调用服务或输出配置值。
+
+## 异步插件
+
+在调用者自己的 asyncio 循环中，用已提交的独立 Context 挂载。原有的同步挂载和目录插件无需创建事件循环。
+
+```python
+import asyncio
+from drifox_zero import Context
+
+
+async def counter(ctx, config):
+    value = config["value"]
+
+    async def update(new):
+        nonlocal value
+        value = new["value"]
+
+    ctx.accept(update, keys="value")
+    ctx.provide("read", lambda: value)
+    ctx.task(ctx.signal.wait, cancel=False)
+
+
+async def main():
+    root = Context()
+    try:
+        fork = await root.plugin_async(counter, {"value": 1})
+        read = root["counter:read"]
+        await fork.update({"value": 2})
+        assert read() == 2
+        await fork.dispose()
+        assert root.get("counter:read") is None
+    finally:
+        await root.adispose()
+
+
+asyncio.run(main())
+```
+
+- 入口可以返回清理函数，也可以用 `ctx.on_dispose_async(cleanup)` 或 `release = await ctx.effect_async(setup)` 登记。后者要求 setup 返回清理函数。提前执行 `await release()` 只会释放一次。
+- `ctx.task(work)` 接收协程或返回协程的无参函数。卸载时先设置 `ctx.signal`，再取消仍未结束的默认任务，等待它们和依赖方收尾，最后逆序清理异步资源。`cancel=False` 适用于自行响应信号的任务。忽略退出信号且拒绝取消的任务会阻塞卸载。
+- 使用 `await fork.set_inject(...)`、`await fork.settle()`、`await fork.dispose()` 与 `await root.adispose()` 等待状态稳定。同步 `root.dispose()` 可发出关闭请求。需要等待收尾时，在创建挂载的循环退出前调用 `adispose()`。
+- `validate=` 可以接收同步或异步函数。返回值是生效的配置，异常表示拒绝。并发更新时，较晚通过验证的配置优先，已被取代的请求会收到 `UpdateSupersededError`。较晚的无效更新不会挤掉仍在等待的有效请求。
+- 异步挂载的 `ctx.accept` 支持异步处理器。未覆盖的字段或返回 `False` 会触发重启。校验失败保留旧实例。重启后新入口执行失败会进入 `failed`，已经释放的资源不会复原。目录加载器仍使用同步的 `apply` 或 `register_services`。
+
+## 事件分发
+
+`on` 和 `once` 支持 `prepend=True`。原有 `emit` 继续同步返回列表。需要等待异步监听器时，用 `await ctx.emit_async(event, ...)` 并发执行，按登记顺序返回结果。它会等待全部监听器结束，再以异常组报告失败。
+
+`ctx.bail(...)` 与 `await ctx.bail_async(...)` 依次执行，遇到首个非 `None` 结果时停止，保留 `False` 和 `0`。`ctx.cascade("query", request, finish)` 把 `(request, proceed)` 交给各层，`proceed()` 最多调用一次。最后调用无参函数 `finish()`。异步链由调用方等待。
+
 ## 与 Cordis 的对应关系
 
 | 需求 | Python 接口 | 生命周期 |
@@ -123,9 +180,10 @@ def apply(ctx, config):
 | 服务 | `ctx.provide(key, callable)`、`ctx.get(key)` | 可调用的 `Service` 实例另有 `start()` 和 `stop()` |
 | 事件与资源 | `ctx.on`、`ctx.once`、`ctx.emit`、`ctx.effect`、`ctx.on_dispose` | 监听和清理函数随作用域释放，按逆序收回资源 |
 | 配置 | `fork.update(config)`、`ctx.accept(callback)` | 接受变更时保留实例，返回 `False` 时重新挂载 |
-| 隔离 | `ctx.isolate()` | 新建独立的服务与事件空间 |
+| 隔离 | `ctx.isolate()`、`ctx.isolate(key, label)` | 整体隔离或仅隔离指定服务 |
+| 异步生命周期 | `root.plugin_async`、`ctx.task`、`ctx.effect_async`、`root.adispose` | 在调用方的事件循环内完成挂载、取消和清理 |
 
-接口使用同步 Python 回调。`apply` 可返回一个清理函数。引擎不会自动回滚插件自行写入的文件、网络请求或自行启动的线程。能力声明负责约束可见接口，运行不可信 Python 代码仍需进程级隔离。这里对齐的是作用域和服务行为，未实现 Cordis 的 JavaScript 模块格式或异步调用协议。
+同步入口 `apply` 可返回一个清理函数。引擎不会自动回滚插件自行写入的文件、网络请求或自行启动的线程。能力声明负责约束可见接口，运行不可信 Python 代码仍需进程级隔离。Python 接口不直接加载 Cordis 的 JavaScript 模块。
 
 ## 验证
 

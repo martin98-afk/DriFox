@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Mapping
+from types import FunctionType
 from typing import Any
 from weakref import ref
 
@@ -95,6 +96,8 @@ class _GroupHandle:
 class _Publication:
     """一次提交中的服务共用生命周期。旧池中的代理仅弱引用发布者。"""
 
+    trial_entries = None
+
     def __init__(self, pool: CapabilityPool, actions: dict[str, Callable[..., Any]]) -> None:
         self.registry = pool._registry
         self.plugin = pool._plugin
@@ -113,7 +116,9 @@ class _Publication:
     def _build_batch(self, actions):
         batch = _ProviderBatch()
         for cid, action in actions.items():
-            asynchronous = inspect.iscoroutinefunction(action) or inspect.iscoroutinefunction(type(action).__call__)
+            asynchronous = inspect.iscoroutinefunction(action) or (
+                type(action) is not FunctionType and inspect.iscoroutinefunction(type(action).__call__)
+            )
             provider = self._provider(cid, asynchronous)
             batch.register(cid, provider, owner=self.plugin, surface=self.surface)
             batch.entries[cid, self.surface].publication = ref(self)
@@ -130,11 +135,14 @@ class _Publication:
                 # 查找、代际和依赖检查共用同一快照，实际调用始终在锁外。
                 with publication.registry._lock:
                     entry = publication.batch.entries[key]
+                    entries = publication.trial_entries
+                    if entries is None:
+                        entries = publication.registry._entries
                     if (
                         entry.provider is generation()
-                        and publication.registry._entries.get(key) is entry
+                        and entries.get(key) is entry
                         and publication._live()
-                        and publication._dependencies_live()
+                        and publication._dependencies_live(entries)
                     ):
                         return turns.resolve(entry, publication.actions[cid])
             raise CapabilityDenied(plugin, cid, set(), reason="disposed")
@@ -151,10 +159,12 @@ class _Publication:
         generation = ref(provider)
         return provider
 
-    def _dependencies_live(self) -> bool:
+    def _dependencies_live(self, entries=None) -> bool:
         """在注册表锁内核对依赖链。只看绑定身份和授权，不构造实现，不执行插件代码。"""
         # 最常见的是直接依赖宿主或叶子服务。仅在遇到间接依赖时分配遍历栈和去重集合。
         registry = self.registry
+        if entries is None:
+            entries = registry._entries
         current = self
         pending = checked = None
         while True:
@@ -164,7 +174,7 @@ class _Publication:
                     if binding is None:
                         continue  # 已撤权的可选项仍不可见，不受后续发布影响。
                     return False
-                if registry._entries.get((cid, current.surface)) is not binding:
+                if entries.get((cid, current.surface)) is not binding:
                     return False
                 if binding is None or binding.publication is None:
                     continue
@@ -233,6 +243,7 @@ class _Publication:
                     del self.root.publications[key]
             if self.scope.pending_setups is not None:
                 self.scope.pending_setups.pop(self._activate, None)
+            self.trial_entries = None
             self.actions = {}
             self.dependencies = ()
             # 分支关闭时只在首个仍占有登记的清理动作上扫描同根发布项。
@@ -281,7 +292,7 @@ def prepare_swap(registry, retired, candidates):
     incoming = {}
     for scope in candidates:
         for key, publication in (scope.publications or {}).items():
-            if not publication._live() or not publication._dependencies_live():
+            if not publication._live() or not publication._dependencies_live(publication.trial_entries):
                 raise RuntimeError(f"试载服务 {key[0]} 已失效")
             current = registry._entries.get(key)
             if key in incoming or (current is not None and current is not before.get(key)):
@@ -301,6 +312,7 @@ def prepare_swap(registry, retired, candidates):
                 changed.setdefault(key[1], set()).add(key[0])
                 effects.update(registry._effects.get(key, {}))
         for key, publication in incoming.items():
+            publication.trial_entries = None
             publication.scope.pending_setups.pop(publication._activate, None)
             entry = publication.batch.entries[key]
             if key in before and turns.has_sessions():
@@ -309,9 +321,13 @@ def prepare_swap(registry, retired, candidates):
                     # 只迁移独立函数。绑定管理器、进程代理和注入的动作由各自生命周期管理。
                     action = old.actions[key[0]]
                     new_action = publication.actions[key[0]]
-                    if (inspect.isfunction(action) and not action.__closure__ and inspect.isfunction(new_action)
-                            and not new_action.__closure__ and
-                            inspect.iscoroutinefunction(action) == inspect.iscoroutinefunction(new_action)):
+                    if (
+                        inspect.isfunction(action)
+                        and not action.__closure__
+                        and inspect.isfunction(new_action)
+                        and not new_action.__closure__
+                        and inspect.iscoroutinefunction(action) == inspect.iscoroutinefunction(new_action)
+                    ):
                         turns.advance(before[key], entry, action)
             registry._entries[key] = entry
             changed.setdefault(key[1], set()).add(key[0])

@@ -49,6 +49,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 | "做团队模板""预设 @角色组合" | Team Templates | references/components/team-templates.md |
 | "hook 策略""控制 hook 触发" | Hook Policies | references/components/hook-policies.md |
 | "循环策略""控制工具循环轮数" | Loop Policies | references/components/loop-policies.md |
+| "主智能体运行时""自定义推理循环" | Agent Runtimes | references/components/agent-runtimes.md |
 | "对话引擎""插件里跑一轮对话" | Engines | references/components/engines.md |
 | "换会话存储""自定义存储引擎" | Storages | references/components/storages.md |
 | "消息序列化""新协议序列化" | Serializers | references/components/serializers.md |
@@ -101,6 +102,7 @@ your-plugin/
 ├── loop_policies/*.py           ← 循环策略（register(registry)）
 ├── storages/*.py                ← 会话存储引擎（register(registry)）
 ├── serializers/*.py             ← 消息序列化器（register(registry)）
+├── agent_runtimes/*.py          ← 主智能体推理循环（register(registry)）
 ├── engines/*.py                 ← 对话引擎替换（进阶）
 ├── gateways/*.py                ← 消息网关平台适配器
 ├── model_adapters/*.py          ← 模型协议适配器
@@ -131,6 +133,7 @@ your-plugin/
 | Team Templates | `team_templates: true` | `/team --load=<name>` |
 | Hook Policies | `hook_policies: true` | 引擎声明 hook_policy_id 生效 |
 | Loop Policies | `loop_policies: true` | 引擎声明 loop_policy_id / 全局 set_active |
+| Agent Runtimes | `agent_runtimes: true` | 驱动宿主提供的推理、工具执行与回复步骤 |
 | Engines | `engines: true` | 替换主窗口对话引擎（进阶） |
 | Storages | `storages: true` | 设置卡选择存储后端 |
 | Serializers | `serializers: true` | ModelAdapter 的 serializer_id 命中 |

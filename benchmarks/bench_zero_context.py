@@ -173,30 +173,41 @@ def report(rows):
     return statistics.median(rows), statistics.quantiles(rows, n=100, method="inclusive")[94]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cordis-project", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, help="包含原始 drifox-zero 目录的 9d2d73e61 导出目录")
-    parser.add_argument("--json", action="store_true", help="输出每轮原始数据")
-    parser.add_argument("--pool", action="store_true", help="运行 DriFox 应用的能力池场景")
-    args = parser.parse_args()
-    run = measure_pool if args.pool else measure
+def compare(run, labels, args):
     roots = {"zero": Path(__file__).resolve().parents[1], "cordis": args.cordis_project}
     if args.baseline:
         roots["baseline"] = args.baseline
+    if args.rounds < 1:
+        raise ValueError("轮数应大于 0")
     runs = {name: [] for name in roots}
     names = list(roots)
-    for i in range(3):
-        for name in names[i % len(names) :] + names[: i % len(names)]:
-            runs[name].append(run(name, roots[name]))
+    for i in range(args.rounds):
+        start = i % len(names)
+        for name in names[start:] + names[:start]:
+            rows = run(name, roots[name])
+            if len(rows) != len(labels) or not all(len(row) == 100 for row in rows):
+                raise ValueError(f"{name} 样本数量不符")
+            runs[name].append(rows)
     if args.json:
         print(json.dumps(runs))
         return
     for name, rows in runs.items():
-        for label, group in zip(("dual/1", "chain/1", "dual/128", "chain/128"), zip(*rows), strict=True):
+        for label, group in zip(labels, zip(*rows), strict=True):
             median, p95 = (statistics.median(v) for v in zip(*map(report, group)))
             print(f"{name} {label} p50_ms={median:.5f} p95_ms={p95:.5f}")
 
 
+def options(description, baseline):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--cordis-project", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, help=baseline)
+    parser.add_argument("--json", action="store_true", help="输出每轮原始数据")
+    parser.add_argument("--rounds", type=int, default=3, help="轮换启动顺序的进程组数")
+    return parser
+
+
 if __name__ == "__main__":
-    main()
+    parser = options(__doc__, "包含原始 drifox-zero 目录的 9d2d73e61 导出目录")
+    parser.add_argument("--pool", action="store_true", help="运行 DriFox 应用的能力池场景")
+    args = parser.parse_args()
+    compare(measure_pool if args.pool else measure, ("dual/1", "chain/1", "dual/128", "chain/128"), args)

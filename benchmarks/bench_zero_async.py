@@ -1,9 +1,7 @@
 """对照异步挂载、任务取消、异步释放全过程。传入已安装 cordis 4 的本地目录。"""
 
-import argparse
 import asyncio
 import json
-import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -93,28 +91,11 @@ from bench_zero_async import zero
 print(json.dumps(asyncio.run(zero())))"""
         command = [sys.executable, "-I", "-S", "-B", "-c", script, str(Path(__file__).resolve().parent)]
     data = json.loads(subprocess.check_output(command, cwd=project, text=True, timeout=30))
-    assert len(data) == 100
-    return data
+    return [data]
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cordis-project", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, help="包含支持 plugin_async 的 drifox-zero 目录")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
-    roots = {"zero": Path(__file__).resolve().parents[1], "cordis": args.cordis_project}
-    if args.baseline:
-        roots["baseline"] = args.baseline
-    runs = {name: [] for name in roots}
-    names = list(roots)
-    for i in range(3):
-        for name in names[i % len(names) :] + names[: i % len(names)]:
-            runs[name].append(measure(name, roots[name]))
-    if args.json:
-        print(json.dumps(runs))
-    else:
-        for name, rows in runs.items():
-            p50 = statistics.median(statistics.median(row) for row in rows)
-            p95 = statistics.median(statistics.quantiles(row, n=100, method="inclusive")[94] for row in rows)
-            print(f"{name} p50_ms={p50:.5f} p95_ms={p95:.5f}")
+    from benchmarks.bench_zero_context import compare, options
+
+    parser = options(__doc__, "包含支持 plugin_async 的 drifox-zero 目录")
+    compare(measure, ("async",), parser.parse_args())

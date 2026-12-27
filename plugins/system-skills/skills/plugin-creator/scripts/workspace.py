@@ -21,6 +21,7 @@ _REGISTER = {
     "transports",
     "stream_sinks",
     "engines",
+    "agent_runtimes",
     "context_tiers",
     "budget_resolvers",
 }

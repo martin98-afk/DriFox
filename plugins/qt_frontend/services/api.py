@@ -380,6 +380,12 @@ def _render_env():
     return exports(render_env, "restart_render_env")
 
 
+def _agent_quote():
+    from ..widgets import agent_quote
+
+    return exports(agent_quote, "render_agent_quote")
+
+
 def _render_helpers():
     from ..widgets import render_helpers
 
@@ -615,6 +621,7 @@ def register(services):
     services.interface("provider_edit_card", _provider_edit_card)
     services.interface("provider_ui_meta", _provider_ui_meta)
     services.interface("render_env", _render_env)
+    services.interface("agent_quote", _agent_quote)
     services.interface("render_helpers", _render_helpers)
     services.interface("scroll_tuning", _scroll_tuning)
     services.interface("servo_channel", _servo_channel)

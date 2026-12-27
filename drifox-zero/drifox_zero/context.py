@@ -9,7 +9,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, cast
 
 from .capabilities import catalog
-from .capabilities.pool import CapabilityDenied, CapabilityPool, _guard_call
+from .capabilities.pool import CapabilityDenied, CapabilityPool, _ServiceView, _guard_call
 from .capabilities.registry import CapabilityRegistry
 from .capabilities.scope import PluginScope
 
@@ -260,6 +260,14 @@ class Context:
         if self._pool is not None:
             return self._pool
         with self.registry._lock:
+            # 独立引擎的短依赖链按需取值。长清单、应用开放能力和受限分支沿用共享索引。
+            if (
+                isinstance(ids, tuple)
+                and 0 < len(ids) <= 4
+                and not self.registry.UNGATED
+                and all(cid.startswith("service.") for cid in ids)
+            ):
+                return _ServiceView.from_services(self.registry, self._scope, ids)
             return self.registry._build_pool_locked(self.surface, None, self.name, ids, False, self._scope)
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -285,22 +293,7 @@ class Context:
             raise PermissionError(f"{self.name} 不能发布 {cid}")
         if not callable(action):
             raise TypeError("服务必须可调用")
-        pool = self._pool
-        if pool is None:
-            # 只发布服务，无需为发布者建立立刻就会被自身发布失效的订阅索引。
-            # 仍由能力池和 publish 核对授权、入口、插件名及作用域。
-            with self.registry._lock:
-                self.registry._ensure_open()
-                pool = CapabilityPool(
-                    plugin=self.name,
-                    surface=self.surface,
-                    host=None,
-                    registry=self.registry,
-                    scope=self._scope,
-                    declared=frozenset((cid,)),
-                    providers={},
-                    ungated=frozenset(),
-                )
+        pool = self._view((cid,))
         if (isinstance(action, Service) or self._ready is not None) and pool.status(cid) not in (
             "available",
             "unavailable",

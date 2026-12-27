@@ -92,6 +92,22 @@ def register_ui(registry):
         registry.unload_plugin("test-remote")
 
 
+def test_new_ui_child_accepts_running_hosts_previous_config(tmp_path):
+    """spawn 会从磁盘导入新入口，但发起启动的宿主可能还在用旧版参数。"""
+    from drifox_zero.loaders.process_service import _Worker
+    from plugins.qt_frontend.loaders.isolated_ui import _serve
+
+    entry = tmp_path / "ui/__init__.py"
+    entry.parent.mkdir()
+    write(entry, ENTRY.format(parent=os.getpid(), effect="pass"))
+    previous = ("test-remote", ("example", "side"), ())
+    worker = _Worker(tmp_path, previous, 5, entry=_serve, component="ui")
+    try:
+        assert worker.call("health") is None
+    finally:
+        worker.close()
+
+
 def test_process_ui(qapp, tmp_path):
     registry = UIPluginRegistry()
     name = "test-remote"

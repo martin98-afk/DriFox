@@ -5,12 +5,16 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from typing import Any, cast
+from types import FunctionType
+from typing import TYPE_CHECKING, Any, cast
 
 from .capabilities import catalog
-from .capabilities.pool import CapabilityPool
+from .capabilities.pool import CapabilityDenied, CapabilityPool, _ServiceView, _guard_call
 from .capabilities.registry import CapabilityRegistry
 from .capabilities.scope import PluginScope
+
+if TYPE_CHECKING:
+    from .async_lifecycle import AsyncFork
 
 _UNSET = object()
 
@@ -24,6 +28,8 @@ def _call(fn, *args):
         value = fn(*args)
     except SystemExit as exc:
         raise RuntimeError("插件请求退出") from exc
+    if value is None or type(value) is FunctionType:
+        return value
     if inspect.iscoroutine(value) or inspect.isgenerator(value):
         value.close()
         raise TypeError("插件生命周期必须同步完成")
@@ -48,6 +54,17 @@ class _Registration(dict):
     def __init__(self, scope: PluginScope):
         super().__init__()
         self.scopes = [scope]
+
+    def withdraw(self, registry):
+        from .capabilities.injection import refresh_services
+        from .capabilities.services import detach_inactive
+
+        with registry._lock:
+            entries = {
+                key: pub.batch.entries[key] for scope in self.scopes for key, pub in (scope.publications or {}).items()
+            }
+            effects = detach_inactive(registry, (), entries)
+        refresh_services(registry, effects, withdrawing=True)
 
 
 class Context:
@@ -87,6 +104,73 @@ class Context:
     def on_dispose(self, callback: Callable) -> Callable:
         return self._scope.on_dispose(callback)
 
+    _absent: tuple[str, ...] = ()
+    _bound = None
+    _isolated = None
+    _execution = None
+    _async_forks: set[Any] | None = None
+    _async_parent: Context | None = None
+
+    async def plugin_async(
+        self, plugin, config=_UNSET, *, name: str | None = None, inject=None, optional=(), validate=None
+    ) -> AsyncFork:
+        """在当前事件循环挂载异步插件，缺失依赖时返回等待中的句柄。"""
+        from .async_lifecycle import AsyncFork, invoke
+
+        if validate is not None and config is not _UNSET:
+            config = await invoke(validate, config)
+        if self.closed:
+            raise RuntimeError("插件已卸载")
+
+        fork = AsyncFork(self, plugin, config, name=name, inject=inject, optional=optional, validate=validate)
+        try:
+            await fork.settle()
+        except BaseException:
+            fork._detach()
+            if fork._driver is not None:
+                await fork._driver
+            raise
+        return fork
+
+    async def adispose(self) -> None:
+        """同步释放已登记的资源，等待异步挂载结束。"""
+        import asyncio
+
+        if not self._async_forks:
+            self.dispose()
+            return
+        forks = tuple(self._async_forks)
+        current = asyncio.current_task()
+        if any(
+            f._driver is current or f._loading is current or (f._active and current in f._active.tasks) for f in forks
+        ):
+            raise RuntimeError("插件不能等待自身卸载")
+        self.dispose()
+        errors = await asyncio.gather(*(f.settle() for f in forks), return_exceptions=True)
+        if failures := [e for e in errors if isinstance(e, BaseException)]:
+            raise BaseExceptionGroup("异步插件卸载失败", failures)
+
+    def _run(self):
+        if self._execution is None:
+            raise RuntimeError("此操作需要异步插件作用域")
+        return self._execution
+
+    @property
+    def signal(self):
+        return self._run().signal
+
+    def task(self, work, *, cancel=True):
+        return self._run().task(work, cancel=cancel)
+
+    def on_dispose_async(self, callback: Callable):
+        return self._run().register(callback)
+
+    async def effect_async(self, setup: Callable):
+        from .async_lifecycle import invoke
+
+        run = self._run()
+        return run.register(await invoke(setup))
+
     def _child(self, name: str) -> Context:
         if self.closed:
             raise RuntimeError("所属插件已卸载")
@@ -96,16 +180,39 @@ class Context:
             branch = self._pool.branch(*(allowed if allowed is not None else self._pool.names()))
             return Context(pool=branch)
         child = object.__new__(Context)
+        child._async_parent = self
         child.registry = self.registry
+        child._isolated = self._isolated
         child._scope = PluginScope(name, self.surface)
         child._scope.source_bindings = self._scope.source_bindings
         child._pool = child._ready = None
         child._acceptors = {}
         return child
 
-    def isolate(self) -> Context:
-        """创建拥有独立服务和事件空间的子树。"""
-        child = Context(name=self.name, surface=self.surface)
+    def isolate(self, key: str | None = None, label=None) -> Context:
+        """无参数时独立注册表。指定服务时只隔离该项，同一根下可用标签共享。"""
+        if key is None:
+            if label is not None:
+                raise ValueError("共享标签需要指定服务")
+            child = Context(name=self.name, surface=self.surface)
+            child._async_parent = self
+        else:
+            if self._pool is not None:
+                raise PermissionError("局部服务域由独立宿主创建")
+            cid = self._canonical(key)
+            if not catalog.service_owner(cid):
+                raise ValueError("只能隔离命名服务")
+            child = self._child(self.name)
+            generation = child._scope.generation
+            local = catalog.ScopedService(cid, generation)
+            if label is not None:
+                with self.registry._lock:
+                    local = self.registry._realms.setdefault((cid, label), local)
+            child._isolated = {**(self._isolated or {}), cid: local}
+            pending = self._scope.pending_setups
+            if isinstance(pending, _Registration):
+                pending.scopes.append(child._scope)
+                child._scope.pending_setups = pending
 
         # 父级释放时关闭子树。子树提前释放时也要注销父级回调，避免长寿命的
         # 根上下文一直持有已关闭的子树、注册表和事件监听器。
@@ -117,23 +224,67 @@ class Context:
         return child
 
     def _id(self, key: str) -> str:
+        cid = self._canonical(key)
+        return self._isolated.get(cid, cid) if self._isolated else cid
+
+    def _canonical(self, key: str) -> str:
+        if "#" in key:
+            raise ValueError("请使用公开服务名")
         if key.startswith("service.") or key in catalog.CATALOG:
             return key
         return f"service.{key}" if ":" in key else f"service.{self.name}:{key}"
+
+    def snapshot(self) -> dict:
+        """独立宿主可查询服务和订阅边，不执行插件代码或读取配置。"""
+        from .capabilities.injection import _Injection
+
+        if self._pool is not None:
+            raise PermissionError("仅独立宿主可查看服务图")
+        with self.registry._lock:
+            bindings = {}
+            for group in self.registry._effects.values():
+                for effect in group:
+                    if isinstance(effect, _Injection) and not effect.closed and not effect.scope.closed:
+                        bindings[effect] = None
+            return {
+                "services": [
+                    {"plugin": entry.owner, "id": cid}
+                    for (cid, surface), entry in self.registry._entries.items()
+                    if surface == self.surface and entry.publication is not None
+                ],
+                "bindings": [effect.snapshot() for effect in bindings if effect.pool._surface == self.surface],
+                "async_forks": [fork.snapshot() for fork in self._async_forks or () if fork.parent is self],
+            }
 
     def _view(self, ids: Iterable[str]) -> CapabilityPool:
         if self._pool is not None:
             return self._pool
         with self.registry._lock:
+            # 独立引擎的短依赖链按需取值。长清单、应用开放能力和受限分支沿用共享索引。
+            if (
+                isinstance(ids, tuple)
+                and 0 < len(ids) <= 4
+                and not self.registry.UNGATED
+                and all(cid.startswith("service.") for cid in ids)
+            ):
+                return _ServiceView.from_services(self.registry, self._scope, ids)
             return self.registry._build_pool_locked(self.surface, None, self.name, ids, False, self._scope)
 
     def get(self, key: str, default: Any = None) -> Any:
         cid = self._id(key)
+        if self._bound is not None and cid in self._bound and not self.closed:
+            return self._bound[cid]
+        if cid in self._absent:
+            return default
         pool = self._view((cid,))
         return pool[cid] if cid in pool else default
 
     def __getitem__(self, key: str):
         cid = self._id(key)
+        if self._bound is not None and cid in self._bound and not self.closed:
+            return self._bound[cid]
+        if cid in self._absent:
+            raise CapabilityDenied(self.name, cid, set(), reason="unavailable")
         return self._view((cid,))[cid]
 
     def provide(self, key: str, action: Callable):
@@ -143,7 +294,10 @@ class Context:
         if not callable(action):
             raise TypeError("服务必须可调用")
         pool = self._view((cid,))
-        if pool.status(cid) not in ("available", "unavailable"):
+        if (isinstance(action, Service) or self._ready is not None) and pool.status(cid) not in (
+            "available",
+            "unavailable",
+        ):
             raise pool._denied(cid)
         # 托管服务在试载中完成启动检查。启动失败必须保留旧服务；尚未启动的实例不能 stop。
         stop = None
@@ -183,7 +337,7 @@ class Context:
         pending = self._scope.pending_setups = _Registration(self._scope)
         notify = None
         try:
-            yield
+            yield pending
             with self.registry._lock:
                 if any(scope.publications for scope in pending.scopes):
                     from .capabilities.services import prepare_swap
@@ -197,6 +351,7 @@ class Context:
             notify()
         for start in tuple(pending):
             start()
+        pending.clear()
 
     def inject(self, required, setup: Callable, *, optional=()):
         """只在依赖就绪期间保留 setup 的资源和向下游发布的服务。"""
@@ -208,12 +363,31 @@ class Context:
             ready.on_dispose(child.dispose)
             if bindings:
                 child._scope.source_bindings += bindings
+                # 注入已经完成服务取值及授权。只增加本次消费方的存活检查，避免重复建池。
+                scope = child._scope
+
+                def check(*, deferred=False):
+                    if scope.closed:
+                        raise CapabilityDenied(scope.plugin, "", set(), reason="disposed")
+
+                if child._pool is not None and child._scope.pending_setups is not None:
+                    child._absent = tuple(cid for cid, binding in bindings if binding is None)
+                child._bound = {
+                    cid: _guard_call(ready[cid], check, published=True)
+                    for cid, binding in bindings
+                    if binding is not None and binding.publication is not None
+                }
             child._ready = ready if self._pool is not None else None
             try:
-                with child._registration():
-                    return _call(setup, child)
+                with child._registration() as batch:
+                    result = _call(setup, child)
+                if batch is not None and any(scope.publications for scope in batch.scopes):
+                    ready._withdraw = lambda: batch.withdraw(self.registry)
+                return result
             finally:
                 child._ready = None
+                if child._pool is None or child._scope.pending_setups is None:
+                    child._bound = None
 
         from .capabilities.injection import inject
 
@@ -234,20 +408,23 @@ class Context:
         self._acceptors[token] = fields, callback
         return remove
 
-    def _accept_update(self, changed, config):
+    def _accept_callbacks(self, changed):
         handlers = tuple(self._acceptors.items())
         if not any(fields is None for _, (fields, _) in handlers):
             # 先核对整个差集。混合变更需要重启时，不能先让一部分回调改写旧实例。
             if changed is None or changed.difference(*(fields for _, (fields, _) in handlers)):
-                return False
-        for token, (fields, callback) in handlers:
-            if token not in self._acceptors or (fields is not None and (changed is None or fields.isdisjoint(changed))):
-                continue
-            if _call(callback, config) is False:
-                return False
-        return True
+                return None
+        return (
+            callback
+            for token, (fields, callback) in handlers
+            if token in self._acceptors and (fields is None or (changed is not None and not fields.isdisjoint(changed)))
+        )
 
-    def on(self, event: str, callback: Callable, *, once: bool = False) -> Callable:
+    def _accept_update(self, changed, config):
+        callbacks = self._accept_callbacks(changed)
+        return callbacks is not None and all(_call(callback, config) is not False for callback in callbacks)
+
+    def on(self, event: str, callback: Callable, *, once: bool = False, prepend: bool = False) -> Callable:
         if not callable(callback):
             raise TypeError("事件监听器必须可调用")
         listeners = self.registry._listeners
@@ -256,7 +433,10 @@ class Context:
         def subscribe():
             with self.registry._lock:
                 if not self.closed and not removed:
-                    listeners.setdefault(event, {})[token] = invoke
+                    if prepend:
+                        listeners[event] = {token: take, **listeners.get(event, {})}
+                    else:
+                        listeners.setdefault(event, {})[token] = take
 
         def unsubscribe():
             nonlocal removed
@@ -267,13 +447,13 @@ class Context:
                     if not handlers:
                         listeners.pop(event, None)
 
-        def invoke(*args, **kwargs):
+        def take():
             with self.registry._lock:
                 if self.closed or token not in listeners.get(event, {}):
                     return None
                 if once:
                     remove()
-            return callback(*args, **kwargs)
+            return callback
 
         with self.registry._lock:
             removed = False
@@ -286,15 +466,77 @@ class Context:
                 pending[subscribe] = None
         return remove
 
-    def once(self, event: str, callback: Callable) -> Callable:
-        return self.on(event, callback, once=True)
+    def once(self, event: str, callback: Callable, *, prepend: bool = False) -> Callable:
+        return self.on(event, callback, once=True, prepend=prepend)
 
-    def emit(self, event: str, *args, **kwargs) -> list:
+    def _listeners(self, event):
         if self.closed:
             raise RuntimeError("所属插件已卸载")
         with self.registry._lock:
-            handlers = tuple(self.registry._listeners.get(event, {}).values())
-        return [fn(*args, **kwargs) for fn in handlers]
+            return tuple(self.registry._listeners.get(event, {}).values())
+
+    def emit(self, event: str, *args, **kwargs) -> list:
+        return [fn(*args, **kwargs) if (fn := take()) is not None else None for take in self._listeners(event)]
+
+    async def emit_async(self, event: str, *args, **kwargs) -> list:
+        """并发执行全部监听器。收齐所有结果后按登记顺序返回，失败时统一报告。"""
+        import asyncio
+
+        async def dispatch(take):
+            fn = take()
+            value = fn(*args, **kwargs) if fn is not None else None
+            # 使用单元素元组区分正常返回的异常对象与实际抛出的异常。
+            return (await value if inspect.isawaitable(value) else value,)
+
+        outcomes = await asyncio.gather(*(dispatch(take) for take in self._listeners(event)), return_exceptions=True)
+        if errors := [result for result in outcomes if isinstance(result, BaseException)]:
+            raise BaseExceptionGroup(f"事件 {event} 分发失败", errors)
+        return [result[0] for result in outcomes if isinstance(result, tuple)]
+
+    def bail(self, event: str, *args, **kwargs):
+        """按顺序查询，首个非 None 值即为结果，包括 False 和 0。"""
+        for take in self._listeners(event):
+            if (fn := take()) is not None:
+                result = fn(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    raise TypeError("异步监听器请使用 bail_async")
+                if result is not None:
+                    return result
+
+    async def bail_async(self, event: str, *args, **kwargs):
+        for take in self._listeners(event):
+            if (fn := take()) is not None:
+                result = fn(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                if result is not None:
+                    return result
+
+    def cascade(self, event: str, *args):
+        """最后一个参数是终点函数，每个监听器可以决定是否继续。异步链由调用方 await。"""
+        if not args or not callable(args[-1]):
+            raise TypeError("cascade 需要终点函数")
+        params, finish = args[:-1], args[-1]
+        handlers = iter(self._listeners(event))
+
+        def dispatch():
+            called = False
+
+            def proceed():
+                nonlocal called
+                if called:
+                    raise RuntimeError("不能重复调用下一层")
+                called = True
+                return dispatch()
+
+            for take in handlers:
+                if (fn := take()) is not None:
+                    return fn(*params, proceed)
+            return finish()
+
+        return dispatch()
 
     def plugin(self, plugin, config=_UNSET, *, name: str | None = None, inject=None, optional=()) -> Fork:
         """挂载函数或具有 apply 方法的对象。返回只控制这一挂载实例的句柄。"""
@@ -339,6 +581,14 @@ def _same_config(left, right) -> bool:
     if type(left) is list:
         return len(left) == len(right) and all(_same_config(a, b) for a, b in zip(left, right))
     return type(left) in (str, int, float, bool, type(None)) and left == right
+
+
+def _changed_keys(old, config):
+    if type(old) is not dict or type(config) is not dict:
+        return None
+    return {
+        key for key in old.keys() | config.keys() if not _same_config(old.get(key, _UNSET), config.get(key, _UNSET))
+    }
 
 
 class Fork:
@@ -396,6 +646,49 @@ class Fork:
             return "disposed"
         return self._handle.snapshot()["status"] if self._handle is not None else "active"
 
+    def snapshot(self) -> dict:
+        if self._handle is not None:
+            return self._handle.snapshot()
+        return {
+            "plugin": self.name,
+            "status": self.status,
+            "required": list(self.required),
+            "optional": list(self.optional),
+        }
+
+    def set_inject(self, required, *, optional=()) -> None:
+        """动态调整挂载的依赖。绑定不变时保留活动实例。"""
+        if self.status == "disposed" or self._updating:
+            raise RuntimeError("插件已卸载或正在更新")
+        required, optional = _names(required), _names(optional)
+        if (required, optional) == (self.required, self.optional):
+            return
+        self._updating = True
+        try:
+            if self._handle is not None and (required or optional):
+                ctx = self._container
+                assert ctx is not None
+                ids = tuple(map(ctx._id, required))
+                extras = tuple(map(ctx._id, optional))
+                self._handle.reconfigure(ctx._view(ids + extras), ids, extras)
+                self.required, self.optional = required, optional
+                return
+            previous = self.required, self.optional
+            self._close()
+            if self._disposed:
+                return
+            self.required, self.optional = required, optional
+            try:
+                self._start()
+            except BaseException:
+                self._close()
+                self.required, self.optional = previous
+                if not self._disposed:
+                    self._start()
+                raise
+        finally:
+            self._updating = False
+
     def update(self, config) -> None:
         self._update(config, restart=True)
 
@@ -432,15 +725,9 @@ class Fork:
             self._updating = False
 
     def _try_accept(self, config, old) -> bool:
-        changed = None
-        if type(old) is dict and type(config) is dict:
-            changed = {
-                key
-                for key in old.keys() | config.keys()
-                if not _same_config(old.get(key, _UNSET), config.get(key, _UNSET))
-            }
-            if not changed and self.status != "failed":
-                return True
+        changed = _changed_keys(old, config)
+        if changed == set() and self.status != "failed":
+            return True
         active = self._active
         if active is None or active.closed:
             return False

@@ -133,6 +133,12 @@ class _Handle:
             return effect.snapshot()
         return {"status": "disposed"}
 
+    def reconfigure(self, pool, required, optional):
+        effect = self._ref()
+        if effect is None:
+            raise RuntimeError("依赖已释放")
+        effect.reconfigure(pool, required, optional)
+
     def retry(self) -> bool:
         effect = self._ref()
         return effect is not None and effect.refresh(retry=True)
@@ -210,8 +216,44 @@ class _Injection:
             self.ids = tuple(visible)
             self.dispose = self.pool.on_dispose(self._close)
             if defer_activation(self):
+                pending = self.scope.pending_setups
+                if self.context_setup and hasattr(pending, "injections"):
+                    pending.injections.append(self)
                 return
         self._activate(initial=True)
+
+    def reconfigure(self, pool, required, optional):
+        """在同一作用域内原子更新订阅索引，锁外处理实际发生变化的绑定。"""
+        required = _ids(required)
+        extras = tuple(cid for cid in _ids(optional) if cid not in required)
+        with self.registry._lock:
+            if self.closed or self.scope.closed or self.running or self.scope.pending_setups is not None:
+                raise RuntimeError("依赖正在切换或已释放")
+            if pool._scope is not self.scope or pool._surface != self.pool._surface:
+                raise PermissionError("不能跨作用域修改依赖")
+            visible = []
+            for cid in required + extras:
+                status = pool.status(cid)
+                if cid in extras and status in ("undeclared", "restricted"):
+                    continue
+                if status not in ("available", "unavailable"):
+                    raise pool._denied(cid)
+                visible.append(cid)
+            old, new = set(self.ids), set(visible)
+            for cid in old - new:
+                key = (cid, pool._surface)
+                group = self.registry._effects[key]
+                group.pop(self, None)
+                if not group:
+                    del self.registry._effects[key]
+            for cid in new - old:
+                self.registry._effects.setdefault((cid, pool._surface), {})[self] = None
+            self.pool, self.required = pool, required
+            self.ids = tuple(visible)
+            if self.bindings is not None and old == new:
+                by_id = dict(self.bindings)
+                self.bindings = tuple((cid, by_id[cid]) for cid in visible if cid in by_id)
+        self.refresh()
 
     def _activate(self, *, initial: bool = False) -> None:
         with self.registry._lock:
@@ -235,7 +277,8 @@ class _Injection:
             pending = self.scope.pending_setups
             if pending is not None:
                 pending.pop(self._activate, None)
-                return
+                if self.bindings is None:
+                    return
             for cid in self.ids:
                 key = (cid, self.pool._surface)
                 group = self.registry._effects.get(key)
@@ -394,6 +437,9 @@ class _Injection:
                 ):
                     self.dirty = True
                     return
+        self._bind(values, desired)
+
+    def _bind(self, values, desired):
         # 每次启动独占清理栈。setup 分步申请资源时，后一步失败不能遗留前面的订阅。
         activation = CleanupStack(self.plugin)
         try:
@@ -418,6 +464,8 @@ class _Injection:
                     activation.on_dispose(cleanup)
                 except TypeError as exc:
                     raise TypeError("setup 应返回同步清理函数或 None") from exc
+            if self.context_setup and ready._withdraw is not None:
+                self.withdraw = ready._withdraw
             if exports:
                 from drifox_zero.capabilities.services import publish_derived
 
@@ -426,7 +474,7 @@ class _Injection:
                     return
 
                 # 缺少可选项也是本次结果的前提。提供方已上线、通知未到时，不能发布旧的降级结果。
-                self.withdraw = publish_derived(pool, exports, dependencies)
+                self.withdraw = publish_derived(self.pool, exports, dependencies)
                 if self.withdraw is None:
                     # 可选项在两次通知间上线又下线时，下一次 desired 可能完全相同。
                     # 未发布就不能记成已绑定，否则相等判断会跳过恢复。

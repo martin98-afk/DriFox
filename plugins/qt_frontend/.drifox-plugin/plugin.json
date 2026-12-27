@@ -283,6 +283,7 @@
       "qrc_icon_data_uri": "render_helpers.qrc_icon_data_uri",
       "readable_text_on": "design_tokens.readable_text_on",
       "refresh_field_styles": "controls.refresh_field_styles",
+      "render_agent_quote": "agent_quote.render_agent_quote",
       "render_diff_preview": "render_helpers.render_diff_preview",
       "render_message": "message_render.render_message",
       "replay_theme_qss": "theme_style.replay_theme_qss",

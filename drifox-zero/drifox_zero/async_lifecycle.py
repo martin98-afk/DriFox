@@ -119,6 +119,8 @@ class AsyncFork:
         if parent._pool is not None or parent._scope.pending_setups is not None:
             raise RuntimeError("异步挂载需要已提交的独立 Context")
         self.callback = getattr(plugin, "apply", plugin)
+        if not callable(self.callback):
+            raise TypeError("插件需要可调用的 apply")
         self.name = name or getattr(plugin, "name", None) or getattr(self.callback, "__name__", parent.name)
         self.parent = parent
         self.config = config
@@ -137,6 +139,11 @@ class AsyncFork:
         self._target = None
         self._disposed = False
         self._epoch = 0
+        if inject is None:
+            inject = getattr(plugin, "inject", ())
+        if isinstance(inject, dict):
+            optional = inject.get("optional", optional)
+            inject = inject.get("required", ())
         self._detach = parent.on_dispose(self._dispose)
         # 同步关闭子树时不会等待事件循环。让每个祖先都能等待这次挂载完成清理。
         owner = parent
@@ -145,11 +152,6 @@ class AsyncFork:
                 owner._async_forks = set()
             owner._async_forks.add(self)
             owner = owner._async_parent
-        if inject is None:
-            inject = getattr(plugin, "inject", ())
-        if isinstance(inject, dict):
-            optional = inject.get("optional", optional)
-            inject = inject.get("required", ())
         try:
             if inject or optional:
                 self._watch = parent._child(self.name)

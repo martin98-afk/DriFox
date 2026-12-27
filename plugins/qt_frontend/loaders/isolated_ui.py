@@ -155,9 +155,13 @@ def _serve(channel, directory, config):
         distribution.root()
     except RuntimeError:
         distribution.configure(Path(__file__).resolve().parents[3], mode="ui-preview")
-    owner, ids, tabs, data_dir = config
-    # 切到临时快照后仍使用启动该视图的宿主数据目录。
-    os.environ["DRIFOX_DATA_DIR"] = data_dir
+    if len(config) == 3:
+        # spawn 从磁盘加载新入口时，旧宿主还没有传递数据目录。
+        owner, ids, tabs = config
+    else:
+        owner, ids, tabs, data_dir = config
+        # 切到临时快照后仍使用启动该视图的宿主数据目录。
+        os.environ["DRIFOX_DATA_DIR"] = data_dir
     os.chdir(directory)
     sys.dont_write_bytecode = True
     app = QApplication([])

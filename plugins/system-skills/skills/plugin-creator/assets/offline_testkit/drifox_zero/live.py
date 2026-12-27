@@ -42,6 +42,7 @@ class LiveObject[T]:
 
     def _release_gate(self):
         self._migrating = False
+        assert self._gate is not None
         self._gate.release()
 
 

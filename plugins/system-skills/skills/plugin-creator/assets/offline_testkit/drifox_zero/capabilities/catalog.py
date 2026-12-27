@@ -45,8 +45,19 @@ for _sid, _s in CATALOG.items():
 _SERVICE = re.compile(r"service\.([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):([a-z][a-z0-9_]{0,63})")
 
 
+class ScopedService(str):
+    """注册表内部的局部键，原始 ID 仍用于核对发布者及服务格式。"""
+
+    logical: str
+
+    def __new__(cls, logical, generation):
+        key = super().__new__(cls, f"{logical}#{generation}")
+        key.logical = logical
+        return key
+
+
 def service_owner(cap_id: str) -> str:
-    match = _SERVICE.fullmatch(cap_id)
+    match = _SERVICE.fullmatch(cap_id.logical if isinstance(cap_id, ScopedService) else cap_id)
     return match[1] if match else ""
 
 
@@ -61,7 +72,8 @@ def _service_spec(cap_id: str) -> Optional[CapabilitySpec]:
 def get(cap_id: str) -> Optional[CapabilitySpec]:
     """服务按精确 ID 审查，始终不进入宿主目录和通配集合。"""
     if cap_id.startswith("service."):
-        return _service_spec(cap_id)
+        # 同一逻辑服务共用能力声明。全局规格缓存不能保留已退出租户的局部键。
+        return _service_spec(cap_id.logical if isinstance(cap_id, ScopedService) else cap_id)
     return CATALOG.get(cap_id)
 
 
