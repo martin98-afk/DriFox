@@ -136,6 +136,10 @@
             },
             "display_name": {
                 "zh": "命令行"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -156,6 +160,38 @@
             },
             "display_name": {
                 "zh": "对话引擎"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "desktop-studio",
+            "description": "供 AI 和用户插件查询、组合、移动原生 Qt 控件和互动浮层，支持预览、撤销与恢复布局。",
+            "version": "1.0.0",
+            "author": "DriFox Team",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "ui",
+                "tool"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/desktop-studio",
+                "ref": "master"
+            },
+            "components": {
+                "ui": true,
+                "tools": true
+            },
+            "display_name": {
+                "zh": "界面工坊"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon.svg"
             }
         },
         {
@@ -176,6 +212,10 @@
             },
             "display_name": {
                 "zh": "扩展接入"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -223,6 +263,10 @@
             },
             "display_name": {
                 "zh": "应用基础服务"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -244,6 +288,10 @@
             },
             "display_name": {
                 "zh": "Fox Runtime"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -286,6 +334,10 @@
             },
             "display_name": {
                 "zh": "前端会话网关"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -333,6 +385,10 @@
             },
             "display_name": {
                 "zh": "外部集成"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -409,6 +465,10 @@
             },
             "display_name": {
                 "zh": "Qt 桌面前端"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -429,6 +489,10 @@
             },
             "display_name": {
                 "zh": "会话存储"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -728,6 +792,10 @@
             },
             "display_name": {
                 "zh": "更改栏"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
@@ -1200,6 +1268,7 @@
             },
             "components": {
                 "tools": true,
+                "hooks": true,
                 "ui": true
             },
             "display_name": {
@@ -1444,6 +1513,10 @@
             },
             "display_name": {
                 "zh": "工具运行时"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
             }
         },
         {
