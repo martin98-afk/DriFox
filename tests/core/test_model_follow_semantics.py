@@ -3,7 +3,7 @@
 
 from types import MethodType
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_stub(manually_selected: bool, provider: str = "cid-a"):

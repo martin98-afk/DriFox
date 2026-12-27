@@ -29,7 +29,7 @@ import sys
 
 from PyQt5.QtWidgets import QApplication, QLabel
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _ensure_qapp():
@@ -120,7 +120,7 @@ def test_context_usage_indicator_guards_sip_deleted():
     import re
     from pathlib import Path
 
-    src_path = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+    src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
 
     targets = {}
@@ -137,7 +137,7 @@ def test_context_usage_indicator_guards_sip_deleted():
     func_src = textwrap.dedent(ast.unparse(targets["_on_ctx_usage_ready"]))
 
     # set_meta_info 调用前必须检查 _is_sip_deleted
-    assert re.search(r"_is_sip_deleted\s*\(", func_src), (
+    assert re.search(r"\._is_sip_deleted\s*\(", func_src), (
         "_on_ctx_usage_ready 必须调用 _is_sip_deleted 守卫（B 层防线）"
     )
     assert "set_meta_info" in func_src, "_on_ctx_usage_ready 必须调用 set_meta_info"
@@ -149,22 +149,14 @@ def test_send_fail_rollback_clears_current_card():
     对应修复 A 层（根因）：对照 L13885-13886 规范写法。
     """
     import ast
-    import re
     from pathlib import Path
 
-    src_path = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
-    src = src_path.read_text(encoding="utf-8")
-
-    # 定位 send 失败回滚分支（deleteLater 后紧跟 return 的分支）
-    m = re.search(
-        r"send_message_to_engine\(user_text[^)]*\)[^:]*:\s*\n"
-        r"(?P<body>(?:[ \t]+[^\n]*\n)+?)"
-        r"[ \t]+return\b",
-        src,
-    )
-    assert m, "未找到 send 失败回滚分支（send_message_to_engine 失败后 return）"
-
-    body = m.group("body")
+    src_path = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "main_widget.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    finish = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_finish_deferred_send")
+    # 发送后可能先遇到取消或失去会话所有权的分支，只有当前请求失败才回滚当前卡片。
+    rollback = next(n for n in finish.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not sent")
+    body = ast.unparse(rollback.body)
     assert "deleteLater()" in body, "回滚分支必须 deleteLater 助手卡片"
     assert "_current_assistant_card = None" in body, (
         "回滚分支必须补 `_current_assistant_card = None`（根因修复，防已删卡片被继续访问）"

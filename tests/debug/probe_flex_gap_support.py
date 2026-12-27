@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import QApplication
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.plugin_webview import WebView
 
 out = io.open(__file__.replace(".py", ".txt"), "w", encoding="utf-8")
 v = WebView()

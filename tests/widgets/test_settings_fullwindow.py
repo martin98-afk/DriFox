@@ -7,10 +7,10 @@ pytest.importorskip("PyQt5")
 
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Colors
-from app.widgets.cards.card_manager import CardManager, ContainerType, GLOBAL_WINDOW_ID
-from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.utils.design_tokens import Colors
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType, GLOBAL_WINDOW_ID
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 def test_settings_card_fullwindow_layout_and_back_button(qtbot, qapp):
@@ -43,8 +43,8 @@ def test_settings_card_fullwindow_layout_and_back_button(qtbot, qapp):
 
 @pytest.fixture()
 def tm_with_settings(qtbot, qapp, monkeypatch):
-    from app.utils import window_drag_state
-    from app.widgets.cards import global_card_controller
+    from plugins.qt_frontend.utils import window_drag_state
+    from plugins.qt_frontend.widgets.cards import global_card_controller
 
     # 控制器绑定当前主窗，不能把已销毁的设置宿主留给后续完整窗口用例。
     monkeypatch.setattr(global_card_controller, "_controller", None)
@@ -347,7 +347,7 @@ def test_provider_wall_ready_before_first_display(qtbot, monkeypatch):
 def test_open_wall_while_registry_is_loading(leave, qtbot, monkeypatch):
     from threading import Event, get_ident
 
-    from app.plugins.registries.provider_registry import ProviderRegistry
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
     card = LLMSettingsCard()
     qtbot.addWidget(card)
@@ -403,8 +403,8 @@ def test_open_wall_while_registry_is_loading(leave, qtbot, monkeypatch):
 
 
 def test_settings_cold_open_mounts_once_and_can_be_rebuilt(tm_with_settings, qapp, qtbot):
-    from app.utils import window_drag_state
-    from app.widgets.cards.global_card_controller import GlobalCardController
+    from plugins.qt_frontend.utils import window_drag_state
+    from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
     tm, manager, old, _ = tm_with_settings
     container = tm._global_top_container
@@ -432,8 +432,8 @@ def test_settings_cold_open_mounts_once_and_can_be_rebuilt(tm_with_settings, qap
 
 
 def test_settings_request_during_drag_opens_last_requested_page(tm_with_settings, qtbot, monkeypatch):
-    from app.utils import window_drag_state
-    from app.widgets.cards.global_card_controller import GlobalCardController
+    from plugins.qt_frontend.utils import window_drag_state
+    from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
     tm, manager, old, _ = tm_with_settings
     container = tm._global_top_container
@@ -457,7 +457,7 @@ def test_settings_request_during_drag_opens_last_requested_page(tm_with_settings
 def test_settings_reveal_from_bottom_left_and_reverse(tm_with_settings, qtbot, qapp, monkeypatch):
     from PyQt5.QtCore import QPoint
 
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, manager, card, _ = tm_with_settings
@@ -488,7 +488,7 @@ def test_settings_reveal_from_bottom_left_and_reverse(tm_with_settings, qtbot, q
 
 
 def test_settings_reverse_during_open_and_interrupt_with_other_card(tm_with_settings, qapp, monkeypatch):
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, manager, card, other = tm_with_settings
@@ -507,7 +507,7 @@ def test_settings_reverse_during_open_and_interrupt_with_other_card(tm_with_sett
 
 
 def test_settings_no_motion_and_lazy_provider(tm_with_settings, qapp, monkeypatch):
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     tm, manager, card, _ = tm_with_settings
@@ -525,7 +525,7 @@ def test_settings_no_motion_and_lazy_provider(tm_with_settings, qapp, monkeypatc
 def test_settings_workbench_edge_tracks_actual_frame_and_leaves_handle(tm_with_settings, qtbot, qapp, monkeypatch):
     from PyQt5.QtCore import QPoint
 
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, manager, card, _ = tm_with_settings
@@ -549,8 +549,8 @@ def test_settings_workbench_edge_tracks_actual_frame_and_leaves_handle(tm_with_s
 
 
 def test_toggle_settings_while_returning_keeps_current_progress(tm_with_settings, qtbot, qapp, monkeypatch):
-    from app.utils.motion import Animations
-    from app.widgets.cards.global_card_controller import GlobalCardController
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, manager, card, _ = tm_with_settings

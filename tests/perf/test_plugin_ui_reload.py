@@ -6,7 +6,7 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -54,7 +54,7 @@ def test_ui_dispose_and_module_collection(qapp, tmp_path, monkeypatch):
     import sys
     import weakref
 
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     caps = CapabilityRegistry()
     monkeypatch.setattr(CapabilityRegistry, "_instance", caps)

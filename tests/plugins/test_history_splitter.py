@@ -7,7 +7,7 @@ from PyQt5.QtGui import QImage, QMouseEvent
 from PyQt5.QtWidgets import QSplitter, QWidget
 import pytest
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tests.plugins.test_history_web_switcher import _reader
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")

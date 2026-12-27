@@ -6,8 +6,8 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from app.widgets import servo_view
-from app.widgets.servo_view import ServoView
+from plugins.qt_frontend.widgets import servo_view
+from plugins.qt_frontend.widgets.servo_view import ServoView
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def test_shared_texture_is_disabled(monkeypatch, platform, window):
 
 @pytest.fixture
 def windows_receiver(monkeypatch):
-    from app.widgets import servo_iosurface as surfaces
+    from plugins.qt_frontend.widgets import servo_iosurface as surfaces
 
     egl, gl = Mock(), Mock()
     egl.eglGetCurrentDisplay.return_value = 0x100000001
@@ -101,7 +101,7 @@ def windows_receiver(monkeypatch):
 
 
 def test_windows_surface_receiver_reuses_imported_handles(windows_receiver):
-    from app.widgets import servo_iosurface as surfaces
+    from plugins.qt_frontend.widgets import servo_iosurface as surfaces
 
     receiver = windows_receiver
     egl = receiver._egl
@@ -151,7 +151,7 @@ def test_windows_failed_import_reports_egl_error_and_does_not_cache(windows_rece
 
 
 def test_windows_blit_releases_texture_and_keyed_mutex_on_error(windows_receiver, monkeypatch):
-    from app.widgets import servo_iosurface as surfaces
+    from plugins.qt_frontend.widgets import servo_iosurface as surfaces
 
     receiver = windows_receiver
     egl = receiver._egl
@@ -263,7 +263,7 @@ def test_send_failure_has_no_frame_to_ack(surface_view):
 
 def test_blit_texture_scales_to_destination():
     """共享纹理合成支持目标尺寸：源 100×50 铺到 200×100 的 FBO。"""
-    from app.widgets import servo_iosurface
+    from plugins.qt_frontend.widgets import servo_iosurface
 
     blits = []
 
@@ -300,7 +300,7 @@ def test_blit_texture_scales_to_destination():
 
 def test_blit_texture_prefers_angle_blit_extension():
     """Qt 的 ANGLE 是 ES2 上下文：核心 glBlitFramebuffer 会 GL_INVALID_OPERATION，优先扩展入口。"""
-    from app.widgets import servo_iosurface
+    from plugins.qt_frontend.widgets import servo_iosurface
 
     calls = []
 
@@ -342,7 +342,7 @@ def test_blit_texture_prefers_angle_blit_extension():
 
 def test_blit_texture_ignores_stale_gl_errors():
     """调用方遗留在上下文里的旧 GL 错误不能误判成共享纹理合成失败。"""
-    from app.widgets import servo_iosurface
+    from plugins.qt_frontend.widgets import servo_iosurface
 
     calls = []
     queue = [0x502, 0]
@@ -382,7 +382,7 @@ def test_blit_texture_ignores_stale_gl_errors():
 def test_surface_widget_present_scales_to_target(qtbot, monkeypatch):
     """旧尺寸帧：控件铺到目标逻辑尺寸，合成按目标物理尺寸缩放。"""
     from PyQt5.QtWidgets import QWidget
-    from app.widgets import servo_iosurface
+    from plugins.qt_frontend.widgets import servo_iosurface
 
     parent = QWidget()
     parent._transparent = False

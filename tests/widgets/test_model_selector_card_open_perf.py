@@ -20,7 +20,7 @@ class TestProjectTrayYieldsToSystemCard:
 
         from PyQt5.QtWidgets import QWidget
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         name = "_skeleton_placeholder"
 

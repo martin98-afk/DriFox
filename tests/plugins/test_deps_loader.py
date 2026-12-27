@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins import deps_loader
-from app.plugins.deps_loader import (
+from drifox_zero import deps_loader
+from drifox_zero.deps_loader import (
     check_platform,
     current_platform_key,
     deps_paths,

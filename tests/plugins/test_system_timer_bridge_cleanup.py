@@ -84,7 +84,7 @@ def test_bridge_cleanup_disconnects_backend_signals(qapp, monkeypatch):
     reg = _FakeRegistry()
     reg._window_main_widgets = {"win_t": fake_widget}
 
-    import app.plugins.registries.ui_plugin_registry as ui_registry_mod
+    import plugins.qt_frontend.ui_plugin_registry as ui_registry_mod
 
     monkeypatch.setattr(
         ui_registry_mod.UIPluginRegistry,
@@ -121,9 +121,9 @@ def test_bridge_cleanup_disconnects_backend_signals(qapp, monkeypatch):
 def test_replacing_backend_and_unloading_disconnects_queued_callbacks(qapp, monkeypatch):
     from threading import Thread
 
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.plugins.sdk import caps_for
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from drifox_zero.sdk import caps_for
 
     old, new = _FakeBackend(), _FakeBackend()
     widget = SimpleNamespace(backend=old)

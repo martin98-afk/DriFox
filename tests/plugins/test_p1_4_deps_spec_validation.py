@@ -4,7 +4,7 @@
 六用例：--extra-index-url 注入拒 / git+ 拒 / file:// 拒 / -r 拒 /
 合法 requests>=2.31.0 过 / extras 合法形态过。
 """
-from app.plugins.deps_loader import resolve_pip_deps
+from drifox_zero.deps_loader import resolve_pip_deps
 
 
 def _resolve(specs):

@@ -10,8 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtGui import QHideEvent, QShowEvent  # noqa: E402
 from PyQt5.QtWidgets import QWidget  # noqa: E402
 
-from app.widgets import workbench_start_page as page_mod  # noqa: E402
-from app.widgets.workbench_start_page import WorkbenchStartPage  # noqa: E402
+from plugins.qt_frontend.widgets import workbench_start_page as page_mod  # noqa: E402
+from plugins.qt_frontend.widgets.workbench_start_page import WorkbenchStartPage  # noqa: E402
 
 
 class _FakeView(QWidget):

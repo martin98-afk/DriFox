@@ -7,7 +7,7 @@
 回归锁：按宿主真实调用方式 impl(tool_ctx=ctx, **args)，四个工具名分发正确，
 kind/city/target 参数透传无误；网络底层全部打桩，不触网。
 """
-import importlib.util
+import shutil
 import os
 import sys
 import threading
@@ -21,21 +21,34 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 
-from app.tools.registry import ToolRegistry
-
-
-def _load_tool():
-    p = _ROOT / ".drifox" / "plugins" / "live-data" / "tools" / "live_data.py"
-    spec = importlib.util.spec_from_file_location("live_data_under_test", p)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture()
-def mod(monkeypatch):
+def installed_tool(tmp_path, monkeypatch):
+    """经实际加载器在临时用户目录加载，同一份旧 SDK 插件不能直接交给 Python 导入。"""
+    from plugins.extension_host.loaders import legacy_sdk
+    from plugins.foundation.utils import app_paths
+    from plugins.tool_runtime.loaders import plugin_tool_loader
+
+    owner = "live-data"
+    source = _ROOT / ".drifox" / "plugins" / owner
+    target = tmp_path / "plugins" / owner
+    for relative in (".drifox-plugin/plugin.json", "tools/live_data.py"):
+        (target / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, target / relative)
+    monkeypatch.setattr(app_paths, "get_app_data_dir", lambda: str(tmp_path))
+    try:
+        yield plugin_tool_loader._load_module(owner, target / "tools/live_data.py", "user", strict=True)
+    finally:
+        plugin_tool_loader._purge_tool_modules(owner)
+        legacy_sdk.release(owner)
+
+
+@pytest.fixture()
+def mod(monkeypatch, installed_tool):
     """加载 live_data 模块并把网络底层换为记录桩。"""
-    m = _load_tool()
+    m = installed_tool
     calls = []
 
     def _rec(name, *args):
@@ -110,7 +123,7 @@ class _FakeBuiltinTools:
 
 
 def _new_executor():
-    from app.core.tools.tool_executor import ToolExecutor
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 
     ex = object.__new__(ToolExecutor)
     ex._builtin_tools = _FakeBuiltinTools()
@@ -136,7 +149,7 @@ def fresh_registry(monkeypatch):
 def test_executor_end_to_end_dispatch(mod, fresh_registry):
     """宿主链路 ToolExecutor.execute → 包装 impl → 正确分发（复现原 bug 的真实调用方式）。"""
     # 走生产注册代理（强制注入 source=plugin:live-data，裸 registry 会拒绝无 source 注册）
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     proxy = _PluginRegistryProxy(ToolRegistry.get_instance(), "live-data")
     mod.register(proxy)

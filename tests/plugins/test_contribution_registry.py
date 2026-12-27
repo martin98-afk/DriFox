@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """ContributionRegistry：键幂等覆盖、按插件注销、查询稳定排序"""
 
-from app.plugins.registries.contribution_registry import ContributionRegistry
+from plugins.extension_host.registries.contribution_registry import ContributionRegistry
 
 
 def _fresh():
@@ -57,3 +57,32 @@ def test_register_command_requires_name():
     reg = _fresh()
     with pytest.raises(ValueError):
         reg.register_command("p1", {"description": "no name"})
+
+
+def test_warm_lookup_observes_collisions_updates_and_unload():
+    reg = _fresh()
+    for owner in ("z", "a"):
+        reg.register_command(owner, {"name": " shared ", "label": owner})
+        reg.register_agent(owner, {"name": "shared", "prompt": owner})
+        reg.register_skill_source(owner, "local", lambda wd: [], description=owner)
+    assert [cmd["_plugin"] for cmd in reg.get_commands()] == ["a", "z"]
+    assert [entry["_plugin"] for entry in reg.get_agents()] == ["a", "z"]
+    reg.get_command("shared")["label"] = "外部修改"
+    reg.get_agents()[0]["prompt"] = "外部修改"
+    reg.iter_skill_sources().clear()
+    assert reg.get_command("shared")["label"] == reg.get_agent_def("shared")["prompt"] == "a"
+    assert [src[0] for src in reg.iter_skill_sources()] == ["a", "z"]
+    reg.register_command("a", {"name": "shared", "label": "替换"})
+    reg.register_agent("a", {"name": "shared", "prompt": "替换"})
+    reg.register_skill_source("a", "local", lambda wd: [], description="替换")
+    assert reg.get_command("shared")["label"] == reg.get_agent_def("shared")["prompt"] == "替换"
+    assert reg.iter_skill_sources()[0][2]["description"] == "替换"
+    reg.unregister_agent("a", "shared")
+    assert reg.get_agent_def("shared")["_plugin"] == "z"
+    assert reg.get_command("shared")["_plugin"] == "a"
+    reg.unregister_source("a")
+    assert reg.get_command("shared")["_plugin"] == "z"
+    assert [src[0] for src in reg.iter_skill_sources()] == ["z"]
+    reg.unregister_source("z")
+    assert reg.get_command("shared") is None and reg.get_agent_def("shared") is None
+    assert reg.iter_skill_sources() == []

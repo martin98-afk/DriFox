@@ -29,10 +29,10 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 _app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets import card_render_core as mc  # noqa: E402
-from app.widgets import card_viewers as _cv  # noqa: E402
-from app.widgets import message_card as _mcmod  # noqa: E402
-from app.widgets.message_card import CodeWebViewer, MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets import card_render_core as mc  # noqa: E402
+from plugins.qt_frontend.widgets import card_viewers as _cv  # noqa: E402
+from plugins.qt_frontend.widgets import message_card as _mcmod  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer, MessageCard  # noqa: E402
 
 # 桩对象不是 QObject，屏蔽各模块内的 sip 存活检测
 _sip_stub = types.SimpleNamespace(isdeleted=lambda o: False)

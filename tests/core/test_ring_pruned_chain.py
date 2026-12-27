@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import QApplication
 
 
 def _make_ring(qapp):
-    from app.widgets.context_usage_ring import ContextUsageRing
+    from plugins.qt_frontend.widgets.context_usage_ring import ContextUsageRing
 
     return ContextUsageRing()
 

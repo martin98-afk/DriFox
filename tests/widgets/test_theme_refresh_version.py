@@ -10,8 +10,8 @@ CodeWebViewer.refresh_theme 通过 ThemeRefreshCoordinator 版本号做幂等短
 主题 ID 变化时推进版本号。
 """
 
-from app.utils import theme_manager
-from app.utils.theme_refresh import ThemeRefreshCoordinator
+from plugins.qt_frontend.utils import theme_manager
+from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
 
 def test_theme_change_advances_coordinator_version(monkeypatch):

@@ -31,7 +31,7 @@ def plugin_module():
 @pytest.fixture
 def git_flag(monkeypatch):
     """可控 git 探测结果：state["git"] 决定 detect_git 是否命中仓库。"""
-    from app.utils.git_worktree import GitWorktreeDetector
+    from plugins.foundation.utils.git_worktree import GitWorktreeDetector
 
     state = {"git": False, "dirs": []}
 

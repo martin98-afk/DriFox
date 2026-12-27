@@ -1,4 +1,4 @@
-"""按 native/servo-host/VERSION 下载 DriFox-Servo 的发行版宿主到 native/bin。
+"""按 plugins/qt_frontend/resources/servo/VERSION 下载 DriFox-Servo 的发行版宿主到 native/bin。
 
 CI 用它在打包前替换本地 cargo 编译；本地开发想省一次 servo 构建时也可手动跑。
 下载完成后由 build.py 的 DRIFOX_SERVO_HOST_PREBUILT 分支直接取用。
@@ -33,9 +33,9 @@ def asset_name() -> str:
 
 
 def fetch(directory: Path) -> Path:
-    tag = (ROOT / "native" / "servo-host" / "VERSION").read_text(encoding="utf-8").strip()
+    tag = (ROOT / "plugins/qt_frontend/resources/servo/VERSION").read_text(encoding="utf-8").strip()
     if not tag:
-        raise SystemExit("native/servo-host/VERSION 为空")
+        raise SystemExit("plugins/qt_frontend/resources/servo/VERSION 为空")
     asset = asset_name()
     target = directory / ("drifox-servo-host.exe" if sys.platform == "win32" else "drifox-servo-host")
     url = f"https://github.com/{REPO}/releases/download/{tag}/{asset}"

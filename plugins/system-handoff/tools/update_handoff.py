@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Dict, Optional
 
-from app.plugins.sdk import ToolResult, caps_for
+from drifox_zero.sdk import ToolResult, caps_for
 
 GROUP_CONTEXT = "上下文与记忆"
 

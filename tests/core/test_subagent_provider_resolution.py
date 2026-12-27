@@ -14,7 +14,7 @@ Bug 背景：
 """
 import types
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 # 模拟用户真实配置：两个 config 的 provider_name 同为 'OpenCode Zen'，
 # 但 display_name 不同（靠 name / suffix 区分）。

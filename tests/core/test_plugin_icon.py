@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from app.plugins.managers.plugin_manager import PluginInfo
+from plugins.extension_host.managers.plugin_manager import PluginInfo
 
 
 def test_icon_config_cached_per_instance(tmp_path: Path, monkeypatch):

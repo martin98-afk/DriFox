@@ -14,14 +14,15 @@
 插件自包含：
 - 渲染逻辑 + CSS/JS 在 ``_render.py``
 - GitHub Releases 后台拉取 + 进程内缓存 + 异步刷新派发在 ``_fetcher.py``
-- 跨线程通信走 ``app.core.infra.ui_event_bus.EV_WELCOME_TAB_REFRESHED`` 事件
+- 跨线程通信走 ``plugins.foundation.infra.ui_event_bus.EV_WELCOME_TAB_REFRESHED`` 事件
 """
 
 from __future__ import annotations
 
 from loguru import logger
 
-from ._render import render_changelog
+from ._fetcher import retry_fetch
+from ._render import RETRY_ACTION, render_changelog
 
 _MODE_KEY = "changelog"
 _LABEL = "📜 更新"
@@ -42,6 +43,7 @@ def register_ui(registry) -> None:
             render_func=render_changelog,
             priority=100,
         )
+        registry.register_welcome_action(plugin_name=_PLUGIN_NAME, action=RETRY_ACTION, handler=retry_fetch)
         logger.info(f"[{_PLUGIN_NAME}] 已注册欢迎卡片「{_LABEL}」tab")
     except Exception as e:
         logger.warning(f"[{_PLUGIN_NAME}] 注册欢迎 tab 失败: {e}")

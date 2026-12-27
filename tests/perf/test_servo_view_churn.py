@@ -7,7 +7,7 @@ from PyQt5 import sip
 from PyQt5.QtWidgets import QWidget
 import pytest
 
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
 pytestmark = [
     pytest.mark.perf,

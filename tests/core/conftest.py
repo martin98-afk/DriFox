@@ -8,7 +8,7 @@ T19 批次1 上收：
 """
 import pytest
 
-from app.core.team import team_manager as tm_mod
+from plugins.tool_runtime.team import team_manager as tm_mod
 
 # 模块导入时缓存真实 get_instance（对齐原 test_team_project.py 的隔离防护）
 _ORIG_GET_INSTANCE = tm_mod.TeamManager.__dict__["get_instance"]
@@ -33,3 +33,29 @@ def team_manager(tmp_path, monkeypatch):
     tm = tm_mod.TeamManager.get_instance()
     yield tm
     tm_mod.TeamManager._instance = None
+
+
+@pytest.fixture
+def isolated_tools(monkeypatch):
+    """隔离插件注册、卸载和重载。用例结束后仍使用原来已经预热的工具注册表。"""
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    # 临时注册表只使用用例显式注册的工具。首次取 schema 不应把全局预热标记留在另一个注册表上。
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
+    return registry
+
+
+@pytest.fixture
+def isolated_conversation_service(monkeypatch):
+    """模拟引擎没有后台线程自动结束回合。连同运行时一起释放，避免影响后续的服务重载。"""
+    from plugins.conversation_engine.core.conversation.service import ConversationService
+
+    service = ConversationService()
+    monkeypatch.setattr(ConversationService, "_instance", service)
+    yield service
+    for sid in tuple(service._queues):
+        service.drop_pending(sid)
+    for sid in tuple(service._runtimes):
+        service.forget_session(sid)

@@ -552,7 +552,7 @@ def import_skill_candidates(
 ) -> Dict[str, Any]:
     """把勾选的技能导入用户技能目录（copy 复制 / link 符号链接）。"""
     if skills_root is None:
-        from app.utils.utils import get_app_data_dir
+        from drifox_zero.sdk import get_app_data_dir
 
         root = Path(get_app_data_dir()) / "skills"
     else:

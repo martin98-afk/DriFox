@@ -3,9 +3,9 @@ from PyQt5.QtGui import QBrush, QMouseEvent, QPainterPath, QPen, QPixmap
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.image_annotations import Mark
-from app.widgets.image_gallery import PreviewImage
-from app.widgets.image_lightbox import ImageLightbox
+from plugins.qt_frontend.widgets.image_annotations import Mark
+from plugins.qt_frontend.widgets.image_gallery import PreviewImage
+from plugins.qt_frontend.widgets.image_lightbox import ImageLightbox
 
 
 def test_zoom_anchor_pan_and_reset(qapp):

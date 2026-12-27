@@ -1,0 +1,21 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><style>
+body{margin:0;padding:24px;color:#15232c;background:#f8eabd;font:16px sans-serif}
+button{padding:10px 24px}#messages{height:400px;overflow:auto}article{width:72%;padding:12px;background:white;margin:20px;word-break:break-all}
+textarea{width:72%;height:75px}aside{width:160px}body.right aside{margin-left:auto}
+@media(max-width:1120px){textarea{width:50%}}
+</style></head>
+<body><aside><button id="frontExit">退出</button><button id="frontNew">新建</button></aside>
+<div id="messages"></div>
+<textarea id="frontInput"></textarea><button id="frontSend">发送</button><button id="frontStop">停止</button>
+<button id="star" onclick="this.textContent='已经点亮'">点亮</button>
+<script>window.renderChat = state => {
+  document.body.className = state.designName;
+  const list = document.getElementById('messages');
+  list.textContent = '';
+  for(const m of state.messages) {
+    const row=document.createElement('article');
+    row.dataset.role=m.role;
+    row.textContent=m.text;
+    list.appendChild(row);
+  }
+}</script></body></html>

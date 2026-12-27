@@ -7,7 +7,7 @@
 
 关闭：顶栏返回按钮 / Esc / 点击遮罩空白。
 
-约束同 cards.py 与 preview.py：不导入 app.core / app.widgets。
+约束同 cards.py 与 preview.py：不导入 plugins.conversation_engine.core / plugins.qt_frontend.widgets。
 """
 
 from typing import Optional
@@ -15,7 +15,7 @@ from typing import Optional
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
-from app.plugins.sdk import MaskDialogBase
+from drifox_zero.sdk import MaskDialogBase
 
 from .preview import FilePreviewPage
 

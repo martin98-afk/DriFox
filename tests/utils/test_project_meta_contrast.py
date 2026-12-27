@@ -24,8 +24,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from app.utils import project_meta
-from app.utils.project_meta import (
+from plugins.foundation.utils import project_meta
+from plugins.foundation.utils.project_meta import (
     _relative_luminance,
     extract_project_initials,
     get_project_color,

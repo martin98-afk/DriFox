@@ -12,12 +12,12 @@ from unittest.mock import patch
 import pytest
 from PyQt5.QtGui import QColor
 
-from app.widgets.tab_panel import TabPanel, _parse_rgba
+from plugins.qt_frontend.widgets.tab_panel import TabPanel, _parse_rgba
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode("list", persist=False)
     qtbot.addWidget(p)
@@ -57,7 +57,7 @@ class TestHslParsing:
 
     def test_icon_parse_rgba_supports_hsl(self):
         """_TabProjectIcon._parse_rgba 复用模块级实现，同样认 hsl"""
-        from app.widgets.tab_panel import _TabProjectIcon
+        from plugins.qt_frontend.widgets.tab_panel import _TabProjectIcon
 
         c = _TabProjectIcon._parse_rgba("hsl(204, 65%, 50%)")
         assert c.isValid()
@@ -173,7 +173,7 @@ class TestCompactStatusRing:
         """
         from PyQt5.QtGui import qGray
 
-        from app.widgets.tab_panel import _TabProjectIcon
+        from plugins.qt_frontend.widgets.tab_panel import _TabProjectIcon
 
         icon = _TabProjectIcon(size=26)
         icon.set_project("DF", "rgba(46, 125, 50, 255)")
@@ -189,7 +189,7 @@ class TestCompactStatusRing:
         色相轮转只在「颜色本身是信息」时有意义；这里颜色只表示「正在运行」，
         变色会让多 tab 并发时各自乱变、认不出是同一状态。
         """
-        from app.widgets.tab_panel import _TabProjectIcon
+        from plugins.qt_frontend.widgets.tab_panel import _TabProjectIcon
 
         icon = _TabProjectIcon(size=26)
         icon.set_project("DF", "rgba(46, 125, 50, 255)")
@@ -200,7 +200,7 @@ class TestCompactStatusRing:
 
     def test_streaming_ring_head_rotates_with_phase(self):
         """亮块位置随相位绕环旋转（运动的唯一载体）"""
-        from app.widgets.tab_panel import _ring_head_angle
+        from plugins.qt_frontend.widgets.tab_panel import _ring_head_angle
 
         assert _ring_head_angle(0.0) != _ring_head_angle(90.0)
         assert _ring_head_angle(0.0) != _ring_head_angle(180.0)
@@ -210,7 +210,7 @@ class TestCompactStatusRing:
 
         判据：相邻等相位步长的角度增量不等。匀速时每步增量相同。
         """
-        from app.widgets.tab_panel import _ring_head_angle
+        from plugins.qt_frontend.widgets.tab_panel import _ring_head_angle
 
         step = 10.0
         deltas = [
@@ -223,7 +223,7 @@ class TestCompactStatusRing:
 
         方块就是项目色，环若取同色系高亮版，2px 细线会被方块吃掉。
         """
-        from app.widgets.tab_panel import _TabProjectIcon
+        from plugins.qt_frontend.widgets.tab_panel import _TabProjectIcon
 
         # 绿方块 + 相位 0（红环）：色相差异必须显著
         icon = _TabProjectIcon(size=26)
@@ -248,7 +248,7 @@ class TestCompactStatusRing:
 
     def test_error_ring_blinks(self):
         """error 环随相位闪烁（暗相位接近熄灭）：icon 与环同色系时常亮会被吃掉"""
-        from app.widgets.tab_panel import _TabProjectIcon
+        from plugins.qt_frontend.widgets.tab_panel import _TabProjectIcon
 
         icon = _TabProjectIcon(size=26)
         icon.set_status_ring("error", 90.0)
@@ -261,7 +261,7 @@ class TestCompactStatusRing:
 
     def test_ring_alpha_visible_at_phase_zero(self):
         """减少动态效果时相位冻结在 0：环必须仍可见（中点亮度），不能停在暗相位"""
-        from app.widgets.tab_panel import _TabProjectIcon
+        from plugins.qt_frontend.widgets.tab_panel import _TabProjectIcon
 
         icon = _TabProjectIcon(size=26)
         for state in ("error", "question"):
@@ -322,7 +322,7 @@ class TestCompactStatusRing:
 
     def test_compact_row_height_follows_font_delta(self, panel):
         """大字档（+10）下折叠团队行高跟随外框放大且 icon 居中（默认档外的缩放路径）"""
-        from app.utils import design_tokens
+        from plugins.qt_frontend.utils import design_tokens
 
         with patch.object(design_tokens, "_cached_font_size_delta", 10), patch.object(
             design_tokens, "_cached_font_size_key", "10"

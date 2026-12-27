@@ -7,7 +7,7 @@ import pytest
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QLineEdit, QWidget
 
-from app.core.infra.startup_idle import StartupFreezeTimer
+from plugins.qt_frontend.utils.startup_idle import StartupFreezeTimer
 
 
 @pytest.fixture
@@ -59,6 +59,29 @@ def test_keystroke_and_wheel_delay_collection(startup, qtbot):
     assert timer._last_input == 735 and editor.text() == "bc"
 
 
+def test_reload_waits_only_for_remaining_quiet_time(startup):
+    _, _, timer, _, advance, callback = startup
+    idle = iter((0, 360, 400))
+    timer._reload_idle_ms = lambda: next(idle)
+    advance(400)
+    assert timer.interval() == 400
+    advance(800)
+    assert timer.interval() == 40
+    callback.assert_not_called()
+    advance(840)
+    callback.assert_called_once_with()
+
+
+def test_reload_cannot_starve_collection(startup):
+    _, _, timer, _, advance, callback = startup
+    timer._reload_idle_ms = lambda: 0
+    advance(timer.MAX_WAIT_MS - 1)
+    assert timer.interval() == 1
+    callback.assert_not_called()
+    advance(timer.MAX_WAIT_MS)
+    callback.assert_called_once_with()
+
+
 def test_streaming_has_bounded_delay(startup):
     window, _, timer, _, advance, callback = startup
     window._is_streaming = True
@@ -87,7 +110,7 @@ def test_destroyed_window_cancels_pending_collection(startup, qtbot):
 
 @pytest.fixture
 def startup_gc(qtbot, monkeypatch):
-    from app.core.infra import startup_idle
+    from plugins.qt_frontend.utils import startup_idle
 
     state = [(2000, 10, 10)]
     collector = SimpleNamespace(

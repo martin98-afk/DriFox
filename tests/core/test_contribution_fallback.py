@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """命令/智能体贡献回落：注册表有定义时 CommandManager.execute 与 get_agent 命中"""
 
-from app.plugins.registries.contribution_registry import ContributionRegistry
+from plugins.extension_host.registries.contribution_registry import ContributionRegistry
 
 def test_execute_falls_back_to_contrib_command():
-    from app.core.commands.command_manager import CommandManager, CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
 
     reg = ContributionRegistry.get_instance()
     reg.register_command("t_plugin", {
@@ -30,12 +30,12 @@ def test_execute_still_none_for_unknown():
 class CommandManagerHolder:
     @staticmethod
     def mgr():
-        from app.core.commands.command_manager import CommandManager
+        from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
         return CommandManager.get_instance()
 
 def test_get_agent_falls_back_to_contrib():
-    from app.core.conversation.agent import AgentManager
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
 
     reg = ContributionRegistry.get_instance()
     reg.register_agent("t_plugin", {

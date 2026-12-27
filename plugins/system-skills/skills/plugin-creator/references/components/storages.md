@@ -28,7 +28,7 @@ def register(registry):
 
 #### 第一层：主契约（6 个方法，必须实现）
 
-`SessionStorageEngine` 契约（`app.plugins.contracts.storage`，可 import）
+`SessionStorageEngine` 契约（按下方签名实现）
 
 ```python
 def save(self, session: Dict) -> bool: ...
@@ -146,8 +146,7 @@ def delete(self, session_id: str) -> bool: ...
 
 **以下路径仅源码仓库可见**，装机环境里没有 `.py` 文件。办法不够时，本文已给出完整 35 成员清单与自查脚本。
 
-- 主契约：`app/plugins/contracts/storage.py`（可 import）
-- 注册表：`app/plugins/registries/storage_registry.py`（可 import，含回退逻辑）
+- 在 `register(registry)` 中使用传入的注册表。数据类型以 [SDK 清单](../sdk-api.md) 为准。
 - 默认实现：`plugins/system-storages/storages/sqlite.py`（**装机环境可见**，166 行全委托，是最好的逐方法对照样本）
 - 独立实现案例：`drifox-plugins2` 仓库 `plugins/jsonl-storage/`（约 588 行，可移植）
 - 消费方：主程序内部模块，不可读；行为靠本文的「消费方方法」表格得知

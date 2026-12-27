@@ -90,6 +90,8 @@ OK  聚焦 / 右键事件派发
 
 ## 一、准备：写一个内置自检工具（可选）
 
+开发探针要在清单的 `capabilities` 里准确声明 `service.qt_frontend:inspect`。该服务用于工具入口。截图、检查控件和触发点击必须通过主线程调度完成。
+
 ```python
 # plugins/my-plugin/tools/ui_selftest.py
 """UI 自检工具：截图 + 控件树 + 卡片显隐，一次调用回报全部。
@@ -100,7 +102,7 @@ from __future__ import annotations
 
 import base64
 
-from app.plugins.sdk import ToolResult, caps_for, post_to_main
+from drifox_zero.sdk import ToolResult, caps_for, post_to_main
 
 
 def _grab(card_id: str) -> dict:
@@ -109,10 +111,8 @@ def _grab(card_id: str) -> dict:
 
     def _do():
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            reg = UIPluginRegistry.get_instance()
-            w = reg.get_floating_card_widget(card_id)
+            inspect_ui = caps_for("service.qt_frontend:inspect")
+            w = inspect_ui("get_floating_card_widget", card_id)
             if w is None:
                 box["error"] = f"卡片 {card_id} 未创建（先调 show_card）"
                 return
@@ -150,10 +150,8 @@ def _inspect(card_id: str) -> dict:
 
     def _do():
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            reg = UIPluginRegistry.get_instance()
-            w = reg.get_floating_card_widget(card_id)
+            inspect_ui = caps_for("service.qt_frontend:inspect")
+            w = inspect_ui("get_floating_card_widget", card_id)
             if w is None:
                 box["error"] = "卡片未创建"
                 return
@@ -272,7 +270,7 @@ AI 会拿到截图并给出视觉判断。**这是无源码环境里唯一能看
 **查当前模型支不支持**：
 
 ```python
-from app.plugins.sdk import get_model_capabilities
+from drifox_zero.sdk import get_model_capabilities
 caps = get_model_capabilities("你的模型名")
 print(caps.get("supports_vision"))
 ```
@@ -320,7 +318,7 @@ widget.palette().color(QPalette.WindowText)
 
 ```python
 # 用设计 token 的期望值，和控件实际渲染的 QSS 字符串比对
-from app.plugins.sdk import Colors, qcolor_from_token
+from drifox_zero.sdk import Colors, qcolor_from_token
 
 expect = qcolor_from_token(Colors.TEXT_PRIMARY).name()
 actual_qss = widget.styleSheet()
@@ -357,10 +355,10 @@ def _test_button(card_id: str, btn_name: str) -> dict:
 
     def _do():
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
             from PyQt5.QtWidgets import QPushButton
 
-            w = UIPluginRegistry.get_instance().get_floating_card_widget(card_id)
+            inspect_ui = caps_for("service.qt_frontend:inspect")
+            w = inspect_ui("get_floating_card_widget", card_id)
             if w is None:
                 box["error"] = "卡片未创建"
                 return

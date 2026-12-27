@@ -55,7 +55,7 @@ def _analyze(pix, width, height):
 
 def _prepare(ui_app, qtbot, width=1400):
     """建工作台展开态 + 一张带亮粉正文的助手卡，返回 (tm, mw, card, region)。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     tm, mw = ui_app["tm"], ui_app["chat_window"]
     tm.resize(width, 760)
@@ -86,7 +86,7 @@ def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, monkeypatch, mode):
 
     if mode == "many":
         # 真实会话规模：视口上下各摆几张大卡片，拖拽期每拍都要同步多张卡宽度
-        from app.widgets.message_card import MessageCard
+        from plugins.qt_frontend.widgets.message_card import MessageCard
 
         extras = []
         for _ in range(8):

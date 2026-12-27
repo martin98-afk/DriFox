@@ -77,8 +77,8 @@ def _pump(ms: int):
 
 
 def _make_scene(win_w=900, win_h=800):
-    from app.widgets.cards.card_container import BottomCardContainer
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     win = QWidget()
     outer = QVBoxLayout(win)
@@ -112,7 +112,7 @@ def _make_scene(win_w=900, win_h=800):
 
 def _count_do_expand():
     """统计 CardContainer._do_expand 调用次数"""
-    from app.widgets.cards.card_container import CardContainer
+    from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 
     stats = {"n": 0}
     orig = CardContainer._do_expand
@@ -148,7 +148,7 @@ def test_long_question_no_layout_livelock():
         card.show_question(LONG_QUESTION, show_custom_input=False)
         _pump(TOTAL_MS)
     finally:
-        from app.widgets.cards.card_container import CardContainer
+        from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 
         CardContainer._do_expand = orig
 
@@ -225,7 +225,7 @@ def test_short_question_stable():
 def test_scroll_area_measurement_is_deterministic():
     """_AutoHeightScrollArea 测量必须是纯函数：同宽度恒定输出，与滚动条状态无关"""
     app = QApplication.instance() or QApplication(sys.argv)
-    from app.widgets.cards.floating.question_floating_widget import _AutoHeightScrollArea
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import _AutoHeightScrollArea
 
     sc = _AutoHeightScrollArea()
     from PyQt5.QtWidgets import QLabel

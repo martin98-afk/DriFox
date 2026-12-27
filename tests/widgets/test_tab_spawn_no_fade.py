@@ -2,7 +2,7 @@
 """单窗口化：add_window 登记唯一对话视图时抑制旧页淡出快照，用户点击仍走淡出。"""
 from unittest.mock import MagicMock
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 class _Harness:

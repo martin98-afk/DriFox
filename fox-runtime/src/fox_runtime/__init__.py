@@ -19,6 +19,7 @@ from .models import (
     ToolResult,
 )
 from .ports import (
+    BoundTurnPort,
     ContextPort,
     ApprovalPort,
     ModelPort,
@@ -45,6 +46,7 @@ __all__ = [
     "AgentDefinition",
     "AuditLevel",
     "AssistantResponse",
+    "BoundTurnPort",
     "ContextPort",
     "ApprovalPort",
     "ContextProjection",

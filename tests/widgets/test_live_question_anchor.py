@@ -3,7 +3,7 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 from tests.widgets.test_layout_scan_coalesce import _add_card, _flush, _make_scan_window
 
 

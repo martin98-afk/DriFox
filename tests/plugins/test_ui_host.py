@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.capabilities import ui_host
+from plugins.qt_frontend import ui_host
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +19,7 @@ def _reset_pool():
 def test_ui_host_forwards_attrs_to_active_window(monkeypatch):
     marker = object()
     win = SimpleNamespace(_window_id="win-9", _current_project="P1", marker=marker)
-    monkeypatch.setattr("app.plugins.capabilities.resolve.active_main_widget", lambda: win)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve.active_main_widget", lambda: win)
 
     host = ui_host.get_ui_host()
 
@@ -33,7 +33,7 @@ def test_ui_host_follows_window_switch(monkeypatch):
     a = SimpleNamespace(_window_id="win-a")
     b = SimpleNamespace(_window_id="win-b")
     holder = {"win": a}
-    monkeypatch.setattr("app.plugins.capabilities.resolve.active_main_widget", lambda: holder["win"])
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve.active_main_widget", lambda: holder["win"])
 
     host = ui_host.get_ui_host()
     assert host._window_id == "win-a"
@@ -42,7 +42,7 @@ def test_ui_host_follows_window_switch(monkeypatch):
 
 
 def test_ui_host_missing_attr_raises(monkeypatch):
-    monkeypatch.setattr("app.plugins.capabilities.resolve.active_main_widget", lambda: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve.active_main_widget", lambda: None)
 
     with pytest.raises(AttributeError):
         ui_host.get_ui_host()._window_id
@@ -50,7 +50,7 @@ def test_ui_host_missing_attr_raises(monkeypatch):
 
 def test_ui_host_accepts_instance_state_writes(monkeypatch):
     """state.kv 会写 host._cap_kv：必须落在 UIHost 自身（进程级能力状态）。"""
-    monkeypatch.setattr("app.plugins.capabilities.resolve.active_main_widget", lambda: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve.active_main_widget", lambda: None)
     host = ui_host.get_ui_host()
     try:
         host._cap_kv = {"k": 1}
@@ -68,7 +68,7 @@ def test_get_ui_pool_is_process_wide_and_uses_ui_host():
 
 
 def test_build_ui_capabilities_shares_process_pool_across_windows():
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     class _WinA:
         _build_ui_capabilities = mw.OpenAIChatToolWindow._build_ui_capabilities

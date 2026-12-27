@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 
 def test_mention_browses_same_named_workspaces_and_preserves_paths(tmp_path):
-    from app.widgets.cards.floating.file_mention_card import FileMentionCard
+    from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
     roots = [tmp_path / parent / "src" for parent in ("a", "b")]
     for root in roots:
@@ -33,9 +33,9 @@ def test_mention_browses_same_named_workspaces_and_preserves_paths(tmp_path):
 
 
 def test_project_context_follows_session_and_excludes_temp_or_independent_worktree(monkeypatch):
-    from app.core.conversation.backend import ChatBackend
-    from app.core.conversation.memory_manager import MemoryManagerCore
-    from app.utils.git_worktree import GitWorktreeDetector
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.memory_manager import MemoryManagerCore
+    from plugins.foundation.utils.git_worktree import GitWorktreeDetector
 
     notes = import_module("plugins.assistant_hub.hooks.project_notes")
     monkeypatch.setattr(GitWorktreeDetector, "get_repo_info_stale_while_revalidate", lambda *a, **kw: None)
@@ -64,7 +64,7 @@ def test_project_context_follows_session_and_excludes_temp_or_independent_worktr
 
 def test_history_edit_updates_project_preferences_and_filter(monkeypatch):
     web = import_module("plugins.history-manager.ui.history_web_page")
-    from app.plugins.capabilities.providers.history_core import _project_write
+    from plugins.qt_frontend.capabilities.history_core import _project_write
 
     host = MagicMock()
     host._on_edit_project.return_value = "new"
@@ -85,7 +85,7 @@ def test_history_edit_updates_project_preferences_and_filter(monkeypatch):
 
 
 def test_change_project_root_refreshes_only_matching_windows():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     active, other = MagicMock(), MagicMock()
     for win in (active, other):
@@ -97,8 +97,8 @@ def test_change_project_root_refreshes_only_matching_windows():
     session = SimpleNamespace(originating_project="demo", metadata={}, is_temp=False)
     other.backend.session_manager.get_all_sessions.return_value = [session]
     with (
-        patch("app.core.infra.window_registry.alive_window_instances", return_value=[active, other]),
-        patch("app.main_widget._state_get", return_value="other"),
+        patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[active, other]),
+        patch("plugins.foundation.utils.app_state.get", return_value="other"),
     ):
         OpenAIChatToolWindow._on_project_renamed(active, "demo", "new", "/after")
     assert session.originating_project == "new"

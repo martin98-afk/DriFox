@@ -4,9 +4,9 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QScrollArea, QTextEdit
 
-from app.utils.design_tokens import Animations
-from app.widgets.message_search import collect_message_search_hits, count_query_matches, highlight_user_text
-from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.message_search import collect_message_search_hits, count_query_matches, highlight_user_text
+from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
 
 @pytest.mark.parametrize("query", ["结果", "结果。", "42", "[1]", "ss", "i", "Σ", "python", "🐾"])

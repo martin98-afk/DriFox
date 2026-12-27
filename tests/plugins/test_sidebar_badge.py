@@ -11,13 +11,13 @@ from unittest.mock import patch
 
 import pytest
 
-from app.plugins.contracts.ui_slots import SidebarBadge, parse_sidebar_badge
+from plugins.qt_frontend.contracts.ui_slots import SidebarBadge, parse_sidebar_badge
 
 
 @pytest.fixture()
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
-        from app.widgets.tab_panel import TabPanel
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
+        from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
         p = TabPanel()
     qtbot.addWidget(p)
@@ -56,7 +56,7 @@ def test_parse_custom_colors():
 # ---------- 行渲染 ----------
 def test_row_badge_text_and_dot(panel):
     """行胶囊：文本 / 圆点 / 移除三态"""
-    from app.widgets.tab_panel import UIPluginRow
+    from plugins.qt_frontend.widgets.tab_panel import UIPluginRow
 
     row = UIPluginRow("插件市场", None, panel, plugin_name="plugin-marketplace", card_id="plugin-marketplace")
     row.set_badge(SidebarBadge(text="3"))
@@ -112,7 +112,7 @@ def test_reorder_add_remove_preserve_neighbouring_entries(panel, fresh_registry,
     from PyQt5.QtCore import QCoreApplication, QEvent
 
     pinned = set()
-    monkeypatch.setattr("app.plugins.registries.sidebar_entries.get_pinned_plugins", lambda: pinned)
+    monkeypatch.setattr("plugins.qt_frontend.sidebar_entries.get_pinned_plugins", lambda: pinned)
     calls = []
     monkeypatch.setattr(panel, "_on_sidebar_item_clicked", lambda info: calls.append(info.item_id))
     for key in ("a", "b", "c"):

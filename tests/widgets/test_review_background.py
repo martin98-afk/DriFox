@@ -23,7 +23,7 @@ def operation(path, backup, old, new):
 
 @pytest.fixture
 def rows(tmp_path, monkeypatch):
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     monkeypatch.setattr(ToolRegistry, "tools_in_group", lambda *args: ["edit"])
     ops = [operation(tmp_path / "a.py", tmp_path / "one.bak", "old\n", "middle\n")]
@@ -61,7 +61,7 @@ def test_review_button_dispatches_once_to_own_session(qtbot, rows, tmp_path, mon
     panel.more.click()
     assert panel.files.itemAtPosition(2, 0) and panel.files.itemAtPosition(3, 0) is None
     viewer = Mock()
-    monkeypatch.setattr("app.widgets.ui_helpers.show_diff_viewer", viewer)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
     panel.diff.click()
     qtbot.waitUntil(lambda: viewer.call_count == 1)
     viewer.assert_called_once()
@@ -83,9 +83,9 @@ def test_review_button_dispatches_once_to_own_session(qtbot, rows, tmp_path, mon
 
 
 def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.plugins.sdk import UIEventBus
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from drifox_zero.sdk import UIEventBus
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     registry = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
@@ -124,7 +124,7 @@ def test_panel_width_and_manual_disclosure(qtbot, rows, tmp_path):
     host = QWidget()
     host._get_current_workdir = lambda: tmp_path
     qtbot.addWidget(host)
-    from app.widgets.inline_disclosure import InlinePanelSection
+    from plugins.qt_frontend.widgets.inline_disclosure import InlinePanelSection
 
     panel = ui.FileChangesPanel(host)
     section = InlinePanelSection(panel, "更改", "差异对比", collapsed=True, parent=host)
@@ -226,7 +226,7 @@ def test_row_click_opens_single_file_diff(qtbot, rows, tmp_path, monkeypatch):
     panel = ui.FileChangesPanel(host)
     panel.set_changes(rows, host, "s")
     viewer = Mock()
-    monkeypatch.setattr("app.widgets.ui_helpers.show_diff_viewer", viewer)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
 
     row = panel.files.itemAtPosition(1, 0).widget()
     row.activated.emit(row._change)
@@ -273,7 +273,7 @@ def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monk
     ctl = ui.ChangesController()
     host._message_batch = [[]]  # 流式中的当前回合：batch 仍空
     host._batch_cards = [[fake]]
-    monkeypatch.setattr("app.core.infra.window_registry.alive_window_instances", lambda: [host])
+    monkeypatch.setattr("plugins.qt_frontend.window_registry.alive_window_instances", lambda: [host])
     ctl.restore_open_cards()
     qtbot.waitUntil(lambda: getattr(fake, "panel", None) is not None)
     assert len(fake.panel.rows) > 0
@@ -321,8 +321,8 @@ def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path):
 
 def test_background_tool_result_emits_event_for_kept_card(qapp):
     """主窗口把后台会话工具结果转发为卡片事件（仅运行中驻留卡片）。"""
-    from app.core.infra.ui_event_bus import UIEventBus
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win._is_destroyed = False
@@ -348,3 +348,28 @@ def test_background_tool_result_emits_event_for_kept_card(qapp):
         assert len(got) == 1
     finally:
         bus.unsubscribe("assistant_card.tool_result", _on_event)
+
+
+def test_review_only_uses_write_receipts_for_this_card(qtbot, rows, tmp_path, monkeypatch):
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "original"
+    host._resolve_model_config_by_query = Mock(return_value={})
+    service = Mock()
+    receipts = Mock(return_value={"matched": 1, "verified": 1})
+    pool = {"subagent.run": service, "service.fox-runtime:receipts": receipts}
+    monkeypatch.setattr(panel_module, "pool_for", lambda *a, **kw: pool)
+    monkeypatch.setattr(panel_module.InfoBar, "success", Mock())
+    rows[0]["operations"][0]["call_id"] = "here"
+    panel = ui.FileChangesPanel(host)
+    panel.set_changes(rows, host, "original")
+    assert "回读核验" in panel.review.toolTip()
+    with qtbot.waitSignal(panel.reviewReady):
+        panel.review.click()
+    qtbot.waitUntil(panel.review.isEnabled)
+    receipts.assert_called_with("original", ["here"])
+    assert "独立审查" in service.execute_task.call_args.kwargs["task_description"]
+    pool.pop("service.fox-runtime:receipts")
+    panel.set_changes(rows, host, "original")
+    assert "Fox" not in panel.review.toolTip()

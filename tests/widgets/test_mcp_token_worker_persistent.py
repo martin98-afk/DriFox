@@ -15,7 +15,7 @@ import weakref
 from PyQt5 import sip
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
 
 def _ensure_qapp():

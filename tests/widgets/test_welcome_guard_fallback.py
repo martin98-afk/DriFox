@@ -35,7 +35,7 @@ def _make_session(messages, sid="s_team"):
 
 
 def _make_window(session):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._window_id = "win_test"
@@ -76,7 +76,7 @@ def _stub_display_deps(inst, sid="s_team"):
 
 
 class TestWelcomeGuardFallback:
-    @patch("app.main_widget.QTimer")
+    @patch("plugins.qt_frontend.main_widget.QTimer")
     def test_hook_plus_team_mail_renders_session_not_welcome(self, _mock_qtimer):
         """[SessionStart, TeamMail]：守卫拦截（TeamMail 算真消息）→ 兜底走汇聚点，
         渲染消息卡而非欢迎卡，_displayed_session_id 置位"""
@@ -92,7 +92,7 @@ class TestWelcomeGuardFallback:
         inst._clear_chat_area.assert_called()  # 兜底确实走了汇聚点重建
         assert inst._welcome_rendered_once is False  # welcome 路径未走
 
-    @patch("app.main_widget.QTimer")
+    @patch("plugins.qt_frontend.main_widget.QTimer")
     def test_pure_hook_session_renders_welcome(self, _mock_qtimer):
         """纯 [SessionStart]：守卫放行 → welcome 正常渲染（T3 不误伤普通新窗口）"""
         inst = _make_window(_make_session([HOOK_MSG], sid="s_fresh"))
@@ -108,7 +108,7 @@ class TestWelcomeGuardFallback:
         assert inst._welcome_rendered_once is True
         assert inst._displayed_session_id is None
 
-    @patch("app.main_widget.QTimer")
+    @patch("plugins.qt_frontend.main_widget.QTimer")
     def test_same_session_displayed_skips_fallback(self, _mock_qtimer):
         """_displayed_session_id == 当前会话：迟到槽位放弃，不重复兜底"""
         inst = _make_window(_make_session([HOOK_MSG, TEAM_MAIL_MSG]))
@@ -120,7 +120,7 @@ class TestWelcomeGuardFallback:
         inst._load_message_batch.assert_not_called()
         inst._clear_chat_area.assert_not_called()
 
-    @patch("app.main_widget.QTimer")
+    @patch("plugins.qt_frontend.main_widget.QTimer")
     def test_fallback_busy_skips_reentry(self, _mock_qtimer):
         """_welcome_fallback_busy=True：直接 return，防重入"""
         inst = _make_window(_make_session([HOOK_MSG, TEAM_MAIL_MSG]))
@@ -132,7 +132,7 @@ class TestWelcomeGuardFallback:
         inst._load_message_batch.assert_not_called()
         inst._clear_chat_area.assert_not_called()
 
-    @patch("app.main_widget.QTimer")
+    @patch("plugins.qt_frontend.main_widget.QTimer")
     def test_fallback_busy_reset_after_display(self, _mock_qtimer):
         """兜底完成后旗标必须复位（finally），后续迟到槽位仍能判同放弃而非卡死"""
         inst = _make_window(_make_session([HOOK_MSG, TEAM_MAIL_MSG]))
@@ -142,7 +142,7 @@ class TestWelcomeGuardFallback:
 
         assert inst._welcome_fallback_busy is False
 
-    @patch("app.main_widget.QTimer")
+    @patch("plugins.qt_frontend.main_widget.QTimer")
     def test_fallback_display_exception_not_leaked(self, _mock_qtimer):
         """兜底渲染抛异常（如 TypeError）：不外泄（防直达事件循环 qFatal）+ 旗标复位"""
         inst = _make_window(_make_session([HOOK_MSG, TEAM_MAIL_MSG]))

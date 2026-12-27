@@ -47,8 +47,8 @@ class _DummyBridge:
 
 
 def _provider_card(monkeypatch, provider_info=None):
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.widgets.cards.settings import provider_edit_web_card as mod
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
     reg.register(
@@ -72,7 +72,7 @@ def _provider_card(monkeypatch, provider_info=None):
             self.saved += 1
 
     fake_settings = _FakeSettings()
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: fake_settings))
     monkeypatch.setattr(mod, "SettingsWebPage", _FakeSettingsWebPage)
@@ -100,6 +100,86 @@ def _models_row(card):
             if row.get("type") == "models":
                 return row
     raise AssertionError("schema 缺少 models 行")
+
+
+def test_custom_provider_is_independent_of_first_template(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
+
+    preset, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(preset)
+    card = mod.ProviderEditWebCard(provider_name="", provider_info={}, is_new=True)
+    qtbot.addWidget(card)
+    custom = card._provider_type
+    assert "自定义" in custom
+    assert not card._form["api_url"] and not card._models
+    assert card._auth_type() == "none"
+    rows = {r["key"]: r for r in card._schema()["sections"][0]["rows"]}
+    assert rows["pe:field:provider_type"]["options"][0]["value"] == custom
+    assert not rows["pe:field:api_key"]["buttons"]
+    card._write_value("pe:field:api_key", "sample")
+    assert card._auth_type() == "bearer"
+    generation = card._fetch_generation
+    card._write_value("pe:field:provider_type", "DeepSeek")
+    assert card._form["api_url"] == "https://api.deepseek.com"
+    assert card._form["api_key"] == ""
+    card._write_value("pe:field:api_key", "another-sample")
+    card._write_value("pe:field:provider_type", custom)
+    card._accept_fetch(generation, ["stale"], ["removed"], "")
+    assert not card._models and not card._filtered_out_models
+    assert not card._form["api_url"] and not card._form["api_key"]
+    card._write_value("pe:field:api_url", "http://127.0.0.1:8000/v1")
+    card._dispatch("pe:model:add:local-chat")
+    with qtbot.waitSignal(card.saved) as saved:
+        card._on_save()
+    name, data = saved.args
+    assert name == custom and data["认证方式"] == "none"
+    assert data["模型名称"] == "local-chat" and data["API_KEY"] == ""
+
+
+def test_fetch_button_tracks_current_connection(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card
+
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    calls = []
+
+    def fetch(*args):
+        calls.append(args)
+        return ["example-model"]
+
+    monkeypatch.setattr(provider_edit_card, "fetch_provider_models", fetch)
+    card._write_value("pe:field:api_key", "sample")
+    with qtbot.waitSignal(card.fetchSuccess):
+        card._on_fetch_models()
+        assert card._fetch_running
+        card._on_fetch_models()
+    assert len(calls) == 1
+    assert not card._fetch_running
+    events = [event for event in card._section.events if event[0] == "__setActionState"]
+    assert [args[1] for _, args in events] == [True, False]
+    card._set_fetch_running(True)
+    card._write_value("pe:field:api_url", "http://127.0.0.1:8080")
+    assert not card._fetch_running
+
+
+def test_queued_login_cannot_fill_another_provider(qapp, qtbot, monkeypatch):
+    from threading import Thread
+
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    card._login_running = True
+    generation = card._login_generation
+    worker = Thread(target=card._do_login_thread, args=(lambda: {"api_key": "old-key"}, generation))
+    worker.start()
+    worker.join(2)
+    assert not worker.is_alive()
+    # 在主线程接收排队的回调之前，新的授权已开始。
+    card._login_generation += 1
+    card._form["api_key"] = ""
+    qapp.processEvents()
+    assert card._login_running and not card._form["api_key"]
+    card._accept_login(generation, "", "旧请求失败")
+    assert card._login_running
 
 
 def test_provider_model_unified_list_schema_and_actions(qapp, monkeypatch):
@@ -154,7 +234,7 @@ def test_provider_model_unified_list_schema_and_actions(qapp, monkeypatch):
 
 
 def test_settings_side_nav_background_transparent():
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card.__dict__["_fullwindow_mode"] = True
@@ -164,11 +244,33 @@ def test_settings_side_nav_background_transparent():
     assert "TOOLBAR_BG" not in qss
 
 
+def test_model_batch_actions_refresh_candidates_only_when_membership_changes(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
+
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    card._models = ["old", "old", "keep"]
+    card._fetched_models = ["old", "keep", "restore"]
+    card._filtered_out_models = ["restore", "filtered"]
+    monkeypatch.setattr(mod, "constants", SimpleNamespace(get_merged_provider_models=lambda: {}))
+    monkeypatch.setattr(card, "_caps_for", lambda name: {})
+    card._dispatch('pe:model:batch:disable:["keep","missing"]')
+    assert "keep" in card._disabled and "missing" not in card._disabled
+    assert card._section.events[-1][1][1] is None
+    card._dispatch('pe:model:batch:delete:["old","keep"]')
+    assert card._models == ["old"]
+    assert "keep" not in card._disabled
+    assert [row["name"] for row in card._section.events[-1][1][1]] == ["keep", "restore", "filtered"]
+    card._dispatch("pe:model:restore:restore")
+    assert card._models == ["restore", "old"]
+    assert [row["name"] for row in card._section.events[-1][1][1]] == ["keep", "filtered"]
+
+
 def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     """页内编辑表单复用统一 Web 页，不创建独立 SettingsWebPage / Qt 页。"""
-    from app.utils.config import Settings
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.widgets.cards.settings import provider_edit_web_card as mod
+    from plugins.foundation.utils.config import Settings
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
     reg.register(
@@ -205,7 +307,7 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     assert form_calls, "表单应推送到统一供应商 Web 页"
     payload = form_calls[0][0]
     assert payload["back_to"] == "wall"
-    assert payload["back_label"] == "返回供应商墙"
+    assert payload["back_label"] == "返回模板列表"
     assert payload["title"] == "添加: DeepSeek"
     assert any(row.get("type") == "models" for sec in payload["sections"] for row in sec.get("rows", []))
 
@@ -216,7 +318,7 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
 
 
 def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
-    import app.ui as desktop_ui
+    import plugins.qt_frontend.qt as desktop_ui
 
     class _Bar:
         @staticmethod
@@ -255,7 +357,7 @@ class _FakeWeb:
 
 
 def _bind_card_methods(obj):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     for name in (
         "_call_provider_view",
@@ -340,8 +442,8 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
 
 
 def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     reg = ProviderRegistry()
     reg.register(
@@ -378,8 +480,8 @@ def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
 
 
 def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
-    from app.core.modelmeta import models_dev_sync as mds
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.conversation_engine.core.modelmeta import models_dev_sync as mds
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     class _Host(QObject):
         modelCatalogRefreshDone = pyqtSignal(object)
@@ -453,7 +555,7 @@ def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
 
 
 def test_provider_page_frontend_contracts():
-    from app.widgets.cards.settings.web_pages import models, providers
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import models, providers
 
     pjs = providers.SCRIPT
     for token in (
@@ -665,7 +767,7 @@ def test_provider_model_selection_is_not_mutually_exclusive(tmp_path):
     node = shutil.which("node") or shutil.which("node.exe")
     if not node:
         pytest.skip("node 不可用")
-    from app.widgets.cards.settings.web_pages import models
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import models
 
     f = tmp_path / "model_selection_harness.js"
     f.write_text(
@@ -681,8 +783,8 @@ def test_provider_model_selection_is_not_mutually_exclusive(tmp_path):
 
 
 def test_system_web_drag_sort_shared_by_start_page_and_models():
-    from app.widgets import web_drag_sort, workbench_start_page
-    from app.widgets.cards.settings.web_pages import build_document_parts, models
+    from plugins.qt_frontend.widgets import web_drag_sort, workbench_start_page
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import build_document_parts, models
 
     assert "window.WebDragSort" in web_drag_sort.SCRIPT
     assert "wds-dragging" in web_drag_sort.STYLE
@@ -692,7 +794,7 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     assert "gripHtml" in web_drag_sort.SCRIPT
     assert "gripSvg" not in web_drag_sort.SCRIPT
     assert "gripSvg" not in workbench_start_page._START_JS
-    from app.widgets.cards.settings.web_pages import providers as providers_mod
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import providers as providers_mod
 
     assert "gripHtml" in providers_mod.SCRIPT
     assert "gripSvg" not in providers_mod.SCRIPT
@@ -712,7 +814,7 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     assert "var(--drag-bg" in web_drag_sort.STYLE
     assert "opacity: 1 !important" in web_drag_sort.STYLE
 
-    from app.widgets.cards.settings import context_pipeline_page as ctx_mod
+    from plugins.qt_frontend.widgets.cards.settings import context_pipeline_page as ctx_mod
 
     assert "WebDragSort.attach" in ctx_mod._SCRIPT
     assert "gripHtml" in ctx_mod._SCRIPT
@@ -724,11 +826,11 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
 
 
 def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
-    import app.ui as desktop_ui
+    from plugins.qt_frontend.qt import config as desktop_ui
     from PyQt5.QtCore import QObject
 
-    from app.utils.config import Settings
-    from app.widgets.cards.settings.llm_settings_card import _ProviderListBridge
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _ProviderListBridge
 
     providers = {
         "a": {"provider_name": "DeepSeek"},
@@ -854,8 +956,8 @@ class _FakeEditForm(QObject):
 
 
 def _controller(monkeypatch):
-    from app.widgets.cards import global_card_controller as cmod
-    from app.widgets.cards.settings import provider_edit_web_card as edit_mod
+    from plugins.qt_frontend.widgets.cards import global_card_controller as cmod
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as edit_mod
 
     monkeypatch.setattr(edit_mod, "ProviderEditWebCard", _FakeEditForm)
     ctl = cmod.GlobalCardController.__new__(cmod.GlobalCardController)
@@ -945,7 +1047,7 @@ def test_controller_open_provider_workspace_from_model_selector(monkeypatch, qap
 
 
 def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
-    from app import main_widget as mw_mod
+    from plugins.qt_frontend import main_widget as mw_mod
 
     calls = []
 
@@ -955,7 +1057,7 @@ def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
 
     fake_cc = _CC()
     monkeypatch.setattr(
-        "app.widgets.cards.global_card_controller.get_global_card_controller",
+        "plugins.qt_frontend.widgets.cards.global_card_controller.get_global_card_controller",
         lambda: fake_cc,
     )
 
@@ -994,9 +1096,9 @@ def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
 
 def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
     """添加预置供应商：API URL 不再锁死，多端点走下拉切换，单端点仍是普通输入框。"""
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.utils.config import Settings
-    from app.widgets.cards.settings import provider_edit_web_card as mod
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
     reg.register(

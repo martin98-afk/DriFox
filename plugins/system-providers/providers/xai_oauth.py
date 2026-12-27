@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
 SCOPE = "openid profile email offline_access grok-cli:access api:access"

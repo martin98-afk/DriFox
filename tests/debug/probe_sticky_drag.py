@@ -51,7 +51,7 @@ sticky_mod = _load("file_tree_sticky_ui.sticky_scroll", _PLUGIN_UI / "sticky_scr
 StickyScrollOverlay = sticky_mod.StickyScrollOverlay
 FileTreeModel = tree_widget_mod.FileTreeModel
 
-from app.ui import install_fast_wheel  # noqa: E402
+from plugins.qt_frontend.qt import install_fast_wheel  # noqa: E402
 
 
 def _node(name, path, is_dir):

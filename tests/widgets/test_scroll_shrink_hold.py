@@ -25,7 +25,7 @@ def qapp():
 
 
 def _make_win(area, away=True):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win._is_destroyed = False
@@ -204,7 +204,7 @@ def test_following_with_thumb_drag_does_not_release(qapp):
 
 @pytest.mark.parametrize("settled_height", [29988, 29800, 3000])
 def test_history_height_settles_after_small_upward_wheel(qapp, qtbot, settled_height):
-    from app.utils.scroll_tuning import install_fast_wheel, scroll_wheel_to, set_wheel_input_hook
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel, scroll_wheel_to, set_wheel_input_hook
 
     area, container, history = _build_area(qapp, content_h=30000)
     tail = QWidget(container)

@@ -19,9 +19,11 @@
     "components": {
         "commands": true,
         "tools": true,
-        "ui": true
+        "ui": true,
+        "services": true
     },
     "capabilities": [
+        "service.system-subagent:subagent_session",
         "ui.icons",
         "config.read",
         "config.write",
@@ -29,6 +31,7 @@
         "model.config_for",
         "plugin.config.read",
         "service.system-subagent:profile_choices",
+        "service.system-subagent:profile_model",
         "plugin.config.write",
         "provider.list",
         "model.enumerate",
@@ -37,8 +40,19 @@
         "session.thread",
         "storage.db",
         "subagent.run",
+        "ui.events",
         "ui.notify",
-        "ui.card.show"
+        "ui.card.show",
+        "service.conversation_engine:subagent_executor_registry",
+        "service.conversation_engine:subagent_worker",
+        "service.extension_host:capabilities",
+        "service.qt_frontend:registry",
+        "service.qt_frontend:window_services",
+        "service.session_storage:databases",
+        "service.tool_runtime:registry",
+        "service.system-subagent:runtime",
+        "service.fox-runtime:hooks",
+        "service.tool_runtime:child_session"
     ],
     "config_schema": {
         "title": "子代理模型",
@@ -100,9 +114,8 @@
         ]
     },
     "reload_paths": {
-        "manager.py": ["ui"]
-    },
-    "module_prefixes": [
-        "system_subagent_manager"
-    ]
+        "manager.py": [
+            "services"
+        ]
+    }
 }

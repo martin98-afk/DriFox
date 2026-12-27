@@ -2,7 +2,7 @@
 """SandboxConfig：默认值 / 缺键深合并 / 原子保存 / 单例"""
 import json
 
-from app.tools.sandbox import DEFAULT_CONFIG, SandboxConfig
+from plugins.tool_runtime.toolkit.sandbox import DEFAULT_CONFIG, SandboxConfig
 
 
 def test_defaults_complete():

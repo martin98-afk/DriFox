@@ -34,8 +34,8 @@ assistant_hub 人格块 <mood>/<plan> 流式输出期间，块内容先以普通
    守卫 _text_has_protocol_tag（含 think/tool/注册 tag 或尾部半截标签即跳过）。
 """
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.message_card import (
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.message_card import (
     _extract_closed_segments,
     _has_unclosed_registered_tag,
     _has_unclosed_think_or_tool,

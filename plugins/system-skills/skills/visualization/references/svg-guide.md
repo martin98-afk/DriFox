@@ -6,25 +6,25 @@
 
 | 类型 | 适用 | 画法要点 |
 |------|------|---------|
-| 流程图 | 顺序过程、因果链、决策 | 单向流为主，≤5 节点；环形循环用编号步进器+文字回边，不画 ring |
-| 结构图 | 包含关系、层级组成 | 外层容器 rx=20-24 最浅填充，内层 rx=8-12 次浅；内边距 ≥20px，≤3 层 |
+| 流程图 | 顺序、分叉、循环 | 按真实拓扑排布。环形适用于周期过程，线性流程标清方向，复杂分支可分层展开 |
+| 结构图 | 包含关系、层级组成 | 用间距、边线、底色和直接标签表明归属。过深时给局部剖面或下钻交互 |
 | 示意图 | 建立直觉 | 物理对象画简化剖面（热水器=水箱+底部烧器）；抽象对象造空间隐喻（transformer=水平层叠板，哈希=漏斗撒进桶）；颜色编码强度而非类别 |
 
 ## 基本规范
 
 - 根元素设 `viewBox` 和 `width="100%"`，按实际图宽计算坐标。
-- `H = 最底部元素 y + 高度 + 20`，不猜。
-- 安全区 x∈[40,640]，y∈[40,H-40]，背景透明。
-- 连接线 `<path>/<polyline>` 必须 `fill="none"`；框线 0.5px；文字 `dominant-baseline="central"`；禁旋转文字。
-- 单图一 SVG。
+- 由内容边界、标签和外边距确定 viewBox 高度。
+- 在两端预留标签、描边与箭头空间。检查实际显示尺寸，必要时缩短标签或增大画布。
+- 开放的连接线通常设 `fill="none"`。文字保持容易阅读的朝向，旋转刻度、竖排和沿线标注需检查最终画面。
+- 相关图元按部件分组，复用图案时保持 ID 唯一。
 - `<script>` 死代码；`<style>` 标签经 innerHTML 注入有效，可定义图内 class。
 - 不引用外部资源，图形和样式随图提供。
-- **SVG 滤镜（`feGaussianBlur`/`feTurbulence`/`feDisplacementMap`）0.9.0 起真渲染**：模糊、噪点、位移纹理都可用，仍需 `<filter>` 定义并按 `filter="url(#id)"` 引用。
-- **`getBBox()` 方法不存在**，SVG 元素的 `getBoundingClientRect()` 也返回全 0；文字宽度一律用下方 CJK 公式手算，尺寸写显式属性。
-- **`clip-path: polygon()/path()` 不渲染**（CSS 与 SVG 属性均不可靠），SVG 裁剪用 `<clipPath>` 包 circle/ellipse/rect。
+- 模糊、噪声、位移和投影通过图内 filter 引用。限制影响区域，高分屏尽量复用静态背景。
+- widget 里用 `getTotalLength()` 与 `getPointAtLength(s)` 定位路径标记。几何图元可检测 `getBBox()` 读取局部边界，文字与容器留出排版余量。
+- 独立 SVG 用 `<clipPath>` 包住图元或路径。HTML 盒子可以用 CSS `clip-path: polygon(...)`、`path(...)`。
 - 消息正文及放大查看器的 SVG 动画由宿主播放器绘制，支持声明式属性变化和 CSS 关键帧，见下方示例。
 
-## CJK 字宽公式（核心差异，不遵守中文必溢出）
+## 混排文字的预估宽度
 
 `rect_width = max(title_chars × 7, subtitle_chars × 6) + 24` 只适用拉丁字符。中文逐字符累计：
 
@@ -52,10 +52,8 @@ rect_height = 单行 44 / 双行 56
 
 在 SVG 内放 `<style>`，选择器作用域限定到当前图；下例假设根元素有 `class="cache-diagram"`。
 
-**两条实测硬约束**：
-
-1. SVG 里的 `var(--x)` 全部失效（style 属性、图内 `<style>`、文档 `<style>`、父级定义变量均无效，写变量就是黑块）。颜色必须写具体色值。
-2. 中文字族用跨平台字体栈 `PingFang SC, Microsoft YaHei, sans-serif`。单写 `微软雅黑` 或 `Microsoft YaHei` 在 macOS 上会让整段文字消失（实测墨迹 0）；字体栈会正常回退。
+- 颜色可用呈现属性、图内样式和带回退值的 CSS 变量。独立消息 SVG 的样式应随图保存。widget 还可以从组件容器继承变量，样式选择器限定到当前组件。
+- 中文推荐 `PingFang SC, Microsoft YaHei, sans-serif`。当前 macOS 宿主可回退显示仅指定 Microsoft YaHei 的中文标签。字体和字宽仍会因平台而异。
 
 ```html
 <svg class="cache-diagram" width="680" height="220">
@@ -66,9 +64,9 @@ rect_height = 单行 44 / 双行 56
 </style>
 ```
 
-字重只用 400/500 两档。字号下限 11px。sentence case。深浅主题各用一套硬编码色值，靠消息背景判断用哪套。
+推荐正文 400、重点 500，字号下限 11px。可写 `fill:var(--text,#334155)`。独立打开时也要检查背景与文字对比度。
 
-## Arrow marker（每个有箭头的 SVG 必须包含）
+## 可复用箭头
 
 ```html
 <defs>
@@ -80,13 +78,13 @@ rect_height = 单行 44 / 双行 56
 </defs>
 ```
 
-箭头颜色用具体色值（SVG 不认主题变量），箭头路径必须 `fill="none"`，带箭头的线未指定 marker 时会丢箭头。
+开放箭头用 `fill="none"`，实心箭头与线条颜色保持一致。变量加回退值。也可在路径终点直接绘制箭头。
 
 ## 结构嵌套（结构图）
 
 - 外层容器：大圆角 rect，rx=20-24，最浅填充（ramp 50），0.5px 描边。
 - 内层区域：中圆角 rect，rx=8-12，次浅填充（ramp 100-200）。
-- 每层容器内边距 ≥20px，最多 2-3 层嵌套。
+- 内边距按文字和层次调整。容器太深时用局部放大图。
 
 ## 数据编码配色（9-ramp，数据专用，不做界面色）
 
@@ -94,42 +92,38 @@ rect_height = 单行 44 / 双行 56
 
 ## 消息图中的 SVG 动画
 
-> 实测（0.9.0）：SMIL `<animate>` 仍不推进；SVG 元素上的 CSS `@keyframes` 也不推进（translateX 动画 900ms 只走 0.3px）。SVG 内部动效靠 JS `requestAnimationFrame` 改属性，或把 CSS 动画施加在包裹的 HTML 容器上（整图平移/旋转实测生效）。关键信息必须写在静止帧里。
-
-单属性变化若必须动，用 JS rAF 改属性名；声明式 `<animate>` 在当前宿主不生效：
+消息正文和放大查看器支持常用的声明式属性动画、图内 CSS 位移和匹配路径的关键帧。不要在独立 `svg` 中放脚本。保留完整静止图，减少动效时仍能读懂起点、终点和方向。
 
 ```svg
 <svg viewBox="0 0 300 68" width="100%" role="img" aria-label="信号从发送端向接收端传播">
   <title>信号传播方向</title>
-  <desc>圆点沿水平线从左侧发送端移向右侧接收端。</desc>
-  <path d="M30 24H270" fill="none" stroke="#3a4f6d" stroke-width="2"/>
-  <circle cx="30" cy="24" r="6" fill="#8fc7ff" id="dot"/>
-  <g fill="#c8d6ea" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="13">
+  <desc>信号从左侧发送端沿水平线到达右侧接收端。</desc>
+  <path d="M30 24H270M261 18L270 24L261 30" fill="none" stroke="var(--text-muted,#64748b)" stroke-width="2"/>
+  <circle cx="30" cy="24" r="6" fill="var(--accent,#28796d)">
+    <animate attributeName="cx" from="30" to="260" dur="2s" repeatCount="indefinite"/>
+  </circle>
+  <g fill="var(--text,#334155)" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="13">
     <text x="12" y="55">发送端</text>
-    <text x="288" y="55" text-anchor="end">接收端</text>
+    <text x="218" y="55">接收端</text>
   </g>
-  <script>
-    var dot=document.getElementById('dot'),t=0;
-    (function step(){t=(t+0.6)%100;dot.setAttribute('cx',30+t*2.4);requestAnimationFrame(step);})();
-  </script>
 </svg>
 ```
 
-注意：JS 只对一组连续的 rAF 属性写入有效（改了立刻重绘）；改 `fill` 这类绘制属性在实测中不生效，颜色必须静态写死。
+需要调节速度、拖动或单步执行时改用 `widget`。在组件的 SVG 外定义关键帧和图元选择器。脚本可修改位置和填色，按需用 rAF 合并更新。避免每帧重建整个 SVG，尽量让大面积投影、渐变和噪声背景保持静态。用高分屏复核实际变化的部位，不能只看脚本计数器。
 
-**旋转中心**：当前 Servo 宿主未识别 `transform-box: fill-box`。使用 viewBox 内的显式坐标，每个元素按需覆盖自己的 origin。
+**旋转中心**　关节动画用 viewBox 内的显式坐标，避免各部件围绕不同中心旋转。
 
-> **以下骨骼/循环配方仍不可用**：它们把 CSS `@keyframes` 写在 SVG 元素上，0.9.0 实测不推进（停在起始帧）。要动效只能用 rAF 逐帧改属性，或改成静态多帧图；HTML 容器上的 keyframes 可用，但作用不到 SVG 内部几何。
+下面的编排用于消息 SVG 播放器。路径形变要逐帧检查。迁移到 `widget` 时，先验证需要的属性确实在变化，复杂的逐点联动用脚本驱动。
 
 ```html
 <path class="wing" style="transform-origin:264px 79px" d="..."/>
 ```
 
-**感知阈值**：小于 15px 的元素做 scale/translate 动画肉眼不可见（6px 高的鸟 scaleY 0.8 全程只变 1.2px，用户会报「没动」）。小元素拆结构放大力臂：鸟 = 身体一点 + 左右翅两条 path，绕翅根 rotate ±30°。
+**感知阈值**　根据最终显示尺寸检查位移。小部件可绕支点旋转或局部放大，保留能辨认的起止状态。
 
 **角色骨骼动画**：`d: path()` 关键帧可做关节联动（腿蹬踏板），要求所有帧命令结构完全一致（如 `M x y C x y x y x y l x y`），8 帧近似圆周已平滑。踝点坐标 = 驱动点（踏板）逐帧位置，膝盖用 C 控制点前偏表达。
 
-**多部件同步**：联动件（轮/曲柄/踏板/腿/链条）共用同一 `animation-duration`；0% 关键帧几何对齐（曲柄臂端点 = 踏板静态位 = 踝始态）。相位差 180° 的配对件用**反相 keyframes**，禁用 animation-delay 表达相位（delay 是时间平移，位移场不同的部件会脱节——腿 delay 半周期而踏板位移场不同，脚会离开踏板）。链条等环带用 dashoffset 流动，速度 = 周长 ÷ 周期。
+**多部件同步**　共享时间和起始几何。循环轨迹一致时可用负延迟表示相位。位移规律不同的部件由同一个角度或时间计算，检查每个关节始终连接。见[机械模板](mechanism.md)。
 
 **无缝循环背景**：图案复制 + 视宽平移，循环点无跳变：
 

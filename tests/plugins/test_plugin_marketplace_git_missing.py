@@ -129,7 +129,7 @@ def test_guide_install_git_hides_card_and_fills_input(monkeypatch):
             FakeUI.hidden.append(cid)
 
     import ui.controller as controller_mod
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     monkeypatch.setattr(controller_mod, "ui_registry", FakeUI())
     monkeypatch.setattr(
@@ -156,7 +156,7 @@ def test_guide_install_git_hides_card_and_fills_input(monkeypatch):
 def test_guide_install_git_without_capability_does_not_raise(monkeypatch):
     """拿不到 input.write（能力未声明/池未就绪）时只记日志，不抛、不误写"""
     from ui.controller import MarketplaceController
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     class FakeUI:
         @classmethod

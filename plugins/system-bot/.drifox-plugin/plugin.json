@@ -32,6 +32,18 @@
     "project.read",
     "plugin.read",
     "net.http",
-    "file.open"
+    "file.open",
+    "service.conversation_engine:model_adapter_registry",
+    "service.conversation_engine:pipeline",
+    "service.conversation_engine:serializer_registry",
+    "service.conversation_engine:transport_registry",
+    "service.foundation:resources",
+    "service.foundation:settings",
+    "service.qt_frontend:registry",
+    "service.tool_runtime:executors",
+    "service.tool_runtime:mcp_clients",
+    "service.tool_runtime:registry",
+    "service.tool_runtime:schemas",
+    "service.tool_runtime:tool_permission_controller"
   ]
 }

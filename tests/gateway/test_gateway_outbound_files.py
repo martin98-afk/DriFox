@@ -9,7 +9,7 @@ import asyncio
 
 import pytest
 
-from system_im_core.attachments import _extract_markdown_files, _extract_markdown_images
+from im_services.core.attachments import _extract_markdown_files, _extract_markdown_images
 
 
 # ==================== 文件提取 ====================
@@ -96,7 +96,7 @@ class _FakeAdapter:
 
 
 def _result(ok):
-    from app.gateway.base import SendResult
+    from plugins.integrations.gateway.base import SendResult
 
     return SendResult(success=ok, error=None if ok else "not supported")
 
@@ -111,7 +111,7 @@ class _FakeManager:
 
 def _service_with(adapter):
     """构造最小 GatewayService 桩：只保留 _manager 与待测方法。"""
-    import system_im_service as mod
+    import im_services.gateway as mod
 
     svc = mod.GatewayService.__new__(mod.GatewayService)
     svc._manager = _FakeManager(adapter)

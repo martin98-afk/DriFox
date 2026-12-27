@@ -153,7 +153,7 @@ def _real_socketpair():
 
 def test_find_stream_socket_walks_real_sdk_chain():
     """P0 核心：沿 openai→httpx→httpcore 的真实链能挖到 socket。"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     sock_a, sock_b = _real_socketpair()
     try:
@@ -180,7 +180,7 @@ def test_find_stream_socket_handles_cycle_without_hanging():
     a, b = Node(), Node()
     a._stream, b._stream = b, a
 
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     t0 = time.monotonic()
     assert OpenAIChatWorker._find_stream_socket(a) is None
@@ -189,7 +189,7 @@ def test_find_stream_socket_handles_cycle_without_hanging():
 
 def test_shutdown_stream_socket_reaches_socket():
     """_shutdown_stream_socket 走同一条链，必须真的让对端读到 EOF。"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     sock_a, sock_b = _real_socketpair()
     try:
@@ -208,7 +208,7 @@ def test_shutdown_stream_socket_reaches_socket():
 
 def _make_worker_stub(first: float, streaming: float):
     """最小 worker 桩：__new__ 构造，只装本次需要的状态（不跑 __init__ 的 Qt 初始化）。"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker.__new__(OpenAIChatWorker)
     w._is_cancelled = False
@@ -378,7 +378,7 @@ def test_idle_watchdog_does_not_fire_for_cancelled_stream():
 
 def test_idle_timeout_message_mentions_limit():
     """异常文本要带阈值，便于用户/日志辨识这是空闲断开而非 SDK 读超时。"""
-    from app.core.workers.chat_worker import _make_stream_idle_timeout
+    from plugins.conversation_engine.core.workers.chat_worker import _make_stream_idle_timeout
 
     err = _make_stream_idle_timeout(90.0)
     assert "90" in str(err)
@@ -388,7 +388,7 @@ def test_idle_timeout_message_mentions_limit():
 @pytest.mark.parametrize("saw_output,expected", [(False, 180.0), (True, 90.0)])
 def test_stream_idle_seconds_picks_tier(saw_output, expected):
     """两档阈值选择：未输出用首字前档，已输出用流式档。"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
     worker._stream_saw_output = saw_output
@@ -414,7 +414,7 @@ def test_idle_timeout_retry_backs_up_partial_content(monkeypatch):
     否则重试成功的新内容会拼到旧内容后面，用户看到重复段落。
     对齐协议错误路径的既有处理（is_retryable_protocol 分支）。
     """
-    from app.core.workers import chat_worker as cw
+    from plugins.conversation_engine.core.workers import chat_worker as cw
 
     monkeypatch.setattr(cw.time, "sleep", lambda s: None)
 
@@ -482,8 +482,8 @@ def test_idle_timeout_retry_backs_up_partial_content(monkeypatch):
 def test_summary_deadline_wakes_blocked_socket_even_when_idle_watchdog_disabled():
     from types import SimpleNamespace
 
-    from app.core.context.request import collect_summary
-    from app.plugins.contracts.context_policy import SummaryRequest
+    from plugins.conversation_engine.core.context.request import collect_summary
+    from plugins.conversation_engine.contracts.context_policy import SummaryRequest
 
     worker = _make_worker_stub(first=0, streaming=0)
     worker.MAX_WORKER_LIFETIME_S = 0.4

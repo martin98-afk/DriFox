@@ -32,14 +32,14 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.core.modelmeta.provider_profile import apply_provider_save, compute_provider_config_id
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.core.modelmeta.provider_profile import apply_provider_save, compute_provider_config_id
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
 def registry(monkeypatch):
     """隔离注册表：注册一个带 extra_quota_field 的测试服务商（有编辑器）"""
-    from app.plugins.registries.provider_registry import QuotaField
+    from plugins.conversation_engine.registries.provider_registry import QuotaField
 
     reg = ProviderRegistry()
     reg.register(
@@ -59,7 +59,7 @@ def registry(monkeypatch):
 @pytest.fixture()
 def card(registry, qapp, monkeypatch):
     """构造编辑卡（编辑态），屏蔽会阻塞的 UI 交互"""
-    from app.widgets.cards.settings import provider_edit_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as mod
 
     def _make(provider_info: dict, is_new: bool = False):
         c = mod.ProviderEditCard(provider_name="测试服务商", provider_info=dict(provider_info), is_new=is_new)

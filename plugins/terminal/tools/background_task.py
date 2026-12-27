@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-from app.plugins.sdk import ToolResult, caps_for
+from drifox_zero.sdk import ToolResult, caps_for
 
 # UI 与工具由宿主分别加载，通过插件私有包共享同一进程表。
 _plugin_dir = str(Path(__file__).resolve().parents[1])
@@ -84,7 +84,7 @@ _BACKGROUND_TASK_SCHEMA = {
 
 def _render_bg_body(result, tool_name, tool_args, success):
     """background_task 完成框渲染闭包：终端风格（任务标识头 + 状态体）"""
-    from app.plugins.sdk import global_font_family, html_escape, scale_font_size
+    from drifox_zero.sdk import global_font_family, html_escape, scale_font_size
 
     _gf = global_font_family()
     raw = getattr(result, "content", "") or ""

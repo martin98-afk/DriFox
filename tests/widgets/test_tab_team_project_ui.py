@@ -17,12 +17,12 @@ from unittest.mock import patch
 
 import pytest
 
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # ⚠️ Settings 是真机持久化的：本机上次选了「工作区树模式」后，新建的 TabPanel
     # 会直接是树模式，而团队框只在列表模式创建（_get_or_create_team_group 只被

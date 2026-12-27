@@ -49,7 +49,7 @@ def fake_mw(monkeypatch):
     mw._load_session_from_record = _load
     mw.calls = calls
     monkeypatch.setattr(
-        "app.core.infra.window_registry.alive_window_instances",
+        "plugins.qt_frontend.window_registry.alive_window_instances",
         lambda: [mw],
     )
     return mw
@@ -114,8 +114,40 @@ def test_ui_memory_shape(srv, fake_mw, monkeypatch):
 
     setArmed(True)
     monkeypatch.setattr(
-        "app.core.infra.window_registry.alive_window_instances",
+        "plugins.qt_frontend.window_registry.alive_window_instances",
         lambda: [],
     )
     snap = observe.memory()
     assert "main_private_mb" in snap and "containers" in snap
+
+
+def test_switch_uses_active_chat_even_when_it_is_not_first(srv, fake_mw, monkeypatch):
+    from types import SimpleNamespace
+
+    another = SimpleNamespace(_is_tab_active=lambda: False)
+    fake_mw._is_tab_active = lambda: True
+    monkeypatch.setattr("plugins.qt_frontend.window_registry.alive_window_instances", lambda: [another, fake_mw])
+    assert srv._tool_ui_session(action="switch", session_id="known")["ok"]
+    assert fake_mw.calls["loaded"] == "known"
+
+
+def test_close_waits_for_selected_tab_to_disappear(srv, fake_mw, monkeypatch):
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import QTimer
+
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+
+    fake_mw._current_session_id = "12345678-9"
+    closed = []
+    tabs = [fake_mw]
+
+    def close():
+        closed.extend(tabs)
+        tabs.clear()
+
+    signal = SimpleNamespace(emit=lambda index: QTimer.singleShot(0, close))
+    owner = SimpleNamespace(_windows=tabs, _tab_panel=SimpleNamespace(tabCloseRequested=signal))
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: owner)
+    assert srv._tool_ui_session(action="close", session_id="12345678")["ok"]
+    assert closed == [fake_mw]

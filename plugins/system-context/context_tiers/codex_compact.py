@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import replace
 
-from app.plugins.contracts.context_policy import (
+from drifox_zero.sdk import (
     CACHE_INVALIDATE,
     STAGE_SEND,
     STAGE_UI,
@@ -17,8 +17,8 @@ from app.plugins.contracts.context_policy import (
     prefix_digest,
     user_text,
 )
-from app.plugins.contracts.plugin_config import PluginConfigValues
-from app.plugins.sdk import (
+from drifox_zero.sdk import PluginConfigValues
+from drifox_zero.sdk import (
     caps_for,
     count_messages_tokens,
     estimate_tokens,

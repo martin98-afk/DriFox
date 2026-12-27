@@ -7,33 +7,34 @@ Web 页面（page.py）只负责把 ``snapshot()`` 推给前端，并把前端 R
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import mimetypes
 import os
-import ast
 import random
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import time
 import traceback
 import webbrowser
-from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
+from drifox_zero.deps_loader import check_host_compat, check_platform, host_version_string
+from drifox_zero.sdk import plugin_display_name, use
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
-from app.plugins.contracts.plugin_display import plugin_display_name
-from app.plugins.deps_loader import check_host_compat, check_platform, host_version_string
-from app.plugins.capabilities.permission_review import review_manifest_permissions
-
 from . import cancel as _cancel
+from . import review as grants
 from ._squircle_avatar import extract_initials, name_color, resolve_remote_icon_urls
 from .data import compare_versions
 from .diagnostics import collect_diagnostics
@@ -42,6 +43,8 @@ from .installer import _drifox_dir, get_installer
 from .marketplace_manager import get_marketplace_manager
 from .proxy import detect_system_proxy, get_proxy_config
 from .records import get_records
+
+extensions_manager = use("service.extension_host:manager")
 
 # 取消标记：worker 把 InstallCancelled 走 error 通道时加此前缀，上层据此
 # 区分「用户取消」与「真失败」（不回滚提示、不写失败记录）
@@ -189,7 +192,7 @@ def _ast_calls(py_file: Path) -> list:
 
     try:
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
-    except (SyntaxError, ValueError, OSError):
+    except SyntaxError, ValueError, OSError:
         return []
     return [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
 
@@ -288,7 +291,7 @@ def _display_name(meta: dict) -> str:
 
 def _is_dark() -> bool:
     try:
-        from app.plugins.sdk import theme_manager
+        from drifox_zero.sdk import theme_manager
 
         return not theme_manager.is_light_theme()
     except Exception:
@@ -457,6 +460,16 @@ def _unknown_permission_review() -> dict:
 # ── 工作线程信号桥 ──────────────────────────────────────────
 
 
+@dataclass
+class _UpdateBatch:
+    targets: dict[str, dict]
+    local: dict[str, dict]
+    ticket: str = field(default_factory=lambda: secrets.token_hex(16))
+    pending: set[str] = field(default_factory=set)
+    # 只有新增权限的插件才接收单独的授权；其他插件沿用安装器的旧版上限。
+    checks: dict[str, dict | None] = field(default_factory=dict)
+
+
 class _Emitter(QObject):
     taskDone = pyqtSignal(object, bool)
     taskFailed = pyqtSignal(object, str)
@@ -535,6 +548,11 @@ class MarketplaceController(QObject):
         self._page_limit: int = _PAGE_SIZE
         self._permission_reviews: dict[str, dict] = {}
         self._review_targets: dict[str, str] = {}
+        self._review_operations: dict[str, str] = {}
+        self._review_plans: dict[str, list[dict]] = {}
+        self._pending_reviews: dict[str, set[str]] = {}
+        self._update_batch: _UpdateBatch | None = None
+        self._local_reviews: dict[str, tuple[Path, dict]] = {}
         # 权限审查用的远端清单缓存（key = name@version）/ 拉取中 / 拉取失败
         self._review_manifest_cache: dict[str, dict] = {}
         self._review_fetching: set = set()
@@ -1187,8 +1205,10 @@ class MarketplaceController(QObject):
         meta: Optional[dict] = None,
         keep_disabled: bool = False,
         reload_ui: bool = False,
+        manages_restore: bool = False,
     ) -> None:
         task = {
+            "manages_restore": manages_restore,
             "kind": kind,
             "name": name,
             "fn": self._wrapped_task_fn(fn),
@@ -1396,6 +1416,9 @@ class MarketplaceController(QObject):
             "_marketplace",
             "_marketplace_source",
             "dependencies",
+            "service_process",
+            "ui_process",
+            "ui_worker",
         )
         return json.dumps({k: meta[k] for k in fields if k in meta}, sort_keys=True, separators=(",", ":"))
 
@@ -1422,30 +1445,96 @@ class MarketplaceController(QObject):
             return local
         return None
 
+    @staticmethod
+    def _installed_grant(name):
+        from drifox_zero.plugin_deps import PLUGIN_NAME_RE
+
+        if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
+            return None
+        installer = get_installer()
+        for root in (installer._plugins_dir, installer._disabled_dir):
+            path = root / name
+            if path.is_symlink() or not path.is_dir() or not grants.record_path(path).is_file():
+                continue
+            manifest = installer._read_manifest_at(path)
+            if isinstance(manifest, dict) and manifest.get("name", name) == name:
+                return path, manifest
+        return None
+
+    def review_local(self, name):
+        selected = self._installed_grant(name)
+        if not selected or self._is_plugin_task_active(name):
+            return {"ok": False, "message": "没有可复核的本地清单或插件正在更新"}
+        path, manifest = selected
+        issue = grants.permissions.grant_issue(path, name, manifest)
+        self._local_reviews[name] = selected
+        self._review_targets.pop(name, None)
+        self._pending_reviews.pop(name, None)
+        self._review_operations[name] = "local"
+        self._review_plans[name] = []
+        review = grants.summarize(manifest)
+        review["summary"].insert(0, issue or "重新确认当前清单。已移除的权限不会继续保留。")
+        return {"ok": True, "review_required": True, "review": self._build_review(name, review)}
+
     def install(self, name: str) -> dict:
+        return self._request_review(name, "install")
+
+    def _request_review(self, name, operation):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
-        manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
+        self._pending_reviews.pop(name, None)
         # 市场条目自报的 type 不能证明它是宿主内置插件。
         self._permission_reviews.pop(name, None)
+        self._local_reviews.pop(name, None)
         self._review_targets[name] = self._review_key(meta)
-        review_manifest = self._review_manifest_for(name, meta, manifest)
-        if review_manifest is not None:
-            review = review_manifest_permissions(review_manifest, raw_manifest=True)
-            self._permission_reviews[name] = deepcopy(review)
-            return {"ok": True, "review_required": True, "review": review}
-        # 索引缺 capabilities（旧索引 / 其他市场源）：后台拉远端插件清单，完成后用 install_review 事件回填审查
-        if self._start_review_manifest_fetch(name, meta):
+        self._review_operations[name] = operation
+        self._review_plans[name] = []
+        dependencies = meta.get("dependencies")
+        if operation == "install" and isinstance(dependencies, dict) and dependencies.get("plugins"):
+            plan, missing = get_installer().resolve_plugin_deps(meta, find_meta=self._find_plugin, use_cache=True)
+            if missing:
+                return {"ok": False, "message": "找不到前置插件 " + "、".join(missing)}
+            self._review_plans[name] = deepcopy(plan)
+        # 旧索引可能只给出前置插件名称。等所有可取得的清单齐备后再允许确认。
+        pending = set()
+        for item in [meta, *self._review_plans[name]]:
+            if self._preview_manifest(item) is None and self._start_review_manifest_fetch(item["name"], item):
+                pending.add(self._review_key(item))
+        if pending:
+            self._pending_reviews[name] = pending
             return {
                 "ok": True,
                 "review_required": True,
                 "review_pending": True,
-                "review": _pending_permission_review(),
+                "review": {**_pending_permission_review(), "operation": operation},
             }
-        review = _unknown_permission_review()
+        return {"ok": True, "review_required": True, "review": self._build_review(name, self._preview(meta))}
+
+    def _preview_manifest(self, meta):
+        manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
+        return self._review_manifest_for(meta["name"], meta, manifest)
+
+    def _preview(self, meta):
+        manifest = self._preview_manifest(meta)
+        return grants.summarize(manifest) if manifest is not None else _unknown_permission_review()
+
+    def _build_review(self, name, review):
+        review["operation"] = self._review_operations[name]
+        review["ticket"] = secrets.token_hex(16)
+        if review["operation"] == "update":
+            local = get_installer().get_manifest_map().get(name)
+            if local:
+                previous = grants.summarize(local)
+                review["added"] = grants.additions(previous, review)
+                review["previous_version"] = local.get("version")
+        dependencies = []
+        for meta in self._review_plans[name]:
+            item = self._preview(meta)
+            dependencies.append({"name": meta["name"], "version": meta.get("version"), **item})
+        review["dependencies"] = dependencies
         self._permission_reviews[name] = deepcopy(review)
-        return {"ok": True, "review_required": True, "review": review}
+        return review
 
     def _start_review_manifest_fetch(self, name: str, meta: dict) -> bool:
         """后台拉远端清单；True=在拉/将推 install_review 事件，False=拉不到"""
@@ -1482,29 +1571,67 @@ class MarketplaceController(QObject):
 
     def _on_review_fetched(self, key: str, name: str, manifest, err: str) -> None:
         self._review_fetching.discard(key)
-        if self._review_targets.get(name) != key:
+        waiting = [owner for owner, keys in self._pending_reviews.items() if key in keys]
+        batch = self._update_batch
+        for_batch = batch is not None and key in batch.pending
+        if not waiting and not for_batch:
             return
         if isinstance(manifest, dict):
             self._review_manifest_cache[key] = manifest
-            review = review_manifest_permissions(manifest, raw_manifest=True)
         else:
             self._review_manifest_failed.add(key)
-            review = _unknown_permission_review()
             logger.warning(f"[Marketplace] 读取插件清单失败（{name}）: {err}")
-        self._permission_reviews[name] = deepcopy(review)
-        self.install_review.emit({"name": name, "review": review})
+        if for_batch:
+            batch.pending.remove(key)
+            if not batch.pending:
+                self.install_review.emit({"name": "", "review": self._batch_review(batch)})
+        for owner in waiting:
+            pending = self._pending_reviews[owner]
+            pending.discard(key)
+            if pending:
+                continue
+            self._pending_reviews.pop(owner)
+            meta = self._find_plugin(owner)
+            if meta is None or self._review_key(meta) != self._review_targets.get(owner):
+                continue
+            review = self._build_review(owner, self._preview(meta))
+            self.install_review.emit({"name": owner, "review": review})
 
-    def confirm_install(self, name: str) -> dict:
+    def confirm_install(self, name: str, ticket: str | None = None) -> dict:
         """用户确认权限审查后才进入实际安装队列。"""
+        review = self._permission_reviews.get(name)
+        if not review or (ticket is not None and review["ticket"] != ticket):
+            return {"ok": False, "message": "权限审查已过期，请重新打开"}
+        self._permission_reviews.pop(name)
+        if review["operation"] == "local":
+            previous = self._local_reviews.pop(name, None)
+            if not previous or self._installed_grant(name) != previous or self._is_plugin_task_active(name):
+                return {"ok": False, "message": "本地清单已改变，请重新审查"}
+            path, manifest = previous
+            grants.record_grants(path, manifest)
+            if path.parent == get_installer()._plugins_dir and self._status_map.get(name) != "disabled":
+                from .installer import plugin_control
+
+                plugin_control()["reload"](name, action="updated", wait=False)
+            self.toast.emit({"text": f"{name} 的本地权限已确认", "tone": "ok"})
+            return {"ok": True, "confirmed": True}
         meta = self._find_plugin(name)
-        review = self._permission_reviews.pop(name, None)
         target = self._review_targets.pop(name, None)
         if meta is None or review is None or target != self._review_key(meta):
             return {"ok": False, "message": "权限审查已过期，请重新发起安装"}
-        self._async_install(deepcopy(meta), review=review)
+        plan = self._review_plans.pop(name, [])
+        operation = self._review_operations.pop(name, None)
+        for dep in plan:
+            current = self._find_plugin(dep["name"])
+            if not current or self._review_key(current) != self._review_key(dep):
+                return {"ok": False, "message": "前置插件已改变，请重新审查"}
+        if operation == "update":
+            self._async_update(deepcopy(meta), review=review)
+        else:
+            self._async_install(deepcopy(meta), review=review, plan=plan)
         return {"ok": True, "confirmed": True}
 
-    def _async_install(self, plugin_meta: dict, *, review: dict | None = None) -> None:
+    def _async_install(self, plugin_meta: dict, *, review: dict | None = None, plan=()) -> None:
         name = plugin_meta.get("name", "")
 
         def install():
@@ -1512,22 +1639,14 @@ class MarketplaceController(QObject):
             if review is None:
                 return installer.install_with_dependencies(plugin_meta)
 
-            def verify(manifest):
-                if not isinstance(manifest, dict) or str(manifest.get("name") or name).strip() != name:
-                    raise ValueError(f"{name} 的下载清单缺失或名称不符")
-                actual = review_manifest_permissions(manifest, raw_manifest=True)
-                approved = {item["id"] for item in review["required"]}
-                if review["compatibility_mode"]:
-                    # 旧版兼容只放行宿主内建能力。插件间服务也要逐项明确确认。
-                    widened = any(item["group"] == "service" for item in actual["required"])
-                else:
-                    widened = actual["compatibility_mode"] or any(
-                        item["id"] not in approved for item in actual["required"]
-                    )
-                if widened or not set(actual["unknown"]).issubset(review["unknown"]):
-                    raise PermissionError(f"{name} 的下载清单超出已确认的能力范围，请刷新市场后重新审查")
-
-            return installer.install_with_dependencies(plugin_meta, verify_manifest=verify)
+            pinned = {dep["name"]: dep for dep in plan}
+            checks = {dep["name"]: grants.verifier(dep["name"], dep) for dep in review["dependencies"]}
+            return installer.install_with_dependencies(
+                plugin_meta,
+                find_meta=pinned.get,
+                verify_manifest=grants.verifier(name, review),
+                dependency_checks=checks,
+            )
 
         self._submit_task(
             kind="install",
@@ -1593,7 +1712,7 @@ class MarketplaceController(QObject):
         try:
             if ui_registry is not None:
                 ui_registry.hide_floating_card_globally("plugin-marketplace")
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             writer = caps_for("input.write")
             if writer is None:
@@ -1617,18 +1736,32 @@ class MarketplaceController(QObject):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
-        self._async_update(meta)
+        local = get_installer().get_manifest_map().get(name)
+        manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
+        declared = self._review_manifest_for(name, meta, manifest)
+        if not local or declared is None or grants.additions(grants.summarize(local), grants.summarize(declared)):
+            return self._request_review(name, "update")
+        self._async_update(deepcopy(meta))
         return {"ok": True}
 
-    def _async_update(self, plugin_meta: dict) -> None:
+    def _async_update(self, plugin_meta: dict, *, review=None) -> None:
         name = plugin_meta.get("name", "")
         was_disabled = (self._status_map or {}).get(name) in ("disabled", "builtin_disabled")
-        if not was_disabled:
-            self._unload_plugin_ui_on_gui(name)
+
+        def update():
+            from .installer import _before_replace, _verify_download
+            from .marketplace_manager import _unload_plugin_ui_on_main
+
+            verify = grants.verifier(name, review) if review is not None else None
+            before = None if was_disabled else _unload_plugin_ui_on_main
+            with _verify_download.set(verify), _before_replace.set(before):
+                return get_installer().update(plugin_meta)
+
         self._submit_task(
             kind="update",
             name=name,
-            fn=lambda m=plugin_meta: get_installer().update(m),
+            fn=update,
+            manages_restore=True,
             busy_text="下载中…",
             status_text="更新中…",
             status_color="#FFA726",
@@ -1646,10 +1779,12 @@ class MarketplaceController(QObject):
             self._refresh_row_states()
             self.toast.emit({"text": f"{name} 更新成功", "tone": "ok"})
         else:
-            if not keep_disabled:
+            if not keep_disabled and not task.get("manages_restore"):
                 self._reload_plugin_ui_on_gui(name)
             self._refresh_row_states()
-            self.toast.emit({"text": f"{name} 更新失败：已保留旧版，可稍后重试", "tone": "danger"})
+            err = get_installer().last_error or ""
+            message = err if "下载清单" in err else f"{name} 更新失败，已保留旧版"
+            self.toast.emit({"text": message, "tone": "danger"})
 
     def _on_update_error(self, name: str, err: str) -> None:
         self._refresh_row_states()
@@ -1684,9 +1819,9 @@ class MarketplaceController(QObject):
 
     def _reload_plugin_ui_on_gui(self, name: str) -> None:
         try:
-            from app.plugins.managers.plugin_manager import PluginManager
 
-            pm = PluginManager.get_instance()
+
+            pm = extensions_manager()
             pm.rescan_plugin(name)
             plugin = pm.get_plugin(name)
             if plugin is not None and plugin.has_component("ui") and ui_registry is not None:
@@ -1696,7 +1831,7 @@ class MarketplaceController(QObject):
 
     def _reload_plugin_components_on_gui(self, name: str, enabled: bool) -> None:
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             reload_components = caps_for("plugin.reload_components")
             if reload_components is None:
@@ -1776,16 +1911,77 @@ class MarketplaceController(QObject):
         self._refresh_row_states()
         self.toast.emit({"text": f"{name} {action}失败：{str(err)[:120]}", "tone": "danger"})
 
+    def _update_candidates(self) -> dict[str, dict]:
+        candidates = {}
+        for meta in self._all_plugins or []:
+            name = meta.get("name", "")
+            if name in self._installed_set and self._has_update(meta, True) and not self._is_plugin_task_active(name):
+                candidates.setdefault(name, meta)
+        return candidates
+
     def update_all(self) -> dict:
-        queued = 0
-        for p in list(self._all_plugins or []):
-            name = p.get("name", "")
-            if name in self._installed_set and self._has_update(p, True):
-                self._async_update(p)
-                queued += 1
-        if queued:
-            return {"ok": True, "message": f"已加入更新队列：{queued} 个插件"}
-        return {"ok": False, "message": "没有待更新的插件"}
+        self._update_batch = None
+        targets = self._update_candidates()
+        if not targets:
+            return {"ok": False, "message": "没有待更新的插件"}
+        local = get_installer().get_manifest_map()
+        batch = _UpdateBatch(deepcopy(targets), {n: deepcopy(local[n]) for n in targets if local.get(n)})
+        self._update_batch = batch
+        for name, meta in batch.targets.items():
+            if name in batch.local and self._preview_manifest(meta) is None:
+                key = self._review_key(meta)
+                self._review_manifest_failed.discard(key)
+                if self._start_review_manifest_fetch(name, meta):
+                    batch.pending.add(key)
+        review = self._batch_review(batch)
+        if not batch.pending and not review["changes"] and not review["skipped"]:
+            return self.confirm_update_all(batch.ticket)
+        return {"ok": True, "review_required": True, "review_pending": bool(batch.pending), "review": review}
+
+    def _batch_review(self, batch: _UpdateBatch) -> dict:
+        result = {"operation": "update_all", "ticket": batch.ticket, "total": len(batch.targets)}
+        if batch.pending:
+            return {**result, "pending": True}
+        changes, skipped = [], []
+        for name, meta in batch.targets.items():
+            local = batch.local.get(name)
+            manifest = self._preview_manifest(meta)
+            if not local or manifest is None:
+                skipped.append(name)
+                continue
+            current = grants.summarize(manifest)
+            added = grants.additions(grants.summarize(local), current)
+            batch.checks[name] = current if added else None
+            if added:
+                changes.append({
+                    "name": name, "previous_version": local.get("version"), "version": meta.get("version"),
+                    "added": added, "required": [i for i in current["required"] if i["id"] in added],
+                })
+        return {**result, "changes": changes, "skipped": skipped, "total": len(batch.checks)}
+
+    def confirm_update_all(self, ticket: str, cancel: bool = False) -> dict:
+        batch = self._update_batch
+        expired = {"ok": False, "message": "更新清单已变化，请重新点击全部更新"}
+        if not batch or batch.ticket != ticket:
+            return expired
+        if cancel:
+            self._update_batch = None
+            return {"ok": True}
+        if batch.pending:
+            return {"ok": False, "message": "正在读取插件清单"}
+        self._update_batch = None
+        if not batch.checks:
+            return {"ok": False, "message": "未能核实插件权限，请稍后重试"}
+        # 整批复核完成后才允许首个任务入队，不能部分使用过期的审查结果。
+        candidates = self._update_candidates()
+        local = get_installer().get_manifest_map()
+        for name in batch.checks:
+            if (name not in candidates or local.get(name) != batch.local[name]
+                    or self._review_key(candidates[name]) != self._review_key(batch.targets[name])):
+                return expired
+        for name, check in batch.checks.items():
+            self._async_update(batch.targets[name], review=check)
+        return {"ok": True, "message": f"已加入更新队列：{len(batch.checks)} 个插件"}
 
     def cancel(self, name: str) -> dict:
         ok = self._cancel_task(name)
@@ -1929,7 +2125,7 @@ class MarketplaceController(QObject):
         records = get_records().get(limit=50)
         try:
             rec = records[int(index)]
-        except (IndexError, ValueError, TypeError):
+        except IndexError, ValueError, TypeError:
             return {"ok": False, "message": "记录不存在"}
         meta = rec.get("meta")
         if not meta:
@@ -1938,9 +2134,8 @@ class MarketplaceController(QObject):
             # 记录中的包和权限可能早已变化。按当前市场源重建确认页。
             name = rec.get("name") or meta.get("name", "")
             return {"name": name, **self.install(name)}
-        name = _display_name(meta) or rec.get("name", "")
-        self._async_update(meta)
-        return {"ok": True, "message": f"已重新提交更新：{name}"}
+        name = rec.get("name") or meta.get("name", "")
+        return {"name": name, **self.update(name)}
 
     def clear_records(self) -> dict:
         try:
@@ -2121,6 +2316,28 @@ class MarketplaceController(QObject):
         self._local_path_cache[name] = path
         return path
 
+    @staticmethod
+    def _process_label(process):
+        if process["pending"]:
+            state = "正在准备"
+        elif not process["ready"]:
+            state = "不可用"
+        elif process["dormant"]:
+            state = "等待首次调用" if not process["starts"] else "已休眠"
+        else:
+            state = "运行中"
+        fields = [
+            state,
+            f"第 {process['generation']} 代",
+            f"启动 {process['starts']} 次",
+            f"休眠 {process['sleeps']} 次",
+        ]
+        if process["sandbox"] == "scoped":
+            fields.append("受限计算（实验）")
+        if process["error"]:
+            fields.append(f"最近异常 {process['error']}")
+        return " · ".join(fields)
+
     def detail(self, name: str) -> dict:
         meta = self._find_plugin(name)
         if meta is None:
@@ -2145,6 +2362,17 @@ class MarketplaceController(QObject):
                 if vals:
                     contents.append({"label": label, "value": "，".join(str(v) for v in vals)})
 
+        managed = self._installed_grant(name) if installed else None
+        if managed:
+            problem = grants.permissions.grant_issue(managed[0], name, managed[1])
+            contents.append({"label": "本地授权", "value": problem or "当前清单符合已确认范围"})
+        if installed:
+            try:
+                status = extensions_manager().runtime_snapshot(name) or {}
+                if process := status.get("process"):
+                    contents.append({"label": "服务进程", "value": self._process_label(process)})
+            except Exception as exc:
+                logger.debug(f"[Marketplace] 读取 {name} 的服务状态失败 {type(exc).__name__}")
         deps_missing = 0
         plat_ok, _reason = self._compat_gate(meta)
         if installed and path is not None and plat_ok:
@@ -2152,7 +2380,7 @@ class MarketplaceController(QObject):
                 inst = get_installer()
                 manifest = inst._read_manifest_at(path)
                 if manifest:
-                    from app.plugins.deps_loader import missing_pip_deps
+                    from drifox_zero.deps_loader import missing_pip_deps
 
                     deps_missing = len(missing_pip_deps(path, manifest) or [])
             except Exception:
@@ -2160,6 +2388,7 @@ class MarketplaceController(QObject):
         return {
             "ok": True,
             "contents": contents,
+            "managed": bool(managed),
             "deps_missing": deps_missing,
             "local_path": str(path) if path else "",
         }
@@ -2260,7 +2489,9 @@ class MarketplaceController(QObject):
             local_path = self._local_path(name)
             if local_path is not None and _resolve_local_icon(local_path, p, dark) is not None:
                 continue
-            if any(avatar_mod._cache_hit(name, t) is not None for t in (("dark", "light") if dark else ("light", "dark"))):
+            if any(
+                avatar_mod._cache_hit(name, t) is not None for t in (("dark", "light") if dark else ("light", "dark"))
+            ):
                 continue
             urls = resolve_remote_icon_urls(p)
             if not urls:
@@ -2447,7 +2678,7 @@ class MarketplaceController(QObject):
             payloads = [self._plugin_payload(by_name[n]) for n in wanted]
             has_more = False
         else:
-            page = matched[:max(_PAGE_SIZE, self._page_limit)]
+            page = matched[: max(_PAGE_SIZE, self._page_limit)]
             payloads = [self._plugin_payload(p) for p in page]
             has_more = len(matched) > len(payloads)
         self._kickoff_icons(view_plugins if featured else page)

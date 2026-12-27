@@ -25,13 +25,13 @@ import pytest
 from PyQt5.QtGui import QContextMenuEvent
 from PyQt5.QtWidgets import QApplication, QMenu, QWidget
 
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 
 @pytest.fixture
 def isolated_app_state(tmp_path, monkeypatch):
     """app_state 隔离到 tmp_path（不读写真实缓存文件）"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "app_state.json")
     monkeypatch.setattr(app_state, "_cache", None)
@@ -39,7 +39,7 @@ def isolated_app_state(tmp_path, monkeypatch):
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 团队框只在列表模式创建，显式 pin（避免本机树模式残留导致 KeyError）
     p.set_mode("list", persist=False)
@@ -88,7 +88,7 @@ class TestTeamHeaderContextMenu:
 
     def test_header_menu_items_and_toggle_action(self, panel, qtbot, isolated_app_state, monkeypatch):
         """右键 header 弹 4 项团队菜单；触发"收起成员抽屉"真实生效并经去抖落盘"""
-        from app.utils import app_state as state
+        from plugins.foundation.utils import app_state as state
 
         _, grp = self._setup_team(panel)
         panel.show()

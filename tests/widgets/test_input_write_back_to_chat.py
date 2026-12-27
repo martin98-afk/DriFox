@@ -41,7 +41,7 @@ class _TabHost(QWidget):
 
 
 def test_input_write_tab_mode_resolves_and_back_to_chat(qtbot):
-    from app.plugins.capabilities.providers.ui_core import _input_write
+    from plugins.qt_frontend.capabilities.ui_core import _input_write
 
     _ensure_qapp()
     win = _Win()
@@ -64,7 +64,7 @@ def test_input_write_mainwidget_host_uses_tab_window_for_back_to_chat(qtbot, mon
     input_area，但没有 _show_conversation_view / titleBar），覆盖页由
     TabManagerWindow 托管。不解析 Tab 管理器就会「写进去了但用户还在覆盖页」。
     """
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     _ensure_qapp()
     win = _Win()
@@ -103,8 +103,8 @@ def test_input_write_mainwidget_host_uses_tab_window_for_back_to_chat(qtbot, mon
 
 def test_input_write_back_to_chat_falls_back_to_titlebar(qtbot, monkeypatch):
     """无 _show_conversation_view 时退化到 titleBar 高亮复位（TabManagerWindow 早期形态）"""
-    from app.plugins.capabilities.providers import ui_core
-    from app.widgets.tab_manager_window import CHAT_TAB_ID
+    from plugins.qt_frontend.capabilities import ui_core
+    from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID
 
     _ensure_qapp()
     calls = []
@@ -132,7 +132,7 @@ def test_input_write_back_to_chat_falls_back_to_titlebar(qtbot, monkeypatch):
 
 def test_input_write_direct_host_unchanged(qtbot):
     """host 自带 input_area（MainWidget 回退模式）：原语义不变，无 titleBar 不炸"""
-    from app.plugins.capabilities.providers.ui_core import _input_write
+    from plugins.qt_frontend.capabilities.ui_core import _input_write
 
     _ensure_qapp()
     host = QWidget()
@@ -155,7 +155,7 @@ def test_input_write_direct_host_unchanged(qtbot):
 
 def test_input_write_no_area_raises(qtbot):
     """两处都无输入区：维持显式报错（不静默）"""
-    from app.plugins.capabilities.providers.ui_core import _input_write
+    from plugins.qt_frontend.capabilities.ui_core import _input_write
 
     _ensure_qapp()
     host = QWidget()

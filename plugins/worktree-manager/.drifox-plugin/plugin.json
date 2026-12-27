@@ -5,7 +5,7 @@
   },
   "name": "worktree-manager",
   "display_name": {
-      "zh": "工作树管理"
+    "zh": "工作树管理"
   },
   "description": "DriFox 内置 UI 组件：工作台工作树页、git worktree 管理与分支标签",
   "version": "1.0.0",
@@ -17,14 +17,18 @@
   "type": "system",
   "api_version": 2,
   "capabilities": [
+    "service.worktree-manager:worktree",
     "window.current",
     "window.host",
     "window.workbench",
     "ui.events",
     "ui.card.show",
+    "file.open",
+    "ui.clipboard.write",
     "workdir.write",
     "project.workdir",
-    "branch.refresh"
+    "branch.refresh",
+    "service.qt_frontend:windows"
   ],
   "components": {
     "ui": true,

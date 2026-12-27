@@ -1,0 +1,254 @@
+"""只有此适配器使用 Qt 信号传递对话事件。引擎持有执行资源，界面持有连接 ID。"""
+
+from __future__ import annotations
+
+from functools import partialmethod
+from types import SimpleNamespace
+from weakref import WeakMethod, proxy, ref
+
+from PyQt5 import sip
+from PyQt5.QtCore import QObject, pyqtSignal
+
+from .dependencies import (
+    active_storage, agents, engine_memory, shared_history, session_command, session_state, session_subscribe, tool_workspace,
+)
+
+
+def _slot(fn):
+    """订阅方销毁后，已排队的消息不能唤醒旧窗口。"""
+    try:
+        method = WeakMethod(fn)
+    except TypeError:
+        return fn
+
+    def invoke(*args, **kwargs):
+        target = method()
+        if target is not None:
+            owner = target.__self__
+            if not isinstance(owner, QObject) or not sip.isdeleted(owner):
+                return target(*args, **kwargs)
+
+    return invoke
+
+
+class SessionList:
+    """本地可编辑会话状态。集合变更仍由命令执行。"""
+
+    def __init__(self, client):
+        self.client = proxy(client)
+
+    def get_current_session(self):
+        return self.client.get_current_session()
+
+    def get_all_sessions(self):
+        return list(self.client._read("sessions"))
+
+    def set_current_session(self, session):
+        self.client.set_current_session(session)
+
+    def create_new_session(self):
+        return self.client.create_session(trigger_hook=False)
+
+
+class Workspace:
+    def __init__(self, scope_id):
+        self.scope_id = scope_id
+
+    def _invoke(self, name, *args, **kwargs):
+        return tool_workspace(self.scope_id, name, *args, **kwargs)
+
+    set_current_project = partialmethod(_invoke, "set_current_project")
+    get_workdir = partialmethod(_invoke, "get_workdir")
+    set_workdir = partialmethod(_invoke, "set_workdir")
+    clear_session = partialmethod(_invoke, "clear_session")
+    get_operations_for_calls = partialmethod(_invoke, "get_operations_for_calls")
+    get_all_operations_for_session = partialmethod(_invoke, "get_all_operations_for_session")
+    get_operations_for_preview = partialmethod(_invoke, "get_operations_for_preview")
+    is_tracked_operation = partialmethod(_invoke, "is_tracked_operation")
+    rollback_operations = partialmethod(_invoke, "rollback_operations")
+
+
+class SessionClient(QObject):
+    """本地会话适配器。后台切换、停止和状态读取都沿原连接定向。"""
+
+    ui_session_event = pyqtSignal(str, object)
+    session_run_finished = pyqtSignal(str, int)
+    background_session_created = pyqtSignal()
+    service_question_event = pyqtSignal(str, object)
+    session_created = pyqtSignal(str)
+    session_changed = pyqtSignal(str)
+    session_event = pyqtSignal(str, str, dict)
+    session_deleted = pyqtSignal(int)
+    messages_updated = pyqtSignal()
+    model_input_captured = pyqtSignal(str, str, object)
+    stream_started = pyqtSignal()
+    stream_chunk = pyqtSignal(str)
+    stream_finished = pyqtSignal(str)
+    reasoning_content = pyqtSignal(str)
+    tool_call_started = pyqtSignal(str, str, dict)
+    tool_result_received = pyqtSignal(str, str, dict, object)
+    background_tool_result = pyqtSignal(str, str, str, object)
+    permission_requested = pyqtSignal(str, str, dict)
+    error_occurred = pyqtSignal(str)
+    conversation_error = pyqtSignal(dict)
+    context_updated = pyqtSignal(int, int)
+    tool_executor_ready = pyqtSignal()
+    hook_status_changed = pyqtSignal(str, str, bool)
+
+    def __init__(self, window_id, parent):
+        super().__init__(parent)
+        self._key = session_command("", "attach", scope_id=window_id)
+        self._workspace = Workspace(window_id)
+        self.session_manager = SessionList(self)
+        self._bindings = {}
+        key = self._key
+
+        def detach():
+            # 显式关闭与父控件销毁可能先后到达。不要重复查找已卸载的服务。
+            nonlocal key
+            if key:
+                token, key = key, ""
+                try:
+                    session_command(token, "detach")
+                except (LookupError, PermissionError):
+                    # 退出时服务作用域可能已经撤销。
+                    pass
+
+        self._detach = detach
+        self.destroyed.connect(detach)
+        owner = ref(self)
+
+        def relay(name):
+            def emit(*values):
+                target = owner()
+                if target is not None and not sip.isdeleted(target):
+                    getattr(target, name).emit(*values)
+            return emit
+
+        try:
+            for name in (
+                "ui_session_event", "session_run_finished", "background_session_created", "service_question_event", "session_created", "session_changed", "session_event", "session_deleted", "messages_updated", "model_input_captured", "stream_started", "stream_chunk", "stream_finished", "reasoning_content", "tool_call_started", "tool_result_received", "background_tool_result", "permission_requested", "error_occurred", "conversation_error", "context_updated", "tool_executor_ready", "hook_status_changed",
+            ):
+                self._listen(name, relay(name))
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def _listen(self, name, callback):
+        old = self._bindings.pop(name, None)
+        if old:
+            old()
+        self._bindings[name] = session_subscribe(self._key, name, callback)
+
+    def initialize(self, *, get_model_config, get_session_model_config, workdir):
+        self._listen("model", _slot(get_model_config))
+        self._listen("session_model", _slot(get_session_model_config))
+        self._send("initialize", workdir=workdir)
+
+    def set_internal_delivery_persistor(self, fn):
+        self._listen("persist", _slot(fn))
+
+    def set_session_terminal_hook(self, fn):
+        self._listen("terminal", _slot(fn))
+
+    def set_all_callbacks(self, callbacks):
+        self._listen("turn", {key: _slot(fn) for key, fn in callbacks.items()})
+
+    def cleanup(self):
+        if self._key:
+            self._key = ""
+            self._bindings.clear()
+            self._detach()
+
+    def _send(self, action, *args, **kwargs):
+        return session_command(self._key, action, *args, **kwargs)
+
+    def _read(self, name, *args, **kwargs):
+        if self._key:
+            return session_state(self._key, name, *args, **kwargs)
+
+    selected_session_id = property(lambda self: self._read("selected"))
+    owned_session_ids = property(lambda self: self._read("owned"))
+    selected_agent = property(lambda self: self._read("agent"))
+    turn_callbacks = property(lambda self: self._read("callbacks"))
+    current_project = property(lambda self: self._read("project"), lambda self, value: self._send("set_project", value))
+    agent_manager = property(lambda self: agents())
+    memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
+    history_manager = property(lambda self: shared_history())
+    session_store = property(lambda self: active_storage())
+    tool_executor = property(lambda self: self._workspace if self._read("tools_ready") else None)
+    file_recorder = property(lambda self: self._workspace if self._read("recorder_ready") else None)
+    hook_manager = property(lambda self: self if self._read("hooks_ready") else None)
+
+    @property
+    def engine_state(self):
+        state = self._read("engine")
+        return SimpleNamespace(**state) if state else None
+
+    def session_runner(self, sid):
+        state = self._read("runner", sid)
+        return SimpleNamespace(session_id=sid, **state) if state else None
+
+    def worker_state(self, sid="", **kwargs):
+        return self._read("worker", sid, **kwargs)
+
+    bind_ui_session = partialmethod(_send, "select")
+    ensure_session_runner = partialmethod(_send, "ensure_runner")
+    reload_global_hooks = partialmethod(_send, "reload_hooks")
+    trigger_event = partialmethod(_send, "trigger_hook")
+    tools_schema = partialmethod(_read, "schema")
+    set_tool_permission_controller = partialmethod(_send, "set_tool_permission_controller")
+    ensure_deferred_components = partialmethod(_send, "ensure_deferred_components")
+    create_session = partialmethod(_send, "create_session")
+    create_detached_session = partialmethod(_send, "create_detached_session")
+    register_owned_session = partialmethod(_send, "register_owned_session")
+    trigger_session_start_hook = partialmethod(_send, "trigger_session_start_hook")
+    trigger_session_event = partialmethod(_send, "trigger_session_event")
+    forget_session = partialmethod(_send, "forget_session")
+    set_current_session = partialmethod(_send, "set_current_session")
+    switch_session = partialmethod(_send, "switch_session")
+    set_session_context = partialmethod(_send, "set_session_context")
+    reset_project_context_dedup = partialmethod(_send, "reset_project_context_dedup")
+    send_to_session = partialmethod(_send, "send_to_session")
+    send_message_to_engine = partialmethod(_send, "send_message_to_engine")
+    deliver_internal_message = partialmethod(_send, "deliver_internal_message")
+    save_messages_to_session = partialmethod(_send, "save_messages_to_session")
+    forget_internal_delivery = partialmethod(_send, "forget_internal_delivery")
+    switch_agent = partialmethod(_send, "switch_agent")
+    set_current_agent = partialmethod(_send, "set_current_agent")
+    stop_streaming = partialmethod(_send, "stop_streaming")
+    cancel_streaming = partialmethod(_send, "cancel_streaming")
+    cleanup_worker = partialmethod(_send, "cleanup_worker")
+    provide_question_answer = partialmethod(_send, "provide_question_answer")
+    approve_tool_permission = partialmethod(_send, "approve_tool_permission")
+    decide_tool_permission = partialmethod(_send, "decide_tool_permission")
+    deny_tool_permission = partialmethod(_send, "deny_tool_permission")
+    execute_skill = partialmethod(_send, "execute_skill")
+    withdraw_interject = partialmethod(_send, "withdraw_interject")
+    reclaim_pending_interjects = partialmethod(_send, "reclaim_pending_interjects")
+    take_recovered_interjects = partialmethod(_send, "take_recovered_interjects")
+    prepare_memory = partialmethod(_send, "prepare_memory")
+    prepare_tools = partialmethod(_send, "prepare_tools")
+    prepare_engines = partialmethod(_send, "prepare_engines")
+    warm_git = partialmethod(_send, "warm_git")
+    warm_lsp = partialmethod(_send, "warm_lsp")
+    queue_hook = partialmethod(_send, "queue_hook")
+    finalize_stop = partialmethod(_send, "finalize_stop")
+    invalidate_prompt = partialmethod(_send, "invalidate_prompt")
+
+    owns_session = partialmethod(_read, "owns_session")
+    get_current_session = partialmethod(_read, "get_current_session")
+    get_primary_agents = partialmethod(_read, "get_primary_agents")
+    get_agent = partialmethod(_read, "get_agent")
+    active_view = partialmethod(_read, "active_view")
+    session_snapshot = partialmethod(_read, "session_snapshot")
+    session_removal_busy = partialmethod(_read, "session_removal_busy")
+    get_session_project = partialmethod(_read, "get_session_project")
+    get_session_workdir = partialmethod(_read, "get_session_workdir")
+    get_context_usage_snapshot = partialmethod(_read, "get_context_usage_snapshot")
+    get_last_cache_stats = partialmethod(_read, "get_last_cache_stats")
+    resolve_session_for_runner = partialmethod(_read, "resolve_session_for_runner")
+    session_by_id = partialmethod(_read, "session_by_id")
+    is_session_pinned = partialmethod(_read, "is_session_pinned")
+    internal_delivery_is_busy = partialmethod(_read, "internal_delivery_is_busy")
+    build_session_context = partialmethod(_read, "build_session_context")

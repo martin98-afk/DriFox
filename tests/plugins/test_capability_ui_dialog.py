@@ -10,8 +10,8 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -21,8 +21,8 @@ def _fresh():
 
 
 def _pool(caps):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("ui")
     return CapabilityRegistry.get_instance().build_pool(
@@ -32,9 +32,9 @@ def _pool(caps):
 
 def test_every_catalog_cap_has_provider_or_is_exempt():
     """catalog 里登记的能力，至少在一个 surface 有实现（豁免项显式列出）。"""
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.catalog import CATALOG
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.catalog import CATALOG
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     bootstrap.ensure_registered("ui")
     bootstrap.ensure_registered("tool")
@@ -78,7 +78,7 @@ def test_no_duplicate_registration_lines():
     """register() 里不应有重复的 (cap_id, surface) 主实现注册。"""
     import re
 
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     src = open(ui_core.__file__, encoding="utf-8").read()
     body = src[src.find("def register(registry)"):]

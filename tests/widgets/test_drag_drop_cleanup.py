@@ -41,7 +41,7 @@ def _close_event() -> QCloseEvent:
 
 
 def test_sendable_text_edit_close_event_disables_drops(qapp):
-    from app.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
     edit = SendableTextEdit()
     assert edit.acceptDrops() is True, "前置：输入框默认接受拖放"
@@ -69,7 +69,7 @@ def test_project_selector_card_close_event_disables_all_drops(qapp):
 def test_model_list_editor_close_event_disables_internal_move(qapp):
     from PyQt5.QtWidgets import QListWidget
 
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     editor = ModelListEditorWidget(["m1", "m2"])
     assert editor.listWidget.dragDropMode() == QListWidget.InternalMove, "前置：允许内部拖拽排序"
@@ -83,7 +83,7 @@ def test_chat_area_module_drop_zone_cleared_by_host_close_event():
     ChatAreaModule 是 UIModule（非 QWidget），Qt 不会调用它的 closeEvent；
     chat_container 的拖放注册只能在宿主窗口关闭时摘除。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host.chat_container = MagicMock()
@@ -95,7 +95,7 @@ def test_chat_area_module_drop_zone_cleared_by_host_close_event():
 
 def test_input_card_module_drop_zones_cleared_by_host_close_event():
     """输入卡与附件区拖放热区同样由宿主窗口清理。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host.chat_container = MagicMock()
@@ -110,7 +110,7 @@ def test_input_card_module_drop_zones_cleared_by_host_close_event():
 
 def test_release_drop_targets_tolerates_missing_widgets():
     """热区尚未装配（None）或访问抛错时不得中断关闭流程。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock(spec=[])  # 无任何热区属性
     OpenAIChatToolWindow._release_drop_targets(host)  # 不抛即通过
@@ -127,7 +127,7 @@ def test_release_drop_targets_tolerates_missing_widgets():
 
 
 def test_tray_manager_cleanup_hides_icon():
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     tm = TrayManager.__new__(TrayManager)  # 避开单例 __init__ 的真托盘创建
     icon = MagicMock()
@@ -144,7 +144,7 @@ def test_tray_manager_cleanup_swallows_deleted_icon():
     """已销毁（sip.isdeleted）的图标：跳过操作，置空且不抛。"""
     from PyQt5 import sip
 
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     tm = TrayManager.__new__(TrayManager)
     icon = MagicMock()
@@ -166,9 +166,9 @@ def test_about_to_quit_calls_tray_cleanup_first(monkeypatch):
 
     顺序即语义：托盘注册摘除越早，退出期 Shell 回调窗口越小。
     """
-    from app import tray_manager as tray_mod
-    from app.main_widget import OpenAIChatToolWindow
-    from app.core.infra import window_registry as wr_mod
+    from plugins.qt_frontend import tray_manager as tray_mod
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend import window_registry as wr_mod
 
     calls: list = []
 
@@ -190,9 +190,9 @@ def test_about_to_quit_calls_tray_cleanup_first(monkeypatch):
 
 def test_about_to_quit_continues_after_tray_cleanup_failure(monkeypatch):
     """托盘清理抛异常不得中断退出保存链（退出期批量保存是用户数据保障）。"""
-    from app import tray_manager as tray_mod
-    from app.core.infra import window_registry as wr_mod
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend import tray_manager as tray_mod
+    from plugins.qt_frontend import window_registry as wr_mod
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     calls: list = []
 

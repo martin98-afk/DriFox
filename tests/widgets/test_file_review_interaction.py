@@ -7,11 +7,11 @@ from unittest.mock import Mock
 
 import pytest
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets import file_undo_review, ui_helpers
-from app.widgets.diff_report_task import DiffReportQueue
-from app.widgets.diff_snapshot import SnapshotReport
+from plugins.qt_frontend.widgets import file_undo_review, ui_helpers
+from plugins.qt_frontend.widgets.diff_report_task import DiffReportQueue
+from plugins.qt_frontend.widgets.diff_snapshot import SnapshotReport
 from tools.eol_guard import write_text_keep_eol
 
 panel_module = import_module("plugins.system-file-changes.ui.changes_panel")
@@ -112,6 +112,80 @@ def test_close_with_pending_selection_drops_both_previews(qtbot, review, delayed
     load.assert_not_called()
 
 
+def test_file_keys_keep_focus_and_feedback_after_refresh(qtbot, monkeypatch, owner, changes):
+    monkeypatch.setattr(panel_module.Animations, "motion_enabled", staticmethod(lambda: False))
+    panel = panel_module.FileChangesPanel(owner)
+    QVBoxLayout(owner).addWidget(panel)
+    panel.set_changes(changes, owner, "test")
+    owner.show()
+    first, second, last = (panel.files.itemAt(i).widget() for i in range(3))
+    first.setFocus()
+    qtbot.waitUntil(first.hasFocus)
+    qtbot.keyClick(first, Qt.Key_Down)
+    assert second.hasFocus() and second._chevron.progress == 1
+    assert not second._chevron._slide.state()
+    panel.set_changes([changes[0], dict(changes[1], deletions=3), changes[2]], owner, "test")
+    assert second.hasFocus() and second._removed.text() == "−3"
+    qtbot.keyClick(second, Qt.Key_End)
+    assert last.hasFocus()
+    qtbot.keyClick(last, Qt.Key_Down)
+    assert last.hasFocus()
+    qtbot.keyClick(last, Qt.Key_Up)
+    assert second.hasFocus()
+    qtbot.keyClick(second, Qt.Key_Home)
+    assert first.hasFocus()
+
+
+def test_more_files_clips_rows_and_reverses(qtbot, monkeypatch, owner, changes):
+    monkeypatch.setattr(panel_module.Animations, "motion_enabled", staticmethod(lambda: True))
+    panel = panel_module.FileChangesPanel(owner)
+    QVBoxLayout(owner).addWidget(panel, 0, Qt.AlignTop)
+    owner.resize(660, 760)
+    rows = changes + [dict(changes[0], path=f"extra{i}.py") for i in range(5)]
+    panel.set_changes(rows, owner, "test")
+    owner.show()
+    qtbot.waitExposed(owner)
+    first = panel.files.itemAt(0).widget()
+    pitch = panel.files.itemAt(1).widget().y() - first.y()
+    closed = panel.more.y()
+    positions = []
+    panel.heightChanged.connect(lambda: positions.append(panel.sizeHint().height()))
+    panel.more.setFocus()
+    qtbot.keyClick(panel.more, Qt.Key_Space)
+    motion = panel._file_motion
+    motion.pause()
+    qtbot.waitUntil(lambda: panel.files.count() == len(rows))
+    motion.setCurrentTime(motion.duration() // 3)
+    qtbot.waitUntil(lambda: panel.more.y() > closed)
+    full = closed + 5 * pitch
+    assert closed < panel.more.y() < full
+    assert [panel.files.itemAt(i).widget().y() for i in range(8)] == [first.y() + i * pitch for i in range(8)]
+    mid = panel.sizeHint().height()
+    panel.more.click()
+    assert abs(panel.sizeHint().height() - mid) <= 1
+    qtbot.waitUntil(lambda: panel.files.count() == 3 and panel.more.y() == closed)
+    assert first is panel.files.itemAt(0).widget()
+    assert len(set(positions)) >= 3
+
+    panel.more.click()
+    qtbot.waitUntil(lambda: panel.more.y() == full and motion.state() == motion.Stopped)
+    panel.more.click()
+    motion.pause()
+    motion.setCurrentTime(motion.duration() // 3)
+    qtbot.waitUntil(lambda: panel.more.y() < full)
+    panel.set_changes([dict(rows[0], additions=7), *rows[1:]], owner, "test")
+    assert first._added.text() == "+7"
+    assert panel.files.count() == 8 and panel.more.y() > closed
+    panel.more.click()
+    qtbot.waitUntil(lambda: panel.more.y() == full and motion.state() == motion.Stopped)
+    monkeypatch.setattr(panel_module.Animations, "motion_enabled", staticmethod(lambda: False))
+    panel.more.click()
+    assert panel.files.count() == 3
+    panel.more.click()
+    qtbot.waitUntil(lambda: panel.files.count() == len(rows))
+    assert panel.sizeHint().height() >= full
+
+
 def test_keeps_updated_row_and_cancels_pending_batches(qtbot, monkeypatch, owner, changes):
     panel = panel_module.FileChangesPanel(owner)
     rows = [*changes, *[dict(changes[0], path=f"new{i}") for i in range(64)]]
@@ -183,7 +257,7 @@ def test_open_diff_in_order_once_and_only_in_original_session(qtbot, monkeypatch
 
 
 def test_servo_undo_page_follows_selected_file(qtbot, owner, changes):
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")

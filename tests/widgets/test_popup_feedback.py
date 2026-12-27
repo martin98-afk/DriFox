@@ -5,8 +5,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QScrollArea, QStyledItemDelegate
 
-from app.ui import ComboBox
-from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+from plugins.qt_frontend.qt import ComboBox
+from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
 
 @pytest.mark.parametrize("completion", [False, True])
@@ -46,7 +46,7 @@ def test_large_popup_sizes_visible_rows_only(qapp, qtbot, completion):
 
 
 def test_reload_inserts_data_before_mounting_row_widgets(qtbot, qapp):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -66,7 +66,7 @@ def test_reload_inserts_data_before_mounting_row_widgets(qtbot, qapp):
 
 
 def test_model_scroll_bounds_widgets_and_restores_state(qtbot):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
 
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -104,8 +104,8 @@ def test_model_scroll_bounds_widgets_and_restores_state(qtbot):
 def test_model_edit_hint_follows_focus_and_reverses(qtbot, monkeypatch):
     from PyQt5.QtCore import QEvent
 
-    from app.utils.motion import Animations
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     editor = ModelListEditorWidget(["测试"])
@@ -130,7 +130,7 @@ def test_model_edit_hint_follows_focus_and_reverses(qtbot, monkeypatch):
 
 
 def test_repeated_small_additions_also_release_old_model_rows(qtbot):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
 
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -149,7 +149,7 @@ def test_repeated_small_additions_also_release_old_model_rows(qtbot):
 
 
 def test_bulk_prepend_keeps_sort_focus_geometry_and_switches(qtbot):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     editor = ModelListEditorWidget(["原模型", "保留"])
     qtbot.addWidget(editor)
@@ -178,7 +178,7 @@ def test_bulk_prepend_keeps_sort_focus_geometry_and_switches(qtbot):
 
 def test_slow_initial_rows_yield_and_finish_current_viewport(qtbot, monkeypatch):
     from itertools import count
-    from app.widgets import model_list_edit_dialog as model_list
+    from plugins.qt_frontend.widgets import model_list_edit_dialog as model_list
 
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -200,7 +200,7 @@ def test_slow_initial_rows_yield_and_finish_current_viewport(qtbot, monkeypatch)
 
 
 def test_filter_keeps_results_in_place_before_parent_relayout(qtbot):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     area = QScrollArea()
     qtbot.addWidget(area)

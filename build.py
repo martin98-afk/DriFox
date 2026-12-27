@@ -68,8 +68,8 @@ to_remove_windows = [
     "numpy",
     "PyQt5/Qt5/bin/Qt5XmlPatterns.dll",
     # KaTeX 样式优先加载 WOFF2，KaTeX 的每个字形系列均随包提供该格式。
-    "app/resources/web/vendor/katex/fonts/*.woff",
-    "app/resources/web/vendor/katex/fonts/*.ttf",
+    "plugins/qt_frontend/resources/web/vendor/katex/fonts/*.woff",
+    "plugins/qt_frontend/resources/web/vendor/katex/fonts/*.ttf",
     # 注意：libEGL.dll/libGLESv2.dll/d3dcompiler_47.dll 是 ANGLE 三件套，必须保留。
     # main.py 强制 AA_UseOpenGLES（ANGLE→D3D11），缺 libGLESv2 会导致启动即
     # "Failed to create OpenGL context" 崩溃（2026-09-08 v0.5.10b2 实测踩坑）。
@@ -156,22 +156,6 @@ else:
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
     "quickjs",  # 本地 PTC 独立进程动态加载
-    # gateway adapter 模块（也是 importlib.import_module 动态加载）
-    "app.gateway.adapters.wecom",
-    "app.gateway.adapters.dingtalk",
-    "app.gateway.adapters.telegram",
-    "app.gateway.adapters.discord",
-    "app.gateway.adapters.feishu",
-    "app.gateway.adapters.extra",
-    # system 插件工具（plugins/system/tools/*.py 运行时加载）引用的 app 内模块
-    "app.tools.process_job",
-    "app.tools.command_runtime",
-    # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，
-    # PyInstaller 分析不到，漏打会导致 system-transports/stream-sinks 加载失败
-    "app.plugins.sdk",
-    # system-team 插件 UI 抽屉（plugins/system-team/ui/drawer.py）引用，主代码零静态引用，
-    # 漏打会导致抽屉控制器加载失败（No module named）、输入框抽屉不显示团队成员
-    "app.widgets.team_member_tray",
     # 工作台终端插件动态加载 Qt 通道和平台 PTY。
     "PyQt5.QtWebChannel",
     *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
@@ -230,25 +214,27 @@ if platform.system() == "Windows":
     # pywin32 的 COM 浏览器会带入 PythonWin 及其 MFC 依赖。
     _exclude_modules.append("win32ui")
 
+def runtime_packages():
+    """收集所有声明了系统服务的包。业务组件仍以源文件随插件分发。"""
+    from drifox_zero.distribution import bundled, configure
+
+    configure(base_dir)
+    return ["drifox_zero", "fox_runtime", *(f"plugins.{name}" for name in bundled())]
+
+
 def hidden_imports():
-    # 收集由插件和核心懒加载的子模块。
+    # 组件通过服务惰性加载，静态分析无法发现未导入的实现及其第三方依赖。
     from PyInstaller.utils.hooks import collect_submodules
 
-    from app.plugins.sdk import _SYMBOLS
-
-    # 外置插件经 SDK 懒加载宿主模块，PyInstaller 无法静态发现这些依赖。
-    sdk_modules = sorted({module for module, _ in _SYMBOLS.values() if module.startswith("app.")})
-    return list(dict.fromkeys(
-        collect_submodules("app.core") + collect_submodules("app.plugins") + collect_submodules("app.ui")
-        + _hidden_imports + sdk_modules
-    ))
+    modules = [module for package in runtime_packages() for module in collect_submodules(package)]
+    return list(dict.fromkeys([*_hidden_imports, *modules]))
 
 
-vendor_dir = "app/resources/web/vendor"
+vendor_dir = "plugins/qt_frontend/resources/web/vendor"
 bundle_data = [
-    ("app/resources/sounds", "app/resources/sounds"),
-    ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
-    ("app/resources/web/servo-svg-motion.js", "app/resources/web"),
+    ("plugins/qt_frontend/resources/sounds", "plugins/qt_frontend/resources/sounds"),
+    ("plugins/qt_frontend/resources/web/servo-scrollbars.js", "plugins/qt_frontend/resources/web"),
+    ("plugins/qt_frontend/resources/web/servo-svg-motion.js", "plugins/qt_frontend/resources/web"),
     ("plugins", "plugins"),
     *((f"{vendor_dir}/{name}", vendor_dir) for name in (
         "canvg.min.js", "canvg-notices.txt", "mermaid-svg-metrics.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
@@ -266,16 +252,13 @@ if any(_oauth_public.values()):
     _oauth_dir = tempfile.TemporaryDirectory(prefix="drifox-oauth-")
     _oauth_file = Path(_oauth_dir.name) / "sync_oauth.json"
     _oauth_file.write_bytes(json.dumps(_oauth_public).encode())
-    bundle_data.append((str(_oauth_file), "app/core/sync"))
+    bundle_data.append((str(_oauth_file), "plugins/integrations/sync"))
 
 
 
 def build_native_webviews(root: Path):
-    """构建当前平台的 Servo 宿主、媒体依赖及系统视频桥。"""
+    """准备当前平台的 Servo 宿主二进制（由预编译产物提供）。"""
     binaries = []
-    build_env = os.environ.copy()
-    build_env.setdefault("PYTHON3", sys.executable)
-    build_env.setdefault("PYTHON", sys.executable)
     # Servo 宿主一律取 DriFox-Servo 的 CI 产物，主仓不再自行编译。
     # 自建单平台需要 30 分钟以上，且要本地维护 servo 源码克隆与版本对齐。
     prebuilt = os.environ.get("DRIFOX_SERVO_HOST_PREBUILT")
@@ -293,19 +276,6 @@ def build_native_webviews(root: Path):
     for dll in sorted(prebuilt_path.parent.glob("*.dll")):
         binaries.append((str(dll), "native/bin"))
     media_runtime = []
-    if sys.platform in ("win32", "darwin"):
-        player_manifest = root / "native" / "browser-webview2" / "Cargo.toml"
-        player_build = subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--manifest-path", str(player_manifest),
-             "--message-format=json-render-diagnostics"],
-            check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
-        )
-        player_dll = next(
-            name for line in player_build.stdout.splitlines()
-            for name in json.loads(line).get("filenames", [])
-            if Path(name).name in {"drifox_browser_webview2.dll", "libdrifox_browser_webview2.dylib"}
-        )
-        binaries.append((player_dll, "native/bin"))
     return binaries, media_runtime
 
 
@@ -461,6 +431,33 @@ def inject_macos_info_plist(dist_path):
         print("  [Plist] 已重签 .app（adhoc，deep）")
 
 
+def precompile_host_plugins(plugins: Path) -> int:
+    """只为宿主常规 import 生成有源码哈希校验的字节码。构建缓存绝不取自工作区。"""
+    import py_compile
+
+    count = 0
+    for manifest in plugins.glob("*/.drifox-plugin/plugin.json"):
+        directory = manifest.parents[1]
+        if (
+            directory.is_symlink()
+            or not directory.name.isidentifier()
+            or not (directory / "services/__init__.py").is_file()
+        ):
+            continue
+        for path in directory.rglob("*.py"):
+            if path.is_symlink() or any(p in {"deps", "tests", "__pycache__"} for p in path.relative_to(plugins).parts):
+                continue
+            py_compile.compile(
+                str(path),
+                dfile=path.relative_to(plugins.parent).as_posix(),
+                doraise=True,
+                optimize=0,
+                invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+            )
+            count += 1
+    return count
+
+
 def post_build_cleanup(dist_path):
     """Post-build cleanup to reduce package size"""
     targets = _cleanup_targets(dist_path)
@@ -503,6 +500,10 @@ def post_build_cleanup(dist_path):
                         print(f"  [Cleanup] removed cache: {os.path.join(root, d)}")
                     except Exception as e:
                         print(f"  [Cleanup] remove cache {d} failed: {e}")
+
+        plugin_root = Path(t).parent / "Resources/plugins" if is_resources else Path(t) / "plugins"
+        if plugin_root.is_dir() and not plugin_root.is_symlink():
+            print(f"  [Compile] checked-hash cache: {precompile_host_plugins(plugin_root)}")
 
 
 if __name__ == "__main__":

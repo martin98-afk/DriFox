@@ -5,10 +5,11 @@ import queue
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
-from PyQt5.QtCore import QObject
+from plugins.foundation.infra.dispatch import Worker
 
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.main_widget import OpenAIChatToolWindow
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.conversation.backend import _put_hook_message
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_widget(target_sid="session-A"):
@@ -19,7 +20,9 @@ def _make_widget(target_sid="session-A"):
     session = NS(session_id=target_sid, metadata={}, add_user_message=Mock())
     w.session_manager = Mock()
     w.session_manager.get_current_session.return_value = session
-    w.backend = NS(_hook_message_queue=queue.Queue())
+    messages = queue.Queue()
+    w.backend = NS(queue_hook=lambda message: _put_hook_message(messages, message))
+    w.messages = messages
     w._get_session_model_config = lambda sid: {}
     w._commit_message_change = lambda: None
     return w
@@ -27,7 +30,7 @@ def _make_widget(target_sid="session-A"):
 
 def _make_worker(session_id, hook_queue):
     worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    QObject.__init__(worker)
+    Worker.__init__(worker)
     worker.tool_executor = NS(_backend=NS(_hook_message_queue=hook_queue))
     worker.session_id = session_id
     worker._live_messages = []
@@ -42,7 +45,7 @@ def test_interject_only_consumed_by_its_own_session_worker():
     OpenAIChatToolWindow._interject_entry(
         widget, {"text": "只给 A 的插话"}, show_user_card=False,
     )
-    q = widget.backend._hook_message_queue
+    q = widget.messages
 
     other = _make_worker("session-B", q)
     other_session = []

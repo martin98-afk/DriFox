@@ -26,7 +26,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.widgets.flow_layout import FlowLayout  # noqa: E402
+from plugins.qt_frontend.widgets.flow_layout import FlowLayout  # noqa: E402
 
 
 @pytest.fixture(scope="module")

@@ -23,10 +23,10 @@ import pytest
 @pytest.fixture()
 def isolated_app_data(monkeypatch):
     tmp = Path(tempfile.mkdtemp())
-    import app.utils.utils as U
+    import plugins.foundation.utils.app_paths as U
 
     monkeypatch.setattr(U, "get_app_data_dir", lambda: tmp)
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     R._shortcuts_cache = None
     yield tmp
@@ -35,7 +35,7 @@ def isolated_app_data(monkeypatch):
 
 @pytest.fixture()
 def clean_cmd_manager():
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     mgr = CommandManager.get_instance()
     saved = dict(mgr._commands)
@@ -45,7 +45,7 @@ def clean_cmd_manager():
 
 @pytest.fixture()
 def clean_registry():
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry.get_instance()
     reg.reset()
@@ -55,7 +55,7 @@ def clean_registry():
 
 def test_same_source_md_reuses_short_name(isolated_app_data, clean_cmd_manager, clean_registry):
     """本插件自己的 md 命令已占用短名 → UI 入口仍复用短名（合并成一条）"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="quick-screenshot",
@@ -71,7 +71,7 @@ def test_same_source_md_reuses_short_name(isolated_app_data, clean_cmd_manager, 
 
 def test_foreign_command_still_namespaced(isolated_app_data, clean_cmd_manager, clean_registry):
     """短名被其它来源占用 → 仍加插件前缀（不抢占他人命令）"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="shared-id",
@@ -86,7 +86,7 @@ def test_foreign_command_still_namespaced(isolated_app_data, clean_cmd_manager, 
 
 def test_builtin_command_still_namespaced(isolated_app_data, clean_cmd_manager, clean_registry):
     """内置命令（source 为空）同名 → 仍加前缀"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="history",
@@ -101,7 +101,7 @@ def test_builtin_command_still_namespaced(isolated_app_data, clean_cmd_manager, 
 
 def test_legacy_shortcut_key_migrated(isolated_app_data, clean_cmd_manager, clean_registry):
     """旧版 <plugin>:<base> 键在合并后一次性迁移到短名，旧键删除"""
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     R.save_ui_command_shortcut("quick-screenshot:quick-screenshot", "Ctrl+Shift+S")
 
@@ -116,8 +116,8 @@ def test_legacy_shortcut_key_migrated(isolated_app_data, clean_cmd_manager, clea
 
 def test_json_shortcut_wins_over_md(isolated_app_data, clean_cmd_manager, clean_registry):
     """shortcuts.json 优先级高于 md frontmatter"""
-    from app.core.commands.command_manager import CommandType
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     clean_cmd_manager.register(
         name="cmd-a",
@@ -134,7 +134,7 @@ def test_json_shortcut_wins_over_md(isolated_app_data, clean_cmd_manager, clean_
 
 def test_md_shortcut_used_when_json_empty(isolated_app_data, clean_cmd_manager, clean_registry):
     """JSON 无映射时沿用同源 md 的快捷键（合并后不丢用户旧配置）"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="cmd-b",
@@ -150,7 +150,7 @@ def test_md_shortcut_used_when_json_empty(isolated_app_data, clean_cmd_manager, 
 
 def test_no_shortcut_for_foreign_md(isolated_app_data, clean_cmd_manager, clean_registry):
     """其它插件的 md 快捷键不被借用"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="cmd-c",
@@ -166,7 +166,7 @@ def test_no_shortcut_for_foreign_md(isolated_app_data, clean_cmd_manager, clean_
 
 def test_shortcuts_json_isolated_file(isolated_app_data):
     """迁移写入落在隔离的数据目录内（不污染真实用户配置）"""
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     R.save_ui_command_shortcut("x:y", "Ctrl+5")
     f = isolated_app_data / "plugins/user-custom/shortcuts.json"

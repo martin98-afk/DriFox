@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
+from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
 
 
 def _make_host(projects, workdirs_per_project):
@@ -34,7 +34,7 @@ def _make_host(projects, workdirs_per_project):
 
 @pytest.fixture
 def panel_with_host(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode(PANEL_MODE_LIST, persist=False)
     # 注入 host（模拟 TabManagerWindow 已挂上去）

@@ -17,8 +17,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QFrame, QLabel, QScrollArea, QWidget  # noqa: E402
 
-from app.utils.design_tokens import Colors  # noqa: E402
-from app.widgets.status_dot import StatusDot  # noqa: E402
+from plugins.qt_frontend.utils.design_tokens import Colors  # noqa: E402
+from plugins.qt_frontend.widgets.status_dot import StatusDot  # noqa: E402
 
 
 def _load_todo_panel_cls():

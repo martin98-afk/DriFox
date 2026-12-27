@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_HANDLER = _REPO_ROOT / "app" / "core" / "local_service" / "session_handler.py"
+_HANDLER = _REPO_ROOT / "plugins" / "integrations" / "local_service" / "session_handler.py"
 
 
 def _src() -> str:
@@ -72,14 +72,14 @@ def test_gateway_uses_args_1_and_2():
 
 def test_config_key_default_true():
     """默认 True（保持现状，避免无人值守场景静默失败）"""
-    from app.tools.sandbox import SandboxConfig
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
 
     cfg = SandboxConfig(config_path=":memory:")
     assert bool(cfg.get("gateway_auto_approve")) is True
 
 
 def test_config_key_can_be_set_false():
-    from app.tools.sandbox import SandboxConfig
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
 
     cfg = SandboxConfig(config_path=":memory:")
     cfg.set("gateway_auto_approve", False)
@@ -88,7 +88,7 @@ def test_config_key_can_be_set_false():
 
 def test_config_key_in_default_config():
     """键必须在 DEFAULT_CONFIG（配置层单一真源）"""
-    from app.tools.sandbox import DEFAULT_CONFIG
+    from plugins.tool_runtime.toolkit.sandbox import DEFAULT_CONFIG
 
     assert "gateway_auto_approve" in DEFAULT_CONFIG
 
@@ -98,8 +98,8 @@ def test_config_key_in_default_config():
 
 def test_sandbox_allow_verdict_permits_when_gate_false(tmp_path, monkeypatch):
     """gateway_auto_approve=False 但沙箱判 allow → 仍放行（不是一律拒绝）"""
-    from app.tools import sandbox
-    from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_runtime.toolkit import sandbox
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     monkeypatch.setattr(
         sandbox,
@@ -117,7 +117,7 @@ def test_sandbox_allow_verdict_permits_when_gate_false(tmp_path, monkeypatch):
 
 def test_sandbox_confirm_verdict_denies_when_gate_false():
     """gateway_auto_approve=False 且沙箱判 confirm → 拒绝（核心行为）"""
-    from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     cfg = SandboxConfig(config_path=":memory:")
     cfg.set("sandbox_enabled", True)
@@ -128,7 +128,7 @@ def test_sandbox_confirm_verdict_denies_when_gate_false():
 
 def test_sandbox_disabled_all_allow():
     """沙箱关闭时全放行（gate=False 也不影响，因为判定为 allow）"""
-    from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     cfg = SandboxConfig(config_path=":memory:")
     cfg.set("sandbox_enabled", False)

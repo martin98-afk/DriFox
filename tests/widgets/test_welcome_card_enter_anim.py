@@ -3,8 +3,8 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QPainter
 
-from app.utils.design_tokens import Animations
-from app.widgets.welcome_fox import WelcomeFox
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.welcome_fox import WelcomeFox
 
 
 def test_fox_animation_lifecycle(qtbot, monkeypatch):
@@ -98,7 +98,7 @@ def test_fox_keeps_its_silhouette_at_both_transitions(qtbot):
 def test_tail_tip_moves_while_root_stays_in_place(qtbot):
     from math import pi
 
-    from app.widgets.fox_run import draw_tail
+    from plugins.qt_frontend.widgets.fox_run import draw_tail
 
     def tail(stride, reach):
         image = QImage(200, 200, QImage.Format_ARGB32_Premultiplied)
@@ -116,7 +116,7 @@ def test_tail_tip_moves_while_root_stays_in_place(qtbot):
 
 
 def test_ears_sweep_back_without_moving_their_roots(qtbot):
-    from app.widgets.fox_run import draw_ears
+    from plugins.qt_frontend.widgets.fox_run import draw_ears
 
     def ears(sweep):
         image = QImage(100, 100, QImage.Format_ARGB32_Premultiplied)

@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins import deps_loader
+from drifox_zero import deps_loader
 
 
 # ─────────────────────── 跨副本类型失配的机制本身 ───────────────────────
@@ -173,7 +173,7 @@ def test_http_stack_hygiene_silent_when_same_site(monkeypatch):
     """httpx 与 httpcore 同目录（正常安装）时不得产生任何告警。"""
     from loguru import logger
 
-    import app.utils.http_client as hc
+    import plugins.foundation.utils.http_client as hc
 
     records: list = []
     sink_id = logger.add(lambda m: records.append(m), level="WARNING")
@@ -190,7 +190,7 @@ def test_http_stack_hygiene_warns_on_split_install(monkeypatch, tmp_path: Path):
     """httpx 与 httpcore 来自不同安装位置时必须告警，且信息里带两处路径。"""
     from loguru import logger
 
-    import app.utils.http_client as hc
+    import plugins.foundation.utils.http_client as hc
 
     fake_httpx = types.SimpleNamespace(
         __version__="0.29.0",
@@ -216,7 +216,7 @@ def test_http_stack_hygiene_runs_only_once(monkeypatch, tmp_path: Path):
     """自检进程级只做一次：建 client 是热路径，不能每轮都算路径。"""
     from loguru import logger
 
-    import app.utils.http_client as hc
+    import plugins.foundation.utils.http_client as hc
 
     fake_httpx = types.SimpleNamespace(
         __version__="0.29.0",

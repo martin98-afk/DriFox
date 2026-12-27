@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QEvent, QObject
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from app.widgets.custom_title_bar import CustomTitleBar
+from plugins.qt_frontend.widgets.custom_title_bar import CustomTitleBar
 
 
 @pytest.mark.parametrize("width", [64, 360])

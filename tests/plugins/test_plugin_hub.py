@@ -10,9 +10,9 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QPushButton, QWidget
 import pytest
 
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.registries import sidebar_entries
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.capabilities import ui_core
+from plugins.qt_frontend import sidebar_entries
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
@@ -120,7 +120,7 @@ def test_servo_hub_long_press_drags_unopened_card_to_bottom(hub, qtbot, monkeypa
 
 
 def test_installed_entries_and_theme_refresh_via_ui_event_bus(hub, monkeypatch):
-    from app.core.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, UIEventBus
+    from plugins.foundation.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, UIEventBus
 
     bus = UIEventBus()
     entries, theme = Mock(), Mock()
@@ -172,7 +172,10 @@ def _open_positions(hub, qtbot, row="", *, hover=False):
 def test_compact_action_gaps_are_inert(studio, qtbot):
     js = studio.js
     studio.page.setFixedWidth(401)
-    qtbot.waitUntil(lambda: js("window.innerWidth") == 401)
+    # Servo 先更新视口，随后才会触发 resize 并重排卡片。等实际双列布局再取悬停坐标。
+    qtbot.waitUntil(
+        lambda: js("window.innerWidth === 401 && document.querySelectorAll('.hub-row')[1]?.children.length === 2")
+    )
     studio.point(".hub-open .hub-title")
     qtbot.waitUntil(lambda: js("document.querySelector('.hub-actions').offsetWidth") > 0)
     buttons = js("""Array.from(document.querySelector('.hub-actions').children, b=>{
@@ -277,6 +280,67 @@ def test_sidebar_bound_entry_menu_moves_its_card_without_invoking_click(hub, qtb
     click.assert_not_called()
 
 
+def test_hub_tiles_tint_by_place_label(hub, qtbot):
+    """副标题与颜色严格一一对应：副标题文本相同颜色必相同，9 类位置文本互相区分。"""
+    js = hub.js
+    original = js("entries.map(e => ({...e}))")
+    specs = [
+        ("card", "left", False, "甲左侧", "k1", "p-card"),
+        ("window", "left", False, "乙左侧", "k2", "p-win"),
+        ("sidebar", "left", False, "戌左侧", "k13", "p-side-docked"),
+        ("card", "right", False, "丙右侧", "k3", "p3"),
+        ("sidebar", "right", False, "丁右侧", "k4", "p4"),
+        ("card", "top", False, "戊上方", "k5", "p5"),
+        ("window", "bottom", False, "己下方", "k6", "p6"),
+        ("card", "full", False, "庚聊天区", "k7", "p7"),
+        ("sidebar", "completion", False, "辛输入框上方", "k8", "p8"),
+        ("window", "", False, "壬独立窗口", "k9", "p9"),
+        ("sidebar", "", False, "癸点击执行", "k10", "p10"),
+        ("card", "left", True, "子新标签页", "k11", "p11"),
+        ("window", "left", True, "丑新标签页", "k12", "p12"),
+    ]
+    payload = [
+        {"id": f"{k}:{key}", "key": key, "kind": k, "container": cont, "launcher": launcher,
+         "plugin": plugin, "title": title, "badge": "", "icon": "", "pinned": False}
+        for k, cont, launcher, title, key, plugin in specs
+    ]
+    js("entries = " + json.dumps(payload) + "; render();")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.hub-card:not(.hub-create)').length") == len(specs))
+    try:
+        rows = js("""Array.from(document.querySelectorAll('.hub-card:not(.hub-create)'), card => {
+            const place = card.querySelector('.hub-place')?.textContent || '';
+            const icon = card.querySelector('.hub-icon');
+            const sub = card.querySelector('.hub-place');
+            return {
+                title: card.querySelector('.hub-title').textContent,
+                place,
+                tint: card.style.getPropertyValue('--tint'),
+                iconBorderColor: getComputedStyle(icon).borderTopColor,
+                placeColor: sub ? getComputedStyle(sub).color : '',
+            };
+        })""")
+        by_title = {row["title"]: row for row in rows}
+        assert sorted(r["place"] for r in rows) == sorted([
+            "左侧", "左侧", "左侧", "右侧", "右侧", "上方", "下方", "聊天区",
+            "输入框上方", "独立窗口", "点击执行", "新标签页", "新标签页",
+        ])
+
+        # 副标题同为“左侧”/“右侧”/“新标签页”，即便 kind、container(对 launcher 而言)、plugin 都不同，颜色也完全一致。
+        for group in (("甲左侧", "乙左侧", "戌左侧"), ("丙右侧", "丁右侧"), ("子新标签页", "丑新标签页")):
+            for m in group[1:]:
+                for field in ("tint", "iconBorderColor", "placeColor"):
+                    assert by_title[group[0]][field] == by_title[m][field], (group, field)
+
+        # 副标题不同的 9 个类别，底色标量（--tint）、图标边框颜色、副标题文字颜色 9 款各不相同。
+        unique_places = set(expected for r in rows for expected in (r["place"],))
+        assert len(unique_places) == 9
+        assert len({r["tint"] for r in rows}) == 9
+        assert len({r["iconBorderColor"] for r in rows}) == 9
+        assert len({r["placeColor"] for r in rows}) == 9
+    finally:
+        js("entries = " + json.dumps(original) + "; render();")
+
+
 def test_menu_keyboard_and_hide_resume(hub, qtbot):
     page = hub.page
     hub.point(".search input", Qt.MouseButton.LeftButton)
@@ -373,8 +437,20 @@ def test_focus_transfer_dismisses_menu_and_pin_does_not_open(hub, qtbot):
     assert hub.page.isVisible()
 
 
+def test_hub_search_combines_plugin_id_and_title(hub, qtbot):
+    js = hub.js
+    js("search.input.value = '  TEST-WIN   窗口 '; search.input.dispatchEvent(new Event('input'))")
+    titles = "Array.from(document.querySelectorAll('.hub-open .hub-title'), node => node.textContent)"
+    qtbot.waitUntil(lambda: js(titles) == ["B 窗口"])
+    js("search.input.value = '卡片 test-win'; search.input.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js(titles) == [])
+    assert not js("document.querySelector('.hub-empty').hidden")
+    js("search.input.value = ''; search.input.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: len(js(titles)) == 3)
+
+
 def test_pin_and_unpin_in_place_including_after_reopening(hub, qtbot, monkeypatch):
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     pinned = set()
     monkeypatch.setattr(sidebar_entries, "get_pinned_plugins", lambda: pinned)
@@ -460,16 +536,16 @@ def test_search_shortcut_and_enter_skip_composition(hub, qtbot):
 @pytest.fixture
 def studio(hub, monkeypatch, tmp_path, qtbot):
     page_module = import_module("plugins.plugin-hub.ui.page")
-    from app.plugins import ui_trial as preview
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend import ui_trial as preview
+    from plugins.extension_host.managers.plugin_manager import PluginManager
     from tools.eol_guard import write_text_keep_eol
 
     root = tmp_path / "plugins/test-card"
     (root / "ui").mkdir(parents=True)
     write_text_keep_eol(root / "ui/__init__.py", "# 原插件")
-    info = SimpleNamespace(plugin_type="user", path=root, overridden_by="", is_system=False)
+    info = SimpleNamespace(plugin_type="user", path=root, overridden_by="", is_system=False, manifest={})
     monkeypatch.setitem(PluginManager.get_instance()._plugins, "test-card", info)
-    monkeypatch.setattr(preview, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(preview, "base_paths", SimpleNamespace(get_app_data_dir=lambda: tmp_path))
     hub.writer = Mock()
     hub.user_plugins = {"test-card"}
 
@@ -1080,7 +1156,7 @@ def test_draft_drawer_rename_trash_undo_and_erase(studio, qtbot):
 def test_draft_inline_prompt_fill_writes_input_area_without_sending_or_leaving(studio, qtbot):
     from PyQt5.QtWidgets import QPlainTextEdit, QVBoxLayout, QWidget
 
-    from app.utils.input_context import create_context
+    from plugins.qt_frontend.utils.input_context import create_context
 
     class FakeHost(QWidget):
         pass
@@ -1120,7 +1196,7 @@ def test_draft_inline_prompt_fill_writes_input_area_without_sending_or_leaving(s
 
 
 def test_installed_plugin_annotate_copy_and_continue_after_install(studio, qtbot, tmp_path, monkeypatch):
-    from app.plugins.ui_trial import UITrial
+    from plugins.qt_frontend.ui_trial import UITrial
     from tools.eol_guard import write_text_keep_eol as write
 
     page = studio.page

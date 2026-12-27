@@ -28,8 +28,8 @@ from unittest.mock import patch
 
 import pytest
 
-from app.constants import PARAM_SCHEMA
-from app.core.modelmeta import model_capabilities as mc
+from plugins.foundation.constants import PARAM_SCHEMA
+from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -40,8 +40,8 @@ from app.core.modelmeta import model_capabilities as mc
 class TestN1CapsNotTruncated:
     def test_caps_524288_not_capped_by_fallback_ceiling(self):
         """caps=524288（space-bunny 真实值）→ 不被 65536 兜底截断"""
-        with patch("app.core.workers.chat_worker.get_caps_max_output_tokens", return_value=524288):
-            from app.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=524288):
+            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
             worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
             worker.llm_config = {"provider_name": "某服务商", "模型名称": "space-bunny"}
@@ -57,8 +57,8 @@ class TestN1CapsNotTruncated:
 
     def test_caps_512000_minimax_m3(self):
         """MiniMax-M3 512000：折损修复的典型（原被 65536 覆盖）"""
-        with patch("app.core.workers.chat_worker.get_caps_max_output_tokens", return_value=512000):
-            from app.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=512000):
+            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
             worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
             worker.llm_config = {"provider_name": "MiniMax", "模型名称": "MiniMax-M3"}
@@ -73,36 +73,36 @@ class TestN1CapsNotTruncated:
 class TestN2AbsoluteLimitFallback:
     def test_fallback_ceiling_when_no_caps_and_no_declaration(self):
         """caps 未命中 + family 无 absolute_limit → 兜底 65536"""
-        with patch("app.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
-            from app.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
+            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
             worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
             worker.llm_config = {"provider_name": "无声明服务商", "模型名称": "m"}
-            with patch("app.core.workers.chat_worker.get_provider_profile", return_value={"family": "custom"}):
+            with patch("plugins.conversation_engine.core.workers.chat_worker.get_provider_profile", return_value={"family": "custom"}):
                 assert worker._cap_max_output_tokens("m", 99999999) == mc.ABSOLUTE_FALLBACK_CEILING
 
     def test_plugin_absolute_limit_takes_precedence(self):
         """插件声明 absolute_limit=200000 → 优先于兜底 65536"""
-        with patch("app.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
-            from app.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
+            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
             worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
             worker.llm_config = {"provider_name": "插件服务商", "模型名称": "m"}
             with patch(
-                "app.core.workers.chat_worker.get_provider_profile",
+                "plugins.conversation_engine.core.workers.chat_worker.get_provider_profile",
                 return_value={"family": "custom", "absolute_limit": 200000},
             ):
                 assert worker._cap_max_output_tokens("m", 99999999) == 200000
 
     def test_zero_absolute_limit_falls_back_to_ceiling(self):
         """插件 absolute_limit=0（非法/缺省）→ `or` 语义落到兜底常量"""
-        with patch("app.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
-            from app.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
+            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
             worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
             worker.llm_config = {"provider_name": "X", "模型名称": "m"}
             with patch(
-                "app.core.workers.chat_worker.get_provider_profile",
+                "plugins.conversation_engine.core.workers.chat_worker.get_provider_profile",
                 return_value={"family": "custom", "absolute_limit": 0},
             ):
                 assert worker._cap_max_output_tokens("m", 99999999) == mc.ABSOLUTE_FALLBACK_CEILING
@@ -112,21 +112,21 @@ class TestN2AbsoluteLimitFallback:
 
         两处是复制粘贴实现，漏改一处 = 主对话与子智能体输出上限分叉。
         """
-        with patch("app.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=524288):
-            from app.core.workers.subagent_worker import SubAgentExecutor
+        with patch("plugins.conversation_engine.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=524288):
+            from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
             worker = SubAgentExecutor.__new__(SubAgentExecutor)
             worker.llm_config = {"provider_name": "P", "模型名称": "m"}
             assert worker._cap_max_output_tokens("m", 0, None) == 524288
             assert worker._cap_max_output_tokens("m", 999999, None) == 524288
 
-        with patch("app.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=None):
-            from app.core.workers.subagent_worker import SubAgentExecutor
+        with patch("plugins.conversation_engine.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=None):
+            from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
             worker = SubAgentExecutor.__new__(SubAgentExecutor)
             worker.llm_config = {"provider_name": "P", "模型名称": "m"}
             with patch(
-                "app.core.workers.subagent_worker.get_provider_profile",
+                "plugins.conversation_engine.core.workers.subagent_worker.get_provider_profile",
                 return_value={"family": "custom"},
             ):
                 assert worker._cap_max_output_tokens("m", 99999999, None) == mc.ABSOLUTE_FALLBACK_CEILING
@@ -160,12 +160,33 @@ class TestN3ResolveChain:
 
     def test_context_budget_gets_caps_value(self):
         """N3：resolve_context_budget 经 resolve 链拿到 caps 值（预留随之变化）"""
-        from app.core.context.budget import resolve_context_budget
+        from plugins.conversation_engine.core.context import budget
+        from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
-        with patch.object(mc, "resolve_max_output_tokens", return_value=524288):
-            budget = resolve_context_budget({"模型名称": "space-bunny", "最大Token": 1000000})
-            # context_limit=1000000（L1 显式），reserved = min(800, 524288) = 800（非 o1/o3）
-            assert budget == 1000000 - 800
+        policy = ContextPolicyRegistry.get_instance()
+        config = {"模型名称": "space-bunny", "最大Token": 1000000}
+        # 隔离可替换的预算插件，单独验证默认算法的短输出及 800 token 上限。
+        with (
+            patch.object(policy, "get_budget_resolver", return_value=None),
+            patch.object(budget, "resolve_max_output_tokens", side_effect=[524288, 400]) as output,
+        ):
+            assert budget.resolve_context_budget(config) == 1000000 - 800
+            assert budget.resolve_context_budget(config) == 1000000 - 400
+            output.assert_called_with(config)
+
+    def test_active_projection_plugin_supplies_the_budget(self):
+        from importlib import import_module
+
+        from plugins.conversation_engine.core.context.budget import resolve_context_budget
+        from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+
+        plugin = import_module("plugins.system-context.budget_resolvers.codex")
+        resolver = plugin.CodexBudgetResolver()
+        with (
+            patch.object(ContextPolicyRegistry.get_instance(), "get_budget_resolver", return_value=resolver),
+            patch.object(plugin, "caps_for", return_value=lambda: {"codex_effective_percent": 95}),
+        ):
+            assert resolve_context_budget({"模型名称": "space-bunny", "最大Token": 1000000}) == 950000
 
     def test_fallback_constant_value(self):
         """兜底常量值锁定 65536（改名后不得悄悄改值）"""
@@ -191,7 +212,7 @@ class TestN4NewKeyLocks:
 
     def test_subagent_wildcard_path_collects_new_key(self):
         """锁二：subagent 通配分支按 api_param 收集 → 「最大输出」进 req_kwargs 并被钳制"""
-        from app.core.workers.subagent_worker import SubAgentExecutor
+        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
         collected = {}
         # 复刻 :1012-1027 的收集逻辑（api_param 命中 max_tokens → 进 req_kwargs）
@@ -204,7 +225,7 @@ class TestN4NewKeyLocks:
 
         assert "max_tokens" in collected, "新键必须走通配分支进 req_kwargs"
 
-        with patch("app.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=524288):
+        with patch("plugins.conversation_engine.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=524288):
             worker = SubAgentExecutor.__new__(SubAgentExecutor)
             worker.llm_config = {"provider_name": "P", "模型名称": "m"}
             capped = worker._cap_max_output_tokens("m", collected["max_tokens"], None)
@@ -249,7 +270,7 @@ class TestAliasCollisionGuard:
 
     def test_window_keys_excluded_from_wildcard(self):
         """复刻通配分支收集逻辑：窗口键被跳过，「最大输出」进 req_kwargs"""
-        from app.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
+        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
 
         # 两键同填（窗口值在字典序上更靠后，未修时它会覆盖输出值）
         config = {"最大输出": 8192, "最大Token": 200000, "上下文长度": 200000}
@@ -268,7 +289,7 @@ class TestAliasCollisionGuard:
 
     def test_only_window_keys_filled_sends_nothing(self):
         """只填了窗口键 → 不发 max_tokens（不再被当输出上限）"""
-        from app.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
+        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
 
         config = {"最大Token": 200000}
         req_kwargs = {}
@@ -284,7 +305,7 @@ class TestAliasCollisionGuard:
 
     def test_max_new_tokens_still_allowed(self):
         """英文同义键 max_new_tokens 仍进 max_tokens（不在跳过名单）"""
-        from app.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
+        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
 
         assert "max_new_tokens" not in _CONTEXT_WINDOW_ONLY_KEYS
         config = {"max_new_tokens": 4096}
@@ -300,7 +321,7 @@ class TestAliasCollisionGuard:
 
     def test_skip_list_definition_matches_schema(self):
         """跳过名单的两个键在 schema 里确实共享 max_tokens（防名单写错键名）"""
-        from app.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
+        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
 
         assert _CONTEXT_WINDOW_ONLY_KEYS == frozenset({"最大Token", "上下文长度"})
         for key in _CONTEXT_WINDOW_ONLY_KEYS:

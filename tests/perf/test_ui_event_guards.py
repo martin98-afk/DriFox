@@ -7,10 +7,10 @@ import pytest
 from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QGridLayout, QLabel, QLineEdit, QWidget
 
-from app.utils.click_focus_guard import _ClickFocusGuard
-from app.utils.scrollbar_guard import _ResizeTypeGuard
-from app.utils.ui_event_guard import _EventGuards
-from app.utils.wheel_guard import _SpinBoxWheelGuard
+from plugins.qt_frontend.utils.click_focus_guard import _ClickFocusGuard
+from plugins.qt_frontend.utils.scrollbar_guard import _ResizeTypeGuard
+from plugins.qt_frontend.utils.ui_event_guard import _EventGuards
+from plugins.qt_frontend.utils.wheel_guard import _SpinBoxWheelGuard
 
 
 @pytest.mark.perf

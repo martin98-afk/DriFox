@@ -22,7 +22,7 @@ def test_team_state_delta_counts_once_and_falls_back_to_leader(qtbot, monkeypatc
     from importlib import import_module
 
     import pytest
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
     from tests.plugins.test_history_web_switcher import _reader
 
     if servo_host_path() is None:
@@ -49,10 +49,30 @@ def test_team_state_delta_counts_once_and_falls_back_to_leader(qtbot, monkeypatc
     counts = "list.items.filter(r=>r.kind==='project').map(r=>[r.runCount,r.waitCount,r.errCount])[0]"
     page.emit("state", {"rows": {"a": "thinking", "t:P": "question"}, "members": {"m1": "question", "m2": "error"}})
     qtbot.waitUntil(lambda: js(counts) == [1, 1, 1])
+
+    def project_rings():
+        return [rect for kind, rect, right in page._run_state_overlay._placements
+                if kind == "running" and rect.width() == 11 and right is not None]
+
+    dot = "document.querySelector('.state-count.running .state-dot')"
+    qtbot.waitUntil(lambda: len(project_rings()) == 1, timeout=2000)
+    assert js(f"getComputedStyle({dot}).borderTopColor") == "rgba(0, 0, 0, 0)"
+    page.run_js("""
+        const row = host.querySelector('.project');
+        row.classList.add('pointer-hover');
+        row.dispatchEvent(new Event('pointerover', {bubbles:true}));
+    """)
+    qtbot.waitUntil(lambda: not project_rings())
+    page.run_js("""
+        host.querySelector('.project').classList.remove('pointer-hover');
+        host.dispatchEvent(new Event('pointerleave'));
+    """)
+    qtbot.waitUntil(lambda: len(project_rings()) == 1)
     page.emit("state", {"members": {"m1": "", "m2": ""}})
     qtbot.waitUntil(lambda: js(counts) == [1, 1, 0])
     page.emit("state", {"rows": {"t:P": "", "a": ""}})
     qtbot.waitUntil(lambda: js(counts) == [0, 0, 0])
+    qtbot.waitUntil(lambda: not project_rings())
 
 
 def test_project_state_badge_rendered_and_hidden_on_hover():
@@ -60,7 +80,7 @@ def test_project_state_badge_rendered_and_hidden_on_hover():
     css = _read("view.css")
     assert "const summary = projectCountBadge(item);" in js
     assert "node.append(summary);" in js
-    # 摘要符号用独立 .state-dot（不挂 .run-state，避免被 Qt 覆盖层按 14px 帧重画）
+    # 摘要保留独立尺寸和样式，仅运行中小环交给覆盖层。
     assert "el('span', 'state-dot')" in js
     assert ".tree-body .project-state-counts" in css
     assert ".project:hover > .project-state-counts" in css

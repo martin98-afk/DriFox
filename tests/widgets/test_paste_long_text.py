@@ -2,9 +2,9 @@ from pathlib import Path
 
 from PyQt5.QtCore import QMimeData
 
-from app.utils.input_context import read_context
-from app.widgets import bottom_input_area
-from app.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.utils.input_context import read_context
+from plugins.qt_frontend.widgets import bottom_input_area
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
 
 def _paste(edit, text):
@@ -24,10 +24,10 @@ def test_short_text_pastes_inline(qapp):
 
 
 def test_long_text_becomes_context_attachment(qapp, tmp_path, monkeypatch):
-    from app.utils import input_context
+    from plugins.qt_frontend.utils import input_context
 
-    monkeypatch.setattr(input_context, "get_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(bottom_input_area, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     edit = SendableTextEdit()
     dropped = []
     edit.files_dropped.connect(dropped.extend)
@@ -43,10 +43,10 @@ def test_long_text_becomes_context_attachment(qapp, tmp_path, monkeypatch):
 
 
 def test_long_text_strips_object_replacement(qapp, tmp_path, monkeypatch):
-    from app.utils import input_context
+    from plugins.qt_frontend.utils import input_context
 
-    monkeypatch.setattr(input_context, "get_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(bottom_input_area, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     edit = SendableTextEdit()
     dropped = []
     edit.files_dropped.connect(dropped.extend)
@@ -58,10 +58,10 @@ def test_long_text_strips_object_replacement(qapp, tmp_path, monkeypatch):
 
 
 def test_huge_text_falls_back_to_txt_attachment(qapp, tmp_path, monkeypatch):
-    from app.utils import input_context
+    from plugins.qt_frontend.utils import input_context
 
-    monkeypatch.setattr(input_context, "get_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(bottom_input_area, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     edit = SendableTextEdit()
     dropped = []
     edit.files_dropped.connect(dropped.extend)

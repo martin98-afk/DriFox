@@ -5,7 +5,7 @@ import sys
 import threading
 from types import ModuleType, SimpleNamespace
 
-from app.plugins import kernel
+from drifox_zero import kernel
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -23,6 +23,29 @@ def _watch(svc):
     svc._watcher_dedup_lock = threading.Lock()
     svc._hot_reload_requested.connect(lambda name, comp: seen.append((name, comp)))
     return seen
+
+
+def test_manifest_directory_noise_preserves_services_and_real_edits(plugin_reload_host):
+    pm, svc = plugin_reload_host
+    root = _plugin(pm)
+    pm.rescan_plugin("demo")
+    seen = _watch(svc)
+    index = svc._build_plugin_path_index()
+    folder = root / ".drifox-plugin"
+    manifest = folder / "plugin.json"
+    noise = (2, str(folder))
+    assert svc._emit_precise_known_changes([noise], index)
+    assert seen == []
+    # 文件通知、目录增删与混合批次保留原来的派发语义。
+    for batch in ([(2, str(manifest)), noise], [(3, str(folder))], [(1, str(folder))]):
+        assert svc._emit_precise_known_changes(batch, index)
+    assert seen == [("demo", "__manifest__")] * 3
+
+    # 只有目录通知也要发现清单连续写入，不能按父目录时间戳吞掉修改。
+    for version in ("1", "2"):
+        write_text_keep_eol(manifest, json.dumps({"name": "demo", "version": version}))
+        assert svc._emit_precise_known_changes([noise], index)
+    assert seen == [("demo", "__manifest__")] * 5
 
 
 def test_last_save_within_dedup_window_is_delivered(plugin_reload_host):
@@ -116,7 +139,7 @@ def test_debounced_manifest_and_sentinel_collapse_by_real_name(plugin_reload_hos
 def test_process_retirement_only_terminates_the_previous_generation(monkeypatch):
     import threading
 
-    from app.plugins.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
 
     reg = ProcessRegistry()
     calls, jobs = [], []
@@ -134,3 +157,25 @@ def test_process_retirement_only_terminates_the_previous_generation(monkeypatch)
     jobs[0]()
     assert calls == ["old"]
     assert reg._records == {"a": ["new"]}
+
+
+def test_startup_idle_observes_watcher_and_delivery(plugin_reload_host, monkeypatch):
+    _, host = plugin_reload_host
+    clock = SimpleNamespace(monotonic=lambda: 30.0)
+    monkeypatch.setattr("plugins.extension_host.host.time", clock)
+    assert host.reload_idle_ms() is None
+
+    def prepare(*args):
+        assert host.reload_idle_ms() == 0
+
+    monkeypatch.setattr(host, "_emit_precise_known_changes", prepare)
+    host._dispatch_watcher_changes([], {})
+    clock.monotonic = lambda: 30.25
+    assert host.reload_idle_ms() == 250
+    host._reload_pending = True
+    assert host.reload_idle_ms() == 0
+    host._reload_pending = False
+    monkeypatch.setattr(host, "_replay_pending_config_cards", lambda: None)
+    monkeypatch.setattr(host, "_trigger_plugin_changed_hook", lambda *args: None)
+    host.emit_plugin_changed({}, "demo")
+    assert host.reload_idle_ms() == 0

@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.team import team_manager as tm_mod
+from plugins.tool_runtime.team import team_manager as tm_mod
 
 
 
@@ -58,7 +58,7 @@ def _mk_session(messages):
 class TestRoundIndexConsistency:
     def test_get_current_user_round_index_counts_team_mail(self):
         """TeamMail 后的下一条 user round_index 应包含 TeamMail（修复前少 1）"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         fake = SimpleNamespace()
         fake.session_manager = SimpleNamespace(
@@ -77,7 +77,7 @@ class TestRoundIndexConsistency:
 
     def test_get_current_user_round_index_skips_other_hooks(self):
         """非 TeamMail hook（SessionStart）不计入 round（口径不变）"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         fake = SimpleNamespace()
         fake.session_manager = SimpleNamespace(
@@ -93,7 +93,7 @@ class TestRoundIndexConsistency:
 
     def test_find_user_round_index_counts_team_mail_skips_other_hooks(self):
         """find_user_round_index：TeamMail 计入 round，SessionStart 跳过（与全仓口径一致）"""
-        from app.widgets.ui_helpers import find_user_round_index
+        from plugins.qt_frontend.widgets.ui_helpers import find_user_round_index
 
         session = _mk_session(
             [
@@ -108,7 +108,7 @@ class TestRoundIndexConsistency:
 
     def test_find_user_round_index_still_locates_without_hooks(self):
         """无 hook 的普通会话定位 round 不变（回归）"""
-        from app.widgets.ui_helpers import find_user_round_index
+        from plugins.qt_frontend.widgets.ui_helpers import find_user_round_index
 
         session = _mk_session(
             [
@@ -126,7 +126,7 @@ class TestRoundIndexConsistency:
 
 class TestTeamMailLockRelease:
     def _make_window(self, team_manager):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         fake = SimpleNamespace(
             _window_id="win_02",
@@ -214,7 +214,7 @@ class TestTeamMailLockRelease:
 
 class TestTaskStreamFinishedFinalize:
     def _make_window(self, team_manager, responded: bool):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         fake = SimpleNamespace(
             _window_id="win_02",
@@ -273,7 +273,7 @@ class TestCloseEventSyncsTeamMail:
         """closeEvent 方法体必须调用 _sync_team_mail_on_stop（流式中关闭不卡 running）"""
         from pathlib import Path
 
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         text = src.read_text(encoding="utf-8")
         start = text.find("    def closeEvent(self, event):")
         assert start >= 0

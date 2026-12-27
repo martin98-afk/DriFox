@@ -87,7 +87,7 @@ class _FlakyTransport:
 
 
 def _make_executor():
-    from app.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
     return SubAgentExecutor(
         task_id="t-retry",
@@ -100,8 +100,8 @@ def _make_executor():
 
 def test_stream_read_timeout_retries_and_closes(monkeypatch):
     """迭代期读超时必须重试（此前只包住建流，超时直接判失败）。"""
-    from app.core.workers.error_handler import retry_helper
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from plugins.conversation_engine.core.workers.error_handler import retry_helper
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
     monkeypatch.setattr(retry_helper.time, "sleep", lambda s: None)
 
@@ -145,7 +145,7 @@ class _FakeAgentManager:
 
 def test_loop_error_settles_as_failure(monkeypatch):
     """loop 异常必须走 error 出口：不发射 finished_with_result，DB 落 error。"""
-    from app.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
     ex = SubAgentExecutor(
         task_id="t-fail",
@@ -217,8 +217,8 @@ def test_stall_path_injects_failure_with_reason(monkeypatch):
 
 
 def test_cancel_during_stream_skips_classification_and_settles_once(monkeypatch):
-    from app.core.workers.error_handler import retry_helper
-    from app.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.conversation_engine.core.workers.error_handler import retry_helper
+    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
     worker = SubAgentExecutor("cancel-stream", "build", "read", {}, _FakeAgentManager())
     attempts = []

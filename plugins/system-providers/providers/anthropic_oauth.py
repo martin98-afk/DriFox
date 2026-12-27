@@ -21,7 +21,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 AUTHORIZE_URL = "https://claude.ai/oauth/authorize"

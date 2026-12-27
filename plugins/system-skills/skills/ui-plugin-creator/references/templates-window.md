@@ -79,7 +79,7 @@ class MyToolPage(QWidget):
 ```python
 def _ctx_colors(ctx) -> dict:
     colors = (ctx or {}).get("colors", {}) or {}
-    dark = isDarkTheme()   # from app.plugins.sdk
+    dark = isDarkTheme()   # from drifox_zero.sdk
     return {
         "text_primary": colors.get("text_primary") or ("rgba(255,255,255,0.9)" if dark else "rgba(0,0,0,0.85)"),
         "text_secondary": colors.get("text_secondary") or ("rgba(255,255,255,0.55)" if dark else "rgba(0,0,0,0.45)"),
@@ -101,7 +101,6 @@ def _ctx_colors(ctx) -> dict:
 ```python
 # -*- coding: utf-8 -*-
 """<插件> — 独立弹窗示例。"""
-import sys
 from pathlib import Path
 
 from loguru import logger
@@ -117,7 +116,7 @@ def _ctx_provider() -> dict:
     """窗口上下文（每次调用返回最新值；取色走主程序主题 token）"""
     ctx: dict = {}
     try:
-        from app.plugins.sdk import Colors
+        from drifox_zero.sdk import Colors
 
         Colors.refresh()
         ctx["colors"] = {
@@ -131,12 +130,10 @@ def _ctx_provider() -> dict:
     return ctx
 
 
-def _open_tool_window():
+def _open_tool_window(registry):
     """打开/前置弹窗，返回内容页实例（供其他入口联动）"""
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        win = UIPluginRegistry.get_instance().open_window(_WINDOW_ID)
+        win = registry.open_window(_WINDOW_ID)
     except Exception as e:
         logger.warning(f"[{_PLUGIN}] 打开工具窗失败: {e}")
         return None
@@ -144,10 +141,6 @@ def _open_tool_window():
 
 
 def register_ui(registry) -> None:
-    prefix = f"ui_plugin_{_PLUGIN.replace('-', '_')}."
-    for k in [k for k in sys.modules if k.startswith(prefix)]:
-        del sys.modules[k]
-
     from .tool_page import MyToolPage
 
     registry.register_window(
@@ -170,14 +163,14 @@ def register_ui(registry) -> None:
 
 ```python
 # ① 消息卡片按钮回调里打开弹窗并操作内容页
-def _on_card_button(ctx):
-    page = _open_tool_window()          # open_window 返回 PluginWindow
+def _on_card_button(ctx, registry):
+    page = _open_tool_window(registry)          # open_window 返回 PluginWindow
     text = ctx.get("card").get_plain_text()   # ctx["card"] 是 MessageCard
     if page is not None:
         page.set_last_message(text)
 
-# ② 代码里任意时机打开
-UIPluginRegistry.get_instance().open_window(_WINDOW_ID)
+# ② 在 register_ui(registry) 中把此回调交给本插件的组件
+on_click = lambda ctx: _on_card_button(ctx, registry)
 
 # ③ 浮动卡「弹出为独立窗口」：用户在左侧栏/卡片右键菜单点「弹出」（主程序内置，
 #    插件无需写代码）；等价 API：registry.popout_card(card_id)

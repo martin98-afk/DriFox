@@ -49,9 +49,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
+from drifox_zero.sdk import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
 
-from app.plugins.sdk import Colors, font_size_css, get_font_family_css, global_font_family, readable_text_on, scale_font_size
+from drifox_zero.sdk import Colors, font_size_css, get_font_family_css, global_font_family, readable_text_on, scale_font_size
 
 
 from .assistant_avatar import RoundAvatar
@@ -61,7 +61,7 @@ from .assistant_avatar import RoundAvatar
 
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 

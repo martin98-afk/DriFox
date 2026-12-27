@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from app.core.services.capability_experience import records
-from app.plugins import sdk
+from plugins.tool_runtime.runtime.capability_experience import records
+from drifox_zero import sdk
 from tests.core.test_capability_automatic import direct as direct
 from tests.core.test_capability_learning import lab as lab
 
@@ -152,8 +152,8 @@ def test_invalid_mode_cannot_change_existing_lesson(direct, mode):
 
 def test_worker_uses_learned_deferred_plugin_and_verifies_new_value(direct, monkeypatch, qapp):
     from types import SimpleNamespace
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     from tests.core.test_capability_hint import _worker
 
     task = "返回 JSON 字段 total 的原值"
@@ -244,7 +244,7 @@ def test_preference_does_not_override_denial_or_other_task(direct):
 
 
 def test_auxiliary_failure_does_not_change_read_lesson_or_history(direct, tmp_path):
-    from app.core.services import capability_learning as learning
+    from plugins.tool_runtime.runtime import capability_learning as learning
 
     (tmp_path / "input.txt").write_bytes(b"setup")
     direct.start("读取 input.txt")
@@ -271,7 +271,7 @@ def test_auxiliary_failure_does_not_change_read_lesson_or_history(direct, tmp_pa
 
 @pytest.mark.parametrize("reply", ["继续", "可以", "好的", "continue"])
 def test_bare_followup_never_becomes_a_lesson_even_for_legacy_rows(direct, reply):
-    from app.core.services import capability_learning as learning
+    from plugins.tool_runtime.runtime import capability_learning as learning
 
     direct.add("lookup", "查询发票")
     direct.start(reply)
@@ -321,7 +321,7 @@ def test_auxiliary_after_verified_attempt_does_not_take_delivery(direct):
 
 
 def test_last_unverified_call_cannot_erase_prior_proof_in_card(direct):
-    from app.core.services import capability_learning as learning
+    from plugins.tool_runtime.runtime import capability_learning as learning
 
     direct.start("新建 a.txt 内容为“ok”")
     direct.invoke("write", path="a.txt", content="ok", description="创建")
@@ -335,7 +335,7 @@ def test_diagnostics_cannot_evict_proof_from_recommendation_window(direct):
     import sqlite3
     from contextlib import closing
 
-    from app.core.services import capability_learning as learning
+    from plugins.tool_runtime.runtime import capability_learning as learning
 
     direct.start("新建 a.txt 内容为“ok”")
     direct.invoke("write", path="a.txt", content="ok", description="创建")

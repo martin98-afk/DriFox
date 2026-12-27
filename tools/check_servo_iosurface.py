@@ -27,7 +27,7 @@ def main():
     if app.platformName() != "cocoa":
         raise SystemExit("验证需要 Cocoa，不能在 pytest 或 offscreen 模式中运行")
 
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     parent = QWidget()
     parent.setAttribute(Qt.WA_DontShowOnScreen)

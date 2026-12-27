@@ -16,7 +16,7 @@ from textwrap import dedent
 from unittest.mock import MagicMock, patch
 
 import pytest
-from app.core.infra import window_registry
+from plugins.qt_frontend import window_registry
 
 # ─── helpers ───────────────────────────────────────────────────
 
@@ -45,7 +45,7 @@ def _qapp():
 def _get_main_widget_src() -> str:
     """读取 main_widget.py 源码"""
     repo_root = Path(__file__).resolve().parent.parent.parent
-    return (repo_root / "app" / "main_widget.py").read_text(encoding="utf-8")
+    return (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
 
 
 def _get_target_class() -> ast.ClassDef:
@@ -67,10 +67,10 @@ def _get_method(class_node: ast.ClassDef, name: str) -> ast.FunctionDef | None:
 
 
 def _get_conversation_mixin_classes() -> list:
-    """读取 app/widgets/conversation/ 下的 Mixin 类节点（拆解后方法所在处）。"""
+    """读取 plugins/qt_frontend/widgets/conversation/ 下的 Mixin 类节点（拆解后方法所在处）。"""
     repo_root = Path(__file__).resolve().parent.parent.parent
     classes = []
-    for path in sorted((repo_root / "app" / "widgets" / "conversation").glob("*.py")):
+    for path in sorted((repo_root / "plugins" / "qt_frontend" / "widgets" / "conversation").glob("*.py")):
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         except Exception:
@@ -91,26 +91,26 @@ class TestModuleImport:
 
     def test_class_is_importable(self):
         """main_widget 模块可导入，OpenAIChatToolWindow 类存在且名字正确"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert OpenAIChatToolWindow.__name__ == "OpenAIChatToolWindow"
 
     def test_inherits_from_tool_window(self):
         """OpenAIChatToolWindow 继承自 ToolWindow"""
-        from app.main_widget import OpenAIChatToolWindow, ToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, ToolWindow
 
         assert issubclass(OpenAIChatToolWindow, ToolWindow)
 
     def test_has_name_class_attribute(self):
         """类有 name 属性（窗口标题）"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert hasattr(OpenAIChatToolWindow, "name")
         assert isinstance(OpenAIChatToolWindow.name, str)
 
     def test_has_icon_class_attribute(self):
         """类有 icon 属性"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert hasattr(OpenAIChatToolWindow, "icon")
 
@@ -459,7 +459,7 @@ class TestSignals:
 
     def test_all_signals_accessible_as_class_attribute(self):
         """运行时：所有信号均可通过类属性访问"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         for sig in sorted(self._EXPECTED_SIGNALS):
             assert hasattr(OpenAIChatToolWindow, sig), f"OpenAIChatToolWindow 缺少信号: {sig}"
@@ -505,7 +505,7 @@ class TestConstants:
 
     def test_class_has_name_and_icon(self):
         """类属性 name 和 icon 存在且为字符串"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert hasattr(OpenAIChatToolWindow, "name")
         assert isinstance(OpenAIChatToolWindow.name, str)
@@ -513,19 +513,19 @@ class TestConstants:
 
     def test_class_has_instances_list(self):
         """窗口实例登记表已外提到 window_registry.window_instances（类级列表）"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert isinstance(window_registry.window_instances, list)
 
     def test_class_has_session_manager_class_attr(self):
         """session_manager 类属性存在（延迟初始化）"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert hasattr(OpenAIChatToolWindow, "session_manager")
 
     def test_class_has_history_manager_class_attr(self):
         """history_manager 类属性存在（延迟初始化）"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert hasattr(OpenAIChatToolWindow, "history_manager")
 
@@ -540,13 +540,13 @@ class TestModuleLevel:
 
     def test_cleanup_function_exists(self):
         """模块级 _cleanup_global_lru_caches 函数存在"""
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         assert hasattr(mw, "_cleanup_global_lru_caches")
         assert callable(mw._cleanup_global_lru_caches)
 
     def test_compact_heap_function_exists(self):
-        from app.core.infra.memory_governor import _compact_process_heap_after_cleanup
+        from plugins.foundation.infra.memory_governor import _compact_process_heap_after_cleanup
 
         assert callable(_compact_process_heap_after_cleanup)
 
@@ -614,7 +614,7 @@ class TestMethodSourceLogic:
         method = _get_method(cls, "_handle_team_save")
         assert method is not None
         func_src = dedent(ast.unparse(method))
-        assert "TemplateManager" in func_src, "_handle_team_save 应使用 TemplateManager"
+        assert "tm = _templates_service()" in func_src, "_handle_team_save 应使用模板服务"
         assert "tm.save" in func_src, "_handle_team_save 调用 tm.save 写入模板"
 
     def test_handle_team_join_uses_info_bar_for_errors(self):
@@ -671,7 +671,7 @@ class TestMethodSourceLogic:
         method = _get_method(cls, "_handle_team_templates")
         assert method is not None
         func_src = dedent(ast.unparse(method))
-        assert "TemplateManager" in func_src or "template_manager" in func_src
+        assert "_templates_service()" in func_src
 
     def test_handle_team_load_uses_confirmed_callback(self):
         """_handle_team_load 使用 _confirmed[0] 回调模式"""
@@ -687,7 +687,7 @@ class TestMethodSourceLogic:
         method = _get_method(cls, "_handle_team_load")
         assert method is not None
         func_src = dedent(ast.unparse(method))
-        assert "TemplateManager.get_instance()" in func_src, "_handle_team_load 应调用 TemplateManager.get_instance()"
+        assert "tm = _templates_service()" in func_src, "_handle_team_load 应使用模板服务"
         assert "tm.load" in func_src, "_handle_team_load 应调用 tm.load()"
 
     def test_handle_team_join_calls_do_join_team(self):
@@ -726,7 +726,7 @@ class TestMockedInit:
         这里退化为 smoke test：只验证调用不抛出非 PyQt5 异常。
         PyQt5 C++ 层检测到 __new__ 绕过 __init__ 时的 RuntimeError 被接受。
         """
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         fake_homepage = MagicMock()
 
@@ -740,13 +740,13 @@ class TestMockedInit:
 
     def test_instances_list_is_a_class_variable(self):
         """窗口实例登记表已外提到 window_registry.window_instances（模块级列表）"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         assert isinstance(window_registry.window_instances, list)
 
     def test_mock_instance_has_expected_attrs(self):
         """mock 构造的实例应具备 __init__ 中设置的关键属性"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         fake_homepage = MagicMock()
         with patch.object(window_registry, "window_instances", []):
@@ -781,7 +781,7 @@ def test_deferred_ui_plugins_refresh_shared_launcher(monkeypatch):
     TabManagerWindow._update_shared_launcher() 补挂，插件项将永久消失
     （T5-2 翻车点）。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win._is_destroyed = False
@@ -793,12 +793,12 @@ def test_deferred_ui_plugins_refresh_shared_launcher(monkeypatch):
 
     reg = MagicMock()
     reg.get_floating_cards.return_value = {}
-    import app.plugins.registries.ui_plugin_registry as uir
+    import plugins.qt_frontend.ui_plugin_registry as uir
 
     monkeypatch.setattr(uir.UIPluginRegistry, "get_instance", lambda *a, **k: reg)
 
     tm = MagicMock()
-    import app.widgets.tab_manager_window as tmw
+    import plugins.qt_frontend.widgets.tab_manager_window as tmw
 
     monkeypatch.setattr(tmw.TabManagerWindow, "get_instance", lambda *a, **k: tm)
 

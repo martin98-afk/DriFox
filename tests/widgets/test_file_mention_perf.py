@@ -17,7 +17,7 @@ import time
 
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.cards.floating.file_mention_card import (
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import (
     INITIAL_RENDER_COUNT,
     _scan_tree,
     FileMentionCard,
@@ -137,8 +137,8 @@ class TestIgnoreRulesEquivalence:
         """_is_ignored 委托路径（增量扫描使用）同样与旧实现一致"""
         patterns = ["*.log", "out/x.txt", "!keep.log"]
         samples = [
-            ("app/main_widget.py", False),
-            ("app/widgets/cards", True),
+            ("plugins/qt_frontend/main_widget.py", False),
+            ("plugins/qt_frontend/widgets/cards", True),
             ("out/x.txt", False),
             ("sub/out/x.txt", False),
             ("sub/app.log", False),
@@ -387,13 +387,14 @@ class TestBrowseMode:
         h_before = card.height()
         assert h_before == card._card_height(len(card._item_widgets))
 
-        # 模拟缓存过期：闭环 show_card 走异步重扫分支
-        card._root_dir = "/tmp"
+        # 与 set_root_dir 保存的格式一致，Windows 上也要测同根 TTL 重扫，避免误测换根。
+        card._root_dir = os.path.normpath("/tmp")
         card._cache_at = 1.0
         card._cache_dirty = False
         card._async_pending = False
         card.show_card("/tmp", "src/")
         assert card._async_pending is True
+        assert card._file_cache and card._indicator.isHidden()
         assert card.height() == h_before, "已有可见内容时 TTL 重扫不得重置占位高度"
 
         # 扫描完成：path 未变（快速路径）也必须把高度同步回行数
@@ -516,7 +517,7 @@ class TestScrollAndFlashRegression:
             def get_all(self, limit=100):
                 return []
 
-        import app.core.conversation.backend as backend_mod
+        import plugins.conversation_engine.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 
@@ -592,7 +593,7 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import app.core.conversation.backend as backend_mod
+        import plugins.conversation_engine.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 
@@ -629,7 +630,7 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import app.core.conversation.backend as backend_mod
+        import plugins.conversation_engine.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 

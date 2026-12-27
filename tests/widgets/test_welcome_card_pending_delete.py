@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-SRC_MAIN = Path("app/main_widget.py")
+SRC_MAIN = Path("plugins/qt_frontend/main_widget.py")
 
 
 def _read(path: Path) -> str:

@@ -52,7 +52,7 @@ class _StubViewer:
 
 
 def _make_card():
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     _ensure_qapp()
     card = MessageCard(role="assistant")

@@ -7,9 +7,9 @@
 ## 1. UI 注册 API 总览（全部真实签名）
 
 `ui/__init__.py` 暴露 `def register_ui(registry)`，在加载时注册组件；
-**签名以本节为准**（`app/plugins/registries/ui_plugin_registry.py`），按文档写错会直接 `TypeError`。
+**签名以本节为准**（`plugins/qt_frontend/ui_plugin_registry.py`），按文档写错会直接 `TypeError`。
 
-DriFox 0.8.0 的插件可从 `app.plugins.sdk` 按需导入 PyQt5 控件。设置页使用 `ExpandSettingCard`，
+DriFox 0.8.0 的插件可从 `drifox_zero.sdk` 按需导入 PyQt5 控件。设置页使用 `ExpandSettingCard`，
 向 `viewLayout` 添加表单行，向 `addWidget` 传入标题栏控件。动态增删行后调用 `_adjustViewSize()`。
 弹窗可使用 `FormDialog(parent)`，向 `viewLayout` 添加内容并设置 `yesButton` 和 `cancelButton` 的文案。
 菜单使用 `CheckableMenu` 和 `Action`，图标使用 `AppIcon`，深浅主题切换可通过 `on_theme_changed` 订阅。
@@ -134,7 +134,7 @@ def register_ui(registry):
        # inline_tab() 无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
        # 可选 extra 提供额外统计，live 标识运行中，open 建议初始展开。内容变化后发出 heightChanged。
        # 合并后 set_tabbed(True) 隐藏自身标题并展开内容，宿主按注册顺序负责切页、铺平和收放。
-       # 列表行可复用 app.plugins.sdk.InlinePanelStyle。layout_row(layout, icon_width, detail=True)
+       # 列表行可复用 drifox_zero.sdk.InlinePanelStyle。layout_row(layout, icon_width, detail=True)
        # 对齐图标和多行文字。单行省略 detail，主副文字分别使用 text_css() 和 text_css(secondary=True)。
        # 切换主题时重新应用 row_css(行对象名)、action_css(按钮选择器) 和 style_more(按钮, 是否展开)。
 
@@ -178,7 +178,7 @@ def register_ui(registry):
     )  # 宿主入口：registry.try_open_local_file(path) -> bool
        # 优先级降序逐个问 can_open，命中即调 open_file；返回 False 继续问下一家，
        # 全都没接（或全都抛异常）才走 QDesktopServices。单插件异常只让它自己出局。
-       # 现网消费点：app/main_widget.py::_on_open_file_requested（工具卡文件地址点击）
+       # 现网消费点：plugins/qt_frontend/main_widget.py::_on_open_file_requested（工具卡文件地址点击）
        # 现网实现：plugins/file-tree（图片/markdown/文本 → 工作台文件树页预览）
 ```
 
@@ -296,7 +296,7 @@ def register_ui(registry):
 ### 契约
 
 ```python
-# app/plugins/contracts/ui_slots.py
+# plugins/qt_frontend/contracts/ui_slots.py
 @dataclass(frozen=True)
 class SlotEntry:
     entry_id: str
@@ -467,8 +467,6 @@ registry.register_slot_entry("sidebar", "my-item", "plugin-b", priority=10)
 ### 事件常量
 
 ```python
-from app.core.ui_event_bus import UIEventBus, EV_THEME_CHANGED, EV_TAB_SWITCHED, EV_CARD_VISIBILITY_CHANGED, EV_WINDOW_ACTIVATED
-
 EV_THEME_CHANGED = "theme_changed"
     # payload: theme_id (str), theme_name (str), is_dark (bool)
 EV_TAB_SWITCHED = "tab_switched"
@@ -484,17 +482,19 @@ EV_WELCOME_TAB_REFRESHED = "welcome_tab_refreshed"
 
 ### 订阅示例
 
+在清单的 `capabilities` 里声明 `ui.events`。订阅随作用域释放。
+
 ```python
+from drifox_zero.sdk import pool_for
+
+
 def register_ui(registry):
-    bus = UIEventBus.get_instance()
+    events = pool_for(surface="ui")["ui.events"]()
 
     def on_theme_changed(payload):
-        # payload: {"theme_id": "midnight", "theme_name": "午夜", "is_dark": True}
-        # 重新应用自定义 UI 主题色
-        ...
+        print(payload["theme_id"])
 
-    bus.subscribe(EV_THEME_CHANGED, on_theme_changed, plugin_name="my-plugin")
-    # 卸载自动退订——unload_plugin("my-plugin") 调用 unsubscribe_plugin
+    events["subscribe"]("theme_changed", on_theme_changed)
 ```
 
 ### 异常隔离
@@ -531,7 +531,7 @@ def unload_ui(registry):
 时宿主遍历插件子树自动重放，**控件在则样式在**。
 
 ```python
-from app.utils.theme_style import bind_theme_qss, replay_theme_qss
+from drifox_zero.sdk import bind_theme_qss, replay_theme_qss
 
 def _build_toolbar(self):
     label = QLabel("共 12 条")
@@ -562,7 +562,7 @@ UI 插件宿主的显式契约——收敛鸭子属性耦合，新宿主无需�
 ### 协议
 
 ```python
-# app/plugins/contracts/ui_host.py
+# plugins/qt_frontend/contracts/ui_host.py
 @runtime_checkable
 class IWindowHost(Protocol):
     @property

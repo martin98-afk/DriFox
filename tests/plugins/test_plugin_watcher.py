@@ -27,8 +27,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 # 临时插件名：需在 enabled_plugins 白名单，否则被 P0-1 过滤
@@ -60,7 +60,7 @@ def _make_plugin(root: Path, tool_name: str, content: str) -> Path:
 
 def _register_snippet(tool_name: str, ret: str = "ok") -> str:
     return (
-        "from app.tools.registry import DANGER_SAFE\n"
+        "from plugins.tool_runtime.toolkit.registry import DANGER_SAFE\n"
         f"def register(registry):\n"
         f"    registry.register(\n"
         f"        {tool_name!r},\n"
@@ -267,7 +267,7 @@ class TestEnabledFilter:
     """P0-1：Settings 禁用插件 → scan_now 跳过其工具"""
 
     def test_disabled_plugin_tools_not_registered(self, tmp_path):
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         _make_plugin(tmp_path, "w_read", _register_snippet("w_read"))
         cfg = Settings.get_instance()
@@ -298,7 +298,7 @@ class TestCrossRootRestoreGating:
 
     @pytest.fixture(autouse=True)
     def _clear_overrides(self):
-        from app.plugins.loaders.plugin_tool_loader import _CROSS_ROOT_OVERRIDES
+        from plugins.tool_runtime.loaders.plugin_tool_loader import _CROSS_ROOT_OVERRIDES
 
         _CROSS_ROOT_OVERRIDES.clear()
         yield
@@ -307,7 +307,7 @@ class TestCrossRootRestoreGating:
     @pytest.fixture()
     def user_root(self, tmp_path, monkeypatch):
         """把 app_data 目录指向 tmp，使 <tmp>/appdata/plugins 被 _root_kind 识别为 user 根"""
-        import app.utils.utils as utils_mod
+        import plugins.foundation.utils.app_paths as utils_mod
 
         app_data = tmp_path / "appdata"
         (app_data / "plugins").mkdir(parents=True)
@@ -380,7 +380,7 @@ class TestCrossRootRestoreGating:
 
 
 def test_replacing_registry_rebinds_watcher(monkeypatch):
-    from app.plugins.loaders import plugin_tool_loader as loader
+    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
 
     monkeypatch.setattr(loader, "_plugin_watcher", None)
     first = loader.ensure_plugin_tool_watcher()

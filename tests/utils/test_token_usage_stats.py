@@ -6,7 +6,7 @@ from datetime import date, datetime
 
 import pytest
 
-from app.utils import token_usage_stats
+from plugins.session_storage.utils import token_usage_stats
 
 
 @pytest.fixture(autouse=True)
@@ -488,3 +488,27 @@ def test_second_reader_cannot_count_the_same_pending_update_twice(monkeypatch):
     token_usage_stats.record_session_usage("s1", older)
     assert db.execute_sql("SELECT input FROM token_usage_daily WHERE day='2026-12-23'")[1] == [{"input": 0}]
     assert "2026-12-23" not in token_usage_stats.load_daily_usage(today)["days"]
+
+
+def test_mixed_day_formats_keep_timestamp_precedence_and_cache_totals():
+    def message(stamp, local_day, usage):
+        return {
+            "role": "assistant",
+            "model_name": "  A  ",
+            "timestamp": stamp,
+            "ts_ms": int(datetime(2026, 12, local_day, 12).timestamp() * 1000),
+            "token_usage": {"input": 50, "output": 5, **usage},
+        }
+
+    messages = [
+        message("2026-12-20 11:00:00", 21, {"cache_read": 20, "input_includes_cache": True}),
+        message("2026-02-31", 21, {"cache_reported": False}),
+        message("2026-12-20T20:01:00", 21, {"cache_write_5m": 10, "input_includes_cache": False}),
+        message("2026-02-31", 20, {}),
+        message(None, 21, {"estimated": True}),
+    ]
+    assert token_usage_stats._contribution(messages) == {
+        "days": {"2026-12-20": [150, 15], "2026-12-21": [50, 5]},
+        "cache": {"2026-12-20": [20, 10, 130, 0], "2026-12-21": [0, 0, 0, 50]},
+        "models": {"2026-12-20": {"A": [150, 15]}, "2026-12-21": {"A": [50, 5]}},
+    }

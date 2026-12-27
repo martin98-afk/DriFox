@@ -17,12 +17,19 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Protocol
 
-from app.core.context import TextTransformMemo
-from app.core.tools.tool_result_persister import ToolResultPersister
-from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
-from app.plugins.sdk import cfg_int
+from drifox_zero.sdk import (
+    CACHE_NONE,
+    STAGE_INGEST,
+    TextTransformMemo,
+    TierOutcome,
+    cfg_int,
+    needs_tool_projection,
+    use,
+)
+
+tool_result_persister = use("service.tool_runtime:tool_result_persister")
 
 # JSON 内部字符串超过此长度时才触发本层。
 # 容器总长度不参与触发，包含大量短字段的 JSON 交给后续工具结果层处理。
@@ -35,6 +42,10 @@ _JSON_START_RE = re.compile(r"\s*[\{\[]")
 
 _SHAPE_MEMO_MAX = 512
 _shape_memo = TextTransformMemo(_SHAPE_MEMO_MAX, max_bytes=4 * 1024 * 1024)
+
+
+class _Persister(Protocol):
+    def persist_original(self, result: Dict[str, Any], content: str) -> str: ...
 
 
 class _TextOmit:
@@ -50,30 +61,32 @@ class _TextOmit:
 
 def _shrink(value: Any, omissions: List[str], string_limit: int) -> Any:
     """迭代替换长字符串，避免嵌套 JSON 的递归深度限制。"""
-    root = value
-    stack: List[tuple[Any, Any, Any]] = [(None, None, value)]
+    # 每层只保留一个迭代器，宽数组不再同时构造全部子节点的下标和待处理元组。
+    # 只改现有键的值，按原始顺序深度优先遍历，保证落盘编号不变。
+    root = [value]
+    stack: list[tuple[Any, Any]] = [(root, enumerate(root))]
     while stack:
-        parent, key, node = stack.pop()
-        if isinstance(node, str):
-            if len(node) <= string_limit:
+        parent, children = stack[-1]
+        for key, node in children:
+            if isinstance(node, dict):
+                stack.append((node, iter(node.items())))
+                break
+            if isinstance(node, list):
+                stack.append((node, enumerate(node)))
+                break
+            if not isinstance(node, str) or len(node) <= string_limit:
                 continue
             omissions.append(node[_STR_KEEP:])
             prefix = node[:_STR_KEEP]
             total = len(node)
-            replacement = _TextOmit(
+            parent[key] = _TextOmit(
                 len(omissions) - 1,
                 prefix + f"…(共 {total} 字符)",
                 prefix + f"…(共 {total} 字符，其余内容：{{path}})",
             )
-            if parent is None:
-                root = replacement
-            else:
-                parent[key] = replacement
-        elif isinstance(node, dict):
-            stack.extend((node, child_key, child_value) for child_key, child_value in reversed(list(node.items())))
-        elif isinstance(node, list):
-            stack.extend((node, index, child_value) for index, child_value in reversed(list(enumerate(node))))
-    return root
+        else:
+            stack.pop()
+    return root[0]
 
 
 def _contains_long_string(value: Any, string_limit: int) -> bool:
@@ -93,27 +106,34 @@ def _contains_long_string(value: Any, string_limit: int) -> bool:
 
 def _has_candidate_long_string(text: str, string_limit: int) -> bool:
     """快速扫描 JSON 字符串字面量，避免解析只有大量短字符串的大容器。"""
-    in_string = False
-    escaped = False
-    length = 0
-    for char in text:
-        if not in_string:
-            if char == '"':
-                in_string = True
-                length = 0
-            continue
-        if escaped:
-            escaped = False
-            length += 1
-        elif char == "\\":
-            escaped = True
-            length += 1
-        elif char == '"':
-            in_string = False
-        else:
-            length += 1
-        if length > string_limit:
-            return True
+    # 在阈值内向后跳到最后一个确定未转义的引号。每一段都不可能容纳超长字符串，
+    # 无需知道引号属于开头还是结尾。长间隙、转义歧义等情况仍从头核实引号配对。
+    start = 0
+    while len(text) - start > string_limit:
+        quote = text.rfind('"', start, start + string_limit + 1)
+        if quote < 0 or (quote and text[quote - 1] == "\\"):
+            break
+        start = quote + 1
+    else:
+        return False
+
+    # 按原文字面量计数，转义序列不提前解码。只在候选结束引号处回查反斜杠。
+    pos = 0
+    while (opening := text.find('"', pos)) != -1:
+        start = pos = opening + 1
+        stop = start + string_limit + 1
+        while True:
+            end = text.find('"', pos, stop)
+            if end < 0:
+                return len(text) - start > string_limit
+            pos = end + 1
+            if text[end - 1] != "\\":
+                break
+            before = end - 1
+            while before > start and text[before - 1] == "\\":
+                before -= 1
+            if (end - before) % 2 == 0:
+                break
     return False
 
 
@@ -132,7 +152,17 @@ def _load_json(text: str, string_limit: int) -> tuple[Any, bool] | None:
 
 
 def _render(node: Any, paths: List[str] | None) -> str:
-    """迭代渲染骨架树为 JSON 文本，paths 提供省略段落盘路径。"""
+    """常规深度交给标准库紧凑编码；超深容器保留迭代路径。"""
+
+    def marker(value: _TextOmit) -> str:
+        path = paths[value.index] if paths and value.index < len(paths) else ""
+        return value.template.format(path=path) if path else value.plain
+
+    try:
+        return json.dumps(node, ensure_ascii=False, separators=(",", ":"), default=marker)
+    except RecursionError:
+        pass
+
     parts: List[str] = []
     stack: List[tuple[str, Any]] = [("value", node)]
     while stack:
@@ -140,9 +170,7 @@ def _render(node: Any, paths: List[str] | None) -> str:
         if kind == "raw":
             parts.append(value)
         elif isinstance(value, _TextOmit):
-            path = paths[value.index] if paths and value.index < len(paths) else ""
-            text = value.template.format(path=path) if path else value.plain
-            parts.append(json.dumps(text, ensure_ascii=False))
+            parts.append(json.dumps(marker(value), ensure_ascii=False))
         elif isinstance(value, dict):
             events: List[tuple[str, Any]] = [("raw", "{")]
             for index, (key, child) in enumerate(value.items()):
@@ -202,7 +230,11 @@ def shape_json_with_save(
     loaded = _load_json(text, string_limit)
     if loaded is None or not loaded[1]:
         return None
-    data = loaded[0]
+    return _save_shaped_json(text, loaded[0], save, string_limit)
+
+
+def _save_shaped_json(text: str, data: Any, save: Callable[[str], str], string_limit: int) -> str | None:
+    """只消费本次解析得到的私有树，避免重复解码或跨消息共享修改。"""
     try:
         omissions: List[str] = []
         tree = _shrink(data, omissions, string_limit)
@@ -256,7 +288,7 @@ class ToolResultShapeTier:
         return False
 
     @staticmethod
-    def _save_segment(persister: ToolResultPersister, msg: Dict[str, Any], counter: List[int]):
+    def _save_segment(persister: _Persister, msg: Dict[str, Any], counter: List[int]):
         def save(payload: str) -> str:
             index = counter[0]
             counter[0] += 1
@@ -271,33 +303,29 @@ class ToolResultShapeTier:
         can_persist = (
             bool(str(getattr(view, "session_id", "") or "")) or getattr(view, "artifact_root", None) is not None
         )
-        persister: ToolResultPersister | None = None
+        persister: _Persister | None = None
         result: List[Dict[str, Any]] = []
         changed = 0
         for m in view.messages:
             c = m.get("content")
             if needs_tool_projection(m) and isinstance(c, str):
-                loaded = _load_json(c, limit)
-                if loaded is None or not loaded[1]:
-                    result.append(m)
-                    continue
                 new_content: str | None = None
                 if can_persist:
+                    loaded = _load_json(c, limit)
+                    if loaded is None or not loaded[1]:
+                        result.append(m)
+                        continue
                     if persister is None:
                         try:
-                            persister = ToolResultPersister(
+                            persister = tool_result_persister.ToolResultPersister(
                                 str(getattr(view, "session_id", "") or "context"),
                                 app_data_root=getattr(view, "artifact_root", None),
                             )
                         except Exception:
                             persister = None
                     if persister is not None:
-                        new_content = shape_json_with_save(
-                            c,
-                            self._save_segment(persister, m, [0]),
-                            string_limit=limit,
-                        )
-                if new_content is None and not can_persist:
+                        new_content = _save_shaped_json(c, loaded[0], self._save_segment(persister, m, [0]), limit)
+                else:
                     new_content = shape_json_text(c, string_limit=limit)
                 if new_content is not None and new_content != c:
                     m = {**m, "content": new_content}

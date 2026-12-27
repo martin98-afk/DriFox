@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from app.widgets import servo_view
+from plugins.qt_frontend.widgets import servo_view
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS 的文件共享帧")
 

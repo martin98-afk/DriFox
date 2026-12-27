@@ -17,9 +17,9 @@ from pathlib import Path
 
 import pytest
 
-import app.core.modelmeta.model_capabilities as mc
-from app.constants import PARAM_SCHEMA
-from app.core.modelmeta.model_capabilities import (
+import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+from plugins.foundation.constants import PARAM_SCHEMA
+from plugins.conversation_engine.core.modelmeta.model_capabilities import (
     get_model_capability_sources,
     resolve_model_capabilities,
 )
@@ -277,7 +277,7 @@ def test_apply_no_declared_original_behavior(stub_caps):
 
 def test_ensure_thinking_fields_effective(monkeypatch, no_family):
     """_ensure_thinking_fields effective 判定：声明非空不摘；无声明摘且 caps 带 provider"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     calls: list = []
 
@@ -344,7 +344,7 @@ def test_openai_chat_transport_drops_declaration_keys():
 
 def test_subagent_worker_pattern_blocks_chinese():
     """subagent_worker 同款第二挡：中文键正则不匹配（与 openai_chat 同一 pattern 源）"""
-    from app.core.workers.subagent_worker import _VALID_IDENTIFIER_PATTERN as sub_pattern
+    from plugins.conversation_engine.core.workers.subagent_worker import _VALID_IDENTIFIER_PATTERN as sub_pattern
 
     transport_pattern = _load_transport_module()._VALID_IDENTIFIER_PATTERN
 
@@ -429,7 +429,7 @@ def test_resolve_vision_declared_true_forces_visual(monkeypatch):
 
 def test_responses_branch_effort_via_declared_values(monkeypatch):
     """responses 分支：effort 经声明 values normalize（_build_responses_kwargs 同源逻辑）"""
-    from app.core.workers.chat_worker import normalize_reasoning_effort as norm
+    from plugins.conversation_engine.core.workers.chat_worker import normalize_reasoning_effort as norm
 
     monkeypatch.setattr(mc, "get_model_capabilities", _caps_stub({}))
     llm_config = {
@@ -477,7 +477,7 @@ def test_effort_values_list_element_slash_split():
     弹窗回显用 / 连接（_fmt_effort），用户原样保存会塌成单元素；
     解析层必须与 str 分支同口径拆分隔符，否则下拉/胶囊只剩一个非法档。
     """
-    from app.core.modelmeta.model_capabilities import _parse_declared_value
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import _parse_declared_value
 
     assert _parse_declared_value("reasoning_effort_values", ["low/ultra/max"]) == ["low", "ultra", "max"]
     assert _parse_declared_value("reasoning_effort_values", ["low", "ultra"]) == ["low", "ultra"]

@@ -13,7 +13,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.utils.config import Settings
+from plugins.foundation.utils.config import Settings
 
 
 class _FakeConfigItem:
@@ -150,7 +150,7 @@ def test_idempotent():
 
 def test_registered_in_migration_table():
     """迁移必须注册进 _MIGRATIONS（启动链自动执行）。"""
-    from app.utils import config as config_mod
+    from plugins.foundation.utils import config as config_mod
 
     assert config_mod._migrate_remove_opencode_free_provider_entry in config_mod._MIGRATIONS
     assert config_mod._MIGRATIONS[0] is config_mod._migrate_saved_providers_entry, "顺序：先 config_id 迁移再清理"

@@ -1,0 +1,72 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "session_storage",
+  "display_name": {
+    "zh": "会话存储"
+  },
+  "description": "负责会话存储、历史、归档与项目服务",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.conversation_engine:builtin_fallback",
+    "service.conversation_engine:messages",
+    "service.conversation_engine:session_hooks",
+    "service.extension_host:components",
+    "service.foundation:dispatch",
+    "service.foundation:paths",
+    "service.foundation:resources",
+    "service.foundation:tokens",
+    "service.tool_runtime:teams"
+  ],
+  "system_services": {
+    "turn_bound": true,
+    "sdk": {
+      "format_relative_time": "session_preview.format_relative_time",
+      "get_message_preview": "session_preview.get_message_preview"
+    },
+    "provides": {
+      "storage.db": {
+        "level": "high",
+        "summary": "通用数据库执行权限（受限代理：表名须 plugin_<name>_ 前缀，禁 ATTACH/PRAGMA 等库级语句）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      }
+    },
+    "components": {
+      "storages": 160
+    },
+    "stable": [
+      "format_relative_time",
+      "get_message_preview"
+    ]
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "store": [
+      "services"
+    ],
+    "utils": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "contracts": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

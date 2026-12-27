@@ -5,7 +5,7 @@
 以及新 chat 区块与旧 scene 区块的合并规则。
 """
 
-from app.utils import theme_manager as tm
+from plugins.qt_frontend.utils import theme_manager as tm
 
 _TID = "__anim_normalize__"
 

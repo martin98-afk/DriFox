@@ -2,8 +2,8 @@
 
 > Observe first. Leave a trace. Choose the right path.
 
-Fox Runtime is the headless agent engine shared by DriFox desktop, gateways,
-background jobs and plugins. It has no PyQt or model SDK dependency.
+Fox Runtime is a standalone headless agent engine. DriFox desktop and CLI
+can select it for the primary conversation. It has no PyQt or model SDK dependency.
 
 The fox in Fox Runtime represents adaptive execution with visible tracks. The
 runtime inspects context and capability before acting, records the lineage of
@@ -23,25 +23,58 @@ session = await runtime.create_session("project-1")
 result = await runtime.run(session, user="inspect the failing test")
 ```
 
-See [`docs/architecture/fox-runtime.md`](../docs/architecture/fox-runtime.md)
+See the [Fox Runtime product definition](PRODUCT.md)
 for product positioning, design goals and the comparison with pi harness.
 
 ## DriFox integration
 
-The desktop session runner creates one Fox Runtime engine per conversation.
-DriFox's live plugin registry is projected into Fox `ToolSpec` objects, the
-existing `ToolExecutor` is exposed through `ToolPort`, and the active
-permission policy is exposed through `PermissionPort`. The same tool schemas
-are passed back to the model transport so plugin capabilities have one source
-of truth. Context projections publish `context_audit` events through
-the runtime event sink and run transcript.
+The [DriFox plugin](../plugins/fox-runtime/agent_runtimes/fox.py) registers
+`fox-runtime` in the `agent_runtimes` component. Select **Fox Runtime** globally
+or in a conversation's model parameters. New configurations default to Fox. DriFox binds
+the selection at the start of each turn and falls back to the built-in driver
+if the selected plugin is unavailable. Isolated plugin sessions follow the
+same selection with in-memory auditing and their own tool and hook policies.
 
-The bridge is intentionally host-side. Fox Runtime itself does not import
-PyQt, DriFox modules or a model SDK.
+Each selected turn runs `AgentEngine.run` with a `BoundTurnPort`. Fox drives
+model steps, retries, tool batches and continuations. DriFox retains the live
+conversation, model transport, streaming callbacks, context projection, tool
+arguments, permissions and durable history. The same worker thread serves
+synchronous host calls outside the Fox event loop. This allows tools to start
+their own event loops. Both drivers obey DriFox's step and time budgets.
 
-`FoxRuntimeHost` is the integration boundary. A host injects a `ModelPort`,
-`ToolPort`, permission policy and optional context pipeline. The runtime owns
-the run loop, transcript, cancellation, approval waits, hooks and event
-lineage. Plugins install through `RuntimePluginHost`, so their source remains
-visible in tool schemas and hook diagnostics.
+Bound mode enables run lineage, context ledgers, single-use capability leases
+and an evidence graph for each selected turn. DriFox keeps the transcript and
+projects context once. Fox archives references and measurements for the latest
+512 runs under `plugin_data/fox-runtime/runs.sqlite3` in the host data directory.
+Temporary chats stay in memory. Inspect the archive with `python -m tools.fox_audit`
+from the DriFox checkout. The standalone `FoxRuntimeHost` API supports separate
+tools, permissions and storage for other embedding applications.
 
+The DriFox binding enables adaptive execution when selected. The host can
+reuse a verified read snapshot within a turn, prefetch named inputs, compact
+redundant tool results on send, check delivery receipts and request one
+bounded correction. Each built-in child has its own tool allowlist and lease
+scope. Standard chat still streams through DriFox. A draft subject to an
+outstanding delivery check may wait until verification finishes.
+
+Team sessions use their own runtime selection. Native DriFox children run a
+separate bound engine with a task-specific permission domain. Their in-memory
+observations are kept apart from the parent journal. The plugin publishes
+optional read-only services under `service.fox-runtime:` for runtime summaries,
+lineage, context, permissions, evidence, strategy and lifecycle events. Version
+0.5 adds write receipt counts scoped to a list of tool calls and aggregate
+counters for finished main runs since service load. Isolated plugin tasks use
+the configured runtime without publishing their data or updating the journal. Hook
+subscribers receive measurements on the host main loop. DriFox retains the
+approval and blocking hooks. The [service contract](../docs/plugins/runtime-engines.md#fox-可选服务与-hook)
+covers subscription lifetime, event semantics and retention.
+
+For matching file tasks the local journal compares prefetch with model-led
+tool selection. It ranks the last 24 matching observations by receipt success,
+then elapsed time, requests and metered usage. Explicit user corrections can
+revise the previous linked outcome. A matching write receipt proves the bytes
+were saved. Logical correctness still requires task-specific verification.
+
+See the [plugin contract](../docs/plugins/runtime-engines.md),
+[adaptive benchmark](../benchmarks/harness/FOX_ADAPTIVE.md) and
+[earlier governance benchmark](../benchmarks/harness/FOX_GOVERNANCE.md).

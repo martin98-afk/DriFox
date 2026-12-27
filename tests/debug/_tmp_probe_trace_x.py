@@ -40,9 +40,9 @@ for _ in range(3):
 dump("mid scroll")
 
 # 打桩 delete_widgets_from_layout 观察每张卡删除后的 value/焦点
-import app.main_widget as mw  # noqa: E402
+import plugins.qt_frontend.main_widget as mw  # noqa: E402
 
-from app.widgets.ui_helpers import delete_widgets_from_layout as real_delete  # noqa: E402
+from plugins.qt_frontend.widgets.ui_helpers import delete_widgets_from_layout as real_delete  # noqa: E402
 
 _orig = real_delete
 _calls = {"n": 0}
@@ -65,14 +65,14 @@ def _patched(widgets, layout, call_cleanup=True):
     return r
 
 
-import app.widgets.ui_helpers as uh  # noqa: E402
+import plugins.qt_frontend.widgets.ui_helpers as uh  # noqa: E402
 
 uh.delete_widgets_from_layout = _patched
 # main_widget 里是 from ... import delete_widgets_from_layout？查一下
 import re  # noqa: E402
 
 
-src = open("app/main_widget.py", encoding="utf-8").read()
+src = open("plugins/qt_frontend/main_widget.py", encoding="utf-8").read()
 m = re.search(r"from app\.widgets\.ui_helpers import[^\n]*", src)
 p(f"import style: {m.group(0) if m else None}")
 

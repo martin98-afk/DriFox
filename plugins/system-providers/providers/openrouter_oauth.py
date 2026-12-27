@@ -18,7 +18,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 AUTHORIZE_URL = "https://openrouter.ai/auth"
 TOKEN_URL = "https://openrouter.ai/api/v1/auth/keys"

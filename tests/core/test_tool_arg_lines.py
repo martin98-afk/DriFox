@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
-"""编辑类工具流式行数估算测试（app/core/tool_arg_lines.py）"""
+"""编辑类工具流式差异行数测试。"""
 
-from app.core.tools.tool_arg_lines import (
+import json
+
+from plugins.tool_runtime.execution.tool_arg_lines import (
+    StreamingLineCounter,
+    estimate_parsed_lines,
     build_progress_payload,
     count_escaped_newlines,
     estimate_streaming_lines,
@@ -25,19 +29,19 @@ def test_estimate_write_open_fragment():
 
 
 def test_estimate_edit_both_directions():
-    """old=`x\ny` 两行，new=`x\ny\nz\nw` 四行"""
+    """保留 x、y，在末尾追加 z、w。"""
     buf = r'{"path": "a.py", "oldString": "x\ny", "newString": "x\ny\nz\nw'
-    assert estimate_streaming_lines("edit", buf) == (4, 2)
+    assert estimate_streaming_lines("edit", buf) == (2, 0)
 
 
 def test_estimate_multi_edit_accumulates():
-    """old 累计 2+1=3 行，new 累计 1+3=4 行"""
+    """第一项删 b，第二项新增 d、e，a 和 c 不变。"""
     buf = (
         r'{"path": "a.py", "edits": ['
         r'{"oldString": "a\nb", "newString": "a"}, '
         r'{"oldString": "c", "newString": "c\nd\ne'
     )
-    assert estimate_streaming_lines("multi_edit", buf) == (4, 3)
+    assert estimate_streaming_lines("multi_edit", buf) == (2, 1)
 
 
 def test_non_edit_tool_returns_zero():
@@ -97,7 +101,8 @@ def test_line_operations_mixed_and_partial():
     prefix += r'{"text":"x\n","end_line":23,"start_line":22},'
     assert estimate_streaming_lines("multi_edit", prefix) == (3, 6)
     prefix += r'{"old_string":"a\nb","new_string":"c\n'
-    assert estimate_streaming_lines("multi_edit", prefix) == (4, 8)
+    assert estimate_streaming_lines("multi_edit", prefix) == (4, 6)
+    assert estimate_streaming_lines("multi_edit", prefix + '"}]}') == (4, 8)
 
 
 def test_partial_line_number_does_not_inflate_range():
@@ -107,10 +112,6 @@ def test_partial_line_number_does_not_inflate_range():
 
 
 def test_line_count_matches_splitlines_at_every_chunk_boundary():
-    import json
-
-    from app.core.tools.tool_arg_lines import StreamingLineCounter, estimate_parsed_lines
-
     for name, args, expected in [
         ("write", {"content": "a\r\nb\r\r\nc\n\n"}, (5, 0)),
         ("write", {"content": 'a\\n"content": "x"\u2028中\n'}, (2, 0)),
@@ -143,3 +144,70 @@ def test_newline_escape_split_across_updates():
     assert estimate_streaming_lines("write", prefix + "\\") == (1, 0)
     assert estimate_streaming_lines("write", prefix + r"\u00") == (1, 0)
     assert estimate_streaming_lines("write", prefix + r"\u000ab") == (3, 0)
+
+
+def test_context_is_not_a_deletion_and_partial_line_is_not_an_insertion():
+    counter = StreamingLineCounter("edit")
+    for fragment, expected in [
+        (r'{"oldString":"head\nold\ntail', (0, 0)),
+        (r'","newString":"he', (0, 0)),
+        (r"ad\nnew\n", (1, 0)),
+        ("ta", (1, 0)),
+        ("il", (1, 1)),
+        ('"}', (1, 1)),
+    ]:
+        counter.feed(fragment)
+        assert counter.lines == expected
+
+
+def test_realigns_context_instead_of_retaining_stale_peak():
+    buf = r'{"oldString":"a\nb\nc","newString":"a\nc"}'
+    payload, lines = build_progress_payload("edit", buf, len(buf), prev_lines=(2, 3))
+    assert lines == (0, 1)
+    assert (payload["_add_lines"], payload["_del_lines"]) == lines
+
+
+def test_aliases_reversed_fields_escapes_and_batch_match_parsed_stats():
+    args = {
+        "edits": [
+            {"new_string": '中\r\n"new"\r\nend', "old_string": '中\n"old"\nend'},
+            {"oldText": "one\nmid\ntwo", "newText": "one\ntwo"},
+            {"oldString": "x", "old_string": "x", "newString": "x\ny", "new_string": "x\ny"},
+            {"action": "delete", "line": 51},
+        ]
+    }
+    raw = json.dumps(args)
+    assert estimate_parsed_lines("multi_edit", args) == (2, 3)
+    for size in (1, 3, 10, len(raw)):
+        counter = StreamingLineCounter("multi_edit")
+        for i in range(0, len(raw), size):
+            counter.feed(raw[i : i + size])
+        assert counter.complete and counter.lines == (2, 3)
+
+
+def test_partial_closing_brace_does_not_match_the_end_of_the_file():
+    counter = StreamingLineCounter("edit")
+    counter.feed(r'{"oldString":"head\nold\n}\none\ntwo\nthree\n}","newString":"head\nnew\n}')
+    assert counter.lines == (1, 1)
+    counter.feed(r'\none\ntwo\nthree\n}"}')
+    assert counter.lines == (1, 1)
+
+
+def test_insert_action_after_line_has_no_spurious_deletion():
+    raw = json.dumps({"edits": [{"line": 45, "text": "insert", "action": "insert_before"}]})
+    counter = StreamingLineCounter("edit")
+    for char in raw:
+        counter.feed(char)
+        assert counter.lines[1] == 0
+    assert counter.lines == (1, 0)
+
+
+def test_escaped_surrogate_pair_and_literal_context_are_equal():
+    raw = r'{"oldString":"😀\nold","newString":"\ud83d\ude00\nnew"}'
+    counter = StreamingLineCounter("edit")
+    prefix, replacement = raw.rsplit("new", 1)
+    for char in prefix:
+        counter.feed(char)
+        assert counter.lines == (0, 0)
+    counter.feed("new" + replacement)
+    assert counter.lines == (1, 1)

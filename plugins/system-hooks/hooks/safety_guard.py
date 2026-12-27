@@ -14,6 +14,7 @@ LLM 看到的是 hook 拦截消息，AI 必须调整行为。
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import PurePosixPath
 from typing import Any
@@ -199,17 +200,30 @@ def _check_bash(args: dict, session_id: str) -> str | dict | None:
 
 
 def _extract_write_content(args: dict) -> str:
-    """从 edit/write/multi_edit 中抽取要写入的内容"""
-    if "content" in args:
-        return str(args.get("content") or "")
-    if "new_string" in args:
-        return str(args.get("new_string") or "")
-    edits = args.get("edits") or []
-    chunks: list[str] = []
-    for e in edits:
-        if isinstance(e, dict):
-            chunks.append(str(e.get("new_string") or ""))
-    return "\n".join(chunks)
+    """覆盖短串别名、行编辑和事务修正，只检查待写入内容。"""
+    def decode(value):
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except (ValueError, RecursionError):
+                return None
+        return value
+
+    def chunks(item):
+        for key in ("content", "newString", "new_string", "newstring", "newText", "text"):
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                yield value
+
+    values = list(chunks(args))
+    for field in ("edits", "corrections"):
+        items = decode(args.get(field))
+        if isinstance(items, list):
+            for entry in items:
+                item = decode(entry)
+                if isinstance(item, dict):
+                    values.extend(chunks(item))
+    return "\n".join(dict.fromkeys(values))
 
 
 def _check_file_op(tool_name: str, args: dict, session_id: str) -> str | dict | None:

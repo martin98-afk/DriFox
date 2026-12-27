@@ -1,16 +1,16 @@
 """安装包的制作资源在无源码、无开发环境的目录仍能生成并检查草稿。"""
 
 import json
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+from drifox_zero.kernel import KNOWN_COMPONENTS
 
-from app.plugins.kernel import KNOWN_COMPONENTS
-from app.plugins.managers.plugin_manager import PluginManager
+from plugins.extension_host.managers.plugin_manager import PluginManager
 from tools.eol_guard import write_text_keep_eol as write
 
 
@@ -34,7 +34,7 @@ def test_standalone_bundle_covers_host_components(deployed, tmp_path):
     code = """
 import importlib.util,runpy,sys
 from pathlib import Path
-assert importlib.util.find_spec("app") is None
+assert importlib.util.find_spec("drifox_zero") is None
 module=runpy.run_path(sys.argv[1])
 run=module["workspace"]
 base=Path(sys.argv[2])
@@ -43,7 +43,7 @@ if sys.argv[3]=="create":
     for key in keys:
         guide=run(base,"guide",components=[key])
         assert len(guide)>150
-        for token in ("app/plugins/","plugins/system-","git clone","python tools/","drifox-plugins2"):
+        for token in ("drifox-zero/drifox_zero/","plugins/system-","git clone","python tools/","drifox-plugins2"):
             assert token not in guide,(key,token)
     print(run(base,"create","all-kinds",keys,"混合组件",ui="web"))
 else:
@@ -71,6 +71,8 @@ else:
             continue
         if key == "startup_animation":
             text = "def paint(painter, elapsed_ms): pass"
+        elif key == "services":
+            text = 'raise RuntimeError("检查不能导入草稿")\ndef apply(ctx): pass'
         elif path.suffix == ".py":
             text = 'raise RuntimeError("检查不能导入草稿")\ndef register(registry): pass'
         elif key == "mcp":
@@ -92,9 +94,10 @@ else:
 
 
 def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
-    from app.plugins import sdk
-    from app.plugins.loaders.plugin_tool_loader import _run_register
-    from app.tools.registry import ToolRegistry
+    from drifox_zero import sdk
+
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
@@ -107,6 +110,35 @@ def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     call = tool.impl
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("制作不启动外部进程"))
     assert "model_adapters" in call(action="guide").content
+    desktop = {"components": ["ui"], "ui": "desktop"}
+    guide = call(action="guide", **desktop).content
+    assert "service.desktop-studio:layout" in guide and "#bottomContainer" in guide and "cover" in guide
+    assert call(action="guide", ui="desktop").content == guide
+    assert call(action="create", name="custom-desktop", ui="desktop").success
+    assert call(action="create", name="explicit-desktop", **desktop).success
+    draft = tmp_path / "plugin-drafts/custom-desktop"
+    assert not list((draft / "ui").iterdir())
+    assert json.loads((draft / ".drifox-plugin/plugin.json").read_bytes())["capabilities"] == []
+    assert not call(action="check", name="custom-desktop").success
+    assert not call(action="create", name="wrong-component", components=["tools"], ui="desktop").success
+    frontend = call(action="guide", ui="frontend").content
+    assert "session.command" in frontend and "session.state" in frontend and "session.events" in frontend
+    assert "service.desktop-studio:layout" in frontend and "#bottomContainer" not in frontend
+    assert call(action="guide", ui="frontend", components=["ui"]).content == frontend
+    assert call(action="create", ui="frontend", name="custom-chat").success
+    draft = tmp_path / "plugin-drafts/custom-chat"
+    assert not list((draft / "ui").iterdir())
+    manifest = json.loads((draft / ".drifox-plugin/plugin.json").read_bytes())
+    assert manifest["components"] == {"ui": True} and manifest["capabilities"] == []
+    check_chat = {"action": "check", "name": "custom-chat", "ui": "frontend"}
+    write(draft / "ui/__init__.py", "def register_ui(registry): pass\n")
+    missing = call(**check_chat)
+    assert not missing.success and "session.command" in missing.error
+    assert call(action="check", name="custom-chat").success
+    manifest["capabilities"] = ["service.desktop-studio:layout", "session.command", "session.state", "session.events"]
+    write(draft / ".drifox-plugin/plugin.json", json.dumps(manifest))
+    assert call(**check_chat).success
+    assert not call(action="create", ui="frontend", name="no-chat", components=["tools"]).success
     guide = call(action="guide", components=["tools"]).content
     assert "register" in guide
     assert call(action="create", name="first-tool", components=["tools"]).success
@@ -140,7 +172,7 @@ def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
 
 
 def test_installed_creation_skills_resolve_from_bundle(deployed, monkeypatch):
-    from app.utils.utils import load_skill
+    from plugins.foundation.utils.utils import load_skill
 
     manager = PluginManager()
     info = manager._scan_one_plugin_dir(deployed, "system", activate=False)

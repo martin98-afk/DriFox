@@ -11,7 +11,11 @@ from time import perf_counter_ns
 
 from loguru import logger
 
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero import configure
+
+configure(Path(__file__).resolve().parents[1])
+
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 SOURCE = "service.data-store:read"
 OUTPUT = "service.renderer:format"

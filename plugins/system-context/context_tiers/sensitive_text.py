@@ -2,7 +2,7 @@
 
 import re
 
-from app.plugins.contracts.context_policy import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
+from drifox_zero.sdk import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
 
 _FIELD = r"(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|secret[_-]?key|token)"
 _PATTERN = re.compile(

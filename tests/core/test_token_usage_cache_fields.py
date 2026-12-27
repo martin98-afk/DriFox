@@ -11,8 +11,8 @@
 
 from __future__ import annotations
 
-from app.core.workers.cache_tracker import CacheHitRateTracker
-from app.core.workers.chat_worker import _build_token_usage
+from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
+from plugins.conversation_engine.core.workers.chat_worker import _build_token_usage
 
 OPENAI_USAGE = {
     "prompt_tokens": 10_000,
@@ -88,7 +88,7 @@ def test_no_cache_stats_keeps_legacy_shape():
 
 def test_cache_keys_survive_serde_roundtrip():
     """落库证明：DB 里存的就是 messages 的 zstd blob，4 键必须能原样读回。"""
-    from app.core.store.serde import deserialize, serialize
+    from plugins.session_storage.store.serde import deserialize, serialize
 
     usage = _tracked(OPENAI_USAGE, _normalized(10_000, 200))
     messages = [{"role": "assistant", "content": "ok", "token_usage": usage}]

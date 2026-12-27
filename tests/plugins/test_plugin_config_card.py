@@ -7,10 +7,10 @@ pytest.importorskip("PyQt5")
 
 from PyQt5.QtWidgets import QApplication
 
-from app.plugins.contracts.plugin_config import parse_config_schema
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.plugins.managers.plugin_config_store import PluginConfigStore
-from app.widgets.cards.settings.plugin_config_card import (
+from plugins.extension_host.contracts.plugin_config import parse_config_schema
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import (
     PluginConfigCard,
     make_card_class,
 )
@@ -19,7 +19,7 @@ from app.widgets.cards.settings.plugin_config_card import (
 
 @pytest.fixture()
 def schema_env(tmp_path, monkeypatch):
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     reg = PluginConfigRegistry.get_instance()
     reg.register(
         parse_config_schema(
@@ -49,7 +49,7 @@ def test_card_renders_all_field_rows(qapp, schema_env):
 
 def test_card_is_single_expand_card(qapp, schema_env):
     """一插件一项：整个 schema 合并为一张 ExpandSettingCard"""
-    from app.ui import ExpandSettingCard
+    from plugins.qt_frontend.qt import ExpandSettingCard
 
     card = PluginConfigCard("plug-ui")
     assert isinstance(card, ExpandSettingCard)
@@ -83,7 +83,7 @@ def test_bool_field_persists_on_toggle(qapp, schema_env):
 
 def test_password_field_uses_password_line_edit(qapp, schema_env):
     """password 字段使用 PasswordLineEdit（继承 QLineEdit.Password echoMode）"""
-    from app.ui import PasswordLineEdit
+    from plugins.qt_frontend.qt import PasswordLineEdit
 
     card = PluginConfigCard("plug-ui")
     assert isinstance(card._rows["secret"], PasswordLineEdit)
@@ -131,7 +131,7 @@ def test_make_card_class_zero_arg_construction(qapp, schema_env):
 
 
 def test_card_without_schema_renders_empty(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     card = PluginConfigCard("never-registered")
     assert card._rows == {}
 
@@ -140,7 +140,7 @@ def test_plugin_manager_registers_config_schema(tmp_path, monkeypatch):
     """plugin.json 含 config_schema → 扫描后注册表可见 + 设置卡已注册"""
     import json
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     plug_dir = tmp_path / "plug-cfg"
     (plug_dir / ".drifox-plugin").mkdir(parents=True)
@@ -158,7 +158,7 @@ def test_plugin_manager_registers_config_schema(tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager()
     pm._scan_one_plugin_dir(plug_dir, "user")
@@ -185,7 +185,7 @@ def test_plugin_manager_registers_config_schema(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def rich_schema(tmp_path, monkeypatch):
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     reg = PluginConfigRegistry.get_instance()
     reg.register(
         parse_config_schema(
@@ -220,7 +220,7 @@ def rich_schema(tmp_path, monkeypatch):
 
 def test_select_options_parse_variants():
     """select options 三种声明形态解析一致（dict / list[str] / list[dict]）"""
-    from app.plugins.contracts.plugin_config import _parse_select_options
+    from plugins.extension_host.contracts.plugin_config import _parse_select_options
 
     assert _parse_select_options({"a": "A", "b": "B"}) == (("a", "A"), ("b", "B"))
     assert _parse_select_options(["a", "b"]) == (("a", "a"), ("b", "b"))
@@ -258,9 +258,9 @@ def test_select_without_options_rejects_schema():
 def test_rich_types_render(qapp, rich_schema):
     """select/number/textarea 渲染为对应控件"""
     from PyQt5.QtWidgets import QTextEdit
-    from app.ui import SpinBox
+    from plugins.qt_frontend.qt import SpinBox
 
-    from app.widgets.cards.settings.plugin_config_card import SelectComboRow
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import SelectComboRow
 
     card = PluginConfigCard("plug-rich")
     assert isinstance(card._rows["mode"], SelectComboRow)

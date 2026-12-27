@@ -5,9 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from app.plugins.capabilities import bootstrap
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities import bootstrap
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ def test_unrelated_changes_and_no_ops_do_not_rebuild_effects(reg):
 
 
 def test_bootstrap_publishes_all_or_none_and_allows_reentrant_setup(monkeypatch, reg):
-    from app.plugins.capabilities.providers import tool_core
+    from plugins.conversation_engine.capabilities import tool_core
 
     monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
     monkeypatch.setattr(bootstrap, "_READY", {"ui": False, "tool": False})

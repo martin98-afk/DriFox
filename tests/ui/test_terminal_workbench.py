@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import QApplication
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QLabel
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.ui_driver import place_offscreen
 
 pytestmark = pytest.mark.ui
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.ui
 def terminal_text(view):
     results = []
     loop = QEventLoop()
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     web = view if isinstance(view, ServoView) else view.findChild(ServoView)
     web.runJavaScript("document.body?.innerText || ''", lambda value: (results.append(value or ""), loop.quit()))
@@ -93,10 +93,15 @@ def test_project_shell_keyboard_appearance_and_close(qtbot, tmp_path):
     assert group.tabs.currentWidget() is view
     ctx["window_id"] = "b"
     page.refresh_data()
-    assert page._stack.currentWidget() is not group
+    other = page._stack.currentWidget()
+    assert other is not group
     ctx["window_id"] = "a"
     page.refresh_data()
     assert page._stack.currentWidget() is group
+
+    # 单个标签页先关时仅摘掉对应终端组，整页热卸载时无需再回调父页。
+    other.deleteLater()
+    qtbot.waitUntil(lambda: list(page._groups.values()) == [group])
 
     # 热卸载使用 deleteLater()，不会给插件页发 closeEvent。
     from importlib import import_module
@@ -154,8 +159,8 @@ def test_narrow_terminal_help_and_resize(qtbot, tmp_path):
 
 
 def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
-    from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     plugins = Path(__file__).resolve().parents[2] / "plugins"
@@ -197,8 +202,8 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
     info = next(info for info in registry.get_workbench_tabs() if info.page_id == "terminal")
     from types import SimpleNamespace
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.tab_manager_window import TabManagerWindow
-    from app.widgets.workbench_panel import WorkbenchPanel
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.workbench_panel import WorkbenchPanel
 
     active = {"window_id": "a", "font_size": 15}
 
@@ -231,8 +236,8 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
 
     assert entry.metadata["preview_target"]({"action": "start"}, result.content) == task.task_id
     try:
-        from app.widgets.markdown_block_viewer import ToolCardWidget
-        from app.widgets.render_helpers import render_tool_block
+        from plugins.qt_frontend.widgets.markdown_block_viewer import ToolCardWidget
+        from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
         monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
         monkeypatch.setattr(registry, "open_workbench_page", lambda page_id: page if page_id == "terminal" else None)

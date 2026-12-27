@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.context.request import collect_summary
-from app.plugins.contracts.context_policy import SummaryRequest
+from plugins.conversation_engine.core.context.request import collect_summary
+from plugins.conversation_engine.contracts.context_policy import SummaryRequest
 from tests.core.test_codex_context import CONFIG, settings as settings, summary_route as summary_route
 
 
@@ -22,7 +22,7 @@ class _Stream:
 
 
 def test_summary_retries_transient_stream_failure(monkeypatch):
-    from app.core.workers.error_handler import retry_helper
+    from plugins.conversation_engine.core.workers.error_handler import retry_helper
 
     monkeypatch.setattr(retry_helper, "is_retriable_error", lambda error: isinstance(error, OSError))
     streams = iter(
@@ -63,7 +63,7 @@ def test_summary_returns_empty_when_cancelled_before_call():
 
 
 def test_summary_failure_reason_uses_closed_retry_categories():
-    from app.core.context.request import summary_failure_reason
+    from plugins.conversation_engine.core.context.request import summary_failure_reason
 
     assert summary_failure_reason(OSError("read failed")) == "transport"
     assert summary_failure_reason(ValueError("bad summary event")) == "invalid_response"
@@ -71,7 +71,7 @@ def test_summary_failure_reason_uses_closed_retry_categories():
 
 
 def test_summary_truncation_is_terminal_and_closes_only_stream(monkeypatch):
-    from app.core.workers.error_handler import retry_helper
+    from plugins.conversation_engine.core.workers.error_handler import retry_helper
 
     streams = []
 
@@ -97,8 +97,8 @@ def test_truncated_summary_falls_through_once_per_model(summary_route, settings,
     import orjson
     from openai import OpenAI
 
-    from app.core.context.activity import checkpoint_activity, clean_activity
-    from app.widgets.render.context_activity import render_activity
+    from plugins.conversation_engine.core.context.activity import checkpoint_activity, clean_activity
+    from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
     ctx, raw, models, _ = summary_route
     settings.update(codex_summary_backup_model="备用:backup")
@@ -124,7 +124,7 @@ def test_truncated_summary_falls_through_once_per_model(summary_route, settings,
     def build(**kwargs):
         return OpenAI(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(respond)))
 
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", build)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", build)
     projected = ctx.project(raw, CONFIG, [], lambda _: pytest.fail("不应调用主聊天连接"))
     assert calls == [("small:7b", 6144), ("backup", 3000)]
     event = checkpoint_activity({}, ctx.cache, True)
@@ -142,8 +142,8 @@ def test_truncated_summary_falls_through_once_per_model(summary_route, settings,
 
 @pytest.mark.parametrize("thinking,extra,expected", [(True, 4096, 6144), (True, 0, 2048), (False, 4096, 2048)])
 def test_reasoning_allowance_only_changes_generation(settings, thinking, extra, expected):
-    from app.core.context.request import RequestContext
-    from app.core.infra.token_estimator import count_messages_tokens
+    from plugins.conversation_engine.core.context.request import RequestContext
+    from plugins.foundation.infra.token_estimator import count_messages_tokens
     from tests.core.test_codex_context import reply, user
 
     settings.update(codex_summary_reasoning_tokens=extra, codex_auto_compact_limit=5000, codex_recent_tokens=0)

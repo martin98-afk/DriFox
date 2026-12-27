@@ -1,0 +1,148 @@
+"""插件文件事件按最长目录前缀归属。只做路由和去重，不执行插件代码。"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+from drifox_zero.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
+
+
+def normalize_path(path) -> str:
+    if path is None or not str(path).strip():
+        return ""
+    raw = str(path).replace("\\", "/")
+    if not os.path.isabs(raw):
+        raw = str(Path(raw).resolve()).replace("\\", "/")
+    return raw.rstrip("/").lower()
+
+
+class PathIndex(dict[str, str]):
+    """宿主整份替换的规范化路径快照。监听线程只读，不保留插件对象。"""
+
+    def __init__(self, plugins, epoch):
+        self.paths = {plugin.name: plugin.path for plugin in plugins}
+        super().__init__((normalize_path(path), name) for name, path in self.paths.items())
+        self.epoch = epoch
+
+
+def partition(changes, prefixes):
+    """每条路径只归一一次。逐级查父目录，未知路径单列，避免混合批次丢新插件。"""
+    index = (
+        prefixes if isinstance(prefixes, PathIndex) else {normalize_path(path): name for path, name in prefixes.items()}
+    )
+    groups = {}
+    shared = {}
+    unknown = []
+    # 同批、同目录的普通文件共用投递列表。路径本身是插件根时仍优先匹配该插件。
+    destinations = {}
+    for kind, path in changes:
+        absolute = normalize_path(path)
+        root = absolute
+        folder = ""
+        if absolute not in index:
+            folder = absolute.rpartition("/")[0]
+            if (events := destinations.get(folder)) is not None:
+                events.append((kind, path))
+                continue
+            root = folder
+            while root and root not in index:
+                root = root.rpartition("/")[0]
+        if not root:
+            unknown.append((kind, path))
+            destinations[folder] = unknown
+            continue
+        relative = absolute[len(root) + 1 :]
+        head, _, rest = relative.partition("/")
+        component = head if head in KNOWN_COMPONENTS else ROOT_FILE_COMPONENTS.get(head)
+        if component == "__manifest__" and rest not in ("", "plugin.json"):
+            component = None
+        if not relative:
+            component = ""
+        name = index[root]
+        group = groups.setdefault(name, {})
+        if component is not None:
+            events = group.setdefault(component, [])
+            events.append((kind, path))
+            # 根文件、清单和共享源码依赖具体文件名，不能共用目录路由。
+            if rest and head in KNOWN_COMPONENTS and component != "__manifest__":
+                destinations[folder] = events
+        elif relative.endswith(".py"):
+            # 仅已发现插件自己的共享源码能补充路由。普通组件、清单和控制事件优先。
+            if name not in shared:
+                from .managers.plugin_manager import PluginManager
+
+                plugin = PluginManager.get_instance().get_plugin(name)
+                manifest = getattr(plugin, "manifest", None) or {}
+                shared[name] = (manifest.get("reload_paths") or {}, getattr(plugin, "components", {}))
+            paths, active = shared[name]
+            while relative and paths:
+                if relative in paths:
+                    for target in paths[relative]:
+                        if target in KNOWN_COMPONENTS and active.get(target):
+                            group.setdefault(target, []).append((kind, path))
+                    break
+                relative = relative.rpartition("/")[0]
+    return groups, unknown
+
+
+def filter_tools(name, group, prefixes):
+    """最后一个入口被删除时仍要通知卸载。辅助目录每批最多做一次 AST 检查。"""
+    if "tools" not in group:
+        return
+    from .managers.plugin_manager import PluginManager, _has_tool_register
+
+    pm = PluginManager.get_instance()
+    plugin = pm.get_plugin(name) if hasattr(pm, "get_plugin") else None
+    if plugin is not None and getattr(plugin, "components", {}).get("tools"):
+        return
+    root = plugin.path if plugin is not None else next((p for p, n in prefixes.items() if n == name), None)
+    if root is None or not _has_tool_register(Path(root) / "tools"):
+        group.pop("tools")
+
+
+def file_revision(events):
+    """仅在可以确认版本相同时消重，缺失文件不依据时间窗口推断。"""
+    # 大规模解压不逐条 stat，也不缓存整批路径，仍按组件合并派发。
+    if len(events) > 128:
+        return None
+    files = {}
+    for kind, path in events:
+        # 删除后可能已经出现同名替代文件，仍要让宿主重新确认组件和来源。
+        if kind == 3:
+            return None
+        if path in files:
+            continue
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        files[path] = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return files
+
+
+class RecentChanges:
+    """按组件记录最近一次文件版本。安装器时间戳只覆盖加载开始前已落盘的文件。"""
+
+    def __init__(self):
+        self.revisions = {}
+
+    def duplicate(self, key, revision, installed_at):
+        if not revision:
+            self.revisions.pop(key, None)
+            return False
+        now = time.time()
+        previous = self.revisions.get(key)
+        # 同次批量保存可能随后逐文件补发。仅忽略上一批已覆盖的版本，
+        # 不缩小原记录，也不因重复通知不断续期。新路径、改写、删除均放行。
+        if previous and 0 <= now - previous[0] < 10 and revision.items() <= previous[1].items():
+            return True
+        if len(self.revisions) >= 1024 and key not in self.revisions:
+            self.revisions.pop(next(iter(self.revisions)))
+        self.revisions[key] = (now, revision)
+        return bool(
+            installed_at
+            and 0 <= now - installed_at < 10
+            and all(max(val[2:]) < installed_at * 1_000_000_000 for val in revision.values())
+        )

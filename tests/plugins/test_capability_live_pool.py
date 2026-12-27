@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.contracts.manifest_schema import validate_manifest
-from app.plugins.managers.plugin_manager import PluginManager
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from drifox_zero.contracts.manifest_schema import validate_manifest
+from plugins.extension_host.managers.plugin_manager import PluginManager
 
 
 @pytest.mark.parametrize("host", [None, "window"])
@@ -66,7 +66,7 @@ def test_invalid_capability_list_does_not_restore_api_v1_full_access():
 
 
 def test_ui_pool_error_does_not_expose_host_services(monkeypatch):
-    from app.plugins.registries import ui_plugin_registry as ui
+    from plugins.qt_frontend import ui_plugin_registry as ui
 
     host = SimpleNamespace(_build_ui_services=lambda: {"secret": 1})
     monkeypatch.setattr(ui, "_capabilities_for", lambda *_: None)
@@ -132,7 +132,7 @@ def test_requirement_preflight_is_lazy():
 
 
 def test_delayed_watch_event_does_not_reload_disabled_code(plugin_reload_host, monkeypatch):
-    from app.plugins.kernel import get_reloader_registry
+    from drifox_zero.kernel import get_reloader_registry
     from tools.eol_guard import write_text_keep_eol
 
     pm, svc = plugin_reload_host

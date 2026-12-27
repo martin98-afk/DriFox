@@ -7,14 +7,8 @@
 导致 TabManagerWindow 中 ``_on_ai_state_changed`` 听不到状态变化，
 ``update_tab_question`` 不会被调用，TabPanel 边框没有"问题"动画指示。
 
-== 修复 ==
-在 ``_on_permission_approval_requested`` 顶部（destroyed 检查之后）加上
-``self._set_ai_state("question")``。
-
-== 回归测试 ==
-AST 静态检查源码，确认：
-1. 该方法存在
-2. 方法体内第一段实质语句即包含 ``_set_ai_state("question")`` 调用
+人工审批路径委托给 ``_show_permission_card``。显示卡片前要通知侧栏进入
+question 状态，静默审核路径无需触发人工等待提示。
 """
 
 import ast
@@ -23,7 +17,7 @@ import sys
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _load_module_ast() -> ast.Module:
@@ -68,14 +62,17 @@ def _calls_set_ai_state_question(method: ast.FunctionDef) -> bool:
 
 
 def test_on_permission_approval_requested_emits_question_state():
-    """AST 检查：_on_permission_approval_requested 必须 _set_ai_state('question')"""
+    """人工审批路径必须显示权限卡，在等待用户操作时同步侧栏。"""
     tree = _load_module_ast()
     cls = _get_class(tree, "OpenAIChatToolWindow")
     method = _get_method(cls, "_on_permission_approval_requested")
-    assert _calls_set_ai_state_question(method), (
-        "_on_permission_approval_requested 必须调用 self._set_ai_state('question')，"
-        "否则 TabPanel 不会进入 question 动画分支。"
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_show_permission_card"
+        for node in ast.walk(method)
     )
+    assert _calls_set_ai_state_question(_get_method(cls, "_show_permission_card"))
 
 
 def test_on_question_asked_still_emits_question_state():

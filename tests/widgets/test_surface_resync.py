@@ -2,8 +2,8 @@
 
 import pytest
 
-from app.widgets.card_viewers import CodeWebViewer
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")

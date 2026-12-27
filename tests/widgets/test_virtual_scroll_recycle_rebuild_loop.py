@@ -51,11 +51,11 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-from app.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SRC_PATH = REPO_ROOT / "app" / "main_widget.py"
+SRC_PATH = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 BATCH = 30
 CARD_H = 300

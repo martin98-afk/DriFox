@@ -8,8 +8,8 @@
 - providers 插件加载（system 46 家）
 """
 
-from app.plugins.loaders.provider_loader import load_providers
-from app.plugins.registries.provider_registry import (
+from plugins.conversation_engine.loaders.provider_loader import load_providers
+from plugins.conversation_engine.registries.provider_registry import (
     ProviderDef,
     ProviderRegistry,
     QuotaField,
@@ -239,7 +239,7 @@ def test_provider_icon_dirs_injected_from_plugin():
 
 def test_provider_icon_light_missing_falls_back_to_dark():
     """浅色图标缺失时回退深色图标（icons 有、icons_light 无 → 深浅同一份）"""
-    from app.utils.provider_icons import _provider_icon_path
+    from plugins.qt_frontend.utils.provider_icons import _provider_icon_path
 
     reg = _fresh_registry()
     load_providers(registry=reg)

@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # n
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.widgets.plugin_webview import WebView  # noqa: E402
+from plugins.qt_frontend.widgets.plugin_webview import WebView  # noqa: E402
 
 
 def p(*a):
@@ -84,7 +84,7 @@ def on_load(ok):
         p(f"    fw is v? {fw is v}; v.isAncestorOf(fw)? {v.isAncestorOf(fw)}")
 
     # 删除 card0（含 viewer）→ 观察
-    from app.widgets.ui_helpers import delete_widgets_from_layout
+    from plugins.qt_frontend.widgets.ui_helpers import delete_widgets_from_layout
 
     delete_widgets_from_layout([cards[0]], lay, call_cleanup=False)
     for _ in range(4):

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 SKILLS = Path(__file__).resolve().parents[2] / "plugins/system-skills/skills"
 

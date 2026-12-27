@@ -4,7 +4,7 @@ from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QWidget
 import pytest
 
-from app.widgets import history_frame
+from plugins.qt_frontend.widgets import history_frame
 
 
 @pytest.fixture
@@ -44,7 +44,7 @@ def test_native_channels_survive_storage_and_partial_replay(sample, replay):
 def test_shared_rows_require_unchanged_live_image(sample, monkeypatch):
     from weakref import ref
 
-    from app.widgets import history_scene
+    from plugins.qt_frontend.widgets import history_scene
 
     target, image, _ = sample
     frame = history_frame.HistoryFrame(image, "原文", replay=True)
@@ -67,7 +67,7 @@ def test_shared_rows_require_unchanged_live_image(sample, monkeypatch):
 def test_warm_frontier_requires_all_slots_and_does_not_consume_images(sample):
     from types import SimpleNamespace
 
-    from app.widgets.history_scene import _covered_ahead
+    from plugins.qt_frontend.widgets.history_scene import _covered_ahead
 
     widget, image, _ = sample
     slots = [QWidget(widget) for _ in range(3)]
@@ -133,7 +133,7 @@ def test_mixed_pages_borrow_measured_rows_only_once(qtbot):
     from types import SimpleNamespace
     from weakref import ref
 
-    from app.widgets.history_scene import can_reserve, reserve_mixed_rows
+    from plugins.qt_frontend.widgets.history_scene import can_reserve, reserve_mixed_rows
 
     messages = [{"role": "assistant", "content": "正文" * count} for count in (12, 72, 92)]
     assert not can_reserve(dict(messages[0], content="<svg>图</svg>"))

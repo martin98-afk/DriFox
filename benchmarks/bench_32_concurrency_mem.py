@@ -123,9 +123,9 @@ def _run_scene(mode: str, out_path: str) -> None:
         app = QApplication([])
 
     # 导入段（所有场景一致，算进基线）
-    from app.core.conversation.backend import ChatBackend  # noqa: F401
-    from app.core.conversation.service import ConversationService  # noqa: F401
-    from app.plugins.loaders.runtime_component_loader import ensure_engine_watcher
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend  # noqa: F401
+    from plugins.conversation_engine.core.conversation.service import ConversationService  # noqa: F401
+    from plugins.extension_host.loaders.runtime_component_loader import ensure_engine_watcher
 
     ensure_engine_watcher()
 
@@ -162,13 +162,13 @@ def _run_scene(mode: str, out_path: str) -> None:
         # 完整主窗口（TabManagerWindow + OpenAIChatToolWindow + 插件栈），
         # 与 tests/ui/conftest.py 的 ui_app 同链，代表老架构「单个窗口」的 UI 成本。
         from PyQt5.QtWidgets import QWidget
-        from app.utils.config import Settings
-        from app.widgets.tab_manager_window import TabManagerWindow
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.foundation.utils.config import Settings
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         settings = Settings.get_instance()
         try:
-            from app.ui import setFontFamilies, setTheme, Theme
+            from plugins.qt_frontend.qt import setFontFamilies, setTheme, Theme
 
             setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)
             setFontFamilies([settings.llm_font_family.value])

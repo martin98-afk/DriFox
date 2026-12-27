@@ -39,7 +39,7 @@ def _qapp():
 
 def _make_host(icon_provider: str = "zhipu"):
     """用 __new__ 绕过重量级 OpenAIChatToolWindow.__init__，只补 icon 刷新用到的状态"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     host._current_provider_name = "cfg-1"
@@ -62,7 +62,7 @@ def _set_stale_red_pixmap(label: QLabel) -> None:
 class TestProviderIconPixmapRefresh:
     def test_refresh_replaces_stale_pixmap(self, monkeypatch):
         """重新调用必须替换掉旧 pixmap（静态位图不会自动更新的本质是没人重设）"""
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         icon = QIcon("icons/大模型.svg")
         assert not icon.isNull(), "测试依赖的大模型 svg 加载失败"
@@ -82,7 +82,7 @@ class TestProviderIconPixmapRefresh:
 
     def test_provider_name_resolved_from_valid_configs(self, monkeypatch):
         """icon 按 provider_name 查（不按 UUID config_id 查）"""
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         calls = []
         monkeypatch.setattr(
@@ -96,7 +96,7 @@ class TestProviderIconPixmapRefresh:
 
     def test_unknown_provider_falls_back_to_generic_icon(self, monkeypatch):
         """注册表查不到（自定义服务商）→ 回退「大模型」图标，绝不清空"""
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         monkeypatch.setattr(mw, "get_provider_icon", lambda pname: QIcon())  # 空 icon
 
@@ -110,8 +110,8 @@ class TestProviderIconPixmapRefresh:
 
     def test_fallback_icon_follows_theme(self, monkeypatch):
         """回退图标走 get_icon（_ThemeIconEngine），深浅主题下像素颜色不同"""
-        import app.main_widget as mw
-        from app.utils.utils import _is_current_theme_light
+        import plugins.qt_frontend.main_widget as mw
+        from plugins.qt_frontend.utils.appearance import _is_current_theme_light
 
         monkeypatch.setattr(mw, "get_provider_icon", lambda pname: QIcon())
         host = _make_host(icon_provider="我的自定义服务商")
@@ -122,7 +122,7 @@ class TestProviderIconPixmapRefresh:
 
         # 翻转主题判定（_ThemeIconEngine 的 key 含主题标识 → 下次取 pixmap 重渲染）
         monkeypatch.setattr(
-            "app.utils.utils._is_current_theme_light", lambda: not _is_current_theme_light()
+            "plugins.qt_frontend.utils.appearance._is_current_theme_light", lambda: not _is_current_theme_light()
         )
         host._refresh_provider_icon_pixmap()
         img_dark = host._model_btn_icon.pixmap().toImage()
@@ -147,7 +147,7 @@ class TestRefreshChainCoverage:
         """主题刷新 5b 块必须重设服务商 icon（缺陷 1 的守卫：漏调用即回归）"""
         import inspect
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         body = inspect.getsource(OpenAIChatToolWindow._apply_runtime_ui_settings)
         assert "_refresh_provider_icon_pixmap" in body, (
@@ -159,7 +159,7 @@ class TestRefreshChainCoverage:
         """空 icon 必须走回退图标，禁止 clear()（缺陷 2 的守卫）"""
         import inspect
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         body = inspect.getsource(OpenAIChatToolWindow._update_model_selector_btn)
         assert "_model_btn_icon.clear()" not in body

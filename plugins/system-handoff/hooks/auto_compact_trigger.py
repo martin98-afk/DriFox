@@ -18,7 +18,7 @@ _HINT = (
 
 def _active_dir() -> Path | None:
     """防重入标记目录；storage.data_dir 不可用时返回 None"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     getter = caps_for("storage.data_dir")
     if getter is None:
@@ -89,7 +89,7 @@ def hook(event: str, context: dict, threshold: float = 0.7) -> str:
         return ""
     # 设置页是阈值的单一配置入口。保留 hook query 值作为旧配置的最后兜底。
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read_config = caps_for("plugin.config.read")
         configured = read_config("handoff_threshold_percent", None) if read_config else None
@@ -125,7 +125,7 @@ def hook(event: str, context: dict, threshold: float = 0.7) -> str:
     # 忙时使用宿主已有的定向 hook 队列。不能再排一次轮末 send，否则旧会话会再写一次交接。
     # 无窗口归属时只用调用方的返回通道，不回退到当前前台窗口。
     if wid:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         try:
             send = caps_for("session.send")

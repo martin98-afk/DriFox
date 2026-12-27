@@ -19,8 +19,8 @@ api_url/default_model/auth」输入下，声明值与原链判定值**逐家一�
 
 import pytest
 
-from app.core.modelmeta.provider_profile import detect_provider_family
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.core.modelmeta.provider_profile import detect_provider_family
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()

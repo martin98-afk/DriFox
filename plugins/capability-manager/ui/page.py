@@ -4,19 +4,14 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
+from drifox_zero.sdk import MODES, CapabilityActions, SettingsWebPage, get_app_data_dir, plugin_display_name, use
+from drifox_zero.sdk import HookListBridge as _HookListBridge
+from drifox_zero.sdk import McpListBridge as _McpListBridge
+from drifox_zero.sdk import settings_document as _document
 from loguru import logger
 from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy
 
-from app.core.services.capability_experience import records
-from app.core.services.capability_management import manual_override
-from app.core.services.tool_selection import MODES, model_choices
-from app.plugins.contracts.plugin_display import plugin_display_name
-from app.utils.config import Settings
-from app.utils.utils import get_app_data_dir
-from app.widgets.cards.global_card_controller import get_global_card_controller
-from app.widgets.cards.settings.llm_settings_card import CapabilityActions, _HookListBridge, _McpListBridge
-from app.widgets.cards.settings.web_settings_page import SettingsWebPage, _document
 from .catalog import ToolCatalog
 from .importers import (
     import_mcp_candidates,
@@ -25,8 +20,22 @@ from .importers import (
     scan_skill_sources,
 )
 
+base_settings = use("service.foundation:settings")
+capability_experience = use("service.tool_runtime:capability_experience")
+capability_management = use("service.tool_runtime:capability_management")
+component_items = use("service.extension_host:component_items")
+global_card_controller = use("service.qt_frontend:global_card_controller")
+hook_events = use("service.conversation_engine:hook_events")
+host_service = use("service.extension_host:host_service")
+schemas = use("service.tool_runtime:schemas")
+tool_loading = use("service.tool_runtime:tool_loading")
+tool_selection = use("service.tool_runtime:tool_selection")
+tools_registry = use("service.tool_runtime:registry")
+ui_registry = use("service.qt_frontend:registry")
+
 ROOT = Path(__file__).parent
 TABS = ("tools", "skills", "mcp", "hooks", "lsp", "agents")
+
 
 class CapabilityPage(SettingsWebPage, CapabilityActions):
     closed = pyqtSignal()
@@ -38,7 +47,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     showEditCard = pyqtSignal(str, dict)
 
     def __init__(self, parent=None):
-        self.cfg = Settings.get_instance()
+        self.cfg = base_settings()
         self._current_tab = "overview"
         self._skills_cache = self._skills_save_timer_obj = None
         self._suppress_plugin_changed = False
@@ -54,8 +63,13 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             values_provider=lambda: {},
             writers={"*": self.write_value},
             actions={"*": self.dispatch},
-            detail_providers={"page": self.payload, "skills": self._skill_detail, "import": self._import_payload,
-                          "hook_form": self._hook_form, "learning": records},
+            detail_providers={
+                "page": self.payload,
+                "skills": self._skill_detail,
+                "import": self._import_payload,
+                "hook_form": self._hook_form,
+                "learning": capability_experience.records,
+            },
             file_providers={"skills": self._skill_file},
         )
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -67,9 +81,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._reload.timeout.connect(self.refresh)
         self.cfg.ai_capability_state.valueChanged.connect(self.changed)
         self.cfg.ai_capability_management.valueChanged.connect(self.changed)
-        from app.core.services.plugin_host_service import PluginHostService
 
-        PluginHostService.get_instance().plugin_changed.connect(self.changed)
+
+        host_service().plugin_changed.connect(self.changed)
         for signal, name in (
             (self.showAddCard, "_show_mcp_add_card"),
             (self.showEditCard, "_show_mcp_edit_card"),
@@ -81,15 +95,15 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             signal.connect(lambda *args, action=name: self.controller_action(action, *args))
 
     def controller_action(self, action, *args):
-        controller = get_global_card_controller()
+        controller = global_card_controller.get_global_card_controller()
         if controller:
             controller.bind_ability_owner(self)
             getattr(controller, action)(*args)
 
     def reveal(self):
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-        UIPluginRegistry.get_instance().reveal_floating_card("capability-manager")
+
+        ui_registry().reveal_floating_card("capability-manager")
 
     def document(self):
         modules = {"sections": [{"rows": [{"type": t} for t in ("plugins", "mcp", "hooks")]}]}
@@ -135,7 +149,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._skills_cache = None
         self.call_js("refreshCapabilities")
 
-
     def set_schema(self, schema):
         # 旧桥在编辑或重连后回推单页；只刷新数据，不重载整个文档。
         self._reload.start()
@@ -146,14 +159,14 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def write_value(self, key, raw):
         if key == "ai_capability_management":
             if raw in ("true", "false"):
-                from app.core.services.capability_management import set_management_enabled
 
-                set_management_enabled(self.cfg, raw == "true")
+
+                capability_management.set_management_enabled(self.cfg, raw == "true")
                 self._reload.start()
         elif key in ("tool_selection", "tool_selection_model"):
             if key == "tool_selection" and raw in MODES:
                 self.cfg.set(self.cfg.tool_selection, raw, save=True)
-            elif key == "tool_selection_model" and (raw == "" or raw in model_choices(self.cfg)):
+            elif key == "tool_selection_model" and (raw == "" or raw in tool_selection.model_choices(self.cfg)):
                 self.cfg.set(self.cfg.tool_selection_model, raw, save=True)
             self._reload.start()
         elif key == "tool_loading":
@@ -161,19 +174,18 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 self.cfg.set(self.cfg.tool_loading, "auto" if raw == "true" else "full", save=True)
                 self._reload.start()
         elif key.startswith("pin_tool:"):
-            from app.tools.registry import ToolRegistry
-            from app.tools.tool_loading import pinned_names
+
 
             name = key.split(":", 1)[1]
-            pins = pinned_names(self.cfg)
-            if raw == "true" and ToolRegistry.get_instance().has(name):
+            pins = tool_loading.pinned_names(self.cfg)
+            if raw == "true" and tools_registry().has(name):
                 pins.add(name)
             elif raw == "false":
                 pins.discard(name)
             else:
                 return
             self.cfg.set(self.cfg.pinned_tools, sorted(pins), save=True)
-            manual_override(self.cfg, "tool", name)
+            capability_management.manual_override(self.cfg, "tool", name)
             self._reload.start()
         elif key.startswith(("comp:", "item:")):
             parts = key.split(":", 3)
@@ -185,14 +197,14 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 return
             self._write_component_value(parts[2], (parts[2],), key, raw)
             if parts[0] == "item" and parts[2] == "tools":
-                manual_override(self.cfg, "tool", parts[3])
+                capability_management.manual_override(self.cfg, "tool", parts[3])
             self._reload.start()
         elif key.startswith("skill:"):
             self._write_skill_value(key, raw)
-            manual_override(self.cfg, "skill", key.split(":", 1)[1])
+            capability_management.manual_override(self.cfg, "skill", key.split(":", 1)[1])
         elif key.startswith("hook:"):
             self._write_hook_value(key, raw)
-            manual_override(self.cfg, "hook", key.split(":", 1)[1])
+            capability_management.manual_override(self.cfg, "hook", key.split(":", 1)[1])
         elif key.startswith("mcp_"):
             self._write_mcp_value(key, raw)
         elif key == "lsp_auto_diag":
@@ -344,11 +356,11 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def _hook_matcher_tools() -> list[str]:
         """匹配条件多选候选：与 hook 上下文 tool_name 一致的 Claude 风格工具名（跳过 MCP 工具）"""
         try:
-            from app.tools.registry import ToolRegistry
-            from app.tools.tool_name_mapper import ToolNameMapper
+
+            from drifox_zero.sdk import ToolNameMapper
 
             names = set()
-            for reg in ToolRegistry.get_instance().list():
+            for reg in tools_registry().list():
                 name = getattr(reg, "name", "") or ""
                 if not name or name.startswith("mcp__"):
                     continue
@@ -360,7 +372,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
     def _hook_form(self, req_json: str) -> dict:
         """同步 RPC：bridge.detail('hook_form', JSON)。mode: load / save"""
-        from app.widgets.cards.settings.hook_setting_card import (
+        from drifox_zero.sdk import (
             HOOK_EVENT_DISPLAY_NAMES,
             HOOK_EVENT_ORDER,
         )
@@ -378,8 +390,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             if not ok:
                 return {"ok": False, "error": err}
             if new_id.startswith("ai-"):
-                manual_override(self.cfg, "hook", new_id)
-            controller = get_global_card_controller()
+                capability_management.manual_override(self.cfg, "hook", new_id)
+            controller = global_card_controller.get_global_card_controller()
             if controller is not None:
                 controller.bind_ability_owner(self)
                 controller._on_hook_toggled()
@@ -389,10 +401,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         out = {
             "ok": True,
             "is_new": not bool(hook_id),
-            "events": [
-                {"value": e, "label": f"{HOOK_EVENT_DISPLAY_NAMES.get(e, e)}（{e}）"}
-                for e in HOOK_EVENT_ORDER
-            ],
+            "events": [{"value": e, "label": f"{HOOK_EVENT_DISPLAY_NAMES.get(e, e)}（{e}）"} for e in HOOK_EVENT_ORDER],
             "types": [
                 {"value": "command", "label": "命令（command）"},
                 {"value": "prompt", "label": "提示词（prompt）"},
@@ -402,16 +411,22 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             "tools": self._hook_matcher_tools(),
         }
         initial = {
-            "event": "PreToolUse", "type": "command", "body": "", "matcher": "",
-            "statusMessage": "", "commandWindows": "", "enabled": True,
-            "add_output_to_context": False, "id": "",
+            "event": "PreToolUse",
+            "type": "command",
+            "body": "",
+            "matcher": "",
+            "statusMessage": "",
+            "commandWindows": "",
+            "enabled": True,
+            "add_output_to_context": False,
+            "id": "",
         }
         if hook_id:
             self.payload("hooks")
             entry = (self._hook_data_by_id or {}).get(hook_id)
             if not entry:
                 return {"error": "该 Hook 已不存在（可能已被删除或热重载移除）"}
-            from app.widgets.cards.settings.hook_setting_card import hook_effective_command
+            from drifox_zero.sdk import hook_effective_command
 
             initial = {
                 "event": entry.get("_event") or entry.get("event") or "PreToolUse",
@@ -443,12 +458,19 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             return False, "必须选择触发事件", ""
         if not body:
             return False, "执行内容不能为空", ""
+        if event in ("SessionStart", "Stop") and matcher != "#team_member":
+            if any(part.strip() == "#team_member" for part in matcher.split("|")):
+                return False, "团队成员条件须单独使用，请移除其他匹配条件。", ""
         if hook_type not in ("command", "prompt", "python", "http"):
             return False, f"不支持的 Hook 类型: {hook_type}", ""
 
         values = {
-            "event": event, "type": hook_type, "command": body,
-            "matcher": matcher, "enabled": enabled, "add_output_to_context": add_out,
+            "event": event,
+            "type": hook_type,
+            "command": body,
+            "matcher": matcher,
+            "enabled": enabled,
+            "add_output_to_context": add_out,
         }
         if msg:
             values["statusMessage"] = msg
@@ -480,8 +502,12 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         else:
             hook_id = uuid4().hex
             entry = {
-                "id": hook_id, "type": hook_type, "command": body,
-                "matcher": matcher, "enabled": enabled, "add_output_to_context": add_out,
+                "id": hook_id,
+                "type": hook_type,
+                "command": body,
+                "matcher": matcher,
+                "enabled": enabled,
+                "add_output_to_context": add_out,
             }
             if hook_type == "python":
                 entry["function"] = body
@@ -529,9 +555,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
     def _ensure_hook_bridge(self):
         if not self.hookListCard:
-            from app.core.hooks.hook_manager import HookManager
 
-            self.hookListCard = _HookListBridge(self, self._hook_manager_of() or HookManager())
+
+            self.hookListCard = _HookListBridge(self, self._hook_manager_of() or hook_events.HookManager())
             self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
             self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
             self.hookListCard.hooksChanged.connect(self.hooksChanged)
@@ -542,12 +568,12 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         pm = self._plugin_manager()
         live = defaultdict(list)
         if tab == "tools":
-            from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
-            from app.tools.registry import ToolRegistry
-            from app.tools.tool_loading import can_defer, pinned_names, project_tools
 
-            _ensure_plugin_tools_loaded()
-            entries = ToolRegistry.get_instance().list()
+            from drifox_zero.sdk import can_defer, compact_tool_schemas, project_tools
+
+
+            schemas.ensure_plugin_tools_loaded()
+            entries = tools_registry().list()
             for reg in entries:
                 live[reg.source].append(reg)
             # 用默认主对话口径预览，具体助手和角色可能进一步缩减可见范围。
@@ -556,13 +582,13 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             projected = project_tools(base, self.cfg)
             names = {s["function"]["name"] for s in base}
             direct = {s["function"]["name"] for s in projected}
-            pins = pinned_names(self.cfg)
+            pins = tool_loading.pinned_names(self.cfg)
             loading = {
                 "mode": self.cfg.tool_loading.value,
                 "ready": can_defer(names),
                 "selection": self.cfg.tool_selection.value,
                 "selectorModel": self.cfg.tool_selection_model.value,
-                "selectorModels": model_choices(self.cfg),
+                "selectorModels": tool_selection.model_choices(self.cfg),
                 "managed": bool(self.cfg.ai_capability_management.value),
                 "managerAvailable": pm.is_item_enabled("capability-manager", "tools", "manage_capabilities"),
             }
@@ -590,9 +616,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                         tool["loading"] = "team"
             else:
                 items = []
-                from app.plugins.component_items import list_component_items
 
-                for item in list_component_items(name, tab, plugin_path=Path(plugin.path)):
+
+                for item in component_items.list_component_items(name, tab, plugin_path=Path(plugin.path)):
                     path = Path(plugin.path) / "agents" / (item.id + ".md")
                     text = ""
                     if not overview and path.is_file() and not path.is_symlink():
@@ -623,18 +649,23 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         if tab in ("tools", "agents"):
             return self._components(tab, overview)
         if tab == "skills":
-            rows = self._skills_schema()["sections"][0]["rows"]
-            return {"groups": rows[-1].get("groups", []), "summary": rows[0]["text"] if rows[0]["type"] == "badge" else "0/0 · ~0 tokens"}
+            rows = self._skills_schema(overview=overview)["sections"][0]["rows"]
+            return {
+                "groups": rows[-1].get("groups", []),
+                "summary": rows[0]["text"] if rows[0]["type"] == "badge" else "0/0 · ~0 tokens",
+            }
         if tab == "mcp":
             if overview:
                 pm = self._plugin_manager()
                 servers = pm.get_mcp_servers() if pm.is_initialized() else []
                 return {
                     "groups": [
-                        {"items": [
-                            {"label": s.get("name"), "checked": _McpListBridge._connection_mode(s) != "off"}
-                            for s in servers
-                        ]}
+                        {
+                            "items": [
+                                {"label": s.get("name"), "checked": _McpListBridge._connection_mode(s) != "off"}
+                                for s in servers
+                            ]
+                        }
                     ],
                     "global": bool(self.cfg.mcp_enabled.value),
                 }
@@ -645,16 +676,18 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             return {"rows": self._mcp_schema()["sections"][0]["rows"], "values": self._mcp_values()}
         if tab == "hooks":
             if not self.hookListCard:
-                from app.core.hooks.hook_manager import HookManager
 
-                controller = get_global_card_controller()
+
+                controller = global_card_controller.get_global_card_controller()
                 backend = getattr(getattr(controller, "_tab_manager", None), "backend", None)
-                self.hookListCard = _HookListBridge(self, getattr(backend, "hook_manager", None) or HookManager())
+                self.hookListCard = _HookListBridge(
+                    self, getattr(backend, "hook_manager", None) or hook_events.HookManager()
+                )
                 self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
                 self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
                 self.hookListCard.hooksChanged.connect(self.hooksChanged)
                 self.hookListCard.hookToggled.connect(self.hookToggled)
-            from app.widgets.cards.settings.hook_setting_card import hook_effective_command
+            from drifox_zero.sdk import hook_effective_command
 
             row = self._hooks_schema()["sections"][0]["rows"][0]
             for group in row["groups"]:
@@ -756,7 +789,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                             }
                         )
                 overview[name] = {
-                    "items": records, "unknown": unknown, "loading": data.get("loading"),
+                    "items": records,
+                    "unknown": unknown,
+                    "loading": data.get("loading"),
                 }
             except Exception:
                 logger.exception(f"读取能力目录失败：{name}")

@@ -14,7 +14,7 @@ import pytest
 
 def _make_pm(tmp_path: Path, safe_mode: bool = True):
     """最小化 PluginManager 实例（不走单例 __init__）。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager.__new__(PluginManager)
     pm._initialized = False
@@ -32,7 +32,7 @@ def _make_pm(tmp_path: Path, safe_mode: bool = True):
 
 
 def test_is_safe_mode_reads_argv(monkeypatch):
-    from app.utils.safe_mode import is_safe_mode
+    from plugins.foundation.utils.safe_mode import is_safe_mode
 
     monkeypatch.setattr(sys, "argv", ["main.py"])
     assert is_safe_mode() is False
@@ -131,15 +131,38 @@ def test_safe_mode_discover_and_register_skips_user_dirs(monkeypatch, tmp_path):
 
 def test_plugin_roots_excludes_user_root_in_safe_mode(monkeypatch):
     """组件 loader 的插件根：安全模式只返回系统根。"""
-    import app.plugins.loaders._roots as roots_mod
+    import plugins.extension_host.loaders._roots as roots_mod
 
-    monkeypatch.setattr(roots_mod, "is_safe_mode", lambda: True)
+    monkeypatch.setattr("plugins.foundation.utils.safe_mode.is_safe_mode", lambda: True)
     roots = roots_mod._plugin_roots()
     assert len(roots) == 1
     assert roots[0].name == "plugins"
 
-    monkeypatch.setattr(roots_mod, "is_safe_mode", lambda: False)
+    monkeypatch.setattr("plugins.foundation.utils.safe_mode.is_safe_mode", lambda: False)
     assert len(roots_mod._plugin_roots()) >= 1
+
+
+@pytest.mark.parametrize("kind", ["agents", "commands"])
+def test_markdown_overrides_keep_first_position(monkeypatch, tmp_path, kind):
+    from types import SimpleNamespace
+
+    from tools.eol_guard import write_text_keep_eol
+
+    pm = _make_pm(tmp_path, False)
+    first, second = (SimpleNamespace(path=tmp_path / name) for name in ("first", "second"))
+    custom = tmp_path / "plugins" / "user-custom" / kind
+    for folder, names in ((first.path / kind, "bd"), (second.path / kind, "ab"), (custom, "cb")):
+        folder.mkdir(parents=True)
+        for name in names:
+            write_text_keep_eol(folder / f"{name}.md", name)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        pm, "_iter_enabled_plugins", lambda component: iter((first, second)) if component == kind else ()
+    )
+    load = pm.get_command_files if kind == "commands" else pm.get_agent_files
+    assert load() == [custom / "b.md", first.path / kind / "d.md", second.path / kind / "a.md", custom / "c.md"]
+    pm._safe_mode = True
+    assert load() == [second.path / kind / "b.md", first.path / kind / "d.md", second.path / kind / "a.md"]
 
 
 def test_safe_mode_command_files_skip_user_custom(monkeypatch, tmp_path):
@@ -149,7 +172,7 @@ def test_safe_mode_command_files_skip_user_custom(monkeypatch, tmp_path):
     user_cmd.mkdir(parents=True)
     (user_cmd / "custom.md").write_text("# custom", encoding="utf-8")
 
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(pm, "_iter_enabled_plugins", lambda component="": iter(()))
 
     assert pm.get_command_files() == []
@@ -163,7 +186,7 @@ def test_safe_mode_agent_files_skip_user_custom(monkeypatch, tmp_path):
     user_agents.mkdir(parents=True)
     (user_agents / "bad.md").write_text("# bad", encoding="utf-8")
 
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(pm, "_iter_enabled_plugins", lambda component="": iter(()))
 
     assert pm.get_agent_files() == []

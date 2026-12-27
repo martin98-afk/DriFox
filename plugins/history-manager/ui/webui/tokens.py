@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Animations,
     BorderRadius,
     Colors,
@@ -112,7 +112,7 @@ def _panel_solid() -> str:
     窗口底。用 --panel（card_bg_solid）会与面板底色差一档，形成浅色块。
     """
     try:
-        from app.utils.design_tokens import _rgba_to_qcolor
+        from drifox_zero.sdk import rgba_to_qcolor as _rgba_to_qcolor
 
         bgs = theme_manager.get_theme_backgrounds(theme_manager.get_current_theme_id()) or {}
         sb = bgs.get("sidebar") or {}
@@ -169,7 +169,7 @@ def font_css() -> str:
     """
     import json
 
-    from app.plugins.sdk import global_font_family
+    from drifox_zero.sdk import global_font_family
 
     preferred = json.dumps(global_font_family(), ensure_ascii=False)
     families = (

@@ -18,7 +18,10 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from drifox_zero.sdk import use
 from loguru import logger
+
+extensions_plugin_management = use("service.extension_host:plugin_management")
 
 _MAX_DIRECTORY_ITEMS = 80  # 已安装清单最多列多少个插件
 _MAX_LOG_ERRORS = 40  # 日志错误最多取多少条
@@ -40,7 +43,7 @@ _LEVEL_RE = re.compile(r"\b(ERROR|CRITICAL|WARNING|SUCCESS)\b")
 def _log_dir() -> Path:
     """日志目录（与 main.py 传给 setup_logging 的路径一致）"""
     try:
-        from app.plugins.sdk import get_app_data_dir
+        from drifox_zero.sdk import get_app_data_dir
 
         return get_app_data_dir() / "logs"
     except Exception:
@@ -50,7 +53,7 @@ def _log_dir() -> Path:
 def _host_info() -> Tuple[str, str]:
     """(宿主版本, 平台) —— 读不到时给兜底文案"""
     try:
-        from app.plugins.deps_loader import host_version_string
+        from drifox_zero.deps_loader import host_version_string
 
         version = host_version_string()
     except Exception:
@@ -69,10 +72,9 @@ def _plugin_dir_map(inst) -> Dict[str, Path]:
             for entry in Path(base).iterdir():
                 if not entry.is_dir():
                     continue
-                if (
-                    (entry / ".drifox-plugin" / "plugin.json").is_file()
-                    or (entry / ".claude-plugin" / "plugin.json").is_file()
-                ):
+                if (entry / ".drifox-plugin" / "plugin.json").is_file() or (
+                    entry / ".claude-plugin" / "plugin.json"
+                ).is_file():
                     result.setdefault(entry.name, entry)
         except OSError:
             continue
@@ -87,7 +89,7 @@ def _dep_issues(plugin_dir: Path, manifest: dict) -> List[str]:
     的包由 PEP 503 归一处理。
     """
     try:
-        from app.plugins.deps_loader import describe_dep_issues
+        from drifox_zero.deps_loader import describe_dep_issues
 
         return list(describe_dep_issues(plugin_dir, manifest) or [])
     except Exception:
@@ -95,34 +97,26 @@ def _dep_issues(plugin_dir: Path, manifest: dict) -> List[str]:
 
 
 def _gate_issues() -> List[str]:
-    """被门禁拦截 / 因依赖冲突让出的插件（读 PluginManager 已算好的判定）。
-
-    这些插件不加载任何组件，用户看到的是「装了但不工作」。报告里若没有这段，
-    异常项会显示「一切正常」，与实际后果完全相反。只读已初始化的单例，
-    避免在后台线程里构造 PluginManager（首次构造有 FS 扫描副作用）。
-    """
+    """从已有管理器读回执，不创建加载器或触发重载。"""
     out: List[str] = []
     try:
-        from app.plugins.managers.plugin_manager import PluginManager
-
-        pm = PluginManager._instance
+        pm = extensions_plugin_management.PluginManager._instance
         if pm is None:
             return out
-        for p in pm.list_plugins():
-            reason = str(getattr(p, "deps_conflict_reason", "") or "")
-            if reason:
-                out.append(f"- {p.name}（已装）: 依赖冲突被拦截，组件未加载 —— {reason}")
+        for plugin in pm.list_plugins():
+            status = pm.runtime_snapshot(plugin.name)
+            if not status:
                 continue
-            if not getattr(p, "load_blocked", False):
-                continue
-            bits: List[str] = []
-            if not getattr(p, "platform_compatible", True):
-                bits.append("平台不兼容")
-            if not getattr(p, "version_compatible", True):
-                bits.append(getattr(p, "version_reason", "") or "宿主版本不满足")
-            if not getattr(p, "api_compatible", True):
-                bits.append(getattr(p, "api_reason", "") or "插件 API 版本不兼容")
-            out.append(f"- {p.name}（已装）: 门禁拦截，组件未加载 —— " + "；".join(bits))
+            if status["state"] == "blocked":
+                out.append(f"- {plugin.name}（已装）: 门禁拦截，组件未加载 —— {status['reason']}")
+            for component, reason in status["issues"].items():
+                if status["state"] == "cleanup_failed":
+                    label = "清理未完成"
+                elif status["components"].get(component) == "retained":
+                    label = "重载失败，仍用旧版"
+                else:
+                    label = "加载异常"
+                out.append(f"- {plugin.name} / {component}：{label} —— {reason}")
     except Exception as e:
         logger.debug(f"[diagnostics] 读取门禁状态失败: {e}")
     return out
@@ -132,7 +126,7 @@ def _compat_reasons(manifest: dict) -> List[str]:
     """平台 / 宿主版本不满足的原因（空列表 = 兼容）"""
     reasons: List[str] = []
     try:
-        from app.plugins.deps_loader import check_host_compat, check_platform
+        from drifox_zero.deps_loader import check_host_compat, check_platform
 
         for check in (check_platform, check_host_compat):
             ok, reason = check(manifest)
@@ -190,9 +184,7 @@ def collect_diagnostics() -> str:
     lines: List[str] = []
     host_ver, platform = _host_info()
     lines.append("# DriFox 插件运行诊断报告")
-    lines.append(
-        f"生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')} | 宿主: v{host_ver} | 平台: {platform}"
-    )
+    lines.append(f"生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')} | 宿主: v{host_ver} | 平台: {platform}")
 
     try:
         from .installer import get_installer
@@ -240,7 +232,7 @@ def collect_diagnostics() -> str:
             continue
         reasons = []
         try:
-            from app.plugins.deps_loader import check_host_compat, check_platform
+            from drifox_zero.deps_loader import check_host_compat, check_platform
 
             for check in (check_platform, check_host_compat):
                 ok, reason = check(meta)
@@ -253,7 +245,7 @@ def collect_diagnostics() -> str:
 
     lines.append(f"\n## 二、异常项（{len(anomalies)} 个）")
     if anomalies:
-        lines.extend(anomalies[: _MAX_DIRECTORY_ITEMS])
+        lines.extend(anomalies[:_MAX_DIRECTORY_ITEMS])
         if len(anomalies) > _MAX_DIRECTORY_ITEMS:
             lines.append(f"... 还有 {len(anomalies) - _MAX_DIRECTORY_ITEMS} 项未列出")
     else:

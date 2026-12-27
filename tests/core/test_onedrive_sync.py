@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from app.core.sync import onedrive as od
-from app.core.sync.config_sync import ConfigSyncService
+from plugins.integrations.sync import onedrive as od
+from plugins.integrations.sync.config_sync import ConfigSyncService
 
 
 def test_legacy_account_is_not_exported(tmp_path):

@@ -4,9 +4,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.infra.memory_governor import enforce_renderer_rss_gate
-from app.core.infra.rss_sampler import rss_sampler
-from app.widgets.webview_pool import WebViewPool
+from plugins.qt_frontend.utils.memory_governor import enforce_renderer_rss_gate
+from plugins.foundation.infra.rss_sampler import rss_sampler
+from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
 
 @pytest.mark.parametrize(

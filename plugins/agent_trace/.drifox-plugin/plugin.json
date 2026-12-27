@@ -19,6 +19,7 @@
     "capabilities": [
         "model.schema",
         "session.read",
+        "service.fox-runtime:summary",
         "stream.subscribe",
         "ui.events",
         "window.list"

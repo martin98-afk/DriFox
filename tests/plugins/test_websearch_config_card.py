@@ -11,16 +11,16 @@ import json
 
 import pytest
 
-from app.plugins.contracts.plugin_config import parse_config_schema
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.extension_host.contracts.plugin_config import parse_config_schema
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 
 @pytest.fixture()
 def isolated_config(monkeypatch, tmp_path):
     """隔离 websearch 配置路径 + 环境变量"""
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("TINYFISH_API_KEY", raising=False)
     return tmp_path
@@ -51,7 +51,7 @@ def test_auto_card_registered_for_system(fresh_registry, monkeypatch):
     schema = parse_config_schema("system-web", manifest.get("config_schema"))
     assert schema is not None
     PluginConfigRegistry.get_instance().register(schema)
-    from app.widgets.cards.settings.plugin_config_card import make_card_class
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import make_card_class
 
     UIPluginRegistry.get_instance().register_settings_card(
         "system-web", "system-config", schema.title, make_card_class("system-web")
@@ -63,7 +63,7 @@ def test_auto_card_registered_for_system(fresh_registry, monkeypatch):
 
 def test_auto_card_echo_falls_back_to_schema_default(qapp, fresh_registry, isolated_config):
     """未注册任何值时，卡片输入框回显 schema default（用户可见真实在用 key）"""
-    from app.widgets.cards.settings.plugin_config_card import PluginConfigCard
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import PluginConfigCard
 
     PluginConfigRegistry.get_instance().unregister_plugin("system-web")
     manifest = _load_system_manifest()
@@ -78,8 +78,8 @@ def test_auto_card_echo_falls_back_to_schema_default(qapp, fresh_registry, isola
 
 def test_auto_card_save_persists_via_store(qapp, fresh_registry, isolated_config):
     """卡片输入新 key → 保存 → PluginConfigStore 读回一致（UI 闭环）"""
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.widgets.cards.settings.plugin_config_card import PluginConfigCard
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import PluginConfigCard
 
     PluginConfigRegistry.get_instance().unregister_plugin("system-web")
     manifest = _load_system_manifest()
@@ -98,8 +98,8 @@ def test_auto_card_save_persists_via_store(qapp, fresh_registry, isolated_config
 
 def test_save_empty_clears_back_to_default(qapp, fresh_registry, isolated_config):
     """清空输入保存 → 清除配置项 → 卡片回显 schema default（回退路径）"""
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.widgets.cards.settings.plugin_config_card import PluginConfigCard
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import PluginConfigCard
 
     PluginConfigRegistry.get_instance().unregister_plugin("system-web")
     manifest = _load_system_manifest()

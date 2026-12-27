@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from app.core.tools.turn_snapshot import TurnSnapshots
+from plugins.tool_runtime.execution.turn_snapshot import TurnSnapshots
 
 
 def test_turn_preserves_staging_and_rejects_later_edits(tmp_path):

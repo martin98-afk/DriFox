@@ -16,8 +16,8 @@ from pathlib import Path
 
 import pytest
 
-import app.utils.history_manager as history_module
-from app.utils.history_manager import HistoryManager
+import plugins.session_storage.utils.history_manager as history_module
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 class _FakeSessionStore:
@@ -60,7 +60,7 @@ class _FakeSessionStore:
 @pytest.fixture()
 def hm(monkeypatch, tmp_path):
     """临时归档目录的 HistoryManager：隔离真实用户数据，跳过 SQLite 启动链。"""
-    monkeypatch.setattr(history_module, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     mgr = HistoryManager()
     yield mgr

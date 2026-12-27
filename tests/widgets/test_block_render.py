@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""block 级渲染管线（app/widgets/render）的纯函数测试。
+"""block 级渲染管线（plugins/qt_frontend/widgets/render）的纯函数测试。
 
 覆盖三条契约：
 
@@ -19,9 +19,9 @@ import re
 
 import pytest
 
-from app.core.conversation.message_content import content_to_markdown
-from app.widgets.card_render_core import _render_markdown_to_html_cached
-from app.widgets.render import (
+from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+from plugins.qt_frontend.widgets.card_render_core import _render_markdown_to_html_cached
+from plugins.qt_frontend.widgets.render import (
     HOME_CONTENT,
     HOME_TOOL,
     BlockCache,
@@ -165,7 +165,7 @@ def test_tool_result_append_does_not_touch_prefix():
 def test_identity_includes_kind_and_home():
     """同 key 不同 kind / home 必须判为不同节点（否则样式与归属会错）。"""
     a = render_message([{"type": "text", "text": "x"}], CTX).content[0]
-    from app.widgets.render.blocks import BlockRender
+    from plugins.qt_frontend.widgets.render.blocks import BlockRender
 
     b = BlockRender(kind="tool", key=a.key, html=a.html, home=a.home)
     assert a.identity != b.identity

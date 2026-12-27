@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from app.widgets.card_render_core import (
+from plugins.qt_frontend.widgets.card_render_core import (
     _compute_stream_stable_len,
     _extract_closed_segments,
     _last_closed_fence_end,

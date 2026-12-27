@@ -15,7 +15,7 @@ pytest.importorskip("yaml")
 
 import yaml  # noqa: E402
 
-from app.utils.theme_manager import ThemeManager  # noqa: E402
+from plugins.qt_frontend.utils.theme_manager import ThemeManager  # noqa: E402
 
 _YAML_BODY = """id: __cache_probe__
 name: 缓存探针
@@ -31,7 +31,7 @@ backgrounds:
 @pytest.fixture()
 def cache_env(monkeypatch, tmp_path):
     """app_data 指向 tmp，清进程内聚合态（每用例隔离）"""
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     with ThemeManager._yaml_agg_lock:
         ThemeManager._yaml_agg_cache = None
         ThemeManager._yaml_agg_loaded = False
@@ -51,6 +51,15 @@ def _write_yaml(tmp_path: Path, body: str) -> Path:
     p = tmp_path / "probe.yaml"
     p.write_text(body, encoding="utf-8")
     return p
+
+
+def test_ephemeral_preview_keeps_only_memory_cache(monkeypatch, cache_env):
+    monkeypatch.setenv("DRIFOX_EPHEMERAL_THEME_CACHE", "1")
+    ThemeManager._store_yaml_agg_entry("preview", {"id": "test"})
+    assert ThemeManager._load_yaml_agg()["preview"]["id"] == "test"
+    assert ThemeManager._yaml_agg_timer is None
+    ThemeManager._flush_yaml_agg()
+    assert not ThemeManager._yaml_agg_path().exists()
 
 
 def test_first_run_without_cache_parses_normally(cache_env):

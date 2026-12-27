@@ -7,7 +7,7 @@
 修复：重试链改 QTimer.singleShot(1000, ...) 异步串行，加 _hotkey_retrying
 互斥防周期 timer 重入；成功/失败终态语义不变。
 
-打桩方式：monkeypatch ``app.tray_manager.platform 与 sys.modules 中的 keyboard``；TrayManager 用
+打桩方式：monkeypatch ``plugins.qt_frontend.tray_manager.platform 与 sys.modules 中的 keyboard``；TrayManager 用
 ``object.__new__`` 跳过重构造（本测试只驱动 _health_check_hotkey 路径），
 实例属性手工补齐该方法依赖的最小状态集。
 
@@ -28,8 +28,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-import app.tray_manager as tray_mod
-from app.tray_manager import TrayManager
+import plugins.qt_frontend.tray_manager as tray_mod
+from plugins.qt_frontend.tray_manager import TrayManager
 
 
 @pytest.fixture(scope="module")

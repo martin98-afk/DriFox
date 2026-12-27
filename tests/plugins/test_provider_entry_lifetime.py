@@ -4,10 +4,10 @@ import sys
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders import provider_loader as loader
-from app.plugins.registries.provider_registry import ProviderRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.conversation_engine.loaders import provider_loader as loader
+from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "entry-lifetime"
@@ -15,15 +15,15 @@ _NAME = "entry-lifetime"
 
 def _entry(name, version, fail=""):
     return f"""
-from app.plugins.sdk import pool_for
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import pool_for
+from plugins.conversation_engine.registries.provider_registry import ProviderDef
 
 def view():
     return pool_for(surface="tool")
 
 pool = view()
-record = pool["session.read"]
-pool.on_dispose(lambda: record("retire", {version}))
+# 退出时读取能力已撤销。登记在有效作用域内拿到的清理函数。
+pool.on_dispose(pool["session.read"]("acquire", {version}))
 pool.inject("session.read", lambda ready: ready["session.read"]("start", {version}))
 {"raise RuntimeError('exec')" if fail == "exec" else ""}
 
@@ -54,11 +54,13 @@ def env(plugin_reload_host, monkeypatch):
     watcher = loader.ProviderWatcher(reg, roots=[root.parent])
     monkeypatch.setattr(loader, "ensure_provider_watcher", lambda: watcher)
     monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     events = []
 
     def record(action, n):
+        if action == "acquire":
+            return lambda: record("retire", n)
         events.append((action, n, watcher._scan_lock.locked()))
         if action == "start":
             return lambda: record("stop", n)
@@ -81,6 +83,7 @@ def test_failed_trial_never_starts_and_independent_edit_preserves_siblings(env, 
     old, sibling = reg.get("a"), reg.get("b")
     first = old.balance_fetcher({})
     saved = first["process.start"]
+    saved_read = first["session.read"]
     resident = caps.build_pool(plugin=_NAME, surface="tool", host=None)
     write(folder / "a.py", _entry("a", 3, fail))
     assert not watcher.reload_plugin(_NAME)
@@ -93,6 +96,8 @@ def test_failed_trial_never_starts_and_independent_edit_preserves_siblings(env, 
     assert old.balance_fetcher({}) is None and not first
     with pytest.raises(CapabilityDenied, match="卸载"):
         saved()
+    with pytest.raises(CapabilityDenied, match="卸载"):
+        saved_read("acquire", 1)
     live = reg.get("a").balance_fetcher({})
     watcher.unload_plugin(_NAME)
     assert not live and not caps._effects

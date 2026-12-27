@@ -3,8 +3,8 @@
 from PyQt5.QtCore import QSize
 from PyQt5.QtGui import QColor, QPixmapCache
 
-from app.ui import icon
-from app.utils.app_icon import AppIcon
+from plugins.qt_frontend.qt import icon
+from plugins.qt_frontend.utils.app_icon import AppIcon
 
 
 def test_tinted_icon_cache_keys_and_eviction(qapp, monkeypatch):

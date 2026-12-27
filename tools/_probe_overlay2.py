@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import QApplication
 
 app = QApplication(sys.argv)
 
-from app.widgets.sidebar_hover_preview import HoverPreviewOverlay
+from plugins.qt_frontend.widgets.sidebar_hover_preview import HoverPreviewOverlay
 
 win = QApplication.primaryScreen()
 from PyQt5.QtWidgets import QWidget

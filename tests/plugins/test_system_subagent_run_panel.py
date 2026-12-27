@@ -234,7 +234,7 @@ def test_detail_labels_have_text_color_rule(panel):
 
     from PyQt5.QtGui import QPalette
 
-    from app.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.design_tokens import Colors
 
     panel.add_task("t1", "coder", "任务", model_name="gpt-4")
     row = panel._rows["t1"]
@@ -267,7 +267,7 @@ def test_subagent_keyboard_reverses_running_transition(qapp, monkeypatch):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     host = QWidget()
@@ -354,7 +354,7 @@ class _FakeHost(QObject):
 
 @pytest.fixture()
 def card(qapp):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     c = MessageCard(role="assistant")
     yield c
@@ -440,7 +440,7 @@ def test_bridge_migrates_rows_to_new_card(bridge_env, qapp):
     manager._running_tasks["t1"] = _FakeExecutor("coder", "写代码")
     manager.task_started.emit("t1", "coder", "写代码")
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     new_card = MessageCard(role="assistant")
     host._current_assistant_card = new_card
@@ -465,7 +465,7 @@ def test_bridge_migrated_row_keeps_elapsed_baseline(bridge_env, qapp):
     manager._running_tasks["t1"] = executor
     manager.task_started.emit("t1", "coder", "写代码")
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     new_card = MessageCard(role="assistant")
     host._current_assistant_card = new_card
@@ -516,7 +516,7 @@ def test_bridge_stop_detaches_manager(bridge_env):
 
 def test_bridge_keeps_windows_isolated(fresh_registry, qapp):
     """两个窗口各自 manager：任务行不串到对方的卡片上。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card1, card2 = MessageCard(role="assistant"), MessageCard(role="assistant")
     mgr1, mgr2 = _FakeManager(), _FakeManager()
@@ -555,6 +555,50 @@ class _FakeBackend:
 
         return SimpleNamespace(session_id=self._ui_session_id)
 
+
+def test_bridge_reload_restores_only_the_matching_live_row(bridge_env):
+    bridge, _, host, manager, card = bridge_env
+    host.backend = _FakeBackend("current")
+    manager._task_thread_ids = {"t1": "thread1", "t2": "thread2"}
+    active = _FakeExecutor("coder", "核查来信", {"model": "demo"})
+    active._task_session_id = "current"
+    active.get_summary = lambda: {"tool_call_count": 3, "context_usage": "1.5K tokens"}
+    active._activity_phase = "waiting_model"
+    other = _FakeExecutor("writer", "后台任务")
+    other._task_session_id = "other"
+    manager._running_tasks.update(t1=active, t2=other)
+    manager.task_started.emit("t1", "coder", "核查来信")
+    bridge.stop()
+    bridge.start()
+    panel = card.get_inline_panel(PANEL_ID)
+    assert panel is not None and panel.has_task("thread1") and not panel.has_task("thread2")
+    row = panel._rows["thread1"]
+    assert row.model_name == "demo" and row._tool_count == 3 and row._context_info == "1.5K tokens"
+    assert bridge._tasks["t1"]["status"] == "等待模型响应"
+    # 启动信号可能在补挂面板后才送到，避免重置已有行或重复订阅。
+    manager.task_started.emit("t1", "coder", "核查来信")
+    active.tool_call_started.emit("t1", "list", {})
+    assert row._tool_count == 4 and len(panel._rows) == 1
+    manager._running_tasks.pop("t1")
+    manager.task_finished.emit("t1", "已完成")
+    assert row._is_finished
+    assert active.receivers(active.tool_call_started) == 0
+
+
+def test_bridge_reload_disconnects_old_task_callbacks(bridge_env):
+    bridge, _, _, manager, _ = bridge_env
+    worker = _FakeExecutor("build", "复核回信")
+    manager._running_tasks["t1"] = worker
+    manager.task_started.emit("t1", "build", "复核回信")
+    for _ in range(3):
+        assert worker.receivers(worker.tool_call_started) == 1
+        bridge.stop()
+        assert worker.receivers(worker.tool_call_started) == 0
+        assert worker.receivers(worker.token_usage_updated) == 0
+        assert worker.receivers(worker.retry_status) == 0
+        bridge.start()
+
+
 def test_bridge_does_not_migrate_rows_across_sessions(bridge_env, qapp):
     """切到别的会话后，工具事件不得把行挂到新会话卡片，也不得摘除原会话面板。"""
     bridge, _reg, host, manager, card = bridge_env
@@ -565,7 +609,7 @@ def test_bridge_does_not_migrate_rows_across_sessions(bridge_env, qapp):
     manager.task_started.emit("t1", "coder", "写代码")
     assert card.get_inline_panel(PANEL_ID).has_task("t1") is True
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     other_card = MessageCard(role="assistant")
     host._current_assistant_card = other_card
@@ -600,7 +644,7 @@ def test_bridge_defers_finish_across_sessions_and_flushes_on_return(bridge_env, 
     manager.task_started.emit("t1", "coder", "写代码")
     panel = card.get_inline_panel(PANEL_ID)
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     other_card = MessageCard(role="assistant")
     host._current_assistant_card = other_card
@@ -632,7 +676,7 @@ def test_bridge_still_migrates_within_same_session(bridge_env, qapp):
     manager._running_tasks["t1"] = executor
     manager.task_started.emit("t1", "coder", "写代码")
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     new_card = MessageCard(role="assistant")
     host._current_assistant_card = new_card
@@ -891,7 +935,7 @@ def test_panel_restored_history_overflow_uses_inner_scroll(panel, qapp):
 
 
 def test_manual_fold_survives_projection_completion_and_history(panel, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
     panel.add_task("a", "审查", "检查")
@@ -942,7 +986,7 @@ def test_row_enters_session_without_resizing_and_stop_is_independent(panel, qapp
 def test_history_actions_follow_turn(panel, monkeypatch):
     from PyQt5.QtTest import QSignalSpy
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
     panel.restore_items([{"task_id": "old", "agent_name": "审查", "description": "检查"}])
@@ -963,7 +1007,7 @@ def test_history_actions_follow_turn(panel, monkeypatch):
 def test_last_row_retains_scroll_and_full_description(panel, qapp, monkeypatch, animated):
     from PyQt5.QtTest import QTest
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: animated))
     panel.resize(460, 400)
@@ -986,7 +1030,7 @@ def test_last_row_retains_scroll_and_full_description(panel, qapp, monkeypatch, 
 
 
 def test_bridge_migrates_user_disclosures_with_running_tasks(bridge_env):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     bridge, _, host, manager, card = bridge_env
     for tid in ("a", "b"):
@@ -1011,7 +1055,7 @@ def test_real_card_returns_to_summary_height_after_disclosure(bridge_env, qapp, 
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
     _, _, _, manager, card = bridge_env

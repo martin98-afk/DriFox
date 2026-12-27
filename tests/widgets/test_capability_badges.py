@@ -5,7 +5,7 @@
 ----
 「能力徽章」原先在两处各写一份：`model_selector_card.ModelItem` 的 UI 段、
 `main_widget` 模型按钮 tooltip 的文本拼装。两处对「什么算能力」的判定迟早漂移，
-故抽出 `app/widgets/capability_badges.py`（组件 + 纯函数 + 配色辅助）。
+故抽出 `plugins/qt_frontend/widgets/capability_badges.py`（组件 + 纯函数 + 配色辅助）。
 
 本组覆盖：
 1. `build_capability_tooltip` 纯函数三态（思考 / 强度 / 多模态及组合、空 caps）
@@ -33,24 +33,24 @@ def _qapp():
 
 class TestBuildCapabilityTooltip:
     def test_thinking_only(self):
-        from app.widgets.capability_badges import build_capability_tooltip
+        from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
         assert build_capability_tooltip({"supports_thinking": True}) == "开关思考"
 
     def test_vision_only(self):
-        from app.widgets.capability_badges import build_capability_tooltip
+        from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
         assert build_capability_tooltip({"supports_vision": True}) == "多模态"
 
     def test_effort_values(self):
-        from app.widgets.capability_badges import build_capability_tooltip
+        from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
         out = build_capability_tooltip({"reasoning_effort_values": ["high", "max"]})
         assert out == "思考强度: high/max"
 
     def test_all_three_combined(self):
         """三类齐全 → 空格分隔的顺序：思考 → 强度 → 多模态"""
-        from app.widgets.capability_badges import build_capability_tooltip
+        from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
         caps = {
             "supports_thinking": True,
@@ -60,20 +60,20 @@ class TestBuildCapabilityTooltip:
         assert build_capability_tooltip(caps) == "开关思考  思考强度: low/medium/high  多模态"
 
     def test_empty_caps_returns_empty(self):
-        from app.widgets.capability_badges import build_capability_tooltip
+        from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
         assert build_capability_tooltip({}) == ""
         assert build_capability_tooltip(None) == ""
 
     def test_false_flags_produce_nothing(self):
         """显式 False 不得出现（防「不支持也显示」的回归）"""
-        from app.widgets.capability_badges import build_capability_tooltip
+        from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
         assert build_capability_tooltip({"supports_thinking": False, "supports_vision": False}) == ""
 
     def test_cost_fields_ignored(self):
         """纯函数只管能力，成本由调用方拼（职责边界）"""
-        from app.widgets.capability_badges import build_capability_tooltip
+        from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
         assert build_capability_tooltip({"cost": {"input": 1, "output": 2}}) == ""
 
@@ -85,7 +85,7 @@ class TestBuildCapabilityTooltip:
 
 class TestModelCapabilityBadges:
     def test_all_three_badges_rendered(self, _qapp):
-        from app.widgets.capability_badges import ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import ModelCapabilityBadges
 
         caps = {
             "supports_thinking": True,
@@ -100,7 +100,7 @@ class TestModelCapabilityBadges:
 
     def test_missing_categories_skipped(self, _qapp):
         """无数据的类别不占位（不创建属性）"""
-        from app.widgets.capability_badges import ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import ModelCapabilityBadges
 
         w = ModelCapabilityBadges({"supports_thinking": True})
         assert hasattr(w, "think_label")
@@ -108,14 +108,14 @@ class TestModelCapabilityBadges:
         assert not hasattr(w, "vision_label"), "无 vision 数据不应创建"
 
     def test_empty_caps_no_badges(self, _qapp):
-        from app.widgets.capability_badges import ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import ModelCapabilityBadges
 
         w = ModelCapabilityBadges({})
         assert w.has_any_badge() is False
 
     def test_show_mask_filters_badges(self, _qapp):
         """show 掩码只显指定类别（调用方按掩码对齐名称列宽度）"""
-        from app.widgets.capability_badges import BADGE_THINKING, ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import BADGE_THINKING, ModelCapabilityBadges
 
         caps = {"supports_thinking": True, "supports_vision": True}
         w = ModelCapabilityBadges(caps, show=frozenset({BADGE_THINKING}))
@@ -124,26 +124,26 @@ class TestModelCapabilityBadges:
         assert w.has_any_badge() is True
 
     def test_empty_mask_renders_nothing(self, _qapp):
-        from app.widgets.capability_badges import ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import ModelCapabilityBadges
 
         w = ModelCapabilityBadges({"supports_thinking": True, "supports_vision": True}, show=frozenset())
         assert w.has_any_badge() is False
 
     def test_badge_has_tooltip(self, _qapp):
         """徽章带 tooltip（悬停解释），与原实现一致"""
-        from app.widgets.capability_badges import ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import ModelCapabilityBadges
 
         w = ModelCapabilityBadges({"supports_vision": True})
         assert w.vision_label.toolTip() == "支持多模态输入"
 
     def test_effort_badge_tooltip_includes_values(self, _qapp):
-        from app.widgets.capability_badges import ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import ModelCapabilityBadges
 
         w = ModelCapabilityBadges({"reasoning_effort_values": ["high", "max"]})
         assert "high/max" in w.effort_label.toolTip()
 
     def test_null_caps_ok(self, _qapp):
-        from app.widgets.capability_badges import ModelCapabilityBadges
+        from plugins.qt_frontend.widgets.capability_badges import ModelCapabilityBadges
 
         w = ModelCapabilityBadges(None)
         assert w.has_any_badge() is False
@@ -160,7 +160,7 @@ def test_format_cost_number_stays_in_model_selector_card():
     红线原因：`main_widget.py:7566` 跨文件 `from ...model_selector_card import
     _format_cost_number`——迁移会直接 ImportError 打断启动。
     """
-    from app.widgets.cards.settings import model_selector_card as msc
+    from plugins.qt_frontend.widgets.cards.settings import model_selector_card as msc
 
     assert hasattr(msc, "_format_cost_number"), "成本格式化函数必须留在原模块"
     # 最多三位小数：3.0 → 3；0.11952 → 0.12；0.41831 → 0.418；0.60 → 0.6
@@ -179,7 +179,7 @@ def test_capability_badges_has_no_cost_logic():
     """
     import ast
 
-    from app.widgets import capability_badges as cb
+    from plugins.qt_frontend.widgets import capability_badges as cb
 
     assert not hasattr(cb, "_format_cost_number")
     src = open(cb.__file__, encoding="utf-8").read()
@@ -194,11 +194,11 @@ def test_capability_badges_has_no_cost_logic():
 
 
 def test_web_model_capability_tooltip(monkeypatch):
-    from app.widgets.cards.settings import model_selector_card as selector
-    from app.widgets.capability_badges import build_capability_tooltip
+    from plugins.qt_frontend.widgets.cards.settings import model_selector_card as selector
+    from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
     caps = {"supports_thinking": True, "supports_vision": True, "cost": {"input": 1}}
-    monkeypatch.setattr(selector, "resolve_capabilities_for_model", lambda *args: caps)
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
     row = selector._model_row("m", "p", False, 0)
     assert row["flags"] == [True, False, True]
     assert build_capability_tooltip(caps) in row["tip"]

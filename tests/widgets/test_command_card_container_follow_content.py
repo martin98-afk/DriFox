@@ -50,8 +50,8 @@ def _setup_app():
 
 def _make_scene():
     """构造 窗口 + vdock splitter + BottomCardContainer + CommandCard"""
-    from app.widgets.cards.card_container import BottomCardContainer
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     win = QWidget()
     win.resize(900, 800)

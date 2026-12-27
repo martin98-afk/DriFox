@@ -25,14 +25,14 @@ import pytest
 
 def _make_item(panel=None):
     """构造真实 TabItem（仅面板 mock，控件全真实）"""
-    from app.widgets.tab_panel import TabItem
+    from plugins.qt_frontend.widgets.tab_panel import TabItem
 
     item = TabItem("测试 Tab", None, None, panel=panel)
     return item
 
 
 def _make_panel():
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     # 隔离外部依赖（菜单等）
@@ -230,7 +230,7 @@ def test_confirm_btn_width_scales_with_font(qapp, monkeypatch):
     根因：字号按配置档缩放（11 基准 + delta，大字号档达 17px），固定 64px
     放不下四个字 → Qt elide 成「确...闭」。修复后宽度 = max(64, 文本宽+12)。
     """
-    import app.utils.design_tokens as dt
+    import plugins.qt_frontend.utils.design_tokens as dt
 
     # 强制大字号档：字号 delta +6（11 → 17px），并确保缩放缓存命中 patch 值
     monkeypatch.setattr(dt, "_cached_font_size_key", "4")

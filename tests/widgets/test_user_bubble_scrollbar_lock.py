@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.message_card import MessageCard, PlainTextViewer
+from plugins.qt_frontend.widgets.message_card import MessageCard, PlainTextViewer
 
 _WORDS = [
     "你好",
@@ -57,7 +57,7 @@ def _need_height(viewer: PlainTextViewer) -> float:
 def test_hidden_narrow_layout_no_scrollbar_lock(qapp, monkeypatch):
     """隐藏态窄宽排版残留 → 显示后不得出现滚动条自锁（高度不足 + 内滚条）。"""
     # 用户字号档位（21px）：测试环境默认 16px 下文本折行不同、不复现
-    from app.utils import design_tokens
+    from plugins.qt_frontend.utils import design_tokens
 
     monkeypatch.setattr(design_tokens, "_cached_font_size_key", "7")
     monkeypatch.setattr(design_tokens, "_cached_font_size_delta", 7)

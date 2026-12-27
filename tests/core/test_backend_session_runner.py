@@ -13,11 +13,10 @@ import time
 
 import pytest
 
-from app.core.conversation import events as ev
-from app.core.conversation.activity import ActivityState
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation import events as ev
+from plugins.conversation_engine.core.conversation.activity import ActivityState
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
 
 
 class _FakeEngine:
@@ -65,11 +64,7 @@ class _FakeEngine:
         return None
 
 
-@pytest.fixture(autouse=True)
-def _fresh_service():
-    ConversationService.reset_instance()
-    yield
-    ConversationService.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_conversation_service")
 
 
 def _make_backend():
@@ -279,6 +274,36 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
     return predicate()
 
 
+@pytest.mark.parametrize("existing", [True, False])
+def test_runner_context_usage_is_session_owned_and_survives_without_ui(qapp, existing):
+    backend, service, foreground, background, engines = _make_backend()
+    history = _FakeHistory()
+    if not existing:
+        history.update_session_by_id = lambda *a, **k: False
+    backend._history_manager = history
+    sid = background.session_id
+    seen = []
+    service.subscribe(sid, lambda _, event: seen.append(event))
+    backend.send_to_session(sid, "start", session=background)
+    engine = engines[sid]
+    background.add_user_message("start")
+    engine.emit("context_updated", 342189, 522500, True)
+    assert seen[-1]["type"] == ev.CONTEXT_UPDATED and seen[-1]["from_api"]
+    assert background.last_api_prompt_tokens == 342189
+    assert background.last_api_message_count == 1 and background.last_api_prompt_from_usage
+    assert foreground.last_api_prompt_tokens == 0
+    engine.emit("context_activity", {"kind": "running", "model": "test", "token": "private"})
+    assert seen[-1]["type"] == ev.CONTEXT_ACTIVITY
+    assert service.frontend_snapshot(sid)["context_activity"] == {"kind": "running", "model": "test"}
+    engine.emit("context_activity", {"kind": "model", "trigger": "window", "content": "private"})
+    assert "content" not in seen[-1] and seen[-1]["kind"] == "model"
+    engine.emit("context_updated", 14125, 522500, True)
+    engine.emit("stream_finished", "done")
+    assert service.frontend_snapshot(sid)["context_activity"] is None
+    saved = history.updated[-1][-1] if existing else history.saved[-1][-1]
+    assert saved["last_api_prompt_tokens"] == 14125 and saved["last_api_prompt_from_usage"] is True
+
+
 def test_runner_messages_updated_merges_and_persists_session(qapp):
     backend, svc, sa, sb, engines = _make_backend()
     hm = _FakeHistory()
@@ -419,47 +444,67 @@ def test_background_session_emits_session_scoped_callback_event(qapp):
 
 
 def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qapp, tmp_path, monkeypatch):
-    from importlib import import_module
-    from types import SimpleNamespace
+    from pathlib import Path
+    from shutil import copyfile
 
-    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-    from app.tools.registry import ToolRegistry
-    from app.utils.history_manager import HistoryManager
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
-    monkeypatch.setattr("app.utils.history_manager.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     backend, service, source, other, engines = _make_backend()
     backend._history_manager = HistoryManager()
     backend.set_current_session(source)
     assert backend.send_to_session(source.session_id, "父会话", session=source)
 
-    host = SimpleNamespace(_backend=backend)
-    ensure_registered("tool")
-    capabilities = CapabilityRegistry.get_instance().build_pool(
-        surface="tool", host=host, plugin="system-subagent", declared={"session.thread"}
-    )
+    plugin_name = "system-subagent"
+    source_path = Path(__file__).resolve().parents[2] / "plugins" / plugin_name
+    root = tmp_path / "plugin-root"
+    plugin_path = root / plugin_name
+    tool_path = plugin_path / "tools/session_tools.py"
+    for relative_path in (".drifox-plugin/plugin.json", "tools/session_tools.py"):
+        target_path = plugin_path / relative_path
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(source_path / relative_path, target_path)
+    manager = PluginManager()
+    plugin = manager._scan_one_plugin_dir(plugin_path, "system", activate=False)
+    assert plugin is not None
+    manager._plugins[plugin_name] = plugin
+    manager._initialized = True
+    monkeypatch.setattr(manager, "is_enabled", lambda _name: True)
+    monkeypatch.setattr(PluginManager, "_instance", manager)
+    monkeypatch.setattr(CapabilityRegistry, "_instance", CapabilityRegistry())
+
     registry = ToolRegistry()
-    tools = import_module("plugins.system-subagent.tools.session_tools")
-    tools.register(_PluginRegistryProxy(registry, "system-subagent"))
+    monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    watcher = PluginToolWatcher(registry, roots=[root])
+    assert watcher.reload_plugin(plugin_name)
+    assert {tool.name for tool in registry.list()} == {"create_thread", "read_thread", "wait_threads"}
+    executor = ToolExecutor(workdir=str(tmp_path), backend=backend)
 
     def invoke(name, owner=source, **kwargs):
         tool = registry.get(name)
         assert tool is not None and tool.group == "子代理"
-        token = activate_tool_context({"tool_executor": host, "session_id": owner.session_id})
-        try:
-            return tool.impl({"capabilities": capabilities}, **kwargs)
-        finally:
-            reset_tool_context(token)
+        return executor.execute(
+            name,
+            kwargs,
+            trigger_hooks=False,
+            hook_context={"session_id": owner.session_id, "_expected_entry": tool, "_cancelled": lambda: False},
+        )
 
     created = invoke("create_thread", title="独立验证", prompt="检查日志")
     assert created.success
     target = created.content["thread_id"]
     assert created.content["status"] == "submitted"
     assert backend.history_manager.peek_session_record(target)["title"] == "独立验证"
+    wait_schema = registry.get("wait_threads").schema["function"]["parameters"]["properties"]["timeout"]
+    assert wait_schema["default"] == wait_schema["maximum"] == 120
     assert invoke("wait_threads", thread_ids=[target], timeout=0).content["status"] == "timeout"
+    assert not invoke("wait_threads", thread_ids=[target], timeout=121).success
     qapp.processEvents()
 
     assert backend.get_current_session() is source
@@ -479,7 +524,7 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
 
     monkeypatch.setattr(service, "subscribe", subscribe)
     result = []
-    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[target])))
+    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[target], timeout=120)))
     waiter.start()
     assert subscribed.wait(2)
     service.publish(target, ev.QUESTION_REQUESTED, {"question": "验证？"})
@@ -496,11 +541,39 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     service.release_runtime(target)
     assert invoke("read_thread", thread_id=target, offset=1).content["messages"] == page.content["messages"]
 
+    follow_up = invoke("create_thread", prompt="等待中卸载插件")
+    assert follow_up.success
+    follow_up_id = follow_up.content["thread_id"]
+    qapp.processEvents()
+    subscribed.clear()
+    result.clear()
+    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[follow_up_id])))
+    waiter.start()
+    assert subscribed.wait(2)
+    capabilities = CapabilityRegistry.get_instance()
+    original_plugin = tool_path.read_bytes()
+    assert b"_WAIT_TIMEOUT_SECONDS = 120" in original_plugin
+    tool_path.write_bytes(original_plugin.replace(b"_WAIT_TIMEOUT_SECONDS = 120", b"_WAIT_TIMEOUT_SECONDS = 121"))
+    assert watcher.reload_plugin(plugin_name)
+    waiter.join(timeout=2)
+    assert not waiter.is_alive()
+    assert not result[0].success
+    with service._lock:
+        assert not service._runtimes[follow_up_id].subscriptions
+    assert service.snapshot(follow_up_id)["running"]
+    reloaded_schema = registry.get("wait_threads").schema["function"]["parameters"]["properties"]["timeout"]
+    assert reloaded_schema["default"] == reloaded_schema["maximum"] == 121
+    assert invoke("wait_threads", thread_ids=[follow_up_id], timeout=0).content["status"] == "timeout"
+
+    capabilities.unregister("session.thread", surface="tool")
+    unavailable = invoke("wait_threads", thread_ids=[target])
+    assert not unavailable.success and "请重启应用" in unavailable.error
+
 
 def test_independent_worktree_uses_source_head_and_leaves_source_changes(tmp_path):
     import subprocess
 
-    from app.core.conversation.delegated_threads import _create_worktree
+    from plugins.conversation_engine.core.conversation.delegated_threads import _create_worktree
 
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()

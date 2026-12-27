@@ -171,7 +171,7 @@ def _stats(vals: list) -> tuple:
 
 def _run_one_round(round_idx: int, payload: str) -> dict:
     """单轮压测：新 MarkdownBlockViewer + 模拟定时投喂，返回阶段指标 dict。"""
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     viewer = MarkdownBlockViewer()
     viewer.resize(900, 800)
@@ -226,7 +226,7 @@ def _run_one_round(round_idx: int, payload: str) -> dict:
     viewer._reconcile = timed_reconcile
 
     # parse / 差量对齐内部分解：patch 模块级函数，_reconcile 内部经全局名调用
-    import app.widgets.markdown_block_viewer as mbv
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
 
     _orig_parse = mbv.parse_blocks
     _orig_align = mbv.reconcile_widgets
@@ -354,8 +354,8 @@ def _bench_payload(qapp, payload: str, label: str) -> list:
     # 段数 > 缓存上限是 unique 场景的**测量目标**（LRU 颠簸下的耗时），
     # 故只 WARN 不 assert；但段数必须 > 3，否则说明 payload 退化成了单段
     # 模板、缓存收益被无限放大，场景失去意义。
-    import app.widgets.markdown_block_viewer as mbv
-    from app.widgets.markdown_block_viewer import parse_blocks
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
+    from plugins.qt_frontend.widgets.markdown_block_viewer import parse_blocks
 
     _orig_ptb = mbv._plain_text_blocks
     _seg_calls = {"n": 0}

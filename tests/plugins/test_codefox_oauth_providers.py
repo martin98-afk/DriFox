@@ -92,8 +92,8 @@ def test_five_oauth_providers_registered_with_independent_family():
 
 
 def test_oauth_providers_grouped_as_oauth(monkeypatch):
-    from app.plugins.registries.provider_registry import ProviderRegistry
-    from app.widgets.cards.settings.provider_setting_card import _group_of
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
     live = ProviderRegistry()
     for fname, *_ in _FILES:
@@ -342,7 +342,7 @@ def test_auth_error_hook_only_on_refreshable_providers():
 
 
 def test_codex_adapter_forces_responses_protocol():
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     spec = importlib.util.spec_from_file_location(
         "_test_codex_adapter", _ADAPTERS_DIR / "codex_oauth_family.py"

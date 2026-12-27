@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.team.team_manager import TeamManager
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.tool_runtime.team.team_manager import TeamManager
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture
@@ -84,7 +84,7 @@ def test_team_title_is_shared_and_survives_member_switch(fresh_tm, monkeypatch):
 
 
 def test_chat_view_reads_shared_title_for_team_session(fresh_tm):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     run_id = "run-1"
     fresh_tm.set_team_title_for_run_id("共同任务", run_id)

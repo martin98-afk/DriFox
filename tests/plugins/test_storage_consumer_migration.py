@@ -49,7 +49,7 @@ class _MemEngine:
 @pytest.fixture()
 def fresh_storage_registry(monkeypatch):
     """每用例独立 StorageRegistry（绕过单例状态污染）"""
-    from app.plugins.registries.storage_registry import StorageRegistry
+    from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     reg = StorageRegistry()
     monkeypatch.setattr(StorageRegistry, "get_instance", staticmethod(lambda: reg))
@@ -59,7 +59,7 @@ def fresh_storage_registry(monkeypatch):
 @pytest.fixture()
 def fresh_serializer_registry(monkeypatch):
     """隔离 SerializerRegistry（门面 cold start 不依赖）"""
-    from app.plugins.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry()
     monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -68,7 +68,7 @@ def fresh_serializer_registry(monkeypatch):
 
 def test_facade_returns_sqlite_when_empty(fresh_storage_registry, fresh_serializer_registry):
     """注册表空 → 门面触发幂等加载系统插件 → 返回 sqlite 引擎"""
-    from app.core.conversation.backend import get_session_storage
+    from plugins.conversation_engine.core.conversation.backend import get_session_storage
 
     engine = get_session_storage()
     assert engine.id == "sqlite"
@@ -78,8 +78,8 @@ def test_facade_returns_active_plugin_engine(
     tmp_path, monkeypatch, fresh_storage_registry, fresh_serializer_registry
 ):
     """已注册自定义引擎并 set_active → 门面返回自定义引擎"""
-    from app.core.conversation.backend import get_session_storage
-    from app.core.store.session_store import SessionStore
+    from plugins.conversation_engine.core.conversation.backend import get_session_storage
+    from plugins.session_storage.store.session_store import SessionStore
     from importlib import import_module
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
 
@@ -97,7 +97,7 @@ def test_engine_shares_session_store_singleton(tmp_path, monkeypatch):
     """引擎与 SessionStore 共享同一底层单例（db 路径/连接不分叉）"""
     from importlib import import_module
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     monkeypatch.setattr(SessionStore, "_instance", None, raising=False)
     store = SessionStore.get_instance(str(tmp_path))
@@ -112,7 +112,7 @@ def test_engine_covers_consumer_methods(tmp_path, monkeypatch):
     """引擎覆盖三个消费方的全部调用方法（委托 SessionStore，行为等价）"""
     from importlib import import_module
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     monkeypatch.setattr(SessionStore, "_instance", None, raising=False)
     engine = SqliteStorageEngine(db_dir=str(tmp_path))
@@ -137,13 +137,13 @@ def test_engine_covers_consumer_methods(tmp_path, monkeypatch):
 def test_consumer_migration_uses_facade(monkeypatch):
     """history_manager / memory_manager / session_handler 经门面获取引擎（不再直接 SessionStore）"""
     import inspect
-    import app.utils.history_manager as hm_mod
-    import app.core.conversation.memory_manager as mm_mod
-    import app.core.local_service.session_handler as sh_mod
+    import plugins.session_storage.utils.history_manager as hm_mod
+    import plugins.conversation_engine.core.conversation.memory_manager as mm_mod
+    import plugins.integrations.local_service.session_handler as sh_mod
 
     for mod in (hm_mod, mm_mod, sh_mod):
         src = inspect.getsource(mod)
-        assert "get_session_storage" in src or "from app.core.conversation.backend import get_session_storage" in src, (
+        assert "get_session_storage" in src or "from plugins.conversation_engine.core.conversation.backend import get_session_storage" in src, (
             f"{mod.__name__} 必须经 backend 门面获取存储引擎"
         )
 

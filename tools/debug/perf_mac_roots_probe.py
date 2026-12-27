@@ -64,7 +64,7 @@ def _collect_mac_known_roots():
             history_seen.add(id(history))
             rows.append({"history_manager_mb": round(measure(vars(history)) / 1048576, 2)})
     module_roots = {}
-    for name in ("app.utils.theme_refresh", "app.utils.image_utils", "app.utils.provider_icons", "app.utils.utils"):
+    for name in ("plugins.qt_frontend.utils.theme_refresh", "plugins.qt_frontend.utils.image_utils", "plugins.qt_frontend.utils.provider_icons", "plugins.foundation.utils.utils"):
         module = sys.modules.get(name)
         if module is None:
             continue

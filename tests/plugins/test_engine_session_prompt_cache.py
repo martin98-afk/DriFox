@@ -17,7 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.core.conversation.engine_session import EngineSessionImpl  # noqa: E402
+from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl  # noqa: E402
 
 @pytest.fixture()
 def build_session():

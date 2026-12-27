@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
-from app.core.engines.ui import engine as engine_module
-from app.core.engines.ui.engine import UIEngine
+from plugins.conversation_engine.core.engines.ui import engine as engine_module
+from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
 
 class _Signals(QObject):
@@ -153,7 +153,7 @@ def test_late_usage_cannot_overwrite_new_session_ring(engine):
 
 
 def test_cancelled_worker_cannot_replace_new_checkpoint(engine, monkeypatch):
-    from app.core.conversation.executor import ConversationExecutor
+    from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
 
     executor = engine.conversation_executor
     session = engine.get_current_session()

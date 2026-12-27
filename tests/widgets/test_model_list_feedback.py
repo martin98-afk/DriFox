@@ -2,9 +2,9 @@
 
 import pytest
 
-from app.utils.design_tokens import Animations
-from app.widgets.cards.settings.web_settings_page import _theme_css
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.cards.settings.web_settings_page import _theme_css
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 from tests.widgets.test_provider_model_interactions import model_list  # noqa: F401
 
 
@@ -67,7 +67,7 @@ def test_shift_range_and_filter_keep_selection_local(model_list):  # noqa: F811
 def test_model_selection_does_not_move_rows(qtbot, width):
     import json
 
-    from app.widgets.cards.settings.web_settings_page import _document
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import _document
 
     row = {
         "type": "models",

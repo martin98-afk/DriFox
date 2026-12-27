@@ -10,6 +10,9 @@
 """
 
 import sys
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from PyQt5.QtCore import Qt
@@ -58,7 +61,7 @@ def _normal_entry(session_id="n1", last_time="2026-01-01 09:00:00"):
 
 def _make_card():
     """构造 HistoryCard 并返回（渲染队列就绪）"""
-    from app.widgets.cards.settings.history_card import HistoryCard
+    HistoryCard = import_module("plugins.history-manager.ui.history_card").HistoryCard
 
     card = HistoryCard()
     card._update_display()  # 触发首次渲染（空列表）
@@ -103,7 +106,7 @@ class TestMergedEntryRender:
         QApplication.processEvents()
         assert card._cached_team_cards["R1"] is first_card, "缓存命中不应重建团队卡"
         texts = [lbl.text() for lbl in first_card.findChildren(type(first_card.meta_label))]
-        assert any("3 位成员" in t for t in texts), "元信息应刷新为 3 位成员"
+        assert any("3人" in t and "3轮" in t for t in texts), "元信息应刷新为 3 位成员"
 
     def test_cleanup_does_not_delete_team_card_when_run_id_visible(self):
         """visible_ids 同时收集 run_id 与 session_id：再次渲染不含 R1 时团队卡被清理。"""
@@ -158,7 +161,7 @@ class TestMergedEntryExpand:
     def test_mouse_press_toggles_expand_not_restore(self):
         """mousePressEvent 只切换展开/收起，不触发 restoreRequested。"""
         _ensure_qapp()
-        from app.widgets.cards.settings.history_card import _TeamGroupCard
+        _TeamGroupCard = import_module("plugins.history-manager.ui.history_card")._TeamGroupCard
         from PyQt5.QtCore import QEvent, QPointF
         from PyQt5.QtGui import QMouseEvent
 
@@ -177,7 +180,7 @@ class TestMergedEntryExpand:
     def test_member_row_click_emits_member_selected(self):
         """展开后点击成员行 → memberSelected 携带成员 session_record。"""
         _ensure_qapp()
-        from app.widgets.cards.settings.history_card import _TeamGroupCard
+        _TeamGroupCard = import_module("plugins.history-manager.ui.history_card")._TeamGroupCard
 
         card = _TeamGroupCard(_merged_entry())
         selected = []
@@ -196,7 +199,7 @@ class TestMergedEntryExpand:
     def test_archive_btn_emits_archive(self):
         """归档按钮 → archiveRequested(run_id)。"""
         _ensure_qapp()
-        from app.widgets.cards.settings.history_card import _TeamGroupCard
+        _TeamGroupCard = import_module("plugins.history-manager.ui.history_card")._TeamGroupCard
 
         card = _TeamGroupCard(_merged_entry())
         captured = []
@@ -207,7 +210,7 @@ class TestMergedEntryExpand:
     def test_restore_btn_still_works(self):
         """恢复按钮仍触发 restoreRequested（回归保护）。"""
         _ensure_qapp()
-        from app.widgets.cards.settings.history_card import _TeamGroupCard
+        _TeamGroupCard = import_module("plugins.history-manager.ui.history_card")._TeamGroupCard
 
         card = _TeamGroupCard(_merged_entry())
         captured = []
@@ -222,7 +225,7 @@ class TestTeamArchiveChain:
     def test_history_card_forwards_archive_signal(self):
         """团队卡 archiveRequested → HistoryCard.teamArchiveRequested 转发。"""
         _ensure_qapp()
-        from app.widgets.cards.settings.history_card import HistoryCard
+        HistoryCard = import_module("plugins.history-manager.ui.history_card").HistoryCard
 
         card = HistoryCard()
         captured = []
@@ -234,9 +237,8 @@ class TestTeamArchiveChain:
     def test_on_team_archive_requested_calls_archive_by_run_id(self):
         """main_widget 槽：当前会话不在组内 → 归档 + 刷新，不建新会话。"""
         _ensure_qapp()
-        from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -258,9 +260,9 @@ class TestTeamArchiveChain:
 
         win.history_manager.archive_sessions_by_run_id_async.side_effect = _fire_done
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
-            with patch("app.main_widget.create_new_session_state") as mock_state:
-                with patch("app.main_widget.init_new_session_after_archive") as mock_init:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+            with patch("plugins.qt_frontend.main_widget.create_new_session_state") as mock_state:
+                with patch("plugins.qt_frontend.main_widget.init_new_session_after_archive") as mock_init:
                     OpenAIChatToolWindow._on_team_archive_requested(win, "R1")
 
         win.history_manager.get_team_sessions_by_run_id.assert_called_once_with("R1")
@@ -273,9 +275,8 @@ class TestTeamArchiveChain:
     def test_archive_current_session_in_group_triggers_new_session(self):
         """当前会话是组内成员 → create_new_session_state + init_new_session_after_archive 被调。"""
         _ensure_qapp()
-        from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -285,6 +286,7 @@ class TestTeamArchiveChain:
             {"session_id": "s2", "agent_name": "plan"},
         ]
         win.history_manager.archive_sessions_by_run_id_async.return_value = 2
+        win._reset_after_chat_removal = OpenAIChatToolWindow._reset_after_chat_removal.__get__(win)
         win._current_session_id = "s1"  # 组内成员 → 归档后切换新会话
         win.session_manager = MagicMock()
         win.backend = MagicMock()
@@ -303,10 +305,10 @@ class TestTeamArchiveChain:
 
         win.history_manager.archive_sessions_by_run_id_async.side_effect = _fire_done
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
-            with patch("app.main_widget.create_new_session_state") as mock_state:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+            with patch("plugins.qt_frontend.main_widget.create_new_session_state") as mock_state:
                 mock_state.return_value = {"session_manager": MagicMock(), "new_session_id": "new-1"}
-                with patch("app.main_widget.init_new_session_after_archive") as mock_init:
+                with patch("plugins.qt_frontend.main_widget.init_new_session_after_archive") as mock_init:
                     OpenAIChatToolWindow._on_team_archive_requested(win, "R1")
 
         win.history_manager.archive_sessions_by_run_id_async.assert_called_once()
@@ -318,9 +320,8 @@ class TestTeamArchiveChain:
     def test_archive_empty_run_noop(self):
         """无成员会话 → 不归档、不刷新（InfoBar 警告）。"""
         _ensure_qapp()
-        from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win.history_manager = MagicMock()
@@ -329,7 +330,7 @@ class TestTeamArchiveChain:
         win._history_card = MagicMock()
         win._history_card.isVisible.return_value = True
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_archive_requested(win, "R1")
 
         win.history_manager.get_team_sessions_by_run_id.assert_called_once_with("R1")
@@ -344,9 +345,8 @@ class TestTeamMemberEnter:
     def test_load_session_from_record_reused_by_popup(self):
         """_load_history_session_from_popup 内部走 _load_session_from_record（不依赖 index 重新取数）。"""
         _ensure_qapp()
-        from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         record = {"session_id": "s1", "title": "t1", "project": "proj-x"}
@@ -364,9 +364,8 @@ class TestTeamMemberEnter:
     def test_load_session_from_record_calls_create_session(self):
         """_load_session_from_record 本体：reset/create_session/init 全链路。"""
         _ensure_qapp()
-        from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_streaming = False
@@ -382,20 +381,28 @@ class TestTeamMemberEnter:
         win._history_card = MagicMock()
         win._history_card.isVisible.return_value = False
 
-        with patch("app.main_widget.create_session_from_record") as mock_create:
-            mock_create.return_value = MagicMock()
-            with patch("app.main_widget.init_after_loading_session") as mock_init:
-                OpenAIChatToolWindow._load_session_from_record(win, record)
-
-        mock_create.assert_called_once(), "应从 record 创建会话"
-        mock_init.assert_called_once(), "应初始化加载的会话"
+        cached = {"messages": win.history_manager.get_session_messages.return_value}
+        win.history_manager.peek_session_record.return_value = cached
+        restored = SimpleNamespace(session_id="s1", name="t1", messages=cached["messages"])
+        win.backend.resolve_session_for_runner.return_value = restored
+        win._apply_loaded_history = OpenAIChatToolWindow._apply_loaded_history.__get__(win)
+        with (
+            patch("plugins.qt_frontend.main_widget.create_session_from_record", return_value=restored) as create,
+            patch("plugins.qt_frontend.main_widget.init_after_loading_session") as init,
+            patch("plugins.qt_frontend.main_widget.base_state"),
+            patch("plugins.qt_frontend.main_widget.builtin_commands"),
+        ):
+            OpenAIChatToolWindow._load_session_from_record(win, record)
+        create.assert_called_once_with({**record, **cached}, cached["messages"], "t1")
+        init.assert_called_once_with(win, restored, "s1", "t1", win.backend)
+        win._sync_team_markers_from_record.assert_called_once_with({**record, **cached})
+        win._worktree_service().on_session_loaded.assert_called_once_with(win, {**record, **cached})
 
     def test_on_team_member_selected_enters_session(self):
         """成员直选：_on_team_member_selected → _load_session_from_record。"""
         _ensure_qapp()
-        from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win.history_manager = MagicMock()
@@ -413,245 +420,88 @@ class TestTeamMemberEnter:
         win._load_session_from_record.assert_called_once()
         _args, _kwargs = win._load_session_from_record.call_args
         assert _args[0]["session_id"] == "R1-s1", "应加载成员会话记录"
-        win._card_manager.hide_card.assert_called_once_with("history", "w1")
+        # 历史页属于插件工作台。选择成员只切换会话，保留用户所在的页签。
+        win._card_manager.hide_card.assert_not_called()
 
 
 class TestLoadSessionTeamMarks:
-    """F4：加载历史会话后同步窗口团队标记（普通清空 / 团队设置）"""
+    """团队身份跟随会话。切换窗口的投影不能改写先前会话的角色。"""
 
-    @staticmethod
-    def _make_win(record_team: bool = False):
-        """构造可执行 _load_session_from_record 的轻量窗口（跳过 Tab 同步分支）。"""
-        from types import SimpleNamespace
-        from unittest.mock import MagicMock
+    @pytest.fixture
+    def context(self, qapp, monkeypatch):
+        from plugins.qt_frontend import dependencies
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-        from app.main_widget import OpenAIChatToolWindow
+        window = MagicMock()
+        window._window_id = "window"
+        window._restore_normal_session_context = OpenAIChatToolWindow._restore_normal_session_context.__get__(window)
+        window._team_run_id = "previous"
+        window._team_name = "dev"
+        window._team_agent_name = "build"
+        sessions = {sid: SimpleNamespace(session_id=sid, metadata={}) for sid in ("a", "b")}
+        window.backend.get_current_session.side_effect = sessions.get
+        teams = MagicMock()
+        teams.get_members.return_value = []
+        monkeypatch.setattr(dependencies, "teams", lambda: teams)
 
-        win = MagicMock()
-        win._is_streaming = False
-        win.backend = MagicMock()
-        win.backend.chat_engine = MagicMock()
-        win.backend.tool_executor = MagicMock()
-        win.history_manager = MagicMock()
-        win.history_manager.get_session_messages.return_value = [{"role": "user", "content": "hi"}]
-        win._get_current_worktree_path.return_value = ""
-        win._project_label = MagicMock()
-        win.title_edit = MagicMock()
-        win._history_card = MagicMock()
-        win._history_card.isVisible.return_value = False
-        # 跳过 Tab 同步（enable_tab_manager=False），专注验证团队标记赋值
-        win.cfg = SimpleNamespace(enable_tab_manager=SimpleNamespace(value=False))
-        # F4 修复会读 _window_id 判定 is_team_member
-        win._window_id = "win-f4"
-        # 预置团队标记（模拟团队窗口），由 F4 按 record 覆盖
-        win._team_run_id = "run-old"
-        win._team_name = "dev"
-        win._team_agent_name = "build"
-        # 🛡️ F4 逻辑已提取为 _sync_team_markers_from_record 公共方法，
-        # MagicMock 实例不会自动绑定真实方法 → 显式绑定，保证团队标记
-        # 同步逻辑真实执行（与 _load_session_from_record 内联期行为一致）。
-        from types import MethodType
+        def load(sid, run="", agent="build"):
+            record = {"session_id": sid, "team_run_id": run, "team_name": "dev", "agent_name": agent}
+            OpenAIChatToolWindow._sync_team_markers_from_record(window, record)
 
-        win._sync_team_markers_from_record = MethodType(
-            OpenAIChatToolWindow._sync_team_markers_from_record, win
-        )
-        return win
+        return load, window, sessions, teams
 
-    @staticmethod
-    def _run(win, record):
-        from unittest.mock import MagicMock, patch
+    def test_normal_session_clears_team_marks(self, context):
+        load, window, sessions, teams = context
+        sessions["a"].metadata.update(team={"run_id": "previous"}, agent="build", other=1)
+        load("a")
+        assert (window._team_run_id, window._team_name, window._team_agent_name) == ("", "", "")
+        assert sessions["a"].metadata == {"other": 1}
+        teams.join_team.assert_not_called()
 
-        from app.main_widget import OpenAIChatToolWindow
+    def test_team_member_keeps_marks_on_normal_session(self, context):
+        load, window, sessions, _ = context
+        load("a", "run-keep")
+        load("b")
+        assert window._team_run_id == "" and "team" not in sessions["b"].metadata
+        assert sessions["a"].metadata["team"]["run_id"] == "run-keep"
+        assert sessions["a"].metadata["agent"] == "build"
 
-        with patch("app.main_widget.create_session_from_record") as mock_create:
-            mock_create.return_value = MagicMock()
-            with patch("app.main_widget.init_after_loading_session") as mock_init:
-                OpenAIChatToolWindow._load_session_from_record(win, record)
-        return mock_create, mock_init
+    def test_team_session_sets_team_marks(self, context):
+        load, window, sessions, teams = context
+        load("a", "run-1")
+        assert (window._team_run_id, window._team_name, window._team_agent_name) == ("run-1", "dev", "build")
+        assert sessions["a"].metadata["team"] == {"run_id": "run-1", "name": "dev", "agent": "build"}
+        teams.join_team.assert_called_once_with(window_id="a", agent_name="build", run_id="run-1", team_label="dev")
 
-    @staticmethod
-    def _patch_is_member(result: bool):
-        """patch TeamManager.get_instance().is_team_member 返回值（F4 修复判定）。"""
-        from unittest.mock import MagicMock, patch
+    def test_member_window_keeps_current_run_on_old_record(self, context):
+        load, window, sessions, teams = context
+        load("a", "current")
+        load("b", "old", "plan")
+        assert window._team_run_id == "old"
+        assert sessions["a"].metadata["team"]["run_id"] == "current"
+        assert sessions["b"].metadata["team"]["run_id"] == "old"
+        teams.get_members.return_value = [{"window_id": "a", "agent_name": "build", "run_id": "current"}]
+        teams.join_team.reset_mock()
+        load("a", "current")
+        assert window._team_run_id == "current" and window._team_agent_name == "build"
+        teams.join_team.assert_not_called()
 
-        from app.core.team import team_manager as tm_mod
-
-        fake_tm = MagicMock()
-        fake_tm.is_team_member.return_value = result
-        return patch.object(tm_mod.TeamManager, "get_instance", return_value=fake_tm)
-
-    def test_normal_session_clears_team_marks(self):
-        """F4：非团队成员窗口加载普通会话 → 清空团队标记（防污染）。"""
-        _ensure_qapp()
-        win = self._make_win()
-        record = {"session_id": "s1", "title": "t1", "project": "proj-x"}  # 普通会话无团队字段
-
-        with self._patch_is_member(False):
-            self._run(win, record)
-
-        assert win._team_run_id == "", "非成员窗口普通会话应清空 _team_run_id（防残留污染）"
-        assert win._team_name == ""
-        assert win._team_agent_name == ""
-
-    def test_team_member_keeps_marks_on_normal_session(self):
-        """F4 修复：已登记团队成员窗口加载普通会话 → 保留团队标记（身份不被查看历史清空）。"""
-        _ensure_qapp()
-        win = self._make_win()
-        # 预置成员团队标记（区别于 _make_win 默认 run-old，明确验证保留）
-        win._team_run_id = "run-keep"
-        win._team_name = "dev"
-        win._team_agent_name = "build"
-        record = {"session_id": "s1", "title": "t1", "project": "proj-x"}  # 普通会话
-
-        with self._patch_is_member(True):
-            self._run(win, record)
-
-        assert win._team_run_id == "run-keep", "成员窗口加载普通会话应保留 _team_run_id（防变普通）"
-        assert win._team_name == "dev"
-        assert win._team_agent_name == "build"
-
-    def test_team_session_sets_team_marks(self):
-        """F4：加载团队会话（带 team_run_id）→ 设置窗口团队标记（is_team_member 不影响设置分支）。"""
-        _ensure_qapp()
-        win = self._make_win()
-        record = {
-            "session_id": "s1",
-            "title": "t1",
-            "project": "proj-x",
-            "team_run_id": "run-1",
-            "team_name": "dev",
-            "agent_name": "build",
-        }
-
-        with self._patch_is_member(False):
-            self._run(win, record)
-
-        assert win._team_run_id == "run-1", "团队会话应设置 _team_run_id"
-        assert win._team_name == "dev"
-        assert win._team_agent_name == "build"
-
-    def test_member_window_keeps_current_run_on_old_record(self):
-        """Bug3：恢复窗口（已登记成员 + 处于当前团队运行）加载旧 run 记录 →
-        保留当前 run_id，不脱钩当前团队分组（仅同步 team_name/agent_name）。
-
-        回归守护：修复前 _team_run_id 被记录 run_id 无条件覆盖，恢复窗口
-        加载历史成员会话后新对话被存成别的 run 分组（团队断裂）。
-        """
-        _ensure_qapp()
-        win = self._make_win()
-        # 模拟恢复窗口：已 join_team（is_team_member=True）+ 当前团队运行 run-current
-        win._window_id = "win-restore-1"
-        win._team_run_id = "run-current"
-        win._team_name = "current-team"
-        win._team_agent_name = "build"
-        record = {
-            "session_id": "s-old",
-            "title": "t-old",
-            "project": "proj-x",
-            "team_run_id": "run-old",  # 历史 run 的记录
-            "team_name": "old-team",
-            "agent_name": "build",
-        }
-
-        with self._patch_is_member(True):
-            self._run(win, record)
-
-        assert win._team_run_id == "run-current", (
-            f"成员窗口加载旧记录必须保留当前 run_id（不脱钩），实际 {win._team_run_id!r}"
-        )
-        assert win._team_name == "old-team", "run_id 保留但 team_name 仍同步记录值"
-        assert win._team_agent_name == "build", "agent_name 仍同步记录值"
-
-    def test_non_member_window_takes_record_run(self):
-        """Bug3：非团队窗口（未登记成员）加载团队记录 → 采用记录 run_id（进入该团队上下文）。
-
-        与 test_member_window_keeps_current_run_on_old_record 互补：守卫只对
-        「已是团队成员 + 处于当前团队运行」的窗口生效，普通窗口加载团队会话
-        仍按记录 run_id 登记（历史 F4 语义不破坏）。
-        """
-        _ensure_qapp()
-        win = self._make_win()
-        win._window_id = "win-plain-1"
-        win._team_run_id = ""  # 非团队窗口：初始无团队运行
-        win._team_name = ""
-        win._team_agent_name = ""
-        record = {
-            "session_id": "s2",
-            "title": "t2",
-            "project": "proj-x",
-            "team_run_id": "run-2",
-            "team_name": "dev",
-            "agent_name": "plan",
-        }
-
-        with self._patch_is_member(False):
-            self._run(win, record)
-
-        assert win._team_run_id == "run-2", "非团队窗口加载团队会话应采用记录 run_id"
-        assert win._team_name == "dev"
-        assert win._team_agent_name == "plan"
+    def test_non_member_window_takes_record_run(self, context):
+        load, window, sessions, teams = context
+        window._team_run_id = ""
+        load("b", "run-2", "plan")
+        assert (window._team_run_id, window._team_name, window._team_agent_name) == ("run-2", "dev", "plan")
+        assert sessions["b"].metadata["agent"] == "plan"
+        teams.join_team.assert_called_once_with(window_id="b", agent_name="plan", run_id="run-2", team_label="dev")
 
 
 class TestMergedCurrentIndex:
-    """场景 5：current_idx 高亮"""
+    """使用历史插件真实的 window.current 能力消费路径。"""
 
-    def _make_win(self):
-        from unittest.mock import MagicMock
-
-        win = MagicMock()
-        win._history_card = MagicMock()
-        win._history_card._current_tab = "history"  # 进入历史分支
-        win._history_card.isVisible.return_value = True
-        win._history_popup_card = MagicMock()
-        win._current_project = "默认项目"
-        win._current_session_id = "R1-s1"  # 团队成员会话
-        win.history_manager = MagicMock()
-        return win
-
-    def _load_history_page_module(self):
-        """加载插件页模块（current_idx 定位逻辑已随数据流反转迁入 HistoryPage）"""
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location(
-            "history_page_mod", "plugins/history-manager/ui/history_page.py"
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-
-    def test_current_session_is_team_member_highlights_merged_index(self):
-        """当前会话是合并条目 members 成员 → current_idx = 合并条目 index。"""
-        from unittest.mock import patch
-
-        hp = self._load_history_page_module()
-        merged = _merged_entry()
-        normal = _normal_entry()
-        history_list = [merged, normal]
-
-        page = hp.HistoryPage.__new__(hp.HistoryPage)  # 绕过 Qt 构造，仅测纯定位逻辑
-
-        class _FakeWin:
-            _current_session_id = "R1-s1"  # 团队成员会话
-
-        with patch.object(hp, "_active_window", return_value=_FakeWin()):
-            idx = hp.HistoryPage._locate_current_index(page, history_list)
-
-        assert idx == 0, "当前会话是 R1 成员 → current_idx 应为合并条目 index(0)"
-
-    def test_current_session_not_in_team_idx_none(self):
-        """当前会话不在任何 members → current_idx 不指向团队条目。"""
-        from unittest.mock import patch
-
-        hp = self._load_history_page_module()
-        merged = _merged_entry()
-        normal = _normal_entry()
-        history_list = [merged, normal]
-
-        page = hp.HistoryPage.__new__(hp.HistoryPage)
-
-        class _FakeWin:
-            _current_session_id = "not-a-member"
-
-        with patch.object(hp, "_active_window", return_value=_FakeWin()):
-            idx = hp.HistoryPage._locate_current_index(page, history_list)
-        assert idx is None, "非成员会话 → current_idx 应为 None"
+    @pytest.mark.parametrize(("sid", "expected"), [("R1-s1", 0), ("n1", 1), ("not-a-member", None)])
+    def test_current_session_matches_member_or_normal_session(self, sid, expected):
+        page = import_module("plugins.history-manager.ui.history_page")
+        with patch.object(page, "_caps", return_value=lambda: {"session_id": sid}) as caps:
+            idx = page.HistoryPage._locate_current_index(None, [_merged_entry(), _normal_entry()])
+        caps.assert_called_once_with("window.current")
+        assert idx == expected

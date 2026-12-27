@@ -6,7 +6,7 @@
   （走 kernel 注册表，与 builtin_reloaders 一致；不再沉默丢失）
 - ROOT_FILE_COMPONENTS 增加 `.drifox-plugin` → "__manifest__" sentinel
   （触发 _reload_single_plugin 全组件重载：manifest 变更 = 重新探测组件差异）
-- 旧 `app.core.plugin_manager` import 修正后该模块可被 tests/plugins/* 路径下测试
+- 旧 `plugins.conversation_engine.core.plugin_manager` import 修正后该模块可被 tests/plugins/* 路径下测试
   沿用现有 fixture 触发 collection
 """
 
@@ -14,13 +14,12 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 from PyQt5.QtCore import QObject
 
 
 def _make_host():
     svc = PluginHostService.__new__(PluginHostService)
-    QObject.__init__(svc)
     svc._agent_manager = None
     return svc
 
@@ -34,7 +33,7 @@ def _make_host():
 
 def _build_backend():
     """绕过 Qt 初始化构造 ChatBackend 实例"""
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     backend = _make_host()
     backend._agent_manager = None
@@ -54,7 +53,7 @@ def _install_pm(monkeypatch, components: dict):
     fake_pm.rescan_plugin = MagicMock()
 
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
     return fake_pm, fake_plugin
@@ -64,7 +63,7 @@ def test_reload_new_plugin_invokes_providers_watcher_scan(monkeypatch):
     """新插件含 providers 组件 → provider watcher 对该插件执行精准 reload_plugin
 
     builtin_reloaders 走精准 reload 路径（不再触发 scan_now 全量重扫），
-    见 app/plugins/builtin_reloaders.py::_reload_providers。
+    见 plugins/extension_host/builtin_reloaders.py::_reload_providers。
     """
     backend = _build_backend()
     _install_pm(monkeypatch, {"providers": True})
@@ -74,7 +73,7 @@ def test_reload_new_plugin_invokes_providers_watcher_scan(monkeypatch):
     fake_watcher.reload_plugin = lambda name: reload_calls.append(name)
 
     monkeypatch.setattr(
-        "app.plugins.loaders.provider_loader.ensure_provider_watcher",
+        "plugins.conversation_engine.loaders.provider_loader.ensure_provider_watcher",
         lambda: fake_watcher,
     )
 
@@ -90,7 +89,7 @@ def test_reload_new_plugin_invokes_tools_watcher_scan(monkeypatch):
     """新插件含 tools 组件 → tool watcher 对该插件执行精准 reload_plugin + 通知
 
     builtin_reloaders 走精准 reload 路径（不再触发 scan_now 全量重扫），
-    见 app/plugins/builtin_reloaders.py::_reload_tools。
+    见 plugins/extension_host/builtin_reloaders.py::_reload_tools。
     """
     backend = _build_backend()
     _install_pm(monkeypatch, {"tools": True})
@@ -102,7 +101,7 @@ def test_reload_new_plugin_invokes_tools_watcher_scan(monkeypatch):
     fake_watcher._notify_reloaded = lambda: notify_calls.append(1)
 
     monkeypatch.setattr(
-        "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
+        "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
         lambda: fake_watcher,
     )
 
@@ -135,11 +134,11 @@ def test_reload_new_plugin_skips_components_when_absent(monkeypatch):
     provider_reload = []
     tool_reload = []
     monkeypatch.setattr(
-        "app.plugins.loaders.provider_loader.ensure_provider_watcher",
+        "plugins.conversation_engine.loaders.provider_loader.ensure_provider_watcher",
         lambda: MagicMock(reload_plugin=lambda name: provider_reload.append(name)),
     )
     monkeypatch.setattr(
-        "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
+        "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
         lambda: MagicMock(
             reload_plugin=lambda name: tool_reload.append(name),
             _notify_reloaded=lambda: None,
@@ -172,7 +171,7 @@ def test_reload_new_plugin_does_not_log_missing_lsp_key(monkeypatch):
     fake_watcher = MagicMock()
     fake_watcher.scan_now = lambda: None
     monkeypatch.setattr(
-        "app.plugins.loaders.provider_loader.ensure_provider_watcher",
+        "plugins.conversation_engine.loaders.provider_loader.ensure_provider_watcher",
         lambda: fake_watcher,
     )
 
@@ -190,7 +189,7 @@ def test_reload_new_plugin_does_not_log_missing_lsp_key(monkeypatch):
 
 def test_root_file_components_contains_drifox_plugin_manifest():
     """ROOT_FILE_COMPONENTS 必须含 .drifox-plugin → "__manifest__" 映射"""
-    from app.plugins import kernel
+    from drifox_zero import kernel
 
     assert ".drifox-plugin" in kernel.ROOT_FILE_COMPONENTS, (
         "ROOT_FILE_COMPONENTS 必须含 .drifox-plugin 映射，否则 manifest 变更不触发重载"
@@ -202,7 +201,7 @@ def test_root_file_components_contains_drifox_plugin_manifest():
 
 def test_identify_components_recognizes_manifest_change(tmp_path):
     """_identify_all_components_from_changes 识别 .drifox-plugin/plugin.json → __manifest__"""
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     backend = _make_host()
     plugin_dir = tmp_path / "my-plugin"
@@ -221,8 +220,8 @@ def test_identify_components_fallback_recognizes_manifest_change(tmp_path, monke
     """fallback 路径（plugin_prefixes 索引过期）也能识别 .drifox-plugin 变更"""
     from pathlib import Path
 
-    from app.core.conversation.backend import ChatBackend
-    from app.plugins.managers.plugin_manager import PluginInfo
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.extension_host.managers.plugin_manager import PluginInfo
 
     plugin_dir = tmp_path / "my-plugin"
     plugin_dir.mkdir()
@@ -238,7 +237,7 @@ def test_identify_components_fallback_recognizes_manifest_change(tmp_path, monke
     fake_pm.is_initialized.return_value = True
 
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -254,8 +253,8 @@ def test_reload_single_plugin_manifest_triggers_all_components(monkeypatch, tmp_
 
     manifest 变更 = 组件清单可能增删，必须全组件重载以重新探测差异。
     """
-    from app.core.conversation.backend import ChatBackend
-    from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext, get_reloader_registry
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext, get_reloader_registry
 
     # 插件声明了 3 个组件
     fake_plugin = MagicMock()
@@ -269,7 +268,7 @@ def test_reload_single_plugin_manifest_triggers_all_components(monkeypatch, tmp_
     fake_pm.rescan_plugin = MagicMock()
 
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -279,7 +278,7 @@ def test_reload_single_plugin_manifest_triggers_all_components(monkeypatch, tmp_
     reg.register("agents", lambda ctx: calls.append(("agents", ctx.plugin_name)) or 1)
     reg.register("commands", lambda ctx: calls.append(("commands", ctx.plugin_name)) or True)
     reg.register("ui", lambda ctx: calls.append(("ui", ctx.plugin_name)) or True)
-    monkeypatch.setattr("app.plugins.kernel.get_reloader_registry", lambda: reg)
+    monkeypatch.setattr("drifox_zero.kernel.get_reloader_registry", lambda: reg)
 
     backend = _make_host()
     backend._agent_manager = None
@@ -302,8 +301,8 @@ def test_reload_single_plugin_manifest_triggers_all_components(monkeypatch, tmp_
 
 def test_reload_single_plugin_manifest_skips_unknown_component(monkeypatch, tmp_path):
     """manifest 触发的全组件重载：仅遍历该插件实际声明的 components，不调未声明的"""
-    from app.core.conversation.backend import ChatBackend
-    from app.plugins.kernel import ComponentReloaderRegistry
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from drifox_zero.kernel import ComponentReloaderRegistry
 
     fake_plugin = MagicMock()
     fake_plugin.components = {"ui": True}  # 只声明了 ui
@@ -316,7 +315,7 @@ def test_reload_single_plugin_manifest_skips_unknown_component(monkeypatch, tmp_
     fake_pm.rescan_plugin = MagicMock()
 
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -337,7 +336,7 @@ def test_reload_single_plugin_manifest_skips_unknown_component(monkeypatch, tmp_
         "team_templates",
     ):
         reg.register(comp, lambda ctx, c=comp: calls.append(c) or True)
-    monkeypatch.setattr("app.plugins.kernel.get_reloader_registry", lambda: reg)
+    monkeypatch.setattr("drifox_zero.kernel.get_reloader_registry", lambda: reg)
 
     backend = _make_host()
     backend._agent_manager = None
@@ -353,16 +352,16 @@ def test_reload_single_plugin_manifest_skips_unknown_component(monkeypatch, tmp_
 
 
 def test_plugin_manager_importable_from_new_path():
-    """旧导入路径 app.core.plugin_manager 已废，新路径 app.plugins.managers.plugin_manager 必须可用"""
-    import app.core as core_pkg
+    """旧导入路径 plugins.conversation_engine.core.plugin_manager 已废，新路径 plugins.extension_host.managers.plugin_manager 必须可用"""
+    import plugins.conversation_engine.core as core_pkg
 
-    # 旧路径 app.core.plugin_manager 在重构时已删除，core_pkg 不应再导出该名字
+    # 旧路径 plugins.conversation_engine.core.plugin_manager 在重构时已删除，core_pkg 不应再导出该名字
     assert not hasattr(core_pkg, "plugin_manager") or not hasattr(
         getattr(core_pkg, "plugin_manager", None), "PluginManager"
-    ), "app.core.plugin_manager 不应再含 PluginManager（已迁 app.plugins.managers.plugin_manager）"
+    ), "plugins.conversation_engine.core.plugin_manager 不应再含 PluginManager（已迁 plugins.extension_host.managers.plugin_manager）"
 
     # 新路径必须可用
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     assert hasattr(PluginManager, "get_instance")
 
@@ -370,7 +369,7 @@ def test_plugin_manager_importable_from_new_path():
 def test_marketplace_update_reload_ui_module_collectable():
     """修正后 tests/plugins/test_plugin_marketplace_update_reload_ui.py 不再有 collection ImportError
 
-    修复前该模块 `from app.core import plugin_manager as pm_mod` 触发 pytest collection 失败
+    修复前该模块 `from plugins.conversation_engine.core import plugin_manager as pm_mod` 触发 pytest collection 失败
     （Pre-existing ERROR）。本测试不直接 import（避免触发 cards.py 真实 Qt 依赖链），
     只做语法级断言：源文件不含已废弃的旧 import 路径。
     （文件已随 tests 结构化搬迁 tests/ → tests/plugins/，路径跟随更新）
@@ -379,6 +378,6 @@ def test_marketplace_update_reload_ui_module_collectable():
 
     src = Path(__file__).resolve().parent / "test_plugin_marketplace_update_reload_ui.py"
     content = src.read_text(encoding="utf-8")
-    assert "from app.core import plugin_manager" not in content, (
-        "test_plugin_marketplace_update_reload_ui.py 必须改用 app.plugins.managers.plugin_manager"
+    assert "from plugins.conversation_engine.core import plugin_manager" not in content, (
+        "test_plugin_marketplace_update_reload_ui.py 必须改用 plugins.extension_host.managers.plugin_manager"
     )

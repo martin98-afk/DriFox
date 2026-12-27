@@ -12,7 +12,7 @@ from contextlib import suppress
 from PyQt5.QtCore import QEvent, QFileSystemWatcher, Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.plugins.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
+from drifox_zero.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
 
 from .entries import hub_entries
 from .preview import PreviewTrack, TrialPanel
@@ -351,7 +351,7 @@ class PluginHubPage(WebUIPage):
             if input_area is None:
                 raise RuntimeError("当前对话输入框不可用，请确认已打开一个对话。")
 
-            from app.utils.input_context import create_context
+            from drifox_zero.sdk import create_input_context as create_context
 
             from PyQt5.QtGui import QTextCharFormat
             cpath = create_context(title or "修改草稿", context + "\n\n" + prompt)

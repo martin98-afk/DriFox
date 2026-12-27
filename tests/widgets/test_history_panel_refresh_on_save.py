@@ -32,7 +32,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 # 三处保存路径
@@ -93,6 +93,9 @@ class TestRefreshHistoryPanelOnSavePaths:
         tree = _load_module_ast()
         cls = _get_class(tree, "OpenAIChatToolWindow")
         method = _get_method(cls, method_name)
+        if method_name == "_save_current_session_to_history":
+            assert _find_calls(method, "_write_session_history")
+            method = _get_method(cls, "_write_session_history")
         calls = _find_calls(method, "_notify_history_data_changed")
         assert calls, (
             f"{method_name} 末尾必须调用 _notify_history_data_changed(...)，"
@@ -133,7 +136,7 @@ def _make_min_stub():
     仅为 _save_current_session_to_history / _auto_save_current_session
     跑通非 UI 分支所需字段。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
 
@@ -143,7 +146,7 @@ def _make_min_stub():
     inst._current_project = "默认项目"
     inst._is_destroyed = False
 
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     session = ChatSession()
     session.messages = [{"role": "user", "content": "hi"}]
@@ -175,7 +178,7 @@ class TestSaveCurrentSessionToHistoryBehavior:
     """行为验证：_save_current_session_to_history 触发统一通知"""
 
     def _target_class(self):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         return OpenAIChatToolWindow
 

@@ -5,9 +5,9 @@
 1. 几十个模型逐个点开关 → 多选 + 右键批量启用/关闭/移除。
 2. 列表长只能肉眼翻 → 表头点列排序（含无价格项恒垫底）、只看启用。
 
-技术约束（实测得出，勿改实现路径）：
+技术约束：
 - 行控件走 setItemWidget；takeItem 会**连带销毁**行控件且无法重新挂载，所以排序
-  只能 sortItems + 自定义 __lt__，不能手动 takeItem/insertItem 重排。
+  使用 sortItems 的原生重排，保留已有行控件。
 - 行控件上的 Ctrl/Shift 点击天然冒泡到 QListWidget（多选不用改事件链路）。
 - 行控件上的右键能收到 customContextMenuRequested，但不改选中态，菜单自己判定位。
 """
@@ -32,7 +32,7 @@ def _qapp():
 
 @pytest.fixture()
 def editor(qapp):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     w = ModelListEditorWidget(["cheap", "no-price", "pricey", "mid"])
     w.resize(800, 520)
@@ -257,3 +257,62 @@ class TestOnlyEnabledFilter:
         assert all(
             not editor.listWidget.item(i).isHidden() for i in range(editor.listWidget.count())
         )
+
+
+def test_identical_reload_keeps_rows_until_provider_changes(editor):
+    models = editor.get_models()
+    editor.listWidget.setCurrentRow(1)
+    editor.searchEdit.setText("price")
+    row = editor._row_of("pricey")
+    editor.set_models(models)
+    assert editor._row_of("pricey") is row
+    assert editor.listWidget.currentRow() == -1
+    assert editor.searchEdit.accessibleDescription() == "共 4 项，匹配 2 项"
+    editor.searchEdit.clear()
+    assert editor.searchEdit.accessibleDescription() == "共 4 项，匹配 4 项"
+    editor.set_provider_name("new")
+    editor.set_models(models)
+    assert editor._row_of("pricey") is not row
+
+
+def test_filter_after_sort_insert_remove_and_clear(editor, monkeypatch):
+    view = editor.listWidget
+    editor.set_models([f"Model-{i:04d}" for i in range(500)])
+    editor.searchEdit.setText("model-04")
+    reads = []
+    original = view.item
+
+    def counted(index):
+        reads.append(index)
+        return original(index)
+
+    monkeypatch.setattr(view, "item", counted)
+    editor.searchEdit.setText("model-049")
+    assert len(reads) < 50
+    editor._on_header_clicked("name")
+    editor.add_models(["Model-049x"])
+    editor._remove_names(["Model-0495"])
+    editor.set_disabled_models(["Model-0491"])
+    editor.onlyEnabledBox.setChecked(True)
+    assert editor.searchEdit.accessibleDescription() == "共 500 项，匹配 9 项"
+    editor.searchEdit.clear_button.click()
+    assert editor.searchEdit.accessibleDescription() == "共 500 项，匹配 499 项"
+    editor.set_models(["new"])
+    assert editor.searchEdit.accessibleDescription() == "共 1 项，匹配 1 项"
+
+
+def test_bulk_removal_groups_contiguous_ranges_and_keeps_mounted_rows(editor):
+    models = [f"entry-{i}" for i in range(150)]
+    editor.set_models(models)
+    keep = editor._row_of(models[3])
+    removed = []
+    editor.listWidget.model().rowsRemoved.connect(lambda _, first, last: removed.append((first, last)))
+    editor._remove_names(models[:2] + models[10:60] + models[80:120])
+    assert removed == [(80, 119), (10, 59), (0, 1)]
+    assert editor._row_of(models[3]) is keep
+    expected = models[2:10] + models[60:80] + models[120:]
+    assert editor.get_models() == expected
+    assert editor.searchEdit.accessibleDescription() == "共 58 项，匹配 58 项"
+    editor.searchEdit.setText("entry-149")
+    editor._build_rows_batch()
+    assert editor._row_of(models[-1]) is not None

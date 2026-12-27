@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 _MARKER = b"\x11\x22\x33\xff"
 
@@ -162,7 +162,7 @@ def test_resize_defers_visible_band_sync(qapp):
     from PyQt5.QtCore import QCoreApplication, QSize
     from PyQt5.QtGui import QResizeEvent
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     class BareServoView(ServoView):
         def __init__(self):
@@ -273,7 +273,7 @@ def test_composite_band_ignores_outdated_frame_after_cancel(qapp):
 
 
 def test_composite_band_uses_frame_token_without_marker(qapp, monkeypatch):
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     commits = []
     view = _viewer_stub(_band_pending=11, _received_band=11, _sync_visible_band=lambda: None)
@@ -283,10 +283,55 @@ def test_composite_band_uses_frame_token_without_marker(qapp, monkeypatch):
     assert view._band_pending is None
 
 
+def test_band_click_waits_for_current_frame_once_and_cancels_on_recycle(qapp, monkeypatch):
+    import time
+
+    from PyQt5.QtCore import QTimer
+
+    from plugins.qt_frontend.widgets.servo_view import ServoView
+
+    sent, requests = [], []
+    timer = QTimer()
+    page = SimpleNamespace(runJavaScript=requests.append)
+    view = _viewer_stub(
+        _plane_active=True, _band_pending=None, _band_serial=15, _band_click_timer=timer,
+        _full_card_height=True, _sync_visible_band=lambda: None, _console_prefix="current:",
+        _page=page, page=lambda: page, _band_presented_at=time.monotonic(),
+    )
+    monkeypatch.setattr(ServoView, "_send_pointer", lambda self, cmd, pos, **kw: sent.append((cmd, pos)))
+    view._send_pointer("button", 5, down=True)
+    view._send_pointer("move", 6)
+    view._send_pointer("button", 7, down=False)
+    assert timer.isActive() and len(requests) == 1
+    view._receive_document_message("old:pywebview_band_ready:15")
+    view._receive_document_message("current:pywebview_band_ready:14")
+    assert not sent
+    view._receive_document_message("current:pywebview_band_ready:15")
+    assert sent == [("button", 5), ("move", 6), ("button", 7)]
+    assert not timer.isActive() and not view._band_input
+    view._send_pointer("button", 8, down=True)
+    assert sent[-1] == ("button", 8) and len(requests) == 1
+
+    view._band_serial += 1
+    view._band_presented_at = time.monotonic()
+    view._send_pointer("button", 9, down=True)
+    assert timer.isActive()
+    view._cancel_band_switch()
+    view._receive_document_message("current:pywebview_band_ready:16")
+    assert not timer.isActive() and not view._band_input and len(sent) == 4
+
+
+@pytest.mark.parametrize("value", [False, 0, ""])
+def test_synchronous_document_answer_preserves_false_values(qapp, value):
+    view = _viewer_stub(page=lambda: SimpleNamespace(runJavaScript=lambda script, done: done(value)))
+    answer = view._run_js_sync("0", timeout_ms=100)
+    assert answer == value and type(answer) is type(value)
+
+
 def test_correct_prediction_stays_on_shared_pixels(qapp, monkeypatch):
     from PyQt5.QtCore import QRect
 
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     frames = []
     view = _viewer_stub(
@@ -305,7 +350,7 @@ def test_correct_prediction_stays_on_shared_pixels(qapp, monkeypatch):
 
 
 def test_texture_waits_for_probed_marker_and_clean_frame(qapp, monkeypatch):
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     calls = []
     view = _viewer_stub(
@@ -367,6 +412,27 @@ def test_fold_rejects_mismatched_composite_even_at_correct_canvas_size(qapp, can
     assert view._image_generation == -1
 
 
+def test_stop_waits_for_stamped_frame_during_resize_debounce(qapp):
+    sent = []
+    view = _viewer_stub(
+        _band_pending=None,
+        _full_card_height=True,
+        _surface_widget=object(),
+        _fold_probe_timer=SimpleNamespace(isActive=lambda: True),
+        _confirmed_toggle_height=45,
+        _await_stop_stamp=3,
+        _resize_locked=True,
+        _surface_height=lambda: 45,
+        height=lambda: 45,
+        devicePixelRatioF=lambda: 1,
+        _send=sent.append,
+    )
+    # 首张短帧可能是尚未按最终布局排版的旧内容顶部，即使尺寸已经正确。
+    view._present_frame(bytes(4), 708, 45, surface=object())
+    assert sent == ["presented"]
+    assert view._await_stop_stamp == 3 and view._image_generation == -1
+
+
 def test_history_worker_does_not_replace_reused_viewer(qapp):
     from concurrent.futures import Future
 
@@ -403,7 +469,7 @@ def test_repeated_band_checks_skip_unchanged_mapping_but_recover_missing_pixels(
     from PyQt5.QtCore import QProcess
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     host = QWidget()
     qtbot.addWidget(host)
@@ -448,7 +514,7 @@ def test_repeated_band_checks_skip_unchanged_mapping_but_recover_missing_pixels(
 
 @pytest.mark.parametrize("target", [3208, 9760])
 def test_interrupt_keeps_last_complete_tail_until_compositor_has_new_layout(qapp, target, monkeypatch):
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     sent, commits = [], []
     monkeypatch.setattr(ServoView, "_present_frame", lambda *args, **kwargs: commits.append("stale"))

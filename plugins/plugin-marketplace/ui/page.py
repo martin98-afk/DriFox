@@ -87,8 +87,13 @@ class MarketplacePage(WebUIPage):
     def rpc_install(self, name: str = "") -> dict:
         return self._ctl.install(name)
 
-    def rpc_confirm_install(self, name: str = "") -> dict:
-        return self._ctl.confirm_install(name)
+    def rpc_review_local(self, name: str = "") -> dict:
+        return self._ctl.review_local(name)
+
+    def rpc_confirm_install(self, name: str = "", ticket: str | None = None) -> dict:
+        if ticket is None:  # 旧版页面仍使用单参数接口
+            return self._ctl.confirm_install(name)
+        return self._ctl.confirm_install(name, ticket)
 
     def rpc_update(self, name: str = "") -> dict:
         return self._ctl.update(name)
@@ -107,6 +112,9 @@ class MarketplacePage(WebUIPage):
 
     def rpc_update_all(self) -> dict:
         return self._ctl.update_all()
+
+    def rpc_confirm_update_all(self, ticket: str = "", cancel: bool = False) -> dict:
+        return self._ctl.confirm_update_all(ticket, cancel=cancel)
 
     def rpc_detail(self, name: str = "") -> dict:
         return self._ctl.detail(name)

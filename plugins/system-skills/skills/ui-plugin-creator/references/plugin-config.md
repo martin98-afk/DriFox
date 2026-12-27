@@ -47,7 +47,7 @@ description: UI 插件声明式配置（config_schema）——插件要设置项
 }
 ```
 
-字段契约：`app.plugins.contracts.plugin_config`（可 import，字段类型常量 `FIELD_TYPES` 在此）。
+字段类型以 [插件清单说明](../../plugin-creator/references/manifest.md) 的配置契约为准。
 PluginManager 扫描 schema 后自动 `register_settings_card(...)`，设置页出现「<title>」折叠卡。
 
 ## 2. 字段类型全表（FIELD_TYPES）
@@ -84,17 +84,19 @@ PluginManager 扫描 schema 后自动 `register_settings_card(...)`，设置页�
 
 ## 4. 运行时读取（插件侧范式）
 
-标准读取 + 容错降级（主程序未注入配置系统/热重载竞态时不崩）：
+先在清单中声明 `plugin.config.read`。在界面回调里取当前插件本次可用的配置入口。
 
 ```python
 def _read_config() -> dict:
     try:
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
+        from drifox_zero.sdk import caps_for
 
-        store = PluginConfigStore()
+        read = caps_for("plugin.config.read", surface="ui")
+        if read is None:
+            return {}
         return {
-            "provider": str(store.get(PLUGIN_NAME, "provider") or "auto"),
-            "api_key": str(store.get(PLUGIN_NAME, "minimax_api_key") or "").strip(),
+            "provider": str(read("provider") or "auto"),
+            "api_key": str(read("minimax_api_key") or "").strip(),
         }
     except Exception as e:  # noqa: BLE001 — 配置不可用走默认值
         logger.warning(f"[<plugin>] 读取配置失败，按默认: {e}")
@@ -104,7 +106,7 @@ def _read_config() -> dict:
 - **值链**：环境变量（`env` 非空时）→ 存储值 → schema 默认。
 - **存储位置**：`<app_data>/plugin_data/<plugin_name>/config.json`（独立于主程序 Settings，
   不进插件目录、**不随插件分发**——API Key 放这里是安全的，别写进任何随包文件）。
-- 写：`PluginConfigStore().set_values(plugin, {key: value})`（合并写，空=清除该键）。
+- 需要写入时声明 `plugin.config.write`。用 `write = caps_for("plugin.config.write", surface="ui")` 获取入口，确认可用后调用 `write({key: value})` 并检查返回值。只允许写自己的配置项。
 - key 只在主线程读，作参数传进 QThread worker；worker 不碰存储。
 
 ## 5. 引擎/服务多选项的模式（回退链）

@@ -9,8 +9,8 @@ sys.path.insert(0, r"D:\work\DriFox")
 
 from PyQt5.QtGui import QColor
 
-from app.widgets.modules.identity_header import _qcolor
-from app.widgets.modules.message_bubble import ensure_bubble_contrast
+from plugins.qt_frontend.widgets.modules.identity_header import _qcolor
+from plugins.qt_frontend.widgets.modules.message_bubble import ensure_bubble_contrast
 
 # ── azure 主题实际值 ──
 AZ_ASSIST = "rgba(222, 236, 250, 180)"

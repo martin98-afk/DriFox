@@ -10,7 +10,7 @@
 import re
 from pathlib import Path
 
-_SRC = Path(__file__).resolve().parent.parent.parent / "app" / "widgets" / "card_viewers.py"
+_SRC = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
 
 
 def _src() -> str:

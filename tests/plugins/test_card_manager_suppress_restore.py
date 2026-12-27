@@ -9,7 +9,7 @@ toggle 路径关闭（不经过宿主 _restore_after_system_close）→ 排队�
 
 import pytest
 
-from app.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
 
 class _FakeCard:

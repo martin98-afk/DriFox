@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import importlib
 
 import pytest
 
@@ -34,20 +33,19 @@ MUST_BE_STABLE = (
 
 def test_all_symbols_resolvable():
     """_SYMBOLS 里每个符号都能 import 到（路径/符号名没写错）。"""
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     missing = []
     for name in sdk._SYMBOLS:
         try:
-            importlib.import_module(sdk._SYMBOLS[name][0])
-            getattr(importlib.import_module(sdk._SYMBOLS[name][0]), sdk._SYMBOLS[name][1])
+            getattr(sdk, name)
         except Exception as e:  # noqa: BLE001
             missing.append(f"{name}: {e}")
     assert not missing, f"sdk 符号无法解析: {missing}"
 
 
 def test_stable_is_subset_of_symbols():
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     extra = set(sdk._STABLE) - set(sdk._SYMBOLS)
     assert not extra, f"_STABLE 含未收录符号: {sorted(extra)}"
@@ -55,19 +53,19 @@ def test_stable_is_subset_of_symbols():
 
 @pytest.mark.parametrize("name", MUST_BE_STABLE)
 def test_core_contracts_are_stable(name):
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     assert sdk.sdk_stability(name) == "stable", f"{name} 应在稳定面（插件长期依赖它）"
 
 
 def test_unknown_symbol_reports_unknown():
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     assert sdk.sdk_stability("definitely_not_a_symbol") == "unknown"
 
 
 def test_getattr_raises_for_unknown():
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     with pytest.raises(AttributeError):
         sdk.definitely_not_a_symbol

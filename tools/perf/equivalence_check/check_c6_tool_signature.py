@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """对拍脚本：候选 6 — _compute_tool_call_signature（等价验证）
 
-reference = 改前实现（2026-11-14 从 app/core/workers/chat_worker.py:1843-1868
+reference = 改前实现（2026-11-14 从 plugins/conversation_engine/core/workers/chat_worker.py:1843-1868
 逐字复制，注意函数体内 `import json` 是标准库（遮蔽模块级 orjson as json），
 reference 保留同样结构以维持序列化语义）。被测 = 当前产品实现（真导入）。
 
@@ -59,7 +59,7 @@ def reference_compute_tool_call_signature(tool_calls: List[Dict]) -> str:
 
 # ── 被测：当前产品实现 ──────────────────────────────────────────────────────
 def load_current():
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     return OpenAIChatWorker._compute_tool_call_signature
 
@@ -119,14 +119,14 @@ def _run_one(fn, tcs):
 def main() -> int:
     print("=" * 64)
     print("[对拍] 候选 6 — OpenAIChatWorker._compute_tool_call_signature")
-    print("reference: app/core/workers/chat_worker.py:1843 (改前实现内嵌)")
+    print("reference: plugins/conversation_engine/core/workers/chat_worker.py:1843 (改前实现内嵌)")
     try:
         current = load_current()
     except Exception:
         print("[SKIP] 被测导入失败，不判定：")
         traceback.print_exc()
         return 2
-    print("被测    : app.core.workers.chat_worker.OpenAIChatWorker._compute_tool_call_signature (真导入)")
+    print("被测    : plugins.conversation_engine.core.workers.chat_worker.OpenAIChatWorker._compute_tool_call_signature (真导入)")
 
     rng = random.Random(20261114)
     total, passed = 1000, 0

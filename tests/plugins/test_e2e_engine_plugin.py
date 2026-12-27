@@ -11,8 +11,8 @@ import types
 
 
 def test_engine_plugin_end_to_end(tmp_path, plugin_enabled, monkeypatch):
-    from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
-    from app.plugins.registries.engine_registry import EngineRegistry, create_engine_for_slot
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+    from plugins.conversation_engine.registries.engine_registry import EngineRegistry, create_engine_for_slot
 
     # 替身基类（模拟内置 UIEngine）：插件引擎须继承它才能通过 isinstance 校验。
     # 插件里 ReplacementEngine 不继承 → create 必须回退替身基类（安全网生效路径）。
@@ -33,7 +33,7 @@ def test_engine_plugin_end_to_end(tmp_path, plugin_enabled, monkeypatch):
     (plugin_dir / "engines").mkdir(parents=True)
     (plugin_dir / "engines" / "ui_replacement.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from app.plugins.contracts.dialogue_engine import ENGINE_SLOT_UI, ClassEngineFactory\n\n\n"
+        "from plugins.conversation_engine.contracts.dialogue_engine import ENGINE_SLOT_UI, ClassEngineFactory\n\n\n"
         "class ReplacementEngine:\n"
         "    def __init__(self, **kwargs):\n"
         "        self.kwargs = kwargs\n\n\n"
@@ -60,7 +60,7 @@ def test_engine_plugin_end_to_end(tmp_path, plugin_enabled, monkeypatch):
     (plugin_dir / "engines" / "ui_replacement.py").write_text(
         "# -*- coding: utf-8 -*-\n"
         "from _e2e_engine_base import _Base\n"
-        "from app.plugins.contracts.dialogue_engine import ENGINE_SLOT_UI, ClassEngineFactory\n\n\n"
+        "from plugins.conversation_engine.contracts.dialogue_engine import ENGINE_SLOT_UI, ClassEngineFactory\n\n\n"
         "class CompatibleEngine(_Base):\n"
         "    pass\n\n\n"
         "def register(registry):\n"

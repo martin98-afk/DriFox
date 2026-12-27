@@ -230,8 +230,8 @@ def test_ai_failure_submits_skip_text(monkeypatch):
 
 def test_question_unsubscribe_releases_only_its_window():
     import weakref
-    from app.plugins.capabilities.providers.ui_core import _question_control
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.capabilities.ui_core import _question_control
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     class Host:
         def __init__(self):
@@ -265,7 +265,7 @@ def test_ensure_subscriptions_skips_host_without_question_control(monkeypatch):
     不应被发起订阅，否则 provider 抛 RuntimeError、WARNING 每秒刷屏。
     """
     mod = _load_timeout_module()
-    from app.plugins.capabilities.providers.ui_core import _question_control
+    from plugins.qt_frontend.capabilities.ui_core import _question_control
 
     ctx = SimpleNamespace(
         plugin="system-question",

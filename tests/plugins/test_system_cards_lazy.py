@@ -15,7 +15,7 @@ import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.ui_composition import compose
+from plugins.qt_frontend.widgets.ui_composition import compose
 
 pytest.importorskip("PyQt5.QtWidgets")
 
@@ -122,7 +122,7 @@ class _Host(QWidget):
 
 
 def _compose_host():
-    from app.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
     host = _Host()
     compose(host, ["system_cards"])
@@ -131,7 +131,7 @@ def _compose_host():
 
 def test_lazy_not_built_after_compose(fresh_registry, qapp):
     """① build 后两卡属性均 None：构造期不再同步创建卡片"""
-    from app.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
     fresh_registry.register_ui_module("system_cards", SystemCardsModule, plugin_name="system")
     host = _compose_host()
@@ -142,8 +142,8 @@ def test_lazy_not_built_after_compose(fresh_registry, qapp):
 
 def test_ensure_tool_control_card_binds_controller(fresh_registry, qapp):
     """② ensure 后卡非 None 且 controller 已绑定、注册一次"""
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
     fresh_registry.register_ui_module("system_cards", SystemCardsModule, plugin_name="system")
     host = _Host()
@@ -162,8 +162,8 @@ def test_ensure_tool_control_card_binds_controller(fresh_registry, qapp):
 
 def test_toggle_without_ensure_no_throw(fresh_registry, qapp):
     """③ 卡未创建时调 _toggle_tool_control_card：入口 ensure 兜底，不抛异常"""
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
     fresh_registry.register_ui_module("system_cards", SystemCardsModule, plugin_name="system")
     host = _Host()
@@ -179,7 +179,7 @@ def test_toggle_without_ensure_no_throw(fresh_registry, qapp):
 
 def test_build_time_within_budget(fresh_registry, qapp):
     """④ build 稳态构建分段 ≤8ms（两卡构造移出后只剩占位与回调注册）"""
-    from app.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
     fresh_registry.register_ui_module("system_cards", SystemCardsModule, plugin_name="system")
     host = _Host()

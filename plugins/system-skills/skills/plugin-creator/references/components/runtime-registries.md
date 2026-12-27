@@ -4,7 +4,7 @@ description: 运行时注册表开发指南——ContributionRegistry（命令/�
 
 # 运行时注册表（不含 manifest flag 的四张表）
 
-这四张表挂在 `app/plugins/registries/`，但**没有 `components` flag**，也不能靠目录约定自动扫描。只能在 `ui/__init__.py` 的 `register_ui(registry)` 里、或工具/命令的运行时路径里直接调单例。写错位置不会有任何报错，这是最容易踩的坑。
+命令、技能和智能体可以通过 SDK 发布动态贡献。其他组件采用各自的声明入口或作用域服务，避免导入其他插件的注册表。
 
 ---
 
@@ -13,7 +13,7 @@ description: 运行时注册表开发指南——ContributionRegistry（命令/�
 **用途**：绕过磁盘约定，运行时往宿主的命令表、技能列表、智能体列表里塞条目。适合「条目内容由数据驱动」的场景：从数据库读出的命令、项目目录扫描出的技能、用户动态创建的子代理。
 
 ```python
-from app.plugins.registries.contribution_registry import ContributionRegistry
+from drifox_zero.sdk import contribution_registry as ContributionRegistry
 
 reg = ContributionRegistry.get_instance()
 ```
@@ -84,73 +84,30 @@ reg.unregister_source("my-plugin")    # 按插件名整组注销（三种贡献�
 
 ---
 
-## 2. SubAgentExecutorRegistry（子代理执行器）
+## 2. 子代理执行器
 
-**用途**：让插件接管子代理的实际执行。宿主默认用内置的 `SubAgentExecutor`（Qt 生命周期 + 权限应答 + 线程收件箱 + 历史检查点全套）。插件注册新 `kind` 后，智能体配置里选该 kind 就走插件实现。
+在支持的插件接口里使用 `drifox_zero.sdk.ExternalSubAgentExecutor` 契约。`SubAgentExecutorRegistry` 属于对话引擎插件的内部实现，普通插件不能自行获取它。自定义执行器需要已有的注册入口或由发布方开放对应的服务。
 
-```python
-from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+## 3. 窗口操作
 
-SubAgentExecutorRegistry.get_instance().register(
-    kind="my-executor",            # 小写标识；"builtin" 保留，注册会被拒
-    factory=MyExecutorFactory,     # 可调用对象
-    plugin_name="my-plugin",       # 必填，空字符串抛 ValueError
-)
-```
-
-**注册规则**：
-- `kind` 自动小写去空格
-- `"builtin"` 不允许覆盖，抛 `ValueError`
-- `plugin_name` 不能为空，抛 `ValueError`
-- `factory` 必须可调用，否则 `TypeError`
-- 同 kind 后注册覆盖先注册；提供方变更打 info 日志
-
-**工厂签名**：宿主经 `create_executor(fallback_cls, executor_spec, **kwargs)` 调用，命中时传 `factory(executor_spec=dict(spec), **kwargs)`。`kwargs` 含 `task_id` / `agent_name` / `task_description` / `llm_config` / `agent_manager` / `tool_executor` / `parent_context` / `is_subagent_call` / `max_iterations`。
-
-`executor_spec` 来自智能体配置的 `executor` 字段，插件可自定义内部结构（如 `{"kind": "my-executor", "provider": "demo"}`）。
-
-**未注册的 kind**：`create_executor` 抛 `ValueError: 子代理执行器 'x' 未注册`。UI 侧（`plugins/assistant_hub/ui/subagent_page.py:309`）会把未注册的 kind 显示成「x（插件未启用）」。
-
-**注册入口**：`UIPluginRegistry.register_subagent_executor(plugin_name, kind, factory)` 是薄封装，会在插件卸载时自动摘除。**没有 `subagent_executors` 目录约定，也没有 manifest flag**——只能从 `ui/__init__.py` 里调。
-
-**参考**：`plugins/system-subagent/manager.py`（消费侧，装机可见）、`app.plugins.registries.subagent_executor_registry`（可 import）。
-
----
-
-## 3. window_services（窗口级服务槽）
-
-**用途**：插件把「绑定某个窗口的对象」注册进来，宿主按 `window_id` 取用。与 `UIPluginRegistry.register_service` 的分工：那个是全局单实例（无窗口语义），这个是每窗口一份。
-
-典型场景：每窗口一个子智能体管理器。
+用 `register_ui(registry)` 提供的注册入口完成当前插件的窗口装配。需要其他插件调用时，在各自清单中同时声明完整的服务 ID。提供方只发布明确的操作，消费方在服务就绪时取用。
 
 ```python
-from app.plugins.registries.window_services import get_window_services
+from drifox_zero.sdk import pool_for
 
-svc = get_window_services()
-svc.register(
-    key="my-plugin:manager",
-    instance=manager,
-    plugin_name="my-plugin",      # 卸载时按此摘除
-    window_id=window_id,          # 空字符串 = 全局（跨窗口共用一个实例）
-)
-obj = svc.get("my-plugin:manager", window_id)   # 窗口桶优先，回退全局；都没有返回 None
+
+def register_ui(registry):
+    panel = PanelActions()  # 当前插件实现，提供 refresh 方法
+    registry.publish_service(
+        "service.my-plugin:panel", pool_for(surface="ui"), panel, methods=("refresh",)
+    )
 ```
 
-**键空间分两层**：`window_id` 非空进 `_by_window[window_id]`，为空进 `_global`。`get` 先查窗口桶，查不到回退全局。
-
-**清理**：
-- `unregister_plugin(plugin_name)` → 摘除该插件的全部服务（全局 + 所有窗口），返回被摘除的实例列表供调用方收尾（停线程/取消任务）。插件卸载/热重载时宿主自动调。
-- `drop_window(window_id)` → 窗口关闭时摘掉该窗口的全部服务。
-
-**未注册时 `get` 返回 `None`**，调用方按「插件未加载」降级，不抛错。
-
-**参考**：`app.plugins.registries.window_services`（可 import）。
-
----
+消费方声明 `service.my-plugin:panel` 后，在 UI 回调里调用 `ctx["capabilities"]["service.my-plugin:panel"]("refresh")`。当窗口组件卸载时，已取得的操作会失效。跨重载的订阅使用 `pool.inject`，见 [服务组件](services.md)。
 
 ## 4. coding_plan_fetcher（已迁移的薄壳）
 
-`app/plugins/registries/coding_plan_fetcher.py` 曾经是套餐用量获取器的注册表。服务商插件化之后，fetcher 逻辑已移进 `plugins/system-providers/providers/<provider>.py`，统一注册表是 `ProviderRegistry` 的 `ProviderDef.coding_plan_fetcher` 字段。
+套餐用量获取器通过 `ProviderDef.coding_plan_fetcher` 提供，服务商在 `register(registry)` 中注册自己的 `ProviderDef`。
 
 **新代码不要用这个文件**。写服务商插件时直接在 `ProviderDef` 上声明 `coding_plan_fetcher`，见 `components/providers.md`。这个薄壳只保留给存量调用方和性能脚本的 monkeypatch 目标（`perf_regression.py`）。
 
@@ -164,4 +121,4 @@ obj = svc.get("my-plugin:manager", window_id)   # 窗口桶优先，回退全局
 | 热重载后出现重复条目 | 用了自定义 `plugin` 名而非插件真名，宿主 `unregister_source` 清不到 |
 | 子代理执行器注册后无效果 | manifest 里 `executor.kind` 没指向你的 kind，或智能体配置里还是 `builtin` |
 | `create_executor` 抛「未注册」 | 插件未启用，或注册代码没执行（检查 `ui/__init__.py` 是否真的被调用） |
-| `window_services.get` 恒返回 None | `window_id` 传的是主窗口 id 但插件注册在 tab 窗口 id 上 |
+| 窗口服务不可用 | 检查双方声明的精确 ID、UI 组件是否已加载和服务是否已经重新取得 |

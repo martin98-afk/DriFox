@@ -22,7 +22,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLayout, QVBoxLayout, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _is_deleted(w) -> bool:
@@ -233,7 +233,7 @@ def test_clear_chat_area_no_attribute_error_without_lazy_field(win):
     # 载体限制：__new__ 实例无 C++ 包装，属性缺失抛 RuntimeError（生产完整
     # 实例抛 AttributeError，getattr 默认值只兜后者）——故运行时路径在此不可
     # 直测，改用锚点断言锁住防御式读取（两处 clear 均为 getattr+None 兜底）。
-    src = (Path(__file__).resolve().parents[2] / "app" / "main_widget.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
     assert "self._tool_card_map: dict = {}" in src, (
         "__init__ 缺少 _tool_card_map 初始化（懒初始化会让未流式窗口 AttributeError）"
     )
@@ -265,7 +265,7 @@ def test_restore_preserves_alignment_and_spacer_stretch(monkeypatch, win):
 
 def _attach_running_backend(win, running_ids):
     class _Backend:
-        def _is_session_pinned(self, sid):
+        def is_session_pinned(self, sid):
             return sid in running_ids
 
     win.backend = _Backend()
@@ -484,7 +484,7 @@ def test_running_tail_same_length_content_change_keeps_card(win):
 
 
 def test_round_delta_ops_append_only_and_fallback():
-    from app.main_widget import _round_delta_ops
+    from plugins.qt_frontend.main_widget import _round_delta_ops
 
     prev = [{"role": "assistant", "content": "前半", "reasoning_content": "想"}]
     nxt = [{"role": "assistant", "content": "前半后段", "reasoning_content": "想法"}]
@@ -497,7 +497,7 @@ def test_round_delta_ops_append_only_and_fallback():
 
 
 def test_apply_round_delta_appends_only_tail():
-    from app.main_widget import _apply_round_delta_to_card
+    from plugins.qt_frontend.main_widget import _apply_round_delta_to_card
 
     card = MagicMock()
     card._content_data = [{"type": "text", "text": "前半"}]
@@ -509,7 +509,7 @@ def test_apply_round_delta_appends_only_tail():
 
 
 def test_apply_round_delta_falls_back_when_card_lags_snapshot():
-    from app.main_widget import _apply_round_delta_to_card
+    from plugins.qt_frontend.main_widget import _apply_round_delta_to_card
 
     card = MagicMock()
     card._content_data = [{"type": "text", "text": "前半"}]

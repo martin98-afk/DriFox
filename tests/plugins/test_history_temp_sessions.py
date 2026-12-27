@@ -49,7 +49,7 @@ def _make_page(web, current_id="s0"):
 
 
 def _temp_chat(name="临时对话", content="你好"):
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     session = ChatSession(name=name)
     session.is_temp = True
@@ -133,7 +133,7 @@ def test_history_rows_cache_hit_keeps_temp_rows(monkeypatch):
 
 def test_remember_and_list_temp_sessions():
     """非空临时会话登记进保留表；空草稿不登记；列表含当前临时会话并带标题/预览。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     session = _temp_chat()
     empty = _temp_chat(name="空草稿", content="")
@@ -159,7 +159,7 @@ def test_remember_and_list_temp_sessions():
 
 def test_switch_to_session_by_id_restores_kept_temp_session():
     """切回保留的临时会话：恢复临时态、设为当前会话、刷新显示与历史页。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     temp = _temp_chat()
     calls = []
@@ -202,7 +202,7 @@ def test_switch_to_session_by_id_restores_kept_temp_session():
 
 def test_load_history_session_keeps_temp_and_exits_temp_scope():
     """从临时会话切到历史会话：先登记临时会话、退出临时态（不删目录由 set_temp_scope 内部判定）。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     temp = _temp_chat()
     calls = []
@@ -238,7 +238,7 @@ def test_temp_scope_exit_keeps_dir_when_temp_sessions_kept(monkeypatch):
     """退出临时态时还有保留的临时会话 → 不删临时目录；没有保留才删。"""
     import shutil
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     removed = []
     monkeypatch.setattr(shutil, "rmtree", lambda path, **kw: removed.append(path))
@@ -273,7 +273,7 @@ def test_temp_session_messages_never_released():
 
 def test_close_temp_session_removes_kept_session():
     """关闭非当前临时会话：从保留表移除并通知历史刷新；不存在的 id 返回 False。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     temp = _temp_chat()
     calls = []
@@ -292,7 +292,7 @@ def test_close_temp_session_removes_kept_session():
 
 def test_close_current_temp_session_resets_to_temp_blank():
     """关闭当前临时会话：流式中拒绝；否则重置为空白会话并继承临时态。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     temp = _temp_chat()
     blank = _temp_chat(name="新对话", content="")
@@ -323,7 +323,7 @@ def test_close_current_temp_session_resets_to_temp_blank():
 
 def test_on_user_added_notifies_for_temp_session_only():
     """临时会话发消息后通知历史列表刷新；普通会话仍走保存链。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     temp = _temp_chat()
     calls = []
@@ -346,7 +346,7 @@ def test_on_user_added_notifies_for_temp_session_only():
 
 def test_title_commit_temp_notifies_history():
     """临时会话标题只刷 UI：提交后通知历史列表刷新标题。"""
-    from app.plugins.capabilities.providers.title_core import _session_title_commit
+    from plugins.qt_frontend.capabilities.title_core import _session_title_commit
 
     session = _temp_chat(name="旧标题")
     calls = []
@@ -365,7 +365,7 @@ def test_title_commit_temp_notifies_history():
 
 def test_session_manage_close_temp_and_rpc(monkeypatch):
     """session.manage.close_temp 转发宿主关闭；历史页 rpc_close_temp 调该动作。"""
-    from app.plugins.capabilities.providers.history_core import _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_manage
 
     seen = []
     host = SimpleNamespace(_close_temp_session=lambda sid: (seen.append(sid), True)[1])
@@ -386,7 +386,7 @@ def test_session_manage_new_exits_temp_scope():
     修复前：临时态下历史面板同项目/无项目新建走 new() → _new_chat_action 继承
     临时态 → 建出来还是临时会话、项目抽屉仍显示「临时会话」。
     """
-    from app.plugins.capabilities.providers.history_core import _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_manage
 
     calls = []
     host = SimpleNamespace(

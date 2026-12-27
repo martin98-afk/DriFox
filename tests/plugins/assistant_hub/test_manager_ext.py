@@ -277,7 +277,7 @@ def test_invalidate_session_prompt_is_static(tmp_path, monkeypatch):
 
 
 def test_subagent_edit_conflicts_and_atomic_save(tmp_path, monkeypatch):
-    from app.plugins.registries.contribution_registry import ContributionRegistry
+    from plugins.extension_host.registries.contribution_registry import ContributionRegistry
 
     contributions = ContributionRegistry()
     monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)
@@ -307,8 +307,8 @@ def test_subagent_edit_conflicts_and_atomic_save(tmp_path, monkeypatch):
 
 
 def test_create_tool_publishes_difficulty_for_dispatch(tmp_path, monkeypatch):
-    from app.core.conversation.agent import AgentManager
-    from app.plugins.registries.contribution_registry import ContributionRegistry
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
+    from plugins.extension_host.registries.contribution_registry import ContributionRegistry
 
     contributions = ContributionRegistry()
     monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)

@@ -64,7 +64,7 @@ def _payload(chars: int, mode: str) -> str:
 
 
 def run(chars: int, mode: str, step: int, profile: bool) -> dict:
-    from app.widgets.render import BlockCache, RenderCtx, render_message
+    from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, render_message
 
     text = _payload(chars, mode)
     ctx = RenderCtx(streaming=True, compact=False)

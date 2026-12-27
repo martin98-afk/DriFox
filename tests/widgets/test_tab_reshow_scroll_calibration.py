@@ -26,9 +26,9 @@ Bug 复现（离屏 Qt 探针实测，QStackedWidget 隐藏页 + QScrollArea）�
 """
 from unittest.mock import MagicMock
 
-# 注意：不得在此插入 "app" 到 sys.path——app/plugins（regular package）会
+# 注意：不得在此插入 "app" 到 sys.path——drifox-zero/drifox_zero（regular package）会
 # 劫持顶层 `plugins.*` 命名空间解析。仓库根已由 pytest rootdir 提供。
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
 
 
 def _make_win(**overrides):
@@ -139,7 +139,7 @@ def test_show_event_schedules_calibration_on_reshow(monkeypatch):
     def _fake_single_shot(_ms, cb):
         scheduled.append(cb)
 
-    monkeypatch.setattr("app.main_widget.QTimer.singleShot", _fake_single_shot)
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.QTimer.singleShot", _fake_single_shot)
 
     win.showEvent(MagicMock())
 
@@ -167,7 +167,7 @@ def test_only_latest_visible_reshow_rebuilds_and_calibrates(monkeypatch):
     )
     for name in ("showEvent", "hideEvent"):
         monkeypatch.setattr(OpenAIChatToolWindow.__mro__[1], name, lambda self, e: None)
-    monkeypatch.setattr("app.main_widget.QTimer.singleShot", lambda ms, cb: scheduled.append(cb))
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.QTimer.singleShot", lambda ms, cb: scheduled.append(cb))
     win.showEvent(None)
     win.hideEvent(None)
     win._hidden_release_timer.start.assert_called_once()
@@ -201,7 +201,7 @@ def test_reshow_resumes_lazy_cards_after_tab_selection_settles(monkeypatch):
         _is_tab_active=lambda: False,
     )
     monkeypatch.setattr(OpenAIChatToolWindow.__mro__[1], "showEvent", lambda self, event: None)
-    monkeypatch.setattr("app.main_widget.QTimer.singleShot", lambda ms, cb: scheduled.append(cb))
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.QTimer.singleShot", lambda ms, cb: scheduled.append(cb))
     win.showEvent(None)
     win._is_tab_active = lambda: True
     while scheduled:

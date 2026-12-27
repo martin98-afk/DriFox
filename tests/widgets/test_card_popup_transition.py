@@ -34,7 +34,7 @@ class _CountCard(QWidget):
 
 @pytest.fixture()
 def mgr_with_card(qtbot):
-    from app.widgets.cards.card_manager import CardManager, ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
     _ensure_qapp()
     mgr = CardManager.get_instance()
@@ -72,8 +72,8 @@ def test_fade_widget_curve_passthrough(qtbot):
     """fade_widget 新增 curve 参数透传 retarget（动画按指定缓动运行）"""
     from PyQt5.QtCore import QEasingCurve
 
-    from app.utils.design_tokens import Animations
-    from app.utils.motion import fade_widget
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.motion import fade_widget
 
     _ensure_qapp()
     w = QWidget()
@@ -96,7 +96,7 @@ def test_fade_widget_survives_effect_lifecycle(qtbot):
     淡入复用这个 target 已失效的动画 → start 立即停摆、finished 不发射，
     预置的 opacity=0 effect 永久留在控件上。断言两轮都能摘除 effect。
     """
-    from app.utils.motion import fade_widget
+    from plugins.qt_frontend.utils.motion import fade_widget
 
     _ensure_qapp()
     w = QWidget()
@@ -115,7 +115,7 @@ def test_fade_widget_survives_effect_lifecycle(qtbot):
 
 def test_second_show_after_hide_fades_in(qtbot):
     """关闭后再次弹出：淡入必须完整收尾，不得留下 opacity=0 的常驻 effect"""
-    from app.widgets.cards.card_manager import CardManager, ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
     _ensure_qapp()
     mgr = CardManager.get_instance()

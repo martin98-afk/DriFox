@@ -51,7 +51,7 @@ class _StubViewer:
 
 
 def _make_card():
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     _ensure_qapp()
     card = MessageCard(role="assistant")
@@ -139,8 +139,8 @@ def test_remove_tool_streaming_drops_block():
 
 
 def test_repeated_progress_and_late_finish_do_not_requeue(qapp):
-    from app.widgets.render.block_render import block_key
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.block_render import block_key
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     card = _make_card()
     card.update_tool_streaming("a", "read", {"_path": "a.txt", "_args_len": 18})
@@ -171,20 +171,20 @@ def test_running_blocks_preserve_parallel_call_order(qapp):
 
 
 def test_pending_preview_keeps_result_cache_and_custom_fallback(qapp, monkeypatch):
-    from app.widgets import message_card
+    from plugins.qt_frontend.widgets import message_card
 
     card = _make_card()
     card.viewer._tool_md_cache = {}
     card.append_tool_result("read", {"path": "a.txt"}, "ok", True, "a")
     expected = card._build_incremental_md()
     calls = []
-    convert = message_card.content_to_markdown
+    convert = message_card.engine_messages.content_to_markdown
 
-    def tracked(blocks):
+    def tracked(blocks, **options):
         calls.append(blocks)
-        return convert(blocks)
+        return convert(blocks, **options)
 
-    monkeypatch.setattr(message_card, "content_to_markdown", tracked)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.message_content.content_to_markdown", tracked)
     card.update_tool_streaming("b", "read", {"path": "b.txt"})
     assert card._build_incremental_md() == expected
     assert not calls
@@ -194,8 +194,8 @@ def test_pending_preview_keeps_result_cache_and_custom_fallback(qapp, monkeypatc
 
 
 def test_parallel_previews_replace_cache_entries_until_results_arrive(qapp):
-    from app.widgets.render import BlockCache, RenderCtx
-    from app.widgets.render.message_render import render_message
+    from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx
+    from plugins.qt_frontend.widgets.render.message_render import render_message
 
     cache = BlockCache()
     ctx = RenderCtx(streaming=True)

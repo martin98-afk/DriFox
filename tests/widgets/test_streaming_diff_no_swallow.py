@@ -5,7 +5,7 @@
 ----------------
 流式输出过程中，正文 / 正文区工具结果框偶尔吞内容：文字出现后消失且不恢复。
 
-三处缺陷（均在 app/widgets/message_card.py）
+三处缺陷（均在 plugins/qt_frontend/widgets/message_card.py）
 --------------------------------------------
 A. 差量渲染时 tail 含未闭合 `<think>` / `<tool>` → `_tail_html` 置空，
    而 JS `updateContentAppend` 无条件 remove 全部 `[data-incremental]` 节点
@@ -24,7 +24,7 @@ C. 全量渲染提交的是 **md 快照**；线程池在途期间到达的 chunk
 
 import inspect
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     CodeWebViewer,
     _has_unclosed_think_or_tool,
     _tail_before_unclosed_block,

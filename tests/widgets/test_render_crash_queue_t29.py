@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.render_crash_queue import RenderCrashQueue
+from plugins.qt_frontend.widgets.render_crash_queue import RenderCrashQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -201,14 +201,14 @@ def test_docstring_declares_main_thread_only():
     A5 要求标注「仅主线程调用」。_pending 是裸 OrderedDict 无锁，
     跨线程并发 enqueue/discard 会产生竞态；此处锁定文档约束存在。
     """
-    src = (REPO_ROOT / "app" / "widgets" / "render_crash_queue.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "render_crash_queue.py").read_text(encoding="utf-8")
     assert "仅限主线程调用" in src, "docstring 必须声明主线程约束（A5）"
     assert "QMetaObject.invokeMethod" in src or "信号桥接" in src, "应指明跨线程调用的正确 marshal 方式"
 
 
 def test_source_has_required_fixes():
     """源码静态断言：A1-A4 四项改动的关键结构都在"""
-    src = (REPO_ROOT / "app" / "widgets" / "render_crash_queue.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "render_crash_queue.py").read_text(encoding="utf-8")
     assert "QTimer(QApplication.instance())" in src, "A1：QTimer 应挂 QApplication parent"
     assert "aboutToQuit.connect(self.clear)" in src, "A2：应连 aboutToQuit → clear"
     assert "viewer._context_lost = False" in src, "A3：恢复失败应置 _context_lost=False"

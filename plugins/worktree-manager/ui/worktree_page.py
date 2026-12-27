@@ -23,14 +23,15 @@ from loguru import logger
 
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
-from app.plugins.sdk import BodyLabel, AppIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
+from drifox_zero.sdk import BodyLabel, AppIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
-from app.plugins.sdk import Colors, WorkspaceSelector, font_size_css
-from app.plugins.sdk import GitWorktreeDetector
-from app.plugins.sdk import get_font_family_css, get_icon
+from drifox_zero.sdk import Colors, WorkspaceSelector, font_size_css
+from drifox_zero.sdk import GitWorktreeDetector
+from drifox_zero.sdk import get_font_family_css, get_icon
 from .worktree_section import (
     WorktreeSectionWidget,
     _DELETE_DONE,
+    _show_infobar,
     list_local_branches,
     read_all_worktree_meta,
 )
@@ -38,7 +39,7 @@ from .worktree_section import (
 
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -133,7 +134,7 @@ class WorkdirCard(QWidget):
     changed = pyqtSignal(str)  # 新的工作目录（空串=未选择）
     turnsRequested = pyqtSignal(str)
 
-    def __init__(self, workdir: str, is_git: bool, parent=None):
+    def __init__(self, workdir: str, is_git: bool | None, parent=None):
         super().__init__(parent)
         self._workdir = workdir or ""
         self._is_git = is_git
@@ -172,7 +173,6 @@ class WorkdirCard(QWidget):
             f"color: {Colors.TEXT_MUTED}; background: {Colors.HOVER_BG};"
             f" {font_size_css(10)} padding: 1px 6px; border-radius: 3px;"
         )
-        self._git_tag.setVisible(not self._is_git)
         head.addWidget(self._git_tag)
 
         change = TransparentPushButton("更换", self)
@@ -181,7 +181,6 @@ class WorkdirCard(QWidget):
         change.clicked.connect(self._on_change)
         self._turns = TransparentPushButton(AppIcon.HISTORY, "回合改动", self)
         self._turns.setFixedHeight(28)
-        self._turns.setVisible(self._is_git)
         self._turns.clicked.connect(lambda: self.turnsRequested.emit(self._workdir))
         head.addWidget(self._turns)
         head.addWidget(change)
@@ -189,14 +188,43 @@ class WorkdirCard(QWidget):
 
         self._path_label = QLabel(self)
         self._path_label.setTextFormat(Qt.PlainText)
-        self.set_workdir(self._workdir)
         self._path_label.setWordWrap(True)
+        self._path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._path_label.setStyleSheet(
             f"color: {Colors.TEXT_SECONDARY};"
             f" {get_font_family_css()} {font_size_css(11)}"
         )
         layout.addWidget(self._path_label)
+        actions = QHBoxLayout()
+        actions.setSpacing(4)
+        self._open_dir = TransparentPushButton(AppIcon.FOLDER, "打开目录", self)
+        self._copy_dir = TransparentPushButton(AppIcon.COPY, "复制路径", self)
+        for button in (self._open_dir, self._copy_dir):
+            button.setFixedHeight(28)
+            button.setAccessibleName(button.text())
+            actions.addWidget(button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self._open_dir.clicked.connect(self._open_workdir)
+        self._copy_dir.clicked.connect(self._copy_workdir)
+        self.set_workdir(self._workdir)
+        self.set_is_git(self._is_git)
+
+    def _open_workdir(self):
+        if not os.path.isdir(self._workdir):
+            _show_infobar(self, "工作目录不存在，请更换文件夹", success=False)
+            return
+        opener = _caps("file.open")
+        if not opener or not opener["open"](self._workdir):
+            _show_infobar(self, "无法打开工作目录，可复制路径后手动打开", success=False)
+
+    def _copy_workdir(self):
+        copy = _caps("ui.clipboard.write")
+        if copy and copy(self._workdir):
+            _show_infobar(self, "已复制工作目录路径", duration=1400)
+        else:
+            _show_infobar(self, "复制失败，请选中路径后复制", success=False)
 
     def _on_change(self):
         from PyQt5.QtWidgets import QFileDialog
@@ -207,9 +235,14 @@ class WorkdirCard(QWidget):
             self.changed.emit(folder)
 
     def set_workdir(self, workdir: str):
+        if self._workdir != workdir:
+            self.set_is_git(None)
         self._workdir = workdir or ""
         self._path_label.setText(self._workdir or "（未设置）")
         self._path_label.setToolTip(self._workdir)
+        for button in (self._open_dir, self._copy_dir):
+            button.setVisible(bool(self._workdir))
+            button.setToolTip(f"{button.text()}\n{self._workdir}")
         self._workdir_title.setToolTip(self._workdir or "工作目录")
         self._workdir_title.setAccessibleName("工作目录")
         self._update_title()
@@ -223,11 +256,11 @@ class WorkdirCard(QWidget):
         name = os.path.basename(os.path.normpath(self._workdir)) if self._workdir else ""
         title.setText(title.fontMetrics().elidedText(name or "工作目录", Qt.ElideMiddle, title.width()))
 
-    def set_is_git(self, is_git: bool):
-        """更新 git 归属标记（探测结果回来后调用）"""
-        self._turns.setVisible(is_git)
-        self._is_git = bool(is_git)
-        self._git_tag.setVisible(not self._is_git)
+    def set_is_git(self, is_git: bool | None):
+        """尚未得出探测结果时，不显示回合改动或非 Git 标记。"""
+        self._is_git = is_git
+        self._turns.setVisible(is_git is True and bool(self._workdir))
+        self._git_tag.setVisible(is_git is False and bool(self._workdir))
         self._update_title()
 
 
@@ -400,7 +433,7 @@ class SystemWorktreePage(QWidget):
         self._close_btn.setAccessibleName("关闭工作树")
         self._close_btn.clicked.connect(self.closed.emit)
         header.addWidget(self._close_btn)
-        from app.widgets.title_drag import install_title_drag
+        from drifox_zero.sdk import install_title_drag
 
         install_title_drag(self, excluded=(self._back, self._close_btn), region=header)
         root.addLayout(header)
@@ -505,12 +538,12 @@ class SystemWorktreePage(QWidget):
             return
 
         if not os.path.isdir(workdir):
-            self._mount_workdir_card(workdir, is_git=False)
+            self._mount_workdir_card(workdir, is_git=None)
             self._show_empty(f"工作目录不存在：\n{workdir}\n\n点击上方「更换」另选一个文件夹。")
             return
 
-        # 目录有效但 git 归属未知：先挂卡片（is_git 待探测结果修正），再后台探测
-        self._mount_workdir_card(workdir, is_git=False)
+        # 探测返回前不把未知目录标为「非 Git」。
+        self._mount_workdir_card(workdir, is_git=None)
 
         # 探测中：占位提示（避免空白页误以为没数据）
         req = self._request_id
@@ -529,7 +562,7 @@ class SystemWorktreePage(QWidget):
             return  # 过期结果：用户已切到别的项目/工作目录
         if not payload.get("ok"):
             reason = payload.get("reason", "")
-            is_git = reason == "no_info"  # 是 git，只是读不出信息
+            is_git = {"not_git": False, "no_info": True}.get(reason)
             self._remount_workdir_card(workdir, is_git=is_git)
             if reason == "not_git":
                 self._show_empty(
@@ -594,7 +627,7 @@ class SystemWorktreePage(QWidget):
             old.hide()
             old.deleteLater()
 
-    def _mount_workdir_card(self, workdir: str, is_git: bool):
+    def _mount_workdir_card(self, workdir: str, is_git: bool | None):
         """在 body 顶部挂工作目录卡片（索引 0，始终最上）"""
         card = WorkdirCard(workdir, is_git, parent=self._body)
         card.changed.connect(self._on_workdir_changed)
@@ -602,7 +635,7 @@ class SystemWorktreePage(QWidget):
         self._body_layout.insertWidget(0, card)
         self._workdir_card = card
 
-    def _remount_workdir_card(self, workdir: str, is_git: bool):
+    def _remount_workdir_card(self, workdir: str, is_git: bool | None):
         """探测结果回来后更新卡片的 git 标记（原地更新，不重建：
         重建会打乱 body 内控件顺序，且 deleteLater 期间新旧控件会重叠一帧）"""
         if self._workdir_card is None:
@@ -635,8 +668,6 @@ class SystemWorktreePage(QWidget):
             self._sync_workspaces(path)
             return True
         if self._workspace.index_of(path) > 0:
-            from .worktree_section import _show_infobar
-
             _show_infobar(self, "目标目录已绑定为附加工作区", success=False)
             return False
         memory_mgr = self._get_memory_manager()

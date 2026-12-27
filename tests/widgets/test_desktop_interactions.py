@@ -2,9 +2,9 @@
 
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets.bottom_input_area import SendableTextEdit
-from app.widgets.edge_navigator import EdgeNavigator
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.edge_navigator import EdgeNavigator
 
 
 def test_draft_reuses_python_snapshot(qtbot, monkeypatch):
@@ -74,7 +74,7 @@ def test_edge_reverse_never_jumps_to_previous_target(qtbot, monkeypatch):
 
 
 def test_switch_state_changes_before_motion_ends(qtbot, monkeypatch):
-    from app.ui import SwitchButton
+    from plugins.qt_frontend.qt import SwitchButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     control = SwitchButton("关")
@@ -104,7 +104,7 @@ def test_switch_state_changes_before_motion_ends(qtbot, monkeypatch):
 
 
 def test_combo_keeps_limit_and_completes_after_refresh(qtbot):
-    from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+    from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
     combo = SearchableEditableComboBox()
     qtbot.addWidget(combo)
@@ -121,7 +121,7 @@ def test_combo_keeps_limit_and_completes_after_refresh(qtbot):
 
 
 def test_model_batch_only_styles_new_rows(qtbot, monkeypatch):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     editor = ModelListEditorWidget([str(i) for i in range(50)])
     qtbot.addWidget(editor)
@@ -141,8 +141,8 @@ def test_model_batch_only_styles_new_rows(qtbot, monkeypatch):
 def test_search_first_position_and_progress(qtbot, monkeypatch):
     from types import SimpleNamespace
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.message_search import MessageSearchBar
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.message_search import MessageSearchBar
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     host = QWidget()
@@ -187,8 +187,8 @@ def test_preview_invalidates_between_sessions(qtbot, monkeypatch):
 
 
 def test_model_first_show_preserves_state_colors(qtbot):
-    from app.utils.design_tokens import Colors, qcolor_from_token
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.utils.design_tokens import Colors, qcolor_from_token
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     editor = ModelListEditorWidget(["A", "B"])
     qtbot.addWidget(editor)
@@ -210,7 +210,7 @@ def test_model_first_show_preserves_state_colors(qtbot):
 
 
 def test_paste_duplicate_models_builds_visible_rows_first(qtbot):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     editor = ModelListEditorWidget(["old"])
     qtbot.addWidget(editor)

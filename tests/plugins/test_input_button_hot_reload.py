@@ -10,15 +10,15 @@ import weakref
 import pytest
 from PyQt5.QtWidgets import QHBoxLayout, QToolButton, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.core.infra import window_registry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend import window_registry
 
 
 
 @pytest.fixture()
 def widget(qtbot, monkeypatch):
     """轻量窗口骨架 + 挂入 _instances（模拟已打开标签页）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     w = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     w._window_id = "test-window"
@@ -44,7 +44,7 @@ def widget(qtbot, monkeypatch):
 
 
 def _hot_reload_result(plugin_name="demo"):
-    from app.plugins.kernel import KNOWN_COMPONENTS
+    from drifox_zero.kernel import KNOWN_COMPONENTS
 
     result = {k: (0 if k == "agents" else False) for k in KNOWN_COMPONENTS}
     result["ui"] = True
@@ -85,7 +85,7 @@ def test_hot_reload_fingerprint_dedup(qtbot, widget, fresh_registry):
 
 def test_hot_reload_rogue_window_does_not_block_broadcast(qtbot, widget, fresh_registry, monkeypatch):
     """残骸窗口（C++ 已删/未 init）不得阻断其余窗口的按钮重建（回归：用户故障根因）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     widget.backend = object()
     fresh_registry.register_input_button("demo", "btn-1", tooltip="新按钮", on_click=lambda ctx: None)

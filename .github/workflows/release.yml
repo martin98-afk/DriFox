@@ -59,7 +59,7 @@ jobs:
         run: uv sync --locked --group dev
 
       - name: Lint check (ruff)
-        run: uv run ruff check app/ main.py build.py
+        run: uv run ruff check main.py build.py drifox-zero/drifox_zero plugins/foundation plugins/qt_frontend plugins/conversation_engine plugins/extension_host plugins/tool_runtime plugins/session_storage plugins/integrations
 
       - name: Syntax check
         run: |
@@ -67,8 +67,8 @@ jobs:
 
       - name: Core import check
         run: |
-          # 只导入 app.core 包，验证模块结构可加载；不触发 PyQt5 懒加载（Linux+Py3.14 下 PyQt5 会段错误）
-          uv run python -c "import app.core; print('check: imports OK')"
+          # 只导入 drifox_zero 内核包，验证内核可加载；不触发 PyQt5 懒加载（Linux+Py3.14 下 PyQt5 会段错误）
+          uv run python -c "from drifox_zero import configure; from drifox_zero.application import launch; print('check: drifox_zero imports OK')"
 
   # ════════════════════════════════════════════════
   # Job 1: Windows (PyInstaller + Inno Setup)
@@ -138,9 +138,9 @@ jobs:
         shell: bash
         run: |
           # BSD sed(macOS) 不支持无后缀 -i，必须 -i.bak；GNU/BSD 双兼容
-          sed -i.bak "s|^\([[:space:]]*build_variant = \).*|\1\"${{ matrix.variant.id }}\"|" app/utils/config.py
-          rm -f app/utils/config.py.bak
-          grep -n "build_variant = " app/utils/config.py || echo "  (本分支无 build_variant 字段，更新器按 pyqt5 兜底)"
+          sed -i.bak "s|^\([[:space:]]*build_variant = \).*|\1\"${{ matrix.variant.id }}\"|" plugins/foundation/utils/config.py
+          rm -f plugins/foundation/utils/config.py.bak
+          grep -n "build_variant = " plugins/foundation/utils/config.py || echo "  (本分支无 build_variant 字段，更新器按 pyqt5 兜底)"
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
@@ -152,16 +152,6 @@ jobs:
           gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-windows-x86_64 --dir native/bin
 
       # ── PyInstaller ──
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache native webview builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          workspaces: |
-            native/browser-webview2
-
       - name: PyInstaller build
         env:
           CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
@@ -270,9 +260,9 @@ jobs:
         shell: bash
         run: |
           # BSD sed(macOS) 不支持无后缀 -i，必须 -i.bak；GNU/BSD 双兼容
-          sed -i.bak "s|^\([[:space:]]*build_variant = \).*|\1\"${{ matrix.variant.id }}\"|" app/utils/config.py
-          rm -f app/utils/config.py.bak
-          grep -n "build_variant = " app/utils/config.py || echo "  (无 build_variant 字段，按 pyqt5 兜底)"
+          sed -i.bak "s|^\([[:space:]]*build_variant = \).*|\1\"${{ matrix.variant.id }}\"|" plugins/foundation/utils/config.py
+          rm -f plugins/foundation/utils/config.py.bak
+          grep -n "build_variant = " plugins/foundation/utils/config.py || echo "  (无 build_variant 字段，按 pyqt5 兜底)"
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
@@ -285,16 +275,6 @@ jobs:
           chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache native webview builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          workspaces: |
-            native/browser-webview2
-
       - name: PyInstaller build
         run: uv run --no-sync python build.py
         env:
@@ -402,9 +382,9 @@ jobs:
         shell: bash
         run: |
           # BSD sed(macOS) 不支持无后缀 -i，必须 -i.bak；GNU/BSD 双兼容
-          sed -i.bak "s|^\([[:space:]]*build_variant = \).*|\1\"${{ matrix.variant.id }}\"|" app/utils/config.py
-          rm -f app/utils/config.py.bak
-          grep -n "build_variant = " app/utils/config.py || echo "  (无 build_variant 字段，按 pyqt5 兜底)"
+          sed -i.bak "s|^\([[:space:]]*build_variant = \).*|\1\"${{ matrix.variant.id }}\"|" plugins/foundation/utils/config.py
+          rm -f plugins/foundation/utils/config.py.bak
+          grep -n "build_variant = " plugins/foundation/utils/config.py || echo "  (无 build_variant 字段，按 pyqt5 兜底)"
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
@@ -417,16 +397,6 @@ jobs:
           chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache native webview builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          workspaces: |
-            native/browser-webview2
-
       - name: PyInstaller build
         env:
           # bindgen 从 clang 获取内置头文件路径，再用 libclang 解析。

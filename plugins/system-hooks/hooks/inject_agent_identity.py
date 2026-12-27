@@ -60,7 +60,7 @@ def hook(event: str, context: dict) -> str:
         return ""
 
     try:
-        from app.plugins.sdk import caps_for, create_agent_manager
+        from drifox_zero.sdk import caps_for, create_agent_manager
 
         team = caps_for("team.read")
         if team is None:

@@ -10,7 +10,7 @@ import json
 import time
 from typing import Any, Dict, Optional
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 
 _SSL_CONTEXT = None  # 进程级缓存；False 哨兵 = 已探测且 truststore 不可用

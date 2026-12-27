@@ -5,7 +5,7 @@
   },
   "name": "history-manager",
   "display_name": {
-      "zh": "历史会话"
+    "zh": "历史会话"
   },
   "description": "DriFox 内置 UI 组件：工作台历史会话页（历史 / 归档列表、项目切换、置顶、归档 · 恢复 · 导入）",
   "version": "1.1.0",
@@ -17,7 +17,10 @@
   "type": "system",
   "api_version": 2,
   "capabilities": [
+    "service.fox-runtime:summary",
+    "service.history-manager:history",
     "ui.icons",
+    "ui.session_preview",
     "session.history",
     "task.background",
     "session.history.write",
@@ -28,7 +31,8 @@
     "window.current",
     "window.events",
     "window.host",
-    "conversation.activity"
+    "conversation.activity",
+    "service.extension_host:plugin_config_store"
   ],
   "components": {
     "ui": true

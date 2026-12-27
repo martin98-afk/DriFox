@@ -148,7 +148,12 @@ class TestSamePath:
     def test_trailing_separator_ignored(self):
         assert _same_path("D:/work/X", "D:/work/X/") is True
 
-    def test_case_insensitive_on_windows(self):
+    def test_case_insensitive_on_windows(self, monkeypatch):
+        import ntpath
+        from types import SimpleNamespace
+
+        # 在非 Windows 平台也执行 Windows 路径规则，不改变全局 os.path。
+        monkeypatch.setattr(cards_mod, "os", SimpleNamespace(path=ntpath))
         assert _same_path("D:/work/X", "d:\\work\\x") is True
 
     def test_different_paths_not_equal(self):

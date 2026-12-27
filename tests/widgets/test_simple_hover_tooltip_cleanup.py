@@ -7,7 +7,7 @@ the 'wrapped C/C++ object deleted' RuntimeError.
 
 import pytest
 
-from app.widgets import simple_hover_tooltip as sht_mod
+from plugins.qt_frontend.widgets import simple_hover_tooltip as sht_mod
 
 
 def _flush_events(ms=100):
@@ -22,7 +22,7 @@ def _make_app_widget_tree():
     """Build a small tree with tooltip-installed widgets."""
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.simple_hover_tooltip import install_hover_tooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import install_hover_tooltip
 
     root = QWidget()
     root.show()
@@ -172,7 +172,7 @@ def test_scenario_g_timer_fires_during_destruction(qapp):
     from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.simple_hover_tooltip import install_hover_tooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import install_hover_tooltip
 
     parent = QWidget()
     parent.show()

@@ -6,9 +6,9 @@ from types import ModuleType
 
 import pytest
 
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders import tool_preflight
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.loaders import tool_preflight
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 
@@ -181,7 +181,7 @@ def test_incomplete_registration_or_exit_cannot_replace_working_ui(tmp_path, ui,
 def test_special_files_rejected_before_blocking_read(tmp_path, ui, monkeypatch, filename):
     from pathlib import Path
 
-    from app.plugins.loaders.webview_imports import _PluginSourceLoader
+    from plugins.qt_frontend.loaders.webview_imports import _PluginSourceLoader
 
     reg, _ = ui
     root = make(tmp_path, "one")

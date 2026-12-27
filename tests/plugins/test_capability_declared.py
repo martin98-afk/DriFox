@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """manifest 声明解析：四态（有清单/空清单/api=2 无清单/api=1 无清单）+ 缓存 + 别名。"""
+
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
 
 
 def _fake_pm(monkeypatch, plugin_name, manifest, path=""):
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest=manifest, path=path)
     fake = SimpleNamespace(get_plugin=lambda name: info if name == plugin_name else None)
@@ -15,7 +17,7 @@ def _fake_pm(monkeypatch, plugin_name, manifest, path=""):
 
 @pytest.fixture()
 def reg():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     r = CapabilityRegistry()
     yield r
@@ -73,7 +75,7 @@ def test_empty_plugin_name_is_compat(reg):
 
 def test_cache_hits_avoid_reparse(reg, monkeypatch, tmp_path):
     """缓存命中：manifest 未变时复用已解析结果；查询失败时沿用缓存（不 fail-open）。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest={"capabilities": ["session.read"]}, path=str(tmp_path))
     fake = SimpleNamespace(get_plugin=lambda n: info)
@@ -94,7 +96,7 @@ def test_cache_hits_avoid_reparse(reg, monkeypatch, tmp_path):
 
 def test_query_failure_without_cache_is_strict(reg, monkeypatch):
     """无缓存的查询失败按空清单处理（最严口径，绝不放大权限）。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     monkeypatch.setattr(
         PluginManager,
@@ -104,17 +106,42 @@ def test_query_failure_without_cache_is_strict(reg, monkeypatch):
     assert reg.resolve_declared("fresh") == frozenset()
 
 
+def test_in_place_grant_edits_do_not_reuse_the_previous_signature(reg, monkeypatch):
+    declarations = ["session.read", "model.config"]
+    manifest = {"capabilities": declarations}
+    _fake_pm(monkeypatch, "demo", manifest)
+    original = reg.resolve_declared("demo")
+    assert original == set(declarations)
+    assert reg.resolve_declared("demo") is original
+
+    declarations[1] = "session.write"
+    assert reg.resolve_declared("demo") == {"session.read", "session.write"}
+    assert original == {"session.read", "model.config"}
+    declarations.clear()
+    assert reg.resolve_declared("demo") == frozenset()
+    del manifest["capabilities"]
+    assert reg.resolve_declared("demo") is None
+
+
+def test_nested_invalid_declaration_is_not_kept_by_reference(reg, monkeypatch):
+    item = ["session.read"]
+    _fake_pm(monkeypatch, "demo", {"capabilities": [item]})
+    assert reg.resolve_declared("demo") == {str(item)}
+    item.clear()
+    assert reg.resolve_declared("demo") == {str(item)}
+
+
 def test_manifest_content_change_auto_invalidates_without_stat(reg, monkeypatch, tmp_path):
     """S1 内容寻址语义（裁决 A）：内容变化自动换新 + 零 stat + invalidate 幂等无害。
 
-    两道防线分工（leader 裁决）：内容寻址签名（path, repr(raw), api_version）管
+    两道防线分工（leader 裁决）：内容寻址签名（路径、声明内容、API 版本）管
     「manifest 内容变化」——本用例钉死；S7 接线（enable/disable/hot reload/
     get_plugin 对象更换等结构事件）由 test_capability_s7_invalidation_wiring.py
     钉死，不在本用例范围。
     """
     import os
 
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest={"capabilities": ["session.read"]}, path=str(tmp_path))
     monkeypatch.setattr(
@@ -150,11 +177,11 @@ def test_manifest_content_change_auto_invalidates_without_stat(reg, monkeypatch,
 def test_persisted_file_edit_without_pm_awareness_stays_cached(reg, monkeypatch, tmp_path):
     """S1 边界（dependency-mapper 补充）：磁盘直改文件不经 PluginManager 不被感知。
 
-    resolve_declared 的唯一数据源是 PluginManager 内存 manifest dict（签名取
-    repr(raw)），从不读磁盘——磁盘直改 plugin.json 而宿主未 rescan 时，声明
+    resolve_declared 的唯一数据源是 PluginManager 内存 manifest dict，
+    从不读磁盘——磁盘直改 plugin.json 而宿主未 rescan 时，声明
     缓存必须仍命中旧值（与零 stat 契约同源：不会偷偷 stat 磁盘对账）。
     """
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     manifest_file = tmp_path / "plugin.json"
     manifest_file.write_text('{"capabilities": ["session.read"]}', encoding="utf-8")
@@ -176,7 +203,7 @@ def test_persisted_file_edit_without_pm_awareness_stays_cached(reg, monkeypatch,
 
 def test_invalidate_declared_plugin_clears_only_that_plugin(reg, monkeypatch):
     """M1-D1：精细失效只清目标插件，不碰其他插件缓存条目。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     calls: list[str] = []
     infos = {
@@ -188,9 +215,7 @@ def test_invalidate_declared_plugin_clears_only_that_plugin(reg, monkeypatch):
         calls.append(name)
         return infos.get(name)
 
-    monkeypatch.setattr(
-        PluginManager, "get_instance", classmethod(lambda cls: SimpleNamespace(get_plugin=_get_plugin))
-    )
+    monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: SimpleNamespace(get_plugin=_get_plugin)))
     assert reg.resolve_declared("A") == {"session.read"}
     assert reg.resolve_declared("B") == {"model.config"}
     b_entry = reg._declared_cache["B"]
@@ -209,12 +234,9 @@ def test_invalidate_declared_plugin_clears_only_that_plugin(reg, monkeypatch):
 
 def test_invalidate_declared_empty_clears_all_and_bumps_version(reg, monkeypatch):
     """M1-D2：空插件名全量失效——声明缓存/池规格清空且版本戳恰 +1。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
-    infos = {
-        name: SimpleNamespace(manifest={"capabilities": ["session.read"]}, path="")
-        for name in ("A", "B", "C")
-    }
+    infos = {name: SimpleNamespace(manifest={"capabilities": ["session.read"]}, path="") for name in ("A", "B", "C")}
     monkeypatch.setattr(
         PluginManager,
         "get_instance",
@@ -241,7 +263,7 @@ def test_manifest_change_rebuilds_without_stat(reg, monkeypatch, tmp_path):
     """
     import os
 
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest={"capabilities": ["session.read"]}, path=str(tmp_path))
     monkeypatch.setattr(
@@ -267,3 +289,66 @@ def test_manifest_change_rebuilds_without_stat(reg, monkeypatch, tmp_path):
     assert "ui.notify" not in set(narrow)
     assert os.stat is not real_stat  # 确认 monkeypatch 生效，计数才有意义
     assert stat_calls == [], f"解析路径出现 os.stat 调用（回退成 stat 兑底）：{stat_calls}"
+
+
+@pytest.mark.parametrize("entry", ["build", "cross", "runtime", "invalidate"])
+def test_fetching_manager_does_not_block_service_publication(reg, monkeypatch, entry):
+    """管理器可能等另一线程首次引导。那条线程仍须能取得注册表锁提交服务。"""
+    from drifox_zero import manager
+    from drifox_zero.capabilities.scope import PluginScope
+
+    ready = Event()
+    writers = []
+    observed = []
+    info = SimpleNamespace(manifest={"capabilities": ["session.read"]})
+    pm = SimpleNamespace(get_plugin=lambda _: info)
+
+    def publish():
+        reg.register("session.read", lambda _: "ready", surface="tool")
+        ready.set()
+
+    def get_manager():
+        if not writers:
+            thread = Thread(target=publish)
+            writers.append(thread)
+            thread.start()
+            observed.append(ready.wait(1))
+        return pm
+
+    monkeypatch.setattr(manager, "get_manager", get_manager)
+    try:
+        if entry == "invalidate":
+            reg.scope_for("demo", "tool")
+            reg.invalidate_declared("demo")
+        elif entry == "runtime":
+            reg.runtime_pool(PluginScope("demo", "tool"), "demo", "tool", None)
+        elif entry == "cross":
+            reg.cross_surface_pool("demo", "ui", "tool", None)
+        else:
+            reg.build_pool(plugin="demo", surface="tool", host=None)
+    finally:
+        for thread in writers:
+            thread.join(2)
+    assert observed == [True]
+    assert reg.has("session.read", "tool")
+
+
+def test_manager_lookup_across_registry_reset_rechecks_grants(reg, monkeypatch):
+    from drifox_zero import manager
+
+    first = True
+
+    def get_manager():
+        nonlocal first
+        grants = []
+        if first:
+            first = False
+            grants = ["session.read"]
+            reg.clear()
+        info = SimpleNamespace(manifest={"capabilities": grants})
+        return SimpleNamespace(get_plugin=lambda _: info)
+
+    monkeypatch.setattr(manager, "get_manager", get_manager)
+    pool = reg.build_pool(plugin="demo", surface="tool", host=None)
+    reg.register("session.read", lambda _: "private", surface="tool")
+    assert "session.read" not in pool

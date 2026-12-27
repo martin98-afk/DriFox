@@ -3,8 +3,8 @@
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QTextCursor
 
-from app.utils.design_tokens import Animations
-from app.widgets.cards.floating.file_mention_card import INITIAL_RENDER_COUNT, ITEM_HEIGHT, FileMentionCard
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import INITIAL_RENDER_COUNT, ITEM_HEIGHT, FileMentionCard
 
 
 def _files(qtbot, count=6000):
@@ -128,7 +128,7 @@ def test_selection_reverses_without_setting_styles(qtbot, monkeypatch):
 
 
 def test_model_filter_prioritizes_unbuilt_matches(qtbot):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     editor = ModelListEditorWidget([f"model-{i:03d}" for i in range(240)])
     qtbot.addWidget(editor)
@@ -147,7 +147,7 @@ def test_model_filter_prioritizes_unbuilt_matches(qtbot):
 def test_model_editor_builds_rows_in_outer_scroll_area(qtbot):
     from PyQt5.QtWidgets import QScrollArea
 
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     names = [f"model-{i:03d}" for i in range(240)]
     area = QScrollArea()
@@ -179,7 +179,7 @@ def test_model_editor_builds_rows_in_outer_scroll_area(qtbot):
 
 
 def test_long_draft_tail_edits_no_full_copy(qtbot, monkeypatch):
-    from app.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
     edit = SendableTextEdit()
     qtbot.addWidget(edit)
@@ -217,7 +217,7 @@ def test_long_draft_tail_edits_no_full_copy(qtbot, monkeypatch):
 def test_tree_fast_scroll_pin_reorder_and_fold(qtbot, qapp):
     from PyQt5.QtWidgets import QScrollArea, QWidget
 
-    from app.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, KIND_WIDGET, TreeNodeSpec, WorkspaceTree
+    from plugins.qt_frontend.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, KIND_WIDGET, TreeNodeSpec, WorkspaceTree
 
     area = QScrollArea()
     qtbot.addWidget(area)

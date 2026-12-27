@@ -39,7 +39,8 @@ def test_tool_text_cache_retained_heap(tier):
 
 
 def test_estimator_after_session_cleanup(qapp):
-    from app.core.infra import memory_governor, token_estimator
+    from plugins.qt_frontend.utils import memory_governor
+    from plugins.foundation.infra import token_estimator
 
     memory_governor._cleanup_global_lru_caches()
     tracemalloc.start()
@@ -58,8 +59,8 @@ def test_estimator_after_session_cleanup(qapp):
 
 
 def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
@@ -89,12 +90,12 @@ def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
 
 
 def test_tool_history_process_rss(tmp_path, monkeypatch):
-    from app.core.context.pipeline import ContextPipeline
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
     monkeypatch.setattr(PluginConfigStore, "_path", lambda self, name: tmp_path / name / "config.json")
-    monkeypatch.setattr("app.core.tools.tool_result_persister.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     registry = ContextPolicyRegistry()
     for name in ("tool_normalize", "tool_offload", "tool_shape"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(registry)

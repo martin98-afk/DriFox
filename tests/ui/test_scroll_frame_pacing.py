@@ -194,7 +194,7 @@ def _capture_scroll(window, chat, capture_type, qtbot, gesture):
     changed = [stamp for i, (stamp, checksum) in enumerate(samples) if i == 0 or checksum != samples[i - 1][1]]
     assert len(changed) >= 2, "未采到正文画面的连续变化"
     intervals = [(b - a) / 10000 for a, b in zip(changed, changed[1:])]
-    from app.utils.render_env import describe_applied
+    from plugins.qt_frontend.utils.render_env import describe_applied
 
     print(
         f"{gesture} 渲染后端 {describe_applied()['backend']}，输入排队 ms (p50/p95/p99/max) {_percentiles(latencies)}，位移 {distance} px"

@@ -3,7 +3,7 @@
 
 Run: pytest tests/core/test_mcp_image_content.py -v
 """
-from app.tools.result import ToolResult, as_image_list
+from plugins.tool_runtime.toolkit.result import ToolResult, as_image_list
 
 
 def test_as_image_list_single_dict():
@@ -37,7 +37,7 @@ def test_tool_result_to_dict_keeps_image_list():
 
 def _dispatch_result(content, is_error=False):
     """走真实分派层，只把 CallToolResult 换成假对象（不碰 session）。"""
-    from app.tools.mcp_tools import MCPClientManager
+    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
     class _FakeResult:
         pass

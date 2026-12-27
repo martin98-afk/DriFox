@@ -7,26 +7,19 @@ TeamManager.is_team_member(builtin_tools._team_window_id)。本文件在
 （create 不再入队，外部窗口需直接派任务），key 仍按 in_team 区分。
 """
 
-import tempfile
 from pathlib import Path
 
 import pytest
 
 
 @pytest.fixture()
-def registry_env(monkeypatch):
-    tmp = Path(tempfile.mkdtemp(prefix="drifox_snap_test_"))
-    from app.core.team import team_manager as tmm
-
-    monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp))
-    tmm.TeamManager.reset_instance()
-
-    from app.tools.registry import ToolRegistry
-
-    reg = ToolRegistry.get_instance()
-    reg.clear()
-
+def registry_env(fresh_tm, isolated_tools, monkeypatch):
     import importlib.util
+    import drifox_zero.sdk as sdk
+
+    monkeypatch.setattr(sdk, "caps_for", lambda name, **kwargs: {"enabled": True}.get)
+
+    reg = isolated_tools
 
     spec = importlib.util.spec_from_file_location(
         "team_tools_snap",
@@ -41,12 +34,10 @@ def registry_env(monkeypatch):
             return reg.register(name, schema, **kwargs)
 
     tt.register(_Proxy())
-    yield {"reg": reg, "tm": tmm.TeamManager.get_instance(), "tt": tt}
-    reg.clear()
-    tmm.TeamManager.reset_instance()
+    return {"reg": reg, "tm": fresh_tm, "tt": tt}
 
 
-def _visible_tools(reg: "ToolRegistry", in_team: bool) -> set:
+def _visible_tools(reg, in_team: bool) -> set:
     """复刻 agent.py 的 team_only schema 过滤语义（不 import agent.py）。"""
     team_only = reg.team_only_tools()
     return {name for name in reg.names() if in_team or name not in team_only}
@@ -60,7 +51,7 @@ def test_snapshot_tools_visible_without_join(registry_env):
     """新契约：team_manage 与 team_send_message 都对非成员可见。
 
     create 不再把调用窗口入队，非成员会话必须能直接给成员派任务，
-    因此这两项在加入前后都可见，加入后额外开放 team_task。
+    因此这两项在加入前后都可见，加入后额外开放 team_task 和只能由 Leader 实际决策的审批工具。
     """
     reg, tm = registry_env["reg"], registry_env["tm"]
     wid = "win_71"
@@ -76,7 +67,8 @@ def test_snapshot_tools_visible_without_join(registry_env):
 
     assert key2[2] is True
     assert "team_task" not in snap1
-    assert snap2 == snap1 | {"team_task"}
+    assert "team_review_permission" not in snap1
+    assert snap2 == snap1 | {"team_task", "team_review_permission"}
 
 
 def test_snapshot_key_distinct_by_in_team(registry_env):
@@ -91,5 +83,6 @@ def test_team_only_set_matches_contract(registry_env):
     reg = registry_env["reg"]
     team_only = reg.team_only_tools()
     assert "team_task" in team_only
+    assert "team_review_permission" in team_only
     assert "team_send_message" not in team_only
     assert "team_manage" not in team_only

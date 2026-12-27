@@ -1,6 +1,6 @@
 """文件增量筛选保持全量评分顺序，不影响插件与会话的即时结果。"""
 
-from app.widgets.cards.floating.file_mention_card import FileMentionCard
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
 
 def _items(*names):
@@ -103,7 +103,7 @@ def test_large_live_query_yields_and_confirmation_uses_latest(qtbot, monkeypatch
 
     monkeypatch.setattr(card, "_score_item", counted)
     card.show_card(str(tmp_path), "cmp")
-    assert len(calls) < 30000
+    assert 0 < len(calls) <= 4096
     previous = len(calls)
     card.show_card(str(tmp_path), "component-29999")
     with qtbot.waitSignal(card.fileSelected) as chosen:

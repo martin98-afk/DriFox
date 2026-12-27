@@ -48,7 +48,7 @@ QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPo
 QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
 QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
 
-import app.plugins.registries.coding_plan_fetcher as cpf  # noqa: E402
+import plugins.conversation_engine.registries.coding_plan_fetcher as cpf  # noqa: E402
 
 # 用量请求计数探针：替换为无网络回调，仅计数（避免真实 fetch）
 _FETCH_CALLS: list[dict] = []
@@ -75,8 +75,8 @@ def _flush_deferred_deletes(app):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         app.processEvents()
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
 
 # 禁用 models.dev 后台拉取：避免后台线程在窗口销毁后回调 _models_dev_ready 到已删除
 # C++ 对象，触发原生崩溃（STATUS_STACK_BUFFER_OVERRUN）。perf_regression 同思路禁用网络副作用。
@@ -132,13 +132,13 @@ def run(rounds: int, tabs_per_round: int, keep: int, track_objects: bool, object
     tmp = os.getcwd()
 
     app = QApplication(sys.argv)
-    from app.utils import icons_light_rc, icons_rc  # noqa: F401
+    from plugins.qt_frontend.utils import icons_light_rc, icons_rc  # noqa: F401
 
     app.setStyle("Fusion")
     app.setApplicationName("Drifox")
 
     # 规避 HeapCompact access violation（T1 实测在测试环境偶发崩溃）
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     mw._compact_process_heap_after_cleanup = lambda: None
 

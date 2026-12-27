@@ -6,7 +6,7 @@ from time import perf_counter_ns, sleep
 
 import pytest
 
-from app.widgets.cards.floating import file_mention_card as mention
+from plugins.qt_frontend.widgets.cards.floating import file_mention_card as mention
 from tests.perf.test_ui_interactions import _sample
 
 pytestmark = pytest.mark.perf

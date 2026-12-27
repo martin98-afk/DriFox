@@ -12,13 +12,26 @@
 Run: pytest tests/core/test_tool_restriction_text.py -v
 """
 
+from pathlib import Path
+
 import pytest
+
+
+@pytest.fixture
+def core_tools(isolated_tools, monkeypatch):
+    # 名称归一化依赖真实注册项，不能依赖上一测试是否预热了全局工具。
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
+    root = Path(__file__).resolve().parents[2] / "plugins"
+    for filename in ("file_tools.py", "terminal_tools.py"):
+        assert _run_register(isolated_tools, "system-core", root / "system-core" / "tools" / filename, root, {})
 
 
 @pytest.fixture
 def gen():
     """返回 _generate_tool_restriction_text 函数（私有函数直接导入测试）。"""
-    mod = pytest.importorskip("app.core.commands.builtin_commands")
+    mod = pytest.importorskip("plugins.conversation_engine.core.commands.builtin_commands")
     return mod._generate_tool_restriction_text
 
 
@@ -27,9 +40,7 @@ def gen():
 
 def test_wildcard_deny_with_allowed_list(gen):
     """leader.md 型：显式 allow + "*": deny → 转为白名单语义输出，不再输出字面 "*"。"""
-    meta = {
-        "permission": {"question": "allow", "team_manage": "allow", "team_send_message": "allow", "*": "deny"}
-    }
+    meta = {"permission": {"question": "allow", "team_manage": "allow", "team_send_message": "allow", "*": "deny"}}
     assert gen(meta) == "[工具限制] 仅允许以下工具: question, team_manage, team_send_message\n\n"
 
 
@@ -65,13 +76,13 @@ def test_wildcard_allow_only_no_restriction(gen):
 # ── 4. tools 白名单字段型 ─────────────────────────────────────
 
 
-def test_tools_whitelist_list(gen):
+def test_tools_whitelist_list(gen, core_tools):
     """tools 列表 → 「仅允许以下工具」。"""
     meta = {"tools": ["read", "write"]}
     assert gen(meta) == "[工具限制] 仅允许以下工具: read, write\n\n"
 
 
-def test_tools_whitelist_str(gen):
+def test_tools_whitelist_str(gen, core_tools):
     """tools 字符串（CSV，含别名）→ 归一化后输出。"""
     meta = {"tools": "Read, Glob, Bash"}
     assert gen(meta) == "[工具限制] 仅允许以下工具: read, glob, bash\n\n"
@@ -106,7 +117,7 @@ def test_semantics_match_permission_resolver():
     - compaction.md 型：全部工具 deny
     - explore.md 型：deny 列表禁用，其余 allow
     """
-    from app.core.conversation.agent import PermissionResolver
+    from plugins.conversation_engine.core.conversation.agent import PermissionResolver
 
     leader = PermissionResolver(
         {"question": "allow", "team_manage": "allow", "team_send_message": "allow", "*": "deny"}

@@ -58,7 +58,7 @@ BASELINE_INDEX = OUT_DIR / "baseline_index.jsonl"
 
 
 MARK_RE = re.compile(r"\[StartupMark\]\s+(.+?)\s+耗时\s+(\d+)ms")
-# Y4: MARK_RE 与 app/main.py StartupMark 打点格式（「耗时 Nms」中文格式）强耦合，
+# Y4: MARK_RE 与 plugins/qt_frontend/desktop.py StartupMark 打点格式（「耗时 Nms」中文格式）强耦合，
 # main.py 改措辞需同步改此处，否则锚点解析全空 → 整轮假 FAIL。
 POLL_INTERVAL = 0.05
 KEY_MILESTONES = ("shell_visible_after_logging", "first_chat_window")

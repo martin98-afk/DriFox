@@ -12,7 +12,7 @@ AST 检查）」都会在此炸出。
 
 from types import SimpleNamespace
 
-from app.plugins.capabilities.pool import CapabilityPool
+from drifox_zero.capabilities.pool import CapabilityPool
 
 
 def _make_pool(providers):

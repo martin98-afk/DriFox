@@ -18,8 +18,8 @@ from types import SimpleNamespace  # noqa: E402
 
 import pytest  # noqa: E402
 
-from app.utils.design_tokens import Colors  # noqa: E402
-from app.widgets.tab_manager_window import TabManagerWindow, _ThemedPanel, _WorkbenchFrame  # noqa: E402
+from plugins.qt_frontend.utils.design_tokens import Colors  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow, _ThemedPanel, _WorkbenchFrame  # noqa: E402
 
 _SRC = None
 
@@ -30,7 +30,7 @@ def _src() -> str:
         from pathlib import Path
 
         # 行尾归一（文件混合行尾，锚匹配统一 LF 口径）
-        _SRC = (Path(__file__).resolve().parents[2] / "app" / "widgets" / "tab_manager_window.py").read_text(
+        _SRC = (Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "tab_manager_window.py").read_text(
             encoding="utf-8"
         ).replace("\r\n", "\n")
     return _SRC
@@ -103,17 +103,15 @@ def test_src_apply_has_visibility_gating():
 
 def test_src_three_refresh_hooks():
     """三个可见性恢复点都调 _refresh_theme_dirty_frames"""
-    src = _src()
-    for anchor in (
-        "self._set_windows_resize_preview_suppressed(False)",
-        'self._wb_visible_target = None  # 回挂收起后回到"看 isVisible"，关闭态 False',
-        # showEvent 尾：_refresh_mac_fullsize_content 调用后紧跟补刷（if _IS_MAC 多处出现，用组合串）
-        "            self._refresh_mac_fullsize_content()\n        # [T30] 窗口重新显示可见性恢复点",
+    from inspect import getsource
+
+    # 同一抑制开关也用于全屏与侧栏动画，按恢复入口定位，避免命中无关调用。
+    for hook in (
+        TabManagerWindow._on_wb_anim_finished,
+        TabManagerWindow._dock_workbench_preview,
+        TabManagerWindow.showEvent,
     ):
-        at = src.find(anchor)
-        assert at != -1, f"锚缺失: {anchor[:60]}"
-        tail = src[at : at + 300]
-        assert "self._refresh_theme_dirty_frames()" in tail, f"锚后未接入补刷: {anchor[:60]}"
+        assert "self._refresh_theme_dirty_frames()" in getsource(hook), hook.__name__
 
 
 def test_src_workbench_frame_class_default():
@@ -229,7 +227,7 @@ def test_panel_partial_paints_match_full_rounded_path(qtbot, monkeypatch, dpr, b
     from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QRegion
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.design_tokens import qcolor_from_token
+    from plugins.qt_frontend.utils.design_tokens import qcolor_from_token
 
     monkeypatch.setattr(Colors, "CARD_BG", background)
 
@@ -258,3 +256,46 @@ def test_panel_partial_paints_match_full_rounded_path(qtbot, monkeypatch, dpr, b
         QRegion(QRect(0, 0, 24, 17)) + QRegion(QRect(QPoint(70, 52), QPoint(90, 72))),
     ):
         assert render(actual, region) == render(ref, region)
+
+
+def test_center_chat_panel_has_square_seams_and_reuses_geometry(qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+    from PyQt5.QtWidgets import QWidget
+
+    panel = _ThemedPanel()
+    qtbot.addWidget(panel)
+    panel.resize(420, 290)
+    panel.set_corner_radii((0, 0, 0, 0))
+    panel.set_border_sides((True, False, True, False))
+    calls = []
+    border = panel._border_path
+
+    def counted(rect, radii):
+        calls.append((rect.width(), radii))
+        return border(rect, radii)
+
+    monkeypatch.setattr(panel, "_border_path", counted)
+
+    def render():
+        image = QImage(panel.size(), QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        panel.render(image, flags=QWidget.DrawChildren)
+        return image
+
+    center = render()
+    assert center.pixel(1, 1) == center.pixel(20, 20)
+    assert center == render()
+    assert len(calls) == 1
+    panel.set_corner_radii((0, 8, 8, 0))
+    panel.set_border_sides((True, True, True, False))
+    right = render()
+    assert right.pixelColor(418, 1).alpha() == 0
+    assert right != center
+    assert len(calls) == 2
+    panel.resize(500, 300)
+    assert render().pixelColor(498, 1).alpha() == 0
+    assert len(calls) == 3
+    monkeypatch.setattr(Colors, "CARD_BG", "rgba(12, 139, 107, {alpha})")
+    assert render().pixelColor(30, 30).green() == pytest.approx(139, abs=1)
+    assert len(calls) == 3

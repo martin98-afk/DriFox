@@ -12,7 +12,9 @@
 <p align="center">
   <a href="https://github.com/martin98-afk/DriFox/releases"><strong>下载</strong></a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#团队协作">团队协作</a> ·
+  <a href="#四种对话模式">对话模式</a> ·
+  <a href="#核心组件">核心组件</a> ·
+  <a href="#智能体基准测试">Benchmark</a> ·
   <a href="#从源码运行">源码运行</a>
 </p>
 
@@ -46,13 +48,26 @@
 > [!IMPORTANT]
 > 开启账户云同步会把供应商配置和 API Key 上传到你的私有仓库。选择「密码加密」时上传密文，选择「系统钥匙串」或「不加密」时上传明文。
 
-## 团队协作
+## 四种对话模式
 
-只需要复查一段代码时，可以在当前对话里把审查交给[子代理](docs/plugins/subagents.md)。如果要把规划、开发和审查分给不同成员，在输入框发送 `/team --load=default-team` 加载[内置团队](plugins/system-team-templates/team_templates/default-team.yaml)，再把需求发给 `leader`。
+**先用单会话。** 需要独立复核时派子代理，多个模块能分开交付时另开会话，需要跟踪负责人、审批和交接时组建团队。
+
+| 模式 | 怎么协作 | 在「星野相册」里试试 |
+| --- | --- | --- |
+| **单会话** | 直接发消息，在同一段对话里定位、修改和验证。 | 只用当前会话，修复取消最后一张收藏后列表不刷新的问题，并补一个测试。 |
+| **多子会话** | 主会话用 `subagent` 派出[子代理](docs/plugins/subagents.md)，收回结果后汇总。点回信右侧的「子会话」可以查看过程和追问。 | 派两个子代理独立审查收藏功能，一个找状态同步问题，一个找漏测的边界。汇总能复现的问题。 |
+| **多线程会话** | 用 `create_thread` 另开普通会话，每个会话都有独立历史，可在侧栏继续聊。主会话能等待并读回结果。 | 另开两个独立会话，分别改筛选组件和导出模块。你负责集成测试，等两边完成再验收。 |
+| **[智能体团队](#团队协作)** | Leader 分派任务、处理成员的工具权限请求。成员能直接通信，共用任务板。 | 让团队实现「只看收藏」，由另一名成员独立审查，结果记到任务板。 |
+
+多线程会话默认共用当前目录。并行改代码时，先把文件分给不同会话，避免相互覆盖。需要隔离改动，可以要求从当前 Git `HEAD` 创建独立工作树。[查看四种模式的实测对比](#四种模式实测)
+
+### 团队协作
+
+在输入框发送 `/team --load=default-team` 加载[内置团队](plugins/system-team-templates/team_templates/default-team.yaml)，再把需求发给 `leader`。默认由 `plan` 梳理方案、`build` 写代码、`review` 只读审查。
 
 > 给相册加一个「只看收藏」开关，切换相册时保留选择。请先梳理现有逻辑，再实现功能、补充测试。让另一位成员独立审查，特别检查取消最后一张收藏后会发生什么。
 
-一支团队在侧栏占一个入口。点「成员」切换对话，成员的模型、工具权限和草稿各自独立。在成员页打开「团队任务板」，可以看到谁在做什么、哪些任务还在等待。
+一支团队在侧栏占一个入口。点「成员」切换对话，也可以从来信直接进入发件人的会话。每位成员的模型、工具权限和草稿各自独立。打开「团队任务板」查看负责人和进度。完成后右键侧栏的团队入口，选择「解散团队」。
 
 <p align="center">
   <picture>
@@ -103,6 +118,98 @@
 
 找不到某个入口时，在对话里输入 `/drifox-help`，或直接查阅[内置使用指南](plugins/system-skills/skills/drifox-help/SKILL.md)。
 
+## 核心组件
+
+<table>
+  <tr>
+    <td align="center" width="112">
+      <a href="drifox-zero/README.md"><img src="drifox-zero/assets/logo.svg" width="76" alt="drifox-zero"></a>
+    </td>
+    <td>
+      <strong><a href="drifox-zero/README.md">drifox-zero</a> · Python 插件引擎</strong><br>
+      让插件通过服务协作，管理依赖、热更新和卸载。比如提供文件搜索的插件更新后，依赖它的插件会自动接入新服务。可独立嵌入其他 Python 3.14+ 项目，运行时只依赖标准库。
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="112">
+      <a href="fox-runtime/README.md"><img src="fox-runtime/assets/logo.svg" width="72" alt="Fox Runtime"></a>
+    </td>
+    <td>
+      <strong><a href="fox-runtime/README.md">Fox Runtime</a> · 智能体运行时</strong><br>
+      在一次对话中调度模型请求、工具调用、重试和续接，记录每一步的上下文用量与执行结果。DriFox 桌面端和命令行都可以选用，也可以独立接入自己的模型和工具，无需 PyQt 或特定模型 SDK。
+    </td>
+  </tr>
+</table>
+
+## 智能体基准测试
+
+### 四种模式实测
+
+2026 年 12 月 27–28 日使用 **CodeBuddy HY 4 Flash Free**（配置名 `hy4flash-free`，服务端回执 `hy4-flash-free`）。四种模式通过 DriFox 桌面端离屏运行，分别做邮件投递回放、跨期对账、升级规划、事故复盘和回归测试设计。每题两轮，每轮 32 项隐藏验收，每种模式共 10 次任务。
+
+| 模式 | 五题得分 | 全对并完成 | 平均耗时 | 平均 token 下限 |
+| --- | ---: | ---: | ---: | ---: |
+| 单会话 | 285/320 | **6/10** | **187 秒** | 169,999 |
+| 多子会话 | 268/320 | 4/10 | 286 秒 | 685,718 |
+| 多线程会话 | 224/320 | 5/10 | 362 秒 | 551,846 |
+| 智能体团队 | **289/320** | 3/10 | 329 秒 | 463,035 |
+
+**单会话平均最快，团队总分比单会话高 4 分。** 只看前四题，单会话以 248 比 241 领先团队。加入测试设计后排名互换。多子会话在这道开放题上表现最好，两轮各发现 25/32 种缺陷，其中 22 种两轮都能发现。
+
+<details>
+<summary><strong>三个文件可以分开做时，结果如何？</strong></summary>
+
+另测一轮，把邮件回放、对账和升级规划分成三个文件，共用一次任务的时间和请求预算。每个模块 32 分。
+
+| 模式 | 三文件得分 | 耗时 | token | 结束状态 |
+| --- | --- | --- | --- | --- |
+| 单会话 | 77/96 | 218 秒 | 367,032 | 正常收尾 |
+| 多子会话 | 36/96 | 257 秒 | ≥806,786 | 上游限流 |
+| 多线程会话 | 93/96 | 295 秒 | 760,087 | 正常收尾 |
+| 智能体团队 | 48/96 | 251 秒 | ≥871,164 | 用尽 65 次请求 |
+
+多线程把三个模块分别交给主会话和两个独立会话，得分最高。单会话最快。默认团队由 `build` 写文件，`review` 只读审查，本轮未交付对账文件。多子会话的分数取自限流前已保存的文件。第二轮起始请求即返回 HTTP 429，整轮未计分。
+
+</details>
+
+每次最多 420 秒、65 次模型请求。按最后保存的文件计分。「全对并完成」还要求按指定方式协作，请求正常返回且无需人工审批，在限时内收尾。五题平均耗时从发送起算，耗时与用量都计入失败和两次补测的开销。部分请求缺少用量，平均 token 只列已知下限，向下取整。每题只跑两轮，结果仅代表本次配置。
+
+[评测方法与结论](benchmarks/harness/CHALLENGES.md) · [五题成绩与交付文件](benchmarks/harness/team-challenges-20261227.jsonl) · [三文件成绩与交付文件](benchmarks/harness/team-project-20261227.jsonl) · [运行基准](benchmarks/harness/challenge_run.py) · [短任务对照](benchmarks/harness/TEAM_MODES.md)
+
+### 不同智能体对比
+
+六个智能体在同一台 Mac 上使用 **DeepSeek V4.1 Flash** 挑战五道工程题，每题 32 项隐藏验收。首次交付未全对时，可保留文件、另开会话再试两次。分数取最后一次交付，耗时和 token 累计所有尝试。
+
+**五题总成绩** · DSH 和 Claude Code 各通过 159 项，Fox Runtime 通过 158 项。分差全部来自第五题。智能体需要用不超过 100 个事件设计回归测试，找出邮件队列中的 32 个隐藏缺陷。
+
+| 智能体 | 验收通过率 | 主对话轮数 | 累计耗时 | 总 token |
+| --- | ---: | ---: | ---: | ---: |
+| DSH | 159/160（99.4%） | 67 | 56 分 24 秒 | 4,390,789 |
+| Claude Code | 159/160（99.4%） | 255 | 76 分 04 秒 | 26,069,812 |
+| **Fox Runtime** | **158/160（98.8%）** | **100** | **42 分 43 秒** | **6,027,526** |
+| Pi | 157/160（98.1%） | 69 | 34 分 01 秒 | 3,182,762 |
+| HanaAgent | 157/160（98.1%） | 83 | 30 分 56 秒 | 3,153,918 |
+
+Codex 的第五题在第二次尝试时中止，未列入总榜。主对话轮数按带有工具定义的模型请求统计，一轮可调用多个工具。总 token 包含辅助请求、缓存命中和推理用量。
+
+<details>
+<summary><strong>四题全对的六端对比 · Pi 用了 23 轮，DSH 27 轮，Fox Runtime 30 轮</strong></summary>
+
+在跨期 SQL 对账、乱序邮件回放、最优升级排程和跨时钟事故复盘中，六端均在首次交付时通过 **128/128** 项验收。前三题的程序还各通过了 64 个追加样本。
+
+| 智能体 | 主对话轮数 | 全部请求 | 累计耗时 | 总 token |
+| --- | ---: | ---: | ---: | ---: |
+| Pi | 23 | 23 | 7 分 02 秒 | 371,181 |
+| DSH | 27 | 31 | 11 分 02 秒 | 749,962 |
+| **Fox Runtime** | **30** | **30** | **8 分 41 秒** | **708,193** |
+| HanaAgent | 42 | 42 | 10 分 58 秒 | 1,159,804 |
+| Claude Code | 53 | 53 | 12 分 11 秒 | 1,726,088 |
+| Codex | 56 | 56 | 16 分 37 秒 | 1,129,908 |
+
+</details>
+
+2026-12-28 · Fox 通过 DriFox 无界面后端运行，使用内置工具和 Hook，未加载个人配置。各端保留自己的系统提示与工具。每个组合仅测一次，并发和网络会影响耗时。[逐题结果与测试方法](benchmarks/harness/LONG_RUNTIME.md) · [原始回执与交付文件](benchmarks/harness/long-deepseek-20261228.jsonl)
+
 ## 从源码运行
 
 准备 Git、[uv](https://docs.astral.sh/uv/) 和 Python 3.14 或更高版本。首次运行时，用仓库里的脚本下载匹配的 Servo 宿主。
@@ -118,6 +225,10 @@ uv run python main.py
 <details>
 <summary><strong>命令行、离屏自测与开发文档</strong></summary>
 
+桌面界面位于 `plugins/qt_frontend/`，对话和会话由 `plugins/conversation_engine/` 提供。参见[插件架构与 Qt 热重载](docs/plugins/drifox-zero.md)。
+
+只运行对话和已启用的 IM 时，可用 `uv run --no-default-groups python cli.py serve`。Electron 主进程可以用标准输入输出接入，移动客户端可以通过受保护的本机 HTTP 接口接入。两者共用会话命令、状态和事件，详见[接入其它前端](docs/plugins/frontend.md)。
+
 配置好模型后，可以从终端对当前目录提问。加上 `--jsonl` 会逐行输出工具调用和回复等事件。
 
 ```bash
@@ -128,6 +239,7 @@ uv run python cli.py chat -w . -z "项目的测试入口在哪里？" --jsonl
 
 ```bash
 uv run python -m tools.ui_selftest --case history
+uv run python tools/verify_zero_reload.py --artifacts /tmp/drifox-reload
 uv run pytest tests/ -x
 uv run pytest tests/ui -m ui
 ```

@@ -39,7 +39,7 @@ def _make_fake_window():
     （super-class __init__ never called），故用 QWidget + MethodType 绑定，
     parent 参数（QWidget）合法，且能访问真实 BaseSettingsCard/内容控件。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     class _FakeWindow(QWidget):
         pass
@@ -124,8 +124,8 @@ class TestLazyCardContentGuard:
         """
         inst = _make_fake_window()
         with (
-            patch("app.main_widget.get_merged_provider_models", return_value={}),
-            patch("app.main_widget.get_model_capabilities", return_value={}),
+            patch("plugins.foundation.constants.get_merged_provider_models", return_value={}),
+            patch("plugins.qt_frontend.main_widget.get_model_capabilities", return_value={}),
         ):
             # 模拟延迟构建尚未执行：content 为 None 直接调用加载入口
             inst._model_selector_card_content = None

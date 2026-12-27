@@ -18,7 +18,7 @@ pytest.importorskip("PyQt5.QtCore")  # main.py import 链含 Qt（guard 保护�
 
 import main as main_mod  # noqa: E402
 
-_MAIN = Path(__file__).resolve().parent.parent / "main.py"
+_MAIN = Path(__file__).resolve().parent.parent / "plugins" / "qt_frontend" / "desktop.py"
 
 def _deferred_startup_src() -> str:
     tree = ast.parse(_MAIN.read_text(encoding="utf-8"))
@@ -51,7 +51,7 @@ def test_prewarm_thread_after_models_dev_sync():
 
 def test_resolve_context_limit_importable_and_callable_in_thread():
     """导入路径 smoke：预热调用链在子线程可独立执行（真实函数、真实注册表）。"""
-    from app.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
 
     result = {}
 

@@ -19,8 +19,8 @@
 import re
 from pathlib import Path
 
-from app.widgets import card_viewers
-from app.widgets.card_render_core import _SKELETON_CACHE_VERSION
+from plugins.qt_frontend.widgets import card_viewers
+from plugins.qt_frontend.widgets.card_render_core import _SKELETON_CACHE_VERSION
 
 
 def _after_patch_block() -> str:

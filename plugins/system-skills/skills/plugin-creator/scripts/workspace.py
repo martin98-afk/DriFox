@@ -2,12 +2,17 @@
 
 import ast
 import json
-from pathlib import Path
 import re
 import runpy
 import tempfile
+from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
+_FULL_WINDOW = {
+    "web-frontend": "web-frontend.md",
+    "desktop": "desktop-layout.md",
+    "frontend": "independent-frontend.md",
+}
 # 文件与注册入口在随包组件文档中定义。与宿主支持的组件集合做双向回归。
 _REGISTER = {
     "tools",
@@ -21,12 +26,14 @@ _REGISTER = {
     "transports",
     "stream_sinks",
     "engines",
+    "agent_runtimes",
     "context_tiers",
     "budget_resolvers",
 }
 _PATHS = {
     **{key: f"{key}/*.py" for key in _REGISTER},
     "ui": "ui/__init__.py",
+    "services": "services/__init__.py",
     "startup_animation": "startup_animation/__init__.py",
     "hooks": "hooks/hooks.json",
     "agents": "agents/*.md",
@@ -61,7 +68,7 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
         raise ValueError("标题需要 1 到 80 个可见字符")
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         root = Path(tmp) / dest.name
-        if "ui" in keys:
+        if "ui" in keys and ui not in _FULL_WINDOW:
             helpers = runpy.run_path(str(PACKAGE.parent / "ui-plugin-creator/scripts/scaffold_ui.py"))
             if position not in helpers["POSITIONS"] or ui not in helpers["UI_MODES"]:
                 raise ValueError("无效的 UI 入口")
@@ -78,13 +85,23 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
             "components": dict.fromkeys(keys, True),
             "capabilities": [],
         }
+        if ui == "web-frontend":
+            manifest["capabilities"] = [
+                "service.desktop-studio:layout",
+                "session.command",
+                "session.state",
+                "session.events",
+            ]
+            assets = PACKAGE.parent / "ui-plugin-creator/assets/web_frontend"
+            for filename in ("__init__.py", "connection.js", "rich.js"):
+                (root / "ui" / filename).write_bytes((assets / filename).read_bytes())
         path = root / ".drifox-plugin/plugin.json"
         path.parent.mkdir(exist_ok=True)
         path.write_bytes((json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode())
         root.rename(dest)
 
 
-def _check(dest: Path) -> list[str]:
+def _check(dest: Path, ui: str, *, web=False) -> list[str]:
     total = 0
     for p in dest.rglob("*"):
         if p.is_symlink() or p.is_junction() or not (p.is_dir() or p.is_file()):
@@ -103,6 +120,17 @@ def _check(dest: Path) -> list[str]:
     if any(not isinstance(value, str) or not value.strip() for value in manifest["capabilities"]):
         raise ValueError("capabilities 只接受非空的能力名")
     keys = _components([k for k, v in manifest["components"].items() if v is True])
+    if ui == "frontend":
+        if "ui" not in keys:
+            raise ValueError("独立前端需要 ui 组件")
+        if web:
+            for filename in ("index.html", "connection.js"):
+                if not (dest / "ui" / filename).is_file():
+                    raise ValueError(f"Web 前端需要 ui/{filename}")
+        required = {"service.desktop-studio:layout", "session.command", "session.state", "session.events"}
+        missing = required.difference(manifest["capabilities"])
+        if missing:
+            raise ValueError("独立对话前端清单缺少能力声明：" + "、".join(sorted(missing)))
     for key in keys:
         pattern = _PATHS[key]
         files = [
@@ -112,14 +140,18 @@ def _check(dest: Path) -> list[str]:
         ]
         if not files:
             raise ValueError(f"缺少 {pattern}，请按 guide 实现 {key} 的实际功能")
-        if key in _REGISTER or key in ("ui", "startup_animation"):
-            method = {"ui": "register_ui", "startup_animation": "paint"}.get(key, "register")
+        if key in _REGISTER or key in ("ui", "startup_animation", "services"):
+            methods = {
+                "ui": ("register_ui",),
+                "startup_animation": ("paint",),
+                "services": ("apply", "register_services"),
+            }.get(key, ("register",))
             for path in files:
                 tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path.relative_to(dest)))
-                if any(isinstance(n, ast.FunctionDef) and n.name == method for n in tree.body):
+                if any(isinstance(n, ast.FunctionDef) and n.name in methods for n in tree.body):
                     break
             else:
-                raise ValueError(f"{pattern} 缺少 {method} 入口")
+                raise ValueError(f"{pattern} 缺少 {' 或 '.join(methods)} 入口")
         if key in ("mcp", "lsp", "hooks"):
             data = json.loads(files[0].read_bytes())
             if key == "mcp" and isinstance(data, dict):
@@ -141,16 +173,26 @@ def workspace(
     title: str = "",
     position: str = "right",
     ui: str = "native",
+    steps=None,
+    report=None,
+    round_id="",
+    winner="",
+    reason="",
 ) -> str:
     drafts = base / "plugin-drafts"
     if drafts.resolve() != drafts:
         raise ValueError("草稿根目录不能是链接")
+    if ui in _FULL_WINDOW and components is None and action in {"guide", "create"}:
+        components = ["ui"]
     if action == "guide":
         if not components:
             return "可制作的组件和入口\n" + "\n".join(f"{key}  {value}" for key, value in sorted(_PATHS.items()))
         keys = _components(components)
         if len(keys) != 1:
             raise ValueError("每次查询一种组件")
+        if keys[0] == "ui" and ui in _FULL_WINDOW:
+            guide = PACKAGE.parent / "ui-plugin-creator/references" / _FULL_WINDOW[ui]
+            return guide.read_text(encoding="utf-8")
         if keys[0] == "ui" and ui == "web-list":
             guide = PACKAGE.parent / "ui-plugin-creator/references/webview-performance.md"
             return guide.read_text(encoding="utf-8")
@@ -168,7 +210,24 @@ def workspace(
             if drafts.is_dir()
             else []
         )
-        return f"独立草稿目录 {drafts}\n" + "\n".join(sorted(existing))
+        rows = []
+        for item in sorted(existing):
+            pointer = base / "plugin-previews" / item / "passed.json"
+            if pointer.is_file() and pointer.resolve() == pointer:
+                try:
+                    record = json.loads(pointer.read_bytes())
+                    if isinstance(record, dict) and record.get("pending_round"):
+                        item += f" · 待选版，review(name={item}) 查看画面并 choose"
+                except OSError, ValueError:
+                    pass
+            rows.append(item)
+        return f"独立草稿目录 {drafts}\n" + "\n".join(rows)
+    if action == "review" and not name:
+        archive = base / "plugin-previews"
+        options = [entry.parent.name for entry in archive.glob("*/passed.json") if entry.resolve() == entry]
+        if len(options) != 1:
+            raise ValueError("请用 name 指定要查看的插件短名")
+        name = options[0]
     if (
         not isinstance(name, str)
         or not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", name)
@@ -181,13 +240,56 @@ def workspace(
         raise ValueError("草稿目录不能是链接")
     if action == "create":
         keys = _components(components)
+        if ui in _FULL_WINDOW and "ui" not in keys:
+            raise ValueError("整窗接管需要 ui 组件")
         drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
         _create(dest, keys, title or name, position, ui)
+        if ui in _FULL_WINDOW:
+            if ui == "web-frontend":
+                return f"创建完成 {dest}。整窗命令 /{name.replace('-', '')}。已有会话桥接。需要设置、审批、插件页时按 guide 编辑草稿 .drifox-plugin/plugin.json 的 capabilities 数组即可，网页操作名无需逐项查询。直接写 ui/index.html 和可选 ui/designs.json，用 trial 或 compare 试运行。"
+            if ui == "frontend":
+                return f"已创建空白前端 {dest}，按 guide 从零做多套设计，用 compare(name={name},ui=frontend) 运行、观察和修复，再 choose 选优。单案可用 trial。"
+            return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查，保留 ui={ui} 参数。"
         return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
-    if action == "check":
+    web = ui == "web-frontend"
+    if web:
+        ui = "frontend"
+    multi = dest / "ui/designs.json"
+    if ui == "native" and action in ("compare", "review", "choose", "trial", "restore"):
+        ui = "frontend"
+    pointer = base / "plugin-previews" / name / "passed.json"
+    if (
+        action in ("compare", "review", "choose")
+        or action == "trial"
+        and ui == "frontend"
+        and (
+            multi.is_file()
+            or (pointer.is_file() and pointer.resolve() == pointer and json.loads(pointer.read_bytes()).get("round_id"))
+        )
+    ):
+        if ui != "frontend":
+            raise ValueError("多方案需要 ui=frontend")
+        review = runpy.run_path(str(PACKAGE / "scripts/frontend_review.py"))
+        if action == "review":
+            return review["review"](dest, report, winner)
+        if action == "choose":
+            return review["choose"](dest, round_id, winner, reason, report)
+        return review["compare"](
+            dest, PACKAGE.parents[3], lambda root, kind: _check(root, kind, web=web), steps, report
+        )
+    if action == "restore":
+        if ui != "frontend":
+            raise ValueError("restore 只恢复独立前端草稿")
+        return runpy.run_path(str(PACKAGE / "scripts/frontend_trial.py"))["restore"](dest)
+    if action in {"check", "trial"}:
         try:
-            keys = _check(dest)
+            keys = _check(dest, ui, web=web)
         except SyntaxError as exc:
             raise ValueError(f"{exc.filename} 第 {exc.lineno} 行 {exc.msg}") from exc
+        if action == "trial":
+            if ui != "frontend" or keys != ["ui"]:
+                raise ValueError("trial 仅接受 ui=frontend 的纯界面草稿")
+            script = PACKAGE / "scripts/frontend_trial.py"
+            return runpy.run_path(str(script))["trial"](dest, PACKAGE.parents[3], steps, report=report)
         return f"{dest} 的 {', '.join(keys)} 已通过清单、入口和静态导入检查。尚未运行或安装。"
-    raise ValueError("支持 list、guide、create、check")
+    raise ValueError("支持 list、guide、create、check、trial、compare、review、choose、restore")

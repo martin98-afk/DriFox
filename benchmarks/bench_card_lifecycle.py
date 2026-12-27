@@ -40,8 +40,8 @@ def run(rounds: int, card_count: int, native_delete: bool) -> None:
 
     app = QApplication([])
     logger.remove()
-    from app.widgets.message_card import MessageCard
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     proc = psutil.Process()
     tracked_cards = weakref.WeakSet()

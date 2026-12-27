@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 
 def test_copy_refreshes_share_snapshot_before_export(qapp, monkeypatch):
-    from app.widgets.cards.floating import share_card
+    from plugins.qt_frontend.widgets.cards.floating import share_card
 
     content = share_card.ShareCardContent()
     initial = {"title": "会话", "messages": [{"role": "user", "content": "问题"}]}

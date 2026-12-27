@@ -24,7 +24,7 @@ from PyQt5.QtCore import QObject, QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication
 
-from app.utils import scroll_tuning
+from plugins.qt_frontend.utils import scroll_tuning
 
 
 class _FakeBar:
@@ -296,7 +296,7 @@ class _FrameClock:
 
 @pytest.fixture
 def smooth(flt, monkeypatch):
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
@@ -348,9 +348,51 @@ def test_direct_input_preempts_transition(smooth, source):
 
 
 def test_reduced_motion_skips_wheel_timer(smooth, monkeypatch):
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
     assert smooth.handle_wheel(_wheel(angle=-120))
     assert smooth._area.vbar.value() == 2560
     assert smooth._timer is None
+
+
+@pytest.mark.parametrize("precise", [True, False])
+def test_diagonal_input_uses_main_scroll_axis(flt, precise, monkeypatch):
+    monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
+    area = flt._area
+    area.hbar = _FakeBar()
+
+    def move(x, y):
+        vector = QPoint(x, y)
+        event = QWheelEvent(
+            QPointF(),
+            QPointF(),
+            vector if precise else QPoint(),
+            QPoint() if precise else vector,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        return flt.handle_wheel(event)
+
+    distance = 120 if precise else 4
+    assert move(-120, 1)
+    assert (area.hbar.value(), area.vbar.value()) == (2500 + distance, 2500)
+    assert move(-1, 120)
+    assert (area.hbar.value(), area.vbar.value()) == (2500 + distance, 2500 - distance)
+    area.hbar.setValue(0)
+    assert not move(120, -1)  # 横向到头不能把微小的垂直分量传给本区
+    assert area.vbar.value() == 2500 - distance
+    area.vbar = _FakeBar(0, 0)
+    assert move(-80, 120) and area.hbar.value() > 0
+
+
+def test_hidden_viewport_stops_pending_scroll(smooth):
+    from PyQt5.QtCore import QEvent
+
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    before = _advance(smooth, 25)
+    smooth.eventFilter(None, QEvent(QEvent.Type.Hide))
+    assert not smooth._timer.isActive()
+    assert _advance(smooth, 100) == before

@@ -164,7 +164,7 @@ def test_title_request_refreshes_pool(monkeypatch):
     fresh_pool = _pool()
     ctrl = module._TitleController(initial_pool)
 
-    import app.plugins.capabilities.resolve as resolve
+    import plugins.extension_host.capabilities.resolve as resolve
 
     monkeypatch.setattr(resolve, "pool_for", lambda *a, **kw: fresh_pool)
 

@@ -31,8 +31,8 @@ import pytest
 pytest.importorskip("PyQt5.QtWidgets")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_MAIN_WIDGET = _REPO_ROOT / "app" / "main_widget.py"
-_HISTORY_MGR = _REPO_ROOT / "app" / "utils" / "history_manager.py"
+_MAIN_WIDGET = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+_HISTORY_MGR = _REPO_ROOT / "plugins" / "session_storage" / "utils" / "history_manager.py"
 
 
 def _load_method(path: Path, cls_name: str, name: str) -> ast.FunctionDef:
@@ -79,7 +79,7 @@ class TestInflightWaitTimeout:
 
     def test_default_timeout_at_most_2s(self):
         sys.path.insert(0, str(_REPO_ROOT))
-        from app.utils.history_manager import HistoryManager
+        from plugins.session_storage.utils.history_manager import HistoryManager
 
         sig = inspect.signature(HistoryManager._wait_inflight_saves)
         default = sig.parameters["timeout"].default

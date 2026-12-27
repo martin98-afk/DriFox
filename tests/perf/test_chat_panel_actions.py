@@ -21,7 +21,7 @@ def _measure(label, action, qapp, rounds=9):
 
 
 def test_share_switching(qapp, qtbot):
-    from app.widgets.cards.floating.share_card import ShareCardContent
+    from plugins.qt_frontend.widgets.cards.floating.share_card import ShareCardContent
 
     card = ShareCardContent()
     qtbot.addWidget(card)
@@ -45,9 +45,9 @@ def test_share_switching(qapp, qtbot):
 
 
 def test_activity_sync(qapp, qtbot):
-    from app.core.conversation.activity import ActivityRow, ActivityState
-    from app.widgets.activity_strip import ActivityStrip
-    from app.widgets.tab_panel import TabPanel
+    from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+    from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     qtbot.addWidget(panel)
@@ -74,7 +74,7 @@ def test_activity_sync(qapp, qtbot):
 def test_dense_user_search(qapp, qtbot, body, query):
     from PyQt5.QtWidgets import QTextEdit
 
-    from app.widgets.message_search import highlight_user_text
+    from plugins.qt_frontend.widgets.message_search import highlight_user_text
 
     edit = QTextEdit()
     qtbot.addWidget(edit)

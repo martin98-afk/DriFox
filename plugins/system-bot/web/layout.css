@@ -292,6 +292,17 @@
 .dri-presets button{color:var(--dri-text)}
 .dri-dialog footer[data-hint]::before{content:attr(data-hint);font-size:12px;color:var(--bt-ink-2);margin-right:auto;align-self:center}
 .dri-schedule-editor{padding-bottom:16px;border-bottom:1px solid var(--bt-line)}
+.dri-schedule-once{display:flex;gap:12px;flex-wrap:wrap}
+.dri-schedule-once>label{flex:1 1 144px;min-width:0}
+.dri-schedule-times,.dri-schedule-actions{display:flex;flex-wrap:wrap;gap:8px}
+.dri-schedule-times .soft-button{font-size:12px;padding:5px 10px}
+.dri-schedule-actions{justify-content:flex-end;margin-top:16px}
+.dri-schedule-actions .soft-button{padding:7px 16px}
+.dri-schedule-header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+.dri-schedule-header .soft-button,.dri-schedule-actions button[type=submit]{background:var(--bt-accent);color:var(--bt-accent-ink)}
+.dri-schedule-error:empty{display:none}
+.dri-schedule-editor .dri-schedule-error{color:var(--bt-danger,#d44141);margin:10px 0 0;font-size:13px}
+.dri-schedule-editor [aria-invalid=true]{outline:1px solid var(--bt-danger,#d44141)}
 .dri-storage header p{max-height:12vh;overflow:auto;user-select:text}
 .dri-dialog header{max-height:36vh;overflow:auto;flex:none}
 .dri-dialog footer{flex:none}

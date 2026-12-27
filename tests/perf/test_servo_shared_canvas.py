@@ -13,8 +13,8 @@ from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 import pytest
 
-from app.widgets.message_card import MessageCard
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 from tools.perf.benchmark_core import footprint_mb as mac_footprint
 
 MEMORY_METRIC = "phys_footprint" if sys.platform == "darwin" else "rss"
@@ -301,7 +301,7 @@ def test_history_scroll_and_stream(qtbot, monkeypatch):
         paint_end = []
         exposed = []
         if os.getenv("DRIFOX_CANVAS_PAINT_CLOCK") == "1":
-            from app.widgets.card_viewers import CodeWebViewer
+            from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
             paint = CodeWebViewer.paintEvent
 
@@ -534,7 +534,7 @@ def test_light_card_budget(qtbot):
 
 def test_export_scrolled_compositor_band(qtbot):
     """原生位移在导出时撤销，拼图结束恢复阅读位置。"""
-    from app.widgets.message_png_export import CaptureStep
+    from plugins.qt_frontend.widgets.message_png_export import CaptureStep
 
     area = QScrollArea()
     qtbot.addWidget(area)

@@ -7,9 +7,9 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent, QEventLoop, QTimer, QVariantAnimation
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.motion import Animations
-from app.widgets.history_first_paint import HistoryFirstPaintGate, capture_chat_frame
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.history_first_paint import HistoryFirstPaintGate, capture_chat_frame
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = pytest.mark.perf
 requires_servo = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
@@ -71,7 +71,7 @@ def test_crossfade_cost(qapp, qtbot, monkeypatch):
 
 @requires_servo
 def test_picker_selection_cost(qtbot):
-    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
     picker = ModelSelectorCardContent()
     qtbot.addWidget(picker)
@@ -95,7 +95,7 @@ def test_picker_selection_cost(qtbot):
 
 @requires_servo
 def test_label_layout_cost(qtbot):
-    from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
     row = {"type": "models", "key": "models", "items": [{"name": "initial", "enabled": True}]}
     page = SettingsWebPage({"sections": [{"rows": [row]}]}, values_provider=dict, writers={})

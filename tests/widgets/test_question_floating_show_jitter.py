@@ -42,9 +42,9 @@ if str(_REPO_ROOT) not in sys.path:
 from PyQt5.QtCore import QEventLoop, QTimer
 from PyQt5.QtWidgets import QApplication, QSplitter, QVBoxLayout, QWidget
 
-from app.widgets.cards.card_container import BottomCardContainer, CardContainer, ContainerType
-from app.widgets.cards.card_manager import CardManager
-from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer, CardContainer, ContainerType
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager
+from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
 _QUESTIONS = [
     {

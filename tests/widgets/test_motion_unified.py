@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""统一动效层（app/utils/motion.py + Animations token）回归测试
+"""统一动效层（plugins/qt_frontend/utils/motion.py + Animations token）回归测试
 
 覆盖三类守卫：
 
@@ -14,7 +14,7 @@
 
 import pytest
 
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.utils.design_tokens import Animations
 
 pytestmark = pytest.mark.usefixtures("qapp")
 
@@ -64,7 +64,7 @@ def test_retarget_starts_from_current_value(qapp):
     from PyQt5.QtCore import QVariantAnimation
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import retarget
+    from plugins.qt_frontend.utils.motion import retarget
 
     host = QWidget()
     anim = QVariantAnimation(host)
@@ -79,7 +79,7 @@ def test_retarget_interrupt_resumes_without_jump(qapp):
     from PyQt5.QtCore import QVariantAnimation
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import retarget
+    from plugins.qt_frontend.utils.motion import retarget
 
     host = QWidget()
     anim = QVariantAnimation(host)
@@ -95,7 +95,7 @@ def test_fade_can_reverse_and_snap_during_playback(qapp, monkeypatch):
     from PyQt5.QtCore import QAbstractAnimation
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import fade_widget
+    from plugins.qt_frontend.utils.motion import fade_widget
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     widget = QWidget()
@@ -117,7 +117,7 @@ def test_retarget_skips_subpixel_change(qapp):
     from PyQt5.QtCore import QVariantAnimation
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import retarget
+    from plugins.qt_frontend.utils.motion import retarget
 
     host = QWidget()
     anim = QVariantAnimation(host)
@@ -130,7 +130,7 @@ def test_retarget_returns_false_when_motion_disabled(qapp, monkeypatch):
     from PyQt5.QtCore import QVariantAnimation
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils import motion as motion_mod
+    from plugins.qt_frontend.utils import motion as motion_mod
 
     monkeypatch.setattr(motion_mod.Animations, "motion_enabled", classmethod(lambda cls: False))
     host = QWidget()
@@ -150,7 +150,7 @@ def test_height_animator_releases_min_and_max(qapp):
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import HeightAnimator
+    from plugins.qt_frontend.utils.motion import HeightAnimator
 
     box = QWidget()
     box.resize(200, 0)
@@ -172,7 +172,7 @@ def test_loop_timer_respects_visibility_gate(qapp):
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import LoopTimer
+    from plugins.qt_frontend.utils.motion import LoopTimer
 
     hidden = QWidget()  # 故意不 show()
     ticks = {"n": 0}
@@ -189,7 +189,7 @@ def test_loop_timer_respects_custom_gate(qapp):
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import LoopTimer
+    from plugins.qt_frontend.utils.motion import LoopTimer
 
     host = QWidget()
     host.show()
@@ -209,18 +209,18 @@ def test_loop_timer_respects_custom_gate(qapp):
 # ── 静态守卫：改造过的调用点不得退化 ──────────────────────────────
 
 _SRC = {
-    "motion": "app/utils/motion.py",
-    "sidebar": "app/widgets/sidebar_hover_preview.py",
-    "tree": "app/widgets/workspace_tree.py",
-    "titlebar": "app/widgets/custom_title_bar.py",
-    "tabwin": "app/widgets/tab_manager_window.py",
-    "tabpanel": "app/widgets/tab_panel.py",
-    "scrollbtn": "app/widgets/scroll_to_bottom_button.py",
-    "viewer": "app/widgets/markdown_block_viewer.py",
-    "card": "app/widgets/cards/card_container.py",
-    "stop_btn": "app/widgets/stop_button.py",
+    "motion": "plugins/qt_frontend/utils/motion.py",
+    "sidebar": "plugins/qt_frontend/widgets/sidebar_hover_preview.py",
+    "tree": "plugins/qt_frontend/widgets/workspace_tree.py",
+    "titlebar": "plugins/qt_frontend/widgets/custom_title_bar.py",
+    "tabwin": "plugins/qt_frontend/widgets/tab_manager_window.py",
+    "tabpanel": "plugins/qt_frontend/widgets/tab_panel.py",
+    "scrollbtn": "plugins/qt_frontend/widgets/scroll_to_bottom_button.py",
+    "viewer": "plugins/qt_frontend/widgets/markdown_block_viewer.py",
+    "card": "plugins/qt_frontend/widgets/cards/card_container.py",
+    "stop_btn": "plugins/qt_frontend/widgets/stop_button.py",
     "arc": "plugins/assistant_hub/ui/arc_stack.py",
-    "subagent": "app/widgets/cards/floating/sub_agent_compact_widget.py",
+    "subagent": "plugins/qt_frontend/widgets/cards/floating/sub_agent_compact_widget.py",
 }
 
 
@@ -270,7 +270,7 @@ def test_no_hardcoded_duration_regression(key):
 def test_loop_timer_suspends_and_resumes_only_when_requested(qtbot):
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import LoopTimer
+    from plugins.qt_frontend.utils.motion import LoopTimer
 
     host = QWidget()
     qtbot.addWidget(host)
@@ -289,8 +289,8 @@ def test_loop_timer_suspends_and_resumes_only_when_requested(qtbot):
 def test_composer_hover_reverses_without_reset_frame(qtbot, monkeypatch):
     from PyQt5.QtCore import QEvent
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.composer_buttons import ComposerButton
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.composer_buttons import ComposerButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     button = ComposerButton(None)
@@ -311,7 +311,7 @@ def test_composer_hover_reverses_without_reset_frame(qtbot, monkeypatch):
 def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypatch):
     from PyQt5.QtWidgets import QGraphicsOpacityEffect, QWidget
 
-    from app.utils.design_tokens import Animations, fade_in_widget
+    from plugins.qt_frontend.utils.design_tokens import Animations, fade_in_widget
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     widget = QWidget()
@@ -329,7 +329,7 @@ def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypa
 def test_session_title_and_arrow_share_one_hover(qtbot, monkeypatch, enabled):
     from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QApplication
-    from app.widgets.ui_helpers import TitleEditWidget
+    from plugins.qt_frontend.widgets.ui_helpers import TitleEditWidget
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: enabled)
     title = TitleEditWidget("短标题")

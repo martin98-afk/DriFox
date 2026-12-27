@@ -7,14 +7,14 @@ import pytest
 
 @pytest.fixture
 def focus_mode(ui_app, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry()
     name = "system-message-output"
     assert registry.load_plugin(name, Path(__file__).resolve().parents[2] / "plugins" / name)
     try:
         mode = registry.get_ui_module("message_output:focus-summary")
-        monkeypatch.setattr("app.plugins.contracts.message_layout.selected_mode", lambda: mode)
+        monkeypatch.setattr("plugins.qt_frontend.contracts.message_layout.selected_mode", lambda: mode)
         yield mode
     finally:
         registry.unload_plugin(name)

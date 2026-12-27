@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from app.utils.design_tokens import Animations
-from app.widgets.cards.floating import share_card as ui
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.cards.floating import share_card as ui
 
 
 @pytest.mark.parametrize("size", [0, 399, 400, 401, 5000])

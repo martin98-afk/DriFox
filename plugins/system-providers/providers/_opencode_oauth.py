@@ -68,7 +68,7 @@ _SSL_CONTEXT = None
 def _cache_dir():
     global _CACHE_DIR
     if _CACHE_DIR is None:
-        from app.plugins.sdk import get_app_data_dir
+        from drifox_zero.sdk import get_app_data_dir
 
         _CACHE_DIR = get_app_data_dir() / "opencode_oauth" / "cache"
         _CACHE_DIR.mkdir(parents=True, exist_ok=True)

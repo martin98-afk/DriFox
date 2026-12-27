@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """渲染副本注入（message_extras）测试：materialize_batch_with_extras 纯逻辑。"""
 
-from app.widgets.ui_helpers import materialize_batch_with_extras
+from plugins.qt_frontend.widgets.ui_helpers import materialize_batch_with_extras
 
 
 def test_no_sentinel_returns_same_list():

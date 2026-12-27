@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout
 
-from app.widgets.message_card import MessageCard, PlainTextViewer
+from plugins.qt_frontend.widgets.message_card import MessageCard, PlainTextViewer
 
 _WORDS = [
     "你好",

@@ -6,8 +6,8 @@
 ``"Platform.WECOM"`` 而非 ``"wecom"``。枚举删除后，宿主契约只剩
 ``MessageEvent.platform: str``，第三方平台与内置平台同构。
 """
-from app.gateway.base import MessageEvent
-from app.plugins.contracts.gateway_platform import GatewayPlatformDef
+from plugins.integrations.gateway.base import MessageEvent
+from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
 
 
 class TestPlatformIdSemantics:

@@ -6,21 +6,21 @@ from threading import Barrier
 import orjson
 import pytest
 
-from app.core.context.budget import check_request_budget
-from app.core.context.pipeline import ContextPipeline
-from app.core.conversation.message_content import consolidate_messages
-from app.core.tools import tool_result_persister
-from app.plugins.contracts.context_policy import CACHE_INVALIDATE, STAGE_SEND, TierOutcome
-from app.plugins.contracts.message_serializer import SerializeContext
-from app.plugins.contracts.model_adapter import ProtocolFlags
-from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+from plugins.conversation_engine.core.context.budget import check_request_budget
+from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+from plugins.conversation_engine.core.conversation.message_content import consolidate_messages
+from plugins.tool_runtime.execution import tool_result_persister
+from plugins.conversation_engine.contracts.context_policy import CACHE_INVALIDATE, STAGE_SEND, TierOutcome
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
 
 @pytest.fixture
 def pipeline(tmp_path, monkeypatch):
-    monkeypatch.setattr(tool_result_persister, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     registry = ContextPolicyRegistry()
-    from app.plugins.registries.context_policy_registry import PipelineLayout
+    from plugins.conversation_engine.registries.context_policy_registry import PipelineLayout
 
     # 长结果整条落盘是可选步骤，本组用例显式启用。
     registry._layout = PipelineLayout(order=("tool_normalize", "tool_offload", "tool_result_shape", "codex_tool_output"))
@@ -89,7 +89,7 @@ def test_appending_after_reload_preserves_wire_prefix(pipeline, monkeypatch, res
 
 
 def test_budget_check_counts_tools_and_leaves_payload_intact(monkeypatch):
-    from app.core.context import budget
+    from plugins.conversation_engine.core.context import budget
 
     warnings = []
     # 独立于插件能力审计的日志，仍验证预算模块自身的全部警告。

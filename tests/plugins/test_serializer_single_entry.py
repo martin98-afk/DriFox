@@ -9,9 +9,9 @@
 
 import pytest
 
-from app.core.conversation import message_content as mc
-from app.plugins.contracts.message_serializer import SerializeContext, SerializeResult
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.core.conversation import message_content as mc
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext, SerializeResult
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
 from importlib import import_module
 OpenAIChatSerializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer
 
@@ -63,7 +63,7 @@ class TestSingleEntryEquivalence:
 class TestWorkerSingleEntry:
     @pytest.fixture()
     def fresh_serializer_registry(self, monkeypatch):
-        from app.plugins.registries.serializer_registry import SerializerRegistry
+        from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
         reg = SerializerRegistry()
         monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -71,7 +71,7 @@ class TestWorkerSingleEntry:
 
     @pytest.fixture()
     def fresh_adapter_registry(self, monkeypatch):
-        from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+        from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
         reg = ModelAdapterRegistry()
         monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: reg))
@@ -97,7 +97,7 @@ class TestWorkerSingleEntry:
 
         fresh_serializer_registry.register(_DemoSerializer(), source="plugin:demo")
         fresh_adapter_registry.register(_DemoAdapter(), source="plugin:demo")
-        from app.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
         worker = OpenAIChatWorker(
             messages=[{"role": "user", "content": "hi"}],
@@ -107,8 +107,17 @@ class TestWorkerSingleEntry:
         cache = worker._build_api_messages_cache()
         assert cache == [{"role": "user", "content": "DEMOdemo"}], "serializer_id 应被 adapter 指定并消费（demo 序列化器生效）"
 
-    def test_worker_responses_kwargs_via_single_entry(self, fresh_serializer_registry, fresh_adapter_registry):
-        """worker _build_responses_kwargs 走单入口取 input_items/instructions"""
+    def test_worker_responses_kwargs_via_single_entry(self, fresh_serializer_registry, fresh_adapter_registry, monkeypatch):
+        """使用真实 Responses 通道验证发给客户端的 input 和 instructions。"""
+        from unittest.mock import MagicMock
+
+        from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+
+        flags = ProtocolFlags(serializer_id="demo", protocol="responses")
+        transport = import_module("plugins.system-transports.transports.openai_responses").OpenAIResponsesTransport()
+        transports = TransportRegistry()
+        transports.register(transport)
+        monkeypatch.setattr(TransportRegistry, "get_instance", staticmethod(lambda: transports))
 
         class _DemoSerializer:
             id = "demo"
@@ -123,27 +132,34 @@ class TestWorkerSingleEntry:
                 return 9
 
             def protocol_flags(self, llm_config):
-                return ProtocolFlags(serializer_id="demo", use_responses_api=True)
+                return flags
 
         fresh_serializer_registry.register(_DemoSerializer(), source="plugin:demo")
         fresh_adapter_registry.register(_DemoAdapter(), source="plugin:demo")
-        from app.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
         worker = OpenAIChatWorker(
             messages=[{"role": "user", "content": "hi"}],
             session_messages=[],
             llm_config={"API_URL": "https://api.openai.com/v1", "模型名称": "gpt-5.6-luna"},
         )
-        kwargs = worker._build_responses_kwargs([{"role": "user", "content": "hi"}])
+        client = MagicMock()
+        monkeypatch.setattr(worker, "_get_http_client", lambda **options: client)
+        bound = worker._get_chat_transport("openai_responses")
+        stream = bound.create_stream(worker.llm_config, worker.messages)
+        stream.close()
+        client.responses.create.assert_called_once()
+        kwargs = client.responses.create.call_args.kwargs
+        assert not flags.use_responses_api, "调用方复用的协议配置被修改"
         assert kwargs["input"] == [{"type": "message", "role": "user", "content": []}]
         assert kwargs["instructions"] == "DEMO-INSTR"
 
     def test_default_path_unchanged(self, fresh_serializer_registry, fresh_adapter_registry):
         """默认路径：无 demo 适配器 → openai 序列化器，行为与薄壳前等价"""
-        from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+        from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
         warmup_runtime_components()
-        from app.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
         worker = OpenAIChatWorker(
             messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],

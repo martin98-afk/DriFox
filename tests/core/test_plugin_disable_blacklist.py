@@ -11,14 +11,14 @@ plugin-marketplace）拒绝禁用（禁用会断核心链路且无法恢复）�
 
 from pathlib import Path
 
-from app.plugins.managers.plugin_manager import PluginManager
+from plugins.extension_host.managers.plugin_manager import PluginManager
 
 _TEST_PLUGIN = "test-disable-list"
 
 
 def test_blacklist_rejects_core_plugins(tmp_path, monkeypatch):
     """黑名单插件（system/plugin-marketplace）拒绝禁用，无论 manifest type。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     assert "plugin-marketplace" in PluginManager._NON_DISABLEABLE
     # 「system」单体已按组件拆分为 system-* 系列，名单中不再有条目名 "system"
@@ -45,7 +45,7 @@ def test_builtin_system_type_plugin_can_be_disabled(tmp_path, monkeypatch):
     plugin_dir = _make_fake_plugin(tmp_path, _TEST_PLUGIN, "system")
 
     # 依赖检查会读取平台、API 和前置版本，使用与正式扫描相同的 PluginInfo。
-    from app.plugins.managers.plugin_manager import PluginInfo
+    from plugins.extension_host.managers.plugin_manager import PluginInfo
 
     info = PluginInfo(_TEST_PLUGIN, {"name": _TEST_PLUGIN, "type": "system"}, plugin_dir)
     monkeypatch.setattr(pm, "_unload_plugin_components", lambda name: None)

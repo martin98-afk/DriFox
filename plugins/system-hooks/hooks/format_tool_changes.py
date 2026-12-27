@@ -18,7 +18,7 @@ plugin_manager / mcp_tools），含：
 """
 
 import json
-from app.plugins.sdk import tool_registry_api
+from drifox_zero.sdk import tool_registry_api
 
 _ACTION_NAMES = {
     "installed": "插件已安装",

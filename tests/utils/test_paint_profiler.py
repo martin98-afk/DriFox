@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import QApplication, QWidget  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.utils import paint_profiler  # noqa: E402
+from plugins.qt_frontend.utils import paint_profiler  # noqa: E402
 
 
 @pytest.fixture(scope="module")

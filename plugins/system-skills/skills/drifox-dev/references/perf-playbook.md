@@ -45,8 +45,8 @@ pytest tests/perf -m perf                       # perf 标记基准（≥30s 的
 
 | 工具 | 位置 | 用途 |
 |------|------|------|
-| `app/core/infra/crash_handler.py` | 崩溃处理入口 |
-| `app/utils/veh_minidump.py` | VEH 异常捕获 + minidump；日志含全线程 Python 栈（崩溃线程★ + native_id 对照）、寄存器、libffi/_ctypes/Qt/sip 模块路径审计 |
+| `plugins/foundation/infra/crash_handler.py` | 崩溃处理入口 |
+| `plugins/foundation/utils/veh_minidump.py` | VEH 异常捕获 + minidump；日志含全线程 Python 栈（崩溃线程★ + native_id 对照）、寄存器、libffi/_ctypes/Qt/sip 模块路径审计 |
 | `tests/utils/veh_selfcheck.py` | 独立子进程的主动崩溃自检 |
 
 **排查顺序**

@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QEvent, QObject
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.utils.design_tokens import Animations
 from tests.ui.test_scroll_stability import _wheel, chat  # noqa: F401
 
 pytestmark = pytest.mark.ui

@@ -130,7 +130,7 @@ def _find_host(window_id: str) -> Any:
     """
     wid = str(window_id or "")
     try:
-        from app.plugins.sdk import TabManagerWindow, alive_window_instances
+        from drifox_zero.sdk import TabManagerWindow, alive_window_instances
 
         if wid:
             for win in alive_window_instances():

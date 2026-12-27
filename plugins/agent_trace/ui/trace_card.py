@@ -55,7 +55,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import SearchLineEdit
+from drifox_zero.sdk import SearchLineEdit
 
 from .detail_panel import DetailPanel
 from .request_inspector import RequestInspector
@@ -72,7 +72,7 @@ from .trace_models import (
 )
 from .turn_list_widget import TurnListWidget
 
-from app.plugins.sdk import tool_registry_api
+from drifox_zero.sdk import tool_registry_api
 
 TOP_BAR_H = 54
 BOTTOM_BAR_H = 30
@@ -87,9 +87,29 @@ _PLUGIN_NAME = "agent_trace"
 
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
+
+
+def _fox_status(session_id):
+    """可选服务不缓存句柄，插件换代或卸载后下个心跳立即重取。"""
+    if session_id:
+        try:
+            from collections.abc import Mapping
+
+            from drifox_zero.sdk import pool_for
+
+            pool = pool_for(surface="ui") if callable(pool_for) else None
+            key = "service.fox-runtime:summary"
+            if isinstance(pool, Mapping) and key in pool and (row := pool[key](session_id)):
+                return (
+                    f"最近一次 Fox 运行 · {row['steps']} 步 · 已使用许可 {row['consumed']} 次 · "
+                    f"拒绝 {row['denied']} 次 · 已核验 {row['verified']} 项 · 复用读取 {row['reused']} 次"
+                )
+        except Exception:
+            pass
+    return ""
 
 
 def _tool_api(kind: str = "read"):
@@ -427,7 +447,7 @@ class TraceCardWidget(QWidget):
         # 对测试 FakeMainWidget 或极简宿主，兜底订阅 UIEventBus 并保存句柄以便 close/销毁清理。
         if not subscribed_roles:
             try:
-                from app.plugins.sdk import UIEventBus
+                from drifox_zero.sdk import UIEventBus
 
                 bus = UIEventBus.get_instance()
                 bus.subscribe("tab_switched", _on_tab_switched)
@@ -942,7 +962,9 @@ class TraceCardWidget(QWidget):
             self._turn_list.repaint_pending()
         if c is not None:
             self._dot.set_state("busy" if c.has_pending else "idle")
-            self._status_label.setText("进行中" if c.has_pending else "已就绪")
+            info = _fox_status(self._active_sid)
+            self._status_label.setText(("进行中" if c.has_pending else "已就绪") + (" · Fox 记录" if info else ""))
+            self._status_label.setToolTip(info)
 
     # ──────────────────── 工具 schema / 系统提示词 ────────────────────
 

@@ -23,8 +23,8 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.card_render_core import _render_tool_streaming_block  # noqa: E402
-from app.widgets.render_helpers import render_tool_block  # noqa: E402
+from plugins.qt_frontend.widgets.card_render_core import _render_tool_streaming_block  # noqa: E402
+from plugins.qt_frontend.widgets.render_helpers import render_tool_block  # noqa: E402
 
 # 与真实页面同源的少量页面级 CSS（其余盒模型均为块 HTML 内联 style）
 PAGE_CSS = """
@@ -136,7 +136,7 @@ CASES = [
 def main() -> None:
     app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-    from app.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
 
     view = WebView()
     view.resize(760, 560)

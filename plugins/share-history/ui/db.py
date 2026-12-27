@@ -57,9 +57,7 @@ def records_lock(records_path: Path):
 
 def parse_records(payload: bytes) -> list[dict]:
     rows = json.loads(payload)
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict) or type(row.get("id")) is not int for row in rows
-    ):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get("id")) is not int for row in rows):
         raise ValueError("分享记录格式无效")
     return rows
 
@@ -167,38 +165,54 @@ def _delete_records(records: list[dict], removed: list[dict]) -> bool:
         return False
 
 
-def delete_record(record_id: int) -> bool:
+def delete_record(record_id: int, *, expected: dict | None = None) -> bool:
     """删除单条分享记录"""
     with records_lock(get_records_path()):
         records = _load_records()
         if records is None:
             return False
-        new_records = [r for r in records if r.get("id") != record_id]
-        if len(new_records) == len(records):
-            return False  # 未找到
-        ok = _delete_records(new_records, [r for r in records if r.get("id") == record_id])
+        # 同步可能复用编号，只有唯一且仍与弹窗一致的记录可以删除。
+        matches = [i for i, row in enumerate(records) if row.get("id") == record_id]
+        if len(matches) != 1:
+            return False
+        removed = records.pop(matches[0])
+        if expected is not None and _display_record(removed) != expected:
+            return False
+        ok = _delete_records(records, [removed])
         if ok:
             logger.debug(f"[ShareRecords] 删除记录 id={record_id}")
         return ok
 
 
-def get_records(limit: int = 500) -> List[Dict[str, Any]]:
-    """获取分享记录列表，按时间倒序"""
-    records = _load_records() or []
-    for row in records:
-        if isinstance(row.get("extra_info"), str):
-            try:
-                row["extra_info"] = json.loads(row["extra_info"])
-            except (json.JSONDecodeError, TypeError):
-                row["extra_info"] = {}
-    return records[:limit]
+def _display_record(record: dict) -> dict:
+    """旧版 extra_info 是 JSON 字符串，读取和清空前使用同一份显示格式。"""
+    extra = record.get("extra_info")
+    if not isinstance(extra, str):
+        return record
+    try:
+        extra = json.loads(extra)
+    except ValueError:
+        extra = {}
+    return {**record, "extra_info": extra}
 
 
-def clear_all_records() -> bool:
-    """清空全部分享记录"""
+def get_records(limit: int | None = 500) -> List[Dict[str, Any]]:
+    """按时间倒序读取。工作台传 None 以显示并搜索全部记录。"""
+    records = _load_records()
+    if records is None:
+        raise OSError("无法读取分享记录")
+    return [_display_record(row) for row in (records if limit is None else records[:limit])]
+
+
+def clear_all_records(*, expected: list[dict] | None = None) -> bool:
+    """在文件锁内复核确认范围，避免误删确认期间同步进来或复用了旧编号的记录。"""
     with records_lock(get_records_path()):
         records = _load_records()
-        return records is not None and _delete_records([], records)
+        if records is None:
+            return False
+        if expected is not None and [_display_record(row) for row in records] != expected:
+            return False
+        return _delete_records([], records)
 
 
 def update_record_file_path(record_id: int, file_path: str) -> bool:

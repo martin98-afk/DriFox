@@ -23,7 +23,7 @@ QUERY = (
 
 @pytest.fixture
 def store(tmp_path):
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     SessionStore._instance = None
     s = SessionStore(str(tmp_path))
@@ -34,7 +34,7 @@ def store(tmp_path):
     except Exception:
         pass
     SessionStore._instance = None
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None

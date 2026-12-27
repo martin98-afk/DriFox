@@ -115,24 +115,40 @@ function refreshIcons(root) {
 /* ── 文本省略与高亮 ───────────────────────────────── */
 /* Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号 */
 function highlightInto(node, text, query) {
-    node.textContent = '';
     const q = (query || '').trim();
-    if (!q) { node.textContent = text; return; }
     const lower = text.toLowerCase();
     const lq = q.toLowerCase();
+    let idx = q ? lower.indexOf(lq) : -1;
+    // 仅标题命中时，摘要通常没有变化，保留原来的文本节点和排版。
+    if (idx < 0) {
+        if (node.firstElementChild || node.textContent !== text) node.textContent = text;
+        return;
+    }
+    node.textContent = '';
     let pos = 0;
-    while (pos <= text.length) {
-        const idx = lower.indexOf(lq, pos);
-        if (idx < 0) {
-            if (pos < text.length) node.appendChild(document.createTextNode(text.slice(pos)));
-            break;
-        }
+    while (idx >= 0) {
         if (idx > pos) node.appendChild(document.createTextNode(text.slice(pos, idx)));
         node.appendChild(el('mark', 'hl', text.slice(idx, idx + q.length)));
         pos = idx + q.length;
+        idx = lower.indexOf(lq, pos);
     }
+    if (pos < text.length) node.appendChild(document.createTextNode(text.slice(pos)));
 }
-function fitText(node, query, width) {
+// 同一批摘要使用相同字体。只在离屏画布量候选字符串，不用每个前缀都改一次真实行。
+let summaryContext;
+function fitSummary(full, width, ctx) {
+    if (ctx.measureText(full).width <= width) return full;
+    const chars = Array.from(full.slice(0, 480)).slice(0, 240);
+    let lo = 0, hi = chars.length;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const text = chars.slice(0, mid).join('').trimEnd() + '…';
+        if (ctx.measureText(text).width <= width) lo = mid;
+        else hi = mid - 1;
+    }
+    return chars.slice(0, lo).join('').trimEnd() + '…';
+}
+function fitText(node, query, width, ctx) {
     if (!node.hasAttribute('data-full')) node.setAttribute('data-full', node.textContent || '');
     const full = node.getAttribute('data-full') || '';
     const q = query != null ? query : node.getAttribute('data-query') || '';
@@ -147,6 +163,15 @@ function fitText(node, query, width) {
         // data-fade：不截断不加省略号，右侧由 CSS 渐隐遮罩处理（hover 时滑动显示全文）
         if (q) highlightInto(node, full, q);
         else if (node.firstElementChild || node.textContent !== full) node.textContent = full;
+        return;
+    }
+    if (ctx && w > 0) {
+        // 每行只存最后一次裁切。连续输入仅变更高亮时，无需再量一次摘要。
+        let fit = node._summaryFit;
+        if (!fit || fit.full !== full || fit.width !== w) {
+            fit = node._summaryFit = {full, width: w, shown: fitSummary(full, w, ctx)};
+        }
+        highlightInto(node, fit.shown, q);
         return;
     }
     let text = full;
@@ -176,7 +201,22 @@ function fitAll(root) {
     // 先批量读宽度再逐个写：读写交替会让每个节点各触发一次强制布局
     const widths = new Array(nodes.length);
     for (let i = 0; i < nodes.length; i += 1) widths[i] = nodes[i].hasAttribute('data-fade') ? 0 : nodes[i].clientWidth;
-    for (let i = 0; i < nodes.length; i += 1) fitText(nodes[i], undefined, widths[i]);
+    const summary = (root || document).querySelector('.result-detail');
+    let ctx = null;
+    if (summary) {
+        if (summaryContext === undefined) {
+            try { summaryContext = document.createElement('canvas').getContext('2d'); }
+            catch (_) { summaryContext = null; }
+        }
+        const font = getComputedStyle(summary).font;
+        if (font && summaryContext) {
+            ctx = summaryContext;
+            if (ctx.font !== font) ctx.font = font;
+        }
+    }
+    for (let i = 0; i < nodes.length; i += 1) {
+        fitText(nodes[i], undefined, widths[i], ctx && nodes[i].classList.contains('result-detail') ? ctx : null);
+    }
 }
 let fitTimer = null;
 function scheduleFit(root) {
@@ -235,7 +275,10 @@ window.__applyTheme = function (css) {
     if (style) style.textContent = css;
     for (const key in themeColorCache) delete themeColorCache[key];
     iconTemplates.clear();
-    for (const node of document.querySelectorAll('[data-fit]')) delete node._fitSig;
+    for (const node of document.querySelectorAll('[data-fit]')) {
+        delete node._fitSig;
+        delete node._summaryFit;
+    }
     refreshIcons(document);
     fitAll();
 };
@@ -570,7 +613,7 @@ kit.list = function (host, opts) {
             if (o.onRender) o.onRender();
             return;
         }
-        const wantVirtual = items.length > threshold;
+        const wantVirtual = items.length > (typeof threshold === 'function' ? threshold() : threshold);
         if (virtual !== wantVirtual) setup(wantVirtual);
         // 插件可能在挂载时往宿主 append 首屏占位（骨架屏）。首次渲染必须清掉，
         // 否则那些节点不归本组件管，会永久留在列表下方（一屏「光条」）。
@@ -588,25 +631,25 @@ kit.list = function (host, opts) {
         mountedEnd = end;
         const wanted = new Map();
         for (let i = start; i < end; i += 1) wanted.set(String(keyOf(items[i])), i);
-        // 仅本帧滚出视口、结构相同的行可复用，不常驻额外 DOM。
+        // 只在本帧复用同结构的行。搜索换词时尽量保持节点在原位置，保留已建的按钮和图标。
         const spare = new Map();
         for (const [key, node] of nodes) {
             if (wanted.has(key)) continue;
-            const kind = scrolling && o.recycleKey && o.recycleKey(node._item, node);
+            const kind = virtual && o.recycleKey && o.recycleKey(node._item, node, scrolling);
             if (kind) {
                 if (!spare.has(kind)) spare.set(kind, []);
                 spare.get(kind).push(node);
-            }
-            node.remove();
+            } else node.remove();
             nodes.delete(key);
         }
+        for (const pool of spare.values()) pool.reverse();
         const ordered = [];
         let rendered = false;
         const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
         for (const [key, index] of wanted) {
             let node = nodes.get(key);
             if (!node) {
-                const kind = spare.size && o.recycleKey(items[index]);
+                const kind = spare.size && o.recycleKey(items[index], null, scrolling);
                 node = (kind && spare.get(kind)?.pop()) || el('div', 'list-item');
                 node.dataset.key = key;
                 nodes.set(key, node);
@@ -633,6 +676,7 @@ kit.list = function (host, opts) {
             node._renderRevision = revision;
             ordered.push(node);
         }
+        for (const pool of spare.values()) for (const node of pool) node.remove();
         const parent = virtual ? viewport : host;
         for (let i = 0; i < ordered.length; i += 1) {
             if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i], parent.children[i] || null);

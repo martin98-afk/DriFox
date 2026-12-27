@@ -7,9 +7,9 @@ from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QWheelEvent
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-from app.utils.scroll_tuning import install_fast_wheel
-from app.widgets.message_card import MessageCard
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
+from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 @pytest.fixture
@@ -200,7 +200,7 @@ def test_window_wheel_during_drag_precedes_child_dispatch(reply, qtbot):
 
 
 def test_cocoa_selection_wheel_is_local_and_consumed_once(reply, qtbot):
-    from app.widgets.mac_selection_wheel import _forward_wheel
+    from plugins.qt_frontend.widgets.mac_selection_wheel import _forward_wheel
 
     view, area = reply
     bar = area.verticalScrollBar()
@@ -252,7 +252,7 @@ def test_cocoa_monitor_receives_native_wheel_and_detaches(reply, monkeypatch):
     quartz = pytest.importorskip("Quartz")
     from qframelesswindow.utils import mac_utils
 
-    from app.widgets.mac_selection_wheel import monitor_selection_wheel
+    from plugins.qt_frontend.widgets.mac_selection_wheel import monitor_selection_wheel
 
     raw = quartz.CGEventCreateScrollWheelEvent(None, quartz.kCGScrollEventUnitLine, 1, -1)
     event = appkit.NSEvent.eventWithCGEvent_(raw)

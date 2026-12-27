@@ -3,7 +3,7 @@
 
 Run: pytest tests/plugins/test_local_mcp_placeholder.py -v
 """
-from app.tools.mcp_tools import _resolve_plugin_paths
+from plugins.tool_runtime.toolkit.mcp_tools import _resolve_plugin_paths
 
 
 def test_local_mcp_placeholder_replaces_url():

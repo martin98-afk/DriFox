@@ -9,13 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.services import tool_selection
-from app.core.services.capability_delivery import bind_review
-from app.core.services.delivery_evidence import TurnEvidence, delivery_state
-from app.core.tools.explicit_reads import verified_readback
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.runtime import tool_selection
+from plugins.tool_runtime.runtime.capability_delivery import bind_review
+from plugins.tool_runtime.runtime.delivery_evidence import TurnEvidence, delivery_state
+from plugins.tool_runtime.execution.explicit_reads import verified_readback
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tests.core.test_capability_automatic import direct as direct
 from tests.core.test_capability_delivery import run as run
 from tests.core.test_capability_hint import _worker
@@ -291,7 +291,7 @@ def test_hidden_discovery_and_opaque_alternatives(host):
     ],
 )
 def test_command_entry_is_not_a_text_search(command, expected):
-    from app.core.services.capability_acceptance import is_test_command
+    from plugins.tool_runtime.runtime.capability_acceptance import is_test_command
 
     assert is_test_command(command) is expected
 
@@ -633,8 +633,8 @@ def test_script_disputed_claim_still_gets_one_correction(host, lab, monkeypatch)
 
 
 def test_delivery_activity_sanitized_and_separate_from_json(lab, run):
-    from app.core.context.activity import clean_activity
-    from app.widgets.render.context_activity import render_activity
+    from plugins.conversation_engine.core.context.activity import clean_activity
+    from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
     lab.add("submit", "提交", lambda: sdk.ToolResult(True, "ok", data=job("failed")))
     draft = '{"ok":false,"detail":"未通过"}'

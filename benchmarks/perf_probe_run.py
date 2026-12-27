@@ -4,7 +4,7 @@
 
 用途
 ----
-一条命令拉起真实 DriFox，同时打开 ``app.core.infra.telemetry.perf_probe``：
+一条命令拉起真实 DriFox，同时打开 ``plugins.foundation.infra.telemetry.perf_probe``：
 启动分段、主窗构造、后台内存曲线全部落 JSONL，退出时打一份聚合摘要。
 
 硬约束（与 perf_probe 模块一致）

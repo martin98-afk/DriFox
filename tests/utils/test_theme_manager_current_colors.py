@@ -7,7 +7,7 @@ current_theme() 的下游按「字典必然完整」硬索引 card_bg_solid 即�
 （card_viewers._load_skeleton / chart_viewer_card._inject_theme_vars）。
 """
 
-from app.utils.theme_manager import theme_manager
+from plugins.qt_frontend.utils.theme_manager import theme_manager
 
 # current_theme() 下游按完整字典硬索引的键（见 card_viewers._load_skeleton）
 _REQUIRED = (
@@ -51,7 +51,7 @@ def test_current_colors_returns_own_theme_when_available(monkeypatch):
 
 
 def test_optional_color_is_restored_when_next_theme_omits_it(monkeypatch):
-    from app.utils import design_tokens
+    from plugins.qt_frontend.utils import design_tokens
 
     class TestColors(design_tokens.Colors):
         _cached_theme_items = None

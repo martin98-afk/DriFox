@@ -28,7 +28,7 @@ CSS 侧选择器改回与 HTML 一致的完整类名（同文件 `tool-name` / `
 
 import re
 
-from app.utils.diff_html import ToolPayloadHtmlGenerator
+from plugins.qt_frontend.utils.diff_html import ToolPayloadHtmlGenerator
 
 # 字段区（左侧栏）相关的类名前缀：断言范围只覆盖本次事故区域，
 # 不牵扯 diff 视图（file-block / du-row 等）的类名体系

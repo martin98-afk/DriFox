@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.widgets.cards.settings.chart_viewer_card import (
+from plugins.qt_frontend.widgets.cards.settings.chart_viewer_card import (
     _MAX_PAYLOAD_B64,
     build_chart_viewer_html,
     decode_chart_payload,
@@ -114,7 +114,7 @@ class TestSavePngFromB64:
         """用户取消保存 → None"""
         from PyQt5.QtWidgets import QFileDialog
 
-        from app.widgets.ui_helpers import save_png_from_b64
+        from plugins.qt_frontend.widgets.ui_helpers import save_png_from_b64
 
         monkeypatch.setattr(
             QFileDialog,
@@ -127,7 +127,7 @@ class TestSavePngFromB64:
         """正常保存 + 自动补 .png 后缀"""
         from PyQt5.QtWidgets import QFileDialog
 
-        from app.widgets.ui_helpers import save_png_from_b64
+        from plugins.qt_frontend.widgets.ui_helpers import save_png_from_b64
 
         target = tmp_path / "out"
         monkeypatch.setattr(
@@ -148,14 +148,14 @@ class TestSavePngFromB64:
 class TestRegistry:
     def test_replace_tab_bar_whitelist(self):
         """chart_viewer 进白名单 + 中文标题（标题栏出现可关闭「图表查看」tab）"""
-        from app.widgets.tab_manager_window import GLOBAL_REPLACE_TITLES, KNOWN_GLOBAL_REPLACE_CARDS
+        from plugins.qt_frontend.widgets.tab_manager_window import GLOBAL_REPLACE_TITLES, KNOWN_GLOBAL_REPLACE_CARDS
 
         assert "chart_viewer" in KNOWN_GLOBAL_REPLACE_CARDS
         assert GLOBAL_REPLACE_TITLES.get("chart_viewer") == "图表查看"
 
     def test_ui_helpers_exports(self):
         """ui_helpers 导出新顶层函数"""
-        from app.widgets import ui_helpers
+        from plugins.qt_frontend.widgets import ui_helpers
 
         assert callable(ui_helpers.show_chart_viewer)
         assert callable(ui_helpers.save_png_from_b64)
@@ -166,7 +166,7 @@ class TestCardSkeletonHooks:
         """消息卡源码包含图表工具栏 JS 与导出/放大通道"""
         import inspect
 
-        from app.widgets import card_viewers
+        from plugins.qt_frontend.widgets import card_viewers
 
         src = inspect.getsource(card_viewers)
         assert "_attachChartToolbar" in src
@@ -178,7 +178,7 @@ class TestCardSkeletonHooks:
         """整卡导出含稳健回退链：3x 健康检查 → 1x 完整路径 → 裸 grab"""
         import inspect
 
-        from app.widgets import card_viewers
+        from plugins.qt_frontend.widgets import card_viewers
 
         src = inspect.getsource(card_viewers)
         assert "_capture_looks_healthy" in src
@@ -189,7 +189,7 @@ class TestCardSkeletonHooks:
         """容器 CSS 含 position: relative（工具栏绝对定位前提）"""
         import inspect
 
-        from app.widgets import card_viewers
+        from plugins.qt_frontend.widgets import card_viewers
 
         src = inspect.getsource(card_viewers)
         assert ".chart-toolbar" in src
@@ -201,7 +201,7 @@ class TestSignalChain:
 
     @staticmethod
     def _make_page_with_stub_signals():
-        from app.widgets.card_viewers import ConsoleMonitorPage
+        from plugins.qt_frontend.widgets.card_viewers import ConsoleMonitorPage
 
         from PyQt5.QtCore import QObject, pyqtSignal
 
@@ -240,7 +240,7 @@ class TestSignalChain:
 
     def test_oversize_payload_rejected(self, qapp):
         """超 8MB payload 拒绝发射"""
-        from app.widgets.message_card import _MAX_CHART_PAYLOAD_B64
+        from plugins.qt_frontend.widgets.message_card import _MAX_CHART_PAYLOAD_B64
 
         page, expand_events, _ = self._make_page_with_stub_signals()
         payload = "pywebview_action:chart_expand:echarts:" + "A" * (_MAX_CHART_PAYLOAD_B64 + 1)
@@ -266,7 +266,7 @@ class TestComposeWithDpr:
 
     @staticmethod
     def _make_viewer_with_stub_bg():
-        from app.widgets.message_card import CodeWebViewer
+        from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
         viewer = CodeWebViewer.__new__(CodeWebViewer)
         from PyQt5.QtGui import QColor
@@ -310,7 +310,7 @@ class TestThemeIpcGate:
     def _make_viewer_stub(has_charts: bool, visible: bool):
         from types import MethodType
 
-        from app.widgets.message_card import CodeWebViewer
+        from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
         class _StubPage:
             def __init__(self):
@@ -334,7 +334,7 @@ class TestThemeIpcGate:
 
     @staticmethod
     def _bump_version(monkeypatch, value=7):
-        from app.utils.theme_refresh import ThemeRefreshCoordinator
+        from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
         monkeypatch.setattr(ThemeRefreshCoordinator, "get_version", classmethod(lambda cls: value))
 
@@ -345,7 +345,7 @@ class TestThemeIpcGate:
         图表用新主题 init），但跳过 vault dispose 重活。
         """
         self._bump_version(monkeypatch)
-        from app.utils.theme_refresh import ThemeRefreshCoordinator
+        from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
         ThemeRefreshCoordinator._current_theme_id = None  # 强制版本推进
         v = self._make_viewer_stub(has_charts=False, visible=True)
@@ -360,7 +360,7 @@ class TestThemeIpcGate:
     def test_no_chart_hidden_card_sends_const_only(self, qapp, monkeypatch):
         """[T28] 无图隐藏卡：仅发轻量常量串（语义变化：T24 的零 IPC → 常量串）"""
         self._bump_version(monkeypatch)
-        from app.utils.theme_refresh import ThemeRefreshCoordinator
+        from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
         ThemeRefreshCoordinator._current_theme_id = None
         v = self._make_viewer_stub(has_charts=False, visible=False)
@@ -374,7 +374,7 @@ class TestThemeIpcGate:
     def test_chart_card_merges_both_segments_in_one_ipc(self, qapp, monkeypatch):
         """有图卡（可见）：常量+重置+CSS 三段合并为一次 runJavaScript"""
         self._bump_version(monkeypatch)
-        from app.utils.theme_refresh import ThemeRefreshCoordinator
+        from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
         ThemeRefreshCoordinator._current_theme_id = None
         v = self._make_viewer_stub(has_charts=True, visible=True)
@@ -388,7 +388,7 @@ class TestThemeIpcGate:
     def test_hidden_chart_card_sends_reset_only(self, qapp, monkeypatch):
         """有图卡（隐藏）：常量+重置合并一次（vault 必须释放），CSS 走 pending 补注入"""
         self._bump_version(monkeypatch)
-        from app.utils.theme_refresh import ThemeRefreshCoordinator
+        from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
         ThemeRefreshCoordinator._current_theme_id = None
         v = self._make_viewer_stub(has_charts=True, visible=False)
@@ -406,11 +406,11 @@ class TestThemeIpcGate:
         _applyChartTheme(false)；随后流式新增图表块置位 _has_charts，
         其后 echarts init 读到的运行时常量已是新主题。
         """
-        from app.utils.theme_manager import theme_manager as tm_mod
+        from plugins.qt_frontend.utils.theme_manager import theme_manager as tm_mod
 
         monkeypatch.setattr(tm_mod, "is_light_theme", lambda theme_id=None: True)  # 浅色
         self._bump_version(monkeypatch)
-        from app.utils.theme_refresh import ThemeRefreshCoordinator
+        from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
         ThemeRefreshCoordinator._current_theme_id = None
         v = self._make_viewer_stub(has_charts=False, visible=False)  # 隐藏无图卡
@@ -427,7 +427,7 @@ class TestThemeIpcGate:
 
     def test_mark_has_charts_latches(self, qapp):
         """_mark_has_charts 只置不清：命中任一图表标记置位，普通 HTML 不置位"""
-        from app.widgets.message_card import CodeWebViewer
+        from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
         v = CodeWebViewer.__new__(CodeWebViewer)
         v._has_charts = False
@@ -448,7 +448,7 @@ class TestThemeIpcGate:
         只置不清语义下 (A+B) 含标记 ⟺ A 或 B 含标记，逐块调用与
         拼接单次调用对 _has_charts 的效果完全相同（差量路径去拼接的依据）。
         """
-        from app.widgets.message_card import CodeWebViewer
+        from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
         segs = [
             "<p>plain</p>",

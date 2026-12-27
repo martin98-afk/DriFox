@@ -116,7 +116,7 @@ class TestFirstWindowRetrofit:
         import ast
         from pathlib import Path
 
-        src = (Path(__file__).resolve().parents[2] / "app" / "main_widget.py").read_text(encoding="utf-8")
+        src = (Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         bodies = {
             node.name: ast.unparse(node)
@@ -206,7 +206,7 @@ class TestBranchCacheTtl:
 class TestSwitchNoopRefresh:
     def test_noop_switch_still_refreshes_chip(self, svc, tmp_path, monkeypatch):
         """已在该工作树时仍刷一次 chip：不然陈旧标签永远等不到修正时机。"""
-        from app.plugins.sdk import GitWorktreeDetector
+        from drifox_zero.sdk import GitWorktreeDetector
 
         target = str(tmp_path)
         mw = _mw(workdir=target)

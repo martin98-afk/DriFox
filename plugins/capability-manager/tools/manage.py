@@ -1,6 +1,6 @@
 """AI 接管入口。授权与写操作均由宿主在主线程复核。"""
 
-from app.plugins.sdk import ToolResult, caps_for
+from drifox_zero.sdk import ToolResult, caps_for
 
 _SCHEMA = {
     "type": "function",

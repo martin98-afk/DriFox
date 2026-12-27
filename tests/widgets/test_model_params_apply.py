@@ -9,16 +9,16 @@ from PyQt5.QtWidgets import QLabel, QWidget
 
 @pytest.fixture
 def window(qapp, monkeypatch):
-    from app import main_widget
-    from app.core.infra.usage_service import UsageService
-    from app.widgets.composer_buttons import EffortButton
+    from plugins.qt_frontend import main_widget
+    from plugins.foundation.infra.usage_service import UsageService
+    from plugins.qt_frontend.widgets.composer_buttons import EffortButton
 
     def save(item, value, *, save):
         assert save
         item.value = value
 
     caps = {"supports_thinking": True, "thinking_param": "reasoning_effort", "reasoning_effort_values": ["low", "high"]}
-    monkeypatch.setattr(main_widget, "resolve_capabilities_for_model", lambda *args: caps)
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
     monkeypatch.setattr(UsageService, "get_instance", Mock())
     win = main_widget.OpenAIChatToolWindow.__new__(main_widget.OpenAIChatToolWindow)
     QWidget.__init__(win)
@@ -57,7 +57,7 @@ def test_apply_updates_current_config_and_input_effort(window):
 
 @pytest.mark.parametrize("fields", [{"最大Token": "500000"}, {"最大Token": 500000, "声明_上下文长度": 200000}])
 def test_apply_context_from_picker_or_card(window, fields):
-    from app.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
 
     window.cfg.llm_model_overrides.value["Test||model"]["声明_上下文长度"] = 200000
     assert window._model_config_payload()[1]["最大Token"] == 200000
@@ -81,7 +81,7 @@ def test_query_model_config_keeps_model_overrides(window):
     漏合并 llm_model_overrides 时上下文长度回落服务商默认（CodeBuddy 8k），
     子代理预算按 8k 计算，直接触发「系统指令与工具定义已占满输入预算」。
     """
-    from app.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
 
     window._valid_configs["id"].update(
         {"display_name": "Test", "模型名称": "model", "最大Token": 8192, "模型列表": ["model"]}
@@ -123,8 +123,8 @@ def test_effort_cycle_saves_raw_model_levels(window):
 
 
 def test_effort_meter_transitions_and_custom_levels(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
-    from app.widgets.composer_buttons import EffortButton
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.composer_buttons import EffortButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     button = EffortButton(None)
@@ -149,3 +149,62 @@ def test_effort_meter_transitions_and_custom_levels(qtbot, monkeypatch):
     button.set_level("none", levels)
     assert button._amount == 0 and motion.state() == motion.Stopped
     assert button.label.text() == "关闭"
+
+
+def test_servo_session_runtime_is_immediate_and_separate_from_model(window, qtbot):
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    window.cfg.llm_agent_runtime = SimpleNamespace(value="builtin")
+    session = SimpleNamespace(session_id="test-a", metadata={"model": {"model_name": "model"}})
+    window.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    window._save_current_session_to_history = Mock()
+    picker = ModelSelectorCardContent()
+    qtbot.addWidget(picker)
+    picker.runtimeSelected.connect(window._set_session_runtime)
+    saved = []
+    picker.paramsApplied.connect(saved.append)
+    picker.resize(600, 450)
+    picker.show()
+    qtbot.waitUntil(lambda: picker._ready, timeout=10000)
+    picker.show_params("Test", {"温度": 0.4}, "model", runtime=window._session_runtime_field())
+
+    def js(code):
+        results = []
+        picker._view.runJavaScript("(()=>{" + code + "})()", results.append)
+        qtbot.waitUntil(lambda: bool(results), timeout=5000)
+        return results[0]
+
+    try:
+        for value in ("fox-runtime", "builtin", ""):
+            label = js(f"""
+                const button = document.getElementById('pf_agent_runtime');
+                button.click();
+                button.parentNode.querySelector('[data-v="{value}"]').click();
+                return button.textContent;
+            """)
+            qtbot.waitUntil(lambda: session.metadata.get("agent_runtime", "") == value)
+            assert label == window._session_runtime_field()["labels"][value]
+        assert window._save_current_session_to_history.call_count == 3
+        assert window.cfg.llm_agent_runtime.value == "builtin"
+        window._set_session_runtime("test-b", "fox-runtime")
+        assert session.metadata == {"model": {"model_name": "model"}}
+        assert not saved
+        js("pset('温度', 0.5); flushParams()")
+        qtbot.waitUntil(lambda: bool(saved))
+        assert saved[-1]["温度"] == 0.5 and "agent_runtime" not in saved[-1]
+    finally:
+        picker.hide()
+        picker._view.shutdownRenderer()
+
+
+def test_reloading_active_runner_uses_latest_session_runtime(window):
+    session = SimpleNamespace(metadata={"agent_runtime": "builtin", "_pending": "keep"})
+    window._merge_record_metadata_into_session(session, {"metadata": {"agent_runtime": "fox-runtime"}})
+    assert session.metadata["agent_runtime"] == "fox-runtime"
+    window._merge_record_metadata_into_session(session, {"metadata": session.metadata})
+    assert session.metadata["agent_runtime"] == "fox-runtime"
+    window._merge_record_metadata_into_session(session, {"metadata": {}})
+    assert session.metadata == {"_pending": "keep"}

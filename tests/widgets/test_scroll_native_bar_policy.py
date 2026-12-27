@@ -7,9 +7,9 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLabel, QScrollBar
 
-from app.ui import ScrollArea
+from plugins.qt_frontend.qt import ScrollArea
 
-from app.utils.scroll_tuning import install_fast_wheel
+from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
 
 
 def _make_area(qtbot) -> ScrollArea:
@@ -54,14 +54,14 @@ def test_sidebar_scrollbar_policies(qtbot):
     """插件已移入独立的网格弹窗。网格、项目树和会话列表都只允许纵向按需滚动。"""
     from unittest.mock import patch
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
-        from app.widgets.tab_panel import TabPanel
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
+        from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
         p = TabPanel()
     qtbot.addWidget(p)
     from PyQt5.QtWidgets import QScrollArea
 
-    from app.widgets.tab_panel import _PluginGridMenu
+    from plugins.qt_frontend.widgets.tab_panel import _PluginGridMenu
 
     items = [(None, f"插件 {i}", i) for i in range(24)]
     grid = _PluginGridMenu(p._custom_plugin_row, items, lambda *_: None, lambda: None, max_height=240)

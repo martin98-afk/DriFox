@@ -7,7 +7,7 @@
 
 import pytest
 
-from app.plugins.capabilities.providers.db_guard import PluginDBProxy, normalize_plugin_name
+from plugins.session_storage.capabilities.db_guard import PluginDBProxy, normalize_plugin_name
 
 
 @pytest.fixture()
@@ -124,7 +124,7 @@ def test_execute_rejects_before_hitting_db(db, monkeypatch):
             calls.append((sql, params))
             return True, []
 
-    monkeypatch.setattr("app.utils.db_manager.DatabaseManager", _FakeDB)
+    monkeypatch.setattr("plugins.session_storage.utils.db_manager.DatabaseManager", _FakeDB)
 
     ok, result = db.execute("SELECT * FROM sessions")
 
@@ -141,7 +141,7 @@ def test_execute_passes_through_and_normalizes_params(db, monkeypatch):
             calls.append((sql, params))
             return True, [{"id": 1}]
 
-    monkeypatch.setattr("app.utils.db_manager.DatabaseManager", _FakeDB)
+    monkeypatch.setattr("plugins.session_storage.utils.db_manager.DatabaseManager", _FakeDB)
 
     ok, rows = db.execute("SELECT * FROM plugin_system_subagent_task WHERE id=?", [1])
 
@@ -155,6 +155,6 @@ def test_query_swallows_failure(db, monkeypatch):
         def execute_sql(self, sql, params=()):
             return False, "boom"
 
-    monkeypatch.setattr("app.utils.db_manager.DatabaseManager", _FakeDB)
+    monkeypatch.setattr("plugins.session_storage.utils.db_manager.DatabaseManager", _FakeDB)
 
     assert db.query("SELECT * FROM plugin_system_subagent_task") == []

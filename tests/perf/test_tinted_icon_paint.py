@@ -7,7 +7,7 @@ import pytest
 from PyQt5.QtCore import QRect, Qt
 from PyQt5.QtGui import QImage, QPainter
 
-from app.utils.app_icon import AppIcon
+from plugins.qt_frontend.utils.app_icon import AppIcon
 
 
 @pytest.mark.perf

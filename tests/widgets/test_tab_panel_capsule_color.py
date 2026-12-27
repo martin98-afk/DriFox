@@ -15,12 +15,12 @@ from unittest.mock import patch
 import pytest
 from PyQt5.QtGui import QColor
 
-from app.widgets.tab_panel import TabPanel, _stable_text_hue
+from plugins.qt_frontend.widgets.tab_panel import TabPanel, _stable_text_hue
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode("list", persist=False)
     qtbot.addWidget(p)

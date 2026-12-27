@@ -18,12 +18,11 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 
 
 def _make_host():
     svc = PluginHostService.__new__(PluginHostService)
-    QObject.__init__(svc)
     svc._agent_manager = None
     return svc
 
@@ -31,8 +30,9 @@ def _make_host():
 @pytest.fixture()
 def gated_theme_env(monkeypatch, tmp_path):
     """被门禁拦截的纯主题插件环境（PluginManager 走 MagicMock）"""
-    from app.plugins import builtin_reloaders, kernel as kernel_mod
-    from app.plugins.kernel import ComponentReloaderRegistry
+    from plugins.extension_host import builtin_reloaders
+    from drifox_zero import kernel as kernel_mod
+    from drifox_zero.kernel import ComponentReloaderRegistry
 
     reg = ComponentReloaderRegistry()
     monkeypatch.setattr(kernel_mod, "_registry", reg)
@@ -50,17 +50,17 @@ def gated_theme_env(monkeypatch, tmp_path):
     fake_pm.get_plugin.return_value = blocked
     fake_pm.rescan_plugin = MagicMock()
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
     calls = []
-    import app.utils.theme_manager as tm_mod
+    import plugins.qt_frontend.utils.theme_manager as tm_mod
 
     fake_tm = MagicMock()
     fake_tm.reload = lambda: calls.append("reload")
     monkeypatch.setattr(tm_mod, "theme_manager", fake_tm)
-    monkeypatch.setattr("app.utils.config.update_theme_options", lambda: calls.append("options"))
+    monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: calls.append("options"))
     return blocked, calls
 
 

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """输入框参数补全回归测试。"""
 
-from app.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
 
 def test_single_dash_parameter_completion():

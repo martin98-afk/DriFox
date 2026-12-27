@@ -5,16 +5,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.conversation import action_queue, activity_feed
-from app.core.infra import window_registry
-from app.plugins.capabilities import bootstrap
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
+from plugins.conversation_engine.core.conversation import action_queue, activity_feed
+from plugins.qt_frontend import window_registry
+from drifox_zero.capabilities import bootstrap
+from plugins.qt_frontend.capabilities import ui_core
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 @pytest.fixture
 def desktop(monkeypatch):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     bootstrap.reset_bootstrap()
     CapabilityRegistry.reset_instance()
@@ -25,6 +25,7 @@ def desktop(monkeypatch):
         session = SimpleNamespace(session_id=ident, name="聊天 " + ident)
         win = SimpleNamespace(
             _window_id="w" + ident, _ai_state="streaming", _is_streaming=True,
+            backend=SimpleNamespace(owns_session=lambda sid, s=session: sid == s.session_id),
             session_manager=SimpleNamespace(get_current_session=lambda s=session: s),
             _question_tool_call_id="q", _manual_permission_id="p", _pending_permission_id="p",
             _pending_permission_tool={"tool_name": "test"}, _on_stop_clicked=Mock(),
@@ -33,13 +34,16 @@ def desktop(monkeypatch):
         )
         win._action_session_matches = OpenAIChatToolWindow._action_session_matches.__get__(win)
         windows[win._window_id] = win
+    from plugins.conversation_engine.services import clients
+
+    monkeypatch.setattr(clients, "by_scope", windows.get)
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", windows.get)
     monkeypatch.setattr(window_registry, "alive_window_instances", lambda: list(windows.values()))
     queue = action_queue.WindowActionQueue()
     monkeypatch.setattr(action_queue, "get_action_queue", lambda: queue)
     from collections import deque
     monkeypatch.setattr(activity_feed, "_recent", deque(maxlen=200))
-    monkeypatch.setattr(activity_feed, "activity_bus", activity_feed.UIEventBus())
+    monkeypatch.setattr(activity_feed, "activity_bus", activity_feed.base_events.UIEventBus())
     declared = {"session.focus", "window.focus_main", "conversation.activity", "permission.control", "question.control", "session.send", "session.interrupt"}
     pool = registry.build_pool(surface="ui", host=windows["wa"], plugin="companion", declared=declared)
     yield pool, windows, registry, queue
@@ -65,9 +69,9 @@ def test_replay_and_unload(desktop):
 
 def test_activity_states_include_background_session(desktop):
     """活动表状态投影覆盖后台运行会话：切走后旧会话仍可被历史页角标读到。"""
-    from app.core.conversation import events as ev
-    from app.core.conversation.activity import ActivityState
-    from app.core.conversation.service import ConversationService
+    from plugins.conversation_engine.core.conversation import events as ev
+    from plugins.conversation_engine.core.conversation.activity import ActivityState
+    from plugins.conversation_engine.core.conversation.service import ConversationService
 
     pool, windows, registry, _ = desktop
     api = pool["conversation.activity"]
@@ -145,7 +149,7 @@ def test_history_page_subscribes_activity_states(monkeypatch):
 
 
 def test_targeted_send_and_drain(desktop):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     pool, windows, _, queue = desktop
     send = pool["session.send"]
@@ -166,7 +170,7 @@ def test_targeted_send_and_drain(desktop):
 
 def test_targeted_send_to_background_session(desktop):
     """统一会话：目标会话已切走（不在 session_manager 当前位）仍按会话定向派发。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     pool, windows, _, queue = desktop
     b = windows["wb"]
@@ -174,7 +178,7 @@ def test_targeted_send_to_background_session(desktop):
     b._session_in_window = OpenAIChatToolWindow._session_in_window.__get__(b)
     b.history_manager = None
     b.backend = SimpleNamespace(
-        _session_by_id=lambda sid: object() if sid == "bg" else None,
+        session_by_id=lambda sid: object() if sid == "bg" else None,
         session_runner=lambda sid: None,
         send_to_session=Mock(return_value="rid"),
     )
@@ -186,7 +190,7 @@ def test_targeted_send_to_background_session(desktop):
 
 
 def test_request_identity_and_native_cooldown(desktop, qtbot, monkeypatch):
-    from app.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget, RISK_DANGER
+    from plugins.qt_frontend.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget, RISK_DANGER
 
     pool, windows, _, _queue = desktop
     b = windows["wb"]
@@ -210,7 +214,7 @@ def test_request_identity_and_native_cooldown(desktop, qtbot, monkeypatch):
     widget._allow_btn.setEnabled(True)
     assert permissions["answer"]("wb", "b", "p", "allow")
     assert not permissions["answer"]("wb", "b", "p", "allow")
-    from app.core.conversation.service import ConversationService
+    from plugins.conversation_engine.core.conversation.service import ConversationService
 
     service = Mock()
     monkeypatch.setattr(ConversationService, "get_instance", lambda: service)
@@ -241,7 +245,7 @@ def test_focus_main_restores_hidden_and_minimized_shell(desktop, qtbot, monkeypa
 
 
 def test_focus_recovers_the_requested_session_from_history(desktop, monkeypatch):
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     pool, windows, *_ = desktop
     tabs = Mock()

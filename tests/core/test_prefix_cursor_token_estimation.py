@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from app.core.infra import token_estimator as te
+from plugins.foundation.infra import token_estimator as te
 
 
 @pytest.fixture(autouse=True)
@@ -159,3 +159,21 @@ def test_incremental_faster_than_full_over_50_rounds():
     full_ms = (time.perf_counter() - t0) * 1000
     ratio_speed = full_ms / max(inc_ms, 1e-6)
     assert ratio_speed > 5, f"加速比 {ratio_speed:.1f}x 未达 5x（inc={inc_ms:.1f}ms full={full_ms:.1f}ms）"
+
+
+def test_full_estimation_counts_each_message_once_and_keeps_tail_check(monkeypatch):
+    """全量只扫描一次，后续命中仍重算上一轮末条。"""
+    messages = [_base_msg(i) for i in range(10)]
+    visits = []
+
+    def count(msg, model):
+        visits.append(msg)
+        return len(msg["content"])
+
+    monkeypatch.setattr(te, "_compute_message_tokens", count)
+    expected = sum(len(m["content"]) for m in messages)
+    assert te.count_messages_tokens(messages, ratio=1.0) == expected
+    assert visits == messages
+    visits.clear()
+    assert te.count_messages_tokens(messages, ratio=1.0) == expected
+    assert visits == [messages[-1]]

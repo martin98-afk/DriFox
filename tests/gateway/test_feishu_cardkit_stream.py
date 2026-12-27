@@ -1,17 +1,12 @@
 # -*- coding: utf-8 -*-
-"""gateway-feishu CardKit 流式 + 宿主新命令逻辑单测（不依赖飞书网络）。
-
-注：gateway-feishu 是用户级插件（``.drifox/plugins``，gitignore 不入库），
-当前 1.2.3 版本**尚未实现** CardKit 流式（无 ``start_stream`` / ``_stream_states``）。
-本文件保留为规格：插件实现后自动恢复运行，未实现时整组跳过，不制造红灯。
-"""
+"""用本机已安装的飞书适配器验证 CardKit 数据流。仅替换网络调用，不登录飞书。"""
 
 import asyncio
 import io
 import json
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -35,84 +30,25 @@ pytestmark = pytest.mark.skipif(
 
 def load_adapter_cls():
     import importlib.util
-    import enum
-    from dataclasses import dataclass, field
-    from datetime import datetime
-    from typing import Any, Dict, List, Optional
 
-    # 最小宿主依赖 stub（真类，供继承/实例化）
-    import types
+    from plugins.extension_host.loaders import legacy_sdk
+    from plugins.foundation.utils import app_paths
 
-    base_mod = types.ModuleType("app.gateway.base")
-
-    class Platform(enum.Enum):
-        FEISHU = "feishu"
-
-    class MessageType(enum.Enum):
-        TEXT = "text"
-        FILE = "file"
-        COMMAND = "command"
-
-    @dataclass
-    class MessageEvent:
-        text: str = ""
-        message_type: MessageType = MessageType.TEXT
-        message_id: str = ""
-        chat_id: str = ""
-        user_id: str = ""
-        user_name: str = ""
-        platform: Platform = "feishu"
-        chat_type: str = "dm"
-        media_urls: List[str] = field(default_factory=list)
-        media_types: List[str] = field(default_factory=list)
-        timestamp: datetime = field(default_factory=datetime.now)
-        metadata: Dict[str, Any] = field(default_factory=dict)
-
-    @dataclass
-    class SendResult:
-        success: bool
-        message_id: Optional[str] = None
-        error: Optional[str] = None
-        retryable: bool = False
-
-    @dataclass
-    class PlatformConfig:
-        enabled: bool = False
-        platform: Platform = "feishu"
-        extra: Dict[str, Any] = field(default_factory=dict)
-
-    class BasePlatformAdapter:
-        def __init__(self, config, platform):
-            self.config = config
-            self.platform = platform
-
-    for n in ("Platform", "MessageType", "MessageEvent", "SendResult", "PlatformConfig", "BasePlatformAdapter"):
-        setattr(base_mod, n, locals()[n])
-
-    saved = {k: sys.modules.get(k) for k in ("app", "app.gateway", "app.gateway.base", "loguru")}
-    try:
-        sys.modules.setdefault("app", types.ModuleType("app"))
-        sys.modules.setdefault("app.gateway", types.ModuleType("app.gateway"))
-        sys.modules["app.gateway.base"] = base_mod
-        # loguru 用真实库（存在），不 stub——避免污染其它测试
-
-        spec = importlib.util.spec_from_file_location("feishu_mod", PLUGIN_DIR / "feishu.py")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    finally:
-        # 恢复 sys.modules，避免 stub 泄漏影响同进程后续测试
-        for k, v in saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
+    # 已安装插件的旧 SDK 由扩展宿主按目录绑定，不污染解释器的全局导入。
+    spec = importlib.util.spec_from_file_location("feishu_mod", _ADAPTER_FILE)
+    mod = importlib.util.module_from_spec(spec)
+    folder = PLUGIN_DIR.parent
+    with patch.object(app_paths, "get_app_data_dir", return_value=str(folder.parent.parent)):
+        legacy_sdk.bind_imports(mod, folder)
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            legacy_sdk.release(folder.name)
     return mod.FeishuAdapter
 
 
 def make_adapter():
     cls = load_adapter_cls()
-    cfg = MagicMock()
-    cfg.extra = {"app_id": "x", "app_secret": "y"}
     adapter = cls.__new__(cls)  # 跳过 BasePlatformAdapter.__init__
     adapter._stream_states = {}
     adapter._token = "tok"

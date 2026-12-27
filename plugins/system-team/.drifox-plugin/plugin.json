@@ -5,9 +5,9 @@
   },
   "name": "system-team",
   "display_name": {
-      "zh": "内置团队工具"
+    "zh": "内置团队工具"
   },
-  "description": "DriFox 内置团队工具：组建/加入团队、派发任务邮件与成员查询",
+  "description": "DriFox 内置团队工具：组建和管理团队、派发任务、成员会话与 Leader 工具审批",
   "version": "1.0.0",
   "author": {
     "name": "DriFoxx Team"
@@ -18,14 +18,36 @@
   "api_version": 2,
   "components": {
     "tools": true,
+    "hooks": true,
     "ui": true
   },
+  "config_schema": {
+    "title": "智能体团队",
+    "fields": [
+      {
+        "key": "enabled",
+        "label": "启用智能体团队",
+        "type": "bool",
+        "default": false,
+        "description": "开启后显示输入框的团队入口，并为智能体提供团队工具和组队指引。关闭不会删除已有团队和会话。"
+      }
+    ]
+  },
   "capabilities": [
+    "plugin.config.read",
+    "ui.events",
+    "plugin.control",
     "agent.read",
     "team.read",
+    "service.fox-runtime:permissions",
+    "team.member.open",
+    "team.session",
+    "ui.notify",
     "team.send",
     "team.manage",
     "team.spawn",
-    "action.queue"
+    "conversation.activity",
+    "action.queue",
+    "service.conversation_engine:action_queue"
   ]
 }

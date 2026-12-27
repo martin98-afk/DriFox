@@ -6,8 +6,8 @@ from time import perf_counter
 import pytest
 from PyQt5.QtWidgets import QScrollArea, QTextEdit
 
-from app.widgets.message_search import collect_message_search_hits, highlight_user_text
-from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+from plugins.qt_frontend.widgets.message_search import collect_message_search_hits, highlight_user_text
+from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
 pytestmark = pytest.mark.perf
 
@@ -46,7 +46,7 @@ def test_user_find_revisit(qapp, qtbot):
 
 
 def test_candidate_operations(qapp, qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     area = QScrollArea()

@@ -90,8 +90,8 @@ def test_executor_finished_injects_background_session_result():
 
 
 def _make_backend():
-    from app.core.conversation.backend import ChatBackend
-    from app.core.conversation.chat_session import SessionManager
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.chat_session import SessionManager
 
     b = ChatBackend(window_id="w-conc")
     sm = SessionManager()
@@ -101,6 +101,39 @@ def _make_backend():
     sm.current_index = sm.sessions.index(cur)  # 当前是 cur，bg 是后台会话
     b._internal_delivery_persistor = lambda session: True
     return b, cur, bg
+
+
+def test_mail_reuses_bound_ui_session_channel():
+    from plugins.conversation_engine.core.conversation.service import ConversationService
+
+    backend, current, other = _make_backend()
+    sid = current.session_id
+    service = backend.bind_service(ConversationService())
+    received, remote, unrelated = [], [], []
+    backend.ui_session_event.connect(lambda sid, event: received.append((sid, event)))
+    backend._bind_ui_subscription(sid)
+    try:
+        with service.subscribe(sid, lambda *args: remote.append(args)), service.subscribe(
+            other.session_id, lambda *args: unrelated.append(args)
+        ):
+            for _ in range(2):
+                assert backend.deliver_internal_message(
+                    "仅供模型读取的指令和收到",
+                    event_id="m1",
+                    hook_event="SubAgentMessage",
+                    expected_session_id=sid,
+                    subagent_mail={"kind": "report", "event_id": "m1", "body": "收到"},
+                )
+        assert len(received) == 1 and received[0][0] == sid
+        assert received == remote and unrelated == []
+        event = received[0][1]
+        assert event["type"] == "subagent_mail_delivered" and event["seq"] > 0
+        assert event["payload"]["delivery_id"] == "m1"
+        assert event["payload"]["mail"]["body"] == "收到"
+        assert "仅供模型读取的指令" not in str(event)
+    finally:
+        backend._bind_ui_subscription("")
+        backend.cleanup()
 
 
 def test_deliver_internal_message_to_background_session_idle():
@@ -153,7 +186,7 @@ def test_deliver_internal_message_background_busy_uses_its_own_runner():
 
 
 def test_live_session_resolves_background_session(monkeypatch):
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     bg = SimpleNamespace(session_id="sid-bg")
     cur = SimpleNamespace(session_id="sid-cur")

@@ -8,7 +8,7 @@ tool_name.startswith("mcp__") 必进 → 未配置 MCP 环境（property 守卫�
 """
 from types import SimpleNamespace
 
-from app.core.tools.tool_executor import ToolExecutor
+from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 
 
 def _make_executor_with_unconfigured_mcp():

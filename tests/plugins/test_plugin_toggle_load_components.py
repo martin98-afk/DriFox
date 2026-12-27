@@ -38,7 +38,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 def _make_pm(monkeypatch, name="agent_trace", initially_enabled=True):
     """构造最小 PluginManager stub（绕过 __init__，注入启停依赖）"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     inst = PluginManager.__new__(PluginManager)
     plugin = MagicMock()
@@ -182,7 +182,7 @@ def test_reload_plugin_components_on_gui_full_scope():
 def test_host_provider_full_component_semantics(monkeypatch):
     """宿主 provider 行为：enable 走 __manifest__ 全组件分派、disable 走全组件清理段、
     emit_plugin_changed 后置（action=enabled/disabled），私有性封装在宿主侧。"""
-    from app.plugins.capabilities.providers import plugin_host
+    from plugins.foundation.capabilities import plugin_host
 
     api = plugin_host.reload_components(None)
     assert callable(api)
@@ -190,7 +190,7 @@ def test_host_provider_full_component_semantics(monkeypatch):
     svc = MagicMock()
     svc._reload_single_plugin.return_value = {"ui": True}
     monkeypatch.setattr(
-        "app.core.services.plugin_host_service.PluginHostService.get_instance",
+        "plugins.extension_host.host.PluginHostService.get_instance",
         staticmethod(lambda: svc),
     )
     result = api("agent_trace", True)
@@ -207,12 +207,12 @@ def test_host_provider_full_component_semantics(monkeypatch):
     plugin.manifest = {"name": "agent_trace"}
     pm.get_plugin.return_value = plugin
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: pm),
     )
     svc2 = MagicMock()
     monkeypatch.setattr(
-        "app.core.services.plugin_host_service.PluginHostService.get_instance",
+        "plugins.extension_host.host.PluginHostService.get_instance",
         staticmethod(lambda: svc2),
     )
     api2 = plugin_host.reload_components(None)
@@ -231,9 +231,9 @@ def test_capability_key_registered_and_declared():
     坑检查（review 指定）：capabilities 丢键按空裁剪——插件 manifest 少写键 →
     caps_for 拿空。三处必须同时存在。
     """
-    from app.plugins.capabilities.catalog import CATALOG
-    from app.plugins.capabilities.providers import ui_core
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.catalog import CATALOG
+    from plugins.foundation.capabilities import ui_core
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     assert "plugin.reload_components" in CATALOG, "catalog 声明缺失（丢键按空裁剪）"
 

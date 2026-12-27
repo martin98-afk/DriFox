@@ -12,7 +12,7 @@ from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtTest import QTest
 import pytest
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要已构建的 Servo 宿主")
 
@@ -54,8 +54,8 @@ def _pct(vals: list, q: float) -> float:
 
 def _run_one_round(qapp, round_idx: int, payload: str) -> dict:
     """单轮压测：新 MessageCard + 模拟定时投递，返回指标 dict"""
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant")
     card.resize(900, 800)

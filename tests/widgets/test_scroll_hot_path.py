@@ -23,10 +23,10 @@ from unittest.mock import MagicMock
 
 from PyQt5.QtWidgets import QWidget
 
-from app.main_widget import SCROLL_MAX_CACHE_TTL, OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import SCROLL_MAX_CACHE_TTL, OpenAIChatToolWindow
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SRC_PATH = REPO_ROOT / "app" / "main_widget.py"
+SRC_PATH = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 # ─── 改动 b：TTL 窗口内 sizeHint 不触发 + 高度变化失效重算 ─────────────
@@ -80,7 +80,7 @@ def test_height_change_invalidates_max_cache(qapp):
     """高度真变化（非零 delta）→ 缓存置 None，下一次调用重算"""
     from PyQt5.QtWidgets import QVBoxLayout
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win._is_destroyed = False
@@ -125,7 +125,7 @@ def test_visible_set_skips_already_visible_cards(qapp):
     """同一张卡连续两拍：第二拍不再调 sync_width（增量跳过）"""
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win._is_destroyed = False
@@ -194,7 +194,7 @@ def test_new_card_with_recycled_id_is_resynced(qapp):
     """
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     win._is_destroyed = False

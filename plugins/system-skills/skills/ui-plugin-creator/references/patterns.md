@@ -122,7 +122,7 @@ if pool is not None and "ui.notify" in pool:
     fn = pool["ui.notify"]          # 宿主已经绑定好窗口，不会失配
 ```
 
-`from app.plugins.sdk import caps_for` 是**无 ctx 场景**（后台线程、独立弹窗、模块级）的入口，它要重新解析「这个插件绑在哪个窗口」；卡片拿不到宿主时它**静默返回 None**，不会报错。
+`from drifox_zero.sdk import caps_for` 是**无 ctx 场景**（后台线程、独立弹窗、模块级）的入口，它要重新解析「这个插件绑在哪个窗口」；卡片拿不到宿主时它**静默返回 None**，不会报错。
 
 真实事故：删除确认弹窗走 `caps_for("ui.dialog")` 拿不到 → `api` 为空 → 代码回退 `QMessageBox.question` → 用户看到 Windows 原生英文 Yes/No 弹窗，与宿主主题完全两张皮，连续被投诉两次「没用系统规范弹窗」。改成 ctx 池优先后一次解决。
 
@@ -460,7 +460,7 @@ class MyCard(QWidget):
 ### 7.1 为什么不用 QMessageBox
 
 - 原生 `QMessageBox.question()` 样式与 app 主题不统一（白底/系统默认）
-- **推荐方案**：使用 app.plugins.sdk 的 `MaskDialogBase`（主程序 `ConfirmDialog` 也是用它）
+- **推荐方案**：使用 drifox_zero.sdk 的 `MaskDialogBase`（主程序 `ConfirmDialog` 也是用它）
 
 ### 7.2 颜色从哪里来
 

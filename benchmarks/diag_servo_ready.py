@@ -89,7 +89,7 @@ def worker(name):
         keep_alive = QOpenGLContext()
         out["gl_bare_create"] = bool(keep_alive.create())
 
-    from app.widgets import servo_view as sv
+    from plugins.qt_frontend.widgets import servo_view as sv
 
     # 埋点 1：_allow_shared_surfaces 每次调用的输入与结果
     allow_trace = []
@@ -113,7 +113,7 @@ def worker(name):
     # 埋点 2：SurfaceReceiver 构造结果
     receiver_trace = []
     try:
-        from app.widgets import servo_iosurface
+        from plugins.qt_frontend.widgets import servo_iosurface
         orig_init = servo_iosurface.SurfaceReceiver.__init__
 
         def traced_init(self, *a, **k):

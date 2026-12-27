@@ -12,9 +12,9 @@ import json
 
 import pytest
 
-from app.core.conversation.message_content import messages_to_responses_input
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.core.workers.subagent_worker import SubAgentExecutor
+from plugins.conversation_engine.core.conversation.message_content import messages_to_responses_input
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 
 # ---------- 消息转换 ----------
@@ -107,7 +107,7 @@ _DISPATCH_CASES = [
 
 @pytest.mark.parametrize("entry,legacy,expect", _DISPATCH_CASES)
 def test_entry_dispatch_matrix(qapp, entry, legacy, expect):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker(
         messages=[{"role": "user", "content": "hi"}],
@@ -123,7 +123,7 @@ def test_entry_dispatch_matrix(qapp, entry, legacy, expect):
 
 def test_entry_dispatch_gpt6_auto(qapp):
     """自动模式下 gpt-6 走 responses（detector 修复经 flags 生效）"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker(
         messages=[{"role": "user", "content": "hi"}],
@@ -135,8 +135,8 @@ def test_entry_dispatch_gpt6_auto(qapp):
 
 def test_get_chat_transport_accepts_id(qapp):
     """手选 id 经注册表解析且返回 worker 包装实例（连接池竞态修复不被绕过）"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.core.workers.stream_sink_context import StreamSinkContext  # noqa: F401 触发插件 warmup 前置
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext  # noqa: F401 触发插件 warmup 前置
     from tests.core.test_subagent_stream_aggregation import _ensure_plugins_loaded
 
     _ensure_plugins_loaded()
@@ -180,7 +180,7 @@ _DISPATCH_ID_CASES = [
 
 @pytest.mark.parametrize("entry,legacy,expect", _DISPATCH_ID_CASES)
 def test_resolve_transport_id_matrix(qapp, entry, legacy, expect):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker(
         messages=[{"role": "user", "content": "hi"}],
@@ -197,7 +197,7 @@ def test_resolve_transport_id_matrix(qapp, entry, legacy, expect):
 
 def test_resolve_transport_id_gpt6_auto(qapp):
     """gpt-6 自动判定 → 映射到 openai_responses 插件"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker(
         messages=[{"role": "user", "content": "hi"}],

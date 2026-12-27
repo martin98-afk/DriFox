@@ -9,8 +9,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry  # noqa: E402
-from app.widgets import message_card as mc  # noqa: E402
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry  # noqa: E402
+from plugins.qt_frontend.widgets import message_card as mc  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -68,6 +68,35 @@ class TestStripLabelEmoji:
         assert mc.MessageCard._strip_label_emoji("🎯") == "🎯"
 
 
+def test_duplicate_welcome_labels_follow_plugin_lifecycle(_qt_app, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend import dependencies
+
+    registry = UIPluginRegistry.get_instance()
+    owners = ("test-activity", "test-token")
+    names = dict(zip(owners, ("活动趋势", "Token 用量")))
+    manager = SimpleNamespace(
+        is_initialized=lambda: True,
+        get_plugin=lambda name: SimpleNamespace(manifest={"display_name": {"zh": names[name]}}),
+    )
+    card = _make_card(_qt_app)
+    try:
+        for owner, label in zip(owners, ("📊 用量", "🔢 用量")):
+            registry.register_welcome_tab(owner, owner, label, lambda ctx: "")
+        with monkeypatch.context() as patch:
+            patch.setattr(dependencies, "extensions_manager", lambda: manager)
+            card._rebuild_welcome_tab_buttons()
+            assert card._welcome_tab_ids[-2:] == list(owners)
+            assert [b._label.text() for b in card._welcome_tab_buttons[-2:]] == list(names.values())
+        registry.unload_plugin(owners[1])
+        assert dict(card._welcome_tab_specs())[owners[0]] == "用量"
+    finally:
+        for owner in owners:
+            registry.unload_plugin(owner)
+        card.deleteLater()
+
+
 class TestWelcomeHome:
     def test_history_does_not_replace_home(self, _qt_app):
         card = _make_card(_qt_app)
@@ -88,7 +117,7 @@ class TestWelcomeHome:
     def test_css_dead_rules_removed(self):
         """废弃 CSS 规则同步删除，避免留死代码"""
         # 样式表在 card_viewers 的骨架模板里（不在 message_card 源码）
-        from app.widgets import card_viewers as cv
+        from plugins.qt_frontend.widgets import card_viewers as cv
 
         with open(cv.__file__, encoding="utf-8") as fh:
             text = fh.read()
@@ -106,7 +135,7 @@ class TestWelcomeHome:
 
 
 def _make_card(_qt_app):
-    from app.widgets.message_card import create_welcome_card
+    from plugins.qt_frontend.widgets.message_card import create_welcome_card
 
     card = create_welcome_card(
         parent=None,
@@ -126,7 +155,7 @@ class TestWelcomeTabBar:
             assert getattr(card, "_welcome_tab_host", None) is not None
             assert card._welcome_tab_ids[0] == "sessions"
             # 旧组件不应再出现在卡片子树里
-            from app.ui import SegmentedWidget
+            from plugins.qt_frontend.qt import SegmentedWidget
 
             assert not card.findChildren(SegmentedWidget)
         finally:
@@ -135,7 +164,7 @@ class TestWelcomeTabBar:
     def test_buttons_are_custom_capsules(self, _qt_app):
         card = _make_card(_qt_app)
         try:
-            from app.widgets.custom_title_bar import CustomTabButton
+            from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton
 
             assert card._welcome_tab_buttons
             for btn in card._welcome_tab_buttons:
@@ -165,7 +194,7 @@ class TestWelcomeTabBar:
 
     def test_header_separator_removed(self, _qt_app):
         """welcome 卡片不再有头部/底部分隔线"""
-        from app.ui import CardSeparator
+        from plugins.qt_frontend.qt import CardSeparator
 
         card = _make_card(_qt_app)
         try:
@@ -211,7 +240,7 @@ class TestWelcomeTabBar:
             card.deleteLater()
 
     def test_open_plugin_body_rerenders_with_current_theme(self, _qt_app, monkeypatch):
-        from app.utils.theme_manager import theme_manager
+        from plugins.qt_frontend.utils.theme_manager import theme_manager
 
         registry = UIPluginRegistry.get_instance()
         monkeypatch.setattr(registry, "_welcome_tabs", dict(registry._welcome_tabs))
@@ -274,7 +303,7 @@ class TestWelcomeTabBar:
         card = _make_card(_qt_app)
         try:
             assert card._welcome_tab_buttons
-            from app.utils.design_tokens import scale_font_size
+            from plugins.qt_frontend.utils.design_tokens import scale_font_size
 
             expected = scale_font_size(mc.MessageCard._WELCOME_TAB_FONT)
             assert card._welcome_tab_buttons[0]._font_size == expected
@@ -362,7 +391,7 @@ class TestWelcomeTabHoverResidue:
 
     def test_host_is_hover_sync_host(self, _qt_app):
         """tab 宿主必须是 TabHoverSyncHost（带 Leave 清理 + 布局重算兜底）"""
-        from app.widgets.custom_title_bar import TabHoverSyncHost
+        from plugins.qt_frontend.widgets.custom_title_bar import TabHoverSyncHost
 
         card = _make_card(_qt_app)
         try:
@@ -377,7 +406,7 @@ class TestWelcomeTabHoverResidue:
         """
         import time
 
-        from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost
+        from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost
 
         holder = QWidget()  # 模块级持引用防 GC（项目坑：QWidget 无主析构崩溃）
         host = TabHoverSyncHost(holder)
@@ -405,7 +434,7 @@ class TestWelcomeTabHoverResidue:
         """根因 2 回归：Leave 事件兜底清空全部按钮 hover"""
         from PyQt5.QtCore import QEvent
 
-        from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost
+        from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost
 
         holder = QWidget()
         host = TabHoverSyncHost(holder)
@@ -430,7 +459,7 @@ class TestWelcomeTabHoverResidue:
         """布局重排（Resize/LayoutRequest）后延迟一拍重算 hover"""
         from PyQt5.QtCore import QEvent
 
-        from app.widgets.custom_title_bar import TabHoverSyncHost
+        from plugins.qt_frontend.widgets.custom_title_bar import TabHoverSyncHost
 
         holder = QWidget()
         host = TabHoverSyncHost(holder)

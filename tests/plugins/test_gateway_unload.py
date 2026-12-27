@@ -13,10 +13,10 @@ import time
 
 import pytest
 
-from system_im_core.manager import PlatformManager
-from app.plugins import builtin_reloaders
-from app.plugins.contracts.gateway_platform import GatewayPlatformDef
-from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+from im_services.core.manager import PlatformManager
+from plugins.extension_host import builtin_reloaders
+from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
+from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
 
 @pytest.fixture

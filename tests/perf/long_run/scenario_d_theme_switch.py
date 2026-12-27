@@ -40,7 +40,7 @@ def _pump_events(seconds: float) -> None:
 
 def _pick_theme_pair() -> List[str]:
     """任选一深一浅组成切换对；不可分（全深/全浅）时退回前两个主题。"""
-    from app.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     ids = list(theme_manager.list_themes())
     dark = [x for x in ids if not theme_manager.is_light_theme(x)]
@@ -52,7 +52,7 @@ def _pick_theme_pair() -> List[str]:
 
 def _theme_qss(theme_id: str) -> str:
     """按深浅生成 QSS（与 _on_settings_config_changed 同源的 styleSheet 全量重设）。"""
-    from app.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     light = bool(theme_manager.is_light_theme(theme_id))
     bg = "#f5f7fa" if light else "#1a1d24"
@@ -72,9 +72,9 @@ def run_theme_switch_scenario(
     """执行主题切换压测；返回基线摘要 dict。"""
     from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
-    from app.utils.config import Settings
-    from app.utils.theme_manager import theme_manager
-    from app.utils.theme_mode import broadcast_theme_refresh
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.utils.theme_mode import broadcast_theme_refresh
 
     app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
     cfg = Settings.get_instance()

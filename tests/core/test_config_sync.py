@@ -16,9 +16,9 @@ from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import httpx
 import pytest
-from PyQt5.QtCore import QTimer
-from app.ui import Theme
-from app.ui.config import (
+from plugins.foundation.infra import dispatch
+from plugins.qt_frontend.qt import Theme
+from plugins.qt_frontend.qt.config import (
     BoolValidator,
     ConfigItem,
     EnumSerializer,
@@ -44,7 +44,7 @@ def make_httpx_response(status_code=200, json_data=None, text=""):
 
 @pytest.fixture(autouse=True)
 def reset_sync_service(tmp_path):
-    from app.core.sync.config_sync import ConfigSyncService
+    from plugins.integrations.sync.config_sync import ConfigSyncService
 
     svc = ConfigSyncService.get_instance()
     svc._drive = MagicMock()
@@ -69,7 +69,7 @@ def reset_sync_service(tmp_path):
     # 双开互斥锁落测试临时目录，避免在真实 .drifox/ 留下锁文件；
     # 上一用例若抢过锁先释放，防止同一进程持有导致后续用例误判
     svc._owner_lock.release()
-    from app.core.sync.config_sync import _SyncOwnerLock
+    from plugins.integrations.sync.config_sync import _SyncOwnerLock
 
     svc._owner_lock = _SyncOwnerLock(tmp_path / ".sync_owner.lock")
     svc._owner_blocked_logged = False
@@ -84,7 +84,7 @@ def reset_sync_service(tmp_path):
     svc._stop_watching()
     yield svc
     # 虚拟下载不一定执行主线程重载，不能把临时写盘保护泄漏到后续设置卡用例。
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     if getattr(Settings._instance, "_suppress_save_reason", "") == "sync-merge-pending-reload":
         svc._release_save_suppression()
@@ -212,19 +212,19 @@ class TestPluginReloadWindow:
     """app.config 单下不触发插件重载链（避免陈旧 pending 触发全量 rescan）"""
 
     def test_no_window_means_skip(self):
-        from app.core.sync.config_sync import _should_reload_plugins
+        from plugins.integrations.sync.config_sync import _should_reload_plugins
 
         assert _should_reload_plugins(0.0) is False
         assert _should_reload_plugins(0.0, now=time.time()) is False
 
     def test_inside_window_schedules(self):
-        from app.core.sync.config_sync import _should_reload_plugins
+        from plugins.integrations.sync.config_sync import _should_reload_plugins
 
         now = time.time()
         assert _should_reload_plugins(now + 5, now=now) is True
 
     def test_expired_window_skips(self):
-        from app.core.sync.config_sync import _should_reload_plugins
+        from plugins.integrations.sync.config_sync import _should_reload_plugins
 
         now = time.time()
         assert _should_reload_plugins(now - 1, now=now) is False
@@ -238,7 +238,7 @@ class TestSuppressionWindow:
         svc = reset_sync_service
         svc._state = "idle"
         svc._initial_sync_completed = True
-        svc._debounce_timer = MagicMock(spec=QTimer)
+        svc._debounce_timer = MagicMock(spec=dispatch.Timer)
         svc._config_dirty = True
         return svc
 
@@ -246,7 +246,7 @@ class TestSuppressionWindow:
         """抑制窗口内收到变更 → 调度延迟检查（不直接跳过）"""
         svc._suppress_until = time.time() + 10.0  # 10s 抑制
 
-        with patch("PyQt5.QtCore.QTimer.singleShot") as mock_singleshot:
+        with patch("plugins.foundation.infra.dispatch.call_later") as mock_singleshot:
             svc._on_config_changed_main()
             # 应该调度了延迟检查
             assert svc._suppress_retry_scheduled is True
@@ -257,7 +257,7 @@ class TestSuppressionWindow:
         svc._suppress_until = time.time() + 10.0
         svc._suppress_retry_scheduled = True  # 已调度
 
-        with patch("PyQt5.QtCore.QTimer.singleShot") as mock_singleshot:
+        with patch("plugins.foundation.infra.dispatch.call_later") as mock_singleshot:
             svc._on_config_changed_main()
             # 不会重复调度
             assert mock_singleshot.called is False
@@ -321,7 +321,7 @@ class TestReBinding:
         svc._user_custom_path = MagicMock()
         svc._user_custom_path.exists.return_value = False
         svc._sha_cache_path = MagicMock()
-        svc._debounce_timer = MagicMock(spec=QTimer)
+        svc._debounce_timer = MagicMock(spec=dispatch.Timer)
         svc._upload_lock = threading.Lock()
         return svc
 
@@ -398,7 +398,7 @@ class TestLifecycle:
 
     def test_disable_stops_debounce_timer(self, svc):
         """disable() 停止防抖计时器"""
-        mock_timer = MagicMock(spec=QTimer)
+        mock_timer = MagicMock(spec=dispatch.Timer)
         svc._debounce_timer = mock_timer
         svc.disable()
         assert mock_timer.stop.called
@@ -456,7 +456,7 @@ class TestShaCache:
 
     def test_save_sha_cache_uses_atomic_replace(self, svc, tmp_path, monkeypatch):
         """状态文件必须原子替换：半截 JSON 会让 _merge_bases 丢失→云端权威覆盖本地"""
-        import app.core.sync.config_sync as cs
+        import plugins.integrations.sync.config_sync as cs
 
         calls = []
         orig = cs._replace_bytes
@@ -607,7 +607,7 @@ class TestThemeSyncTiming:
 
     def test_reload_settings_registers_themes_before_write(self, svc, tmp_path, monkeypatch):
         """_reload_settings_on_main_thread 先注册主题再写 ui_theme_style → 不回退"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_path = self._write_config(tmp_path, "mytheme")
 
@@ -622,12 +622,12 @@ class TestThemeSyncTiming:
                 themes.append("mytheme")
             fake.ui_theme_style.validator.__init__(themes)
 
-        monkeypatch.setattr("app.utils.config.update_theme_options", _fake_update_theme_options)
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", _fake_update_theme_options)
         monkeypatch.setattr(
-            "app.utils.theme_manager.ThemeManager.reload",
+            "plugins.qt_frontend.utils.theme_manager.ThemeManager.reload",
             lambda self: None,  # reload 不真正扫盘，仅由 update_theme_options 补主题
         )
-        monkeypatch.setattr(cs, "Settings", fake)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
 
         svc._reload_settings_on_main_thread()
 
@@ -635,7 +635,7 @@ class TestThemeSyncTiming:
 
     def test_reload_settings_emits_settings_restored(self, svc, tmp_path, monkeypatch):
         """_reload_settings_on_main_thread 全量写回后发射 settingsRestored（驱动模型选择刷新）"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_path = self._write_config(tmp_path, "lumia")
 
@@ -643,12 +643,12 @@ class TestThemeSyncTiming:
         fake.file = cfg_path
         fake.ui_theme_style.validator.__init__(["lumia"])
 
-        monkeypatch.setattr("app.utils.config.update_theme_options", lambda: None)
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
         monkeypatch.setattr(
-            "app.utils.theme_manager.ThemeManager.reload",
+            "plugins.qt_frontend.utils.theme_manager.ThemeManager.reload",
             lambda self: None,
         )
-        monkeypatch.setattr(cs, "Settings", fake)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
 
         fired = []
         svc.settingsRestored.connect(lambda: fired.append(1))
@@ -696,7 +696,7 @@ class TestThemeSyncTiming:
 
     def _call_reload_with_instance(self, svc, tmp_path, monkeypatch, current_theme: str, cloud_theme: str):
         """用返回实例的替身调用 _reload_settings_on_main_thread，返回 dispatch_refresh mock"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_path = self._write_theme_config(tmp_path, cloud_theme)
 
@@ -705,26 +705,26 @@ class TestThemeSyncTiming:
         fake.ui_theme_style.value = current_theme
         fake.ui_theme_style.validator.__init__([current_theme, cloud_theme])
 
-        monkeypatch.setattr("app.utils.config.update_theme_options", lambda: None)
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
         monkeypatch.setattr(
-            "app.utils.theme_manager.ThemeManager.reload",
+            "plugins.qt_frontend.utils.theme_manager.ThemeManager.reload",
             lambda self: None,
         )
-        monkeypatch.setattr(cs, "Settings", fake)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
 
         dispatch_mock = MagicMock()
         monkeypatch.setattr(
-            "app.utils.theme_manager.ThemeManager.dispatch_refresh",
+            "plugins.qt_frontend.utils.theme_manager.ThemeManager.dispatch_refresh",
             dispatch_mock,
         )
 
         # P5d 把主题全量刷新拆到 150ms 后的事件循环分片。测试进程没有稳定事件
         # 循环，直接同步执行 150ms 分片，其余定时器（200ms 插件重载）保持原样。
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         monkeypatch.setattr(
-            cs.QTimer,
-            "singleShot",
+            dispatch,
+            "call_later",
             staticmethod(lambda ms, fn: fn() if ms == 150 else None),
         )
         svc._reload_settings_on_main_thread()
@@ -779,7 +779,7 @@ class TestThemeModeSync:
 
     def _run_reload(self, svc, tmp_path, monkeypatch, cloud_mode: str):
         """构造云端配置并执行 _reload_settings_on_main_thread，返回 (dispatch_mock, fake)"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_path = tmp_path / "app.config"
         cfg_path.write_text(
@@ -790,24 +790,16 @@ class TestThemeModeSync:
         fake = self._FakeSettings()
         fake.file = cfg_path
 
-        monkeypatch.setattr("app.utils.config.update_theme_options", lambda: None)
-        monkeypatch.setattr("app.utils.theme_manager.ThemeManager.reload", lambda self: None)
-        monkeypatch.setattr(cs, "Settings", fake)
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
         dispatch_mock = MagicMock()
-        monkeypatch.setattr("app.utils.theme_manager.ThemeManager.dispatch_refresh", dispatch_mock)
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.dispatch_refresh", dispatch_mock)
 
         # 捕获 150ms 延迟回调（真实链：lambda 闭包携带 tm_diff），手动执行模拟到期
         captured = []
 
-        class _StubQTimer:
-            """最小 QTimer 替身：只捕获 singleShot，避免替换 PyQt5 QTimer 类本体
-            （影响进程内所有调用方）"""
-
-            @staticmethod
-            def singleShot(ms, cb):
-                captured.append(cb)
-
-        monkeypatch.setattr(cs, "QTimer", _StubQTimer)
+        monkeypatch.setattr(dispatch, "call_later", lambda ms, cb: captured.append(cb))
         svc.settingsRestored.connect(lambda: None)  # 占位，避免空连接告警
         try:
             svc._reload_settings_on_main_thread()
@@ -866,7 +858,7 @@ class TestFontSyncFallback:
 
         返回 (dispatch_mock, wins, fake)：wins 为假窗口 MagicMock 列表。
         """
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_path = tmp_path / "app.config"
         cfg_path.write_text(json.dumps(cloud), encoding="utf-8")
@@ -874,18 +866,18 @@ class TestFontSyncFallback:
         fake = self._FakeSettings()
         fake.file = cfg_path
 
-        monkeypatch.setattr("app.utils.config.update_theme_options", lambda: None)
-        monkeypatch.setattr("app.utils.theme_manager.ThemeManager.reload", lambda self: None)
-        monkeypatch.setattr(cs, "Settings", fake)
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
         dispatch_mock = MagicMock()
-        monkeypatch.setattr("app.utils.theme_manager.ThemeManager.dispatch_refresh", dispatch_mock)
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.dispatch_refresh", dispatch_mock)
 
         win = MagicMock()
         win._is_destroyed = False
-        monkeypatch.setattr("app.core.infra.window_registry.alive_window_instances", lambda: [win])
+        monkeypatch.setattr("plugins.qt_frontend.window_registry.alive_window_instances", lambda: [win])
 
         captured = []
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: captured.append(cb)))
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: captured.append(cb)))
         svc._reload_settings_on_main_thread()
         for cb in captured:
             cb()
@@ -934,9 +926,9 @@ class TestSetThemeAfterSkip:
     """
 
     def test_set_theme_effective_when_value_not_pre_written(self, qapp):
-        from app.ui import qconfig, setTheme
+        from plugins.qt_frontend.qt import qconfig, setTheme
 
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         original = cfg.themeMode.value
@@ -984,7 +976,7 @@ class TestAutoStartExcludedFromSync:
 
     def test_auto_start_not_overwritten_by_cloud(self, reset_sync_service, tmp_path, monkeypatch):
         """云端 AutoStart=False 覆盖本机 True → 写回循环跳过，内存保持 True"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_path = tmp_path / "app.config"
         cfg_path.write_text(
@@ -995,10 +987,10 @@ class TestAutoStartExcludedFromSync:
         fake = self._FakeSettings()
         fake.file = cfg_path
 
-        monkeypatch.setattr("app.utils.config.update_theme_options", lambda: None)
-        monkeypatch.setattr("app.utils.theme_manager.ThemeManager.reload", lambda self: None)
-        monkeypatch.setattr(cs, "Settings", fake)
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: None))
 
         reset_sync_service._reload_settings_on_main_thread()
 
@@ -1065,7 +1057,7 @@ class TestSecretReloadOnSync:
         master_pwd: str,
     ) -> str:
         """写云端密文配置 + mock 凭据读取/主题链，返回 cfg_id"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_id = "prov_a"
         cfg_path = tmp_path / "app.config"
@@ -1075,16 +1067,16 @@ class TestSecretReloadOnSync:
         )
         fake.file = cfg_path
 
-        monkeypatch.setattr("app.utils.secret_store.SecretStore.get", lambda self, account: master_pwd)
-        monkeypatch.setattr("app.utils.config.update_theme_options", lambda: None)
-        monkeypatch.setattr("app.utils.theme_manager.ThemeManager.reload", lambda self: None)
-        monkeypatch.setattr(cs, "Settings", fake)
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+        monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore.get", lambda self, account: master_pwd)
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: None))
         return cfg_id
 
     def test_keyring_read_failure_keeps_memory_key(self, reset_sync_service, tmp_path, monkeypatch):
         """凭据偶发读取失败（master_pwd=""）+ 内存有明文 → key 不得被置空覆盖"""
-        from app.utils.secret_store import encrypt_secret
+        from plugins.foundation.utils.secret_store import encrypt_secret
 
         fake = self._FakeSettings(memory_key="sk-memory")
         cfg_id = self._setup(monkeypatch, reset_sync_service, fake, tmp_path, encrypt_secret("sk-cloud", "P"), "")
@@ -1097,7 +1089,7 @@ class TestSecretReloadOnSync:
 
     def test_decrypt_success_uses_cloud_key_and_clears_backup(self, reset_sync_service, tmp_path, monkeypatch):
         """正常路径不回归：密码可解 → 内存用云端明文，备份清空，不置 locked"""
-        from app.utils.secret_store import encrypt_secret
+        from plugins.foundation.utils.secret_store import encrypt_secret
 
         fake = self._FakeSettings(memory_key="sk-memory")
         cfg_id = self._setup(monkeypatch, reset_sync_service, fake, tmp_path, encrypt_secret("sk-cloud", "P"), "P")
@@ -1110,7 +1102,7 @@ class TestSecretReloadOnSync:
 
     def test_unlocked_memory_keeps_locked_state_for_prompt(self, reset_sync_service, tmp_path, monkeypatch):
         """locked 正常态不回归：内存无 key + 无密码 → 保持空、置 locked、留备份"""
-        from app.utils.secret_store import encrypt_secret
+        from plugins.foundation.utils.secret_store import encrypt_secret
 
         fake = self._FakeSettings(memory_key="")
         cfg_id = self._setup(monkeypatch, reset_sync_service, fake, tmp_path, encrypt_secret("sk-cloud", "P"), "")
@@ -1123,7 +1115,7 @@ class TestSecretReloadOnSync:
 
     def test_password_mismatch_keeps_memory_key(self, reset_sync_service, tmp_path, monkeypatch):
         """云端密文为旧密码加密，本机密码解不开 + 内存有明文 → 本机权威不被清"""
-        from app.utils.secret_store import encrypt_secret
+        from plugins.foundation.utils.secret_store import encrypt_secret
 
         fake = self._FakeSettings(memory_key="sk-memory")
         cfg_id = self._setup(
@@ -1138,8 +1130,8 @@ class TestSecretReloadOnSync:
 
     def test_new_cipher_entry_locked_judged_after_writeback(self, reset_sync_service, tmp_path, monkeypatch):
         """新增密文条目（内存原本没有）+ 无密码 → 写回后判定 locked（修复前漏判）"""
-        from app.utils.secret_store import encrypt_secret
-        from app.core.sync import config_sync as cs
+        from plugins.foundation.utils.secret_store import encrypt_secret
+        from plugins.integrations.sync import config_sync as cs
 
         new_token = encrypt_secret("sk-new", "P")
         cfg_path = tmp_path / "app.config"
@@ -1159,11 +1151,11 @@ class TestSecretReloadOnSync:
         fake = self._FakeSettings(memory_key="")
         type(fake).llm_saved_providers.value = {"prov_old": {"API_KEY": "sk-old"}}
         fake.file = cfg_path
-        monkeypatch.setattr("app.utils.secret_store.SecretStore.get", lambda self, account: "")
-        monkeypatch.setattr("app.utils.config.update_theme_options", lambda: None)
-        monkeypatch.setattr("app.utils.theme_manager.ThemeManager.reload", lambda self: None)
-        monkeypatch.setattr(cs, "Settings", fake)
-        monkeypatch.setattr(cs.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+        monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore.get", lambda self, account: "")
+        monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: None)
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.ThemeManager.reload", lambda self: None)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings", fake)
+        monkeypatch.setattr(dispatch, "call_later", staticmethod(lambda ms, cb: None))
 
         reset_sync_service._reload_settings_on_main_thread()
 
@@ -1206,7 +1198,7 @@ class TestDirtyRetryScheduling:
         svc._suppress_until = time.time() + 60
         svc._config_dirty = True
         svc._on_debounce_timeout()
-        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.isActive()
+        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.active
 
     def test_initial_incomplete_schedules_initial_sync_retry(self, svc):
         """初始同步未完成时防抖到期 → 调度初始同步重试（修复前丢弃 dirty）"""
@@ -1215,7 +1207,7 @@ class TestDirtyRetryScheduling:
         svc._suppress_until = 0.0
         svc._config_dirty = True
         svc._on_debounce_timeout()
-        assert svc._initial_sync_retry_timer is not None and svc._initial_sync_retry_timer.isActive()
+        assert svc._initial_sync_retry_timer is not None and svc._initial_sync_retry_timer.active
 
     def test_upload_failure_reschedules_retry(self, svc):
         """_do_upload 部分失败 → dirty 回滚 + 失败计数递增 + 安排重试"""
@@ -1223,14 +1215,14 @@ class TestDirtyRetryScheduling:
         svc._initial_sync_completed = True
         svc._config_dirty = True
         with patch(
-            "app.core.sync.config_sync.httpx.Client"
+            "plugins.integrations.sync.config_sync.httpx.Client"
         ) as mock_client_cls, patch.object(svc, "_upload_unit", return_value=False):
             mock_client = MagicMock()
             mock_client_cls.return_value = mock_client
             assert svc._do_upload() is False
         assert svc._config_dirty is True
         assert svc._upload_retry_failures == 1
-        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.isActive()
+        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.active
 
     def test_upload_exception_restores_dirty(self, svc):
         """上传抛超时异常 → dirty 恢复（修复前异常路径 dirty 直接丢失）"""
@@ -1239,7 +1231,7 @@ class TestDirtyRetryScheduling:
         svc._config_dirty = True
         svc._custom_dirty = True
         with patch(
-            "app.core.sync.config_sync.httpx.Client"
+            "plugins.integrations.sync.config_sync.httpx.Client"
         ) as mock_client_cls, patch.object(svc, "_upload_unit", side_effect=httpx.TimeoutException("t")):
             mock_client = MagicMock()
             mock_client_cls.return_value = mock_client
@@ -1247,7 +1239,7 @@ class TestDirtyRetryScheduling:
         assert svc._config_dirty is True
         assert svc._custom_dirty is True
         assert svc._upload_retry_failures == 1
-        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.isActive()
+        assert svc._upload_retry_timer is not None and svc._upload_retry_timer.active
 
     def test_upload_success_resets_failures(self, svc):
         """上传全部成功 → 失败计数归零（退避复位）"""
@@ -1256,7 +1248,7 @@ class TestDirtyRetryScheduling:
         svc._config_dirty = True
         svc._upload_retry_failures = 2
         with patch(
-            "app.core.sync.config_sync.httpx.Client"
+            "plugins.integrations.sync.config_sync.httpx.Client"
         ) as mock_client_cls, patch.object(svc, "_upload_unit", return_value=True):
             mock_client = MagicMock()
             mock_client_cls.return_value = mock_client
@@ -1282,13 +1274,13 @@ class TestDirtyRetryScheduling:
 
     def test_initial_sync_retry_bounded(self, svc):
         """初始同步重试计数达上限后不再调度新计时"""
-        from app.core.sync.config_sync import _INITIAL_SYNC_RETRY_MAX
+        from plugins.integrations.sync.config_sync import _INITIAL_SYNC_RETRY_MAX
 
         svc._state = "idle"
         svc._initial_sync_completed = False
         svc._initial_sync_retry_count = _INITIAL_SYNC_RETRY_MAX
         svc._schedule_initial_sync_retry()
-        assert svc._initial_sync_retry_timer is None or not svc._initial_sync_retry_timer.isActive()
+        assert svc._initial_sync_retry_timer is None or not svc._initial_sync_retry_timer.active
 
     def test_initial_sync_retry_tick_dedup_while_active(self, svc):
         """重试等待期间重复调度 → 不重启计时器、不重复消耗计数"""
@@ -1359,7 +1351,7 @@ class TestSyncOwnerLock:
     """同一数据目录只允许一个进程启用云同步（OS 级文件锁）"""
 
     def test_second_owner_cannot_acquire(self, tmp_path):
-        from app.core.sync.config_sync import _SyncOwnerLock
+        from plugins.integrations.sync.config_sync import _SyncOwnerLock
 
         first = _SyncOwnerLock(tmp_path / "owner.lock")
         second = _SyncOwnerLock(tmp_path / "owner.lock")
@@ -1371,7 +1363,7 @@ class TestSyncOwnerLock:
             second.release()
 
     def test_release_allows_takeover(self, tmp_path):
-        from app.core.sync.config_sync import _SyncOwnerLock
+        from plugins.integrations.sync.config_sync import _SyncOwnerLock
 
         first = _SyncOwnerLock(tmp_path / "owner.lock")
         second = _SyncOwnerLock(tmp_path / "owner.lock")
@@ -1385,7 +1377,7 @@ class TestSyncOwnerLock:
             second.release()
 
     def test_acquire_is_idempotent(self, tmp_path):
-        from app.core.sync.config_sync import _SyncOwnerLock
+        from plugins.integrations.sync.config_sync import _SyncOwnerLock
 
         lock = _SyncOwnerLock(tmp_path / "owner.lock")
         try:
@@ -1403,7 +1395,7 @@ class TestEnableOwnerGuard:
         return reset_sync_service
 
     def test_enable_refused_when_other_instance_owns(self, svc, tmp_path):
-        from app.core.sync.config_sync import _SyncOwnerLock
+        from plugins.integrations.sync.config_sync import _SyncOwnerLock
 
         other = _SyncOwnerLock(tmp_path / "oauth-owner.lock")
         assert other.acquire() is True
@@ -1430,7 +1422,7 @@ class TestEnableOwnerGuard:
             assert svc._owner_lock._fd is None, "disable 必须释放同步锁"
 
     def test_retry_waits_while_owned(self, svc, tmp_path):
-        from app.core.sync.config_sync import _SyncOwnerLock
+        from plugins.integrations.sync.config_sync import _SyncOwnerLock
 
         other = _SyncOwnerLock(tmp_path / "oauth-owner.lock")
         assert other.acquire() is True
@@ -1459,7 +1451,7 @@ class TestRecorderSuppression:
         return reset_sync_service
 
     def test_suppress_recorder_blocks_touch(self, svc):
-        from app.core.sync.meta_recorder import SyncMetaRecorder
+        from plugins.integrations.sync.meta_recorder import SyncMetaRecorder
 
         rec = SyncMetaRecorder("dev")
         svc._meta_recorder = rec
@@ -1474,7 +1466,7 @@ class TestRecorderSuppression:
             pass  # 不抛异常即可
 
     def test_upload_commit_clears_session_touched(self, svc):
-        from app.core.sync.meta_recorder import SyncMetaRecorder
+        from plugins.integrations.sync.meta_recorder import SyncMetaRecorder
 
         rec = SyncMetaRecorder("dev")
         rec.on_item_changed("UI.ThemeStyle", "lumia", "cyberpunk")
@@ -1484,7 +1476,7 @@ class TestRecorderSuppression:
         assert rec.session_touched() == set(), "上传成功后不得继续抬高同一批条目"
 
     def test_other_unit_commit_keeps_session_touched(self, svc):
-        from app.core.sync.meta_recorder import SyncMetaRecorder
+        from plugins.integrations.sync.meta_recorder import SyncMetaRecorder
 
         rec = SyncMetaRecorder("dev")
         rec.on_item_changed("UI.ThemeStyle", "lumia", "cyberpunk")

@@ -19,8 +19,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import app.widgets.webview_pool as pool_mod  # noqa: E402
-from app.widgets.webview_pool import (  # noqa: E402
+import plugins.qt_frontend.widgets.webview_pool as pool_mod  # noqa: E402
+from plugins.qt_frontend.widgets.webview_pool import (  # noqa: E402
     _IDLE_GC_DELAY_MS,
     WebViewPool,
 )
@@ -77,11 +77,11 @@ def pool(qapp):
 
 
 def test_chat_pool_releases_frame_and_renders_again_on_reuse(pool, qtbot):
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要 Servo 宿主")
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     owner = QWidget()
     qtbot.addWidget(owner)

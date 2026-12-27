@@ -2,7 +2,7 @@
 """设置首开 import 下沉回归（#31：mcp SDK / PersonalInfoPage 两链懒化）
 
 plan #29 实测：点设置同步 import 主卡 909ms，大头 = mcp_setting_card 顶部
-import app.tools.mcp_tools（mcp SDK 全家桶 cum 598.9ms）+ PersonalInfoPage 链
+import plugins.tool_runtime.toolkit.mcp_tools（mcp SDK 全家桶 cum 598.9ms）+ PersonalInfoPage 链
 （gateway.auth + requests ~155ms）。下沉后：
 - PersonalInfoPage：import 下沉到 _setup_content（主卡构造期才拉链）
 - mcp_setting_card 整模块下沉：MCP 页懒构造（_ensure_page_ready），进页才拉
@@ -26,22 +26,22 @@ import pytest
 pytest.importorskip("PyQt5.QtWidgets")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC = _REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "llm_settings_card.py"
+_SRC = _REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "cards" / "settings" / "llm_settings_card.py"
 
 _PROBE = r"""
 import sys
 import time
 
 t0 = time.perf_counter()
-from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard  # noqa: E401,F401
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard  # noqa: E401,F401
 
 # 快照 1：import 后立即（此刻 sys.modules 才反映 import 期真实状态；
 # 主卡构造期 hooks 卡会拉 mcp_setting_card，不能在构造后再判定）
 at_import = {
-    "mcp_tools": "app.tools.mcp_tools" in sys.modules,
-    "personal_info_page": "app.widgets.cards.settings.personal_info_page" in sys.modules,
+    "mcp_tools": "plugins.tool_runtime.toolkit.mcp_tools" in sys.modules,
+    "personal_info_page": "plugins.qt_frontend.widgets.cards.settings.personal_info_page" in sys.modules,
     "requests": "requests" in sys.modules,
-    "gateway": any(m.startswith("app.gateway") for m in sys.modules),
+    "gateway": any(m.startswith("plugins.integrations.gateway") for m in sys.modules),
 }
 t_import = time.perf_counter() - t0
 
@@ -63,12 +63,12 @@ after_construct = {
 from importlib import import_module
 from unittest.mock import patch
 Page = import_module('plugins.capability-manager.ui.page').CapabilityPage
-with patch.object(Page, '_create_view'), patch.object(Page, 'load'), patch('app.core.services.plugin_host_service.PluginHostService.get_instance'):
+with patch.object(Page, '_create_view'), patch.object(Page, 'load'), patch('plugins.extension_host.host.PluginHostService.get_instance'):
     panel = Page()
     assert panel.mcpListCard is None
     panel.payload('mcp')
 after_page = {
-    "mcp_tools": "app.tools.mcp_tools" in sys.modules,
+    "mcp_tools": "plugins.tool_runtime.toolkit.mcp_tools" in sys.modules,
     "mcp_list_card_built": panel.mcpListCard is not None,
     "in_list_cards": panel.mcpListCard in card._list_cards,
 }
@@ -141,7 +141,7 @@ def test_entering_mcp_page_pulls_sdk_and_registers():
 
 
 def test_capabilities_are_not_system_settings():
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     migrated = {"agents", "skills", "mcp", "tools", "lsp", "hooks"}
     nav = {name for _, entries in LLMSettingsCard.NAV_GROUPS for name, _, _ in entries}

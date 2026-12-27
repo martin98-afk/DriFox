@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.tools.mcp_lsp_safety import gate_server_launch
+from plugins.tool_runtime.execution.mcp_lsp_safety import gate_server_launch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _SYS_PLUGIN_LSP = _REPO_ROOT / "plugins" / "system-interact" / ".lsp.json"
@@ -56,8 +56,8 @@ def test_lsp_client_passes_source_from_config(monkeypatch):
     monkeypatch 门禁记录调用参数（在 mcp_lsp_safety 模块上打桩，
     因为 lsp_client 是函数内 import）。
     """
-    import app.core.lsp.lsp_client as lc_mod
-    import app.core.tools.mcp_lsp_safety as safety_mod
+    import plugins.tool_runtime.lsp.lsp_client as lc_mod
+    import plugins.tool_runtime.execution.mcp_lsp_safety as safety_mod
 
     calls = []
 
@@ -68,7 +68,7 @@ def test_lsp_client_passes_source_from_config(monkeypatch):
 
     monkeypatch.setattr(safety_mod, "gate_server_launch", _fake_gate)
 
-    from app.core.lsp.lsp_config import LspServerConfig
+    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
 
     cfg = LspServerConfig.from_dict(
         "pyright",
@@ -90,8 +90,8 @@ def test_lsp_client_passes_source_from_config(monkeypatch):
 
 def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
     """未提供 source_path 时传到门禁的是空串（→ 门禁判非内置，行为不变）"""
-    import app.core.lsp.lsp_client as lc_mod
-    import app.core.tools.mcp_lsp_safety as safety_mod
+    import plugins.tool_runtime.lsp.lsp_client as lc_mod
+    import plugins.tool_runtime.execution.mcp_lsp_safety as safety_mod
 
     calls = []
     monkeypatch.setattr(
@@ -100,7 +100,7 @@ def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
         lambda kind, plugin, server, args, source=None, *, command=None: calls.append((source, command)) or "need_confirm",
     )
 
-    from app.core.lsp.lsp_config import LspServerConfig
+    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
 
     cfg = LspServerConfig.from_dict("x", {"command": "x"}, "p")
     client = lc_mod.LspClient(cfg, str(_REPO_ROOT))
@@ -116,7 +116,7 @@ def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
 
 def test_lsp_config_carries_source_path():
     """LspServerConfig 新增 source_path 字段并可由 from_dict 填充"""
-    from app.core.lsp.lsp_config import LspServerConfig
+    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
 
     cfg = LspServerConfig.from_dict("n", {"command": "c"}, "plug", source_path="/x/.lsp.json")
     assert cfg.source_path == "/x/.lsp.json"
@@ -126,8 +126,8 @@ def test_lsp_config_carries_source_path():
 
 def test_lsp_manager_passes_source_to_from_dict(monkeypatch):
     """LspManager.initialize 必须把 entry["source"] 传给 from_dict"""
-    from app.core.lsp import lsp_config as cfg_mod
-    from app.core.lsp import lsp_manager as mgr_mod
+    from plugins.tool_runtime.lsp import lsp_config as cfg_mod
+    from plugins.tool_runtime.lsp import lsp_manager as mgr_mod
 
     captured = []
     orig = cfg_mod.LspServerConfig.from_dict
@@ -154,8 +154,8 @@ def test_lsp_manager_passes_source_to_from_dict(monkeypatch):
 
 def test_lsp_manager_add_plugin_servers_passes_source(monkeypatch):
     """增量路径 add_plugin_servers 同样透传 source（热重载场景）"""
-    from app.core.lsp import lsp_config as cfg_mod
-    from app.core.lsp import lsp_manager as mgr_mod
+    from plugins.tool_runtime.lsp import lsp_config as cfg_mod
+    from plugins.tool_runtime.lsp import lsp_manager as mgr_mod
 
     captured = []
     orig = cfg_mod.LspServerConfig.from_dict
@@ -188,7 +188,7 @@ def test_lsp_manager_add_plugin_servers_passes_source(monkeypatch):
 
 def test_plugin_manager_source_fields_present():
     """源码级：两处 get_lsp_configs append + get_plugin_lsp_config return 均含 source"""
-    src = (_REPO_ROOT / "app" / "plugins" / "managers" / "plugin_manager.py").read_text(encoding="utf-8")
+    src = (_REPO_ROOT / "plugins" / "extension_host" / "managers" / "plugin_manager.py").read_text(encoding="utf-8")
     assert src.count('"source": str(lsp_file)') >= 3, "三处（主扫描/兜底扫描/单插件）都应带 source"
 
 
@@ -197,7 +197,7 @@ def test_plugin_manager_source_fields_present():
 
 def test_cli_fallback_passes_source():
     """源码级：CLI fallback 三处门禁调用都必须带 source=source_path"""
-    src = (_REPO_ROOT / "app" / "core" / "lsp" / "lsp_manager.py").read_text(encoding="utf-8")
+    src = (_REPO_ROOT / "plugins" / "tool_runtime" / "lsp" / "lsp_manager.py").read_text(encoding="utf-8")
     assert src.count("source=source_path") >= 3, "CLI fallback 三处都应透传 source"
     assert 'source_path: str = ""' in src, "CLI 函数应带 source_path 参数"
 
@@ -209,7 +209,7 @@ def test_lsp_actions_has_confirm_entry():
     LSP 列表页已迁能力管理（CapabilityActions，宿在 llm_settings_card.py），
     原 lsp_setting_card.py 已删除。
     """
-    src = (_REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "llm_settings_card.py").read_text(encoding="utf-8")
+    src = (_REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "cards" / "settings" / "llm_settings_card.py").read_text(encoding="utf-8")
     assert "confirm_by_key" in src, "LSP 确认入口缺失"
 
 

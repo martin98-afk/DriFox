@@ -32,7 +32,7 @@ from typing import List, Optional
 
 from loguru import logger
 
-from app.plugins.deps_loader import (  # noqa: F401 (resolve 供复用)
+from drifox_zero.deps_loader import (  # noqa: F401 (resolve 供复用)
     current_platform_key,
     host_core_constraints,
     resolve_pip_deps,
@@ -58,7 +58,7 @@ class InstallResult:
 def get_index_url() -> str:
     """读配置项 pip_index_url（空串回退官方源）。"""
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("config.read")
         url = (read("pip_index_url") or "").strip() if read is not None else ""
@@ -113,7 +113,7 @@ class DepsInstaller:
             被清掉的 dist-info 目录名（供日志/测试断言）。
         """
         try:
-            from app.plugins.deps_loader import canonical_pkg_name
+            from drifox_zero.deps_loader import canonical_pkg_name
         except Exception:
             return []
         names = {canonical_pkg_name(s) for s in specs}
@@ -182,7 +182,7 @@ class DepsInstaller:
     # ── 缺失检测 ──────────────────────────────────────────
 
     def _missing(self, plugin_dir: Path, manifest: dict) -> List[str]:
-        from app.plugins.deps_loader import missing_pip_deps
+        from drifox_zero.deps_loader import missing_pip_deps
 
         try:
             return missing_pip_deps(plugin_dir, manifest)

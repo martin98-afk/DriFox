@@ -12,7 +12,7 @@ import types
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 _SAVED = {
     "cid-a": {
@@ -64,12 +64,12 @@ def _make_load_stub(provider, model, valid, saved=None, selected="", anchor=None
 
 def test_open_picker_refreshes_when_initial_configs_arrive(qtbot, monkeypatch):
     """用户在启动加载完成前打开模型列表，配置就绪后无需关闭再打开。"""
-    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
     def unexpected_load():
         pytest.fail("配置未就绪时不应在点击栈里同步扫描供应商")
 
-    monkeypatch.setattr("app.main_widget.get_merged_provider_models", unexpected_load)
+    monkeypatch.setattr("plugins.foundation.constants.get_merged_provider_models", unexpected_load)
     stub = _make_load_stub("", "", {}, selected="cid-a")
     picker = ModelSelectorCardContent()
     qtbot.addWidget(picker)
@@ -79,7 +79,7 @@ def test_open_picker_refreshes_when_initial_configs_arrive(qtbot, monkeypatch):
     assert not picker._choices
     assert picker._loading
 
-    monkeypatch.setattr("app.main_widget.get_merged_provider_models", lambda: {})
+    monkeypatch.setattr("plugins.foundation.constants.get_merged_provider_models", lambda: {})
     stub._load_model_configs()
     assert not picker._loading
     assert ("Alpha", "model-a2") in picker._choices

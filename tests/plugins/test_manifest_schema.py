@@ -4,7 +4,7 @@
 四用例：最小 name/version 过 / 未知字段忽略+过 / version 类型错 warning+走缺省 /
 缺 name 回退目录名+warning。
 """
-from app.plugins.contracts.manifest_schema import validate_manifest
+from drifox_zero.contracts.manifest_schema import validate_manifest
 
 
 def test_minimal_name_version_passes():
@@ -63,7 +63,7 @@ def test_load_manifest_file_warns_unknown_capability(tmp_path):
     """契约2b：_load_manifest_file 对未知能力 ID 出加载期 warning。"""
     import json
 
-    from app.plugins.managers.plugin_manager import _load_manifest_file
+    from plugins.extension_host.managers.plugin_manager import _load_manifest_file
 
     d = tmp_path / "myplug" / ".drifox-plugin"
     d.mkdir(parents=True)

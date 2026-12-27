@@ -10,7 +10,7 @@ T28 改为增量计数器，所有写路径（append / clear / 恢复重建 / �
 最小属性，直接驱动各写路径后断言计数器与真实 sum 一致。
 """
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 
 def _make_bare_worker():

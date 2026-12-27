@@ -22,6 +22,7 @@ from .context_audit import AuditLevel, ContextProjection, HeuristicTokenizer, To
 from .hooks import HookContext, HookDecision, HookDispatch, HookEventName, HookRegistry
 from .models import AssistantResponse, Message, ModelRequest, RunResult, RunStatus, ToolCall, ToolResult
 from .ports import (
+    BoundTurnPort,
     ContextPort,
     ModelPort,
     PermissionDecision,
@@ -79,6 +80,7 @@ class AgentEngine:
         self,
         *,
         model: ModelPort,
+        bound_turn: BoundTurnPort | None = None,
         tools: ToolPort | None = None,
         permissions: PermissionPort | None = None,
         context: ContextPort | None = None,
@@ -91,6 +93,9 @@ class AgentEngine:
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be positive")
+        if bound_turn is not None and (bound_turn is not model or tools is not None):
+            raise ValueError("a bound turn must own the model and its tool batch")
+        self.bound_turn = bound_turn
         self.model = model
         self.tools = tools or ToolRegistry()
         self.permissions = permissions or _AllowAll()
@@ -121,7 +126,7 @@ class AgentEngine:
         request_messages = list(messages or [])
         if user is not None:
             request_messages.append(Message(role="user", content=user))
-        if not request_messages and not bool((metadata or {}).get("continue_existing")):
+        if not request_messages and self.bound_turn is None and not bool((metadata or {}).get("continue_existing")):
             raise ValueError("run() requires user or messages")
         run_metadata = dict(metadata or {})
         run_metadata.update({"session_id": session.session_id, "run_id": run_id, "agent_id": self.agent_id})
@@ -146,14 +151,24 @@ class AgentEngine:
                     coroutine = self._run_locked(session, run_id, request_messages, run_metadata, cancel_event, on_event, parent_run_id)
                     result = await asyncio.wait_for(coroutine, timeout=timeout) if timeout else await coroutine
             except asyncio.TimeoutError:
+                if self.bound_turn is not None and not timeout:
+                    result = RunResult(run_id, RunStatus.TIMED_OUT, error="provider timed out")
+                    await self._emit(on_event, EventType.RUN_FAILED, session, run_id, {"error": result.error})
+                    raise
                 cancel_event.set()
                 result = RunResult(run_id, RunStatus.TIMED_OUT, error=f"run timed out after {timeout}s", messages=list(session.messages))
                 await self._emit(on_event, EventType.RUN_FAILED, session, run_id, {"status": result.status.value, "error": result.error})
             except asyncio.CancelledError:
                 cancel_event.set()
                 result = RunResult(run_id, RunStatus.CANCELLED, error="run cancelled", messages=list(session.messages))
-                await self._emit(on_event, EventType.RUN_CANCELLED, session, run_id, {})
+                if self.bound_turn is None:
+                    await self._emit(on_event, EventType.RUN_CANCELLED, session, run_id, {})
             except Exception as exc:
+                if self.bound_turn is not None:
+                    # Preserve the original provider exception for the host's partial-save and retry handling.
+                    result = RunResult(run_id, RunStatus.FAILED, error=str(exc))
+                    await self._emit(on_event, EventType.RUN_FAILED, session, run_id, {"error": result.error})
+                    raise
                 result = RunResult(
                     run_id,
                     RunStatus.FAILED,
@@ -178,7 +193,11 @@ class AgentEngine:
                     parent_run_id,
                     payload={"status": result.status.value, "error": result.error, "result": result},
                 )
-            if result.status is RunStatus.COMPLETED:
+            if self.bound_turn is not None and result.status is RunStatus.CANCELLED:
+                await self._emit(on_event, EventType.RUN_CANCELLED, session, run_id, {})
+            elif self.bound_turn is not None and self.bound_turn.failure:
+                await self._emit(on_event, EventType.RUN_FAILED, session, run_id, {"error": result.error})
+            elif result.status is RunStatus.COMPLETED:
                 await self._emit(on_event, EventType.RUN_COMPLETED, session, run_id, {"steps": result.steps})
             return result
 
@@ -198,46 +217,51 @@ class AgentEngine:
         steps = 0
         usage: dict[str, Any] = {}
         audits: list[dict[str, Any]] = []
+        bound = self.bound_turn
         while steps < self.max_steps:
-            if cancel_event.is_set():
+            if cancel_event.is_set() or (bound is not None and bound.cancelled):
                 return RunResult(run_id, RunStatus.CANCELLED, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
-            context_dispatch = await self._dispatch_hook(
-                HookEventName.BEFORE_CONTEXT,
-                session,
-                run_id,
-                parent_run_id,
-                step=steps,
-                payload={"messages": list(session.messages), "stage": "send", "metadata": metadata},
-            )
-            if context_dispatch.blocked:
-                return RunResult(run_id, RunStatus.BLOCKED, error=context_dispatch.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
-            context_messages = list(context_dispatch.patch.get("messages", session.messages))
-            projected, ledger, step_ledgers = await self._project_context(context_messages, stage="send", metadata=metadata)
-            after_context = await self._dispatch_hook(
-                HookEventName.AFTER_CONTEXT,
-                session,
-                run_id,
-                parent_run_id,
-                step=steps,
-                payload={"messages": projected, "stage": "send", "metadata": metadata},
-            )
-            if after_context.blocked:
-                return RunResult(run_id, RunStatus.BLOCKED, error=after_context.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
-            projected = list(after_context.patch.get("messages", projected))
-            tool_schemas = [tool.schema() for tool in self.tools.list()]
-            self._add_tool_schema_audit(ledger, tool_schemas, metadata)
-            audit = ledger.to_dict()
-            audit["steps"] = [step.to_dict() for step in step_ledgers]
-            audits.append(audit)
-            metadata["context_audit"] = audit
-            await self._emit(
-                on_event,
-                EventType.CONTEXT_PROJECTED,
-                session,
-                run_id,
-                {"stage": "send", "message_count": len(projected), "audit": audit},
-            )
-            request = ModelRequest(messages=list(projected), tools=tool_schemas, metadata=metadata)
+            if bound is not None:
+                # The host projects its live transcript once, including interjections, vision and tool schemas.
+                request = ModelRequest(messages=[], tools=[], metadata=metadata)
+            else:
+                context_dispatch = await self._dispatch_hook(
+                    HookEventName.BEFORE_CONTEXT,
+                    session,
+                    run_id,
+                    parent_run_id,
+                    step=steps,
+                    payload={"messages": list(session.messages), "stage": "send", "metadata": metadata},
+                )
+                if context_dispatch.blocked:
+                    return RunResult(run_id, RunStatus.BLOCKED, error=context_dispatch.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
+                context_messages = list(context_dispatch.patch.get("messages", session.messages))
+                projected, ledger, step_ledgers = await self._project_context(context_messages, stage="send", metadata=metadata)
+                after_context = await self._dispatch_hook(
+                    HookEventName.AFTER_CONTEXT,
+                    session,
+                    run_id,
+                    parent_run_id,
+                    step=steps,
+                    payload={"messages": projected, "stage": "send", "metadata": metadata},
+                )
+                if after_context.blocked:
+                    return RunResult(run_id, RunStatus.BLOCKED, error=after_context.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
+                projected = list(after_context.patch.get("messages", projected))
+                tool_schemas = [tool.schema() for tool in self.tools.list()]
+                self._add_tool_schema_audit(ledger, tool_schemas, metadata)
+                audit = ledger.to_dict()
+                audit["steps"] = [step.to_dict() for step in step_ledgers]
+                audits.append(audit)
+                metadata["context_audit"] = audit
+                await self._emit(
+                    on_event,
+                    EventType.CONTEXT_PROJECTED,
+                    session,
+                    run_id,
+                    {"stage": "send", "message_count": len(projected), "audit": audit},
+                )
+                request = ModelRequest(messages=list(projected), tools=tool_schemas, metadata=metadata)
             model_dispatch = await self._dispatch_hook(
                 HookEventName.BEFORE_MODEL,
                 session,
@@ -266,6 +290,33 @@ class AgentEngine:
             if cancel_event.is_set():
                 return RunResult(run_id, RunStatus.CANCELLED, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
             usage.update(response.usage)
+            if bound is not None:
+                # Keep the original batch opaque. Re-parsing or replaying it would lose provider
+                # signatures, partial JSON, the permission target and parallel read ordering.
+                steps += 1
+                action = response.metadata["action"]
+                if action == "retry":
+                    continue
+                if action == "done":
+                    return self._bound_result(run_id, bound, steps, usage, audits)
+                audit = {"stage": "send", "context_tokens": response.metadata["context_tokens"], "step": steps}
+                audits.append(audit)
+                await self._emit(on_event, EventType.CONTEXT_PROJECTED, session, run_id, audit)
+                calls = response.tool_calls
+                await self._emit(on_event, EventType.ASSISTANT_COMPLETED, session, run_id,
+                                 {"step": steps, "tool_calls": len(calls)})
+                if action == "tools":
+                    batch = {"step": steps, "calls": [(call.id, call.name) for call in calls]}
+                    await self._emit(on_event, EventType.TOOL_STARTED, session, run_id, batch)
+                    resume = await resolve(bound.execute_tools())
+                    await self._emit(on_event, EventType.TOOL_COMPLETED, session, run_id, batch)
+                elif action == "answer":
+                    resume = await resolve(bound.finish())
+                else:
+                    raise ValueError(f"unknown bound turn action {action!r}")
+                if not resume:
+                    return self._bound_result(run_id, bound, steps, usage, audits)
+                continue
             assistant = Message(role="assistant", content=response.content, tool_calls=list(response.tool_calls), metadata=response.metadata)
             session.messages.append(assistant)
             await resolve(self.store.append(session.session_id, [assistant], metadata=metadata))
@@ -289,6 +340,15 @@ class AgentEngine:
             await resolve(self.store.append(session.session_id, ingested, metadata=metadata))
             steps += 1
         return RunResult(run_id, RunStatus.MAX_STEPS, error=f"maximum steps reached ({self.max_steps})", steps=steps, messages=list(session.messages), usage=usage, audits=audits)
+
+    @staticmethod
+    def _bound_result(run_id, bound: BoundTurnPort, steps, usage, audits) -> RunResult:
+        status = RunStatus.COMPLETED
+        if bound.cancelled:
+            status = RunStatus.CANCELLED
+        elif bound.failure:
+            status = RunStatus.TIMED_OUT if bound.failure == "timeout" else RunStatus.FAILED
+        return RunResult(run_id, status, error=bound.failure or None, steps=steps, usage=usage, audits=audits)
 
     async def _project_context(self, messages: list[Message], *, stage: str, metadata: dict[str, Any]) -> tuple[list[Message], Any, list[Any]]:
         value = await resolve(self.context.project(list(messages), stage=stage, metadata=metadata))

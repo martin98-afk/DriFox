@@ -8,15 +8,15 @@ import pytest
 from PyQt5.QtCore import QProcess, Qt
 from PyQt5.QtGui import QImage, QPainter
 
-from app.plugins.managers.plugin_manager import PluginManager
-from app.plugins.startup_animation import (
+from plugins.extension_host.managers.plugin_manager import PluginManager
+from plugins.qt_frontend.startup_animation import (
     StartupAnimation,
     _Player,
     animation_options,
     resolve_animation,
     start_animation,
 )
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.utils.design_tokens import Animations
 from tools.eol_guard import write_text_keep_eol
 
 fox = import_module("plugins.fox-startup.startup_animation")
@@ -224,7 +224,7 @@ def test_launch_gates(settings, monkeypatch, qapp):
     settings.disabled_plugin_components.value = []
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     assert start_animation(qapp, settings) is None
-    monkeypatch.setattr("app.utils.safe_mode.is_safe_mode", lambda: True)
+    monkeypatch.setattr("plugins.foundation.utils.safe_mode.is_safe_mode", lambda: True)
     assert resolve_animation(settings) is None
 
 
@@ -280,10 +280,10 @@ def test_timeout_reveals_once_and_reaps_process(settings, qapp, qtbot):
 def test_appearance_selection_is_persisted(settings, monkeypatch):
     from unittest.mock import Mock
 
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     choices = [{"value": "off", "label": "关闭"}, {"value": "user/sample", "label": "示例"}]
-    monkeypatch.setattr("app.plugins.startup_animation.animation_options", lambda: choices)
+    monkeypatch.setattr("plugins.qt_frontend.startup_animation.animation_options", lambda: choices)
     settings.set = Mock()
     card = Mock(cfg=settings)
     card._write_appearance_option = LLMSettingsCard._write_appearance_option.__get__(card)

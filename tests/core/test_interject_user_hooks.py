@@ -13,7 +13,7 @@
 import queue
 from types import SimpleNamespace
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 
 class _FakeHookManager:

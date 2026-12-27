@@ -7,7 +7,7 @@ from tests.ui.test_unified_session_flow import flow  # noqa: F401
 
 @pytest.mark.ui
 def test_pinned_draft_first_save_and_reuse(flow):
-    from app.plugins.capabilities.providers.history_core import _session_history, _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_history, _session_manage
 
     host, tm = flow["mw"], flow["tm"]
     manage = _session_manage(host)
@@ -52,7 +52,7 @@ def test_pinned_draft_first_save_and_reuse(flow):
 def test_custom_section_draft_first_save_and_reuse(flow, qtbot, monkeypatch):
     from importlib import import_module
 
-    from app.plugins.capabilities.providers.history_core import _session_history, _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_history, _session_manage
 
     host, tm = flow["mw"], flow["tm"]
     web = import_module("plugins.history-manager.ui.history_web_page")

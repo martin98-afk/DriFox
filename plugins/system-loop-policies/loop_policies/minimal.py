@@ -1,18 +1,15 @@
 # -*- coding: utf-8 -*-
 """极简循环策略 — 对应 DSH「极简模式」：单轮完成，无工具迭代、无续命。
 
-激活方式（Phase A，无 UI）：
-    from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
-    LoopPolicyRegistry.get_instance().set_active("minimal")
-恢复默认：
-    LoopPolicyRegistry.get_instance().set_active("default")
+策略通过 register 发布。使用方按策略 ID 选择 minimal 或恢复 default，
+无需导入会话引擎内部的策略注册表。
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from app.plugins.contracts.loop_policy import LoopDecision, LoopState
+from drifox_zero.sdk import LoopDecision, LoopState
 
 
 class MinimalLoopPolicy:

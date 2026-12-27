@@ -2,16 +2,16 @@
 """Gateway 入站图片与文本切分单测。
 
 覆盖两处新增逻辑：
-- ``system_im_core.text_split.split_message``：自然边界优先、不切出孤片
-- ``system_im_core.media.build_user_content``：多模态构造与不支持视觉时的降级
+- ``im_services.core.text_split.split_message``：自然边界优先、不切出孤片
+- ``im_services.core.media.build_user_content``：多模态构造与不支持视觉时的降级
 """
 import base64
 import os
 
 import pytest
 
-from system_im_core.media import VISION_FALLBACK_HEADER, build_user_content
-from system_im_core.text_split import split_message
+from im_services.core.media import VISION_FALLBACK_HEADER, build_user_content
+from im_services.core.text_split import split_message
 
 
 # ==================== 文本切分 ====================

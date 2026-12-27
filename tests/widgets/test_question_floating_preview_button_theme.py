@@ -35,7 +35,7 @@ if _REPO_ROOT not in sys.path:
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.utils.design_tokens import Colors  # noqa: E402
+from plugins.qt_frontend.utils.design_tokens import Colors  # noqa: E402
 
 
 def _setup_app() -> QApplication:
@@ -45,7 +45,7 @@ def _setup_app() -> QApplication:
 def test_preview_button_no_hardcoded_white_text():
     """预览按钮 QSS 不得含任何 rgba(255,255,255,*) 硬编码白字（浅色主题会不可读）"""
     _setup_app()
-    from app.widgets.cards.floating.question_floating_widget import (
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import (
         QuestionFloatingWidget,
     )
 
@@ -65,8 +65,8 @@ def test_preview_button_no_hardcoded_white_text():
 def test_preview_button_text_uses_realtime_text_token():
     """预览按钮 QSS 必须使用 Colors.REALTIME_TEXT 作为前景色（跟主题）"""
     _setup_app()
-    from app.utils.theme_manager import theme_manager  # noqa: F401  触发 Colors 懒加载
-    from app.widgets.cards.floating.question_floating_widget import (
+    from plugins.qt_frontend.utils.theme_manager import theme_manager  # noqa: F401  触发 Colors 懒加载
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import (
         QuestionFloatingWidget,
     )
 

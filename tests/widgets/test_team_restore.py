@@ -157,7 +157,7 @@ def _record_restore_creates(win):
 class TestResolveTabTeamId:
     def test_team_run_id_priority(self):
         """有 run_id 时优先用 run_id 分组"""
-        from app.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
         class _Win:
             _team_agent_name = "build"
@@ -168,7 +168,7 @@ class TestResolveTabTeamId:
 
     def test_fallback_to_team_name(self):
         """老窗口无 run_id 回落 team_name"""
-        from app.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
         class _Win:
             _team_agent_name = "build"
@@ -179,7 +179,7 @@ class TestResolveTabTeamId:
 
     def test_non_team_returns_empty(self):
         """非团队窗口返回空串（留在独立区）"""
-        from app.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
         class _Win:
             _team_agent_name = ""
@@ -266,7 +266,7 @@ class TestTeamRestoreLogic:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -281,7 +281,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         # 2 个成员会话（build s1 + plan s2）原样复用，归属原 run_id
@@ -303,7 +303,7 @@ class TestTeamRestoreLogic:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -318,7 +318,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 2, "应恢复 2 个成员会话"
@@ -332,7 +332,7 @@ class TestTeamRestoreLogic:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -363,7 +363,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         # 3 个 agent（build 去重为 1 + plan + review）→ 3 个成员会话
@@ -382,7 +382,7 @@ class TestTeamRestoreLogic:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -400,7 +400,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 1
@@ -414,8 +414,8 @@ class TestTeamRestoreLogic:
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
-        from app.core.team.team_manager import set_session_team_meta
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.tool_runtime.team.team_manager import set_session_team_meta
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._team_run_id = "stale-run"
@@ -456,13 +456,13 @@ class TestTeamRestoreLogic:
         _ensure_qapp()
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
         win._is_streaming = False
         win.backend = MagicMock()
-        win.backend.chat_engine = MagicMock()
+        win.backend.engine_state = MagicMock()
         win.backend.tool_executor = MagicMock()
         win._cache_current_session_cards = MagicMock()
         win._batch_cards = []
@@ -504,7 +504,7 @@ class TestTeamRestoreLogic:
         _ensure_qapp()
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         def _make_win(team_run_id: str):
             win = MagicMock()
@@ -513,7 +513,7 @@ class TestTeamRestoreLogic:
             win._team_run_id = team_run_id
             win._session_dirty = False
             win.backend = MagicMock()
-            win.backend.chat_engine = MagicMock()
+            win.backend.engine_state = MagicMock()
             win.backend.tool_executor = MagicMock()
             win._cache_current_session_cards = MagicMock()
             win._batch_cards = []
@@ -551,7 +551,7 @@ class TestTeamRestoreLogic:
         import json as _json
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         snap = _json.dumps(
             [
@@ -587,7 +587,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 4, f"应恢复 4 个成员会话（2 build + plan + review），实际 {len(created)}"
@@ -607,7 +607,7 @@ class TestTeamRestoreLogic:
         import json as _json
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         snap = _json.dumps(
             [{"agent_name": "build", "window_id": "win_02"}, {"agent_name": "plan", "window_id": "win_01"}],
@@ -638,7 +638,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         build_items = [c for c in created if c["agent_name"] == "build"]
@@ -653,7 +653,7 @@ class TestTeamRestoreLogic:
         import json as _json
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         snap = _json.dumps(
             [
@@ -691,7 +691,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 3, f"模板 agents 不应重复恢复，应 3 个，实际 {len(created)}"
@@ -708,7 +708,7 @@ class TestTeamRestoreLogic:
         import json as _json
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         snap = _json.dumps(
             [
@@ -736,7 +736,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 3, f"build(有成员) + plan/review(模板兜底) 应 3 个，实际 {len(created)}"
@@ -751,7 +751,7 @@ class TestTeamRestoreLogic:
         from types import SimpleNamespace
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         def _build_sessions(team_members_snap):
             snap_str = _json.dumps(team_members_snap, ensure_ascii=False)
@@ -788,7 +788,7 @@ class TestTeamRestoreLogic:
             tm = MagicMock()
             win._get_team_manager.return_value = tm
             created = _record_restore_creates(win)
-            with patch("app.main_widget.InfoBar") as _mock_infobar:
+            with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
                 OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
             return created
 
@@ -823,14 +823,14 @@ class TestTeamRestoreLogic:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
         win.history_manager = MagicMock()
         win._get_team_manager = MagicMock()
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "")
 
         win.history_manager.get_team_sessions_by_run_id.assert_not_called(), "空 run_id 不应查询会话"
@@ -855,7 +855,7 @@ class TestTeamRestoreIndependence:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -881,7 +881,7 @@ class TestTeamRestoreIndependence:
         # 旧 disband 方法已删除——若有人引用它会抛 AttributeError
         win._disband_current_team_for_restore = MagicMock()
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         # 不应再调用 disband（多团队并存：保留现有团队）
@@ -895,7 +895,7 @@ class TestTeamRestoreIndependence:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -913,7 +913,7 @@ class TestTeamRestoreIndependence:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert created, "恢复必须登记既有成员会话"
@@ -1103,7 +1103,7 @@ class TestTeamMergedCard:
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -1116,7 +1116,7 @@ class TestTeamMergedCard:
         win._current_session_id = "s3"  # 非团队成员 → 不切换新会话
         win._card_manager = MagicMock()
 
-        with patch("app.main_widget.InfoBar") as _mock_infobar:
+        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_archive_requested(win, "run-9")
 
         win.history_manager.get_team_sessions_by_run_id.assert_called_once_with("run-9")
@@ -1128,7 +1128,7 @@ class TestTeamMergedCard:
         _ensure_qapp()
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win.history_manager = MagicMock()
@@ -1154,7 +1154,7 @@ class TestTeamMergedCard:
         _ensure_qapp()
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._on_team_restore_requested = MagicMock()
@@ -1176,7 +1176,7 @@ class TestTeamMergedCard:
         import json as _json
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._is_destroyed = False
@@ -1203,7 +1203,7 @@ class TestTeamMergedCard:
         win._get_team_manager.return_value = MagicMock()
         created = _record_restore_creates(win)
 
-        with patch("app.main_widget.InfoBar"), patch("app.main_widget.TabManagerWindow") as mock_tmw:
+        with patch("plugins.qt_frontend.main_widget.InfoBar"), patch("plugins.qt_frontend.main_widget.TabManagerWindow") as mock_tmw:
             tmw = MagicMock()
             mock_tmw.get_instance.return_value = tmw
             OpenAIChatToolWindow._on_team_restore_requested(
@@ -1226,7 +1226,8 @@ class TestCommandShortcutDestroyedGuard:
         """_is_sip_deleted 工具函数：正常对象 False，销毁后 True，异常兜底 False。"""
         from PyQt5 import sip
 
-        from app.main_widget import OpenAIChatToolWindow, _is_sip_deleted
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.utils.memory_governor import _is_sip_deleted
 
         w = QLabel("x")
         assert _is_sip_deleted(w) is False
@@ -1240,7 +1241,8 @@ class TestCommandShortcutDestroyedGuard:
         """F1：C++ 对象已销毁后调用 _clear_command_shortcuts 静默返回，不抛 RuntimeError。"""
         from PyQt5 import sip
 
-        from app.main_widget import OpenAIChatToolWindow, _is_sip_deleted
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.utils.memory_governor import _is_sip_deleted
 
         w = QLabel("x")
         w._command_shortcuts = []
@@ -1256,7 +1258,8 @@ class TestCommandShortcutDestroyedGuard:
         模拟真实场景：窗口 close + deleteLater → destroyed 触发（若 closeEvent
         未断开连接，此 lambda 是兜底防线）。
         """
-        from app.main_widget import OpenAIChatToolWindow, _is_sip_deleted
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.utils.memory_governor import _is_sip_deleted
 
         w = QLabel("x")
         w._command_shortcuts = []
@@ -1273,7 +1276,7 @@ class TestCommandShortcutDestroyedGuard:
         """F2：_disconnect_command_shortcut_cleanup 断开 destroyed 连接并立即清理。"""
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._cmd_shortcuts_destroy_connected = True
@@ -1292,7 +1295,7 @@ class TestCommandShortcutDestroyedGuard:
         """F2：无保存 slot（旧实例）时全断兜底，异常容错不抛。"""
         from types import SimpleNamespace
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         class _FakeDestroyed:
             def __init__(self):
@@ -1323,11 +1326,11 @@ class TestCommandShortcutDestroyedGuard:
 class TestTeamRestoreReuseOriginalRun:
     """恢复团队：复用原 run_id + 既有成员会话，合并所有会话快照；不新建团队/会话。"""
 
-    def test_restore_unions_partial_snapshots_and_reuses_sessions(self):
+    def test_restore_unions_partial_snapshots_and_reuses_sessions(self, local_session_client):
         _ensure_qapp()
         from unittest.mock import MagicMock, patch
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         snap_plan_only = '[{"agent_name": "plan", "window_id": "s-plan", "model_profile": ""}]'
         win = MagicMock()
@@ -1355,10 +1358,9 @@ class TestTeamRestoreReuseOriginalRun:
         tm.get_template_for_run_id.return_value = None
         win._get_team_manager.return_value = tm
         win._create_team_member_session = MagicMock()
-        win.backend = MagicMock()
-        win.backend._owned_session_ids = set()
+        win.backend, _ = local_session_client
 
-        with patch("app.main_widget.InfoBar"):
+        with patch("plugins.qt_frontend.main_widget.InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         win._create_team_member_session.assert_not_called()
@@ -1377,5 +1379,5 @@ class TestTeamRestoreReuseOriginalRun:
                 joined.add((sid, agent, rid))
         assert ("s-leader", "leader", "run-1") in joined, f"快照缺 leader 也必须用既有会话登记: {joined}"
         assert ("s-plan", "plan", "run-1") in joined, f"plan 应登记原会话: {joined}"
-        assert win.backend._owned_session_ids == {"s-leader", "s-plan"}
+        assert win.backend.owned_session_ids == {"s-leader", "s-plan"}
         tm.set_leader_window_id.assert_called_once_with("s-leader")

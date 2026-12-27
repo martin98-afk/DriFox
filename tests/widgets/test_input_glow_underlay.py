@@ -8,7 +8,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.bottom_input_area import InputGlowUnderlay
+from plugins.qt_frontend.widgets.bottom_input_area import InputGlowUnderlay
 
 
 def _ensure_qapp():
@@ -54,7 +54,7 @@ def _make_counting_underlay(app):
 @pytest.fixture(autouse=True)
 def _clean_pen_cache():
     """每个用例前后清空模块级 pen 缓存，避免跨用例串色。"""
-    import app.widgets.bottom_input_area as mod
+    import plugins.qt_frontend.widgets.bottom_input_area as mod
 
     mod._HALO_PEN_CACHE.clear()
     yield
@@ -65,7 +65,7 @@ class TestHaloPenCache:
     def test_same_rgb_alpha_returns_same_pen(self):
         """同 (rgb, alpha) 必须复用同一个 QPen 实例。"""
         _ensure_qapp()
-        import app.widgets.bottom_input_area as mod
+        import plugins.qt_frontend.widgets.bottom_input_area as mod
 
         p1 = mod._halo_pen(0x112233, 100)
         p2 = mod._halo_pen(0x112233, 100)
@@ -76,7 +76,7 @@ class TestHaloPenCache:
     def test_different_alpha_creates_distinct_pen(self):
         """alpha 不同是不同缓存键（42 层光晕各有自己的 alpha）。"""
         _ensure_qapp()
-        import app.widgets.bottom_input_area as mod
+        import plugins.qt_frontend.widgets.bottom_input_area as mod
 
         p1 = mod._halo_pen(0x112233, 100)
         p2 = mod._halo_pen(0x112233, 101)
@@ -87,7 +87,7 @@ class TestHaloPenCache:
     def test_pen_properties_preserved(self):
         """缓存的 pen 仍保有 1px / cosmetic / RoundJoin 三个绘制属性。"""
         _ensure_qapp()
-        import app.widgets.bottom_input_area as mod
+        import plugins.qt_frontend.widgets.bottom_input_area as mod
 
         pen = mod._halo_pen(0x445566, 128)
         assert pen.width() == 1
@@ -97,7 +97,7 @@ class TestHaloPenCache:
     def test_set_color_clears_cache(self):
         """换色必须清缓存：否则旧色 pen 被复用，光晕停在上一套主题色。"""
         _ensure_qapp()
-        import app.widgets.bottom_input_area as mod
+        import plugins.qt_frontend.widgets.bottom_input_area as mod
 
         w = _make_underlay()
         mod._halo_pen(0x112233, 100)
@@ -111,7 +111,7 @@ class TestHaloPenCache:
     def test_set_color_same_color_keeps_cache(self):
         """同色 set_color 是等值短路，不应白清缓存（避免无谓重算）。"""
         _ensure_qapp()
-        import app.widgets.bottom_input_area as mod
+        import plugins.qt_frontend.widgets.bottom_input_area as mod
 
         w = _make_underlay()
         original = QColor(201, 168, 92)  # 与 __init__ 默认色一致
@@ -276,7 +276,7 @@ def test_steady_glow_reuses_pixels_and_drops_cache_when_hidden(qtbot):
 
 
 def test_focus_reversal_before_first_tick_cancels_glow(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     w = _make_underlay()
@@ -288,8 +288,8 @@ def test_focus_reversal_before_first_tick_cancels_glow(qtbot, monkeypatch):
 
 
 def test_send_fade_reverses_and_respects_reduced_motion(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
-    from app.widgets.stop_button import SendStopButton
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.stop_button import SendStopButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     button = SendStopButton()

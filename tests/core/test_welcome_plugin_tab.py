@@ -15,7 +15,7 @@
 
 import pytest
 
-from app.utils.config import Settings
+from plugins.foundation.utils.config import Settings
 
 PLUGIN_KEY = "plugin_custom_tab"
 
@@ -23,7 +23,7 @@ PLUGIN_KEY = "plugin_custom_tab"
 @pytest.fixture(autouse=True)
 def _isolated_app_state(tmp_path, monkeypatch):
     """app_state 隔离到 tmp_path（不读写真实缓存文件）；结束后还原 welcome_mode 内存态"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "app_state.json")
     monkeypatch.setattr(app_state, "_cache", None)
@@ -42,7 +42,7 @@ def test_welcome_mode_rejects_plugin_key():
 
 def test_plugin_tab_state_roundtrip():
     """承载字段语义：app_state 原样保留插件 key（无验证器纠正）"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     app_state.set("welcome_plugin_tab", PLUGIN_KEY)
     assert app_state.get("welcome_plugin_tab") == PLUGIN_KEY
@@ -52,7 +52,7 @@ def test_plugin_tab_state_roundtrip():
 
 def _on_welcome_mode_changed(new_mode: str):
     """直接调用主窗口类._on_welcome_mode_changed（不实例化窗口）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     mw = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     mw._on_welcome_mode_changed(new_mode)
@@ -60,7 +60,7 @@ def _on_welcome_mode_changed(new_mode: str):
 
 def test_plugin_tab_write_goes_to_dedicated_field():
     """插件 tab 切换 → 写 app_state 的 welcome_plugin_tab，不动 welcome_mode"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     _on_welcome_mode_changed(PLUGIN_KEY)
     assert app_state.get("welcome_plugin_tab") == PLUGIN_KEY
@@ -69,7 +69,7 @@ def test_plugin_tab_write_goes_to_dedicated_field():
 
 def test_builtin_tab_clears_plugin_memory():
     """切回内置 tab → 清空插件记忆并更新 welcome_mode（sessions 是当前唯一内置 mode）"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     _on_welcome_mode_changed(PLUGIN_KEY)
     _on_welcome_mode_changed("sessions")
@@ -79,7 +79,7 @@ def test_builtin_tab_clears_plugin_memory():
 
 def test_resolve_prefers_registered_plugin_tab():
     """保存的插件 tab 仍注册 → 初始 mode 用插件 tab"""
-    from app.widgets.message_card import resolve_initial_welcome_mode
+    from plugins.qt_frontend.widgets.message_card import resolve_initial_welcome_mode
 
     registered = {PLUGIN_KEY: object(), "sessions": object()}
     mode = resolve_initial_welcome_mode("sessions", PLUGIN_KEY, registered)
@@ -88,7 +88,7 @@ def test_resolve_prefers_registered_plugin_tab():
 
 def test_resolve_falls_back_when_plugin_gone():
     """保存的插件 tab 未注册（插件卸载/停用）→ 回退内置 mode，不崩溃"""
-    from app.widgets.message_card import resolve_initial_welcome_mode
+    from plugins.qt_frontend.widgets.message_card import resolve_initial_welcome_mode
 
     mode = resolve_initial_welcome_mode("sessions", PLUGIN_KEY, {})
     assert mode == "sessions"
@@ -96,7 +96,7 @@ def test_resolve_falls_back_when_plugin_gone():
 
 def test_resolve_falls_back_when_empty():
     """无插件记忆 → 用内置 mode"""
-    from app.widgets.message_card import resolve_initial_welcome_mode
+    from plugins.qt_frontend.widgets.message_card import resolve_initial_welcome_mode
 
     mode = resolve_initial_welcome_mode("sessions", "", {PLUGIN_KEY: object()})
     assert mode == "sessions"

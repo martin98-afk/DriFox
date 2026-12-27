@@ -12,8 +12,8 @@
 
 import pytest
 
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins.contracts.stream_sink import StreamInterruptedError
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.contracts.stream_sink import StreamInterruptedError
 from tests.core.protocol_test_helpers import FakeStreamSink
 
 class _SignalStub:
@@ -60,7 +60,7 @@ def _make_worker(transport, monkeypatch):
     worker._chat_transport = transport
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试等待不真睡（真实逻辑中每 0.5s 检查一次取消标志）
-    monkeypatch.setattr("app.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
     return worker
 
 

@@ -82,7 +82,7 @@ def _tool_ui_state(**kwargs) -> Dict[str, Any]:
     out: Dict[str, Any] = {"state": state()}
     # 附带可用会话列表 + 每会话 session_token（ui_session load/switch 两步确认用）
     try:
-        from app.core.infra.window_registry import alive_window_instances
+        from plugins.qt_frontend.window_registry import alive_window_instances
 
         wins = alive_window_instances()
         mw = wins[0] if wins else None
@@ -187,7 +187,7 @@ def _tool_ui_scroll(**kwargs) -> Dict[str, Any]:
 
 
 def _default_scroll_root():
-    from app.core.infra.window_registry import alive_window_instances
+    from plugins.qt_frontend.window_registry import alive_window_instances
 
     wins = alive_window_instances()
     return wins[0] if wins else None
@@ -232,22 +232,19 @@ def _tool_ui_screenshot(**kwargs) -> Dict[str, Any]:
 
 
 def _tool_ui_session(**kwargs) -> Dict[str, Any]:
-    """会话操作（二批工具，P1 变更）：action=load|switch|new。
+    """在当前活动聊天窗口执行会话操作。新建时允许重建已关闭的窗口。"""
+    from plugins.qt_frontend.window_registry import alive_window_instances
 
-    token 语义（最小安全实现）：ui_state 返回的可用会话列表逐条附带
-    session_token（TokenStore.issue(session_id)，object_name 位即 session_id，
-    复用 ui_click 同款校验）；load/switch 必须携带匹配 token。new 免 token。
-    """
     action = str(kwargs.get("action") or "")
-    from app.core.infra.window_registry import alive_window_instances
-
-    if action != "new" and not alive_window_instances():
+    windows = alive_window_instances()
+    if action != "new" and not windows:
         return {"ok": False, "error": "无存活主窗口"}
-    mw = None
 
+    def active_chat():
+        return next((w for w in windows if getattr(w, "_is_tab_active", lambda: False)()), windows[0])
 
     if action == "new":
-        if not alive_window_instances():
+        if not windows:
             # 关闭链已移除对话窗口：经 TabManagerWindow 重建（对齐 main._show_popup 构造）
             try:
                 from PyQt5.QtWidgets import QWidget
@@ -257,8 +254,8 @@ def _tool_ui_session(**kwargs) -> Dict[str, Any]:
 
                     def __init__(self):
                         super().__init__()
-                        from app.utils.config import Settings
-                        from app.ui import setFontFamilies
+                        from plugins.foundation.utils.config import Settings
+                        from plugins.qt_frontend.qt import setFontFamilies
 
                         self.cfg = Settings.get_instance()
                         setFontFamilies([self.cfg.llm_font_family.value])
@@ -290,14 +287,18 @@ def _tool_ui_session(**kwargs) -> Dict[str, Any]:
                     def hide_splitter(self):
                         pass
 
-                from app.widgets.tab_manager_window import TabManagerWindow
-                from app.main_widget import OpenAIChatToolWindow
+                from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+                from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
                 tm2 = TabManagerWindow.get_instance()
                 tm2.add_window(OpenAIChatToolWindow(_FakeHostPage()))
             except Exception as exc:  # noqa: BLE001 — 重建失败向上报错
                 return {"ok": False, "error": f"重建对话窗口失败: {exc}"}
-        mw = alive_window_instances()[0]
+        if not windows:
+            windows = alive_window_instances()
+            if not windows:
+                return {"ok": False, "error": "重建对话窗口后未找到主窗口"}
+        mw = active_chat()
         sm = getattr(mw, "session_manager", None)
         assert sm is not None
         session = sm.create_new_session()
@@ -320,7 +321,7 @@ def _tool_ui_session(**kwargs) -> Dict[str, Any]:
             return {"ok": False, "error": "close 需要 session_id"}
         # 窗口/标签表挂在 TabManagerWindow 上（OpenAIChatToolWindow 无 _windows）
         try:
-            from app.widgets.tab_manager_window import TabManagerWindow
+            from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
             tm = TabManagerWindow.get_instance()
         except Exception:
@@ -370,17 +371,15 @@ def _tool_ui_session(**kwargs) -> Dict[str, Any]:
                 return {"ok": False, "error": "未找到 UI 关闭信号链"}
             tab_panel.tabCloseRequested.emit(idx)
             via = "tabCloseRequested"
-        # 等会话从 _windows 消失（最多 3s）
-        time_mod = __import__("time")
-        deadline = time_mod.time() + 3.0
-        while time_mod.time() < deadline:
-            alive = [str(getattr(w, "_current_session_id", "") or "") for w in (getattr(mw, "_windows", []) or [])]
-            if session_id not in alive:
-                break
-            time_mod.sleep(0.05)
-        alive = [str(getattr(w, "_current_session_id", "") or "") for w in (getattr(mw, "_windows", []) or [])]
+        # 本处理器在 Qt 线程执行。关闭可能走延迟删除，等待时必须允许分派事件。
+        target = windows[idx]
+        closed = wait_until(
+            lambda: all(w is not target for w in getattr(tm, "_windows", ())),
+            timeout_ms=3000,
+            interval_ms=50,
+        )
         return {
-            "ok": session_id not in alive,
+            "ok": closed,
             "action": "close",
             "session_id": session_id,
             "session_id_short": session_id[:8],
@@ -392,6 +391,7 @@ def _tool_ui_session(**kwargs) -> Dict[str, Any]:
     if action in ("load", "switch"):
         if not session_id:
             return {"ok": False, "error": "load/switch 需要 session_id"}
+        mw = active_chat()
         record = mw.history_manager.get_session_by_session_id(session_id) if mw.history_manager else None
         if not record or not record.get("session_id"):
             return {"ok": False, "error": f"会话不存在：{session_id[:8]}"}
@@ -415,7 +415,7 @@ def _tool_ui_send(**kwargs) -> Dict[str, Any]:
     text = str(kwargs.get("text") or "")
     if not text:
         return {"ok": False, "error": "需要 text"}
-    from app.core.infra.window_registry import alive_window_instances
+    from plugins.qt_frontend.window_registry import alive_window_instances
 
     wins = alive_window_instances()
     if not wins:

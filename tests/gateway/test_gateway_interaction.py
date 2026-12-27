@@ -2,14 +2,14 @@
 """IM 内交互提问：文本协议与 GatewayService 状态机单测。
 
 覆盖：
-- ``system_im_core.interaction``：问题渲染、答案解析（序号/label/多选/自定义）
+- ``im_services.core.interaction``：问题渲染、答案解析（序号/label/多选/自定义）
 - ``GatewayService`` 待答状态：多题推进、超时跳过、命令打断、答案回填 worker
 """
 import asyncio
 
 import pytest
 
-from system_im_core.interaction import (
+from im_services.core.interaction import (
     build_answer_payload,
     format_question,
     parse_answer,
@@ -97,39 +97,20 @@ class _FakeWorker:
     def __init__(self):
         self.answers = []
 
-    def provide_answer(self, answer):
+    def provide_answer(self, call_id, answer):
+        assert call_id == "t1"
         self.answers.append(answer)
-
-
-class _FakeExecutor:
-    def __init__(self, worker):
-        self._current_worker = worker
-
-
-class _FakeEngine:
-    def __init__(self, worker):
-        self._conversation_executor = _FakeExecutor(worker)
-
-    def provide_question_answer(self, answer):
-        self._conversation_executor._current_worker.provide_answer(answer)
         return True
 
 
 @pytest.fixture
 def service(qapp_stub=None, monkeypatch=None):
     """构造最小 GatewayService 桩：只留待答状态相关方法所需字段。"""
-    import system_im_service as mod
+    import im_services.gateway as mod
 
     svc = mod.GatewayService.__new__(mod.GatewayService)
-    from PyQt5.QtCore import QObject
-
-    QObject.__init__(svc)
-    svc.gateway_input_received = mod.GatewayService.gateway_input_received
-    svc.question_asked_received = mod.GatewayService.question_asked_received
-    svc.question_state_cleared = mod.GatewayService.question_state_cleared
     svc._manager = None  # 消息发送在测试里被拦截
     svc._pending_questions = {}
-    svc._engine = None
     # 拦截平台发送：只记录文本（原生卡优先逻辑由 _present_question 负责）
     svc.sent = []
     svc._present_question = lambda platform, chat_id, state: svc.sent.append(
@@ -140,13 +121,12 @@ def service(qapp_stub=None, monkeypatch=None):
 
 def test_question_asked_registers_state(service):
 
-    engine_worker = _FakeWorker()
-    service._engine = _FakeEngine(engine_worker)
+    worker = _FakeWorker()
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     key = service._question_key("feishu", "chat1")
@@ -157,12 +137,11 @@ def test_question_asked_registers_state(service):
 def test_single_question_answer_fills_worker(service):
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     consumed = service._consume_pending_question("feishu", "chat1", "u1", "1")
@@ -174,13 +153,12 @@ def test_single_question_answer_fills_worker(service):
 def test_multi_question_advances_then_fills_once(service):
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     q2 = {"question": "第二个问题？", "options": [{"label": "X"}, {"label": "Y"}]}
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
         }
     )
     assert service._consume_pending_question("feishu", "chat1", "u1", "2") is True
@@ -198,12 +176,12 @@ def test_unknown_chat_not_consumed(service):
 
 def test_slash_command_not_consumed(service):
 
-    service._engine = _FakeEngine(_FakeWorker())
+    worker = _FakeWorker()
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     assert service._consume_pending_question("feishu", "chat1", "u1", "/stop") is False
@@ -212,14 +190,13 @@ def test_slash_command_not_consumed(service):
 def test_timeout_skips_remaining(service, monkeypatch):
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     service._QUESTION_TIMEOUT_SEC = 300
     q2 = {"question": "第二个？"}
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
         }
     )
     service._consume_pending_question("feishu", "chat1", "u1", "1")
@@ -234,12 +211,11 @@ def test_stale_timer_ignored(service):
     """多题换表后旧 timer 到期不应提前收尾。"""
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     key = service._question_key("feishu", "chat1")
@@ -254,7 +230,7 @@ def test_stale_timer_ignored(service):
 
 def test_gateway_tools_keep_question_block_others():
     """Gateway 必须把 question 工具留给模型，同时挡住子智能体/待办工具。"""
-    from app.core.conversation.config import INTERACTIVE_ONLY_TOOLS
+    from plugins.conversation_engine.core.conversation.config import INTERACTIVE_ONLY_TOOLS
 
     blocked = INTERACTIVE_ONLY_TOOLS - {"question"}
     names = ["question", "subagent_para", "subagent_status", "todowrite", "read", "bash"]
@@ -270,33 +246,6 @@ def test_gateway_tools_keep_question_block_others():
         assert n not in kept
 
 
-def test_engine_forwards_question_asked():
-    """engine 的 callback 包装层要把 question_asked 透传给 GatewayService。"""
-    from PyQt5.QtCore import QObject
-
-    import system_im_engine as engine_mod
-
-    # 只验证纯映射逻辑：直接构造 _make_gateway_callbacks 的输出字典
-    class _Stub(engine_mod.GatewayEngine):
-        def __init__(self):
-            QObject.__init__(self)
-            self._pending_queue = []
-            self._saved = False
-
-        def _save_to_store(self, session):
-            self._saved = True
-
-        def _process_next(self):
-            pass
-
-    stub = _Stub()
-    got = []
-    callbacks = {"question_asked": lambda payload: got.append(payload)}
-    wrapped = stub._make_gateway_callbacks(None, callbacks, {})
-    wrapped["question_asked"]("tc1", [{"question": "q?"}], {})
-    assert got == [{"tool_call_id": "tc1", "questions": [{"question": "q?"}]}]
-
-
 # ==================== 原生提问卡优先 ====================
 
 class _CardAdapter:
@@ -308,27 +257,23 @@ class _CardAdapter:
         self.texts = []
 
     async def send_question(self, chat_id, question, index, total):
-        from app.gateway.base import SendResult
+        from plugins.integrations.gateway.base import SendResult
 
         self.calls.append((chat_id, question, index, total))
         return SendResult(success=self.ok, error=None if self.ok else "not supported")
 
     async def send(self, chat_id, content, **kwargs):
-        from app.gateway.base import SendResult
+        from plugins.integrations.gateway.base import SendResult
 
         self.texts.append(content)
         return SendResult(success=True)
 
 
 def _service_with_manager(adapter):
-    import system_im_service as mod
+    import im_services.gateway as mod
 
     svc = mod.GatewayService.__new__(mod.GatewayService)
-    from PyQt5.QtCore import QObject
-
-    QObject.__init__(svc)
     svc._pending_questions = {}
-    svc._engine = None
 
     class _Mgr:
         def get_adapter(self, platform):
@@ -379,7 +324,7 @@ def test_present_question_falls_back_when_adapter_raises():
 
 def test_base_adapter_default_send_question_is_unsupported():
     """基类默认返回失败，保证没实现的平台自动退文本。"""
-    from app.gateway.base import BasePlatformAdapter
+    from plugins.integrations.gateway.base import BasePlatformAdapter
 
     class _Minimal(BasePlatformAdapter):
         async def connect(self):
@@ -389,7 +334,7 @@ def test_base_adapter_default_send_question_is_unsupported():
             pass
 
         async def send(self, chat_id, content, **kwargs):
-            from app.gateway.base import SendResult
+            from plugins.integrations.gateway.base import SendResult
 
             return SendResult(success=True)
 

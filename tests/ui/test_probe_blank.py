@@ -4,9 +4,9 @@ from pathlib import Path
 import threading
 import pytest
 from PyQt5.QtCore import QPoint, Qt
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.servo_view import servo_host_path
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 PAGES = {
     "/": b"""<!doctype html><style>body{margin:0}a{display:block;width:300px;height:60px;background:#ccc}</style>
 <a id=blank href="/target" target="_blank">blank</a>

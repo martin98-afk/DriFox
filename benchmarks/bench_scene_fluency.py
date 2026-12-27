@@ -90,6 +90,8 @@ class JankMonitor:
 
     def mark(self, scene: str) -> None:
         """切换场景：清空本场采样。"""
+        # 从操作开始重新计时。首跳前可能正是同步建卡最慢的一段，不能整段丢弃。
+        self._beat = time.perf_counter()
         self._pending_scene = scene
         self._gaps.clear()
         self._full_gc_ms.clear()
@@ -144,11 +146,10 @@ class JankMonitor:
 
     # ── 结果 ──
     def result(self, extra: dict | None = None) -> dict:
-        gaps = [g for g in self._gaps if g > 0]
-        # 首跳间隔含上一个场景尾巴，丢弃
-        samples = gaps[1:] if len(gaps) > 2 else gaps
+        samples = [g for g in self._gaps if g > 0]
         out = {
             "samples": len(samples),
+            "first_gap_ms": round(samples[0], 1) if samples else 0.0,
             "full_gc_ms": self._full_gc_ms.copy(),
             "frame_p50_ms": _pct(samples, 0.50),
             "frame_p95_ms": _pct(samples, 0.95),
@@ -177,10 +178,10 @@ def _install_layout_probes(stack_for: str = "") -> dict:
     stack_for: 指定标签时额外采样其 Python 调用栈指纹（前 800 次），
         用于回答「同一渲染后为何会连锁多次重排」。
     """
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
-    from app.widgets.message_card import MessageCard
-    from app.widgets.modules.chat_area_module import ChatMessageLayout
-    from app.widgets.splitter_corners import SplitterCornerController
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+    from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
 
     stats: dict[str, dict] = {}
     stacks: dict[str, int] = {}
@@ -235,7 +236,7 @@ def _install_warmup() -> None:
     的首次冷启动成本从首帧挪到启动期（仅诊断用）。"""
     from PyQt5.QtWidgets import QApplication
 
-    from app.widgets.markdown_block_viewer import CodeBlockWidget, RichTextLabel
+    from plugins.qt_frontend.widgets.markdown_block_viewer import CodeBlockWidget, RichTextLabel
 
     t0 = time.perf_counter()
     warm_code = CodeBlockWidget("def warm(x):\n    return x + 1\n", "python")
@@ -247,7 +248,7 @@ def _install_warmup() -> None:
 
 def _install_page_toggle(enabled: bool) -> None:
     """实验：关掉首帧分片渲染，对比同步一次性建块（仅诊断用）。"""
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     if not enabled:
         MarkdownBlockViewer._should_page_body = lambda self, items: False
@@ -257,7 +258,7 @@ def _install_height_throttle(interval_ms: int) -> None:
     """实验：把卡片高度上报改为按间隔提交（setFixedHeight），定位「同帧连锁重排」。"""
     from PyQt5.QtCore import QTimer
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     def _throttled(self, h):
         self._unpin_layout_height()
@@ -316,7 +317,7 @@ def _install_block_probes() -> dict:
     注意：插桩本身给每次回调加 ~0.5µs Python 开销，块多时累计可达百 µs 级；
     看占比可以，看绝对值要和无插桩基线对照。
     """
-    import app.widgets.markdown_block_viewer as mbv
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
 
     def make_probe(base, methods):
         ns = {}
@@ -538,6 +539,55 @@ def scene_switch(ctx: dict) -> dict:
         _pump(mw, 180)
         per.append(round((time.perf_counter() - t0) * 1000, 1))
     return {"action_ms": round(statistics.median(per), 1), "action_max_ms": max(per), "switches": len(per)}
+
+
+def scene_navigation(ctx: dict) -> dict:
+    """交替调用同一会话的同步和交互入口，计入点击到第一次心跳的停顿。"""
+    from PyQt5.QtCore import QEventLoop, Qt, QTimer
+
+    from plugins.qt_frontend.capabilities.history_core import _session_manage
+
+    mw = ctx["mw"]
+    api = _session_manage(mw)
+    target, _, short = ctx["session_ids"]
+    _pump(mw, 1200)
+    expected = 2 * ctx["session_rounds"]
+    methods = ("select", "request_select")
+    samples = {method: [] for method in methods}
+    for i in range(ctx["rounds"]):
+        for method in (methods if i % 2 == 0 else methods[::-1]):
+            if not api["select"](short) or mw._current_session_id != short:
+                raise RuntimeError("未能回到短会话")
+            _pump(mw, 300)
+            ticks = []
+            timer = QTimer()
+            timer.setTimerType(Qt.PreciseTimer)
+            timer.timeout.connect(lambda ticks=ticks: ticks.append(time.perf_counter()))
+            timer.start(8)
+            start = time.perf_counter()
+            ticks.append(start)
+            if not api[method](target):
+                raise RuntimeError("会话选择失败")
+            returned = time.perf_counter()
+            if mw._current_session_id != target:
+                # 使用现有完成信号，避免轮询反复唤醒主线程影响后台解压。
+                loop = QEventLoop()
+                mw._history_load_ready.connect(loop.quit)
+                try:
+                    QTimer.singleShot(5000, loop.quit)
+                    loop.exec_()
+                finally:
+                    mw._history_load_ready.disconnect(loop.quit)
+            bound = time.perf_counter()
+            if mw._displayed_session_id != target or len(mw._message_batch) != expected:
+                raise RuntimeError("目标会话未完整绑定")
+            _pump(mw, 350)
+            timer.stop()
+            gap = max(b - a for a, b in zip(ticks, ticks[1:]))
+            samples[method].append([round(ms * 1000, 2) for ms in (returned - start, bound - start, gap)])
+    for method, rows in samples.items():
+        print(f"[navigation] {method} return/bind/gap ms {rows}", flush=True)
+    return {"navigation_ms": samples}
 
 
 def scene_scroll(ctx: dict) -> dict:
@@ -842,7 +892,7 @@ def scene_layout(ctx: dict) -> dict:
 
     widgets = list(getattr(viewer, "_widgets", []))
     # ── 消融：逐类摘除/缩短块控件，定位正文布局成本落在哪类控件 ──
-    import app.widgets.markdown_block_viewer as _mbv
+    import plugins.qt_frontend.widgets.markdown_block_viewer as _mbv
 
     def _measure_body(rounds: int = 8) -> float:
         times = []
@@ -1001,8 +1051,8 @@ def scene_startup_input(ctx: dict) -> dict:
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication
 
-    from app.core.infra.memory_governor import freeze_startup_objects
-    from app.core.infra.startup_idle import StartupFreezeTimer
+    from plugins.qt_frontend.utils.memory_governor import freeze_startup_objects
+    from plugins.qt_frontend.utils.startup_idle import StartupFreezeTimer
 
     if QApplication.platformName() != "offscreen":
         raise RuntimeError("启动输入探针仅在离屏平台运行")
@@ -1040,6 +1090,7 @@ SCENES = {
     "startup_input": scene_startup_input,
     "first_paint": scene_first_paint,
     "switch": scene_switch,
+    "navigation": scene_navigation,
     "scroll": scene_scroll,
     "stream": scene_stream,
     "layout": scene_layout,
@@ -1079,7 +1130,7 @@ def main() -> int:
     else:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-    from app.utils.render_env import apply_render_env, default_config_path
+    from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     render_settings = apply_render_env(default_config_path())
 
@@ -1097,10 +1148,10 @@ def main() -> int:
     if args.live and platform_name != native_platform:
         raise RuntimeError(f"--live 需要 {native_platform}，当前 platformName={platform_name!r}")
 
-    from app.ui import Theme, setFontFamilies, setTheme
-    from app.utils.config import Settings
-    from app.widgets.tab_manager_window import TabManagerWindow
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.qt import Theme, setFontFamilies, setTheme
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     settings = Settings.get_instance()
     try:
@@ -1163,8 +1214,8 @@ def main() -> int:
 
     # startup_input 场景自己记录回收时刻，避免重复安装。
     if args.startup_idle and "startup_input" not in {s.strip() for s in args.scenes.split(",")}:
-        from app.core.infra.memory_governor import freeze_startup_objects
-        from app.core.infra.startup_idle import StartupFreezeTimer
+        from plugins.qt_frontend.utils.memory_governor import freeze_startup_objects
+        from plugins.qt_frontend.utils.startup_idle import StartupFreezeTimer
 
         def collect_startup() -> None:
             freeze_startup_objects()
@@ -1180,7 +1231,7 @@ def main() -> int:
     if args.warmup:
         _install_warmup()
     if args.no_height_report:
-        from app.widgets.message_card import MessageCard as _MC
+        from plugins.qt_frontend.widgets.message_card import MessageCard as _MC
 
         def _skip_height(self, h):
             self._unpin_layout_height()
@@ -1189,7 +1240,7 @@ def main() -> int:
         _MC._on_qt_viewer_height = _skip_height
     elif args.throttle_height_ms > 0:
         _install_height_throttle(args.throttle_height_ms)
-        from app.widgets.message_card import MessageCard as _MC2
+        from plugins.qt_frontend.widgets.message_card import MessageCard as _MC2
 
         _orig_h = _MC2._on_qt_viewer_height
         print(f"[probe] height throttle = {args.throttle_height_ms}ms", flush=True)
@@ -1207,6 +1258,7 @@ def main() -> int:
         "tm": tm,
         "session_ids": session_ids,
         "heavy_session_id": heavy_sid,
+        "session_rounds": args.session_rounds,
         "rounds": args.rounds,
         "stream_chars": args.stream_chars,
         "chunk_interval_ms": args.chunk_interval_ms,
@@ -1238,8 +1290,8 @@ def main() -> int:
                 continue
             for rep in range(1, max(1, args.repeat) + 1):
                 scene_key = name if args.repeat <= 1 else f"{name}#{rep}"
-                monitor.mark(scene_key)
                 mem_before = _mem_private_mb()
+                monitor.mark(scene_key)
                 err = ""
                 extra: dict = {}
                 try:

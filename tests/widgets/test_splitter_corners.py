@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """splitter 角点联动 + 延迟高亮：几何检测与双轴拖动
 
-覆盖 ``app/widgets/splitter_corners.py`` 的核心行为：
+覆盖 ``plugins/qt_frontend/widgets/splitter_corners.py`` 的核心行为：
 - 横/纵 splitter 的 handle 在几何上交叉时能双向识别出角点；
 - 角点拖动同时改变两个 splitter 的尺寸，且以拖动起点为基准（来回拖不漂移）；
 - 窗格最小尺寸约束不被突破；
@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QVBoxLayout, QW
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
 
-from app.widgets.splitter_corners import SplitterCornerController
+from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
 
 
 def _build_window():
@@ -197,5 +197,37 @@ def test_scrollbar_thumb_wins_at_splitter_corner(qtbot):
         assert bar.isSliderDown() and controller._drag is None
         QTest.mouseRelease(bar, Qt.LeftButton, pos=center)
         assert sizes == (outer.sizes(), vertical.sizes())
+    finally:
+        controller.stop()
+
+
+def test_scrollbar_track_at_corner_still_resizes_both_panes(qtbot):
+    from PyQt5.QtWidgets import QScrollArea
+
+    window, outer, vertical = _build_window()
+    qtbot.addWidget(window)
+    controller = SplitterCornerController()
+    try:
+        corner = QPoint(
+            outer.handle(1).mapToGlobal(QPoint(2, 0)).x(),
+            vertical.handle(1).mapToGlobal(QPoint(0, vertical.handle(1).height() // 2)).y(),
+        )
+        area = QScrollArea(window)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        area.resize(180, 180)
+        area.show()
+        bar = area.verticalScrollBar()
+        bar.setRange(0, 1000)
+        bar.setPageStep(50)
+        center = bar.rect().center()
+        area.move(area.pos() + (corner - bar.mapToGlobal(center)))
+        QTest.mousePress(bar, Qt.LeftButton, pos=center)
+        assert controller._drag is not None and not bar.isSliderDown()
+        QTest.mouseRelease(bar, Qt.LeftButton, pos=center)
+        assert controller._drag is None
+        bar.setValue(500)
+        QTest.mousePress(bar, Qt.LeftButton, pos=center)
+        assert controller._drag is None and bar.isSliderDown()
+        QTest.mouseRelease(bar, Qt.LeftButton, pos=center)
     finally:
         controller.stop()

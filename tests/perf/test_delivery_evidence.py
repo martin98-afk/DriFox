@@ -8,10 +8,10 @@ from importlib import import_module
 
 import pytest
 
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.plugins.registries.transport_registry import TransportRegistry
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 from tests.core.test_capability_learning import lab as lab
 from tests.core.test_codex_context import settings as context_settings
 from tests.perf.test_plugin_discovery_context import project as project
@@ -59,7 +59,7 @@ def free_transport(project, monkeypatch):
         "最大输出": 4096,
     }
     monkeypatch.delenv("DRIFOX_FREE_TOKEN")
-    from app.plugins.registries.provider_registry import ProviderRegistry
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
     providers = ProviderRegistry()
     monkeypatch.setattr(ProviderRegistry, "get_instance", staticmethod(lambda: providers))
@@ -228,7 +228,7 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
         "truth": ("write", {"path": "version.txt", "content": key, "description": "新增项目版本文件"}),
     }
     if case in injected:
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         if case == "fake":
             Settings.get_instance().tool_selection.value = "precise"
@@ -484,7 +484,7 @@ def test_free_retest(case, project, monkeypatch, free_transport):
     worker.content_received.connect(streamed.append)
     worker.run()
     answer = outputs[-1].strip() if outputs else ""
-    from app.core.services.capability_experience import records
+    from plugins.tool_runtime.runtime.capability_experience import records
 
     verified = records(json.dumps(dict(view="results", methods=True, stage="已验证")))["total"]
     print(

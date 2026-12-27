@@ -11,7 +11,7 @@ import math
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 # ui 组件在宿主里的注册模块名（ui_plugin_registry.load_plugin 命名规则）
 _UI_MODULE = "ui_plugin_system_timer"

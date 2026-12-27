@@ -27,7 +27,7 @@ def _ensure_qapp():
 
 def _make_card():
     """创建 CommandCard（不依赖真实窗口环境，测试逻辑层行为）"""
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     card = CommandCard()
     # 直接构造值选择状态（跳过 detail 视图构建，聚焦 tooltip 逻辑）
@@ -43,7 +43,7 @@ class TestSplitValueEntry:
     def test_str_entry(self):
         """纯字符串条目 → (value, "")"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import _split_value_entry
+        from plugins.qt_frontend.widgets.cards.floating.command_card import _split_value_entry
 
         assert _split_value_entry("gpt-4o") == ("gpt-4o", "")
         assert _split_value_entry("") == ("", "")
@@ -51,7 +51,7 @@ class TestSplitValueEntry:
     def test_dict_entry(self):
         """dict 条目 → (value, description)"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import _split_value_entry
+        from plugins.qt_frontend.widgets.cards.floating.command_card import _split_value_entry
 
         assert _split_value_entry({"value": "gpt-4o", "description": "GPT-4o 官方模型"}) == (
             "gpt-4o",
@@ -65,7 +65,7 @@ class TestFilterValueOptions:
     def test_str_options(self):
         """纯字符串选项列表按子串过滤（向后兼容）"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import CommandCard
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         card = _make_card()
         opts = ["gpt-4o", "gpt-4o-mini", "claude-3"]
@@ -78,7 +78,7 @@ class TestFilterValueOptions:
     def test_dict_options(self):
         """dict 选项列表按 value 过滤"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import CommandCard
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         card = _make_card()
         opts = [
@@ -95,7 +95,7 @@ class TestValueDescTooltip:
         """值选择模式下 tooltip 显示当前选中枚举值的描述"""
         _ensure_qapp()
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
 
         # 有父窗口，使 tooltip 可创建（_ensure_desc_tooltip 需要 window()）
         parent = QWidget()
@@ -131,7 +131,7 @@ class TestValueDescTooltip:
         """选中项无描述 → tooltip 隐藏（不显示空白气泡）"""
         _ensure_qapp()
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())
@@ -157,7 +157,7 @@ class TestValueDescTooltip:
         """_update_desc_tooltip 在值选择模式走枚举值描述分支而非隐藏"""
         _ensure_qapp()
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())
@@ -183,7 +183,7 @@ class TestValueDescTooltip:
         """非值选择的 detail 模式（参数列表）仍隐藏 tooltip（回归保护）"""
         _ensure_qapp()
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())
@@ -208,7 +208,7 @@ class TestValueDescTooltip:
         """退出值选择模式后气泡隐藏（选中值描述不残留）"""
         _ensure_qapp()
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())
@@ -249,7 +249,7 @@ class TestValueDescTooltip:
         import html as html_mod
 
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, ValueItemWidget
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())
@@ -283,7 +283,7 @@ class TestValueDescTooltip:
         import html as html_mod
 
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())
@@ -313,8 +313,8 @@ class TestValueDescTooltip:
         import html as html_mod
 
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.core.commands.command_manager import CommandManager, CommandType
-        from app.widgets.cards.floating.command_card import CommandCard
+        from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())
@@ -362,7 +362,7 @@ class TestCursorPastParamValue:
 
     def _assert_leave(self, text: str, cursor_pos: int, expected_leave: bool):
         """断言光标离开判定结果（True=已离开/应跳过，False=未离开/应触发）"""
-        from app.widgets.cards.floating.command_card import CommandCard
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         card = CommandCard()
         token_end = self._token_end(text)

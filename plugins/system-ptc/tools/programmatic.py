@@ -7,12 +7,12 @@ import re
 import runpy
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import count
 from threading import Lock
 from pathlib import Path
 
-from app.tools.result import ToolResult
+from drifox_zero.sdk import ToolResult
 
 _LEGACY = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
 _RUNTIME = str(Path(__file__).resolve().parents[1] / "runtime.py")
@@ -27,34 +27,32 @@ _SCHEMA = {
     "function": {
         "name": "programmatic",
         "description": (
-            "选择规则：单步直调；2+ 只读操作、先搜再读、跨文件汇总或连续翻页时，一次编排。"
-            "emit(value) 可多次调用，按顺序追加为 JSON 数组（单次直接返回该值）；超出默认 32 KiB 返回有效 JSON，preview 仅含头尾各最多 2 KiB。"
-            "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
-            "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
-            "tools.call(name,args) 返回 {ok,error,data,text,code?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
-            "Promise.all 参数中的快捷方式会立即同步执行；tools.defer 将连续的安全只读调用并发调度，其余按序执行。parallel 混入非白名单工具会逐项返回 parallel_not_allowed；预算不足时批量结果用一条带跳过数的错误行收尾。"
-            "tools.batch(name,argsList,{concurrency,settle}) 一次提交整批；默认自动并行安全只读工具，显式 concurrency>1 可并发同一工具但须保证互不冲突，每项仍单独授权。每批请求上限 2 MiB。预算不足时尾部以一条含 start_index/skipped_count 的错误汇总未执行项。"
-            "tools.readAll/globAll/listAll 自动翻页；tools.budget() 查剩余调用、查询与时间。"
-            "await sleep(ms) 等待；artifact(path,desc) 或 tools.artifact(path,desc) 加入成果栏；TextEncoder/TextDecoder/structuredClone 可用。"
-            "最多 128 次调用、256 次目录查询、8 MiB 累计回传；调用、查询和结果超限返回可捕获错误码。权限拒绝、取消、超时、目标替换和递归仍会中止；Hook 拦截可跳过；禁止 Node。"
-            "可复用脚本：用 write 存成 .js 本地文件，之后传 script 路径复用（code 与 script 二选一）；入参用 args 读取，"
-            "如 programmatic({description:'...', script:'scripts/foo.js', args:{...}})。"
-            "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; const rs=await tools.batch('read',xs.map(path=>({path}))); emit(rs.map(x=>x.data.text.length));"
+            "先搜后读、跨文件计算或翻页时用 JS 一次完成。少量独立读取同轮直调 read。无 Node。"
+            "code 与 script 二选一。return 或 emit(value) 输出，多个 emit 成数组。"
+            "tools.names() 列名，tools.search(q) 检索，tools.schema(name) 查参。tools.read({path}).text 等同步调用失败抛错，"
+            "tools.call(name,args) 返回 {ok,data,text,error,code?}。并发只读用 Promise.all 配合 tools.defer(name,args)，"
+            "同类批量如 const rs=await tools.batch('read',args.paths.map(path=>({path}))); "
+            "return rs.map(r=>r.ok?r.text:r.error); 默认仅安全读取并行，逐项授权，拒绝或超时中止。"
+            "每批请求 2 MiB，单项回传 1 MiB。尾项 skipped_count 表示未执行数。"
+            "tools.readAll({path})、tools.globAll、tools.listAll 返回 {value,truncated,next,error}，核对完整性后汇总。"
+            "artifact(path,desc) 展示成果。"
+            "tools.budget() 查余量。限 128 次调用、256 次查询、8 MiB 回传，输出默认 32 KiB，超限只给预览。"
+            "首行可设 // timeout_ms: 90000, max_output_tokens: 12000。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "JS 函数体；与 script 二选一；用 emit 或 return 输出，可使用循环、数组方法和 JSON",
+                    "description": "JS 函数体",
                 },
                 "script": {
                     "type": "string",
-                    "description": "已保存脚本的文件路径（相对工作目录或绝对路径）；与 code 二选一",
+                    "description": "本地 .js 脚本路径",
                 },
                 "args": {
                     "type": "object",
-                    "description": "传给脚本的参数对象，脚本内用 args 读取",
+                    "description": "脚本内用 args 读取",
                 },
                 "description": {"type": "string", "description": "说明本次编排目的，明确写入、命令或外部操作"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "description": "秒，默认 20"},
@@ -184,14 +182,6 @@ def _parallel(jobs, lookup, run, max_workers=_PARALLELISM):
         yield from pool.map(execute, planned, buffersize=workers)
 
 
-def _parallel_explicit(name, rows, run, max_workers):
-    """并发执行脚本明确要求的同工具批次，仍经逐项授权和工具校验。"""
-    workers = min(max_workers, len(rows))
-    jobs = [row.get("args", {}) if isinstance(row, dict) else row for row in rows]
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ptc") as pool:
-        yield from pool.map(lambda args: run("call", name, args), jobs, buffersize=workers)
-
-
 _UNKNOWN_NAME = re.compile(r"([A-Za-z_$][\w$]*) is not defined")
 _NOT_FUNCTION = re.compile(r"not a function")
 _UNDEFINED_ACCESS = re.compile(
@@ -317,6 +307,9 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 original_bytes=len(data),
                 limit_bytes=1024 * 1024,
             )
+            # 仅返回原页行数。readAll 可据此缩页，单行超限时不重复读取。
+            if isinstance(value, dict) and type(value.get("line_count")) is int:
+                replacement["line_count"] = value["line_count"]
         elif not control_reply and len(data) > max(0, remaining - reserve_bytes):
             rejected_result_bytes += len(data)
             result_budget_exhausted = True
@@ -437,8 +430,8 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 "bridge_response_bytes": bridge_response_bytes,
                 "rejected_result_bytes": rejected_result_bytes,
                 "result_budget_exhausted": result_budget_exhausted,
-                "final_output_bytes": len(payload),
-                "estimated_bytes_reduced": max(0, bridge_response_bytes - len(payload)),
+                "final_output_bytes": len(frame) - 1,
+                "estimated_bytes_reduced": max(0, bridge_response_bytes - (len(frame) - 1)),
             }
             return ToolResult(
                 True,
@@ -498,41 +491,46 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             max_return_rows = min(len(rows), remaining_calls) + int(len(rows) > remaining_calls)
             envelope_bytes = len(b'{"ok":true,"value":[]}') + max_return_rows - 1
             offset = 0
-            failed_chunk = False
-            while offset < len(rows):
-                if result_budget_exhausted:
-                    parts.append(encode(result_limit_reply(len(rows) - offset, offset), envelope_bytes))
-                    break
-                wanted = min(concurrency, len(rows) - offset)
-                allowed = reserve_calls(wanted)
-                if allowed == 0:
-                    parts.append(encode(call_limit_reply(len(rows) - offset, offset), envelope_bytes))
-                    break
-                chunk = rows[offset : offset + allowed]
-                if requested and requested > 1:
-                    current = list(_parallel_explicit(name, chunk, run, concurrency))
-                elif concurrency > 1:
-                    jobs = [
-                        {"name": name, "args": row.get("args", {}) if isinstance(row, dict) else row} for row in chunk
-                    ]
-                    current = list(_parallel(jobs, lookup, run, max_workers=concurrency))
-                else:
-                    row = chunk[0]
-                    call_args = row.get("args", {}) if isinstance(row, dict) else row
-                    current = [run("call", name, call_args)]
-                for item in current:
-                    encoded_item = encode(item, envelope_bytes)
-                    parts.append(encoded_item)
-                    failed_chunk = failed_chunk or not json.loads(encoded_item).get("ok")
-                offset += allowed
-                if settle is False and failed_chunk:
-                    break
-                if result_budget_exhausted and offset < len(rows):
-                    parts.append(encode(result_limit_reply(len(rows) - offset, offset), envelope_bytes))
-                    break
-                if allowed < wanted:
-                    parts.append(encode(call_limit_reply(len(rows) - offset, offset), envelope_bytes))
-                    break
+
+            # 一批复用一组线程，每波结束后核对预算和失败状态，不预派发下一波。
+            # 按批绑定目标，避免热重载后剩余参数被交给同名的新实现。
+            def execute_row(row):
+                if lookup and lookup(name) is not entry:
+                    raise PermissionError("批量工具已变更")
+                if requested is None and concurrency > 1 and not _parallel_safe(entry):
+                    raise PermissionError("批量工具的并行权限已变更")
+                call_args = row.get("args", {}) if isinstance(row, dict) else row
+                return run("call", name, call_args)
+
+            workers = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="ptc") if concurrency > 1 else None
+            with workers or nullcontext() as pool:
+                while offset < len(rows):
+                    if result_budget_exhausted:
+                        parts.append(encode(result_limit_reply(len(rows) - offset, offset), envelope_bytes))
+                        break
+                    wanted = min(concurrency, len(rows) - offset)
+                    allowed = reserve_calls(wanted)
+                    if allowed == 0:
+                        parts.append(encode(call_limit_reply(len(rows) - offset, offset), envelope_bytes))
+                        break
+                    chunk = rows[offset : offset + allowed]
+                    current = list(pool.map(execute_row, chunk)) if pool else [execute_row(chunk[0])]
+                    failed_chunk = False
+                    for item in current:
+                        encoded_item = encode(item, envelope_bytes)
+                        parts.append(encoded_item)
+                        # 编码阶段也可能因预算或序列化失败改写状态。默认逐项返回时无需再解码。
+                        if not settle and not json.loads(encoded_item).get("ok"):
+                            failed_chunk = True
+                    offset += allowed
+                    if failed_chunk:
+                        break
+                    if result_budget_exhausted and offset < len(rows):
+                        parts.append(encode(result_limit_reply(len(rows) - offset, offset), envelope_bytes))
+                        break
+                    if allowed < wanted:
+                        parts.append(encode(call_limit_reply(len(rows) - offset, offset), envelope_bytes))
+                        break
             data = encode_batch(parts)
         elif op == "defer":
             jobs = args.get("jobs") if isinstance(args, dict) else None

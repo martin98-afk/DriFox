@@ -6,9 +6,9 @@ from threading import Event
 
 import pytest
 
-from app.core.conversation.message_content import _sanitize_result, _tool_result_preview
-from app.utils.render_cache import render_cache
-from app.widgets.render_helpers import _diff_preview_lines, _summarize_diff
+from plugins.conversation_engine.core.conversation.message_content import _sanitize_result, _tool_result_preview
+from plugins.qt_frontend.utils.render_cache import render_cache
+from plugins.qt_frontend.widgets.render_helpers import _diff_preview_lines, _summarize_diff
 
 
 def test_cache_weight_counts_unicode_input_and_output():
@@ -79,7 +79,7 @@ def test_diff_summary_counts_only_changes_and_keeps_paths(newline):
 def test_single_line_json_and_multiline_fallback_match(monkeypatch):
     import json
 
-    from app.widgets import card_render_core as core
+    from plugins.qt_frontend.widgets import card_render_core as core
 
     args = {"items": [{"example": 'escaped " } result: \\n'}, {"value": "a\nb"}]}
     seen = []
@@ -91,8 +91,8 @@ def test_single_line_json_and_multiline_fallback_match(monkeypatch):
 
 
 def test_diff_highlight_rebuilds_after_releasing_caches():
-    from app.utils import diff_highlight as dh
-    from app.widgets.render_helpers import invalidate_render_caches
+    from plugins.qt_frontend.utils import diff_highlight as dh
+    from plugins.qt_frontend.widgets.render_helpers import invalidate_render_caches
 
     lexer = dh._get_diff_lexer("app.py")
     text = "def example():"

@@ -552,7 +552,7 @@ class TestTreeSearch:
                 time.sleep(0.01)
             QApplication.processEvents()
             assert card._source_model.find_node(hidden) is not None
-            assert card._name_index_thread is None
+            assert card._index_job is None
             card._close_search()
             assert proxy.rowCount(cards_mod.QModelIndex()) > 1
         finally:
@@ -562,7 +562,7 @@ class TestTreeSearch:
 
     def test_tree_uses_unified_scrollbar(self, tmp_path, monkeypatch):
         from PyQt5.QtWidgets import QAbstractItemView
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         root = tmp_path / "root"
         root.mkdir()

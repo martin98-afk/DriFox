@@ -292,10 +292,10 @@ def _mount_window(reg, wid: str, session_id: str):
     win = MagicMock()
     win._window_id = wid
     win.session_manager.get_current_session.return_value.session_id = session_id
-    win.backend.chat_engine.is_streaming = False
-    win.backend._session_by_id.return_value = None
+    win.backend.engine_state.is_streaming = False
+    win.backend.session_by_id.return_value = None
     win.backend.session_runner.return_value = None
-    win.backend._internal_delivery_is_busy.return_value = False
+    win.backend.internal_delivery_is_busy.return_value = False
     win._session_in_window.return_value = False
     win._is_streaming = False
     win._deferred_send_pending = 0
@@ -306,8 +306,8 @@ def _mount_window(reg, wid: str, session_id: str):
 class TestWindowResolve:
     @pytest.fixture(autouse=True)
     def _isolated_registry(self):
-        from app.plugins.capabilities.bootstrap import reset_bootstrap
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from drifox_zero.capabilities.bootstrap import reset_bootstrap
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         # reset() 会置空单例（_instance=None）→ 必须重解析后再 mount，
         # 否则 _find_window 里 get_instance() 拿到的是另一个空实例
@@ -372,7 +372,7 @@ class TestWindowResolve:
         win = MagicMock()
         win._window_id = "w-dead"
         win.session_manager.get_current_session.side_effect = RuntimeError("wrapped C/C++ object deleted")
-        win.backend.chat_engine.is_streaming = False
+        win.backend.engine_state.is_streaming = False
         win._is_streaming = False
         win._deferred_send_pending = 0
         self._reg._window_main_widgets = {"w-dead": win}
@@ -399,7 +399,7 @@ class TestBusyWindowGate:
 
     @pytest.fixture(autouse=True)
     def _isolated_registry(self):
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         UIPluginRegistry.get_instance().reset()
         self._reg = UIPluginRegistry.get_instance()
@@ -414,7 +414,7 @@ class TestBusyWindowGate:
 
         def fake_send(text, window_id, mode="queue", session_id=""):
             calls.append((window_id, text, mode))
-            win.backend.chat_engine.is_streaming = True
+            win.backend.engine_state.is_streaming = True
             return True
 
         s._send = fake_send
@@ -434,7 +434,7 @@ class TestBusyWindowGate:
         assert all(not t.get("firing") for t in s.list_tasks() if t["id"] in left)
 
         # 首轮结束（窗口转空闲）→ 下个 tick 发第二条，仍不连带第三条
-        win.backend.chat_engine.is_streaming = False
+        win.backend.engine_state.is_streaming = False
         s.tick(base + 6)
         assert [c[1] for c in calls][-1] == "⏰ 定时任务触发：第二条"
         assert len(calls) == 2
@@ -443,7 +443,7 @@ class TestBusyWindowGate:
 
     def test_busy_window_keeps_task_not_missed(self, timer_mod):
         s, win, calls = self._scheduler_with_send(timer_mod)
-        win.backend.chat_engine.is_streaming = True  # 已有别的轮次在跑
+        win.backend.engine_state.is_streaming = True  # 已有别的轮次在跑
         once = s.add_task("s1", "等空闲", delay_seconds=1)
         s.tick(time.monotonic() + 5)
         assert calls == [], "窗口忙时 queue 任务不得入队"
@@ -453,7 +453,7 @@ class TestBusyWindowGate:
     def test_loop_task_does_not_advance_while_busy(self, timer_mod):
         """循环任务被闸门拦下时 fire_at 不推进（否则本轮被静默吞掉）。"""
         s, win, calls = self._scheduler_with_send(timer_mod)
-        win.backend.chat_engine.is_streaming = True
+        win.backend.engine_state.is_streaming = True
         task = s.add_task("s1", "每分钟", interval_minutes=1)
         fire_at_before = s._tasks[task["id"]]["fire_at"]
         s.tick(time.monotonic() + 61)
@@ -464,7 +464,7 @@ class TestBusyWindowGate:
     def test_skip_mode_not_gated(self, timer_mod):
         """skip 语义是「忙时直接忽略」，不能改成排队等待。"""
         s, win, calls = self._scheduler_with_send(timer_mod)
-        win.backend.chat_engine.is_streaming = True
+        win.backend.engine_state.is_streaming = True
         s.add_task("s1", "跳过本次", delay_seconds=1, mode="skip")
         s.tick(time.monotonic() + 5)
         assert [c[2] for c in calls] == ["skip"], "skip 模式必须照常交给 session.send 判定"
@@ -502,8 +502,8 @@ class TestUnifiedSessionBackground:
 
     @pytest.fixture(autouse=True)
     def _isolated_registry(self):
-        from app.plugins.capabilities.bootstrap import reset_bootstrap
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from drifox_zero.capabilities.bootstrap import reset_bootstrap
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         UIPluginRegistry.get_instance().reset()
         self._reg = UIPluginRegistry.get_instance()
@@ -517,9 +517,9 @@ class TestUnifiedSessionBackground:
         stub.install(monkeypatch, s)
         win = _mount_window(self._reg, "w1", "s-current")
         win._session_in_window = lambda sid: sid == "s-bg"
-        win.backend._session_by_id = lambda sid: object() if sid == "s-bg" else None
+        win.backend.session_by_id = lambda sid: object() if sid == "s-bg" else None
         win.backend.session_runner = lambda sid: object() if sid == "s-bg" else None
-        win.backend._internal_delivery_is_busy = lambda sid: bool(busy and sid == "s-bg")
+        win.backend.internal_delivery_is_busy = lambda sid: bool(busy and sid == "s-bg")
         return s, stub, win
 
     def test_background_session_task_fires(self, timer_mod, monkeypatch):
@@ -532,7 +532,7 @@ class TestUnifiedSessionBackground:
 
     def test_current_session_busy_does_not_block_background_task(self, timer_mod, monkeypatch):
         s, stub, win = self._mount_background(timer_mod, monkeypatch)
-        win.backend.chat_engine.is_streaming = True  # 窗口当前会话在流式
+        win.backend.engine_state.is_streaming = True  # 窗口当前会话在流式
         s.add_task("s-bg", "后台照发", delay_seconds=1)
         s.tick(time.monotonic() + 5)
         assert [c[1] for c in stub.sent] == ["⏰ 定时任务触发：后台照发"]
@@ -587,7 +587,7 @@ class TestQTimerShell:
 
     def test_unload_ui_stops_and_register_revives(self, timer_mod, qapp):
         """unload_ui：QTimer 停 + 表空 + 单例置 None；重新 register_ui 可复活"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         sched = _scheduler_mod(timer_mod)
         UIPluginRegistry.get_instance().reset()
@@ -657,8 +657,8 @@ class TestProviderRealChain:
 
     def test_session_send_provider_enqueues(self):
         """B2 形状锁：session.send provider 返回裸可调用（非 dict），直调即入队"""
-        from app.core.conversation.action_queue import get_action_queue
-        from app.plugins.capabilities.providers import tool_core
+        from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+        from plugins.conversation_engine.capabilities import tool_core
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -682,8 +682,8 @@ class TestProviderRealChain:
         测试环境 PluginManager 无 system-timer 注册 → 声明按兼容期全量放行，
         session.send 可用（宿主环境则由 manifest capabilities=["session.send"] 授权）。
         """
-        from app.core.conversation.action_queue import get_action_queue
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -692,12 +692,15 @@ class TestProviderRealChain:
         reg = UIPluginRegistry.get_instance()
         s = _scheduler_mod(timer_mod).TimerScheduler()  # 构造无副作用，try 外建供 finally 兑底
         try:
+            from plugins.conversation_engine.services import clients
+
             self_win = MagicMock()
+            monkeypatch.setattr(clients, "by_scope", {self.WID: self_win}.get)
             self_win._window_id = self.WID
             self_win.backend._window_id = self.WID
             self_win.backend.owns_session.side_effect = lambda sid: sid == "s-real"
             self_win.session_manager.get_current_session.return_value.session_id = "s-real"
-            self_win.backend.chat_engine.is_streaming = False
+            self_win.backend.engine_state.is_streaming = False
             self_win._deferred_send_pending = 0
             self_win._is_streaming = False
             self_win._deferred_send_pending = 0
@@ -733,10 +736,10 @@ class TestDrainSignalBridge:
     @pytest.fixture()
     def wired(self, qapp):
         """真 queue + 真 provider + 桥接信号 + mock win（unbound 槽入口）"""
-        from app.core.conversation.action_queue import add_enqueue_observer, get_action_queue
-        from app.core.conversation.action_queue import remove_enqueue_observer
-        from app.main_widget import OpenAIChatToolWindow
-        from app.plugins.capabilities.providers import tool_core
+        from plugins.conversation_engine.core.conversation.action_queue import add_enqueue_observer, get_action_queue
+        from plugins.conversation_engine.core.conversation.action_queue import remove_enqueue_observer
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.conversation_engine.capabilities import tool_core
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -799,8 +802,8 @@ class TestDrainSignalBridge:
         须先摘观察者再入队：否则 enqueue 自身经观察者→信号→槽立即 drain
         （这正是产品行为，会消费掉断言用的队列条目）。
         """
-        from app.core.conversation.action_queue import add_enqueue_observer, remove_enqueue_observer
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.conversation_engine.core.conversation.action_queue import add_enqueue_observer, remove_enqueue_observer
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         remove_enqueue_observer(wired.observer)
         try:
@@ -813,7 +816,7 @@ class TestDrainSignalBridge:
 
     def test_observer_lifecycle_and_dedup(self):
         """观察者注册去重 / 反注册后不再收到 / 未注册回调反注册幂等"""
-        from app.core.conversation.action_queue import (
+        from plugins.conversation_engine.core.conversation.action_queue import (
             add_enqueue_observer,
             get_action_queue,
             remove_enqueue_observer,
@@ -835,7 +838,7 @@ class TestDrainSignalBridge:
 
     def test_observer_exception_does_not_break_enqueue(self):
         """单个观察者异常被吞：enqueue 仍返回 True（入队主链路不受污染）"""
-        from app.core.conversation.action_queue import (
+        from plugins.conversation_engine.core.conversation.action_queue import (
             add_enqueue_observer,
             get_action_queue,
             remove_enqueue_observer,
@@ -865,7 +868,7 @@ class TestDrainSignalBridge:
         """
         import inspect
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         source = inspect.getsource(OpenAIChatToolWindow.__init__)
         assert "self._action_enqueued.connect(self._on_action_enqueued, Qt.ConnectionType.QueuedConnection)" in source, (
@@ -1049,7 +1052,7 @@ class TestEventBridgeWiring:
         widget = _FakeWidget("s1", backend)
         reg = type("R", (), {"_window_main_widgets": {"w1": widget}})()
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
         s.add_event_task(
@@ -1079,7 +1082,7 @@ class TestEventBridgeWiring:
         s = sched_mod.TimerScheduler()
         reg = type("R", (), {"_window_main_widgets": {"w-dead": object()}})()
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
         s._ensure_subscriptions()
@@ -1102,7 +1105,7 @@ def test_session_event_signal_drives_background_member_task(timer_mod, qapp, mon
     backend = _BackendSE()
     widget = _FakeWidget("s-current", backend)
     reg = type("R", (), {"_window_main_widgets": {"w-se": widget}})()
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
     s.add_event_task(
@@ -1120,7 +1123,7 @@ def test_session_event_signal_drives_background_member_task(timer_mod, qapp, mon
     s.stop()
 
 def test_session_removal_cancels_only_its_tasks(fresh_scheduler, qapp):
-    from app.core.infra.ui_event_bus import UIEventBus
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
 
     scheduler = fresh_scheduler
     scheduler.start()
@@ -1131,7 +1134,7 @@ def test_session_removal_cancels_only_its_tasks(fresh_scheduler, qapp):
         assert [task["session_id"] for task in scheduler.list_tasks()] == ["b"]
         UIEventBus.get_instance().publish("session_removed", session_id="", window_id="w")
         assert len(scheduler.list_tasks()) == 1
-        from app.plugins.capabilities.registry import CapabilityRegistry
+        from drifox_zero.capabilities.registry import CapabilityRegistry
 
         CapabilityRegistry.get_instance().release_plugin("system-timer")
         UIEventBus.get_instance().publish("session_removed", session_id="b", window_id="w")

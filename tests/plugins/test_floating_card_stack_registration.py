@@ -4,7 +4,7 @@
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 pytest.importorskip("PyQt5.QtWidgets")
 

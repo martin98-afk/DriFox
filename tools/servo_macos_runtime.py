@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-MANIFEST = Path(__file__).resolve().parents[1] / "native" / "servo-host" / "macos-runtime.txt"
+MANIFEST = Path(__file__).resolve().parents[1] / "plugins/qt_frontend/resources/servo/macos-runtime.txt"
 URL = "https://github.com/servo/servo-build-deps/releases/download/macOS/gstreamer-1.0-1.22.3-universal.pkg"
 SHA256 = "fd26efa445a9bb4404f491458535b140b0f546d337fe76f98287c67609012699"
 

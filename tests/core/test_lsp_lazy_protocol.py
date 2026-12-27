@@ -10,9 +10,9 @@ def test_config_only_skips_protocol():
     code = """
 import asyncio
 import sys
-from app.core.lsp.lsp_manager import LspManager
-from app.core.lsp.lsp_client import LspClient
-from app.core.lsp.lsp_config import LspServerConfig
+from plugins.tool_runtime.lsp.lsp_manager import LspManager
+from plugins.tool_runtime.lsp.lsp_client import LspClient
+from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
 
 manager = LspManager()
 cfg = LspServerConfig.from_dict('demo', {'command': 'demo'}, 'demo')

@@ -4,7 +4,7 @@ from statistics import median
 
 import pytest
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = [pytest.mark.perf, pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")]
 
@@ -23,8 +23,8 @@ def _measure(qtbot, view, action):
 
 
 def test_revisit_reply(qtbot):
-    from app.widgets.message_search import search_highlight_script
-    from app.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
 
     view = WebView()
     qtbot.addWidget(view)
@@ -43,7 +43,7 @@ def test_revisit_reply(qtbot):
 
 
 def test_picker_roundtrip(qtbot):
-    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
     picker = ModelSelectorCardContent()
     qtbot.addWidget(picker)

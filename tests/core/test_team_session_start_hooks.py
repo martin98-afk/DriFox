@@ -3,7 +3,7 @@
 
 from types import MethodType, SimpleNamespace
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def test_member_session_saves_hook_messages_after_session_start():
@@ -103,7 +103,7 @@ def test_ensure_team_session_start_hooks_injects_once(fresh_tm):
     backend = SimpleNamespace(
         get_current_session=lambda: session,
         hook_manager=SimpleNamespace(trigger_event=trigger_event),
-        _build_session_context=lambda state, sid: {"is_team_member": True},
+        build_session_context=lambda state, sid: {"is_team_member": True},
     )
     win = SimpleNamespace(
         backend=backend,

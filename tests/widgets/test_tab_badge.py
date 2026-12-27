@@ -15,7 +15,7 @@ def _qapp():
 
 
 def _make_button(_qapp, closable=False):
-    from app.widgets.custom_title_bar import CustomTabButton
+    from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton
 
     return CustomTabButton("t1", "页签", closable=closable)
 
@@ -108,9 +108,9 @@ class TestTabCustomWidget:
         """面板消费侧 payload 三形态分派：str/QWidget/工厂；工厂按条目幂等"""
         from PyQt5.QtWidgets import QLabel
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-        from app.widgets.custom_title_bar import CustomTabButton
-        from app.widgets.workbench_panel import WorkbenchPanel
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton
+        from plugins.qt_frontend.widgets.workbench_panel import WorkbenchPanel
 
         made = []
         widget_entry = SimpleNamespace(entry_id="w1", metadata={"tab_id": "p1"}, payload=QLabel("w"))

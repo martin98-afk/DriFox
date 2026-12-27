@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-from app.core.infra.usage_service import UsageService
+from plugins.foundation.infra.usage_service import UsageService
 
 PROVIDER = "test-provider"
 CONFIG_ID = "cfg-1"

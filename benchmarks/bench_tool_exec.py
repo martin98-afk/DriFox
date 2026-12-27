@@ -5,7 +5,7 @@
 口径
 ----
 全部直接调用**真实工具实现**（plugins/system-core/tools/file_tools.py、
-terminal_tools.py，结果落盘走 app/core/tools/tool_result_persister.py），
+terminal_tools.py，结果落盘走 plugins/tool_runtime/execution/tool_result_persister.py），
 不复制算法、不改业务代码；测量设施只负责计时与汇总。
 
 - 无 GUI、无 DriFox 主进程依赖，可直接 python 运行。
@@ -190,7 +190,7 @@ def _timeit(fn, rounds: int, extra: dict | None = None, warmup: int = 2) -> dict
 # ============================== 各类度量 ==============================
 
 def bench_grep(file_tools, root: Path, rounds: int) -> dict:
-    """a1) grep 全目录扫描（真实并行路径：不设 max_matches）。"""
+    """a1) grep 全目录扫描（默认路径：不设 max_matches）。"""
     ctx = {"workdir": str(PROJECT_ROOT)}
     kwargs = {"pattern": r"def register\(", "path": str(root), "include": "*.py"}
 
@@ -267,8 +267,8 @@ def bench_persist(rounds: int, keep_data: bool = False) -> dict:
     data_dir = Path(tempfile.mkdtemp(prefix="drifox-toolbench-"))
     os.environ["DRIFOX_DATA_DIR"] = str(data_dir)
     try:
-        from app.core.tools.tool_result_persister import ToolResultPersister
-        from app.tools.result import ToolResult
+        from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
+        from plugins.tool_runtime.toolkit.result import ToolResult
 
         try:
             from loguru import logger
@@ -458,6 +458,10 @@ def main() -> None:
     if bad:
         raise SystemExit(f"未知组: {bad}；可选 {GROUPS}")
 
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from drifox_zero import configure
+
+    configure(PROJECT_ROOT)
     if args.dir:
         search_root = Path(args.dir)
         if not search_root.is_absolute():

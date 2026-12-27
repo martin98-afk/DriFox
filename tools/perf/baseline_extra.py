@@ -9,7 +9,7 @@ DriFox 性能基线扩展脚本（PyQt5 GUI）— 补充 baseline.py 未覆盖�
   D) 长时运行 RSS 增长曲线（稳定可复现，无 WebEngine 干扰，框架级趋势）
 
 设计原则（同 baseline.py）：
-  - 不修改任何产品代码（app/ 未触碰），仅运行时构造标准 Qt 控件。
+  - 仅在运行时构造标准 Qt 控件。
   - 仅依赖标准库 + psutil（项目已有）。
   - 默认 offscreen 平台，无显示器可复现；真实渲染帧率可用 --platform windows。
   - 控件级基准：用标准 Qt 控件（QListWidget / QStackedWidget）反映框架层交互开销；

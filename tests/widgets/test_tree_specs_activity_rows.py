@@ -13,15 +13,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.core.conversation.activity import ActivityRow, ActivityState
-from app.widgets.activity_strip import ActivityStrip
-from app.widgets.tab_panel import PANEL_MODE_LIST, TabPanel
-from app.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, KIND_WIDGET
+from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
+from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, TabPanel
+from plugins.qt_frontend.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, KIND_WIDGET
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode(PANEL_MODE_LIST, persist=False)
     qtbot.addWidget(p)
@@ -55,7 +55,7 @@ def _host(history, current_sid="s2"):
 
 
 def _patch_activity(monkeypatch, rows):
-    from app.core.conversation import service as service_mod
+    from plugins.conversation_engine.core.conversation import service as service_mod
 
     monkeypatch.setattr(
         service_mod.ConversationService,
@@ -137,7 +137,7 @@ def test_collect_limits_worktree_probes_to_displayed_paths(panel):
 
 
 def test_pin_change_alone_refreshes_tree(panel):
-    from app.widgets.workspace_tree import TreeNodeSpec
+    from plugins.qt_frontend.widgets.workspace_tree import TreeNodeSpec
 
     rec = _rec("session", "历史")
     specs = [TreeNodeSpec("session", KIND_SESSION, "历史", record=rec)]

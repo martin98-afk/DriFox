@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
 
 app = QApplication(["probe", "-platform", "offscreen"])
 
@@ -77,9 +77,9 @@ print("T2 基线 body 字体:", _state["font"])
 base_font = _state["font"]
 
 # T3：改配置 + refresh_font
-from app.utils.config import Settings  # noqa: E402
-from app.utils.design_tokens import invalidate_font_cache  # noqa: E402
-from app.utils.utils import invalidate_font_family_css_cache  # noqa: E402
+from plugins.foundation.utils.config import Settings  # noqa: E402
+from plugins.qt_frontend.utils.design_tokens import invalidate_font_cache  # noqa: E402
+from plugins.qt_frontend.utils.appearance import invalidate_font_family_css_cache  # noqa: E402
 
 cfg = Settings.get_instance()
 old = cfg.llm_font_family.value

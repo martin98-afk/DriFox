@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import QTextEdit
 
 
 def test_home_action_preserves_selection_and_does_not_send(qtbot):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     editor = QTextEdit()
     qtbot.addWidget(editor)

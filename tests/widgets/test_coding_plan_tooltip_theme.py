@@ -25,15 +25,15 @@ _LIGHT = {
 
 
 def _use_theme(monkeypatch, state):
-    import app.utils.design_tokens as dt
+    import plugins.qt_frontend.utils.design_tokens as dt
 
     monkeypatch.setattr(dt, "current_theme", lambda: dict(state["theme"]))
 
 
 def test_set_data_applies_new_theme_colors(qapp, monkeypatch):
     """主题版本推进后，set_data 必须把新文字色写进样式表"""
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
-    from app.widgets.coding_plan_ring import CodingPlanTooltip
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.widgets.coding_plan_ring import CodingPlanTooltip
 
     state = {"theme": _DARK}
     _use_theme(monkeypatch, state)
@@ -54,8 +54,8 @@ def test_set_data_applies_new_theme_colors(qapp, monkeypatch):
 def test_opened_tooltip_refreshes_via_ring(qapp, monkeypatch):
     """已打开的浮层：主窗口调 ring.refresh_theme() 后文字色同步"""
 
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
-    from app.widgets.coding_plan_ring import CodingPlanRing
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.widgets.coding_plan_ring import CodingPlanRing
 
     state = {"theme": _DARK}
     _use_theme(monkeypatch, state)
@@ -74,8 +74,8 @@ def test_opened_tooltip_refreshes_via_ring(qapp, monkeypatch):
 
 def test_same_theme_version_skips_repolish(qapp, monkeypatch):
     """同主题版本内重复 set_data 不应重建样式表（60s 轮询驱动）"""
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
-    from app.widgets.coding_plan_ring import CodingPlanTooltip
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.widgets.coding_plan_ring import CodingPlanTooltip
 
     state = {"theme": _DARK}
     _use_theme(monkeypatch, state)

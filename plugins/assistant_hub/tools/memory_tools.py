@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Optional
 
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 _HOOKS_PATH = Path(__file__).resolve().parent.parent / "hooks" / "inject_assistant.py"

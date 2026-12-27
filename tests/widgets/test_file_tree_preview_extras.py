@@ -4,7 +4,7 @@
 覆盖：
 - 语法高亮分桶（样式键命中、行号对齐、未知类型与超大文件降级）
 - 代码视图开关（高亮关闭后 spans 清空、换行状态可切、字号可缩放）
-- 打开方式（命令行占位符实例化、无占位符追加路径、非 Windows 空列表）
+- 打开方式（命令行占位符实例化、无占位符追加路径、无平台适配时空列表）
 """
 
 import importlib.util
@@ -38,7 +38,7 @@ _load_package()
 import file_tree_extras_ui.highlight as highlight_mod  # noqa: E402
 import file_tree_extras_ui.openwith as openwith_mod  # noqa: E402
 import file_tree_extras_ui.preview as preview_mod  # noqa: E402
-from app.widgets.servo_view import servo_host_path  # noqa: E402
+from plugins.qt_frontend.widgets.servo_view import servo_host_path  # noqa: E402
 
 _HAS_PYGMENTS = importlib.util.find_spec("pygments") is not None
 
@@ -258,10 +258,10 @@ class TestOpenWith:
         p.write_text("x\n", encoding="utf-8")
         openers = openwith_mod.list_openers(str(p))
         assert isinstance(openers, list)
-        if os.name != "nt":
+        if os.name != "nt" and sys.platform != "darwin":
             assert openers == []
             return
-        # Windows 上 python 文件一般至少有一个关联程序；字段完整性单独校验
+        # Windows 和 macOS 读取本机关联，逐项检查字段完整性
         for opener in openers:
             assert opener.label
             assert opener.exe
@@ -354,7 +354,7 @@ class TestRichPreviewWebView:
         return page
 
     def test_markdown_renders_via_webview(self, tmp_path, monkeypatch):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
         from PyQt5.QtCore import QUrl
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
@@ -395,7 +395,7 @@ class TestRichPreviewWebView:
             QApplication.processEvents()
 
     def test_html_renders_via_webview_with_utf8_and_scripts(self, tmp_path, monkeypatch):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
         p = tmp_path / "page.html"
@@ -558,7 +558,7 @@ class TestMediaAndRichKinds:
         assert kind3 == "mindmap" and "X根" in doc3 and "X子" in doc3
 
     def test_web_media_kind_renders_via_webview_and_hides_text_controls(self, tmp_path, monkeypatch):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
         p = tmp_path / "tri.obj"
@@ -658,7 +658,7 @@ class TestMediaAndRichKinds:
             QApplication.processEvents()
 
     def test_svg_csv_json_render_via_webview(self, tmp_path, monkeypatch):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
         page = self._page()
@@ -689,7 +689,7 @@ class TestMediaAndRichKinds:
             QApplication.processEvents()
 
     def test_hide_releases_webview_and_show_rerenders(self, tmp_path, monkeypatch):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
         p = tmp_path / "note.md"
@@ -716,7 +716,7 @@ class TestMediaAndRichKinds:
             QApplication.processEvents()
 
     def test_switch_to_text_releases_webview(self, tmp_path, monkeypatch):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
         md = tmp_path / "note.md"

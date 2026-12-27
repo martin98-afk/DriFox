@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol
 
 NAME = "transaction-view"
@@ -45,6 +45,14 @@ def test_failed_preflight_preserves_instance(loaded, broken):
     assert registry.is_loaded(NAME) and registry.updates == [1]
 
 
+def test_relative_plugin_root_keeps_nested_imports(loaded, monkeypatch):
+    registry, root = loaded
+    monkeypatch.chdir(root.parent)
+    write_text_keep_eol(root / "ui/nested/value.py", "version = 2")
+    assert registry.reload_plugin(NAME, root.relative_to(root.parent))
+    assert registry.updates[-1] == 2
+
+
 def test_nested_same_size_edit_and_rollback(loaded):
     registry, root = loaded
     original = sys.modules[MODULE]
@@ -65,7 +73,7 @@ def test_nested_same_size_edit_and_rollback(loaded):
 
 
 def test_checked_source_is_the_executed_source(loaded, monkeypatch):
-    from app.plugins.loaders import _ast_guard
+    from drifox_zero.loaders import _ast_guard
 
     registry, root = loaded
     guard = _ast_guard.guard_plugin_module
@@ -81,7 +89,7 @@ def test_checked_source_is_the_executed_source(loaded, monkeypatch):
 
 
 def test_unchanged_sources_reuse_compilation_but_not_module_state(loaded, monkeypatch):
-    from app.plugins.loaders.webview_imports import _PluginSourceLoader
+    from plugins.qt_frontend.loaders.webview_imports import _PluginSourceLoader
 
     registry, root = loaded
     key = MODULE + ".nested.value"
@@ -154,7 +162,7 @@ def test_ui_watcher_prepares_code_without_running_plugin_or_changing_annotations
     import ast
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     registry, root = loaded
     entry = root / "ui/__init__.py"
@@ -180,7 +188,7 @@ def test_ui_watcher_prepares_code_without_running_plugin_or_changing_annotations
 
 
 def test_prepared_ui_checks_live_permissions_and_discards_racing_edits(loaded):
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     registry, root = loaded
     entry = root / "ui/__init__.py"
@@ -200,7 +208,7 @@ def test_prepared_ui_checks_live_permissions_and_discards_racing_edits(loaded):
 
 
 def test_watcher_child_syntax_failure_keeps_old_ui_and_handles_repair(loaded, monkeypatch):
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     monkeypatch.setattr(tool_preflight, "_pending", {})
     registry, root = loaded
@@ -220,8 +228,8 @@ def test_watcher_child_syntax_failure_keeps_old_ui_and_handles_repair(loaded, mo
 def test_watcher_child_compiles_exact_bytes_once_without_execution(loaded, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight
-    from app.plugins.loaders.webview_imports import _PluginSourceLoader
+    from plugins.extension_host.loaders import tool_preflight
+    from plugins.qt_frontend.loaders.webview_imports import _PluginSourceLoader
 
     monkeypatch.setattr(tool_preflight, "_pending", {})
     registry, root = loaded
@@ -251,7 +259,7 @@ def test_watcher_child_compiles_exact_bytes_once_without_execution(loaded, monke
 
 
 def test_child_preparation_cannot_leave_ui_root(loaded, monkeypatch):
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     monkeypatch.setattr(tool_preflight, "_pending", {})
     _, root = loaded
@@ -273,7 +281,7 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     registry, root = loaded
     path = root / "ui/nested/value.py"
@@ -284,7 +292,7 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
         source = f"version = {version}\ndef label(x: int): return x\n#" + "x" * 33000
         write_text_keep_eol(path, source)
         prep.prepare_changes([(2, str(path))], ui=True, ui_root=root / "ui")
-        return prep._compiler.instance.id
+        return prep._compiler.instance
 
     def expire():
         prep._compiler.expires = 0
@@ -294,15 +302,22 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:
             first = worker.submit(prepare, 8).result(timeout=5)
-            assert first not in ids and registry.reload_plugin(NAME, root)
-            assert worker.submit(prepare, 9).result(timeout=5) == first
+            if isinstance(first, prep._FrozenCompiler):
+                assert first.process.is_alive()
+            else:
+                assert first.id not in ids
+            assert registry.reload_plugin(NAME, root)
+            assert worker.submit(prepare, 9).result(timeout=5) is first
             assert registry.reload_plugin(NAME, root)
             child = sys.modules[MODULE + ".nested.value"]
             assert child.label.__annotations__["x"] is int
             assert child.label.__code__.co_filename == str(path)
             assert registry.updates == [1, "unloaded", 8, "unloaded", 9]
             worker.submit(expire).result(timeout=5)
-            assert first not in {i.id for i in interpreters.list_all()}
+            if isinstance(first, prep._FrozenCompiler):
+                assert not first.process.is_alive()
+            else:
+                assert first.id not in {i.id for i in interpreters.list_all()}
         finally:
             worker.submit(prep.close_compiler).result(timeout=5)
 
@@ -311,7 +326,7 @@ def test_failed_compiler_setup_falls_back_without_repeated_attempts(loaded, monk
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     calls = []
 
@@ -322,6 +337,7 @@ def test_failed_compiler_setup_falls_back_without_repeated_attempts(loaded, monk
     registry, root = loaded
     path = root / "ui/nested/value.py"
     monkeypatch.setattr(interpreters, "create", unavailable)
+    monkeypatch.setattr(prep, "_FrozenCompiler", unavailable)
     with ThreadPoolExecutor(max_workers=1) as worker:
         for i in (5, 6):
             write_text_keep_eol(path, f"version = {i}\n#" + "x" * 33000)
@@ -332,7 +348,7 @@ def test_failed_compiler_setup_falls_back_without_repeated_attempts(loaded, monk
 
 
 def test_prepared_syntax_error_keeps_diagnostics(loaded, monkeypatch):
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     _, root = loaded
     path = root / "ui/nested/value.py"
@@ -350,7 +366,7 @@ def test_frozen_child_skips_interpreter_and_oversized_source(loaded, monkeypatch
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     registry, root = loaded
     path = root / "ui/nested/value.py"
@@ -363,3 +379,21 @@ def test_frozen_child_skips_interpreter_and_oversized_source(loaded, monkeypatch
             worker.submit(prep.prepare_changes, [(2, str(path))], ui=True, ui_root=root / "ui").result(timeout=5)
             assert (path in prep._pending) == (size == prep._MAX_BYTES)
             assert registry.reload_plugin(NAME, root) and registry.updates[-1] == 7
+
+
+@pytest.mark.parametrize("redirect", ["entry", "child", "parent"])
+def test_symlink_replacement_preserves_active_ui(loaded, redirect):
+    registry, root = loaded
+    original = sys.modules[MODULE]
+    target = root / {"entry": "ui/__init__.py", "child": "ui/nested/value.py", "parent": "ui/nested"}[redirect]
+    outside = root / target.name
+    target.rename(outside)
+    try:
+        target.symlink_to(outside, target_is_directory=outside.is_dir())
+    except OSError:
+        pytest.skip("当前环境不支持创建符号链接")
+    assert not registry.reload_plugin(NAME, root)
+    assert registry.updates == [1] and sys.modules[MODULE] is original
+    target.unlink()
+    outside.rename(target)
+    assert registry.reload_plugin(NAME, root)

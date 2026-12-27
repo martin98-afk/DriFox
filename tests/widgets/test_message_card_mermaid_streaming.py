@@ -26,7 +26,7 @@ fence 闭合后图渲染成功，但残留 bomb 无人清理。
 
 import re
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     _render_markdown_to_html_cached_impl,
     _sanitize_incomplete_markdown,
 )

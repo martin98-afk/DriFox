@@ -69,7 +69,7 @@ def test_legacy_shared_pending_never_injected(tmp_path, monkeypatch):
 
 def _caps_with_data_dir(tmp_path, sent, kv=None):
     """caps mock：storage.data_dir → tmp_path；session.send 记账；state.kv 可选"""
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     def _caps(cap):
         if cap == "storage.data_dir":
@@ -183,7 +183,7 @@ def test_inject_clears_active_marker_by_source_session(tmp_path, monkeypatch):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps({"ts": time.time()}), encoding="utf-8")
 
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     def _caps(cap):
         if cap == "storage.data_dir":
@@ -246,8 +246,8 @@ def test_busy_session_receives_one_hint_without_a_followup_turn(monkeypatch, tmp
     from queue import Queue
     from types import SimpleNamespace
 
-    from app.core.conversation import action_queue
-    from app.plugins.capabilities.providers import tool_core
+    from plugins.conversation_engine.core.conversation import action_queue
+    from plugins.conversation_engine.capabilities import tool_core
 
     queue = action_queue.WindowActionQueue()
     monkeypatch.setattr(action_queue, "get_action_queue", lambda: queue)

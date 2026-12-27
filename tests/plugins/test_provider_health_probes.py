@@ -221,7 +221,7 @@ def test_codebuddy_probe_dead_refresh(monkeypatch):
 
 def test_codebuddy_declares_health_probe_after_register(monkeypatch):
     """register 后 ProviderDef.capabilities 携带 health_probe（守护线程以环境变量关闭）"""
-    from app.plugins.registries.provider_registry import ProviderRegistry
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
     monkeypatch.setenv("DRIFOX_NO_CODEBUDDY_REFRESH", "1")
     mod = _load("codebuddy_probe_decl", _PROVIDERS / "codebuddy.py")

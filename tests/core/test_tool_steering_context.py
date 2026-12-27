@@ -5,10 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.context.request import RequestContext
-from app.core.conversation.chat_session import ChatSession
-from app.core.infra.token_estimator import count_messages_tokens
-from app.plugins.session_events import TurnEvents, context_messages
+from plugins.conversation_engine.core.context.request import RequestContext
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.foundation.infra.token_estimator import count_messages_tokens
+from plugins.conversation_engine.session_events import TurnEvents, context_messages
 from tests.core.test_codex_context import CONFIG, SYSTEM, group, reply, settings as settings, user, wire
 
 
@@ -140,3 +140,28 @@ def test_oversized_turn_keeps_recent_complete_groups_across_compactions(settings
     assert ctx.cache["cutoff_index"] > 3
     assert result[-5:] == more[-5:] and task in result
     assert count_messages_tokens(result) == ctx.estimated_tokens
+
+
+def test_steering_anchor_identity_precedes_call_id_and_keeps_note_order():
+    from plugins.conversation_engine.core.context.request import _restore_steering, _split_steering
+
+    def note(i):
+        return {"role": "user", "_turn_steering": True, "content": str(i)}
+
+    first, second, lost, blocked, end1, end2 = map(note, range(6))
+    anchor = {"role": "assistant", "tool_calls": [{"id": "same"}]}
+    replaced = {"role": "assistant", "tool_calls": [{"id": "changed"}]}
+    removed = {"role": "user", "content": "已摘要"}
+    tool = {"role": "tool", "content": "返回值", "_turn_steering": True}
+    raw = [first, anchor, second, replaced, lost, removed, blocked, tool, end1, end2]
+    history, notes = _split_steering(raw)
+    assert history == [anchor, replaced, removed, tool]
+    assert _split_steering(history)[0] is history
+    assert [index for index, _ in notes] == [0, 1, 2, 3, 4, 4]
+    clone, updated = deepcopy(anchor), deepcopy(replaced)
+    projected = [anchor, anchor, clone, updated, tool]
+    restored = _restore_steering(projected, history, notes)
+    expected = [anchor, first, anchor, clone, second, updated, tool, end1, end2]
+    assert all(a is b for a, b in zip(restored, expected, strict=True))
+    assert _restore_steering(projected, history, notes[-2:]) == [*projected, end1, end2]
+    assert len(projected) == 5

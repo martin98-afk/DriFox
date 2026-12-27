@@ -114,7 +114,7 @@ console.log(JSON.stringify(out));
 """
 
 def _extract_scan_js() -> str:
-    src = (_ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    src = (_ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
     marker = "window.renderWidgetToolbars = function(roots) {"
     i = src.find(marker)
     assert i >= 0, "renderWidgetToolbars 未找到"

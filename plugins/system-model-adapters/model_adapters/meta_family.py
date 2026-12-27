@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from drifox_zero.sdk import ProtocolFlags
 
 
 class MetaFamilyAdapter:

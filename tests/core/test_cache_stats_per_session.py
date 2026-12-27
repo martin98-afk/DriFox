@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
 
 def _stats(hit_rate: float, requests: int = 1, read_tokens: int = 1000) -> dict:
@@ -75,15 +75,20 @@ class _CacheBackend:
         self.by_session: dict = {}
         self.worker = None
 
-    def get_current_worker(self):
-        return self.worker
+    def _engine_for_session(self, sid):
+        return SimpleNamespace(get_current_worker=lambda: self.worker)
+
+    def worker_state(self, sid, **kwargs):
+        from plugins.conversation_engine.services.clients import _worker_state
+
+        return _worker_state(self, sid, **kwargs)
 
     def get_last_cache_stats(self, session_id=None):
         return self.by_session.get(session_id)
 
 
 def _make_window(ring, backend, holder):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     window.context_usage_ring = ring
@@ -116,6 +121,51 @@ def test_refresh_cache_stats_isolated_between_sessions():
     assert ring.set_cache_stats.call_args.kwargs == {}
 
 
+def test_pending_worker_keeps_only_its_session_water_until_real_usage(qtbot, monkeypatch):
+    from plugins.conversation_engine.core.workers.cache_tracker import AggregatedCacheStats
+    from plugins.qt_frontend.widgets.context_usage_ring import Animations, ContextUsageRing
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    backend = _CacheBackend()
+    holder = {"session": SimpleNamespace(session_id="a")}
+    window = _make_window(ring, backend, holder)
+    backend.by_session["a"] = _stats(0.98)
+    window._refresh_cache_stats()
+    ring.show()
+    backend.worker = _FakeWorker("a", AggregatedCacheStats())
+    window._refresh_cache_stats()
+    assert ring._cache_hit_rate == ring._water_level == 0.98
+    assert ring._cache_pending and ring._wave_timer.isActive()
+    assert ring._cache_data["read_tokens"] == 1000
+
+    # 新一轮恰好同样命中也应反馈一次；重复刷新和本轮未命中不重播。
+    backend.worker._stats = _stats(0.98)
+    window._refresh_cache_stats()
+    assert not ring._cache_pending and ring._hit_flash == 0
+    ring._step_water()
+    window._refresh_cache_stats()
+    assert ring._hit_flash > 0
+    backend.worker._stats = dict(_stats(0.75, 2), cache_hits=1, cache_misses=1)
+    window._refresh_cache_stats()
+    assert ring._hit_flash > 0
+    backend.worker._stats = dict(_stats(0.90, 3), cache_hits=2, cache_misses=1)
+    window._refresh_cache_stats()
+    assert ring._hit_flash == 0
+    backend.worker._stats = dict(_stats(0, 1, 0), cache_hits=0, cache_misses=1)
+    window._refresh_cache_stats()
+    assert ring._cache_hit_rate == 0 and not ring._wave_timer.isActive()
+
+    backend.worker._stats = _stats(0.96)
+    window._refresh_cache_stats()
+    holder["session"] = SimpleNamespace(session_id="b")
+    backend.worker = _FakeWorker("b", AggregatedCacheStats())
+    window._refresh_cache_stats()
+    assert ring._empty() and ring._water_level == 0
+    assert not ring._wave_timer.isActive()
+
+
 def test_refresh_cache_stats_ignores_worker_of_other_session():
     ring = MagicMock()
     backend = _CacheBackend()
@@ -135,7 +185,7 @@ def test_refresh_cache_stats_ignores_worker_of_other_session():
 
 
 def _make_display_window(session, ring, backend):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     window.context_usage_ring = ring
@@ -183,7 +233,7 @@ def test_display_current_session_refreshes_cache_stats_after_bind():
 
 
 def test_display_without_session_resets_cache_stats():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     ring = MagicMock()
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -203,8 +253,8 @@ def test_display_without_session_resets_cache_stats():
 
 @pytest.mark.parametrize("from_api", [False, True])
 def test_context_updated_refreshes_cache_stats_immediately(from_api, monkeypatch):
-    from app.core.conversation.chat_session import ChatSession
-    from app.main_widget import OpenAIChatToolWindow, QTimer
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     session = ChatSession()
     window = MagicMock(
@@ -259,7 +309,7 @@ class _EngineBackend:
 
 
 def _make_engine(worker, backend, session_id="sess-a"):
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._conversation_executor = _FakeExecutor(worker)
@@ -271,6 +321,13 @@ def _make_engine(worker, backend, session_id="sess-a"):
     engine._callback_token = None
     engine._session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id=session_id))
     return engine
+
+
+def test_stop_before_first_usage_does_not_replace_last_cache_snapshot():
+    backend = _EngineBackend()
+    engine = _make_engine(_FakeWorker("sess-a", _stats(0, 0, 0)), backend)
+    engine.stop()
+    assert not backend.saved
 
 
 def test_ui_engine_error_saves_cache_stats_for_own_session():
@@ -314,7 +371,7 @@ def test_ui_engine_cancel_or_stop_saves_cache_stats_before_worker_detached(actio
 
 
 def test_cache_tooltip_distinguishes_zero_unknown_and_partial(qapp):
-    from app.widgets.context_usage_tooltip import ContextBreakdownTooltip
+    from plugins.qt_frontend.widgets.context_usage_tooltip import ContextBreakdownTooltip
 
     tip = ContextBreakdownTooltip()
     tip._rebuild_stats({"requests": 1, "cache_unknown": 1}, 0)

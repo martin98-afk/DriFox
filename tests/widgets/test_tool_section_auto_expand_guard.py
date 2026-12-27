@@ -15,7 +15,7 @@
 
 from pathlib import Path
 
-_WIDGETS = Path(__file__).resolve().parents[2] / "app" / "widgets"
+_WIDGETS = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets"
 _CARD_VIEWERS = _WIDGETS / "card_viewers.py"
 _CARD_RENDER_CORE = _WIDGETS / "card_render_core.py"
 

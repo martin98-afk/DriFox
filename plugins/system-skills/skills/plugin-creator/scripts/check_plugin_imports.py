@@ -100,7 +100,7 @@ def check_ui_dependencies(root: Path) -> list[str]:
                 continue
             if _FORBIDDEN_UI.search(line):
                 where = "dependencies/deps" if manifest else str(line_no)
-                problems.append(f"{relative}:{where}: 禁用的 UI 依赖，请迁移到 PyQt5 和 app.plugins.sdk")
+                problems.append(f"{relative}:{where}: 禁用的 UI 依赖，请迁移到 PyQt5 和 drifox_zero.sdk")
                 break
     return problems
 

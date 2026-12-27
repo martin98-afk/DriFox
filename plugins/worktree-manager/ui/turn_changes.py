@@ -9,9 +9,9 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPlainTextEdit, QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
-from app.plugins.sdk import CheckBox, ComboBox, AppIcon, PushButton
+from drifox_zero.sdk import CheckBox, ComboBox, AppIcon, PushButton
 
-from app.plugins.sdk import Colors, TurnSnapshots, get_font_family_css
+from drifox_zero.sdk import Colors, TurnSnapshots, get_font_family_css
 
 
 class _Result(QObject):

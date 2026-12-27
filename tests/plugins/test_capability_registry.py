@@ -8,7 +8,7 @@ import pytest
 
 @pytest.fixture()
 def reg():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     r = CapabilityRegistry()
     yield r
@@ -73,7 +73,7 @@ def test_two_arg_provider_arity_detected(reg):
 
 
 def test_release_plugin_disconnects_tracked():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     class _Sig:
         def __init__(self):
@@ -91,7 +91,7 @@ def test_release_plugin_disconnects_tracked():
 
 
 def test_release_plugin_tolerates_disconnect_errors():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     class _Bad:
         def disconnect(self, slot):
@@ -103,7 +103,7 @@ def test_release_plugin_tolerates_disconnect_errors():
 
 
 def test_reset_instance():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     a = CapabilityRegistry.get_instance()
     CapabilityRegistry.reset_instance()

@@ -5,9 +5,9 @@
 """
 
 import pytest
-from app.ui import Theme, setTheme
+from plugins.qt_frontend.qt import Theme, setTheme
 
-from app.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
 _MARK_INPUT = "background: transparent"  # DriFox 输入框样式特征（shorthand）
 _MARK_COMBO = "border-radius: 10px"  # DriFox 下拉框特征圆角

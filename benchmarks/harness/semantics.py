@@ -111,7 +111,7 @@ def score(text, expected):
 
 @contextmanager
 def policies(settings):
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
     registry = ContextPolicyRegistry()
     with ExitStack() as stack:
@@ -132,9 +132,9 @@ def policies(settings):
 
 
 def ingest(raw, root):
-    from app.core.context.pipeline import ContextPipeline
-    from app.core.context.view import ContextView
-    from app.plugins.contracts.context_policy import STAGE_INGEST
+    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.conversation_engine.core.context.view import ContextView
+    from plugins.conversation_engine.contracts.context_policy import STAGE_INGEST
 
     result = next(m for m in raw if m["role"] == "tool")
     view = ContextView(
@@ -180,7 +180,7 @@ class Live:
             entry["seconds"] = round(time.monotonic() - now, 3)
 
     def complete(self, request):
-        from app.core.context.request import collect_summary
+        from plugins.conversation_engine.core.context.request import collect_summary
 
         answer = collect_summary(request, self.config, self, lambda: False)
         if not answer:
@@ -188,7 +188,7 @@ class Live:
         return answer
 
     def ask(self, messages, prompt):
-        from app.plugins.contracts.context_policy import SummaryRequest
+        from plugins.conversation_engine.contracts.context_policy import SummaryRequest
 
         return self.complete(SummaryRequest([*messages, user(prompt)], 1600))
 
@@ -233,7 +233,7 @@ def transfer(model, projected, history, root, attempts=None):
 
 
 def run_case(name, depth, model, report, save, root):
-    from app.core.context.request import RequestContext
+    from plugins.conversation_engine.core.context.request import RequestContext
 
     settings = dict(SETTINGS)
     caches = {"local": {}, "model": {}}

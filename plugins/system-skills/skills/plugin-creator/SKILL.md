@@ -15,10 +15,16 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 - 带「插件扩展」制作引用的灵感位任务直接使用 ui-plugin-studio。遵循引用中的文件流程，只读该任务，只写 work，不另建草稿。
 - 其他插件统一使用内置工具 plugin_workspace 和随包接口。用户无需宿主源码、Git、系统 Python 或市场仓库。即使当前目录碰巧是开发仓库也不读取、搜索或修改它，不查其他插件实现，不运行终端、不要求下载开发工具。
 - 只读用户指定的作品副本、制作工具返回的草稿目录及随包公开说明，只写该作品草稿。文档中的宿主内部路径、开发者命令和案例来源仅为背景，不访问也不执行。
-- **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接或动态导入、声明依赖、内嵌副本、兼容层和回退。迁移旧插件时一并移除这些路径，保留原交互。原生 UI 用 PyQt5 和 `app.plugins.sdk`，网页用 SDK `WebView`（Servo）。
+- **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接或动态导入、声明依赖、内嵌副本、兼容层和回退。迁移旧插件时一并移除这些路径，保留原交互。原生 UI 用 PyQt5 和 `drifox_zero.sdk`，网页用 SDK `WebView`（Servo）。
 - 新插件用 `api_version: 2` 并声明最少能力。宿主状态走能力池，不直连 backend、窗口内部信号、私有模块或全局单例。先看 references/manifest.md 和 references/sdk-api.md，原生控件等临时接口查 references/sdk-provisional.md。
 - 业务状态归属会话，跨线程操作先保留目标。定时任务、交接、后台会话与历史定位读 references/session-lifecycle.md。
 ## 1. 制作步骤
+
+需要 HTML/CSS/JavaScript 自制整套 Web 聊天前端时，使用 plugin_workspace 的 guide 和 create，传 ui=web-frontend。原生桥已提供会话能力，作者只写页面。
+
+独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。新建整套 UI 默认按独立前端指南用 ui/designs.json 和 api.design 设计多案，compare 实测并看对照图，再 choose 选优。用 `describe` 查签名及示例。获得运行授权时在每次修改后用 `{"action":"trial","ui":"frontend","name":"插件短名"}` 验证。失败时读取返回的现场图、控件尺寸、原始异常和对应文件，自己修复后复测。通过后停止。试运行使用本机回环应答，报告中与真实模型对话分开说明。
+
+整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
 
 1. 用一句话确认用途，已有明确要求就直接做。只在答案会影响成品时用 question 问一个问题，技术选型和目录由你处理。
 2. 先调用 plugin_workspace。未出现在工具列表时，用 tool_search 按工具名查询，通过 tool_execute 调用。缺少工具时说明需要启用内置技能库的制作工具。不要让用户找仓库。
@@ -49,6 +55,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 | "做团队模板""预设 @角色组合" | Team Templates | references/components/team-templates.md |
 | "hook 策略""控制 hook 触发" | Hook Policies | references/components/hook-policies.md |
 | "循环策略""控制工具循环轮数" | Loop Policies | references/components/loop-policies.md |
+| "主智能体运行时""自定义推理循环" | Agent Runtimes | references/components/agent-runtimes.md |
 | "对话引擎""插件里跑一轮对话" | Engines | references/components/engines.md |
 | "换会话存储""自定义存储引擎" | Storages | references/components/storages.md |
 | "消息序列化""新协议序列化" | Serializers | references/components/serializers.md |
@@ -93,6 +100,7 @@ your-plugin/
 ├── startup_animation/__init__.py ← 独立进程绘制（paint）
 ├── ui/__init__.py + *.py        ← UI 组件（register_ui）
 ├── web/ + <core_pkg>/           ← 混合 UI：前端资源 / 业务包（禁 import PyQt，须进 module_prefixes）
+├── services/__init__.py         ← 作用域服务（apply(ctx) 或 register_services(pool)）
 ├── tools/*.py + icons/          ← 工具（register(registry)）
 ├── providers/*.py + icons/      ← 服务商（register(registry)）
 ├── team_templates/*.yaml        ← 团队模板
@@ -100,6 +108,7 @@ your-plugin/
 ├── loop_policies/*.py           ← 循环策略（register(registry)）
 ├── storages/*.py                ← 会话存储引擎（register(registry)）
 ├── serializers/*.py             ← 消息序列化器（register(registry)）
+├── agent_runtimes/*.py          ← 主智能体推理循环（register(registry)）
 ├── engines/*.py                 ← 对话引擎替换（进阶）
 ├── gateways/*.py                ← 消息网关平台适配器
 ├── model_adapters/*.py          ← 模型协议适配器
@@ -115,6 +124,7 @@ your-plugin/
 
 | 组件 | manifest flag | 触发方式 |
 |------|--------------|---------|
+| Services | `services: true` | 为其他插件发布服务，见 references/components/services.md |
 | Commands | `commands: true` | 用户输入 `/xxx` |
 | Agents | `agents: true` | 用户输入 `@xxx` |
 | Skills | `skills: true` | AI 自动匹配 description |
@@ -129,6 +139,7 @@ your-plugin/
 | Team Templates | `team_templates: true` | `/team --load=<name>` |
 | Hook Policies | `hook_policies: true` | 引擎声明 hook_policy_id 生效 |
 | Loop Policies | `loop_policies: true` | 引擎声明 loop_policy_id / 全局 set_active |
+| Agent Runtimes | `agent_runtimes: true` | 驱动宿主提供的推理、工具执行与回复步骤 |
 | Engines | `engines: true` | 替换主窗口对话引擎（进阶） |
 | Storages | `storages: true` | 设置卡选择存储后端 |
 | Serializers | `serializers: true` | ModelAdapter 的 serializer_id 命中 |

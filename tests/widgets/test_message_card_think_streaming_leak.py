@@ -56,7 +56,7 @@ spinner），`_apply_render_result` 把差量基线 `_stable_md_len` 推进到
 import sys
 from pathlib import Path
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     CodeWebViewer,
     MessageCard,
     _extract_closed_segments,

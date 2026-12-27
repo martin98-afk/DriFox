@@ -6,8 +6,8 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins.loaders import plugin_tool_loader as tools
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 

@@ -38,7 +38,7 @@ def register_ui(registry) -> None:
   数据读取放首次 show 后或异步 worker（`patterns.md` §3）。
 - 宿主上下文注入：`context["backend"]`（ChatBackend 门面）、
   `context["working_dir_changed_callback"]`（工作目录变更上报）等，构造参数收 `context`。
-- 主题样式用 `app.utils.design_tokens.Colors` + `get_font_family_css()`（同卡片规范）。
+- 主题样式用 `drifox_zero.sdk.Colors` + `get_font_family_css()`（同卡片规范）。
 - **根布局留 `setContentsMargins(1, 0, 1, 1)`**：工作台外框 `_ThemedPanel.paintEvent` 自绘 1px 描边，而外框布局零边距；页面（尤其内嵌 WebView）铺满会把左右下三边描边盖掉，看起来像内容超出了工作台边界。详见 `pitfalls.md` §40。
 - 卸载后槽位显示占位页（主程序行为），插件无需自己清理槽位。
 

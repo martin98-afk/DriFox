@@ -14,9 +14,8 @@ from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[3]
 _MODULE = _ROOT / "plugins" / "assistant_hub" / "assistant_manager.py"
-_AGENT = _ROOT / "app" / "core" / "conversation" / "agent.py"
 
-from app.core.infra import message_identity
+from plugins.foundation.infra import message_identity
 
 spec = importlib.util.spec_from_file_location("assistant_hub_manager_test_identity", str(_MODULE))
 m = importlib.util.module_from_spec(spec)
@@ -78,11 +77,8 @@ def test_set_primary_clears_identity_cache(tmp_path, monkeypatch):
 
 def test_get_agent_tools_schema_passes_session_id(monkeypatch):
     """engine 的 agent 分支调用必须把 session_id 带到 get_builtin_tools_schema。"""
-    aspec = importlib.util.spec_from_file_location("agent_mod_test_identity", _AGENT)
-    agent_mod = importlib.util.module_from_spec(aspec)
-    sys.modules[aspec.name] = agent_mod
-    aspec.loader.exec_module(agent_mod)
-
+    from plugins.conversation_engine.core.conversation import agent as agent_mod
+    from plugins.tool_runtime import toolkit
     captured = {}
 
     def _fake_gbs(agent_manager, builtin_tools=None, session_id="", *, projection=None):
@@ -90,7 +86,7 @@ def test_get_agent_tools_schema_passes_session_id(monkeypatch):
         captured["session_id"] = session_id
         return []
 
-    monkeypatch.setattr(agent_mod, "get_builtin_tools_schema", _fake_gbs)
+    monkeypatch.setattr(toolkit, "get_builtin_tools_schema", _fake_gbs)
 
     mgr = agent_mod.AgentManager.__new__(agent_mod.AgentManager)
     mgr._builtin_tools = None

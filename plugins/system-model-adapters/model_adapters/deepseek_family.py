@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from drifox_zero.sdk import ProtocolFlags
 
 # 插件目录名为 kebab-case（含连字符），静态 import 语句无法书写命名空间包路径，
 # 共享判定器 _detectors.py 经 importlib 按模块名字符串动态解析（sys.modules 缓存，零重复开销）

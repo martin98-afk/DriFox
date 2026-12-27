@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 pytest.importorskip("PyQt5.QtWidgets", reason="仅在 PyQt5 环境加载 mock 类")
 
@@ -17,7 +17,7 @@ pytest.importorskip("PyQt5.QtWidgets", reason="仅在 PyQt5 环境加载 mock �
 
 @pytest.fixture()
 def host(fresh_registry):
-    from app.widgets.workspace_page_host import WorkspacePageHost
+    from plugins.qt_frontend.widgets.workspace_page_host import WorkspacePageHost
 
     # mock tab_window：_content_area 记录 addWidget/removeWidget/setCurrentIndex；
     # _build_ui_context 返回固定 context（与计划文档 _FakeTabWin 等效）

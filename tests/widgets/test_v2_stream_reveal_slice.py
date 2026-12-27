@@ -27,8 +27,8 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.card_viewers import CodeWebViewer
-from app.widgets.render import BlockCache, RenderCtx, live_key
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, live_key
 
 def _ensure_qapp():
     return QApplication.instance() or QApplication(sys.argv)
@@ -101,11 +101,11 @@ def test_patch_timer_waits_only_for_remaining_interval(monkeypatch):
     viewer = _make_viewer(monkeypatch, [])
     viewer._markdown_text = "上一次渲染的句子。"
     viewer._last_render_ts = 10.0
-    monkeypatch.setattr("app.widgets.card_viewers.time.monotonic", lambda: 10.015625)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.card_viewers.time.monotonic", lambda: 10.015625)
     timer = viewer._render_timer
     viewer._schedule_render()
     assert timer.isActive() and timer.interval() == viewer._V2_PATCH_INTERVAL_MS - 15
-    monkeypatch.setattr("app.widgets.card_viewers.time.monotonic", lambda: 10.125)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.card_viewers.time.monotonic", lambda: 10.125)
     viewer._schedule_render()
     assert timer.interval() == viewer._V2_PATCH_INTERVAL_MS - 15
     timer.stop()
@@ -272,7 +272,7 @@ def test_tool_container_has_live_text_style():
     ``#content-placeholder`` 选择器下 → 命不中工具区 → 模型输出的换行被
     HTML 折叠，整段思考挤成一长串（截图实证）。
     """
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
+    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
     code = src.read_text(encoding="utf-8")
     i = code.find("#tool-content .v2-live-text.think-compact {{")
     assert i > 0, "缺少 #tool-content .v2-live-text 样式规则"
@@ -301,7 +301,7 @@ def test_tail_refresh_emits_js(monkeypatch):
 def test_tail_html_reuses_interactive_fence_nodes():
     """尾部重渲不得通过 innerHTML 销毁已装配的 widget iframe。"""
     root = __import__("pathlib").Path(__file__).resolve().parents[2]
-    src = root / "app" / "widgets" / "card_viewers.py"
+    src = root / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
     code = src.read_text(encoding="utf-8")
     i = code.find("window._replaceLiveTailHtml = function")
     j = code.find("window._v2LiveSplit = function", i)
@@ -311,14 +311,14 @@ def test_tail_html_reuses_interactive_fence_nodes():
     assert "moveBefore" in seg
     assert "live.innerHTML = html" not in seg
 
-    core = (root / "app/widgets/card_render_core.py").read_text(encoding="utf-8")
+    core = (root / "plugins/qt_frontend/widgets/card_render_core.py").read_text(encoding="utf-8")
     version_line = next(line for line in core.splitlines() if line.startswith("_SKELETON_CACHE_VERSION = "))
     assert int(version_line.split("=", 1)[1].strip()) >= 157, "骨架函数变化必须使旧缓存失效"
 
 
 def test_open_widget_fence_source_is_not_revealed(monkeypatch):
     """widget 围栏未闭合时，源码不得经 live HTML 或切片回退路径泄漏。"""
-    from app.widgets.card_render_core import _tail_before_unclosed_block
+    from plugins.qt_frontend.widgets.card_render_core import _tail_before_unclosed_block
 
     source = "图表说明。\n\n```widget\n<div>SECRET_WIDGET_SOURCE</div>"
     visible = _tail_before_unclosed_block(source)
@@ -364,7 +364,7 @@ def test_open_widget_placeholder_stays_until_fence_closes(monkeypatch):
 
 def test_reveal_js_declares_report_throttle():
     """_v2tw 队列必须带高度上报节流常量（40ms，与 v1 _twStep 同口径）。"""
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
+    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
     code = src.read_text(encoding="utf-8")
     assert "REPORT_MS: 40" in code
     assert "reportHeightDebounced" in code
@@ -378,7 +378,7 @@ def test_reveal_js_declares_report_throttle():
 
 def test_skeleton_has_all_new_hooks():
     """新骨架必须注册全部新函数：缺一个就是静默失效（runJavaScript 无回调）。"""
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
+    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
     code = src.read_text(encoding="utf-8")
     for fn in (
         "window._v2tw",
@@ -398,7 +398,7 @@ def test_live_split_initializes_embedded_fences():
     缺失时容器插进 DOM 却没人 init → 图表区空白到下一次整块正式化
     （用户可见「切出来的图表空一块」）。
     """
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
+    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
     code = src.read_text(encoding="utf-8")
     i = code.find("window._v2LiveSplit = function")
     j = code.find("window._v2ScrollSnap", i)
@@ -416,7 +416,7 @@ def test_tail_inline_promotes_closed_chart_fence_past_wrap_limit():
     跳过 ``_wrap_code_blocks_with_copy_button_web``，echarts 围栏退化成
     ``<pre><code class="language-echarts">`` —— 用户可见「已渲染图表回退成代码」。
     """
-    from app.widgets.card_render_core import _TAIL_CODE_WRAP_MAX_CHARS, _render_inline_tail
+    from plugins.qt_frontend.widgets.card_render_core import _TAIL_CODE_WRAP_MAX_CHARS, _render_inline_tail
 
     chart = '```echarts\n{"series":[{"type":"bar","data":[1,2,3]}]}\n```'
     text = "前缀。" * (_TAIL_CODE_WRAP_MAX_CHARS // 3) + "\n\n" + chart
@@ -428,7 +428,7 @@ def test_tail_inline_promotes_closed_chart_fence_past_wrap_limit():
 
 def test_tail_inline_promotes_unclosed_chart_fence_to_skeleton():
     """超长 tail 的未闭合图表围栏必须是骨架，不能裸露半截 JSON。"""
-    from app.widgets.card_render_core import _TAIL_CODE_WRAP_MAX_CHARS, _render_inline_tail
+    from plugins.qt_frontend.widgets.card_render_core import _TAIL_CODE_WRAP_MAX_CHARS, _render_inline_tail
 
     text = (
         "前缀。" * (_TAIL_CODE_WRAP_MAX_CHARS // 3)

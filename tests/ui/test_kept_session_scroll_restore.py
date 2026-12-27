@@ -80,7 +80,7 @@ def test_reading_position_restored_after_background_stream_growth(flow):
     engine_a, worker = _start_running_session(flow, sa, sid_a)
     qtbot.wait(200)
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     last_card = None
     for i in range(mw.chat_layout.count()):
@@ -204,7 +204,7 @@ def test_bottom_follow_calibrated_after_kept_restore(flow, background_growth):
 
 def test_kept_restore_replaces_previous_session_cards(flow):
     """历史合并条目直连 _load_session_from_record 切回驻留会话：不得残留上一会话卡片。"""
-    from app.widgets.message_search import searchable_message_text
+    from plugins.qt_frontend.widgets.message_search import searchable_message_text
 
     mw, qtbot = flow["mw"], flow["qtbot"]
 
@@ -312,7 +312,8 @@ def test_visible_questions_load_without_scrolling(flow, monkeypatch, stage):
         qtbot.wait(100)
 
 
-def test_switch_back_restores_question_above_live_answer(flow):
+@pytest.mark.parametrize("placeholder", [True, False], ids=["unloaded", "missing-slot"])
+def test_switch_back_restores_question_above_live_answer(flow, monkeypatch, placeholder):
     """后台保留流式回答，已回收的同轮提问应随它一起恢复。"""
     from tests.ui.test_history_first_paint import _card_state
 
@@ -331,8 +332,11 @@ def test_switch_back_restores_question_above_live_answer(flow):
     engine, worker = _start_running_session(flow, mw.session_manager.get_current_session(), sid)
     answer = mw._current_assistant_card = mw._batch_cards[1][0]
     # 模拟隐藏页回收，只有正在接收流式事件的回答必须保留。
+    if not placeholder:
+        # 占位安装失败时只有会话数据和存活回复卡可用于恢复。
+        monkeypatch.setattr(mw, "_install_batch_placeholder", lambda *args: False)
     mw._unload_batch(0)
-    assert 0 in mw._batch_placeholders
+    assert (0 in mw._batch_placeholders) is placeholder
     mw._switch_to_session_by_id("ui-other")
     qtbot.waitUntil(lambda: not mw._virtual_scroll_timer.isActive() and not mw._scroll_sync_timer.isActive())
     assert sid in mw._kept_session_tabs

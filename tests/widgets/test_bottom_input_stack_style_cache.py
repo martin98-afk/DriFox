@@ -3,7 +3,7 @@
 光晕段不受 QSS 短路影响（主题可能只改 glow preset）。"""
 from unittest.mock import MagicMock
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _Harness:

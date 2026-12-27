@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.services import tool_selection as selection
-from app.utils.config import Settings
+from plugins.tool_runtime.runtime import tool_selection as selection
+from plugins.foundation.utils.config import Settings
 from tests.core.test_capability_hint import _worker
 from tests.core.test_capability_learning import lab as lab
 
@@ -276,3 +276,105 @@ def test_explicit_abstention_keeps_alternatives_with_warning(setup):
     lab.responses = ['{"pick":[]}']
     assert "未确认匹配" in search(lab)
     assert not lab.calls
+
+
+def test_auto_skips_redundant_selection_only_for_clear_steps(setup):
+    lab = setup
+    lab.add("calibrate", "标本校准")
+    lab.add("archive", "归档发票")
+    result = lab.search("标本校准", "归档发票", top_k=2)
+    assert "calibrate" in result and "archive" in result
+    assert not lab.inputs and not lab.calls
+    lab.events.selection.observe([{"name": "archive", "success": False}])
+    lab.responses = ['{"pick":[1,2]}']
+    lab.search("标本校准", "归档发票", top_k=2)
+    assert len(lab.inputs) == 1
+
+
+def test_multi_query_needs_consensus_and_full_coverage():
+    def row(step, name, score=1, feedback=0):
+        return step, "tool", {"name": name}, "safe", score, feedback
+
+    steps = ["get weather", "天气查询"]
+    same = [row(1, "forecast"), row(2, "forecast")]
+    clear = selection._clear_local_choice
+    assert clear(steps, same, False)
+    assert not clear(steps, same, True)
+    assert not clear(steps, same[:1], False)
+    assert not clear(steps, [*same, row(2, "rain", 0.9)], False)
+    assert not clear(steps, [same[0], row(2, "forecast", feedback=-1)], False)
+    assert not clear(steps * 3, [row(i, "forecast") for i in range(1, 7)], False)
+
+
+def test_selection_rechecks_current_candidate_contract(setup):
+    lab = setup
+    lab.events.selection.mode = "precise"
+    lab.responses = ['{"pick":[2]}', '{"pick":[1]}']
+    assert "z_second" in search(lab)
+    assert "z_second" in search(lab)
+    assert len(lab.inputs) == 1
+    # 即使工具名、查询、排名都没变，加载了新的参数契约也应重新评估。
+    fields = lab.reg.get("z_second").schema["function"]["parameters"]["properties"]
+    fields["day"]["description"] = "不支持历史日期"
+    assert "z_first" in search(lab)
+    assert len(lab.inputs) == 2 and not lab.calls
+
+
+def test_recall_deduplicates_per_step_without_losing_second_pick(setup):
+    lab = setup
+    agent = lab.events.selection
+    agent.mode = "precise"
+    lab.responses = [
+        '{"search":[{"step":1,"query":" stock "},{"step":1,"query":"stock"},{"step":2,"query":"stock"}]}',
+        '{"pick":[1,2]}',
+    ]
+    seen = []
+
+    def recall(step, query):
+        seen.append((step, query))
+        return [(step, "tool", {"name": "lookup"}, "safe", 1, 0)] * 2
+
+    selected = agent.choose(["今天", "昨天"], [], recall, page=1, discover=True, cancelled=lambda: False)
+    assert selected == ((1, "tool", "lookup"), (2, "tool", "lookup"))
+    assert seen == [(1, "stock"), (2, "stock")]
+    assert len(lab.inputs) == 2
+
+
+def test_no_extra_request_when_recall_cannot_fit(setup):
+    lab = setup
+    agent = lab.events.selection
+    agent.mode = "precise"
+    lab.responses = ['{"search":[{"step":1,"query":"more"}]}']
+
+    def large(index):
+        fields = {str(i) * 48: {"type": "string", "description": "d" * 48} for i in range(8)}
+        fn = {"name": str(index), "description": "a" * 192, "parameters": {"properties": fields}}
+        return 1, "tool", fn, "safe", 1, 0
+
+    rows = [large(i) for i in range(8)]
+    agent.choose(["库存"], rows, lambda *_: [large(9)], page=1, discover=False, cancelled=lambda: False)
+    assert 0 < len(lab.inputs[0]["candidates"]) < len(rows)
+    assert agent.requests == 1
+
+
+@pytest.mark.parametrize("change", ["contract", "permission", "long_name"])
+def test_cached_recall_rechecks_visible_results(setup, change):
+    lab = setup
+    agent = lab.events.selection
+    agent.mode = "precise"
+    lab.responses = ['{"search":[{"step":1,"query":"stock"}]}', '{"pick":[1]}']
+    fn = {"name": "a" * 129, "description": "查询库存"}
+    visible = [(1, "tool", fn, "safe", 1, 0)]
+
+    def choose(page):
+        return agent.choose(["库存"], [], lambda *_: visible, page=page, discover=True, cancelled=lambda: False)
+
+    assert choose(1) == choose(2) == ((1, "tool", fn["name"]),)
+    if change == "permission":
+        visible.clear()
+    elif change == "contract":
+        fn["description"] = "修改库存"
+    else:
+        fn["name"] = "a" * 128 + "b"
+    assert choose(2) == ()
+    assert agent.requests == 2 and not agent.cache

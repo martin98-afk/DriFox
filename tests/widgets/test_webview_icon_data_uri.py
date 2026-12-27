@@ -16,7 +16,7 @@ import base64
 import importlib.util
 from pathlib import Path
 
-import app.widgets.render_helpers as rh
+import plugins.qt_frontend.widgets.render_helpers as rh
 
 _PLUGIN = Path(__file__).resolve().parents[2] / "plugins" / "system-subagent"
 

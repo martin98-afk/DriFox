@@ -12,7 +12,7 @@
 
 import pytest
 
-from app.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
 
 class _FakeCard:
@@ -238,12 +238,12 @@ class TestCompletionLayerSeparation:
     def test_container_type_has_single_definition(self):
         """ContainerType 只能有一个类对象
 
-        历史上 app/widgets/cards/__init__.py 重复定义过一份只含 TOP/BOTTOM 的
+        历史上 plugins/qt_frontend/widgets/cards/__init__.py 重复定义过一份只含 TOP/BOTTOM 的
         同名枚举。Enum 成员按 `is` 比较（哈希虽相同），而 CardManager 用容器类型
         做 dict 键 —— 两份枚举混用会让注册与查询落进不同的桶，且完全不报错。
         """
-        import app.widgets.cards as pkg
-        from app.widgets.cards import card_manager as cm_mod
+        import plugins.qt_frontend.widgets.cards as pkg
+        from plugins.qt_frontend.widgets.cards import card_manager as cm_mod
 
         assert pkg.ContainerType is cm_mod.ContainerType
         assert pkg.ContainerType.COMPLETION is cm_mod.ContainerType.COMPLETION
@@ -311,7 +311,7 @@ class TestMultiCardFollowContentHeight:
         from PyQt5.QtCore import QSize
         from PyQt5.QtWidgets import QWidget
 
-        from app.widgets.cards.card_container import CardContainer
+        from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 
         class _HfwCard(QWidget):
             HEIGHT = 60
@@ -351,7 +351,7 @@ class TestMultiCardFollowContentHeight:
         from PyQt5.QtGui import QColor
         from PyQt5.QtWidgets import QWidget
 
-        from app.widgets.cards.card_container import CompletionCardContainer
+        from plugins.qt_frontend.widgets.cards.card_container import CompletionCardContainer
 
         parent = QWidget()
         palette = parent.palette()

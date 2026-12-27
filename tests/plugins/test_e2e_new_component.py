@@ -17,13 +17,13 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 
 
 def test_new_component_type_end_to_end(monkeypatch, tmp_path):
     """E2E：模拟新增组件类型 widgets，验证识别→分派→result 全链路"""
-    from app.plugins import kernel
-    from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext
+    from drifox_zero import kernel
+    from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext
 
     # 1) 动态扩展组件类型（模拟插件注册新组件类型）
     kernel.KNOWN_COMPONENTS.add("widgets")
@@ -35,7 +35,6 @@ def test_new_component_type_end_to_end(monkeypatch, tmp_path):
 
         # 3) 路径识别链：服务 _identify_all_components_from_changes 用 kernel 常量
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)
 
         # tmp_path 在 Windows 上需小写与服务内 os.path 比较语义一致
         plugin_prefixes = {str(tmp_path).lower(): "e2e-plugin"}
@@ -55,7 +54,7 @@ def test_new_component_type_end_to_end(monkeypatch, tmp_path):
         fake_pm.rescan_plugin = MagicMock()
 
         monkeypatch.setattr(
-            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
             staticmethod(lambda: fake_pm),
         )
         monkeypatch.setattr(kernel, "get_reloader_registry", lambda: reg)

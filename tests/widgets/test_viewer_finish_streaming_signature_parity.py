@@ -31,8 +31,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.widgets.markdown_block_viewer import MarkdownBlockViewer  # noqa: E402
-from app.widgets.message_card import CodeWebViewer, MessageCard, PlainTextViewer  # noqa: E402
+from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer, MessageCard, PlainTextViewer  # noqa: E402
 
 # MessageCard.finish_streaming 实际透传给 viewer 的参数名（缺一即 TypeError）
 CALLER_KWARGS = ("keep_dock", "immediate")

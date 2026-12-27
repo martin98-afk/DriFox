@@ -23,9 +23,9 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.plugins.managers.plugin_config_store import PluginConfigStore  # noqa: E402
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.extension_host.managers.plugin_config_store import PluginConfigStore  # noqa: E402
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 PLUGIN = "system-message-output"
 OUT = _ROOT / "tests" / "debug" / "_probe_data"

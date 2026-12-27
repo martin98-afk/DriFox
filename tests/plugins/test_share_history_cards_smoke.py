@@ -49,7 +49,7 @@ def _theme():
 
 def test_type_icons_are_app_icons(qt_app):
     """类型图标应支持 Fluent 图标接口，不再是 emoji 字符串"""
-    from app.ui import ThemeIcon
+    from plugins.qt_frontend.qt import ThemeIcon
 
     cards = _cards()
 
@@ -104,7 +104,7 @@ def test_record_item_with_local_file(qt_app, tmp_path):
     assert isinstance(item._delete_btn, QToolButton)
     assert not item._delete_btn.icon().isNull()
     # 类型图标为 IconWidget
-    from app.ui import IconWidget
+    from plugins.qt_frontend.qt import IconWidget
 
     assert isinstance(item._icon_lb, IconWidget)
     assert item._icon_lb.width() == 16
@@ -175,7 +175,7 @@ def test_project_info_has_no_emoji_prefix(qt_app, tmp_path):
 
 def test_refresh_theme_light_dark(qt_app):
     """主题刷新（浅/深）不应抛异常"""
-    from app.ui import Theme, setTheme
+    from plugins.qt_frontend.qt import Theme, setTheme
 
     _RecordItem = _cards()._RecordItem
 
@@ -198,7 +198,7 @@ def test_refresh_theme_light_dark(qt_app):
 
 def test_full_card_renders(qt_app):
     """完整卡片渲染 + 搜索图标为 IconWidget（头部不再重复页面标题）"""
-    from app.ui import IconWidget
+    from plugins.qt_frontend.qt import IconWidget
 
     ShareHistoryCard = _cards().ShareHistoryCard
 

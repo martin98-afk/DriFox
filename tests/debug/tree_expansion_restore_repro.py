@@ -15,8 +15,8 @@ from PyQt5.QtWidgets import QApplication
 
 app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.workspace_tree import KIND_PROJECT, KIND_WORKTREE, WorkspaceTree
-from app.widgets.workspace_tree import TreeNodeSpec
+from plugins.qt_frontend.widgets.workspace_tree import KIND_PROJECT, KIND_WORKTREE, WorkspaceTree
+from plugins.qt_frontend.widgets.workspace_tree import TreeNodeSpec
 
 state = json.loads(
     """{

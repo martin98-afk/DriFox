@@ -20,7 +20,7 @@ def dialog_parent(qapp):
 @pytest.fixture()
 def overrides(monkeypatch):
     """替换 Settings.llm_model_overrides 为可控假条目，测试后自动还原"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     class _FakeItem:
         def __init__(self, value):
@@ -32,7 +32,7 @@ def overrides(monkeypatch):
 
 
 def _make_dialog(parent):
-    from app.widgets.model_capability_edit_dialog import ModelCapabilityEditDialog
+    from plugins.qt_frontend.widgets.model_capability_edit_dialog import ModelCapabilityEditDialog
 
     return ModelCapabilityEditDialog("gpt-6-luna", "OpenCode Go", parent=parent)
 
@@ -44,7 +44,7 @@ def _items(combo):
 @pytest.fixture()
 def transports():
     """注册 fake transport 插件（含 openai_responses），测后按 source 清理"""
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
     class _FakeTransport:
         def __init__(self, tid, display_name):

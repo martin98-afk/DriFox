@@ -16,5 +16,10 @@
         "ui": true
     },
     "api_version": 2,
-    "capabilities": ["ui.icons", "command.read", "command.reload"]
+    "capabilities": [
+        "ui.icons",
+        "command.read",
+        "command.reload",
+        "service.extension_host:manager"
+    ]
 }

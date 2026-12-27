@@ -121,7 +121,7 @@ def _pct(vals: list, q: float) -> float:
 
 def _run_one_round(qapp, round_idx: int, payload: str) -> dict:
     """单轮压测：新 MessageCard + 模拟定时投递，返回指标 dict"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant")
     card.resize(900, 800)

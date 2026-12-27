@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import pytest
 
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import SessionManager
-from app.core.conversation.service import ConversationService
-from app.widgets.ui_helpers import create_new_session_state, init_new_session_after_archive
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import SessionManager
+from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.qt_frontend.widgets.ui_helpers import create_new_session_state, init_new_session_after_archive
 
 
 class _FakeEngine:

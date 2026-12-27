@@ -6,12 +6,11 @@
 from pathlib import Path
 
 import pytest
-from loguru import logger
 
-from app.plugins.managers.plugin_manager import PluginInfo, PluginManager
-from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-from app.plugins.version_gate import check_api_version
-from app.tools.registry import ToolRegistry
+from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
+from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+from drifox_zero.version_gate import check_api_version
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 def test_absent_api_version_passes():
@@ -35,7 +34,7 @@ def test_api_version_two_passes():
     约定声明 api_version=2 + capabilities，全部被 VersionGate 拒载 ——
     表现为 system-tools 的内置工具只剩 2 个、assistant_hub 等 UI 插件整体消失。
     """
-    from app.plugins.version_gate import HOST_PLUGIN_API_VERSION
+    from drifox_zero.version_gate import HOST_PLUGIN_API_VERSION
 
     assert HOST_PLUGIN_API_VERSION >= 2, "宿主必须支持 api_version=2（capabilities 契约）"
     ok, reason = check_api_version({"api_version": 2}, "av2")
@@ -53,7 +52,7 @@ def test_shipped_plugins_declare_supported_api_version():
     """
     import json
 
-    from app.plugins.version_gate import HOST_PLUGIN_API_VERSION
+    from drifox_zero.version_gate import HOST_PLUGIN_API_VERSION
 
     root = Path(__file__).resolve().parents[2]
     too_new = []
@@ -107,13 +106,8 @@ def test_api_version_99_blocked_and_tools_skipped(tmp_path, monkeypatch, log_cap
         reg.unregister("av99_tool")
 
 
-def test_api_version_zero_warns_and_passes(log_capture=None):
+def test_api_version_zero_warns_and_passes(log_capture):
     """api_version=0（<1）→ warning 向下兼容放行。"""
-    records = []
-    sink = logger.add(lambda m: records.append(str(m)), level="WARNING")
-    try:
-        ok, reason = check_api_version({"api_version": 0}, "av0")
-        assert ok is True and reason == ""
-        assert any("api_version=0" in r and "向下兼容" in r for r in records)
-    finally:
-        logger.remove(sink)
+    ok, reason = check_api_version({"api_version": 0}, "av0")
+    assert ok is True and reason == ""
+    assert any("api_version=0" in r and "向下兼容" in r for r in log_capture)

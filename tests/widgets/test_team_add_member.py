@@ -20,7 +20,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from app.core.infra import window_registry
+from plugins.qt_frontend import window_registry
 
 
 # ══════════════════════════════════════════════════════════
@@ -32,7 +32,7 @@ def test_tabpanel_has_team_add_member_signal(qapp):
     """TabPanel 暴露 teamAddMemberRequested(str) 信号"""
     from PyQt5.QtCore import pyqtSignal
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -47,7 +47,7 @@ def test_tabpanel_has_team_new_task_signal(qapp):
     """TabPanel 暴露 teamNewTaskRequested(str) 信号（F14 新增）"""
     from PyQt5.QtCore import pyqtSignal
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -65,7 +65,7 @@ def test_tabpanel_has_team_new_task_signal(qapp):
 
 def test_team_group_header_buttons(qapp):
     """team 框 header：只留「新建任务」「解散」按钮（快速新建成员入口在右键菜单）"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -82,7 +82,7 @@ def test_team_group_header_buttons(qapp):
 
 def test_team_new_task_btn_emits_team_id(qapp):
     """点击新建任务按钮 → teamNewTaskRequested(team_id) 信号发射"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -100,7 +100,7 @@ def test_team_new_task_btn_emits_team_id(qapp):
 
 def test_team_close_btn_has_tooltip(qapp):
     """关闭团队按钮必须有 tooltip（hover 提示"关闭团队"）"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -119,7 +119,7 @@ def test_team_close_btn_has_tooltip(qapp):
 
 def test_buttons_hidden_by_default(qapp):
     """new_task/close 按钮默认隐藏"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -132,7 +132,7 @@ def test_buttons_hidden_by_default(qapp):
 
 def test_buttons_visible_on_header_hover(qapp):
     """鼠标进入 header → new_task/close 按钮显示；leave → 隐藏"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -161,7 +161,7 @@ def test_team_enter_sends_enter_to_button_under_cursor(qapp):
     from PyQt5.QtCore import QPoint
     from PyQt5.QtGui import QEnterEvent
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -192,7 +192,7 @@ def test_team_enter_no_send_when_cursor_not_on_button(qapp):
     """问题A：鼠标不在任一按钮上 → 不补发 QEnterEvent"""
     from PyQt5.QtCore import QPoint
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -215,7 +215,7 @@ def test_team_enter_no_send_in_compact_mode(qapp):
     """问题A：折叠态（紧凑模式）不显示按钮 → 不补发 QEnterEvent"""
     from PyQt5.QtCore import QPoint
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -239,8 +239,8 @@ def test_team_replayed_enter_starts_tooltip_timer(qapp):
     """问题A（行为化）：真实补发 Enter 后 close_btn 的 tooltip filter 计时激活"""
     from PyQt5.QtCore import QPoint
 
-    from app.widgets import simple_hover_tooltip as sht
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets import simple_hover_tooltip as sht
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -264,7 +264,7 @@ def test_team_replayed_enter_starts_tooltip_timer(qapp):
 
 def test_buttons_hidden_in_compact_mode(qapp):
     """折叠态（_apply_team_compact(True)）→ 按钮隐藏；展开恢复 hover 逻辑"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -306,7 +306,7 @@ def _make_fake_window(window_id: str, team_run_id: str = "", team_name: str = ""
 
 def _build_tm_instance(windows):
     """构造跳过 __init__ 的 TabManagerWindow 实例（重依赖隔离）"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm_instance = TabManagerWindow.__new__(TabManagerWindow)
     tm_instance._windows = windows
@@ -320,7 +320,7 @@ def _build_tm_instance(windows):
 
 def test_on_team_add_member_delegates_to_ref_window(qapp):
     """匹配 team_id 的窗口 → 委托其 _handle_team_add_member"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
     win._handle_team_add_member = MagicMock()
@@ -335,7 +335,7 @@ def test_on_team_add_member_delegates_to_ref_window(qapp):
 
 def test_on_team_new_task_delegates_to_ref_window(qapp):
     """匹配 team_id 的窗口 → 委托其 _handle_team_new_task（F14）"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
     win._handle_team_new_task = MagicMock()
@@ -350,7 +350,7 @@ def test_on_team_new_task_delegates_to_ref_window(qapp):
 
 def test_on_team_add_member_unknown_team_no_op(qapp):
     """未知 team_id → 静默 no-op（不调任何 handler）"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
     win._handle_team_add_member = MagicMock()
@@ -365,7 +365,7 @@ def test_on_team_add_member_unknown_team_no_op(qapp):
 
 def test_on_team_new_task_unknown_team_no_op(qapp):
     """未知 team_id → 静默 no-op（F14）"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
     win._handle_team_new_task = MagicMock()
@@ -380,7 +380,7 @@ def test_on_team_new_task_unknown_team_no_op(qapp):
 
 def test_on_team_add_member_missing_handler_no_op(qapp):
     """窗口无 _handle_team_add_member 时静默跳过（不抛异常）"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
     tm_instance = _build_tm_instance([win])
@@ -398,7 +398,7 @@ def test_on_team_add_member_missing_handler_no_op(qapp):
 
 def _make_main_widget_instance():
     """构造跳过 __init__ 的 OpenAIChatToolWindow 实例（重依赖隔离）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._TEMPLATE_JOIN_DELAY_MS = 300
@@ -527,7 +527,7 @@ def test_spawn_team_members_counts_and_creates_sessions(qapp):
     """批量创建：逐角色建成员会话；计数 = 成功数；切到首个成员；重挂 watcher/同步活跃集合。"""
     from unittest.mock import MagicMock
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     inst = _make_main_widget_instance()
     s1, s2 = _FakeSession("sess-1"), _FakeSession("sess-2")
@@ -563,7 +563,7 @@ def test_spawn_team_members_leader_agent_marking(qapp):
     inst._create_team_member_session = MagicMock(side_effect=[_FakeSession("a"), _FakeSession("b")])
     inst._sync_active_windows_to_team_manager = MagicMock()
     inst._start_team_watcher = MagicMock()
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     TabManagerWindow._instance = None
 
@@ -578,7 +578,7 @@ def test_spawn_team_members_keep_current_active_skips_bind(qapp):
     """keep_current_active=True（create 路径）→ 不把 UI 切到新成员会话。"""
     from unittest.mock import MagicMock
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     inst = _make_main_widget_instance()
     inst._create_team_member_session = MagicMock(return_value=_FakeSession("sess-1"))
@@ -600,7 +600,7 @@ def test_spawn_team_members_allows_duplicate_role(qapp):
     """F14：允许重复角色——同角色建多个独立成员会话（身份按 session_id 隔离）。"""
     from unittest.mock import MagicMock
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     TabManagerWindow._instance = None
     inst = _make_main_widget_instance()
@@ -620,7 +620,7 @@ def test_spawn_team_members_none_not_counted(qapp):
     """创建失败返回 None → 不计入计数。"""
     from unittest.mock import MagicMock
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     TabManagerWindow._instance = None
     inst = _make_main_widget_instance()
@@ -640,7 +640,7 @@ def test_spawn_team_members_none_not_counted(qapp):
 
 def test_handle_team_add_member_no_template_no_member_warns(qapp):
     """无模板且无成员 → InfoBar.warning 提示（F14：不再要求必须有模板）"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"  # ref_win 团队归属（M1'）
@@ -659,7 +659,7 @@ def test_handle_team_add_member_no_template_no_member_warns(qapp):
 
 def test_handle_team_add_member_menu_lists_template_and_members(qapp):
     """菜单列出模板角色 ∪ 当前成员角色（F14：不再有"角色已齐"拦截）"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -686,7 +686,7 @@ def test_handle_team_add_member_menu_lists_template_and_members(qapp):
 
 def test_handle_team_add_member_no_template_uses_member_roles(qapp):
     """无模板（手动 join 团队）→ 菜单列出当前成员角色（F14 兜底）"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -731,7 +731,7 @@ def _setup_add_member_menu_patch(choice):
 
 def test_handle_team_add_member_single_create(qapp):
     """单角色创建：菜单选择角色 → _spawn_team_members([该角色])"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -755,7 +755,7 @@ def test_handle_team_add_member_single_create(qapp):
 
 def test_handle_team_add_member_no_batch_fill_action(qapp):
     """F14：菜单不再包含"批量补齐全部角色"入口（原补齐逻辑移除）"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -802,9 +802,9 @@ def _make_new_task_host(members):
 
 def test_handle_team_new_task_rotates_run_id(qapp):
     """新建任务（会话化）：advance_run → 旧成员会话离队 → 按原角色建全新成员会话。"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     members = [
         {"window_id": "sess-old1", "agent_name": "leader", "model_profile": ""},
@@ -843,7 +843,7 @@ def test_handle_team_new_task_rotates_run_id(qapp):
 
 def test_handle_team_new_task_no_members_warns(qapp):
     """无成员 → InfoBar.warning，不 advance_run。"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
     inst, fake_tm = _make_new_task_host([])
     with patch.object(InfoBar, "warning") as m_warn:
@@ -855,7 +855,7 @@ def test_handle_team_new_task_no_members_warns(qapp):
 
 def test_handle_team_new_task_advance_failure_warns(qapp):
     """advance_run 失败（成员状态已变化）→ InfoBar.warning，不建新会话。"""
-    from app.ui import InfoBar
+    from plugins.qt_frontend.qt import InfoBar
 
     inst, fake_tm = _make_new_task_host([{"window_id": "sess-old1", "agent_name": "leader"}])
     fake_tm.advance_run.return_value = ""
@@ -906,7 +906,7 @@ def test_spawn_team_member_window_inherits_builder_model(qapp):
 
     inst, sess, backend, fake_tm = _make_create_host()
     _make_builder_with_model(inst)
-    backend._session_by_id.return_value = sess
+    backend.session_by_id.return_value = sess
     inst.session_manager = None
     inst._resolve_model_config_for = MagicMock(side_effect=lambda cid, model: {"模型名称": model, "config_id": cid})
     inst._model_belongs_to_provider = MagicMock(return_value=True)
@@ -1034,7 +1034,7 @@ def test_follow_session_meta_model_restores_each_member_model(qapp):
     """切换成员按各自 metadata["model"] 恢复窗口模型（互不覆盖）。"""
     from unittest.mock import MagicMock
 
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     _make_builder_with_model(inst)
@@ -1079,9 +1079,35 @@ def test_clear_session_team_identity_persists_without_session_object(qapp):
     assert kwargs["metadata"].get("project") == "p"
 
 
+def test_leaving_team_labels_only_an_untitled_member(qapp):
+    from unittest.mock import MagicMock
+
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+
+    inst = _make_main_widget_instance()
+    inst._get_team_manager = MagicMock()
+    inst._get_team_manager.return_value.get_team_title_for_run_id.return_value = "订单核对"
+    history = inst.history_manager = MagicMock()
+    session = ChatSession()
+    session.session_id = "member-abcd"
+    session.metadata["team"] = {"run_id": "r", "agent": "build"}
+    row = {"title": session.name, "metadata": dict(session.metadata)}
+    history.peek_session_record.return_value = row
+    inst._clear_session_team_identity(session.session_id, session=session)
+    assert session.name == session.topic_summary == "build@abcd · 订单核对"
+    assert "team" not in session.metadata
+    history.update_session_title_by_id.assert_called_once_with("member-abcd", session.name)
+    assert history.update_session_by_id.call_args.kwargs["team_members"] == ""
+    history.update_session_title_by_id.reset_mock()
+    for change in ({"user_edited_title": True}, {"title": "手工命名"}):
+        assert not inst._label_departing_member("member-abcd", record={**row, **change})
+    history.update_session_title_by_id.assert_not_called()
+    assert inst._label_departing_member("member-ef00", record=row) == "build@ef00 · 订单核对"
+
+
 def test_store_window_model_for_session_keeps_existing(qapp):
     """普通会话建立时记录窗口当前模型；已有选择不覆盖。"""
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     _make_builder_with_model(inst)

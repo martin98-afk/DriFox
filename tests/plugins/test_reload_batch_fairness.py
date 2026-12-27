@@ -1,6 +1,6 @@
 """固定批次跨 Qt 分片推进，重入不会导致饥饿、重复启动或跨代广播。"""
 
-from app.plugins import plugin_deps
+from drifox_zero import plugin_deps
 
 
 def _isolated(svc, monkeypatch):

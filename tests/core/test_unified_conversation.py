@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import pytest
 
-from app.core.conversation import events as ev
-from app.core.conversation.activity import ActivityState
-from app.core.conversation.runtime import RuntimePolicy
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation import events as ev
+from plugins.conversation_engine.core.conversation.activity import ActivityState
+from plugins.conversation_engine.core.conversation.runtime import RuntimePolicy
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 class _Clock:
@@ -61,7 +61,7 @@ def test_send_marks_running_and_finish_clears():
 
 
 def test_terminal_run_publishes_one_turn_ended_event(monkeypatch):
-    from app.core.infra.ui_event_bus import UIEventBus
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
 
     bus = UIEventBus()
     monkeypatch.setattr(UIEventBus, "_instance", bus)
@@ -85,7 +85,7 @@ def test_terminal_run_publishes_one_turn_ended_event(monkeypatch):
 
 
 def test_dropped_or_stale_run_does_not_publish_turn_ended(monkeypatch):
-    from app.core.infra.ui_event_bus import UIEventBus
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
 
     bus = UIEventBus()
     monkeypatch.setattr(UIEventBus, "_instance", bus)
@@ -176,7 +176,7 @@ def test_subscribe_isolated_and_unsubscribe():
     got1: list[str] = []
     got2: list[str] = []
     sub1 = svc.subscribe("s1", lambda sid, e: got1.append(e["type"]))
-    svc.subscribe("s2", lambda sid, e: got2.append(e["type"]))
+    sub2 = svc.subscribe("s2", lambda sid, e: got2.append(e["type"]))
     svc.send("s1", "hi")
     svc.publish("s1", ev.STREAM_CHUNK, {"text": "a"})
     assert got1 == [ev.RUN_STARTED, ev.STREAM_CHUNK]
@@ -185,6 +185,8 @@ def test_subscribe_isolated_and_unsubscribe():
     sub1.unsubscribe()  # 幂等
     svc.publish("s1", ev.STREAM_CHUNK, {"text": "b"})
     assert got1 == [ev.RUN_STARTED, ev.STREAM_CHUNK]
+    sub2.unsubscribe()
+    svc.forget_session("s1")
 
 
 def test_snapshot_seq_tracks_published_events():

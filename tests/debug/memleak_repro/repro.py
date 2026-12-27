@@ -60,7 +60,7 @@ def _obj_counts() -> Dict[str, int]:
         "PyQt5.QtWidgets.QLabel",
         "PyQt5.QtWidgets.QLayout",
         "PyQt5.QtWidgets.QVBoxLayout",
-        "app.widgets.servo_view.ServoView",
+        "plugins.qt_frontend.widgets.servo_view.ServoView",
     )
     for obj in gc.get_objects():
         try:
@@ -137,7 +137,7 @@ def scenario_message(app, rounds: int) -> List[Dict[str, Any]]:
     chat_widget.resize(420, 600)
 
     try:
-        from app.widgets.message_card import MessageCard  # type: ignore
+        from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
         use_real_card = True
     except Exception as exc:  # noqa: BLE001
         use_real_card = False

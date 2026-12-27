@@ -16,8 +16,16 @@
     "license": "GPL-3.0-or-later",
     "type": "user",
     "reload_paths": {
-        "core": ["hooks", "ui", "tools"],
-        "assistant_manager.py": ["hooks", "ui", "tools"]
+        "core": [
+            "hooks",
+            "ui",
+            "tools"
+        ],
+        "assistant_manager.py": [
+            "hooks",
+            "ui",
+            "tools"
+        ]
     },
     "module_prefixes": [
         "assistant_hub_core.",
@@ -43,6 +51,8 @@
         "service.system-subagent:profile_choices",
         "plugin.config.read",
         "window.host",
-        "window.current"
+        "window.current",
+        "service.conversation_engine:subagent_executor_registry",
+        "service.extension_host:contribution_registry"
     ]
 }

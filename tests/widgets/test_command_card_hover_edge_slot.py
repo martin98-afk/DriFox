@@ -42,8 +42,8 @@ def _ensure_qapp():
 
 def _make_card_with_items(items):
     """带父窗口的 CommandCard（800x600 预算充足），注入 items 并全量渲染"""
-    from app.widgets.cards.card_container import BottomCardContainer
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     parent = QWidget()
     parent.setLayout(QVBoxLayout())
@@ -82,7 +82,7 @@ _ITEMS_9_TWO_SECTIONS = [{"name": f"cmd{i}", "type": "command", "subtype": "", "
 
 def _visible_item_slots(card):
     """[(idx, y)] 视口内绑定且顶边可见的 item 槽"""
-    from app.widgets.cards.floating.command_card import ITEM_HEIGHT
+    from plugins.qt_frontend.widgets.cards.floating.command_card import ITEM_HEIGHT
 
     view_h = card._scroll_area.viewport().height()
     out = []
@@ -145,7 +145,7 @@ def test_card_height_equals_nth_item_end():
 def test_hover_last_visible_item_does_not_scroll():
     """hover 视口内最后一项不应触发滚动（旧口径下会滚 35px）"""
     _ensure_qapp()
-    from app.widgets.cards.floating.command_card import CommandItemWidget
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandItemWidget
 
     parent, card = _make_card_with_items(_ITEMS_16_FOUR_SECTIONS)
     try:

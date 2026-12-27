@@ -4,10 +4,10 @@ import asyncio
 
 import pytest
 from PyQt5.QtWidgets import QWidget
-from app.ui import PushButton
+from plugins.qt_frontend.qt import PushButton
 
-from app.widgets import mcp_confirm_bar
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets import mcp_confirm_bar
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.mark.asyncio
@@ -58,7 +58,7 @@ def test_failure_notice_opens_server_once_without_launch(qapp, monkeypatch):
     monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: parent)
     monkeypatch.setattr(mcp_confirm_bar, "_bridge", bridge)
     registry = Mock()
-    monkeypatch.setattr("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: registry)
+    monkeypatch.setattr("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: registry)
     try:
         for _ in range(2):
             mcp_confirm_bar.notify_connection_failure("wiki", "请检查服务配置。")
@@ -80,8 +80,8 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from app.tools.mcp_tools import _connection_feedback
-    from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+    from plugins.tool_runtime.toolkit.mcp_tools import _connection_feedback
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
     config = {"name": "docs", "_source": "/plugins/demo/.mcp.json", "type": "http",
               "enabled": False, "onDemand": True, "url": "https://service.example/mcp"}
@@ -104,17 +104,17 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
     page.start_mcp_recovery = card.start_recovery
     registry = Mock()
     registry.get_floating_card_widget.return_value = page
-    monkeypatch.setattr("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: registry)
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    monkeypatch.setattr("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: registry)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: settings)
     opened = Mock()
     monkeypatch.setattr("webbrowser.open", opened)
     saved = Mock(return_value=True)
-    monkeypatch.setattr("app.tools.mcp_tools.set_credential", saved)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools.set_credential", saved)
     oauth = Mock()
     oauth.authorize.return_value = SimpleNamespace(status="cancelled" if flow=="cancelled" else "done", error="")
-    monkeypatch.setattr("app.core.mcp_oauth.McpOAuthManager.get_instance", lambda: oauth)
-    monkeypatch.setattr("app.ui.InfoBar.success", Mock())
-    monkeypatch.setattr("app.ui.InfoBar.info", Mock())
+    monkeypatch.setattr("plugins.integrations.mcp_oauth.McpOAuthManager.get_instance", lambda: oauth)
+    monkeypatch.setattr("plugins.qt_frontend.qt.InfoBar.success", Mock())
+    monkeypatch.setattr("plugins.qt_frontend.qt.InfoBar.info", Mock())
     bridge = mcp_confirm_bar._bridge
     try:
         msg = _connection_feedback("docs", "HTTP 401 private-token", on_demand=True, config=config)

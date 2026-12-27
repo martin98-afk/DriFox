@@ -14,28 +14,28 @@ def _ts(y, mo, d, h, mi):
 
 
 def test_format_reset_abs_same_day():
-    from app.widgets.coding_plan_ring import _format_reset_abs
+    from plugins.qt_frontend.widgets.coding_plan_ring import _format_reset_abs
 
     now = _ts(2026, 12, 26, 4, 54)
     assert _format_reset_abs(_ts(2026, 12, 26, 8, 14), now=now) == "08:14 重置"
 
 
 def test_format_reset_abs_tomorrow():
-    from app.widgets.coding_plan_ring import _format_reset_abs
+    from plugins.qt_frontend.widgets.coding_plan_ring import _format_reset_abs
 
     now = _ts(2026, 12, 26, 4, 54)
     assert _format_reset_abs(_ts(2026, 12, 27, 0, 0), now=now) == "明天 00:00 重置"
 
 
 def test_format_reset_abs_farther():
-    from app.widgets.coding_plan_ring import _format_reset_abs
+    from plugins.qt_frontend.widgets.coding_plan_ring import _format_reset_abs
 
     now = _ts(2026, 12, 26, 4, 54)
     assert _format_reset_abs(_ts(2026, 12, 30, 4, 0), now=now) == "12/30 04:00 重置"
 
 
 def test_format_reset_abs_invalid():
-    from app.widgets.coding_plan_ring import _format_reset_abs
+    from plugins.qt_frontend.widgets.coding_plan_ring import _format_reset_abs
 
     assert _format_reset_abs(None) == ""
     assert _format_reset_abs(0) == ""
@@ -43,7 +43,7 @@ def test_format_reset_abs_invalid():
 
 
 def test_tooltip_shows_absolute_reset_time(qapp):
-    from app.widgets.coding_plan_ring import CodingPlanTooltip
+    from plugins.qt_frontend.widgets.coding_plan_ring import CodingPlanTooltip
 
     tip = CodingPlanTooltip()
     reset_ts = (datetime.now() + timedelta(hours=3, minutes=20)).timestamp()
@@ -67,7 +67,7 @@ def test_tooltip_shows_absolute_reset_time(qapp):
 
 
 def test_tooltip_reset_without_reset_info(qapp):
-    from app.widgets.coding_plan_ring import CodingPlanTooltip
+    from plugins.qt_frontend.widgets.coding_plan_ring import CodingPlanTooltip
 
     tip = CodingPlanTooltip()
     tip.set_data({"rolling": {"percent": 10}})

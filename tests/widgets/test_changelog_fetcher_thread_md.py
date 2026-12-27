@@ -18,20 +18,6 @@ import re
 import textwrap
 from pathlib import Path
 
-import pytest
-
-_QT_APP_INSTALLED = False
-try:
-    from PyQt5.QtCore import QCoreApplication
-
-    if QCoreApplication.instance() is None:
-        _app = QCoreApplication([])
-        _QT_APP_INSTALLED = True
-    else:
-        _QT_APP_INSTALLED = True
-except ImportError:
-    pass
-
 _PLUGIN_FETCHER = (
     Path(__file__).resolve().parent.parent.parent
     / "plugins" / "welcome_changelog" / "ui" / "_fetcher.py"
@@ -81,8 +67,7 @@ def test_changelog_fetcher_run_builds_private_md_with_tables():
     )
 
 
-@pytest.mark.skipif(not _QT_APP_INSTALLED, reason="需要 PyQt5")
-def test_ensure_fetcher_does_not_raise_name_error(monkeypatch):
+def test_ensure_fetcher_does_not_raise_name_error(monkeypatch, qapp):
     """回归：_ensure_fetcher 使用 Qt.AutoConnection，曾漏 import Qt（NameError）。
 
     症状：点「📜 更新」tab → render_changelog → start_fetch → _ensure_fetcher

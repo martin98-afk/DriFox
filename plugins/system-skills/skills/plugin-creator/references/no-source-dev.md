@@ -56,7 +56,7 @@ description: 无源码环境下的插件开发与自测——热重载反馈通�
 ## 三、打点调试：用 `plugin.log` 代替 print
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 def my_tool(...):
     log = caps_for("plugin.log")

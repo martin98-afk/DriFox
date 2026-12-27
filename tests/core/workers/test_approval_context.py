@@ -12,7 +12,7 @@
 
 def _make_worker(session_messages=None, tool_calls=None):
     """构造 worker 并预置上下文源（不启动线程）"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker(
         messages=[],

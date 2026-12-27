@@ -3,7 +3,7 @@
 """check_manifest_fields.py — manifest 文档字段表 vs 宿主 schema 一致性。
 
 为什么存在：references/manifest.md 的「字段总表」是插件作者唯一的字段依据，
-但它靠手维护。宿主 app/plugins/contracts/manifest_schema.py 加字段（如
+但它靠手维护。宿主 drifox-zero/drifox_zero/contracts/manifest_schema.py 加字段（如
 display_name / min_host_version / platforms）后文档不跟，作者就查不到这些字段，
 只能去翻源码或凭猜——2026-11 发 context-insight 时实测踩到。
 
@@ -13,6 +13,7 @@ display_name / min_host_version / platforms）后文档不跟，作者就查不�
 
 退出码：0 一致 / 1 有漂移 / 2 找不到宿主 schema（非仓库环境，跳过）
 """
+
 from __future__ import annotations
 
 import argparse
@@ -26,7 +27,7 @@ REPO_ROOT_CANDIDATES = [
     Path(__file__).resolve().parents[5],  # <repo>/plugins/system-skills/skills/plugin-creator/scripts/
     Path.cwd(),
 ]
-SCHEMA_PY = Path("app/plugins/contracts/manifest_schema.py")
+SCHEMA_PY = Path("drifox-zero/drifox_zero/contracts/manifest_schema.py")
 SCHEMA_JSON = Path("schemas/plugin.schema.json")
 
 # 表格首列形如：| `field` | ...
@@ -59,13 +60,18 @@ def host_fields(repo: Path) -> tuple[set[str], list[str]]:
             if isinstance(k, ast.Constant) and isinstance(k.value, str):
                 fields.add(k.value)
         sources.append(SCHEMA_PY.as_posix())
+    for path in sorted((repo / "plugins").glob("*/.drifox-plugin/plugin.json")):
+        service = json.loads(path.read_bytes()).get("system_services", {})
+        if extra := service.get("manifest_fields"):
+            fields.update(extra)
+            sources.append(path.parent.parent.name)
     js = repo / SCHEMA_JSON
     if js.is_file():
         try:
             props = json.loads(js.read_text(encoding="utf-8")).get("properties") or {}
             fields.update(props.keys())
             sources.append(SCHEMA_JSON.as_posix())
-        except (json.JSONDecodeError, AttributeError):
+        except json.JSONDecodeError, AttributeError:
             pass
     return fields, sources
 
@@ -87,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = find_repo_root()
     if repo is None:
-        print("[skip] 未找到宿主仓库（app/plugins/contracts/manifest_schema.py），跳过字段一致性检查")
+        print("[skip] 未找到宿主仓库（drifox-zero/drifox_zero/contracts/manifest_schema.py），跳过字段一致性检查")
         return 2
     if not args.doc.is_file():
         print(f"[error] 文档不存在: {args.doc}")

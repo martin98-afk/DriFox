@@ -9,10 +9,14 @@ from pathlib import Path
 from queue import SimpleQueue
 from threading import Event
 
+from drifox_zero.sdk import use
+
 from . import hosttools, model
 from .presets import fixed_steps
 from .store import line, now, uid
 from .teamwork import PLAN, SUMMARY, execute_steps, plan_from
+
+pipeline = use("service.conversation_engine:pipeline")
 
 MAX_TOOL_ROUNDS = 10
 
@@ -173,7 +177,7 @@ class Turn:
             return self._complete(bot, history, task, kind, runtime)
 
     def _complete(self, bot, history, task, kind, runtime):
-        from app.core.context.pipeline import ContextPipeline
+
 
         config = self.configs[bot["id"]]
         if isinstance(config, Exception):
@@ -349,7 +353,7 @@ class Turn:
                 else:
                     succeeded = True
                 result = dict(role="tool", tool_call_id=call["id"], content=str(output))
-                ingested = ContextPipeline().ingest_tool_results([result], config, session)
+                ingested = pipeline.ContextPipeline().ingest_tool_results([result], config, session)
                 history.extend(ingested)
                 record = dict(
                     status="failed" if failed else "completed",

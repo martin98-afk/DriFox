@@ -8,8 +8,8 @@ from PyQt5.QtCore import QEvent, QEventLoop, QObject, QPointF, Qt, QTimer
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.image_gallery import PreviewImage
-from app.widgets.image_lightbox import ImageLightbox
+from plugins.qt_frontend.widgets.image_gallery import PreviewImage
+from plugins.qt_frontend.widgets.image_lightbox import ImageLightbox
 
 pytestmark = pytest.mark.perf
 

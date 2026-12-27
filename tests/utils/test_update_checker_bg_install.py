@@ -12,14 +12,16 @@
 测试构造：信号依赖 QObject 元对象，__new__ 绕过 __init__ 会让 emit/connect
 抛 RuntimeError，故用真实构造 + monkeypatch 假 Settings（不依赖全局单例）。
 """
+
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-import app.update_checker as uc
+import plugins.qt_frontend.update_checker as uc
 
 
 class _FakeCfg:
@@ -31,11 +33,24 @@ class _FakeCfg:
     current_version = "0.0.0"
 
 
+@pytest.fixture(autouse=True)
+def quit_requests(qapp, monkeypatch):
+    """记录模拟安装请求。不能退出其它测试仍需使用的 QApplication。"""
+    requests = []
+    proxy = SimpleNamespace(
+        instance=QApplication.instance, quit=lambda: requests.append(threading.current_thread().name)
+    )
+    monkeypatch.setattr(uc, "QApplication", proxy)
+    yield requests
+    # 成功槽经队列回到主线程，在恢复 QApplication 之前处理完这批信号。
+    QApplication.processEvents()
+
+
 def _real_checker(qapp, monkeypatch) -> uc.UpdateChecker:
     """真实构造 UpdateChecker（绕过单例残留），Settings 换假对象。"""
-    monkeypatch.setattr(uc.Settings, "get_instance", lambda: _FakeCfg())
-    uc.UpdateChecker._instance = None
-    uc.UpdateChecker._initialized = False
+    monkeypatch.setattr(uc, "base_settings", lambda: _FakeCfg())
+    monkeypatch.setattr(uc.UpdateChecker, "_instance", None)
+    monkeypatch.setattr(uc.UpdateChecker, "_initialized", False)
     return uc.UpdateChecker()
 
 
@@ -51,6 +66,7 @@ def _wait_until(cond, timeout=5.0) -> bool:
 
 
 # ─────────────────── 不变式①：安装逻辑在后台线程 ───────────────────
+
 
 def test_install_logic_runs_in_background_thread(qapp, monkeypatch):
     seen = {}
@@ -84,6 +100,7 @@ def test_start_guard_prevents_double_start(qapp, monkeypatch):
 
 # ──────────── 不变式②：失败路径错误回主线程，不在线程内碰 UI ────────────
 
+
 def test_failure_errorbar_runs_on_main_thread(qapp, monkeypatch):
     calls = []
 
@@ -105,6 +122,7 @@ def test_failure_errorbar_runs_on_main_thread(qapp, monkeypatch):
 
 
 # ──────────── 不变式③：退出兜底 join 后 os._exit(0) ────────────
+
 
 def test_guard_joins_alive_thread_then_hard_exits(qapp, monkeypatch):
     exits = []
@@ -136,7 +154,8 @@ def test_guard_noop_without_installer(qapp, monkeypatch):
 
 # ──────────── 不变式④：安装完成信号发出并触发 quit ────────────
 
-def test_install_finished_signal_and_quit(qapp, monkeypatch):
+
+def test_install_finished_signal_and_quit(qapp, monkeypatch, quit_requests):
     got = []
     main_thread_hits = []
     monkeypatch.setattr(uc.UpdateChecker, "_run_macos_upgrade", lambda self: None)
@@ -156,8 +175,11 @@ def test_install_finished_signal_and_quit(qapp, monkeypatch):
     assert _wait_until(lambda: bool(main_thread_hits)), "queued 信号未送达主线程"
     assert got == ["finished"], "安装完成信号未发出"
     assert main_thread_hits[0] == threading.main_thread().name
+    assert quit_requests == [threading.main_thread().name]
+
 
 # ──────────── C-fix 必修①：失败后重试不被防重复守卫吞掉 ────────────
+
 
 def test_retry_after_failure_restarts_thread(qapp, monkeypatch):
     """安装失败必须重置安装状态：否则再次下载后 _start_macos_install 静默 return，

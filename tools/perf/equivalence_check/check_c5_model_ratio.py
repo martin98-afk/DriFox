@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """对拍脚本：候选 5 — _get_model_token_ratio（等价验证）
 
-reference = 改前实现（2026-11-14 从 app/core/infra/token_estimator.py:109-115
+reference = 改前实现（2026-11-14 从 plugins/foundation/infra/token_estimator.py:109-115
 逐字复制，含 _MODEL_TOKEN_RATIOS 依赖常量）。被测 = 当前产品实现（真导入）。
 
 优化方向（落地后由本脚本终验）：@lru_cache 包 model 参数（消除每次调用的
@@ -49,7 +49,7 @@ def reference_get_model_token_ratio(model: str) -> float:
 
 # ── 被测：当前产品实现 ──────────────────────────────────────────────────────
 def load_current():
-    from app.core.infra.token_estimator import _get_model_token_ratio
+    from plugins.foundation.infra.token_estimator import _get_model_token_ratio
 
     return _get_model_token_ratio
 
@@ -80,14 +80,14 @@ def _rand_model(rng: random.Random) -> str:
 def main() -> int:
     print("=" * 64)
     print("[对拍] 候选 5 — _get_model_token_ratio")
-    print("reference: app/core/infra/token_estimator.py:109 (改前实现内嵌)")
+    print("reference: plugins/foundation/infra/token_estimator.py:109 (改前实现内嵌)")
     try:
         current = load_current()
     except Exception:
         print("[SKIP] 被测导入失败，不判定：")
         traceback.print_exc()
         return 2
-    print("被测    : app.core.infra.token_estimator._get_model_token_ratio (真导入)")
+    print("被测    : plugins.foundation.infra.token_estimator._get_model_token_ratio (真导入)")
 
     rng = random.Random(20261114)
     total, passed = 500, 0

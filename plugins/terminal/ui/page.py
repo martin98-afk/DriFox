@@ -7,6 +7,7 @@ import threading
 import sys
 from typing import Any
 
+from PyQt5 import sip
 from PyQt5.QtCore import (
     QAbstractAnimation,
     QEasingCurve,
@@ -166,8 +167,8 @@ class TaskBridge(_ViewBridge):
 def make_terminal(shell, cwd, appearance, task=None):
     from PyQt5.QtWebChannel import QWebChannel
 
-    from app.widgets.servo_channel import LocalDocumentTransport
-    from app.widgets.servo_view import ServoView
+    from drifox_zero.sdk import LocalDocumentTransport
+    from drifox_zero.sdk import ServoView
 
     from .document import terminal_document_url
 
@@ -276,8 +277,8 @@ class TaskCenterBridge(QObject):
 def make_task_center(group, appearance):
     from PyQt5.QtWebChannel import QWebChannel
 
-    from app.widgets.servo_channel import LocalDocumentTransport
-    from app.widgets.servo_view import ServoView
+    from drifox_zero.sdk import LocalDocumentTransport
+    from drifox_zero.sdk import ServoView
 
     from .document import tasks_document_url
 
@@ -297,7 +298,7 @@ class TerminalGroup(QWidget):
 
     def __init__(self, cwd, window_id, parent):
         super().__init__(parent)
-        from app.plugins.sdk import ElidedLabel
+        from drifox_zero.sdk import ElidedLabel
 
         self.cwd = cwd
         self.window_id = window_id
@@ -370,7 +371,7 @@ class TerminalGroup(QWidget):
         super().hideEvent(event)
 
     def apply_appearance(self, appearance):
-        from app.plugins.sdk import AppIcon
+        from drifox_zero.sdk import AppIcon
 
         if getattr(self, "appearance", None) == appearance:
             return
@@ -426,6 +427,7 @@ class TerminalGroup(QWidget):
         if self.task_bridge is not None:
             self.task_bridge.set_appearance(appearance)
 
+    @pyqtSlot()
     def _update_task_chip(self):
         tasks = manager.tasks_for_window(self.window_id) if self.window_id else []
         running = 0
@@ -687,7 +689,7 @@ class TerminalPage(QWidget):
             group.apply_appearance(appearance)
             group.new_terminal()
             self._stack.addWidget(group)
-            group.destroyed.connect(lambda: self._groups.pop(key, None))
+            group.destroyed.connect(self._forget_deleted_groups)
             owner = ctx.get("main_widget")
             if owner is not None:
                 owner.destroyed.connect(group.deleteLater)
@@ -695,6 +697,13 @@ class TerminalPage(QWidget):
             group.apply_appearance(appearance)
         self._stack.setCurrentWidget(group)
         return group
+
+    @pyqtSlot()
+    def _forget_deleted_groups(self):
+        # 父页卸载时 Qt 先断开接收者，再销毁子组，避免在页面析构期间回调 Python。
+        for key, group in tuple(self._groups.items()):
+            if sip.isdeleted(group):
+                del self._groups[key]
 
     def _forget_task_views(self, task_id):
         for group in self._groups.values():

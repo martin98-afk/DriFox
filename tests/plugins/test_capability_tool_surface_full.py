@@ -58,7 +58,7 @@ class _FakeBackend:
 
 
 def _make_executor():
-    from app.core.tools.tool_executor import ToolExecutor
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 
     ex = ToolExecutor.__new__(ToolExecutor)
     ex._builtin_tools = _FakeBT()
@@ -81,8 +81,8 @@ def _make_executor():
 
 @pytest.fixture(autouse=True)
 def _fresh_registry():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -92,8 +92,8 @@ def _fresh_registry():
 
 
 def _pool(declared):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     return CapabilityRegistry.get_instance().build_pool(
@@ -106,9 +106,9 @@ def _pool(declared):
 
 def test_every_both_capability_has_tool_provider():
     """catalog 标 _BOTH 的能力，tool surface 必须有 provider。"""
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.catalog import CATALOG
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.catalog import CATALOG
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     bootstrap.ensure_registered("ui")
     bootstrap.ensure_registered("tool")
@@ -124,9 +124,9 @@ def test_every_both_capability_has_tool_provider():
 
 def test_no_ui_only_capability_leaks_into_tool_surface():
     """仅在 UI 声明的能力不得出现在工具池，工具过滤器由两端共同提供。"""
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.catalog import CATALOG
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.catalog import CATALOG
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     bootstrap.ensure_registered("ui")
     bootstrap.ensure_registered("tool")
@@ -158,10 +158,10 @@ def test_model_config_returns_getter_value():
 
 def test_model_schema_filters_denied_tools(monkeypatch):
     """schema 按 agent.permission 过滤 deny 的工具。"""
-    from app.tools import get_builtin_tools_schema
+    from plugins.tool_runtime.toolkit import get_builtin_tools_schema
 
     monkeypatch.setattr(
-        "app.tools.get_builtin_tools_schema",
+        "plugins.tool_runtime.toolkit.get_builtin_tools_schema",
         lambda **kw: [
             {"function": {"name": "allowed_tool"}},
             {"function": {"name": "denied_tool"}},
@@ -169,8 +169,8 @@ def test_model_schema_filters_denied_tools(monkeypatch):
     )
     ex = _make_executor()
     ex._builtin_tools._agent_manager._agents["a1"].permission = {"denied_tool": "deny"}
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     pool = CapabilityRegistry.get_instance().build_pool(
@@ -193,8 +193,8 @@ def test_session_read_snapshot():
 
 
 def test_session_read_empty_without_backend():
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     ex = _make_executor()
@@ -212,8 +212,8 @@ def test_session_write_returns_count():
 
 
 def test_session_write_zero_without_backend():
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     ex = _make_executor()
@@ -254,8 +254,8 @@ def test_workdir_read():
 def test_tool_execute_returns_host_executor():
     """工具侧 host 即执行器，返回自身（走同一条 _execute_registered_tool）。"""
     ex = _make_executor()
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     pool = CapabilityRegistry.get_instance().build_pool(
@@ -274,7 +274,7 @@ def test_plugin_log_binds_plugin_name():
 
 def test_declared_trims_new_capabilities():
     """只声明 model.metadata → 其余新能力一律 CapabilityDenied。"""
-    from app.plugins.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.pool import CapabilityDenied
 
     pool = _pool({"model.metadata"})
     assert "model.metadata" in pool
@@ -286,8 +286,8 @@ def test_declared_trims_new_capabilities():
 
 def test_undeclared_compat_grants_all_tool_caps():
     """api_version<2 未声明 → 兼容期全量放行（含新增的 12 条）。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     pool = CapabilityRegistry.get_instance().build_pool(

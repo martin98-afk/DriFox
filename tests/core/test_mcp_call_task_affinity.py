@@ -38,7 +38,7 @@ def _qapp():
 
 
 def _make_manager():
-    from app.tools.mcp_tools import MCPClientManager
+    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
     mgr = MCPClientManager.__new__(MCPClientManager)
     mgr._connections = {}
@@ -58,7 +58,7 @@ class TestCallToolRunsInLifespanTask:
         import ast
 
         repo = Path(__file__).resolve().parent.parent.parent
-        src = (repo / "app" / "tools" / "mcp_tools.py").read_text(encoding="utf-8")
+        src = (repo / "plugins" / "tool_runtime" / "toolkit" / "mcp_tools.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
 
         for node in ast.walk(tree):
@@ -82,7 +82,7 @@ class TestCallToolRunsInLifespanTask:
         import ast
 
         repo = Path(__file__).resolve().parent.parent.parent
-        src = (repo / "app" / "tools" / "mcp_tools.py").read_text(encoding="utf-8")
+        src = (repo / "plugins" / "tool_runtime" / "toolkit" / "mcp_tools.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
 
         found = False
@@ -96,7 +96,7 @@ class TestCallToolRunsInLifespanTask:
 
     def test_connection_has_call_queue(self):
         """连接对象持有调用队列"""
-        from app.tools.mcp_tools import MCPServerConnection
+        from plugins.tool_runtime.toolkit.mcp_tools import MCPServerConnection
 
         conn = MCPServerConnection.__new__(MCPServerConnection)
         # 构造后即应有队列属性（__init__ 或属性默认值提供）
@@ -125,7 +125,7 @@ class TestCallToolErrorPaths:
     def test_invalid_tool_name(self):
         mgr = _make_manager()
         # 造一个已连接但工具名非法的连接
-        from app.tools.mcp_tools import MCPServerConnection
+        from plugins.tool_runtime.toolkit.mcp_tools import MCPServerConnection
 
         conn = MCPServerConnection("demo", {"name": "demo", "type": "http", "url": "https://x"})
         conn.session = MagicMock()
@@ -149,7 +149,7 @@ class TestLifespanErrorLogging:
     def test_error_log_extracts_real_cause(self):
         """运行中断开日志不得只写 'unhandled errors in a TaskGroup'"""
         repo = Path(__file__).resolve().parent.parent.parent
-        src = (repo / "app" / "tools" / "mcp_tools.py").read_text(encoding="utf-8")
+        src = (repo / "plugins" / "tool_runtime" / "toolkit" / "mcp_tools.py").read_text(encoding="utf-8")
         assert "运行中断开: {type(actual).__name__}: {actual}" in src, (
             "掉线日志应先 _extract_real_error 再输出，否则 TaskGroup 包装消息会淹没真实原因"
         )

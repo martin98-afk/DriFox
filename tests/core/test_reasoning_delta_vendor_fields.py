@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.message_content import extract_reasoning_delta
+from plugins.conversation_engine.core.conversation.message_content import extract_reasoning_delta
 
 
 @pytest.mark.parametrize(

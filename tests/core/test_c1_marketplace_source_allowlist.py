@@ -121,7 +121,7 @@ def test_git_subdir_url_rules_rejected(log_capture):
 
 def test_settings_extension_host_allowed(tmp_path, log_capture):
     """Settings.marketplace_allowed_git_hosts 扩展的内网 git 源放行。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.marketplace_allowed_git_hosts.value or [])

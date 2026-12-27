@@ -4,7 +4,7 @@
 行为零变化原则：serialize_messages 与 message_content.messages_to_api 逐点等价
 （含 to_api_message 的 system/user+multimodal/assistant+tool_calls+reasoning/tool
 全部分支），serialize_responses 与 messages_to_responses_input 逐点等价。
-辅助函数保持 import 复用 app.core.conversation.message_content（不搬动），仅组合逻辑落在此处。
+辅助函数保持 import 复用 plugins.conversation_engine.core.conversation.message_content（不搬动），仅组合逻辑落在此处。
 """
 
 from __future__ import annotations
@@ -13,18 +13,22 @@ import json
 import time
 from typing import Any, Dict, List
 
+from drifox_zero.sdk import SerializeContext, use, user_text
+from drifox_zero.sdk import trace_enabled as _diag_trace_enabled
 from loguru import logger
 
-from app.core.conversation import message_content as mc
-from app.plugins.contracts.context_policy import user_text
-from app.plugins.contracts.message_serializer import SerializeContext
-from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
+engine_messages = use("service.conversation_engine:messages")
+
+
+def _text(content: Any) -> str:
+    """规范化后通常已是字符串，复杂内容仍由引擎提取。"""
+    return content if isinstance(content, str) else engine_messages.extract_text_content(content)
 
 
 def _tool_text(message: Dict[str, Any], content: Any) -> str:
     """入库时已由流水线定稿，仅对未标记的旧记录使用兼容裁剪。"""
     text = str(content or "")
-    return text if message.get("_context_ingested") else mc._prune_tool_content_for_api(text)
+    return text if message.get("_context_ingested") else engine_messages.prune_tool_content_for_api(text)
 
 
 class OpenAIChatSerializer:
@@ -37,7 +41,7 @@ class OpenAIChatSerializer:
 
         Phase C：worker 从「按协议形态调 3 个函数」收敛为 1 个入口 + 1 个结果对象。
         """
-        from app.plugins.contracts.message_serializer import SerializeResult
+        from drifox_zero.sdk import SerializeResult
 
         if ctx.flags.use_responses_api:
             input_items, instructions = self.serialize_responses(messages, ctx)
@@ -64,27 +68,27 @@ class OpenAIChatSerializer:
         instructions_parts: List[str] = []
 
         for message in messages:
-            normalized = mc.normalize_message(message)
+            normalized = engine_messages.normalize_message(message)
             if not normalized:
                 continue
             role = normalized.get("role")
             content = normalized.get("content", "")
             if role == "system":
-                text = mc._extract_text_content(content)
+                text = _text(content)
                 if text:
                     instructions_parts.append(text)
                 continue
             if role == "user":
                 if isinstance(content, str):
                     content = user_text(normalized, content)
-                parts = mc._extract_responses_content(content, supports_vision=ctx.supports_vision)
+                parts = engine_messages.extract_responses_content(content, supports_vision=ctx.supports_vision)
                 if not parts:
                     continue
                 input_items.append({"type": "message", "role": "user", "content": parts})
                 continue
             if role == "assistant":
                 tool_calls = normalized.get("tool_calls") or []
-                text = mc._extract_text_content(content)
+                text = _text(content)
                 if text:
                     input_items.append(
                         {
@@ -104,9 +108,7 @@ class OpenAIChatSerializer:
                         {
                             "type": "reasoning",
                             "summary": [],
-                            "content": [
-                                {"type": "reasoning_text", "text": str(reasoning or "").strip() or " "}
-                            ],
+                            "content": [{"type": "reasoning_text", "text": str(reasoning or "").strip() or " "}],
                         }
                     )
                 for tc in tool_calls:
@@ -132,7 +134,7 @@ class OpenAIChatSerializer:
                 if not call_id:
                     continue
                 # tool 结果转为纯文本（Responses API 的 output 必须是字符串）
-                output = mc._extract_text_content(content)
+                output = _text(content)
                 if isinstance(content, list):
                     text_parts = []
                     for block in content:
@@ -163,7 +165,7 @@ class OpenAIChatSerializer:
     # ---------- chat/completions 单条转换（等价旧 to_api_message） ----------
 
     def _to_api_message(self, message: Dict[str, Any], ctx: SerializeContext) -> Dict[str, Any]:
-        normalized_message = mc.normalize_message(message)
+        normalized_message = engine_messages.normalize_message(message)
         if not normalized_message:
             return {}
 
@@ -171,11 +173,13 @@ class OpenAIChatSerializer:
         if role == "system":
             return {
                 "role": "system",
-                "content": mc._extract_text_content(normalized_message.get("content", "")),
+                "content": _text(normalized_message.get("content", "")),
             }
         if role == "user":
             raw_content = normalized_message.get("content", "")
-            api_content = mc._extract_content_for_api(raw_content, supports_vision=ctx.supports_vision)
+            api_content = raw_content
+            if not isinstance(raw_content, str):
+                api_content = engine_messages.extract_content_for_api(raw_content, supports_vision=ctx.supports_vision)
             api_msg = {
                 "role": "user",
                 "content": api_content,
@@ -187,13 +191,13 @@ class OpenAIChatSerializer:
             api_msg: Dict[str, Any] = {
                 "role": "assistant",
             }
-            text = mc._extract_text_content(normalized_message.get("content", ""))
+            text = _text(normalized_message.get("content", ""))
             if text:
                 api_msg["content"] = text
             tool_calls = normalized_message.get("tool_calls")
             if tool_calls:
                 api_msg["tool_calls"] = [
-                    mc._build_api_tool_call(tc, is_gemini=ctx.flags.is_gemini) for tc in tool_calls
+                    engine_messages.build_api_tool_call(tc, is_gemini=ctx.flags.is_gemini) for tc in tool_calls
                 ]
             # DeepSeek V4 thinking mode: 传递 reasoning_content
             reasoning = normalized_message.get("reasoning_content")
@@ -208,7 +212,9 @@ class OpenAIChatSerializer:
         if role == "tool":
             raw_content = normalized_message.get("content", "")
             # tool 结果支持 multimodal（如图片 base64 描述）
-            tool_content = mc._extract_content_for_api(raw_content)
+            tool_content = raw_content
+            if not isinstance(raw_content, str):
+                tool_content = engine_messages.extract_content_for_api(raw_content)
             # tool 消息的 content 必须是字符串（OpenAI 协议要求）
             # 如果有 image_url 块，将其转换为文本描述
             if isinstance(tool_content, list):
@@ -232,7 +238,7 @@ class OpenAIChatSerializer:
             }
         return {
             "role": role,
-            "content": mc._extract_text_content(normalized_message.get("content", "")),
+            "content": _text(normalized_message.get("content", "")),
         }
 
 

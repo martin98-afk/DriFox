@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import QApplication, QWidget, QSplitter
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication(["repro", "-platform", "offscreen"])
 
-from app.widgets.cards.card_container import CardContainer, ContainerType  # noqa: E402
+from plugins.qt_frontend.widgets.cards.card_container import CardContainer, ContainerType  # noqa: E402
 
 
 def _pump(ms=300):

@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from app.core.modelmeta.provider_profile import detect_provider_family, get_provider_profile
-from app.plugins.registries.provider_registry import ProviderRegistry
+from plugins.conversation_engine.core.modelmeta.provider_profile import detect_provider_family, get_provider_profile
+from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
 _PROVIDER_FILE = Path("plugins/system-providers/providers/codebuddy.py")
 
@@ -50,6 +50,15 @@ def test_declares_codebuddy_provider(fresh_provider_registry):
     assert provider.api_url == "https://copilot.tencent.com/v2"
     assert provider.auth_type == "bearer"
     assert "glm-5.3-flash" in provider.models
+
+
+def test_free_model_vision_is_specific_and_overridable(fresh_provider_registry):
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_model_capabilities
+
+    _load_codebuddy_plugin().register(fresh_provider_registry)
+    config={"模型名称":"hy4flash-free","provider_name":"CodeBuddy"}
+    assert resolve_model_capabilities(config)["supports_vision"] is True
+    assert resolve_model_capabilities(dict(config, 声明_支持图像="false"))["supports_vision"] is False
 
 
 def test_capabilities_carry_disguise_headers(fresh_provider_registry):
@@ -102,7 +111,7 @@ def test_profile_aggregates_extra_headers(fresh_provider_registry):
 
 # ── worker 注入侧 ───────────────────────────────────────
 
-from app.core.workers.chat_worker import OpenAIChatWorker as ChatWorker  # noqa: E402
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker as ChatWorker  # noqa: E402
 
 
 def _headers_from_profile(profile: dict, session_id: str = "") -> dict:
@@ -133,7 +142,7 @@ def patched_profile(monkeypatch):
 
     def _install(profile):
         monkeypatch.setattr(
-            "app.core.workers.chat_worker.resolve_extra_headers",
+            "plugins.conversation_engine.core.workers.chat_worker.resolve_extra_headers",
             lambda cfg, session_id="": _headers_from_profile(profile, session_id),
         )
         return _StubWorker

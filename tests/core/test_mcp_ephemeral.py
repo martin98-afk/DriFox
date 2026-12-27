@@ -20,7 +20,7 @@ import threading
 
 import pytest
 
-from app.tools.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
+from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
 
 
 @pytest.fixture
@@ -71,7 +71,7 @@ def patch_pm(monkeypatch):
     """把 PluginManager.get_instance 换成返回按需服务的替身（关闭场景显式传 onDemand=False）"""
 
     def _apply(servers):
-        import app.plugins.managers.plugin_manager as pm_mod
+        import plugins.extension_host.managers.plugin_manager as pm_mod
 
         class _PM:
             def get_instance(self):
@@ -198,7 +198,7 @@ class TestEnableEphemeral:
 
     def test_global_off_blocks_launch(self, mgr, patch_pm, monkeypatch):
         patch_pm([{"name": "wiki", "enabled": False}])
-        monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: False)
+        monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools._mcp_enabled", lambda: False)
         ok, error = mgr.enable_ephemeral("wiki")
         assert not ok and "总开关" in error
         assert not mgr.ephemeral_names()
@@ -214,7 +214,7 @@ class TestEnableEphemeral:
         patch_pm([{"name": "temp", "enabled": False}])
 
         notices = []
-        monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", lambda *args: notices.append(args))
+        monkeypatch.setattr("plugins.qt_frontend.widgets.mcp_confirm_bar.notify_connection_failure", lambda *args: notices.append(args))
 
         async def _fake_connect(name, config):
             return False, "401 Unauthorized https://example.org?token=private-value"
@@ -233,9 +233,9 @@ class TestEnableEphemeral:
         from contextlib import asynccontextmanager
         from types import SimpleNamespace
         from mcp.client import session, stdio
-        from app.widgets import mcp_confirm_bar
-        from app.core.tools import mcp_lsp_safety
-        from app.utils.config import Settings
+        from plugins.qt_frontend.widgets import mcp_confirm_bar
+        from plugins.tool_runtime.execution import mcp_lsp_safety
+        from plugins.foundation.utils.config import Settings
 
         cfg = {"name": "temp", "enabled": False, "command": "node", "args": ["server.js"],
                "_source": str(tmp_path / "plugin" / ".mcp.json")}
@@ -249,7 +249,7 @@ class TestEnableEphemeral:
         monkeypatch.setattr(Settings, "set", lambda self, attr, value, **kw: setattr(attr, "value", value))
         monkeypatch.setattr(mcp_lsp_safety, "_SESSION_DENIED", set())
         monkeypatch.setattr(mcp_lsp_safety, "_PENDING_CONFIRM", set())
-        monkeypatch.setattr("app.tools.mcp_tools._stderr_log_path", lambda name: None)
+        monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools._stderr_log_path", lambda name: None)
         actions = []
 
         async def ask(name, argv, source):
@@ -402,7 +402,7 @@ class TestNoGhostState:
             def start(self):
                 started.append(True)
 
-        import app.tools.mcp_tools as mod
+        import plugins.tool_runtime.toolkit.mcp_tools as mod
 
         orig = mod.threading.Thread
         mod.threading.Thread = _FakeThread
@@ -452,7 +452,7 @@ async def test_queued_call_rechecks_switches_before_execution(mgr, monkeypatch, 
     conn.submit_call = lambda task: asyncio.create_task(task())
     mgr._connections = {"wiki": conn}
     mgr._configured_servers = lambda: [{**conn.config, "enabled": not global_on}]
-    monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: global_on)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools._mcp_enabled", lambda: global_on)
     result = await mgr._call_tool("mcp__wiki__read", {})
     assert not result.success and "已关闭" in result.error
     conn.session.call_tool.assert_not_awaited()
@@ -460,16 +460,16 @@ async def test_queued_call_rechecks_switches_before_execution(mgr, monkeypatch, 
 
 @pytest.mark.parametrize("reason", ["用户拒绝了本次 MCP 启动", "启动命令或参数被 MCP 安全策略拒绝", "配置已变更"])
 def test_launch_denied_does_not_prompt_for_repair(monkeypatch, reason):
-    from app.tools.mcp_tools import _connection_feedback
+    from plugins.tool_runtime.toolkit.mcp_tools import _connection_feedback
 
-    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", lambda *_: pytest.fail("不应再次打扰用户"))
+    monkeypatch.setattr("plugins.qt_frontend.widgets.mcp_confirm_bar.notify_connection_failure", lambda *_: pytest.fail("不应再次打扰用户"))
     assert "停止尝试" in _connection_feedback("docs", reason, on_demand=True)
 
 
 def test_offline_discovery_is_metadata_only_and_invalidated_on_config_change(mgr, patch_pm, monkeypatch):
     cfg = {"name": "temp", "enabled": False, "onDemand": True, "command": "private-path"}
     patch_pm([cfg])
-    monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: True)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools._mcp_enabled", lambda: True)
     mgr._configured_servers = lambda: [cfg]
 
     async def connect(name, config):
@@ -491,7 +491,7 @@ def test_offline_discovery_is_metadata_only_and_invalidated_on_config_change(mgr
     cfg["onDemand"] = False
     assert mgr.get_discovery_status() == []
     cfg["onDemand"] = True
-    monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: False)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools._mcp_enabled", lambda: False)
     assert mgr.get_discovery_status() == []
 
 
@@ -504,9 +504,9 @@ def test_managed_connection_retry_is_bounded(mgr, patch_pm, monkeypatch, mode, c
     patch_pm([cfg])
     mgr._configured_servers = lambda: [cfg]
     settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=mode != "disabled"), mcp_enabled=SimpleNamespace(value=True))
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: settings)
     notify = Mock()
-    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", notify)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.mcp_confirm_bar.notify_connection_failure", notify)
     calls = []
 
     async def handshake(name, server):
@@ -539,13 +539,13 @@ def test_missing_credentials_offer_local_recovery_before_connecting(mgr, patch_p
         config["credential"] = {"label": "Key", "getUrl": "https://example.org/key" if method == "key" else "file:///tmp/x"}
     patch_pm([config])
     settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True), mcp_enabled=SimpleNamespace(value=True))
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
-    monkeypatch.setattr("app.tools.mcp_tools.get_credential", lambda *_: "")
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: settings)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools.get_credential", lambda *_: "")
     oauth = Mock()
     oauth.peek_expiry.return_value = (False, None, False)
-    monkeypatch.setattr("app.core.mcp_oauth.McpOAuthManager.get_instance", lambda: oauth)
+    monkeypatch.setattr("plugins.integrations.mcp_oauth.McpOAuthManager.get_instance", lambda: oauth)
     notify = Mock()
-    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", notify)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.mcp_confirm_bar.notify_connection_failure", notify)
     mgr._server_lifespan = lambda *_: pytest.fail("缺少凭据时不应启动连接")
     mgr._configured_servers = lambda: [config]
     mgr._probes["docs"] = {"state":"auth_expired", "detail":"授权已过期"}
@@ -565,11 +565,11 @@ async def test_auth_failure_during_call_never_replays_action(mgr, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
-    from app.tools.mcp_recovery import fingerprint
+    from plugins.tool_runtime.toolkit.mcp_recovery import fingerprint
 
     cfg = {"name": "docs", "type": "http", "auth": {"type": "oauth"}, "_source": "/demo/.mcp.json"}
     settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True), mcp_enabled=SimpleNamespace(value=True))
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: settings)
     mgr._configured_servers = lambda: [cfg]
     conn = _conn("docs", enabled=True)
     conn.config = cfg
@@ -578,7 +578,7 @@ async def test_auth_failure_during_call_never_replays_action(mgr, monkeypatch):
     conn.submit_call = lambda fn: asyncio.ensure_future(fn())
     mgr._connections["docs"] = conn
     notify = Mock()
-    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", notify)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.mcp_confirm_bar.notify_connection_failure", notify)
     result = await mgr._call_tool("mcp__docs__create", {})
     assert not result.success and "private-token" not in result.error and "勿自动重复" in result.error
     conn.session.call_tool.assert_awaited_once()
@@ -624,7 +624,7 @@ def test_recovery_with_loopback_mcp_sdk(mgr, patch_pm, monkeypatch):
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True), mcp_enabled=SimpleNamespace(value=True))
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: settings)
     config = {"name":"demo", "enabled":False, "onDemand":True, "type":"http",
               "url":f"http://127.0.0.1:{server.server_port}/mcp", "timeout":4}
     patch_pm([config])

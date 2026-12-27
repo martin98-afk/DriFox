@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.tools.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview
-from app.tools.registry import ToolRegistry
-from app.tools.tool_loading import discovery_rule, fit_tool_budget
+from plugins.tool_runtime.toolkit.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.tool_loading import discovery_rule, fit_tool_budget
 from tests.core.test_schema_role_prune import _agent_manager, _register, fresh_state as fresh_state
 from tests.core.test_tool_loading import _config, _schemas
 from tests.core.test_tools_schema_snapshot import _engine, _FakeAgentMgr
@@ -22,15 +22,17 @@ def test_profile_uses_authorized_catalog_only(monkeypatch, mode):
     from plugins.assistant_hub.tools import schema_filter
 
     cfg = _config("auto" if mode == "full" else "full")
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
-    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
     monkeypatch.setattr(schema_filter, "_get_manager", lambda: SimpleNamespace(tool_access_for=lambda sid: mode))
     reg = ToolRegistry.get_instance()
     reg.register_schema_filter("test", schema_filter.filter_tools_schema)
     for name in ("tool_search", "tool_execute", "mcp_manage", "read", "optical", "hidden", "crew"):
         _register(name, team_only=name == "crew")
     for name, group in (("optical", "星图校准"), ("hidden", "保密记录"), ("crew", "成员工具")):
-        reg.get(name).group = group
+        entry = reg.get(name)
+        assert entry is not None
+        entry.group = group
     agent = SimpleNamespace(permission={"hidden": "deny", "mcp": "deny"}, tools={})
     mcp = SimpleNamespace(get_tool_schemas=lambda: _schemas("mcp__secret__fetch"))
     manager = _agent_manager({"build": agent}, SimpleNamespace(mcp_manager=mcp, _team_window_id=""))
@@ -59,7 +61,7 @@ def test_overview_bounded_deterministic_and_does_not_inject_metadata():
 
 def test_snapshot_frozen_across_hot_reload_and_mode_change(monkeypatch):
     cfg = _config()
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
     mgr = _FakeAgentMgr(_schemas("tool_search", "tool_execute", "probe"))
     mgr.tools[-1]["function"]["description"] = "光谱校准"
     engine = _engine(mgr)
@@ -85,7 +87,7 @@ def test_missing_protocol_disables_guidance(names):
 
 
 def test_overview_survives_deferral_when_room_remains():
-    from app.core.infra.token_estimator import count_tools_tokens
+    from plugins.foundation.infra.token_estimator import count_tools_tokens
 
     tools = _schemas("tool_search", "tool_execute", "bash")
     tools[0]["function"]["description"] += "\n" + OVERVIEW_PREFIX + "（快照）：潮位预测"
@@ -97,15 +99,16 @@ def test_overview_survives_deferral_when_room_remains():
 
 
 def test_ui_and_send_count_guidance_once_without_mutating_prompt():
-    from app.core.context.builder import ContextBudgetAllocator
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.infra.token_estimator import per_message_tokens
+    from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.foundation.infra.token_estimator import per_message_tokens
     from tests.core.test_engine_snapshot_optimization import _make_engine_with_session
 
     session = ChatSession()
     session.system_prompt = "基础规则"
     session._system_prompt_workdir = ""
     engine = _make_engine_with_session([], system_prompt=session.system_prompt)
+    assert engine._tools_snapshot is not None
     engine._tools_snapshot.update(tools=_schemas("tool_search", "tool_execute"), pins=set(), hash="guided")
     builder = ContextBudgetAllocator(None)
     guidance = discovery_rule(engine._tools_snapshot)
@@ -114,13 +117,15 @@ def test_ui_and_send_count_guidance_once_without_mutating_prompt():
         assert prompt["content"] == "基础规则\n\n" + DISCOVERY_RULE
         assert session.system_prompt == "基础规则"
         snap = engine.get_context_usage_snapshot()
-        costs = {b["key"]: b["tokens"] for b in snap["breakdown"]}
+        breakdown = snap["breakdown"]
+        assert isinstance(breakdown, list)
+        costs = {b["key"]: b["tokens"] for b in breakdown}
         assert costs["system"] == per_message_tokens(prompt, "gpt-4")
         assert costs["tools"] > 0
 
 
 def test_dynamic_mcp_denial_does_not_depend_on_registered_servers():
-    from app.core.conversation.agent import resolve_denied_tools
+    from plugins.conversation_engine.core.conversation.agent import resolve_denied_tools
 
     manager = _agent_manager({"build": SimpleNamespace(permission={}, tools={})})
     name = "mcp__test__only"
@@ -131,13 +136,43 @@ def test_dynamic_mcp_denial_does_not_depend_on_registered_servers():
 
 
 def test_private_index_terms_and_stale_mcp_are_not_advertised():
-    from app.tools.tool_loading import conversation_tools
+    from plugins.tool_runtime.toolkit.tool_loading import conversation_tools
 
     _register("probe")
     reg = ToolRegistry.get_instance()
-    reg.get("probe").metadata["discovery_terms"] = ["检索专用"]
+    entry = reg.get("probe")
+    assert entry is not None
+    entry.metadata["discovery_terms"] = ["检索专用"]
     cfg = _config()
     cfg.mcp_enabled.value = False
     tools = conversation_tools(_schemas("tool_search", "tool_execute", "probe", "mcp__stale__op"), settings=cfg)
     assert "检索专用" not in str(tools) and "stale" not in str(tools)
     assert overview([], ["online"], ["online", "offline"]).count("online") == 1
+
+
+def test_overview_reads_only_visible_tools_from_the_active_version(monkeypatch):
+    from dataclasses import replace
+
+    from drifox_zero import turns
+
+    registry = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    for name in ("probe", "hidden"):
+        assert registry.register(name, {}, source="plugin:demo", danger="safe", group=f"old {name}")
+    before = registry.snapshot()
+    session = turns.Version()
+    updated = {name: replace(entry, group=f"new {name}") for name, entry in before.items()}
+    registry.replace_plugin_tools("demo", before, updated, None)
+    names = ["probe", "missing", "probe"]
+    assert session.run(registry.get_many, names) == [before["probe"], None, before["probe"]]
+    assert registry.get_many(names) == [updated["probe"], None, updated["probe"]]
+
+    def summary():
+        visible = ({"name": name} for name in ["probe"] * 257 + ["missing"])
+        return overview(visible, ["online"], ["offline", "online"])
+
+    old, new = session.run(summary), summary()
+    assert "old probe、missing" in old and new == old.replace("old probe", "new probe")
+    assert "hidden" not in new and new.count("online") == 1
+    registry.unregister_by_source("plugin:demo")
+    assert "old probe" not in session.run(summary)

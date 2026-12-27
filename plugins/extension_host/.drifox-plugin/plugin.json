@@ -1,0 +1,156 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "extension_host",
+  "version": "1.0.0",
+  "display_name": {
+    "zh": "扩展接入"
+  },
+  "description": "桌面端插件来源、配置、版本门禁和旧组件装配",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.conversation_engine:agent_policy",
+    "service.conversation_engine:agents",
+    "service.conversation_engine:agent_runtimes",
+    "service.conversation_engine:builtin_commands",
+    "service.conversation_engine:chat_session",
+    "service.conversation_engine:context_policy_registry",
+    "service.conversation_engine:engine_registry",
+    "service.conversation_engine:hook_events",
+    "service.conversation_engine:hook_policy_registry",
+    "service.conversation_engine:loop_policy_registry",
+    "service.conversation_engine:messages",
+    "service.conversation_engine:model_adapter_registry",
+    "service.conversation_engine:model_catalog",
+    "service.conversation_engine:provider_loader",
+    "service.conversation_engine:provider_registry",
+    "service.conversation_engine:serializer_registry",
+    "service.conversation_engine:stream_sink_registry",
+    "service.conversation_engine:subagent_executor_registry",
+    "service.conversation_engine:transport_registry",
+    "service.foundation:configuration",
+    "service.foundation:deferred_task_queue",
+    "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.foundation:execution",
+    "service.foundation:http_client",
+    "service.foundation:info_bar_guard",
+    "service.foundation:log_routes",
+    "service.foundation:paths",
+    "service.foundation:resources",
+    "service.foundation:safe_mode",
+    "service.foundation:secret_store",
+    "service.foundation:settings",
+    "service.foundation:startup_probe",
+    "service.integrations:gateway_platform_registry",
+    "service.session_storage:storage_registry",
+    "service.tool_runtime:invocations",
+    "service.tool_runtime:lsp_manager",
+    "service.tool_runtime:mcp",
+    "service.tool_runtime:mcp_clients",
+    "service.tool_runtime:mcp_sdk_bootstrap",
+    "service.tool_runtime:plugin_tool_loader",
+    "service.tool_runtime:process_job",
+    "service.tool_runtime:process_registry",
+    "service.tool_runtime:registry",
+    "service.tool_runtime:schemas",
+    "service.tool_runtime:tool_metadata",
+    "service.tool_runtime:tool_names"
+  ],
+  "system_services": {
+    "root_files": {
+      ".claude-plugin": "__manifest__",
+      ".mcp.json": "mcp",
+      ".lsp.json": "lsp"
+    },
+    "extensions": {
+      "manager": "manager",
+      "host_version": "host_version"
+    },
+    "shared_packages": [
+      "httpx",
+      "httpcore",
+      "openai",
+      "pydantic",
+      "anyio",
+      "h11"
+    ],
+    "sdk": {
+      "PluginConfigValues": "plugin_config.PluginConfigValues",
+      "caps_for": "capabilities.caps_for",
+      "capability_help": "capabilities.capability_help",
+      "contribution_registry": "contribution_registry.ContributionRegistry",
+      "declared_for": "capabilities.declared_for",
+      "html_escape": "public.html_escape",
+      "plugin_display_name": "plugin_display.plugin_display_name",
+      "plugin_roots": "roots.plugin_roots",
+      "pool_for": "capabilities.pool_for"
+    },
+    "stable": [
+      "caps_for",
+      "declared_for",
+      "html_escape",
+      "plugin_roots",
+      "pool_for"
+    ],
+    "surfaces": {
+      "ui": {
+        "primary": true,
+        "main_thread": true
+      }
+    },
+    "uses": [
+      "frontend.active_view",
+      "frontend.appearance",
+      "frontend.legacy.config_form",
+      "frontend.legacy.dispatch",
+      "frontend.legacy.entries",
+      "frontend.legacy.tray",
+      "frontend.plugins"
+    ]
+  },
+  "reload_paths": {
+    "contracts": [
+      "services"
+    ],
+    "loaders": [
+      "services"
+    ],
+    "managers": [
+      "services"
+    ],
+    "capabilities": [
+      "services"
+    ],
+    "component_items.py": [
+      "services"
+    ],
+    "builtin_reloaders.py": [
+      "services"
+    ],
+    "runtime_status.py": [
+      "services"
+    ],
+    "host.py": [
+      "services"
+    ],
+    "reload_events.py": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "public.py": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

@@ -35,8 +35,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt, pyqtSignal  # noqa: E402
 from PyQt5.QtWidgets import QWidget  # noqa: E402
 
-from app.widgets.message_card import MessageCard  # noqa: E402
-from app.widgets.webview_pool import (  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.webview_pool import (  # noqa: E402
     MAX_IDLE_PER_BUCKET,
     WebViewPool,
 )
@@ -296,7 +296,7 @@ def test_preview_image_signal_connected_after_ensure_rendered(qapp):
     回归现场：v21 引入池化时 _connect/_disconnect_viewer_signals 漏了
     previewImageRequested，所有非 user 卡片图片预览失灵。
     """
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     WebViewPool.set_enabled(True)
     pool = WebViewPool.get_instance()
@@ -312,8 +312,8 @@ def test_preview_image_signal_connected_after_ensure_rendered(qapp):
     try:
         with (
             # 桩的 _view_id=0，属于独立进程池。共享聊天宿主不能借用它。
-            patch("app.widgets.message_card.chat_servo_owner", return_value=None),
-            patch("app.widgets.message_card._should_use_qt_renderer", return_value=False),
+            patch("plugins.qt_frontend.widgets.message_card.chat_servo_owner", return_value=None),
+            patch("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", return_value=False),
             patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
             patch.object(MessageCard, "_on_preview_image", side_effect=calls.append),
         ):

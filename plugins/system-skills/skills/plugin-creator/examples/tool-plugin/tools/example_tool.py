@@ -1,6 +1,6 @@
 """最小工具示例。纯文本计算，不启动外部进程，不向预览或日志输出原文。"""
 
-from app.plugins.sdk import ToolResult, make_summarize_from_preview
+from drifox_zero.sdk import ToolResult, make_summarize_from_preview
 
 
 def _count(text: str) -> ToolResult:

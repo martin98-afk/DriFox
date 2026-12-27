@@ -14,7 +14,7 @@
 """
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
-from app.plugins.sdk import isDarkTheme
+from drifox_zero.sdk import isDarkTheme
 
 
 def _text_color() -> str:

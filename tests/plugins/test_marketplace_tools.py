@@ -28,7 +28,7 @@ _DANGEROUS = {
 
 @pytest.fixture(scope="module")
 def tool_mod():
-    from app.plugins.loaders.plugin_tool_loader import _load_module
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _load_module
 
     mod = _load_module("plugin-marketplace", TOOL_FILE, "system")
     assert mod is not None, "工具模块加载失败（AST guard / 语法）"
@@ -64,8 +64,8 @@ def test_manifest_declares_tools_and_module_prefix():
 
 
 def test_registers_two_tools(tool_mod):
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     tool_mod.register(_PluginRegistryProxy(registry, "plugin-marketplace", ROOT / "plugins"))

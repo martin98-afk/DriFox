@@ -11,11 +11,11 @@
 |------|------|
 | 继承 QObject | 需要信号 / 槽的类必须继承 |
 | 线程安全 | UI 只在主线程动；后台一律 signal → slot |
-| 卡片系统 | 设置类 UI 用 `app/widgets/cards/`（含 floating/ 浮动卡） |
-| 主窗口拆分 | 新逻辑优先放 `app/widgets/modules/`，不要往 `main_widget.py` 堆 |
-| 设计令牌 | 用 `app/utils/design_tokens.py`，不硬编码颜色 |
+| 卡片系统 | 设置类 UI 用 `plugins/qt_frontend/widgets/cards/`（含 floating/ 浮动卡） |
+| 主窗口拆分 | 新逻辑优先放 `plugins/qt_frontend/widgets/modules/`，不要往 `main_widget.py` 堆 |
+| 设计令牌 | 用 `plugins/qt_frontend/utils/design_tokens.py`，不硬编码颜色 |
 | 主题兼容 | 亮 / 暗双修；插件图标同时提供 `icon_path`（深）与 `icon_light_path`（浅） |
-| WebEngine | 共享 profile：`app/core/webengine_profile.py`；实例复用走 `WebViewPool` |
+| WebEngine | 共享 profile：`plugins/qt_frontend/widgets/servo_view.py`；实例复用走 `WebViewPool` |
 | 懒渲染 | 大量条目分批渲染（BATCH_SIZE + 定时器让 Chromium 喘息） |
 
 ## 二、布局与尺寸的坑（真实环境才暴露）
@@ -37,7 +37,7 @@
 
 ## 四、自检清单
 
-- [ ] 找到对应信号并连接（UI 横切事件走 `app/core/ui_event_bus.py`）
+- [ ] 找到对应信号并连接（UI 横切事件走 `plugins/foundation/infra/ui_event_bus.py`）
 - [ ] 亮 / 暗切换不闪烁、不漏色、图标跟着换
 - [ ] 后台线程没直接碰 widget
 - [ ] 长列表 / 大消息实测不卡（有数字）

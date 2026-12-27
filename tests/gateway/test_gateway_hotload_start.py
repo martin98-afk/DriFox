@@ -17,20 +17,22 @@
 
 import pytest
 
-from app.gateway.base import BasePlatformAdapter, SendResult
-from app.plugins.contracts.gateway_platform import GatewayPlatformDef
-from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
-import system_im_core.manager as mgr_mod
+from plugins.integrations.gateway.base import BasePlatformAdapter, SendResult
+from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
+from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
+import im_services.core.manager as mgr_mod
 
 
 @pytest.fixture
 def isolated_singletons(monkeypatch):
     """重置 manager 与 registry 的全局单例，避免测试间相互污染。"""
     monkeypatch.setattr(mgr_mod, "_manager_instance", None)
-    import app.plugins.registries.gateway_platform_registry as reg_mod
+    import plugins.integrations.registries.gateway_platform_registry as reg_mod
 
     monkeypatch.setattr(reg_mod, "_instance", None)
     yield
+    if mgr_mod._manager_instance:
+        mgr_mod._manager_instance.shutdown()
     monkeypatch.setattr(mgr_mod, "_manager_instance", None)
     monkeypatch.setattr(reg_mod, "_instance", None)
 
@@ -60,7 +62,7 @@ class _FakeAdapter(BasePlatformAdapter):
         return SendResult(success=True)
 
     async def get_chat_info(self, chat_id: str):
-        from app.gateway.base import ChatInfo
+        from plugins.integrations.gateway.base import ChatInfo
 
         return ChatInfo()
 
@@ -119,3 +121,34 @@ def test_hotload_via_start_all_async_also_loads(isolated_singletons):
 
     assert "testgw" in mgr.adapters
     assert mgr.adapters["testgw"].is_connected is True
+
+
+def test_reconnect_during_probe_does_not_disconnect_new_connection(isolated_singletons):
+    import asyncio
+    import threading
+    from unittest.mock import AsyncMock
+
+    entered = threading.Event()
+    release = asyncio.Event()
+    adapter = _FakeAdapter()
+    async def probe():
+        entered.set()
+        await asyncio.wait_for(release.wait(), 3)
+        adapter._connected = True
+        return True
+
+    adapter.start = AsyncMock(side_effect=probe)
+    adapter.stop = AsyncMock()
+    definition = GatewayPlatformDef("testgw", "Test", lambda: adapter, is_enabled=lambda: True)
+    GatewayPlatformRegistry.get_instance().register(definition)
+    manager = mgr_mod.create_platform_manager(None, None)
+    manager.start_all_async()
+    assert entered.wait(1)
+    assert manager.get_status()["platforms"]["testgw"]["connecting"]
+    manager.restart_platform_async("testgw")
+    manager._loop.call_soon_threadsafe(release.set)
+    assert manager.start_platform("testgw")
+    status = manager.get_status()["platforms"]["testgw"]
+    assert status["connected"] and not status["connecting"]
+    adapter.start.assert_awaited_once()
+    adapter.stop.assert_not_awaited()

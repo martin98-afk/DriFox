@@ -77,7 +77,7 @@ def hook(event: str, context: dict) -> str:
     window_id = context.get("team_member_id", "") or context.get("window_id", "") or ""
 
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         team = caps_for("team.read")
         if team is None:

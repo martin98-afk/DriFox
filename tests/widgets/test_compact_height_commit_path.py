@@ -19,7 +19,7 @@
 
 import time
 
-from app.widgets.message_card import MessageCard, _SELF_WRITE_GUARD_S
+from plugins.qt_frontend.widgets.message_card import MessageCard, _SELF_WRITE_GUARD_S
 
 
 class _SigStub:
@@ -218,7 +218,7 @@ class TestGroupHeightAuthority:
         assert card.viewer.fixed == [640]
 
     def test_finish_track_reaches_small_positive_target(self, monkeypatch):
-        monkeypatch.setattr("app.widgets.message_card.is_scroll_active", lambda: False)
+        monkeypatch.setattr("plugins.qt_frontend.widgets.message_card.is_scroll_active", lambda: False)
         card = _make_card(streaming=False, height=200, applied=200)
         card._start_finish_height_anim(200, 205)
         for _ in range(6):
@@ -326,7 +326,7 @@ class TestProductionWiring:
     def test_main_widget_uses_prelift_predicate(self):
         import inspect
 
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         src = inspect.getsource(mw.OpenAIChatToolWindow._on_message_card_height_changed)
         assert "sender.wants_outer_max_prelift()" in src, (

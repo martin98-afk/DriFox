@@ -5,10 +5,10 @@ import os
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "manifest-probe"
@@ -113,7 +113,7 @@ def test_lost_schema_or_failed_card_replay_is_repaired(host, monkeypatch):
 
 @pytest.mark.parametrize("route", ["all", "target", "peer", "target-invalid", "all-invalid", "reinstall"])
 def test_settings_sync_without_source_edit_retires_and_restores_once(host, monkeypatch, qtbot, route):
-    from app.plugins.kernel import get_reloader_registry
+    from drifox_zero.kernel import get_reloader_registry
 
     pm, svc, path, _, _, caps = host
     disabled = set()
@@ -194,7 +194,7 @@ def test_full_scan_after_targeted_settings_change_does_not_skip_reversal(host, m
 
 
 def test_settings_read_failure_keeps_last_disabled_policy(host, monkeypatch):
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     pm, _, path, _, _, caps = host
     write(path, _manifest())
@@ -210,3 +210,82 @@ def test_settings_read_failure_keeps_last_disabled_policy(host, monkeypatch):
     assert not pm.sync_disabled_gates()
     assert pm.get_plugin(_NAME).disabled_by_user
     assert caps.resolve_declared(_NAME) == frozenset()
+
+
+def test_malformed_api_version_cannot_expand_permissions_on_reload(host):
+    pm, _, path, _, _, caps = host
+    write(path, json.dumps({"name": _NAME, "api_version": 2}))
+    assert pm.rescan_plugin(_NAME)
+    for api in ("2", True, {}, [2]):
+        write(path, json.dumps({"name": _NAME, "api_version": api}))
+        assert pm.rescan_plugin(_NAME)
+        assert any("capabilities" in w for w in pm.get_plugin(_NAME).manifest_warnings)
+        assert caps.build_pool(surface="ui", plugin=_NAME, host=None).status("process.start") == "undeclared"
+    # 合法旧版插件仍能使用兼容授权，显式清单则继续按列表裁剪。
+    write(path, json.dumps({"name": _NAME}))
+    assert pm.rescan_plugin(_NAME)
+    assert caps.build_pool(surface="ui", plugin=_NAME, host=None)["process.start"]() == "ok"
+    write(path, json.dumps({"name": _NAME, "api_version": "2", "capabilities": ["session.read"]}))
+    assert pm.rescan_plugin(_NAME)
+    assert caps.build_pool(surface="ui", plugin=_NAME, host=None).declared() == {"session.read"}
+
+
+@pytest.mark.parametrize("body", ["{", '{"api_version":"2"}', "x" * (256 * 1024 + 1)], ids=["broken", "api", "size"])
+def test_invalid_early_ui_manifest_keeps_empty_grants(host, body):
+    from plugins.extension_host.capabilities.resolve import _early_ui_grants
+
+    pm, _, path, *_ = host
+    pm._initialized = False
+    write(path, body)
+    namespace = {"__file__": str(path.parents[1] / "ui/__init__.py")}
+    assert _early_ui_grants(_NAME, namespace) == {"declared": frozenset()}
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="需要 POSIX 命名管道")
+def test_manifest_swapped_to_fifo_at_open_fails_without_waiting(tmp_path, monkeypatch):
+    from plugins.extension_host.managers.plugin_manager import _manifest_bytes
+
+    path = tmp_path / "plugin.json"
+    write(path, "{}")
+    original_open = os.open
+
+    def swap_at_open(name, flags, *args, **kwargs):
+        if os.fspath(name) == str(path):
+            path.unlink()
+            os.mkfifo(path)
+            assert flags & os.O_NONBLOCK  # 若回归，立即报错以免测试挂住
+        return original_open(name, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", swap_at_open)
+        with pytest.raises(OSError, match="普通文件"):
+            _manifest_bytes(path)
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "oversize", "pipe"])
+def test_discovery_and_entry_guard_share_manifest_limits(tmp_path, kind, monkeypatch):
+    from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
+    from plugins.extension_host.managers.plugin_manager import _load_manifest_file
+
+    path = tmp_path / ".drifox-plugin/plugin.json"
+    path.parent.mkdir()
+    source = '{"name":"test","module_prefixes":["demo"]}'
+    write(path, source)
+    assert read_manifest_module_prefixes(tmp_path) == ["demo"]
+    if kind == "oversize":
+        write(path, source + " " * (256 * 1024))
+    elif kind == "pipe":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("当前环境不支持命名管道")
+        path.unlink()
+        os.mkfifo(path)
+        monkeypatch.setattr(type(path), "read_text", lambda *a, **kw: pytest.fail("不应打开管道"))
+    else:
+        item = path if kind == "file" else path.parent
+        peer = item.rename(tmp_path / "redirect")
+        try:
+            item.symlink_to(peer, target_is_directory=kind == "directory")
+        except OSError:
+            pytest.skip("当前环境不支持符号链接")
+    assert _load_manifest_file(path) is None
+    assert read_manifest_module_prefixes(tmp_path) == []

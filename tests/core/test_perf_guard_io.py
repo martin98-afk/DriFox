@@ -33,8 +33,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 @pytest.fixture()
 def store(tmp_path):
     """临时 SQLite 的 SessionStore（单例逐例重建，避免跨例串库）。"""
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -52,7 +52,7 @@ def store(tmp_path):
 @pytest.fixture(autouse=True)
 def reset_legacy_flag():
     """project_workdir 迁移为进程内一次性标记，测试间必须重置。"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     ProjectWorkdirRepository._legacy_synced = False
     yield
@@ -87,7 +87,7 @@ def _msg(role: str, content: str, **extra):
 
 def _fresh_db(tmp_path: Path):
     """独立 DatabaseManager 实例（绕开单例，直接连临时文件）。"""
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     db = object.__new__(DatabaseManager)
     db._conn = None
@@ -105,7 +105,7 @@ def _fresh_db(tmp_path: Path):
 
 def test_subagent_log_ensure_table_repeated_keeps_task_fields(store):
     """锁住：ALTER 已存在列必抛异常被吞掉后，任务 CRUD 与序列化产物不变。"""
-    from app.core.store.subagent_log_repository import SubAgentLogRepository
+    from plugins.session_storage.store.subagent_log_repository import SubAgentLogRepository
 
     repo = SubAgentLogRepository(store._db)
     logs = [{"t": 1, "text": "开始"}, {"t": 2, "text": "结束"}]
@@ -140,7 +140,7 @@ def test_subagent_log_ensure_table_repeated_keeps_task_fields(store):
 
 def test_project_workdir_ensure_table_repeated_keeps_mapping(store):
     """锁住：重复 ensure_table 不覆盖已写入路径，list_all / get 逐字段一致。"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     repo = ProjectWorkdirRepository(store._db)
     assert repo.ensure_table() is True
@@ -160,7 +160,7 @@ def test_project_workdir_ensure_table_repeated_keeps_mapping(store):
 
 def test_project_workdir_legacy_migration_conflict_keeps_new_value(tmp_path):
     """锁住：老 key_documents 迁移 ON CONFLICT DO NOTHING，新表值优先不回退。"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     db = _fresh_db(tmp_path)
     try:
@@ -241,7 +241,7 @@ def test_save_session_extras_match_primary_blob(store):
 
 def test_reclaim_freelist_does_not_change_session_payload(store, monkeypatch):
     """锁住：freelist 阈值/回收开关前后，会话字段与消息字节必须完全一致。"""
-    from app.core.store.message_log import revision
+    from plugins.session_storage.store.message_log import revision
 
     repo = store._session_repo
     payload = _session("s-vac", [
@@ -285,7 +285,7 @@ def test_vision_persist_revive_is_byte_identical(tmp_path):
     """锁住：data:image → image_ref → 回读的 data URI 解码后与原始 PNG 逐字节相同。"""
     import json
 
-    from app.core.store.session_repository import (
+    from plugins.session_storage.store.session_repository import (
         _persist_vision_image_blocks_impl,
         revive_vision_image_refs,
     )
@@ -328,7 +328,7 @@ def test_vision_persist_revive_is_byte_identical(tmp_path):
 
 def test_vision_missing_file_keeps_degraded_contract(tmp_path):
     """锁住：引用文件缺失时降级为文字占位块，不抛错、不丢整条消息。"""
-    from app.core.store.session_repository import revive_vision_image_refs
+    from plugins.session_storage.store.session_repository import revive_vision_image_refs
 
     messages = [{
         "role": "user",

@@ -7,14 +7,14 @@ pytest.importorskip("PyQt5")
 
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.cards.card_manager import CardManager, ContainerType, GLOBAL_WINDOW_ID
-from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType, GLOBAL_WINDOW_ID
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture()
 def tm_with_settings(qtbot, qapp, monkeypatch):
-    from app.utils import window_drag_state
+    from plugins.qt_frontend.utils import window_drag_state
 
     monkeypatch.setattr(window_drag_state, "any_window_dragging", False)
     TabManagerWindow._instance = None
@@ -98,7 +98,7 @@ def test_each_settings_tab_uses_its_max_width_and_centers(
 def test_plugin_tab_uses_default_max_width(tm_with_settings, qapp):
     tm, mgr, card = tm_with_settings
     _open_settings(tm, mgr, card, qapp)
-    from app.plugins.registries.ui_plugin_registry import SettingsTabInfo
+    from plugins.qt_frontend.ui_plugin_registry import SettingsTabInfo
 
     class DummyPage(QWidget):
         pass

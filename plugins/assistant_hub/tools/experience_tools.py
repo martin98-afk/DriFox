@@ -14,7 +14,7 @@ manager 获取：只读 sys.modules["assistant_hub_manager"]，
 import sys
 from typing import Any, Dict
 
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 

@@ -137,7 +137,7 @@ def stage_M0_baseline(app, rounds: int) -> List[Dict[str, Any]]:
 
 def stage_M1_no_setmsg(app, rounds: int) -> List[Dict[str, Any]]:
     """M1：MessageCard(role="user") 但不调用 set_message。"""
-    from app.widgets.message_card import MessageCard  # type: ignore
+    from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
     snaps.append(_snap(f"M1:r0:init"))
     chat_widget, layout = _make_chat_widget()
@@ -156,7 +156,7 @@ def stage_M1_no_setmsg(app, rounds: int) -> List[Dict[str, Any]]:
 
 def stage_M2_setplain(app, rounds: int) -> List[Dict[str, Any]]:
     """M2：MessageCard + setPlainText（短文本）。"""
-    from app.widgets.message_card import MessageCard  # type: ignore
+    from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
     snaps.append(_snap(f"M2:r0:init"))
     chat_widget, layout = _make_chat_widget()
@@ -183,7 +183,7 @@ def stage_M2_setplain(app, rounds: int) -> List[Dict[str, Any]]:
 def stage_M6_weakref(app, rounds: int) -> List[Dict[str, Any]]:
     """M6：M3 + weakref 追踪 + gc.get_referrers 定位外部 Python 引用持有者。"""
     import weakref
-    from app.widgets.message_card import MessageCard  # type: ignore
+    from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
     snaps.append(_snap(f"M6:r0:init"))
 
@@ -246,7 +246,7 @@ def stage_M6_weakref(app, rounds: int) -> List[Dict[str, Any]]:
 
 def stage_M3_setmarkdown(app, rounds: int) -> List[Dict[str, Any]]:
     """M3：MessageCard + 长文本（对齐 T1 message 场景）。"""
-    from app.widgets.message_card import MessageCard  # type: ignore
+    from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
     snaps.append(_snap(f"M3:r0:init"))
     chat_widget, layout = _make_chat_widget()
@@ -273,7 +273,7 @@ def stage_M3_setmarkdown(app, rounds: int) -> List[Dict[str, Any]]:
 
 def stage_M4_manual_cleanup(app, rounds: int) -> List[Dict[str, Any]]:
     """M4：M3 + 手动 card.cleanup() 再 deleteLater（验证 cleanup 影响）。"""
-    from app.widgets.message_card import MessageCard  # type: ignore
+    from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
     snaps.append(_snap(f"M4:r0:init"))
     chat_widget, layout = _make_chat_widget()
@@ -318,7 +318,7 @@ def stage_M4_manual_cleanup(app, rounds: int) -> List[Dict[str, Any]]:
 
 def stage_M5_disconnect_signal(app, rounds: int) -> List[Dict[str, Any]]:
     """M5：M3 + 主动 disconnect contentHeightChanged 信号（验证信号影响）。"""
-    from app.widgets.message_card import MessageCard  # type: ignore
+    from plugins.qt_frontend.widgets.message_card import MessageCard  # type: ignore
     snaps: List[Dict[str, Any]] = []
     snaps.append(_snap(f"M5:r0:init"))
     chat_widget, layout = _make_chat_widget()

@@ -56,7 +56,11 @@ function sameRow(a, b) {
         a.tiles.every((tile, i) => sameTile(tile, b.tiles[i]) && tile.pinned === b.tiles[i].pinned));
 }
 function tiles() {
-    const visible = entries.filter(item => !query || `${item.title} ${item.plugin} ${item.kind}`.toLowerCase().includes(query));
+    const words = query.split(/\s+/);
+    const visible = !query ? entries : entries.filter(item => {
+        const text = [item.title, item.plugin, item.kind].join(' ').toLowerCase();
+        return words.every(word => text.includes(word));
+    });
     return [{id:'create-plugin', create:true, title:'创建插件'}, ...visible];
 }
 function groupedRows(items) {
@@ -161,12 +165,22 @@ function entryActions(tile) {
     return actions;
 }
 
-// 颜色按插件标识稳定映射，搜索、固定和重排都不会改变。
-function tileHue(name) {
-    const hues = [32, 182, 344, 268, 217, 248, 13, 158];
-    let hash = 0;
-    for (const ch of name) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-    return hues[hash % hues.length];
+// 颜色以副标题位置文本为唯一键：副标题写什么位置，左图标框、右侧布局框和副标题文本就用同一类别色。
+// 9 类位置各用一套辨识色，浅深色主题由 CSS color-mix 自动适配：副标题随 var(--text) 混色，深色下自然变亮。
+const PLACE_TINTS = Object.freeze({
+    '左侧':      '#2563eb',  // 左 · 蓝
+    '右侧':      '#9333ea',  // 右 · 紫
+    '上方':      '#e11d48',  // 上 · 玫红
+    '下方':      '#f97316',  // 下 · 橙
+    '聊天区':    '#06b6d4',  // 聊天区 · 青
+    '输入框上方': '#eab308', // 输入框上方 · 琥珀黄
+    '独立窗口':  '#10b981',  // 独立窗口 · 翠青绿
+    '点击执行':  '#64748b',  // 点击执行 · 石板灰（区别于一切页面容器色）
+    '新标签页':  '#d946ef',  // 新标签页 · 洋红
+    '选择位置':  '#64748b',  // 兜底中性色
+});
+function tileTint(tile) {
+    return PLACE_TINTS[placement(tile)] || PLACE_TINTS['左侧'];
 }
 
 // 位置入口停留后可直接选，点击则立即展开并保持。指针经过其他卡片时不弹菜单。
@@ -377,7 +391,8 @@ function createTile() {
 function renderTile(tile) {
     if (tile.create) return createTile();
     const card = el('div', 'hub-card');
-    card.style.setProperty('--hue', String(tileHue(tile.plugin || tile.id)));
+    card.style.setProperty('--tint', tileTint(tile));
+    card.dataset.place = placement(tile);
     const open = el('button', 'hub-open');
     open.type = 'button';
     open.title = tile.title;

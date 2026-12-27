@@ -2,11 +2,11 @@
 
 from PyQt5.QtGui import QIcon
 
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.utils.design_tokens import Animations
 
 
 def test_stream_skips_closed_fences_and_hides_split_chart(qapp, monkeypatch):
-    from app.widgets import card_render_core as core
+    from plugins.qt_frontend.widgets import card_render_core as core
     from tests.widgets.test_v2_stream_reveal_slice import _make_viewer
 
     monkeypatch.setenv("DRIFOX_STREAM_SCAN_BLOCK", "0")
@@ -45,7 +45,7 @@ def test_stream_skips_closed_fences_and_hides_split_chart(qapp, monkeypatch):
 
 
 def test_footer_hover_can_reverse_without_intermediate_flash(qtbot, monkeypatch):
-    from app.widgets.message_footer import FooterActions
+    from plugins.qt_frontend.widgets.message_footer import FooterActions
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     actions = FooterActions(None)
@@ -71,7 +71,7 @@ def test_footer_hover_can_reverse_without_intermediate_flash(qtbot, monkeypatch)
 
 
 def test_glow_redundant_request_keeps_time_and_hide_settles(qtbot, monkeypatch):
-    from app.widgets.bottom_input_area import InputGlowUnderlay
+    from plugins.qt_frontend.widgets.bottom_input_area import InputGlowUnderlay
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     glow = InputGlowUnderlay()
@@ -96,8 +96,8 @@ def test_new_message_reuses_existing_fade_and_releases_dropped_card(qapp, monkey
 
     from PyQt5.QtWidgets import QWidget
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.utils.design_tokens import fade_in_widget
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.utils.design_tokens import fade_in_widget
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     host = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)

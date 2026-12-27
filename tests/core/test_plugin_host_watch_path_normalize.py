@@ -14,7 +14,7 @@ watchfiles 吐出的 change_path 是绝对路径。_normalize_watch_path 原先�
 系统插件因 _SYSTEM_PLUGIN_DIR 本就是绝对路径而不受影响。
 """
 
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 
 
 def _make_host() -> PluginHostService:

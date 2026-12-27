@@ -20,9 +20,9 @@ from pathlib import Path
 
 import pytest
 
-from app.core.context.view import ContextView
-from app.core.tools import tool_result_persister as trp
-from app.core.tools.tool_result_persister import ToolResultPersister
+from plugins.conversation_engine.core.context.view import ContextView
+from plugins.tool_runtime.execution import tool_result_persister as trp
+from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
 
 PS_FAIL_HEAD = "[Error] PowerShell 退出码 1:\n"
 BASH_FAIL_HEAD = "[Error] Command exited with code 1:\n"
@@ -31,7 +31,7 @@ BASH_FAIL_HEAD = "[Error] Command exited with code 1:\n"
 def persister(tmp_path, monkeypatch):
     import tempfile
 
-    monkeypatch.setattr(trp, "get_app_data_dir", lambda: Path(tempfile.mkdtemp(dir=tmp_path)))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: Path(tempfile.mkdtemp(dir=tmp_path)))
     return ToolResultPersister("persist-hard")
 
 def _run(persister, name, success, content, tc_id="call_1", single=50_000):

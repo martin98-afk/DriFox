@@ -1,6 +1,6 @@
 """在真实 WebEngine 布局中验证图表落高与用户滚动的时序。"""
 
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 
 def test_chart_growth_keeps_follow_and_respects_reading(qtbot):

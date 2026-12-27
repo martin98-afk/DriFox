@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.widgets.tab_manager_window import (
+from plugins.qt_frontend.widgets.tab_manager_window import (
     _COLLAPSED_PANEL_WIDTH,
     _DEFAULT_PANEL_WIDTH,
     _FRAME_PADDING_X,
@@ -26,7 +26,7 @@ class _StubPanel:
     """最小 TabPanel 替身：只记录紧凑形态同步次数"""
 
     def __init__(self):
-        from app.widgets.tab_manager_window import _EXPANDED_MIN_CONTENT_WIDTH
+        from plugins.qt_frontend.widgets.tab_manager_window import _EXPANDED_MIN_CONTENT_WIDTH
 
         self._collapsed = False
         self._collapsed_by_squeeze = False
@@ -103,7 +103,7 @@ def test_collapsing_animation_does_not_switch_ui_midway(win):
     start = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X  # 201
     end = _COLLAPSED_PANEL_WIDTH + _FRAME_PADDING_X  # 60
 
-    with patch("app.widgets.tab_manager_window.Animations.motion_enabled", return_value=True):
+    with patch("plugins.qt_frontend.widgets.tab_manager_window.Animations.motion_enabled", return_value=True):
         TabManagerWindow._start_sidebar_anim(win, start, end, collapsing=True)
     anim = win._sidebar_anim
     assert anim is not None
@@ -126,7 +126,7 @@ def test_expanding_animation_still_switches_ui_at_expand_line(win):
     start = _COLLAPSED_PANEL_WIDTH + _FRAME_PADDING_X  # 60
     end = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X  # 201
 
-    with patch("app.widgets.tab_manager_window.Animations.motion_enabled", return_value=True):
+    with patch("plugins.qt_frontend.widgets.tab_manager_window.Animations.motion_enabled", return_value=True):
         TabManagerWindow._start_sidebar_anim(win, start, end, collapsing=False)
     assert win._sidebar_anim_ui_switched is False
     anim = win._sidebar_anim
@@ -146,6 +146,6 @@ def test_collapse_without_motion_still_lands_compact_ui(win):
     start = _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X
     end = _COLLAPSED_PANEL_WIDTH + _FRAME_PADDING_X
 
-    with patch("app.widgets.tab_manager_window.Animations.motion_enabled", return_value=False):
+    with patch("plugins.qt_frontend.widgets.tab_manager_window.Animations.motion_enabled", return_value=False):
         TabManagerWindow._start_sidebar_anim(win, start, end, collapsing=True)
     assert win._tab_panel.sync_calls >= 1, "无动效路径仍须落地紧凑形态"

@@ -30,7 +30,7 @@ import pytest
 
 def _get_main_widget_src() -> str:
     repo_root = Path(__file__).resolve().parent.parent.parent
-    return (repo_root / "app" / "main_widget.py").read_text(encoding="utf-8")
+    return (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
 
 
 def _get_target_class() -> ast.ClassDef:
@@ -198,7 +198,7 @@ class TestInvalidationBehavior:
         由于 OpenAIChatToolWindow 依赖极重，直接实例化会失败。
         这里走一个轻量替身：跳过 __init__，仅设置必要属性，复用真实方法。
         """
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         widget = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         widget._window_id = "win_test_01"
@@ -304,7 +304,7 @@ class TestRerenderWelcomeCard:
     """
 
     def _make_widget(self):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         widget = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         widget._window_id = "win_rerender_01"

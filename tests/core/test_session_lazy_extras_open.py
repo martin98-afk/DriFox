@@ -24,8 +24,8 @@ if str(_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.core.store.session_store import SessionStore  # noqa: E402
-from app.utils.db_manager import DatabaseManager  # noqa: E402
+from plugins.session_storage.store.session_store import SessionStore  # noqa: E402
+from plugins.session_storage.utils.db_manager import DatabaseManager  # noqa: E402
 
 OFFLOAD_KEYS = ("reasoning_content", "arguments", "diff")
 
@@ -140,7 +140,7 @@ def test_full_reload_after_lazy_equals_get_full_messages(store):
         pending = pending[200:]
         extras = repo.load_extras_for_session(sid, batch)
         if extras:
-            from app.core.store.session_repository import merge_extras_into
+            from plugins.session_storage.store.session_repository import merge_extras_into
 
             merge_extras_into(got, extras)
     full = repo.get_full_messages(sid)

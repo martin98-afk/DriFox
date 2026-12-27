@@ -13,7 +13,7 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 @pytest.fixture()
 def viewer(qtbot):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     try:
         v = CodeWebViewer()
@@ -38,7 +38,7 @@ def _wheel(dy: int) -> QWheelEvent:
 
 @pytest.mark.parametrize(("armed", "inner", "outer_receives"), [(False, True, True), (True, False, True), (True, True, False)])
 def test_servo_widget_routes_wheel_once(viewer, monkeypatch, armed, inner, outer_receives):
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
     calls = []
     monkeypatch.setattr(viewer, "_route_wheel_to_chat_area", lambda event: calls.append("outer") or True)
     monkeypatch.setattr(ServoView, "wheelEvent", lambda self, event: calls.append("inner"))
@@ -129,7 +129,7 @@ def test_page_freeze_only_checks_the_last_hide(viewer, qtbot, monkeypatch):
 
 def test_height_payload_parses_inner_scrollable_field():
     """[WHEEL-ARM] 第 6 字段解析：'1'/'0'/缺失 三态。"""
-    from app.widgets.card_viewers import _parse_height_payload
+    from plugins.qt_frontend.widgets.card_viewers import _parse_height_payload
 
     # 新骨架：6 字段齐全
     assert _parse_height_payload("400|0|400|1|123|1")[5] is True
@@ -148,7 +148,7 @@ def test_inner_scrollable_signal_wired():
     import os
 
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    src = io.open(os.path.join(root, "app", "widgets", "card_viewers.py"), encoding="utf-8").read()
+    src = io.open(os.path.join(root, "plugins", "qt_frontend", "widgets", "card_viewers.py"), encoding="utf-8").read()
     assert "bodyInnerScrollableChanged" in src, "必须存在内层可滚信号"
     assert "_on_inner_scrollable_reported" in src, "必须存在缓存方法"
     assert "_wheel_belongs_to_outer" in src, "兜底判据必须含内层容器可滚性"

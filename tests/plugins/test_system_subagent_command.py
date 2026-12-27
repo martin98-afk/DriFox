@@ -51,16 +51,16 @@ def env(monkeypatch):
     host = object()
 
     monkeypatch.setattr(
-        "app.plugins.capabilities.resolve.active_main_widget", lambda: host
+        "plugins.extension_host.capabilities.resolve.active_main_widget", lambda: host
     )
     monkeypatch.setattr(
-        "app.plugins.capabilities.resolve.pool_for", lambda *a, **k: pool
+        "plugins.extension_host.capabilities.resolve.pool_for", lambda *a, **k: pool
     )
     return state, pool
 
 
 def test_create_branch_degrades(env):
-    from app.core.commands.command_manager import CommandNeedDegrade
+    from plugins.conversation_engine.core.commands.command_manager import CommandNeedDegrade
 
     with pytest.raises(CommandNeedDegrade) as exc:
         _handler.handle_command("--create=写一个审查智能体")
@@ -70,7 +70,7 @@ def test_create_branch_degrades(env):
 
 def test_no_active_window_is_noop(env, monkeypatch):
     state, _pool = env
-    monkeypatch.setattr("app.plugins.capabilities.resolve.active_main_widget", lambda: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve.active_main_widget", lambda: None)
 
     _handler.handle_command("")
 
@@ -117,7 +117,7 @@ def test_no_args_adds_running_tasks_to_panel(env, monkeypatch):
         manager = _Manager()
 
     # 管理器归插件：命令经窗口服务表取门面（不再是 pool["subagent.run"]）
-    from app.plugins.registries.window_services import get_window_services
+    from plugins.qt_frontend.window_services import get_window_services
 
     services = get_window_services()
     services.register("subagent", _Facade(), plugin_name="system-subagent")
@@ -127,7 +127,7 @@ def test_no_args_adds_running_tasks_to_panel(env, monkeypatch):
             return panel
 
     monkeypatch.setattr(
-        "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+        "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
         classmethod(lambda cls: _Registry()),
     )
 

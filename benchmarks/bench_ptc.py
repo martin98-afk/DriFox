@@ -47,14 +47,14 @@ if HEAVY_MAIN:
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
     try:
-        from app.ui import setFontFamilies  # noqa: F401
+        from plugins.qt_frontend.qt import setFontFamilies  # noqa: F401
 
-        from app.core.workers.chat_worker import OpenAIChatWorker  # noqa: F401
+        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker  # noqa: F401
     except Exception as exc:  # 装不上 GUI 栈时降级为轻宿主，并在 meta 里标出来
         HEAVY_MAIN = f"failed: {type(exc).__name__}"
 
 SCHEMA = "drifox.ptc-bench/1"
-GROUPS = ("engine", "batch", "parallel", "direct", "volume", "fail")
+GROUPS = ("engine", "output", "batch", "parallel", "direct", "volume", "fail")
 _SKIP_DIRS = frozenset(
     {
         ".git",
@@ -91,15 +91,15 @@ def build_worker():
     """真实插件注册 + ToolExecutor + 全放行审批回调的最小 Worker。"""
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
-    import app.tools as tools_pkg
+    import plugins.tool_runtime.toolkit as tools_pkg
 
     # 避免别名查询触发全局插件 watcher，污染后续测量
     tools_pkg._plugin_tools_loaded = True
 
-    from app.core.tools.tool_executor import ToolExecutor
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.plugins.loaders.plugin_tool_loader import _run_register
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     try:
         from loguru import logger
@@ -307,6 +307,44 @@ def bench_engine(worker, rounds: int) -> dict:
     return out
 
 
+def bench_output(worker, rounds: int) -> dict:
+    """每轮校验真实 QuickJS 输出，覆盖多次追加、宽字符计量和超限摘要。"""
+    results = {}
+    for label, code, expected in (
+        ("small", "emit(1)", 1),
+        ("append", "for(let i=0;i<64;i++) emit([i,'中🙂'.repeat(48)])", [[i, "中🙂" * 48] for i in range(64)]),
+        ("unicode", "emit('中🙂'.repeat(4000))", "中🙂" * 4000),
+        ("preview", "emit('中🙂'.repeat(100000))", None),
+    ):
+
+        def run_checked(code=code, expected=expected):
+            _, row = ptc(worker, code)
+            if not row.get("success"):
+                raise RuntimeError(f"PTC 输出失败：{str(row.get('content'))[:100]}")
+            body = row["content"]
+            value = json.loads(body)
+            if expected is not None:
+                if value != expected:
+                    raise RuntimeError("PTC 输出与输入不符")
+            else:
+                head, tail = value["preview"].split("\n…\n")
+                if not (
+                    value["truncated"]
+                    and value["original_bytes"] == 700002
+                    and head.startswith('"中🙂')
+                    and tail.endswith('中🙂"')
+                    and len((head + tail).encode()) + value["preview_omitted_bytes"] == 700002
+                    and len(body.encode()) <= value["limit_bytes"] == 32768
+                ):
+                    raise RuntimeError("PTC 超限预览或字节核对失败")
+            return len(body.encode())
+
+        stat, size = measure(run_checked, rounds)
+        stat["extra"] = {"output_bytes": size}
+        results[f"ptc.emit_{label}"] = stat
+    return results
+
+
 def bench_batch(worker, rounds: int, paths: list[str], lines: int) -> dict:
     """固定 20 次 read，切成 1 / 4 / 20 个 PTC 程序，量化固定开销摊薄。"""
     out = {}
@@ -499,6 +537,8 @@ def main() -> int:
 
     if "engine" in chosen:
         results.update(bench_engine(worker, args.rounds))
+    if "output" in chosen:
+        results.update(bench_output(worker, args.rounds))
     if "batch" in chosen:
         results.update(bench_batch(worker, args.rounds, paths, args.lines))
     if "parallel" in chosen:

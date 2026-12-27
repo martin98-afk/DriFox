@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 PROBE = """
 (function(){
@@ -48,7 +48,7 @@ def main() -> None:
 
     card = MessageCard(role="assistant")
     # 完整走真实历史加载函数（与 main_widget 同路径）
-    from app.widgets.ui_helpers import render_batch_to_assistant_card
+    from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
     batch = [
         {"role": "user", "content": "开始"},
@@ -79,7 +79,7 @@ def main() -> None:
         QTimer.singleShot(100, run_batch)
 
     def run_batch() -> None:
-        from app.widgets.ui_helpers import render_batch_to_assistant_card
+        from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
         render_batch_to_assistant_card(card, batch, immediate_render=False)
         print("[step] render_batch 完成，1.5s 后 probe", flush=True)

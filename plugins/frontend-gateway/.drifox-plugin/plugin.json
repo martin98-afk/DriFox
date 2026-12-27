@@ -1,0 +1,29 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "frontend-gateway",
+  "display_name": {"zh": "前端会话网关"},
+  "description": "给本机进程和移动端提供版本化的会话命令、状态和事件。仅在显式启动时监听。",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {"services": true},
+  "service_contracts": {
+    "service.frontend-gateway:serve": {
+      "summary": "按需启动会话传输，调用者负责停止和关闭",
+      "surfaces": ["ui"],
+      "version": 1,
+      "signature": "(*, port, stdio, output, stopped, token='')",
+      "returns": "包含 address 和 close 的字典"
+    }
+  },
+  "capabilities": [
+    "service.frontend-gateway:serve",
+    "session.command",
+    "session.state",
+    "session.library",
+    "session.events"
+  ]
+}

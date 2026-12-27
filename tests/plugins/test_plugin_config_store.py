@@ -5,16 +5,16 @@ import json
 
 import pytest
 
-from app.plugins.contracts.plugin_config import parse_config_schema
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.plugins.managers.plugin_config_store import PluginConfigStore
+from plugins.extension_host.contracts.plugin_config import parse_config_schema
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
 
 @pytest.fixture()
 def store_env(tmp_path, monkeypatch):
     """把 app_data_dir 指到临时目录，隔离真实用户数据。"""
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
-    import app.plugins.managers.plugin_config_store as pcs
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
+    import plugins.extension_host.managers.plugin_config_store as pcs
 
     pcs._read_cache.clear()  # 模块级缓存隔离：防其它测试残留条目撞路径
     reg = PluginConfigRegistry.get_instance()
@@ -173,7 +173,7 @@ class TestReadCache:
     """[E7-A] 读盘进程级缓存：mtime 键命中、写失效、拷贝隔离、reset 失效。"""
 
     def _loads_counter(self, monkeypatch):
-        import app.plugins.managers.plugin_config_store as pcs
+        import plugins.extension_host.managers.plugin_config_store as pcs
 
         calls = {"n": 0}
         real = pcs.json.loads
@@ -193,6 +193,31 @@ class TestReadCache:
         assert s.get("plug-x", "api_key") == "k1"
         assert s.get_all("plug-x")["api_key"] == "k1"
         assert calls["n"] == 0, f"二次读应命中缓存零 parse，实测 {calls['n']} 次"
+
+    def test_missing_file_rechecks_migration_and_data_root(self, store_env):
+        import os
+
+        from tools.eol_guard import write_text_keep_eol
+
+        root, monkeypatch = store_env
+        store = PluginConfigStore()
+        assert store.get("plug-x", "verbose") is False
+        legacy = root / "plugins" / "plug-x" / "config.json"
+        legacy.parent.mkdir(parents=True)
+        write_text_keep_eol(legacy, '{"verbose":true}')
+        assert store.get("plug-x", "verbose") is True
+        assert not legacy.exists()
+        stored = root / "plugin_data" / "plug-x" / "config.json"
+        before = stored.stat().st_mtime_ns
+        stored.unlink()
+        assert store.get("plug-x", "verbose") is False
+        write_text_keep_eol(stored, '{"verbose":false}')
+        os.utime(stored, ns=(before, before))
+        assert store.get("plug-x", "verbose") is False
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: root / "other")
+        assert store.set_values("plug-x", {"verbose": True})
+        assert store.get("plug-x", "verbose") is True
+        assert json.loads(stored.read_text(encoding="utf-8")) == {"verbose": False}
 
     def test_external_modify_bypasses_cache(self, store_env):
         """外部直改文件（mtime 变）→ 下次读失效重读新值。"""

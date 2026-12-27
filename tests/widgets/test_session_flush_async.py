@@ -29,7 +29,7 @@ import pytest
 pytest.importorskip("PyQt5.QtWidgets")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _load_method(name: str) -> ast.FunctionDef:

@@ -219,7 +219,7 @@ console.log(JSON.stringify(out));
 
 
 def _extract_patch_js() -> str:
-    src = (_ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    src = (_ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
     i = src.find("function _applyBlockMeta")
     j = src.find("// ===== B1 差量渲染：未闭合尾部行内渲染")
     seg = src[i:j]

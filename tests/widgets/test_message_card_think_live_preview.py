@@ -3,7 +3,7 @@
 
 import sys
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     MessageCard,
     _render_think_block,
     _render_think_block_lightweight,
@@ -158,7 +158,7 @@ def test_inline_think_continues_after_tag_only_first_chunk():
 
 def test_native_think_card_updates_live_plain_text(qapp):
     from PyQt5.QtCore import Qt
-    from app.widgets.markdown_block_viewer import ThinkCard
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ThinkCard
 
     card = ThinkCard("<b>首段</b>", completed=False)
     assert card._title_label.isHidden()
@@ -195,8 +195,8 @@ def test_history_batch_reasoning_independent_blocks():
 
 
 def test_native_think_spinner_follows_visibility(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
-    from app.widgets.markdown_block_viewer import ThinkCard
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ThinkCard
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     card = ThinkCard("思考内容")
@@ -217,8 +217,8 @@ def test_native_think_spinner_follows_visibility(qtbot, monkeypatch):
 
 def test_native_think_body_on_expand_and_retarget(qtbot, monkeypatch):
     from PyQt5.QtCore import QPropertyAnimation
-    from app.utils.design_tokens import Animations
-    from app.widgets.markdown_block_viewer import ThinkCard
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ThinkCard
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     card = ThinkCard("第一段", completed=False)
@@ -240,7 +240,7 @@ def test_native_think_body_on_expand_and_retarget(qtbot, monkeypatch):
 
 
 def test_native_and_legacy_think_summary_titles(qtbot):
-    from app.widgets.markdown_block_viewer import ThinkCard
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ThinkCard
 
     raw = "**Plan****Check <b>**"
     card = ThinkCard(raw, completed=False)

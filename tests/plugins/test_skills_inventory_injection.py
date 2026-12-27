@@ -33,7 +33,7 @@ def patch_sdk(monkeypatch):
     """替换 hook 依赖的 SDK 符号：技能来源、启用名单、会话快照。"""
 
     def _install(skills, enabled=(), messages=None):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir=None: skills)
 
@@ -99,7 +99,7 @@ def test_large_skill_inventory_and_changes_have_bounded_previews(skills_hook, pa
 def test_skill_and_mcp_paging(patch_sdk, monkeypatch, tmp_path):
     from importlib import import_module
 
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     interaction = import_module("plugins.system-interact.tools.interaction_tools")
     entries = _skills(*[(f"skill{i}", "d" * 400, True) for i in range(50)])
@@ -115,7 +115,7 @@ def test_skill_and_mcp_paging(patch_sdk, monkeypatch, tmp_path):
 
 
 def test_short_inventory_preserves_full_skill_description(skills_hook, patch_sdk, tmp_path):
-    from app.utils.utils import _parse_skill_dir
+    from plugins.foundation.utils.utils import _parse_skill_dir
     from tools.eol_guard import write_text_keep_eol
 
     file = tmp_path / "SKILL.md"
@@ -131,3 +131,18 @@ def test_short_inventory_preserves_full_skill_description(skills_hook, patch_sdk
     assert skill["description"] == "详细的使用条件和说明"
     skill["short_description"] = " "
     assert "详细的使用条件和说明" in skills_hook.hook("SessionStart", {})
+
+
+def test_visualization_brief_reaches_session_and_prompt(skills_hook, patch_sdk):
+    """核对真实技能包的短说明能进入两个入口，且遵守启用名单。"""
+    from plugins.foundation.utils.utils import _parse_skill_dir
+
+    path = _HOOKS_DIR.parents[1] / "system-skills/skills/visualization"
+    skill = _parse_skill_dir(path, "system-skills", True)
+    brief = skill["short_description"]
+    assert "主动" in brief and len(brief) <= 120
+    patch_sdk([skill], enabled=(skill["name"],))
+    for event in ("SessionStart", "BuildSystemPrompt"):
+        assert brief in skills_hook.hook(event, {})
+    patch_sdk([skill], enabled=())
+    assert brief not in skills_hook.hook("SessionStart", {})

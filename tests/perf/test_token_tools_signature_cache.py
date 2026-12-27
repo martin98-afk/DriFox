@@ -2,7 +2,7 @@
 """工具 schema 指纹缓存（P1/P2）回归与微基准（perf audit task-3 补充）。
 
 被测改动（f2240c233，docs/perf/audit-2026-11-15.md P1/P2）：
-    - app/core/infra/token_estimator.py 新增 `_tools_signature`：
+    - plugins/foundation/infra/token_estimator.py 新增 `_tools_signature`：
       对 tools 列表按 `is` 身份缓存 `hash(str(tools))` 指纹，
       count_messages_tokens 每轮不再全量 str() 序列化 100KB 级 schema。
     - 新增 `(_lookup|_set)_tools_tokens_cache`：count_tools_tokens 按
@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-from app.core.infra import token_estimator as te
+from plugins.foundation.infra import token_estimator as te
 
 
 class _SpyReprDict(dict):

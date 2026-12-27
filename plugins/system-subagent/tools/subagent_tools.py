@@ -6,9 +6,9 @@ import uuid
 import orjson
 from loguru import logger
 
-from app.plugins.contracts.subagent import model_tier_parameter
-from app.plugins.sdk import ToolResult
-from app.plugins.sdk import make_summarize_from_preview
+from drifox_zero.sdk import model_tier_parameter
+from drifox_zero.sdk import ToolResult
+from drifox_zero.sdk import make_summarize_from_preview
 
 GROUP_SUBAGENT = "子代理"
 
@@ -189,6 +189,16 @@ def _inject_subagent_result(
     send_kwargs = {"mode": mode, "hook_event": "SubAgentFinished"}
     if task_id != "__batch_summary__":
         send_kwargs["event_id"] = task_id
+        send_kwargs["subagent_mail"] = {
+            "kind": "final",
+            "label": str(agent_name or "子代理"),
+            "agent": str(agent_name or ""),
+            "prompt": str(task_description or ""),
+            "body": str(result),
+            "thread_id": "",
+            "turn_id": str(task_id),
+            "event_id": str(task_id),
+        }
     return bool(send(content, **send_kwargs))
 
 

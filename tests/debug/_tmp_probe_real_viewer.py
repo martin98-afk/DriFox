@@ -20,8 +20,8 @@ app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"
 
 
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 VIEWPORT_H = 400
 CARD_H = 300
@@ -148,7 +148,7 @@ p(f"滚到底: value={v0} max={sb.maximum()}")
 
 # 真实 detach 路径：让 _try_detach_card_viewer 用真实实现
 win._try_detach_card_viewer = lambda card: card.detach_viewer()
-from app.main_widget import OpenAIChatToolWindow as W  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as W  # noqa: E402
 
 win._try_detach_card_viewer = W._try_detach_card_viewer.__get__(win, W)
 
@@ -159,7 +159,7 @@ for _ in range(2):
     app.processEvents()
 p(f"after detach: value={sb.value()} 焦点={type(QApplication.focusWidget()).__name__ if QApplication.focusWidget() else None}")
 
-from app.widgets.ui_helpers import delete_widgets_from_layout  # noqa: E402
+from plugins.qt_frontend.widgets.ui_helpers import delete_widgets_from_layout  # noqa: E402
 
 p("\n=== step2: delete card0 (card.hide) ===")
 delete_widgets_from_layout([card0], lay)

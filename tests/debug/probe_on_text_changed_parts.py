@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.bottom_input_area import SendableTextEdit, _PLACEHOLDER_RE  # noqa: E402
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit, placeholder_names  # noqa: E402
 
 
 def make_text(n_chars: int, line_len: int = 80) -> str:
@@ -66,7 +66,7 @@ def probe(n_chars: int):
 
     _, t_toplain = ms(box.toPlainText)
     _, t_strip = ms(lambda: text.strip())
-    _, t_findall = ms(lambda: _PLACEHOLDER_RE.findall(text))
+    _, t_findall = ms(lambda: placeholder_names(text))
     _, t_docsize = ms(lambda: box.document().size())
     box._adjusting_height = False
     _, t_adjust = ms(box._adjust_height_to_content)
@@ -74,7 +74,7 @@ def probe(n_chars: int):
 
     print(f"  toPlainText()               {t_toplain:9.2f} ms", flush=True)
     print(f"  text.strip()                {t_strip:9.2f} ms", flush=True)
-    print(f"  _PLACEHOLDER_RE.findall     {t_findall:9.2f} ms", flush=True)
+    print(f"  placeholder_names     {t_findall:9.2f} ms", flush=True)
     print(f"  document().size()           {t_docsize:9.2f} ms", flush=True)
     print(f"  _adjust_height_to_content   {t_adjust:9.2f} ms", flush=True)
     print(f"  _sync_placeholder_removals  {t_syncph:9.2f} ms", flush=True)

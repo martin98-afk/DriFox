@@ -31,8 +31,8 @@ if _REPO_ROOT not in sys.path:
 from PyQt5.QtCore import QEventLoop, QSize, QTimer
 from PyQt5.QtWidgets import QApplication, QSplitter, QVBoxLayout, QWidget
 
-from app.widgets.cards.card_container import BottomCardContainer, CardContainer
-from app.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer, CardContainer
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
 
 _APP_HOLDER: list = []

@@ -13,7 +13,7 @@
 
 import pytest
 
-from app.core.store.session_store import SessionStore
+from plugins.session_storage.store.session_store import SessionStore
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def store(tmp_path):
     except Exception:
         pass
     SessionStore._instance = None
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None
@@ -39,9 +39,9 @@ def store(tmp_path):
 @pytest.fixture
 def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
-    monkeypatch.setattr("app.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.get_session_storage", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -129,7 +129,7 @@ class TestAddUserMessageHookEvent:
 
     def test_with_hook_event_writes_field(self):
         """传 _hook_event="TeamMail" → 消息带 _hook_event 字段。"""
-        from app.core.conversation.chat_session import ChatSession
+        from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
         s = ChatSession()
         s.add_user_message("你好", _hook_event="TeamMail")
@@ -139,7 +139,7 @@ class TestAddUserMessageHookEvent:
 
     def test_without_hook_event_no_field(self):
         """不传 _hook_event → 消息不带该字段（历史行为不变）。"""
-        from app.core.conversation.chat_session import ChatSession
+        from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
         s = ChatSession()
         s.add_user_message("你好")
@@ -147,7 +147,7 @@ class TestAddUserMessageHookEvent:
 
     def test_with_params_and_hook_event(self):
         """params 与 _hook_event 可共存，互不影响。"""
-        from app.core.conversation.chat_session import ChatSession
+        from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
         s = ChatSession()
         s.add_user_message("你好", params={"a": 1}, _hook_event="TeamMail")
@@ -166,7 +166,7 @@ class TestProcessTeamTaskHookEvent:
     def test_non_stream_mail_passes_hook_event(self):
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         win._window_id = "w1"
@@ -185,7 +185,7 @@ class TestProcessTeamTaskHookEvent:
         """预设问题路径不传 hook_event（None）→ 行为不变。"""
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
         OpenAIChatToolWindow.send_preset_question(win, "你好")
@@ -204,7 +204,7 @@ class TestProcessTeamTaskHookEvent:
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         captured = {}
 
@@ -248,7 +248,7 @@ class TestActionQueueBackgroundSendHookEvent:
     def test_background_send_forwards_hook_event(self):
         from types import SimpleNamespace
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         captured = {}
 
@@ -437,7 +437,7 @@ class TestPreSendWorkerHookEventPassthrough:
     def _make_worker(hook_event):
         from unittest.mock import MagicMock
 
-        from app.core.engines.ui.engine import _PreSendWorker
+        from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
 
         return _PreSendWorker(
             hook_mgr=None, session=MagicMock(), user_text="你好", content_to_store="你好",
@@ -451,7 +451,7 @@ class TestPreSendWorkerHookEventPassthrough:
         from unittest.mock import patch
 
         worker = self._make_worker("TeamMail")
-        with patch("app.tools.get_builtin_tools_schema", return_value=[]):
+        with patch("plugins.tool_runtime.toolkit.get_builtin_tools_schema", return_value=[]):
             worker.run()
         worker._session.add_user_message.assert_called_once_with(content="你好", _hook_event="TeamMail")
 
@@ -460,6 +460,6 @@ class TestPreSendWorkerHookEventPassthrough:
         from unittest.mock import patch
 
         worker = self._make_worker(None)
-        with patch("app.tools.get_builtin_tools_schema", return_value=[]):
+        with patch("plugins.tool_runtime.toolkit.get_builtin_tools_schema", return_value=[]):
             worker.run()
         worker._session.add_user_message.assert_called_once_with(content="你好")

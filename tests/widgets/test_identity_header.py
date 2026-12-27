@@ -11,8 +11,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import QApplication
 
-from app.core.infra.message_identity import BUILTIN_AVATAR_DRIFOX, MessageIdentity
-from app.widgets.modules import identity_header as ih
+from plugins.foundation.infra.message_identity import BUILTIN_AVATAR_DRIFOX, MessageIdentity
+from plugins.qt_frontend.widgets.modules import identity_header as ih
 
 
 @pytest.fixture(scope="module")
@@ -250,7 +250,7 @@ def test_name_label_font_and_size(qapp):
     assert label.font().bold()
 
     # 身份行属于界面，对话正文的字体配置不影响名称。
-    from app.utils.design_tokens import _get_global_font
+    from plugins.qt_frontend.utils.design_tokens import _get_global_font
     from PyQt5.QtGui import QFont
 
     expected = QFontInfo(QFont(_get_global_font())).family()

@@ -21,7 +21,7 @@ description: 助手创建向导（assistant_hub 专用）。当用户说「新�
 2. 没带 → 自己算，不要猜、不要用相对路径：
 
 ```bash
-python -c "from app.utils.utils import get_app_data_dir; p=get_app_data_dir()/'assistant_hub'; p.mkdir(parents=True, exist_ok=True); print(p.resolve())"
+python -c "import plugins; from drifox_zero.sdk import get_app_data_dir; p=get_app_data_dir()/'assistant_hub'; p.mkdir(parents=True, exist_ok=True); print(p.resolve())"
 ```
 
 在 DriFox 项目根执行（bash 工作目录已是项目根时直接跑）。Windows 打包版通常对应 `~/.drifox/assistant_hub`，开发环境对应 `<项目根>/.drifox/assistant_hub`；但只有命令打印的或消息里给的路径才算准。拿到后即 `<助手根目录>`，下文所有写盘都以它为准。

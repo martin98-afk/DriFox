@@ -4,7 +4,7 @@
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import (
+from plugins.qt_frontend.ui_plugin_registry import (
     ContextMenuActionInfo,
     InputButtonInfo,
     SettingsCardInfo,

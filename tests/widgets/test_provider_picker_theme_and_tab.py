@@ -18,7 +18,7 @@ from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QLabel, QWidget
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -51,15 +51,15 @@ class TestPickerThemeFollow:
     def test_card_exposes_refresh_style(self, _qapp, registry):
         """卡片墙必须实现 refresh_style —— 宿主 BaseSettingsCard 的
         _refresh_content_children 按 hasattr 级联，缺了它就永远停在构建时主题"""
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         card = ProviderPickerCard()
         assert hasattr(card, "refresh_style"), "ProviderPickerCard 必须能被主题刷新链级联到"
 
     def test_tile_style_rebuilt_on_refresh(self, _qapp, registry, monkeypatch):
         """refresh_style 后 tile 背景/文字取当前主题 token（不是构建时那份）"""
-        from app.utils.design_tokens import Colors
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.utils.design_tokens import Colors
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         card = ProviderPickerCard()
         tile = card.tiles()[0]
@@ -79,8 +79,8 @@ class TestPickerThemeFollow:
 
     def test_group_header_style_rebuilt_on_refresh(self, _qapp, registry, monkeypatch):
         """组头（色条 + 组名标签）也要跟随主题重建"""
-        from app.utils.design_tokens import Colors
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.utils.design_tokens import Colors
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         card = ProviderPickerCard()
         assert card._headers, "组头引用必须记录，否则 refresh 无从重刷"
@@ -95,8 +95,8 @@ class TestPickerThemeFollow:
 
     def test_custom_entry_header_follows_theme(self, _qapp, registry, monkeypatch):
         """「其他（1）」组头是唯一传 color=None 的（跟随 TEXT_MUTED），须一并刷新"""
-        from app.utils.design_tokens import Colors
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.utils.design_tokens import Colors
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         card = ProviderPickerCard()
         _anchor, label, color = card._headers[-1]
@@ -116,15 +116,15 @@ class TestPickerThemeFollow:
 class TestPickerTitlebarTab:
     def test_picker_registered_as_global_replace_card(self):
         """provider_picker 须在全局替换卡白名单，否则显隐事件被直接忽略"""
-        from app.widgets.tab_manager_window import GLOBAL_REPLACE_TITLES, KNOWN_GLOBAL_REPLACE_CARDS
+        from plugins.qt_frontend.widgets.tab_manager_window import GLOBAL_REPLACE_TITLES, KNOWN_GLOBAL_REPLACE_CARDS
 
         assert "provider_picker" in KNOWN_GLOBAL_REPLACE_CARDS
         assert GLOBAL_REPLACE_TITLES["provider_picker"] == "供应商"
 
     def test_visibility_event_adds_tab(self, qtbot, monkeypatch):
         """卡片显示 → 标题栏出现「供应商」tab"""
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
-        from app.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
         TabManagerWindow._instance = None
         tm = TabManagerWindow.create_instance()
@@ -138,10 +138,10 @@ class TestPickerTitlebarTab:
 
         reg = MagicMock()
         reg.get_floating_cards.return_value = {}
-        monkeypatch.setattr("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: reg)
+        monkeypatch.setattr("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: reg)
         cm = MagicMock()
         cm.is_card_visible.side_effect = lambda cid, wid: False
-        monkeypatch.setattr("app.widgets.cards.card_manager.CardManager.get_instance", lambda: cm)
+        monkeypatch.setattr("plugins.qt_frontend.widgets.cards.card_manager.CardManager.get_instance", lambda: cm)
 
         try:
             tm._on_card_visibility_changed({"card_id": "provider_picker", "visible": True})
@@ -161,7 +161,7 @@ class TestPickerTitlebarTab:
 class TestModelTableHeaderTheme:
     def test_header_has_object_name(self, _qapp):
         """表头必须带 modelTableHeader objectName —— QSS 选择器的唯一锚点"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         editor = ModelListEditorWidget(models=["deepseek-v4-flash"])
         assert editor.headerWidget.objectName() == "modelTableHeader"
@@ -171,8 +171,8 @@ class TestModelTableHeaderTheme:
         from PyQt5.QtGui import QPalette
         from PyQt5.QtWidgets import QLabel
 
-        from app.utils.design_tokens import Colors
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.utils.design_tokens import Colors
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         Colors.refresh()
         editor = ModelListEditorWidget(models=["deepseek-v4-flash"])
@@ -199,7 +199,7 @@ class TestSystemCardFrameBreadcrumb:
 
     def test_set_and_clear(self, _qapp):
         """设置两项 → title 隐藏面包屑显示；清空 → 恢复 title"""
-        from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+        from plugins.qt_frontend.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
         card = BaseSettingsCard("服务商", icon_svg="大模型")
         card.show()
@@ -225,7 +225,7 @@ class TestSystemCardFrameBreadcrumb:
 
     def test_ancestor_click_invokes_handler(self, _qapp):
         """点祖先项触发 handler；当前项不可点"""
-        from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+        from plugins.qt_frontend.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
         card = BaseSettingsCard("服务商", icon_svg="大模型")
         hits = []
@@ -245,8 +245,8 @@ class TestSystemCardFrameBreadcrumb:
 
     def test_refresh_restyles(self, _qapp, monkeypatch):
         """主题刷新重刷面包屑颜色"""
-        from app.utils.design_tokens import Colors
-        from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+        from plugins.qt_frontend.utils.design_tokens import Colors
+        from plugins.qt_frontend.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
         card = BaseSettingsCard("服务商", icon_svg="大模型")
         card.set_breadcrumb([{"text": "服务商", "handler": lambda: None}, {"text": "x"}])
@@ -268,7 +268,7 @@ class TestSystemCardFrameBreadcrumb:
         终案：_apply_breadcrumb_styles 先把 title 规格化到当前档，再克隆同一
         QFont 给每项——无论档位何时变化，面包屑与 title 恒等。
         """
-        from app.widgets.cards.settings.system_card_frame import SystemCardFrame
+        from plugins.qt_frontend.widgets.cards.settings.system_card_frame import SystemCardFrame
 
         card = SystemCardFrame()
         card.set_title_text("服务商")
@@ -294,9 +294,9 @@ class TestProviderCardNav:
         """构建最小可用的 GlobalCardController（CardManager/注册表打桩）"""
         from unittest.mock import MagicMock
 
-        from app.plugins.registries.provider_registry import ProviderRegistry
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID  # noqa: F401 （供断言引用）
-        from app.widgets.cards.global_card_controller import GlobalCardController
+        from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+        from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID  # noqa: F401 （供断言引用）
+        from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
         reg = ProviderRegistry()
         monkeypatch.setattr(ProviderRegistry, "_instance", reg)
@@ -306,7 +306,7 @@ class TestProviderCardNav:
         reg.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
 
         cm = MagicMock()
-        monkeypatch.setattr("app.widgets.cards.card_manager.CardManager.get_instance", lambda: cm)
+        monkeypatch.setattr("plugins.qt_frontend.widgets.cards.card_manager.CardManager.get_instance", lambda: cm)
 
         host = QWidget()  # 卡片 parent 要求真 QWidget（QFrame 类型检查）
         controller = GlobalCardController(host, MagicMock())
@@ -345,7 +345,7 @@ class TestProviderCardNav:
         ]
         assert texts == ["供应商", "›", "添加: DeepSeek"]
         # 同一张卡：不再打开 provider_edit
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+        from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
         cc._card_manager.show_card.assert_called_with("provider_picker", GLOBAL_WINDOW_ID)
 
@@ -373,7 +373,7 @@ class TestProviderCardNav:
 
         cc._on_provider_breadcrumb_root()
         assert opened == ["provider"]
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+        from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
         cc._card_manager.hide_card.assert_called_with("provider_picker", GLOBAL_WINDOW_ID)
 
@@ -446,7 +446,7 @@ class TestProviderCardNav:
 class TestCapabilityGroupRendering:
     def test_capability_type_gets_extra_group_header(self, _qapp, registry):
         """注册表声明非 chat 能力类型 → 卡片墙出现对应动态组头（chat 仍走凭据四组）"""
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         registry.register(
             ProviderDef(

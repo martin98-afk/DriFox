@@ -12,10 +12,10 @@ setFont 而不重建 QSS，导致输入框字体样式不随字体配置更新�
 
 import pytest
 
-import app.utils.config as config_mod
-from app.utils.design_tokens import invalidate_font_cache
-from app.utils.utils import invalidate_font_family_css_cache
-from app.widgets.bottom_input_area import SendableTextEdit
+import plugins.foundation.utils.config as config_mod
+from plugins.qt_frontend.utils.design_tokens import invalidate_font_cache
+from plugins.qt_frontend.utils.appearance import invalidate_font_family_css_cache
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
 
 @pytest.fixture(autouse=True)

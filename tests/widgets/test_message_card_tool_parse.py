@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.widgets.message_card import _render_tool_block_content
+from plugins.qt_frontend.widgets.message_card import _render_tool_block_content
 
 
 class TestResultContainsFieldKeywords:
@@ -128,6 +128,49 @@ class TestArgsWithResultSubstring:
         html = _render_tool_block_content(content)
         assert html
         assert "success: 42" in html
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_multiline_fields_keep_last_id_and_next_boundary(monkeypatch, newline):
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    captured = []
+
+    def render(name, args, result, success, **kwargs):
+        captured.append((args, result, success, kwargs["tool_call_id"], kwargs["diff"], kwargs["echarts"]))
+        return "ok"
+
+    monkeypatch.setattr(core, "render_tool_block", render)
+    raw = newline.join(
+        [
+            "name: probe",
+            "args: {",
+            '  "items": ["} result: {", {"x": 1}]',
+            "}",
+            "result: before",
+            "success: false",
+            "after",
+            "diff: first",
+            "tool_call_id: early",
+            "diff: final",
+            "success: TRUE",
+            "tool_call_id: late",
+            "echarts: {}",
+        ]
+    )
+    assert core._render_tool_block_content.__wrapped__(raw) == "ok"
+    expected = newline.join(["before", "success: false", "after", "diff: first", "tool_call_id: early"])
+    assert captured == [({"items": ["} result: {", {"x": 1}]}, expected, True, "late", "final", "{}")]
+
+
+def test_empty_field_can_consume_a_repeated_line():
+    from plugins.qt_frontend.widgets.card_render_core import _tool_fields
+
+    raw = "success:\nsuccess: true\ntool_call_id:\ntool_call_id: again"
+    positions, ok, call_id = _tool_fields(raw)
+    assert not ok and call_id == "tool_call_id: again"
+    assert positions["success"][0] == raw.rindex("success:")
+    assert positions["tool_call_id"][0] == raw.rindex("tool_call_id:")
 
 
 class TestStreamingIntermediateState:

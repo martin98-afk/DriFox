@@ -26,7 +26,8 @@ function icon(name) {
   svg.setAttribute("viewBox","0 0 24 24");
   svg.setAttribute("fill","none");
   svg.setAttribute("stroke","currentColor");
-  svg.setAttribute("stroke-width","1.7");
+  // 16px 图标在 1× 屏幕上会跨像素行，横线需要足够的笔画宽度。
+  svg.setAttribute("stroke-width","2.1");
   svg.setAttribute("stroke-linecap","round");
   svg.setAttribute("stroke-linejoin","round");
   path.setAttribute("d",paths[name]);
@@ -173,7 +174,7 @@ function renderMenu(){
 function recordButton(row,kind) {
   const download=kind==="downloads";
   const name=download?row.path.split(/[\\/]/).pop():row.title||host(row.url);
-  const b=button(name,download?"folder":"globe",()=>download?send("folder",row.id):navigate(row.url),"item",true);
+  const b=button(name,download?"folder":"globe",()=>download?send("folder",row.id):navigate(row.url),"item record",true);
   const info=el("div");
   const status={finished:"完成",downloading:"下载中",interrupted:"中断",cancelled:"取消"};
   const detail=download?(status[row.state]||row.state)+" · "+Math.ceil(row.bytes_received/1024)+" KB · "+row.path:row.url;
@@ -184,14 +185,37 @@ function recordButton(row,kind) {
 }
 function renderRecords(kind){
   const names={history:"历史记录",downloads:"下载管理"};
-  const prev=$("filter") && $("filter").value || "";
+  const previous=$("filter");
+  const prev=previous ? previous.value : "";
+  const focus=!previous || document.activeElement===previous;
+  const caret=previous && [previous.selectionStart,previous.selectionEnd];
   panel.replaceChildren();
   heading(names[kind]);
   const filter=el("input"), list=el("div");
   filter.id="filter";
   filter.value=prev;
-  filter.placeholder="筛选"+names[kind];
+  const label=kind==="downloads"?"下载记录":"历史记录";
+  filter.placeholder="筛选"+label;
+  filter.setAttribute("aria-label",filter.placeholder);
+  const controls=line(filter,tiny("刷新","reload",()=>open(kind)));
+  if(kind==="downloads")controls.append(tiny("打开下载目录","folder",()=>send("folder")));
+  controls.classList.add("record-controls");
+  panel.append(controls,list);
+  let actionButton, filtering;
   const draw=()=>{
+    // 筛选时只提供恢复完整列表的动作，同时撤销之前的清空确认。
+    if(filtering!==Boolean(filter.value)){
+      filtering=Boolean(filter.value);
+      if(actionButton)actionButton.remove();
+      if(filtering){
+        actionButton=button("清除筛选",null,()=>{ filter.value=""; draw(); filter.focus(); });
+      }else{
+        actionButton=confirmButton("清空全部",()=>send("clear",kind));
+        actionButton.disabled=!records[kind].length;
+        actionButton.title="清空全部"+label;
+      }
+      controls.append(actionButton);
+    }
     list.replaceChildren();
     for(const row of records[kind]){
       if(![row.title,row.url,row.path].join(" ").toLowerCase().includes(filter.value.toLowerCase()))continue;
@@ -199,14 +223,14 @@ function renderRecords(kind){
       if(kind!=="downloads")entry.append(tiny("在新标签页中打开","plus",()=>send("new",row.url)));
       list.append(entry);
     }
-    if(!list.children.length)list.append(el("p","",errors[kind]|| (filter.value?"没有匹配项":"暂无"+names[kind])));
+    if(!list.children.length)list.append(el("p","",errors[kind]|| (filter.value?"没有匹配项":"暂无"+label)));
   };
   filter.oninput=draw;
-  const controls=line(filter,tiny("刷新","reload",()=>open(kind)));
-  if(kind==="downloads")controls.append(tiny("打开下载目录","folder",()=>send("folder")));
-  controls.append(confirmButton("清空记录",()=>send("clear",kind)));
-  panel.append(controls,list);
   draw();
+  if(focus){
+    filter.focus();
+    if(caret)filter.setSelectionRange(...caret);
+  }
 }
 function check(label,checked=false) {
   const box=el("input"), wrap=el("label");
@@ -319,24 +343,29 @@ function renderFind(){
   input.focus();
 }
 function suggestions(){
+  address.removeAttribute("aria-activedescendant");
   panel.replaceChildren();
   const q=address.value.trim().toLowerCase();
   const seen=new Set();
   for(const row of records.history){
     if(!q || !(row.title+" "+row.url).toLowerCase().includes(q) || seen.has(row.url)) continue;
     seen.add(row.url);
-    panel.append(line(recordButton(row,"suggest")));
+    const item=recordButton(row,"suggest");
+    item.id="suggest-"+seen.size;
+    panel.append(line(item));
     if(seen.size===6)break;
   }
   if(!seen.size)open("");
 }
 function renderPanel(name){
+  const refreshing=name===active && (name==="history" || name==="downloads");
   active=name;
+  address.removeAttribute("aria-activedescendant");
   shade.hidden=!name;
   shade.className=["find","suggest"].includes(name)?"light":"";
   panel.className=["menu","link"].includes(name)?"compact":"";
   panel.style.top=panel.style.left="";
-  panel.replaceChildren();
+  if(!refreshing)panel.replaceChildren();
   if(name==="menu")renderMenu();
   if(name==="suggest")suggestions();
   if(name==="find")renderFind();
@@ -423,7 +452,30 @@ toolTab("source");
 shade.onmousedown=e=>{ if(e.target===shade)open(""); };
 $("go").onclick=()=>navigate($("search").value);
 for(const input of [address,$("search")])input.onkeydown=e=>{
-  if(e.key==="Enter"&&!e.isComposing)navigate(input.value);
+  if(e.isComposing || e.keyCode===229)return;
+  if(input===address && active==="suggest"){
+    const items=Array.from(panel.querySelectorAll(".item"));
+    const selected=panel.querySelector(".key-active");
+    if(items.length && (e.key==="ArrowDown" || e.key==="ArrowUp")){
+      e.preventDefault();
+      const down=e.key==="ArrowDown";
+      const index=selected ? items.indexOf(selected)+(down?1:-1) : down?0:items.length-1;
+      const next=items[(index+items.length)%items.length];
+      if(selected)selected.classList.remove("key-active");
+      next.classList.add("key-active");
+      address.setAttribute("aria-activedescendant",next.id);
+      const rect=next.getBoundingClientRect(), bounds=panel.getBoundingClientRect();
+      if(rect.top<bounds.top)panel.scrollTop+=rect.top-bounds.top-4;
+      else if(rect.bottom>bounds.bottom)panel.scrollTop+=rect.bottom-bounds.bottom+4;
+      return;
+    }
+    if(e.key==="Enter" && selected){
+      e.preventDefault();
+      selected.click();
+      return;
+    }
+  }
+  if(e.key==="Enter")navigate(input.value);
 };
 address.onfocus=()=>{ if(active && active!=="suggest")open(""); address.select(); };
 address.oninput=()=>{

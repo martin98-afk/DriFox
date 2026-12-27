@@ -14,7 +14,7 @@ TOOL_FILE = ROOT / "plugins" / "system-diagnostics" / "tools" / "diagnostics_too
 
 @pytest.fixture(scope="module")
 def tool_mod():
-    from app.plugins.loaders.plugin_tool_loader import _load_module
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _load_module
 
     mod = _load_module("system-diagnostics", TOOL_FILE, "system")
     assert mod is not None, "诊断工具模块加载失败"
@@ -28,7 +28,7 @@ class _NoServerLsp:
         self.calls = []
 
     def lsp(self, **kwargs):
-        from app.tools.result import ToolResult
+        from plugins.tool_runtime.toolkit.result import ToolResult
 
         self.calls.append(kwargs)
         return ToolResult(False, error="无 LSP 服务器支持 .py 文件。已注册 0 个服务器。")
@@ -61,7 +61,7 @@ def test_lsp_other_operations_do_not_fall_back(tool_mod, monkeypatch):
 
 def test_only_lsp_registered(tool_mod):
     """注册面只剩 lsp，get_diagnostics 不得回魂"""
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     class _Reg:
         def __init__(self):

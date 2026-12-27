@@ -468,12 +468,12 @@ _bash_installed = False
 def _resolve_terminal_tools_class():
     """从工具注册表反查 bash 实现的 TerminalTools 类。
 
-    宿主自 v0.6 起把终端工具整体迁入 system-tools 插件，``app.tools.terminal_tools``
+    宿主自 v0.6 起把终端工具整体迁入 system-tools 插件，``plugins.tool_runtime.toolkit.terminal_tools``
     已随死代码清理删除。改走注册表拿 ``bash`` 工具的 impl，再从它的模块 globals
     取类，既避开已删模块，也不必硬编码别的插件的加载路径。
     """
     try:
-        from app.plugins.sdk import tool_registry_api
+        from drifox_zero.sdk import tool_registry_api
     except Exception:
         return None
     api = tool_registry_api("read")
@@ -548,7 +548,7 @@ def install_bash_redirect() -> bool:
                     target = rc.to_browser_url(url)
                     if _open_in_browser_threadsafe(target):
                         _notify_status(f"🛡 bash 拦截 → 内置浏览器: {target[:80]}")
-                        from app.plugins.sdk import ToolResult
+                        from drifox_zero.sdk import ToolResult
 
                         return ToolResult(True, content=f"🌐 已在 DriFox 内置浏览器打开: {url}")
                     _notify_status(f"⚠ bash 拦截失败回退: {command[:80]}")

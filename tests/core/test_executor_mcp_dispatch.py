@@ -22,14 +22,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
-@pytest.fixture(autouse=True)
-def fresh_registry():
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_tools")
 
 
 class _FakeMcpConn:
@@ -71,7 +67,7 @@ def _new_executor(mcp_manager):
     from types import SimpleNamespace
 
     bt = _FakeBuiltinTools(mcp_manager)
-    ex = object.__new__(__import__("app.core.tools.tool_executor", fromlist=["ToolExecutor"]).ToolExecutor)
+    ex = object.__new__(__import__("plugins.tool_runtime.execution.tool_executor", fromlist=["ToolExecutor"]).ToolExecutor)
     ex._builtin_tools = bt
     ex._backend = None
     ex._lock = threading.Lock()
@@ -147,7 +143,7 @@ class TestExecuteMcpRouting:
 
     def test_connected_dispatches_and_returns_result(self):
         """连接成功 → call_tool_sync 透传 ToolResult"""
-        from app.tools.result import ToolResult
+        from plugins.tool_runtime.toolkit.result import ToolResult
 
         mgr = _FakeMcpManager(connected=True, call_result=ToolResult(True, content="mcp-ok"))
         ex = _new_executor(mgr)

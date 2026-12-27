@@ -7,12 +7,12 @@ from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QCheckBox, QPushButton, QVBoxLayout, QWidget
 
-from app.core.infra.ui_event_bus import UIEventBus
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.cards.floating.queue_message_card import QueueMessageCard
-from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
-from app.widgets.project_tray import ComposerTray, ProjectTray
-from app.widgets.team_member_tray import Member, TeamMemberTray
+from plugins.foundation.infra.ui_event_bus import UIEventBus
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
+from plugins.qt_frontend.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+from plugins.qt_frontend.widgets.project_tray import ComposerTray, ProjectTray
+from plugins.qt_frontend.widgets.team_member_tray import Member, TeamMemberTray
 
 
 @pytest.fixture
@@ -230,3 +230,54 @@ def test_member_strip_scroll_and_reopen(qtbot, composer):
     members.bind("run", rows[1:], "1", False)
     assert members.leader.isHidden() and members.model.rowCount() == 13
     qtbot.waitUntil(lambda: viewport.rect().contains(view.visualRect(members.model.index(0, 0))))
+
+
+def test_team_indicator_and_repeated_layout(qtbot, composer, monkeypatch):
+    from plugins.qt_frontend.utils.motion import Animations
+
+    win, tray, _ = composer
+    members = TeamMemberTray(win)
+    rows = (Member("a", "leader", "队长", "idle"), Member("b", "plan", "计划", "thinking"))
+    members.bind("run", rows, "a", False)
+    tray.mount_members(members)
+    qtbot.waitUntil(members.strip.isVisible)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    members.bind("run", rows, "b", False)
+    anim = members._indicator
+    anim.pause()
+    anim.setCurrentTime(anim.duration() // 3)
+    assert 0.35 < members._delegate.indicator < 1
+    view = members.member_view
+    rect = view.visualRect(members.model.index(0, 0))
+    mid = view.viewport().grab(rect).toImage()
+    anim.setCurrentTime(anim.duration())
+    assert members._delegate.indicator == 1
+    assert rect == view.visualRect(members.model.index(0, 0))
+    assert mid != view.viewport().grab(rect).toImage()
+    members.bind("run", rows, "a", False)
+    assert members.leader.indicator == 0.35
+    members.bind("run", rows, "b", False)
+    members.set_context(600, 470, True)
+    assert anim.state() == anim.Stopped and members._delegate.indicator == 1
+    members.set_context(600, 470, False)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    members.bind("run", rows, "a", False)
+    assert anim.state() == anim.Stopped and members.leader.indicator == 1
+
+    updates = []
+    original = members._refresh
+
+    def track(**kw):
+        updates.append(kw)
+        original(**kw)
+
+    monkeypatch.setattr(members, "_refresh", track)
+    for _ in range(100):
+        members.set_context(600, 470, False)
+    assert not updates
+    members.pinned_window_id = "b"
+    members.set_context(600, 470, False)
+    assert len(updates) == 1 and members.leader.member == rows[1]
+    tray.unmount_members(members)
+    tray.mount_members(members)
+    assert members.strip.isVisible()

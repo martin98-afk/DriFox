@@ -4,7 +4,7 @@ description: 混合 UI 插件开发流程——QWidget 壳 + 宿主 SDK WebView�
 
 # 混合 UI 插件：Qt 宿主壳 + Servo WebView 前端
 
-> 当前标准发行包使用 Servo。新插件一律 `from app.plugins.sdk import WebView`（`setHtml(html)` / `setHtml(html, baseUrl)` / `setUrl(url)`）。**不要导入 `PyQt5.QtWebEngineWidgets` 里的 `QWebEnginePage` / `QWebEngineSettings`**：插件 import 代理会直接 `ImportError`「使用了尚未适配 Servo 的接口 …」。新插件照抄 §3.1；下文带「旧 QtWebEngine」标注的段落（QWebEngineProfile、自定义 Page、Chromium 83）只用于识别与迁移旧插件。
+> 当前标准发行包使用 Servo。新插件一律 `from drifox_zero.sdk import WebView`（`setHtml(html)` / `setHtml(html, baseUrl)` / `setUrl(url)`）。**不要导入 `PyQt5.QtWebEngineWidgets` 里的 `QWebEnginePage` / `QWebEngineSettings`**：插件 import 代理会直接 `ImportError`「使用了尚未适配 Servo 的接口 …」。新插件照抄 §3.1；下文带「旧 QtWebEngine」标注的段落（QWebEngineProfile、自定义 Page、Chromium 83）只用于识别与迁移旧插件。
 > 接口及旧插件自动路由范围见 `docs/plugins/ui-workspace.md`「插件 WebView」。
 > 参考实现：`drifox-plugins2/plugins/music-studio`（工作台浮动卡）、`plugins/terminal`（工作台页签 + 工具）。
 > 纯 Qt 控件插件看 `ui-plugin-creator/references/templates-cards.md`，本文只讲混合形态多出来的那几层。
@@ -112,7 +112,7 @@ python tests/preview.py --width 420 --shot /tmp/shot.png --wait 6
 
 ```python
 from PyQt5.QtWidgets import QApplication
-from app.plugins.sdk import WebView
+from drifox_zero.sdk import WebView
 
 app = QApplication(sys.argv)
 view = WebView()
@@ -143,7 +143,7 @@ card._view.page().runJavaScript(
 import re
 from pathlib import Path
 from PyQt5.QtWebChannel import QWebChannel
-from app.plugins.sdk import WebView
+from drifox_zero.sdk import WebView
 from .bridge import MyBridge          # 同 ui/ 包（见 §1）；或 sys.path 方案
 
 def _document() -> str:
@@ -174,7 +174,7 @@ def _ensure_view(self) -> None:
 
 要点：
 
-- 只导 `from app.plugins.sdk import WebView`（宿主 `app.widgets.plugin_webview.WebView`，内部跑 Servo）。`from PyQt5.QtWebEngineWidgets import QWebEngineView` 会被插件 import 代理改指向同一个 SDK WebView；`QWebEnginePage` / `QWebEngineSettings` / `QtWebEngineCore` 会被直接拒绝（`ImportError`）。
+- 只导 `from drifox_zero.sdk import WebView`（由 Qt 前端提供，使用 Servo）。`from PyQt5.QtWebEngineWidgets import QWebEngineView` 会被插件 import 代理改指向同一个 SDK WebView；`QWebEnginePage` / `QWebEngineSettings` / `QtWebEngineCore` 会被直接拒绝（`ImportError`）。
 - `view.setHtml(html)` 会把 HTML 里的 `<script src="qrc:///qtwebchannel/qwebchannel.js"></script>` 替换为内联 `web_channel_script()`，并给本地文档注入通道自举脚本。这个标签要原样写进 `index.html`，不要自己引 CDN/本地 qwebchannel.js。
 - 本地 CSS/JS 推荐像上面那样内联成单文档（`setHtml(html)` 无 baseUrl，不依赖 `file://` 子资源/ESM 加载）；`app.js` 里（如字符串常量）不要直接出现 `</script>`，`_document()` 里的 `.replace("</script>", "<\/script>")` 会转义成等价写法，避免内联时提前闭合 `<script>`。
 - `setHtml(html, QUrl.fromLocalFile(str(web) + os.sep))` 会插入 `<base>` 解析相对资源；多文件 ESM 在 Servo 本地文档里的支持未经完整验证，桥接页优先单文档内联。
@@ -424,7 +424,7 @@ def monospace_stack(family):
 pool = ctx.get("capabilities") or {}
 reader = pool.get("plugin.config.read")
 if reader is None:
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
     reader = caps_for("plugin.config.read", plugin=PLUGIN_NAME, surface="ui")
 values = reader() if callable(reader) else {}
 
@@ -557,7 +557,7 @@ web/vendor/
 7. 热重载后 `<core_pkg>` 是新代码？                   → module_prefixes 声明
 8. 工作台页左右下三边描边还在？                       → 根布局 (1, 0, 1, 1)
 9. 加载失败时占位显示错误文本、日志有 traceback（不会永远「正在加载…」）？ → _ensure_view 整体 try/except
-10. 新插件无 PyQt5.QtWebEngine* import、只用 app.plugins.sdk.WebView？     → grep 核对
+10. 新插件无 PyQt5.QtWebEngine* import、只用 drifox_zero.sdk.WebView？     → grep 核对
 ```
 
 ## 10. 打包

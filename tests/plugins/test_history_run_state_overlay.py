@@ -109,6 +109,33 @@ def test_overlay_paint_draws_pre_rendered_dot(overlay_mod, qapp, monkeypatch):
         overlay.hide()
         overlay.deleteLater()
 
+def test_project_ring_rotates_inside_small_badge_alongside_session(overlay_mod, qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+
+    overlay = overlay_mod.RunStateOverlay()
+    qtbot.addWidget(overlay)
+    overlay.resize(60, 32)
+    overlay.set_items([
+        {"kind": "running", "right": 12, "y": 4, "w": 11, "h": 11},
+        {"kind": "running", "right": 12, "y": 17, "w": 14, "h": 14},
+    ])
+
+    def render(phase):
+        overlay._phase = phase
+        image = QImage(60, 32, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        overlay.render(image)
+        return image
+
+    first = render(0)
+    assert first.pixelColor(47, 9).alpha() > 0
+    assert first.pixelColor(49, 9).alpha() == 0  # 不覆盖右侧计数
+    assert first.pixelColor(34, 24).alpha() > 0  # 会话环仍为 14px
+    quarter = render(overlay_mod._FRAME_COUNT // 4)
+    assert first.copy(37, 4, 11, 11) != quarter.copy(37, 4, 11, 11)
+
+
 def test_overlay_clips_paint_to_scroll_viewport(overlay_mod, qapp, monkeypatch):
     """圆点部分滚出滚动容器时，覆盖层只画裁剪框内部分，不压到页脚。"""
     from PyQt5.QtCore import Qt
@@ -214,16 +241,14 @@ def test_recent_section_default_limit_and_expand_more():
 
 
 def test_row_motion_only_on_fold_toggle():
-    """高度展开/收起动画只给用户折叠/展开动作：expanding 行从 0 高展开、data-folding 行收到 0
-    （限非虚拟列表）；新增行（新会话等）不做透明度淡入（Servo 下 CSS 动画停在起始帧会让
-    新行标题持续发灰），只做高度展开。
+    """折叠和展开更多统一按组裁切；普通新增会话不做高度动画或透明度淡入。
     高度过渡期间回退 Web 静态点，结束后重报坐标。"""
     ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
     css = (ui_dir / "view.css").read_text(encoding="utf-8")
     assert "tree-row-reveal" not in css
     assert "list-item.entering" not in css
-    assert "#root .tree-body:not(.list-virtual) .list-item.expanding" in css
-    assert "animation: tree-row-expand" in css
+    assert "tree-row-expand" not in css and ".list-item.expanding" not in css
+    assert "#root .tree-body:not(.list-virtual) .list-item[data-folding]" in css
     assert ".list-item[data-folding]" in css and "height: var(--fold-height)" in css
     assert "html.run-state-overlay .tree-body.run-state-animating .run-state.running" in css
     js = (ui_dir / "view.js").read_text(encoding="utf-8")
@@ -232,7 +257,7 @@ def test_row_motion_only_on_fold_toggle():
     assert "run-state-animating" in js
     assert "run-state-scrolling" in js
     assert "entering" not in js
-    assert "expanding: true" in js
-    assert "folds.size || shown.some(item => item.expanding)" in js
+    assert "if (more) animateMore(" in js and "clipFoldRows('page')" in js
+    assert "if (!list.isVirtual() && folds.size) beginRunStateAnimate()" in js
     assert "folds.get(key)?.value" in js and "requestAnimationFrame(stepFolds)" in js
-    assert "item.expanding ? ' expanding' : ''" in js
+    assert "item.expanding" not in js

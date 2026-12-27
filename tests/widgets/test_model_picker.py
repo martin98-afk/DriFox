@@ -11,9 +11,9 @@ from __future__ import annotations
 
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
-from app.ui import BodyLabel
+from plugins.qt_frontend.qt import BodyLabel
 
-from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
+from plugins.qt_frontend.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
 
 _LONG_MODEL = "deepseek/deepseek-v4.1-flash"
 _TREE = [("Command Code", [(_LONG_MODEL, True), ("gpt-6.1-sol", False)])]

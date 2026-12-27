@@ -12,7 +12,7 @@ import pytest
 
 from PyQt5.QtGui import QImage
 
-from app.widgets.anim_background import (
+from plugins.qt_frontend.widgets.anim_background import (
     FPS_CAP,
     IDLE_TICK_MS,
     TICK_MS,
@@ -47,7 +47,7 @@ def png(tmp_path):
 
 @pytest.fixture(autouse=True)
 def _clean(qapp, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "_reduce_motion", False)
     monkeypatch.setattr(Animations, "_motion_override", staticmethod(lambda: False))
@@ -161,7 +161,7 @@ class TestClockLifecycle:
         assert [len(layer.frames) for layer in layers] == [1, 0, 0, 0, 0, 0, 0, 0]
 
     def test_reduced_motion_keeps_poster_and_obeys_live_override(self, png, monkeypatch):
-        from app.utils.design_tokens import Animations
+        from plugins.qt_frontend.utils.design_tokens import Animations
 
         monkeypatch.setattr(Animations, "_reduce_motion", True)
         clock = BackgroundClock.instance()
@@ -306,7 +306,7 @@ class TestClockLifecycle:
     def test_focused_clock_wakes_for_each_due_frame(self, png, focused_app, monkeypatch, fps):
         from types import SimpleNamespace
 
-        from app.widgets import anim_background
+        from plugins.qt_frontend.widgets import anim_background
 
         ms = 0
         monkeypatch.setattr(anim_background, "time", SimpleNamespace(monotonic=lambda: ms / 1000))
@@ -438,7 +438,7 @@ class TestPrefetchDecode:
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_prefetch_copies_only_shared_decoder_pixels(png, monkeypatch, shared):
-    from app.widgets import anim_background
+    from plugins.qt_frontend.widgets import anim_background
 
     buffers = []
     owners = []

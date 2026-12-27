@@ -5,7 +5,7 @@ import pytest
 
 @pytest.mark.ui
 def test_input_startup_height(ui_app, qtbot, monkeypatch):
-    from app.widgets import bottom_input_area
+    from plugins.qt_frontend.widgets import bottom_input_area
 
     window = ui_app["chat_window"]
     editor = window.input_area
@@ -39,8 +39,8 @@ def test_input_startup_height(ui_app, qtbot, monkeypatch):
 @pytest.mark.parametrize("size", [22, 23])
 def test_first_show_during_window_restore(qtbot, monkeypatch, size):
     """启动定位窗口时，拖动节流不能使空输入框一直停在默认高度。"""
-    from app.utils import window_drag_state
-    from app.widgets import bottom_input_area
+    from plugins.qt_frontend.utils import window_drag_state
+    from plugins.qt_frontend.widgets import bottom_input_area
 
     monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
     monkeypatch.setattr(bottom_input_area, "get_font_family_css", lambda: "font-family: '楷体';")
@@ -103,3 +103,37 @@ def test_input_scrollbar_and_wheel_after_style_refresh(ui_app, qtbot):
     finally:
         editor.clear()
     qtbot.waitUntil(lambda: not bar.isVisible() and bar.maximum() == 0)
+
+@pytest.mark.ui
+def test_compact_input_tips_restore_on_resize(qtbot, ui_capture):
+    from plugins.qt_frontend.widgets.bottom_input_area import PLACEHOLDER_TIPS, SendableTextEdit
+
+    editor = SendableTextEdit()
+    qtbot.addWidget(editor)
+    editor.resize(680, 44)
+    editor.show()
+    qtbot.waitUntil(lambda: not editor._initializing)
+    full = editor.placeholderText()
+    editor.resize(180, editor.height())
+
+    def fits():
+        width = editor.viewport().width() - 2 * editor.document().documentMargin()
+        return editor.fontMetrics().horizontalAdvance(editor.placeholderText()) <= width
+
+    assert editor.placeholderText() != full
+    assert fits()
+    ui_capture(editor, "compact-input")
+    editor.resize(680, editor.height())
+    assert editor.placeholderText() == full
+    editor.resize(180, editor.height())
+    for tip in PLACEHOLDER_TIPS:
+        editor._input_tip = tip
+        editor._fit_input_tip()
+        assert fits()
+    recipient = "正在整理会议记录的项目助手"
+    editor.set_team_recipient(recipient)
+    assert editor.placeholderText().startswith("发给")
+    assert fits()
+    editor.resize(680, editor.height())
+    assert recipient in editor.placeholderText()
+    assert editor.document().isEmpty()

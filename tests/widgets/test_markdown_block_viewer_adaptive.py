@@ -16,7 +16,7 @@ from PyQt5.QtTest import QTest
 
 
 def test_adaptive_dispatch_not_starved_on_boundaryless_stream(qapp):
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     viewer = MarkdownBlockViewer()
     # 计数挂 _reconcile：_perform_update 内部为运行时属性查找，实例级替换可被捕获
@@ -69,7 +69,7 @@ def test_adaptive_dispatch_not_starved_on_boundaryless_stream(qapp):
 
 
 def test_spaced_chunks_do_not_wait_an_extra_coalescing_interval(qtbot):
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     viewer = MarkdownBlockViewer()
     qtbot.addWidget(viewer)

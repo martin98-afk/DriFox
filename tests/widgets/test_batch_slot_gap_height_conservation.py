@@ -39,8 +39,8 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 BATCH = 40
 CARD_H = 300

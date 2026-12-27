@@ -27,7 +27,7 @@ SCENARIOS = [
 
 @pytest.mark.parametrize("mode", SCENARIOS)
 def test_session_lifecycle(flow, mode, monkeypatch):
-    from app.core.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus
+    from plugins.foundation.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus
     from tests.ui.test_unified_session_flow import _seed_session
 
     mw, tm, svc, engines, qt, be = [flow[k] for k in ("mw", "tm", "svc", "engines", "qtbot", "backend")]
@@ -45,7 +45,7 @@ def test_session_lifecycle(flow, mode, monkeypatch):
     if mode in ("close", "dismiss"):
         mw._enqueue_pending_message("queued-A", [], None, None)
     if mode == "stash":
-        from app.core.conversation.backend import _put_hook_message
+        from plugins.conversation_engine.core.conversation.backend import _put_hook_message
 
         _put_hook_message(
             be._hook_message_queue,
@@ -155,7 +155,7 @@ def test_session_lifecycle(flow, mode, monkeypatch):
                     "临时文本已进入普通历史",
                 )
         if mode == "handoff":
-            from app.core.conversation.action_queue import get_action_queue
+            from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
 
             q = get_action_queue()
             wid = mw._window_id
@@ -189,9 +189,9 @@ def test_session_lifecycle(flow, mode, monkeypatch):
 
 def test_handoff_tool_targets_only_created_session(flow, monkeypatch, tmp_path):
     from types import SimpleNamespace
-    from app.core.conversation.action_queue import get_action_queue
-    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
-    from app.plugins.capabilities.providers import tool_core
+    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+    from plugins.tool_runtime.execution.execution_context import activate_tool_context, reset_tool_context
+    from plugins.conversation_engine.capabilities import tool_core
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
     from tests.plugins.test_handoff_plugin_tool import _load_tool
     from tests.ui.test_unified_session_flow import _seed_session
@@ -283,3 +283,24 @@ def test_archive_releases_only_removed_session(flow):
     assert be.session_runner(a) is None and not be.get_last_cache_stats(a)
     assert not mw._pending_entries_for(a) and a not in mw._input_draft_texts
     assert be._ui_session_id == b and mw._current_session_id == b and be.owns_session(b)
+
+
+def test_history_switch_refreshes_composer_once_with_final_project(flow, monkeypatch):
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    mw = flow["mw"]
+    for sid in ("tray-A", "tray-B"):
+        _seed_session(mw, sid, sid, [{"role": "user", "content": sid}, {"role": "assistant", "content": "ok"}])
+        flow["seeded"].add(sid)
+    mw._switch_to_session_by_id("tray-A")
+    flow["qtbot"].wait(100)
+    calls = []
+    notify = mw._composer_tray.notify_entries_refresh
+
+    def track():
+        calls.append((mw._current_project, mw._project_tray.project))
+        notify()
+
+    monkeypatch.setattr(mw._composer_tray, "notify_entries_refresh", track)
+    mw._switch_to_session_by_id("tray-B")
+    assert calls == [("UI测试项目", "UI测试项目")]

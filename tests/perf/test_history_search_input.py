@@ -1,0 +1,72 @@
+"""历史列表在真实 Servo 文档中的同步筛选和列表提交耗时。"""
+
+from importlib import import_module
+from statistics import median
+
+import pytest
+
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from tests.plugins.test_history_web_switcher import _reader
+
+pytestmark = [pytest.mark.perf, pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")]
+
+
+def test_history_search_input(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [
+        {
+            "session_id": f"s{i}",
+            "title": f"会话 {i} 开发讨论与进度检查",
+            "preview": f"序号 {i} " + "历史消息预览，中文和 English 文本。" * 4,
+            "project": f"项目{i % 16}",
+        }
+        for i in range(5000)
+    ]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *a: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(310, 680)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
+    page.open_search()
+    qtbot.waitUntil(lambda: js("!!host.querySelector('.key-active')"))
+    for term, count in (("会话", 5000), ("en", 5000), ("99", 95), ("", 5000)):
+        samples = []
+        for _ in range(9):
+            result = js(f"""(() => {{
+                const input = term => {{
+                    search.input.value = term;
+                    search.input.dispatchEvent(new Event('input'));
+                }};
+                input('5');
+                const start = performance.now();
+                input('{term}');
+                return [performance.now() - start, list.items.length, !!host.querySelector('.result-detail')];
+            }})()""")
+            assert result[1:] == [count, True]
+            samples.append(result[0])
+        print(f"5000 条历史，{term!r} 中位 {median(samples):.2f} ms，最大 {max(samples):.2f} ms")
+
+    # 单独测入列、摘要省略和高亮后的布局，避免把 90 ms 的防抖等待计入渲染。
+    for term, count in (("99", 95), ("en", 5000)):
+        samples = []
+        for _ in range(9):
+            result = js(f"""(() => {{
+                const input = term => {{
+                    search.input.value = term;
+                    search.input.dispatchEvent(new Event('input'));
+                }};
+                input('5');
+                fitAll(host);
+                const start = performance.now();
+                input('{term}');
+                fitAll(host);
+                const height = host.scrollHeight;
+                return [performance.now() - start, list.items.length, host.querySelectorAll('.result-detail').length];
+            }})()""")
+            assert result[1] == count and 0 < result[2] < 40
+            samples.append(result[0])
+        print(f"含排版 {term!r} 中位 {median(samples):.2f} ms，最大 {max(samples):.2f} ms，挂载 {result[2]} 行")

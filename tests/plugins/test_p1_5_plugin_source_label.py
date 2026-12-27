@@ -8,9 +8,10 @@ import pytest
 from loguru import logger
 from pathlib import Path
 
-from app.plugins.loaders.plugin_tool_loader import _root_kind, load_plugin_tools
-from app.plugins.managers.plugin_manager import PluginInfo
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+from plugins.extension_host.loaders._roots import _root_kind
+from plugins.extension_host.managers.plugin_manager import PluginInfo
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 
@@ -29,7 +30,7 @@ def test_plugin_info_is_system_label():
 
 def test_audit_log_contains_kind(tmp_path, log_capture):
     """A4 审计日志行尾含 kind=system|user 标注。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     root = tmp_path / "roots"
     body = (
@@ -53,18 +54,18 @@ def test_audit_log_contains_kind(tmp_path, log_capture):
         assert "kind=system" in audits[0]
     finally:
         cfg.enabled_plugins.value = saved
-        from app.plugins.loaders.plugin_tool_loader import unload_plugin_tools
+        from plugins.tool_runtime.loaders.plugin_tool_loader import unload_plugin_tools
 
         unload_plugin_tools("p15-plug", loaded.get("p15-plug", set()), reg)
     # user 根语义：app_data/plugins 下识别为 user
-    from app.utils.utils import get_app_data_dir
+    from plugins.foundation.utils.utils import get_app_data_dir
 
     assert _root_kind(get_app_data_dir() / "plugins") == "user"
 
 
 def test_user_plugin_malicious_sample_rejected_by_a1(tmp_path, log_capture):
     """user 来源插件的 sys.modules 污染样本同样被 A1 拒（校验不分来源）。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     root = tmp_path / "user_roots"
     body = (

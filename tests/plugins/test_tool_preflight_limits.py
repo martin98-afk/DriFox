@@ -5,8 +5,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from app.plugins.loaders import plugin_tool_loader as loader
-from app.plugins.loaders import tool_preflight as prep
+from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+from plugins.extension_host.loaders import tool_preflight as prep
 from tools.eol_guard import write_text_keep_eol as write
 
 ENTRY = "def register(registry): pass\n" + "# padding\n" * 500
@@ -87,7 +87,7 @@ def test_failed_module_exec_restores_previous_object(entries):
 def test_large_entry_isolated_analysis_matches_host_and_checks_current_policy(entries, ui):
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import _ast_guard as guard
+    from drifox_zero.loaders import _ast_guard as guard
 
     path = entries[0]
     entry = "register_ui" if ui else "register"
@@ -107,7 +107,12 @@ def test_large_entry_isolated_analysis_matches_host_and_checks_current_policy(en
             instance = worker.submit(prepare, source).result(timeout=5)
             assert instance is not None
             assert "temporary_example" not in sys.modules
-            assert not instance.call(_imported_host_ui)
+            if isinstance(instance, prep._FrozenCompiler):
+                # 独立进程只接收固定的编译入口，不能发送任意探针执行。
+                with pytest.raises(ValueError, match="未知的预处理入口"):
+                    instance.call(_imported_host_ui)
+            else:
+                assert not instance.call(_imported_host_ui)
             code = prep.take_code(path, source)
             assert code is not None and code.co_filename == str(path)
             assert not guard.guard_plugin_module(source, path, entry_names=(entry,))
@@ -147,7 +152,7 @@ def test_large_entry_falls_back_to_host_analysis_without_losing_checks(entries, 
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import _ast_guard as guard
+    from drifox_zero.loaders import _ast_guard as guard
 
     attempts = []
 
@@ -157,6 +162,7 @@ def test_large_entry_falls_back_to_host_analysis_without_losing_checks(entries, 
 
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     monkeypatch.setattr(interpreters, "create", unavailable)
+    monkeypatch.setattr(prep, "_FrozenCompiler", unavailable)
     path = entries[0]
     with ThreadPoolExecutor(max_workers=1) as worker:
         for i in range(2):
@@ -166,3 +172,27 @@ def test_large_entry_falls_back_to_host_analysis_without_losing_checks(entries, 
             assert prep.take_code(path, source) is not None
             assert not guard.guard_plugin_module(source, path)
     assert attempts == ([] if frozen else [1])
+
+
+def test_discovery_and_tool_loader_reject_non_regular_entries(entries, monkeypatch):
+    import os
+
+    from plugins.extension_host.managers.plugin_manager import _tool_status
+
+    path = entries[0]
+    for entry in entries:
+        entry.unlink()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(path)
+    else:
+        try:
+            write(path.parent.parent / "other.py", ENTRY)
+            path.symlink_to(path.parent.parent / "other.py")
+        except OSError:
+            pytest.skip("当前环境不支持创建符号链接")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", lambda *args: pytest.fail("不应打开异常入口"))
+        patch.setattr(type(path), "read_text", lambda *args, **kw: pytest.fail("不应读取异常入口"))
+        assert _tool_status(path.parent) is None
+        with pytest.raises(PermissionError):
+            loader._load_module("invalid-entry", path, strict=True)

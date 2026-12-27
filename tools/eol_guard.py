@@ -41,14 +41,33 @@ def detect_eol(raw: bytes, default: str = "\n") -> str:
     return default
 
 
-def write_text_keep_eol(path: str | Path, text: str, default: str = "\n") -> str:
-    """按文件原主流行尾写回文本，返回实际使用的行尾。
+def _render(raw: bytes, text: str, eol: str) -> bytes:
+    """混合行尾的文件按原行保留，新增行采用主流行尾。"""
+    normalized = text.replace("\r\n", "\n")
+    if b"\r\n" not in raw or raw.count(b"\n") == raw.count(b"\r\n"):
+        return normalized.replace("\n", eol).encode("utf-8")
 
-    内部以二进制写（`write_bytes`），彻底规避 Windows 文本模式的 \\n→\\r\\n 转换。
-    """
+    from difflib import SequenceMatcher
+
+    original = raw.split(b"\n")
+    before = [line.removesuffix(b"\r") for line in original]
+    after = normalized.encode("utf-8").split(b"\n")
+    endings = [eol.encode("ascii")] * len(after)
+    for op, i, j, x, y in SequenceMatcher(None, before, after).get_opcodes():
+        if op == "equal" or (op == "replace" and j - i == y - x):
+            for index in range(min(j, len(original) - 1) - i):
+                endings[x + index] = b"\r\n" if original[i + index].endswith(b"\r") else b"\n"
+    endings[-1] = b""
+    return b"".join(line + ending for line, ending in zip(after, endings))
+
+
+def write_text_keep_eol(path: str | Path, text: str, default: str = "\n", *, reference: bytes | None = None) -> str:
+    """用原行尾写回文本。移动文件时可用 reference 提供迁移前的原始字节。"""
     p = Path(path)
-    eol = detect_eol(p.read_bytes(), default) if p.exists() else default
-    p.write_bytes(text.replace("\r\n", "\n").replace("\n", eol).encode("utf-8"))
+    if reference is None:
+        reference = p.read_bytes() if p.exists() else b""
+    eol = detect_eol(reference, default)
+    p.write_bytes(_render(reference, text, eol))
     return eol
 
 
@@ -83,6 +102,7 @@ def fix_file(path: str, forced: str | None = None) -> str:
     if not p.exists():
         raise FileNotFoundError(path)
 
+    hb = None
     if forced:
         target = "\r\n" if forced == "crlf" else "\n"
     else:
@@ -93,6 +113,8 @@ def fix_file(path: str, forced: str | None = None) -> str:
     body = cur.replace(b"\r\n", b"\n")
     if target == "\r\n":
         body = body.replace(b"\n", b"\r\n")
+    if hb and b"\r\n" in hb and hb.count(b"\n") != hb.count(b"\r\n"):
+        body = _render(hb, cur.decode("utf-8"), target)
     if body == cur:
         return "unchanged"
     p.write_bytes(body)

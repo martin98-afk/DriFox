@@ -25,8 +25,8 @@ if str(_REPO_ROOT) not in sys.path:
 from PyQt5.QtCore import QEventLoop, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QSplitter, QWidget
 
-from app.widgets.cards.card_container import CardContainer
-from app.widgets.cards.card_manager import ContainerType
+from plugins.qt_frontend.widgets.cards.card_container import CardContainer
+from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
 
 def _app():
@@ -371,7 +371,7 @@ class TestNormalModeMinLock:
 
 class TestChatScrollAreaMinWidth:
     def _main_widget_src(self) -> str:
-        return (_REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+        return (_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
 
     def _resize_event_src(self) -> str:
         src = self._main_widget_src()

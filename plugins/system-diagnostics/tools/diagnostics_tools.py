@@ -2,7 +2,7 @@
 """
 系统工具插件 — 诊断（get_diagnostics 完整实现）
 
-从主程序 app/tools/diagnostics_tools.py 整体迁移（工具插件化）：
+从主程序 plugins/tool_runtime/toolkit/diagnostics_tools.py 整体迁移（工具插件化）：
 - DiagnosticsTools 类：LSP CLI 诊断（pyright/mypy/flake8/tsc/eslint/shellcheck）
 - impl 通过 tool_ctx["workdir"] 驱动，不依赖主程序 services
 """
@@ -23,8 +23,8 @@ from typing import Optional, Tuple
 
 import orjson as json
 
-from app.plugins.sdk import ToolResult
-from app.plugins.sdk import make_summarize_from_preview
+from drifox_zero.sdk import ToolResult
+from drifox_zero.sdk import make_summarize_from_preview
 
 # ========== 共享路径工具（同目录 _path_utils.py，下划线前缀 → loader 跳过） ==========
 _path_utils_module = None

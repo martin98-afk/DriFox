@@ -21,6 +21,7 @@
     "api_version": 2,
     "capabilities": [
         "ui.icons",
-        "cache.purge"
+        "cache.purge",
+        "service.qt_frontend:webviews"
     ]
 }

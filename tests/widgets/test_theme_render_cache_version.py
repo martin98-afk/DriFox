@@ -15,8 +15,8 @@
 3. >200KB 大文本 __wrapped__ 绕过分支签名兼容（theme_ver 默认值）。
 """
 
-from app.utils.theme_refresh import ThemeRefreshCoordinator
-from app.widgets.card_render_core import (
+from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+from plugins.qt_frontend.widgets.card_render_core import (
     _LRU_CACHE_SIZE_THRESHOLD,
     _render_markdown_to_html_cached,
     _render_markdown_to_html_cached_impl,

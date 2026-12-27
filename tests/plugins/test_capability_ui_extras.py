@@ -8,8 +8,8 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -19,9 +19,9 @@ def _fresh(monkeypatch):
 
 
 def _pool(declared, monkeypatch, tm=None, host=None):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    import app.plugins.capabilities.providers.ui_core as ui_core
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    import plugins.qt_frontend.capabilities.ui_core as ui_core
 
     ensure_registered("ui")
     if tm is not None:
@@ -130,7 +130,7 @@ def test_window_workbench_page_returns_plugin_page(monkeypatch):
     """page(key)：插件取自己的页面实例做原位操作（file-tree 预览定位用）。"""
     page = object()
     tm = _Tm()
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     monkeypatch.setattr(UIPluginRegistry, "open_workbench_page", lambda self, key: page if key == "file-tree" else None)
     pool = _pool({"window.workbench"}, monkeypatch, tm=tm)
@@ -141,7 +141,7 @@ def test_window_workbench_page_returns_plugin_page(monkeypatch):
 
 def test_window_workbench_open_close_update_tab(monkeypatch):
     """open_tab / close_tab / update_tab 透传到注册表并带上当前插件名。"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     calls = []
     inst = UIPluginRegistry.get_instance()
@@ -180,14 +180,14 @@ def test_window_workbench_open_close_update_tab(monkeypatch):
 
 
 def test_ui_events_subscribe_and_release(monkeypatch):
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     got = []
     pool = _pool({"ui.events"}, monkeypatch)
     pull = pool["ui.events"]()
     pull["subscribe"]("theme_changed", lambda p: got.append(p))
     try:
-        from app.core.infra.ui_event_bus import UIEventBus
+        from plugins.foundation.infra.ui_event_bus import UIEventBus
 
         UIEventBus.get_instance().publish("theme_changed", theme_id="t1")
         assert got == [{"theme_id": "t1"}]
@@ -203,7 +203,7 @@ def test_ui_events_publish(monkeypatch):
     pool = _pool({"ui.events"}, monkeypatch)
     pull = pool["ui.events"]()
     try:
-        from app.core.infra.ui_event_bus import UIEventBus
+        from plugins.foundation.infra.ui_event_bus import UIEventBus
 
         UIEventBus.get_instance().subscribe("cap_probe", lambda p: got.append(p), plugin_name="demo")
         pull["publish"]("cap_probe", k=1)
@@ -213,7 +213,7 @@ def test_ui_events_publish(monkeypatch):
 
 
 def test_session_history_exposes_bounded_message_window(monkeypatch):
-    import app.plugins.capabilities.providers.history_core as history_core
+    import plugins.qt_frontend.capabilities.history_core as history_core
 
     expected = {"messages": [{"message_index": 12}], "has_more_before": True}
     monkeypatch.setattr(history_core, "_history", lambda: SimpleNamespace(
@@ -233,7 +233,7 @@ def test_session_history_exposes_bounded_message_window(monkeypatch):
 
 
 def test_session_history_exposes_content_search(monkeypatch):
-    import app.plugins.capabilities.providers.history_core as history_core
+    import plugins.qt_frontend.capabilities.history_core as history_core
 
     expected = [{"session_id": "session-x", "message_id": "3:abc"}]
     monkeypatch.setattr(
@@ -253,7 +253,7 @@ def test_session_history_exposes_content_search(monkeypatch):
 
 
 def CapabilityRegistry_cleanup():
-    from app.core.infra.ui_event_bus import UIEventBus
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
 
     UIEventBus.get_instance().unsubscribe_plugin("demo")
 
@@ -290,7 +290,10 @@ def test_plugin_control_watcher_and_reload(monkeypatch):
         "runtime",
     }
     assert api["runtime"]("missing-plugin")["scopes"] == []
-    assert api["dependencies"]() == {"services": [], "bindings": []}
+    graph = api["dependencies"]()
+    assert graph["bindings"] == []
+    assert {"id": "session.background", "plugin": "conversation_engine", "surface": "ui"} in graph["services"]
+    assert {"id": "input.read", "plugin": "qt_frontend", "surface": "ui"} in graph["services"]
     api["suppress_watcher"]()
     api["resume_watcher"]()
     api["reload"]("some-plugin")

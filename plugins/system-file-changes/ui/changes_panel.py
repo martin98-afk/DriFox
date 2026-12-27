@@ -8,6 +8,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QPointF, QSize, Qt, QThreadPool, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
+    QWIDGETSIZE_MAX,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -19,7 +20,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Animations,
     Colors,
     ElidedLabel,
@@ -31,10 +32,30 @@ from app.plugins.sdk import (
     qcolor_from_token,
     retarget,
 )
-from app.widgets.diff_report_task import DiffReportQueue
+from drifox_zero.sdk import DiffReportQueue
 
 from .snapshots import compute_review_task
 from .undo import ChangesUndoReview
+
+
+_REVIEW_HINT = "使用 code-reviewer 子代理审查本回合改动"
+
+
+def _write_receipts(pool, session_id, rows):
+    """只使用当前变更卡片确实涉及的写入，不把会话总数当作这次审查的依据。"""
+    key = "service.fox-runtime:receipts"
+    try:
+        if pool is None or key not in pool:
+            return ""
+        ids = list(dict.fromkeys(op["call_id"] for row in rows for op in row["operations"] if op.get("call_id")))
+        stats = pool[key](session_id, ids) if ids else None
+        if stats:
+            matched, verified = int(stats["matched"]), int(stats["verified"])
+            if 0 <= verified <= matched <= len(ids):
+                return f"Fox 最近一轮匹配 {matched} 次写入，其中 {verified} 次通过回读核验。"
+    except Exception:
+        pass
+    return ""
 
 
 class _FileGlyph(QWidget):
@@ -68,16 +89,20 @@ class _FileChevron(QWidget):
         self._slide = None
 
     def point(self, active):
+        target = float(active)
+        if self._slide is None and not active:
+            return
         if self._slide is None:
             self._slide = QVariantAnimation(self)
             self._slide.valueChanged.connect(self._move)
-        target = float(active)
+        if self._slide.state() and self._slide.endValue() == target:
+            return
         if not retarget(
             self._slide,
             self.progress,
             target,
-            epsilon=0.01,
-            duration=Animations.HOVER_MS,
+            epsilon=1 / 255,
+            duration=round(Animations.HOVER_MS * max(1 / 3, abs(target - self.progress))),
             curve=Animations.EASE_HOVER,
         ):
             self._move(target)
@@ -95,7 +120,10 @@ class _FileChevron(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        color = qcolor_from_token(Colors.TEXT_ACCENT if self.progress else Colors.REALTIME_TEXT_SECONDARY)
+        color = qcolor_from_token(Colors.REALTIME_TEXT_SECONDARY)
+        if self.progress:
+            accent = qcolor_from_token(Colors.TEXT_ACCENT)
+            color.setRgb(*(round(a + (b - a) * self.progress) for a, b in zip(color.getRgb(), accent.getRgb())))
         painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         if self.progress and Animations.motion_enabled():
             painter.translate(2 * self.progress, 0)
@@ -180,7 +208,15 @@ class _FileChangeRow(QFrame):
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._chevron.point(False)
+        self._chevron.point(self.hasFocus())
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._chevron.point(True)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._chevron.point(self.underMouse() and self.isVisible())
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
@@ -188,12 +224,30 @@ class _FileChangeRow(QFrame):
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        key = event.key()
+        if event.modifiers() == Qt.NoModifier and key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End):
+            # 只访问已经就绪的行，方向键不强制把剩余文件同步建完。
+            rows = self.parentWidget().layout()
+            i = rows.indexOf(self)
+            target = {Qt.Key_Up: i - 1, Qt.Key_Down: i + 1, Qt.Key_Home: 0, Qt.Key_End: rows.count() - 1}[key]
+            if 0 <= target < rows.count():
+                rows.itemAt(target).widget().setFocus(Qt.TabFocusReason)
+            event.accept()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             if not event.isAutoRepeat():
                 self.activated.emit(self._change)
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class _FileGrid(QGridLayout):
+    """外层只裁切底部，避免过渡中 Qt 把文件行挤在一起。"""
+
+    def setGeometry(self, rect):
+        extra = max(0, self.sizeHint().height() - rect.height())
+        super().setGeometry(rect.adjusted(0, 0, 0, extra))
 
 
 class FileChangesPanel(QFrame):
@@ -218,11 +272,15 @@ class FileChangesPanel(QFrame):
         self._row_timer.timeout.connect(self._append_rows)
         self._row_root = None
         self._reports = None
-        self.files = QGridLayout()
+        self._file_wrap = QWidget(self)
+        self.files = _FileGrid(self._file_wrap)
+        self.files.setContentsMargins(0, 0, 0, 0)
         self.files.setColumnStretch(0, 1)
         self.files.setHorizontalSpacing(8)
         self.files.setVerticalSpacing(1)
-        body_layout.addLayout(self.files)
+        body_layout.addWidget(self._file_wrap)
+        self._file_motion = QVariantAnimation(self)
+        self._file_motion.valueChanged.connect(self._step_files)
         self.more = QPushButton(self)
         self.more.setObjectName("moreFiles")
         self.more.setCursor(Qt.PointingHandCursor)
@@ -232,7 +290,8 @@ class FileChangesPanel(QFrame):
         self.footer.setSpacing(2)
         self.footer.setColumnStretch(0, 1)
         body_layout.addLayout(self.footer)
-        self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft)
+        # 审查按钮在窄栏会换行，展开入口始终贴近文件行，避免切换布局时上下抖动。
+        self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft | Qt.AlignTop)
         self._stacked_actions = None
 
         self.actions = QWidget(self)
@@ -259,7 +318,7 @@ class FileChangesPanel(QFrame):
             button.clicked.connect(callback)
             actions.addWidget(button)
         self.diff.setToolTip("查看本回合所有文件的合并差异（点击单行可只看该文件）")
-        self.review.setToolTip("使用 code-reviewer 子代理审查本回合改动")
+        self.review.setToolTip(_REVIEW_HINT)
         self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
         self.reviewReady.connect(self._review_ready, Qt.QueuedConnection)
         self.refresh_style()
@@ -314,8 +373,12 @@ class FileChangesPanel(QFrame):
         if rebound and self._reports is not None:
             self._reports.clear()
         self.host, self.session_id = host, sid
+        note = _write_receipts(pool_for("system-file-changes", surface="ui", host=host), sid, rows)
+        self.review.setToolTip(_REVIEW_HINT + ("\n" + note if note else ""))
         if not rebound and self.rows == rows:
             return
+        if rebound or len(rows) <= 3:
+            self._stop_files()
         self.rows = rows
         self.summaryChanged.emit()
         self._render_rows()
@@ -346,9 +409,61 @@ class FileChangesPanel(QFrame):
         }
 
     def toggle_files(self):
+        self._row_timer.stop()
+        # 反向时布局可能还没应用上一帧的高度，沿用已提交给宿主的裁切值，避免跳回旧位置。
+        wrap = self._file_wrap
+        start = wrap.maximumHeight() if self._file_motion.state() else wrap.height()
+        self._file_motion.stop()
         self.expanded = not self.expanded
         Style.style_more(self.more, self.expanded)
-        self._render_rows()
+        if not self.isVisible() or len(self.rows) <= 3 or not Animations.motion_enabled():
+            self._stop_files()
+            self._render_rows()
+            return
+
+        # 先锁住当前可见高度再增行；收起时保留后续行，等裁切到前三行才回收。
+        self._file_wrap.setMaximumHeight(start)
+        if self.expanded:
+            self._render_rows()
+        else:
+            self._retained_rows = self.files.count()
+            self._update_more()
+        self._file_height = float(start)
+        self._file_progress = 0.0
+        if not retarget(
+            self._file_motion,
+            0.0,
+            1.0,
+            duration=Animations.ENTER_MS if self.expanded else Animations.EXIT_MS,
+            curve=Animations.EASE_ENTER if self.expanded else Animations.EASE_EXIT,
+            on_finished=self._finish_files,
+        ):
+            self._finish_files()
+
+    def _step_files(self, progress):
+        # 大清单分帧建行，按剩余进度追随最新自然高度，不因新一批到达重启动画。
+        if self.expanded:
+            target = self.files.sizeHint().height()
+        else:
+            target = sum(self.files.itemAt(i).sizeHint().height() for i in range(3)) + 2 * self.files.verticalSpacing()
+        fraction = (progress - self._file_progress) / (1.0 - self._file_progress)
+        self._file_progress = progress
+        self._file_height += (target - self._file_height) * fraction
+        height = round(self._file_height)
+        if height != self._file_wrap.maximumHeight():
+            self._file_wrap.setMaximumHeight(height)
+            self._notify_height()
+
+    def _stop_files(self):
+        self._file_motion.stop()
+        self._file_wrap.setMaximumHeight(QWIDGETSIZE_MAX)
+
+    def _finish_files(self):
+        self._stop_files()
+        if self.expanded:
+            self._notify_height()
+        else:
+            self._render_rows()
 
     def _session_workdir(self):
         """按面板归属会话取工作目录；后台会话不能用窗口当前会话的目录。"""
@@ -364,10 +479,16 @@ class FileChangesPanel(QFrame):
                 return path
         return self.host._get_current_workdir()
 
+    def _row_limit(self):
+        if self.expanded:
+            return len(self.rows)
+        # 收起期间的后台更新仍复用可见行，不提前删掉裁切区内的文件。
+        return min(self._retained_rows if self._file_motion.state() != QVariantAnimation.Stopped else 3, len(self.rows))
+
     def _render_rows(self):
         self._row_timer.stop()
         root = self._session_workdir()
-        limit = len(self.rows) if self.expanded else min(3, len(self.rows))
+        limit = self._row_limit()
         # 后台统计刷新和开合都保留相同的前缀。更新统计时不重建已有的文件行。
         keep = 0
         geometry_changed = False
@@ -386,34 +507,43 @@ class FileChangesPanel(QFrame):
             widget.hide()
             widget.deleteLater()
             geometry_changed = True
-        self.more.setVisible(len(self.rows) > 3)
-        text = "收起" if self.expanded else f"展开其余 {max(0, len(self.rows) - 3)} 个文件"
-        if self.more.text() != text:
-            self.more.setText(text)
-            geometry_changed = True
-        if geometry_changed:
-            self._fit_actions(self.width())
+        button_changed = self._update_more()
         if keep < limit:
             self._append_rows()
-        elif geometry_changed:
+        elif geometry_changed or button_changed:
             self._notify_height()
+
+    def _update_more(self):
+        self.more.setVisible(len(self.rows) > 3)
+        text = "收起" if self.expanded else f"展开其余 {max(0, len(self.rows) - 3)} 个文件"
+        if self.more.text() == text:
+            return False
+        self.more.setText(text)
+        self._fit_actions(self.width())
+        return True
 
     def _append_rows(self):
         # 小清单一次可用。大批量更改分帧建行，下一拍只读取最新数据。
         deadline = perf_counter() + 0.003
         root = self._row_root
-        limit = len(self.rows) if self.expanded else min(3, len(self.rows))
+        limit = self._row_limit()
         for index in range(self.files.count(), limit):
             change = self.rows[index]
             path = Path(change["path"])
             display = path.relative_to(root) if root and path.is_relative_to(root) else path
-            row = _FileChangeRow(path, display, change, self)
+            row = _FileChangeRow(path, display, change, self._file_wrap)
             row.activated.connect(self._open_row_diff)
             self.files.addWidget(row, index, 0, 1, 3)
+            # 已显示的父控件下 Qt 默认下一拍才 show，新行要参与本帧的高度测量。
+            if self._file_wrap.isVisible():
+                row.show()
             if index >= 5 and index + 1 < limit and perf_counter() >= deadline:
-                self._row_timer.start(1)
+                # 让出本轮事件循环。Windows 的 1 ms 计时可能逐批等满一个系统时钟周期。
+                self._row_timer.start(0)
                 break
-        self._notify_height()
+        # 裁切动画期间实际占高由 _step_files 逐帧上报；同一帧内的建行批次不重复触发宿主布局。
+        if not self._row_timer.isActive() or self._file_motion.state() == QVariantAnimation.Stopped:
+            self._notify_height()
 
     def _is_current(self):
         return (
@@ -461,11 +591,13 @@ class FileChangesPanel(QFrame):
             return
         self.review.setEnabled(False)
         rows = self.rows
+        sid = self.session_id
 
         def compute():
             result, error = None, ""
             try:
                 result = compute_review_task(rows)
+                result["source"] = (sid, rows)
             except Exception as exc:
                 error = str(exc)
             if not sip.isdeleted(self):
@@ -477,6 +609,8 @@ class FileChangesPanel(QFrame):
         self.review.setEnabled(True)
         if not self._is_current():
             return
+        if result and (result["source"][0] != self.session_id or result["source"][1] is not self.rows):
+            return
         if error or not result or result["kind"] != "ok":
             InfoBar.warning("无法审查", error or "未找到可审查的差异。", parent=self.host.window())
             return
@@ -486,10 +620,14 @@ class FileChangesPanel(QFrame):
             InfoBar.warning("无法审查", "子代理服务尚未就绪。", parent=self.host.window())
             return
         try:
+            description = result["task_description"]
+            note = _write_receipts(pool, self.session_id, self.rows)
+            if note:
+                description += f"\n\n{note}回读只核对写入内容，请独立审查逻辑和测试覆盖。"
             started = service.execute_task(
                 task_id=f"review_{uuid4().hex}",
                 agent_name="code-reviewer",
-                task_description=result["task_description"],
+                task_description=description,
                 parent_context="",
                 share_context=False,
                 on_finished=None,
@@ -510,6 +648,7 @@ class FileChangesPanel(QFrame):
 
     def deactivate(self):
         self._row_timer.stop()
+        self._stop_files()
         if self._reports is not None:
             self._reports.clear()
         if self.undo_view is not None and not sip.isdeleted(self.undo_view):

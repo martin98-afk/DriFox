@@ -6,10 +6,10 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.utils.motion import Animations
-from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
-from app.widgets.servo_view import servo_host_path
-from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
 
 pytestmark = pytest.mark.perf
 
@@ -85,7 +85,7 @@ def test_picker_selection_round_trip(qtbot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 def test_start_page_keyboard(qtbot):
-    from app.widgets.workbench_start_page import WorkbenchStartPage
+    from plugins.qt_frontend.widgets.workbench_start_page import WorkbenchStartPage
 
     page = WorkbenchStartPage()
     qtbot.addWidget(page)

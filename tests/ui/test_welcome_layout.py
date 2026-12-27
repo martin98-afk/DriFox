@@ -8,8 +8,8 @@ from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QToolButton, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.project_tray import _ProjectMenu
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.project_tray import _ProjectMenu
 
 
 def _visible_menu(tray):
@@ -83,7 +83,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         assert menu.projects.currentItem().text() == "canvas_mind"
         QTest.keyClick(menu.search, Qt.Key_Return)
         qtbot.waitUntil(lambda: window._current_project == "canvas_mind" and _visible_menu(tray) is None)
-        assert window.backend._current_project == "canvas_mind"
+        assert window.backend.current_project == "canvas_mind"
         window._show_initial_welcome()
         card = window._welcome_card_cache[window._window_id]
 
@@ -407,6 +407,7 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
         ui_capture(ui_app["tm"], "draft")
         choose("草稿乙")
         assert editor.toPlainText() == "第二份" and not window._attachments
+        monkeypatch.setattr(window, "_needs_first_provider", lambda: False)
         QTest.keyClick(editor, Qt.Key_Return)
         warning = window._missing_model_warning
         assert warning.isVisible() and not editor.send_btn.is_stop_mode()
@@ -414,14 +415,20 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
         assert window._missing_model_warning is warning
         assert not editor.send_btn.is_stop_mode() and editor.send_btn._send_enabled
         assert editor.toPlainText() == "第二份"
-        warning.close()
+        ui_capture(ui_app["tm"], "choose-model")
+        choose_model = next(b for b in warning.findChildren(QPushButton) if b.text() == "选择模型")
+        QTest.mouseClick(choose_model, Qt.LeftButton)
+        qtbot.waitUntil(window._model_selector_visible)
+        assert editor.toPlainText() == "第二份"
+        window._model_selector_card.dismiss()
+        qtbot.waitUntil(window._model_selector_card.isHidden)
     finally:
         window._on_project_selected(origin)
 
 
 @pytest.mark.ui
 def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, ui_capture):
-    from app.widgets.message_card import _EmptyWelcomeViewer
+    from plugins.qt_frontend.widgets.message_card import _EmptyWelcomeViewer
 
     window = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -505,7 +512,7 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
 @pytest.mark.ui
 def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
     """反向点击、减少动效与首次发送共用真实输入框，截断引擎调度。"""
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     window = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -576,7 +583,7 @@ def test_home_position_before_plugins_load(ui_app, qtbot, monkeypatch):
     before = composer.geometry()
     assert before.width() <= 702 and before.bottom() < window.height() - 70
     assert window.new_session_btn is None
-    from app.widgets.welcome_fox import WelcomeFox
+    from plugins.qt_frontend.widgets.welcome_fox import WelcomeFox
 
     positions = []
     paint = WelcomeFox.paintEvent
@@ -603,7 +610,7 @@ def test_home_completions_and_plugin_share_anchor(ui_app, qtbot, monkeypatch, tm
     from PyQt5.QtCore import pyqtSignal
     from PyQt5.QtWidgets import QPlainTextEdit
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     class Panel(QPlainTextEdit):
         closed = pyqtSignal()
@@ -678,3 +685,39 @@ def test_home_completions_and_plugin_share_anchor(ui_app, qtbot, monkeypatch, tm
     finally:
         registry.unload_plugin(owner)
         area.clear()
+
+
+@pytest.mark.ui
+def test_first_send_goes_straight_to_provider_setup(ui_app, qtbot, monkeypatch, ui_capture):
+    """未配置供应商时，不必经过空的模型列表。返回对话后仍由用户决定是否发送。"""
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window, "_get_session_model_config", lambda *_: None)
+    window._create_new_session()
+    window._show_initial_welcome()
+    editor = window.input_area
+    editor.setPlainText("请总结这份文件")
+    attachment = str(Path(__file__).resolve())
+    window._on_files_dropped([attachment])
+    try:
+        qtbot.waitUntil(window._attach_container.isVisible)
+        QTest.mouseClick(editor.send_btn, Qt.LeftButton)
+        warning = window._missing_model_warning
+        action = next(b for b in warning.findChildren(QPushButton) if b.text() == "添加供应商")
+        ui_capture(tm, "setup-action")
+        QTest.mouseClick(action, Qt.LeftButton)
+        qtbot.waitUntil(lambda: tm._settings_fullwindow_active)
+        card = tm._settings_fullwindow_card
+        assert card._current_tab == "provider" and card._provider_view_request == "wall"
+        assert not window._model_selector_visible()
+        section = card.providerWebSection
+        qtbot.waitUntil(lambda: section._content_height > 0 and not section._waiting_for_content, timeout=10000)
+        ui_capture(tm, "setup-wall", delay=800)
+        card._nav_back_btn.click()
+        qtbot.waitUntil(tm._settings_fullwindow_host.isHidden)
+        assert editor.toPlainText() == "请总结这份文件" and window._attachments == [attachment]
+        assert editor.send_btn._send_enabled and not editor.send_btn.is_stop_mode()
+    finally:
+        window._clear_input_area()
+        window._clear_attachments()

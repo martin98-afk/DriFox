@@ -27,8 +27,8 @@ import sys
 
 import pytest
 
-import app.widgets.render_helpers as rh
-from app.tools.registry import ToolRegistry
+import plugins.qt_frontend.widgets.render_helpers as rh
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 _FAKE_TOOL = "_icon_cache_contract_tool"
 
@@ -88,7 +88,7 @@ def registered_tool(icon_dirs):
 @pytest.fixture
 def fake_theme(monkeypatch):
     """替换 theme_manager 为可切换的假对象，返回一个设置器。"""
-    import app.utils.theme_manager as tm_mod
+    import plugins.qt_frontend.utils.theme_manager as tm_mod
 
     holder = {"tm": _FakeTheme(False)}
     monkeypatch.setattr(tm_mod, "theme_manager", holder["tm"], raising=False)

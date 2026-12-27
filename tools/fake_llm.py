@@ -59,7 +59,7 @@ def _split_chunks(text: str, chunks: int) -> list[str]:
     n = max(1, chunks)
     size = max(1, len(text) // n)
     out = [text[i:i + size] for i in range(0, len(text), size)]
-    return out[:n] if len(out) >= n else out
+    return out[:n - 1] + ["".join(out[n - 1:])] if len(out) >= n else out
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -93,6 +93,24 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         self._json(404, {"error": {"message": f"not found: {path}"}})
+
+    def tool_request(self, request: dict) -> dict | None:
+        """测试场景可根据实际收到的消息返回一个流式工具调用。"""
+        return None
+
+    def send_delta(self, delta: Dict[str, Any], finish: Any = None) -> None:
+        """发送一帧并立即刷新，允许测试在工具返回前等待前端确认收到正文。"""
+        payload = {
+            "id": "chatcmpl-fake",
+            "object": "chat.completion.chunk",
+            "created": self._stream_started,
+            "model": _MODEL,
+        }
+        if finish and (tokens := getattr(self, "prompt_tokens", 0)):
+            payload["usage"] = {"prompt_tokens": tokens, "completion_tokens": 12, "total_tokens": tokens + 12}
+        payload["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
+        self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+        self.wfile.flush()
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0].rstrip("/")
@@ -133,25 +151,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.close_connection = True
         self.end_headers()
-        base = {
-            "id": "chatcmpl-fake",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": _MODEL,
-        }
-
-        def _send(delta: Dict[str, Any], finish: Any = None) -> None:
-            payload = dict(base)
-            payload["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
-            self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
-            self.wfile.flush()
-
+        self._stream_started = int(time.time())
         try:
-            _send({"role": "assistant"})
-            for piece in _split_chunks(text, self.chunks):
-                time.sleep(max(0.0, self.interval))
-                _send({"content": piece})
-            _send({}, "stop")
+            self.send_delta({"role": "assistant"})
+            tool = self.tool_request(req)
+            if tool:
+                self.send_delta({"tool_calls": [tool]})
+                self.send_delta({}, "tool_calls")
+            else:
+                for piece in _split_chunks(getattr(self, "reply", text), self.chunks):
+                    time.sleep(max(0.0, self.interval))
+                    self.send_delta({"content": piece})
+                self.send_delta({}, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

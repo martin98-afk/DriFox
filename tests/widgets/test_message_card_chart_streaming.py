@@ -34,8 +34,8 @@ from pathlib import Path
 
 import pytest
 
-from app.widgets import card_viewers
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets import card_viewers
+from plugins.qt_frontend.widgets.message_card import (
     _render_markdown_to_html_cached_impl,
     _sanitize_incomplete_markdown,
     _wrap_code_blocks_with_copy_button_web,

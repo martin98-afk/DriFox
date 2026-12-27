@@ -16,6 +16,9 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -75,17 +78,26 @@ def _parse_frontmatter(md_path: Path) -> Dict[str, str]:
         return {}
     if not content.startswith("---"):
         return {}
+    end = content.find("---", 3)
+    header = content[3:end] if end >= 0 else content[3:]
+    # 每次读取实际内容，同秒等长编辑也能生效。缺少闭合分隔符时不缓存正文。
     try:
-        import yaml  # 延迟导入
-
-        meta = yaml.safe_load(content.split("---", 2)[1]) or {}
-        return {
-            str(k): str(v)
-            for k, v in meta.items()
-            if isinstance(v, (str, int)) and k in ("name", "description")
-        }
+        if end < 0 or len(header) > 4096:
+            return dict(_parse_header.__wrapped__(header))
+        return dict(_parse_header(header))
     except Exception:
         return {}
+
+
+@lru_cache(maxsize=256)
+def _parse_header(header: str) -> tuple[tuple[str, str], ...]:
+    import yaml  # 延迟导入
+
+    meta = yaml.safe_load(header) or {}
+    return tuple(
+        (str(k), str(v)) for k, v in meta.items() if isinstance(v, (str, int)) and k in ("name", "description")
+    )
+
 
 def provider(workdir: Any) -> List[Dict[str, Any]]:
     if not enabled_for_active_assistant():
@@ -96,17 +108,29 @@ def provider(workdir: Any) -> List[Dict[str, Any]]:
     disabled = _load_disabled(root)
     out: List[Dict[str, Any]] = []
     try:
-        entries = sorted(root.iterdir())
+        with os.scandir(root) as scan:
+            entries = sorted(scan, key=lambda entry: Path(entry.name))
     except OSError:
         return []
-    for d in entries:
-        if not d.is_dir() or d.name.startswith(("_", ".")):
+    # 常规子目录共用一次父路径解析。软链接、Windows 联接和其他重解析点单独解析。
+    resolved_root = root.resolve()
+    for entry in entries:
+        if entry.name.startswith(("_", ".")):
             continue
+        try:
+            if not entry.is_dir():
+                continue
+            linked = entry.is_symlink()
+            if os.name == "nt":
+                linked = bool(entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except OSError:
+            continue
+        d = root / entry.name
         md = d / "SKILL.md"
         if not md.exists():
             md = d / "skill.md"
-        if not md.exists():
-            continue
+            if not md.exists():
+                continue
         meta = _parse_frontmatter(md)
         name = meta.get("name") or d.name
         if name in disabled:
@@ -115,7 +139,7 @@ def provider(workdir: Any) -> List[Dict[str, Any]]:
             "name": name,
             "qualified_name": name,
             "description": meta.get("description", ""),
-            "path": str(d.resolve()),
+            "path": str(d.resolve() if linked else resolved_root / entry.name),
             "source": "project",
             "auto_enable": True,
         })

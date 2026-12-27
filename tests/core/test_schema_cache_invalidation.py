@@ -26,9 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import app.tools as tools_mod
-from app.tools import compact_tool_schemas, get_builtin_tools_schema
-from app.tools.registry import ToolRegistry
+import plugins.tool_runtime.toolkit as tools_mod
+from plugins.tool_runtime.toolkit import compact_tool_schemas, get_builtin_tools_schema
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +65,36 @@ def test_compact_schema_prioritizes_existing_batch_paths():
 
     ordered = compact_tool_schemas([schema("bash"), schema("read"), schema("programmatic"), schema("custom")])
     assert [item["function"]["name"] for item in ordered] == ["programmatic", "read", "bash", "custom"]
+
+
+def test_single_projection_uses_live_entry_without_full_scan(monkeypatch):
+    reg = ToolRegistry.get_instance()
+    _register("old", metadata={"superseded_by": "new"})
+    _register("new")
+    _register("send_parent")
+    old, new, parent = (reg.get(name).schema for name in ("old", "new", "send_parent"))
+    assert compact_tool_schemas([old, new]) == [new]
+    monkeypatch.setattr(reg, "list", lambda: pytest.fail("单工具不应扫描注册表"))
+    assert compact_tool_schemas([parent]) == []
+    assert compact_tool_schemas([parent], is_subagent_call=True) == [parent]
+    assert compact_tool_schemas([old]) == [old]
+    reg.unregister("old")
+    _register("old", metadata={"superseded_by": "old"})
+    assert compact_tool_schemas([old]) == []
+
+
+def test_subset_projection_does_not_scan_hidden_tools_or_defer_to_absent_replacements(monkeypatch):
+    reg = ToolRegistry.get_instance()
+    _register("legacy", metadata={"superseded_by": "modern"})
+    for name in ("modern", "read", "other", "hidden"):
+        _register(name)
+    old, new, read, other = (reg.get(name).schema for name in ("legacy", "modern", "read", "other"))
+    monkeypatch.setattr(reg, "list", lambda: pytest.fail("局部投影不应扫描注册表"))
+    assert compact_tool_schemas([old, other, read]) == [read, old, other]
+    assert compact_tool_schemas([old, other, new, read]) == [read, other, new]
+    reg.unregister("legacy")
+    _register("legacy")
+    assert compact_tool_schemas([old, new]) == [old, new]
 
 
 class TestSchemaCacheInvalidation:
@@ -131,7 +161,7 @@ class TestTeamOnlyFilter:
 
     def _make_agent_manager(self, monkeypatch):
         """构造最小 AgentManager（__new__ 绕过）+ 注入 fake agent"""
-        from app.core.conversation.agent import AgentManager
+        from plugins.conversation_engine.core.conversation.agent import AgentManager
 
         am = AgentManager.__new__(AgentManager)
         am._agents = {}
@@ -183,7 +213,7 @@ class TestAgentDimensionIsolation:
     @pytest.fixture(autouse=True)
     def _load_system_plugins(self):
         """此组用例显式加载系统工具以取得真实的 subagent 描述"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
 
         load_plugin_tools()
         yield
@@ -197,7 +227,7 @@ class TestAgentDimensionIsolation:
 
     def test_agent_dimension_isolated(self):
         """A（有子智能体）与 B（无）交替调用 → 各自稳定，且缓存按 agent 归属重建"""
-        import app.tools as at
+        import plugins.tool_runtime.toolkit as at
 
         am_a = self._FakeAgentManager(["agent-alpha"])
         am_b = self._FakeAgentManager([])  # 无子智能体

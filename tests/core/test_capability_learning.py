@@ -8,12 +8,12 @@ from unittest.mock import Mock
 
 import pytest
 
-import app.tools
-from app.core.services import capability_learning as learning
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.tools.registry import ToolRegistry
-from app.utils.config import Settings
+import plugins.tool_runtime.toolkit
+from plugins.tool_runtime.runtime import capability_learning as learning
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.foundation.utils.config import Settings
 from plugins.assistant_hub.tools import tool_search_tools as search
 from tests.core.test_tool_executor_plugin_dispatch import _new_executor
 
@@ -22,8 +22,8 @@ from tests.core.test_tool_executor_plugin_dispatch import _new_executor
 def lab(tmp_path, monkeypatch):
     cfg = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True))
     monkeypatch.setattr(Settings, "get_instance", lambda: cfg)
-    monkeypatch.setattr(learning, "get_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(app.tools, "_plugin_tools_loaded", True)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(plugins.tool_runtime.toolkit, "_plugin_tools_loaded", True)
     reg = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", reg)
     monkeypatch.setattr(search, "ToolRegistry", ToolRegistry, raising=False)
@@ -208,7 +208,7 @@ def test_storage_failure_is_not_tool_failure(lab, monkeypatch):
 
 
 def test_mcp_and_skill_reuse_requires_live_routes(lab, monkeypatch):
-    from app.tools.mcp_tools import MCPClientManager
+    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
     lab.add("skill", "加载技能")
     monkeypatch.setattr(

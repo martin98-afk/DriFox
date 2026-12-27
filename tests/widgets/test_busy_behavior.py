@@ -1,6 +1,6 @@
 """繁忙时行为判定纯函数测试"""
 
-from app.main_widget import resolve_busy_behavior
+from plugins.qt_frontend.main_widget import resolve_busy_behavior
 
 
 def test_default_interject():

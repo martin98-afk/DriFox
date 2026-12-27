@@ -1,6 +1,6 @@
 ---
 name: ui-plugin-creator
-description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——原生控件迁移、设置表单、菜单、创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「WebView 混合插件首开或滚动卡顿」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；改 app/ 主程序 widget → drifox-dev。"
+description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——替换整个 UI、全窗接管、原生控件迁移、设置表单、菜单、创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「WebView 混合插件首开或滚动卡顿」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；改 app/ 主程序 widget → drifox-dev。"
 license: GPL-3.0-or-later
 metadata:
   short-description: "开发 DriFox 插件界面、卡片、菜单和工作台。"
@@ -27,12 +27,18 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 带灵感位任务目录时直接使用 `ui-plugin-studio`。它只需要任务内的 API.md 和文件工具。跳过以下开发流程、技能自检和宿主开发指引，禁止搜索主程序实现或其他插件。已有副本只改 work，验证看 result.json，安装留给用户。交互与回执示例见 `references/create-and-preview.md`。
 
+需要 HTML/CSS/JavaScript 自制整套 Web 聊天前端时，使用 plugin_workspace 的 guide 和 create，传 ui=web-frontend。原生桥已提供会话能力，作者只写页面。
+
+独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。
+
+整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
+
 没有灵感位引用时也按安装版制作。使用 plugin_workspace 的 guide 查询 ui，list 续作，create 在独立草稿目录生成 UI 入口，check 做静态检查。示例 `{"action":"create","name":"my-notes","title":"随手记","components":["ui"],"ui":"native","position":"right"}`。仅访问指定草稿与随包公开说明，禁止查当前项目、主程序源码、其他插件和安装路径，不执行开发者命令。无需用户配置 Python 或下载仓库。
 
 ## 1. 原生界面与迁移规则
 
 - **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接、延迟或动态导入，禁止通过依赖、内嵌包、兼容层或回退引入。维护旧插件时移除旧依赖、私有控件补丁和残留资源，保留功能、布局、快捷键及交互。
-- 使用 PyQt5 和 `app.plugins.sdk`。原生控件、表单、菜单、设置卡和迁移验收见 references/native-controls.md。数据和操作走声明能力，不导入 `app.ui`、`app.widgets`、`app.utils` 或 `app.core`。
+- 使用 PyQt5 和 `drifox_zero.sdk`。原生控件、表单、菜单、设置卡和迁移验收见 references/native-controls.md。数据和操作走声明能力，不导入 `app.ui`、`app.widgets`、`app.utils` 或 `app.core`。
 - 需求明确时直接实现。仅在载体、关键交互或权限范围无法确定时澄清。复杂设计可按需用 brainstorming 或 frontend-design。修改已有插件读 `references/modifying.md`。
 - 会话相关组件先读 `plugin-creator/references/session-lifecycle.md`，工具结果优先查 `plugin-creator/references/components/tools.md` 的 `result_view`。启动动画由 plugin-creator 处理。
 
@@ -114,4 +120,4 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 ## 5. 验证与闭环
 
-灵感位按本次提交的 result.json 判断真实启动结果，失败只修该工作副本并重新提交。其他草稿通过 plugin_workspace 的 check 检查。明确告诉用户哪个动作可以验证本轮变化，检查通过不能代替实际操作。用户确认后才可以安装。普通制作不要运行技能自检、外部预览、源码测试或同步脚本。
+灵感位按本次提交的 result.json 判断真实启动结果，失败只修该工作副本并重新提交。整套新聊天前端优先按独立前端指南用 ui/designs.json 与 api.design，compare 实测并看图，再 choose 择优。独立聊天前端使用 plugin_workspace 的 describe 查询契约。获准试运行后用 trial 和 ui=frontend 在临时桌面验证，查看错误、截图和尺寸，修复后再运行，以最后一次修改后的结果为准。回环通过只说明本地链路已验证。其他草稿通过 plugin_workspace 的 check 检查。明确告诉用户哪个动作可以验证本轮变化，检查通过不能代替实际操作。用户确认后才可以安装。普通制作不要运行技能自检、外部预览、源码测试或同步脚本。

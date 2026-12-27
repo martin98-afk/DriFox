@@ -33,7 +33,18 @@ def register_ui(registry) -> None:
     try:
         # 服务：主程序 5 个门面方法的实现体
         service = WorktreeService()
-        registry.register_service(WorktreeService.SERVICE_NAME, service, plugin_name=_PLUGIN_NAME)
+        from drifox_zero.sdk import pool_for
+
+        registry.publish_service(
+            "service.worktree-manager:worktree",
+            pool_for(surface="ui"),
+            service,
+            methods=(
+                "get_current_worktree_path", "get_session_worktree_kwargs", "on_session_loaded",
+                "switch_to_worktree", "restore_main_repo", "invalidate_branch_cache",
+                "refresh_composer_entries", "update_branch", "on_branch_detected", "copy_branch_state",
+            ),
+        )
         # 工具侧切换请求通道：manage_worktree(switch) 经 bridge 投递到主线程执行
         from .service import _install_switch_receiver
 

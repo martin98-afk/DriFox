@@ -4,7 +4,7 @@ import base64
 import os
 import tempfile
 
-from app.main_widget import _image_path_to_data_uri
+from plugins.qt_frontend.main_widget import _image_path_to_data_uri
 
 
 # 最小合法 PNG（1x1 透明像素，67 字节）

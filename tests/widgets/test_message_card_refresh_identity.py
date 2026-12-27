@@ -24,8 +24,8 @@ def _bare_card(role: str = "assistant", header=None):
     导入；测试文件顶层 import 会在收集期炸（先于 conftest 的 Qt 属性设置），
     故统一在用例内延迟 import（与 test_message_card_meta_deleted.py 同模式）。
     """
-    from app.core.infra.message_identity import MessageIdentity
-    from app.widgets.message_card import MessageCard
+    from plugins.foundation.infra.message_identity import MessageIdentity
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard.__new__(MessageCard)
     card.role = role
@@ -38,8 +38,8 @@ def _bare_card(role: str = "assistant", header=None):
 
 def test_refresh_identity_updates_stale_header(monkeypatch):
     """占位卡固化旧身份后，refresh_identity 以最新解析结果重画 header。"""
-    from app.core.infra import message_identity
-    from app.core.infra.message_identity import MessageIdentity
+    from plugins.foundation.infra import message_identity
+    from plugins.foundation.infra.message_identity import MessageIdentity
 
     new_identity = MessageIdentity(name="花子", avatar="C:/x/avatar.png")
     monkeypatch.setattr(
@@ -57,8 +57,8 @@ def test_refresh_identity_updates_stale_header(monkeypatch):
 
 def test_refresh_identity_skips_when_same(monkeypatch):
     """身份未变化（多轮工具迭代重复触发）→ 不重画 header，零成本幂等。"""
-    from app.core.infra import message_identity
-    from app.core.infra.message_identity import MessageIdentity
+    from plugins.foundation.infra import message_identity
+    from plugins.foundation.infra.message_identity import MessageIdentity
 
     same_identity = MessageIdentity(name="花子", avatar="")
     monkeypatch.setattr(
@@ -76,8 +76,8 @@ def test_refresh_identity_skips_when_same(monkeypatch):
 
 def test_refresh_identity_without_header_only_updates_cache(monkeypatch):
     """header 未构建（懒建路径）→ 只更新身份缓存，后续懒建拿到新值。"""
-    from app.core.infra import message_identity
-    from app.core.infra.message_identity import MessageIdentity
+    from plugins.foundation.infra import message_identity
+    from plugins.foundation.infra.message_identity import MessageIdentity
 
     new_identity = MessageIdentity(name="花子", avatar="")
     monkeypatch.setattr(
@@ -92,8 +92,8 @@ def test_refresh_identity_without_header_only_updates_cache(monkeypatch):
 
 def test_refresh_identity_swallows_resolver_error(monkeypatch):
     """解析链异常（插件卸载窗口）→ 保持原身份，渲染路径不中断。"""
-    from app.core.infra import message_identity
-    from app.core.infra.message_identity import MessageIdentity
+    from plugins.foundation.infra import message_identity
+    from plugins.foundation.infra.message_identity import MessageIdentity
 
     def _boom(msg, role, **kw):
         raise RuntimeError("plugin unloading")

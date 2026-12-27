@@ -1,5 +1,5 @@
 """按本组调用次数选前两类；名称与文件目标语义来自注册元数据。"""
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 
 def _phrase(name, calls, named, file_target):

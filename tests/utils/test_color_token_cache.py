@@ -1,6 +1,6 @@
 """绘制代码修改 QColor 的透明度时不能影响后续读者。"""
 
-from app.utils import design_tokens
+from plugins.qt_frontend.utils import design_tokens
 
 
 def test_repeated_rgba_returns_independent_colors():

@@ -7,7 +7,7 @@ from weakref import WeakSet
 
 import pytest
 
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 @pytest.mark.perf
@@ -51,7 +51,7 @@ def test_service_restart_cost(peers, consumers):
 @pytest.mark.stress
 def test_service_lifecycle_releases_old_generations():
     """持续保留原始池、订阅和最后一份旧句柄，不能让它们留住旧实现或每轮清理动作。"""
-    from app.plugins.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.pool import CapabilityDenied
 
     reg = CapabilityRegistry()
     source, output = "service.database:revision", "service.project:revision"
@@ -101,7 +101,7 @@ def test_service_lifecycle_releases_old_generations():
             assert not implementations and not reg.registered()
             assert seen == retired == i + 1
             assert sum(len(scope._callbacks) for scope in reg._scopes.values()) == 2
-            assert not any(scope.service_keys for scope in reg._scopes.values())
+            assert not any(scope.publications for scope in reg._scopes.values())
             assert renderer.snapshot()["status"] == viewer.snapshot()["status"] == "waiting"
     finally:
         reg.clear()

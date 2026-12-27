@@ -12,7 +12,7 @@ import pytest
 
 from PyQt5.QtWidgets import QApplication
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def test_about_to_quit_methods_exist():

@@ -20,14 +20,14 @@ import pytest
 pytest.importorskip("PyQt5.QtGui")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC = _REPO_ROOT / "app" / "widgets" / "card_render_core.py"
+_SRC = _REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "card_render_core.py"
 
 
 def test_placeholder_qss_matches_original_expression():
     """惰性函数返回值与原模块级 f-string 表达式逐字等价"""
-    from app.utils.design_tokens import scale_font_size
-    from app.utils.utils import get_font_family_css
-    from app.widgets.card_render_core import _placeholder_qss
+    from plugins.qt_frontend.utils.design_tokens import scale_font_size
+    from plugins.qt_frontend.utils.appearance import get_font_family_css
+    from plugins.qt_frontend.widgets.card_render_core import _placeholder_qss
 
     expected = f"color: #888888; font-size: {scale_font_size(14)}px; padding: 8px; {get_font_family_css()}"
     assert _placeholder_qss() == expected
@@ -37,7 +37,7 @@ def test_placeholder_qss_matches_original_expression():
 
 def test_placeholder_qss_cached_single_evaluation():
     """缓存只算一次：两次调用命中 lru_cache（hits ≥1）且返回同一对象"""
-    from app.widgets.card_render_core import _placeholder_qss
+    from plugins.qt_frontend.widgets.card_render_core import _placeholder_qss
 
     _placeholder_qss.cache_clear()
     a = _placeholder_qss()
@@ -83,7 +83,7 @@ def test_module_has_no_other_eager_theme_chain_calls():
 
 def test_code_font_size_lazy_and_switch_semantics(monkeypatch):
     """切换链等价：首调装配 → refresh 失效 → 下次调用取新值（原 global 重绑定语义）"""
-    import app.widgets.card_render_core as crc
+    import plugins.qt_frontend.widgets.card_render_core as crc
 
     crc._code_font_size.cache_clear()
 
@@ -93,7 +93,7 @@ def test_code_font_size_lazy_and_switch_semantics(monkeypatch):
 
     # 模拟用户切字号档位：scale_font_size 返回值变化
     monkeypatch.setattr(
-        "app.widgets.card_render_core.scale_font_size", lambda v: v * 2
+        "plugins.qt_frontend.widgets.card_render_core.scale_font_size", lambda v: v * 2
     )
     # 未失效时持旧值（lru 语义，与原模块级常量「不刷新则不更新」一致）
     assert crc._code_font_size() == first
@@ -110,9 +110,9 @@ def test_code_font_size_lazy_and_switch_semantics(monkeypatch):
 def test_message_card_and_viewers_no_snapshot_leftover():
     """import 期快照残留守卫：三文件不得再把字号值存进模块级常量/from-import"""
     for rel in (
-        "app/widgets/card_render_core.py",
-        "app/widgets/message_card.py",
-        "app/widgets/card_viewers.py",
+        "plugins/qt_frontend/widgets/card_render_core.py",
+        "plugins/qt_frontend/widgets/message_card.py",
+        "plugins/qt_frontend/widgets/card_viewers.py",
     ):
         tree = ast.parse((_REPO_ROOT / rel).read_text(encoding="utf-8"), filename=str(rel))
         for node in ast.walk(tree):
@@ -122,7 +122,7 @@ def test_message_card_and_viewers_no_snapshot_leftover():
                 if "_CODE_FONT_SIZE" in targets:
                     raise AssertionError(f"{rel} 残留 _CODE_FONT_SIZE 值快照（L1 回归）")
             # from-import 快照
-            if isinstance(node, ast.ImportFrom) and node.module == "app.widgets.card_render_core":
+            if isinstance(node, ast.ImportFrom) and node.module == "plugins.qt_frontend.widgets.card_render_core":
                 for alias in node.names:
                     assert alias.name != "_CODE_FONT_SIZE", f"{rel} 残留 from-import 值快照"
 
@@ -130,8 +130,8 @@ def test_message_card_and_viewers_no_snapshot_leftover():
 def test_refresh_used_at_theme_switch_sites():
     """主题/字号切换三处必须调 _refresh_code_font_size（切换链完整性）"""
     for rel, expect_count in (
-        ("app/widgets/message_card.py", 1),   # refresh_theme
-        ("app/widgets/card_viewers.py", 2),  # 主题刷新 + RenderCtx 构建前
+        ("plugins/qt_frontend/widgets/message_card.py", 1),   # refresh_theme
+        ("plugins/qt_frontend/widgets/card_viewers.py", 2),  # 主题刷新 + RenderCtx 构建前
     ):
         src = (_REPO_ROOT / rel).read_text(encoding="utf-8")
         count = src.count("_refresh_code_font_size()")

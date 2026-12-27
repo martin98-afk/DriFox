@@ -18,9 +18,9 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-import app.main_widget as mw_mod
-from app.widgets.servo_view import ServoView
-from app.main_widget import OpenAIChatToolWindow
+import plugins.qt_frontend.main_widget as mw_mod
+from plugins.qt_frontend.widgets.servo_view import ServoView
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _ensure_qapp():
@@ -162,7 +162,7 @@ def test_scroll_render_yields_with_work_still_queued(qapp, monkeypatch, schedule
 
     first.ensure_rendered.side_effect = render_first
     second.ensure_rendered.side_effect = lambda: setattr(second, "_lazy_rendered", True)
-    monkeypatch.setattr(mw_mod.memory_governor, "_global_rendered_pages", 0)
+    monkeypatch.setattr("plugins.qt_frontend.utils.memory_governor._global_rendered_pages", 0)
     win._process_next_lazy_batch()
 
     assert win._pending_lazy_cards == [second]

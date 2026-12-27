@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.services import tool_selection as selection
+from plugins.tool_runtime.runtime import tool_selection as selection
 from tests.core.test_capability_learning import lab as lab
 from tests.perf.test_deferred_live import _run, send_model as send_model
 
@@ -60,7 +60,7 @@ _PAIRS = {}
 
 @pytest.fixture
 def live_transport(monkeypatch):
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
     registry = TransportRegistry()
     import_module("plugins.system-transports.transports.anthropic_messages").register(registry)
@@ -155,7 +155,7 @@ def test_selection_live(lab, case, arm, order, monkeypatch, live_transport, qapp
 @pytest.mark.skipif(os.getenv("DRIFOX_SELECTION_LIVE") != "1", reason="需显式开启付费模型评测")
 @pytest.mark.parametrize("strategy", ["auto", "precise"])
 def test_live_selection_worker(lab, monkeypatch, tmp_path, send_model, qapp, live_transport, strategy):
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     config, usage = live_transport
     Settings.get_instance().tool_selection = SimpleNamespace(value=strategy)

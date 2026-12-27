@@ -34,9 +34,9 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.core.store.serde import deserialize  # noqa: E402
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
-from app.widgets.render import BlockCache, RenderCtx  # noqa: E402
+from plugins.session_storage.store.serde import deserialize  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx  # noqa: E402
 
 DB = _ROOT / ".drifox" / "sessions.db"
 CHUNK = 40
@@ -133,7 +133,7 @@ def load_samples():
 
 
 def run(text, live: bool):
-    import app.widgets.card_viewers as cv
+    import plugins.qt_frontend.widgets.card_viewers as cv
 
     clock = _Clock()
     real_time = cv.time

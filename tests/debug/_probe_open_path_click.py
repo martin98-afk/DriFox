@@ -25,8 +25,8 @@ app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscree
 
 import orjson as json  # noqa: E402
 
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
-from app.widgets.render_helpers import render_tool_block  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.render_helpers import render_tool_block  # noqa: E402
 
 
 

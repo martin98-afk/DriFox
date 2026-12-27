@@ -33,7 +33,7 @@ def _host(qtbot):
 
 def _make_assistant_card(host, qtbot, text: str):
     """建 assistant 卡 → 灌内容 → ensure_rendered → 等 JS ready + 高度回报。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
     host.layout().addWidget(card)
@@ -68,7 +68,7 @@ app = QApplication([])
 # 🛡️ 共享 profile 必须先建：否则第一张卡 ensure_rendered 即抛
 # RuntimeError（get_shared_web_profile 未初始化），6 卡全灭、池恒空
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 from tools.ui_driver import place_offscreen
 
 host = QWidget()
@@ -108,7 +108,7 @@ for _ in range(30):
     app.processEvents()
     __import__("time").sleep(0.02)
 
-from app.widgets.webview_pool import WebViewPool
+from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
 pool = WebViewPool.get_instance()
 size = pool.size(light=False)
@@ -120,7 +120,7 @@ ok = 1 <= size <= 4
 
 # 复用视图第一次 Show 就应出现在最终正文容器，避免跨父窗口再显示一次。
 from PyQt5.QtCore import QEvent, QObject
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 next_card = MessageCard(role="assistant")
 shown = []
@@ -252,7 +252,7 @@ def test_session_switch_memory_rebounds(ui_app, qtbot, mem_sampler, tmp_path):
 
 
 def pool_size(mw):
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     return WebViewPool.get_instance().size(light=False)
 
@@ -285,7 +285,7 @@ def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
         mem_sampler.sample(f"round_{i}")
 
     quota = mw._effective_max_rendered_cards()
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     # 懒队列排空后仍有 500ms 滚动防抖与 2s 卸载冷却；在稳态采样。
     qtbot.waitUntil(lambda: mw._rendered_card_count <= quota, timeout=5000)
@@ -338,7 +338,7 @@ def test_thumb_closure_holds_scaled_only(ui_app, qtbot, tmp_path):
     from PyQt5.QtGui import QImage, QPainter
     from PyQt5.QtWidgets import QLabel
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     big = QImage(3840, 2160, QImage.Format_ARGB32)
     painter = QPainter(big)
@@ -372,8 +372,8 @@ def test_attachment_decode_keeps_ui_responsive(ui_app, qtbot, monkeypatch, tmp_p
     from PyQt5.QtGui import QImage
     from PyQt5.QtWidgets import QLabel, QLineEdit
 
-    from app.widgets import attachment_thumbnails
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets import attachment_thumbnails
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     entered, release = Event(), Event()
     decoded = []

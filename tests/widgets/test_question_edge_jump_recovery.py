@@ -18,7 +18,7 @@ from unittest.mock import Mock
 
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _messages(questions: int):
@@ -113,7 +113,7 @@ def test_jump_warns_when_row_cannot_be_resolved(qapp, caplog=None):
 
 def test_jump_matches_row_key_when_batch_sequence_drifted(qapp):
     """批次里残留一条 user 批次使序号整体后移：按序号会跳到上一问。"""
-    from app.widgets.question_edge_navigator import question_previews
+    from plugins.qt_frontend.widgets.question_edge_navigator import question_previews
 
     messages = _messages(3)
     host, located = _host(messages, [[messages[0]], [messages[1]], [messages[2]], [messages[3]]])
@@ -136,7 +136,7 @@ def test_jump_matches_row_key_when_batch_sequence_drifted(qapp):
 
 def test_jump_distinguishes_duplicate_questions_by_occurrence(qapp):
     """相同内容重复提问按出现序号区分，不能都落在第一处。"""
-    from app.widgets.question_edge_navigator import question_previews
+    from plugins.qt_frontend.widgets.question_edge_navigator import question_previews
 
     messages = [
         {"role": "user", "content": "同一个问题"},
@@ -155,7 +155,7 @@ def test_jump_distinguishes_duplicate_questions_by_occurrence(qapp):
     assert located == [2], "重复提问的第 2 次必须落在第二个用户批次"
 
 def test_keyed_jump_loads_matched_batch_even_when_row_order_drifted(qapp):
-    from app.widgets.question_edge_navigator import question_previews
+    from plugins.qt_frontend.widgets.question_edge_navigator import question_previews
 
     messages = _messages(2)
     messages[2]["_turn_id"] = "second"
@@ -171,7 +171,7 @@ def test_keyed_jump_loads_matched_batch_even_when_row_order_drifted(qapp):
 
 
 def test_missing_key_never_selects_replacement_at_same_row(qapp):
-    from app.widgets.question_edge_navigator import question_previews
+    from plugins.qt_frontend.widgets.question_edge_navigator import question_previews
 
     messages = _messages(1)
     host, located = _host(messages, [[m] for m in messages])
@@ -183,9 +183,9 @@ def test_missing_key_never_selects_replacement_at_same_row(qapp):
 
 
 def test_same_text_turn_survives_reload_and_previous_turn_removal():
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.conversation.message_content import find_turn_index, group_messages_for_display, to_api_message
-    from app.widgets.question_edge_navigator import locate_question_batch, question_previews
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.message_content import find_turn_index, group_messages_for_display, to_api_message
+    from plugins.qt_frontend.widgets.question_edge_navigator import locate_question_batch, question_previews
 
     session = ChatSession()
     session.add_user_message("继续")

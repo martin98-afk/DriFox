@@ -421,9 +421,9 @@ confirmModal.setAttribute('aria-label', '安装前权限审查');
 document.body.append(confirmBackdrop, confirmModal);
 confirmBackdrop.addEventListener('click', () => closeInstallConfirm());
 
-function startInstall(p) {
+function startInstall(p, operation = "install") {
     if (!p || !p.name) return;
-    call('install', { name: p.name }).then((res) => {
+    call(operation, { name: p.name }).then((res) => {
         if (res && res.ok && res.review_required) {
             openInstallConfirm(p.name, res.review || {}, !!res.review_pending);
         }
@@ -441,10 +441,59 @@ function openInstallConfirm(name, review, pending) {
 
 function closeInstallConfirm() {
     if (!installConfirm) return;
+    const { review, submitted } = installConfirm;
+    if (review.operation === 'update_all' && !submitted) {
+        call('confirm_update_all', { ticket: review.ticket, cancel: true });
+    }
     installConfirm = null;
     confirmBackdrop.classList.remove('open');
     confirmModal.classList.remove('open');
     if (!detailName && !filterOpen) app.body.classList.remove('mk-locked');
+}
+
+function appendUpdateChanges(body, review) {
+    if (review.pending) return;
+    const changes = review.changes || [];
+    const skipped = review.skipped || [];
+    if (skipped.length) {
+        body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '无法核实权限，本次跳过：' + skipped.join('、')));
+    }
+    if (changes.length) {
+        body.appendChild(el('div', 'mk-cfsum', '以下 ' + changes.length + ' 个插件申请新增权限或放宽限制，确认后将一并授权。'));
+    }
+    for (const change of changes) {
+        const list = el('div', 'mk-cflist');
+        const plugin = pluginMap.get(change.name);
+        const display = plugin && plugin.display;
+        const title = display && display !== change.name ? display + ' · ' + change.name : change.name;
+        const heading = el('div', 'mk-cfrow');
+        heading.appendChild(el('strong', 'mk-cftext', title));
+        heading.appendChild(el('span', 'mk-author', (change.previous_version || '旧版') + ' → ' + change.version));
+        list.appendChild(heading);
+        for (const id of change.added) {
+            const item = change.required.find(entry => entry.id === id);
+            const row = el('div', 'mk-cfrow');
+            const high = item && item.level === 'high';
+            row.appendChild(el('span', 'mk-cflvl' + (high ? ' high' : ''), (item && item.level_label) || '变更'));
+            const summary = item && item.summary;
+            row.appendChild(el('span', 'mk-cftext', summary && summary !== id ? summary + ' · ' + id : id));
+            list.appendChild(row);
+        }
+        body.appendChild(list);
+    }
+    if (review.total > changes.length) {
+        body.appendChild(el('div', 'mk-cfsum', '无新增权限：' + (review.total - changes.length) + ' 个插件。'));
+    }
+}
+
+function submitUpdateBatch() {
+    const dialog = installConfirm;
+    if (!dialog || dialog.submitted || dialog.pending) return;
+    dialog.submitted = true;
+    call('confirm_update_all', { ticket: dialog.review.ticket }).then((res) => {
+        if (installConfirm === dialog) closeInstallConfirm();
+        if (res && res.ok) toast(res.message, 'ok');
+    });
 }
 
 function renderInstallConfirm() {
@@ -452,22 +501,33 @@ function renderInstallConfirm() {
     const name = installConfirm.name;
     const p = pluginMap.get(name) || { name: name };
     const review = installConfirm.review || {};
+    const batch = review.operation === 'update_all';
+    const updating = batch || review.operation === 'update';
+    const verb = review.operation === 'local' ? '授权' : (updating ? '更新' : '安装');
+    confirmModal.setAttribute('aria-label', verb + '前权限审查');
     confirmModal.textContent = '';
 
     const head = el('div', 'mk-cfhead');
-    head.appendChild(iconNode(p, false));
+    if (!batch) head.appendChild(iconNode(p, false));
     const idBox = el('div', 'mk-id');
-    idBox.appendChild(el('div', 'mk-name', p.display || p.name || name));
-    idBox.appendChild(el('div', 'mk-author', '安装前权限审查'));
+    idBox.appendChild(el('div', 'mk-name', batch ? '批量更新权限确认' : (p.display || p.name || name)));
+    const subtitle = batch ? (review.pending ? '正在核对权限' : '将更新 ' + review.total + ' 个插件') : verb + '前权限审查';
+    idBox.appendChild(el('div', 'mk-author', subtitle));
     head.appendChild(idBox);
-    head.appendChild(iconBtn('close', '取消安装', () => closeInstallConfirm()));
+    head.appendChild(iconBtn('close', '取消' + verb, () => closeInstallConfirm()));
     confirmModal.appendChild(head);
 
     const pending = !!installConfirm.pending || !!review.pending;
     const body = el('div', 'mk-cfbody');
     if (pending) body.appendChild(el('div', 'mk-cfsum', '正在读取插件清单…'));
+    if (batch) appendUpdateChanges(body, review);
+    if (review.added && review.added.length) {
+        body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '本次新增权限或放宽限制 · ' + review.added.join('、')));
+    }
     for (const line of (review.summary || [])) body.appendChild(el('div', 'mk-cfsum', line));
     const items = review.required || [];
+    const hidden = (review.tokens || []).filter(id => !items.some(item => item.id === id));
+    if (hidden.length) body.appendChild(el('div', 'mk-cfsum', '其他声明 · ' + hidden.join('、')));
     if (items.length) {
         const list = el('div', 'mk-cflist');
         for (const item of items) {
@@ -483,7 +543,12 @@ function renderInstallConfirm() {
     if (unknown.length) {
         body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '未知能力声明：' + unknown.join('、')));
     }
-    body.appendChild(el('div', 'mk-cfsum', '确认后将开始下载并安装「' + (p.display || p.name || name) + '」。'));
+    for (const dep of (review.dependencies || [])) {
+        const ids = Array.from(new Set((dep.required || []).map(item => item.id).concat(dep.tokens || [], dep.unknown || [])));
+        body.appendChild(el('div', 'mk-cfsum', '前置插件 ' + dep.name + ' ' + (dep.version || '')));
+        body.appendChild(el('div', 'mk-cfsum mk-cfwarn', dep.summary.concat(ids).join(' · ')));
+    }
+    body.appendChild(el('div', 'mk-cfsum', '仅' + verb + '可信来源的插件。进程内代码可直接访问本机资源。'));
     confirmModal.appendChild(body);
 
     const foot = el('div', 'mk-cffoot');
@@ -492,12 +557,14 @@ function renderInstallConfirm() {
         onClick: () => closeInstallConfirm(),
     }));
     foot.appendChild(el('span', 'mk-grow'));
-    const okBtn = kit.button('确认并安装', {
-        size: 'sm', variant: 'primary', disabled: pending,
+    const label = batch && !pending ? '确认更新 ' + review.total + ' 个插件' : '确认并' + verb;
+    const okBtn = kit.button(label, {
+        size: 'sm', variant: 'primary', disabled: pending || (batch && !review.total),
         onClick: () => {
             if (okBtn.disabled) return;
             okBtn.disabled = true;
-            call('confirm_install', { name: name }).then((res) => {
+            if (batch) return submitUpdateBatch();
+            call('confirm_install', { name: name, ticket: review.ticket }).then((res) => {
                 if (res && res.ok) closeInstallConfirm();
                 else okBtn.disabled = false;
             });
@@ -689,6 +756,11 @@ function renderDrawer() {
     }
     foot.appendChild(el('span', 'mk-grow'));
 
+    if (installed && detailData && detailData.managed && !p.busy) {
+        foot.appendChild(kit.button('复核权限', {
+            size: 'sm', onClick: () => startInstall(p, 'review_local'),
+        }));
+    }
     if (installed && detailData && detailData.deps_missing > 0) {
         foot.appendChild(kit.button('安装依赖 (' + detailData.deps_missing + ')', {
             size: 'sm',
@@ -706,7 +778,7 @@ function renderDrawer() {
     } else if (p.has_update) {
         foot.appendChild(kit.button('更新', {
             size: 'sm', variant: 'primary',
-            onClick: () => call('update', { name: p.name }),
+            onClick: () => startInstall(p, 'update'),
         }));
     } else if (!installed) {
         foot.appendChild(kit.button('安装', {
@@ -1092,7 +1164,7 @@ function cardNode(p) {
         foot.appendChild(el('span', 'mk-ok', '可更新'));
         const b = kit.button('更新', {
             size: 'sm', variant: 'primary',
-            onClick: (e) => { stopProp(e); call('update', { name: p.name }); },
+            onClick: (e) => { stopProp(e); startInstall(p, 'update'); },
         });
         b.classList.add('mk-act');
         foot.appendChild(b);
@@ -1581,8 +1653,13 @@ function onSearchInput(value) {
 }
 
 function onUpdateAll() {
+    if (installConfirm || updateAllBtn.disabled) return;
+    updateAllBtn.disabled = true;
     call('update_all').then((res) => {
-        if (res && res.ok && res.message) toast(res.message, 'ok');
+        updateAllBtn.disabled = false;
+        if (!res || !res.ok) return;
+        if (res.review_required) openInstallConfirm('', res.review, res.review_pending);
+        else toast(res.message, 'ok');
     });
 }
 
@@ -1650,7 +1727,11 @@ drifox.on('detail', (pl) => {
 });
 drifox.on('install_review', (pl) => {
     if (!pl || !installConfirm || installConfirm.name !== pl.name) return;
-    installConfirm.review = pl.review || {};
+    const review = pl.review || {};
+    const batch = installConfirm.review.operation === 'update_all';
+    if (batch && installConfirm.review.ticket !== review.ticket) return;
+    installConfirm.review = review;
     installConfirm.pending = false;
+    if (batch && !review.changes.length && !review.skipped.length) return submitUpdateBatch();
     renderInstallConfirm();
 });

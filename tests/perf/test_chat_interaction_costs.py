@@ -10,7 +10,7 @@ pytestmark = pytest.mark.perf
 
 
 def test_stream_fenced_text(qapp, monkeypatch):
-    from app.widgets import card_render_core
+    from plugins.qt_frontend.widgets import card_render_core
     from benchmarks.bench_scene_fluency import _long_md
     from tests.widgets.test_v2_stream_reveal_slice import _make_viewer
 
@@ -39,7 +39,7 @@ def test_stream_fenced_text(qapp, monkeypatch):
 def test_unrelated_edge_events(qapp, qtbot):
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.edge_navigator import EdgeNavigator
+    from plugins.qt_frontend.widgets.edge_navigator import EdgeNavigator
 
     parent = QWidget()
     qtbot.addWidget(parent)
@@ -52,8 +52,8 @@ def test_unrelated_edge_events(qapp, qtbot):
 
 
 def test_model_picker_search(qtbot):
-    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
@@ -90,9 +90,9 @@ def test_model_picker_search(qtbot):
     ids=["inline", "long-text-node"],
 )
 def test_repeat_find_in_detailed_reply(qtbot, html, query, start):
-    from app.widgets.message_search import search_highlight_script
-    from app.widgets.plugin_webview import WebView
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
@@ -132,7 +132,7 @@ def test_repeat_find_in_user_text(qtbot):
 
     from PyQt5.QtWidgets import QTextEdit
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     edit = QTextEdit()
     qtbot.addWidget(edit)

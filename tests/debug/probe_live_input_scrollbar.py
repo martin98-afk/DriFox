@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.bottom_input_area import SendableTextEdit, _SCROLLBAR_MIN_MARGIN  # noqa: E402
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit, _SCROLLBAR_MIN_MARGIN  # noqa: E402
 
 
 def dump(box, label):

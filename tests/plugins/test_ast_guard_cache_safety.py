@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.loaders import _ast_guard as g
+from drifox_zero.loaders import _ast_guard as g
 
 
 @pytest.fixture(autouse=True)
@@ -162,7 +162,7 @@ def test_entry_names_change_does_not_reuse_analysis():
 # 维护约定：做注入测试只在 /tmp 完整副本里做（rsync 排除 .venv/.git/
 # __pycache__/.drifox/.worktrees），工作树保持只读。
 
-_GUARD_SRC = Path(__file__).resolve().parents[2] / "app" / "plugins" / "loaders" / "_ast_guard.py"
+_GUARD_SRC = Path(__file__).resolve().parents[2] / "drifox-zero" / "drifox_zero" / "loaders" / "_ast_guard.py"
 
 
 def _read_guard_source() -> str:

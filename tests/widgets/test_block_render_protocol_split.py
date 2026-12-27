@@ -19,7 +19,7 @@ import re
 
 import pytest
 
-from app.widgets.render import (
+from plugins.qt_frontend.widgets.render import (
     CHAR_COUNT_KEY,
     BlockCache,
     RenderCtx,
@@ -115,7 +115,7 @@ def test_inline_groups_kinds_aligned_with_rendered_blocks(monkeypatch):
     ``mr.content`` 比 ``blocks`` 多 1，流式首帧即
     ``IndexError: list index out of range``（inline_groups=True 时必崩）。
     """
-    from app.plugins.contracts.message_layout import ORIGINAL
+    from plugins.qt_frontend.contracts.message_layout import ORIGINAL
 
     from tests.widgets.test_block_render_v2_live import _make_viewer
 

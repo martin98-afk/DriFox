@@ -42,7 +42,7 @@ import sys
 # meta 锁定字段：值不一致即拒绝对比
 LOCK_KEYS = ["platform", "python", "qt_version", "entry", "synthetic", "fixture_scenario"]
 
-# 闸门线（与 app/core/infra/memory_governor.py 常量对齐，单位 MB）
+# 闸门线（与 plugins/foundation/infra/memory_governor.py 常量对齐，单位 MB）
 MAIN_RSS_SOFT, MAIN_RSS_HARD = 1200, 1800
 WEB_RSS_SOFT, WEB_RSS_HARD = 800, 1200
 

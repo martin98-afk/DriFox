@@ -29,9 +29,9 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import app.widgets.message_card as mc  # noqa: E402
-import app.widgets.render.block_render as br  # noqa: E402
-from app.widgets.card_render_core import (  # noqa: E402
+import plugins.qt_frontend.widgets.message_card as mc  # noqa: E402
+import plugins.qt_frontend.widgets.render.block_render as br  # noqa: E402
+from plugins.qt_frontend.widgets.card_render_core import (  # noqa: E402
     _has_unclosed_chart_fence,
     _has_unclosed_registered_tag,
     _has_unclosed_think,
@@ -172,6 +172,46 @@ def test_build_incremental_md_solidifies_pending(qapp):
     assert blk["text"] == "part1 part2"
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_final_fence_without_newline_drops_the_temporary_note(qapp, interrupted):
+    from unittest.mock import MagicMock
+
+    card = _make_card()
+    card.viewer = viewer = MagicMock()
+    card._lazy_rendered = True
+    viewer._is_js_ready = True
+    viewer._fence_text_streaming = viewer._fence_note_shown = False
+    card.append_text('已核对。\n\n```json\n{"verified": true}\n`')
+    assert viewer._fence_note_shown
+    if not interrupted:
+        card.append_text("``")
+    card.finish_streaming(force_dock_off=interrupted)
+    assert not viewer._fence_note_shown and not viewer._fence_text_streaming
+    scripts = [call.args[0] for call in viewer.page().runJavaScript.call_args_list]
+    assert sum("_dfxStreamNote.hide()" in s for s in scripts) == 1
+    assert "verified" in card.get_plain_text()
+
+
+def test_indented_code_does_not_hide_the_following_chart(qapp):
+    from plugins.qt_frontend.widgets.stream_scan import StreamScan
+
+    card = _make_card()
+    card._proto_state_reset()
+    chunks = ["\t```python\nx = 1\n\t`", "``\n", "~~~mermaid\ngraph TD\n", "    ~~~\n", "~~~\n"]
+    state = StreamScan.full("")
+    text = ""
+    for chunk in chunks:
+        text += chunk
+        state = state.advance(text)
+        flags = card._proto_scan_chunk(card._proto_state, chunk)
+        if chunk.endswith("\n"):
+            assert flags[3] == _has_unclosed_chart_fence(text)
+            assert (state.chart_fence[0] >= 0) == flags[3]
+        if chunk.startswith("    "):
+            assert flags[3]  # 额外缩进的标记仍在图表中
+    assert not flags[3]
+
+
 def test_finish_solidifies_and_resets_proto_state(qapp):
     """落定清账：finish 后块无 _pend、协议状态机复位（数据层持久化干净）。"""
     card = _make_card()
@@ -303,7 +343,7 @@ def test_proto_state_reset_between_streams(qapp):
 
 def test_bk_sig_reasoning_active_has_no_content_body(qapp):
     """活动块 sig 去内容本体：同长度不同内容的 reasoning 块 sig 相等。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     ctx = RenderCtx(streaming=True)
     active_a = {"type": "reasoning", "content": "AAAA", "_pend": ["X"]}
@@ -318,7 +358,7 @@ def test_bk_sig_reasoning_active_has_no_content_body(qapp):
 
 def test_block_key_active_reasoning_skips_full_sha1(qapp, monkeypatch):
     """活动块 fingerprint 入参锁定：无全文本体（零 sha1），定型后切回全文指纹。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     calls = []
     real_fp = br.fingerprint
@@ -342,7 +382,7 @@ def test_block_key_active_reasoning_skips_full_sha1(qapp, monkeypatch):
 
 def test_block_key_active_length_only_no_sha1_growth(qapp):
     """同长度不同内容的活动块 key 相等（指纹不含内容 → 每批零 sha1 重算）。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     ctx = RenderCtx(streaming=True)
     a = {"type": "reasoning", "content": "x" * 100, "_pend": ["a"]}
@@ -372,7 +412,7 @@ def test_append_reasoning_solidify_equivalence(qapp):
 
 def test_reasoning_active_key_switches_after_solidify(qapp):
     """端到端：流式活动块 key 随 len 推进，固化后 key 换全文指纹（diff 替换落地）。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     ctx = RenderCtx(streaming=True)
     card = _make_card()
@@ -395,3 +435,54 @@ def test_mixed_text_reasoning_interleave(qapp):
     kinds = [(b["type"], b.get("text") or b.get("content")) for b in card._content_data]
     assert kinds == [("reasoning", "R1"), ("text", "T1"), ("reasoning", "R2"), ("text", "T2")]
     assert all(not b.get("_pend") for b in card._content_data)
+
+
+def test_fence_scan_skips_inline_markers_and_preserves_indentation():
+    state = {}
+    text = "行内 ``` 示例\n" * 100 + "正文 ``` ~~~\n\u3000\t~~~~html ``` \r\n  ```python~~~\n```\n~~"
+    assert list(mc.MessageCard._fence_candidates(state, text)) == [
+        ("~~~~html ```", "\u3000\t"),
+        ("```python~~~", "  "),
+        ("```", ""),
+    ]
+    assert state == {"last_line": "```", "fence_carry": "~~"}
+
+
+def test_stream_paragraph_offsets_preserve_uncommitted_newlines():
+    from plugins.qt_frontend.widgets.card_render_core import _extract_closed_segments
+
+    for leading in range(7):
+        for between in range(2, 8):
+            for trailing in range(8):
+                md = "\n" * leading + "甲" + "\n" * between + "乙" + "\n" * trailing + "尾"
+                first = "\n" * (leading % 2) + "甲"
+                expected = [first]
+                stable = leading + 3
+                if trailing >= 2:
+                    expected.append("\n" * (between % 2) + "乙")
+                    stable = leading + between + 4
+                assert _extract_closed_segments(md) == (stable, expected)
+    assert _extract_closed_segments("\n" * 1001) == (0, [])
+
+
+def test_only_pending_fence_needs_a_plugin_lookup(qapp, qtbot, monkeypatch):
+    card = _make_card()
+    qtbot.addWidget(card)
+    calls = []
+    languages = {"weather"}
+
+    def registered(language):
+        calls.append(language)
+        return language in languages
+
+    monkeypatch.setattr(mc, "_is_render_fence_lang", registered)
+    card._proto_state_reset()
+    state = card._proto_state
+    text = "```python\nprint(1)\n```\n" * 200 + "~~~weather\n内容\n"
+    assert card._proto_scan_chunk(state, text)[3]
+    assert card._proto_scan_chunk(state, "续写\n")[3]
+    assert not card._proto_scan_chunk(state, "~~~\n")[3]
+    assert calls == ["weather"]
+    languages.clear()
+    assert not card._proto_scan_chunk(state, "~~~weather\n内容\n")[3]
+    assert calls == ["weather", "weather"]

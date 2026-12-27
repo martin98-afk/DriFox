@@ -21,9 +21,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QLabel
-from app.ui import ExpandSettingCard, AppIcon
+from plugins.qt_frontend.qt import ExpandSettingCard, AppIcon
 
-from app.widgets.cards.settings.expand_height_mixin import (
+from plugins.qt_frontend.widgets.cards.settings.expand_height_mixin import (
     DynamicHeightExpandCardMixin,
     _EXPAND_DURATION,
     animate_expand_height,

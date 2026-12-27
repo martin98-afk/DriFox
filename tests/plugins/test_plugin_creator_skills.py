@@ -1,5 +1,6 @@
 """插件制作技能的可复制示例和宿主契约。"""
 
+import ast
 import json
 import os
 import re
@@ -110,9 +111,9 @@ for surface in ("ui", "tool"):
 
 
 def test_reference_contracts():
-    from app.plugins import sdk
-    from app.plugins.capabilities.catalog import CATALOG
-    from app.plugins.kernel import KNOWN_COMPONENTS
+    from drifox_zero import sdk
+    from drifox_zero.capabilities.catalog import CATALOG
+    from drifox_zero.kernel import KNOWN_COMPONENTS
 
     routes = (PLUGIN / "SKILL.md").read_text(encoding="utf-8")
     assert set(re.findall(r"`(\w+): true`", routes)) == KNOWN_COMPONENTS
@@ -129,14 +130,31 @@ def test_reference_contracts():
     }
 
 
+def test_active_authoring_examples_use_published_interfaces():
+    from drifox_zero import sdk
+
+    public = {*sdk.__all__, "use", "sdk_stability"}
+    for skill in (PLUGIN, UI):
+        for path in (skill / "references").rglob("*.md"):
+            document = path.read_text(encoding="utf-8")
+            for block in re.findall(r"^```python[ \t]*\n(.*?)^```", document, re.M | re.S):
+                # 有些代码块只展示方法体。单独检查导入语句，避免为运行示例而执行任意代码。
+                assert not re.search(r"^\s*(?:from|import)\s+(?:app|plugins)\.", block, re.M), path
+                for match in re.finditer(r"^\s*from drifox_zero\.sdk import (\([^)]*\)|[^\n]+)", block, re.M):
+                    node = ast.parse(match[0].strip()).body[0]
+                    missing = {item.name for item in node.names} - public
+                    assert not missing, (path, missing)
+
+
 EXAMPLES = sorted((PLUGIN / "examples").iterdir()) + sorted((UI / "examples").iterdir())
 
 
 @pytest.mark.parametrize("example", [d for d in EXAMPLES if d.is_dir()], ids=lambda path: path.name)
 def test_example_in_host(tmp_path, example, qapp, monkeypatch):
-    from app.plugins.capabilities import catalog
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from drifox_zero.capabilities import catalog
+
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     manifest = json.loads((example / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
     name = manifest["name"]
@@ -149,9 +167,9 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
     assert info.manifest["components"] == manifest["components"]
     assert manifest["api_version"] == 2 and not catalog.unknown_declared(manifest["capabilities"])
     if info.has_component("tools"):
-        from app.plugins.contracts.tool_result_view import prepare_result_view
-        from app.plugins.loaders.plugin_tool_loader import _run_register
-        from app.tools.registry import ToolRegistry
+        from plugins.qt_frontend.contracts.tool_result_view import prepare_result_view
+        from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         registry = ToolRegistry()
         monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
@@ -164,13 +182,53 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
         block = {"type": "tool_result", "name": tool.name, "success": True, "result": result.content}
         prepare_result_view(block, None)
         assert block["_result_view"].items[0].text == result.content
-    elif info.has_component("gateways"):
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+    elif example.name == "config-schema-plugin":
+        import im_services
+        from drifox_zero.capabilities.bootstrap import ensure_registered
+        from drifox_zero.capabilities.registry import CapabilityRegistry
+        from drifox_zero.loaders.service_loader import _load, _Packages, _unload
+        from im_services.core.platforms import platforms
+        from im_services.gateway import GatewayService
 
-        gateway = GatewayPlatformRegistry()
-        runpy.run_path(str(root / "gateways/example_gateway.py"))["register"](gateway)
-        registered_gateway = gateway.get("example")
-        assert registered_gateway and not registered_gateway.is_enabled()
+        reg = CapabilityRegistry()
+        monkeypatch.setattr(CapabilityRegistry, "get_instance", lambda: reg)
+        ensure_registered("ui")
+        im = PLUGIN.parents[2] / "system-im"
+        im_manifest = json.loads((im / ".drifox-plugin/plugin.json").read_text())
+        declarations = {name: manifest, "system-im": im_manifest}
+        monkeypatch.setattr(reg, "resolve_declared", lambda plugin: frozenset(declarations[plugin]["capabilities"]))
+        monkeypatch.setattr(GatewayService, "_instance", None)
+        reg.register("plugin.config.read", lambda _: lambda k, default: False, surface="ui", owner="core:ui")
+        ui = UIPluginRegistry()
+
+        # 固定被检查的平台表，仍经生产服务加载器建立独立的服务作用域。
+        im_info = PluginManager.get_instance()._scan_one_plugin_dir(im, "system", activate=False)
+        monkeypatch.setattr(_Packages, "stage", staticmethod(lambda plugin, scope: im_services))
+
+        def start_im():
+            assert _load(reg, im_info)
+
+        try:
+            assert ui.load_plugin(name, root)
+            assert platforms.get("example") is None
+            start_im()
+            assert ui.load_plugin("system-im", im)
+            definition = platforms.get("example")
+            assert definition and definition.source == f"plugin:{name}" and not definition.is_enabled()
+            assert definition.adapter_factory().platform_id == "example"
+            ui.unload_plugin("system-im")
+            assert platforms.get("example") is definition
+            _unload(reg, "system-im")
+            assert platforms.get("example") is None
+            start_im()
+            assert platforms.get("example") is not None
+            ui.unload_plugin(name)
+            assert platforms.get("example") is None
+        finally:
+            ui.unload_plugin(name)
+            ui.unload_plugin("system-im")
+            _unload(reg, "system-im")
+            reg.clear()
     else:
         ui = UIPluginRegistry()
         try:
@@ -194,10 +252,9 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
 
 
 def test_native_card_templates(qapp, qtbot):
+    from drifox_zero.sdk import FormDialog, LineEdit
     from PyQt5.QtCore import QEvent, QTimer
     from PyQt5.QtWidgets import QWidget
-
-    from app.plugins.sdk import FormDialog, LineEdit
 
     card = runpy.run_path(str(UI / "assets/card_template.py"))["CardTemplate"]()
     assert isinstance(card, QWidget)
@@ -272,8 +329,8 @@ def test_startup_sample_renders_offscreen(qapp):
 @pytest.mark.parametrize("position", ["left", "right", "bottom", "full", "completion", "window"])
 @pytest.mark.parametrize("mode", ["native", "web"])
 def test_scaffold_registers_at_requested_location(qapp, tmp_path, position, mode):
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     name = f"note-{mode}-{position}"
     root = tmp_path / name
@@ -324,7 +381,7 @@ def test_scaffold_protects_existing_code_and_checker_never_executes(tmp_path):
 def test_preview_cli_real_render_and_revision_history(tmp_path, mode, position):
     from PyQt5.QtGui import QImage
 
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if mode == "web" and servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")

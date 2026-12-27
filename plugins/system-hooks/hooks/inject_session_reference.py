@@ -30,7 +30,7 @@ def hook(event: str, context: dict) -> str:
         logger.debug("[SessionReference] 无 pending_session_refs，跳过引用注入")
         return ""
     try:
-        from app.core.context.session_reference import build_referenced_context
+        from drifox_zero.sdk import build_referenced_context
 
         output = build_referenced_context(list(refs))
         if not output:

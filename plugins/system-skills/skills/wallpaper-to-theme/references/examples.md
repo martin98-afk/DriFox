@@ -110,7 +110,8 @@ $ python scripts/migrate.py ".../3465281285" --out ./wicked --dry-run
 ## 验证产物能否被识别
 
 ```python
-from app.utils.theme_manager import theme_manager
+import plugins  # 在项目根运行时先选择分发根
+from drifox_zero.sdk import theme_manager
 theme_manager._ensure_loaded()
 theme_manager.list_themes()                          # 应包含新主题 id
 theme_manager.get_theme_backgrounds('<theme-id>')    # 各区块字段非空

@@ -7,7 +7,7 @@ summary_text 首行的 `**标题**`（ChatGPT / Codex 客户端同款）。渲�
 无标题形态（chat/completions 的 reasoning_content）必须保持旧行为。
 """
 
-from app.widgets.card_render_core import _get_think_preview, _render_think_block, _split_think_title
+from plugins.qt_frontend.widgets.card_render_core import _get_think_preview, _render_think_block, _split_think_title
 
 
 def test_split_title_extracts_bold_first_line():

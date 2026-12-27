@@ -5,8 +5,8 @@ from time import perf_counter
 
 import pytest
 
-from app.widgets.message_search import search_highlight_script
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.message_search import search_highlight_script
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tests.widgets.test_message_search import search_page  # noqa: F401
 from tests.widgets.test_picker_window import page  # noqa: F401
 
@@ -58,7 +58,7 @@ def test_picker_arrow_and_scroll(page):  # noqa: F811
 
 
 def test_model_cache_io(tmp_path):
-    from app.core.modelmeta import models_dev_sync as sync
+    from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
 
     models = {
         f"模型-{i}": {
@@ -88,8 +88,8 @@ def test_model_cache_io(tmp_path):
 def test_open_tab_hover(qapp, qtbot, monkeypatch, tree):
     from PyQt5.QtCore import QEvent, QPoint
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.tab_panel import TabItem
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.tab_panel import TabItem
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     item = TabItem("构建长文档的历史会话 " * 12, project_initials="DF", project_color="#3485af")
@@ -123,9 +123,9 @@ def test_pin_plugin(qapp, qtbot, monkeypatch):
 
     from PyQt5.QtCore import QCoreApplication, QEvent
 
-    from app.widgets import tab_panel
+    from plugins.qt_frontend.widgets import tab_panel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         panel = tab_panel.TabPanel()
     qtbot.addWidget(panel)
     panel.set_mode("list", persist=False)

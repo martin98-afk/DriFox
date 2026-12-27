@@ -17,8 +17,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import app.main_widget as mw  # noqa: E402
-from app.core.conversation.chat_session import ChatSession, SessionManager  # noqa: E402
+import plugins.qt_frontend.main_widget as mw  # noqa: E402
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager  # noqa: E402
 
 @pytest.fixture()
 def widget():

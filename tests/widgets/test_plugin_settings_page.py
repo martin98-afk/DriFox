@@ -14,14 +14,14 @@ pytest.importorskip("PyQt5")
 
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.plugins.contracts.plugin_config import parse_config_schema
-from app.plugins.managers.plugin_manager import PluginInfo
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.widgets.cards.settings import plugin_settings_page as page_mod
+from plugins.extension_host.contracts.plugin_config import parse_config_schema
+from plugins.extension_host.managers.plugin_manager import PluginInfo
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.qt_frontend.widgets.cards.settings import plugin_settings_page as page_mod
 
 
 class _FakePM:
-    """最小 PluginManager 替身：页面只用到 is_initialized / list_plugins / is_enabled"""
+    """设置页与其主题加载器共用的插件管理器替身。"""
 
     def __init__(self, plugins, enabled):
         self._plugins = plugins
@@ -29,6 +29,11 @@ class _FakePM:
 
     def is_initialized(self) -> bool:
         return True
+
+    def get_theme_paths(self):
+        from plugins.qt_frontend.utils.theme_manager import _BUILTIN_THEMES_DIR
+
+        return [_BUILTIN_THEMES_DIR]
 
     def list_plugins(self):
         return list(self._plugins)
@@ -45,7 +50,7 @@ def _info(tmp_path: Path, name: str, **manifest) -> PluginInfo:
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch, qapp):
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     reg = PluginConfigRegistry.get_instance()
     reg.register(
         parse_config_schema(
@@ -75,7 +80,7 @@ def env(tmp_path, monkeypatch, qapp):
     ]
     fake = _FakePM(plugins, enabled={"browser", "git-panel"})
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         classmethod(lambda cls: fake),
     )
     yield fake
@@ -86,6 +91,55 @@ def env(tmp_path, monkeypatch, qapp):
 def _pump(app, times: int = 8) -> None:
     for _ in range(times):
         app.processEvents()
+
+
+def test_live_migration_preserves_existing_widgets_and_rolls_back(env, qapp):
+    from drifox_zero.loaders.live_source import ReloadTransaction
+
+    page = page_mod.PluginSettingsPage()
+    page.reload(force=True)
+    _pump(qapp)
+    page._search.setText("git")
+    detail = page._detail
+    row = page._sidebar_layout.takeAt(0).layout()
+    row.removeWidget(page._search)
+    page._monitor_button.setParent(None)
+    page._sidebar_layout.insertWidget(0, page._search)
+    del page._monitor_button, page._monitor
+    body = page._settings_body
+    page.layout().removeWidget(body)
+    page._panes = page_mod.QHBoxLayout()
+    page._panes.addWidget(page._sidebar)
+    page._panes.addWidget(page._detail_frame, 1)
+    page.layout().addLayout(page._panes, 1)
+    del page._settings_body
+    with ReloadTransaction() as undo:
+        page.refresh_live(undo=undo)
+        assert page._monitor_button.text() == "运行监控"
+    assert not hasattr(page, "_monitor_button")
+    assert page._sidebar_layout.itemAt(0).widget() is page._search
+    assert page.layout().itemAt(0).layout() is page._panes
+    with ReloadTransaction() as undo:
+        page.refresh_live(undo=undo)
+        page.refresh_live(undo=undo)
+        undo.commit()
+    assert page._detail is detail and page._search.text() == "git"
+    # 迁移不应对侧栏或详情设置卡换父对象，监控页返回后还原列表状态。
+    assert page._panes.parentWidget() is page and page._settings_body is None
+    assert page._sidebar.parentWidget() is page and page._detail_frame.parentWidget() is page
+    page.show()
+    page._open_monitor()
+    assert page._monitor.isVisible() and not page._detail_frame.isVisible()
+    assert not page.list_hidden() and not page._sidebar.isVisible()
+    page.set_list_visible(False)
+    page._close_monitor()
+    assert page.list_hidden() and page._detail_frame.isVisible()
+    page.set_list_visible(True)
+    page._open_monitor()
+    page._close_monitor()
+    assert page._sidebar.isVisible() and page._detail is detail and page._search.text() == "git"
+    assert page._sidebar_layout.itemAt(0).layout().count() == 2
+    page.deleteLater()
 
 
 def test_lists_all_plugins_including_without_schema(env, qapp):
@@ -123,6 +177,84 @@ def test_search_by_plugin_name_and_field_label(env, qapp):
     page._apply_filter()
     visible = [r._entry.info.name for r in page._rows if not r.isHidden()]
     assert visible == ["browser"]
+
+
+def test_hidden_plugin_match_can_be_revealed_without_retyping(env, qtbot):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload(force=True)
+    page._search.setText("语音 Key")
+    page._apply_filter()
+    assert page.selected_plugin() == "voice-reply"
+    page._type_combo.setCurrentIndex(page._type_keys.index("tools"))
+    page._search.setText("browser")
+    page._apply_filter()
+    assert not page._visible_names and "1 个" in page._empty_text.text()
+    assert page._reset.text() == "显示匹配的插件"
+    assert page._result_count.text() == "显示 0 / 1 个匹配项"
+    page._reset.click()
+    assert page._search.text() == "browser"
+    assert page._filter == "all" and page._type_filter is None
+    assert page._visible_names == {"browser"} and page.selected_plugin() == "browser"
+    assert not page._search_timer.isActive()
+
+
+def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    browser = env._plugins[0]
+    status = {
+        "enabled": True,
+        "state": "degraded",
+        "components": {"ui": "retained", "mcp": "active"},
+        "issues": {"ui": "ValueError"},
+        "reason": "",
+    }
+    calls = []
+
+    def retry(name):
+        calls.append(name)
+        status.update(state="active", components={"ui": "active", "mcp": "active"}, issues={})
+
+    monkeypatch.setattr(env, "runtime_snapshot", lambda n: status.copy() if n == browser.name else None, raising=False)
+    monkeypatch.setattr("plugins.qt_frontend.dependencies.host_service", lambda: SimpleNamespace(retry_plugin=retry))
+    page = page_mod.PluginSettingsPage()
+    page.reload()
+    _pump(qapp)
+    combo = page._status_combo
+    combo.setCurrentIndex(combo.findData("runtime"))
+    assert combo.currentText() == "运行异常 1"
+    assert page.selected_plugin() == browser.name
+    assert "已启用" in page._detail._meta.text() and "降级" in page._detail._meta.text()
+    about = page._detail._pages["about"].widget()
+    text = " ".join(w.text() for w in about.findChildren(page_mod.QLabel))
+    assert "旧版" in text and "ValueError" in text
+    button = next(b for b in about.findChildren(page_mod.PushButton) if b.text() == "重试加载")
+    button.click()
+    _pump(qapp)
+    assert calls == [browser.name] and combo.currentText() == "运行异常 0"
+    page.select_plugin(browser.name)
+    _pump(qapp)
+    assert "已加载" in page._detail._meta.text() and "降级" not in page._detail._meta.text()
+
+
+def test_blocked_plugin_reason_visible_and_searchable_without_switching_tabs(env, qapp, monkeypatch):
+    reason = "依赖冲突。本插件需要 idna 3.19，bili-scroll 需要 idna 3.20。"
+    env._plugins[1].deps_conflict_reason = reason
+    status = {"enabled": True, "state": "blocked", "components": {}, "issues": {}, "reason": reason}
+    monkeypatch.setattr(env, "runtime_snapshot", lambda n: status if n == "git-panel" else None, raising=False)
+    page = page_mod.PluginSettingsPage()
+    page.reload()
+    _pump(qapp)
+    page._search.setText("依赖冲突 idna")
+    page._apply_filter()
+    assert page.selected_plugin() == "git-panel"
+    detail = page._detail
+    assert detail._stack.currentWidget() == detail._pages["config"]
+    assert not detail._blocked.isHidden() and reason in detail._blocked.text()
+    assert "检查" in detail._blocked.text()
+    page.select_plugin("voice-reply")
+    assert detail._blocked.isHidden() and not detail._blocked.text()
 
 
 def test_filter_pending(env, qapp):
@@ -246,8 +378,8 @@ def test_plugin_panes_fill_settings_and_scroll_independently(env, qapp, qtbot, m
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QScrollArea
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: False))
     card = LLMSettingsCard()
@@ -302,7 +434,7 @@ def test_plugin_panes_fill_settings_and_scroll_independently(env, qapp, qtbot, m
 
 
 def test_settings_search_opens_matching_page(env, qapp):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard()
     for query, target in (
@@ -333,6 +465,48 @@ def test_settings_search_opens_matching_page(env, qapp):
     assert not card._nav_empty.isHidden()
     card._nav_search.clear()
     assert not card._nav_buttons["plugins"].isHidden()
+
+
+@pytest.mark.parametrize("by_keyboard", [True, False])
+def test_settings_search_routes_to_matching_plugin(env, qtbot, fresh_ui_registry, by_keyboard):
+    from PyQt5.QtCore import Qt
+
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    fresh_ui_registry.register_settings_card("browser", "browser-config", "浏览器自定义配置", QWidget)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card._nav_search.setText("浏览器 自定义")
+    assert card.pluginSettingsPage is None
+    if by_keyboard:
+        qtbot.keyClick(card._nav_search, Qt.Key_Return)
+    else:
+        card._nav_buttons["plugins"].click()
+    assert card.showing_plugin_settings("browser")
+    assert card._nav_frame.isHidden()
+    assert card.__dict__.get("_nav_anim") is None
+
+
+def test_hide_during_plugin_navigation_finishes_layout(env, qtbot, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    card._set_active_page("plugins")
+    anim = card._nav_anim
+    assert anim.state() == anim.Running
+    card.hide()
+    assert anim.state() == anim.Stopped
+    assert card._nav_frame.isHidden()
+    assert card._nav_frame.maximumWidth() == card._nav_full_width
+    card.show()
+    card._exit_fullwidth_mode()
+    qtbot.waitUntil(lambda: anim.state() == anim.Stopped)
+    assert card._nav_frame.isVisible() and card._nav_frame.width() == card._nav_full_width
+
 
 def test_type_combo_filters_by_component(env, qapp):
     """类型下拉按组件能力过滤，并与状态 chips 叠加（AND）；「已停用」档已移除"""
@@ -367,10 +541,18 @@ def test_detail_shows_config_form_for_schema_plugin(env, qapp):
     assert detail._form is not None
     assert detail._form._rows["api_key"] is not None
     # 必填缺失在配置页顶部提示
-    from app.ui import CaptionLabel
+    from plugins.qt_frontend.qt import CaptionLabel
 
     texts = [w.text() for w in detail._pages["config"].widget().findChildren(CaptionLabel)]
     assert any("在线 Key" in t for t in texts)
+
+
+def test_permission_summary_distinguishes_service_group_and_unknown():
+    level, summary = page_mod._permission_description("service.demo:query")
+    assert level == "high" and "demo" in summary
+    assert page_mod._permission_description("not.registered")[0] == "unknown"
+    assert page_mod._permission_description("no_such_group.*")[0] == "unknown"
+    assert page_mod._permission_description("*")[0] == "high"
 
 
 def test_detail_without_schema_has_permissions_and_about(env, qapp):
@@ -388,14 +570,16 @@ def test_detail_without_schema_has_permissions_and_about(env, qapp):
     about_body = detail._pages["about"].widget()
     assert about_body is not None
     # 权限页渲染能力 id（browser 声明 ui.notify）
-    texts = [w.text() for w in perms_body.findChildren(page_mod.BodyLabel)]
-    assert "ui.notify" in texts
+    labels = perms_body.findChildren(page_mod.CaptionLabel, "permCap")
+    assert "ui.notify" in [w.text() for w in labels]
+    descriptions = perms_body.findChildren(page_mod.BodyLabel, "permSummary")
+    assert any(w.text() == "在应用内显示通知" and w.toolTip() for w in descriptions)
 
 
 @pytest.fixture()
 def fresh_ui_registry(monkeypatch):
     """每用例独立 UIPluginRegistry（防单例状态污染）"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
@@ -435,8 +619,8 @@ def test_open_custom_settings_pages_follow_theme_without_losing_input(env, qtbot
 
     from PyQt5.QtWidgets import QLineEdit
 
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     class SettingsEditor(QLineEdit):
         def refresh_style(self):
@@ -476,7 +660,7 @@ def test_detail_shows_system_card_frame_custom_card(env, qapp, fresh_ui_registry
     显隐），详情页内嵌没有 CardManager；宿主不显式 show 就会整页空白
     （system-im 设置卡实测踩到）。
     """
-    from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
     class _FrameCard(BaseSettingsCard):
         def __init__(self, parent=None):
@@ -500,7 +684,7 @@ def test_auto_config_card_not_rendered_twice(env, qapp, fresh_ui_registry):
 
     自动卡由 PluginConfigForm 渲染；若也当自定义卡实例化，会出现两份同样的配置面。
     """
-    from app.widgets.cards.settings.plugin_config_card import make_card_class
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import make_card_class
 
     fresh_ui_registry.register_settings_card(
         "voice-reply",
@@ -556,7 +740,7 @@ def test_row_and_detail_font_scaled(env, qapp):
 
 def test_about_page_sections(env, qapp):
     """关于页按分组组织：描述独立成段 + 四组标题 + 目录可复制按钮"""
-    from app.ui import PushButton
+    from plugins.qt_frontend.qt import PushButton
 
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)
@@ -697,8 +881,8 @@ def test_context_model_first_and_searchable_collapsed_groups(env, qapp, tmp_path
 
     from PyQt5.QtWidgets import QSpinBox
 
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.widgets.cards.settings.model_picker import ModelPickerRow
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.qt_frontend.widgets.cards.settings.model_picker import ModelPickerRow
 
     name = "system-context"
     manifest = json.loads((Path(__file__).parents[2] / "plugins" / name / ".drifox-plugin/plugin.json").read_text())
@@ -811,7 +995,7 @@ def test_filter_reset_only_selects_once_and_cancels_pending_search(env, qtbot, m
 
 
 def test_selected_row_follows_layout_and_respects_motion(env, qtbot, qapp, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     page = page_mod.PluginSettingsPage()
@@ -904,12 +1088,12 @@ def test_plugin_link_reveals_late_row_and_selects_section(env, qapp, tmp_path):
 
 def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_path):
     """同一插件有多个独立页，也能显式跳回设置列表的小页签。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.cards import global_card_controller as controllers
-    from app.widgets.cards.card_container import TopCardContainer
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.cards import global_card_controller as controllers
+    from plugins.qt_frontend.widgets.cards.card_container import TopCardContainer
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     registry = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
@@ -983,3 +1167,59 @@ def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_pat
         settings.deleteLater()
         shell.deleteLater()
         _pump(qapp)
+
+
+def test_same_order_reload_reuses_rows_and_replaces_content(env, qapp, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtGui import QColor, QPixmap
+
+    def icon(info, size):
+        if color := info.manifest.get("test_color"):
+            pix = QPixmap(size, size)
+            pix.fill(QColor(color))
+            return pix
+        return None
+
+    monkeypatch.setattr(page_mod, "_plugin_icon", icon)
+    env._plugins.extend(_info(tmp_path, f"z{i}", test_color="#ff0000") for i in range(8))
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(980, 600)
+    page.reload()
+    page.show()
+    assert page.select_plugin("z6")
+    _pump(qapp)
+    old = page._rows.copy()
+    row = old[-2]
+    assert row._entry.info.name == "z6"
+    pixmap = row._icon.pixmap()
+    assert pixmap is not None and pixmap.toImage().pixelColor(0, 0).name() == "#ff0000"
+    row.setFocus()
+    entry = row._entry
+    env._plugins[-2] = _info(tmp_path, "z6", display_name="新标题", version="2", test_color="#00ff00")
+    env._enabled.add("z6")
+    page.reload()
+    page._append_rows()
+    page.reload(force=True)
+    _pump(qapp)
+    assert page._rows == old and row.hasFocus()
+    assert page.selected_plugin() == "z6" and page._detail._entry is row._entry
+    assert row._entry is not entry and row._entry is page._entries[-2]
+    assert row.accessibleName() == row._name.text() == "新标题"
+    assert row.accessibleDescription() == "已启用" and row._dot.isHidden()
+    assert row.toolTip() == "新标题 · 已启用"
+    pixmap = row._icon.pixmap()
+    assert pixmap is not None and pixmap.toImage().pixelColor(0, 0).name() == "#00ff00"
+    assert not page._row_timer.isActive()
+
+    # 刷图标时插件卸载，停止使用旧批次，重建后行序、筛选和选中项仍然一致。
+    page.reload(force=True)
+    page._append_rows()
+    env._plugins.pop()
+    page.reload()
+    _pump(qapp)
+    assert len(page._rows) == len(page._entries) == len(old) - 1
+    assert all(r._entry is e for r, e in zip(page._rows, page._entries, strict=True))
+    assert page.selected_plugin() == "z6"
+    page._search.setText("新标题")
+    page._apply_filter()
+    assert [r._entry.info.name for r in page._rows if not r.isHidden()] == ["z6"]

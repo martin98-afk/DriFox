@@ -9,8 +9,8 @@ import pytest
 from PyQt5.QtCore import QProcess
 from PyQt5.QtWidgets import QLabel
 
-from app.ui import ExpandSettingCard
-from app.widgets.cards.settings.expand_height_mixin import DynamicHeightExpandCardMixin
+from plugins.qt_frontend.qt import ExpandSettingCard
+from plugins.qt_frontend.widgets.cards.settings.expand_height_mixin import DynamicHeightExpandCardMixin
 
 pytestmark = pytest.mark.perf
 
@@ -25,7 +25,7 @@ def _measure(action):
 
 
 def test_expand_many_settings(qtbot, qapp, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
 
@@ -52,7 +52,7 @@ def test_expand_many_settings(qtbot, qapp, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 共享帧")
 def test_frame_map_churn(qtbot, monkeypatch):
-    from app.widgets import servo_view
+    from plugins.qt_frontend.widgets import servo_view
 
     view = servo_view.ServoView()
     qtbot.addWidget(view)

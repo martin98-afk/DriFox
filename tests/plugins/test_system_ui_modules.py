@@ -3,14 +3,14 @@
 
 import pytest
 
-from app.plugins.contracts.ui_module import UIModule
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.contracts.ui_module import UIModule
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 
 class TestSystemUIModules:
     def test_chat_area_module(self, fresh_registry):
-        from app.widgets.modules.chat_area_module import ChatAreaModule
+        from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
 
         fresh_registry.register_ui_module("chat_area", ChatAreaModule, plugin_name="system")
         mod = fresh_registry.get_ui_module("chat_area")
@@ -19,7 +19,7 @@ class TestSystemUIModules:
         assert mod.module_id == "chat_area"
 
     def test_title_bar_module(self, fresh_registry):
-        from app.widgets.modules.title_bar_module import TitleBarModule
+        from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
 
         fresh_registry.register_ui_module("title_bar", TitleBarModule, plugin_name="system")
         mod = fresh_registry.get_ui_module("title_bar")
@@ -27,7 +27,7 @@ class TestSystemUIModules:
         assert mod.module_id == "title_bar"
 
     def test_system_cards_module(self, fresh_registry):
-        from app.widgets.modules.system_cards_module import SystemCardsModule
+        from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
         fresh_registry.register_ui_module("system_cards", SystemCardsModule, plugin_name="system")
         mod = fresh_registry.get_ui_module("system_cards")
@@ -35,7 +35,7 @@ class TestSystemUIModules:
         assert mod.module_id == "system_cards"
 
     def test_input_card_module(self, fresh_registry):
-        from app.widgets.modules.input_card_module import InputCardModule
+        from plugins.qt_frontend.widgets.modules.input_card_module import InputCardModule
 
         fresh_registry.register_ui_module("input_card", InputCardModule, plugin_name="system")
         mod = fresh_registry.get_ui_module("input_card")
@@ -43,7 +43,7 @@ class TestSystemUIModules:
         assert mod.module_id == "input_card"
 
     def test_bottom_toolbar_module(self, fresh_registry):
-        from app.widgets.modules.bottom_toolbar_module import BottomToolbarModule
+        from plugins.qt_frontend.widgets.modules.bottom_toolbar_module import BottomToolbarModule
 
         fresh_registry.register_ui_module("bottom_toolbar", BottomToolbarModule, plugin_name="system")
         mod = fresh_registry.get_ui_module("bottom_toolbar")
@@ -53,7 +53,7 @@ class TestSystemUIModules:
 
 class TestPluginOverride:
     def test_plugin_can_override_chat_area(self, fresh_registry):
-        from app.widgets.modules.chat_area_module import ChatAreaModule
+        from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
 
         class _PluginChatArea(UIModule):
             module_id = "chat_area"
@@ -69,7 +69,7 @@ class TestPluginOverride:
         assert host.overridden == "plugin"
 
     def test_plugin_can_override_title_bar(self, fresh_registry):
-        from app.widgets.modules.title_bar_module import TitleBarModule
+        from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
 
         class _PluginTitleBar(UIModule):
             module_id = "title_bar"
@@ -84,7 +84,7 @@ class TestPluginOverride:
         assert host.overridden == "plugin"
 
     def test_plugin_can_override_system_cards(self, fresh_registry):
-        from app.widgets.modules.system_cards_module import SystemCardsModule
+        from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
         class _PluginSystemCards(UIModule):
             module_id = "system_cards"
@@ -99,7 +99,7 @@ class TestPluginOverride:
         assert host.overridden == "plugin"
 
     def test_plugin_can_override_input_card(self, fresh_registry):
-        from app.widgets.modules.input_card_module import InputCardModule
+        from plugins.qt_frontend.widgets.modules.input_card_module import InputCardModule
 
         class _PluginInputCard(UIModule):
             module_id = "input_card"
@@ -114,7 +114,7 @@ class TestPluginOverride:
         assert host.overridden == "plugin"
 
     def test_plugin_can_override_bottom_toolbar(self, fresh_registry):
-        from app.widgets.modules.bottom_toolbar_module import BottomToolbarModule
+        from plugins.qt_frontend.widgets.modules.bottom_toolbar_module import BottomToolbarModule
 
         class _PluginBottomToolbar(UIModule):
             module_id = "bottom_toolbar"

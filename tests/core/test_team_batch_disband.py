@@ -18,7 +18,7 @@ import time
 
 import pytest
 
-from app.core.team import team_manager as tm_mod
+from plugins.tool_runtime.team import team_manager as tm_mod
 
 
 @pytest.fixture
@@ -180,7 +180,7 @@ def _make_tab_manager_window(tm, windows, tab_panel):
     __new__ 构造无法提供；U2 批量解散的控制流（逆序删除、成对 batch、
     统一同步）不依赖 _close_window_at 内部实现。
     """
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     obj = TabManagerWindow.__new__(TabManagerWindow)
     obj._windows = windows
@@ -214,7 +214,7 @@ def test_disband_last_window_skips_sync_when_no_survivor(team_manager, monkeypat
         def _sync_active_windows_to_team_manager(self):
             calls["synced"] = True
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tmw = TabManagerWindow.__new__(TabManagerWindow)
     tmw._current_view_session_id = lambda: "sess_a1"
@@ -255,7 +255,7 @@ def test_disband_last_window_with_survivor_syncs_active(team_manager, monkeypatc
         def _sync_active_windows_to_team_manager(self):
             calls["synced"] = True
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tmw = TabManagerWindow.__new__(TabManagerWindow)
     tmw._current_view_session_id = lambda: "sess_a1"

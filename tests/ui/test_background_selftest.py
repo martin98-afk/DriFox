@@ -11,7 +11,7 @@ pytestmark = pytest.mark.ui
 
 
 def test_settings_navigation(ui_app, qtbot, ui_capture):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard()
     qtbot.addWidget(card)
@@ -22,6 +22,12 @@ def test_settings_navigation(ui_app, qtbot, ui_capture):
         assert not card._nav_buttons[target].isHidden(), f"搜索「{query}」没有匹配到设置页"
         qtbot.keyClick(card._nav_search, Qt.Key.Key_Return)
         qtbot.waitUntil(lambda: card._current_tab == target)
+    for query, target in (("API地址", "provider"), ("Token", "context"), ("工作目录", "common"), ("夜间", "appearance")):
+        card._nav_search.setText(query)
+        qtbot.keyClick(card._nav_search, Qt.Key.Key_Return)
+        assert card._current_tab == target
+        qtbot.keyClick(card._nav_search, Qt.Key.Key_Escape)
+        assert not card._nav_search.text() and card.isVisible()
     section = card.appearanceWebSection
     assert section.height() > 1
     qtbot.waitUntil(lambda: section._content_height > 0 and not section._waiting_for_content)
@@ -49,7 +55,7 @@ def _history_titles_visible(panel):
 
 
 def test_history_search(ui_app, qtbot, ui_capture):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from tests.ui.test_history_first_paint import _seed_history
 
     window, tm = ui_app["chat_window"], ui_app["tm"]
@@ -71,6 +77,15 @@ def test_history_search(ui_app, qtbot, ui_capture):
         assert page._rows_cache is not None and sid in page._rows_cache[1]
         qtbot.waitUntil(lambda: _history_titles_visible(panel), timeout=5000)
         ui_capture(panel, "history-startup", delay=0)
+        assert panel._history_search_btn.isVisible() and not panel._history_search_btn.icon().isNull()
+        qtbot.mouseClick(panel._history_search_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: tm.focusWidget() is page.view.focusProxy())
+        editor = tm.focusWidget()
+        qtbot.waitUntil(lambda: editor.testAttribute(Qt.WA_InputMethodEnabled))
+        qtbot.keyClick(editor, Qt.Key.Key_Escape)
+        qtbot.waitUntil(lambda: not editor.testAttribute(Qt.WA_InputMethodEnabled))
+        window.input_area.setFocus()
+        qtbot.waitUntil(lambda: tm.focusWidget() is not page.view.focusProxy())
         picked = []
 
         def select_search():
@@ -93,8 +108,8 @@ def test_history_search(ui_app, qtbot, ui_capture):
             timer.stop()
         assert picked, "更多菜单缺少搜索会话入口"
         qtbot.waitUntil(lambda: tm.focusWidget() is page.view.focusProxy())
-        qtbot.wait(180)
         editor = tm.focusWidget()
+        qtbot.waitUntil(lambda: editor.testAttribute(Qt.WA_InputMethodEnabled))
         event = QInputMethodEvent()
         event.setCommitString("复盘")
         QApplication.sendEvent(editor, event)

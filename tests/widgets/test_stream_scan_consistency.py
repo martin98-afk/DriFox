@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """流式增量扫描（StreamScan）一致性测试（T-017 交付物）。
 
-被测契约（T-012 设计，实现落在 app/widgets/stream_scan.py）：
+被测契约（T-012 设计，实现落在 plugins/qt_frontend/widgets/stream_scan.py）：
     StreamScan.initial() -> StreamScan
     StreamScan.advance(text) -> StreamScan   # text = 追加后的全文；返回态 n == len(text)
                                              # 若 len(text) < n（文本被截短）必须 raise ValueError
@@ -39,11 +39,11 @@ if str(PROJECT_ROOT) not in sys.path:
 # 纯逻辑测试，不建窗口；仍按仓库惯例走 offscreen，避免误开真窗
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-pytest.importorskip("app.widgets.stream_scan", reason="T-014 尚未落地 StreamScan")
+pytest.importorskip("plugins.qt_frontend.widgets.stream_scan", reason="T-014 尚未落地 StreamScan")
 
-from app.widgets.stream_scan import StreamScan  # noqa: E402
+from plugins.qt_frontend.widgets.stream_scan import StreamScan  # noqa: E402
 
-from app.widgets.card_render_core import (  # noqa: E402
+from plugins.qt_frontend.widgets.card_render_core import (  # noqa: E402
     _first_unclosed_chart_fence_pos,
     _has_unclosed_think_or_tool,
     _registered_tag_names_safe,
@@ -51,7 +51,7 @@ from app.widgets.card_render_core import (  # noqa: E402
     _svg_stream_prefix,
     _tail_before_unclosed_block,
 )
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
 
 # 协议标记（注意：源码里就是无空格的 <think / </think / <tool / </tool）
 T_OPEN, T_CLOSE = "<think", "</think"
@@ -242,12 +242,21 @@ def test_case12_text_rewrite_invalidates_scan():
         state.advance("abc")
 
 
-def test_case13_registered_tag_unclosed():
+@pytest.fixture
+def mood_tag(monkeypatch):
+    """隔离插件注册表，确保单跑时也能验证分包标签。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    registry.register_tag_renderer("stream-test", "mood", lambda content, ctx: content)
+    assert _registered_tag_names_safe() == ["mood"]
+    return "mood"
+
+
+def test_case13_registered_tag_unclosed(mood_tag):
     """注册 tag（如 <mood>）未闭合：与 think 同规则截尾。"""
-    names = list(_registered_tag_names_safe() or ())
-    if not names:
-        pytest.skip("当前注册表没有插件 tag，跳过")
-    tag = names[0]
+    tag = mood_tag
     state, text = _drive(["abc", f"<{tag}" + GT + "内容"])
     assert state.tail_cut == 3
     _assert_state_matches_full(state, text)
@@ -415,13 +424,10 @@ def test_fence_partial_line_across_batches():
 # ───────────────────── §5 T-026 四个洞的回归 ─────────────────────
 
 
-def test_registered_tag_split_across_batches():
+def test_registered_tag_split_across_batches(mood_tag):
     """注册 tag 跨三批（"<mo" + "od" + ">x"）：前批不截，成形后截到 tag 起点。"""
-    names = list(_registered_tag_names_safe() or ())
-    if not names:
-        pytest.skip("当前注册表没有插件 tag，跳过")
-    tag = names[0]
-    chunks = ["abc<mo", "od", ">x", f"</{tag}>"]
+    tag = mood_tag
+    chunks = [f"abc<{tag[:2]}", tag[2:], ">x", f"</{tag}>"]
     text = ""
     state = StreamScan.initial()
     for i, chunk in enumerate(chunks, 1):
@@ -531,7 +537,7 @@ def test_full_unclosed_tilde_fence_with_blank_line_inside():
 
 def test_backticks_greedy_non_overlapping_matches_count():
     """```` + ` 逐批追加：backticks 必须与从 0 扫的非重叠口径逐项相等。"""
-    from app.widgets.stream_scan import _collect_backticks
+    from plugins.qt_frontend.widgets.stream_scan import _collect_backticks
 
     text = ""
     state = StreamScan.initial()
@@ -554,3 +560,95 @@ def test_first_line_markup_on_first_frame():
     """首帧 start==0 也要判行首标记（有序/无序列表）。"""
     assert StreamScan.full("1. 列表首行").prose is True
     assert StreamScan.full("- 项").prose is True
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["前文\n   ``", "`svg\n", "<svg/>\n```", "still open", "\n```  ", "\n\n后文"],
+        ["前文\n  ~~", "~svg\n<svg/>\n~~~\t", "\n<sv", "g>", "</svg>"],
+        ["正文\n```py\nx\n```\n", "a\n", "<svg>\n", "<svg/>\n</svg>"],
+        ["正文\n   <st", "yl", "e>\n", "</style>\n<svg/>", "\n末尾"],
+    ],
+)
+def test_svg_resume_keeps_partial_markers_and_tentative_close(chunks):
+    state = StreamScan.initial()
+    text = ""
+    for chunk in chunks:
+        text += chunk
+        state = state.advance(text)
+        assert state.svg_cut == len(_svg_stream_prefix(text))
+        assert state.backticks == StreamScan.full(text).backticks
+
+
+def test_confirmed_fences_are_not_scanned_again(monkeypatch):
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    original = core._SVG_STREAM_MARK
+    scanned = []
+
+    class RecordSearch:
+        def search(self, text, pos=0):
+            match = original.search(text, pos)
+            scanned.append((match.end() if match else len(text)) - pos)
+            return match
+
+    monkeypatch.setattr(core, "_SVG_STREAM_MARK", RecordSearch())
+    state = StreamScan.initial()
+    text = ""
+    for i in range(100):
+        text += f"说明 {i}\n```python\nprint({i})\n```\n\n"
+        state = state.advance(text)
+        assert state.svg_cut == len(text)
+    assert sum(scanned) < len(text) * 2
+
+
+def test_long_text_has_no_candidate_for_reslicing(monkeypatch):
+    from plugins.qt_frontend.widgets import stream_scan
+
+    calls = []
+    original = stream_scan._slice_to
+
+    def trace(*args):
+        calls.append(len(args[0]))
+        return original(*args)
+
+    monkeypatch.setattr(stream_scan, "_slice_to", trace)
+    state = StreamScan.initial()
+    text = ""
+    for _ in range(60):
+        text += "原文内容" * 60
+        state = state.advance(text)
+        assert state.slice_to == 0
+    assert not calls
+    state = state.advance(text + "\n")
+    state = state.advance(text + "\n\n")
+    assert state.slice_to == len(text) + 2
+    assert calls == [len(text) + 2]
+
+
+@pytest.mark.parametrize("marker", ["```", "~~~~", "````"])
+@pytest.mark.parametrize("prefix", ["", "示例\n\n", "说明" * 31 + "\n\n"])
+def test_open_code_paragraphs_preserve_slice_boundary(monkeypatch, marker, prefix):
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    calls = []
+    extract = core._extract_closed_segments
+
+    def count(source):
+        calls.append(len(source))
+        return extract(source)
+
+    monkeypatch.setattr(core, "_extract_closed_segments", count)
+    state = StreamScan.initial()
+    text = prefix + marker + "python\n"
+    for _ in range(12):
+        text += "value = 1\n\n# 注释\n\n"
+        state = state.advance(text)
+        _assert_state_matches_full(state, text)
+    # 开栏前有足够长的完整段时允许先提取一次，以后不再重扫栏内的空行。
+    assert len(calls) <= 1
+    text += marker + "\n\n"
+    state = state.advance(text)
+    _assert_state_matches_full(state, text)
+    assert state.slice_to == len(text)

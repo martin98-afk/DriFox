@@ -6,8 +6,8 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins.loaders import runtime_component_loader as runtime
-from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.extension_host.loaders import runtime_component_loader as runtime
+from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
 from tools.eol_guard import write_text_keep_eol
 
 

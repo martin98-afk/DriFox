@@ -29,7 +29,7 @@ QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 # 渲染配置 → 环境变量（与 main.py 同款，QT_OPENGL 等在 QApplication 前生效）
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 
@@ -49,7 +49,7 @@ def spin(seconds: float) -> None:
 
 
 def pick_messages():
-    from app.core.store.serde import deserialize
+    from plugins.session_storage.store.serde import deserialize
 
     con = sqlite3.connect(f"{DB.as_uri()}?mode=ro", uri=True)
     cur = con.cursor()
@@ -107,14 +107,14 @@ JS_SNAPSHOT = """
 
 
 def probe_one(idx: int, sid: str, msg: dict) -> None:
-    from app.core.conversation.message_content import content_to_markdown, ensure_content_blocks
+    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown, ensure_content_blocks
 
     blocks = ensure_content_blocks(msg.get("content"))
     md = content_to_markdown(blocks)
     print("=" * 78)
     print(f"[{idx}] session={sid[:12]} blocks={len(blocks)} md_len={len(md)}")
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant", timestamp=msg.get("timestamp"))
     card._is_history = True
@@ -157,7 +157,7 @@ def probe_one(idx: int, sid: str, msg: dict) -> None:
     try:
         blocks_v2 = viewer._v2_blocks()
         ctx_real = viewer._v2_render_ctx()
-        from app.widgets.card_viewers import _HISTORY_TOOL_CAPS
+        from plugins.qt_frontend.widgets.card_viewers import _HISTORY_TOOL_CAPS
 
         print(f"  pre-manual: js_ready={viewer._is_js_ready} visible={viewer.isVisible()}"
               f" blocks={len(blocks_v2) if blocks_v2 else None}"
@@ -166,14 +166,14 @@ def probe_one(idx: int, sid: str, msg: dict) -> None:
               f" heavy_caps={ctx_real.heavy_caps} fingerprints={len(ctx_real.tool_fingerprints)}"
               f" _HISTORY_TOOL_CAPS={_HISTORY_TOOL_CAPS}")
         # 掏缓存：命中那条的产物是什么
-        from app.widgets.render.block_render import block_key
+        from plugins.qt_frontend.widgets.render.block_render import block_key
 
         for b in blocks_v2:
             k = block_key(b, ctx_real, True)
             hit = viewer._block_cache._items.get(k[1])
             print(f"  cache[key={k[1][:12]}] hit={'None' if hit is None else f'html_len={len(hit.html)} kind={hit.kind} home={hit.home}'}")
         # 带 cache 重渲一次（真机路径），对比无 cache 产物
-        from app.widgets.render import render_message as _rm
+        from plugins.qt_frontend.widgets.render import render_message as _rm
 
         mr_cache = _rm(blocks_v2, ctx_real, cache=viewer._block_cache)
         mr_nocache = _rm(blocks_v2, ctx_real)
@@ -186,7 +186,7 @@ def probe_one(idx: int, sid: str, msg: dict) -> None:
 
     # ── 纯函数层对照：真机同款 ctx 下 render_message / diff_message 产物 ──
     try:
-        from app.widgets.render import BlockCache, RenderCtx, diff_message, render_message
+        from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, diff_message, render_message
 
         ctx = RenderCtx(
             streaming=False,

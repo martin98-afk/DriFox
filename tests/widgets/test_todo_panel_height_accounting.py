@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 _PANEL_ID = "todo"
 

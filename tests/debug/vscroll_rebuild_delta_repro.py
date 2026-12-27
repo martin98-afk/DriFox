@@ -45,8 +45,8 @@ app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"
 
 
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 VIEW_START = 5000  # 视口顶部（内容坐标）：卡片整体在其上方 → 走锚定补偿分支
 H = 800  # 卸载时实高（占位高度）

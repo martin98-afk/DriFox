@@ -13,11 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession
-from app.core.conversation.message_merge import merge_worker_messages
-from app.core.conversation.runner import SessionRunner
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+from plugins.conversation_engine.core.conversation.runner import SessionRunner
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 @pytest.fixture(autouse=True)
@@ -106,7 +106,7 @@ def test_unattended_next_turn_keeps_history_elapsed_with_ui_identity(qapp):
 
     backend._handle_runner_event("sess-bg", "messages_updated", (snapshot,))
 
-    from app.core.conversation.message_content import group_messages_for_display
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
 
     replies = [batch[-1] for batch in group_messages_for_display(session.messages) if batch[0]["role"] == "assistant"]
     assert len(replies) == 2
@@ -174,7 +174,7 @@ def test_unattended_stream_finished_stamps_elapsed_without_snapshot(qapp):
 
 
 def test_latest_reply_message_survives_interjection():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     msgs = [
         {"role": "user", "content": "q1"},
@@ -188,7 +188,7 @@ def test_latest_reply_message_survives_interjection():
 
 
 def test_stamp_final_reply_elapsed_marks_dirty():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     session = SimpleNamespace(
         messages=[

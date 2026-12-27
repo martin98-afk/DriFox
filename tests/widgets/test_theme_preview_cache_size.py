@@ -24,7 +24,7 @@ pytest.importorskip("PyQt5.QtGui")
 from PyQt5.QtCore import QSize  # noqa: E402
 from PyQt5.QtGui import QGuiApplication  # noqa: E402
 
-from app.widgets.cards.settings.theme_style_card import (  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings.theme_style_card import (  # noqa: E402
     _preview_cache_target_size,
     _max_screen_dpr,
     _PREVIEW_CACHE_TILE_W,

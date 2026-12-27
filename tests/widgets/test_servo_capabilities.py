@@ -11,8 +11,8 @@ from PyQt5.QtCore import QPoint, QProcess, Qt, QUrl
 from PyQt5.QtGui import QInputMethodEvent
 from PyQt5.QtWidgets import QApplication, QColorDialog, QFileDialog, QInputDialog, QLineEdit, QListWidget, QMessageBox
 
-from app.widgets.plugin_webview import WebView
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要构建 Servo 宿主")
 

@@ -16,7 +16,7 @@ Bug：最大化/还原（以及 resize 末尾 _force_relayout 的全量重算）
 
 import pytest
 
-from app.widgets.tab_manager_window import _EXPANDED_MIN_FRAME_WIDTH, _MIN_CHAT_WIDTH, TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import _EXPANDED_MIN_FRAME_WIDTH, _MIN_CHAT_WIDTH, TabManagerWindow
 
 
 class _StubSplitter:
@@ -51,7 +51,7 @@ class _StubPanel:
     """
 
     def __init__(self):
-        from app.widgets.tab_manager_window import _COLLAPSED_PANEL_WIDTH, _EXPANDED_MIN_CONTENT_WIDTH
+        from plugins.qt_frontend.widgets.tab_manager_window import _COLLAPSED_PANEL_WIDTH, _EXPANDED_MIN_CONTENT_WIDTH
 
         self._collapsed = False
         self._collapsed_by_squeeze = False
@@ -102,9 +102,9 @@ class _StubWindow:
 def panel(qtbot):
     from unittest.mock import patch
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     qtbot.addWidget(p)
     return p

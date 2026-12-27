@@ -20,8 +20,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import app.utils.history_manager as history_module
-from app.utils.history_manager import HistoryManager
+import plugins.session_storage.utils.history_manager as history_module
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 _SHARED_MODEL = "deepseek-v4.1-flash"
 _CFG_SHARED = {
@@ -51,8 +51,8 @@ def _mk_session(sid: str, **kw):
 
 @pytest.fixture
 def store(tmp_path):
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -81,8 +81,8 @@ def test_store_migration_adds_metadata_to_old_db(tmp_path):
     """老库（无 metadata 列）启动时 ALTER 补齐且默认空 dict。"""
     import sqlite3
 
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     db_path = tmp_path / "sessions.db"
     conn = sqlite3.connect(str(db_path))
@@ -138,7 +138,7 @@ class _FakeSessionStore:
 
 
 def _make_manager(monkeypatch, tmp_path):
-    monkeypatch.setattr(history_module, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     return HistoryManager()
 
@@ -178,7 +178,7 @@ def test_history_update_session_by_id_keeps_and_updates_metadata(monkeypatch, tm
 
 
 def test_persistable_metadata_filters_private_keys():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     session = types.SimpleNamespace(
         metadata={
@@ -199,7 +199,7 @@ def test_persistable_metadata_filters_private_keys():
 
 
 def _make_window_stub(valid_configs=None, session=None):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._valid_configs = dict(valid_configs or {})
@@ -321,7 +321,7 @@ class _FakeCfg:
 
 def test_selecting_model_records_session_metadata_and_persists(monkeypatch):
     """选模型 → 写 session.metadata["model"] → 置脏并触发会话保存。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     saved = {k: dict(v) for k, v in _CFG_BASIC.items()}
     session = types.SimpleNamespace(session_id="s1", metadata={}, messages=[])
@@ -342,7 +342,7 @@ def test_selecting_model_records_session_metadata_and_persists(monkeypatch):
     inst.cfg = _FakeCfg(saved, "cid-a")
     inst.session_manager = types.SimpleNamespace(get_current_session=lambda: session)
 
-    from app.core.infra import usage_service
+    from plugins.foundation.infra import usage_service
 
     monkeypatch.setattr(
         usage_service.UsageService,
@@ -413,7 +413,7 @@ def test_switch_ambiguous_model_without_evidence_rejected():
 
 
 def test_worker_attaches_model_metadata_triplet():
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
     worker._cached_model_name = _SHARED_MODEL
@@ -435,7 +435,7 @@ def test_worker_attaches_model_metadata_triplet():
 
 def test_resolve_model_config_for_carries_config_id():
     """发给 worker 的 llm_config 必须带 config_id（消息元数据与卡片回溯的来源）。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._valid_configs = {
@@ -449,14 +449,14 @@ def test_resolve_model_config_for_carries_config_id():
     def _fake_apply_defaults(config, model_name, declared=None, provider=""):
         return config
 
-    import app.main_widget as mw
+    from plugins.conversation_engine.core.modelmeta import model_capabilities
 
-    old = mw.apply_model_defaults
-    mw.apply_model_defaults = _fake_apply_defaults
+    old = model_capabilities.apply_model_defaults
+    model_capabilities.apply_model_defaults = _fake_apply_defaults
     try:
         cfg = OpenAIChatToolWindow._resolve_model_config_for(inst, "cid-b", "model-b")
     finally:
-        mw.apply_model_defaults = old
+        model_capabilities.apply_model_defaults = old
     assert cfg.get("config_id") == "cid-b"
     assert cfg.get("模型名称") == "model-b"
 

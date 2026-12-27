@@ -13,7 +13,7 @@ MIB = 1024 * 1024
 
 
 def test_long_markdown_stream_retained_heap(qapp):
-    from app.widgets import markdown_block_viewer as renderer
+    from plugins.qt_frontend.widgets import markdown_block_viewer as renderer
 
     renderer._plain_text_blocks("warm\n\nup")
     renderer._TEXT_BLOCK_CACHE.clear()
@@ -38,7 +38,7 @@ def test_long_markdown_stream_retained_heap(qapp):
 
 
 def test_save_distinct_image_blocks_peak(tmp_path):
-    from app.core.store.session_repository import _persist_vision_image_blocks_impl
+    from plugins.session_storage.store.session_repository import _persist_vision_image_blocks_impl
 
     messages = []
     for index in range(24):
@@ -63,7 +63,7 @@ def test_save_distinct_image_blocks_peak(tmp_path):
 def test_4k_prefetch_queue(tmp_path, monkeypatch):
     from PyQt5.QtGui import QImage
 
-    from app.widgets.anim_background import AnimationSource
+    from plugins.qt_frontend.widgets.anim_background import AnimationSource
 
     path = tmp_path / "4k.png"
     image = QImage(3840, 2160, QImage.Format_RGB32)

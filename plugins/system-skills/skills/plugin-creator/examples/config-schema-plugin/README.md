@@ -13,7 +13,7 @@
 | `password` | 密文输入框 | `api_secret` |
 | `number` | 数字输入 | `reconnect_interval` |
 
-参照自真实插件 `gateway-qq`（配置回调链路）与 `workflow`（number 字段、工具侧读取）。
+入口位于 `ui/__init__.py`。能力池在 `system-im` 发布 `service.system-im:register_platform` 后注入平台，卸载任一插件时自动注销。
 
 ## 何时参照
 

@@ -11,10 +11,10 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Tuple
 
-from app.utils.theme_manager import theme_manager
-from app.widgets.card_render_core import get_pygments_css
-from app.widgets.render.blocks import RenderCtx
-from app.widgets.render.message_render import render_message
+from drifox_zero.sdk import theme_manager
+from drifox_zero.sdk import get_pygments_css
+from drifox_zero.sdk import RenderCtx
+from drifox_zero.sdk import render_message
 
 
 def _log_to_block(log_type: str, content: str, log: Dict[str, Any]) -> Dict[str, Any] | None:

@@ -24,7 +24,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QFrame, QLabel, QWidget  # noqa: E402
 
-from app.widgets.workbench_panel import (  # noqa: E402
+from plugins.qt_frontend.widgets.workbench_panel import (  # noqa: E402
     PANEL_WIDTH_DEFAULT,
     PANEL_WIDTH_MAX,
     PANEL_WIDTH_MIN,
@@ -630,7 +630,7 @@ def test_card_tab_close_signal(panel):
 # ── 开始页条目（常驻右侧 + 右侧容器卡片）──
 
 def test_start_entries_include_right_container_cards(panel, monkeypatch):
-    from app.plugins.registries import ui_plugin_registry as reg_mod
+    from plugins.qt_frontend import ui_plugin_registry as reg_mod
 
     class _FakeReg:
         def get_floating_cards(self):
@@ -654,9 +654,9 @@ def test_start_entries_include_right_container_cards(panel, monkeypatch):
 
 
 def test_recent_plugins_remember_real_entries_only(panel, monkeypatch, tmp_path):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.utils import app_state
-    from app.widgets.workbench_start_page import _recent_plugins
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.foundation.utils import app_state
+    from plugins.qt_frontend.widgets.workbench_start_page import _recent_plugins
 
     monkeypatch.setattr(app_state, "_cache", {})
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "state.json")
@@ -678,7 +678,7 @@ def test_recent_plugins_remember_real_entries_only(panel, monkeypatch, tmp_path)
 
 
 def test_start_entries_apply_saved_prefs(panel, monkeypatch):
-    import app.widgets.workbench_panel as wp
+    import plugins.qt_frontend.widgets.workbench_panel as wp
 
     monkeypatch.setattr(
         wp, "_load_start_prefs", lambda: {"order": ["workbench:b", "workbench:a"], "hidden": ["workbench:a"]}
@@ -706,7 +706,7 @@ def test_indicator_follows_logical_tab_during_slide(panel, monkeypatch, qapp):
     而滑动是两段式，段1 期间 stack 仍是旧页 → 段间 hover sync 把动画目标
     钉回旧按钮，位移归零，观感是「tab 切换的滑动动画没了」（只有页面在滑）。
     """
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
     _open_ab(panel)
@@ -728,7 +728,7 @@ def test_indicator_follows_logical_tab_during_slide(panel, monkeypatch, qapp):
 
 @pytest.mark.parametrize("last_is_user", [True, False])
 def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_is_user):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
     _open_ab(panel)
@@ -739,6 +739,26 @@ def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_i
     qtbot.waitUntil(lambda: not panel._slide.is_running(), timeout=3000)
     assert panel.current_tab() == panel._stack.currentIndex() == 0
     assert panel._bottom_layout.indexOf(panel._stack) >= 0
+
+
+def test_direct_selection_cancels_stale_refresh_and_preserves_stretch(panel, qapp, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
+    _open_ab(panel)
+    panel.set_current_tab(0)
+    qapp.processEvents()
+    stack = panel._stack
+    page = stack.widget(1)
+    before = page.data_calls
+    origin = stack.geometry()
+    panel.set_current_tab(1, user=True)
+    panel._slide._anim.setCurrentTime(16)
+    assert stack.x() < origin.x()
+    panel.set_current_tab(0)
+    assert not panel._slide.is_running() and stack.currentIndex() == 0
+    assert page.data_calls == before and stack.geometry() == origin
+    assert panel._bottom_layout.stretch(panel._bottom_layout.indexOf(stack)) == 1
 
 
 # ── 其他契约 ──

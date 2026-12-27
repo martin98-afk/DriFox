@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import app.core.infra.rss_sampler as sampler_module
-from app.core.infra.rss_sampler import RssSampler, _RssSample
+import plugins.foundation.infra.rss_sampler as sampler_module
+from plugins.foundation.infra.rss_sampler import RssSampler, _RssSample
 
 
 class _FakeProcess:

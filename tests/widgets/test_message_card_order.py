@@ -35,7 +35,7 @@ from pathlib import Path
 
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _ensure_qapp():
@@ -150,17 +150,12 @@ def test_no_anchor_falls_back_to_append():
 
 def test_render_markdown_no_reasoning_front_concat():
     """AST：_render_markdown_to_html_cached 不再前置拼接 reasoning（Bug B 修复 C 层）。"""
-    src_path = Path(__file__).resolve().parent.parent.parent / "app" / "widgets" / "message_card.py"
-    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    tree = ast.parse(_extract_src("card_render_core.py"))
 
-    target = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_render_markdown_to_html_cached":
-            target = node
-            break
-    assert target is not None, "未找到 _render_markdown_to_html_cached 方法"
-
-    func_src = textwrap.dedent(ast.unparse(target))
+    names = {"_render_markdown_to_html_cached", "_render_markdown_to_html_cached_impl"}
+    targets = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert {node.name for node in targets} == names
+    func_src = "\n".join(ast.unparse(node) for node in targets)
     # reasoning 已作为 <think> 块按顺序嵌入 raw_md，不得再前置拼接
     assert not re.search(r"_render_think_block\s*\(.*\)\s*\+\s*raw_md", func_src), (
         "不得再把 reasoning 前置拼接到 raw_md 最前（思考恒顶部的根因）"
@@ -240,8 +235,8 @@ def test_append_reasoning_no_block_anywhere_creates_new():
 # ──────────────────────────────────────────────
 
 
-def _extract_src() -> str:
-    p = Path(__file__).resolve().parent.parent.parent / "app" / "widgets" / "message_card.py"
+def _extract_src(module: str = "message_card.py") -> str:
+    p = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / module
     return p.read_text(encoding="utf-8")
 
 
@@ -251,7 +246,7 @@ def test_reorganize_content_uses_data_order():
     修复"JS 注入工具块（不在本次 blocks）getPos 无 posMap → 1e9 → 恒排最后"
     导致的思考/工具不交错问题（方案 D 核心）。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     # reorganizeContent 函数体内的 getPos 必须读取 data-order 并 parseFloat
     assert re.search(r"getAttribute\(['\"]data-order['\"]\)", src), (
         "reorganizeContent 的 getPos 必须读取 data-order 属性"
@@ -301,7 +296,7 @@ def test_save_and_restore_preserves_data_order():
 
     方案 D-2：restore 用 outerHTML 重建后显式从保存的 html 重新取回 data-order。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     # 保存端：save 时记录 outerHTML（天然含 data-order）
     assert "html:el.outerHTML" in src, "save 端必须保存 outerHTML（含 data-order）"
     # 恢复端：显式从保存的 html 匹配 data-order 并设置
@@ -352,7 +347,7 @@ def test_maybe_finish_thinking_moves_out_of_content_placeholder():
 # 方案 D 行为级回归（不触发 DOM，验证 data-order 与 posMap 同尺度）
 # ──────────────────────────────────────────────
 
-from app.widgets.message_card import _count_think_tool_prefix  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import _count_think_tool_prefix  # noqa: E402
 
 
 def _data_order(card: MessageCard, tool_call_id: str) -> float:
@@ -441,7 +436,7 @@ def test_finish_streaming_clears_streaming_html_cache():
     .think-streaming 无 data-block-key），在"坞态归位/折叠框从底到顶"的重排中对
     思考块查不到 posMap → 错序（Bug B 第三条路径的 finish 变体）。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     import ast as _ast
 
     tree = _ast.parse(src)
@@ -465,7 +460,7 @@ def test_reorganize_content_assigns_data_order_for_markdown_blocks():
     tool-call-id）缺 data-order，插入循环会绕过它们 → 工具块 appendChild 沉底，
     "思考在前、工具在后"。修复：move 后按 posMap + 排在前流式工具数补齐 data-order。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     assert "getAttribute('data-streaming')" in src and "setAttribute('data-order'" in src, (
         "reorganizeContent 必须读取流式标志并补齐 data-order"
     )
@@ -476,7 +471,7 @@ def test_reorganize_content_assigns_data_order_for_markdown_blocks():
 
 def test_skeleton_cache_version_bumped_for_dplus():
     """AST：方案 D+ 改动了骨架 JS（reorganizeContent），必须递增 _SKELETON_CACHE_VERSION。"""
-    src = _extract_src()
+    src = _extract_src("card_render_core.py")
     m = re.search(r"_SKELETON_CACHE_VERSION = (\d+)", src)
     assert m and int(m.group(1)) >= 4, f"方案 D+ 改动骨架 JS 后必须 >= 4，实际 {m.group(1) if m else 'None'}"
 
@@ -502,7 +497,7 @@ def test_save_and_restore_stashes_streaming_orders():
     不暂存则 reorganizeContent 的 _streamFloors 收集不到被 save 移除的流式块，
     补 data-order 缺修正 → restore 沉底（坞态归位瞬间"思考在前、工具在后"）。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     import ast as _ast
 
     tree = _ast.parse(src)
@@ -531,7 +526,7 @@ def test_reorganize_content_merges_pending_stream_floors():
     在坞态归位瞬间恢复"排在其前的流式工具数"修正，统一 sort 与 restore
     插入的 data-order 尺度。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     assert "(window.__pendingStreamFloors || []).slice()" in src, (
         "_streamFloors 必须初始化为 window.__pendingStreamFloors 副本（再合并 DOM 收集）"
     )
@@ -545,7 +540,7 @@ def test_reorganize_content_merges_pending_stream_floors():
 
 def test_skeleton_cache_version_bumped_for_plan_e():
     """AST：方案 E 改动了骨架 JS（reorganizeContent 的 _streamFloors 初始化），必须递增版本。"""
-    src = _extract_src()
+    src = _extract_src("card_render_core.py")
     m = re.search(r"_SKELETON_CACHE_VERSION = (\d+)", src)
     assert m and int(m.group(1)) >= 5, f"方案 E 改动骨架 JS 后必须 >= 5，实际 {m.group(1) if m else 'None'}"
 
@@ -631,7 +626,7 @@ def test_reorganize_content_force_sort_after_data_order_assign():
     save/restore 后键序列与 __lastOrder 相同 → diff 误判跳过 sort，但物理顺序
     已被 restore/迁移打乱 → 折叠框内"思考在前、工具在后"（方案 G）。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     assert "_assignedDataOrder = false" in src, "必须声明 _assignedDataOrder 标志"
     assert "_assignedDataOrder = true" in src, "补齐 data-order 时必须置位标志"
     assert "_orderChanged = _assignedDataOrder ||" in src, (
@@ -641,7 +636,7 @@ def test_reorganize_content_force_sort_after_data_order_assign():
 
 def test_skeleton_cache_version_bumped_for_plan_fg():
     """AST：方案 F/G 改动了骨架 JS（reorganizeContent），必须递增版本。"""
-    src = _extract_src()
+    src = _extract_src("card_render_core.py")
     m = re.search(r"_SKELETON_CACHE_VERSION = (\d+)", src)
     assert m and int(m.group(1)) >= 6, f"方案 F/G 改动骨架 JS 后必须 >= 6，实际 {m.group(1) if m else 'None'}"
 
@@ -667,7 +662,7 @@ def test_reorganize_content_force_sort_on_data_order_descent():
     无块缺 data-order）→ 末轮工具完成框沉底固化。物理 data-order 倒序必须
     强制 sort。
     """
-    src = _extract_src()
+    src = _extract_src("card_viewers.py")
     assert "var _prevOd = -Infinity" in src, "必须存在 data-order 单调性检查（_prevOd 起点 -Infinity）"
     assert "_mv < _prevOd" in src, "发现 data-order 倒序必须置 _orderChanged = true"
     # 检查必须位于键序列 diff 之后、sort 执行之前
@@ -682,7 +677,7 @@ def test_reorganize_content_force_sort_on_data_order_descent():
 
 def test_skeleton_cache_version_bumped_for_v34():
     """AST：v34 改动了骨架 JS（reorganizeContent 单调性检查），必须递增版本。"""
-    src = _extract_src()
+    src = _extract_src("card_render_core.py")
     m = re.search(r"_SKELETON_CACHE_VERSION = (\d+)", src)
     assert m and int(m.group(1)) >= 34, f"v34 改动骨架 JS 后必须 >= 34，实际 {m.group(1) if m else 'None'}"
 
@@ -690,12 +685,12 @@ def test_skeleton_cache_version_bumped_for_v34():
 def test_lazy_card_keeps_detached_blocks_and_renders_only_on_mount(qapp, monkeypatch):
     from unittest.mock import Mock
 
-    import app.widgets.message_card as mc
+    import plugins.qt_frontend.widgets.message_card as mc
 
     card = mc.MessageCard(role="assistant")
     card._lazy_rendered = False
-    render = Mock(wraps=mc.content_to_markdown)
-    monkeypatch.setattr(mc, "content_to_markdown", render)
+    render = Mock(wraps=mc.engine_messages.content_to_markdown)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.message_content.content_to_markdown", render)
     source = [{"type": "tool_result", "name": "bulk", "arguments": {"rows": ["<tool>visible"]}}]
     card.set_content(source)
     source[0]["arguments"]["rows"][0] = "caller mutation"
@@ -707,5 +702,7 @@ def test_lazy_card_keeps_detached_blocks_and_renders_only_on_mount(qapp, monkeyp
     card._lazy_rendered = True
     card.set_content(card._pending_content)
     assert card._content_data[0] is owned
-    render.assert_called_once_with(card._content_data)
+    from plugins.qt_frontend.messages import _render_custom
+
+    render.assert_called_once_with(card._content_data, render_custom=_render_custom)
     assert "visible" in card.viewer._markdown_text

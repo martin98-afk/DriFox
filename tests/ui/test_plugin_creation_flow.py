@@ -12,8 +12,8 @@ pytestmark = pytest.mark.ui
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 全尺寸标题栏")
 def test_left_plugin_receives_clicks_through_occluded_window_controls(ui_app, qtbot):
     from PyQt5.QtCore import QPoint, Qt
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
@@ -55,8 +55,8 @@ def test_left_plugin_receives_clicks_through_occluded_window_controls(ui_app, qt
 
 @pytest.mark.parametrize("dock", ["left", "full"])
 def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
@@ -93,7 +93,10 @@ def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock
         )
         qtbot.waitUntil(lambda: bool(status))
         assert status[0] and page.isVisible()
-        assert chat.input_area.hasFocus()
+        # 离屏切换会话后 Qt 可能没有活动窗口。始终校验窗口内的焦点，活动时也校验全局焦点。
+        assert chat.input_area.window().focusWidget() is chat.input_area
+        if ui_app["app"].activeWindow() is chat.input_area.window():
+            assert chat.input_area.hasFocus()
         draft = chat.input_area.toPlainText()
         assert draft.startswith("保留我的草稿\n/ui-plugin-studio")
         assert "润色" in draft and "preview_ui.py" not in draft
@@ -111,9 +114,9 @@ def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock
 
 
 def test_hidden_trial_loads_real_widget_without_installing(ui_app, qtbot):
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.servo_view import servo_host_path
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
@@ -196,10 +199,10 @@ def test_studio_recovers_through_extension_reload(ui_app, qtbot, tmp_path, monke
     import json
     import shutil
 
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.plugins.ui_trial import UITrial
-    from app.widgets.servo_view import servo_host_path
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_trial import UITrial
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
     from tools.eol_guard import write_text_keep_eol as write
 
     if servo_host_path() is None:

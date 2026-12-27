@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 GROUP_READ = "文件读取"
 MAX_PATHS = 8

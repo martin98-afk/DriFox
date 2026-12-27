@@ -4,7 +4,7 @@ import types
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 _HANDOFF_MSG = (
     "继续完成「排查会话标题未生成的根因」会话的交接任务。\n"
@@ -31,7 +31,7 @@ def _capture(monkeypatch, host):
     """跑 _publish_title_request，返回 (events, commits)。"""
     events, commits = [], []
 
-    from app.core.infra import ui_event_bus
+    from plugins.foundation.infra import ui_event_bus
 
     monkeypatch.setattr(
         ui_event_bus.UIEventBus,
@@ -39,7 +39,7 @@ def _capture(monkeypatch, host):
         lambda self, event, **payload: events.append((event, payload)),
     )
 
-    import app.plugins.capabilities.resolve as resolve
+    import plugins.extension_host.capabilities.resolve as resolve
 
     monkeypatch.setattr(
         resolve,

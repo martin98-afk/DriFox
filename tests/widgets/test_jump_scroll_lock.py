@@ -37,7 +37,7 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.main_widget import (
+from plugins.qt_frontend.main_widget import (
     JUMP_SCROLL_LOCK_HARD_CAP_MS,
     JUMP_SCROLL_LOCK_TAIL_MS,
     OpenAIChatToolWindow,

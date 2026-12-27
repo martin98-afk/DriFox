@@ -7,8 +7,8 @@
 由 QImage 解出首帧做静态预览。
 """
 
-from app.utils import theme_manager as tm
-from app.widgets.cards.settings.theme_style_card import (
+from plugins.qt_frontend.utils import theme_manager as tm
+from plugins.qt_frontend.widgets.cards.settings.theme_style_card import (
     _first_background,
     collect_theme_entries,
 )

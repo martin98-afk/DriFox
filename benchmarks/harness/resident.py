@@ -20,7 +20,8 @@ def verify_history(messages, count, stall=False):
     require(len(results) == count, f"落库 {len(results)} 条，预期 {count} 条")
     for i, result in enumerate(results):
         require(result.get("tool_call_id") == f"call_{i}", f"落库 ID 错位 {i}")
-        require(marker(0 if stall else i) in str(result.get("content")), f"落库内容错误 {i}")
+        expected = "重复调用未执行" if stall and i >= 8 else marker(0 if stall else i)
+        require(expected in str(result.get("content")), f"落库内容错误 {i}")
 
 
 def prepare(work, count):
@@ -52,8 +53,8 @@ def run(directory, seconds, count, output):
     from PyQt5.QtCore import QCoreApplication, QEvent
     from PyQt5.QtWidgets import QApplication
 
-    from app.cli import _init_headless_backend
-    from app.cli_oneshot import run_oneshot
+    from plugins.cli.entry import _init_headless_backend
+    from plugins.cli.cli_oneshot import run_oneshot
 
     logger.remove()
     logger.add(sys.stderr, level="ERROR")
@@ -93,9 +94,11 @@ def run(directory, seconds, count, output):
                 time.sleep(0.01)
             verify_history(full_messages(sid), count)
             backend.create_session(trigger_hook=False)
-            sessions = backend.get_all_sessions()
-            old = next(i for i, session in enumerate(sessions) if session.session_id == sid)
-            require(backend.delete_session(old) and storage.delete(sid), "无法释放已完成的会话")
+            # CLI 客户端按 ID 释放会话。只清理本次隔离工作区内已经完成、验证并落盘的任务。
+            require(backend.owns_session(sid) and not backend.session_removal_busy(sid), "会话不可释放")
+            require(storage.delete(sid), "无法清理已完成的会话记录")
+            backend.forget_session(sid)
+            require(not backend.owns_session(sid), "未释放会话运行时")
             app.processEvents()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             iteration += 1
@@ -117,7 +120,7 @@ def run(directory, seconds, count, output):
 
 if __name__ == "__main__":
     if sys.argv[1] == "verify":
-        from app.core.store.session_store import SessionStore
+        from plugins.session_storage.store.session_store import SessionStore
 
         store = SessionStore(os.environ["DRIFOX_DATA_DIR"])
         try:

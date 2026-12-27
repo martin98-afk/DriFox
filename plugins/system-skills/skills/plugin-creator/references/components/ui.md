@@ -7,6 +7,12 @@ description: UI（界面组件）开发指南——文件位置、最小模板�
 > 🟡 **UI 插件开发请调用 `ui-plugin-creator` 技能。**
 > 此处仅提供架构参考与双技能桥接信息。
 
+### 整窗改造
+
+独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。
+
+整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
+
 ### WebView 混合插件
 
 普通页面创建时选 `"ui":"web"`。长列表选 `"ui":"web-list"` 可生成带定高虚拟滚动、按 ID 合并行更新和版本恢复的可运行示例。用 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"web-list"}`，可查看首开、状态同步、回收、滚动和验证方法。续作保留原草稿，先核对现有桥接方法。
@@ -133,7 +139,7 @@ metadata={"sidebar_badge": {"dot": True, "bg": "#22c55e"}}       # 自定义颜�
 | 注册表 | 干什么 | 文档 |
 |---|---|---|
 | `ContributionRegistry` | 运行时注入斜杠命令 / 动态技能源 / 智能体定义 | `components/commands.md`、`components/skills.md`、`components/agents.md` |
-| `ContextPolicyRegistry` | 上下文 tier 与预算解析器（`register_tier` / `register_budget_resolver`） | 暂无专文，契约见 `app.plugins.contracts.context_policy`（可 import） |
+| `ContextPolicyRegistry` | 上下文 tier 与预算解析器（`register_tier` / `register_budget_resolver`） | 暂无专文，契约见 [上下文策略](protocol-layer.md)（可 import） |
 | `StreamSinkRegistry` | 归一化 StreamEvent 接收器，无该 id 回退 `openai_chat` | `components/model-adapters.md` |
 | `TransportRegistry` | 协议传输器，无该 id 回退 `openai_chat`，全无返回 None | `components/model-adapters.md` |
 | `SubagentExecutorRegistry` | 按 `executor.kind` 选子代理执行器（UI 侧同名方法见上表） | 暂无专文 |

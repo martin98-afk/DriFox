@@ -55,7 +55,7 @@ def _window_state() -> dict[str, Any]:
     """从存活主窗口提取虚拟滚动/渲染容器快照；任意字段缺失降级 None。"""
     out: dict[str, Any] = {}
     try:
-        from app.core.infra.window_registry import alive_window_instances
+        from plugins.qt_frontend.window_registry import alive_window_instances
 
         wins = alive_window_instances()
         if not wins:
@@ -98,7 +98,7 @@ def _pool_state() -> dict[str, Any]:
     """WebView 池 + 配额 + 懒队列 + 已卸载 pids。"""
     out: dict[str, Any] = {}
     try:
-        from app.widgets.webview_pool import WebViewPool
+        from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
         pool = WebViewPool.get_instance()
         pids = pool.pids() if hasattr(pool, "pids") else None
@@ -107,7 +107,7 @@ def _pool_state() -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         out["pool_error"] = repr(exc)
     try:
-        from app.core.infra.window_registry import alive_window_instances
+        from plugins.qt_frontend.window_registry import alive_window_instances
 
         wins = alive_window_instances()
         if wins:

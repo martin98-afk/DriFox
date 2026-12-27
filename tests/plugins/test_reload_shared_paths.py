@@ -6,8 +6,8 @@ import threading
 
 import pytest
 
-from app.plugins.contracts.manifest_schema import validate_manifest
-from app.plugins.loaders import plugin_tool_loader
+from drifox_zero.contracts.manifest_schema import validate_manifest
+from plugins.tool_runtime.loaders import plugin_tool_loader
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -68,7 +68,7 @@ def test_preparation_does_not_execute_and_cannot_mask_new_content(plugin_reload_
     source = "def register(registry): pass\nVERSION = 1\n" + "# padding\n" * 1000
     write_text_keep_eol(path, source)
     stamp = path.stat()
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     tool_preflight.prepare_changes([(2, str(path))])
     assert tool_preflight.peek(path, tool_preflight.version_of(path.stat()))
@@ -89,7 +89,7 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
     import sys
     from types import ModuleType
 
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     root = _setup(plugin_reload_host)
     path = root / "tools/tool.py"
@@ -108,7 +108,7 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
 
 
 def test_shared_change_refreshes_a_registered_tool(plugin_reload_host, monkeypatch):
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     pm, svc = plugin_reload_host
     root = _setup(plugin_reload_host)
@@ -140,3 +140,47 @@ def register(registry):
         assert registry.get("helper_version").impl() == 2
     finally:
         watcher.unload_plugin("probe")
+
+
+def test_watcher_skips_only_proven_identical_shared_source(plugin_reload_host, monkeypatch):
+    from drifox_zero import distribution
+    from drifox_zero.loaders import live_source
+
+    pm, svc = plugin_reload_host
+    pm._SYSTEM_PLUGIN_DIR = pm._SYSTEM_PLUGIN_DIR.with_name("plugins")
+    root = _setup(plugin_reload_host)
+    plugin = pm.get_plugin("probe")
+    plugin.components["services"] = True
+    plugin.manifest["reload_paths"]["manager.py"] = ["services"]
+    path = root / "manager.py"
+    write_text_keep_eol(path, "value = 1")
+    info = {"probe": {"system_services": {}, "reload_paths": {"manager.py": ["services"]}}}
+    monkeypatch.setattr(distribution, "root", lambda: root.parents[1])
+    monkeypatch.setattr(distribution, "bundled", lambda: info)
+    monkeypatch.setattr(live_source, "bundled", lambda: info)
+    monkeypatch.setattr(live_source, "trusted_path", lambda directory: directory == root)
+    for attr in ("_sources", "_prepared", "_receipts", "_retry"):
+        monkeypatch.setattr(live_source, attr, {})
+    live_source.track("probe", root)
+    svc._plugin_watcher_thread = threading.current_thread()
+    seen, notes = [], []
+    svc._hot_reload_requested.connect(lambda name, c: seen.append(c))
+    monkeypatch.setattr(svc, "_merge_source_paths", lambda sources: notes.extend(sources))
+    monkeypatch.setattr(svc, "_is_watcher_duplicate", lambda *_: False)
+
+    def emit(kind=2):
+        svc._emit_precise_known_changes([(kind, str(path))], svc._build_plugin_path_index())
+
+    emit()
+    assert not notes and not seen
+    write_text_keep_eol(path, "value = 2")
+    emit()
+    assert seen == ["services"] and notes == ["probe"]
+    write_text_keep_eol(path, "value = 1")
+    live_source._retry[root] = {path}
+    emit()
+    assert seen == ["services"] * 2 and notes == ["probe"] * 2
+    live_source._retry.clear()
+    write_text_keep_eol(path, "value = 1")
+    emit(1)
+    assert seen == ["services"] * 3 and notes == ["probe"] * 3

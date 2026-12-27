@@ -10,13 +10,13 @@
 
 import pytest
 
-import app.core.modelmeta.model_capabilities as mc
-from app.core.modelmeta.model_capabilities import (
+import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+from plugins.conversation_engine.core.modelmeta.model_capabilities import (
     get_caps_max_output_tokens,
     get_model_capabilities,
     resolve_max_output_tokens,
 )
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 _PROVIDER = "PerModel Test Provider"
@@ -126,7 +126,7 @@ def test_pipeline_caps_max_output_tokens(provider_registry):
 
 def test_pipeline_context_limit_via_caps(provider_registry, monkeypatch):
     """贯通：resolve_context_limit 链在 L2（caps）层吃到插件值"""
-    from app.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
 
     monkeypatch.setattr(mc, "_get_partitioned_model_capabilities", lambda n, p: None)
     monkeypatch.setattr(mc, "_get_dynamic_model_capabilities", lambda n: None)

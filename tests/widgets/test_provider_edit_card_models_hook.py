@@ -20,7 +20,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -37,7 +37,7 @@ def _qapp():
 @pytest.fixture()
 def card_with_hook(monkeypatch):
     """构造挂有 models_hook 的编辑卡（绕过真实服务商注册表）。"""
-    from app.widgets.cards.settings import provider_edit_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as mod
 
     def _make(hook):
         provider = ProviderDef(name="测试服务商", capabilities={"models_hook": hook})
@@ -141,7 +141,7 @@ def test_models_hook_success_populates_main_list(card_with_hook):
 
 def test_on_fetch_failed_shows_reason(monkeypatch):
     """失败提示应带插件给出的原因（不再是一句笼统文案）"""
-    from app.widgets.cards.settings import provider_edit_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as mod
 
     provider = ProviderDef(name="测试服务商", capabilities={"models_hook": lambda c: []})
     reg = ProviderRegistry()
@@ -152,7 +152,7 @@ def test_on_fetch_failed_shows_reason(monkeypatch):
     card = mod.ProviderEditCard(provider_name="测试服务商", provider_info={}, is_new=False)
     shown = {}
 
-    import app.ui as desktop_ui
+    import plugins.qt_frontend.qt as desktop_ui
 
     def fake_error(title, content, **kwargs):
         shown["title"] = title
@@ -175,7 +175,7 @@ def test_codebuddy_hook_signature_accepts_config():
         pytest.skip("codebuddy provider 插件未安装")
     spec = importlib.util.spec_from_file_location("_cb_sig_check", path)
     src = path.read_text(encoding="utf-8").replace(
-        "from app.plugins.registries.provider_registry import ProviderDef", "ProviderDef = None"
+        "from plugins.conversation_engine.registries.provider_registry import ProviderDef", "ProviderDef = None"
     )
     module = importlib.util.module_from_spec(spec)
     exec(compile(src, str(path), "exec"), module.__dict__)  # noqa: S102

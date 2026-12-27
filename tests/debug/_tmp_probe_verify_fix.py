@@ -21,8 +21,8 @@ from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 VIEWPORT_H = 400
 CARD_H = 300
@@ -35,7 +35,7 @@ def p(*a):
 
 
 def build_window():
-    from app.ui import SingleDirectionScrollArea
+    from plugins.qt_frontend.qt import SingleDirectionScrollArea
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     for key, value in {
@@ -168,7 +168,7 @@ win2 = build_window()
 sb2 = win2.chat_scroll_area.verticalScrollBar()
 btn2 = focus_footer_btn(win2, 0)
 
-import app.widgets.ui_helpers as uh  # noqa: E402
+import plugins.qt_frontend.widgets.ui_helpers as uh  # noqa: E402
 
 _orig_del = uh.delete_widgets_from_layout
 
@@ -179,7 +179,7 @@ def _protected_del(widgets, layout, call_cleanup=True):
 
 
 uh.delete_widgets_from_layout = _protected_del
-import app.main_widget as mw  # noqa: E402
+import plugins.qt_frontend.main_widget as mw  # noqa: E402
 
 if hasattr(mw, "delete_widgets_from_layout"):
     mw.delete_widgets_from_layout = _protected_del

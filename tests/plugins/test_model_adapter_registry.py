@@ -3,7 +3,7 @@
 
 import pytest
 
-from app.plugins.contracts.model_adapter import ModelAdapter, ProtocolFlags
+from plugins.conversation_engine.contracts.model_adapter import ModelAdapter, ProtocolFlags
 
 
 class _FakeAdapter:
@@ -22,7 +22,7 @@ class _FakeAdapter:
 @pytest.fixture()
 def fresh_adapter_registry(monkeypatch):
     """每用例独立 registry（绕过单例状态污染）"""
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     reg = ModelAdapterRegistry()
     monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: reg))

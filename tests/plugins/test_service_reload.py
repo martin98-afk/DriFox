@@ -4,19 +4,21 @@ import json
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders import plugin_tool_loader as tools
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.tools.registry import ToolRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 SERVICE = "service.data-store:read"
 
 
 @pytest.mark.parametrize("component", ["ui", "tools"])
-def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
+@pytest.mark.parametrize("event", ["component", "new"])
+def test_sdk_service_reload(plugin_reload_host, monkeypatch, component, event):
     pm, host = plugin_reload_host
+    host._agent_manager = None
     ui = UIPluginRegistry()
     reg = CapabilityRegistry()
     root = pm._SYSTEM_PLUGIN_DIR
@@ -27,12 +29,17 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
     calls = []
 
     def record(n):
-        calls.append((n, ui._load_lock._is_owned(), watcher._scan_lock.locked()))
+        def observe(value):
+            calls.append((value, ui._load_lock._is_owned(), watcher._scan_lock.locked()))
 
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+        # 退役后只能调用初始化时取得的释放函数，不能再调用已撤权的读取入口。
+        observe(n)
+        return lambda: observe(-n)
+
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     surface = "ui" if component == "ui" else "tool"
     reg.register("session.read", lambda _: record, surface=surface)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
 
     def load(name, code):
         path = root / name
@@ -42,7 +49,7 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
         entry = path / component / ("__init__.py" if component == "ui" else "entry.py")
         entry.parent.mkdir(exist_ok=True)
         registration = "def register_ui(registry):" if component == "ui" else "def register(registry):"
-        source = f"from app.plugins.sdk import pool_for\n{registration}\n    pool = pool_for()\n"
+        source = f"from drifox_zero.sdk import pool_for\n{registration}\n    pool = pool_for()\n"
         source += f"    cid = {SERVICE!r}\n"
         if component == "tools":
             source += (
@@ -51,6 +58,8 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
                 "impl=lambda: pool, danger='safe')\n"
             )
         write(entry, source + code)
+        if event == "new":
+            return host._do_single_reload(host._NEW_PLUGIN_SENTINEL, name)[component]
         return host._do_single_reload(name, component)[component]
 
     def publish(n, broken=False):
@@ -67,8 +76,7 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
     def start(ready):
         record = ready['session.read']
         n = ready[cid]()
-        record(n)
-        return lambda: record(-n)
+        return record(n)
     pool.inject([cid, 'session.read'], start)
 """,
         )
@@ -79,8 +87,10 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
         assert saved() == 1
         assert not publish(2, broken=True)
         assert reader[SERVICE]() == 1
+        assert pm.runtime_snapshot("data-store")["components"][component] == "retained"
         assert publish(3)
         assert reader[SERVICE]() == 3
+        assert pm.runtime_snapshot("data-store")["state"] == "active"
         with pytest.raises(CapabilityDenied):
             saved()
         loader.unload_plugin("data-store")

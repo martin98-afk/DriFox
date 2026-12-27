@@ -48,7 +48,7 @@ class _Registry:
 
 def test_anthropic_auth_sends_x_api_key_and_version(monkeypatch):
     """anthropic 认证：带 x-api-key + anthropic-version（+limit），不再空头请求"""
-    from app.widgets.cards.settings import provider_edit_card as pec
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
 
     calls = []
 
@@ -71,7 +71,7 @@ def test_anthropic_auth_sends_x_api_key_and_version(monkeypatch):
 
 def test_anthropic_auth_prefers_v1_models_when_base_without_v1(monkeypatch):
     """base 不含 /v1 的 anthropic 端点：先试 /v1/models，再退回 /models"""
-    from app.widgets.cards.settings import provider_edit_card as pec
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
 
     calls = []
 
@@ -92,7 +92,7 @@ def test_anthropic_auth_prefers_v1_models_when_base_without_v1(monkeypatch):
 
 def test_bearer_auth_keeps_authorization_and_url_order(monkeypatch):
     """bearer 既有行为不变：Authorization 头 + /models 优先"""
-    from app.widgets.cards.settings import provider_edit_card as pec
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as pec
 
     calls = []
 

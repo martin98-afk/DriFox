@@ -1,14 +1,46 @@
-## 未发布
+## [v0.8.0b4] - 2026-12-27
 
-- **插件设置跳转** 插件可通过 `ui.settings.open` 直达自己的独立设置页，或「插件设置」中的配置、权限、关于。`ui.settings.close` 仅关闭当前属于调用方的设置。工具栏左右键和命令入口统一按插件清单注入能力。
-- **插件开发** 独立页可选择占满高度，`config_keys` 支持自管配置，不额外生成表单。新增输入事件订阅、保留附件的可撤销写回、只写剪贴板和打开网页能力。SDK WebView 可复用下拉框样式。
+自 v0.8.0 以来的变更 | 提交数：82 · 文件变更：1195 · +124044/-39538 | 贡献者：dingma, drifox-bot, martin98-afk
 
-- **模型请求稳定性** Anthropic Messages、OpenAI Chat 和 Responses 使用定长分块上传，支持上传、等响应头和读取回复时停止。主对话、子代理与单次摘要最多各发送 3 次，包含参数降级和鉴权重发，写入超时只补发一次。等待响应头或读取已开始的响应超时后不自动重复提交。
-- **模型错误提示** 区分上传、连接、代理、读取、鉴权、限流和服务端故障。缺少流式结束标记时提示连接中断，摘要和插件代答不会接收残缺内容，AI 审核收到截断或过滤的回复时回落人工。工具选择使用本次检索的剩余时间，超时后归还名额并丢弃迟到的结果。
+### ✨ 新功能 (New Features)
+- **独立会话与委派线程** (`app/core/conversation/delegated_threads.py` · `app/plugins/capabilities/providers/tool_core.py` · `git_worktree.py` · `f922d8d6` · `a4d28add`): 新增委派线程与独立会话管理、会话管理能力与超时处理；同步开放 capability 目录与插件离线测试工具包接口。
+- **IM 平台集成与会话管理** (`plugins/system-im/` · `docs/plugins/gateway-platforms.md` · `runtime-engines.md` · `cc43df2c`): 增强 IM 平台接入与会话管理，更新网关与运行时引擎文档及插件开发技能参考。
+- **模型请求稳定性与配额处理** (`9de49fbe` · 原未发布区): Anthropic Messages、OpenAI Chat 与 Responses 使用定长分块上传，支持上传、等响应头和读取回复时停止；主对话、子代理与单次摘要最多各发送 3 次（含参数降级与鉴权重发，写入超时仅补发一次）；配额耗尽错误处理增强并补测试。
+- **模型错误提示与超时治理** (原未发布区): 区分上传、连接、代理、读取、鉴权、限流和服务端故障；缺少流式结束标记时提示连接中断，摘要和插件代答不接收残缺内容，AI 审核截断响应回落人工；工具选择超时归还名额并丢弃迟到结果。
+- **插件能力池与设置直达** (`app/plugins/capabilities/` · `manifest_schema.py` · `app/plugins/sdk.py` · `1dbdc187`): 插件可通过 `ui.settings.open` / `ui.settings.close` 直达并关闭自身设置页；独立页支持占满高度与 `config_keys` 自管配置；新增输入事件订阅、保留附件的可撤销写回、只写剪贴板与打开网页能力。
+- **插件工坊与插件试用 (plugin-hub)** (`plugins/plugin-hub/` · `app/plugins/ui_trial.py` · `card_dock_handle.py` · `29cbe5fd` · `f0cfdb9d` · `daebcf17` · `e296fca7` · `eb0929d4`): 新增插件试用卡片、试用 dock 把手与图标、标记点与批注、反馈面板、预览对比与动作编辑、固定与搜索；支持卡片/插件拖拽、完成 dock 形态转换、目标定位与元素交互。
+- **插件开发与热加载能力** (`app/plugins/` · `889f96c7` · `f9a186a9` · `0f3fbb9c` · `8dd67950` · `aebf11f4`): WebUIPage 支持增量行更新与性能优化；文件处理与 UI 更新能力增强；完善热加载测试与平台状态断言。
+- **会话交接 (handoff) 与能力索引增强** (`system-handoff` · `capability_hint.py` · `capability_learning.py` · `4f58bfce` · `40abe992` · `d8360568`): 交接指南与文档校验改进；交接内容处理与能力索引词条扩充；防止交接打断前台 UI 会话，支持后台上下文平滑交接。
+- **缓存用量追踪与展示** (`cache_tracker.py` · `prompt_prefix.py` · `cache_usage.py` · `context_usage_ring.py` · `personal.py` · `e0ae091b`): 新增缓存命中用量跟踪与合约结构，升级上下文用量环、tooltip 与个人页缓存统计展示。
+- **显式读取预取与上下文压缩策略** (`explicit_reads.py` · `context_pipeline.py` · `tool_loading.py` · `05dc6930` · `e9bcdb13`): 扩展显式读取预取并补齐长任务历史摘要基准；优化文件编辑与校验链路；`system-context` 增加 Codex 工具输出诊断预算配置与分层压缩策略。
+- **Servo 共享画布与内存回收** (`app/widgets/servo_canvas.py` · `servo_view.py` · `6358f830` · `35869048`): 聊天卡片接入共享画布并跟随可见区域回收；会话画布会话管理与内存治理增强，diff 审查与快照展示链路优化。
+- **查看器响应式尺寸与分割条拖拽** (`card_viewers.py` · `height_commit_batch.py` · `splitter_corners.py` · `6363b72b` · `183cfc46`): 增强查看器响应高度提交、分割条拖拽事件集成与重排性能，升级性能账本第 9/10 阶段指标。
+- **工作台起始页、文件树与历史管理器** (`workbench_start_page.py` · `history-manager/` · `eee03296` · `6060e316`): 图片标注与裁剪、工作台起始页交互改进、文件树占位区新建按钮与空态提示优化；历史管理器 run state overlay、空态样式与增量高度布局成长测试。
+- **Codex OAuth 用量提醒** (`plugins/system-providers/` · `5ede274d`): 新增 Codex Tibo 重置公告提醒、tooltip 下次重置时间展示，修正 Pro 窗口归类。
+- **其他 UI 与交互增强**: 原生控件与设计令牌升级、图标与无障碍改进 (`bca059b8` · `aebf11f4`)；会话管理与工具反馈机制增强 (`12a13da0`)；启动动画时长与文案调整 (`fda4f9e7`)；Prompt / 规范人设指南与编码契约优化 (`478eaad0`)。
 
-## [v0.8.0] - 2026-12-25 (重新发布 #2)
+### 🐛 问题修复 (Bug Fixes)
+- 多插件细节样式与交互修正 (`6060e316` 内嵌 fix/style)：修复 history-manager 空态渲染、shortcut-manager 分隔符颜色、team-board 泳道宽度与选中色、share-history 与 welcome_changelog 卡片样式、system-bot 空态布局、terminal 图标尺寸与 worktree 标签展示。
+- 能力投递与会话状态细节修复 (`6060e316` · `9de49fbe`): 能力事件投递测试用例补齐；工具输出错误处理诊断增强 (`4451d3cb`); 阅读位置混合高度锚点滚动处理 (`643cfed0`).
 
-自 v0.8.0b3 以来的变更（累计） | 提交数：199 · 文件变更：1139 · +115040/-29164 | 贡献者：dingma, drifox-bot, mading, martin98-afk
+### ♻️ 代码重构 (Refactoring)
+- **清理浏览器旧内嵌模块与旧设置卡** (`4ef67c78` · `a31f3a80` · `df644f0c`): 移除 `native/browser-webview2` 及根模块、删除遗留视频播放器实现、旧浮动设置卡与过时 handoff 文档处理，精简依赖与测试结构。
+- **工作台起始页与 worktree 组件重构** (`f6b08001` · `9c6b2f62`): 重构工作台起始页与搜索逻辑、worktree 管理面板与 UI 组件；同步调整 `anthropic_messages` 传输层 (`f6b08001`)。
+- **上下文循环策略与工具参数处理** (`6dcb1fbe` · `e555966a`): 重构系统上下文与循环策略、工具参数处理与相关 UI 交互。
+- **插件与测试结构重构**: 重构 `ui-plugin-creator` 与会话处理 (`0857fc73`)；大量测试模块导入路径、reload 生命周期、多编辑、定时器、沙箱命令路径与 UI 交互测试整理 (`d2014f34` · `ca357ca6` · `47c429bf` · `27286b2c` · `82de927a` · `df644f0c`)。
+
+### 🔧 其他 (Chores & Build)
+- **修复发版打包链残留引用**：恢复 `native/servo-host/VERSION` 与 `macos-runtime.txt`，清理 `build.py` 与 `release.yml` 中已删除 `native/browser-webview2` 的死引用。
+- **版本号升级** (`97e19699`): `pyproject.toml`、`app/utils/config.py`、`dist/installer.iss`、`uv.lock` 同步升级至 `v0.8.0b4`；README 徽章已在前序重构中移除，无需改动。
+- **插件市场清单自动同步** (`73bd7f69` · `994238af` · `c4923bb1` · `881e2c53` · `cf538c7d`): GitHub Actions 根据各插件 `plugin.json` 自动重新生成 `marketplace.json`。
+
+### 🔄 其他变更
+- token 用量追踪与 UI 插件创作体验增强 (`6a37e825`)。
+- 扩充测试覆盖与基准测试 (`17d45155` · `407e1206` · `7163877d` · `6452fc49` · `fece8421` · `83dbfc58` · `07d7b438` · `b928b389` · `a3f8ac97` · `e7b2151d` · `9420e6c0` · `c905c35f` · `775624ec`): 新增 capability learning、deferred task queue、handoff、file search、插件 reload、图片与 widget 交互、滚动与主题等回归测试及性能基准；统一插件 UI 风格 (`17d1f93f`)。
+
+## [v0.8.0] - 2026-12-25 (重新发布 #3)
+
+自 v0.8.0b3 以来的变更（累计） | 提交数：343 · 文件变更：5389 · +414823/-120123 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -98,6 +130,43 @@
 ### 🔧 其他 (Chores & Build) · 重新发布 #2 追加
 - **测试与文档同步** (`tests/` · `README.md` · `docs/plugins/` · `a36332c62` · `e0672019c` · `2c325510f`): 新增/扩充能力管理、冷启动与 lessons、工具加载偏好、MCP 连接重试与凭据状态、历史搜索项目过滤与异步定位、原生 UI 与滚动条等回归测试；同步更新 README、插件开发文档（`ui-slots.md`/`subagents.md`/`coding-tools.md`/`mcp.md`）与 `CONTRIBUTING.md`。
 - **插件市场清单自动同步** (`marketplace.json` · `dd0bdde17` · `8d4b7a91d`): 由 GitHub Actions 根据各插件 `plugin.json` 自动重新生成市场索引。
+
+### ✨ 新功能 (New Features) · 重新发布 #3 追加
+- **内核解耦与 `drifox-zero` 独立内核** (`drifox-zero/` · `fox-runtime/` · `fb49d6e43` · `05d49c8e4` · `ee638a3d5`): 建立独立内核包（application / manager / context / distribution / loaders / capabilities），将原 `app/` 核心拆分为 `plugins/` 下独立插件（`qt_frontend` · `conversation_engine` · `foundation` · `extension_host` · `tool_runtime` · `session_storage` · `integrations` 等）；补齐社区插件的配置、窗口、工具与 IM 能力并验证授权隔离与生命周期。
+- **Live Widget 实例绑定、迁移与实例持有** (`plugins/qt_frontend/live_ui.py` · `drifox-zero/` · `a43b076dd` · `9dbb82ea1` · `714141b84` · `96e6e60b3`): 实现跨会话/重载下 live widget 绑定与迁移、实例迁移与 hold 保留、新字段处理与刷新校验及错误恢复。
+- **插件热重载与运行时状态管理** (`plugins/extension_host/` · `drifox-zero/` · `cda12660f` · `f8afb98d0` · `9bab8cef6` · `af7e06dd6` · `40aad09e4`): 增强服务重载逻辑、插件配置与会话版本隔离；完善插件运行时状态页与服务恢复，支持设置页、文件树搜索等交互在重载后保持状态。
+- **Web 前端工作区与富文本/桌面能力** (`plugins/system-skills/` · `plugins/qt_frontend/capabilities/` · `3e36e86bc` · `6cda7078b` · `44ee8215e` · `9638bd4d5` · `f65a316a6`): 支持插件工作区 `web-frontend` 与桌面侧增强工具、富文本支持、全窗口接管与独立前端选项，新增偏好管理与会话审批能力。
+- **子代理、协作与邮箱增强** (`plugins/system-subagent/` · `plugins/fox-runtime/` · `plugins/system-team/` · `8221aa512` · `1f34e6da0` · `b62d42167` · `23b749265` · `379e41bf1`): 子代理消息内联引用渲染、子代理邮件投递与上下文管理、团队邮件能力；成员工具审批交由原运行 Leader 审批（附全流程验证）。
+- **会话记忆、读取预取与上下文策略（v0.8.0b4 阶段合并）** (`plugins/conversation_engine/` · `e9bcdb13` · `05dc6930` · `f922d8d6` · `a4d28add`): 委派线程与独立会话管理及超时控制、显式读取预取与长任务历史摘要基准、诊断预算与会话消息快照隔离。
+- **GUI 交互增强合并**：Servo 共享画布与可见区回收（`6358f830` · `35869048`）；插件能力池设置页直达、输入订阅与剪贴板/自管配置（`1dbdc187`）；插件工坊 `plugin-hub` 卡片/插件拖拽与试用形态；会话交接 `handoff` 防打扰前台 UI（`d8360568`）；Codex Tibo 重置公告提醒与活动条/模型选择器优化（`5ede274d` · `e601a8445`）；缓存命中用量统计与上下文用量环升级（`e0ae091b`）。
+- **插件市场批量更新** (`plugins/plugin-marketplace/ui/` · `ffe4ab93e`): 支持批量更新确认弹框与进度跟踪展示。
+- **插件基础能力补强**: `tool_runtime` 等核心插件图标齐全化与 `cli` 开发契约校验加强 (`65b3cab0e`)；能力监控表格与运行时监控 UI (`16b9e9088`)；项目状态摘要与 `run_state_overlay` 渲染增强 (`484d2e8b5`)。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #3 追加
+- **HTTP 429 与配额错误处理** (`plugins/conversation_engine/` · `7acf960d0` · `9de49fbe`): 完善 HTTP 429 状态码识别、错误提示与重试边界，增强配额耗尽场景诊断及回归测试。
+- **会话版本隔离与注册表锁竞争** (`drifox-zero/` · `plugins/` · `c6386d07c`): 修复会话版本隔离、子智能体邮件回执丢失与能力注册表锁竞争问题，并完善多处 UI 交互细节。
+- **read_source Windows 兼容性** (`plugins/` · `6bc19736e`): 改进文件状态检查逻辑，避免 Windows 下状态异常误判。
+- **v0.8.0b4 阶段修复合并**: 清理工具输出错误降级、工具选择超时归还名额；修复标签页/工作区/历史渲染中 `6060e316` 处理的多插件空态、图标尺寸、泳道宽度和阅读位置锚点混排滚动问题。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #3 追加
+- **导入路径与依赖清理** (`plugins/*` · `d28226638` · `816b118b8` · `7cd7401f3`): 清理跨模块旧 `app.*` 导入与冗余依赖，worker 测试初始化方式规范化，`system-subagent` 服务与 UI 管理解耦。
+- **web 前端、可视化配方与插件运行时** (`6cda7078b` · `797d41d65` · `47636b8f5` · `0504e3edc` · `a4f994111`): 重构可视化方言与 WebGL 配方、桌面与 Web 插件能力接口及多模块运行时工具加载与流处理。
+- **UI 控件与样式重构合并** (`bca059b89` · `17d1f93f` · `f6b08001`): 工作台起始页与 worktree 面板重构，原生控件与设计令牌统一。
+
+### ⚡ 性能优化 (Performance) · 重新发布 #3 追加
+- **组件改动钩子与渲染流处理开销优化** (`plugins/extension_host/` · `plugins/qt_frontend/` · `0504e3edc` · `a4f994111`): 清单快照差量计算、组件项元数据复用、流式 sink 批处理与事件源扫描减少重复开销，补齐性能成本对比测试。
+
+### 🎨 样式改进 (Style) · 重新发布 #3 追加
+- **插件图标与多插件视觉一致性** (`plugins/*/icon*.svg` · `65b3cab0e` · `e62f5c9e1`): 补齐 `tool_runtime`、`conversation_engine`、`cli` 等核心插件深浅色图标，完善文件树、快捷键与设置页视觉细节。
+
+### 📚 文档 (Documentation) · 重新发布 #3 追加
+- **drifox-zero 内核与社区插件接入文档** (`drifox-zero/README.md` · `docs/plugins/drifox-zero.md` · `9a3615342` · `bae9494f9` · `fb49d6e43`): 新增睡狐标志与深浅主题字标、`drifox-zero` 内核说明与社区插件隔离/网关重绑接入验证文档。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #3 追加
+- **版本号升级** (`4c5ea3e0a`): `pyproject.toml`、`plugins/foundation/utils/config.py`（原 `app/utils/config.py` 迁移目标）、`dist/installer.iss`、`uv.lock` 同步升级至 `v0.8.0`；README 已采用顶部横幅无版本号徽章。
+- **CI Release 工作流适配新目录结构**: 修复 `.github/workflows/release.yml` 对已删除 `app/` 目录的残留引用，`ruff check` 指定迁移后的核心包目录、导入校验改为 `drifox_zero`，`build_variant` 注入路径改为 `plugins/foundation/utils/config.py`，避免 check 阶段必败跳过三端构建。
+- **插件市场清单自动同步** (`marketplace.json` · `7183102c3` · `34886adf5` · `024140e20` · `4d931fe67` · `a47b357b3` · `cf538c7d` · `73bd7f69`): 由 GitHub Actions 按各插件 `plugin.json` 自动重生成。
+- **大规模测试扩充与导入路径迁移**: 覆盖 `drifox-zero` 内核、`fox-runtime`、团队协作、live widget 迁移、插件热重载、契约检查及桌面/Web 组件的离线与 UI 回归测试（`6c64a62b1` · `2400346c6` · `22c5b24bd` · `2352b163c` · `89014749a` · `07d7b4386`）。
 
 ## [v0.8.0b3] - 2026-12-21
 

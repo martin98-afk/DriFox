@@ -32,7 +32,7 @@ def _qapp(_app_keepalive):
 
 
 def _make_card(risk: str, review_note: str = ""):
-    from app.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
+    from plugins.qt_frontend.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
 
     card = PermissionApprovalWidget()
     card.show_request(
@@ -112,7 +112,9 @@ def test_scope_menu_builds_for_all_risks():
     assert len(info_menu.actions()) == 3
 
     danger_menu = _make_card("danger")._build_remember_menu()
-    assert len(danger_menu.actions()) == 4
+    entries = [action for action in danger_menu.actions() if not action.isSeparator()]
+    assert len(entries) == 4
+    assert [action.isEnabled() for action in entries] == [True, True, False, False]
 
 
 def test_danger_blocks_session_scope():

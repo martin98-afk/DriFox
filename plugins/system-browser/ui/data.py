@@ -9,7 +9,7 @@
 数据目录：<app_data>/plugin_data/system-browser/browser.db（v1.5.3 起；旧版在插件安装目录）
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作直接通过 sqlite3/stdlib 完成
 - 写操作快速同步执行（单条 INSERT，毫秒级）；读操作（补全/管理面板）
   走 QThread worker，避免阻塞 UI

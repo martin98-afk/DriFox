@@ -424,7 +424,7 @@ def test_gpt4_keeps_legacy_params(transport, monkeypatch):
 
 def test_gpt6_reasoning_effort_falls_back_to_valid_value(transport, monkeypatch):
     """中转站私有 ID 无 models.dev 档位数据，用户存的 max 要收敛到合法档位。"""
-    monkeypatch.setattr("app.core.modelmeta.model_capabilities._get_dynamic_model_capabilities", lambda name: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities._get_dynamic_model_capabilities", lambda name: None)
     out = transport.build_request_kwargs(
         {
             "模型名称": "gpt-6.1-sol",
@@ -437,7 +437,7 @@ def test_gpt6_reasoning_effort_falls_back_to_valid_value(transport, monkeypatch)
 
 def test_gpt6_invalid_effort_never_emits_max(transport, monkeypatch):
     """缺少档位声明的中转站拒收 minimal / max。模拟未收录模型，避免依赖本机同步结果。"""
-    monkeypatch.setattr("app.core.modelmeta.model_capabilities._get_dynamic_model_capabilities", lambda name: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities._get_dynamic_model_capabilities", lambda name: None)
     for effort in ("minimal", "max", "ultra", ""):
         out = transport.build_request_kwargs(
             {
@@ -454,7 +454,7 @@ def test_gpt6_invalid_effort_never_emits_max(transport, monkeypatch):
 
 
 def test_transport_satisfies_contract(transport):
-    from app.plugins.contracts.protocol_transport import ProtocolTransport
+    from plugins.conversation_engine.contracts.protocol_transport import ProtocolTransport
 
     assert isinstance(transport, ProtocolTransport)
     assert transport.id == "openai_chat"
@@ -741,8 +741,8 @@ def test_capability_type_not_leaked_into_extra_body(transport):
     ],
 )
 def test_cache_stream_and_non_stream_agree(transport, fields, expected):
-    from app.core.workers.cache_tracker import CacheHitRateTracker
-    from app.core.workers.chat_worker import _build_token_usage
+    from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
+    from plugins.conversation_engine.core.workers.chat_worker import _build_token_usage
 
     original = SimpleNamespace(prompt_tokens=10000, completion_tokens=40, total_tokens=10040, **fields)
     event = transport._usage_event(original)

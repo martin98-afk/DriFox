@@ -12,8 +12,8 @@ from pathlib import Path
 from PyQt5 import pyrcc_main
 
 PAIRS = [
-    ("icons/icons.qrc", "app/utils/icons_rc.py"),
-    ("icons/light/icons_light.qrc", "app/utils/icons_light_rc.py"),
+    ("icons/icons.qrc", "plugins/qt_frontend/utils/icons_rc.py"),
+    ("icons/light/icons_light.qrc", "plugins/qt_frontend/utils/icons_light_rc.py"),
 ]
 
 

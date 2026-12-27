@@ -1,0 +1,44 @@
+{
+  "name": "desktop-studio",
+  "display_name": {
+    "zh": "界面工坊"
+  },
+  "description": "供 AI 和用户插件查询、组合、移动原生 Qt 控件和互动浮层，支持预览、撤销与恢复布局。",
+  "version": "1.0.0",
+  "author": {
+    "name": "DriFox Team"
+  },
+  "license": "GPL-3.0-or-later",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "ui": true,
+    "tools": true
+  },
+  "service_contracts": {
+    "service.desktop-studio:layout": {
+      "summary": "整窗接管、布置和撤回原生界面",
+      "version": 1,
+      "surfaces": ["ui"],
+      "signature": "(method, *args, **kwargs)",
+      "returns": "mount 返回撤回函数，targets 返回布局目标，health 返回 mounted 和 last_failure",
+      "example": "undo = pool['service.desktop-studio:layout']('mount', steps, widgets={'deck': factory})"
+    }
+  },
+  "capabilities": [
+    "window.host",
+    "window.active",
+    "window.current",
+    "plugin.config.read",
+    "plugin.config.write",
+    "service.desktop-studio:edit",
+    "service.desktop-studio:layout"
+  ],
+  "config_keys": [
+    "layout_v1"
+  ],
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon.svg"
+  }
+}

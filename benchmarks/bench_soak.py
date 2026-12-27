@@ -189,9 +189,9 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication(["soak"])
 
-    from app.ui import Theme, setFontFamilies, setTheme
+    from plugins.qt_frontend.qt import Theme, setFontFamilies, setTheme
 
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     settings = Settings.get_instance()
     try:
@@ -232,8 +232,8 @@ def main() -> int:
         def hide_splitter(self):
             pass
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()
@@ -342,7 +342,7 @@ def main() -> int:
         try:
             # 主题切换：valueChanged → 设置卡 _on_config_changed → 主窗全量刷新
             # （Colors.refresh + 所有已建卡 refresh_style）。用户换主题时的高频路径。
-            from app.utils.theme_manager import theme_manager as _tm
+            from plugins.qt_frontend.utils.theme_manager import theme_manager as _tm
 
             _cfg = settings
             _themes = list(_tm.list_themes().keys())

@@ -15,7 +15,7 @@ SERVICE_NAME = "subagent_session"
 
 
 class SubAgentSessionService:
-    """子智能体会话卡服务（经 UIPluginRegistry.register_service 暴露）。"""
+    """子智能体会话卡服务（由 UI 能力池发布）。"""
 
     SERVICE_NAME = SERVICE_NAME
 

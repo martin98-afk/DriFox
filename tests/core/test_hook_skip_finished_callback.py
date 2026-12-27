@@ -22,7 +22,7 @@ import queue
 
 import pytest
 
-from app.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
+from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
 
 
 @pytest.fixture
@@ -105,7 +105,7 @@ class TestWorkerTriggerHookKeepsInterject:
 
     @staticmethod
     def _make_worker(hm: HookManager, q: queue.Queue):
-        worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
         w = worker_cls.__new__(worker_cls)  # 绕过 __init__：仅注入本方法依赖的状态
 
         class _Backend:
@@ -141,7 +141,7 @@ class TestWorkerTriggerHookKeepsInterject:
         assert snapshots == [event] and len(history) == 1
 
     def test_stop_hook_no_longer_swallows_interject(self, hm, monkeypatch):
-        from app.core.workers import chat_worker as cw
+        from plugins.conversation_engine.core.workers import chat_worker as cw
 
         monkeypatch.setattr(cw, "_check_team_member", lambda backend: False)
         _add_prompt_hook(hm, "Stop", "收尾检查")

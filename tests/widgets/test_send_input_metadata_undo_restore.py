@@ -27,8 +27,8 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.conversation.message_content import normalize_message
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.message_content import normalize_message
 
 # ==================== 数据层：session 消息标记 ====================
 
@@ -79,12 +79,12 @@ def test_normalize_message_drops_invalid_input_metadata():
 
 @pytest.mark.parametrize("with_image", [False, True])
 def test_deferred_send_passes_input_metadata_to_engine(with_image):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host._deferred_send_pending = 1
     host._is_destroyed = False
-    host.backend.chat_engine.is_streaming = False
+    host.backend.engine_state.is_streaming = False
     paths = ["D:/x/a.png" if with_image else "D:/x/a.txt"]
     raw = "看看 [[" + paths[0].split("/")[-1] + "]]"
     content = [{"type": "text", "text": "看看"}] if with_image else None
@@ -102,7 +102,7 @@ def test_deferred_send_passes_input_metadata_to_engine(with_image):
 
 
 def _make_builder(attachments):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._attachments = list(attachments)
@@ -143,7 +143,7 @@ def test_build_text_no_attachments_clears_placeholders():
 
 
 def _make_undo_instance():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._message_batch = []
@@ -156,7 +156,7 @@ def _make_undo_instance():
 
 def test_extract_undo_input_meta_from_batch(qapp):
     """截断前元数据提取：从 _message_batch 按 card._message_index 取标记"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = _make_undo_instance()
     inst._message_batch = [
@@ -178,7 +178,7 @@ def test_extract_undo_input_meta_from_batch(qapp):
 
 def test_extract_undo_input_meta_out_of_range(qapp):
     """截断后批次已重建（索引越界/指向非 user）→ 返回 (None, None) 走降级"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = _make_undo_instance()
     inst._message_batch = [({"role": "assistant"}, MagicMock())]
@@ -193,7 +193,7 @@ def test_extract_undo_input_meta_out_of_range(qapp):
 
 def test_restore_input_uses_raw_metadata(qapp, monkeypatch):
     """带原始输入元数据 → 回填占位符正文 + 重建 chips（保真路径）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     monkeypatch.setattr(os.path, "exists", lambda p: True)
     inst = _make_undo_instance()
@@ -213,7 +213,7 @@ def test_restore_input_uses_raw_metadata(qapp, monkeypatch):
 
 def test_restore_input_skips_missing_files(qapp, monkeypatch):
     """失效路径不重建 chip（与历史模式附件恢复同口径）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     monkeypatch.setattr(os.path, "exists", lambda p: p == r"D:\alive")
     inst = _make_undo_instance()
@@ -226,8 +226,8 @@ def test_restore_input_skips_missing_files(qapp, monkeypatch):
 
 def test_restore_input_fallback_without_metadata(qapp):
     """旧消息无标记 → 降级纯文本回填（旧行为）"""
-    from app.main_widget import OpenAIChatToolWindow
-    import app.main_widget as mw
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    import plugins.qt_frontend.main_widget as mw
 
     inst = _make_undo_instance()
     card = MagicMock()
@@ -243,7 +243,7 @@ def test_restore_input_fallback_without_metadata(qapp):
 
 def test_mention_span_matches_before_placeholder(qapp):
     """@空[[b]] 相邻形态（后边界补 `[`）：mention 可还原为胶囊"""
-    from app.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
     box = SendableTextEdit()
     spans = box._find_assistant_mention_spans("@空[[a.png]] @空", {"空": "#000000"})
@@ -253,7 +253,7 @@ def test_mention_span_matches_before_placeholder(qapp):
 
 def test_history_restore_cursor_at_end(qapp):
     """历史恢复后光标置尾（非全选）：键入首字符不再清空整条正文"""
-    from app.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
     box = SendableTextEdit()
     box.load_history([{"text": "hello 世界", "attachments": []}])

@@ -5,18 +5,22 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from drifox_zero.sdk import use
 from loguru import logger
+
+base_resources = use("service.foundation:resources")
+base_settings = use("service.foundation:settings")
 
 PREFIX = "drifox-skill:"
 
 
 def discover(workspace: str, *, refresh: bool = False) -> dict[str, dict]:
-    from app.plugins.sdk import get_local_skills
-    from app.utils.utils import invalidate_skills_cache
+    from drifox_zero.sdk import get_local_skills
 
     if refresh:
-        invalidate_skills_cache()
+        base_resources.invalidate_skills_cache()
     result = {}
+    scope = None
     for skill in get_local_skills(project_dir=workspace or None):
         name = skill.get("name")
         if not isinstance(name, str) or not name:
@@ -26,16 +30,17 @@ def discover(workspace: str, *, refresh: bool = False) -> dict[str, dict]:
         origin = "plugin/" + plugin if plugin else "local"
         if source:
             # 同名项目技能不可跟随 Bot 跨项目替换。
-            scope = hashlib.sha256(str(Path(workspace).resolve()).encode()).hexdigest()[:16]
+            if scope is None:
+                scope = hashlib.sha256(str(Path(workspace).resolve()).encode()).hexdigest()[:16]
             origin = f"source/{source}/{scope}"
         result[f"{PREFIX}{origin}:{name}"] = skill
     return result
 
 
 def catalog(workspace, references, refresh):
-    from app.utils.config import Settings
 
-    preferred = set(Settings.get_instance().llm_enabled_skills.value or [])
+
+    preferred = set(base_settings().llm_enabled_skills.value or [])
     rows = []
     error = ""
     try:
@@ -96,7 +101,7 @@ def instructions(assigned, workspace, cache, allowed):
 
 def check_request(args, workspace, allowed):
     """skill 工具只可加载已分配的技能，调用前核对宿主实际解析的目录。"""
-    from app.plugins.sdk import load_skill
+    from drifox_zero.sdk import load_skill
 
     name = args.get("name")
     if not isinstance(name, str) or name not in allowed or "/" in name or "\\" in name or ".." in name.split(":"):

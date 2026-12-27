@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.plugins.contracts.context_policy import BudgetResult
-from app.plugins.contracts.plugin_config import PluginConfigValues
-from app.plugins.sdk import caps_for, count_messages_tokens, resolve_context_limit, resolve_max_output_tokens
+from drifox_zero.sdk import BudgetResult
+from drifox_zero.sdk import PluginConfigValues
+from drifox_zero.sdk import caps_for, count_messages_tokens, resolve_context_limit, resolve_max_output_tokens
 
 
 DEFAULT_COMPACT_PERCENT = 60

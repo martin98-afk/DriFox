@@ -3,11 +3,11 @@
 回归测试：Gateway 框架加载链路不受平台适配器缺失影响。
 
 历史背景（2026-06-16）：
-- bug: app/gateway/adapters/dingtalk.py 在模块顶层调用
+- bug: plugins/integrations/gateway/adapters/dingtalk.py 在模块顶层调用
   `_ensure_dingtalk_imports()` 和 `_patch_dingtalk_stream_logging()`，
   这两个调用都是无 try/except 的 eager import。
 - 现象：环境里若未安装 dingtalk-stream（gateway extra 未装），
-  `import app.gateway.adapters.dingtalk` 抛 ModuleNotFoundError，
+  `import plugins.integrations.gateway.adapters.dingtalk` 抛 ModuleNotFoundError，
   进而让 adapters 包、manager、config、整个 ChatBackend._init_gateway_async
   链路全部失败。
 - 修复（多次迭代）：
@@ -36,14 +36,14 @@ class TestGatewaySubpackageLoading:
 
     def test_gateway_config_module_removed(self):
         """GatewayConfigHelper 已随 PlatformConfig 一起删除（配置由插件自管）"""
-        sys.modules.pop("system_im_core.config", None)
+        sys.modules.pop("im_services.core.config", None)
         with pytest.raises(ModuleNotFoundError):
-            importlib.import_module("system_im_core.config")
+            importlib.import_module("im_services.core.config")
 
     def test_gateway_manager_importable(self):
-        """system_im_core.manager 可加载（无 platform 适配器时仍正常）"""
-        sys.modules.pop("system_im_core.manager", None)
-        manager = importlib.import_module("system_im_core.manager")
+        """im_services.core.manager 可加载（无 platform 适配器时仍正常）"""
+        sys.modules.pop("im_services.core.manager", None)
+        manager = importlib.import_module("im_services.core.manager")
         assert hasattr(manager, "create_platform_manager")
 
 
@@ -52,7 +52,7 @@ class TestRegistryEmptyWithoutBuiltinPlatforms:
 
     def test_registry_default_empty(self):
         """fresh GatewayPlatformRegistry 不含任何内置平台 id"""
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
         reg = GatewayPlatformRegistry()
         ids = {d.platform_id for d in reg.list_platforms()}
@@ -61,7 +61,7 @@ class TestRegistryEmptyWithoutBuiltinPlatforms:
 
     def test_registry_unregister_unknown_is_noop(self):
         """unregister_source 不存在的 plugin 静默成功，不抛异常"""
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
         reg = GatewayPlatformRegistry()
         # 不应抛任何异常

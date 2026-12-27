@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.plugins.capabilities import resolve
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.managers.plugin_manager import PluginManager
+from plugins.extension_host.capabilities import resolve
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.managers.plugin_manager import PluginManager
 
 
 def test_repeated_callback_binds_destroyed_once():
@@ -37,7 +37,7 @@ def test_explicit_name_cannot_borrow_a_second_plugins_manifest(tmp_path, monkeyp
     reg = CapabilityRegistry()
     reg.register("session.read", lambda _: "allowed", surface="tool")
     monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
     pm = PluginManager()
     monkeypatch.setattr(PluginManager, "_instance", pm)
     roots = tmp_path / "plugins"
@@ -105,8 +105,8 @@ async def test_sensitive_async_function_rechecks_on_await():
 
 
 def test_tool_trial_publishes_only_on_success_and_retires_outside_lock(plugin_reload_host, monkeypatch):
-    from app.plugins.loaders import plugin_tool_loader as tools
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     pm, svc = plugin_reload_host
@@ -178,7 +178,7 @@ def test_tool_trial_observes_concurrent_unload_or_revocation(monkeypatch, releas
     allowed = {"session.read"}
     monkeypatch.setattr(reg, "resolve_declared", lambda _name: allowed)
     retired = []
-    with ThreadPoolExecutor(1) as worker, ExitStack() as cleanup, reg.stage_tool_reload("probe", cleanup) as publish:
+    with ThreadPoolExecutor(1) as worker, ExitStack() as cleanup, reg.stage_reload("probe", cleanup, surface="tool") as publish:
         pool = reg.build_pool(plugin="probe", host=None, surface="tool")
         pool.on_dispose(lambda: retired.append(True))
         assert pool["session.read"] == "alive"
@@ -195,11 +195,11 @@ def test_tool_trial_observes_concurrent_unload_or_revocation(monkeypatch, releas
     assert retired == ([True] if release else [])
     reg.release_plugin("probe")
     assert retired == [True]
-    assert not reg._tool_trials
+    assert not reg._trials
 
 
 def test_tool_publish_detects_concurrent_removal():
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     reg = ToolRegistry()
     reg.register(
@@ -213,7 +213,7 @@ def test_tool_publish_detects_concurrent_removal():
 
 @pytest.mark.parametrize("target", [None, "ab", (123, {}), ("mcp__test__demo", "invalid")])
 def test_bad_tool_forwarding_result_stays_with_its_entry(target):
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     reg = ToolRegistry()
     reg.register(

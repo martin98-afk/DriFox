@@ -13,7 +13,7 @@ import sys
 import pytest
 from loguru import logger
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 
@@ -118,18 +118,18 @@ def test_ui_loader_allows_declared_module_prefixes(tmp_path, log_capture):
 
 
 def test_ui_loader_rejects_declared_prefix_shadowing_host(tmp_path, log_capture):
-    """声明也不能用来遮蔽真实模块：声明 app. 前缀并覆盖 app.* → 仍拒载。"""
+    """声明也不能用来遮蔽真实模块：声明 drifox_zero. 前缀并覆盖 drifox_zero.* → 仍拒载。"""
     reg = UIPluginRegistry()
-    p = _make_manifest(tmp_path / "ui-shadow", ["app."])
+    p = _make_manifest(tmp_path / "ui-shadow", ["drifox_zero."])
     _make_ui_plugin(p, (
         "import sys\n"
         "import types\n"
-        "sys.modules['app.canary_shadow'] = types.ModuleType('app.canary_shadow')\n"
+        "sys.modules['drifox_zero.canary_shadow'] = types.ModuleType('drifox_zero.canary_shadow')\n"
         "def register_ui(registry):\n"
         "    pass\n"
     ))
     assert reg.load_plugin("ui-shadow", p) is False
-    assert "app.canary_shadow" not in sys.modules
+    assert "drifox_zero.canary_shadow" not in sys.modules
     assert any("[ASTGuard]" in r and "遮蔽" in r for r in log_capture)
 
 
@@ -151,7 +151,7 @@ def test_ui_loader_rejects_dynamic_sys_modules_key(tmp_path, log_capture):
 
 def test_read_manifest_module_prefixes_missing_manifest(tmp_path):
     """无清单 / 缺字段 → 空表（未声明即不可写，最严口径）。"""
-    from app.plugins.contracts.manifest_schema import read_manifest_module_prefixes
+    from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
 
     assert read_manifest_module_prefixes(tmp_path / "nope") == []
     _make_ui_plugin(tmp_path / "ui-nodecl", "def register_ui(registry):\n    pass\n")

@@ -1,6 +1,6 @@
 # 会话归属、订阅与交接
 
-先在清单中只声明需要的 ID。UI 入口用对应的 UI 能力，工具优先使用 `tool_ctx["capabilities"]`。无上下文时从 `app.plugins.sdk` 导入 `caps_for`，显式传插件名和 surface。能力缺失要降级或说明，禁止直接访问后端、团队管理器、信号或全局宿主。
+先在清单中只声明需要的 ID。UI 入口用对应的 UI 能力，工具优先使用 `tool_ctx["capabilities"]`。无上下文时从 `drifox_zero.sdk` 导入 `caps_for`，显式传插件名和 surface。能力缺失要降级或说明，禁止直接访问后端、团队管理器、信号或全局宿主。
 
 ## 定时任务与后台进度
 
@@ -9,7 +9,7 @@
 - UI 声明 `session.lifecycle` 后可按下面的方式绑定。回调接收事件名、窗口 ID、会话 ID、事件数据。窗口变化时调用句柄的 `refresh`，停止时调用 `close`。
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 
 def start_monitor(plugin_name, callback):
@@ -28,6 +28,15 @@ def start_monitor(plugin_name, callback):
 ## 工具交接
 
 声明 `session.handoff`，在工具执行上下文中调用 `submit(source_session_id=tool_ctx["session_id"], title=title, content=body, text=next_prompt)`。来源必须与当前请求一致。仅在请求正常结束后创建目标并发送继续指令，取消或失败时丢弃。目标 `SessionStart` 钩子核对 `handoff.target_session_id` 后再注入正文，避免全局待领取文件。
+
+## 后台普通会话
+
+工具声明 `session.thread`，从 `tool_ctx["capabilities"]["session.thread"]` 取接口字典。该能力以当前执行会话作为发起方，目标作为普通会话出现在工作区侧栏。
+
+- `create(prompt=..., title=..., isolated_worktree=False)` 提交首条任务，返回 `thread_id` 和 `request_id`。可指定以当前 Git HEAD 新建工作树。
+- `status(thread_id)` 返回运行状态和序号。处理审批或提问时的状态为 `needs_attention`。
+- `subscribe(thread_id, notify)` 登记无参状态回调，返回可重复调用的退订函数。回调可能在后台线程触发，应只通知等待方；需要状态时由工具调用方重新读取。插件卸载会清理订阅。
+- `messages(thread_id)` 返回标题和可见文本消息，插件自行决定分页和展示方式。等待上限和取消策略也由插件控制。
 
 ## 验证
 

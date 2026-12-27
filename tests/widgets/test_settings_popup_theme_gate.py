@@ -19,8 +19,8 @@ main_widget 5a 弹窗段对 LLMSettingsCard（0.7s 级重型卡）在**弹窗不
 
 import inspect
 
-import app.widgets.cards.settings.llm_settings_card as llm_mod
-from app.main_widget import OpenAIChatToolWindow
+import plugins.qt_frontend.widgets.cards.settings.llm_settings_card as llm_mod
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _gate_source() -> str:

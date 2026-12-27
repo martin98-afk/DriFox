@@ -7,9 +7,9 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtGui import QTextCursor
 
-from app.widgets.bottom_input_area import SendableTextEdit
-from app.widgets.context_usage_ring import ContextUsageRing
-from app.widgets.render.block_render import RenderCtx, _render_text_block
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.context_usage_ring import ContextUsageRing
+from plugins.qt_frontend.widgets.render.block_render import RenderCtx, _render_text_block
 
 pytestmark = pytest.mark.perf
 
@@ -84,7 +84,7 @@ def test_drop_images(qtbot, qapp, tmp_path):
     from PyQt5.QtGui import QImage
     from PyQt5.QtWidgets import QHBoxLayout, QWidget
 
-    from app.widgets.bottom_input_area import AttachmentChip
+    from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip
 
     image = QImage(3840, 2160, QImage.Format_RGB32)
     image.fill(Qt.red)

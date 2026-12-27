@@ -133,7 +133,7 @@ def _migration_env(monkeypatch, *, plugin_value="", legacy_value=""):
     pool["config.write"] = _config_write
 
     monkeypatch.setattr(
-        "app.plugins.capabilities.resolve.pool_for", lambda *a, **k: pool
+        "plugins.extension_host.capabilities.resolve.pool_for", lambda *a, **k: pool
     )
     return handler, state
 
@@ -171,15 +171,15 @@ def test_migrate_skips_when_legacy_value_empty(monkeypatch):
 def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
     import json
 
-    from app.plugins.contracts.plugin_config import parse_config_schema
-    from app.plugins.contracts.subagent import MODEL_TIERS
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-    from app.widgets.cards.settings.plugin_config_form import PluginConfigForm
+    from plugins.extension_host.contracts.plugin_config import parse_config_schema
+    from plugins.conversation_engine.contracts.subagent import MODEL_TIERS
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
 
     registry = PluginConfigRegistry()
     monkeypatch.setattr(PluginConfigRegistry, "get_instance", lambda: registry)
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     monkeypatch.setattr(
         PluginConfigForm, "_load_model_tree", lambda self: [("P", [("M", False)])]
     )

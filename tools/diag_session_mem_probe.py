@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import psutil  # noqa: E402
 
-from app.core.store.serde import deserialize  # noqa: E402
+from plugins.session_storage.store.serde import deserialize  # noqa: E402
 
 DEFAULT_DB = os.path.join(".drifox", "sessions.db")
 
@@ -124,7 +124,7 @@ def main() -> None:
     if cumulative_blob:
         print(f"膨胀系数（RSSΔ / blob）: {(total_rss - base_rss) / (cumulative_blob / 1024):.2f}x")
 
-    from app.core.message_content import consolidate_messages
+    from plugins.conversation_engine.core.message_content import consolidate_messages
 
     before = _rss_mb(proc)
     t0 = time.perf_counter()

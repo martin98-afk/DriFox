@@ -39,7 +39,7 @@ def _make_viewer_stub(visible: bool = True):
     """__new__ 绕过 WebEngine 构造，绑定真实 refresh_font + 最小属性"""
     from types import MethodType
 
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     v = CodeWebViewer.__new__(CodeWebViewer)
     v._is_js_ready = True
@@ -130,7 +130,7 @@ def test_skeleton_uses_font_vars():
     """骨架 HTML 的字体声明必须读 CSS 变量（否则 refresh_font 注入无效）"""
     import inspect
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     src = inspect.getsource(CodeWebViewer._load_skeleton)
     # :root 定义存在（fallback 值供未注入时使用）

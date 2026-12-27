@@ -6,7 +6,7 @@ import pytest
 
 @pytest.fixture()
 def patched_icons(qapp):
-    from app.utils.app_icon import AppIcon
+    from plugins.qt_frontend.utils.app_icon import AppIcon
 
     return AppIcon
 
@@ -46,7 +46,7 @@ def test_rendered_pixels_differ_by_color(patched_icons):
 def test_theme_argument_participates_in_key(patched_icons):
     """theme 必须参与缓存键：深浅主题的同一图标不能互相顶替。"""
     from PyQt5.QtGui import QColor
-    from app.ui import Theme
+    from plugins.qt_frontend.qt import Theme
 
     dark = patched_icons.SEND.icon(theme=Theme.DARK, color=QColor("#ff0000"))
     light = patched_icons.SEND.icon(theme=Theme.LIGHT, color=QColor("#ff0000"))
@@ -70,7 +70,7 @@ def test_auto_theme_switches_icon(patched_icons, monkeypatch):
     胶囊图标在深色主题下隐形（``test_theme_refresh_mcp_and_mention_icon.py::
     test_icon_pixmap_changes_with_theme`` 也锁这条）。
     """
-    import app.ui.icon as qicon_mod
+    import plugins.qt_frontend.qt.icon as qicon_mod
 
     monkeypatch.setattr(qicon_mod, "isDarkTheme", lambda: False)
     light = patched_icons.SEND.icon()
@@ -94,7 +94,7 @@ def test_no_arg_icon_does_not_poison_qicon_theme(patched_icons, monkeypatch):
     else 分支恒取 :/icons_light 黑图标；且与 AUTO 共用缓存键，把 qicon()
     的深色白图标污染成黑图标（设置导航插件设置/更新等图标变暗的根因）。
     """
-    import app.ui.icon as qicon_mod
+    import plugins.qt_frontend.qt.icon as qicon_mod
 
     monkeypatch.setattr(qicon_mod, "isDarkTheme", lambda: True)
     patched_icons.TAG.icon()  # 无参调用必须先于 qicon()

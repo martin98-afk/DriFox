@@ -9,7 +9,7 @@ from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QTextEdit
 
-from app.widgets.message_search import (
+from plugins.qt_frontend.widgets.message_search import (
     MessageSearchBar,
     collect_message_search_hits,
     count_query_matches,
@@ -18,7 +18,7 @@ from app.widgets.message_search import (
 
 
 def test_main_widget_search_collects_batches_and_navigates(monkeypatch):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     calls = []
     win = SimpleNamespace(
@@ -45,7 +45,7 @@ def test_main_widget_search_collects_batches_and_navigates(monkeypatch):
 
 
 def test_search_loads_unread_history_window_before_collecting_hits():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     calls = []
     win = SimpleNamespace(
@@ -125,7 +125,7 @@ def test_search_bar_result_label():
 
 
 def test_user_message_highlight_uses_extra_selections(qapp):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     edit = QTextEdit()
     edit.setPlainText("alpha beta alpha")
@@ -137,7 +137,7 @@ def test_user_message_highlight_uses_extra_selections(qapp):
 
 
 def test_search_restores_and_jumps_to_each_match_in_one_assistant_card():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     jumps, focused = [], []
     def highlight(query, *, scroll=False, occurrence_index=0, **kwargs):
@@ -163,8 +163,8 @@ def test_search_restores_and_jumps_to_each_match_in_one_assistant_card():
 
 @pytest.fixture
 def search_page(qtbot):
-    from app.widgets.plugin_webview import WebView
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要构建 drifox-servo-host")
@@ -188,7 +188,7 @@ def search_page(qtbot):
 
 
 def test_search_crosses_inline_markup_and_preserves_links_on_clear(search_page):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     load, evaluate = search_page
     view = load('<div id="content-placeholder"><p>ab<strong>cd</strong><a href="#x">efg</a></p></div>')
@@ -205,8 +205,8 @@ def test_search_loads_only_target_in_collapsed_tool_group(search_page, qtbot):
     import base64
     import json
 
-    from app.widgets.message_card import MessageCard
-    from app.widgets.render_helpers import render_tool_block
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.render_helpers import render_tool_block
     from tests.widgets.test_tool_block_open_path import TestSkeletonWiring
 
     load, evaluate = search_page
@@ -240,8 +240,8 @@ def test_assistant_jump_targets_lazy_tool_result(search_page, qtbot):
     import base64
     import json
 
-    from app.widgets.message_card import MessageCard
-    from app.widgets.render_helpers import render_tool_block
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.render_helpers import render_tool_block
     from tests.widgets.test_tool_block_open_path import TestSkeletonWiring
 
     load, evaluate = search_page
@@ -281,7 +281,7 @@ def test_search_bar_is_owned_tool_window_for_gl_overlay(qapp):
     parent.resize(640, 480)
     area = QWidget(parent)
     area.setGeometry(30, 40, 500, 300)
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win = SimpleNamespace(_message_search_bar=bar, chat_scroll_area=area)
     OpenAIChatToolWindow._position_message_search_bar(win)
@@ -311,7 +311,7 @@ def test_dense_results_preserve_tool_and_batch_offsets():
 
 
 def test_search_cancels_older_pages_when_cleared_or_hidden(qtbot):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     bar = MessageSearchBar()
     qtbot.addWidget(bar)
@@ -349,7 +349,7 @@ def test_search_cancels_older_pages_when_cleared_or_hidden(qtbot):
 
 
 def test_user_search_does_not_leave_selected_text(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     edit = QTextEdit()
     qtbot.addWidget(edit)
@@ -363,7 +363,7 @@ def test_user_search_does_not_leave_selected_text(qtbot):
 
 
 def test_dense_user_highlights_jump_after_emoji(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     edit = QTextEdit()
     qtbot.addWidget(edit)
@@ -376,7 +376,7 @@ def test_dense_user_highlights_jump_after_emoji(qtbot):
 
 
 def test_dense_web_highlights_preserve_text_and_reach_final_match(search_page):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     load, evaluate = search_page
     view = load("<p>" + "ab " * 10000 + "</p>")
@@ -390,7 +390,7 @@ def test_dense_web_highlights_preserve_text_and_reach_final_match(search_page):
 
 
 def test_dense_plain_search_keeps_changes_made_before_observer_callback(search_page):
-    from app.widgets.message_search import search_highlight_script
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
 
     load, js = search_page
     load("<p>" + "🐾 log " * 480 + "</p>")
@@ -406,7 +406,7 @@ def test_dense_plain_search_keeps_changes_made_before_observer_callback(search_p
 
 
 def test_find_skips_dense_prefix_without_losing_split_match(search_page):
-    from app.widgets.message_search import search_highlight_script
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
 
     load, js = search_page
     load("<p>" + "abc " * 450 + "a<b>bc</b> abc</p>")
@@ -417,7 +417,7 @@ def test_find_skips_dense_prefix_without_losing_split_match(search_page):
 
 
 def test_find_next_reuses_complete_inline_hits_and_invalidates_on_mutation(search_page):
-    from app.widgets.message_search import search_highlight_script
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
 
     load, js = search_page
     load("<p>a<b>bc</b> a<i>bc</i> abc</p>")
@@ -436,7 +436,7 @@ def test_find_next_reuses_complete_inline_hits_and_invalidates_on_mutation(searc
 
 
 def test_dense_next_handles_partial_hit_at_paint_limit(search_page):
-    from app.widgets.message_search import search_highlight_script
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
 
     load, js = search_page
     load("<p>" + "ab " * 255 + "a<b>b</b> ab</p>")
@@ -448,7 +448,7 @@ def test_dense_next_handles_partial_hit_at_paint_limit(search_page):
 
 
 def test_user_find_reuses_current_window_and_refreshes_after_edit(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     edit = QTextEdit()
     qtbot.addWidget(edit)
@@ -473,7 +473,7 @@ def test_user_find_reuses_current_window_and_refreshes_after_edit(qtbot):
 
 
 def test_find_excludes_hidden_labels_and_tool_metadata(search_page):
-    from app.widgets.message_search import search_highlight_script
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
 
     load, js = search_page
     load(
@@ -512,7 +512,7 @@ def test_search_at_minimum_width_keeps_navigation_and_exposes_count(qtbot):
 
 
 def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     bar = MessageSearchBar()
@@ -556,7 +556,7 @@ def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
     ],
 )
 def test_user_search_counts_beyond_highlight_limit(qtbot, text, query, total):
-    from app.widgets.message_search import highlight_user_text
+    from plugins.qt_frontend.widgets.message_search import highlight_user_text
 
     edit = QTextEdit()
     qtbot.addWidget(edit)

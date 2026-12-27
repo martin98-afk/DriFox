@@ -3,12 +3,13 @@
 from collections import Counter, defaultdict
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QRect, QSize, Qt
+from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -19,20 +20,41 @@ from PyQt5.QtWidgets import (
     QStyledItemDelegate,
 )
 
-from app.core.team.team_manager import TeamManager
-from app.plugins.sdk import AppIcon
-from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
-from app.utils.color_parse import parse_color
-from app.utils.utils import get_unified_font
-from app.utils.design_tokens import scale_font_size
-from app.widgets.tab_panel import _stable_text_hue
-from app.widgets.team_member_tray import Member, TeamMemberTray
+from drifox_zero.sdk import AppIcon, Colors, TeamManager, font_size_css, get_unified_scrollbar_style, parse_color
+from drifox_zero.sdk import get_unified_font
+from drifox_zero.sdk import scale_font_size
+from drifox_zero.sdk import stable_text_hue as _stable_text_hue
+from drifox_zero.sdk import Member, TeamMemberTray
 
 
 def session_id(window):
     manager = getattr(window, "session_manager", None)
     session = manager.get_current_session() if manager else None
     return getattr(session, "session_id", "") or ""
+
+
+def _permission_reader():
+    try:
+        from collections.abc import Mapping
+
+        from drifox_zero.sdk import pool_for
+
+        pool = pool_for(surface="ui") if callable(pool_for) else None
+        key = "service.fox-runtime:permissions"
+        if isinstance(pool, Mapping) and key in pool:
+            return pool[key]
+    except Exception:
+        pass
+    return None
+
+
+def _member_detail(reader, sid):
+    try:
+        if reader and (row := reader(sid)):
+            return f"最近一次 Fox 运行 · 许可 {row['approved']} 次 · 拒绝 {row['denied']} 次"
+    except Exception:
+        pass
+    return ""
 
 
 def button(parent, text, action):
@@ -54,13 +76,75 @@ class MemberDrawer(TeamMemberTray):
         self.back.setAccessibleName("返回发起会话")
         self.layout().insertWidget(0, self.back)
         self.can_return = False
+        self.progress = QLabel(self)
+        self.progress.setObjectName("teamProgress")
+        self.progress.hide()
+        self.layout().addWidget(self.progress)
+        self._room = 0
+        self._version = None
+        self._read = None
+        self._updates = QTimer(self)
+        self._updates.setInterval(1000)
+        self._updates.timeout.connect(self._progress)
+
+    def bind(self, team_id, members, current, collapsed):
+        if team_id != self.team_id:
+            self._version = None
+            self.progress.clear()
+            self.progress.hide()
+        super().bind(team_id, members, current, collapsed)
+        if self.isVisible():
+            self._progress()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._progress()
+        self._updates.start()
+
+    def hideEvent(self, event):
+        self._updates.stop()
+        super().hideEvent(event)
+
+    def _progress(self):
+        if not self.current:
+            return
+        try:
+            if self._read is None:
+                from drifox_zero.sdk import caps_for
+
+                factory = caps_for("team.read", plugin="system-team", surface="ui")
+                if not factory:
+                    return
+                self._read = factory()
+            counts = self._read.get_team_progress(self.current, self._version)
+            if not counts or counts["run_id"] != self.team_id:
+                return
+        except Exception:
+            self._read = self._version = None
+            self.progress.hide()
+            return
+        self._version = counts["version"]
+        total, done, blocked = counts["total"], counts["completed"], counts["blocked"]
+        text = f"已完成 {done}/{total}" if total else ""
+        if blocked:
+            text += f"  ·  {blocked} 受阻"
+        self.progress.setText(text)
+        self.progress.setToolTip(text)
+        color = Colors.WARNING if blocked else Colors.TEXT_SECONDARY
+        self.progress.setStyleSheet(f"background:transparent;color:{color};padding:0 6px;{font_size_css(12)}")
+        self._layout_progress()
+
+    def _layout_progress(self):
+        self.progress.setVisible(bool(self.progress.text()) and self._room >= 300 + self.progress.sizeHint().width())
 
     def set_context(self, width, available, queue_open):
         self.back.setVisible(self.can_return)
         self.back.setText("发起会话" if available > 460 else "")
         self.back.setToolTip("返回发起会话")
         reserved = self.back.sizeHint().width() + 3 if self.can_return else 0
-        super().set_context(width, available - reserved, queue_open)
+        self._room = available - reserved
+        self._layout_progress()
+        super().set_context(width, self._room, queue_open)
 
 
 class _RunDelegate(QStyledItemDelegate):
@@ -84,17 +168,17 @@ class _RunDelegate(QStyledItemDelegate):
         return QSize(1, self.height)
 
     def paint(self, painter, option, index):
-        rid = index.data(Qt.UserRole)
+        rid = index.data(Qt.ItemDataRole.UserRole)
         info = self.drawer.runs.get(rid)
-        if not info:
+        if not info or painter is None:
             return
         painter.save()
         try:
             painter.setRenderHint(QPainter.Antialiasing)
             r = option.rect.adjusted(1, 2, -1, -2)
-            selected = bool(option.state & QStyle.State_Selected)
-            painter.setPen(Qt.NoPen)
-            if selected or option.state & QStyle.State_MouseOver:
+            selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            painter.setPen(Qt.PenStyle.NoPen)
+            if selected or option.state & QStyle.StateFlag.State_MouseOver:
                 painter.setBrush(parse_color(Colors.CARD_BG_SOLID if selected else Colors.HOVER_BG_STRONG))
                 painter.drawRoundedRect(r, 10, 10)
             dark = parse_color(Colors.TEXT_PRIMARY).lightness() > 128
@@ -107,15 +191,17 @@ class _RunDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(avatar, 9, 9)
             painter.setPen(accent)
             painter.setFont(self.title)
-            painter.drawText(avatar, Qt.AlignCenter, info["label"][:1].upper() or "团")
+            painter.drawText(avatar, Qt.AlignmentFlag.AlignCenter, info["label"][:1].upper() or "团")
             left = avatar.right() + 11
-            width = max(0, r.right() - left - 10 - (self.drawer.actions.width() if selected else 0))
-            align = Qt.AlignVCenter | Qt.AlignLeft
+            width = max(0, r.right() - left - 10 - (self.drawer.run_actions.width() if selected else 0))
+            align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
             top = r.center().y() - (self.tm.height() + self.fm.height() + 2) // 2
             painter.setPen(parse_color(Colors.TEXT_PRIMARY))
             title = info["title"]
             painter.drawText(
-                QRect(left, top, width, self.tm.height()), align, self.tm.elidedText(title, Qt.ElideMiddle, width)
+                QRect(left, top, width, self.tm.height()),
+                align,
+                self.tm.elidedText(title, Qt.TextElideMode.ElideMiddle, width),
             )
             painter.setFont(self.body)
             y = top + self.tm.height() + 2
@@ -125,7 +211,7 @@ class _RunDelegate(QStyledItemDelegate):
                     status, Colors.TEXT_SECONDARY
                 )
             )
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(dot)
             painter.drawEllipse(left, y + self.fm.height() // 2 - 3, 6, 6)
             caption = status
@@ -137,7 +223,7 @@ class _RunDelegate(QStyledItemDelegate):
             painter.drawText(
                 QRect(left + 11, y, width - 11, self.fm.height()),
                 align,
-                self.fm.elidedText(caption, Qt.ElideRight, max(0, width - 11)),
+                self.fm.elidedText(caption, Qt.TextElideMode.ElideRight, max(0, width - 11)),
             )
         finally:
             painter.restore()
@@ -159,6 +245,11 @@ class OriginDrawer(QFrame):
         self.toggle = button(self, "", self._toggle)
         self.toggle.setCheckable(True)
         head.addWidget(self.toggle)
+        self.resume = button(self, "回到团队", self._open)
+        self.resume.setObjectName("resumeTeam")
+        self.resume.setIcon(AppIcon.CHEVRON_RIGHT_MED.qicon())
+        self.resume.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        head.addWidget(self.resume)
         self.alert = button(self, "", self._attention)
         self.alert.setObjectName("teamAlert")
         self.strip = QFrame(self)
@@ -172,47 +263,58 @@ class OriginDrawer(QFrame):
         self.list.setItemDelegate(self.delegate)
         self.list.setMouseTracking(True)
         self.list.setUniformItemSizes(True)
-        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setAccessibleName("本会话发起的团队")
         self.list.currentRowChanged.connect(self._actions)
         self.list.itemActivated.connect(lambda _: self._open())
         body.addWidget(self.list)
-        self.actions = QFrame(self.list.viewport())
-        self.actions.setObjectName("runActions")
-        actions = QHBoxLayout(self.actions)
+        viewport = self.list.viewport()
+        bar = self.list.verticalScrollBar()
+        assert viewport is not None and bar is not None
+        self.run_actions = QFrame(viewport)
+        self.run_actions.setObjectName("runActions")
+        actions = QHBoxLayout(self.run_actions)
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(4)
-        self.result = button(self.actions, "回执", self._result)
-        self.send = button(self.actions, "派单", self._send)
-        self.enter = button(self.actions, "进入", self._open)
-        self.enter.setLayoutDirection(Qt.RightToLeft)
+        self.result = button(self.run_actions, "回执", self._result)
+        self.send = button(self.run_actions, "派单", self._send)
+        self.enter = button(self.run_actions, "进入", self._open)
+        self.enter.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.enter.setIcon(AppIcon.CHEVRON_RIGHT_MED.qicon())
         self.enter.setObjectName("enterRun")
         for btn in (self.result, self.send, self.enter):
             actions.addWidget(btn)
-        self.list.viewport().installEventFilter(self)
-        self.list.verticalScrollBar().valueChanged.connect(self._place_actions)
+        viewport.installEventFilter(self)
+        bar.valueChanged.connect(self._place_actions)
         self.refresh_style()
 
-    def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Resize, QEvent.Show) and watched is self.list.viewport():
+    def eventFilter(self, a0, a1):
+        watched, event = a0, a1
+        if (
+            event is not None
+            and watched is self.list.viewport()
+            and event.type() in (QEvent.Type.Resize, QEvent.Type.Show)
+        ):
             self._place_actions()
         return super().eventFilter(watched, event)
 
     def _place_actions(self):
         index = self.list.currentIndex()
-        if not index.isValid():
-            self.actions.hide()
+        viewport = self.list.viewport()
+        if viewport is None or not index.isValid():
+            self.run_actions.hide()
             return
         rect = self.list.visualRect(index)
         narrow = rect.width() < 440
         self.send.setText("派单" if narrow else "发给 Leader")
         self.enter.setText("" if narrow else "进入")
         self.enter.setAccessibleName("进入团队")
-        self.actions.adjustSize()
-        self.actions.move(rect.right() - self.actions.width() - 9, rect.center().y() - self.actions.height() // 2)
-        self.actions.setVisible(rect.intersects(self.list.viewport().rect()))
-        self.list.viewport().update()
+        self.run_actions.adjustSize()
+        self.run_actions.move(
+            rect.right() - self.run_actions.width() - 9, rect.center().y() - self.run_actions.height() // 2
+        )
+        self.run_actions.setVisible(rect.intersects(viewport.rect()))
+        viewport.update()
 
     def refresh_style(self):
         self.delegate.refresh()
@@ -234,15 +336,17 @@ class OriginDrawer(QFrame):
             QFrame#runActions QPushButton#enterRun:hover {{ background:{Colors.HOVER_BG_STRONG}; }}
         """
         )
-        self.list.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
-        self.list.viewport().setAutoFillBackground(False)
+        if (bar := self.list.verticalScrollBar()) is not None:
+            bar.setStyleSheet(get_unified_scrollbar_style(4))
+        if (viewport := self.list.viewport()) is not None:
+            viewport.setAutoFillBackground(False)
         if self.runs:
             self.list.setFixedHeight(self.delegate.height * min(len(self.runs), 4))
             self._place_actions()
 
     def selected_run(self):
         item = self.list.currentItem()
-        return item.data(Qt.UserRole) if item else ""
+        return item.data(Qt.ItemDataRole.UserRole) if item else ""
 
     def bind(self, sid, runs):
         selected = self.selected_run() if sid == self.sid else ""
@@ -264,7 +368,7 @@ class OriginDrawer(QFrame):
             if info.get("reply"):
                 text += "　上次回复 · " + " ".join(info["reply"][:120].split())
             row.setText(text)
-            row.setData(Qt.UserRole, rid)
+            row.setData(Qt.ItemDataRole.UserRole, rid)
             row.setToolTip(f"{label} · {rid}")
             if rid == selected:
                 index = i
@@ -277,34 +381,43 @@ class OriginDrawer(QFrame):
         self.alert.setVisible(bool(needs))
         self.alert.setText(f"{len(needs)} 待处理")
         self._actions()
-        if self.parentWidget() is self.controller.host:
+        parent = self.parentWidget()
+        if parent is self.controller.host:
             self.set_context(0, 300, self.queue_open)
-        else:
-            self.parentWidget()._sync_visibility()
+        elif callable(sync := getattr(parent, "_sync_visibility", None)):
+            sync()
 
     def set_context(self, width, available, queue_open):
         self.queue_open = queue_open
         full = self.expanded and not queue_open
         self.toggle.setChecked(full)
         info = next(iter(self.runs.values()))
+        quick = len(self.runs) == 1 and bool(info["leader"]) and not full and available > 320 and not queue_open
+        self.resume.setVisible(quick)
+        if quick:
+            available -= self.resume.sizeHint().width() + 6
         title = f"我的团队 {len(self.runs)}"
         if len(self.runs) == 1 and available > 300:
             title = info["title"] + " · " + info["state"]
         if available < 165:
             title = f"团队 {len(self.runs)}"
-        title = self.toggle.fontMetrics().elidedText(title, Qt.ElideRight, max(55, min(230, available - 50)))
+        title = self.toggle.fontMetrics().elidedText(
+            title, Qt.TextElideMode.ElideRight, max(55, min(230, available - 50))
+        )
         self.toggle.setText(title.replace("&", "&&") + ("  ⌃" if full else "  ⌄"))
         self.strip.setVisible(full)
         self._place_actions()
 
     def _toggle(self):
         self.expanded = self.queue_open or not self.expanded
-        self.parentWidget().show_members()
+        if callable(show := getattr(self.parentWidget(), "show_members", None)):
+            show()
 
     def _attention(self):
         self.list.setCurrentRow(0)
         self.expanded = True
-        self.parentWidget().show_members()
+        if callable(show := getattr(self.parentWidget(), "show_members", None)):
+            show()
 
     def _actions(self):
         info = self.runs.get(self.selected_run(), {})
@@ -322,9 +435,9 @@ class OriginDrawer(QFrame):
         if info.get("reply"):
             box = QMessageBox(self)
             box.setWindowTitle(info["title"] + " · Leader 回执")
-            box.setTextFormat(Qt.PlainText)
+            box.setTextFormat(Qt.TextFormat.PlainText)
             box.setText(info["reply"])
-            box.setAttribute(Qt.WA_DeleteOnClose)
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             box.open()
 
     def _send(self):
@@ -367,15 +480,11 @@ class TeamDrawers:
             if st != "idle":
                 return st
         try:
-            from app.core.conversation.service import ConversationService
+            from drifox_zero.sdk import caps_for
 
-            row = ConversationService.get_instance().activity(sid)
-            if row is not None:
-                return {
-                    "running": "streaming",
-                    "waiting_answer": "question",
-                    "error": "error",
-                }.get(str(getattr(row, "state", "") or ""), "idle")
+            activity = caps_for("conversation.activity", surface="ui")
+            if activity:
+                return activity["states"]().get(sid, "idle")
         except Exception:
             pass
         return "idle"
@@ -389,6 +498,7 @@ class TeamDrawers:
         counts = Counter(str(m.get("agent_name") or "") for m in records)
         cur_sid = session_id(self.host.get_current_window())
         members = []
+        reader = _permission_reader() if hasattr(Member, "detail") else None
         for m in sorted(records, key=lambda x: str(x.get("agent_name") or "") != "leader"):
             role = str(m.get("agent_name") or "")
             mid = str(m.get("window_id") or "")
@@ -396,7 +506,11 @@ class TeamDrawers:
                 continue
             name = role if counts[role] == 1 else f"{role} · {mid[:6]}"
             state = self._session_state(mid)
-            members.append(Member(window_id=mid, role=role, name=name, state=state))
+            fields = {}
+            if detail := _member_detail(reader, mid):
+                fields["detail"] = detail
+            if callable(Member):
+                members.append(Member(window_id=mid, role=role, name=name, state=state, **fields))
         return tuple(members)
 
     def _origin_session(self, rid: str) -> str:
@@ -471,9 +585,7 @@ class TeamDrawers:
         role = manager.get_member_agent_name(leader)
         if not role:
             return False
-        return bool(
-            manager.send_task(cur_sid, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid)
-        )
+        return bool(manager.send_task(cur_sid, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid))
 
     def tracks(self, window):
         rid = self._member_run_id(session_id(window))

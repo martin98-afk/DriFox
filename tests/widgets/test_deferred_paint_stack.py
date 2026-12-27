@@ -12,8 +12,8 @@ import sys
 import pytest
 from PyQt5.QtWidgets import QApplication, QLabel, QWidget
 
-import app.widgets.deferred_paint_stack as dps
-from app.widgets.deferred_paint_stack import DeferredPaintStack
+import plugins.qt_frontend.widgets.deferred_paint_stack as dps
+from plugins.qt_frontend.widgets.deferred_paint_stack import DeferredPaintStack
 
 
 @pytest.fixture(scope="module")

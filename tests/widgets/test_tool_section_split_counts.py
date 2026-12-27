@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-_WIDGETS = Path(__file__).resolve().parents[2] / "app" / "widgets"
+_WIDGETS = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets"
 
 
 def _src(name: str) -> str:
@@ -27,7 +27,7 @@ def _src(name: str) -> str:
 
 
 def _render(success, **kwargs):
-    from app.widgets.render_helpers import render_tool_block
+    from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
     return render_tool_block(
         "bash", {"command": "ls"}, "out", success, tool_call_id="tc1", **kwargs
@@ -55,8 +55,8 @@ def test_failure_marker_on_all_render_branches():
 
 def test_failure_marker_on_inline_render_mode(monkeypatch):
     """render_mode="inline" 的紧凑单行卡也要带标记。"""
-    from app.tools.registry import ToolRegistry
-    from app.widgets.render_helpers import render_tool_block
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
     monkeypatch.setattr(ToolRegistry.get_instance(), "get_render_mode", lambda _n: "inline")
     html = render_tool_block("read", {"path": "a.py"}, "out", False, tool_call_id="tc1")
@@ -65,7 +65,7 @@ def test_failure_marker_on_inline_render_mode(monkeypatch):
 
 def test_markdown_path_propagates_failure():
     """历史/整串 markdown 渲染链（协议文本 → render_tool_block）不得丢标记。"""
-    from app.widgets.card_render_core import _render_tool_block_content
+    from plugins.qt_frontend.widgets.card_render_core import _render_tool_block_content
 
     proto = "name: bash\nargs: {}\nresult: oops\nsuccess: False"
     html = _render_tool_block_content(proto, compact=True)
@@ -112,7 +112,7 @@ def test_skeleton_version_bumped():
 
 
 def test_qt_renderer_counts_three_kinds(qapp):
-    from app.widgets.markdown_block_viewer import ToolSectionWidget, _slot_items
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolSectionWidget, _slot_items
 
     section = ToolSectionWidget()
     blocks = [
@@ -129,7 +129,7 @@ def test_qt_renderer_counts_three_kinds(qapp):
 
 
 def test_qt_renderer_hides_zero_segments(qapp):
-    from app.widgets.markdown_block_viewer import ToolSectionWidget, _slot_items
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolSectionWidget, _slot_items
 
     section = ToolSectionWidget()
     section.reconcile(
@@ -143,7 +143,7 @@ def test_qt_renderer_hides_zero_segments(qapp):
 
 
 def test_qt_renderer_empty_hides_pill(qapp):
-    from app.widgets.markdown_block_viewer import ToolSectionWidget
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolSectionWidget
 
     section = ToolSectionWidget()
     section.reconcile([], streaming=False)
@@ -151,7 +151,7 @@ def test_qt_renderer_empty_hides_pill(qapp):
 
 
 def test_plain_viewer_creates_section_when_first_activity_arrives(qtbot):
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget, _DOCK_LOG_MAX
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget, _DOCK_LOG_MAX
 
     viewer = MarkdownBlockViewer()
     qtbot.addWidget(viewer)
@@ -170,7 +170,7 @@ def test_plain_viewer_creates_section_when_first_activity_arrives(qtbot):
 
 
 def test_first_tool_after_finish_uses_collapsed_section(qtbot):
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolSectionWidget
 
     viewer = MarkdownBlockViewer()
     qtbot.addWidget(viewer)
@@ -184,7 +184,7 @@ def test_first_tool_after_finish_uses_collapsed_section(qtbot):
 
 
 def test_native_progress_is_visible_and_retains_reading_position(qtbot):
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolProgressRow
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolProgressRow
 
     viewer = MarkdownBlockViewer()
     qtbot.addWidget(viewer)
@@ -225,8 +225,8 @@ def test_native_progress_is_visible_and_retains_reading_position(qtbot):
 
 
 def test_native_tool_preview_sweeps_only_while_visible(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
-    from app.widgets.markdown_block_viewer import ToolProgressRow
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolProgressRow
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     block = dict(name="read", preview="sample.txt", char_count=12, completed=False, add_lines=0, del_lines=0)
@@ -255,7 +255,7 @@ def test_native_tool_preview_sweeps_only_while_visible(qtbot, monkeypatch):
 
 
 def test_collapsed_diff_builds_latest_details_on_first_open(qtbot):
-    from app.widgets.markdown_block_viewer import DiffViewWidget, ToolCardWidget, _block_key
+    from plugins.qt_frontend.widgets.markdown_block_viewer import DiffViewWidget, ToolCardWidget, _block_key
 
     block = dict(type="tool", name="edit", cn_name="编辑", args_raw='{"path":"note.txt"}',
                  result="ok", diff="+first", closed=True, success=True)

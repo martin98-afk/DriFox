@@ -6,9 +6,9 @@ from unittest.mock import MagicMock
 
 from PyQt5.QtWidgets import QWidget
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.conversation.executor import ConversationExecutor
-from app.main_widget import OpenAIChatToolWindow
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_widget_with_session(messages):
@@ -49,16 +49,30 @@ def test_stop_metadata_stays_in_current_turn():
     assert first["config_id"] == last["config_id"] == "current-config"
 
 
-def test_two_stops_claim_their_own_worker_and_ignore_late_snapshot(qtbot):
+def test_reply_target_respects_interjections_hidden_events_and_ephemeral_boundaries():
+    latest = OpenAIChatToolWindow._latest_reply_message
+    old = {"role": "assistant", "content": "first"}
+    second = {"role": "assistant", "content": "second"}
+    messages = [{"role": "user", "_turn_id": "old"}, old]
+    assert latest(messages, SimpleNamespace(_turn_id="next")) is None
+    assert latest(messages, SimpleNamespace(_turn_id="next", _ephemeral_message_start=2)) is None
+    assert latest([*messages, second], SimpleNamespace(_turn_id="next", _ephemeral_message_start=2)) is second
+    interjection = [*messages, {"role": "user", "content": "插话"}, second]
+    assert latest(interjection, SimpleNamespace()) is second
+    hidden = {"role": "user", "_hook_injected": True, "_turn_id": "event"}
+    assert latest([*messages, hidden, second], SimpleNamespace(_turn_id="event")) is second
+    assert latest([*messages, hidden, second], SimpleNamespace(_turn_id="next")) is None
+
+
+def test_two_stops_claim_their_own_worker_and_ignore_late_snapshot(qtbot, local_session_client, monkeypatch):
     widget = _make_widget_with_session([{"role": "user", "content": "second"}])
     widget._finalized_reply = None
     widget._is_destroyed = widget._session_switched = widget._pending_send_after_truncation = False
     widget._persist_stop_elapsed = widget._update_node_preview = MagicMock()
     widget._save_current_session_to_history = MagicMock()
     executor = ConversationExecutor(None, None, None, None)
-    widget.backend = MagicMock()
-    widget.backend.chat_engine.conversation_executor = executor
-    widget.backend.take_recovered_interjects.return_value = []
+    widget.backend, backend = local_session_client
+    monkeypatch.setattr(backend, "_chat_engine", SimpleNamespace(is_streaming=False, conversation_executor=executor))
     delivered = []
     widget._interrupt_complete.connect(lambda msgs, token: delivered.append(token))
     widget._interrupt_complete.connect(widget._on_finalize_complete)

@@ -4,12 +4,12 @@ import threading
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
-from PyQt5.QtCore import QObject
+from plugins.foundation.infra.dispatch import Worker
 
-from app.core.tools.tool_executor import ToolExecutor
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.core.workers.subagent_worker import SubAgentExecutor
-from app.tools import ToolResult
+from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.tool_runtime.toolkit import ToolResult
 
 
 def test_child_finishes_tool_before_parent_consumes_interjection(monkeypatch):
@@ -27,7 +27,7 @@ def test_child_finishes_tool_before_parent_consumes_interjection(monkeypatch):
     assert backend._pre_tool_message_queue.get_nowait() == pre
 
     parent = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    QObject.__init__(parent)
+    Worker.__init__(parent)
     parent.tool_executor = executor
     parent.session_id = 'parent'
     parent._live_messages = []
@@ -79,7 +79,7 @@ def test_foreign_session_interject_not_consumed_by_other_worker():
     backend._hook_message_queue.put(foreign)
     executor = NS(_backend=backend)
     parent = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    QObject.__init__(parent)
+    Worker.__init__(parent)
     parent.tool_executor = executor
     parent.session_id = 'parent'
     parent._live_messages = []
@@ -99,7 +99,7 @@ def test_own_session_interject_consumed_and_delivery_key_stripped():
     backend._hook_message_queue.put(mine)
     executor = NS(_backend=backend)
     parent = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    QObject.__init__(parent)
+    Worker.__init__(parent)
     parent.tool_executor = executor
     parent.session_id = 'parent'
     parent._live_messages = []

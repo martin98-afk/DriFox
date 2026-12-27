@@ -12,9 +12,9 @@ from PyQt5.QtGui import QMouseEvent, QWheelEvent
 from PyQt5.QtWidgets import QApplication, QListWidget, QPushButton, QWidget
 import pytest
 
-from app.plugins.capabilities.providers import ui_core
-from app.widgets.plugin_webview import WebView
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.capabilities import ui_core
+from plugins.qt_frontend.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tests.plugins.test_plugin_hub import hub, studio  # noqa: F401
 from tools.eol_guard import write_text_keep_eol as write
 

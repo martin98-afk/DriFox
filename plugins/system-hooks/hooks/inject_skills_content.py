@@ -31,7 +31,7 @@ def _session_has_inventory() -> bool:
     返回 False，按"还没注入"处理，让系统提示兜底，宁可重复也不丢清单。
     """
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("session.read", surface="ui")
         if not callable(read):
@@ -57,7 +57,7 @@ def _session_has_inventory() -> bool:
 def _enabled_names() -> set:
     """用户显式启用的技能名集合（能力池读配置；该键非密钥类）。"""
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("config.read", surface="ui")
         value = read("llm_enabled_skills", []) if callable(read) else []
@@ -72,7 +72,7 @@ def _build_block(workdir: str) -> str:
 
     两类进清单：启用名单内的技能、auto_enable=True 的条目（如项目技能）。
     """
-    from app.plugins.sdk import get_local_skills
+    from drifox_zero.sdk import get_local_skills
 
     all_skills = get_local_skills(project_dir=workdir or None) or []
     if not all_skills:

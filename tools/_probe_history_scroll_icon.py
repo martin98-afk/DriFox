@@ -77,7 +77,7 @@ def build_html(tokens, kit_css, kit_js, data):
     ui = REPO / "plugins/history-manager/ui"
     view_css = (ui / "view.css").read_text(encoding="utf-8")
     view_js = (ui / "view.js").read_text(encoding="utf-8")
-    scrollbars = (REPO / "app/resources/web/servo-scrollbars.js").read_text(encoding="utf-8")
+    scrollbars = (REPO / "plugins/qt_frontend/resources/web/servo-scrollbars.js").read_text(encoding="utf-8")
     driver = (
         "<script>(function(){"
         "var D = " + json.dumps(data, ensure_ascii=False) + ";"

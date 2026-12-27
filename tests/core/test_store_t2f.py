@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from app.core.store.session_repository import (
+from plugins.session_storage.store.session_repository import (
     SessionRepository,
     _persist_vision_image_blocks_impl,
     revive_vision_image_refs,
@@ -22,8 +22,8 @@ from app.core.store.session_repository import (
 @pytest.fixture()
 def repo(tmp_path):
     """临时 SQLite 的 SessionRepository（复用既有测试的 store 构建范式）。"""
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -72,7 +72,7 @@ def test_b_empty_result_still_empty_dict(repo):
 
 def test_a_lazy_backfill_full_materialization(repo):
     """落库含三字段会话 → 模拟懒回填（load_msg_extras 合并）→ roundtrip 等价。"""
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     sid = "a-roundtrip"
     args = {"command": "ls -la", "cwd": "/tmp"}
@@ -143,7 +143,7 @@ def test_cr_load_failure_keeps_existing_extras(repo, monkeypatch):
     回归背景：修复 c 把 ``(extras or {})`` 折成 ``{}``，读失败与「无字段」不可
     区分 → save 链全删全插把该会话已落库的剥离字段一并抹掉（数据不可逆丢失）。
     """
-    from app.core.store.session_repository import _backfill_offload_light_messages_impl
+    from plugins.session_storage.store.session_repository import _backfill_offload_light_messages_impl
 
     sid = "cr-keep"
     # 1) 正常落库一条带剥离字段的消息（进入 extras 表）
@@ -205,7 +205,7 @@ def test_cr_none_result_skips_write(repo, monkeypatch):
 
 def test_cr_backfill_preserves_real_field(repo):
     """回填只补缺失/falsy 字段，不覆盖消息上已有的真实值。"""
-    from app.core.store.session_repository import _backfill_offload_light_messages_impl
+    from plugins.session_storage.store.session_repository import _backfill_offload_light_messages_impl
 
     sid = "cr-preserve"
     msgs = [
@@ -351,7 +351,7 @@ def _block_kinds(messages):
 
 def test_image_ref_survives_normalize():
     """回归：image_ref 必须走 multimodal 分支存活（否则加载后回写即永久丢图）。"""
-    from app.core.conversation.message_content import (
+    from plugins.conversation_engine.core.conversation.message_content import (
         _has_image_content,
         consolidate_messages,
         normalize_message,
@@ -368,7 +368,7 @@ def test_image_ref_survives_normalize():
 
 def test_image_ref_survives_display_and_truncate():
     """回归：显示分组（group_messages_for_display）与截断（撤销/分支）均不得丢图。"""
-    from app.core.conversation.message_content import (
+    from plugins.conversation_engine.core.conversation.message_content import (
         consolidate_messages,
         group_messages_for_display,
         truncate_messages_at,
@@ -386,11 +386,11 @@ def test_image_ref_survives_save_load_resave(repo, tmp_path, monkeypatch):
     """端到端回归：save → load → 规范化 → 回存，image_ref 仍在（图片不成孤儿）。"""
     import base64
 
-    from app.core.conversation.message_content import consolidate_messages
+    from plugins.conversation_engine.core.conversation.message_content import consolidate_messages
 
     # persist 内部走全局 get_app_data_dir()，测试必须隔离到 tmp_path，
     # 否则落盘文件写到真实 .drifox 且 revive 读不到。
-    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path, raising=False)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path, raising=False)
 
     sid = "vision-resave"
     png = _png_bytes(32)
@@ -442,9 +442,9 @@ def test_vision_persist_no_tmp_leftover(repo, tmp_path):
 
 
 def test_image_utils_compress_data_uri_shared_by_worker(repo):
-    """compress_data_uri 收敛到 app.utils.image_utils，chat_worker 同源转发。"""
-    from app.core.workers.chat_worker import compress_data_uri as worker_impl
-    from app.utils.image_utils import compress_data_uri as util_impl
+    """compress_data_uri 收敛到 plugins.session_storage.utils.image_utils，chat_worker 同源转发。"""
+    from plugins.conversation_engine.core.workers.chat_worker import compress_data_uri as worker_impl
+    from plugins.session_storage.utils.image_utils import compress_data_uri as util_impl
 
     tiny = "data:image/png;base64," + base64.b64encode(_png_bytes(8)).decode("ascii")
     assert util_impl(tiny) == tiny, "未超限应原样返回"

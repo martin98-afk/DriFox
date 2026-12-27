@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from app.core.infra.token_estimator import estimate_tokens  # noqa: E402
+from plugins.foundation.infra.token_estimator import estimate_tokens  # noqa: E402
 
 OLD_REV = "3137b88cf"
 

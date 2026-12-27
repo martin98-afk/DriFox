@@ -20,15 +20,15 @@ def load_module(file):
     return module
 
 
-AgentThreadStore = load_module("ui/thread_store.py").AgentThreadStore
+AgentThreadStore = load_module("services/thread_store.py").AgentThreadStore
 runtime = load_module("manager.py")
 tools = load_module("tools/subagent_tools.py")
 
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    from app.plugins.capabilities.providers.db_guard import PluginDBProxy
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.capabilities.db_guard import PluginDBProxy
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     db = DatabaseManager()
@@ -43,6 +43,60 @@ def start(store, turn="first", source=""):
     store.start(turn, "first", "session", "session", source, "explore", "question", "", "model")
 
 
+@pytest.mark.parametrize("kind", ["report", "question", "final"])
+def test_only_live_task_owner_can_consume_inbox(store, manager, kind):
+    """两个实例里打开同一会话，另一实例即使先轮询，也不能确认、领取或覆盖原实例的信。"""
+    import psutil
+
+    home = AgentThreadStore(store.db, f"{os.getpid()}@{psutil.Process().create_time():.3f}")
+    start(home)
+    if kind == "final":
+        assert home.finish("first", "finished", "结果")
+        key = "final-first"
+    else:
+        key = home.publish("first", kind, "内容")
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[])
+    manager._session_storage = lambda: {}
+    sent = []
+    manager.set_session_send(lambda text, **kw: sent.append(kw["event_id"]) or True)
+    manager.deliver_parent_events()
+    assert not sent
+    assert not store.claim(key)
+    store.hold_live(key)
+    store.acknowledge(key)
+    assert [row["event_id"] for row in home.deliveries("session")] == [key]
+    assert home.claim(key)
+    assert not home.claim(key)
+    store.hold_live(key)
+    store.acknowledge(key)
+    assert not store.claim(key)
+    assert home.deliveries("session")[0]["lease_owner"] == home.owner
+    home.acknowledge(key)
+    assert home.deliveries("session") == []
+
+
+def test_recovery_claim_exclusive_until_lease_expires_or_process_exits(store):
+    """原实例退出后有两个接管者，读取相同的旧事件也只能有一个成功。"""
+    import psutil
+
+    start(store)
+    assert store.finish("first", "finished", "结果")
+    key = "final-first"
+    assert store.claim(key)
+    live = AgentThreadStore(store.db, f"{os.getpid()}@{psutil.Process().create_time():.3f}")
+    rival = AgentThreadStore(store.db, "recovering")
+    assert live.deliveries("session") and rival.deliveries("session")
+    assert live.claim(key)
+    assert not rival.claim(key)
+    rival.hold_live(key)
+    rival.acknowledge(key)
+    assert live.deliveries("session")[0]["lease_owner"] == live.owner
+    store.execute(f"UPDATE {store.inbox} SET lease_until=0 WHERE event_id=?", (key,))
+    assert rival.claim(key)
+    rival.acknowledge(key)
+    assert live.deliveries("session") == []
+
+
 def test_recovery_isolation_and_concurrent_turns(store, tmp_path):
     start(store)
     store.checkpoint("first", [{"role": "user", "content": "question"}])
@@ -50,7 +104,7 @@ def test_recovery_isolation_and_concurrent_turns(store, tmp_path):
         start(store, "overlap", "first")
     other_window = AgentThreadStore(store.db, store.owner)
     assert other_window.lookup("session", "first")["status"] == "running"
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     db = DatabaseManager()
     db.close()
@@ -312,8 +366,8 @@ def test_parent_chat_branch_follows_only_inherited_dispatch(manager, store, monk
 
 
 def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monkeypatch):
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     history = SessionStore(str(tmp_path)).session_repo
@@ -354,7 +408,7 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
 
 
 def _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="error", event_age=None, messages=None):
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     history = SessionStore(str(tmp_path)).session_repo
@@ -460,6 +514,60 @@ def test_fresh_success_final_delivers_once(store, manager, tmp_path, monkeypatch
     assert sent[0][1]["event_id"] == "final-first"
 
 
+@pytest.mark.parametrize("role,extra", [
+    ("assistant", {}), ("tool", {}), ("user", {"_hook_event": "SubAgentMessage", "_hook_injected": True}),
+])
+def test_parent_reply_between_child_finish_and_poll_is_not_a_new_user_turn(
+    store, manager, tmp_path, monkeypatch, role, extra
+):
+    """用户没开新话题，不能因父轮先保存回复就丢掉完成通知。"""
+    sent = _prepare_delivery(
+        store, manager, tmp_path, monkeypatch, terminal="finished", event_age="-2 seconds",
+        messages=[_msg_at(1), dict(_msg_at(0), role=role, **extra)],
+    )
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert [params["event_id"] for _, params in sent] == ["final-first"]
+
+
+@pytest.mark.parametrize("encoding", ["mapping", "json", "repr"])
+def test_query_with_complete_result_is_a_receipt_only_after_save(store, manager, tmp_path, monkeypatch, encoding):
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="finished")
+    manager._engine_busy_getter = lambda: False
+    result = {"tasks": [{"task_id": "first", "status": "finished", "result": "boom"}]}
+    data = {"mapping": result, "json": json.dumps(result), "repr": repr(result)}[encoding]
+    message = {"role": "tool", "name": "subagent_status", "tool_call_id": "call", "success": True, "content": data}
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[message])
+    attempts = []
+    manager._parent_session = SimpleNamespace(
+        owns=lambda sid: True, get_current_session=lambda sid: manager._current_session(),
+        persist_mail_receipt=lambda sid, key: attempts.append((sid, key)),
+    )
+    manager.deliver_parent_events()
+    assert not sent and store.deliveries("session")
+    assert attempts == [("session", "call")]
+    assert manager._session_storage().save({"session_id": "session", "messages": [message]})
+    manager.deliver_parent_events()
+    assert not sent and not store.deliveries("session")
+
+
+@pytest.mark.parametrize("override", [
+    {"name": "other"}, {"tool_call_id": ""}, {"role": "user"}, {"success": False},
+    {"content": {"tasks": [{"task_id": "first", "status": "finished"}]}},
+    {"content": {"tasks": [{"task_id": "another", "status": "finished", "result": "boom"}]}},
+    {"content": {"tasks": [{"task_id": "first", "status": "finished", "result": "incomplete"}]}},
+])
+def test_query_without_result_does_not_swallow_final(store, manager, tmp_path, monkeypatch, override):
+    message = {
+        "role": "tool", "name": "subagent_status", "tool_call_id": "call", "success": True,
+        "content": {"tasks": [{"task_id": "first", "status": "finished", "result": "boom"}]}, **override,
+    }
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="finished", messages=[message])
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert len(sent) == 1 and sent[0][1]["event_id"] == "final-first"
+
+
 def test_legacy_inbox_without_created_at_migrates(store):
     """旧库（无 created_at 列）自动补列；旧行 NULL 由投递侧按历史处理。"""
     store.execute(
@@ -507,6 +615,12 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
         return tools._send_parent_impl({"parent_messenger": hook_context["parent_messenger"]}, **args)
 
     manager._tool_executor.execute = execute
+    # 使用真实的子任务授权边界。这里的模拟 agent 默认没有任何工具，只给本例需要的通道。
+    monkeypatch.setattr(
+        manager._agent_manager,
+        "get_agent_tools_schema",
+        lambda *args, **kw: [{"type": "function", "function": {"name": "send_parent"}}] if kw["is_subagent_call"] else [],
+    )
     monkeypatch.setattr(worker, "_make_api_call", respond)
     monkeypatch.setattr(worker, "_check_ui_tool_permission", lambda *args: "allow")
     ref = {}
@@ -559,8 +673,8 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
 
 def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     from queue import Queue
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.capabilities import ui_core
 
     backend = SimpleNamespace(chat_engine=SimpleNamespace(is_streaming=True), _hook_message_queue=Queue())
     host = SimpleNamespace(_window_id="w", backend=backend)
@@ -605,7 +719,7 @@ def test_lost_queue_replayed_after_restart(store, manager):
 
 def test_subagent_delivery_id_is_not_a_user_turn(manager):
     """父会话投递 ID 只负责回执幂等，不占用户轮次或撤销定位。"""
-    from app.core.conversation.message_content import (
+    from plugins.conversation_engine.core.conversation.message_content import (
         consolidate_messages, counts_as_session_input, find_turn_index, group_messages_for_display,
     )
 
@@ -618,19 +732,22 @@ def test_subagent_delivery_id_is_not_a_user_turn(manager):
     assert "_turn_id" not in message
     assert not counts_as_session_input(message)
     assert find_turn_index([message], "event-1") is None
-    assert group_messages_for_display([message]) == []
+    # 内联引用段展示：只出 assistant 展示块，不占 user round
+    _qb = group_messages_for_display([message])
+    assert len(_qb) == 1 and _qb[0][0].get('_subagent_quote') is True
+    assert all(m.get('role') != 'user' for b in _qb for m in b)
     assert counts_as_session_input({"role": "user", "content": "真实用户", "_turn_id": "user-1"})
 
 
 def test_parent_tool_registration_and_worker_only_context(monkeypatch):
-    from app.core.tools.tool_executor import ToolExecutor
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     tools.register(_PluginRegistryProxy(registry, "system-subagent"))
-    from app.tools import compact_tool_schemas
+    from plugins.tool_runtime.toolkit import compact_tool_schemas
 
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
     full = registry.schemas()
@@ -639,17 +756,17 @@ def test_parent_tool_registration_and_worker_only_context(monkeypatch):
     assert {s["function"]["name"] for s in full} == visible | {"send_parent"}
     for removed in ("subagent_reply", "subagent_message", "subagent_close"):
         assert registry.get(removed) is None
-    from app.widgets.cards.settings.plugin_components_card import _estimate_tools_tokens
+    from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import _estimate_tools_tokens
 
-    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
     _, registered_count, visible_count = _estimate_tools_tokens("system-subagent")
     assert (registered_count, visible_count) == (5, 4)
-    from app.core.conversation.agent import Agent, AgentManager
+    from plugins.conversation_engine.core.conversation.agent import Agent, AgentManager
 
     agent_manager = AgentManager()
     agent = Agent.from_dict({"name": "test", "mode": "all"})
     monkeypatch.setattr(agent_manager, "get_agent", lambda name: agent)
-    monkeypatch.setattr("app.core.conversation.agent.get_builtin_tools_schema", lambda *args, **kwargs: full)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.get_builtin_tools_schema", lambda *args, **kwargs: full)
     for child, expected in [(False, visible), (True, {"send_parent"})]:
         schemas = agent_manager.get_agent_tools_schema("test", is_subagent_call=child)
         assert {tool["function"]["name"] for tool in schemas} == expected
@@ -722,10 +839,8 @@ def test_dispatch_from_parallel_tool_owns_worker_on_ui_thread(manager, monkeypat
     assert constructed == [app.thread()]
     assert manager.thread_store.lookup("session", "parallel")
     child = ref["executor"]
-    from PyQt5 import sip
-
-    if not sip.isdeleted(child):
-        assert child.wait(3000)
+    assert child.wait(3000)
+    assert child.isFinished()
     assert manager.thread_store.lookup("session","parallel")["status"] == "finished"
 
 
@@ -825,8 +940,8 @@ def test_public_lifecycle_uses_current_turn_and_session(store, manager, monkeypa
 
 
 def test_external_executor_dispatch_without_local_model(store, manager, monkeypatch):
-    from app.core.conversation.agent import Agent
-    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.conversation_engine.core.conversation.agent import Agent
+    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     agent = Agent.from_dict({"name": "remote", "executor": {"kind": "acp", "provider": "fixture"}})
     manager._agent_manager.get_agent = lambda name: agent
@@ -851,16 +966,16 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
 
 
 def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch):
-    from app.core.conversation.agent import Agent
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.conversation_engine.core.conversation.agent import Agent
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     plugins = UIPluginRegistry()
     registry = SubAgentExecutorRegistry()
     monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
     source = tmp_path / "ui" / "__init__.py"
     source.parent.mkdir()
-    code = """from app.plugins.sdk import ExternalSubAgentExecutor
+    code = """from drifox_zero.sdk import ExternalSubAgentExecutor
 
 class Remote(ExternalSubAgentExecutor):
     def execute_turn(self, messages, model):
@@ -895,8 +1010,8 @@ def register_ui(registry):
 
 def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
     pytest.importorskip("acp", reason="通过 uv run --with agent-client-protocol 安装可选协议测试依赖")
-    from app.core.conversation.agent import AgentManager
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     demo = Path(__file__).parent / "e2e" / "acp-echo"
     registry = UIPluginRegistry()
@@ -921,7 +1036,7 @@ def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("tier", ["top", "high", "medium", "basic"])
 def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier):
-    from app.core.conversation.agent import Agent
+    from plugins.conversation_engine.core.conversation.agent import Agent
 
     settings = {"tiered_models": True, "subagent_model": "Common:shared", f"model_{tier}": f"Provider:{tier}"}
     pool = {
@@ -959,7 +1074,7 @@ def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier)
 
 
 def test_preset_discovery_searches_full_catalog_before_paging(manager):
-    from app.core.conversation.agent import Agent
+    from plugins.conversation_engine.core.conversation.agent import Agent
 
     agents = [
         Agent.from_dict({"name": f"role-{i:03}", "description": "常规分析" * 80, "mode": "subagent"})
@@ -992,8 +1107,8 @@ def test_preset_discovery_searches_full_catalog_before_paging(manager):
     assert not tools._list_impl(ctx, limit="6").success
 
     from importlib import import_module
-    from app.core.context.pipeline import ContextPipeline
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
     tiers = ContextPolicyRegistry()
     for name in ("tool_normalize", "tool_offload", "tool_shape", "codex_tool_output"):
@@ -1033,7 +1148,7 @@ def test_dispatch_name_snapshot_and_legacy_history(manager, monkeypatch):
 
 
 def test_checkpoint_only_appends_changed_interval_and_cursor(store):
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     start(store)
     conn = DatabaseManager()._conn
@@ -1094,7 +1209,7 @@ def test_legacy_checkpoint_and_retry_after_failed_insert(store, monkeypatch):
 def test_stream_chunks_commit_before_the_deferred_write_window(store, tmp_path, monkeypatch):
     import sqlite3
 
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(DatabaseManager, "COMMIT_DELAY_SECONDS", 30)
     start(store)
@@ -1160,7 +1275,7 @@ def test_stream_recovery_after_disconnect_keeps_retries_separate(store, manager,
 
 
 def test_task_snapshot_dedup_and_event_log_projection(store, manager):
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     start(store)
     task = manager._task_store
@@ -1184,3 +1299,209 @@ def test_task_snapshot_dedup_and_event_log_projection(store, manager):
     assert task.update_status("first", "finished", result="done", event_logs=True)
     assert task.get("first")["result"] == "done"
     assert task.get("first")["logs"] == projected
+
+
+def test_live_process_blocks_second_sqlite_connection_until_exit(tmp_path, store):
+    """两个真实 PID 共享 SQLite，进程退出后未确认的租约可以立即接管。"""
+    import subprocess
+    import sys
+
+    child = """
+import importlib.util
+import os
+import psutil
+import sys
+from plugins.session_storage.capabilities.db_guard import PluginDBProxy
+from plugins.session_storage.utils.db_manager import DatabaseManager
+
+spec = importlib.util.spec_from_file_location('thread_store', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+db = DatabaseManager()
+db.connect(sys.argv[2])
+store = mod.AgentThreadStore(PluginDBProxy("system-subagent"), f"{os.getpid()}@{psutil.Process().create_time():.3f}")
+store.start("remote", "remote", "session", "session", "", "explore", "检查", "", "model")
+report = store.publish("remote", "report", "进展")
+assert store.claim(report)
+assert store.finish("remote", "finished", "结果")
+store.start("working", "working", "other", "other", "", "explore", "仍在执行", "", "model")
+print("REPORT " + report, flush=True)
+sys.stdin.readline()
+assert store.find_turn("other", "working")["status"] == "running"
+assert len(store.deliveries("session")) == 2
+db.close()
+"""
+    store.ensure()
+    with subprocess.Popen(
+        [sys.executable, "-c", child, str(PLUGIN / "services/thread_store.py"), str(tmp_path / "threads.sqlite")],
+        cwd=PLUGIN.parents[1],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as proc:
+        try:
+            report = next(line.strip().split()[1] for line in proc.stdout if line.startswith("REPORT "))
+            store.recover_retired_service(runtime.SubAgentTaskStore(store.db))
+            assert store.find_turn("other", "working")["status"] == "running"
+            assert not store.pending_session_ids()
+            assert not store.deliveries("session")
+            assert not store.claim(report)
+            assert not store.claim("final-remote")
+            store.acknowledge(report)
+            store.acknowledge("final-remote")
+        finally:
+            proc.communicate("\n", timeout=10)
+        assert proc.returncode == 0
+    assert [row["event_id"] for row in store.deliveries("session")] == [report, "final-remote"]
+    assert store.claim(report)
+    store.acknowledge(report)
+    assert store.claim("final-remote")
+
+
+def test_busy_prewrite_is_not_a_receipt_and_idle_polled_again(store, manager):
+    start(store)
+    key = store.publish("first", "report", "进展")
+    message = {
+        "role": "user", "_delivery_id": key, "_hook_injected": True, "_hook_event": "SubAgentMessage",
+        "_subagent_mail": {"event_id": key, "kind": "report", "body": "进展", "pending": True},
+    }
+    assert store.claim(key)
+    store.extend_lease(key)
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[message])
+    manager._session_storage = lambda: {"session": {"messages": [deepcopy(message)]}}
+    manager._engine_busy_getter = lambda sid: True
+    sent = []
+    manager.set_session_send(lambda text, **kw: sent.append(kw["event_id"]) or True)
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and sent == []
+    manager._engine_busy_getter = lambda sid: False
+    deferred = {key}
+    manager._parent_session = SimpleNamespace(
+        owns=lambda sid: True, get_current_session=lambda sid: manager._current_session(),
+        deferred_mail=lambda sid: deferred,
+    )
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and sent == []
+    deferred.clear()
+    manager.deliver_parent_events()
+    assert sent == [key]
+    message["_subagent_mail"].pop("pending")
+    manager.deliver_parent_events()
+    assert sent == [key] and not store.deliveries("session")
+
+
+def test_turn_headers_ordered_within_session_even_without_logs(store):
+    start(store)
+    assert store.finish_if_drained("first", "ok")
+    store.start("another", "first", "session", "session", "first", "explore", "follow", "", "model")
+    assert store.turn_headers("other", "first") == []
+    assert store.turn_headers("session", "foreign") == []
+    assert [(r["turn_id"], r["prompt"], r["status"]) for r in store.turn_headers("session", "first")] == [
+        ("first", "question", "finished"), ("another", "follow", "running"),
+    ]
+
+
+def test_parent_shutdown_archives_before_executor_leaves_request(store, manager, monkeypatch):
+    entered, release = Event(), Event()
+
+    def respond(self, messages, *args):
+        entered.set()
+        assert release.wait(5)
+        return "迟到的结果", [], ""
+
+    monkeypatch.setattr(runtime.SubAgentExecutor, "_make_api_call", respond)
+    ref = {}
+    assert manager.execute_task("active", "explore", "等待关闭", session_id="session", executor_ref=ref)
+    worker = ref["executor"]
+    try:
+        assert entered.wait(5)
+        manager.cancel_all("父会话连接已关闭")
+        assert store.lookup("session", "active")["status"] == "cancelled"
+        assert manager._task_store.get("active")["status"] == "cancelled"
+        assert not manager.get_running_tasks()
+        # 旧任务退出时数据库能力可能已经被撤销，终态不能依赖工作线程退出后回写。
+        assert worker._log_store_callback is None
+        assert worker.thread_store is None
+        manager.cancel_all("重复关闭")
+    finally:
+        release.set()
+        worker.wait(5000)
+    assert not worker.isRunning()
+    assert [(e["kind"], e["terminal"]) for e in store.deliveries("session")] == [("final", "cancelled")]
+    assert manager._task_store.get("active")["status"] == "cancelled"
+
+
+def test_reenable_reconciles_revoked_service_without_cancelling_other_processes(store, manager, monkeypatch):
+    peer = AgentThreadStore(store.db, f"{os.getpid()}@0")
+    peer.ensure()
+    store.ensure()
+    peer.start("peer", "peer", "other", "other", "", "remote", "", "", "model")
+    entered, release = Event(), Event()
+
+    def respond(self, messages, *args):
+        entered.set()
+        assert release.wait(5)
+        return "迟到的结果", [], ""
+
+    monkeypatch.setattr(runtime.SubAgentExecutor, "_make_api_call", respond)
+    ref = {}
+    assert manager.execute_task("old", "explore", "等待", session_id="session", executor_ref=ref)
+    worker = ref["executor"]
+    try:
+        assert entered.wait(5)
+        # 旧服务卸载时已经失去 storage.db。不能靠卸载回调写入，也不能等 PID 消失。
+        with monkeypatch.context() as revoked:
+            revoked.setattr(store, "finish", lambda *a: pytest.fail("试图使用已撤销的数据库能力"))
+            manager.cancel_all("服务已停用", persist=False)
+        assert not manager.get_running_tasks()
+        assert worker._log_store_callback is None and worker.thread_store is None
+        new_store = AgentThreadStore(store.db, store.owner)
+        new_store.recover_retired_service(manager._task_store)
+        new_store.recover_retired_service(manager._task_store)
+        assert new_store.find_turn("session", "old")["status"] == "cancelled"
+        assert manager._task_store.get("old")["status"] == "cancelled"
+        assert peer.find_turn("other", "peer")["status"] == "running"
+        assert [e["terminal"] for e in new_store.deliveries("session")] == ["cancelled"]
+        new_store.start("next", "old", "session", "session", "old", "explore", "继续", "", "model")
+        other_window = AgentThreadStore(store.db, store.owner)
+        assert other_window.find_turn("session", "next")["status"] == "running"
+    finally:
+        release.set()
+        worker.wait(5000)
+    assert not worker.isRunning()
+    assert manager._task_store.get("old")["status"] == "cancelled"
+
+
+def test_unwritten_live_receipt_retries_storage_only_when_idle(store, manager):
+    start(store)
+    key = store.publish("first", "report", "进展")
+    message = {
+        "role": "user", "_delivery_id": key, "_hook_injected": True, "_hook_event": "SubAgentMessage",
+        "_subagent_mail": {"event_id": key, "kind": "report", "body": "进展"},
+    }
+    assert store.claim(key)
+    current = SimpleNamespace(session_id="session", messages=[message])
+    disk = {"session": {"messages": []}}
+    attempts = []
+
+    def persist(sid, event_id):
+        attempts.append((sid, event_id))
+        if len(attempts) == 1:
+            return False
+        disk[sid]["messages"] = deepcopy(current.messages)
+        return True
+
+    manager._current_session = lambda: current
+    manager._session_storage = lambda: disk
+    manager._parent_session = SimpleNamespace(
+        owns=lambda sid: True, get_current_session=lambda sid: current, persist_mail_receipt=persist,
+    )
+    manager.set_session_send(lambda *args, **kwargs: pytest.fail("已读来信不能再次触发模型"))
+    manager._engine_busy_getter = lambda sid: True
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and not attempts
+    manager._engine_busy_getter = lambda sid: False
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and attempts == [("session", key)]
+    manager.deliver_parent_events()
+    assert attempts == [("session", key)] * 2
+    manager.deliver_parent_events()
+    assert not store.deliveries("session") and len(attempts) == 2

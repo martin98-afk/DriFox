@@ -40,28 +40,74 @@ html, body { overflow: hidden; }
     #root .tree-head .search .clear { right: 1px; }
 }
 .search-info {
+    position: relative;
     display: flex;
     align-items: center;
     flex: none;
     gap: 6px;
-    min-height: 24px;
-    padding: 1px 5px 4px;
+    min-height: 28px;
+    padding: 1px 4px 5px;
+    margin-bottom: 4px;
     font-size: .82em;
     color: var(--text-secondary);
 }
-.search-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 数量固定在左侧，快捷键在窄侧栏让位给检索范围或正文搜索状态。 */
+.search-summary, .search-shortcuts { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.search-summary { flex: 1; min-width: 0; overflow: hidden; }
+.result-count {
+    flex: none;
+    color: var(--accent);
+    background: var(--hover);
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-weight: var(--fw-medium);
+    font-variant-numeric: tabular-nums;
+}
+.result-progress {
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    bottom: 0;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--hover);
+    pointer-events: none;
+}
+.result-progress i {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--accent);
+    transform-origin: left;
+}
+.search-info.motion .result-progress i { transition: transform var(--dur-hover) var(--ease-hover); }
+.result-context { overflow: hidden; text-overflow: ellipsis; }
+.search-shortcuts kbd {
+    font: inherit;
+    line-height: 1.25;
+    min-width: 1.6em;
+    text-align: center;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 3px;
+}
+@media (max-width: 250px) {
+    .search-shortcuts { display: none; }
+}
 #root .clear-status, #root .tree-head .filtered {
     flex: none;
     color: var(--accent);
     background: var(--hover);
 }
 #root .clear-status:hover { background: var(--selected); }
-#root .tree-body .key-active {
-    background-color: var(--hover);
-    box-shadow: inset 0 0 0 1px var(--accent);
+/* 键盘选中和工作台搜索使用同一条强调色竖线，避免焦点框挤到双行文字。 */
+#root .tree-body .list-item.key-active {
+    background: var(--selected);
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 .result-lines {
     flex: 1;
+    padding-left: 3px;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -122,10 +168,39 @@ html, body { overflow: hidden; }
 .tree-body .list-item + .list-item { border-top: none; }
 /* 导航和项目名为第一层，会话标题降半档。高亮绝不改变行高和命中范围。 */
 #root .tree-body .pick { font-size: .94em; font-weight: 400; }
+.tree-body .history.pointer-hover, .tree-body .archived.pointer-hover,
+.tree-body .project.pointer-hover { background: var(--hover); }
 /* 当前会话只用柔和底色区分，不改变标题字重或缩进。 */
 #root .tree-body .current {
     background: var(--hover);
     background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+/* 点选后在行内给出短促的强调色反馈，不移动文字和右侧操作列。 */
+#root .tree-body .key-active .pick,
+#root .tree-body .opening .pick, #root .tree-body .opening .member-row { position: relative; }
+#root .tree-body .list-item.opening {
+    background: var(--selected);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.tree-body .key-active .pick::before,
+.tree-body .opening .pick::before, .tree-body .opening .member-row::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    left: 0;
+    top: 24%;
+    height: 52%;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+}
+.tree-body.motion .key-active .pick::before,
+.tree-body.motion .opening .pick::before, .tree-body.motion .opening .member-row::before {
+    animation: history-press var(--dur-hover) var(--ease-hover);
+}
+@keyframes history-press {
+    from { transform: scaleY(.35); }
+    to { transform: scaleY(1); }
 }
 #root .tree-body .project-name { font-weight: 600; }
 .tree-body .draft { font-size: .94em; }
@@ -133,6 +208,18 @@ html, body { overflow: hidden; }
 #root .tree-body .more button { color: inherit; }
 .tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .84em; padding-left: 6px; font-weight: 500; }
 .tree-body .empty-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+#root .tree-body .new-in-project {
+    flex: 1;
+    min-width: 0;
+    padding: 0 6px;
+    gap: 5px;
+    color: var(--accent);
+    cursor: pointer;
+    border-radius: 6px;
+}
+#root .tree-body .new-in-project:hover, #root .tree-body .new-in-project:focus-visible {
+    background: var(--hover);
+}
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
 /* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，CSS 箭头指示展开态 */
@@ -159,7 +246,7 @@ html, body { overflow: hidden; }
 #root .tree-body .label .section-toggle[aria-expanded="true"] .section-caret {
     transform: rotate(45deg);
 }
-/* 分组标题右侧动作按钮：仅 hover / 键盘聚焦时显示，不常态占宽挤标题 */
+/* 项目操作常显，其他分组动作在悬停或聚焦时显示。 */
 #root .tree-body .label .label-actions {
     flex: none;
     display: none;
@@ -175,6 +262,7 @@ html, body { overflow: hidden; }
     width: 20px;
     height: 20px;
 }
+#root .tree-body .label .project-actions,
 #root .tree-body .label:hover .label-actions,
 #root .tree-body .label.pointer-hover .label-actions,
 #root .tree-body .label:focus-within .label-actions {
@@ -226,25 +314,24 @@ html, body { overflow: hidden; }
     display: flex;
 }
 /* 新增会话行不做透明度淡入：Servo 下 CSS 动画逐帧整幅重绘，停在起始帧还会让标题持续发灰。
-   加载更多行可展开；分区及项目开合由同一动画帧驱动。 */
-#root .tree-body:not(.list-virtual) .list-item.expanding {
-    animation: tree-row-expand 160ms ease-out both;
-    overflow: hidden;
-}
+   加载更多、分区及项目开合统一按组裁切。 */
 #root .tree-body:not(.list-virtual) .list-item[data-folding] {
     animation: none;
     height: var(--fold-height);
-    opacity: var(--fold-opacity);
     pointer-events: none;
+    align-items: flex-start;
+}
+/* 外层只负责裁切。内层保持正常行高和顶部位置，避免半行时文字、图标向上漂移。 */
+#root .tree-body .list-item[data-folding] > * {
+    height: var(--row-height);
+}
+#root .tree-body .list-item[data-folding] > span {
+    line-height: var(--row-height);
 }
 .tree-body.motion .section-caret { transition: transform 140ms ease-out; }
-@keyframes tree-row-expand {
-    from { height: 0; opacity: 0; }
-    to { height: var(--row-height); opacity: 1; }
-}
 
 /* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
-   符号为静态小号（不挂 .run-state，避免被 Qt 覆盖层按 14px 帧重画）；
+   运行中小环由 Qt 覆盖层按 11px 播放，等待和出错保留静态小点；
    hover/聚焦时摘要让位给置顶/更多/新建按钮，与 .project > .tool 显隐联动。 */
 #root .tree-body .project-state-counts {
     flex: none;
@@ -270,12 +357,15 @@ html, body { overflow: hidden; }
     border: 1.7px solid var(--border);
     border-top-color: var(--accent);
 }
+html.run-state-overlay #root .tree-body:not(.run-state-scrolling):not(.run-state-animating) .state-count.running .state-dot {
+    border-color: transparent;
+}
 #root .tree-body .state-count.waiting .state-dot { background: #f59e0b; }
 #root .tree-body .state-count.error .state-dot { background: var(--danger); }
 #root .tree-body .project:hover > .project-state-counts,
 #root .tree-body .project.pointer-hover > .project-state-counts,
 #root .tree-body .project:focus-within > .project-state-counts { display: none; }
-/* 折叠/展开的几何动画只在非虚拟行生效（见上）；虚拟列表只做透明度淡入。 */
+/* 虚拟列表始终使用固定行高。 */
 #root .tree-body .indent { padding-left: 24px; }
 .tree-body .more { color: var(--text-muted); font-size: .82em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
@@ -300,6 +390,32 @@ html, body { overflow: hidden; }
     mask-image: none;
 }
 .tree-body .caption-text { display: inline-block; }
+#root .tree-body .pick.branch-caption::after {
+    content: "分支";
+    flex: none;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: .84em;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--accent);
+    background: var(--selected);
+}
+/* Servo 不支持 mask-image。用同一主题的细线提示长标题的阅读位置，不盖住末字。 */
+.tree-body .caption[data-slide] { position: relative; }
+.tree-body .caption[data-slide]::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 25%;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    opacity: .38;
+    transform: translateX(var(--read-position));
+    pointer-events: none;
+}
 /* 时间和按钮叠在同一格，由较宽者决定列宽。状态点在右侧独立列，移入时不挪动 Qt 覆盖层。 */
 #root .tree-body .chat-side {
     flex: none;

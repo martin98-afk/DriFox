@@ -22,9 +22,9 @@
 import time
 from unittest.mock import MagicMock
 
-# 注意：不得在此插入 "app" 到 sys.path——app/plugins（regular package）会
+# 注意：不得在此插入 "app" 到 sys.path——drifox-zero/drifox_zero（regular package）会
 # 劫持顶层 `plugins.*` 命名空间解析。仓库根已由 pytest rootdir 提供。
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
 
 
 def _make_win(**overrides):
@@ -198,7 +198,7 @@ def test_wire_user_scroll_input_registers_forward_hook(monkeypatch):
     """
     registered = []
     monkeypatch.setattr(
-        "app.widgets.conversation.scroll_follow_mixin.set_wheel_input_hook",
+        "plugins.qt_frontend.widgets.conversation.scroll_follow_mixin.set_wheel_input_hook",
         lambda area, hook, *, with_event: registered.append((area, hook, with_event)),
     )
     win = _make_win()

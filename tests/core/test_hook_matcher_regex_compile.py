@@ -12,7 +12,7 @@
 import pytest
 from loguru import logger
 
-from app.core.hooks.hook_manager import HookMatchRule
+from plugins.conversation_engine.core.hooks.hook_manager import HookMatchRule
 
 
 def _ctx(event: str = "PostAssistantMessage", **kw) -> dict:

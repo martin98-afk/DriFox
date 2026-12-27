@@ -10,6 +10,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from drifox_zero.sdk import use
+
+session_records = use("service.session_storage:session_records")
+
 
 class SqliteStorageEngine:
     """SQLite 存储引擎 — 薄包装现有 SessionRepository（行为零变化）"""
@@ -17,9 +21,13 @@ class SqliteStorageEngine:
     id = "sqlite"
 
     def __init__(self, db_dir: str = None):
-        from app.core.store.session_store import SessionStore
 
-        store = SessionStore(db_dir=db_dir) if db_dir is not None else SessionStore.get_instance()
+
+        store = (
+            session_records.SessionStore(db_dir=db_dir)
+            if db_dir is not None
+            else session_records.SessionStore.get_instance()
+        )
         # 复用 SessionStore 内部已初始化的 SessionRepository，避免重复构造连接池；
         # SessionRepository 期望的是 DatabaseManager，而非 SessionStore 本身。
         self._repo = store.session_repo
@@ -72,6 +80,9 @@ class SqliteStorageEngine:
 
     def get_full_session(self, session_id: str) -> dict | None:
         return self._repo.get_full_session(session_id) if self._repo is not None else None
+
+    def get_usage_messages(self, session_id: str) -> list[dict] | None:
+        return self._store.get_usage_messages(session_id)
 
     def get_message_window(self, session_id: str, **kwargs) -> dict:
         return self._store.get_message_window(session_id, **kwargs)
@@ -145,11 +156,19 @@ class SqliteStorageEngine:
     def force_cleanup_project(self, project_name: str) -> bool:
         return self._store.force_cleanup_project(project_name)
 
-    def record_file_operation(self, session_id: str, call_id: str, tool_name: str, file_path: str, backup_path: str) -> bool:
+    def record_file_operation(
+        self, session_id: str, call_id: str, tool_name: str, file_path: str, backup_path: str
+    ) -> bool:
         return self._store.record_file_operation(session_id, call_id, tool_name, file_path, backup_path)
 
     def get_file_operations_by_call_id(self, session_id: str, call_id: str):
         return self._store.get_file_operations_by_call_id(session_id, call_id)
+
+    def get_file_operations_for_calls(self, session_id, call_ids):
+        return self._store.get_file_operations_for_calls(session_id, call_ids)
+
+    def remove_file_backups(self, paths):
+        return self._store.remove_file_backups(paths)
 
     def get_all_file_operations(self, session_id: str):
         return self._store.get_all_file_operations(session_id)

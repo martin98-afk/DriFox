@@ -8,8 +8,8 @@ from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets import simple_hover_tooltip as tips
-from app.widgets.message_footer import FooterActions
+from plugins.qt_frontend.widgets import simple_hover_tooltip as tips
+from plugins.qt_frontend.widgets.message_footer import FooterActions
 
 pytestmark = pytest.mark.perf
 

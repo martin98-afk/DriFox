@@ -5,12 +5,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
+from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode(PANEL_MODE_LIST, persist=False)
     qtbot.addWidget(p)
@@ -32,7 +32,7 @@ def dialog_factory():
         instances.append(m)
         return m
 
-    with patch("app.widgets.common_dialogs.InfoDialog", side_effect=_make_dialog) as factory:
+    with patch("plugins.qt_frontend.widgets.common_dialogs.InfoDialog", side_effect=_make_dialog) as factory:
         yield factory, instances
 
 

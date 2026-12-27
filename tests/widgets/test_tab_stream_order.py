@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 from tests.widgets.test_virtual_scroll_recycle_rebuild_loop import BATCH, win  # noqa: F401
 
 

@@ -3,14 +3,14 @@
 
 from datetime import datetime
 
-import app.utils.history_manager as history_module
-from app.utils.history_manager import HistoryManager
+import plugins.session_storage.utils.history_manager as history_module
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 NOW = datetime(2026, 6, 1, 12, 0, 0).timestamp()
 
 
 def _make_manager(monkeypatch, tmp_path):
-    monkeypatch.setattr(history_module, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     manager = HistoryManager()
     manager._history_loaded = True

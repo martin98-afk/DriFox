@@ -1,6 +1,6 @@
 """回归测试：用户插话到达后，待执行工具调用应被配对取消。"""
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 
 def test_interject_skips_pending_tool_calls_with_protocol_results():

@@ -4,9 +4,9 @@ from PyQt5.QtCore import QEvent, Qt, QVariantAnimation
 from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets import simple_hover_tooltip as tips
-from app.widgets.message_footer import FooterActions
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets import simple_hover_tooltip as tips
+from plugins.qt_frontend.widgets.message_footer import FooterActions
 
 
 def test_footer_hover_uses_declared_delay_and_no_redundant_filter(qapp, qtbot):

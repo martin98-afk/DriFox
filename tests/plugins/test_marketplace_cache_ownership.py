@@ -64,8 +64,8 @@ def test_purge_skips_redirected_cache_and_module(installer, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("name", ["file-tree", "system-cleaner", "agent_trace", "assistant_hub"])
 def test_builtin_registration_leaves_another_ui_package_intact(name, qapp, monkeypatch):
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry()
     caps = CapabilityRegistry()

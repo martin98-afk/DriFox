@@ -7,7 +7,7 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
-from app.widgets import title_drag
+from plugins.qt_frontend.widgets import title_drag
 
 
 class _WindowBar:
@@ -119,7 +119,7 @@ def test_native_title_button_click_and_drag_cancel(qapp, monkeypatch):
 
 
 def test_web_title_drag_uses_host_native_move_and_maximize(qapp, monkeypatch):
-    from app.widgets import web_title_bar
+    from plugins.qt_frontend.widgets import web_title_bar
 
     monkeypatch.setattr(web_title_bar, "sys", SimpleNamespace(platform="win32"))
     window = QWidget()

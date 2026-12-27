@@ -20,7 +20,7 @@ import sys
 from typing import Any, Dict, List
 
 from loguru import logger
-from app.plugins.sdk import tool_registry_api
+from drifox_zero.sdk import tool_registry_api
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 _CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash", "programmatic"})
@@ -37,8 +37,41 @@ def _get_manager():
     return mod.AssistantManager.get_instance()
 
 
+def _without_learning(schemas):
+    """关闭接管时，不向模型推荐不可用的验收和经验检索。保留注册表原定义。"""
+    for index, schema in enumerate(schemas):
+        fn = schema.get("function", {})
+        if fn.get("name") != "tool_search":
+            continue
+        # 同名覆盖或其他过滤器已改写契约时不裁剪。注册表不可读也不能中断后续角色过滤。
+        try:
+            api = _tool_api()
+            entry = api["get"]("tool_search") if api else None
+            if not entry or entry.source != "plugin:assistant_hub" or entry.schema["function"] != fn:
+                return schemas
+        except Exception:
+            return schemas
+        params = fn.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        mode = props.get("mode") if isinstance(props, dict) else None
+        if not isinstance(mode, dict) or mode.get("enum") != ["search", "discover", "list", "experience"]:
+            return schemas
+        optional = {"checks", "experience_id"}
+        if not optional.issubset(props) or optional.intersection(params.get("required") or ()):
+            return schemas
+        visible = {key: value for key, value in props.items() if key not in optional}
+        visible["mode"] = {**mode, "enum": mode["enum"][:-1], "description": "默认 search，discover 找组合，list 列目录"}
+        updated = {**fn, "parameters": {**params, "properties": visible}}
+        result = list(schemas)
+        result[index] = {**schema, "function": updated}
+        return result
+    return schemas
+
+
 def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
     """按会话归属助手的档位裁剪 schema 列表（ToolRegistry schema 过滤器协议）。"""
+    if (ctx or {}).get("ai_capability_management") is False:
+        schemas = _without_learning(schemas)
     mgr = _get_manager()
     if mgr is None or not schemas:
         return schemas
@@ -109,7 +142,7 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
     if mode == "none":
         return []
     # readonly：仅安全类工具（registry danger 驱动；mcp__ 工具按启发式兜底）
-    from app.plugins.sdk import DANGER_SAFE, classify_tool_danger
+    from drifox_zero.sdk import DANGER_SAFE, classify_tool_danger
 
     kept = []
     for s in schemas:

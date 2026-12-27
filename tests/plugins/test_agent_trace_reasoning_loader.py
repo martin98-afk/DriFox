@@ -51,7 +51,7 @@ def test_reasoning_loader_returns_content(monkeypatch):
 
 
 def test_reasoning_loader_safe_on_missing_engine(monkeypatch):
-    import app.core.conversation.backend as backend_mod
+    import plugins.conversation_engine.core.conversation.backend as backend_mod
 
     monkeypatch.setattr(backend_mod, "get_session_storage", lambda: SimpleNamespace())
     c = _bare_collector()
@@ -60,7 +60,7 @@ def test_reasoning_loader_safe_on_missing_engine(monkeypatch):
 
 
 def test_reasoning_loader_safe_on_exception(monkeypatch):
-    import app.core.conversation.backend as backend_mod
+    import plugins.conversation_engine.core.conversation.backend as backend_mod
 
     def boom():
         raise RuntimeError("db down")

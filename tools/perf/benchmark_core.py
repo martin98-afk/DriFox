@@ -54,7 +54,7 @@ SELF = Path(__file__).resolve()
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 # proc_pid_rusage 接收缓冲：系统按 flavor 完整结构体写入，缓冲不足会越界写。
-# 本仓既有实现（app/utils/_startup_probe.py）实测 240 字节会写坏堆，故留 1KB。
+# 本仓既有实现（plugins/foundation/utils/_startup_probe.py）实测 240 字节会写坏堆，故留 1KB。
 FP_BUF_SIZE = 1024
 FP_OFFSET = 16 + 7 * 8  # ri_uuid[16] + 前 7 个 uint64 = ri_phys_footprint
 FP_FLAVOR_V4 = 4
@@ -299,7 +299,7 @@ _PYCACHE_SKIP_PARTS = {
 
 
 def _purge_project_pycache() -> int:
-    """删除项目自身的 __pycache__（app/、tools/、根、plugins/），返回删除目录数。
+    """删除项目自身的 __pycache__（drifox-zero/、tools/、根、plugins/），返回删除目录数。
 
     **不碰** `.venv/lib/python*/site-packages/`：用户真实场景里第三方 pyc 一直都在，
     把它们一起清掉会造出 2590ms 的合成冷启动（实测第三方 pyc 占其中 ~1.8s，
@@ -629,8 +629,8 @@ def _bench_stream(app, *, v2: bool, frames: int) -> dict:
     """
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     os.environ["DRIFOX_RENDER_V2"] = "1" if v2 else "0"
     pool = WebViewPool.get_instance()
@@ -704,7 +704,7 @@ def _bench_full_render(app, rounds: int = 7) -> dict:
     """
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     holder = QWidget()
     holder.resize(1000, 800)
@@ -748,7 +748,7 @@ def _bench_full_render(app, rounds: int = 7) -> dict:
 
 
 def _new_servo_card(holder, *, streaming: bool):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
     holder.layout().addWidget(card)
@@ -761,7 +761,7 @@ def _bench_card_build(app, rounds: int = 5) -> dict:
     """卡片构建：首建（新建 viewer）与池化复用（WebViewPool.acquire）两条路径。"""
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     pool = WebViewPool.get_instance()
     md = "# 标题\n\n正文 **加粗** 与 `代码`。\n\n- 项目一\n- 项目二\n\n" * 6
@@ -812,7 +812,7 @@ def _bench_scroll(app, cards: int = 200, step_px: int = 40) -> dict:
     """滚动帧耗时：200 张固定高度消息卡（虚拟滚动的占位态）逐段推进滚动条。"""
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     t_card0 = time.perf_counter()
     scroll = QScrollArea()

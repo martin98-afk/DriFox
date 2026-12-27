@@ -15,7 +15,7 @@ class _FakeBT:
 
 
 def _make_executor(tmp_path):
-    from app.core.tools.tool_executor import ToolExecutor
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 
     ex = ToolExecutor.__new__(ToolExecutor)
     ex._backend = SimpleNamespace(_window_id="test-capability")
@@ -29,7 +29,7 @@ def _make_executor(tmp_path):
 
 
 def _run(executor, source, captured):
-    from app.core.tools.tool_executor import ToolExecutor
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 
     def impl(tool_ctx=None, **kwargs):
         captured.append(tool_ctx)
@@ -45,7 +45,7 @@ def _run(executor, source, captured):
 
 
 def _fake_pm(monkeypatch, manifest):
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     fake = SimpleNamespace(get_plugin=lambda name: SimpleNamespace(manifest=manifest, path=""))
     monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: fake))
@@ -53,8 +53,8 @@ def _fake_pm(monkeypatch, manifest):
 
 @pytest.fixture(autouse=True)
 def _fresh_registry():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()

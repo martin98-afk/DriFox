@@ -5,7 +5,7 @@
   },
   "name": "system-providers",
   "display_name": {
-      "zh": "内置供应商"
+    "zh": "内置供应商"
   },
   "description": "DriFox 内置供应商定义：DeepSeek / 智谱 / 通达 / 阿里 / 火山 / MiniMax / SiliconFlow / Gemini / 百度 / OpenCode / CodeBuddy",
   "version": "1.2.0",
@@ -20,7 +20,10 @@
     "providers": true
   },
   "capabilities": [
-    "ui.notify"
+    "ui.notify",
+    "service.extension_host:plugin_config_store",
+    "service.foundation:configuration",
+    "service.foundation:settings"
   ],
   "config_schema": {
     "title": "CodeBuddy 自动任务",

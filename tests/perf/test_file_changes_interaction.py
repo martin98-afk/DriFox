@@ -48,7 +48,7 @@ def test_change_panel(qtbot, qapp, tmp_path):
 
 
 def test_switch_undo_preview(qtbot, qapp, tmp_path, monkeypatch):
-    from app.widgets import file_undo_review
+    from plugins.qt_frontend.widgets import file_undo_review
 
     host = QWidget()
     qtbot.addWidget(host)

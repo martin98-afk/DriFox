@@ -12,15 +12,15 @@ import pytest
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QLabel
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
 def card_factory(monkeypatch, qapp):
     """构造 ProviderListSettingCard，注册表与配置项均为隔离替身"""
-    from app.ui import ConfigItem
+    from plugins.qt_frontend.qt import ConfigItem
 
-    from app.widgets.cards.settings import provider_setting_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_setting_card as mod
 
     def _make(providers: dict, declared: list) -> "mod.ProviderListSettingCard":
         reg = ProviderRegistry()
@@ -65,7 +65,7 @@ class TestGroupOf:
 
     def test_oauth_beats_coding_plan(self, card_factory):
         """login_hook 存在 → OAuth（即使同时声明了 coding_plan_fetcher）"""
-        from app.widgets.cards.settings.provider_setting_card import _group_of
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
         card_factory(
             {},
@@ -81,14 +81,14 @@ class TestGroupOf:
 
     def test_coding_plan_by_fetcher(self, card_factory):
         """coding_plan_fetcher 非空 → Coding Plan"""
-        from app.widgets.cards.settings.provider_setting_card import _group_of
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
         card_factory({}, [ProviderDef(name="智谱AI", coding_plan_fetcher=lambda c: None)])
         assert _group_of("智谱AI", {}) == "Coding Plan"
 
     def test_coding_plan_by_name_suffix(self, card_factory):
         """未注册插件但名称含 -coding → Coding Plan（自定义命名兜底）"""
-        from app.widgets.cards.settings.provider_setting_card import _group_of
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
         card_factory({}, [])
         assert _group_of("my-coding-plan", {}) == "Coding Plan"
@@ -96,7 +96,7 @@ class TestGroupOf:
 
     def test_local_by_auth_type_and_url(self, card_factory):
         """auth_type=none / api_url 含 localhost → 本地"""
-        from app.widgets.cards.settings.provider_setting_card import _group_of
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
         card_factory({}, [])
         assert _group_of("Ollama", {"认证方式": "none"}) == "本地"
@@ -104,7 +104,7 @@ class TestGroupOf:
 
     def test_default_is_api(self, card_factory):
         """其余归 API"""
-        from app.widgets.cards.settings.provider_setting_card import _group_of
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
         card_factory({}, [ProviderDef(name="DeepSeek")])
         assert _group_of("DeepSeek", {"API_URL": "https://api.deepseek.com"}) == "API"
@@ -144,7 +144,7 @@ class TestGroupedRendering:
 
     def test_items_after_their_group_header(self, card_factory):
         """每个服务商行必须紧跟在自己组头之后（渲染顺序正确）"""
-        from app.widgets.cards.settings.provider_setting_card import ProviderItem
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderItem
 
         card = card_factory(
             self._providers(),
@@ -188,7 +188,7 @@ class TestGroupedRendering:
 
 def test_capability_group_appears_for_declared_type(monkeypatch):
     """注册表声明了非 chat 能力类型 → 服务商墙出现对应能力组（文案映射 + 未知值原样）"""
-    from app.widgets.cards.settings import provider_setting_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_setting_card as mod
 
     class _FakeRegistry:
         @staticmethod
@@ -201,7 +201,7 @@ def test_capability_group_appears_for_declared_type(monkeypatch):
             return _FakeRegistry()
 
     # provider_setting_card 模块级已 import ProviderRegistry，patch 模块属性
-    monkeypatch.setattr(mod, "ProviderRegistry", _Holder)
+    monkeypatch.setattr("plugins.conversation_engine.registries.provider_registry.ProviderRegistry", _Holder)
     assert mod.capability_sections_for_wall() == [("image_generation", "图像生成")]
 
 

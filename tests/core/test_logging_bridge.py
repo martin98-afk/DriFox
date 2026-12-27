@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from loguru import logger as _lz
 
-from app.core.infra.logging_setup import _install_stdlib_logging_bridge
+from plugins.foundation.infra.logging_setup import _install_stdlib_logging_bridge
 
 _READ_DELAY = 0.25  # loguru 异步写入落盘余量
 

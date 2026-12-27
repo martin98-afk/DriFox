@@ -137,7 +137,7 @@ class TestWorkbenchContextHeal:
     """``_build_ui_context()`` 恒含 backend 键，判据必须看值是否有效"""
 
     def test_incomplete_checks_backend_value(self):
-        tree = _parse("app/widgets/workbench_panel.py")
+        tree = _parse("plugins/qt_frontend/widgets/workbench_panel.py")
         cls = _get_class(tree, "WorkbenchPanel")
         method = _get_method(cls, "_page_context_incomplete")
 
@@ -167,7 +167,7 @@ class TestHistoryEntrypoints:
     """历史会话入口必须走浮动卡通道，不得再按 page_id 定位工作台页签"""
 
     def test_open_workbench_history_uses_floating_card(self):
-        tree = _parse("app/widgets/tab_manager_window.py")
+        tree = _parse("plugins/qt_frontend/widgets/tab_manager_window.py")
         cls = _get_class(tree, "TabManagerWindow")
         method = _get_method(cls, "open_workbench_history")
 

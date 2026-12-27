@@ -9,7 +9,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 # registry.py 无第三方重依赖，按路径加载避免全量 app 包初始化
 _spec = importlib.util.spec_from_file_location(
-    "test_schema_filter_registry_mod", str(_ROOT.parent / "app" / "tools" / "registry.py")
+    "test_schema_filter_registry_mod", str(_ROOT.parent / "plugins" / "tool_runtime" / "toolkit" / "registry.py")
 )
 _mod = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault("test_schema_filter_registry_mod", _mod)

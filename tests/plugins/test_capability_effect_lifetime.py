@@ -6,9 +6,10 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.providers import session_lifecycle, ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from plugins.qt_frontend.capabilities import session_lifecycle
+from plugins.foundation.capabilities import ui_core
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 @pytest.fixture
@@ -160,7 +161,7 @@ def test_background_revocation_detaches_bridges_on_main_thread(reg, qtbot, monke
 
 @pytest.mark.parametrize("reason", ["replace", "unregister", "revoke", "batch"])
 def test_failed_cleanup_cannot_interrupt_other_retirements(reg, monkeypatch, reason):
-    from app.plugins.capabilities.injection import BoundResource
+    from drifox_zero.capabilities.injection import BoundResource
 
     cid = "process.start"
     calls = []
@@ -193,7 +194,7 @@ def test_failed_cleanup_cannot_interrupt_other_retirements(reg, monkeypatch, rea
 
 
 def test_reassigning_a_legacy_service_retires_only_old_alias_resources(reg):
-    from app.plugins.capabilities.injection import BoundResource
+    from drifox_zero.capabilities.injection import BoundResource
 
     cid = "process.start"
     calls = []

@@ -15,9 +15,9 @@
 import sys
 from pathlib import Path
 
-from app.plugins import deps_loader
-from app.plugins.deps_loader import ensure_deps_on_path
-from app.plugins.managers.plugin_manager import PluginInfo, PluginManager, _pick_deps_winner
+from drifox_zero import deps_loader
+from drifox_zero.deps_loader import ensure_deps_on_path
+from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager, _pick_deps_winner
 
 
 def _info(tmp_path: Path, name: str, specs, plugin_type: str = "user") -> PluginInfo:
@@ -59,6 +59,8 @@ class TestDepsConflictGate:
             assert a.load_blocked is False
             assert "httpx" in b.deps_conflict_reason
             assert "aaa" in b.deps_conflict_reason
+            assert "httpx <0.24" in b.deps_conflict_reason
+            assert "httpx >=0.28" in b.deps_conflict_reason
             assert b.load_blocked is True
             # 让出方 deps 路径已摘除，不再污染 sys.path
             assert not any(str(b.path) in p for p in sys.path)
@@ -131,7 +133,7 @@ class TestDiagnosticsIntegration:
         漏了这段，插件因冲突或平台门禁被拦时，报告会显示「一切正常」，
         与用户看到的现象完全相反。
         """
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         a = _info(tmp_path, "aaa", ["httpx>=0.28"], "system")
         b = _info(tmp_path, "bbb", ["httpx<0.24"], "user")
@@ -143,6 +145,10 @@ class TestDiagnosticsIntegration:
         )
         plugins = {p.name: p for p in (a, b, blocked)}
         pm = _pm(list(plugins.values()))
+        a.manifest["components"] = {"skills": True}
+        a.runtime.finish("skills", a.runtime.begin("skills"), False, error="ValueError")
+        pm._disabled_components_cache = frozenset()
+        monkeypatch.setattr(pm, "is_enabled", lambda n: True)
         pm._apply_deps_conflict_gate(plugins)
         monkeypatch.setattr(PluginManager, "_instance", pm, raising=False)
 
@@ -164,6 +170,7 @@ class TestDiagnosticsIntegration:
             text = "\n".join(diagnostics._gate_issues())
             assert "bbb" in text and "httpx" in text
             assert "ccc" in text and "平台不兼容" in text
+            assert "aaa" in text and "skills" in text and "ValueError" in text
         finally:
             _cleanup(a, b, blocked)
             if added:

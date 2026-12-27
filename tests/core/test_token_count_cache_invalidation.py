@@ -12,7 +12,7 @@ token_usage 全程卡首轮值。修复：命中后比对内容签名（len + �
 
 import pytest
 
-from app.core.infra.token_estimator import (
+from plugins.foundation.infra.token_estimator import (
     _lookup_token_cache,
     _tools_signature,
     count_messages_tokens,

@@ -4,16 +4,17 @@ import pytest
 from PyQt5 import sip
 from PyQt5.QtCore import Qt
 
-from app.utils.diff_html import DiffHtmlGenerator
-from app.utils.input_context import read_context
-from app.widgets.ui_helpers import show_diff_viewer
+from plugins.qt_frontend.utils.diff_html import DiffHtmlGenerator
+from plugins.qt_frontend.utils.input_context import read_context
+from plugins.qt_frontend.widgets.ui_helpers import show_diff_viewer
 
 
 @pytest.mark.ui
 def test_chat_review_tab_lifecycle(ui_app, qtbot):
     host, owner = ui_app["tm"], ui_app["chat_window"]
     qtbot.waitUntil(lambda: not owner._initialization_in_progress, timeout=30000)
-    assert "diff" in owner._function_command_handlers
+    # 命令登记是首帧后的独立空闲任务，窗口构造完成时可能仍在排队。
+    qtbot.waitUntil(lambda: "diff" in owner._function_command_handlers, timeout=30000)
     html = DiffHtmlGenerator.generate_html_report("--- a/x.py\n+++ b/x.py\n@@ -2 +2 @@\n-old\n+new")
     owner.input_area.setPlainText("已有草稿")
     host.set_workbench_visible(False, animate=False)
@@ -21,7 +22,7 @@ def test_chat_review_tab_lifecycle(ui_app, qtbot):
     panel = host.workbench_panel
     qtbot.waitUntil(lambda: view.isVisible() and owner.input_area.isVisible(), timeout=10000)
     assert panel.current_tab_id() == view.tab_id
-    assert view.testAttribute(Qt.WA_TranslucentBackground)
+    assert view.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     assert show_diff_viewer(owner, html) is view
     before = len(owner._attachments)
     assert view.bridge.appendDraft("审阅 x.py（新版第 2 行）", "审阅 x.py（新版第 2 行）\n> new\n请补充边界检查") == ""

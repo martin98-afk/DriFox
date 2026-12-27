@@ -2,7 +2,7 @@
 """会话标题生成控制器：订阅 title.request，纯生成并提交。
 
 宿主已判完「该不该生成」，本模块只负责生成什么标题。从
-app/core/workers/topic_summary.py 迁入两套 prompt、JSON 提取、失败回退。
+plugins/conversation_engine/core/workers/topic_summary.py 迁入两套 prompt、JSON 提取、失败回退。
 提交前用 session.read 比对 session_id 实现取消（切会话 / 关页丢弃结果）。
 """
 from __future__ import annotations
@@ -135,7 +135,7 @@ class _TitleController:
         模型配置而静默返回空串，标题就回退成首条消息前 30 字。
         """
         try:
-            from app.plugins.capabilities.resolve import pool_for
+            from drifox_zero.sdk import pool_for
 
             pool = pool_for("system-title-generator", surface="ui")
         except Exception as e:  # noqa: BLE001
@@ -173,7 +173,7 @@ class _TitleController:
         parsed = None
         job = None
         try:
-            from app.core.services.capability_hint import title_job
+            from drifox_zero.sdk import title_job
 
             job = title_job(session_id, messages)
         except Exception as exc:
@@ -227,7 +227,7 @@ _controller: Optional[_TitleController] = None
 def create_controller() -> _TitleController:
     global _controller
     if _controller is None:
-        from app.plugins.capabilities.resolve import pool_for
+        from drifox_zero.sdk import pool_for
 
         pool = pool_for("system-title-generator", surface="ui")
         if pool is None:

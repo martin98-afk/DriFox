@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 
@@ -93,7 +93,7 @@ class TestTeamWorkdirResetOnLoad:
         assert fresh_tm.get_team_project() == "旧项目"
 
         # 构造发起构建的源标签页轻量实例
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         win._is_destroyed = False
@@ -130,8 +130,8 @@ class TestTeamWorkdirResetOnLoad:
             return d
 
         with (
-            patch("app.core.team.template_manager.TemplateManager", fake_tm),
-            patch("app.widgets.common_dialogs.ConfirmDialog", fake_confirm),
+            patch("plugins.tool_runtime.team.template_manager.TemplateManager", fake_tm),
+            patch("plugins.qt_frontend.widgets.common_dialogs.ConfirmDialog", fake_confirm),
         ):
             win.backend = SimpleNamespace(agent_manager=Mock(list_agents=Mock(return_value=[])))
             win._handle_team_load("demo")

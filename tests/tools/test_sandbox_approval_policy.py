@@ -8,7 +8,7 @@ import pytest
 
 @pytest.fixture
 def isolated_cfg(tmp_path, monkeypatch):
-    from app.tools.sandbox import SandboxConfig
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
 
     SandboxConfig.reset_instance()
     cfg = SandboxConfig(config_path=str(tmp_path / "sandbox_config.json"))
@@ -18,7 +18,7 @@ def isolated_cfg(tmp_path, monkeypatch):
 
 
 def test_default_approval_node(isolated_cfg):
-    from app.tools.sandbox import read_approval_policy
+    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
 
     p = read_approval_policy(isolated_cfg)
     assert p == {"mode": "manual", "timeout_sec": 0, "timeout_action": "deny", "ai_model": ""}
@@ -26,7 +26,7 @@ def test_default_approval_node(isolated_cfg):
 
 def test_old_config_without_approval_node_merges_defaults(tmp_path):
     """旧版配置文件无 approval 节点 → load 后补默认，不丢用户已有键"""
-    from app.tools.sandbox import SandboxConfig, read_approval_policy
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, read_approval_policy
 
     f = tmp_path / "old.json"
     f.write_text(json.dumps({"sandbox_enabled": True}), encoding="utf-8")
@@ -37,7 +37,7 @@ def test_old_config_without_approval_node_merges_defaults(tmp_path):
 
 def test_policy_normalization(isolated_cfg):
     """非法取值/越界值一律收窄到白名单与范围"""
-    from app.tools.sandbox import read_approval_policy
+    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
 
     isolated_cfg.set("approval", {"mode": "hack", "timeout_sec": -5, "timeout_action": "boom", "ai_model": 123})
     p = read_approval_policy(isolated_cfg)
@@ -52,7 +52,7 @@ def test_policy_normalization(isolated_cfg):
 
 
 def test_policy_node_not_dict(isolated_cfg):
-    from app.tools.sandbox import read_approval_policy
+    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
 
     isolated_cfg.set("approval", ["bad"])
     assert read_approval_policy(isolated_cfg)["mode"] == "manual"

@@ -6,12 +6,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.plugins.capabilities.providers.history_core import _project_write
+from plugins.qt_frontend.capabilities.history_core import _project_write
 
 
 @pytest.fixture
 def folder_action(monkeypatch):
-    from app import main_widget
+    from plugins.qt_frontend import main_widget
 
     class Host:
         _build_project_root_dir_map = main_widget.OpenAIChatToolWindow._build_project_root_dir_map

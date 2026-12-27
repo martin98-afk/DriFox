@@ -40,10 +40,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _load_module_ast() -> ast.Module:
@@ -168,7 +168,7 @@ class TestWelcomeCardBehavior:
     @patch("PyQt5.sip.isdeleted", return_value=False)
     def test_recent_sessions_exclude_team(self, _mock_isdeleted):
         """首页不再读取普通或团队会话"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         inst._window_id = "win_test"
@@ -182,7 +182,7 @@ class TestWelcomeCardBehavior:
         inst.backend.get_agent.return_value = agent
 
         inst.history_manager = MagicMock()
-        with patch("app.main_widget.create_welcome_card") as create:
+        with patch("plugins.qt_frontend.main_widget.create_welcome_card") as create:
             inst._get_or_create_welcome_card()
         inst.history_manager.get_history_list.assert_not_called()
         inst.history_manager.get_recent_lightweight.assert_not_called()
@@ -223,7 +223,7 @@ class TestTeamDisbandBlankSessionGuard:
 
     def test_blank_hook_only_session_not_saved(self):
         """仅 SessionStart hook 消息 + 强制置脏 → 不调用 history_manager 保存"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         session = ChatSession()
@@ -247,7 +247,7 @@ class TestTeamDisbandBlankSessionGuard:
 
     def test_team_mail_session_saved(self):
         """TeamMail 消息（团队邮件触发的对话）→ 正常保存"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         session = ChatSession()
@@ -280,7 +280,7 @@ class TestTeamDisbandBlankSessionGuard:
 
     def test_real_user_message_saved(self):
         """真实用户消息（无 _hook_event）→ 正常保存"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         session = ChatSession()
@@ -321,7 +321,7 @@ class TestTeamDisbandBlankSessionGuard:
         成员并入依赖会话记录里的 team_members；缺失时没对话过的成员
         （无自身会话、仅靠快照找回）在历史面板不显示。
         """
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         session = ChatSession()
@@ -368,7 +368,7 @@ class TestTeamDisbandBlankSessionGuard:
         验证 _auto_save_current_session 在团队模式下调用
         _get_team_members_snapshot_json() 并透传给 history_manager。
         """
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         session = ChatSession()

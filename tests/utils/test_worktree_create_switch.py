@@ -24,7 +24,7 @@ import subprocess  # noqa: E402
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from app.utils.git_worktree import GitWorktreeDetector, _finish_worktree, WorktreeInfo  # noqa: E402
+from plugins.foundation.utils.git_worktree import GitWorktreeDetector, _finish_worktree, WorktreeInfo  # noqa: E402
 from plugins.assistant_hub.hooks.project_notes import _parse_branch_header  # noqa: E402
 
 # worktree_section 已迁移至 worktree-manager 插件（ui/ 目录插 sys.path 后按顶层模块导入）

@@ -54,7 +54,7 @@ def make_tool_msg(tool_call_id, content="result"):
 
 def test_compute_signature_is_stable_for_identical_calls():
     """相同 (name, args) 的 tool_calls 应计算出相同签名"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     sig1 = OpenAIChatWorker._compute_tool_call_signature([
         {"function": {"name": "bash", "arguments": '{"command":"ls"}'}}
     ])
@@ -67,13 +67,13 @@ def test_compute_signature_is_stable_for_identical_calls():
 
 def _detect(messages):
     """Helper: 调用 `_detect_repetitive_tool_loop`（static method，无需实例化）"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     return OpenAIChatWorker._detect_repetitive_tool_loop(messages)
 
 
 def test_compute_signature_differs_for_different_args():
     """不同 args 的 tool_calls 应计算出不同签名"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     sig1 = OpenAIChatWorker._compute_tool_call_signature([
         {"function": {"name": "bash", "arguments": '{"command":"ls"}'}}
     ])
@@ -86,7 +86,7 @@ def test_compute_signature_differs_for_different_args():
 
 def test_compute_signature_differs_for_different_names():
     """不同 tool_name 的 tool_calls 应计算出不同签名"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     sig1 = OpenAIChatWorker._compute_tool_call_signature([
         {"function": {"name": "bash", "arguments": '{"command":"ls"}'}}
     ])
@@ -104,7 +104,7 @@ def test_compute_signature_ignores_tool_call_id():
     qwen 服务端判定"重复"只看 name + args，不看 id。tool_call_id 每轮流式协议
     都会重新生成，所以即使签名相同 id 也不同。
     """
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     sig1 = OpenAIChatWorker._compute_tool_call_signature([
         {"id": "call_aaa", "function": {"name": "bash", "arguments": '{"x":1}'}}
     ])
@@ -116,7 +116,7 @@ def test_compute_signature_ignores_tool_call_id():
 
 def test_compute_signature_ignores_whitespace_in_args():
     """arguments 字符串的空白差异不影响签名（避免模型生成风格差异导致误判）"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     sig1 = OpenAIChatWorker._compute_tool_call_signature([
         {"function": {"name": "bash", "arguments": '{"x":1}'}}
     ])
@@ -269,7 +269,7 @@ def test_history_preserves_repetitive_rounds_keeps_all():
     用户裁决「主程序不对上下文做任何操作」：检测仍触发（供 LoopPolicy STOP
     终止会话），但消息序列必须原样不动。
     """
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     messages = [
         {"role": "user", "content": "读取文件"},
@@ -418,7 +418,7 @@ def test_history_preserves_real_world_stuck_session():
 
 def _make_context_usage_worker():
     """构造仅用于消息 token_usage 注入测试的 worker。"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     worker = OpenAIChatWorker(
         messages=[],

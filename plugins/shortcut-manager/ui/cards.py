@@ -8,7 +8,19 @@ import re
 from pathlib import Path
 from typing import Callable, Optional
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from drifox_zero.sdk import (
+    AppIcon,
+    IconWidget,
+    ScrollArea,
+    StrongBodyLabel,
+    TextLabel,
+    TransparentToolButton,
+    caps_for,
+    isDarkTheme,
+    use,
+)
+from loguru import logger
+from PyQt5.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QFrame,
@@ -18,17 +30,8 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import (
-    TextLabel,
-    IconWidget,
-    ScrollArea,
-    StrongBodyLabel,
-    TransparentToolButton,
-    isDarkTheme,
-)
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import caps_for
-from loguru import logger
+
+extensions_manager = use("service.extension_host:manager")
 
 icons = caps_for("ui.icons", plugin="shortcut-manager", surface="ui") or AppIcon
 
@@ -44,7 +47,7 @@ def _caps(cap_id):
     原实现自建 host=None 池并自报 declared={cap_id, ...}：等于插件给
     自己发权限，manifest 声明永不生效。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -55,7 +58,7 @@ def _safe_filename(cmd_name: str) -> str:
 
 
 def _get_user_custom_cmd_dir() -> Path:
-    from app.plugins.sdk import get_app_data_dir
+    from drifox_zero.sdk import get_app_data_dir
 
     return get_app_data_dir() / _USER_CUSTOM_CMD_REL
 
@@ -72,8 +75,7 @@ def _ensure_user_custom_plugin():
     """
     import json
 
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.sdk import get_app_data_dir
+    from drifox_zero.sdk import get_app_data_dir
 
     custom_dir = get_app_data_dir() / "plugins" / "user-custom"
     manifest_dir = custom_dir / ".drifox-plugin"
@@ -92,7 +94,7 @@ def _ensure_user_custom_plugin():
         }
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        pm = PluginManager.get_instance()
+        pm = extensions_manager()
         if pm.is_initialized() and not pm.has_plugin("user-custom"):
             pm._discover_user_plugins(get_app_data_dir())
             try:
@@ -109,9 +111,9 @@ def _find_original_cmd_file(cmd_name: str) -> Optional[Path]:
 
     Windows 兼容：同时尝试原始命令名和安全文件名（: → __）进行匹配。
     """
-    from app.plugins.managers.plugin_manager import PluginManager
 
-    pm = PluginManager.get_instance()
+
+    pm = extensions_manager()
     if not pm.is_initialized():
         return None
 
@@ -226,6 +228,23 @@ def _upsert_frontmatter_shortcut(content: str, shortcut: str) -> str:
 # ── 冲突 / 作用域判定 ──
 
 
+def _portable_keys(shortcut: str) -> str:
+    """与宿主 QShortcut 使用同一解析器，兼容旧配置里保存的本机符号。"""
+    return QKeySequence(shortcut).toString(QKeySequence.PortableText) or shortcut
+
+
+def _display_keys(shortcut: str) -> str:
+    return (QKeySequence(shortcut).toString(QKeySequence.NativeText) or shortcut).replace("+", " + ")
+
+
+def _search_index(cmd: dict) -> str:
+    shortcut = cmd.get("shortcut") or ""
+    native = _display_keys(shortcut)
+    aliases = native.replace("⇧", "Shift+").replace("⌘", "Cmd+").replace("⌥", "Option+").replace("⌃", "Ctrl+")
+    terms = f"/{cmd['name']} {cmd.get('description', '')} {_portable_keys(shortcut)} {native} {aliases}"
+    return "".join(terms.casefold().split())
+
+
 def _find_conflicts(shortcut: str, all_commands: list, exclude_cmd: str = "") -> list:
     """查找已分配相同快捷键的命令列表
 
@@ -238,11 +257,11 @@ def _find_conflicts(shortcut: str, all_commands: list, exclude_cmd: str = "") ->
         冲突的命令 dict 列表
     """
     conflicts = []
-    key = shortcut.lower()
+    key = _portable_keys(shortcut).casefold()
     for cmd in all_commands:
         if cmd["name"] == exclude_cmd:
             continue
-        if cmd.get("shortcut", "") and cmd["shortcut"].lower() == key:
+        if cmd.get("shortcut", "") and _portable_keys(cmd["shortcut"]).casefold() == key:
             conflicts.append(cmd)
     return conflicts
 
@@ -256,7 +275,7 @@ def _collect_conflict_names(all_commands: list) -> set:
     """
     by_key: dict = {}
     for cmd in all_commands:
-        key = (cmd.get("shortcut") or "").lower()
+        key = _portable_keys(cmd.get("shortcut") or "").casefold()
         if key:
             by_key.setdefault(key, []).append(cmd["name"])
     names: set = set()
@@ -267,7 +286,7 @@ def _collect_conflict_names(all_commands: list) -> set:
 
 
 # 全局热键命令（进程外也生效，走 Win32 RegisterHotKey）。
-# 与 app/tray_manager.py 的 TrayManager._setup_global_hotkey（唯一读取 toggle-window）
+# 与 plugins/qt_frontend/tray_manager.py 的 TrayManager._setup_global_hotkey（唯一读取 toggle-window）
 # 保持一致；将来若支持更多全局热键命令，两边同步扩这张表。
 _GLOBAL_SCOPE_COMMANDS = frozenset({"toggle-window"})
 
@@ -339,16 +358,17 @@ class _KeyCapturePopup(QWidget):
 
     key_captured = pyqtSignal(str)
 
-    def __init__(self, parent: Optional[QWidget] = None, font_size: int = 14):
+    def __init__(self, parent: Optional[QWidget] = None, font_size: int = 14, command: str = ""):
         super().__init__(parent)
-        self._font_size = font_size
+        self._finished = False
+        self._command = command
         self._setup_ui()
+        self.update_font_size(font_size)
 
     def _setup_ui(self):
         self.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setFixedSize(240, 68)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -363,54 +383,60 @@ class _KeyCapturePopup(QWidget):
             }
         """)
         fl = QVBoxLayout(frame)
-        fl.setContentsMargins(20, 12, 20, 12)
+        fl.setContentsMargins(14, 10, 14, 10)
+        fl.setSpacing(4)
 
         # 覆盖层始终深色背景，白色文字；与深浅主题无关
-        hint = QLabel("按下快捷键组合…", frame)
-        hint.setObjectName("captureHint")
-        hint.setAlignment(Qt.AlignCenter)
-        hint.setStyleSheet(f"color: white; font-size: {self._font_size}px; font-weight: 500; background: transparent;")
-        fl.addWidget(hint)
+        self._hint = QLabel(frame)
+        self._hint.setObjectName("captureHint")
+        self._hint.setTextFormat(Qt.PlainText)
+        self._hint.setAlignment(Qt.AlignCenter)
+        fl.addWidget(self._hint)
 
-        esc_fs = max(8, self._font_size - 2)
-        esc = QLabel("Esc 取消", frame)
-        esc.setObjectName("captureEsc")
-        esc.setAlignment(Qt.AlignCenter)
-        esc.setStyleSheet(f"color: rgba(255,255,255,0.4); font-size: {esc_fs}px; background: transparent;")
-        fl.addWidget(esc)
-
+        self._esc = QLabel("按下组合键，Esc 取消", frame)
+        self._esc.setObjectName("captureEsc")
+        self._esc.setAlignment(Qt.AlignCenter)
+        fl.addWidget(self._esc)
         layout.addWidget(frame)
 
     def update_font_size(self, font_size: int):
-        """动态更新字号（由卡片在主题切换后调用）"""
-        self._font_size = font_size
-        hint = self.findChild(QLabel, "captureHint")
-        esc = self.findChild(QLabel, "captureEsc")
-        if hint:
-            hint.setStyleSheet(f"color: white; font-size: {font_size}px; font-weight: 500; background: transparent;")
-        if esc:
-            esc_fs = max(8, font_size - 2)
-            esc.setStyleSheet(f"color: rgba(255,255,255,0.4); font-size: {esc_fs}px; background: transparent;")
+        self._hint.setStyleSheet(f"color: white; font-size: {font_size}px; font-weight: 500; background: transparent;")
+        esc_fs = max(11, font_size - 2)
+        self._esc.setStyleSheet(f"color: #c9cbd6; font-size: {esc_fs}px; background: transparent;")
+        self.ensurePolished()
+        title = f"设置 /{self._command} 的快捷键" if self._command else "设置快捷键"
+        title_width = self._hint.fontMetrics().horizontalAdvance(title) + 40
+        width = max(240, self._esc.sizeHint().width() + 40, min(360, title_width))
+        if self.parentWidget():
+            width = min(width, max(160, self.parentWidget().width() - 16))
+        self._hint.setText(self._hint.fontMetrics().elidedText(title, Qt.ElideMiddle, width - 36))
+        self._hint.setAccessibleName(title)
+        self.setFixedSize(width, max(68, self.layout().sizeHint().height()))
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._finished = False
         self.grabKeyboard()
 
     def hideEvent(self, event):
         self.releaseKeyboard()
         super().hideEvent(event)
+        if not self._finished:
+            self._finished = True
+            self.key_captured.emit("")
 
     def keyPressEvent(self, event):
         key = event.key()
         mods = event.modifiers()
         if key in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta):
             return
-        if key == Qt.Key_Escape:
-            self.key_captured.emit("")
-            self.close()
+        if event.isAutoRepeat():
             return
-        seq = QKeySequence(int(mods) | key)
-        self.key_captured.emit(seq.toString(QKeySequence.NativeText))
+        self._finished = True
+        shortcut = "" if key == Qt.Key_Escape else QKeySequence(int(mods) | key).toString(QKeySequence.PortableText)
+        # 先释放键盘，再由冲突确认框接管回车和 Esc。
+        self.hide()
+        self.key_captured.emit(shortcut)
         self.close()
 
 
@@ -505,7 +531,7 @@ class _CommandRow(QFrame):
 
         # 快捷键
         if self._shortcut:
-            keys = self._shortcut.replace("+", "  +  ")
+            keys = _display_keys(self._shortcut)
             shortcut_lb = QLabel(keys, self)
             shortcut_lb.setObjectName("cmdRowShortcut")
             if self._is_conflict:
@@ -529,6 +555,8 @@ class _CommandRow(QFrame):
             shortcut_lb.setStyleSheet(
                 f"color: {_text_color(True)}; font-size: 12px; font-style: italic; background: transparent;"
             )
+        if scope_tooltip and not self._is_conflict:
+            shortcut_lb.setToolTip(scope_tooltip)
         shortcut_lb.setAlignment(Qt.AlignCenter)
         shortcut_lb.setMinimumWidth(60)
         hly.addWidget(shortcut_lb)
@@ -537,6 +565,7 @@ class _CommandRow(QFrame):
         # 编辑按钮
         self.edit_btn = TransparentToolButton(icons.EDIT, self)
         self.edit_btn.setToolTip("设置自定义快捷键")
+        self.edit_btn.setAccessibleName(f"设置 /{self._cmd_name} 的快捷键")
         self.edit_btn.setFixedSize(28, 28)
         self.edit_btn.clicked.connect(lambda: self.edit_clicked.emit(self._cmd_name))
         hly.addWidget(self.edit_btn)
@@ -544,7 +573,8 @@ class _CommandRow(QFrame):
         # 恢复按钮
         if self._is_customized:
             self.restore_btn = TransparentToolButton(icons.RETURN, self)
-            self.restore_btn.setToolTip("恢复系统配置")
+            self.restore_btn.setToolTip("恢复默认快捷键")
+            self.restore_btn.setAccessibleName(f"恢复 /{self._cmd_name} 的默认快捷键")
             self.restore_btn.setFixedSize(28, 28)
             self.restore_btn.clicked.connect(lambda: self.restore_clicked.emit(self._cmd_name))
             hly.addWidget(self.restore_btn)
@@ -564,7 +594,7 @@ class _CommandRow(QFrame):
         self._is_customized = is_customized
         self._is_conflict = is_conflict
         if shortcut:
-            self._shortcut_lb.setText(shortcut.replace("+", "  +  "))
+            self._shortcut_lb.setText(_display_keys(shortcut))
             if is_conflict:
                 self._shortcut_lb.setProperty("keepStyle", True)
                 self._shortcut_lb.setStyleSheet(
@@ -649,7 +679,7 @@ class ShortcutManagerCard(QWidget):
         if self._context_provider is None:
             # 设置页内嵌时无宿主上下文：字号跟随全局 UI 字号
             try:
-                from app.utils.design_tokens import get_ui_font_size, scale_font_size
+                from drifox_zero.sdk import get_ui_font_size, scale_font_size
 
                 font_size = scale_font_size(get_ui_font_size())
             except Exception:
@@ -762,17 +792,25 @@ class ShortcutManagerCard(QWidget):
             hly.addWidget(tl)
             hly.addStretch(1)
 
+        self._edit_hint = QLabel("回车修改", header)
+        self._edit_hint.setStyleSheet(f"color: {_text_color(True)}; background: transparent;")
+        self._edit_hint.hide()
+        hly.addWidget(self._edit_hint)
         self._search = QLineEdit(header)
-        self._search.setPlaceholderText("搜索命令…")
+        self._search.setPlaceholderText("搜索命令或快捷键")
+        self._search.setAccessibleName("搜索命令或快捷键")
         self._search.setClearButtonEnabled(True)
-        self._search.setFixedWidth(160)
+        self._search.setMaximumWidth(260)
         self._search_padding = "2px 8px" if self._embedded else "4px 8px"
         self._search.setStyleSheet(
             f"background: rgba(128,128,128,0.1); border-radius: 8px;"
             f" padding: {self._search_padding}; color: {_text_color()};"
         )
         self._search.textChanged.connect(self._on_search)
-        hly.addWidget(self._search)
+        self._search.installEventFilter(self)
+        self._search.returnPressed.connect(self._edit_unique_match)
+        self._search.setToolTip("可搜索 /命令、说明或快捷键。只剩一项时按回车修改，Esc 清空搜索。")
+        hly.addWidget(self._search, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
@@ -786,7 +824,7 @@ class ShortcutManagerCard(QWidget):
             close_btn.clicked.connect(self._on_close)
             hly.addWidget(close_btn)
 
-            from app.widgets.title_drag import install_title_drag
+            from drifox_zero.sdk import install_title_drag
 
             install_title_drag(header, excluded=(self._search, close_btn))
         root.addWidget(header)
@@ -821,7 +859,7 @@ class ShortcutManagerCard(QWidget):
             self._scroll.setWidget(self._content)
             # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步
             # 全视口重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-            from app.plugins.sdk import make_card_content_opaque
+            from drifox_zero.sdk import make_card_content_opaque
 
             make_card_content_opaque(self._content, 246)
             root.addWidget(self._scroll, 1)
@@ -866,6 +904,10 @@ class ShortcutManagerCard(QWidget):
     def eventFilter(self, obj, event):
         from PyQt5.QtCore import QEvent
 
+        if obj is self._search and event.type() == QEvent.KeyPress and self._search.text().strip():
+            if event.key() == Qt.Key_Escape:
+                self._search.clear()
+                return True
         if not self._embedded and obj is self.window() and event.type() == QEvent.Resize:
             self.updateGeometry()
         return super().eventFilter(obj, event)
@@ -891,8 +933,24 @@ class ShortcutManagerCard(QWidget):
 
     # ── 搜索过滤 ──
 
+    def _edit_unique_match(self):
+        if not self._search.text().strip() or self._capture_popup is not None:
+            return
+        matches = [row for row in self._rows if not row.isHidden()]
+        if len(matches) == 1:
+            self._on_edit(matches[0]._cmd_name)
+
     def _on_search(self, text: str):
-        self._render_list(text)
+        # 只切换可见性，不在每次按键时重建控件、查询自定义文件。
+        query = "".join(text.casefold().split())
+        matches = 0
+        for row in self._rows:
+            match = query in row.search_index
+            row.setVisible(match)
+            matches += match
+        self._edit_hint.setVisible(bool(query) and matches == 1)
+        self._empty.setText("没有匹配的命令或快捷键" if query else "暂无命令数据")
+        self._empty.setVisible(not matches)
 
     # ── 渲染列表 ──
 
@@ -907,14 +965,7 @@ class ShortcutManagerCard(QWidget):
         fs = getattr(self, "_cached_font_size", 14)
         conflict_names = _collect_conflict_names(self._all_commands)
 
-        filtered = self._all_commands
-        if filter_text:
-            ft = filter_text.strip().lower()
-            filtered = [
-                c for c in self._all_commands if ft in c["name"].lower() or ft in c.get("description", "").lower()
-            ]
-
-        for cmd in filtered:
+        for cmd in self._all_commands:
             name = cmd["name"]
             shortcut = cmd.get("shortcut", "")
             description = cmd.get("description", "")
@@ -931,13 +982,13 @@ class ShortcutManagerCard(QWidget):
                 parent=self._content,
                 is_conflict=name in conflict_names,
             )
+            row.search_index = _search_index(cmd)
             row.edit_clicked.connect(self._on_edit)
             row.restore_clicked.connect(self._on_restore)
             self._content_layout.addWidget(row)
             self._rows.append(row)
 
-        self._empty.setText("没有匹配的命令" if filter_text else "暂无命令数据")
-        self._empty.setVisible(len(filtered) == 0)
+        self._on_search(filter_text)
 
         self._retheme()
 
@@ -969,21 +1020,25 @@ class ShortcutManagerCard(QWidget):
         self._pending_cmd = cmd_name
         edit_btn = self._find_edit_button(cmd_name)
 
-        popup = _KeyCapturePopup(self.window(), font_size=self._cached_font_size)
+        popup = _KeyCapturePopup(self.window(), font_size=getattr(self, "_cached_font_size", 14), command=cmd_name)
         popup.key_captured.connect(self._on_key_captured)
 
-        if edit_btn is not None:
-            popup.setVisible(True)
-            btn_global = edit_btn.mapToGlobal(edit_btn.rect().center())
-            popup.move(btn_global.x() - popup.width() // 2, btn_global.y() - popup.height() - 8)
-        else:
-            parent_win = self.window()
-            if parent_win:
-                center = parent_win.mapToGlobal(parent_win.rect().center())
-                popup.move(center.x() - popup.width() // 2, center.y() - popup.height() // 2)
-            popup.setVisible(True)
-
+        # 靠右的编辑按钮常贴着窗口边缘。首行上方空间不足时在按钮下方录入。
+        host = self.window()
+        bounds = QRect(host.mapToGlobal(QPoint()), host.size()).adjusted(8, 8, -8, -8)
+        anchor = edit_btn or self._search
+        rect = QRect(anchor.mapToGlobal(QPoint()), anchor.size())
+        x = rect.right() - popup.width() + 1
+        y = rect.top() - popup.height() - 6
+        if y < bounds.top():
+            y = rect.bottom() + 6
+        popup.move(
+            max(bounds.left(), min(x, bounds.right() - popup.width() + 1)),
+            max(bounds.top(), min(y, bounds.bottom() - popup.height() + 1)),
+        )
         self._capture_popup = popup
+        popup.setAttribute(Qt.WA_DeleteOnClose)
+        popup.show()
 
     def _find_edit_button(self, cmd_name: str):
         for row in self._rows:
@@ -993,11 +1048,9 @@ class ShortcutManagerCard(QWidget):
 
     def _on_key_captured(self, key_str: str):
         self._capture_popup = None
+        cmd_name, self._pending_cmd = self._pending_cmd, ""
         if not key_str:
             return
-
-        cmd_name = self._pending_cmd
-        self._pending_cmd = ""
 
         cmd_info = None
         for c in self._all_commands:
@@ -1012,7 +1065,7 @@ class ShortcutManagerCard(QWidget):
         # 被 QLineEdit 的 ShortcutOverride 吃掉，但在消息区/卡片/侧栏按一下就会
         # 直接触发命令（截图遮罩、打开面板等），很容易被当成误触。
         if _is_single_key(key_str):
-            from app.plugins.sdk import ConfirmDialog
+            from drifox_zero.sdk import ConfirmDialog
 
             dlg = ConfirmDialog(
                 title="单键快捷键",
@@ -1041,13 +1094,13 @@ class ShortcutManagerCard(QWidget):
         conflicts = _find_conflicts(key_str, self._all_commands, exclude_cmd=cmd_name)
         if conflicts:
             conflict_names = "\n".join(f"  • /{c['name']}" for c in conflicts)
-            from app.plugins.sdk import ConfirmDialog
+            from drifox_zero.sdk import ConfirmDialog
 
             dialog = ConfirmDialog(
                 title="快捷键冲突",
                 content=(
-                    f"快捷键「{key_str}」已被以下命令占用：\n{conflict_names}\n\n"
-                    f"同一按键绑多条命令时 Qt 判定为歧义，两条都不会触发。\n"
+                    f"快捷键「{_display_keys(key_str)}」已被以下命令占用：\n{conflict_names}\n\n"
+                    f"同一快捷键绑定多个命令会导致它们都无法触发。\n"
                     f"仍要分配给 /{cmd_name} 吗？（将清空对方的绑定）"
                 ),
                 confirm_text="覆盖",

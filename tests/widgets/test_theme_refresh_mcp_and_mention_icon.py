@@ -39,7 +39,7 @@ def _qapp():
 
 
 def _make_stdio_row(name: str = "browser"):
-    from app.widgets.cards.settings.mcp_setting_card import MCPServerRow
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPServerRow
 
     return MCPServerRow({"name": name, "type": "stdio", "command": "python", "args": ["server.py"]})
 
@@ -47,7 +47,7 @@ def _make_stdio_row(name: str = "browser"):
 class TestMcpRowNameColor:
     def test_name_label_has_explicit_theme_color(self):
         """名称必须显式取主题文字色，不能依赖 palette 默认黑字"""
-        from app.utils.design_tokens import Colors
+        from plugins.qt_frontend.utils.design_tokens import Colors
 
         row = _make_stdio_row()
         qss = row._name_label.styleSheet()
@@ -57,7 +57,7 @@ class TestMcpRowNameColor:
 
     def test_refresh_style_rewrites_name_color(self):
         """主题刷新时名称颜色必须重设（旧实现只刷描述/token）"""
-        from app.utils.design_tokens import Colors
+        from plugins.qt_frontend.utils.design_tokens import Colors
 
         row = _make_stdio_row()
         # 模拟名称停在旧主题色
@@ -93,9 +93,9 @@ class TestMentionPillIconFollowsTheme:
         旧实现缓存 ``icon()``（当刻解析成 black/white SVG），两次读取同一对象
         颜色恒等 → 深色主题下深色图标隐形。
         """
-        import app.ui.icon as qicon_mod
+        import plugins.qt_frontend.qt.icon as qicon_mod
 
-        from app.widgets.bottom_input_area import FileMentionObject
+        from plugins.qt_frontend.widgets.bottom_input_area import FileMentionObject
 
         FileMentionObject._icon_cache.clear()
 
@@ -114,7 +114,7 @@ class TestMentionPillIconFollowsTheme:
         assert light_sum != dark_sum, "胶囊图标未随主题变色（缓存了当刻解析的 SVG）"
 
     def test_unknown_extension_falls_back_to_document(self):
-        from app.widgets.bottom_input_area import FileMentionObject
+        from plugins.qt_frontend.widgets.bottom_input_area import FileMentionObject
 
         FileMentionObject._icon_cache.clear()
         icon = FileMentionObject._icon_for("/tmp/a.unknownext")

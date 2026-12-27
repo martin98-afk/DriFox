@@ -4,7 +4,7 @@ import json
 from importlib import import_module
 from types import SimpleNamespace
 
-from app.core.context.view import ContextView
+from plugins.conversation_engine.core.context.view import ContextView
 
 
 def test_json_shape_only_offloads_long_string_values(tmp_path, monkeypatch):
@@ -77,6 +77,47 @@ def test_json_shape_handles_long_strings_beyond_six_nested_levels():
     for _ in range(12):
         shaped = shaped["nested"]
     assert "saved-output.txt" in shaped
+
+
+def test_shape_scanner_counts_literal_length_and_escaped_quotes():
+    shape = import_module("plugins.system-context.context_tiers.tool_shape")
+    for value in ('a\\"b', 'a\\\\"b', "末尾\\", '🦊\n\t"\\', '""', "x" * 8000 + '"'):
+        literal = json.dumps(value, ensure_ascii=False)
+        text = f'[{literal}, "", 0]'
+        size = len(literal) - 2
+        assert not shape._has_candidate_long_string(text, size)
+        assert shape._has_candidate_long_string(text, size - 1)
+    assert shape._load_json('["' + "x" * 8100, 8000) is None
+    assert shape._load_json('["' + r"\u0031" * 2000 + '"]', 8000) == (["1" * 2000], False)
+
+
+def test_shape_keeps_compact_encoding_and_saved_order():
+    shape = import_module("plugins.system-context.context_tiers.tool_shape")
+    one = '中"\\\n' * 3000
+    two = "另" * 8100
+    payloads = []
+
+    def store(text):
+        payloads.append(text)
+        return f'目录\\{len(payloads)}".txt'
+
+    data = {"键": [True, None, 2.5, {"正文": one}], "尾": two}
+    result = shape.shape_json_with_save(json.dumps(data, ensure_ascii=False), store)
+    assert payloads == [one[200:], two[200:]]
+    data["键"][-1]["正文"] = one[:200] + '…(共 12000 字符，其余内容：目录\\1".txt)'
+    data["尾"] = two[:200] + '…(共 8100 字符，其余内容：目录\\2".txt)'
+    assert result == json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def test_shape_deep_encoder_fallback():
+    import sys
+
+    shape = import_module("plugins.system-context.context_tiers.tool_shape")
+    node = shape._TextOmit(0, "省略", "存储于{path}")
+    depth = sys.getrecursionlimit() + 10
+    for _ in range(depth):
+        node = [node]
+    assert shape._render(node, ["文件"]) == "[" * depth + '"存储于文件"' + "]" * depth
 
 
 def test_codex_tool_budget_scales_with_window_and_keeps_configured_cap():

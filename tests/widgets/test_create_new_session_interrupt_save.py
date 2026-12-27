@@ -36,7 +36,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _load_module_ast() -> ast.Module:
@@ -166,7 +166,7 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     - backend.chat_engine 非空 → 走 stop_streaming 分支
     - 后续 UI 操作全部 MagicMock 替换，避免依赖真实 Qt 控件
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
 
@@ -281,7 +281,7 @@ class TestStreamingInterruptBehavior:
         """
         stub = _make_stub(streaming=True, interrupted_messages=[{"role": "assistant", "content": "x"}])
         fake_tm = MagicMock()
-        with patch("app.widgets.tab_manager_window.TabManagerWindow.get_instance", return_value=fake_tm):
+        with patch("plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow.get_instance", return_value=fake_tm):
             stub._create_new_session(force_in_place=True)
         fake_tm.spawn_tab.assert_not_called()
         stub.backend.stop_streaming.assert_called_once()
@@ -302,7 +302,7 @@ def test_finishing_an_earlier_startup_hook_does_not_release_the_new_tab_send(qtb
     import threading
     from types import SimpleNamespace
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     previous = SimpleNamespace(session_id="old")
     current = SimpleNamespace(session_id="new")
@@ -328,7 +328,7 @@ def test_empty_tab_cleanup_does_not_schedule_process_wide_gc(qapp, monkeypatch):
 
     from PyQt5.QtWidgets import QVBoxLayout
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     host = SimpleNamespace(
         _cancel_history_first_paint=MagicMock(), _tool_card_map={}, _pending_lazy_cards=[],
@@ -351,7 +351,7 @@ def test_replaced_cards_release_resources_on_next_tick(qtbot, monkeypatch, has_c
     from PyQt5.QtCore import QTimer
     from PyQt5.QtWidgets import QWidget
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     host = MagicMock()
     host._take_chat_widgets.return_value = [QWidget()] if has_card else []
@@ -371,7 +371,7 @@ def test_history_updates_leave_hidden_and_visible_welcome_alone(qapp):
 
     from PyQt5.QtWidgets import QWidget
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     parent = QWidget()
     card = QWidget(parent)

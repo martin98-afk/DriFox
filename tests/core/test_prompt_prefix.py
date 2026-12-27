@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.workers import prompt_prefix
-from app.core.workers.cache_tracker import CacheHitRateTracker
-from app.core.workers.chat_worker import OpenAIChatWorker, _build_token_usage
-from app.plugins.registries.transport_registry import TransportRegistry
+from plugins.conversation_engine.core.workers import prompt_prefix
+from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker, _build_token_usage
+from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
 
 @pytest.fixture(autouse=True)

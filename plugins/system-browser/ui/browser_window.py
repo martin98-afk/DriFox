@@ -11,7 +11,7 @@ from PyQt5.QtCore import QBuffer, QIODevice, QStandardPaths, Qt, QTimer, QUrl, p
 from PyQt5.QtGui import QIcon, QImage, QPixmap
 from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 
-from app.plugins.sdk import caps_for, theme_manager
+from drifox_zero.sdk import caps_for, theme_manager
 
 from . import data
 from .browser_view import BrowserView
@@ -179,7 +179,8 @@ class BrowserWindowCard(QWidget):
         self._header = 84
         self._dock = 0
         self._design_mode = DesignMode(self)
-        self.setMinimumSize(360, 320)
+        # 工作台可以收窄至 320px，卡片比宿主宽会裁掉最右侧的菜单和关闭按钮。
+        self.setMinimumSize(320, 320)
         self._stack = QStackedWidget(self)
         self._shell = BrowserShell(self)
         self._inspector = Inspector(self._shell)

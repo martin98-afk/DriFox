@@ -12,7 +12,7 @@ import pytest
 
 @pytest.fixture
 def gateway():
-    from app.core.services.local_mcp_gateway import LocalMcpGateway
+    from plugins.tool_runtime.runtime.local_mcp_gateway import LocalMcpGateway
 
     gw = LocalMcpGateway()
     gw.start()
@@ -72,7 +72,7 @@ def test_port_is_dynamic_and_unregister(gateway):
 
 
 def test_unload_hook_calls_unregister():
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     src = inspect.getsource(UIPluginRegistry.unload_plugin)
     assert "unregister_plugin" in src

@@ -3,8 +3,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.infra import window_registry
-from app.tray_manager import TrayManager
+from plugins.qt_frontend import window_registry
+from plugins.qt_frontend.tray_manager import TrayManager
 
 
 def _chat(window_id, session_id):
@@ -72,7 +72,7 @@ def test_activate_session_falls_back_to_tab_index():
 
 def test_native_notification_actions(monkeypatch):
     pytest.importorskip("windows_toasts")
-    from app.utils import windows_reply_toast as native
+    from plugins.qt_frontend.utils import windows_reply_toast as native
 
     shell = Mock()
     activated = Mock()

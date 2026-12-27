@@ -26,8 +26,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets import message_card as mc
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets import message_card as mc
 
 
 # ─── helpers ────────────────────────────────────────────────
@@ -132,7 +132,7 @@ class TestCreateWelcomeCardContextProvider:
 
     def test_signature_accepts_context_provider(self):
         """AST/签名检查：create_welcome_card 支持 context_provider 参数"""
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "widgets" / "message_card.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "widgets" / "message_card.py"
         tree = ast.parse(src.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == "create_welcome_card":
@@ -166,7 +166,7 @@ class TestCreateWelcomeCardContextProvider:
 
     def test_main_widget_passes_build_ui_context(self):
         """main_widget 调用点必须传 context_provider=self._build_ui_context（AST）"""
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         tree = ast.parse(src.read_text(encoding="utf-8"))
         found = False
         for node in ast.walk(tree):

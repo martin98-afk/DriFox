@@ -8,7 +8,7 @@ cache_clear 生效。不需要 QApplication：纯字符串计算。
 
 from __future__ import annotations
 
-from app.widgets.card_render_core import _inject_tool_blocks, _render_tool_block_content
+from plugins.qt_frontend.widgets.card_render_core import _inject_tool_blocks, _render_tool_block_content
 
 
 def _tool_md(n: int = 4) -> str:
@@ -50,8 +50,8 @@ def test_cache_clear_works():
 
 def test_block_render_streaming_bypasses_cache():
     """block_render 工具块路径：ctx.streaming=True 直算，False 走缓存。"""
-    from app.widgets.render.block_render import _render_tool_block
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.block_render import _render_tool_block
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     block = {
         "type": "tool_result",

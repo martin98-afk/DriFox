@@ -13,7 +13,7 @@
 
 import pytest
 
-from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
 SECRET = "D:/secrets"
 
@@ -142,7 +142,7 @@ def test_absolute_and_relative_paths_follow_session_workdir(tmp_path):
 def test_posix_literal_policy_paths(tmp_path, monkeypatch):
     import os
 
-    from app.tools.sandbox import check_path
+    from plugins.tool_runtime.toolkit.sandbox import check_path
 
     if os.name == "nt":
         pytest.skip("POSIX 字面路径")

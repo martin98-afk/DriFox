@@ -18,7 +18,7 @@ def _ensure_qapp():
 def test_register_external_card():
     """注册外部卡片"""
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.cards.card_manager import CardManager, ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
     _ensure_qapp()
     mgr = CardManager.get_instance()
@@ -43,7 +43,7 @@ def test_register_external_card():
 def test_unregister_external_card():
     """注销外部卡片"""
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.cards.card_manager import CardManager, ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
     _ensure_qapp()
     mgr = CardManager.get_instance()

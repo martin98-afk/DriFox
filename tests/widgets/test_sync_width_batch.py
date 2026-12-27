@@ -23,8 +23,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QRect, QTimer
 from PyQt5.QtWidgets import QApplication  # noqa: F401
 
-from app.main_widget import OpenAIChatToolWindow, _SYNC_WIDTH_BATCH
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, _SYNC_WIDTH_BATCH
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _make_window(n_cards: int) -> tuple:
@@ -136,14 +136,14 @@ def test_background_page_pauses_chain(qapp, monkeypatch):
 
     orchestrator = MagicMock()
     orchestrator.is_current.return_value = False
-    with patch("app.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator):
+    with patch("plugins.qt_frontend.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator):
         win._sync_all_cards_width()
         assert len(records) == 0, "后台页不应排入任何续批任务"
         orchestrator.mark_paused.assert_called_once_with(win)
 
     # 激活后（is_current=True）重跑入口即可恢复整条链
     orchestrator.is_current.return_value = True
-    with patch("app.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator):
+    with patch("plugins.qt_frontend.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator):
         win._sync_all_cards_width()
     assert len(records) == 1
 

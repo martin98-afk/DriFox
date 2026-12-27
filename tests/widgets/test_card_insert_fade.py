@@ -5,7 +5,7 @@ import time
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _FakeCard(QWidget):

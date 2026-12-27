@@ -12,7 +12,7 @@ import sys
 
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.cards.floating.file_mention_card import (
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import (
     FileMentionCard,
     IgnoreRules,
     _get_always_ignore,

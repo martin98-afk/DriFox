@@ -17,7 +17,7 @@ description: 助手中心人格创建向导。当用户说「创建新人格」�
 2. 没带 → 自己算，不要猜、不要用相对路径：
 
 ```bash
-python -c "from app.utils.utils import get_app_data_dir; p=get_app_data_dir()/'assistant_hub'/'personas'; p.mkdir(parents=True, exist_ok=True); print(p)"
+python -c "import plugins; from drifox_zero.sdk import get_app_data_dir; p=get_app_data_dir()/'assistant_hub'/'personas'; p.mkdir(parents=True, exist_ok=True); print(p)"
 ```
 
 在 DriFox 项目根执行（bash 工作目录已是项目根时直接跑）。Windows 打包版通常对应 `~/.drifox/assistant_hub/personas`，开发环境对应 `<项目根>/.drifox/assistant_hub/personas`；但只有命令打印的或消息里给的那个才算准，别套模板。拿到后即 `<基目录>`，下文所有写盘都以它为准。

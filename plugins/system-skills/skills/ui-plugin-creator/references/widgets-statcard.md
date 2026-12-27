@@ -16,7 +16,7 @@
 - 支持 5 层信息：图标、标题、值、副标题、**额外小字**
 - 字号随 `colors["font_size"]` 等比例缩放
 - 主题色动态注入（拉模型）
-- 浮动卡片背景偏暗时强制白色文字（避免 app.plugins.sdk 主题状态不同步导致黑字）
+- 浮动卡片背景偏暗时强制白色文字（避免 drifox_zero.sdk 主题状态不同步导致黑字）
 
 ### 1.3 完整代码
 
@@ -27,7 +27,7 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
-from app.plugins.sdk import IconWidget
+from drifox_zero.sdk import IconWidget
 
 
 class _StatCard(QFrame):
@@ -165,7 +165,7 @@ def _default_card_colors() -> dict:
 ### 1.4 使用示例
 
 ```python
-from app.plugins.sdk import AppIcon
+from drifox_zero.sdk import AppIcon
 
 # 单卡片
 card = _StatCard(
@@ -189,7 +189,7 @@ for card in cards:
 ### 1.5 注意事项
 
 - **`extra_info` 字号小于 `subtitle`**（10/14 vs 11/14），并加 `opacity: 0.85` 制造视觉层次
-- 浮动卡片背景偏暗时，`_default_card_colors()` 强制返回白色文字（避免 app.plugins.sdk 主题状态不同步导致黑字）
+- 浮动卡片背景偏暗时，`_default_card_colors()` 强制返回白色文字（避免 drifox_zero.sdk 主题状态不同步导致黑字）
 - `_apply_card_style` 通过 `findChildren(QLabel)` + `objectName` 区分控件，所以**改 setStyleSheet 时必须保留 objectName**
 - 当卡片宽度变窄时，建议根据实际可用宽度调整卡片标题长度（如"总 token"代替"总 token 数"）
 

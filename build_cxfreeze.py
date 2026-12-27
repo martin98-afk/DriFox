@@ -12,7 +12,7 @@ from pathlib import Path
 
 from cx_Freeze import Executable, Freezer
 
-from build import _exclude_modules, build_native_webviews, bundle_data
+from build import _exclude_modules, build_native_webviews, bundle_data, runtime_packages
 
 base_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -41,13 +41,10 @@ includes = [
     "bs4",
 ]
 
-# 插件代码动态引用大量 app.* 子模块（task_state/process_job/bg_manager/result/registry 等），
-# 逐个 include 不可维护 → 用 packages 全量收集 app 包
-packages = ["app"]
+packages = runtime_packages()
 
-# ---- 数据文件：plugins 插件目录 ----
-# cx_Freeze 把代码放 lib/ 下，__file__ = lib/app/core/...
-# 系统插件路径按 Path(__file__).parent.parent.parent/plugins 推导 → 必须复制到 lib/plugins
+
+# cx_Freeze 的模块位于 lib/，分发清单和插件源码也放在同一根目录。
 def release_files():
     root = Path(base_dir)
     files = []

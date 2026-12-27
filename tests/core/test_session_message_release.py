@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """会话消息体惰性释放 / 重载（内存治理）回归测试。
 
-对应实现：``app/core/chat_session.py``
+对应实现：``plugins/conversation_engine/core/chat_session.py``
 - ``ChatSession.messages`` property（访问即重载）
 - ``ChatSession.release_messages`` / ``ensure_messages``
 - ``SessionManager._release_stale_messages``（只保留当前 + 最近 N 个常驻）
@@ -12,7 +12,7 @@
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
 
 
 def _msgs(tag: str, n: int = 5):
@@ -189,7 +189,7 @@ def test_on_evict_exception_isolated(manager):
 
 def test_evict_cleans_history_dict(manager):
     """端到端：evict 回调接 HistoryManager 权威释放，被淘汰 sid 的消息被置空。"""
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     hm = HistoryManager()
     hm._history_loaded = True

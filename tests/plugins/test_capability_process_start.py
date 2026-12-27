@@ -12,22 +12,11 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    # 桌面隔离仍会创建 QApplication，专门模拟无 GUI 的首启确认分支，避免离屏弹窗阻塞。
-    from PyQt5.QtWidgets import QApplication
-
-    from app.plugins.capabilities.providers import process_core
-
-    confirm = process_core._confirm_dialog
-
-    def headless_confirm(*args):
-        with monkeypatch.context() as ctx:
-            ctx.setattr(QApplication, "instance", staticmethod(lambda: None))
-            return confirm(*args)
-
-    monkeypatch.setattr(process_core, "_confirm_dialog", headless_confirm)
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.process_registry import ProcessRegistry
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    # 进程行为测试显式提供允许回执，不依赖显示器或用户操作。
+    monkeypatch.setattr("plugins.tool_runtime.dependencies.confirm_process", lambda *args: True)
+    from drifox_zero.capabilities import bootstrap
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -44,8 +33,8 @@ def _fresh(monkeypatch):
 
 
 def _pool(declared, surface="ui"):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered(surface)
     host = SimpleNamespace()  # process.start 与 host 无关，任意对象即可
@@ -60,8 +49,8 @@ def _sleep_cmd(seconds: float):
 
 
 def test_catalog_declares_process_start_both_surfaces():
-    from app.plugins.capabilities import catalog
-    from app.plugins.contracts.capabilities import CapabilityLevel
+    from drifox_zero.capabilities import catalog
+    from drifox_zero.contracts.capabilities import CapabilityLevel
 
     spec = catalog.get("process.start")
     assert spec is not None
@@ -80,7 +69,7 @@ def test_reachable_on_both_surfaces(surface):
 
 
 def test_denied_when_not_declared():
-    from app.plugins.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.pool import CapabilityDenied
 
     pool = _pool(set())
     with pytest.raises(CapabilityDenied):
@@ -154,7 +143,7 @@ def test_start_without_optional_kwargs():
 
 def test_registry_limit_per_plugin():
     """per-plugin 上限 8：第 9 个启动被拒，杀掉后限额恢复。"""
-    from app.plugins.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     start = _pool({"process.start"})["process.start"]
@@ -180,7 +169,7 @@ def test_registry_limit_global():
     """全局上限 32：混多插件名填满后，任何插件再启动均被拒。"""
     from unittest.mock import MagicMock
 
-    from app.plugins.capabilities.process_registry import ProcessRecord, ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRecord, ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     plugins = set()
@@ -209,7 +198,7 @@ def test_registry_limit_global():
 
 def test_kill_plugin_terminates_tree():
     """kill_plugin 树杀名下进程：pid 死亡 + 台账清空 + 幂等。"""
-    from app.plugins.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     start = _pool({"process.start"})["process.start"]
@@ -227,7 +216,7 @@ def test_kill_plugin_terminates_tree():
 def test_kill_all_clears_everything():
     from unittest.mock import MagicMock
 
-    from app.plugins.capabilities.process_registry import ProcessRecord, ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRecord, ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     start = _pool({"process.start"})["process.start"]
@@ -246,7 +235,7 @@ def test_env_whitelist_blocks_host_secret(tmp_path, monkeypatch):
     """宿主非白名单变量不进子进程环境；插件增量注入生效；白名单 PATH 可见。"""
     import json
 
-    from app.plugins.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
 
     monkeypatch.setenv("PX_HOST_SECRET", "topsecret")
     marker = tmp_path / "env.json"
@@ -284,7 +273,7 @@ def test_env_whitelist_blocks_host_secret(tmp_path, monkeypatch):
 
 def test_denied_plugin_rejected_for_session():
     """deny 入会话记忆：同会话内后续 start 直接拒绝，不再弹窗（防骚扰）。"""
-    from app.plugins.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     registry.deny("demo")
@@ -296,7 +285,7 @@ def test_denied_plugin_rejected_for_session():
 
 def test_headless_auto_approves_once():
     """无 GUI（pytest）跳过确认后 approve 入记忆：approval_state 流转正确。"""
-    from app.plugins.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     assert registry.approval_state("demo") == "pending"
@@ -314,8 +303,8 @@ def test_headless_auto_approves_once():
 
 def test_disable_plugin_kills_registered_processes(monkeypatch):
     """plugin_manager.disable_plugin 挂接 kill_plugin：禁用即回收名下进程。"""
-    from app.plugins.capabilities.process_registry import ProcessRegistry
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     registry = ProcessRegistry.get_instance()
     start = _pool({"process.start"})["process.start"]
@@ -325,7 +314,7 @@ def test_disable_plugin_kills_registered_processes(monkeypatch):
     pm = PluginManager.__new__(PluginManager)
     from pathlib import Path
 
-    from app.plugins.managers.plugin_manager import PluginInfo
+    from plugins.extension_host.managers.plugin_manager import PluginInfo
 
     monkeypatch.setattr(pm, "_plugins", {"demo": PluginInfo("demo", {}, Path("demo"))}, raising=False)
     monkeypatch.setattr(pm, "_unload_plugin_components", lambda name: None)
@@ -381,3 +370,10 @@ def _kill(pid: int) -> None:
             os.kill(pid, signal.SIGKILL)
     except Exception:
         pass
+
+
+def test_confirmation_fails_closed_without_a_frontend(monkeypatch):
+    from plugins.tool_runtime.capabilities.process_core import _confirm_dialog
+
+    monkeypatch.setattr("plugins.tool_runtime.dependencies.confirm_process", None)
+    assert not _confirm_dialog("test", ["executable"], "")

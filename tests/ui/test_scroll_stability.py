@@ -1,5 +1,7 @@
 """对话区滚动稳定性（离屏主窗口）。"""
 
+from uuid import uuid4
+
 import pytest
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QWheelEvent
@@ -25,7 +27,9 @@ def chat(ui_app, qtbot):
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
     _reset_to_empty_session(mw)
     try:
-        mw._switch_to_session_by_id(_seed_history(mw, _make_messages(50, True), "scroll-stability"))
+        # 同一 ID 会恢复上一条用例上滚后的阅读位置，每条用例都需要从全新的历史末端开始。
+        sid = _seed_history(mw, _make_messages(50, True), f"scroll-stability-{uuid4().hex}")
+        mw._switch_to_session_by_id(sid)
         bar = mw.chat_scroll_area.verticalScrollBar()
         qtbot.waitUntil(
             lambda: (
@@ -54,7 +58,7 @@ def test_idle_placeholder_replacement_keeps_reading_position(chat):
         and cards[0].is_layout_height_settled()
     )
     measured = chat._batch_cards[idx][0].height()
-    from app.main_widget import _defer_placeholder_layout
+    from plugins.qt_frontend.main_widget import _defer_placeholder_layout
 
     with _defer_placeholder_layout(chat):
         chat._unload_batch(idx)

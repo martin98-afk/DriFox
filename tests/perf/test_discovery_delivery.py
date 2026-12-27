@@ -10,11 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.services import capability_hint
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins import sdk
-from app.plugins.session_events import TurnEvents
-from app.utils.config import Settings
+from plugins.tool_runtime.runtime import capability_hint
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from drifox_zero import sdk
+from plugins.conversation_engine.session_events import TurnEvents
+from plugins.foundation.utils.config import Settings
 from tests.core.test_capability_learning import lab as lab
 from tests.perf.test_deferred_live import _prepare, send_model as send_model
 from tests.perf.test_tool_selection_live import live_transport as live_transport
@@ -261,8 +261,8 @@ def test_autonomy_local(case, lab, monkeypatch, tmp_path, qapp):
 
 def test_stable_prefix_and_bounded_steering(lab, qapp, tmp_path):
     """相同任务逐步扩大目录，多次换轮。只测本轮提示成本，不模拟历史压缩。"""
-    from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
-    from app.tools.tool_loading import fit_tool_budget
+    from plugins.foundation.infra.token_estimator import count_messages_tokens, count_tools_tokens
+    from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget
 
     lab.ex._workdir = str(tmp_path)
     lab.setting.value = False

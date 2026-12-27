@@ -2,7 +2,7 @@
 
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.reply_panels import ReplyPanels, _Tab
+from plugins.qt_frontend.widgets.reply_panels import ReplyPanels, _Tab
 
 
 def test_change_stats_stay_visible_after_hiding_tab_icons(qtbot):

@@ -12,22 +12,68 @@ pytestmark = pytest.mark.ui
 
 
 @pytest.fixture
-def drawer_plugins(ui_app, qtbot):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+def loaded_team_plugins(ui_app, qtbot):
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     plugins = Path(__file__).resolve().parents[2] / "plugins"
     qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=25000)
+    # ui_app 只构造窗口，没有运行 main.py 的插件清单扫描。
+    manager = PluginManager.get_instance()
+    if not manager.is_initialized():
+        manager.initialize(ui_app["data_dir"])
     added = []
     for name in ("system-team", "team-board"):
         if name not in registry.list_loaded_plugins():
             assert registry.load_plugin(name, plugins / name)
             added.append(name)
-    ui_app["tm"]._update_shared_launcher()
     yield registry
     for name in reversed(added):
         registry.unload_plugin(name)
     ui_app["tm"]._update_shared_launcher()
+
+
+@pytest.fixture
+def drawer_plugins(ui_app, loaded_team_plugins):
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
+
+    form = PluginConfigForm("system-team")
+    switch = form._rows["enabled"]
+    previous = switch.isChecked()
+    switch.setChecked(True)
+    ui_app["tm"]._update_shared_launcher()
+    yield loaded_team_plugins
+    switch.setChecked(previous)
+    form.deleteLater()
+    # 热重载会在下一帧刷新工作台，须在共享窗口销毁前执行。
+    ui_app["app"].processEvents()
+
+
+def test_team_setting_live_registration(ui_app, qtbot, loaded_team_plugins):
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    view = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not view._initialization_in_progress, timeout=25000)
+    form = PluginConfigForm("system-team")
+    qtbot.addWidget(form)
+    switch = form._rows["enabled"]
+    names = {"team_manage", "team_send_message", "team_task", "team_review_permission"}
+
+    def entries():
+        return [b for b in view._plugin_input_buttons if b.objectName() == "team-collaboration"]
+
+    assert not switch.isChecked()
+    assert not entries()
+    assert not names.intersection(ToolRegistry.get_instance().names())
+    try:
+        for enabled in (True, False, True, False):
+            switch.setChecked(enabled)
+            qtbot.waitUntil(lambda: len(entries()) == int(enabled), timeout=5000)
+            assert names.intersection(ToolRegistry.get_instance().names()) == (names if enabled else set())
+    finally:
+        switch.setChecked(False)
 
 
 @pytest.fixture
@@ -116,7 +162,7 @@ def test_first_use_completion_and_model_panels(ui_app, qtbot, monkeypatch, tmp_p
 
 @pytest.fixture
 def team_manager(ui_app, tmp_path, monkeypatch):
-    from app.core.team.team_manager import TeamManager
+    from plugins.tool_runtime.team.team_manager import TeamManager
 
     # 主窗口已分配过 ID，隔离团队数据时沿用同一个编号器，避免覆盖发起会话的卡片。
     allocate = TeamManager.get_instance().generate_window_id
@@ -204,6 +250,37 @@ def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, team_manager, memb
         source._drop_session_workspace_states([sid])
 
 
+def test_invalid_team_template_name_reports_error_without_losing_members(
+    ui_app, team_manager, member_sessions, monkeypatch
+):
+    from plugins.qt_frontend import main_widget
+
+    host, source = ui_app["tm"], ui_app["chat_window"]
+    sid = member_sessions("leader", "save-run")
+    host._bind_session(sid)
+    errors = []
+    monkeypatch.setattr(main_widget.InfoBar, "error", lambda title, message, **kwargs: errors.append((title, message)))
+    source._handle_team_command("--save=invalid.name")
+    assert len(errors) == 1 and "模板名非法" in errors[0][1]
+    assert source._current_session_id == sid and team_manager.is_team_member(sid)
+
+
+def test_repeated_disband_does_not_close_another_running_team(ui_app, drawer_plugins, team_manager, member_sessions):
+    host, source = ui_app["tm"], ui_app["chat_window"]
+    first = member_sessions("leader", "closed-run")
+    other = member_sessions("leader", "live-run")
+    other_build = member_sessions("build", "live-run")
+    host._bind_session(other)
+    source.input_area.setPlainText("保留正在运行的团队")
+    # 关闭后再次收到旧按钮的请求，不能退回到全体成员。
+    host._on_team_close_requested("closed-run")
+    assert not team_manager.is_team_member(first)
+    host._on_team_close_requested("closed-run")
+    assert {m["window_id"] for m in team_manager.get_members()} == {other, other_build}
+    assert source._current_session_id == other and source._team_run_id == "live-run"
+    assert source.input_area.toPlainText() == "保留正在运行的团队"
+
+
 def test_new_task_leaves_other_team_session_untouched(ui_app, qtbot, drawer_plugins, team_manager, member_sessions):
     host, source = ui_app["tm"], ui_app["chat_window"]
     first = member_sessions("leader", "run-a")
@@ -272,8 +349,171 @@ def test_history_member_entry_refreshes_team_titlebar_tab(ui_app, qtbot, drawer_
             except Exception:
                 pass
             try:
-                source.session_manager.sessions = [
-                    s for s in source.session_manager.sessions if getattr(s, "session_id", "") != sid
+                from plugins.conversation_engine.services.clients import by_scope
+
+                manager = by_scope(source._window_id).session_manager
+                manager.sessions = [
+                    s for s in manager.sessions if getattr(s, "session_id", "") != sid
                 ]
             except Exception:
                 pass
+
+
+@pytest.mark.parametrize("carry", [True, False])
+def test_team_dialog_draft_return_and_exit(
+    ui_app, qtbot, drawer_plugins, team_manager, monkeypatch, tmp_path, carry
+):
+    """点击真正的输入按钮，验证附件、草稿、返回、忙碌保护和退出后历史。"""
+    from types import SimpleNamespace
+    from PyQt5.QtWidgets import QAbstractButton, QApplication
+    from plugins.qt_frontend.capabilities.team_controls import team_controls
+    from tools.eol_guard import write_text_keep_eol
+
+    host, view = ui_app["tm"], ui_app["chat_window"]
+    sid = f"tray-start-{carry}"
+    _seed_session(view, sid, "源会话", [{"role": "user", "content": "项目已有背景"}])
+    view._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: view._current_session_id == sid)
+    roles = ["leader", "plan", "build", "review"]
+    monkeypatch.setattr(
+        view.backend.agent_manager,
+        "list_agents",
+        lambda *a, **k: [SimpleNamespace(name=n, mode="all") for n in roles],
+    )
+    view._build_plugin_input_buttons()
+    host._sync_team_tray()
+    entry = next(
+        b for b in view._plugin_input_buttons if b.objectName() == "team-collaboration"
+    )
+
+    def button(name):
+        return next(
+            (
+                w
+                for w in QApplication.allWidgets()
+                if isinstance(w, QAbstractButton)
+                and w.isVisible()
+                and w.objectName() == name
+            ),
+            None,
+        )
+
+    def open_popup():
+        entry.click()
+        qtbot.waitUntil(lambda: button("teamConfirm") is not None, timeout=2000)
+        return button("teamConfirm")
+
+    api = team_controls(view)
+    path = tmp_path / "draft.txt"
+    write_text_keep_eol(path, "附件")
+    text = "保留这份草稿"
+    ids = []
+    try:
+        box = view.input_area
+        box.setPlainText(text)
+        assert view._add_attachment(str(path))
+        assert entry.text() == "团队"
+        open_popup()
+        button("teamCancel").click()
+        qtbot.waitUntil(lambda: button("teamConfirm") is None)
+        assert view._current_session_id == sid and not team_manager.get_members()
+        assert box.toPlainText() == text and view._attachments == [str(path)]
+        confirm = open_popup()
+        check = button("teamCarryDraft")
+        assert check.isChecked()
+        if not carry:
+            check.click()
+        confirm.click()
+        qtbot.waitUntil(lambda: len(team_manager.get_members()) == 4, timeout=4000)
+        ids = [m["window_id"] for m in team_manager.get_members()]
+        leader = view._current_session_id
+        run = team_manager.get_member_run_id(leader)
+        assert leader == team_manager.get_leader_window_id(run_id=run) and run
+        assert team_manager.origin_session(run) == sid
+        assert box.toPlainText() == (text if carry else "")
+        assert view._attachments == ([str(path)] if carry else [])
+        assert entry.text() == "离开团队"
+        task = team_manager.save_team_task(leader, title="测试进度条", assignee="leader")
+        tray = host._team_tray
+        qtbot.waitUntil(lambda: tray.progress.text() == "已完成 0/1", timeout=2500)
+        team_manager.save_team_task(leader, task_id=task["id"], status="blocked", blocked_reason="等待数据")
+        qtbot.waitUntil(lambda: "1 受阻" in tray.progress.text(), timeout=2500)
+        team_manager.save_team_task(leader, task_id=task["id"], status="completed")
+        qtbot.waitUntil(lambda: tray.progress.text() == "已完成 1/1", timeout=2500)
+        before = api["describe"](leader)
+        with pytest.raises(ValueError, match="已切换"):
+            api["describe"](sid)
+        with pytest.raises(ValueError, match="已变化"):
+            api["leave"](
+                expected_session_id=leader,
+                run_id=run,
+                members={},
+                leader=leader,
+                disband=True,
+            )
+        # 弹窗打开后又收到新任务，之前的默认结束选项不可直接解散整个团队。
+        with pytest.raises(ValueError, match="任务或待处理来信已变化"):
+            api["leave"](
+                expected_session_id=leader,
+                run_id=run,
+                members=before["members"],
+                leader=leader,
+                disband=True,
+                task_version=before["task_version"] - 1,
+            )
+        assert len(team_manager.get_members()) == 4
+        other = next(mid for mid in ids if mid != leader)
+        team_manager.set_member_runtime_status(other, "busy")
+        with pytest.raises(ValueError, match="处理任务"):
+            api["leave"](
+                expected_session_id=leader,
+                run_id=run,
+                members=before["members"],
+                leader=leader,
+                disband=True,
+            )
+        confirm = open_popup()
+        assert confirm.text() == "切回普通对话"
+        confirm.click()
+        qtbot.waitUntil(lambda: view._current_session_id == sid)
+        assert len(team_manager.get_members()) == 4
+        assert box.toPlainText() == ("" if carry else text)
+        assert view._attachments == ([] if carry else [str(path)])
+        team_manager.set_member_runtime_status(other, "idle")
+        assert not tray._updates.isActive()
+        qtbot.waitUntil(lambda: button("resumeTeam") is not None, timeout=2500)
+        button("resumeTeam").click()
+        qtbot.waitUntil(lambda: entry.text() == "离开团队")
+        confirm = open_popup()
+        assert button("teamDisband").isChecked()
+        from drifox_zero.sdk import scale_font_size
+
+        for control in (button("teamLeaveOne"), button("teamDisband"), button("teamCancel"), confirm):
+            assert control.font().pixelSize() == scale_font_size(14), control.objectName()
+        confirm.click()
+        qtbot.waitUntil(lambda: not team_manager.get_members())
+        assert (
+            not view._team_agent_name
+            and not view._team_run_id
+            and entry.text() == "团队"
+        )
+        assert view._tool_permission_controller.get_active_agent_name() is None
+        for mid in ids:
+            rec = view.history_manager.get_session_by_session_id(mid)
+            assert (
+                rec
+                and not rec.get("team_run_id")
+                and not (rec.get("metadata") or {}).get("team")
+            )
+    finally:
+        if cancel := button("teamCancel"):
+            cancel.click()
+        view._clear_attachments()
+        view.input_area.clear()
+        view._create_new_session()
+        for mid in {sid, *ids, *(m["window_id"] for m in team_manager.get_members())}:
+            if team_manager.is_team_member(mid):
+                team_manager.leave_team(mid)
+            view.history_manager.delete_history_by_id(mid, missing_ok=True)
+        view._drop_session_workspace_states([sid, *ids])
+        host._sync_team_tray()

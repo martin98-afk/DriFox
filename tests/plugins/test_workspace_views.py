@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 from PyQt5.QtCore import Qt
 
-from app.core.conversation.memory_manager import MemoryManagerCore
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.workspace_selector import WorkspaceSelector
+from plugins.conversation_engine.core.conversation.memory_manager import MemoryManagerCore
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.workspace_selector import WorkspaceSelector
 
 
 def _project(tmp_path):
@@ -145,7 +145,7 @@ def test_menu_switch_in_nested_additional_repo(qtbot, tmp_path, monkeypatch):
 def test_workspace_menu_shows_worktree_branch(qtbot, tmp_path, monkeypatch):
     """工作区菜单条目除名称/路径外还显示该工作树当前检出的分支。"""
     paths, host, _ = _project(tmp_path)
-    wmod = import_module("app.widgets.workspace_selector")
+    wmod = import_module("plugins.qt_frontend.widgets.workspace_selector")
     monkeypatch.setattr(wmod, "_workspace_branch", lambda path: "feat/x" if path == paths[1] else "main")
     picker = WorkspaceSelector()
     qtbot.addWidget(picker)
@@ -154,8 +154,100 @@ def test_workspace_menu_shows_worktree_branch(qtbot, tmp_path, monkeypatch):
     picker.showPopup()
     assert picker.popup_visible()
     popup = picker._menu
+    qtbot.waitUntil(lambda: "· feat/x" in popup.projects.item(1).text())
     texts = [popup.projects.item(i).text() for i in range(popup.projects.count())]
     assert any(title.startswith(picker.itemText(0) + " · main") and paths[0] in title for title in texts)
     assert any("· feat/x" in title and paths[1] in title for title in texts)
     popup.close()
 
+
+def test_slow_branch_lookup_preserves_keyboard_choice(qtbot, tmp_path, monkeypatch):
+    from threading import Event, current_thread, main_thread
+
+    paths, _, _ = _project(tmp_path)
+    wmod = import_module("plugins.qt_frontend.widgets.workspace_selector")
+    release = Event()
+    threads = []
+
+    def delayed(path):
+        threads.append(current_thread())
+        release.wait(0.2)
+        return "feature"
+
+    monkeypatch.setattr(wmod, "_workspace_branch", delayed)
+    picker = WorkspaceSelector()
+    qtbot.addWidget(picker)
+    picker.set_paths("demo", paths)
+    picker.show()
+    picker.showPopup()
+    menu = picker._menu
+    try:
+        assert main_thread() not in threads
+        qtbot.keyClick(menu.search, Qt.Key.Key_Down)
+        assert menu.projects.currentRow() == 1
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: "· feature" in menu.projects.item(1).text())
+    assert menu.projects.currentRow() == 1
+    qtbot.keyClick(menu.search, Qt.Key.Key_Return)
+    assert picker.currentData() == paths[1]
+
+
+def test_workspace_motion_reverse_hide_and_reduced(qtbot, tmp_path, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    paths, _, _ = _project(tmp_path)
+    picker = WorkspaceSelector()
+    qtbot.addWidget(picker)
+    picker.set_paths("demo", paths)
+    picker.show()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    picker.showPopup()
+    arrow = picker._arrow
+    arrow.setCurrentTime(arrow.duration() // 3)
+    level = picker._open_level
+    assert 0 < level < 1
+    picker.hidePopup()
+    assert picker._open_level == level
+    picker.showPopup()
+    assert picker._open_level == level
+    picker.hide()
+    assert picker._open_level == 0 and not arrow.state() and not picker.popup_visible()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    picker.show()
+    picker.showPopup()
+    assert picker._open_level == 1 and not arrow.state()
+    picker.hidePopup()
+    assert picker._open_level == 0 and not arrow.state()
+
+
+def test_workspace_search_while_loading_and_reopen(qtbot, tmp_path, monkeypatch):
+    from threading import Event
+
+    paths, _, _ = _project(tmp_path)
+    wmod = import_module("plugins.qt_frontend.widgets.workspace_selector")
+    release = Event()
+
+    def delayed(path):
+        release.wait(1)
+        return "feat/focus" if path == paths[1] else "main"
+
+    monkeypatch.setattr(wmod, "_workspace_branch", delayed)
+    picker = WorkspaceSelector()
+    qtbot.addWidget(picker)
+    picker.set_paths("demo", paths)
+    picker.show()
+    picker.showPopup()
+    picker.hidePopup()
+    picker.showPopup()
+    menu = picker._menu
+    try:
+        menu.search.setText("feat/focus")
+        assert menu.empty.isVisible() and "读取" in menu.empty.text()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: menu.projects.currentRow() == 1)
+    assert menu.search.text() == "feat/focus" and not menu.empty.isVisible()
+    menu.search.setText("no match")
+    assert menu.empty.text() == "没有匹配的工作区"
+    picker.hidePopup()

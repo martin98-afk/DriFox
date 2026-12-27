@@ -45,6 +45,11 @@ class StorageScan:
                 if folder.resolve(strict=True) != folder:
                     skipped += 1
                     continue
+                # Windows 的 DirEntry.stat 缓存常把 st_dev 填为 0。每个目录核对一次卷号，
+                # 普通文件沿用父目录卷号，不为每个文件额外打开句柄。重解析点始终跳过。
+                if os.name == "nt" and folder != root and folder.stat().st_dev != device:
+                    skipped += 1
+                    continue
                 with os.scandir(folder) as entries:
                     for entry in entries:
                         if self.cancelled.is_set():
@@ -58,8 +63,11 @@ class StorageScan:
                         except OSError:
                             skipped += 1
                             continue
+                        entry_device = info.st_dev
+                        if os.name == "nt" and not entry_device:
+                            entry_device = device
                         if (
-                            info.st_dev != device
+                            entry_device != device
                             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                         ):
                             skipped += 1

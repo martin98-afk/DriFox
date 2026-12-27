@@ -237,8 +237,193 @@ def test_long_write_flushes_throttled_tail(mod, monkeypatch):
     ctx = _Ctx()
     monkeypatch.setattr(mod, "should_emit_progress", lambda prev, *args: not prev)
     events = [mod.StreamEvent(type="tool_call_begin", tool_call_id="w", name="write")]
-    for chunk in ['{"content":"' + "a" * 2048, r"\nb\n", r'c\n"}']:
+    for chunk in ['{"content":"' + "a" * 2048, r"\nb\n", r'c\n"}', "  \n", ""]:
         events.append(mod.StreamEvent(type="tool_args_delta", tool_call_id="w", text=chunk))
     mod.OpenAIChatStreamSink().consume(events, ctx)
     updates = [args[-1] for event, args in ctx.emitted if event == "tool_args_updated"]
     assert [p["_add_lines"] for p in updates] == [1, 3]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ['{"path":"file",}'],
+        ['{"path":"file","content":"partial'],
+        ['{"path":"file"}', ' {"path":"another"}'],
+        ['{"path":"file","content":"', "x" * 2048, '"}'],
+        [],
+    ],
+)
+def test_finished_call_always_delivers_full_arguments(mod, chunks):
+    ctx = _Ctx()
+    events = [mod.StreamEvent(type="tool_call_begin", tool_call_id="w", name="write", index=0)]
+    events.extend(mod.StreamEvent(type="tool_args_delta", index=0, text=text) for text in chunks)
+    events.append(mod.StreamEvent(type="finish", finish_reason="tool_calls"))
+    assert mod.OpenAIChatStreamSink().consume(events, ctx) == (True, False)
+    assert ctx.current_tool_calls["w"]["function"]["arguments"] == ("".join(chunks) or "{}")
+    assert not ctx.waiting_tool_params and not ctx.tool_calls_buffer
+
+
+def test_new_call_id_takes_precedence_over_reused_index(mod):
+    ctx = _Ctx()
+    events = [
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="a", name="read", index=0),
+        mod.StreamEvent(type="tool_args_delta", index=0, text='{"path":"a"}'),
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="b", name="read", index=0),
+        mod.StreamEvent(type="tool_args_delta", index=0, text='{"path":"b"}'),
+        mod.StreamEvent(type="finish", finish_reason="tool_calls"),
+    ]
+    assert mod.OpenAIChatStreamSink().consume(events, ctx) == (True, False)
+    assert {k: v["function"]["arguments"] for k, v in ctx.current_tool_calls.items()} == {
+        "a": '{"path":"a"}',
+        "b": '{"path":"b"}',
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "expected"),
+    [
+        ("edit", {"oldString": "a\nold\nz", "newString": "a\nnew\nz"}, (1, 1)),
+        ("edit", {"oldString": "old", "newString": ""}, (1, 1)),
+        ("edit", {"oldString": "a", "newString": "A", "replaceAll": True}, (2, 2)),
+        ("edit", {"edits": [{"start_line": 1, "end_line": 3, "text": "a\nnew\nz"}]}, (1, 1)),
+        ("write", {"content": "a\nnew\nz\na\n"}, (1, 1)),
+        ("write", {"content": "a\n" + "n" * 1500 + "\nz\na\n"}, (1, 1)),
+        (
+            "multi_edit",
+            {"edits": [{"oldString": "ol", "newString": "OL"}, {"oldString": "d", "newString": "D"}]},
+            (1, 1),
+        ),
+    ],
+)
+def test_snapshot_progress_matches_real_tool_diff(mod, tmp_path, monkeypatch, name, body, expected):
+    import json
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    ft = import_module("plugins.system-core.tools.file_tools")
+    registry = ToolRegistry()
+
+    class Register:
+        def register(self, *args, **kwargs):
+            registry.register(*args, **kwargs, source="plugin:system-core")
+
+    ft.register(Register())
+    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
+    executor = ToolExecutor.__new__(ToolExecutor)
+    executor._backend = SimpleNamespace(_window_id="w", get_session_workdir=lambda sid: str(tmp_path))
+    executor._window_state = {}
+    executor._window_state_lock = threading.Lock()
+    worker = SimpleNamespace(tool_executor=executor, session_id="s")
+    ctx = _Ctx()
+    ctx.make_line_counter = StreamSinkContext(worker).make_line_counter
+    tool_ctx = {
+        "session_id": "s",
+        "window_id": "w",
+        "workdir": str(tmp_path),
+        "services": {"window_state": {"get": executor.window_state_get, "set": executor.window_state_set}},
+    }
+    path = tmp_path / "demo.txt"
+    original = b"a\nold\nz\na\n"
+    path.write_bytes(original)
+    assert ft._read_impl(tool_ctx, path=path.name).success
+    args = {"path": path.name, **body}
+    raw = json.dumps(args)
+    events = [mod.StreamEvent(type="tool_call_begin", tool_call_id="t", name=name)]
+    events.extend(mod.StreamEvent(type="tool_args_delta", tool_call_id="t", text=char) for char in raw)
+    monkeypatch.setattr(mod, "should_emit_progress", lambda *args: True)
+    mod.OpenAIChatStreamSink().consume(events, ctx)
+    updates = [args[-1] for event, args in ctx.emitted if event == "tool_args_updated"]
+    assert path.read_bytes() == original
+    assert ctx.current_tool_calls["t"]["function"]["arguments"] == raw
+    assert updates[-1]["_snapshot_lines"] == expected
+    if "content" in body or "start_line" in body.get("edits", [{}])[0]:
+        progress = [(u.get("_add_lines", 0), u.get("_del_lines", 0)) for u in updates[:-1]]
+        assert (1, 0) in progress and (1, 1) in progress
+        assert all(plus <= 1 and minus <= 1 for plus, minus in progress)
+    if name == "multi_edit":
+        counts = [(u.get("_add_lines", 0), u.get("_del_lines", 0)) for u in updates[:-1]]
+        assert (1, 1) in counts
+        assert set(counts) == {(0, 0), (1, 1)}
+    if body.get("replaceAll"):
+        assert (updates[-2]["_add_lines"], updates[-2]["_del_lines"]) == expected
+    worker.session_id = "another"
+    assert ctx.make_line_counter(name).snapshot_lines(args) is None
+    result = registry.get(name).impl(tool_ctx, **args)
+    assert result.success, result.error
+    changed = result.diff.splitlines()[2:]
+    assert (sum(s.startswith("+") for s in changed), sum(s.startswith("-") for s in changed)) == expected
+
+
+def test_body_recorded_before_callbacks_and_tool_markers(mod, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: 0.0, monotonic=time.monotonic))
+    ctx = _Ctx()
+    observed = []
+    emit = ctx.emit
+
+    def observe(name, *args):
+        observed.append((name, [block.copy() for block in ctx.response_content_blocks]))
+        emit(name, *args)
+
+    ctx.emit = observe
+    usage_bodies = []
+    ctx.cache_tracker.record_usage = lambda usage: usage_bodies.append([b.copy() for b in ctx.response_content_blocks])
+    events = [
+        mod.StreamEvent(type="content_delta", text="前"),
+        mod.StreamEvent(type="usage", usage={"total_tokens": 2}),
+        mod.StreamEvent(type="content_delta", text="文"),
+        mod.StreamEvent(type="tool_call_begin", tool_call_id="t", name="read", index=0),
+        mod.StreamEvent(type="content_delta", text="后"),
+        mod.StreamEvent(type="content_delta", text="文"),
+    ]
+    assert mod.OpenAIChatStreamSink().consume(events, ctx) == (True, False)
+    before = {"type": "text", "text": "前文"}
+    marker = {"type": "tool_call_marker", "tool_call_id": "t"}
+    # 与旧的逐包追加结果比较，工具标记的规范化规则由 append_text_block 决定。
+    final = mod.append_text_block(mod.append_text_block([before.copy(), marker.copy()], "后"), "文")
+    assert observed == [
+        ("content_received", [before]),
+        ("tool_call_started", [before, marker]),
+        ("content_received", final),
+    ]
+    assert usage_bodies == [[{"type": "text", "text": "前"}]]
+    assert _content_batches(ctx) == ["前文", "后文"]
+    assert ctx.response_chunks == ["前", "文", "后", "文"] and ctx.chunks_total_len == 4
+
+
+@pytest.mark.parametrize("exit_mode", ["cancel", "transport_error", "callback_error"])
+def test_partial_body_survives_early_exit_exactly_once(mod, monkeypatch, exit_mode):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: 0.0, monotonic=time.monotonic))
+    ctx = _Ctx()
+
+    def events():
+        yield mod.StreamEvent(type="content_delta", text="保留")
+        yield mod.StreamEvent(type="content_delta", text="🦊")
+        if exit_mode == "transport_error":
+            raise OSError("offline")
+        ctx.is_cancelled = True
+        yield mod.StreamEvent(type="content_delta", text="忽略")
+
+    def fail(*args):
+        raise OSError("callback")
+
+    sink = mod.OpenAIChatStreamSink()
+    if exit_mode == "cancel":
+        assert sink.consume(events(), ctx) == (False, False)
+        assert _content_batches(ctx) == ["保留🦊"]
+    else:
+        if exit_mode == "callback_error":
+            ctx.emit = fail
+        with pytest.raises(OSError):
+            sink.consume(events(), ctx)
+        assert not _content_batches(ctx)
+    assert ctx.response_content_blocks == [{"type": "text", "text": "保留🦊"}]
+    assert ctx.response_chunks == ["保留", "🦊"]

@@ -8,7 +8,7 @@
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 class _Host(QWidget):

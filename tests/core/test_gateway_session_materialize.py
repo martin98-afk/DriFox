@@ -19,12 +19,12 @@ import time
 
 import pytest
 
-from app.core.store.serde import deserialize, serialize
-from app.core.store.session_repository import (
+from plugins.session_storage.store.serde import deserialize, serialize
+from plugins.session_storage.store.session_repository import (
     SessionRepository,
     _persist_vision_image_blocks_impl,
 )
-from app.core.local_service.session_handler import APIHistoryManager
+from plugins.integrations.local_service.session_handler import APIHistoryManager
 
 SESSION_ID = "t_materialize"
 
@@ -51,8 +51,8 @@ def vision_env(tmp_path, monkeypatch):
 @pytest.fixture()
 def repo(tmp_path):
     """临时 SQLite 的 SessionRepository（复用 test_store_t2f 的构建范式）。"""
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None

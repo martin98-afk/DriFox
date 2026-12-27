@@ -3,7 +3,7 @@
 
 import sys
 import pytest
-from app.plugins.registries.ui_plugin_registry import (
+from plugins.qt_frontend.ui_plugin_registry import (
     UIPluginRegistry,
     ContentRendererInfo,
     MessageFactoryInfo,
@@ -31,7 +31,7 @@ def test_initial_state_is_empty():
 
 def test_reset_clears_all_plugin_slots_and_registry_event_subscriptions():
     """reset 必须清理后续新增扩展点，且不能留下旧 registry 的事件回调"""
-    from app.core.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
+    from plugins.foundation.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
 
     reg = UIPluginRegistry.get_instance()
     reg.reset()
@@ -42,7 +42,7 @@ def test_reset_clears_all_plugin_slots_and_registry_event_subscriptions():
     reg.register_titlebar_widget("plug-reset", "test-slot", lambda _host: object())
     reg.register_file_opener("plug-reset", "test-opener", lambda _path: True, lambda _path: True)
     reg.register_ui_module("test-module", lambda: object(), plugin_name="plug-reset")
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     command_manager = CommandManager.get_instance()
     assert command_manager.has_command("test-page")
@@ -201,7 +201,7 @@ def test_floating_card_auto_registers_command():
     """register_floating_card 应自动注册 /card_id 命令（系统插件用短名）"""
     reg = UIPluginRegistry.get_instance()
     reg.reset()
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     # 系统插件（plugin_name == "system"）→ 短名
@@ -220,7 +220,7 @@ def test_floating_card_user_plugin_namespaced_command():
     """非系统插件的浮动卡片应注册为 namespaced 命令"""
     reg = UIPluginRegistry.get_instance()
     reg.reset()
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     # 用户插件 → plugin_name:card_id 形式
@@ -251,7 +251,7 @@ def test_load_plugin_invokes_register_ui(tmp_path):
     ui_dir.mkdir(parents=True)
     (ui_dir / "__init__.py").write_text(
         """
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 def register_ui(registry: UIPluginRegistry):
     registry.register_content_renderer(
@@ -287,7 +287,7 @@ def test_unload_plugin_clears_registrations():
     assert "card1" not in reg.get_floating_cards()
     assert "plug-y" not in reg._loaded_plugins
 
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     assert cmd_mgr.has_command("card1") is False
@@ -420,7 +420,7 @@ def test_show_floating_card_registers_as_system_card():
     assert main_widget.system_card_registered.count("plug-bot") == 1
 
     # 清理
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-bot:plug-bot")
@@ -747,7 +747,7 @@ def test_move_floating_card_switches_container_and_reuses_widget():
     assert card is not None and not card.deleted
 
     # 清理
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-move:plug-move")
@@ -787,7 +787,7 @@ def test_move_floating_card_hidden_card_updates_only_and_bounds():
     assert reg.move_floating_card("not-exist", "top") is False
 
     # 清理
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-move:plug-move")
@@ -831,7 +831,7 @@ def test_show_floating_card_works_without_register_system_card_api():
     assert len(legacy._bottom_card_container.added) == 1
 
     # 清理
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-old:plug-old")

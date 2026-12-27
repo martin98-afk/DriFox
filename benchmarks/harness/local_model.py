@@ -66,8 +66,13 @@ class Scenario:
 
         if n:
             require(tools and tools[-1].get("tool_call_id") == f"call_{n - 1}", f"缺失工具结果 {n - 1}")
-            expected = 0 if self.kind == "stall" else n - 1
-            require(marker(expected) in str(tools[-1]["content"]), f"工具结果内容错误 {n - 1}")
+            expected = marker(0 if self.kind == "stall" else n - 1)
+            if self.kind == "stall":
+                if n in (3, 5, 8):
+                    require("loop-policy" in str(msgs[-1]), f"缺失第 {n} 轮纠偏提示")
+                if n > 8:
+                    expected = "重复调用未执行"
+            require(expected in str(tools[-1]["content"]), f"工具结果内容错误 {n - 1}")
         if (
             self.kind == "fault"
             and n not in self.faults
@@ -174,6 +179,9 @@ def check_events(events, scenario, reason=None, killed=False):
     tools = [e for e in events if e["type"] == "tool.finished"]
     count = 0 if scenario.resume else (1 if reason == "timeout" else scenario.step)
     require([e["call_id"] for e in tools] == [f"call_{i}" for i in range(count)], "工具完成事件缺失或重复")
+    if reason == "loop_stalled":
+        require(len(tools) == 10 and all(e.get("success") is False for e in tools[8:]), "重复调用未拦截")
+        tools = tools[:8]
     require(all(e.get("success") and e["name"] == "read" for e in tools), "工具执行失败")
     if killed:
         require(not terminals and events[-1]["type"] == "tool.finished", "强杀时出现意外终态")

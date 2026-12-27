@@ -11,8 +11,8 @@ from PyQt5.QtCore import QObject, QUrl
 from PyQt5.QtWidgets import QStackedWidget
 import pytest
 
-from app.widgets.plugin_webview import WebView
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tools.perf.benchmark_core import footprint_mb
 
 pytestmark = [

@@ -30,8 +30,8 @@ from PyQt5.QtWidgets import QApplication, QWidget
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication(["test"])
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.tab_manager_window import (
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.tab_manager_window import (
     _COLLAPSED_PANEL_WIDTH,
     _FRAME_PADDING_X,
     _PANEL_WIDTH_UNBOUNDED,
@@ -236,7 +236,7 @@ class TestOpenClose:
         卡片未隐藏被挤成细条残留；且按钮翻转污染 panel._collapsed 后，
         卡片关闭回调的 user_widened 误判把面板展开落位。
         """
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         tm = _make_tm()
         _show_left_card(tm, "tp-left-toggle-all")
@@ -331,7 +331,7 @@ class TestFrameCap:
         tm = _make_tm()
         _show_left_card(tm, "tp-left-cap")
         _pump(400)
-        from app.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
+        from plugins.qt_frontend.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
 
         static_cap = _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
         assert tm._tab_frame.maximumWidth() >= static_cap, "卡片打开后 frame 上限不得低于静态基准"
@@ -345,7 +345,7 @@ class TestFrameCap:
         for _ in range(6):
             QApplication.processEvents()
         _pump(400)
-        from app.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
+        from plugins.qt_frontend.widgets.tab_manager_window import _TAB_PANEL_MAX_CONTENT_WIDTH, _FRAME_PADDING_X
 
         assert tm._tab_frame.maximumWidth() > _TAB_PANEL_MAX_CONTENT_WIDTH + _FRAME_PADDING_X
 

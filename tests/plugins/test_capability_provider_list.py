@@ -10,13 +10,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.capabilities.providers import model_meta
+from plugins.conversation_engine.capabilities import model_meta
 
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -58,8 +58,8 @@ def _widget():
 
 
 def _pool(surface, declared, host):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered(surface)
     return CapabilityRegistry.get_instance().build_pool(surface=surface, host=host, plugin="demo", declared=declared)
@@ -193,7 +193,7 @@ def test_enumerate_capability_type_marks_generation_instance():
 
 def test_declared_vision_beats_models_dev(monkeypatch):
     """「声明_支持图像」非空时以声明为准，不被 models.dev 推断值反向覆盖"""
-    import app.plugins.capabilities.providers.model_meta as mm
+    import plugins.conversation_engine.capabilities.model_meta as mm
 
     monkeypatch.setattr(
         mm,
@@ -211,8 +211,8 @@ def test_declared_vision_beats_models_dev(monkeypatch):
 
 def test_model_caps_uses_resolve_chain(monkeypatch):
     """_model_caps 走 resolve_capabilities_for_model（含 ModelOverrides 声明层）"""
-    import app.core.modelmeta.model_capabilities as mc
-    import app.plugins.capabilities.providers.model_meta as mm
+    import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+    import plugins.conversation_engine.capabilities.model_meta as mm
 
     seen = {}
 
@@ -232,8 +232,8 @@ def test_model_caps_uses_resolve_chain(monkeypatch):
 
 def test_model_caps_tolerates_failure(monkeypatch):
     """能力查询异常不应中断枚举（降级为全 False 而非抛出）"""
-    import app.core.modelmeta.model_capabilities as mc
-    import app.plugins.capabilities.providers.model_meta as mm
+    import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+    import plugins.conversation_engine.capabilities.model_meta as mm
 
     def _boom(model, provider="", sources=None):
         raise RuntimeError("models.dev 不可用")
@@ -252,7 +252,7 @@ def test_model_caps_tolerates_failure(monkeypatch):
 
 
 def test_undeclared_raises_capability_denied():
-    from app.plugins.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.pool import CapabilityDenied
 
     pool = _pool("ui", {"ui.notify"}, _widget())
     with pytest.raises(CapabilityDenied):
@@ -263,9 +263,9 @@ def test_undeclared_raises_capability_denied():
 
 def test_registered_on_both_surfaces():
     """两个能力在 ui + tool 双 surface 都有 provider（工具选模型是真实场景）"""
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     for surface in ("ui", "tool"):
         CapabilityRegistry.reset_instance()
@@ -285,7 +285,7 @@ def test_tool_surface_callable_from_tool_pool():
 
 def test_config_for_passes_capability_type():
     """能力池调用解析器时带目标类型，生成类实例可被解析。"""
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.conversation_engine.capabilities import ui_core
 
     sentinel = object()
     seen = {}
@@ -303,7 +303,7 @@ def test_config_for_passes_capability_type():
 
 def test_config_for_explicit_non_chat_passthrough():
     """config_for 显式传非 chat 类型时应透传给宿主解析器。"""
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.conversation_engine.capabilities import ui_core
 
     sentinel = object()
     seen = {}

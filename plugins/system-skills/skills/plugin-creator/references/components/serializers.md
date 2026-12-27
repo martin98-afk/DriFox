@@ -20,7 +20,7 @@ your-plugin/
 
 ### 三层入口（都要实现）
 
-契约（`app.plugins.contracts.message_serializer`，可 import）：
+契约（按下方签名实现）
 
 ```python
 class MessageSerializer(Protocol):
@@ -80,7 +80,7 @@ import base64
 import json
 from typing import Any, Dict, List
 
-from app.plugins.contracts.message_serializer import (
+from drifox_zero.sdk import (
     SerializeContext,
     SerializeResult,
 )
@@ -213,10 +213,10 @@ def protocol_flags(self, llm_config):
 | `tool_call_id` | tool 消息对应的调用 id |
 | `reasoning_content` | 思考内容（DeepSeek 系等） |
 
-消息归一化不用自己写。`app.plugins.sdk` 的稳定面里有四个相关函数（装机环境可用）：
+消息归一化不用自己写。`drifox_zero.sdk` 的稳定面里有四个相关函数（装机环境可用）：
 
 ```python
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     append_text_block,
     extract_reasoning_delta,
     messages_to_responses_input,
@@ -261,8 +261,7 @@ if api_message.get("role") == "user" and not api_message.get("content"):
 
 **以下路径仅源码仓库可见**，装机环境里没有 `.py` 文件。
 
-- 契约：`app/plugins/contracts/message_serializer.py`（可 import，字段表已抄进本文）
+- 在 `register(registry)` 中使用传入的注册表。数据类型以 [SDK 清单](../sdk-api.md) 为准。
 - 默认实现：`plugins/system-serializers/serializers/openai.py`（**装机环境可见**，249 行含 `_to_api_message` 全分支，是最好的学习材料）
-- 注册表：`app/plugins/registries/serializer_registry.py`（可 import）
 - 可用 SDK 面：见 `plugin-surface.md` 的「77 个稳定 SDK 符号」
 - 相邻组件：`model-adapters.md`（决策层）、`protocol-layer.md`（传输层）

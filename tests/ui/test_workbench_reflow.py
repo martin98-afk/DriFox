@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QPoint, QRect
 from PyQt5.QtGui import QImage
 
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.utils.design_tokens import Animations
 from tests.ui.test_history_first_paint import _reset_to_empty_session
 
 
@@ -20,7 +20,12 @@ def test_close_workbench_keeps_wrapped_reply_visible(ui_app, qtbot, monkeypatch,
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     original_size = window.size()
     was_open = window.is_workbench_visible()
+    # 共享窗口可能沿用上一例的折叠侧栏。固定初始栏宽，确保短样本也超过两屏。
+    was_collapsed = window._tab_panel._collapsed
     window.resize(1400, 760)
+    if was_collapsed:
+        window._tab_panel.set_collapsed(False)
+        window._on_sidebar_toggled(False, animate=False, auto=True)
     qtbot.waitUntil(lambda: not chat._resize_complete_timer.isActive())
     _reset_to_empty_session(chat)
     # 短卡不会暴露旧高度指向空白的问题。分别覆盖整张图和需要移动绘制带的长文。
@@ -104,4 +109,7 @@ def test_close_workbench_keeps_wrapped_reply_visible(ui_app, qtbot, monkeypatch,
     finally:
         _reset_to_empty_session(chat)
         window.set_workbench_visible(was_open, animate=False)
+        if window._tab_panel._collapsed != was_collapsed:
+            window._tab_panel.set_collapsed(was_collapsed)
+            window._on_sidebar_toggled(was_collapsed, animate=False, auto=True)
         window.resize(original_size)

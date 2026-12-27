@@ -38,7 +38,7 @@ def _mask(text: str) -> str:
 def _app_version(project: Path) -> str:
     """版本号：源码仓读 pyproject.toml；打包版从锚定目录的 app 源码挖 current_version 常量
 
-    打包目录无 pyproject.toml（build.py 未打包），版本常量在 app/utils/config.py；
+    打包目录无 pyproject.toml（build.py 未打包），版本常量在 plugins/foundation/utils/config.py；
     脚本由外置 python 运行（sys.frozen 不可靠），改用脚本自身路径上渊 4 级锚定根目录：
     源码仓 → DriFox 根；打包版 datas 将 plugins 整目录拷入 _internal → _internal。
     """

@@ -13,10 +13,10 @@ from uuid import uuid4
 
 import pytest
 
-from app.core.services.delivery_evidence import TurnEvidence
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.plugins.session_events import TurnEvents
+from plugins.tool_runtime.runtime.delivery_evidence import TurnEvidence
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.conversation_engine.session_events import TurnEvents
 from tests.core.test_capability_learning import lab as lab
 
 
@@ -232,7 +232,7 @@ def test_guard_setup_failure_fails_closed(service, lab, tmp_path, reason):
 
 
 def test_busy_ledger_cannot_dispatch_or_release_another_owners_lock(service, monkeypatch):
-    from app.core.services import delivery_guard
+    from plugins.tool_runtime.runtime import delivery_guard
 
     monkeypatch.setattr(delivery_guard, "_LOCK_BUDGET", 0.01)
     with delivery_guard._ledger_lock:
@@ -282,7 +282,7 @@ def test_verified_original_not_negated_by_refused_replay(service):
 
 def test_separate_interpreters_cannot_claim_same_operation(monkeypatch, tmp_path):
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
-    code = "from app.core.services.delivery_guard import _begin; print(_begin(b'operation', b'payload')[0])"
+    code = "from plugins.tool_runtime.runtime.delivery_guard import _begin; print(_begin(b'operation', b'payload')[0])"
 
     def run():
         return subprocess.check_output([sys.executable, "-c", code], text=True, timeout=15).strip().splitlines()[-1]

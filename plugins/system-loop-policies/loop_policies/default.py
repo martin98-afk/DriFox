@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """默认循环策略 — 系统插件实现（id="default"）。
 
-- repetitive_loop_detected → 仅连续相同调用和结果达到阈值才停止，保留完整历史
+- repetitive_loop_detected → 连续相同调用和结果先提醒，到阈值后拦截原样重放
 - tool_calls_found        → CONTINUE
 - stop_hook_injected      → CONTINUE（Stop hook 续命一轮）
 - 其它                   → STOP
@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Optional
 
-from app.plugins.contracts.loop_policy import LoopDecision, LoopState
+from drifox_zero.sdk import LoopDecision, LoopState
 
 
 class DefaultLoopPolicy:
@@ -30,7 +30,9 @@ class DefaultLoopPolicy:
             if limit < 0:
                 limit = 8
             if limit and state.unchanged_tool_rounds >= max(3, limit):
-                return LoopDecision.STOP
+                return LoopDecision.REDIRECT
+            if limit and state.unchanged_tool_rounds in (3, 5):
+                return LoopDecision.WARN
             return LoopDecision.CONTINUE
         if state.tool_calls_found:
             return LoopDecision.CONTINUE

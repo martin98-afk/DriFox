@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _tree() -> ast.Module:
@@ -42,7 +42,7 @@ def _method(name: str) -> ast.FunctionDef:
 
 def _make_stub(valid_configs=None, card=None):
     """最小窗口桩：只装配模型解析/切换链路用到的状态。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._valid_configs = dict(valid_configs or {})
@@ -222,7 +222,7 @@ class TestAstGuards:
 
     def test_message_card_signal_carries_provider(self):
         """信号必须携带 provider_name，供 config_id 失效时反查"""
-        card_src = (_REPO_ROOT / "app" / "widgets" / "message_card.py").read_text(encoding="utf-8")
+        card_src = (_REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "message_card.py").read_text(encoding="utf-8")
         assert "pyqtSignal(str, str, str)  # model_name, config_id, provider_name" in card_src
         tree = ast.parse(card_src)
         fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_on_footer_model_clicked")

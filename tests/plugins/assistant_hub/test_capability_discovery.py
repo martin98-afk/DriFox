@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.plugins import sdk
-from app.tools.registry import ToolRegistry
+from drifox_zero import sdk
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from plugins.assistant_hub.tools import tool_search_tools as search
 
 
@@ -205,12 +205,12 @@ def test_discovery_to_forwarded_execution(monkeypatch, catalog):
     import json
     import re
 
-    import app.tools
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    import plugins.tool_runtime.toolkit
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
     from tests.core.test_tool_executor_plugin_dispatch import _new_executor
 
     monkeypatch.setattr(ToolRegistry, "_instance", catalog.reg)
-    monkeypatch.setattr(app.tools, "_plugin_tools_loaded", True)
+    monkeypatch.setattr(plugins.tool_runtime.toolkit, "_plugin_tools_loaded", True)
     search.register(_PluginRegistryProxy(catalog.reg, "assistant_hub"))
     calls = []
 
@@ -238,9 +238,10 @@ def test_discovery_to_forwarded_execution(monkeypatch, catalog):
     assert names == ["find_sales", "sales_report"]
     assert calls == []
     arguments = {}
-    for name in names:
-        definition = executor.execute("tool_search", {"tool_names": [name]})
-        assert definition.success and "Parameters" in definition.content
+    definitions = [json.loads(line) for line in re.findall(r"^参数定义 (.+)$", result.content, re.M)]
+    assert definitions == [catalog.reg.get(name).schema["function"]["parameters"] for name in names]
+    for name, params in zip(names, definitions, strict=True):
+        assert arguments.keys() == params["properties"].keys()
         target = catalog.reg.resolve_forwarded_call(
             {
                 "function": {
@@ -254,3 +255,148 @@ def test_discovery_to_forwarded_execution(monkeypatch, catalog):
         arguments = {"amount": output.content}
     assert calls == ["fetch", "render"]
     assert arguments["amount"] == "合计 173"
+
+
+def test_exact_alias_index_rechecks_ambiguity_permission_and_reload(catalog):
+    catalog.add("first", aliases=["Shared", "SHARED"])
+    catalog.add("other")
+    visible = {"first"}
+    checked = []
+
+    def allow(name):
+        checked.append(name)
+        return name in visible
+
+    def lookup():
+        return search._search_impl({"allow_deferred": allow}, tool_names=["shared", "SHARED"]).content
+
+    assert "## first" in lookup()
+    visible.clear()
+    assert "## first" not in lookup()
+    assert "other" not in checked and catalog.read.call_count == 1
+    catalog.add("second", aliases=["Shared"])
+    visible.update(("first", "second"))
+    assert "没有找到" in lookup()
+    visible.remove("second")
+    assert "## first" in lookup()
+    catalog.reg.unregister("first")
+    visible.add("second")
+    assert "## second" in lookup() and catalog.read.call_count == 3
+
+
+def test_exact_mcp_only_checks_requested_name_and_refreshes(catalog):
+    name = "mcp__test__item99"
+    mcp = Mock()
+    mcp.get_tool_schemas.return_value = [schema(f"mcp__test__item{i}", "查询") for i in range(100)]
+    mcp.get_discovery_status.return_value = []
+    checked = []
+    ctx = {"services": {"mcp": mcp}, "allow_deferred": lambda n: checked.append(n) or True}
+    assert name in search._search_impl(ctx, tool_names=[name]).content
+    assert [n for n in checked if n.startswith("mcp__")] == [name]
+    ctx["allow_deferred"] = lambda n: n != name
+    assert name not in search._search_impl(ctx, tool_names=[name]).content
+    mcp.get_tool_schemas.return_value = []
+    assert name not in search._search_impl({"services": {"mcp": mcp}}, tool_names=[name]).content
+
+
+def test_short_offline_service_name_survives_without_actionable_result(catalog):
+    catalog.add("mcp_manage")
+    mcp = Mock()
+    mcp.get_tool_schemas.return_value = []
+    mcp.get_discovery_status.return_value = [dict(name="x", onDemand=True)]
+    ctx = {"services": {"mcp": mcp}}
+    assert 'mcp_manage(action="enable", name="x")' in discover("x", ctx)
+    assert "未找到" in discover("x", {**ctx, "denied_tools": ["mcp"]})
+    mcp.connect.assert_not_called()
+
+
+def test_discovery_only_inlines_complete_top_definitions(catalog):
+    for name in ("lookup_one", "lookup_two", "lookup_three"):
+        catalog.add(name, "找票据")
+        catalog.reg.get(name).schema["function"]["parameters"] = {
+            "type": "object",
+            "properties": {"reference": {"type": "string"}},
+            "required": ["reference"],
+        }
+    first = discover("找票据", top_k=2)
+    assert first.count("参数定义 ") == 1 and '"required":["reference"]' in first
+    assert "参数定义 " not in discover("找票据", top_k=2, page=2)
+    for entry in catalog.reg.list():
+        entry.schema["function"]["parameters"]["properties"]["reference"]["enum"] = ["secret"] * 10000
+    assert "secret" not in discover("找票据", top_k=2)
+
+
+def test_discovery_reserves_room_for_all_steps_and_rejects_broken_parameters():
+    import json
+
+    steps = ["流程" * 12 for _ in range(8)]
+    matches = []
+    for i in range(8):
+        item = schema(f"tool{i}_" + "a" * 148, "查询统计信息" * 8)
+        params = {"type": "object", "properties": {"field": {"type": "string", "description": "参数" * 60}}}
+        item["function"]["parameters"] = params
+        matches.append((i + 1, "tool", item))
+    matches[0][2]["function"]["parameters"]["invalid"] = float("nan")
+    text = search._discover_result(matches, True, 1, steps).content
+    assert len(text) <= 2400 and text.endswith("下一页 page=2")
+    assert text.count("[工具]") == 8 and "NaN" not in text
+    encoded = [line.removeprefix("参数定义 ") for line in text.splitlines() if line.startswith("参数定义 ")]
+    expected = matches[-1][2]["function"]["parameters"]
+    assert encoded and all(json.loads(value) == expected for value in encoded)
+
+
+def test_catalog_weights_do_not_leak_between_similar_tools(monkeypatch):
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex, _tokens
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+    assert list(_tokens("getID2Code_v3 THE test-Repo / doIt")) == ["get", "id2", "code", "v3", "test", "repo", "do"]
+    assert list(_tokens("Ｆｉｌｅ_查询工单")) == ["file", "查询", "询工", "工单"]
+    description = "file file file file"
+    rows = [
+        ("tool", "fileFile", ("file_file", "file_file"), "file", description),
+        ("tool", "other", (), "file", description),
+        ("tool", "next", ("file",) * 70, "group", description),
+        ("tool", "last", (), "group", "file"),
+    ]
+    index = CapabilityIndex(rows)
+    # 描述最多计两次。组名逐词、每个别名和名称各自去重，低八位在 255 饱和。
+    assert list(index.postings["file"]) == [18, 256 + 3, 512 + 255, 768 + 1]
+    assert list(index.postings["=file_file"]) == [1]
+    assert list(index.lengths) == [5, 5, 7, 4]
+    assert index.total == sum(index.lengths)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_direct_scoring_preserves_scores_and_order(monkeypatch, strict):
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+    rows = [("tool", f"desk_{i}", (), "alpha", "gamma beta" if i % 2 else "gamma") for i in range(600)]
+    local = CapabilityIndex(rows)
+    remote = CapabilityIndex([("mcp", "remote", (), "", "alpha")])
+
+    def ranked():
+        scores = {}
+        order = local.rank("alpha gamma beta", remote, relevance=scores, strict=strict, use_dense=False)
+        return order, list(scores.items())
+
+    assert local._unique_names
+    fast = ranked()
+    assert len(fast[0]) == (300 if strict else 601)
+    monkeypatch.setattr(local, "_unique_names", False)
+    assert ranked() == fast
+
+
+def test_repeated_keys_use_best_score_within_each_concept(monkeypatch):
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
+    row = ("tool", "desk", (), "", "alpha beta")
+    peer = ("tool", "peer", (), "", "alpha beta")
+    same = CapabilityIndex([row, row, peer])
+    assert not same._unique_names
+    for local, other in ((same, CapabilityIndex([])), (CapabilityIndex([row]), CapabilityIndex([row, peer]))):
+        scores = {}
+        order = local.rank("alpha beta", other, relevance=scores, use_dense=False)
+        assert order == [("tool", "desk"), ("tool", "peer")]
+        assert scores[order[0]] == scores[order[1]]

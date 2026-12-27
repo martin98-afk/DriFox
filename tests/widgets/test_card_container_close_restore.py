@@ -35,8 +35,8 @@ if _REPO_ROOT not in sys.path:
 from PyQt5.QtCore import QEventLoop, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
-from app.widgets.cards.card_container import BottomCardContainer, TopCardContainer
-from app.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer, TopCardContainer
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
 
 class DummyTopCard(QWidget):

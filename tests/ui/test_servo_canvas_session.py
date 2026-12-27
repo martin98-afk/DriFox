@@ -44,7 +44,7 @@ def chat(ui_app, qtbot, variable_heights, monkeypatch):
     early = os.getenv("DRIFOX_CANVAS_SETTLE_MS") == "0"
     launch_ms = min(15000, max(0, int(os.getenv("DRIFOX_TEST_LAUNCH_MS", "0"))))
     if os.name == "posix" and (launch_ms or os.getenv("DRIFOX_TEST_SLOW_LAUNCH") == "1"):
-        from app.widgets.servo_view import _ChatServoProcess
+        from plugins.qt_frontend.widgets.servo_view import _ChatServoProcess
 
         launch = _ChatServoProcess.start
         def delayed(process, exe, args):
@@ -82,8 +82,8 @@ def chat(ui_app, qtbot, variable_heights, monkeypatch):
 @pytest.mark.ui
 @pytest.mark.skipif(not canvas_platform() or not os.getenv("DRIFOX_CANVAS_SESSION"), reason="显式运行主窗口基准")
 def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     enabled = os.environ.get("DRIFOX_SERVO_SHARED_CANVAS", "1") != "0"
     body = chat.chat_scroll_area.widget()
@@ -123,7 +123,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         return [b - a for a, b in zip(start, usage())]
 
     def run_wheel():
-        from app.widgets.message_card import MessageCard
+        from plugins.qt_frontend.widgets.message_card import MessageCard
 
         memory, gaps, offsets = [], [], []
         created = {"outbound": {}, "return": {}}
@@ -138,11 +138,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         monkeypatch.setattr(MessageCard, "__init__", count_card)
         placeholder_ticks = 0
         cover_ticks = 0
-        from app.widgets.history_span import HistoryCardCover, HistorySpan
+        from plugins.qt_frontend.widgets.history_span import HistoryCardCover, HistorySpan
         from PyQt5.QtCore import QPoint, QRect
         from PyQt5.QtGui import QColor, QImage, QPainter
 
-        from app.utils.design_tokens import Colors
+        from plugins.qt_frontend.utils.design_tokens import Colors
 
         viewport = chat.chat_scroll_area.viewport()
         probe = os.getenv("DRIFOX_CANVAS_INK")
@@ -227,7 +227,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             monkeypatch.setattr(CodeWebViewer, "_flush_history_scripts", count_batch)
 
         def check_scene(cover, frame, *, exposed):
-            from app.widgets.history_scene import RasterScene
+            from plugins.qt_frontend.widgets.history_scene import RasterScene
 
             if (probe != "all" or frame is None or not isinstance(frame.data, RasterScene)
                     or not frame.matches(cover)):

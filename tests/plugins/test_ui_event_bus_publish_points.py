@@ -4,7 +4,7 @@
 用 monkeypatch 拦截 publish，不构造真实 Qt 窗口——埋点函数级验证。
 """
 
-from app.core.infra.ui_event_bus import (
+from plugins.foundation.infra.ui_event_bus import (
     EV_CARD_VISIBILITY_CHANGED,
     EV_TAB_SWITCHED,
     EV_THEME_CHANGED,
@@ -13,7 +13,7 @@ from app.core.infra.ui_event_bus import (
 
 
 def test_theme_manager_publishes_on_change(monkeypatch):
-    from app.utils.theme_manager import ThemeManager
+    from plugins.qt_frontend.utils.theme_manager import ThemeManager
 
     published = []
     monkeypatch.setattr(
@@ -34,7 +34,7 @@ def test_theme_manager_publishes_on_change(monkeypatch):
 def test_card_manager_publishes_visibility_on_show(monkeypatch):
     from unittest.mock import MagicMock
 
-    from app.widgets.cards.card_manager import CardManager, ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
     published = []
     monkeypatch.setattr(
@@ -59,7 +59,7 @@ def test_card_manager_publishes_visibility_on_show(monkeypatch):
 def test_card_manager_publishes_visibility_on_hide(monkeypatch):
     from unittest.mock import MagicMock
 
-    from app.widgets.cards.card_manager import CardManager, ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
     published = []
     monkeypatch.setattr(

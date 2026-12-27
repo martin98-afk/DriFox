@@ -10,7 +10,7 @@
 
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.message_card import CodeWebViewer
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
 
 def _make_viewer(selected: str, full_text: str) -> CodeWebViewer:

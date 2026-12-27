@@ -32,20 +32,20 @@ def run(model_count: int, baseline: bool):
         from loguru import logger
         from PyQt5.QtCore import QCoreApplication, QEvent
         from PyQt5.QtWidgets import QApplication, QWidget
-        from app.ui import styleSheetManager
+        from plugins.qt_frontend.qt import styleSheetManager
 
         app = QApplication([])
         logger.remove()
-        from app.widgets.cards.global_card_controller import GlobalCardController
-        from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
+        from plugins.qt_frontend.widgets.cards.settings.base_settings_card import BaseSettingsCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         close = GlobalCardController._close_edit_card
         if baseline:
-            import app.widgets.cards.global_card_controller as module
+            import plugins.qt_frontend.widgets.cards.global_card_controller as module
 
             source = subprocess.check_output(
-                ["git", "show", "6dad434f:app/widgets/cards/global_card_controller.py"],
+                ["git", "show", "6dad434f:plugins/qt_frontend/widgets/cards/global_card_controller.py"],
                 cwd=ROOT, text=True, encoding="utf-8",
             )
             cls = next(node for node in ast.parse(source).body if isinstance(node, ast.ClassDef) and node.name == "GlobalCardController")

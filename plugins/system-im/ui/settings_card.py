@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""IM 网关设置卡：服务总开关 + 平台在线列表（每平台启停与重连）。
-
-数据全部来自 system-im 插件自己的 ``GatewayService``（经宿主
-``WindowServiceRegistry`` 全局槽取用），卡片只做展示与转发，不碰
-PlatformManager 私有状态。平台清单来自宿主 ``GatewayPlatformRegistry``：
-新增一个 gateway-* 插件后本卡片自动多出一行，本文件无需改动。
-
-形态：普通 QWidget 配置区块（无卡片边框/标题栏/关闭按钮），与
-``system-message-output`` 的设置卡一致，直接铺在插件详情页配置面里。
-"""
+"""即时通讯网关的设置卡，展示插件持有的平台和连接状态。"""
 
 from __future__ import annotations
 
@@ -17,26 +8,27 @@ from typing import Any, Dict, Optional
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     BodyLabel,
     CaptionLabel,
     StrongBodyLabel,
     SwitchButton,
     TransparentToolButton,
 )
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import bind_theme_qss, caps_for
+from drifox_zero.sdk import AppIcon
+from drifox_zero.sdk import bind_theme_qss, caps_for
 
-from app.utils.design_tokens import Colors, font_size_css
+from drifox_zero.sdk import Colors, font_size_css
 
 icons = caps_for("ui.icons", plugin="system-im", surface="ui") or AppIcon
 
-SERVICE_KEY = "im_gateway"
 _PLUGIN_NAME = "system-im"
 _POLL_MS = 2000
 
 _STATE_TEXT = {
     "online": "在线",
+    "offline": "未连接",
+    "paused": "服务已停止",
     "connecting": "连接中",
     "off": "已关闭",
     "unavailable": "未就绪",
@@ -45,24 +37,24 @@ _STATE_TEXT = {
 
 
 def _resolve_service() -> Optional[Any]:
-    """从窗口服务全局槽取插件持有的 GatewayService（未加载返回 None）。"""
-    try:
-        from app.plugins.registries.window_services import get_window_services
+    from types import SimpleNamespace
 
-        return get_window_services().get(SERVICE_KEY)
-    except Exception as e:  # noqa: BLE001 - 服务表不可用按未就绪展示
-        logger.debug(f"[system-im] 服务查询失败: {e}")
+    control = caps_for("service.system-im:control", surface="ui")
+    if control is None:
         return None
+    return SimpleNamespace(
+        get_status=lambda: control("status"),
+        start=lambda: control("start"),
+        stop=lambda: control("stop"),
+        set_platform_enabled=lambda pid, enabled: control("set_platform_enabled", pid, enabled),
+        restart_platform=lambda pid: control("restart_platform", pid),
+    )
 
 
 def _persist_service_enabled(enabled: bool) -> None:
-    """记住总开关状态，下次启动按此决定是否自动连接。"""
-    try:
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
-
-        PluginConfigStore().set_values(_PLUGIN_NAME, {"service_enabled": enabled})
-    except Exception as e:  # noqa: BLE001 - 写失败只影响下次自动启动
-        logger.warning(f"[system-im] 服务开关保存失败: {e}")
+    write = caps_for("plugin.config.write", plugin=_PLUGIN_NAME, surface="ui")
+    if not write or not write("service_enabled", enabled):
+        logger.warning("[system-im] 服务开关保存失败")
 
 
 def _hint_style(widget: QWidget) -> None:
@@ -127,7 +119,11 @@ class _PlatformRow(QWidget):
         available = bool(info.get("available"))
         error = info.get("error") or ""
 
-        if not available:
+        running = info.get("running", True)
+        connecting = info.get("connecting", enabled and not connected and not error)
+        if not running:
+            state, color = "paused", Colors.TEXT_MUTED
+        elif not available:
             state, color = "unavailable", Colors.TEXT_MUTED
         elif error:
             state, color = "error", Colors.ERROR
@@ -135,17 +131,21 @@ class _PlatformRow(QWidget):
             state, color = "off", Colors.TEXT_MUTED
         elif connected:
             state, color = "online", Colors.SUCCESS
-        else:
+        elif connecting:
             state, color = "connecting", Colors.WARNING
+        else:
+            state, color = "offline", Colors.TEXT_MUTED
 
         text = _STATE_TEXT[state]
         if state == "error":
             text = f"错误：{str(error)[:40]}"
+        if state == "connecting" and info.get("connecting_seconds"):
+            text += f"（已等待 {info['connecting_seconds']} 秒）"
         self.state_label.setText(text)
         # 完整错误放 tooltip，避免截断后丢信息
         self.state_label.setToolTip(str(error) if state == "error" else "")
         self.state_label.setStyleSheet(f"color: {color};")
-        self.reconnect_btn.setEnabled(available and enabled)
+        self.reconnect_btn.setEnabled(running and available and enabled and not connecting)
 
         if self.enable_switch.isChecked() != enabled:
             self.enable_switch.blockSignals(True)
@@ -208,7 +208,7 @@ class ImGatewaySettingsCard(QWidget):
         header_layout.addWidget(self._service_switch)
         layout.addWidget(header)
 
-        hint = CaptionLabel("开启后按各平台配置建立连接；关闭则断开全部平台。", self)
+        hint = CaptionLabel("开启后按各平台的配置连接，关闭会断开所有平台。", self)
         hint.setWordWrap(True)
         _hint_style(hint)
         layout.addWidget(hint)
@@ -219,7 +219,8 @@ class ImGatewaySettingsCard(QWidget):
         self._platform_layout.setSpacing(0)
         layout.addWidget(self._platform_box)
 
-        self._empty_label = CaptionLabel("尚未注册任何 IM 平台插件。", self)
+        self._empty_label = CaptionLabel("请先安装并启用对应的即时通讯平台插件，再到该插件的设置中配置账号。", self)
+        self._empty_label.setWordWrap(True)
         bind_theme_qss(self._empty_label, lambda colors: f"color: {colors.TEXT_MUTED}; background: transparent;")
         layout.addWidget(self._empty_label)
 
@@ -241,9 +242,10 @@ class ImGatewaySettingsCard(QWidget):
 
     def _platform_defs(self) -> list:
         try:
-            from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+            from types import SimpleNamespace
 
-            return GatewayPlatformRegistry.get_instance().list_platforms()
+            definitions = caps_for("service.system-im:platform_labels", surface="ui")
+            return [SimpleNamespace(platform_id=pid, display_name=title) for pid, title in definitions()] if definitions else []
         except Exception as e:  # noqa: BLE001 - 注册表不可用按无平台展示
             logger.debug(f"[system-im] 平台注册表查询失败: {e}")
             return []
@@ -302,14 +304,17 @@ class ImGatewaySettingsCard(QWidget):
             self._syncing = True
             self._service_switch.setChecked(running)
             self._syncing = False
-        self._service_state.setText("运行中" if running else "已停止")
-        self._service_state.setStyleSheet(f"color: {Colors.SUCCESS if running else Colors.TEXT_MUTED};")
+        state = "运行中" if running else "已停止"
+        if running and not self._rows and not platforms:
+            state = "已开启，等待接入平台"
+        self._service_state.setText(state)
+        self._service_state.setStyleSheet(f"color: {Colors.SUCCESS if running and online else Colors.TEXT_MUTED};")
         self._session_label.setText(
             f"{len(platforms)} 个平台 · {online} 在线 · {int(status.get('session_count') or 0)} 个会话"
         )
 
         for pid, row in self._rows.items():
-            row.update_state(platforms.get(pid) or {})
+            row.update_state({**(platforms.get(pid) or {}), "running": running})
 
     # ── 交互 ──
 
@@ -339,6 +344,6 @@ class ImGatewaySettingsCard(QWidget):
 
     def refresh_style(self) -> None:
         """插件详情页主题刷新入口：重放本子树登记的主题 QSS"""
-        from app.plugins.sdk import replay_theme_qss
+        from drifox_zero.sdk import replay_theme_qss
 
         replay_theme_qss(self)

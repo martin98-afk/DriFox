@@ -5,8 +5,8 @@ from itertools import cycle
 import pytest
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.cards.floating.command_card import CommandCard
-from app.widgets.cards.floating.file_mention_card import FileMentionCard
+from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 from tests.perf.test_ui_interactions import _sample
 
 pytestmark = pytest.mark.perf

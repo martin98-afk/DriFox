@@ -15,7 +15,7 @@ _do_debounced_reload 到期逐个精准重载；仅空名目标保留全量语�
 
 import pytest
 
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 
 def _make_host() -> PluginHostService:
     """绕过 __init__（QObject/信号初始化）取裸实例，预置实例字典属性
@@ -40,7 +40,7 @@ class TestScheduleCollectsTargets:
         host = _make_host()
         fired = []
         monkeypatch.setattr(
-            "app.core.services.plugin_host_service.QTimer.singleShot",
+            "plugins.foundation.infra.dispatch.call_later",
             lambda ms, fn: fired.append(ms),
         )
         host._schedule_debounced_reload("system-agents", "agents")
@@ -51,7 +51,7 @@ class TestScheduleCollectsTargets:
         host = _make_host()
         fired = []
         monkeypatch.setattr(
-            "app.core.services.plugin_host_service.QTimer.singleShot",
+            "plugins.foundation.infra.dispatch.call_later",
             lambda ms, fn: fired.append(ms),
         )
         host._schedule_debounced_reload("p1", "agents")

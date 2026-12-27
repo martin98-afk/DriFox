@@ -13,10 +13,10 @@ from PyQt5.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QWheelEvent
 import psutil
 import pytest
 
-from app.widgets.chart_svg import CHART_SVG_SCRIPT
+from plugins.qt_frontend.widgets.chart_svg import CHART_SVG_SCRIPT
 from tools.eol_guard import write_text_keep_eol
-from app.widgets.cards.settings.chart_viewer_card import ChartViewerCard
-from app.widgets.servo_view import chat_servo_owner, servo_host_path
+from plugins.qt_frontend.widgets.cards.settings.chart_viewer_card import ChartViewerCard
+from plugins.qt_frontend.widgets.servo_view import chat_servo_owner, servo_host_path
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -270,8 +270,8 @@ def test_expanded_svg_keeps_visible_text_and_stable_frames_when_zoomed(qtbot, qa
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_widget_fence_executes_with_theme_bridge_and_reports_height(qtbot):
-    from app.widgets.card_render_core import _WIDGET_CSP
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_render_core import _WIDGET_CSP
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     view = CodeWebViewer()
     qtbot.addWidget(view)
@@ -296,8 +296,8 @@ def test_widget_fence_executes_with_theme_bridge_and_reports_height(qtbot):
 def test_tool_preview_highlight_travels_across_glyphs(qtbot):
     import json
 
-    from app.widgets.card_render_core import _render_tool_streaming_block
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_render_core import _render_tool_streaming_block
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     chat = CodeWebViewer()
     qtbot.addWidget(chat)
@@ -365,7 +365,7 @@ def test_tool_preview_highlight_travels_across_glyphs(qtbot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
     qtbot.addWidget(card)
@@ -377,7 +377,8 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
     js = chat._run_js_sync
     try:
         qtbot.waitUntil(lambda: chat._is_js_ready, timeout=15000)
-        card.update_tool_streaming("cmd", "write", {"_args_len": 10})
+        # 字符数属于普通工具。文件编辑工具只在差异可用后展示行数，单独验证其预览。
+        card.update_tool_streaming("progress", "read", {"_args_len": 10})
         qtbot.waitUntil(lambda: js("!!document.querySelector('.tool-streaming-preview')"))
         assert not js("!!document.querySelector('.tool-streaming-spinner,.dfx-ring-turn')")
         reduced = js("matchMedia('(prefers-reduced-motion: reduce)').matches")
@@ -400,13 +401,13 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
             right = re.search(r" ([\d.]+)%", clip)
             assert right and 0 < float(right[1]) < 100, clip
             assert "100%" in js(count_clip)
-            card.update_tool_streaming("cmd", "write", {"_args_len": 19})
+            card.update_tool_streaming("progress", "read", {"_args_len": 19})
             qtbot.waitUntil(lambda: js("toolCount.textContent") == "(19字符)")
             qtbot.waitUntil(lambda: js("getComputedStyle(toolPreview).clipPath") == "none" and
                             js(count_clip) != "none" and "100%" not in js(count_clip))
         samples = []
         for count in range(20, 40):
-            card.update_tool_streaming("cmd", "write", {"_args_len": count})
+            card.update_tool_streaming("progress", "read", {"_args_len": count})
             qtbot.waitUntil(lambda: str(count) in (js("document.querySelector('.tool-streaming-badge')?.textContent") or ""))
             qtbot.wait(85)
             assert js("toolPreview === document.querySelector('.tool-streaming-preview')")
@@ -415,6 +416,16 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
         assert js(count_clip) == "none" and js("toolCount.textContent") == "(39字符)"
         if not reduced:
             assert len(set(samples)) >= 4, samples
+        card.finish_tool_streaming("progress", "read", {"path": "input.txt"})
+        card.append_tool_result("read", {"path": "input.txt"}, result="完成", tool_call_id="progress")
+        qtbot.waitUntil(lambda: not js("!!document.querySelector('.tool-streaming-preview')"))
+        card.update_tool_streaming("cmd", "write", {"_args_len": 10})
+        qtbot.waitUntil(lambda: js("!!document.querySelector('.tool-streaming-preview')"))
+        js("window.toolPreview = document.querySelector('.tool-streaming-preview');"
+           "window.toolTitle = document.querySelector('.tool-streaming-block .tool-progress-title');")
+        assert not js("!!document.querySelector('[data-tool-count]')")
+        assert js("toolPreview.hasAttribute('data-awaiting-args')")
+        qtbot.waitUntil(lambda: js("getComputedStyle(toolPreview).clipPath") == "none")
         path = "src/rendering/commands/example.txt"
         card.update_tool_streaming("cmd", "write", {"path": path})
         qtbot.waitUntil(lambda: bool(js("toolPreview.textContent.includes('example.txt')")))
@@ -464,7 +475,7 @@ def test_tool_preview_sweep_survives_parameter_updates_and_execution(qtbot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_streaming_text_preserves_chart_and_completed_badge(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
     qtbot.addWidget(card)
@@ -507,7 +518,7 @@ def test_streaming_text_preserves_chart_and_completed_badge(qtbot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_parallel_tool_preview_survives_rebuild(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
     qtbot.addWidget(card)
@@ -522,7 +533,7 @@ def test_parallel_tool_preview_survives_rebuild(qtbot):
         if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
             pytest.skip("系统设置静态文字")
         card.update_tool_streaming("left", "write", {"path": "left.txt"})
-        card.update_tool_streaming("right", "write", {"_path": "right.txt", "_args_len": 124})
+        card.update_tool_streaming("right", "read", {"_path": "right.txt", "_args_len": 124})
         js("""window.rightRow = () => document.querySelector('[data-tool-call-id="right"] .tool-streaming-preview');
             window.rightClip = () => rightRow() && getComputedStyle(rightRow()).clipPath;
             window.rightVisible = () => !!rightRow() && rightClip() === 'none';""")
@@ -555,7 +566,7 @@ def test_expanded_flowcharts_preserve_labels_colors_and_aspect(qtbot, tmp_path):
     if not chrome:
         pytest.skip("需要 headless Chromium 生成已完成布局的原始聊天图表")
 
-    mermaid = (Path(__file__).resolve().parents[2] / "app/resources/web/vendor/mermaid.min.js").as_uri()
+    mermaid = (Path(__file__).resolve().parents[2] / "plugins/qt_frontend/resources/web/vendor/mermaid.min.js").as_uri()
     page = tmp_path / "chat.html"
     write_text_keep_eol(
         page,
@@ -632,7 +643,7 @@ mermaid.render('flow', 'flowchart TD\\n A[提问] -->|检查| B{{内容有结构
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_chat_chart_toolbar_uses_servo_styles_and_preserves_source(qtbot, qapp):
     from xml.etree import ElementTree
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     chat = CodeWebViewer()
     qtbot.addWidget(chat)
@@ -734,8 +745,8 @@ B --> C[完成]
 @pytest.mark.parametrize("v2", [False, True])
 def test_streaming_card_waits_for_inline_svg_and_paints_labels(qtbot, monkeypatch, v2):
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.message_card import MessageCard
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     class Chat(QWidget):
         _shares_chat_servo = True
@@ -795,9 +806,9 @@ def test_streaming_card_waits_for_inline_svg_and_paints_labels(qtbot, monkeypatc
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 @pytest.mark.parametrize("kind", ["css", "smil", "path"])
 def test_animated_svg_moves_pixels_and_keeps_toolbar_source(qtbot, monkeypatch, kind):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     if kind == "smil":
         body = ('<rect x="0" y="18" width="28" height="26" fill="#c24a30">'
@@ -862,8 +873,8 @@ def test_animated_svg_moves_pixels_and_keeps_toolbar_source(qtbot, monkeypatch, 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_reduced_motion_keeps_static_svg_and_toolbar_after_cache_warmup(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     for enabled in (True, False):
         monkeypatch.setattr(Animations, "motion_enabled", lambda enabled=enabled: enabled)
@@ -902,7 +913,7 @@ def test_reduced_motion_keeps_static_svg_and_toolbar_after_cache_warmup(qtbot, m
 def test_message_card_streams_with_dialog_covering_it(qtbot):
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QDialog
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
     qtbot.addWidget(card)
@@ -926,7 +937,7 @@ def test_message_card_streams_with_dialog_covering_it(qtbot):
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 @pytest.mark.parametrize("formatted", [False, True])
 def test_streaming_body_reveals_one_burst_across_frames(qtbot, formatted, record_property):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
     qtbot.addWidget(card)
@@ -978,7 +989,7 @@ def test_streaming_body_reveals_one_burst_across_frames(qtbot, formatted, record
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_streaming_prose_continues_in_place_across_markdown_slices(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
     qtbot.addWidget(card)
@@ -1023,7 +1034,7 @@ def test_message_chart_hover_hits_painted_point_after_scrolling(qtbot, qapp):
     from PIL import Image, ImageChops
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -1107,8 +1118,8 @@ def test_message_chart_hover_hits_painted_point_after_scrolling(qtbot, qapp):
 def test_edit_header_wraps_path_and_stats_together(qtbot, request):
     import json
 
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.render_helpers import render_tool_block
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
     view = CodeWebViewer()
     qtbot.addWidget(view)
@@ -1122,7 +1133,7 @@ def test_edit_header_wraps_path_and_stats_together(qtbot, request):
         qtbot.waitUntil(lambda: bool(results))
         return results[0]
 
-    path = "app/widgets/tab_manager_window.py"
+    path = "src/widgets/tab_manager_window.py"
     desc = "给工作台外框 layout 恢复 4px 内边距，避免浏览器内容盖住圆角"
     diff = "--- a/demo\n+++ b/demo\n@@ -1 +1,2 @@\n-old\n+new\n+new2"
     html = render_tool_block("edit", {"path": path, "description": desc}, "完成", True,
@@ -1156,7 +1167,7 @@ def test_edit_header_wraps_path_and_stats_together(qtbot, request):
             assert ptop >= bottom
     assert js("document.querySelector('.tool-path-link').getAttribute('data-open-path')") == path
     assert js("document.querySelector('.tool-status-badge') !== null")
-    short = render_tool_block("edit", {"path": "app/ui.py", "description": "修正圆角"}, "完成", True,
+    short = render_tool_block("edit", {"path": "src/ui.py", "description": "修正圆角"}, "完成", True,
                               collapsed=True, tool_call_id="short-edit", diff=diff)
     js(f"document.getElementById('content-placeholder').innerHTML = {json.dumps(short)}")
     top, bottom, ptop, pbottom = measure(320)
@@ -1215,7 +1226,7 @@ def test_animated_chart_scroll_keeps_heading_pixels_at_document_position(qtbot, 
     from PIL import Image
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -1292,7 +1303,7 @@ def test_animated_chart_scroll_keeps_heading_pixels_at_document_position(qtbot, 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_streamed_chart_fences_keep_running_while_text_grows(qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant", animate_entry=False)
     qtbot.addWidget(card)
@@ -1345,7 +1356,7 @@ def test_streamed_chart_fences_keep_running_while_text_grows(qtbot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_card_copies_only_selected_text(qtbot, qapp):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     view = CodeWebViewer()
     qtbot.addWidget(view)

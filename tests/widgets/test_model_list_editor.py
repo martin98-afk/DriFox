@@ -17,7 +17,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -37,7 +37,7 @@ def _qapp():
 class TestComboOrdering:
     def test_additems_preserves_order(self, qapp):
         """回归：原实现用 set() 合并 _item_texts，拖拽排好的顺序写回后被随机打乱"""
-        from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+        from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
         combo = SearchableEditableComboBox()
         combo.addItems(["zeta", "alpha", "mid"])
@@ -47,7 +47,7 @@ class TestComboOrdering:
 
     def test_additems_dedupes_menu_and_texts(self, qapp):
         """回归：基类 addItem 不查重，旧实现批量添加含重复文本时菜单出现重复项"""
-        from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+        from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
         combo = SearchableEditableComboBox()
         combo.addItems(["a", "b", "a", "b", "a"])
@@ -57,7 +57,7 @@ class TestComboOrdering:
 
     def test_additem_duplicate_noop(self, qapp):
         """单条 addItem 重复文本应跳过（旧行为：菜单加重复项、_item_texts 不加 → 双源不一致）"""
-        from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+        from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
         combo = SearchableEditableComboBox()
         combo.addItem("m1")
@@ -76,7 +76,7 @@ class TestDeferredRowBuild:
 
     def test_small_list_builds_rows_sync(self, qapp):
         """阈值内（≤30 行）保持旧行为：行控件同步建，itemWidget 立即可用"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget([f"m-{i}" for i in range(10)])
         assert len(w._pending_rows) == 0, "小列表不应有分批队列"
@@ -86,7 +86,7 @@ class TestDeferredRowBuild:
 
     def test_large_list_items_sync_rows_deferred(self, qapp):
         """大列表：item 同步全建（get_models 立即完整），行控件分批"""
-        from app.widgets.model_list_edit_dialog import _DEFER_ROW_THRESHOLD, ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import _DEFER_ROW_THRESHOLD, ModelListEditorWidget
 
         n = _DEFER_ROW_THRESHOLD + 50
         w = ModelListEditorWidget([f"m-{i}" for i in range(n)])
@@ -96,7 +96,7 @@ class TestDeferredRowBuild:
 
     def test_batch_drain_mounts_all_rows(self, qapp):
         """分批清空队列后全部行挂载（模拟事件循环驱动 timer）"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget([f"m-{i}" for i in range(80)])
         while len(w._pending_rows) > 0:
@@ -108,7 +108,7 @@ class TestDeferredRowBuild:
 
     def test_batch_skips_deleted_items(self, qapp):
         """分批期间 item 被删除（用户 Delete）→ 建行批次跳过已删项不崩"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget([f"m-{i}" for i in range(80)])
         victim = w._pending_rows[0]
@@ -122,7 +122,7 @@ class TestDeferredRowBuild:
 
     def test_set_models_resets_pending(self, qapp):
         """set_models 重装时清空旧队列 + 停 timer（旧 item 已随 clear 失效）"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget([f"m-{i}" for i in range(80)])
         w.set_models(["a", "b"])
@@ -138,7 +138,7 @@ class TestDeferredRowBuild:
 
 @pytest.fixture()
 def editor(qapp):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     w = ModelListEditorWidget(["model-a", "model-b"])
     return w
@@ -159,7 +159,7 @@ class TestEditorConstruction:
 
     def test_default_ctor_does_not_crash(self, qapp):
         """默认参数构造（无 models / 无 parent）不崩"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget()
         assert w.get_models() == []
@@ -167,7 +167,7 @@ class TestEditorConstruction:
 
     def test_ctor_with_default_model(self, qapp):
         """default_model 参数保留可传（星标语义已废弃，P1-9）：收下不用不崩"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget(["a", "b"], default_model="b")
         assert w.get_models() == ["a", "b"]
@@ -175,7 +175,7 @@ class TestEditorConstruction:
 
     def test_refresh_style_tolerates_missing_children(self, qapp):
         """refresh_style 在子控件未创建时不得抛（构造早期调用的防御）"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget(["m1"])
         # 模拟「构造链早期」：抹掉全部子控件引用，再调 refresh_style
@@ -190,8 +190,8 @@ class TestEditorConstruction:
         崩溃史：星标退役后残留 setDefaultModel 调用（预置分支），用户点开
         编辑既有服务商即 AttributeError。本例锁死全部分支。
         """
-        from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         reg = ProviderRegistry()
         reg.register(
@@ -226,7 +226,7 @@ class TestEditorConstruction:
 
     def test_provider_edit_card_constructs_with_preset(self, qapp, monkeypatch):
         """用户实测路径：编辑卡 + preset_provider 构造不崩（P1 崩溃点）"""
-        from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(
@@ -236,21 +236,21 @@ class TestEditorConstruction:
         monkeypatch.setattr(ProviderRegistry, "_instance", reg)
         monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
 
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         card = ProviderEditCard(provider_name="", provider_info={}, is_new=True, preset_provider="百度千帆")
         assert card.modelListEditor is not None, "编辑器应为常驻控件"
 
     def test_provider_edit_card_constructs_edit_mode(self, qapp, monkeypatch):
         """编辑态构造同样不崩（另一条构造分支）"""
-        from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         monkeypatch.setattr(ProviderRegistry, "_instance", reg)
         monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
 
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         card = ProviderEditCard(
             provider_name="DeepSeek",
@@ -275,7 +275,7 @@ class TestEditorSearch:
 class TestEditorBulkAdd:
     def test_multiline_and_comma_split(self, editor):
         """多行 + 中英文逗号混合输入批量拆分"""
-        from app.widgets.model_list_edit_dialog import _split_model_input
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import _split_model_input
 
         tokens = _split_model_input("m1\nm2\nm3, m4，m5")
         assert tokens == ["m1", "m2", "m3", "m4", "m5"]
@@ -403,7 +403,7 @@ class TestEditorEnableToggle:
 
     def test_construct_with_existing_disabled_list_shows_off(self, qapp):
         """P0 回显红线：带存量「模型关闭列表」构造 → 对应行初始 Off"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget(["m1", "m2", "m3"])
         w.set_disabled_models(["m2"])
@@ -413,7 +413,7 @@ class TestEditorEnableToggle:
 
     def test_construct_member_not_in_disabled_list_shows_on(self, qapp):
         """P0 回显补例：主列表存在但不在关闭列表 → 初始 On"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget(["m1", "m2"])
         w.set_disabled_models(["m2"])
@@ -439,14 +439,14 @@ class TestDedupeAndRowWidth:
 
     def test_ctor_dedupes(self, qapp):
         """构造入口同样去重（词典初始化漏一路的兜底）"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget(["a", "b", "a"])
         assert w.get_models() == ["a", "b"]
 
     def test_row_widget_fills_viewport_width(self, qapp):
         """行宽自适应：容器拉宽后行 widget 宽度跟随 viewport（铺满无空白）"""
-        from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+        from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
         w = ModelListEditorWidget(["m1", "m2"])
         w.resize(700, 300)
@@ -483,7 +483,7 @@ class TestEditorCandidates:
 
     def test_refresh_candidates_three_sources_dedup(self, editor, monkeypatch):
         """三源（词典 ∪ 已拉取 ∪ 残留）去重，且排除已在主列表的"""
-        import app.constants as constants
+        import plugins.foundation.constants as constants
 
         monkeypatch.setattr(
             constants,
@@ -502,7 +502,7 @@ class TestEditorCandidates:
 
     def test_refresh_candidates_follows_provider_switch(self, editor, monkeypatch):
         """切服务商 → 候选区跟随（不同服务商取不同词典）"""
-        import app.constants as constants
+        import plugins.foundation.constants as constants
 
         monkeypatch.setattr(
             constants,
@@ -518,7 +518,7 @@ class TestEditorCandidates:
 
 @pytest.fixture()
 def card(qapp, monkeypatch):
-    from app.widgets.cards.settings import provider_edit_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as mod
 
     provider = ProviderDef(name="测试服务商")
     reg = ProviderRegistry()
@@ -532,7 +532,7 @@ def card(qapp, monkeypatch):
 
 def _stub_infobar(monkeypatch):
     """InfoBar 弹到 TabManagerWindow 上，测试环境没有主窗口，替换为收集器"""
-    import app.ui as desktop_ui
+    import plugins.qt_frontend.qt as desktop_ui
 
     shown = []
     for name in ("success", "warning", "error", "info"):
@@ -581,7 +581,7 @@ class TestFetchSuccess:
     """直接合入主列表，保留用户手工添加和关闭的模型。"""
 
     def test_no_dialog_and_new_models_at_top(self, card, monkeypatch):
-        import app.widgets.common_dialogs as cd_mod
+        import plugins.qt_frontend.widgets.common_dialogs as cd_mod
 
         called = {"dialog": False}
 
@@ -626,7 +626,7 @@ class TestSaveEmptyConfirm:
         card.modelListEditor.set_models(["old-1"])
         card.modelListEditor.set_models([])
 
-        import app.widgets.common_dialogs as cd_mod
+        import plugins.qt_frontend.widgets.common_dialogs as cd_mod
 
         class FakeConfirm:
             def __init__(self, *a, **k):
@@ -649,7 +649,7 @@ class TestSaveEmptyConfirm:
 
         hooks = {}
 
-        import app.widgets.common_dialogs as cd_mod
+        import plugins.qt_frontend.widgets.common_dialogs as cd_mod
 
         class FakeConfirm:
             def __init__(self, *a, **k):
@@ -712,7 +712,7 @@ class TestSaveEmptyConfirm:
 
 
 def test_non_chat_models_are_not_text_filtered():
-    from app.widgets.cards.settings.provider_edit_card import filter_fetched_models
+    from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import filter_fetched_models
 
     all_models = ["gpt-4o", "dall-e-3", "whisper-1", "cogvideo-5b", "text-embedding-3"]
     chat, filtered = filter_fetched_models(all_models, "chat")

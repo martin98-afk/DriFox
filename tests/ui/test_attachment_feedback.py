@@ -1,5 +1,6 @@
 """实际聊天窗口内，后台预览不得阻塞输入、改变附件行布局或打乱发送顺序。"""
 
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -9,8 +10,8 @@ from PyQt5.QtGui import QImage
 
 @pytest.mark.ui
 def test_bulk_paste_while_previews_pending(ui_app, qtbot, tmp_path, monkeypatch):
-    from app.widgets import attachment_preview
-    from app.widgets.bottom_input_area import AttachmentChip
+    from plugins.qt_frontend.widgets import attachment_preview
+    from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     window = ui_app["chat_window"]
@@ -65,5 +66,44 @@ def test_bulk_paste_while_previews_pending(ui_app, qtbot, tmp_path, monkeypatch)
         assert window._attachments == paths
     finally:
         release.set()
+        window._clear_input_area()
+        window._clear_attachments()
+
+
+@pytest.mark.ui
+def test_choose_files_preserves_draft_and_undo(ui_app, qtbot, tmp_path, monkeypatch, ui_capture):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QFileDialog
+
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=15000)
+    edit = window.input_area
+    window._clear_attachments()
+    edit.setPlainText("请比较")
+    edit.selectAll()
+    paths = [str(tmp_path / name) for name in ("第一份.txt", "第二份.txt")]
+    for path in paths:
+        Path(path).touch()
+    selections = iter([[], paths, paths])
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *_: (next(selections), ""))
+    try:
+        button = window.attachment_btn
+        assert button.isVisible() and button.accessibleName() == "添加附件"
+        qtbot.mouseClick(button, Qt.LeftButton)
+        assert not window._attachments and edit.textCursor().selectedText() == "请比较"
+        qtbot.mouseClick(button, Qt.LeftButton)
+        assert window._attachments == paths
+        assert edit.window().focusWidget() is edit
+        draft = edit.toPlainText()
+        assert window._build_user_text_with_attachments(draft) == "请比较 " + " ".join(paths)
+        window._build_plugin_input_buttons()
+        qtbot.mouseClick(button, Qt.LeftButton)
+        assert window._attachments == paths and edit.toPlainText() == draft
+        ui_capture(ui_app["tm"], "choose-attachments")
+        edit.undo()
+        assert edit.toPlainText() == "请比较" and not window._attachments
+        edit.redo()
+        assert window._attachments == paths and edit.toPlainText() == draft
+    finally:
         window._clear_input_area()
         window._clear_attachments()

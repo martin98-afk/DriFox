@@ -7,7 +7,7 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins.kernel import get_reloader_registry
+from drifox_zero.kernel import get_reloader_registry
 from tools.eol_guard import write_text_keep_eol
 
 

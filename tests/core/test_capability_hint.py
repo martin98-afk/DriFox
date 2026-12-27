@@ -8,11 +8,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.services import capability_hint as hints
-from app.plugins import sdk
-from app.plugins.session_events import TurnEvents
-from app.tools.tool_loading import project_tools
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.tool_runtime.runtime import capability_hint as hints
+from drifox_zero import sdk
+from plugins.conversation_engine.session_events import TurnEvents
+from plugins.tool_runtime.toolkit.tool_loading import project_tools
 from tests.core.test_capability_learning import lab as lab
 
 
@@ -139,7 +139,7 @@ def test_late_title_cannot_target_another_turn_or_bypass_visibility(lab, case, m
 
 
 def test_worker_discovers_then_forwards_saved_connection_without_shell(lab, tmp_path, monkeypatch, qapp):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     _ssh(lab)
     lab.ex._workdir = str(tmp_path)

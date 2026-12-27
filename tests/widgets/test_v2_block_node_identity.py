@@ -20,7 +20,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+SRC = (ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
 
 
 def _block_nodes_body() -> str:
@@ -39,7 +39,7 @@ def test_block_nodes_only_counts_wrappers():
 
 def test_after_patch_deduplicates_only_matching_injected_nodes(qtbot):
     """同一真实页面覆盖分组、自身/后代 ID、合法但与 Object 原型重名的 ID。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     viewer = CodeWebViewer()
     qtbot.addWidget(viewer)
@@ -70,7 +70,7 @@ def test_after_patch_deduplicates_only_matching_injected_nodes(qtbot):
 
 def test_skeleton_version_bumped():
     """骨架 JS 变更必须递增缓存版本，否则旧骨架继续跑旧判据。"""
-    core = (ROOT / "app/widgets/card_render_core.py").read_text(encoding="utf-8")
+    core = (ROOT / "plugins/qt_frontend/widgets/card_render_core.py").read_text(encoding="utf-8")
     i = core.index("_SKELETON_CACHE_VERSION = ")
     version = int(core[i : i + 80].split("=")[1].split("\n")[0].strip())
     assert version >= 55, f"v2 正式块判据变更需 >= v55，当前 {version}"

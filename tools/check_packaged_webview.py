@@ -90,7 +90,7 @@ def register_ui(registry):
     def open_browser():
         try:
             from ui_plugin_system_browser.browser_window import BrowserWindowCard
-            from app.widgets.servo_view import servo_host_path
+            from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
             root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent / "lib"))
             bin_dir = root / "native/bin"
@@ -101,7 +101,7 @@ def register_ui(registry):
                 bridge = ctypes.CDLL(str(bin_dir / name))
                 for symbol in ("player_create", "player_command", "player_events", "player_destroy", "player_free_string"):
                     getattr(bridge, symbol)
-            assert (root / "app/resources/web/servo-scrollbars.js").is_file()
+            assert (root / "plugins/qt_frontend/resources/web/servo-scrollbars.js").is_file()
             assert not any(root.rglob("*Qt5WebEngineCore*"))
             assert not any(root.rglob("QtWebEngineCore.framework"))
             stage(f"加载包内宿主 {host}")

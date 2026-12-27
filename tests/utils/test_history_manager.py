@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
-import app.utils.history_manager as history_module
-from app.utils.history_manager import HistoryManager
+import plugins.session_storage.utils.history_manager as history_module
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 class _FakeSessionStore:
@@ -51,7 +51,7 @@ class _FakeSessionStore:
 
 
 def _make_manager(monkeypatch, tmp_path: Path) -> HistoryManager:
-    monkeypatch.setattr(history_module, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     return HistoryManager()
 
@@ -358,12 +358,15 @@ def test_save_cleared_session_invalidates_pending_save(monkeypatch, tmp_path):
     """清空需作废该会话排队中的延迟保存，否则旧快照会在清空写盘后再次写回。"""
     manager, store = _clearable_manager(monkeypatch, tmp_path)
     manager._pending_save_session_id = "session-1"
-    manager._save_timer = object()
+    manager._start_save_timer()
+    pending = manager._save_timer
+    assert pending.active
 
     manager.save_cleared_session("session-1")
 
     assert manager._pending_save_session_id is None
     assert manager._save_timer is None
+    assert not pending.active
 
 # ---------- 懒加载查询失败：不得把「查询失败」固化成「真的没有历史」（启动空列表根因） ----------
 
@@ -551,7 +554,7 @@ def test_save_timer_is_cancellable_instance_timer(monkeypatch, tmp_path, qapp):
 
     manager._cancel_save_timer()
     assert manager._save_timer is None
-    assert not timer.isActive(), "取消后定时器不得再触发"
+    assert not timer.active, "取消后定时器不得再触发"
 
 
 def test_schedule_save_from_background_thread_does_not_wedge(monkeypatch, tmp_path, qapp):
@@ -825,7 +828,7 @@ def test_update_session_by_id_survives_index_drift(monkeypatch, tmp_path):
 
 def test_save_or_archive_session_uses_session_id_over_stale_cache(monkeypatch, tmp_path):
     """⚠️ 回归：会话本体 id 与调用方缓存 id 不一致时，以会话本体为准落库。"""
-    from app.widgets.ui_helpers import save_or_archive_session
+    from plugins.qt_frontend.widgets.ui_helpers import save_or_archive_session
 
     manager = _make_manager(monkeypatch, tmp_path)
     manager._use_sqlite = False

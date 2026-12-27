@@ -4,8 +4,8 @@ import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.motion import Animations
-from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow, _ContentStack
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow, _ContentStack
 
 
 @pytest.fixture
@@ -26,8 +26,8 @@ def test_first_show_and_hide_do_not_leave_drag_throttling_enabled(qtbot, monkeyp
     from PyQt5.QtCore import QPoint
     from PyQt5.QtGui import QMoveEvent
 
-    from app.utils import window_drag_state
-    from app.widgets import tab_manager_window
+    from plugins.qt_frontend.utils import window_drag_state
+    from plugins.qt_frontend.widgets import tab_manager_window
 
     monkeypatch.setattr(tab_manager_window, "_IS_WINDOWS", False)
     monkeypatch.setattr(window_drag_state, "any_window_dragging", False)
@@ -107,7 +107,7 @@ def test_sibling_swap_never_exposes_middle_of_content(qtbot, monkeypatch):
 def test_layout_correction_keeps_current_indicator_frame(qtbot, monkeypatch):
     from PyQt5.QtCore import QRect
 
-    from app.widgets.custom_title_bar import TabIndicatorController
+    from plugins.qt_frontend.widgets.custom_title_bar import TabIndicatorController
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     host = QWidget()
@@ -135,7 +135,7 @@ def test_layout_correction_keeps_current_indicator_frame(qtbot, monkeypatch):
 def test_tab_press_color_and_release_without_moving_content(qtbot, monkeypatch):
     from PyQt5.QtCore import Qt
 
-    from app.widgets.custom_title_bar import CustomTabButton
+    from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tab = CustomTabButton("chat", "聊天")

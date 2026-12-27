@@ -15,6 +15,10 @@
   "homepage": "https://github.com/martin98-afk/DriFox",
   "license": "GPL-3.0-or-later",
   "type": "system",
+  "developer_commands": {
+    "scaffold_ui": "skills/ui-plugin-creator/scripts/scaffold_ui.py",
+    "preview_ui": "skills/ui-plugin-creator/scripts/preview_ui.py"
+  },
   "components": {
     "skills": true,
     "tools": true

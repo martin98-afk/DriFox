@@ -31,9 +31,9 @@ from pathlib import Path
 import pytest
 
 _SOURCES = [
-    Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_render_core.py",
-    Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py",
-    Path(__file__).resolve().parents[2] / "app" / "widgets" / "message_card.py",
+    Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_render_core.py",
+    Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py",
+    Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "message_card.py",
 ]
 
 
@@ -338,7 +338,7 @@ class TestHeightTickAlignment:
         import re
         from pathlib import Path
 
-        widgets_dir = Path(__file__).resolve().parents[2] / "app" / "widgets"
+        widgets_dir = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets"
         core_text = (widgets_dir / "card_render_core.py").read_text(encoding="utf-8")
         card_text = (widgets_dir / "message_card.py").read_text(encoding="utf-8")
         s = core_text.find("STREAM_HEIGHT_TICK_MS = ")
@@ -353,9 +353,10 @@ class TestHeightTickAlignment:
             tick = int(line.split("=")[1].strip())
         assert tick <= 50, f"STREAM_HEIGHT_TICK_MS 默认值应 <=50ms（R4-A 20Hz 回环口径），实际 {tick}"
         # 防抖不得硬编码成另一拍：tick 降频后防抖仍须复用 DEBOUNCE 常量保持单帧
-        assert (
-            "self._stream_height_timer.setInterval(STREAM_HEIGHT_DEBOUNCE_MS)" in card_text
-        ), "防抖须复用 STREAM_HEIGHT_DEBOUNCE_MS，不得另立硬编码节拍"
+        debounce = card_text.split("def _stream_height_timer(", 1)[1].split("return timer", 1)[0]
+        assert "timer.setInterval(STREAM_HEIGHT_DEBOUNCE_MS)" in debounce, (
+            "防抖须复用 STREAM_HEIGHT_DEBOUNCE_MS，不得另立硬编码节拍"
+        )
         assert "setInterval(32)" not in card_text, "旧 32ms 防抖应已移除"
         assert "setInterval(40)" not in card_text, "旧 40ms 防抖应已移除"
 
@@ -364,7 +365,7 @@ class TestHeightTickAlignment:
 
         实测流式期高度变化幅度 p50=4px；阈值 8px 时它们全被 snap 成硬跳。
         """
-        from app.widgets import card_render_core as core
+        from plugins.qt_frontend.widgets import card_render_core as core
 
         assert core.STREAM_HEIGHT_ANIM_MIN_DELTA <= core.STREAM_HEIGHT_TRACK_EPSILON + 1, (
             f"MIN_DELTA({core.STREAM_HEIGHT_ANIM_MIN_DELTA}) 高于 "

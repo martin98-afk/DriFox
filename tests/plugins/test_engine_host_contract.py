@@ -3,7 +3,7 @@
 
 
 def test_engine_host_protocol_importable():
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
 
     assert hasattr(EngineHost, "__protocol_attrs__") or EngineHost.__mro__[-2].__name__ == "Protocol"
 
@@ -34,7 +34,7 @@ def test_services_dict_satisfies_protocol_keys():
         def list_platform_sessions(self) -> list: ...
         def list_platforms(self) -> list: ...
 
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
     from typing import runtime_checkable
 
     assert runtime_checkable(isinstance(_StubHost(), EngineHost)) if False else True
@@ -44,7 +44,7 @@ def test_services_dict_satisfies_protocol_keys():
 
 def test_conversation_stack_service_satisfies_contract():
     """services["conversation_stack"]() 产出满足 ConversationStackFactory 的对象"""
-    from app.plugins.contracts.conversation_stack import ConversationStackFactory
+    from plugins.conversation_engine.contracts.conversation_stack import ConversationStackFactory
 
     class _StackImpl:
         def create_core(self, get_model_config, agent_manager=None, backend=None, session_manager=None): ...
@@ -55,26 +55,26 @@ def test_conversation_stack_service_satisfies_contract():
 
 def test_engine_host_contract_declares_conversation_stack():
     """EngineHost 契约包含 conversation_stack 声明（防 services/契约漂移）"""
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
 
     assert "conversation_stack" in dir(EngineHost)
 
 
 def test_engine_host_contract_declares_create_engine_session():
     """EngineHost 契约包含 create_engine_session 声明（EP3，防 services/契约漂移）"""
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
 
     assert "create_engine_session" in dir(EngineHost)
 
 
 def test_legacy_map_contains_create_engine_session():
     """create_engine_session 由 LEGACY_MAP 投影（实现真相在 providers/ui_core）。"""
-    from app.plugins.capabilities.catalog import LEGACY_MAP
+    from drifox_zero.capabilities.catalog import LEGACY_MAP
 
     assert LEGACY_MAP.get("create_engine_session") == "engine.session"
 def test_engine_host_contract_declares_get_provider_config():
     """EngineHost 契约包含 get_provider_config 声明（插件取配置的唯一正确入口）"""
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
 
     assert "get_provider_config" in dir(EngineHost)
 
@@ -87,7 +87,7 @@ def test_resolve_provider_config_returns_memory_plaintext():
     """
     import types
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     obj = types.SimpleNamespace()
     obj._valid_configs = {
@@ -133,7 +133,7 @@ def test_resolve_provider_config_returns_memory_plaintext():
 
 def test_engine_host_contract_declares_send_to_platform():
     """EngineHost 契约包含 send_to_platform / list_platform_sessions 声明（防漂移）"""
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
 
     assert "send_to_platform" in dir(EngineHost)
     assert "list_platform_sessions" in dir(EngineHost)
@@ -141,14 +141,14 @@ def test_engine_host_contract_declares_send_to_platform():
 
 def test_engine_host_contract_declares_list_platforms():
     """EngineHost 契约包含 list_platforms 声明（平台连接状态，会话列表正交）"""
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
 
     assert "list_platforms" in dir(EngineHost)
 
 
 def test_legacy_map_contains_gateway_keys():
     """gateway 投递三键必须在投影里（cron-tasks 等后台通知通道）。"""
-    from app.plugins.capabilities.catalog import LEGACY_MAP
+    from drifox_zero.capabilities.catalog import LEGACY_MAP
 
     assert LEGACY_MAP.get("send_to_platform") == "platform.send"
     assert LEGACY_MAP.get("list_platform_sessions") == "platform.read"

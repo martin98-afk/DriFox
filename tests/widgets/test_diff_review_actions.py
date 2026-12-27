@@ -6,12 +6,12 @@ import pytest
 from PyQt5.QtCore import QPoint, Qt, pyqtSignal
 from PyQt5.QtWidgets import QTextEdit, QWidget
 
-from app.utils.diff_html import DiffHtmlGenerator
-from app.utils.input_context import read_context
-from app.widgets.diff_review_bridge import ReviewBridge
-from app.widgets.diff_review_tab import DiffReviewView
-from app.widgets.servo_view import servo_host_path
-from app.widgets.ui_helpers import generate_multi_file_diff_html
+from plugins.qt_frontend.utils.diff_html import DiffHtmlGenerator
+from plugins.qt_frontend.utils.input_context import read_context
+from plugins.qt_frontend.widgets.diff_review_bridge import ReviewBridge
+from plugins.qt_frontend.widgets.diff_review_tab import DiffReviewView
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.ui_helpers import generate_multi_file_diff_html
 from tools.eol_guard import write_text_keep_eol
 
 

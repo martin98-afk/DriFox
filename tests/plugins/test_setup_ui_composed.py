@@ -3,7 +3,7 @@
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 ORDER = ["title_bar", "chat_area", "system_cards", "input_card", "bottom_toolbar"]
 
@@ -11,13 +11,13 @@ ORDER = ["title_bar", "chat_area", "system_cards", "input_card", "bottom_toolbar
 
 def test_system_modules_registered(fresh_registry):
     """5 系统模块均注册到 UIPluginRegistry"""
-    from app.widgets.modules.bottom_toolbar_module import BottomToolbarModule
-    from app.widgets.modules.chat_area_module import ChatAreaModule
-    from app.widgets.modules.input_card_module import InputCardModule
-    from app.widgets.modules.system_cards_module import SystemCardsModule
-    from app.widgets.modules.title_bar_module import TitleBarModule
+    from plugins.qt_frontend.widgets.modules.bottom_toolbar_module import BottomToolbarModule
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
+    from plugins.qt_frontend.widgets.modules.input_card_module import InputCardModule
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
 
-    from app.main_widget import _SYSTEM_MODULE_ORDER, _register_system_ui_modules
+    from plugins.qt_frontend.main_widget import _SYSTEM_MODULE_ORDER, _register_system_ui_modules
 
     _register_system_ui_modules()
     assert list(_SYSTEM_MODULE_ORDER) == ORDER
@@ -30,7 +30,7 @@ def test_system_modules_registered(fresh_registry):
 
 def test_system_module_priority_is_base(monkeypatch):
     """系统模块 priority=0；插件 priority>=100 覆盖"""
-    from app.main_widget import _register_system_ui_modules
+    from plugins.qt_frontend.main_widget import _register_system_ui_modules
 
     reg = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
@@ -38,15 +38,15 @@ def test_system_module_priority_is_base(monkeypatch):
     _register_system_ui_modules()
     for mid in ("title_bar", "chat_area", "system_cards", "input_card", "bottom_toolbar"):
         slot = reg._ui_modules.get(mid, [])
-        assert any(name == "system" and priority == 0 for name, priority, _f in slot), (
-            f"{mid} 缺少 system priority=0 实现"
+        assert any(name == "qt_frontend" and priority == 0 for name, priority, _f in slot), (
+            f"{mid} 缺少 qt_frontend priority=0 实现"
         )
 
 
 def test_plugin_override_beats_system(monkeypatch):
     """插件 priority>=100 覆盖系统 priority=0；get_ui_module 返回插件实现"""
-    from app.plugins.contracts.ui_module import UIModule
-    from app.main_widget import _register_system_ui_modules
+    from plugins.qt_frontend.contracts.ui_module import UIModule
+    from plugins.qt_frontend.main_widget import _register_system_ui_modules
 
     reg = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
@@ -67,8 +67,8 @@ def test_plugin_override_beats_system(monkeypatch):
 
 def test_unload_reverts_to_system(monkeypatch):
     """插件卸载后回退到系统实现"""
-    from app.plugins.contracts.ui_module import UIModule
-    from app.main_widget import _register_system_ui_modules
+    from plugins.qt_frontend.contracts.ui_module import UIModule
+    from plugins.qt_frontend.main_widget import _register_system_ui_modules
 
     reg = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
@@ -86,6 +86,6 @@ def test_unload_reverts_to_system(monkeypatch):
     reg.unload_plugin("demo")
     # 卸载后胜者回退系统
     winner = reg.get_ui_module("title_bar")
-    from app.widgets.modules.title_bar_module import TitleBarModule
+    from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
 
     assert isinstance(winner, TitleBarModule)

@@ -53,7 +53,7 @@ def _tokens_in(text):
 
 
 def main():
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
     card = MessageCard("assistant")
@@ -131,7 +131,7 @@ def main():
     t50_have = _tokens_in(t50.get("cp", ""))
     print(f"\n[T+50ms] 正文 token: {len(t50_have)}/{len(expect)} 缺失 {len(sorted(expect - t50_have))}", flush=True)
     try:
-        from app.widgets.card_render_core import find_tool_segment_by_call_id
+        from plugins.qt_frontend.widgets.card_render_core import find_tool_segment_by_call_id
 
         seg = find_tool_segment_by_call_id(viewer._markdown_text or "", TOOL_ID)
     except Exception as e:

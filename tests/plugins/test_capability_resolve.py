@@ -25,8 +25,9 @@ def reg(monkeypatch):
     _READY 为 False 它会把真实 provider 注册进来（与生产一致），这里只保证
     从干净状态开始、结束后还原。
     """
-    from app.plugins.capabilities import bootstrap, resolve
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from plugins.extension_host.capabilities import resolve
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     resolve.reset_hosts()
     CapabilityRegistry.reset_instance()
@@ -39,7 +40,7 @@ def reg(monkeypatch):
 
 def _fake_pm(monkeypatch, caps, api_version=2):
     """让 PluginManager.get_plugin 返回指定 manifest。"""
-    from app.plugins.managers import plugin_manager
+    from plugins.extension_host.managers import plugin_manager
 
     info = SimpleNamespace(
         manifest={"capabilities": caps, "api_version": api_version},
@@ -66,8 +67,8 @@ def _fake_window(workdir="", session_id=""):
 @pytest.fixture()
 def fake_tm(monkeypatch):
     """让 window.current provider 的 TabManagerWindow 单例解析返回假窗口。"""
-    from app.plugins.capabilities.providers import ui_core
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.capabilities import ui_core
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     # set_main_widget 还会登记窗口 ID。还原主窗口后，测试替身不能继续充当其它插件的备用窗口。
     monkeypatch.setattr(UIPluginRegistry.get_instance(), "_window_main_widgets", {})
@@ -82,7 +83,7 @@ def fake_tm(monkeypatch):
 
 
 def test_declared_capability_resolves_with_bound_host(reg, fake_tm, monkeypatch):
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     tm = SimpleNamespace(get_current_window=lambda: _fake_window(workdir="/tmp/proj"))
@@ -96,7 +97,7 @@ def test_declared_capability_resolves_with_bound_host(reg, fake_tm, monkeypatch)
 
 def test_undeclared_capability_returns_none(reg, monkeypatch):
     """声明裁剪依然生效：没声明就拿不到（不是抛异常，是 None）。"""
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     resolve.note_host("demo", _fake_window(session_id="s-1"))
@@ -109,7 +110,7 @@ def test_host_binding_used_for_host_bound_capability(reg, fake_tm, monkeypatch):
 
     这是 caps_for 相对旧样板（host=None）的实质修正：后台线程终于能摸到窗口。
     """
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["input.read"])
     bound = _fake_window()
@@ -127,7 +128,7 @@ def test_window_current_prefers_host_over_active(reg, fake_tm, monkeypatch):
     回归：浮动卡开在窗口 A，用户切到标签 B——记忆/工作台页面曾读到 B 窗口
     的项目（旧 provider 无视 host，恒取 tm.get_current_window）。
     """
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     win_a = _fake_window(workdir="/proj-a", session_id="s-a")
@@ -145,7 +146,7 @@ def test_window_current_ignores_non_window_host(reg, fake_tm, monkeypatch):
     """host 是带 _window_id 但无 backend 的容器假窗口（如 __global__ 容器）时，
     必须视为无效回退 tm 当前选中——只看 _window_id 会拿到空快照串错窗口。
     """
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     fake_container = SimpleNamespace(_window_id="__global__")  # 无 backend
@@ -164,7 +165,7 @@ def test_pool_for_explicit_host_wins(reg, fake_tm, monkeypatch):
     多窗口各一份卡片实例时，卡片必须按实例归属取 window.current，
     而非 note_host 最后登记窗口（全局单值与多实例归属天然错配）。
     """
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     win_a = _fake_window(workdir="/proj-a", session_id="s-a")
@@ -179,8 +180,8 @@ def test_pool_for_explicit_host_wins(reg, fake_tm, monkeypatch):
 
 def test_host_falls_back_to_active_window(reg, fake_tm, monkeypatch):
     """无绑定时退到活跃窗口 —— 原来 host=None 时这里必然拿到空。"""
-    from app.plugins.capabilities import resolve
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.extension_host.capabilities import resolve
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     _fake_pm(monkeypatch, ["window.current"])
     win = _fake_window(workdir="/active")
@@ -196,7 +197,7 @@ def test_host_falls_back_to_active_window(reg, fake_tm, monkeypatch):
 
 
 def test_ungated_capability_always_available(reg, monkeypatch):
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, [])
     # KV 总是授权，但存储属于当前窗口，不能依赖上一条用例遗留的宿主。
@@ -217,7 +218,7 @@ def test_surface_inferred_from_tools_dir(reg, monkeypatch, tmp_path):
     probe = tools_dir / "_caps_probe.py"
     probe.write_text(
         "def probe(plugin='demo'):\n"
-        "    from app.plugins.sdk import caps_for\n"
+        "    from drifox_zero.sdk import caps_for\n"
         "    api = caps_for('tool.read', plugin=plugin)\n"
         "    return api() if api is not None else None\n",
         encoding="utf-8",
@@ -239,7 +240,7 @@ def test_surface_inferred_from_hooks_dir(reg, monkeypatch, tmp_path):
     probe = hooks_dir / "_caps_probe.py"
     probe.write_text(
         "def probe(plugin='demo'):\n"
-        "    from app.plugins.sdk import caps_for\n"
+        "    from drifox_zero.sdk import caps_for\n"
         "    api = caps_for('tool.read', plugin=plugin)\n"
         "    return api() if api is not None else None\n",
         encoding="utf-8",
@@ -261,7 +262,7 @@ def test_hooks_dir_ui_only_capability_denied(reg, monkeypatch, tmp_path):
     probe = hooks_dir / "_caps_probe.py"
     probe.write_text(
         "def probe(plugin='demo'):\n"
-        "    from app.plugins.sdk import caps_for\n"
+        "    from drifox_zero.sdk import caps_for\n"
         "    return caps_for('ui.notify', plugin=plugin)\n",
         encoding="utf-8",
     )
@@ -272,7 +273,7 @@ def test_hooks_dir_ui_only_capability_denied(reg, monkeypatch, tmp_path):
 
 
 def test_pool_for_returns_view(reg, fake_tm, monkeypatch):
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current", "session.read"])
     win = _fake_window(workdir="/w")
@@ -287,7 +288,7 @@ def test_pool_for_returns_view(reg, fake_tm, monkeypatch):
 
 
 def test_forget_host_clears_binding(reg, monkeypatch):
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     win = _fake_window(workdir="/w")
@@ -304,14 +305,14 @@ def test_caller_plugin_inferred_from_plugins_dir(reg, monkeypatch, tmp_path):
     """
     import importlib.util
 
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["config.read"])
     nested = tmp_path / "plugins" / "demo-market" / "ui"
     nested.mkdir(parents=True)
     probe = nested / "_probe.py"
     probe.write_text(
-        "def probe():\n    from app.plugins.sdk import caps_for\n    return caps_for('config.read')\n",
+        "def probe():\n    from drifox_zero.sdk import caps_for\n    return caps_for('config.read')\n",
         encoding="utf-8",
     )
     spec = importlib.util.spec_from_file_location("demo_market_probe", probe)
@@ -327,11 +328,28 @@ def test_caller_plugin_inferred_from_plugins_dir(reg, monkeypatch, tmp_path):
 
 
 def test_declared_for_reports_manifest(reg, monkeypatch):
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     declared = resolve.declared_for(plugin="demo")
     assert declared is not None and "window.current" in declared
+
+
+def test_listener_uses_tool_owner_grants_and_tracks_revocation(reg, monkeypatch):
+    from plugins.conversation_engine import dependencies, session_events
+
+    def callback(event, ctx):
+        return {}
+
+    tool = SimpleNamespace(source="plugin:demo", metadata={"session_event": callback})
+    monkeypatch.setattr(dependencies, "tools_registry", lambda: SimpleNamespace(list=lambda: [tool, tool]))
+    _fake_pm(monkeypatch, ["session.read", "session.send", "storage.data_dir"])
+    assert list(session_events.listeners()) == [("demo", callback, frozenset({"session.read", "session.send"}))]
+
+    _fake_pm(monkeypatch, ["session.interrupt"])
+    reg.invalidate_declared("demo")
+    assert not list(session_events.listeners())
+
 
 def test_stale_bound_host_falls_back_to_active(reg, fake_tm, monkeypatch):
     """绑定窗口已销毁时必须回落活跃窗口，并清掉失效登记。
@@ -340,8 +358,8 @@ def test_stale_bound_host_falls_back_to_active(reg, fake_tm, monkeypatch):
     指向已删窗口，model.config_for 抛 "wrapped C/C++ object ... has been
     deleted" → 标题回退成首条消息前 30 字（"/plugin-creator"）。
     """
-    from app.plugins.capabilities import resolve
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.extension_host.capabilities import resolve
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     _fake_pm(monkeypatch, ["window.current"])
     stale = _fake_window(workdir="/dead")
@@ -365,8 +383,8 @@ def test_resolve_active_host_falls_back_when_host_dead(reg, monkeypatch):
     回归：host 固化在能力池闭包里，窗口重建后 config_for 拿死对象解析，
     抛 "OpenAIChatToolWindow has been deleted" → 标题生成拿不到模型配置。
     """
-    from app.plugins.capabilities import resolve
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.extension_host.capabilities import resolve
+    from plugins.qt_frontend.capabilities import ui_core
 
     alive = SimpleNamespace(_window_id="win-alive")
     stale = SimpleNamespace(_is_destroyed=True)
@@ -376,8 +394,8 @@ def test_resolve_active_host_falls_back_when_host_dead(reg, monkeypatch):
 
 def test_active_main_widget_skips_destroyed_cached(reg, fake_tm, monkeypatch):
     """UIPluginRegistry 缓存的 _main_widget 已删时，遍历窗口表取存活者。"""
-    from app.plugins.capabilities import resolve
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.extension_host.capabilities import resolve
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     fake_tm(SimpleNamespace(get_current_window=lambda: None))
     alive = _fake_window(workdir="/alive")
@@ -400,7 +418,7 @@ def test_note_host_forgets_on_destroyed(reg, monkeypatch):
     """A：真 QObject 登记后 emit destroyed → 绑定被清，caps_for 回落活跃窗口"""
     from PyQt5.QtCore import QObject
 
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["window.current"])
     active = _fake_window(workdir="/active")
@@ -420,7 +438,7 @@ def test_forget_after_destroyed_is_idempotent(reg):
     """B：destroyed 已清后再 forget_host 不抛、不误删后来登记的其它窗口"""
     from PyQt5.QtCore import QObject
 
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     h1, h2 = QObject(), QObject()
     resolve.note_host("demo", h1)
@@ -434,7 +452,7 @@ def test_forget_after_destroyed_is_idempotent(reg):
 
 def test_note_host_tolerates_signal_less_host(reg):
     """C：SimpleNamespace 假窗无 destroyed 信号 → 登记仍生效且不抛"""
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     fake = _fake_window()
     resolve.note_host("demo", fake)
@@ -442,7 +460,7 @@ def test_note_host_tolerates_signal_less_host(reg):
 
 
 def test_active_pool_keeps_original_window_and_manifest(reg, monkeypatch):
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["input.read"])
     bound, selected = _fake_window(), _fake_window(session_id="selected")
@@ -463,7 +481,7 @@ def test_active_pool_keeps_original_window_and_manifest(reg, monkeypatch):
 def test_input_subscription_released_with_ui_and_settings_link_revoked(reg, monkeypatch, qapp):
     from PyQt5.QtCore import QObject, pyqtSignal
 
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     class Editor(QObject):
         textChanged = pyqtSignal()
@@ -496,7 +514,7 @@ def test_ui_external_actions_limited_to_text_and_http(reg, monkeypatch, qapp):
     from PyQt5.QtGui import QDesktopServices
     from PyQt5.QtWidgets import QApplication
 
-    from app.plugins.capabilities import resolve
+    from plugins.extension_host.capabilities import resolve
 
     _fake_pm(monkeypatch, ["ui.clipboard.write", "ui.url.open"])
     pool = resolve.pool_for("demo", "ui", host=_fake_window())

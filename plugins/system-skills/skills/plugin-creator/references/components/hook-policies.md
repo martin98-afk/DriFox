@@ -20,7 +20,7 @@ your-plugin/
 # hook_policies/my_selective.py
 # -*- coding: utf-8 -*-
 """可配置事件白名单 hook 策略（id="my_selective"，scope="main"）"""
-from app.plugins.contracts.hook_policy import HookDecision, HookEvent, SessionStartEvent, StopEvent
+from drifox_zero.sdk import HookDecision, HookEvent, SessionStartEvent, StopEvent
 
 
 class MySelectiveHookPolicy:
@@ -64,6 +64,6 @@ session = services["create_engine_session"]("my-engine", hook_policy_id="my_sele
 
 ### 参考
 
-- 契约：`app.plugins.contracts.hook_policy`；注册表：`app.plugins.registries.hook_policy_registry`（均可 import）
+- 在 `register(registry)` 中使用传入的注册表。数据类型以 [SDK 清单](../sdk-api.md) 为准。
 - 系统案例：`plugins/system-hook-policies/hook_policies/`（all/none/tool_only/subagent_default/team_member）
 - 配置驱动案例：`drifox-plugins2` 仓库 `plugins/cron-tasks/hook_policies/cron_selective.py`

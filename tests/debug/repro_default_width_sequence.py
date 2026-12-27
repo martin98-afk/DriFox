@@ -24,7 +24,7 @@ app = QApplication(["repro", "-platform", "offscreen"])
 
 import test_left_card_sidebar_embed as T  # noqa: E402
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry  # noqa: E402
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry  # noqa: E402
 
 
 def _card_w(tm, tag):
@@ -50,7 +50,7 @@ def main():
     sp0.setSizes = traced
 
     # 打点：三个关键决策值
-    from app.widgets.cards.card_container import CardContainer
+    from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 
     orig_rds = CardContainer._restore_dock_size
 

@@ -1,91 +1,225 @@
 # -*- coding: utf-8 -*-
-"""目录变更监听器 — 封装 QFileSystemWatcher 带防抖
+"""目录变更监听器，合并注册请求并防抖通知
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
+import atexit
 import os
-import time
+import select
+import sys
 from typing import Dict
 
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
-from loguru import logger
+from PyQt5.QtCore import (
+    QCoreApplication,
+    QFileSystemWatcher,
+    QObject,
+    QSocketNotifier,
+    QThread,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 
 
 _MAX_WATCH_PATHS = 50
 _WATCH_DEBOUNCE_MS = 500
 
 
-class _DirWatcher(QObject):
-    """封装 QFileSystemWatcher，管理已展开目录的监听
+# 监听系统目录的调用可能等待磁盘或 macOS FSEvents，整个对象留在工作线程。
+_THREADS: dict[QThread, QObject] = {}
 
-    特性：
-    - 自动限制最大监听路径数
-    - 变更通知防抖（避免短时间内重复刷新）
-    - 路径增删接口
-    """
+
+def _stop_threads():
+    # 无 QApplication.exec 的嵌入场景也要在解释器退出前回收。
+    for thread in tuple(_THREADS):
+        thread.quit()
+        thread.wait()
+
+
+def _retire_thread(thread):
+    _THREADS.pop(thread, None)
+    if not _THREADS:
+        atexit.unregister(_stop_threads)
+
+
+class _DirectoryEvents(QObject):
+    """macOS 上直接监听目录 vnode，避开 Qt 5 重建 FSEvents 流时持有 GIL 的等待。"""
+
+    directoryChanged = pyqtSignal(str)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        queue = self._queue = select.kqueue()
+        paths = self._paths = {}
+        self._notifier = QSocketNotifier(queue.fileno(), QSocketNotifier.Read, self)
+        self._notifier.activated.connect(self._receive)
+
+        def release():
+            queue.close()
+            for fd in paths.values():
+                os.close(fd)
+            paths.clear()
+
+        self.destroyed.connect(release)
+
+    def directories(self):
+        return list(self._paths)
+
+    def addPaths(self, paths):
+        events = select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE | select.KQ_NOTE_ATTRIB
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_EVTONLY | os.O_DIRECTORY)
+            except OSError:
+                continue
+            try:
+                event = select.kevent(
+                    fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=events
+                )
+                self._queue.control([event], 0, 0)
+            except OSError:
+                os.close(fd)
+                continue
+            self._paths[path] = fd
+
+    def removePaths(self, paths):
+        for path in paths:
+            os.close(self._paths.pop(path))
+
+    def _receive(self):
+        paths = {fd: path for path, fd in self._paths.items()}
+        for event in self._queue.control(None, _MAX_WATCH_PATHS, 0):
+            if path := paths.get(event.ident):
+                if event.fflags & (select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE):
+                    self.removePaths([path])
+                self.directoryChanged.emit(path)
+
+
+class _WatchWorker(QObject):
+    changed = pyqtSignal(str)
+    applied = pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.watcher = None
+
+    @pyqtSlot(object)
+    def apply(self, paths):
+        if self.watcher is None:
+            try:
+                self.watcher = _DirectoryEvents(self) if sys.platform == "darwin" else QFileSystemWatcher(self)
+            except OSError:
+                self.watcher = QFileSystemWatcher(self)
+            self.watcher.directoryChanged.connect(self.changed)
+        current = set(self.watcher.directories())
+        removed = current.difference(paths)
+        if removed:
+            self.watcher.removePaths(list(removed))
+        added = [path for path in paths if path not in current and os.path.isdir(path)]
+        if added:
+            self.watcher.addPaths(added)
+        self.applied.emit(tuple(self.watcher.directories()))
+
+
+class _DirWatcher(QObject):
+    """合并展开与折叠请求，主线程仅保存期望集合与最近一次已生效的快照。"""
 
     dir_changed = pyqtSignal(str)
+    _sync = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        from PyQt5.QtCore import QFileSystemWatcher
-
-        self._watcher = QFileSystemWatcher(self)
+        self._worker = None
+        self._paths: dict[str, None] = {}
+        self.active_paths = ()
+        self._busy = False
+        self._batch = QTimer(self)
+        self._batch.setSingleShot(True)
+        self._batch.timeout.connect(self._flush_pending)
         self._debounce_timers: Dict[str, QTimer] = {}
-        self._root_path: str = ""  # 根目录 — 淘汰监听时受保护
-        self._watcher.directoryChanged.connect(self._on_dir_changed)
+        self._root_path = ""
 
     def set_root(self, path: str):
-        """设置根目录路径（监听超限淘汰时不会被移除）"""
         self._root_path = os.path.normcase(os.path.normpath(path)) if path else ""
 
-    def add_path(self, path: str):
-        if not os.path.isdir(path):
+    def schedule_path(self, path: str):
+        if path in self._paths:
             return
-        if path in self._watcher.directories():
-            return
-        if len(self._watcher.directories()) >= _MAX_WATCH_PATHS:
-            # 优先淘汰非根目录（根目录通常最早添加，位于列表首位）
-            victim = None
-            for p in self._watcher.directories():
-                if self._root_path and os.path.normcase(os.path.normpath(p)) == self._root_path:
-                    continue
-                victim = p
-                break
-            if victim is None:
-                logger.debug(f"[DirWatcher] 监听已达上限({_MAX_WATCH_PATHS})且均为受保护路径，跳过")
-                return
-            self._watcher.removePath(victim)
-            logger.debug(f"[DirWatcher] 超出监听上限，移除: {victim}")
+        self._paths[path] = None
+        if len(self._paths) > _MAX_WATCH_PATHS:
+            oldest = next(p for p in self._paths if os.path.normcase(os.path.normpath(p)) != self._root_path)
+            self.remove_path(oldest)
+        if not self._batch.isActive():
+            self._batch.start(80)
 
-        t0 = time.perf_counter()
-        self._watcher.addPath(path)
-        dt = (time.perf_counter() - t0) * 1000
-        if dt > 100:
-            logger.warning(f"[DirWatcher] addPath 阻塞 {dt:.0f}ms（目录可能被占用）: {path}")
-        logger.debug(f"[DirWatcher] 开始监听: {path}")
+    def add_path(self, path: str):
+        self.schedule_path(path)
+        self._flush_pending()
+
+    def _flush_pending(self):
+        self._batch.stop()
+        if not self._paths:
+            self.clear()
+            return
+        if self._busy:
+            return
+        if self._worker is None:
+            thread = QThread()
+            worker = self._worker = _WatchWorker()
+            worker.moveToThread(thread)
+            if not _THREADS:
+                atexit.register(_stop_threads)
+            _THREADS[thread] = worker
+            self.destroyed.connect(thread.quit)
+            QCoreApplication.instance().aboutToQuit.connect(thread.quit)
+            thread.finished.connect(worker.deleteLater)
+            thread.finished.connect(thread.deleteLater)
+            thread.destroyed.connect(lambda: _retire_thread(thread))
+            self._sync.connect(worker.apply)
+            worker.applied.connect(self._on_applied)
+            worker.changed.connect(self._on_watched_change)
+            thread.start()
+        self._busy = True
+        self._sent = tuple(self._paths)
+        self._sync.emit(self._sent)
+
+    def _on_applied(self, paths):
+        if self._worker is None or self.sender() is not self._worker:
+            return
+        self.active_paths = paths
+        self._busy = False
+        if self._sent != tuple(self._paths) and not self._batch.isActive():
+            self._flush_pending()
+
+    def _on_watched_change(self, path):
+        if self.sender() is self._worker and path in self._paths:
+            self._on_dir_changed(path)
 
     def remove_path(self, path: str):
-        if path in self._watcher.directories():
-            self._watcher.removePath(path)
-            logger.debug(f"[DirWatcher] 停止监听: {path}")
-
-        if path in self._debounce_timers:
-            self._debounce_timers[path].stop()
-            self._debounce_timers[path].deleteLater()
-            del self._debounce_timers[path]
+        if path in self._paths:
+            del self._paths[path]
+            if not self._batch.isActive():
+                self._batch.start(80)
+        timer = self._debounce_timers.pop(path, None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
 
     def clear(self):
-        paths = list(self._watcher.directories())
-        for p in paths:
-            self._watcher.removePath(p)
+        self._batch.stop()
+        self._paths.clear()
+        if self._worker is not None:
+            self._sync.disconnect(self._worker.apply)
+            self._worker.thread().quit()
+            self._worker = None
+        self._busy = False
+        self.active_paths = ()
         for timer in self._debounce_timers.values():
             timer.stop()
             timer.deleteLater()
         self._debounce_timers.clear()
-        logger.debug("[DirWatcher] 清空所有监听")
 
     def _on_dir_changed(self, path: str):
         if path in self._debounce_timers:
@@ -93,13 +227,20 @@ class _DirWatcher(QObject):
         else:
             timer = QTimer(self)
             timer.setSingleShot(True)
-            timer.timeout.connect(lambda p=path: self._emit_change(p))
+            timer.setProperty("watchedPath", path)
+            timer.timeout.connect(self._emit_change)
             self._debounce_timers[path] = timer
 
         self._debounce_timers[path].start(_WATCH_DEBOUNCE_MS)
 
-    def _emit_change(self, path: str):
-        if path in self._debounce_timers:
-            self._debounce_timers[path].deleteLater()
-            del self._debounce_timers[path]
+    def _emit_change(self):
+        # 绑定实例槽，随监听器销毁而断开。旧定时器不能消耗同一路径的新通知。
+        timer = self.sender()
+        if not isinstance(timer, QTimer):
+            return
+        path = timer.property("watchedPath")
+        if self._debounce_timers.get(path) is not timer:
+            return
+        del self._debounce_timers[path]
+        timer.deleteLater()
         self.dir_changed.emit(path)

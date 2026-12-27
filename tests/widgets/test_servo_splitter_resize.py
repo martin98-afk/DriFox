@@ -5,8 +5,8 @@ from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtWidgets import QSplitter, QWidget
 import pytest
 
-from app.widgets.plugin_webview import WebView
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
 
 @pytest.fixture
@@ -44,6 +44,40 @@ def _assert_edges(view, color="#ef0088"):
         for y in (12, view.height() - 28):
             for dx, dy in ((1, 1), (14, 14), (1, 14), (14, 1)):
                 assert image.pixelColor(round((x + dx) * ratio), round((y + dy) * ratio)).name() == color
+
+
+def test_resize_preserves_icons_near_preview_edges(pane):
+    splitter, view = pane
+    _frame(view)
+    ratio = view.devicePixelRatioF()
+    painter = QPainter(view._image)
+    x, y = view.width() - 64, view.height() - 64
+    painter.fillRect(x - 10, y - 10, 20, 20, QColor("#0088ee"))
+    painter.end()
+    before = view.grab().toImage()
+    splitter.moveSplitter(view.width() + 50, 1)
+    splitter.resize(800, view.height() + 50)
+    after = view.grab().toImage()
+    region = (round((x - 20) * ratio), round((y - 20) * ratio), round(40 * ratio), round(40 * ratio))
+    assert after.copy(*region) == before.copy(*region)
+    assert after.pixelColor(round((x + 25) * ratio), round(y * ratio)).name() == "#eef4fa"
+    _assert_edges(view)
+
+
+def test_resize_does_not_extend_dense_image(pane):
+    splitter, view = pane
+    _frame(view)
+    painter = QPainter(view._image)
+    for x in range(0, view.width(), 2):
+        painter.fillRect(x, 0, 1, view.height(), QColor("#0088ee"))
+    painter.end()
+    before = view.grab().toImage()
+    splitter.moveSplitter(view.width() + 50, 1)
+    after = view.grab().toImage()
+    assert after.copy(before.rect()) == before
+    splitter.moveSplitter(view.width() - 100, 1)
+    smaller = view.grab().toImage()
+    assert smaller == before.copy(smaller.rect())
 
 
 def test_pending_layout_tracks_both_axes_and_hands_off_latest_size(pane, qtbot):
@@ -110,7 +144,7 @@ def test_discard_preview_before_view_reuse(pane, action):
 
 
 def test_release_submits_latest_size_before_returning_to_the_event_loop(pane, qtbot):
-    from app.widgets.splitter_corners import SplitterCornerController
+    from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
 
     splitter, view = pane
     controller = SplitterCornerController(splitter)
@@ -155,7 +189,9 @@ def test_plugin_splitter_tracks_before_renderer_reply(qtbot, orientation):
     try:
         page.setHtml(
             "<!doctype html><style>body{margin:0}div{position:fixed;right:12px;bottom:12px;"
-            "width:16px;height:16px;background:#ee0088}</style><div></div>"
+            "width:16px;height:16px;background:#ee0088}"
+            "b{position:fixed;left:120px;top:120px;width:40px;height:40px;background:#0088ee}"
+            "</style><div></div><b></b>"
         )
 
         def aligned(image):
@@ -166,10 +202,18 @@ def test_plugin_splitter_tracks_before_renderer_reply(qtbot, orientation):
             )
 
         qtbot.waitUntil(lambda: aligned(view._image), timeout=10000)
+        def middle():
+            image = view.grab().toImage()
+            ratio = image.devicePixelRatioF()
+            return image.copy(round(100 * ratio), round(100 * ratio), round(90 * ratio), round(90 * ratio))
+
+        reference = middle()
+        assert reference.pixelColor(reference.width() // 2, reference.height() // 2).name() == "#0088ee"
         # 不泵事件，检查渲染进程尚未回帧时的同步绘制。
         for position in (432, 458, 370):
             splitter.moveSplitter(position, 1)
             assert aligned(view.grab().toImage())
+            assert middle() == reference
 
         def settled():
             ratio = view.devicePixelRatioF()

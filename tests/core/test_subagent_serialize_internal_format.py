@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.workers.subagent_worker import SubAgentExecutor
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 
 def _build_executor() -> SubAgentExecutor:
@@ -45,13 +45,13 @@ def capture_client(monkeypatch):
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: client)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: client)
     return captured
 
 
 def _ensure_plugins_loaded():
     """确保系统插件（openai adapter + serializer）已注册（幂等）"""
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()
 

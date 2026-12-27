@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QRectF, Qt
 from PyQt5.QtGui import QPainterPath
 
-from app.widgets.tab_panel import (
+from plugins.qt_frontend.widgets.tab_panel import (
     _status_ring_points,
     _ring_segment_pen,
     _ring_solid_pen,

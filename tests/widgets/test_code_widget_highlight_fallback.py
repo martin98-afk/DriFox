@@ -9,7 +9,7 @@ escape/setPlainText（与 I1 f0f14a76 同口径异层级：那边是 WebEngine �
 
 import pytest
 
-from app.widgets.markdown_block_viewer import (
+from plugins.qt_frontend.widgets.markdown_block_viewer import (
     ToolSectionWidget,
     _highlight_inner_cached,
 )
@@ -34,7 +34,7 @@ def test_normal_code_highlight_and_memo_hit():
 
 def test_code_widget_fallback_uses_plain_text(qapp):
     """降级块经 setPlainText 落地：toPlainText 与源码逐字一致。"""
-    from app.widgets.markdown_block_viewer import CodeBlockWidget
+    from plugins.qt_frontend.widgets.markdown_block_viewer import CodeBlockWidget
 
     big = "line = %d  # 注释内容填充长度\n" * 1 % 0 + "x = 1\n" * 800
     w = CodeBlockWidget(big, "python")
@@ -62,7 +62,7 @@ def test_tool_section_empty_guard_short_circuits(qapp):
 def test_native_theme_switch_keeps_code_selection_and_scroll(qtbot, monkeypatch):
     from PyQt5.QtGui import QTextCursor
 
-    from app.widgets import markdown_block_viewer as mbv
+    from plugins.qt_frontend.widgets import markdown_block_viewer as mbv
 
     light = True
     monkeypatch.setattr(mbv, "_is_light_theme", lambda: light)

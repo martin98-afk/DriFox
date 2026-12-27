@@ -2,8 +2,8 @@
 
 import sys
 
-from app.plugins.contracts.subagent import MODEL_TIERS, model_profile_parameter
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import MODEL_TIERS, model_profile_parameter
+from drifox_zero.sdk import ToolResult
 
 
 _CREATE_SCHEMA = {

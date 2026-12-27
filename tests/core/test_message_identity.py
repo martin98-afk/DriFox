@@ -3,8 +3,8 @@
 
 import pytest
 
-from app.core.infra import message_identity as mi
-from app.core.conversation.message_content import messages_to_api, normalize_message
+from plugins.foundation.infra import message_identity as mi
+from plugins.conversation_engine.core.conversation.message_content import messages_to_api, normalize_message
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +54,7 @@ def test_team_agent_overrides_assistant_default():
 
 
 def test_provider_overrides_default_and_uses_priority():
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     registry.register_identity_name_provider("t_low", "p", lambda ctx: "low", priority=1)
@@ -71,7 +71,7 @@ def test_provider_overrides_default_and_uses_priority():
 
 
 def test_provider_returning_empty_falls_through():
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     registry.register_identity_name_provider("t_empty", "p", lambda ctx: "", priority=9)
@@ -84,7 +84,7 @@ def test_provider_returning_empty_falls_through():
 
 
 def test_provider_exception_falls_through():
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
 
@@ -102,7 +102,7 @@ def test_provider_exception_falls_through():
 
 def test_plugin_only_provides_name_keeps_default_avatar():
     """插件只提供 name 时，默认品牌头像不被继承（名字变了，品牌图标不适用）。"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     registry.register_identity_name_provider("t_name", "p", lambda ctx: "hanako", priority=9)

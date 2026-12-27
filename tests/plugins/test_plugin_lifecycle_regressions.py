@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 
 def test_directory_sync_follows_registering_plugin(tmp_path):
-    from app.core.sync.config_sync import list_sync_content_providers
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.integrations.sync.config_sync import list_sync_content_providers
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     ensure_registered("ui")
     reg = UIPluginRegistry.get_instance()
@@ -23,9 +23,9 @@ def test_directory_sync_follows_registering_plugin(tmp_path):
 
 
 def test_theme_reload_drops_disabled_plugin(tmp_path, monkeypatch):
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.utils import utils
-    from app.utils.theme_manager import ThemeManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.foundation.utils import app_paths as utils
+    from plugins.qt_frontend.utils.theme_manager import ThemeManager
 
     monkeypatch.setattr(utils, "get_app_data_dir", lambda: tmp_path)
     plugin = tmp_path / "plugins" / "custom" / "themes"
@@ -46,9 +46,9 @@ def test_theme_reload_drops_disabled_plugin(tmp_path, monkeypatch):
 
 
 def test_template_sources_respect_disabled_plugin(tmp_path, monkeypatch):
-    from app.core.team.template_manager import TemplateManager
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.utils import utils
+    from plugins.tool_runtime.team.template_manager import TemplateManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.foundation.utils import app_paths as utils
 
     monkeypatch.setattr(utils, "get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(PluginManager, "get_instance", lambda: SimpleNamespace(
@@ -62,8 +62,8 @@ def test_template_sources_respect_disabled_plugin(tmp_path, monkeypatch):
 
 
 def test_cleared_hotkey_stays_unbound(monkeypatch):
-    from app.core.commands.command_manager import CommandManager
-    from app.tray_manager import TrayManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     monkeypatch.setattr(CommandManager, "get_instance", lambda: SimpleNamespace(
         get_command=lambda name: SimpleNamespace(shortcut="")
@@ -76,7 +76,7 @@ def test_sync_watcher_rebinds_when_provider_lifecycle_changes(tmp_path, monkeypa
     import sys
     import threading
 
-    import app.core.sync.config_sync as sync_mod
+    import plugins.integrations.sync.config_sync as sync_mod
 
     old_dir = tmp_path / "old"
     new_dir = tmp_path / "new"
@@ -116,7 +116,7 @@ def test_sync_watcher_rebinds_when_provider_lifecycle_changes(tmp_path, monkeypa
 
 def test_disabled_provider_dirty_flag_does_not_keep_sync_pending(tmp_path, monkeypatch):
     """已卸载 provider 的旧 dirty 标志不能继续触发上传。"""
-    import app.core.sync.config_sync as sync_mod
+    import plugins.integrations.sync.config_sync as sync_mod
 
     service = sync_mod.ConfigSyncService.__new__(sync_mod.ConfigSyncService)
     service._config_dirty = False

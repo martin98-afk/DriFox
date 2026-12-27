@@ -7,6 +7,7 @@
 """
 
 import json
+import os
 import re
 import sys
 import threading
@@ -24,7 +25,7 @@ from .proxy import get_proxy_config
 
 
 def _drifox_dir() -> Path:
-    """获取应用数据目录（与 app.utils.utils.get_app_data_dir 保持一致）
+    """获取应用数据目录（与 plugins.foundation.utils.utils.get_app_data_dir 保持一致）
 
     开发环境: 仓库根/.drifox（解析为绝对路径，避免依赖可变 cwd）
     PyInstaller打包: ~/.drifox（用户 home 目录，可写）
@@ -35,6 +36,8 @@ def _drifox_dir() -> Path:
     错误目录而 FileNotFoundError。开发环境改为基于 __file__ 定位仓库根，
     返回绝对路径，彻底脱离 cwd 依赖。
     """
+    if override := os.environ.get("DRIFOX_DATA_DIR"):
+        return Path(override).resolve()
     if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
         here = Path(__file__).resolve()
         root = here.parent
@@ -72,7 +75,7 @@ def _official_plugin_branch() -> str:
     插件安装源即自动跟随。
     """
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("config.read")
         variant = str(read("build_variant") or "").strip().lower() if read else ""
@@ -127,7 +130,7 @@ def _marketplace_allowed_hosts() -> set:
     """
     hosts = set(_MARKETPLACE_ALLOWED_GIT_HOSTS)
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("config.read")
         extra = read("marketplace_allowed_git_hosts") or [] if read is not None else []
@@ -749,22 +752,12 @@ def get_auto_update_enabled() -> bool:
 
 
 def _unload_plugin_ui_on_main(name: str) -> None:
-    """自动更新前在主线程卸载插件 UI（同步等待完成）
+    """实际下载、审查都通过后，再同步等待主线程释放旧 UI。"""
+    from .installer import plugin_control
 
-    手动更新路径由 ``MarketplaceCard._async_update`` 在主线程先卸载；自动更新
-    跑在 ``threading.Thread`` 里，没有这一步。不卸载的后果：installer 替换目录
-    前会 purge ``ui_plugin_<name>`` 模块，但注册表旧条目（页脚按钮/浮动卡/渲染器）
-    仍持有旧模块闭包 → 点击回调时相对导入按模块名查已摘除的包 → 
-    ``No module named 'ui_plugin_xxx'``（2026-10-29 实测）。
+    if not plugin_control()["unload_ui"](name, timeout=10.0):
+        raise RuntimeError(f"{name} 界面未完成卸载，保留旧版")
 
-    超时/无 GUI 环境只记日志，不阻断更新（宁可报错也不让更新失败）。
-    """
-    try:
-        from .installer import plugin_control
-
-        plugin_control()["unload_ui"](name, timeout=10.0)
-    except Exception as e:  # noqa: BLE001 - 卸载失败不能阻断更新
-        logger.debug(f"[Marketplace] 自动更新前卸载 UI({name}) 失败（忽略）: {e}")
 
 def run_auto_update_check(progress=None, execute: bool = True) -> Dict[str, Any]:
     """后台检查插件更新（纯逻辑，供 worker 线程调用）
@@ -817,11 +810,13 @@ def run_auto_update_check(progress=None, execute: bool = True) -> Dict[str, Any]
         for i, (meta, remote) in enumerate(pending, 1):
             name = meta.get("name", "?")
             _report("update", f"({i}/{len(pending)}) {name} → v{remote}")
-            _unload_plugin_ui_on_main(name)
+            from .installer import _before_replace
+
             try:
-                ok = inst.update(meta)
+                with _before_replace.set(_unload_plugin_ui_on_main):
+                    ok = inst.update(meta)
                 (updated if ok else failed).extend(
-                    [name] if ok else [(name, "update 返回失败")]
+                    [name] if ok else [(name, getattr(inst, "last_error", "") or "update 返回失败")]
                 )
             except Exception as e:
                 failed.append((name, str(e)))

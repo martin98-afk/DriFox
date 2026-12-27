@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """LWW 合并语义回归（LWW + 墓碑重写，见 docs/superpowers/plans/2026-10-29-sync-lww-rewrite.md）"""
 
-from app.core.sync.lww import (
+from plugins.integrations.sync.lww import (
     COLLECTION_KEYS,
     LamportClock,
     entry_ts,
@@ -283,8 +283,8 @@ def test_collection_keys_cover_real_collections():
 
 
 def test_sync_meta_item_exists_and_roundtrips():
-    from app.utils.config import Settings
-    from app.ui.config import ConfigItem
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.qt.config import ConfigItem
 
     item = getattr(Settings, "sync_meta", None)
     assert isinstance(item, ConfigItem)
@@ -298,7 +298,7 @@ def test_sync_meta_item_exists_and_roundtrips():
 
 
 def test_reconcile_dir_entries_marks_new_and_changed():
-    from app.core.sync.lww import reconcile_dir_entries
+    from plugins.integrations.sync.lww import reconcile_dir_entries
 
     clock = LamportClock(0)
     out = reconcile_dir_entries({"a.txt": "h1", "b.txt": "h2"}, {}, clock)
@@ -313,7 +313,7 @@ def test_reconcile_dir_entries_marks_new_and_changed():
 
 
 def test_reconcile_dir_entries_writes_tombstone_for_removed_file():
-    from app.core.sync.lww import reconcile_dir_entries
+    from plugins.integrations.sync.lww import reconcile_dir_entries
 
     clock = LamportClock(0)
     entries = reconcile_dir_entries({"a.txt": "h1"}, {}, clock)
@@ -323,7 +323,7 @@ def test_reconcile_dir_entries_writes_tombstone_for_removed_file():
 
 
 def test_reconcile_dir_entries_keeps_tombstone_ts():
-    from app.core.sync.lww import reconcile_dir_entries
+    from plugins.integrations.sync.lww import reconcile_dir_entries
 
     clock = LamportClock(0)
     entries = reconcile_dir_entries({"a.txt": "h1"}, {}, clock)
@@ -334,7 +334,7 @@ def test_reconcile_dir_entries_keeps_tombstone_ts():
 
 
 def test_seed_entries_from_manifest_uses_ts_zero():
-    from app.core.sync.lww import seed_entries_from_manifest
+    from plugins.integrations.sync.lww import seed_entries_from_manifest
 
     out = seed_entries_from_manifest({"a.txt": "h1"}, {})
     assert out["a.txt"] == {"h": "h1", "t": 0}
@@ -355,7 +355,7 @@ def test_seed_loses_to_remote_tombstone_despite_higher_t():
     重放 2026-11-02 污染：mading 墓碑 t=1917，孤儿元素被 seed_missing
     打成 live t=2791 → 修复前 live 胜 → system-tools:tools 复活。
     """
-    from app.core.sync.lww import seeded
+    from plugins.integrations.sync.lww import seeded
     local_cfg = {'Plugin': {'DisabledComponents': ['system-tools:tools']}}
     local_entries = {_SEED_KEY: seeded('elem', 2791, 'gaohu1-c05b')}
     remote_cfg = {'Plugin': {'DisabledComponents': []}}
@@ -369,7 +369,7 @@ def test_seed_loses_to_remote_tombstone_despite_higher_t():
 
 def test_seed_survives_when_remote_has_no_explicit_record():
     """种子 vs 无条目 → 种子按 live 参与（保留「首次升级本地新增」语义）"""
-    from app.core.sync.lww import seeded
+    from plugins.integrations.sync.lww import seeded
     merged_cfg, merged_entries, _conflicts = merge_config_lww(
         {'G': {'Item': 'v1'}},
         {'G.Item': seeded('v1', 100, 'dev-x')},
@@ -382,7 +382,7 @@ def test_seed_survives_when_remote_has_no_explicit_record():
 
 def test_real_write_clears_seed_marker():
     """真实写入（live/tombstone）不带 s 标记：写入即自动退出种子态"""
-    from app.core.sync.lww import is_seed, live, seeded
+    from plugins.integrations.sync.lww import is_seed, live, seeded
     assert is_seed(seeded('v', 1))
     assert not is_seed(live('v', 1))
     assert not is_seed(tombstone('v', 1))

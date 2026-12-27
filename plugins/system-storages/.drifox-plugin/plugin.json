@@ -5,7 +5,7 @@
   },
   "name": "system-storages",
   "display_name": {
-      "zh": "内置会话存储"
+    "zh": "内置会话存储"
   },
   "description": "DriFox 内置会话存储引擎：SQLite",
   "version": "1.0.0",
@@ -17,5 +17,8 @@
   "type": "system",
   "components": {
     "storages": true
-  }
+  },
+  "capabilities": [
+    "service.session_storage:session_records"
+  ]
 }

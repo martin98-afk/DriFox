@@ -260,3 +260,346 @@ def test_downloaded_grants_checked_before_directory_switch(monkeypatch, tmp_path
         if not expected:
             assert "能力范围" in instance.last_error
         assert installer._verify_download.get() is None
+
+
+def _local_market(tmp_path, monkeypatch, packages):
+    """用临时市场目录走下载后验证、落位、权限收据和回滚，不访问外网。"""
+    import json
+    from tools.eol_guard import write_text_keep_eol as write
+    from ui import controller, installer, marketplace_manager
+
+    instance = installer.PluginInstaller.__new__(installer.PluginInstaller)
+    instance._plugins_dir, instance._disabled_dir = tmp_path / "plugins", tmp_path / "plugins-disabled"
+    instance._cache_dir = tmp_path / "cache"
+    instance._system_dir = tmp_path / "system"
+    instance._manifest_cache = {}
+    instance._inst_map_cache = None
+    instance._status_map_cache = None
+    instance.last_error = ""
+    unloads = []
+    queue = []
+
+    def fetch(name, url, subpath, ref, cache, **kwargs):
+        path = cache / ".drifox-plugin/plugin.json"
+        path.parent.mkdir()
+        write(path, json.dumps(packages[name]))
+        return cache
+
+    monkeypatch.setattr(instance, "_fetch_into_cache", fetch)
+    monkeypatch.setattr(instance, "_suppress_backend_watcher", lambda: None)
+    monkeypatch.setattr(instance, "_resume_backend_watcher", lambda **kw: None)
+    monkeypatch.setattr(instance, "_install_deps_quietly", lambda *a: None)
+    monkeypatch.setattr(instance, "get_status_map", lambda: {})
+    monkeypatch.setattr(installer, "report_plugin_install", lambda *a: None)
+    monkeypatch.setattr(controller, "get_installer", lambda: instance)
+    monkeypatch.setattr(marketplace_manager, "_unload_plugin_ui_on_main", unloads.append)
+    ctl = controller.MarketplaceController()
+    monkeypatch.setattr(ctl, "_submit_task", lambda **kw: queue.append(kw["fn"]))
+    monkeypatch.setattr(ctl, "_mark_cancellable", lambda name: None)
+    return ctl, instance, queue, unloads
+
+
+def test_update_ticket_and_persistent_ceiling(tmp_path, monkeypatch):
+    from ui import installer, review
+    from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
+
+    first = {**_meta(), "capabilities": ["session.read"]}
+    second = {**_meta(version="2.0"), "capabilities": ["session.read", "session.write"]}
+    packages = {"demo": first}
+    ctl, instance, queue, unloads = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = [first]
+    ticket = ctl.install("demo")["review"]["ticket"]
+    assert ctl.confirm_install("demo", ticket)["ok"]
+    assert queue.pop()()
+    target = instance._plugins_dir / "demo"
+    record = review.record_path(target)
+    receipt = record.read_bytes()
+    assert b"session.read" in receipt and b"github" not in receipt
+    assert not PluginInfo("demo", first, target).load_blocked
+    blocked = PluginInfo("demo", second, target)
+    assert blocked.load_blocked and "session.write" in blocked.grant_reason
+    cached = PluginManager._serialize_plugin_info(blocked)
+    assert PluginManager._plugin_info_from_cached(cached).load_blocked
+
+    packages["demo"] = second
+    ctl._all_plugins = [second]
+    with installer._before_replace.set(unloads.append):
+        assert not instance.update(second)
+    assert not unloads and record.read_bytes() == receipt
+    assert instance._read_manifest_at(target) == first
+    check = ctl.update("demo")["review"]
+    assert check["added"] == ["session.write"] and check["operation"] == "update"
+    assert not ctl.confirm_install("demo", ticket)["ok"] and not queue
+    assert ctl.confirm_install("demo", check["ticket"])["ok"]
+    assert queue.pop()() and unloads == ["demo"]
+    assert not PluginInfo("demo", second, target).load_blocked
+    assert b"session.write" in record.read_bytes()
+    assert instance._read_manifest_at(target) == second
+
+    packages["demo"] = first
+    assert instance.update(first)
+    assert PluginInfo("demo", second, target).load_blocked
+    assert not list(instance._cache_dir.iterdir())
+
+
+def test_update_all_one_ticket_separate_download_checks(tmp_path, monkeypatch):
+    from ui import review
+
+    first = {name: {**_meta(name), "capabilities": []} for name in ("demo", "base", "same")}
+    packages = dict(first)
+    ctl, instance, queue, unloads = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = list(first.values())
+    for name in first:
+        ticket = ctl.install(name)["review"]["ticket"]
+        assert ctl.confirm_install(name, ticket)["ok"] and queue.pop()()
+    ctl._version_map = instance.get_installed_map()
+    ctl._installed_set = set(ctl._version_map)
+    for name, caps in zip(first, (["session.read"], ["session.write"], [])):
+        packages[name] = {**_meta(name, "2.0"), "capabilities": caps}
+    ctl._all_plugins = list(packages.values())
+    result = ctl.update_all()
+    assert not queue and result["review_required"]
+    batch = result["review"]
+    assert batch["total"] == 3
+    assert [(p["name"], p["added"]) for p in batch["changes"]] == [
+        ("demo", ["session.read"]), ("base", ["session.write"]),
+    ]
+    ticket = batch["ticket"]
+    assert not ctl.confirm_update_all("wrong")["ok"] and not queue
+    assert ctl.confirm_update_all(ticket)["ok"] and len(queue) == 3
+    assert not ctl.confirm_update_all(ticket)["ok"]
+    # 下载包不能继承同批其他插件的授权，也不能借无新增项偷偷扩权。
+    packages["base"] = {**packages["base"], "capabilities": ["session.read"]}
+    packages["same"] = {**packages["same"], "capabilities": ["session.write"]}
+    assert [job() for job in queue] == [True, False, False]
+    assert unloads == ["demo"]
+    assert b"session.read" in review.record_path(instance._plugins_dir / "demo").read_bytes()
+    for name in ("base", "same"):
+        assert instance._read_manifest_at(instance._plugins_dir / name) == first[name]
+
+
+def test_update_all_cancel_stale_and_unchanged(monkeypatch):
+    local = {**_meta(), "capabilities": []}
+    ctl = _new_ctl(monkeypatch, local_manifests={"demo": local})
+    meta = {**_meta(version="2.0"), "capabilities": ["session.write"]}
+    ctl._all_plugins = [meta]
+    ctl._installed_set = {"demo"}
+    ctl._version_map = {"demo": "1.0.0"}
+    queued = []
+    monkeypatch.setattr(ctl, "_async_update", lambda p, **kw: queued.append(p["name"]))
+    ticket = ctl.update_all()["review"]["ticket"]
+    assert ctl.confirm_update_all(ticket, cancel=True)["ok"]
+    assert not ctl.confirm_update_all(ticket)["ok"] and not queued
+    ticket = ctl.update_all()["review"]["ticket"]
+    meta["source"]["ref"] = "other"
+    assert not ctl.confirm_update_all(ticket)["ok"] and not queued
+    meta["capabilities"] = []
+    assert ctl.update_all()["ok"] and queued == ["demo"]
+
+
+def test_update_all_waits_for_old_index_and_skips_unreadable(monkeypatch):
+    local = {n: {**_meta(n), "capabilities": []} for n in ("demo", "base")}
+    ctl = _new_ctl(monkeypatch, local_manifests=local)
+    ctl._all_plugins = [_meta(n, "2.0") for n in local]
+    ctl._installed_set = set(local)
+    ctl._version_map = {n: "1.0.0" for n in local}
+    queued, events = [], []
+    monkeypatch.setattr(ctl, "_async_update", lambda p, **kw: queued.append(p["name"]))
+    monkeypatch.setattr(ctl, "_start_review_manifest_fetch", lambda name, meta: True)
+    ctl.install_review.connect(events.append)
+    pending = ctl.update_all()
+    assert pending["review_pending"] and not queued
+    ticket = pending["review"]["ticket"]
+    assert not ctl.confirm_update_all(ticket)["ok"]
+    demo, base = ctl._all_plugins
+    ctl._on_review_fetched(ctl._review_key(demo), "demo", {"capabilities": ["ui.notify"]}, "")
+    assert not events and not queued
+    ctl._on_review_fetched(ctl._review_key(base), "base", None, "offline")
+    assert len(events) == 1 and not queued
+    batch = events[0]["review"]
+    assert batch["ticket"] == ticket and batch["skipped"] == ["base"]
+    assert batch["changes"][0]["added"] == ["ui.notify"]
+    assert ctl.confirm_update_all(ticket)["ok"] and queued == ["demo"]
+
+
+def test_dependency_review_does_not_inherit_parent_or_changed_source(tmp_path, monkeypatch):
+    dep = {**_meta("base"), "capabilities": ["session.read"]}
+    app = {**_meta(), "dependencies": {"plugins": {"base": "*"}}, "capabilities": ["session.write"]}
+    packages = {"base": {**dep, "capabilities": ["session.write"]}, "demo": app}
+    ctl, instance, queue, _ = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = [dep, app]
+    review = ctl.install("demo")["review"]
+    assert review["dependencies"][0]["tokens"] == ["session.read"]
+    dep["source"]["ref"] = "next"
+    assert not ctl.confirm_install("demo")["ok"]
+    assert not queue
+    ctl.install("demo")
+    assert ctl.confirm_install("demo")["ok"]
+    assert not queue.pop()()
+    assert "base" in instance.last_error and "能力范围" in instance.last_error
+    assert not list(instance._plugins_dir.iterdir())
+    packages["base"] = dep
+    ctl.install("demo")
+    assert ctl.confirm_install("demo")["ok"] and queue.pop()()
+    assert sorted(p.name for p in (tmp_path / "plugin_grants").iterdir()) == ["base.json", "demo.json"]
+
+
+def test_grant_commit_failure_keeps_original_version_and_no_stale_local_review(tmp_path, monkeypatch):
+    import json
+    from tools.eol_guard import write_text_keep_eol as write
+    from ui import review
+
+    old = {**_meta(), "capabilities": []}
+    packages = {"demo": old}
+    ctl, instance, queue, _ = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = [old]
+    ctl.install("demo")
+    ctl.confirm_install("demo")
+    assert queue.pop()()
+    target = instance._plugins_dir / "demo"
+    record = review.record_path(target)
+    before = record.read_bytes()
+    packages["demo"] = {**old, "version": "2"}
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("disk full")
+
+        patch.setattr(review, "record_grants", fail)
+        assert not instance.update(packages["demo"])
+    assert record.read_bytes() == before and instance._read_manifest_at(target) == old
+    ticket = ctl.review_local("demo")["review"]["ticket"]
+    changed = {**old, "capabilities": ["session.write"]}
+    write(target / ".drifox-plugin/plugin.json", json.dumps(changed))
+    assert not ctl.confirm_install("demo", ticket)["ok"]
+    assert record.read_bytes() == before
+    ctl._status_map = {"demo": "disabled"}
+    ticket = ctl.review_local("demo")["review"]["ticket"]
+    assert ctl.confirm_install("demo", ticket)["ok"]
+    assert not review.permissions.grant_issue(target, "demo", changed)
+
+
+def test_waits_for_dependency_manifest_and_separates_grants(tmp_path, monkeypatch):
+    dep = _meta("base")
+    app = {**_meta(), "dependencies": {"plugins": {"base": "*"}}, "capabilities": []}
+    ctl, _, queue, _ = _local_market(tmp_path, monkeypatch, {"demo": app, "base": dep})
+    ctl._all_plugins = [app, dep]
+    held = []
+    monkeypatch.setattr(ctl, "_start_review_manifest_fetch", lambda name, meta: held.append(name) or True)
+    assert ctl.install("demo")["review_pending"]
+    assert held == ["base"] and not ctl.confirm_install("demo")["ok"]
+    ctl._on_review_fetched(ctl._review_key(dep), "base", {"capabilities": ["session.write"]}, "")
+    review = ctl._permission_reviews["demo"]
+    assert not review["required"] and review["dependencies"][0]["tokens"] == ["session.write"]
+    assert not queue
+
+
+def test_grant_narrowing_and_reduced_isolation_requirements(tmp_path):
+    from ui import review
+
+    target = tmp_path / "plugins/demo"
+    target.mkdir(parents=True)
+    broad = {"name": "demo", "capabilities": ["session.*"], "service_process": {"sandbox": "scoped"}}
+    narrow = {**broad, "capabilities": ["session.read"]}
+    review.record_grants(target, broad)
+    assert not review.permissions.grant_issue(target, "demo", narrow)
+    weaker = {**narrow, "service_process": {}}
+    assert "隔离" in review.permissions.grant_issue(target, "demo", weaker)
+    assert "取消 scoped" in review.additions(review.summarize(broad), review.summarize(weaker))
+    malformed = review.record_path(target)
+    malformed.write_bytes(b"{}")
+    assert "无法读取" in review.permissions.grant_issue(target, "demo", narrow)
+
+
+def test_update_precommit_failure_never_falls_back_or_touches_ui(tmp_path, monkeypatch):
+    from ui import installer
+
+    app = {**_meta(), "capabilities": []}
+    packages = {"demo": app}
+    ctl, instance, queue, unloads = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = [app]
+    ctl.install("demo")
+    ctl.confirm_install("demo")
+    assert queue.pop()()
+    sources = []
+    original = instance._install_by_source
+    monkeypatch.setattr(instance, "_preferred_sources", lambda meta: [app["source"]] * 2)
+
+    def install_by_source(*args):
+        sources.append(args[1])
+        return original(*args)
+
+    monkeypatch.setattr(instance, "_install_by_source", install_by_source)
+    packages["demo"] = {**app, "capabilities": ["session.write"]}
+    with installer._before_replace.set(unloads.append):
+        assert not instance.update(app)
+    assert len(sources) == 1 and not unloads
+    assert not instance.update({**app, "name": "../demo"})
+    assert not instance.install({**app, "name": "../demo"})
+
+
+def test_marketplace_data_directory_matches_host_override(tmp_path, monkeypatch):
+    from ui import installer, marketplace_manager, proxy, records
+
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    for module in (installer, marketplace_manager, proxy, records):
+        assert module._drifox_dir() == tmp_path.resolve()
+
+
+def test_live_host_revokes_on_unapproved_edit_and_accepts_reapproval(plugin_reload_host, monkeypatch):
+    import json
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from tools.eol_guard import write_text_keep_eol as write
+    from ui import review
+
+    pm, host = plugin_reload_host
+    registry = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", registry)
+    target = pm._app_data_dir / "plugins/market-demo"
+    manifest = target / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    entry = target / "services/__init__.py"
+    entry.parent.mkdir()
+    data = {
+        "name": "market-demo",
+        "api_version": 2,
+        "components": {"services": True},
+        "capabilities": ["service.market-demo:ping"],
+    }
+    write(manifest, json.dumps(data))
+    write(entry, 'def register_services(pool): pool.provide("service.market-demo:ping", lambda: 1)')
+    review.record_grants(target, data)
+    try:
+        assert host._do_single_reload("market-demo", "services")["services"]
+        assert "market-demo" in registry._service_scopes
+        data["capabilities"].append("session.write")
+        write(manifest, json.dumps(data))
+        host._do_single_reload("market-demo", "services")
+        assert "session.write" in pm.get_plugin("market-demo").grant_reason
+        assert "market-demo" not in registry._service_scopes
+        review.record_grants(target, data)
+        assert host._do_single_reload("market-demo", "services")["services"]
+        assert not pm.get_plugin("market-demo").load_blocked
+        assert "market-demo" in registry._service_scopes
+    finally:
+        registry.clear()
+
+
+def test_process_details_distinguish_proxy_sleep_and_failure():
+    from ui.controller import MarketplaceController
+
+    data = {
+        "ready": True,
+        "pending": False,
+        "dormant": True,
+        "generation": 2,
+        "starts": 0,
+        "sleeps": 0,
+        "sandbox": "scoped",
+        "error": "",
+    }
+    label = MarketplaceController._process_label
+    assert "等待首次调用" in label(data) and "受限计算" in label(data)
+    assert "已休眠" in label({**data, "starts": 1, "sleeps": 1})
+    assert "运行中" in label({**data, "dormant": False})
+    assert "不可用" in label({**data, "ready": False, "error": "ServiceError"})

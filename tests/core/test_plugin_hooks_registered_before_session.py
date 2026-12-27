@@ -74,8 +74,8 @@ class _FakePluginManager:
 @pytest.fixture()
 def manager(monkeypatch):
     """裸 AgentManager + 独立 HookManager（不触真实插件目录）。"""
-    from app.core.conversation.agent import AgentManager
-    from app.core.hooks.hook_manager import HookManager
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
+    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
 
     # 隔离类级共享注册表，避免污染其他用例
     monkeypatch.setattr(HookManager, "_shared_hooks", {})
@@ -102,7 +102,7 @@ def manager(monkeypatch):
 
 def test_reload_agents_registers_hooks_and_agents_together(manager, monkeypatch, tmp_path):
     """核心断言：一次 reload_agents 后，SessionStart 有 rule 且子智能体可列举。"""
-    from app.plugins.managers import plugin_manager as pm_mod
+    from plugins.extension_host.managers import plugin_manager as pm_mod
 
     plugin_dir = _write_plugin(
         tmp_path,
@@ -126,7 +126,7 @@ def test_reload_agents_registers_hooks_and_agents_together(manager, monkeypatch,
 
 def test_reload_agents_skips_plugin_with_hooks_component_disabled(manager, monkeypatch, tmp_path):
     """hooks 组件整类停用的插件不注册 hooks（与 _load_agents 同口径）。"""
-    from app.plugins.managers import plugin_manager as pm_mod
+    from plugins.extension_host.managers import plugin_manager as pm_mod
 
     plugin_dir = _write_plugin(
         tmp_path,
@@ -143,8 +143,8 @@ def test_reload_agents_skips_plugin_with_hooks_component_disabled(manager, monke
 
 def test_plugin_host_reloads_agents_in_sync_phase(monkeypatch):
     """_init_plugin_system 同步段必须调用 reload_agents（不再只注册 hooks）。"""
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins.managers import plugin_manager as pm_mod
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers import plugin_manager as pm_mod
 
     calls = []
 
@@ -162,6 +162,9 @@ def test_plugin_host_reloads_agents_in_sync_phase(monkeypatch):
         def initialize(self, _dir):
             return None
 
+        def iter_load_order(self):
+            return iter(())
+
         def list_plugins(self):
             return []
 
@@ -177,8 +180,8 @@ def test_plugin_host_reloads_agents_in_sync_phase(monkeypatch):
 
 def test_plugin_host_survives_reload_failure(monkeypatch):
     """同步段 reload 抛异常不能中断启动（后续延迟链仍要跑）。"""
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins.managers import plugin_manager as pm_mod
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers import plugin_manager as pm_mod
 
     deferred_calls = []
 
@@ -195,6 +198,9 @@ def test_plugin_host_survives_reload_failure(monkeypatch):
 
         def initialize(self, _dir):
             return None
+
+        def iter_load_order(self):
+            return iter(())
 
         def list_plugins(self):
             return []

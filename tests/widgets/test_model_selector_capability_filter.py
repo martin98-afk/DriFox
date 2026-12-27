@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """模型选择器数据构造只收 chat 实例。"""
-from app.core.modelmeta.provider_profile import build_selector_provider_data
+from plugins.conversation_engine.core.modelmeta.provider_profile import build_selector_provider_data
 
 
 def test_selector_data_excludes_non_chat():
@@ -86,7 +86,7 @@ def test_selector_data_all_models_disabled_yields_empty_list():
 
 
 def test_empty_picker_distinguishes_missing_provider_from_no_enabled_models(qtbot):
-    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
     picker = ModelSelectorCardContent()
     qtbot.addWidget(picker)

@@ -13,6 +13,7 @@
 ``~/.drifox``，保证 MCP 自动化与纯逻辑测试里也能跑通。
 """
 
+import os
 import shutil
 from pathlib import Path
 from typing import Optional
@@ -41,12 +42,12 @@ _cached_dir: Optional[Path] = None
 def _app_data_root() -> Path:
     """app_data 根：能力池 storage.data_dir → 回退 ~/.drifox"""
     try:
-        from app.plugins.sdk import get_app_data_dir
+        from drifox_zero.sdk import get_app_data_dir
 
         return Path(get_app_data_dir()).resolve()
     except Exception:
         pass
-    return Path.home() / ".drifox"
+    return Path(os.environ.get("DRIFOX_DATA_DIR") or Path.home() / ".drifox").resolve()
 
 
 def data_dir() -> Path:
@@ -143,12 +144,15 @@ def _migrate_legacy(target: Path) -> None:
     """旧版插件目录数据 → plugin_data（复制不删，幂等）"""
     if (target / _MIGRATION_MARKER).exists():
         return
-    if not LEGACY_DATA_DIR.is_dir():
+    # 显式指定实例目录时，只迁移该实例自己的旧插件数据，避免混入其他账号的历史与登录态。
+    root = os.environ.get("DRIFOX_DATA_DIR")
+    source = Path(root).resolve() / "plugins" / LEGACY_PLUGIN_NAME / "data" if root else LEGACY_DATA_DIR
+    if not source.is_dir():
         return
 
     failed = False
     for name in _LEGACY_ITEMS:
-        src = LEGACY_DATA_DIR / name
+        src = source / name
         dst = target / name
         if not src.exists():
             continue

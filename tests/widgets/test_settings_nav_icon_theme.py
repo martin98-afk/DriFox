@@ -11,10 +11,10 @@ _resolve_nav_icon 曾用 icon() → 改为 qicon()。
 """
 
 import pytest
-from app.utils.app_icon import AppIcon
-from app.ui import Theme, isDarkTheme, setTheme
+from plugins.qt_frontend.utils.app_icon import AppIcon
+from plugins.qt_frontend.qt import Theme, isDarkTheme, setTheme
 
-from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
 
 def _icon_avg_color(icon, size=18) -> str:

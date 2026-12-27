@@ -12,9 +12,9 @@ import sys
 
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets import card_render_core as crc
-from app.widgets import message_card as mc
-from app.widgets.message_card import CodeWebViewer, MessageCard
+from plugins.qt_frontend.widgets import card_render_core as crc
+from plugins.qt_frontend.widgets import message_card as mc
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer, MessageCard
 
 
 def _ensure_qapp():
@@ -299,7 +299,7 @@ def test_append_tool_result_dock_off_guard_for_stub_viewer():
 
     #P2 要求：stub viewer 无 _sync_streaming_dock 方法，若不加守卫会 AttributeError。
     """
-    from app.widgets.message_card import MessageCard as _MC
+    from plugins.qt_frontend.widgets.message_card import MessageCard as _MC
 
     class _NoDockViewer:
         """无 _sync_streaming_dock 的 stub viewer（模拟测试桩）。"""
@@ -368,7 +368,7 @@ def test_s1_dock_returns_after_last_tool_result():
     """
     from PyQt5.QtCore import QTimer
 
-    from app.widgets.message_card import MessageCard as _MC
+    from plugins.qt_frontend.widgets.message_card import MessageCard as _MC
 
     _ensure_qapp()
     card = _MC(role="assistant")
@@ -411,7 +411,7 @@ def test_user_card_finish_streaming_with_plain_text_viewer():
     修复：PlainTextViewer.finish_streaming 增加 keep_dock 参数（接口对齐，
     PlainTextViewer 无 dock 概念则忽略）。
     """
-    from app.widgets.message_card import MessageCard as _MC, PlainTextViewer
+    from plugins.qt_frontend.widgets.message_card import MessageCard as _MC, PlainTextViewer
 
     _ensure_qapp()
     # 用真实 PlainTextViewer（user 角色默认 viewer）
@@ -427,7 +427,7 @@ def test_plain_text_viewer_finish_streaming_accepts_keep_dock():
     """PlainTextViewer.finish_streaming 必须接受 keep_dock 参数（接口与 CodeWebViewer 对齐）。"""
     from inspect import signature
 
-    from app.widgets.message_card import PlainTextViewer
+    from plugins.qt_frontend.widgets.message_card import PlainTextViewer
 
     sig = signature(PlainTextViewer.finish_streaming)
     assert "keep_dock" in sig.parameters, f"PlainTextViewer.finish_streaming 必须声明 keep_dock 参数，实际签名 {sig}"
@@ -508,7 +508,7 @@ class _ForceDockViewer:
 
 def test_finish_streaming_force_dock_off_overrides_active_tools():
     """force_dock_off=True：即使有活跃工具也必须关坞态（打断/错误收尾语义）。"""
-    from app.widgets.message_card import MessageCard as _MC
+    from plugins.qt_frontend.widgets.message_card import MessageCard as _MC
 
     _ensure_qapp()
     card = _MC(role="assistant")
@@ -527,7 +527,7 @@ def test_finish_streaming_force_dock_off_overrides_active_tools():
 
 def test_finish_streaming_without_force_keeps_s1_dock_semantics():
     """无 force_dock_off 时保持 S1 语义：有活跃工具 → keep_dock=True（坞态保留）。"""
-    from app.widgets.message_card import MessageCard as _MC
+    from plugins.qt_frontend.widgets.message_card import MessageCard as _MC
 
     _ensure_qapp()
     card = _MC(role="assistant")
@@ -544,7 +544,7 @@ def test_finish_streaming_without_force_keeps_s1_dock_semantics():
 
 def test_finish_streaming_force_dock_off_no_tools_still_docks_off():
     """force_dock_off=True 且无活跃工具：正常关坞（与默认行为一致）。"""
-    from app.widgets.message_card import MessageCard as _MC
+    from plugins.qt_frontend.widgets.message_card import MessageCard as _MC
 
     _ensure_qapp()
     card = _MC(role="assistant")
@@ -678,7 +678,7 @@ def test_dock_collapse_window_speeds_up_height_track(monkeypatch):
     """
     import time as _time
 
-    from app.widgets.card_render_core import (
+    from plugins.qt_frontend.widgets.card_render_core import (
         FINISH_HEIGHT_TRACK_FACTOR,
         STREAM_HEIGHT_TRACK_FACTOR,
     )

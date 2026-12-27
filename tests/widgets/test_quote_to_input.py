@@ -10,7 +10,7 @@
 from types import SimpleNamespace
 
 import pytest
-from app.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
 
 @pytest.fixture()
@@ -50,7 +50,7 @@ def test_insert_quote_ignores_cursor_position(editor):
 
 def test_quote_action_reaches_input_area(qapp):
     """卡片右键「引用到对话框」→ _on_code_action("quote") → 输入框引用块。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     inst = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
     inst.input_area = SendableTextEdit()
@@ -147,10 +147,10 @@ class _FakeViewer:
 
 
 def _open_card_menu(monkeypatch, viewer):
-    from app.widgets import card_viewers
+    from plugins.qt_frontend.widgets import card_viewers
 
     menu = _FakeMenu()
-    monkeypatch.setattr(card_viewers, "QMenu", lambda _parent: menu)
+    monkeypatch.setattr(card_viewers, "ActionMenu", lambda _parent: menu)
     card_viewers.CodeWebViewer._show_context_menu(viewer, None)
     return menu
 
@@ -203,7 +203,7 @@ def test_context_menu_copy_uses_selection_at_open(qtbot, selection, expected):
     from PyQt5.QtCore import QPoint
     from PyQt5.QtWidgets import QApplication
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     view = CodeWebViewer()
     qtbot.addWidget(view)

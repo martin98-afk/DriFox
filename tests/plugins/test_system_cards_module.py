@@ -2,14 +2,14 @@
 """SystemCardsModule：属性契约 + compose 集成
 
 契约属性集提取命令（搬运自 main_widget.setup_ui 3122-3255）：
-    python -X utf8 -c "import re; lines=open('app/main_widget.py',encoding='utf-8').read().split(chr(10)); attrs=[re.match(r'self\\.([\\w]+) *=',l.strip()).group(1) for l in lines[2978:3112] if re.match(r'self\\.([\\w]+) *=', l.strip())]; print(chr(10).join(attrs))"
+    python -X utf8 -c "import re; lines=open('plugins/qt_frontend/main_widget.py',encoding='utf-8').read().split(chr(10)); attrs=[re.match(r'self\\.([\\w]+) *=',l.strip()).group(1) for l in lines[2978:3112] if re.match(r'self\\.([\\w]+) *=', l.strip())]; print(chr(10).join(attrs))"
 """
 
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.ui_composition import compose
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.ui_composition import compose
 
 pytest.importorskip("PyQt5.QtWidgets")
 
@@ -124,13 +124,13 @@ class _Host(QWidget):
 
 
 def test_module_id():
-    from app.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
     assert SystemCardsModule.module_id == "system_cards"
 
 
 def test_compose_builds_system_cards(fresh_registry, qapp):
-    from app.widgets.modules.system_cards_module import SystemCardsModule
+    from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
 
     fresh_registry.register_ui_module("system_cards", SystemCardsModule, plugin_name="system")
 

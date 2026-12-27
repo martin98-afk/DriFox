@@ -7,9 +7,9 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QWidget
 
-from app.ui.dialogs import Dialog
-from app.ui.info_bar import InfoBar
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.qt.dialogs import Dialog
+from plugins.qt_frontend.qt.info_bar import InfoBar
+from plugins.qt_frontend.utils.design_tokens import Animations
 
 pytestmark = pytest.mark.perf
 
@@ -69,7 +69,7 @@ def test_notification_paint(qtbot, qapp):
 
 @pytest.mark.parametrize("only_with_text", [False, True])
 def test_toolbar_tooltip_setup(qapp, only_with_text):
-    from app.widgets.simple_hover_tooltip import batch_install_hover_tooltips, get_hover_filter
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import batch_install_hover_tooltips, get_hover_filter
 
     samples = []
     for _ in range(35):

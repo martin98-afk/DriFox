@@ -7,8 +7,8 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QScrollArea, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.modules.chat_area_module import ChatMessageLayout
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
 from tests.widgets.test_provider_model_interactions import model_list as model_list_js  # noqa: F401
 from tests.widgets.test_virtual_scroll_recycle_rebuild_loop import win as history_window  # noqa: F401
 

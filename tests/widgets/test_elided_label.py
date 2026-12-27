@@ -21,7 +21,7 @@ def _ensure_qapp():
 
 def _make_label(text):
     """构造独立的 _ElidedLabel（不加入布局，便于控制宽度）"""
-    from app.widgets.elided_label import _ElidedLabel
+    from plugins.qt_frontend.widgets.elided_label import _ElidedLabel
 
     return _ElidedLabel(text)
 
@@ -182,7 +182,7 @@ class TestElidedLabelHoverScroll:
 
     @staticmethod
     def _make(text, width, hover_scroll):
-        from app.widgets.elided_label import _ElidedLabel
+        from plugins.qt_frontend.widgets.elided_label import _ElidedLabel
 
         lbl = _ElidedLabel(text, hover_scroll=hover_scroll)
         lbl.resize(width, 20)
@@ -212,7 +212,7 @@ class TestElidedLabelHoverScroll:
 
     def test_begin_scroll_hides_already_shown_tooltip(self, monkeypatch):
         """起滚瞬间收掉已弹出的 tooltip（系统 tooltip 延迟可能短于 350ms 起滚延迟）"""
-        import app.widgets.elided_label as el
+        import plugins.qt_frontend.widgets.elided_label as el
 
         calls = []
 
@@ -305,7 +305,7 @@ class TestElidedLabelHoverScroll:
 
 
 def test_size_hint_reuses_width_and_tracks_font_and_text(qtbot):
-    from app.widgets.elided_label import _ElidedLabel
+    from plugins.qt_frontend.widgets.elided_label import _ElidedLabel
 
     label = _ElidedLabel("第一行\n第二行" * 10)
     qtbot.addWidget(label)
@@ -326,8 +326,8 @@ def test_size_hint_reuses_width_and_tracks_font_and_text(qtbot):
 def test_reduced_motion_and_hidden_labels_do_not_animate(qtbot, monkeypatch):
     from PyQt5.QtCore import QEvent
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.elided_label import _ElidedLabel
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.elided_label import _ElidedLabel
 
     label = _ElidedLabel("工作区 / 标题" * 20, hover_scroll=True)
     qtbot.addWidget(label)

@@ -16,8 +16,8 @@ tests/perf/test_stream_render_bench.py 头注）；_ensure_theme_chain 不依赖
 
 import pytest
 
-from app.widgets import card_viewers as cv
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets import card_viewers as cv
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 
 class _Stub:
@@ -46,7 +46,7 @@ def counters(monkeypatch):
 
     monkeypatch.setattr(cv, "set_pygments_style", _spy("pygments"))
     # set_diff_highlight_style 在 _ensure_theme_chain 内函数级 import，需 patch 其源模块
-    from app.widgets import render_helpers
+    from plugins.qt_frontend.widgets import render_helpers
 
     monkeypatch.setattr(render_helpers, "set_diff_highlight_style", _spy("diff"))
     monkeypatch.setattr(cv, "_update_icon_prefix", _spy("icon"))
@@ -55,7 +55,7 @@ def counters(monkeypatch):
 
 
 def _patch_version(monkeypatch, value):
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
     monkeypatch.setattr(
         ThemeRefreshCoordinator, "get_version", staticmethod(lambda: value)
@@ -98,7 +98,7 @@ def test_refresh_font_invalidates(chain_state, counters, monkeypatch):
 
 def test_version_probe_error_rebuilds_each_time(chain_state, counters, monkeypatch):
     """version 探测异常 → 保守退化：每次调用都重刷（等价旧版每帧跑）。"""
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
     def _boom():
         raise RuntimeError("probe unavailable")

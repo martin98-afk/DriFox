@@ -8,7 +8,7 @@ import pytest
 @pytest.fixture
 def isolated_app_state(tmp_path, monkeypatch):
     """app_state 隔离到 tmp_path（不读写真实缓存文件）"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "app_state.json")
     monkeypatch.setattr(app_state, "_cache", {})
@@ -38,7 +38,7 @@ def _fake_env(cards=None, sidebar_items=None, windows=None, plugins=None):
 
 
 def _sidebar_item(item_id, plugin_name, group="custom", label="", priority=0, on_click=None, metadata=None):
-    from app.plugins.registries.ui_plugin_registry import SidebarItemInfo
+    from plugins.qt_frontend.ui_plugin_registry import SidebarItemInfo
 
     return SidebarItemInfo(
         plugin_name=plugin_name,
@@ -54,15 +54,15 @@ def _sidebar_item(item_id, plugin_name, group="custom", label="", priority=0, on
 def _collect(reg, pm):
     with (
         patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
             return_value=reg,
         ),
         patch(
-            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
             return_value=pm,
         ),
     ):
-        from app.plugins.registries.sidebar_entries import collect_sidebar_entries
+        from plugins.qt_frontend.sidebar_entries import collect_sidebar_entries
 
         return collect_sidebar_entries()
 
@@ -154,10 +154,10 @@ class TestActivateSidebarEntry:
         info = _sidebar_item("solo", "p", on_click=lambda ctx: seen.update(ctx))
         reg, _pm = _fake_env(sidebar_items=[info])
         with patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
             return_value=reg,
         ):
-            from app.plugins.registries.sidebar_entries import activate_sidebar_entry
+            from plugins.qt_frontend.sidebar_entries import activate_sidebar_entry
 
             assert activate_sidebar_entry("sidebar", "solo", {"window_id": "w1"}) is True
         assert seen["item_id"] == "solo"
@@ -167,10 +167,10 @@ class TestActivateSidebarEntry:
     def test_window_and_card_dispatch_to_toggle(self, isolated_app_state):
         reg, _pm = _fake_env()
         with patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
             return_value=reg,
         ):
-            from app.plugins.registries.sidebar_entries import activate_sidebar_entry
+            from plugins.qt_frontend.sidebar_entries import activate_sidebar_entry
 
             assert activate_sidebar_entry("window", "win1") is True
             assert activate_sidebar_entry("card", "card1") is True
@@ -180,17 +180,17 @@ class TestActivateSidebarEntry:
     def test_unknown_kind_returns_false(self, isolated_app_state):
         reg, _pm = _fake_env()
         with patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
             return_value=reg,
         ):
-            from app.plugins.registries.sidebar_entries import activate_sidebar_entry
+            from plugins.qt_frontend.sidebar_entries import activate_sidebar_entry
 
             assert activate_sidebar_entry("bogus", "x") is False
 
 
 class TestPluginEntriesProvider:
     def test_api_surface(self, isolated_app_state):
-        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+        from plugins.qt_frontend.capabilities.ui_core import _plugin_entries
 
         api = _plugin_entries(host=MagicMock(_window_id="w1"))()
         assert set(api) == {
@@ -208,17 +208,17 @@ class TestPluginEntriesProvider:
     def test_drag_requires_pressed_left_button(self, isolated_app_state):
         from PyQt5.QtCore import Qt
 
-        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+        from plugins.qt_frontend.capabilities.ui_core import _plugin_entries
 
         api = _plugin_entries(host=MagicMock(_window_id="w1"))()
         with patch("PyQt5.QtWidgets.QApplication.mouseButtons", return_value=Qt.MouseButton.NoButton):
             assert api["begin_drag"]("card", "preview") is False
 
     def test_popout_uses_explicit_open_and_rejects_non_window_entries(self, isolated_app_state):
-        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+        from plugins.qt_frontend.capabilities.ui_core import _plugin_entries
 
         reg, _pm = _fake_env()
-        with patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=reg):
+        with patch("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=reg):
             popout = _plugin_entries(host=MagicMock(_window_id="w1"))()["popout"]
             assert popout("card", "preview") is True
             assert popout("window", "preview") is True
@@ -229,7 +229,7 @@ class TestPluginEntriesProvider:
         reg.toggle_window.assert_not_called()
 
     def test_move_only_applies_to_bound_pages(self, isolated_app_state, fresh_registry):
-        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+        from plugins.qt_frontend.capabilities.ui_core import _plugin_entries
 
         reg = fresh_registry
         reg.register_floating_card("editor", "editor:card", object, "left")
@@ -244,7 +244,7 @@ class TestPluginEntriesProvider:
 
     def test_move_shows_previously_hidden_card(self, isolated_app_state, fresh_registry):
         """已隐藏的卡片只打开一次，目标位置无效时不打开。"""
-        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+        from plugins.qt_frontend.capabilities.ui_core import _plugin_entries
 
         reg = fresh_registry
         reg.register_floating_card("editor", "editor:card", object, "left")
@@ -260,11 +260,11 @@ class TestPluginEntriesProvider:
             show.assert_called_once_with("editor:card", main_widget=host)
 
     def test_set_pinned_writes_state_and_refreshes_sidebar(self, isolated_app_state):
-        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+        from plugins.qt_frontend.capabilities.ui_core import _plugin_entries
 
         reg, _pm = _fake_env()
         with patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
             return_value=reg,
         ):
             api = _plugin_entries(host=MagicMock(_window_id="w1"))()
@@ -274,13 +274,13 @@ class TestPluginEntriesProvider:
         assert reg.refresh_sidebar_launcher.call_count == 2
 
     def test_activate_carries_host_window_context(self, isolated_app_state):
-        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+        from plugins.qt_frontend.capabilities.ui_core import _plugin_entries
 
         seen = {}
         info = _sidebar_item("solo", "p", on_click=lambda ctx: seen.update(ctx))
         reg, _pm = _fake_env(sidebar_items=[info])
         with patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
             return_value=reg,
         ):
             api = _plugin_entries(host=MagicMock(_window_id="w9"))()

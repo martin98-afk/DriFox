@@ -42,9 +42,9 @@ def run(rounds: int, chunks: int, render: bool = True) -> dict:
     # CodeWebViewer 依赖共享 WebEngine Profile（同 main.py DeferredStartup）
 
 
-    from app.core.conversation.backend import ChatBackend
-    from app.core.conversation.message_content import messages_to_api
-    from app.widgets.message_card import MessageCard
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.message_content import messages_to_api
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     backend = ChatBackend(window_id="bench-chatpipe")
     backend.initialize(get_model_config=lambda: {

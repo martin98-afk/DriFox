@@ -10,14 +10,14 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtWidgets import QApplication, QFileDialog
 
-from app.core.infra import crash_handler
-from app.main_widget import OpenAIChatToolWindow, resolve_busy_behavior
-from app.tray_manager import TrayManager
-from app.ui import InfoBar
-from app.utils import notification_sounds as sounds
-from app.utils.config import Settings
-from app.widgets.cards.settings import llm_settings_card
-from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+from plugins.qt_frontend.utils import crash_handler
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, resolve_busy_behavior
+from plugins.qt_frontend.tray_manager import TrayManager
+from plugins.qt_frontend.qt import InfoBar
+from plugins.qt_frontend.utils import notification_sounds as sounds
+from plugins.foundation.utils.config import Settings
+from plugins.qt_frontend.widgets.cards.settings import llm_settings_card
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
 
 @pytest.fixture
@@ -162,7 +162,7 @@ def test_agent_question_without_reply_and_hook_exclusion(monkeypatch, cfg):
 
 
 def test_startup_crash_banner_and_mute_button(qtbot, tmp_path, cfg):
-    from app.ui import PushButton
+    from plugins.qt_frontend.qt import PushButton
     from PyQt5.QtWidgets import QWidget
 
     parent = QWidget()
@@ -196,10 +196,10 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
         card._write_common_value(key, "true")
         card.commonWebSection.push_value.assert_called_with(key, False)
     monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(llm_settings_card, "get_registered_command", lambda: None)
-    monkeypatch.setattr(llm_settings_card, "build_startup_command", lambda: "drifox")
-    request = Mock(side_effect=llm_settings_card.AutoStartCancelled())
-    monkeypatch.setattr(llm_settings_card, "request_auto_start_update", request)
+    monkeypatch.setattr("plugins.foundation.utils.startup_manager.get_registered_command", lambda: None)
+    monkeypatch.setattr("plugins.foundation.utils.startup_manager.build_startup_command", lambda: "drifox")
+    request = Mock(side_effect=llm_settings_card.startup_manager.AutoStartCancelled())
+    monkeypatch.setattr("plugins.foundation.utils.startup_manager.request_auto_start_update", request)
     card._write_common_value("auto_start", "true")
     request.assert_called_once_with(True)
     assert not cfg.auto_start.value
@@ -210,13 +210,13 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     request.side_effect = None
     card._write_common_value("auto_start", "true")
     assert not cfg.auto_start.value  # helper 返回但注册表没有变化
-    monkeypatch.setattr(llm_settings_card, "get_registered_command", Mock(side_effect=[None, "drifox"]))
+    monkeypatch.setattr("plugins.foundation.utils.startup_manager.get_registered_command", Mock(side_effect=[None, "drifox"]))
     card._write_common_value("auto_start", "true")
     assert cfg.auto_start.value and json.loads(cfg.file.read_bytes())["General"]["AutoStart"]
 
 
 def test_existing_cards_follow_switch_without_viewer_replacement(cfg, qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     for role in ("user", "assistant"):
         card = MessageCard(role, animate_entry=False)
@@ -234,8 +234,8 @@ def test_existing_cards_follow_switch_without_viewer_replacement(cfg, qtbot):
 
 
 def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch):
-    from app.widgets.card_render_core import _should_use_qt_renderer
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.card_render_core import _should_use_qt_renderer
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
@@ -275,7 +275,10 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         js(f"""document.querySelector('[data-key="{key}"]').click()""")
         qtbot.waitUntil(lambda: item.value != before)
     assert _should_use_qt_renderer("正文")
-    for key, value in (("busy_enter", "queue"), ("session_auto_archive_days", "14"), ("notify_sound", "wood")):
+    for key, value in (
+        ("agent_runtime", "fox-runtime"), ("busy_enter", "queue"),
+        ("session_auto_archive_days", "14"), ("notify_sound", "wood"),
+    ):
         js(f"""
             const box = document.querySelector('[data-key="{key}"]');
             box.querySelector('.select').click();
@@ -293,11 +296,15 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     for attr in card._COMMON_ITEMS.values():
         item = getattr(cfg, attr)
         assert on_disk[item.group][item.name] == item.value
+    cfg.llm_agent_runtime.value = "builtin"
     cfg.llm_notify_sound.value = "none"
     qtbot.waitUntil(lambda: js("""return document.querySelector('[data-action="preview_notify_sound"]').disabled"""))
     cfg.load()
     qtbot.waitUntil(
         lambda: js("""return document.querySelector('[data-key="notify_sound"] .select').textContent""") == "木敲"
+    )
+    qtbot.waitUntil(
+        lambda: js("""return document.querySelector('[data-key="agent_runtime"] .select').textContent""") == "Fox Runtime"
     )
     card.hide()
     page._view.shutdownRenderer()
@@ -318,7 +325,7 @@ def test_workspace_change_and_reset_use_effective_path(monkeypatch, cfg, tmp_pat
     assert chat._default_workspaces_dir() == (tmp_path / "isolated" / "workspaces").resolve()
 
     monkeypatch.delenv("DRIFOX_DATA_DIR")
-    monkeypatch.setattr("app.utils.app_state.set", Mock())
+    monkeypatch.setattr("plugins.foundation.utils.app_state.set", Mock())
     default = chat._default_workspaces_dir()
     card._pick_workspaces_dir()
     assert chat._default_workspaces_dir() == tmp_path
@@ -329,7 +336,7 @@ def test_workspace_change_and_reset_use_effective_path(monkeypatch, cfg, tmp_pat
 
 
 def test_auto_start_sync_reads_device_state_without_elevation(cfg, monkeypatch):
-    from app.utils import startup_manager as startup
+    from plugins.foundation.utils import startup_manager as startup
 
     monkeypatch.setattr(Settings, "_config_loaded", True)
     monkeypatch.setattr(startup, "_is_windows", lambda: True)
@@ -346,7 +353,7 @@ def test_auto_start_sync_reads_device_state_without_elevation(cfg, monkeypatch):
 
 
 def test_windows_power_failure_releases_partial_request_and_rolls_back(monkeypatch):
-    from app.core.system import lock_screen_remote as remote
+    from plugins.integrations.system import lock_screen_remote as remote
 
     mgr = remote.LockScreenRemoteManager()
     monkeypatch.setattr(remote, "sys", SimpleNamespace(platform="win32"))
@@ -370,7 +377,7 @@ def test_windows_power_failure_releases_partial_request_and_rolls_back(monkeypat
 
 
 def test_archive_scan_obeys_disabled_and_excludes_current_window(cfg, monkeypatch):
-    from app.core.infra import window_registry
+    from plugins.qt_frontend import window_registry
 
     chat = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     chat._is_destroyed = False

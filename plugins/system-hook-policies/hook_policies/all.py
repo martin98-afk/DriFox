@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 
-from app.plugins.contracts.hook_policy import HookDecision, HookEvent
+from drifox_zero.sdk import HookDecision, HookEvent
 
 
 class AllHookPolicy:

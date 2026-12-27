@@ -11,8 +11,8 @@ worker 仍在跑 —— 正文被 `_on_content_received` 丢弃（无当前卡�
 加固：写 session 之前复核 worker 真实状态，忙则摘卡后按繁忙策略重投。
 """
 
-import app.utils.config as cfg_mod
-from app.main_widget import OpenAIChatToolWindow
+import plugins.foundation.utils.config as cfg_mod
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _FakeCard:
@@ -43,7 +43,8 @@ def _make_widget(monkeypatch):
     w._reply_token = object()
     w._current_assistant_card = object()
     w._toggle_send_stop = lambda flag: setattr(w, "_stop_flag", flag)
-    w.backend = type("B", (), {"chat_engine": type("E", (), {"is_streaming": True})()})()
+    w.backend = type("B", (), {"engine_state": type("E", (), {"is_streaming": True})()})()
+    w._get_session_model_config = lambda _sid: {}
     w._scheduled = []
     w._schedule_busy_send = lambda text, paths, behavior, preserve, hook_event=None: w._scheduled.append(
         (text, paths, behavior, preserve, hook_event)
@@ -106,7 +107,7 @@ def test_idle_engine_does_not_treat_ui_flag_as_busy(monkeypatch):
     每一次正常发送都会被重投成排队/插话。
     """
     w = _make_widget(monkeypatch)
-    w.backend = type("B", (), {"chat_engine": type("E", (), {"is_streaming": False})()})()
+    w.backend = type("B", (), {"engine_state": type("E", (), {"is_streaming": False})()})()
     card, user_card = _FakeCard(), _FakeCard()
     w._current_assistant_card = card
 
@@ -116,7 +117,7 @@ def test_idle_engine_does_not_treat_ui_flag_as_busy(monkeypatch):
         "B",
         (),
         {
-            "chat_engine": type("E", (), {"is_streaming": False})(),
+            "engine_state": type("E", (), {"is_streaming": False})(),
             "send_message_to_engine": lambda *a, **k: (_ for _ in ()).throw(AssertionError("已走到直发段")),
         },
     )()
@@ -156,7 +157,7 @@ def test_failed_send_after_reentrant_switch_leaves_new_reply_intact(monkeypatch)
     w = _make_widget(monkeypatch)
     old, user, new = _FakeCard(), _FakeCard(), _FakeCard()
     w._current_assistant_card = old
-    w.backend.chat_engine.is_streaming = False
+    w.backend.engine_state.is_streaming = False
 
     def switch(*args, **kwargs):
         w._current_assistant_card = new
@@ -169,3 +170,34 @@ def test_failed_send_after_reentrant_switch_leaves_new_reply_intact(monkeypatch)
     assert w._current_assistant_card is new
     assert w._is_streaming and not new.deleted
     assert w._deferred_send_pending == 1
+
+
+def test_rejected_send_restores_only_unstored_input_and_keeps_new_drafts(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.main_widget import InfoBar
+
+    warning = Mock()
+    monkeypatch.setattr(InfoBar, "warning", warning)
+    for draft, stored in (("", False), ("新草稿", False), ("", True)):
+        w = _make_widget(monkeypatch)
+        w.window = lambda: None
+        w._attachments = []
+        w.input_area = SimpleNamespace(toPlainText=lambda: draft)
+        w._restore_input_after_undo = Mock()
+        w.backend = Mock(engine_state=None, tool_executor=None, send_message_to_engine=Mock(return_value=False))
+        card, user = _FakeCard(), Mock(_turn_id="send-1", _restore_on_rejection=True)
+        w._current_assistant_card = card
+        messages = [{"role": "user", "_turn_id": "send-1"}] if stored else []
+        session = SimpleNamespace(session_id="test", messages=messages)
+        warning.reset_mock()
+        w._finish_deferred_send("看下 /tmp/file", None, None, ["/tmp/file"], "看下 [[file]]", session, card, None, user)
+        assert card.deleted and user.deleteLater.called == (not stored)
+        assert not w._is_streaming and w._current_assistant_card is None
+        if not stored and not draft:
+            w._restore_input_after_undo.assert_called_once_with(user, "看下 [[file]]", ["/tmp/file"])
+        else:
+            w._restore_input_after_undo.assert_not_called()
+        if not stored:
+            warning.assert_called_once()

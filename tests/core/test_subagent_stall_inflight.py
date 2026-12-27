@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.core.workers.subagent_worker import SubAgentExecutor
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 _MANAGER_PATH = Path(__file__).resolve().parents[2] / "plugins" / "system-subagent" / "manager.py"
 _spec = importlib.util.spec_from_file_location("test_stall_inflight_manager", _MANAGER_PATH)

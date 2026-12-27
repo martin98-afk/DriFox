@@ -171,7 +171,7 @@ def test_memory_release_finishes_on_main_thread(qapp, monkeypatch):
     _scanner, _cleaner, cards = _load_mods()
     monkeypatch.setattr(cards, "_release_memory_light", lambda: None)
     monkeypatch.setattr(cards, "_release_memory_deep_core", lambda: 3)
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
     released = []
     monkeypatch.setattr(WebViewPool.get_instance(), "clear", lambda: released.append(True))
     monkeypatch.setattr(cards, "_get_process_memory", lambda: 100)

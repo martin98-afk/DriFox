@@ -5,7 +5,7 @@ import re
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QListWidget, QPlainTextEdit
 
-from app.plugins.sdk import Colors, install_fast_wheel, pool_for
+from drifox_zero.sdk import Colors, install_fast_wheel, pool_for
 
 from .memory_graph import MemoryGraphDialog, RowPainter, _add_item, _button, _label
 from .overlays import OverlayBase

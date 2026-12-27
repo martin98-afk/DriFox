@@ -12,12 +12,16 @@ from tests._desktop_isolation import isolate_desktop
 
 isolate_desktop()
 
+from drifox_zero import configure
+
+configure(Path(__file__).resolve().parents[1])
+
 
 @pytest.fixture
 def output_config_schema(monkeypatch):
     import json
-    from app.plugins.contracts.plugin_config import parse_config_schema
-    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.extension_host.contracts.plugin_config import parse_config_schema
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
     name = 'system-message-output'
     path = Path(__file__).resolve().parents[1] / 'plugins' / name / '.drifox-plugin' / 'plugin.json'
@@ -44,42 +48,35 @@ os.environ.setdefault(
 os.environ.setdefault("DRIFOX_SERVO_SWEEP", "0")
 
 
-def _bootstrap_system_im_modules() -> None:
-    """system-im 插件模块预注册（收集期生效）。
-
-    IM 网关实现已从 ``app/gateway/{manager,session_manager,...}``、
-    ``app/core/services/gateway_service.py``、``app/core/engines/gateway``
-    迁入 ``plugins/system-im``。测试按固定模块名 import 插件实现
-    （``system_im_core.*`` / ``system_im_service`` / ``system_im_engine``），
-    必须在测试模块 import 之前完成注册，故放在 conftest 模块级。
-    加载失败不影响其余测试（相关用例会自行报 import 错误）。
-    """
+def _load_im_test_package() -> None:
+    """测试按包内相对导入核对同一份 IM 代码。生产加载器则给每代分配独立的包。"""
     import importlib.util
     import sys
 
-    loader_path = (
-        Path(__file__).resolve().parent.parent / "plugins" / "system-im" / "ui" / "core_loader.py"
-    )
-    try:
-        spec = importlib.util.spec_from_file_location("_system_im_core_loader", str(loader_path))
-        if spec is None or spec.loader is None:
-            return
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        for name in ("core", "engine", "service"):
-            if name == "core":
-                module.load_core()
-            else:
-                try:
-                    module.load_root_module(name)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    entry = Path(__file__).resolve().parents[1] / "plugins" / "system-im" / "services" / "__init__.py"
+    spec = importlib.util.spec_from_file_location("im_services", entry)
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = package
+    spec.loader.exec_module(package)
 
 
-_bootstrap_system_im_modules()
+_load_im_test_package()
+
+
+@pytest.fixture
+def bind_im_manager(monkeypatch):
+    """旧 gateways/ 重载器仅发布事件，由 IM 处理连接的释放和重建。"""
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
+    from im_services.gateway import GatewayService
+
+    bus = UIEventBus.get_instance()
+    monkeypatch.setattr(GatewayService, "_instance", None)
+    service = GatewayService()
+    bus.subscribe("plugin.component.stopping", service.on_component_stopping)
+    bus.subscribe("plugin.component.ready", service.on_component_ready)
+    yield lambda mgr: setattr(service, "_manager", mgr)
+    bus.unsubscribe("plugin.component.stopping", service.on_component_stopping)
+    bus.unsubscribe("plugin.component.ready", service.on_component_ready)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -91,8 +88,8 @@ def _ensure_split_system_plugins_enabled():
     整体跳过（注册表为空 → session_header 等声明能力丢失）。
     """
     try:
-        from app.utils.config import Settings
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.foundation.utils.config import Settings
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         cfg = Settings.get_instance()
         enabled = [n for n in (cfg.enabled_plugins.value or []) if n != "system"]
@@ -102,6 +99,7 @@ def _ensure_split_system_plugins_enabled():
         # 形态的用例（如 schema_cache 的 agent 维度断言）失败（诊 #16）。
         _standalone_plugins = (
             "assistant_hub",
+            "fox-runtime",
             "plugin-marketplace",
             "system-handoff",
             "system-subagent",
@@ -155,7 +153,7 @@ def _ensure_context_tiers_loaded():
     行为的用例（如 tool 结果截断集成测试）拿到非空链。
     """
     try:
-        from app.plugins.loaders.runtime_component_loader import (
+        from plugins.extension_host.loaders.runtime_component_loader import (
             _make_budget_resolver_loader,
             _make_context_tier_loader,
         )
@@ -172,6 +170,9 @@ def qapp(_setup_qt_attributes):
     from PyQt5.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
+    from plugins.qt_frontend.dispatch import install_dispatcher
+
+    install_dispatcher()
     yield app
 
 @pytest.fixture(scope="session", autouse=True)
@@ -187,16 +188,31 @@ def _qapp_keepalive(_setup_qt_attributes):
     from PyQt5.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
+    from plugins.qt_frontend.dispatch import install_dispatcher
+
+    install_dispatcher()
     yield app
 
 
 @pytest.fixture()
 def log_capture():
-    """捕获 loguru WARNING+ 日志记录（自 12 个安全审计/守卫类测试上收）。"""
+    """同时收集独立引擎的标准日志和插件的 loguru 告警。"""
+    import logging
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(self.format(record))
+
+    engine = logging.getLogger("drifox_zero")
+    handler = Capture(logging.WARNING)
+    engine.addHandler(handler)
     records = []
     sink_id = logger.add(lambda m: records.append(str(m)), level="WARNING")
-    yield records
-    logger.remove(sink_id)
+    try:
+        yield records
+    finally:
+        engine.removeHandler(handler)
+        logger.remove(sink_id)
 
 
 @pytest.fixture()
@@ -209,7 +225,7 @@ def plugin_enabled():
     """
 
     def _enable(plugin_name: str):
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         saved = list(cfg.enabled_plugins.value or [])
@@ -227,11 +243,10 @@ def plugin_enabled():
 @pytest.fixture
 def plugin_reload_host(tmp_path, monkeypatch, qapp):
     """真实宿主分派与插件发现，所有插件、发现缓存和注册表均隔离。"""
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins import kernel
-    from app.plugins.builtin_reloaders import register_builtin_reloaders
-    from app.plugins.managers.plugin_manager import PluginManager
-    from PyQt5.QtCore import QObject
+    from plugins.extension_host.host import PluginHostService
+    from drifox_zero import kernel
+    from plugins.extension_host.builtin_reloaders import register_builtin_reloaders
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager()
     pm._SYSTEM_PLUGIN_DIR = tmp_path / "system"
@@ -246,18 +261,17 @@ def plugin_reload_host(tmp_path, monkeypatch, qapp):
     dispatcher = kernel.ComponentReloaderRegistry()
     monkeypatch.setattr(kernel, "_registry", dispatcher)
     # 隔离幂等登记簿，避免临时 dispatcher 被进程单例持有。
-    monkeypatch.setattr("app.plugins.builtin_reloaders._BUILTIN_REGISTERED", [])
+    monkeypatch.setattr("plugins.extension_host.builtin_reloaders._BUILTIN_REGISTERED", [])
     register_builtin_reloaders(dispatcher)
     svc = PluginHostService.__new__(PluginHostService)
-    QObject.__init__(svc)
     return pm, svc
 
 
 @pytest.fixture
 def share_file_provider(monkeypatch):
     """通过正式插件入口注册文件策略和导出事件，并在测试结束时卸载。"""
-    from app.core.sync.config_sync import list_sync_content_providers
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.integrations.sync.config_sync import list_sync_content_providers
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
@@ -267,3 +281,20 @@ def share_file_provider(monkeypatch):
         yield next(p for p in list_sync_content_providers() if p.provider_id == "file:share_records")
     finally:
         registry.unload_plugin("share-history")
+
+
+@pytest.fixture
+def local_session_client(qapp):
+    """经实际能力池连接桌面适配器与引擎。测试可在引擎侧单独替换模型或执行器。"""
+    from uuid import uuid4
+
+    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.qt_frontend.session_client import SessionClient
+
+    scope = uuid4().hex
+    client = SessionClient(scope, None)
+    backend = by_scope(scope).backend
+    try:
+        yield client, backend
+    finally:
+        client.cleanup()

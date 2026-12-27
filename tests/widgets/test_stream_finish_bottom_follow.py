@@ -24,10 +24,10 @@ card-loaded-skip  value=735 max=1014 gap=279 away=True   # 最终离底 279px，
 import time
 from unittest.mock import MagicMock
 
-# 注意：不得在此插入 "app" 到 sys.path——app/plugins（regular package）会
+# 注意：不得在此插入 "app" 到 sys.path——drifox-zero/drifox_zero（regular package）会
 # 劫持顶层 `plugins.*` 命名空间解析。仓库根已由 pytest rootdir 提供。
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
 
 
 def _make_win(**overrides):

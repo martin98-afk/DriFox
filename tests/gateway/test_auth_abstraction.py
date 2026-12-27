@@ -1,6 +1,6 @@
 import pytest
 from unittest.mock import Mock
-from app.core import auth
+from plugins.integrations import auth
 
 
 def test_unknown_and_unbound_backend(monkeypatch):

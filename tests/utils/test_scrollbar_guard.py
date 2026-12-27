@@ -3,7 +3,7 @@
 from PyQt5.QtCore import QEvent, QPointF, QSize, Qt
 from PyQt5.QtGui import QMouseEvent, QResizeEvent
 
-from app.utils import scrollbar_guard
+from plugins.qt_frontend.utils import scrollbar_guard
 
 
 def _confused(mock_cls=None):
@@ -24,7 +24,7 @@ def _confused(mock_cls=None):
 
 def test_app_guard_swallows_confused_input_event(qapp):
     """错位输入事件（包装 QInputEvent + type=Resize）→ 拦下"""
-    from app.utils.scrollbar_guard import _ResizeTypeGuard
+    from plugins.qt_frontend.utils.scrollbar_guard import _ResizeTypeGuard
 
     guard = _ResizeTypeGuard(qapp)
     assert guard.eventFilter(None, _confused()) is True
@@ -32,7 +32,7 @@ def test_app_guard_swallows_confused_input_event(qapp):
 
 def test_app_guard_passes_input_event_with_real_type(qapp):
     """正常鼠标事件（type 与包装一致）不被拦"""
-    from app.utils.scrollbar_guard import _ResizeTypeGuard
+    from plugins.qt_frontend.utils.scrollbar_guard import _ResizeTypeGuard
 
     guard = _ResizeTypeGuard(qapp)
     ev = QMouseEvent(QEvent.MouseButtonPress, QPointF(5, 5), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
@@ -41,7 +41,7 @@ def test_app_guard_passes_input_event_with_real_type(qapp):
 
 def test_app_guard_passes_real_resize(qapp):
     """真 QResizeEvent 照常下发"""
-    from app.utils.scrollbar_guard import _ResizeTypeGuard
+    from plugins.qt_frontend.utils.scrollbar_guard import _ResizeTypeGuard
 
     guard = _ResizeTypeGuard(qapp)
     ev = QResizeEvent(QSize(200, 100), QSize(150, 80))
@@ -53,7 +53,7 @@ def test_app_guard_passes_plain_resize_substitute(qapp):
 
     回归 tests/widgets/test_welcome_card_tab_bar.py::test_layout_change_reschedules_hover_sync
     """
-    from app.utils.scrollbar_guard import _ResizeTypeGuard
+    from plugins.qt_frontend.utils.scrollbar_guard import _ResizeTypeGuard
 
     guard = _ResizeTypeGuard(qapp)
     assert guard.eventFilter(None, QEvent(QEvent.Resize)) is False

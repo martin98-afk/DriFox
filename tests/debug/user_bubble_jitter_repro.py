@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from PyQt5.QtCore import QTimer, QEventLoop  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.widgets.message_card import PlainTextViewer  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import PlainTextViewer  # noqa: E402
 
 SAMPLE_MS = 20
 RUN_MS = 1200

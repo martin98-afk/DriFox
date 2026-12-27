@@ -6,7 +6,7 @@ from loguru import logger
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, QThreadPool, Qt, pyqtSignal
 
-from app.widgets.ui_helpers import collect_operations_for_round, collect_tool_call_ids
+from drifox_zero.sdk import collect_operations_for_round, collect_tool_call_ids
 
 from .snapshots import compute_file_changes
 
@@ -58,7 +58,7 @@ class ChangesController(QObject):
 
     def restore_open_cards(self):
         """启用或热重载时补回已经渲染的卡片。"""
-        from app.core.infra.window_registry import alive_window_instances
+        from drifox_zero.sdk import alive_window_instances
 
         for host in alive_window_instances():
             batches = getattr(host, "_message_batch", ())

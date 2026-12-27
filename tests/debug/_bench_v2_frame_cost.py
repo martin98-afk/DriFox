@@ -33,9 +33,9 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets import card_viewers  # noqa: E402
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
-from app.widgets.render import BlockCache, RenderCtx  # noqa: E402
+from plugins.qt_frontend.widgets import card_viewers  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx  # noqa: E402
 
 
 class _StubPage:
@@ -104,7 +104,7 @@ def _build_blocks(n_chars: int):
 
 
 def main() -> None:
-    from app.core.conversation.message_content import content_to_markdown
+    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
 
     n_chars = int(os.environ.get("BENCH_CHARS", "30000"))
     n_batches = int(os.environ.get("BENCH_BATCHES", "300"))

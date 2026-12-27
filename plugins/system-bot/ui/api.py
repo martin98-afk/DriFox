@@ -4,11 +4,15 @@ import json
 import re
 from copy import deepcopy
 
+from drifox_zero.sdk import use
+
 from . import hosttools, memory, model, presets, skills
 from .recovery import ISSUES, receipt, resume_plan, segment
 from .services import Services
 from .store import line, lines, normalize, now, uid, write_json
 from .turn import Turn
+
+ui_registry = use("service.qt_frontend:registry")
 
 
 def selection(target):
@@ -150,7 +154,6 @@ class Api(Services):
         if ch == "team.browser":
             from urllib.parse import urlsplit
 
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
             url = str(p["url"]).strip()
             parsed = urlsplit(url)
@@ -161,7 +164,7 @@ class Api(Services):
                 or parsed.username
             ):
                 raise ValueError("请输入有效的 HTTP 或 HTTPS 网页地址")
-            command = UIPluginRegistry.get_instance().get_ui_commands().get("browser-new")
+            command = ui_registry().get_ui_commands().get("browser-new")
             if not command or command[2] != "system-browser":
                 raise ValueError("请先在 DriFox 中启用浏览器插件")
             if command[1](url) is None:

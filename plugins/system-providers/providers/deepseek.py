@@ -6,7 +6,7 @@
 models.dev 映射 / family 能力 / 余额查询 fetcher。
 """
 
-from app.plugins.registries.provider_registry import ProviderDef, make_bearer_balance_fetcher
+from drifox_zero.sdk import ProviderDef, make_bearer_balance_fetcher
 
 
 def register(registry):

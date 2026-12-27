@@ -1,7 +1,7 @@
-html, body { overflow: hidden; }
+html, body { overflow: hidden; background: transparent; }
 #root {
     display: flex; flex-direction: column; height: 100%; min-height: 0;
-    padding: 0 12px; color: var(--text); background: color-mix(in srgb,var(--panel) 97%,var(--text));
+    padding: 0 12px; color: var(--text); background: transparent;
     --hairline: color-mix(in srgb, var(--text) 10%, transparent);
     --face: var(--panel);
 }
@@ -29,8 +29,8 @@ html, body { overflow: hidden; }
     position: relative; display: flex; align-items: center; min-width: 0; height: 64px;
     border: 1px solid var(--hairline); border-radius: 13px;
     background: var(--face); color: var(--text); text-align: left;
-    --tint: hsl(var(--hue), 85%, 57%);
-    --ink: color-mix(in srgb, var(--tint) 48%, var(--text));
+    --tint: #64748b;
+    --place-color: color-mix(in srgb, var(--tint) 56%, var(--text));
     --icon: 36px; --pad: 11px; --gap: 11px;
     --offset: calc(var(--pad) + var(--icon) + var(--gap));
     transition: background-color var(--dur-hover), border-color var(--dur-hover);
@@ -46,17 +46,20 @@ html, body { overflow: hidden; }
 .hub-label { line-height: 1.2; display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 2px; }
 .hub-name { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .hub-place {
-    display: block; height: 21px; line-height: 21px; font-size: min(.91em, 16px); color: var(--text-secondary);
+    display: block; height: 21px; line-height: 21px; font-size: min(.91em, 16px);
+    color: var(--place-color);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* 琥珀黄亮度高，副标题多混一些正文色以保证浅底可读。 */
+.hub-card[data-place="输入框上方"] .hub-place { color: color-mix(in srgb, var(--tint) 46%, var(--text)); }
 .hub-icon, .hub-create-icon {
     flex: none; display: grid; place-items: center; width: var(--icon); height: var(--icon);
     border-radius: 11px; overflow: hidden; font-size: 1.16em; font-weight: var(--fw-semibold);
     transition: transform var(--dur-enter) var(--ease-enter);
 }
 .hub-icon {
-    background: linear-gradient(140deg, color-mix(in srgb, var(--tint) 24%, transparent), color-mix(in srgb, var(--tint) 9%, transparent));
-    border: 1px solid color-mix(in srgb, var(--tint) 19%, transparent);
+    background: linear-gradient(140deg, color-mix(in srgb, var(--tint) 34%, transparent), color-mix(in srgb, var(--tint) 18%, transparent));
+    border: 1.5px solid color-mix(in srgb, var(--tint) 58%, transparent);
 }
 .hub-icon img { display: block; width: 22px; height: 22px; object-fit: contain; }
 .hub-card:hover .hub-icon { transform: translateY(-1px); }
@@ -93,7 +96,8 @@ html, body { overflow: hidden; }
 }
 .hub-pane {
     position: absolute; inset: 8px 3px 3px; border-radius: 2px;
-    background: color-mix(in srgb, var(--tint) 58%, transparent);
+    background-color: var(--tint);
+    background-color: color-mix(in srgb, var(--tint) 76%, var(--sunken));
     transition: transform var(--dur-enter) var(--ease-enter), background-color var(--dur-hover);
 }
 .hub-card:hover .hub-pane, .hub-card:focus-within .hub-pane { background-color: var(--tint); }
@@ -102,7 +106,16 @@ html, body { overflow: hidden; }
 [data-dock="bottom"] .hub-pane { transform: translateY(28%) scaleY(.44); }
 [data-dock="top"] .hub-pane { transform: translateY(-28%) scaleY(.44); }
 [data-dock="completion"] .hub-pane { transform: translateY(8%) scale(.86, .32); }
-[data-dock="external"] .hub-pane { transform: translate(28%, -49%) scale(.78, .87); border: 1px solid var(--ink); }
+[data-dock="external"] .hub-pane { transform: translate(28%, -49%) scale(.78, .87); border: 1px solid color-mix(in srgb, var(--tint) 58%, var(--text)); }
+/* 点击执行没有停靠落点，副标题用石灰色，示意框仍保持可见并弱化为侧边小点。 */
+.hub-card[data-place="点击执行"] .hub-pane, .hub-card[data-place="选择位置"] .hub-pane {
+    display: none;
+}
+.hub-card[data-place="点击执行"] .hub-diagram::after,
+.hub-card[data-place="选择位置"] .hub-diagram::after {
+    content: ''; position: absolute; left: 50%; top: 17px; width: 10px; height: 5px; margin-left: -5px;
+    border-radius: 3px; background: var(--tint);
+}
 
 /* 图钉只影响常驻栏。实心格表示新增入口，空格表示移除入口。 */
 .hub-card:not([data-dock]) .hub-diagram { visibility: hidden; }
@@ -149,7 +162,7 @@ html, body { overflow: hidden; }
 .hub-card:not(.choosing) .hub-intent { display: none; }
 .hub-intent {
     position: absolute; bottom: 5px; right: 1px; width: 61px; text-align: center;
-    font-size: min(.9em, 11px); color: var(--ink); pointer-events: none;
+    font-size: min(.9em, 11px); color: var(--place-color); pointer-events: none;
 }
 .hub-intent:empty { display: none; }
 .menu { background: var(--panel); min-width: min(164px, calc(100vw - 20px)); max-width: calc(100vw - 20px); max-height: calc(100vh - 20px); }

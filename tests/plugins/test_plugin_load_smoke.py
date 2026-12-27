@@ -90,8 +90,8 @@ def isolated_app_data(monkeypatch, tmp_path):
     (data_dir / "cache").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(data_dir))
 
-    guard = importlib.import_module("app.plugins.loaders._ast_guard")
-    code_cache = importlib.import_module("app.plugins.loaders._code_cache")
+    guard = importlib.import_module("drifox_zero.loaders._ast_guard")
+    code_cache = importlib.import_module("plugins.extension_host.loaders._code_cache")
 
     monkeypatch.setattr(guard, "_disk_cache_path", lambda: data_dir / "cache" / "ast_guard_cache.json")
     monkeypatch.setattr(code_cache, "_cache_path", lambda: data_dir / "cache" / "plugin_tool_code_cache.json")
@@ -112,11 +112,11 @@ def isolated_app_data(monkeypatch, tmp_path):
 
 @pytest.fixture()
 def loader():
-    return importlib.import_module("app.plugins.loaders.plugin_tool_loader")
+    return importlib.import_module("plugins.tool_runtime.loaders.plugin_tool_loader")
 
 
 def _set_disk_guard(monkeypatch, enabled: bool):
-    guard = importlib.import_module("app.plugins.loaders._ast_guard")
+    guard = importlib.import_module("drifox_zero.loaders._ast_guard")
     monkeypatch.setitem(guard._disk_cache_state, "enabled", enabled)
 
 
@@ -170,7 +170,7 @@ def test_guard_disk_cache_does_not_change_verdicts(isolated_app_data, loader, mo
     without_cache = _load_all(loader)
 
     # 清掉进程内与磁盘状态，模拟「另一个进程」的首次加载
-    guard = importlib.import_module("app.plugins.loaders._ast_guard")
+    guard = importlib.import_module("drifox_zero.loaders._ast_guard")
     monkeypatch.setattr(guard, "_guard_cache", {})
     monkeypatch.setitem(guard._disk_cache_state, "entries", {})
     monkeypatch.setitem(guard._disk_cache_state, "loaded", False)
@@ -201,8 +201,8 @@ def test_smoke_does_not_write_repo_drifox(isolated_app_data, loader, monkeypatch
     _set_disk_guard(monkeypatch, True)
     _load_all(loader)
 
-    guard = importlib.import_module("app.plugins.loaders._ast_guard")
-    code_cache = importlib.import_module("app.plugins.loaders._code_cache")
+    guard = importlib.import_module("drifox_zero.loaders._ast_guard")
+    code_cache = importlib.import_module("plugins.extension_host.loaders._code_cache")
 
     # 两个缓存模块的落点必须都指向 tmp_path
     guard_path = guard._disk_cache_path()
@@ -222,7 +222,7 @@ def _modules_writing_sys_modules() -> List[Tuple[str, Path]]:
     这类模块是缓存漂移的最佳探针：allowed_sys_modules 变化时，判定必须
     随之变化；若门禁把放行结论缓存了，第二次会复用第一次的 ok。
     """
-    guard = importlib.import_module("app.plugins.loaders._ast_guard")
+    guard = importlib.import_module("drifox_zero.loaders._ast_guard")
     out: List[Tuple[str, Path]] = []
     for plugin_name, py in _expected_modules():
         try:
@@ -248,8 +248,8 @@ def test_in_process_cache_drift_on_real_plugins(isolated_app_data, monkeypatch):
     进程内缓存」—— 这正是 2026-11-27 P0 的形态（缓存了 GuardResult 而非
     纯分析产物）。
     """
-    guard = importlib.import_module("app.plugins.loaders._ast_guard")
-    from app.plugins.contracts.manifest_schema import read_manifest_module_prefixes
+    guard = importlib.import_module("drifox_zero.loaders._ast_guard")
+    from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
 
     probes = _modules_writing_sys_modules()
     # 前置自检：仓库里必须存在这类模块，否则本用例退化成空跑

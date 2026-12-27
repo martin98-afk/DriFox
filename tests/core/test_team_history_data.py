@@ -15,7 +15,7 @@
 
 import pytest
 
-from app.core.store.session_store import SessionStore
+from plugins.session_storage.store.session_store import SessionStore
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def store(tmp_path):
     except Exception:
         pass
     SessionStore._instance = None
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None
@@ -41,10 +41,10 @@ def store(tmp_path):
 @pytest.fixture
 def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     # 使用本用例的临时库，避免注册表仍引用上一用例已关闭的 SQLite 实例。
-    monkeypatch.setattr("app.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.get_session_storage", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -173,7 +173,7 @@ def test_merge_team_single_entry(hm):
 
 def test_merge_team_title_uses_team_task_title(hm, monkeypatch):
     """merge_team=True：团队条目 title 用 run 级任务名，无任务名才回退团队名。"""
-    from app.core.team.team_manager import TeamManager
+    from plugins.tool_runtime.team.team_manager import TeamManager
 
     _seed(
         hm,
@@ -855,3 +855,31 @@ def test_first_question_skips_leader_mail_injection(hm):
     hm._cache_dirty = True
 
     assert hm.get_team_first_question("run-1") == "真实问题", "应跳过 📨 邮件文本取真实 user（P2）"
+
+
+def test_team_snapshots_merge_once_per_distinct_version(hm, monkeypatch):
+    from plugins.session_storage.utils import history_manager
+
+    first = '["plan", {"agent_name":"build","window_id":"w1"}, "plan"]'
+    second = '[{"agent_name":"build","window_id":"w1"},{"agent_name":"build","window_id":"w2"},"test"]'
+    records = [
+        dict(_light(sid, "task", stamp, "run-1", "dev", "build"), team_members=snapshot)
+        for sid, stamp, snapshot in (("a", "01", first), ("b", "02", second), ("c", "02", first))
+    ]
+    parsed = []
+    parse = history_manager.parse_team_members_snapshot
+    monkeypatch.setattr(history_manager, "parse_team_members_snapshot", lambda text: parsed.append(text) or parse(text))
+    monkeypatch.setattr(hm, "get_team_first_question", lambda _: "任务")
+    (group,) = hm._merge_team_lightweight(records)
+    assert parsed == [first, second]
+    assert group["agent_names"] == ["build", "plan", "test"]
+    assert group["member_count"] == 4
+    assert [(m["agent_name"], m["session_id"], m["window_id"]) for m in group["members"]] == [
+        ("build", "c", "w1"),
+        ("build", "", "w2"),
+        ("plan", "", ""),
+        ("test", "", ""),
+    ]
+    assert not any(key.startswith("_") for key in group)
+    group["members"][0]["title"] = "局部修改"
+    assert hm._merge_team_lightweight(records)[0]["members"][0]["title"] == "task"

@@ -4,7 +4,7 @@
 写入 state.json 的 auto_snapshot 字段。AI 不必再手抄这些会过期的事实。
 
 扫描内容：
-- 关键文件行数（app/main_widget.py, app/core/backend.py 等）
+- 关键文件行数（plugins/qt_frontend/main_widget.py, plugins/conversation_engine/core/conversation/backend.py 等）
 - 最近 N 个 git commit（hash + 短消息 + 日期）
 - 当前未提交变更（git status --porcelain）
 - GitHub 远程仓库 open issues（公开仓库，无需 token）
@@ -31,17 +31,17 @@ from pathlib import Path
 # 关键文件列表（与 SKILL.md 中"3.3 关键文件大小参考"对应）
 # 路径相对于 DriFox 项目根目录
 KEY_FILES = [
-    "app/main_widget.py",
-    "app/widgets/message_card.py",
-    "app/widgets/tab_manager_window.py",
-    "app/widgets/webview_pool.py",
-    "app/core/backend.py",
-    "app/core/workers/chat_worker.py",
-    "app/core/hooks/hook_manager.py",
-    "app/core/conversation/executor.py",
-    "app/plugins/kernel.py",
-    "app/plugins/registries/ui_plugin_registry.py",
-    "app/tools/registry.py",
+    "plugins/qt_frontend/main_widget.py",
+    "plugins/qt_frontend/widgets/message_card.py",
+    "plugins/qt_frontend/widgets/tab_manager_window.py",
+    "plugins/qt_frontend/widgets/webview_pool.py",
+    "plugins/conversation_engine/core/conversation/backend.py",
+    "plugins/conversation_engine/core/workers/chat_worker.py",
+    "plugins/conversation_engine/core/hooks/hook_manager.py",
+    "plugins/conversation_engine/core/conversation/executor.py",
+    "drifox-zero/drifox_zero/kernel.py",
+    "plugins/qt_frontend/ui_plugin_registry.py",
+    "plugins/tool_runtime/toolkit/registry.py",
     "plugins/assistant_hub/assistant_manager.py",
 ]
 

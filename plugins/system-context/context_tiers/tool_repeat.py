@@ -1,7 +1,7 @@
 """只在本次发送副本中折叠，原文仍在会话中。"""
 
-from app.plugins.contracts.context_policy import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
-from app.plugins.sdk import cfg_int, prune_skip_tools, tool_registry_api
+from drifox_zero.sdk import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
+from drifox_zero.sdk import cfg_int, prune_skip_tools, tool_registry_api
 
 
 class RepeatTier:

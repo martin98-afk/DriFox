@@ -13,14 +13,14 @@
 from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtCore import QObject
+from plugins.foundation.infra.dispatch import Worker
 
 
 def _make_worker(result_obj):
     """最小可用 worker：__new__ 绕过 __init__，仅注入 _execute_tool 依赖的状态。"""
-    worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
     w = worker_cls.__new__(worker_cls)
-    QObject.__init__(w)  # 不补 QObject 初始化时 pyqtSignal 描述器会报父类未初始化
+    Worker.__init__(w)
     w._backup_delete_targets = lambda arguments: None
     w._should_run_hook = lambda ev: True
     w._is_cancelled = False
@@ -32,7 +32,7 @@ def _make_worker(result_obj):
 
 def test_end_turn_requests_turn_end():
     """ToolResult(end_turn=True) → 本轮收尾"""
-    from app.tools.result import ToolResult
+    from plugins.tool_runtime.toolkit.result import ToolResult
 
     w = _make_worker(ToolResult(True, content="ok", end_turn=True))
     w._execute_tool("update_handoff", {"content": "x", "switch": True}, "call_1")
@@ -41,7 +41,7 @@ def test_end_turn_requests_turn_end():
 
 def test_plain_tool_keeps_turn_running():
     """普通工具结果不触发收尾"""
-    from app.tools.result import ToolResult
+    from plugins.tool_runtime.toolkit.result import ToolResult
 
     w = _make_worker(ToolResult(True, content="ok"))
     w._execute_tool("read", {"path": "a.py"}, "call_2")
@@ -57,7 +57,7 @@ def test_missing_end_turn_attribute_does_not_crash():
 
 def test_end_turn_serialized_in_to_dict():
     """to_dict 带 end_turn：跨进程/网关传输也不丢契约"""
-    from app.tools.result import ToolResult
+    from plugins.tool_runtime.toolkit.result import ToolResult
 
     assert ToolResult(True, content="ok", end_turn=True).to_dict()["end_turn"] is True
     assert "end_turn" not in ToolResult(True, content="ok").to_dict()

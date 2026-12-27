@@ -25,8 +25,8 @@ from typing import Optional, Tuple
 
 from loguru import logger
 
-from app.plugins.sdk import ToolResult
-from app.plugins.sdk import GitWorktreeDetector, WorktreeInfo
+from drifox_zero.sdk import ToolResult
+from drifox_zero.sdk import GitWorktreeDetector, WorktreeInfo
 
 # Windows 下隐藏 cmd 窗口（对齐 worktree_section._CREATION_FLAGS）
 _CREATION_FLAGS = 0

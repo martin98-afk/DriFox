@@ -4,11 +4,11 @@ import pytest
 from PyQt5.QtCore import QEvent, QSignalBlocker, Qt
 from PyQt5.QtGui import QKeyEvent
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.utils.motion import Animations
-from app.widgets.bottom_input_area import SendableTextEdit
-from app.widgets.cards.floating.command_card import CommandCard, CommandItemWidget
-from app.widgets.cards.floating.file_mention_card import FileMentionCard
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, CommandItemWidget
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
 
 def _key(edit, key):
@@ -115,18 +115,18 @@ def test_command_rebind_clears_previous_highlight_and_hint(qtbot, monkeypatch):
 
 
 def test_plugin_refresh_includes_new_matches_for_same_query(qtbot, monkeypatch):
-    from app.widgets.cards.floating import command_card
+    from plugins.qt_frontend.widgets.cards.floating import command_card
 
     _, card, _ = _commands(qtbot)
     card.show_card("be")
     monkeypatch.setattr(
-        command_card.CommandManager.get_instance(),
+        command_card.command_parser.CommandManager.get_instance(),
         "get_all_commands",
         lambda: [
             dict(name="begin", type="command", description=""),
         ],
     )
-    monkeypatch.setattr(command_card, "get_local_skills", lambda **kwargs: [])
+    monkeypatch.setattr("plugins.foundation.utils.utils.get_local_skills", lambda **kwargs: [])
     card.refresh_if_visible()
     assert [item["name"] for item in card._filtered_items] == ["begin"]
 
@@ -136,7 +136,7 @@ def test_first_activation_only_renders_filtered_list_once(qtbot, monkeypatch):
     from typing import cast
     from unittest.mock import Mock
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     edit, card, _ = _commands(qtbot)
     manager = Mock()
@@ -162,7 +162,7 @@ def test_first_activation_only_renders_filtered_list_once(qtbot, monkeypatch):
 
 
 def _model_choices(qtbot):
-    from app.core.commands.command_manager import CommandParameter
+    from plugins.conversation_engine.core.commands.command_manager import CommandParameter
 
     card = CommandCard()
     qtbot.addWidget(card)
@@ -181,7 +181,7 @@ def _model_choices(qtbot):
 
 
 def test_value_rows_keep_absolute_selection_across_scroll_and_filter(qtbot, qapp):
-    from app.widgets.cards.floating.command_card import ITEM_HEIGHT, VIRTUAL_POOL_SIZE, ValueItemWidget
+    from plugins.qt_frontend.widgets.cards.floating.command_card import ITEM_HEIGHT, VIRTUAL_POOL_SIZE, ValueItemWidget
 
     card = _model_choices(qtbot)
     qapp.processEvents()
@@ -273,8 +273,8 @@ def test_command_hint_loads_only_requested_options_once(qtbot, monkeypatch):
     from typing import cast
     from unittest.mock import Mock
 
-    from app.core.commands.command_manager import CommandManager, CommandParameter, CommandType
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandParameter, CommandType
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     edit, card, _ = _commands(qtbot)
     command = "test-lazy-models"

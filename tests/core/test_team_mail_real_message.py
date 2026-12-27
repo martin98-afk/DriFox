@@ -142,7 +142,7 @@ class TestHistoryQuestionsPopupContainsMail:
 
     def test_mail_in_questions_list(self):
         """mail-only 会话：1 个 TeamMail → questions 含该邮件"""
-        from app.core import content_to_text
+        from plugins.conversation_engine.core import content_to_text
 
         messages = [_mail_msg()]
         questions = []
@@ -161,7 +161,7 @@ class TestHistoryQuestionsPopupContainsMail:
 
     def test_non_mail_hook_still_skipped(self):
         """非 TeamMail hook 仍跳过（SessionStart 等不进 questions）"""
-        from app.core import content_to_text
+        from plugins.conversation_engine.core import content_to_text
 
         messages = [
             _user_msg(content="系统消息", hook_event="SessionStart"),
@@ -183,7 +183,7 @@ class TestHistoryQuestionsPopupContainsMail:
 
     def test_mail_mixed_with_real_question(self):
         """邮件 + 真实问题：两者都进 questions"""
-        from app.core import content_to_text
+        from plugins.conversation_engine.core import content_to_text
 
         messages = [
             _mail_msg(),
@@ -249,8 +249,8 @@ class TestConsistencyAcrossAllFourSites:
     def test_question_edge_uses_displayable_users_and_version_cache(self, qapp):
         from types import SimpleNamespace
         from unittest.mock import Mock
-        from app.main_widget import OpenAIChatToolWindow
-        from app.widgets.question_edge_navigator import QuestionEdgeNavigator
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.widgets.question_edge_navigator import QuestionEdgeNavigator
         from PyQt5.QtWidgets import QWidget
 
         viewport = QWidget()
@@ -286,7 +286,7 @@ class TestConsistencyAcrossAllFourSites:
         import re
         from pathlib import Path
 
-        src = Path("app/main_widget.py").read_text(encoding="utf-8")
+        src = Path("plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
         # 裸 user 过滤（role == "user" + not _hook_event，无 TeamMail 例外）
         bare_user_patterns = re.findall(r'msg\.get\("role"\) == "user" and not msg\.get\("_hook_event"\)', src)
         assert len(bare_user_patterns) == 0, (

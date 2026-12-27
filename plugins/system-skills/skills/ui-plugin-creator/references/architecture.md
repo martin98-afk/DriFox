@@ -159,14 +159,14 @@ AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
 
 | 机制 | 谁负责 | 你能做什么 |
 |------|--------|-----------|
-| 注册表 | `UIPluginRegistry` 单例（`from app.plugins.registries.ui_plugin_registry import UIPluginRegistry`） | `get_instance()` 后调各 `register_*`；查已注册项用 `get_floating_cards()` / `get_sidebar_items()` 等 |
-| 插件扫描 | `PluginManager`（`from app.plugins.managers.plugin_manager import PluginManager`） | `get_instance()` 查已装插件；它按 `plugin.json` 的 `components` 自动发现 `ui/` 目录 |
+| 注册表 | `register_ui(registry)` 的参数 | 在入口里调用对应的 `register_*` 方法 |
+| 插件扫描 | 宿主根据 `components` 发现组件 | 查询插件信息前声明 `plugin.read` 并通过能力池取用 |
 | 卡片容器与状态 | CardManager 管理显示/隐藏/互斥/停靠 | 插件不直接调它，用 `register_floating_card` 声明的 `container`；运行时切换方位走 `toggle_floating_card` |
 | 卡片展开/折叠 | 容器自带动画 | 卡片控件自己实现 `set_compact(bool)` 可自绘折叠态 |
 | 上下文注入 | 注册表在卡片显示时调你的 `context_provider` | 返回 dict 给卡片；用 `ctx["capabilities"]` 取能力 |
 | 消息内容归一化 | 宿主把消息转成统一 block 列表 | 你的渲染器/输出方式拿到的就是 block 列表，不用自己解析原始消息 |
 
-**要看真实实现**：`plugins/system-*` 系统插件的 `.py` 是明文的（装机环境可见），那是学写法最实际的材料。主程序内部的 `.py` 看不到，也**不需要看到**——本文列出的注册方法与契约就是全部可用面。
+查阅示例时，优先使用相同版本的 SDK 和能力声明。各插件只导入自己的实现，跨插件通信走服务。
 
 ---
 
@@ -200,7 +200,7 @@ UIPluginRegistry 为每个插件卡片创建 context_provider 闭包
 def _ctx_provider():
     ctx = {}
     try:
-        from app.plugins.sdk import Colors
+        from drifox_zero.sdk import Colors
         Colors.refresh()
         ctx["colors"] = {"text_primary": Colors.TEXT_PRIMARY, ...}
     except Exception:

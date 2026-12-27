@@ -36,7 +36,7 @@ class NotHost:
 
 
 def test_is_ui_host():
-    from app.plugins.contracts.ui_host import is_ui_host
+    from plugins.qt_frontend.contracts.ui_host import is_ui_host
 
     assert is_ui_host(FakeHost()) is True
     assert is_ui_host(LegacyDuck()) is False  # 协议入口未实现 → 走 legacy 兜底
@@ -45,12 +45,12 @@ def test_is_ui_host():
 
 
 def test_registry_prefers_protocol_entry(monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry()
     host = FakeHost()
     monkeypatch.setattr(
-        "app.widgets.tab_manager_window.TabManagerWindow.get_instance",
+        "plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow.get_instance",
         classmethod(lambda cls: host),
     )
     resolved = reg._resolve_global_host()

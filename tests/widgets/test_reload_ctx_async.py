@@ -8,7 +8,7 @@
 import ast
 from pathlib import Path
 
-SRC = Path("app/main_widget.py").read_text(encoding="utf-8")
+SRC = Path("plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
 TREE = ast.parse(SRC)
 
 

@@ -19,7 +19,7 @@ _render_diff_preview 在单列分支（.diff-seg-col）先构建 paired_htmls �
 
 import re
 
-from app.widgets.render_helpers import _render_diff_preview
+from plugins.qt_frontend.widgets.render_helpers import _render_diff_preview
 
 # 单行 cell 的正则（code 内容为 span 内联，非贪婪匹配到首个 </span></div> 安全闭合）
 _CELL_DEL_RE = re.compile(r'<div class="diff-line diff-del">.*?<span class="line-code">(.*?)</span></div>', re.S)
@@ -175,3 +175,28 @@ class TestDualViewConsistency:
         diff = "--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +1,2 @@\n def f():\n     pass\n"
         html = _render_diff_preview(diff)
         assert "diff-seg-col" not in html, "无增删行时不应产生差异段"
+
+
+def test_word_highlighting_matches_standard_matcher(monkeypatch):
+    from difflib import SequenceMatcher
+
+    from plugins.qt_frontend.utils import diff_highlight as dh
+
+    pairs = [
+        ("", ""),
+        ("  a = old(x)", "  a = new(x)"),
+        ("a b a", "a a a"),
+        ("a a b", "a b b"),
+        ("重复 " * 85 + "旧", "重复 " * 85 + "新"),
+        ("x < y", "x < y and z"),
+        ("x < y and z", "x < y"),
+        ("a + a + a", "a + a + a + a"),
+        ("<div>\t🦊 & 引号", "<div>\t🦊 & 文字"),
+        ("same", "other"),
+        ("foo", ""),
+    ]
+    lexers = (None, dh._get_diff_lexer("app.py"))
+    actual = [dh._highlighted_word_diff_html(a, b, lexer) for lexer in lexers for a, b in pairs]
+    monkeypatch.setattr(dh, "_word_opcodes", lambda a, b: SequenceMatcher(None, a, b, autojunk=False).get_opcodes())
+    expected = [dh._highlighted_word_diff_html(a, b, lexer) for lexer in lexers for a, b in pairs]
+    assert actual == expected

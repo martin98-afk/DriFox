@@ -21,7 +21,7 @@ from PyQt5.QtCore import QObject, QEvent, Qt
 from PyQt5.QtWidgets import (QApplication, QLabel, QScrollArea, QVBoxLayout,
                              QWidget)
 
-from app.widgets.plugin_webview import WebView  # noqa: E402
+from plugins.qt_frontend.widgets.plugin_webview import WebView  # noqa: E402
 
 app = QApplication(["probe", "-platform", "offscreen"])
 

@@ -21,7 +21,7 @@ import pytest
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -48,7 +48,7 @@ def registry(monkeypatch):
 
 @pytest.fixture()
 def card(_qapp, registry):
-    from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+    from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
     def _make(info: dict):
         return ProviderEditCard(provider_name="测试服务商", provider_info=dict(info), is_new=False)
@@ -89,7 +89,7 @@ class TestSwitchPayload:
 
     def test_payload_omits_keys_absent_from_form(self, card):
         """未勾选时仍是 False（不是缺键）——经 plan 保证"""
-        from app.core.modelmeta.provider_save_plan import build_provider_save_plan
+        from plugins.conversation_engine.core.modelmeta.provider_save_plan import build_provider_save_plan
 
         plan = build_provider_save_plan(
             {"api_url": "https://x", "api_key": "k", "model": "m", "auth_type": "bearer", "name": "n"},
@@ -103,7 +103,7 @@ class TestSwitchPayload:
 class TestSwitchPersist:
     def test_switches_reach_saved_providers(self, card, registry):
         """保存后键落 saved_providers（经 apply_provider_save）"""
-        from app.core.modelmeta.provider_profile import apply_provider_save, compute_provider_config_id
+        from plugins.conversation_engine.core.modelmeta.provider_profile import apply_provider_save, compute_provider_config_id
 
         info = {"provider_name": "测试服务商", "API_URL": "https://api.example.com/v1", "API_KEY": "sk"}
         info["config_id"] = compute_provider_config_id(info)
@@ -126,7 +126,7 @@ class TestSwitchNotInExtraFields:
 
         collect_extra_fields 读取文字，双开关的配置只取 isChecked()。
         """
-        from app.core.modelmeta.provider_save_plan import collect_extra_fields
+        from plugins.conversation_engine.core.modelmeta.provider_save_plan import collect_extra_fields
 
         c = card({"provider_name": "测试服务商", "API_URL": "https://api.example.com/v1"})
         c.autoRefreshSwitch.setChecked(True)

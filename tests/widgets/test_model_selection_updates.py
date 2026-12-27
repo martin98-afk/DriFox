@@ -2,8 +2,8 @@
 
 import pytest
 
-from app.widgets.cards.settings import model_selector_card as picker
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.cards.settings import model_selector_card as picker
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 @pytest.fixture
@@ -11,7 +11,10 @@ def catalog(monkeypatch, qtbot):
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
     prices = {}
-    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda name, provider: {"cost": prices})
+    monkeypatch.setattr(
+        "plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model",
+        lambda name, provider: {"cost": prices},
+    )
     monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")
     card = picker.ModelSelectorCardContent()
     qtbot.addWidget(card)

@@ -20,8 +20,8 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.height_commit_batch import HeightCommitBatch
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.height_commit_batch import HeightCommitBatch
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 _QWIDGETSIZE_MAX = 16777215
 
@@ -85,7 +85,7 @@ class TestUnpinTriggers:
     """viewer 真实高度到达的每条链路都必须解除钉死。"""
 
     def test_stable_servo_height_unpins_recycled_card(self, qapp, qtbot):
-        from app.widgets.servo_view import servo_host_path
+        from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
         if servo_host_path() is None:
             pytest.skip("需要构建 drifox-servo-host")

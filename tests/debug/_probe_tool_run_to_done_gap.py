@@ -29,7 +29,7 @@ from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 
@@ -67,7 +67,7 @@ def spin(seconds: float) -> None:
 
 
 def main() -> None:
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
     card.resize(820, 560)

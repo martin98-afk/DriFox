@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
+from plugins.qt_frontend.capabilities import ui_core
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 def _make_pool(monkeypatch, *, current_session="sess-a", card_id="", pending=None):
@@ -79,7 +79,7 @@ def test_timeout_controller_fires_for_background_session(monkeypatch):
     import time
     from pathlib import Path
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     mod_name = "ui_plugin_system_question.timeout"
     for name in list(sys.modules):
@@ -166,7 +166,7 @@ def test_timeout_controller_fires_for_background_session(monkeypatch):
 
 def test_host_forwards_user_focus_event_with_session_id():
     """提问卡 userFocusChanged → host 发 focus 事件（补 session_id，payload 带 active）。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     got = []
     win = SimpleNamespace(

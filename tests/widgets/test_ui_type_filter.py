@@ -3,7 +3,7 @@
 
 测试 CommandCard 的 _parse_type_filter 和 _matches_type_filter 是否正确识别 #ui。
 """
-from app.widgets.cards.floating.command_card import CommandCard
+from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
 
 def test_parse_type_filter_ui():

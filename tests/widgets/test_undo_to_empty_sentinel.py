@@ -26,8 +26,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import app.main_widget as mw
-from app.core.conversation.chat_session import ChatSession, SessionManager
+import plugins.qt_frontend.main_widget as mw
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
 
 
 def _make_widget(initial_messages: list) -> mw.OpenAIChatToolWindow:
@@ -112,7 +112,7 @@ def test_undo_interrupted_replayed_turn_and_restore(qapp):
 
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.core.conversation.message_content import find_turn_index, group_messages_for_display
+    from plugins.conversation_engine.core.conversation.message_content import find_turn_index, group_messages_for_display
 
     earlier = {"role": "user", "content": "继续", "_turn_id": "earlier"}
     hook = {"role": "user", "content": "本轮上下文", "_hook_event": "PreUserMessage"}
@@ -191,14 +191,14 @@ def test_last_question_cleanup_retries_and_cannot_be_saved_by_late_finalize():
 
 
 def test_clear_removes_sqlite_history_and_restore_reuses_session_id(tmp_path, monkeypatch, qapp):
-    from app.core.store.session_store import SessionStore
-    from app.utils import history_manager
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils import history_manager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
-    monkeypatch.setattr(history_manager, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(history_manager.HistoryManager, "_init_storage", lambda self: None)
     store = SessionStore(str(tmp_path))
     try:

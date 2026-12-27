@@ -8,9 +8,9 @@ tests/core/test_message_content_custom.py 与 tests/test_reasoning_content_requi
 
 import pytest
 
-from app.core.conversation import message_content as mc
-from app.plugins.contracts.message_serializer import SerializeContext
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.core.conversation import message_content as mc
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
 from importlib import import_module
 OpenAIChatSerializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer
 
@@ -117,7 +117,7 @@ def test_responses_return_shape_tuple():
 
 def test_register_convention():
     """register(registry) 对称约定：注册 id="openai" 的实例"""
-    from app.plugins.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
     class _FakeReg:
         def __init__(self):
@@ -141,3 +141,52 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_text_blocks_extracted_once_without_losing_metadata(monkeypatch):
+    original = mc.content_to_text
+    calls = []
+
+    def track(content, *args, **kwargs):
+        calls.append(content)
+        return original(content, *args, **kwargs)
+
+    monkeypatch.setattr(mc, "content_to_text", track)
+    blocks = [{"type": "text", "text": t} for t in ("  开头", "", "  ", "结尾  ")]
+    messages = [
+        {"role": "system", "content": blocks},
+        {"role": "user", "content": blocks, "_turn_id": "input"},
+        {"role": "assistant", "content": blocks, "reasoning_content": "推理", "tool_calls": [None]},
+        {"role": "tool", "content": blocks, "tool_call_id": "x", "_context_ingested": True},
+    ]
+    text = "开头\n\n  \n\n结尾"
+    assert SER.serialize_messages(messages, _ctx()) == [
+        {"role": "system", "content": text},
+        {"role": "user", "content": text},
+        {"role": "assistant", "content": text, "reasoning_content": "推理"},
+        {"role": "tool", "content": text, "tool_call_id": "x"},
+    ]
+    assert len(calls) == len(messages)
+    items, instructions = SER.serialize_responses(messages, _ctx())
+    assert instructions == text
+    assert items[-1] == {"type": "function_call_output", "call_id": "x", "output": text}
+    assert len(calls) == 2 * len(messages)
+
+
+def test_mixed_block_fallback_preserves_order_and_legacy_hook():
+    blocks = [
+        {"type": "text", "text": "子代理进展 [build]"},
+        {"type": "text", "text": 42},
+        {"type": "image_ref", "path": "img"},
+        {"type": "tool_result", "name": "read", "result": "ok"},
+    ]
+    assert (
+        mc.content_to_text(blocks, include_tool_results=True) == "子代理进展 [build]\n\n42\n\n[图片]\n\n[tool:read] ok"
+    )
+    assert mc.content_to_text(blocks, include_image_placeholder=False) == "子代理进展 [build]\n\n42"
+    msg = {"role": "user", "content": blocks[:2], "_turn_id": "x", "_hook_event": "SubAgentMessage"}
+    normalized = mc.normalize_message(msg)
+    assert normalized is not None
+    assert normalized["_delivery_id"] == "x"
+    assert normalized["_hook_injected"] is True
+    assert "_turn_id" not in normalized

@@ -23,7 +23,7 @@ import pytest
 
 def test_header_displays_team_name(qapp):
     """set_team_label 注入团队名后，header QLabel 文本应一致"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -40,7 +40,7 @@ def test_header_displays_team_name(qapp):
 
 def test_header_fallback_for_empty_name(qapp):
     """空名/纯空白名兜底为'团队'占位文本（与 _get_or_create_team_group 一致）"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -57,7 +57,7 @@ def test_header_fallback_for_empty_name(qapp):
 
 def test_header_name_noop_for_unknown_team(qapp):
     """未知 team_id 调用 set_team_label 应静默 no-op（不抛异常、不创建容器）"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -76,7 +76,7 @@ def test_team_close_button_emits_team_id(qapp):
     注：FluentWidget 的 clicked 信号带 bool 参数（checked state），需在 lambda 中
     用 *args 忽略，否则 emit 会收到 bool 类型不匹配 str 类型而抛 TypeError。
     """
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -96,7 +96,7 @@ def test_team_close_button_emits_team_id(qapp):
 
 def test_close_button_hidden_by_default(qapp):
     """关闭按钮默认隐藏（与 TabItem 同款行为）"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -113,7 +113,7 @@ def test_close_button_visible_on_header_hover(qapp):
 
     注：PyQt5 中 isVisible() 受祖先链可见性影响，测试用 mock 跟踪 setVisible 调用。
     """
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -141,7 +141,7 @@ def test_close_button_visible_on_header_hover(qapp):
 
 def test_team_group_has_only_header(qapp):
     """团队在侧栏只有一个入口，不挂载隐藏成员层。"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -160,7 +160,7 @@ def test_team_group_close_btn_no_mouse_propagation(qapp):
     """关闭按钮设了 WA_NoMousePropagation，事件不向下层 TabItem 冒泡"""
     from PyQt5.QtCore import Qt
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:
@@ -194,7 +194,7 @@ def _build_tm_instance(windows):
     __init__ 重依赖 TrayManager/TrayManager 等；用 __new__ 绕过 + 手动设属性。
     tabCountChanged 用 MagicMock 替换（避免 pyqtSignal emit 检查 super().__init__）。
     """
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm_instance = TabManagerWindow.__new__(TabManagerWindow)
     tm_instance._windows = windows
@@ -208,8 +208,8 @@ def _build_tm_instance(windows):
 
 def test_on_team_close_collects_matching_windows_in_reverse(qapp):
     """_on_team_close_requested（会话化）：当前绑定成员走完整离开路径，后台成员解绑。"""
-    from app.core.team import team_manager as tm_mod
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
     fake_tm.get_members.return_value = [
@@ -242,8 +242,8 @@ def test_on_team_close_collects_matching_windows_in_reverse(qapp):
 
 def test_on_team_close_no_op_for_unknown_team(qapp):
     """未知 team_id（成员表无成员）调用应静默 no-op。"""
-    from app.core.team import team_manager as tm_mod
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
     fake_tm.get_members.return_value = []
@@ -266,8 +266,8 @@ def test_on_team_close_no_op_for_unknown_team(qapp):
 
 def test_on_team_close_empty_team_id_no_op(qapp):
     """空 team_id 防御：直接 return，不查询成员表。"""
-    from app.core.team import team_manager as tm_mod
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
     cur_win = MagicMock()
@@ -288,8 +288,8 @@ def test_on_team_close_falls_back_to_handle_team_leave_or_minimal(qapp):
     """窗口无离开方法时降级：仅调 tm.leave_team(成员 id, save_now=False)。"""
     from types import SimpleNamespace
 
-    from app.core.team import team_manager as tm_mod
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
     fake_tm.get_members.return_value = [{"window_id": "sess-z", "agent_name": "qa"}]
@@ -311,8 +311,8 @@ def test_on_team_close_falls_back_to_handle_team_leave_or_minimal(qapp):
 
 def test_on_team_close_handles_index_drift_in_reverse(qapp):
     """解散全部成员会话：当前成员 + 其余后台成员逐一解绑，不重不漏。"""
-    from app.core.team import team_manager as tm_mod
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
     fake_tm.get_members.return_value = [
@@ -345,7 +345,7 @@ def test_tabpanel_has_team_close_signal(qapp):
     """TabPanel 暴露 teamCloseRequested(str) 信号（验证 Signal 而非具体行为）"""
     from PyQt5.QtCore import pyqtSignal
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     try:

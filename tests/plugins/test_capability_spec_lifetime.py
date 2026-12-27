@@ -5,8 +5,8 @@ from weakref import ref
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 def test_identical_declarations_share_only_the_provider_index(monkeypatch):
@@ -37,7 +37,7 @@ def test_identical_declarations_share_only_the_provider_index(monkeypatch):
 @pytest.mark.parametrize("declared", [None, {"process.start"}])
 def test_eviction_does_not_detach_retained_grants(monkeypatch, declared):
     reg = CapabilityRegistry()
-    monkeypatch.setattr("app.plugins.capabilities.registry._CACHE_MAX", 2)
+    monkeypatch.setattr("drifox_zero.capabilities.registry._CACHE_MAX", 2)
     reg.register("process.start", lambda _: lambda: 1)
     pool = reg.build_pool(plugin="probe", host=None, surface="ui", declared=declared)
     old = pool["process.start"]
@@ -96,8 +96,8 @@ def test_weak_index_does_not_retain_old_providers():
 
 
 def test_bootstrap_readiness_is_local_to_registry_and_generation(monkeypatch):
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.providers import tool_core
+    from drifox_zero.capabilities import bootstrap
+    from plugins.conversation_engine.capabilities import tool_core
 
     monkeypatch.setattr(bootstrap, "_READY", {})
     monkeypatch.setattr(CapabilityRegistry, "_instance", None)

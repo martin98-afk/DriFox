@@ -10,7 +10,7 @@ get_all_lightweight 把失败静默转成空列表 []，上层 HistoryManager �
 from unittest.mock import MagicMock
 
 def _make_repo():
-    from app.core.store.session_repository import SessionRepository
+    from plugins.session_storage.store.session_repository import SessionRepository
 
     db = MagicMock()
     db.is_connected = True

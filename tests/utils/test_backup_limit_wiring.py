@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from app.utils.file_operation_recorder import cleanup_backups_partitioned, enforce_backup_limit
+from plugins.foundation.utils.file_operation_recorder import cleanup_backups_partitioned, enforce_backup_limit
 
 
 def _make_file(p: Path, size: int, mtime_offset: float = 0.0):
@@ -114,7 +114,7 @@ def test_returns_removed_paths_for_ui(tmp_path):
 
 def _read_main_source() -> str:
     root = Path(__file__).resolve().parent.parent.parent
-    return (root / "main.py").read_text(encoding="utf-8")
+    return (root / "plugins/qt_frontend/desktop.py").read_text(encoding="utf-8")
 
 
 def test_startup_dispatches_cleanup_in_background_thread():
@@ -144,7 +144,7 @@ def test_startup_reads_limit_from_sandbox_config():
     idx = src.find("def _cleanup_backups")
     seg = src[idx : idx + 800]
     assert "backup_limit_mb" in seg
-    assert "SandboxConfig" in seg
+    assert "sandbox_config()" in seg
 
 
 def test_startup_cleanup_is_deferred_not_at_import():

@@ -104,7 +104,7 @@ class _Tree:
         self.proxy = None  # 无代理（直接挂 source model）
         self.view = QTreeView()
         self.view.setModel(self.model)
-        # ★ 复刻真实接线：app.ui.install_fast_wheel 会把树切成逐像素
+        # ★ 复刻真实接线：plugins.qt_frontend.qt.install_fast_wheel 会把树切成逐像素
         #   滚动。默认的 ScrollPerItem 下滚动条单位是「行」，max 是行数而不是
         #   像素，逐像素测试全部失真。
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)

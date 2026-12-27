@@ -3,8 +3,8 @@
 
 import pytest
 
-from app.plugins.contracts.ui_module import UIModule
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.contracts.ui_module import UIModule
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 class _FakeHost:

@@ -33,7 +33,7 @@ def _qapp():
 
 def _make_row(data: dict):
     """构造最小可用的 MCPServerRow（绕开 Qt C++ 层）"""
-    from app.widgets.cards.settings.mcp_setting_card import MCPServerRow
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPServerRow
 
     row = MCPServerRow.__new__(MCPServerRow)
     row._name = data.get("name", "")
@@ -133,7 +133,7 @@ class TestAuthClickDispatch:
     """授权按钮双态分发：未授权点 → authorizeRequested，已授权点 → unbindRequested"""
 
     def test_click_unauthorized_emits_authorize(self):
-        from app.widgets.cards.settings.mcp_setting_card import MCPServerRow
+        from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPServerRow
 
         row = _make_row({"name": "n"})
         row._authorized = False
@@ -146,7 +146,7 @@ class TestAuthClickDispatch:
         row.unbindRequested.emit.assert_not_called()
 
     def test_click_authorized_emits_unbind(self):
-        from app.widgets.cards.settings.mcp_setting_card import MCPServerRow
+        from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPServerRow
 
         row = _make_row({"name": "n"})
         row._authorized = True
@@ -173,7 +173,7 @@ class TestHasOauthToken:
         row = _make_row({"name": "notion"})
         data = {"name": "notion", "_source": r"D:\plugins\my-plugin\.mcp.json"}
 
-        with patch("app.core.mcp_oauth.McpOAuthManager") as m:
+        with patch("plugins.integrations.mcp_oauth.McpOAuthManager") as m:
             m.get_instance.return_value.has_token.return_value = True
             assert row._has_oauth_token(data) is True
             m.get_instance.return_value.has_token.assert_called_once_with("my-plugin", "notion")
@@ -184,23 +184,23 @@ class TestHasOauthToken:
 
         mgr = MagicMock()
         mgr.get_instance.side_effect = RuntimeError("boom")
-        with patch("app.core.mcp_oauth.McpOAuthManager", mgr):
+        with patch("plugins.integrations.mcp_oauth.McpOAuthManager", mgr):
             assert row._has_oauth_token(data) is False
 
 
 class TestResolveMcpServerIcon:
     def test_no_source_returns_none(self):
-        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+        from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
 
         assert _resolve_mcp_server_icon({"name": "n"}) is None
 
     def test_non_json_source_returns_none(self):
-        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+        from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
 
         assert _resolve_mcp_server_icon({"_source": "claude_desktop"}) is None
 
     def test_plugin_icon_resolved(self):
-        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+        from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
 
         sentinel = object()
         pm = MagicMock()
@@ -208,9 +208,9 @@ class TestResolveMcpServerIcon:
         pm.get_plugin.return_value.icon_config = {"dark": r"D:\plugins\p\icon.svg"}
 
         with (
-            patch("app.plugins.managers.plugin_manager.PluginManager") as pm_cls,
-            patch("app.widgets.cards.settings.mcp_setting_card.QIcon", return_value=sentinel) as qicon,
-            patch("app.widgets.cards.settings.mcp_setting_card.isDarkTheme", return_value=True),
+            patch("plugins.extension_host.managers.plugin_manager.PluginManager") as pm_cls,
+            patch("plugins.qt_frontend.widgets.cards.settings.mcp_setting_card.QIcon", return_value=sentinel) as qicon,
+            patch("plugins.qt_frontend.widgets.cards.settings.mcp_setting_card.isDarkTheme", return_value=True),
         ):
             pm_cls.get_instance.return_value = pm
             got = _resolve_mcp_server_icon({"_source": r"D:\plugins\p\.mcp.json"})
@@ -220,22 +220,22 @@ class TestResolveMcpServerIcon:
         pm.get_plugin.assert_called_once_with("p")
 
     def test_plugin_without_icon_returns_none(self):
-        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+        from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
 
         pm = MagicMock()
         pm.is_initialized.return_value = True
         pm.get_plugin.return_value.icon_config = None
 
-        with patch("app.plugins.managers.plugin_manager.PluginManager") as pm_cls:
+        with patch("plugins.extension_host.managers.plugin_manager.PluginManager") as pm_cls:
             pm_cls.get_instance.return_value = pm
             assert _resolve_mcp_server_icon({"_source": r"D:\plugins\p\.mcp.json"}) is None
 
     def test_exception_degrades_to_none(self):
-        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+        from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
 
         pm_cls = MagicMock()
         pm_cls.get_instance.side_effect = RuntimeError("boom")
-        with patch("app.plugins.managers.plugin_manager.PluginManager", pm_cls):
+        with patch("plugins.extension_host.managers.plugin_manager.PluginManager", pm_cls):
             assert _resolve_mcp_server_icon({"_source": r"D:\plugins\p\.mcp.json"}) is None
 
 

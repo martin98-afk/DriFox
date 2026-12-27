@@ -8,7 +8,7 @@ import re
 
 from PyQt5.QtCore import QDir, QTemporaryFile, QUrl
 
-from app.utils.web_channel_client import web_channel_script
+from drifox_zero.sdk import web_channel_script
 
 
 @lru_cache(maxsize=4)

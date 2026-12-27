@@ -52,7 +52,7 @@ $devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
 
 1. **只改任务范围文件**。不顺手重构相邻代码、不顺手改格式、不顺手删死代码。每行变更要能追溯到请求。
 2. **写文件保行尾**。Windows 下裸 `open(p,"w")` 会把 `\n` 转成 `\r\n`，一次误写 = 整文件行尾翻转 = 真实 diff 被淹没。用 `tools/eol_guard.py` 的 `write_text_keep_eol`；提交前 `python tools/eol_guard.py check`。
-3. **禁止使用 QFW（QFluentWidgets）及其变体**，包括安装、内嵌和兼容回退。宿主用 PyQt5 与 DriFox UI，插件从 `app.plugins.sdk` 取控件。**UI 只在主线程动**。后台线程一律走 Qt signal → 主线程 slot；不要在工作线程直接 `widget.xxx()`。
+3. **禁止使用 QFW（QFluentWidgets）及其变体**，包括安装、内嵌和兼容回退。宿主用 PyQt5 与 DriFox UI，插件从 `drifox_zero.sdk` 取控件。**UI 只在主线程动**。后台线程一律走 Qt signal → 主线程 slot；不要在工作线程直接 `widget.xxx()`。
 4. **QObject 生命周期**：跨线程析构会 0xC0000005。线程退出用协作式取消 + `quit()` + `wait()` 真正结束后再丢引用，`deleteLater` 挂在 `finished` 上。
 5. **中文输出**：注释 / 文档 / 日志 / 提交 summary 用中文；代码符号英文。
 6. **文档同步**：功能 / 配置 / 目录 / 命令变化必须同步 README / CHANGELOG / 相关 docs，否则视为不完整提交。
@@ -91,7 +91,7 @@ $devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
 | 工作目录 | 当前 DriFox 仓库根目录（示例命令从这里执行） |
 | 关键文档 | `AGENTS.md`、`README.md`、`CHANGELOG.md`、`CONTRIBUTING.md` |
 
-文件行数、版本和工作区状态会随开发变化。查看当前源码或 Git；需要跨会话追踪时记录到快照。大型窗口组件已有 `app/widgets/modules/` 和 `app/core/` 协作模块，可先检索现有职责归属。
+文件行数、版本和工作区状态会随开发变化。查看当前源码或 Git；需要跨会话追踪时记录到快照。大型窗口组件已有 `plugins/qt_frontend/widgets/modules/` 和 `plugins/conversation_engine/core/` 协作模块，可先检索现有职责归属。
 
 ---
 

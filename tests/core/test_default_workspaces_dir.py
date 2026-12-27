@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""默认项目目录根解析守卫（app.utils.app_paths.get_default_workspaces_dir）
+"""默认项目目录根解析守卫（plugins.foundation.utils.app_paths.get_default_workspaces_dir）
 
 口径：
 - DRIFOX_DATA_DIR（测试/多实例隔离）优先，用户覆盖不得越权；
@@ -13,7 +13,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.utils.app_paths import get_default_workspaces_dir
+from plugins.foundation.utils.app_paths import get_default_workspaces_dir
 
 
 def test_env_isolated_instance_wins(tmp_path, monkeypatch):
@@ -48,7 +48,7 @@ def test_resolver_does_not_create_dirs(tmp_path, monkeypatch):
 
 
 def test_validator_accepts_empty_and_existing_only(tmp_path):
-    from app.utils.config import OptionalFolderPathValidator
+    from plugins.foundation.utils.config import OptionalFolderPathValidator
 
     v = OptionalFolderPathValidator()
     assert v.validate("")

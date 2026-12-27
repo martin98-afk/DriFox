@@ -25,7 +25,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.core.modelmeta.provider_profile import compute_provider_config_id
+from plugins.conversation_engine.core.modelmeta.provider_profile import compute_provider_config_id
 
 API_URL = "https://api.test.example"
 OLD_KEY = "sk-old"
@@ -83,13 +83,13 @@ def cc(_qapp, monkeypatch):
     """最小可用的 GlobalCardController：CardManager / Settings 全部打桩"""
     from unittest.mock import MagicMock
 
-    from app.utils.config import Settings
-    from app.widgets.cards.global_card_controller import GlobalCardController
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
-    monkeypatch.setattr("app.widgets.cards.card_manager.CardManager.get_instance", lambda: MagicMock())
+    monkeypatch.setattr("plugins.qt_frontend.widgets.cards.card_manager.CardManager.get_instance", lambda: MagicMock())
     monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeCfg({})))
     monkeypatch.setattr(
-        "app.ui.InfoBar.success", lambda *a, **kw: None, raising=False
+        "plugins.qt_frontend.qt.InfoBar.success", lambda *a, **kw: None, raising=False
     )
 
     from PyQt5.QtWidgets import QWidget
@@ -192,7 +192,7 @@ def test_other_provider_selection_untouched(cc):
 
 def _make_load_stub(cfg, provider: str, model: str, valid: dict | None = None):
     """OpenAIChatToolWindow.__new__ 桩，只跑 _load_model_configs 主逻辑"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._model_selection_anchored = True

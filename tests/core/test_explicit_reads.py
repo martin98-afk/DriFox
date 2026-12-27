@@ -5,10 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.tools.explicit_reads import queue_reads, requested_paths
-from app.plugins.session_events import TurnEvents
-from app.tools.registry import ToolRegistry
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.tool_runtime.execution.explicit_reads import queue_reads, requested_paths
+from plugins.conversation_engine.session_events import TurnEvents
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tests.plugins.test_local_ptc import worker as worker
 
 
@@ -16,6 +16,11 @@ from tests.plugins.test_local_ptc import worker as worker
     "text,expected",
     [
         ("读取 a.py", ("a.py",)),
+        ("读取 a.py，b.py，列出共同点", ("a.py", "b.py")),
+        ("Read a.py, b.py, c.py and d.py.", ("a.py", "b.py", "c.py", "d.py")),
+        ("比较 a.py，b.py 的实现", ("a.py", "b.py")),
+        ("Compare a.py, b.py, and c.py. Return only the result.", ("a.py", "b.py", "c.py")),
+        ("读取 a.py, b.py，写到 out.py", ("a.py", "b.py")),
         ("按 a.csv 和 b.csv 的顺序读出总计，只给结果。", ("a.csv", "b.csv")),
         ("查看 src/conf.toml 里的并发设置", ("src/conf.toml",)),
         ("查询 a.ini 和 b.ini 的端口号，按顺序给出", ("a.ini", "b.ini")),
@@ -75,6 +80,14 @@ def test_explicit_targets(text, expected):
         "读取 a.py 和 b.py 和 c.py 和 d.py 和 e.py",
         "读取 a.py.bak",
         "读取 a.py、../b.py",
+        "读取 a.py，../b.py",
+        "读取 a.py, b.py, c.py, d.py, e.py",
+        "读取 a.py, b.py, secret.ini",
+        "读取 a.py，b.py，先等我同意",
+        "读取 a.py, b.py.bak",
+        "Compare a.py, b.py. Return only the file sizes.",
+        "Compare a.py, b.py. Return only the first line.",
+        "Compare a.py, b.py, and c.py. Do not read yet.",
         "读取 a.py，下列是示例",
         "读取 a.py 后只给摘要",
         "Read a.py, but do not use tools.",
@@ -212,13 +225,69 @@ def test_symbol_read_checks_visible_span_before_editing(ready, tmp_path, reason)
     assert "# outside" not in str(row)
     if reason == "ok":
         assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": [method]})]
-        from app.core.services.capability_delivery import tool_feedback
+        from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
 
         assert row["success"] and "return 731" in row["content"] and "[ref=" in row["content"]
         assert "限定名" in tool_feedback(rows, ready._read_batch)
         assert not tool_feedback([{**row, "success": False}], ready._read_batch)
     else:
         assert not row.get("success") and "return 731" not in str(row)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("读取 a.py 中的 \x60alpha\x60 和 \x60Box.beta\x60 两个函数，给出结果", ["alpha", "Box.beta"]),
+        ("请比较 a.py 里的 Box.beta、alpha、Box.beta 的实现", ["Box.beta", "alpha"]),
+        ("检查 a.py 中的 alpha() 与 Box.beta() 方法", ["alpha", "Box.beta"]),
+        ("查看 a.py 中的 alpha 和 Box.beta，先问我", []),
+        ("读取 a.py 中的 alpha 和 Box.beta 的调用方", []),
+        ("读取 a.py 中的 alpha 和 Box.beta，禁止使用工具", []),
+        ("读取 a.py 中的 alpha 和 token，给出结果", []),
+    ],
+)
+def test_grouped_definitions_are_one_scoped_call(ready, tmp_path, text, expected):
+    (tmp_path / "a.py").write_bytes(
+        b"# outside\ndef alpha(): return 25\nclass Box:\n    @staticmethod\n    def beta(): return 17\n"
+    )
+    ready.messages[-1]["content"] = text
+    ready._read_batch = queue_reads(ready, ready.messages)
+    if not expected:
+        assert not ready._read_batch and not ready._current_tool_calls
+        return
+    seen = []
+    ready.permission_check_callback = lambda name, args: seen.append((name, args)) or "allow"
+    rows = ready._execute_all_tools()
+    assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": expected})]
+    assert len(rows) == 1 and rows[0]["success"]
+    body = rows[0]["content"]
+    assert "# outside" not in body and "class Box:" not in body and "@staticmethod" in body
+    assert body.index("[" + expected[0]) < body.index("[" + expected[1])
+
+
+@pytest.mark.parametrize("path", ["options.ini", "constants.py"])
+def test_field_list_does_not_imply_python_definitions(ready, tmp_path, path):
+    (tmp_path / path).write_bytes(b"count = 1\nlimit = 2\n")
+    ready.messages[-1]["content"] = f"读取 {path} 中的 count 和 limit，给出结果"
+    batch = queue_reads(ready, ready.messages)
+    assert batch and batch.entry.name == "read"
+    assert [args for args, _ in batch.calls.values()] == [{"path": path}]
+
+
+@pytest.mark.parametrize("reason", ["missing", "ambiguous", "overflow"])
+def test_failed_grouped_read_does_not_expose_partial_content(ready, tmp_path, reason):
+    source = "def alpha(): return 117\nclass Other:\n    def beta(self): pass\n"
+    if reason == "ambiguous":
+        source += "def beta(): pass\ndef beta(): pass\n"
+    elif reason == "overflow":
+        source += "def beta(): return '" + "中" * 1400 + "'\n"
+    (tmp_path / "a.py").write_bytes(source.encode())
+    ready.messages[-1]["content"] = "读取 a.py 中的 alpha 和 beta 两个函数。"
+    ready._read_batch = queue_reads(ready, ready.messages)
+    assert ready._read_batch
+    (row,) = ready._execute_all_tools()
+    assert not row["success"]
+    assert all(term not in str(row) for term in ("return 117", "Other.beta", "[ref="))
 
 
 def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
@@ -308,7 +377,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
     elif reason == "sandbox":
         monkeypatch.setattr(w, "_sandbox_verdict", lambda *a: "deny")
     elif reason == "hook":
-        from app.core.hooks.hook_manager import HookDecision
+        from plugins.conversation_engine.core.hooks.hook_manager import HookDecision
 
         def block(event, context, **kwargs):
             if event == "PreToolUse":
@@ -378,7 +447,7 @@ def test_single_file_literal_search_dispatches_only_matching_lines(ready, text):
     ],
 )
 def test_single_file_literal_search_falls_back_on_ambiguity(text):
-    from app.core.tools.explicit_reads import requested_search
+    from plugins.tool_runtime.execution.explicit_reads import requested_search
 
     assert not requested_search(text)
 
@@ -408,7 +477,7 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
 
 
 def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
-    from app.core.services.capability_delivery import tool_feedback
+    from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
 
     (tmp_path / "build.ini").write_bytes(b"mode=release workers=6\nmode=debug workers=1\n")
     child = tmp_path / "child"
@@ -527,7 +596,7 @@ def test_bad_optional_prefetch_data_falls_back_to_model(ready, monkeypatch, erro
     def invalid(*_args):
         raise error
 
-    monkeypatch.setattr("app.core.tools.explicit_reads.prepare_reads", invalid)
+    monkeypatch.setattr("plugins.tool_runtime.execution.explicit_reads.prepare_reads", invalid)
     assert queue_reads(ready, ready.messages) is None
     assert not ready._current_tool_calls and not ready._response_content_blocks
 

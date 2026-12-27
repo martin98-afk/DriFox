@@ -4,14 +4,14 @@ import json
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
-from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 ENTRY = """
-from app.plugins.sdk import pool_for, caps_for, tool_registry_api
+from drifox_zero.sdk import pool_for, caps_for, tool_registry_api
 class Policy:
     id = 'custom'
     def read(self):
@@ -26,8 +26,7 @@ def register(registry):
     item.command = tool_registry_api("inject")["run"]
     def bind(values):
         emit = values['session.read']
-        emit('start', VERSION)
-        return lambda: emit('stop', VERSION)
+        return emit('start', VERSION)
     item.pool.inject(['session.read'], bind)
     registry.register(item)
 """
@@ -48,14 +47,16 @@ def test_runtime_entry_scope_retires_only_on_success_and_observes_revoke(plugin_
     assert pm.rescan_plugin(plugin)
     reg = CapabilityRegistry()
     monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     policies = LoopPolicyRegistry()
     loader = RuntimeComponentLoader("loop_policies", policies)
     events = []
 
     def emit(event, version):
         events.append((event, version, loader._scan_lock.locked()))
+        # 已撤权的入口不能再用于清理。初始化时取得专属的释放动作。
+        return lambda: events.append(("stop", version, loader._scan_lock.locked()))
 
     reg.register("session.read", lambda _: emit, surface="tool")
     reg.register("process.start", lambda _: lambda: "ok", surface="tool")
@@ -67,11 +68,13 @@ def test_runtime_entry_scope_retires_only_on_success_and_observes_revoke(plugin_
         old = policies.policies()["custom"]
         assert old.pool.names() == ["process.start", "session.read", "tool.inject"]
         assert old.saved() == old.command() == "ok"
-        assert old.read() is emit
+        saved_read = old.read()
+        sibling_read = sibling["session.read"]
+        assert callable(saved_read) and callable(sibling_read)
         write(source, "VERSION = 2\n" + ENTRY + "    raise ValueError('failed')\n")
         assert not loader.reload_plugin(plugin)
         assert events == [("start", 1, False)]
-        assert old.read() is emit and old.saved() == "ok"
+        assert callable(old.read()) and old.saved() == "ok"
         write(source, "VERSION = 3\n" + ENTRY)
         assert loader.reload_plugin(plugin)
         assert old.read() is None and old.reopen() is None
@@ -80,9 +83,12 @@ def test_runtime_entry_scope_retires_only_on_success_and_observes_revoke(plugin_
             old.saved()
         with pytest.raises(CapabilityDenied):
             old.command()
-        assert sibling["session.read"] is emit
+        with pytest.raises(CapabilityDenied):
+            saved_read("stale", 1)
+        assert sibling["session.read"] is sibling_read
         current = policies.policies()["custom"]
-        assert current.read() is emit
+        current_read = current.read()
+        assert callable(current_read) and current_read is not saved_read
         assert events == [("start", 1, False), ("stop", 1, False), ("start", 3, False)]
         write(manifest, json.dumps({"name": plugin, "capabilities": ["session.read"]}))
         assert pm.rescan_plugin(plugin)
@@ -90,7 +96,9 @@ def test_runtime_entry_scope_retires_only_on_success_and_observes_revoke(plugin_
             current.saved()
         assert current.reopen().names() == ["session.read"]
         loader.unload_plugin(plugin)
-        assert current.reopen() is None and sibling["session.read"] is emit
+        assert current.reopen() is None and sibling["session.read"] is sibling_read
+        with pytest.raises(CapabilityDenied):
+            current_read("stale", 3)
         assert events[-1] == ("stop", 3, False) and len(events) == 4
         assert not reg._effects
     finally:

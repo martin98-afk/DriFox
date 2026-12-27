@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """子智能体会话卡（插件侧实现，右侧工作台）
 
-原 ``app/widgets/cards/settings/sub_agent_session_card.py``：自系统的 TOP 覆盖层
+原 ``plugins/qt_frontend/widgets/cards/settings/sub_agent_session_card.py``：自系统的 TOP 覆盖层
 迁到插件浮动卡槽位（右侧工作台），展示单个子智能体
 的完整运行日志（运行中按 logs_provider 轮询刷新）。
 
@@ -12,8 +12,25 @@
 """
 
 import time
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
 
+from drifox_zero.sdk import (
+    BaseSettingsCard,
+    Colors,
+    ComboBox,
+    ElidedLabel,
+    HoverMotion,
+    LineEdit,
+    PrimaryPushButton,
+    WebView,
+    get_font_family_css,
+    get_icon,
+    is_light_theme,
+    qcolor_from_token,
+    scale_font_size,
+    use,
+)
 from loguru import logger
 from PyQt5.QtCore import QPointF, Qt, QTimer
 from PyQt5.QtGui import QPainter, QPen, QPolygonF
@@ -29,11 +46,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import ComboBox, ElidedLabel, LineEdit, PrimaryPushButton, WebView, is_light_theme, qcolor_from_token
-from app.utils.design_tokens import Colors, scale_font_size
-from app.utils.utils import get_font_family_css, get_icon
-from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-from app.widgets.composer_buttons import HoverMotion
+extensions_capabilities = use("service.extension_host:capabilities")
+ui_window_services = use("service.qt_frontend:window_services")
 
 try:
     from .session_render import (
@@ -43,10 +57,7 @@ try:
         render_log_block,
     )
 except ImportError:  # pragma: no cover - 测试按单文件加载本模块
-    from app.utils.theme_manager import theme_manager
-    from app.widgets.card_render_core import get_pygments_css
-    from app.widgets.render.blocks import RenderCtx
-    from app.widgets.render.message_render import render_message
+    from drifox_zero.sdk import RenderCtx, get_pygments_css, render_message, theme_manager
 
     def _log_to_block(log_type, content, log):
         if log_type == "ai_response":
@@ -56,7 +67,13 @@ except ImportError:  # pragma: no cover - 测试按单文件加载本模块
         if log_type in ("tool_call", "tool_result", "tool_error"):
             name = str(content or "工具")
             if log_type == "tool_call":
-                return {"type": "tool_result", "name": name, "arguments": log.get("args") or {}, "result": "", "success": True}
+                return {
+                    "type": "tool_result",
+                    "name": name,
+                    "arguments": log.get("args") or {},
+                    "result": "",
+                    "success": True,
+                }
             return {
                 "type": "tool_result",
                 "name": name,
@@ -126,7 +143,7 @@ def _get_subagent_icon_html(icon_name: str = "设置-subagent", size: int = 18) 
     QtWebEngine 也按 CORS 拦截，页面上只剩破图占位。读不到资源时返回空串。
     """
     try:
-        from app.widgets.render_helpers import qrc_icon_data_uri
+        from drifox_zero.sdk import qrc_icon_data_uri
 
         uri = qrc_icon_data_uri(icon_name)
     except Exception:
@@ -178,6 +195,7 @@ _LOG_EVENT_TYPES = frozenset(
     {"progress", "thinking", "ai_response", "tool_call", "tool_result", "tool_error", "finish"}
 )
 
+
 def _result_is_failure(result: Any, error: Any, status: str = "") -> bool:
     """结果区是否按失败渲染：error 非空 / 终态为失败 / 正文是历史错误字符串。"""
     if str(error or "").strip():
@@ -186,17 +204,35 @@ def _result_is_failure(result: Any, error: Any, status: str = "") -> bool:
         return True
     return str(result or "").lstrip().startswith(_FAILED_RESULT_PREFIXES)
 
+
+def _runtime_hint(session_id, task_id):
+    """只在用户打开子任务卡时按本轮任务查询，历史记录和临时会话没有额外依赖。"""
+    if session_id and task_id:
+        try:
+            from collections.abc import Mapping
+
+            from drifox_zero.sdk import pool_for
+
+            key = "service.fox-runtime:hooks"
+            pool = pool_for(surface="ui") if callable(pool_for) else None
+            if isinstance(pool, Mapping) and key in pool and (row := pool[key](session_id, task_id=task_id)):
+                events = " → ".join(item["event"] for item in row["events"][-8:])
+                return f"Fox · {row['steps']} 步\n{events}"
+        except Exception:
+            pass
+    return ""
+
+
 def _current_facade():
     """取当前活跃窗口的子智能体门面与当前会话 id（插件未加载返回 (None, "")）。"""
     try:
-        from app.plugins.capabilities.resolve import active_main_widget
-        from app.plugins.registries.window_services import get_window_services
 
-        mw = active_main_widget()
+
+        mw = extensions_capabilities.active_main_widget()
         if mw is None:
             return None, ""
         window_id = str(getattr(mw, "_window_id", "") or "")
-        facade = get_window_services().get("subagent", window_id)
+        facade = ui_window_services.get_window_services().get("subagent", window_id)
         backend = getattr(mw, "backend", None)
         try:
             session = backend.get_current_session() if backend is not None else None
@@ -403,9 +439,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     return
                 extra["question_id"] = questions[labels.index(selected)]["event_id"]
                 action = "send"
-            response = facade.control_thread(
-                session_id, action, self._thread_id, message=message, **extra
-            )
+            response = facade.control_thread(session_id, action, self._thread_id, message=message, **extra)
             if response.get("task_ids"):
                 facade.show_session(response["turn_id"], self._agent_name)
                 feedback = ""
@@ -426,7 +460,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         """懒创建正常会话消息卡片（幂等）：首次 load 时建，隐藏时释放。"""
         if self._message_card is not None:
             return
-        from app.widgets.message_card import MessageCard
+        from drifox_zero.sdk import MessageCard
 
         self._message_card = MessageCard(
             role="assistant",
@@ -460,9 +494,24 @@ class SubAgentSessionCard(BaseSettingsCard):
                 blocks.append(pending_tool)
                 pending_tool = None
 
+        result_index = None
+        current_turn = ""
         for log in self._logs:
             log_type = str(log.get("type", "progress") or "progress")
             content = str(log.get("content", "") or "")
+            if log_type == "turn":
+                flush_pending()
+                if current_turn and current_turn == self._task_id:
+                    result_index = len(blocks)
+                current_turn = log["turn_id"]
+                blocks.append({"type": "custom", "custom_type": "subagent_turn", "data": log["data"]})
+                continue
+            if current_turn and log_type == "progress" and content.startswith("开始执行子任务: "):
+                continue
+            if log_type == "input":
+                flush_pending()
+                blocks.append({"type": "custom", "custom_type": "subagent_input", "data": {"input": content}})
+                continue
             if log_type in ("ai_response", "thinking") and not content.strip():
                 continue
             if log_type == "thinking":
@@ -515,6 +564,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             return any(
                 candidate and candidate == str(log.get(field, "") or "").strip()
                 for log in self._logs
+                if log.get("turn_id", self._task_id) == self._task_id
                 for candidate in candidates
                 for field in ("content", "result")
             )
@@ -525,7 +575,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         if fallback:
             failed = _result_is_failure(result, error, self._summary.get("status", ""))
             title = "❌ 执行失败" if failed else "✅ 执行结果"
-            blocks.append({"type": "text", "text": f"{title}\n\n{fallback}"})
+            pos = len(blocks) if result_index is None else result_index
+            blocks.insert(pos, {"type": "text", "text": f"{title}\n\n{fallback}"})
         if not blocks:
             blocks.append({"type": "text", "text": "暂无会话日志"})
         return blocks
@@ -577,42 +628,68 @@ class SubAgentSessionCard(BaseSettingsCard):
         history = getattr(store, "history", None)
         if not callable(history) or not thread_id:
             return list(logs or [])
-        history_logs: List[Dict[str, Any]] = []
+        headers = {}
+        by_turn = {}
+        read_headers = getattr(store, "turn_headers", None)
+        if callable(read_headers):
+            try:
+                headers = {row["turn_id"]: row for row in read_headers(session_id, thread_id)}
+                by_turn = {key: [] for key in headers}
+            except (TypeError, ValueError, RuntimeError) as exc:
+                logger.debug(f"[system-subagent] 读取轮次标题失败: {exc}")
         after = 0
         # manager 对单页查询有 200 条上限，翻页读取，直到事件耗尽。
         for _ in range(50):
             try:
                 events = history(session_id, thread_id, after, 200)
-            except (AttributeError, TypeError, ValueError, RuntimeError):
+            except AttributeError, TypeError, ValueError, RuntimeError:
                 break
             if not events:
                 break
             page_max = after
             for event in events:
                 page_max = max(page_max, int(event.get("seq", 0) or 0))
-                if event.get("kind") not in _LOG_EVENT_TYPES:
-                    continue
+                turn = str(event.get("turn_id") or "")
+                rows = by_turn.setdefault(turn, [])
                 payload = event.get("payload")
-                if isinstance(payload, dict):
-                    history_logs.append(dict(payload))
+                if event.get("kind") == "input" and isinstance(payload, str):
+                    rows.append({"type": "input", "content": payload})
+                elif event.get("kind") in _LOG_EVENT_TYPES and isinstance(payload, dict):
+                    rows.append(dict(payload))
             if page_max <= after:
                 break
             after = page_max
             if len(events) < 200:
                 break
 
-        if not history_logs:
+        # task_store 只覆盖当前 turn。按出现次数抵消已经记过的事件，
+        # 同一轮的重复输出和各轮同名工具均原样保留。
+        if not by_turn:
             return list(logs or [])
-        merged: List[Dict[str, Any]] = []
-        seen: set[tuple] = set()
-        for log in (*history_logs, *(logs or [])):
+        active = (self._task_id or next(reversed(by_turn))) if any(by_turn) else ""
+        rows = by_turn.setdefault(active, [])
+        overlap = Counter(self._log_key(log) for log in rows)
+        for log in logs or []:
             if not isinstance(log, dict):
                 continue
             key = self._log_key(log)
-            if key in seen:
+            if overlap[key]:
+                overlap[key] -= 1
+            else:
+                rows.append(dict(log))
+
+        merged = []
+        for number, (turn, entries) in enumerate(by_turn.items(), 1):
+            if not turn:
+                merged.extend(entries)
                 continue
-            seen.add(key)
-            merged.append(log)
+            header = headers.get(turn, {})
+            merged.append({
+                "type": "turn",
+                "turn_id": turn,
+                "data": {"number": number, "prompt": header.get("prompt", ""), "status": header.get("status", "")},
+            })
+            merged.extend(dict(entry, turn_id=turn) for entry in entries)
         return merged
 
     # ───────────────────────────────────────────────────────────
@@ -674,14 +751,21 @@ class SubAgentSessionCard(BaseSettingsCard):
         # ── 如果任务还在运行且提供了 logs_provider，启动定时轮询 ──
         self._start_polling()
 
+    def _has_active_turn(self) -> bool:
+        # 从早先的来信打开线程时，所选任务可能已经结束，后续轮次仍在执行。
+        return any(
+            row.get("type") == "turn" and row["data"].get("status") in _ACTIVE_STATUSES
+            for row in self._logs
+        )
+
     def _start_polling(self):
-        """启动定时轮询（幂等）：任务未到终态且已提供 logs_provider 时生效"""
+        """启动定时轮询（幂等）：线程还有未结束的任务且已提供 logs_provider 时生效。"""
         if self._poll_timer is not None:
             return
         if self._logs_provider is None:
             return
         status = str(self._summary.get("status", "") or "")
-        if status and status not in _ACTIVE_STATUSES:
+        if status and status not in _ACTIVE_STATUSES and not self._has_active_turn():
             return
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3000)  # 3 秒轮询（减少卡顿）
@@ -755,6 +839,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             # （摘要栏在、日志区空）。_logs/_summary 内存态仍在，全量重灌即可。
             if self._web_view is None:
                 self._ensure_web_view()
+                if self._logs_provider is not None:
+                    self._poll_update()
                 self._render_logs()
             return
         try:
@@ -820,18 +906,19 @@ class SubAgentSessionCard(BaseSettingsCard):
                     self._last_log_count = len(logs)
                     self._result_appended = bool(summary.get("result") or summary.get("error"))
                     self._render_logs()
-                    if status not in _ACTIVE_STATUSES:
+                    if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                         self._stop_polling()
                     else:
                         self._auto_scroll_latest()
                 return
 
-            log_count = len(logs)
-            if log_count == self._last_log_count:
-                # 无新日志，检查任务是否结束
+            # 流式片段可能原位增长，终态也可能只更新结果和轮次标题。
+            if logs == self._logs and all(
+                summary.get(field) == self._summary.get(field) for field in ("status", "result", "error")
+            ):
                 self._summary = summary
                 self._update_summary_bar()
-                if status not in _ACTIVE_STATUSES:
+                if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                     self._stop_polling()
                 return
 
@@ -856,8 +943,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _apply_update(self, logs, summary, status, near_bottom: bool):
         """增量更新 — 只追加新增日志，不重建页面，导航和滚动位置不变"""
-        new_logs = logs[self._last_log_count :]
-        has_new_logs = len(new_logs) > 0
+        has_new_logs = logs != self._logs
 
         # 检查是否有结果需要追加（任务刚完成）
         result = summary.get("result", "")
@@ -883,7 +969,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._auto_scroll_latest()
 
         # 如果任务完成，停止轮询
-        if status not in _ACTIVE_STATUSES:
+        if status not in _ACTIVE_STATUSES and not self._has_active_turn():
             self._stop_polling()
 
     def _auto_scroll_latest(self):
@@ -912,6 +998,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._style_status()
         count = self._summary.get("tool_call_count", 0)
         self._tool_count_lbl.setText(f"{count} 次工具调用")
+        self._tool_count_lbl.setToolTip(_runtime_hint(self._bound_session_id, self._task_id))
         mins, secs = divmod(int(self._summary.get("elapsed_seconds") or 0), 60)
         self._elapsed_lbl.setText(f"{mins:02d}:{secs:02d}")
         desc = str(self._summary.get("task_description") or "").strip()
@@ -950,9 +1037,9 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _align_composer(self):
         # 主输入卡上下各 8px 内边距，底部工具栏 44px。只跟随单行高度，避免草稿撑高右侧。
-        from app.plugins.capabilities.resolve import active_main_widget
 
-        editor = getattr(active_main_widget(), "input_area", None)
+
+        editor = getattr(extensions_capabilities.active_main_widget(), "input_area", None)
         measure = getattr(editor, "single_line_height", None)
         self._thread_controls.setMinimumHeight((measure() if callable(measure) else 44) + 16 + 44)
 
@@ -1086,7 +1173,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             content_sections_html += self._build_result_section(title, body, color, log_count)
 
         # ── 主题色变量 ──
-        from app.widgets.modules.message_bubble import ensure_bubble_contrast
+        from drifox_zero.sdk import ensure_bubble_contrast
 
         bg_color = ensure_bubble_contrast(Colors.ASSISTANT_CARD_BG, Colors.CONTENT_BG, "assistant")
         border_color = Colors.REALTIME_BORDER
@@ -1095,7 +1182,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         text_muted = Colors.TEXT_MUTED
         accent_color = Colors.REALTIME_ACCENT
 
-        from app.utils.design_tokens import chat_font_family
+        from drifox_zero.sdk import chat_font_family
 
         _font_name = chat_font_family()
 
@@ -1579,7 +1666,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             <span>{label}</span>
             <span class="log-time">{time_str}</span>
         </div>
-        <div class="log-content{' log-block' if is_block else ''}">{content_html}</div>
+        <div class="log-content{" log-block" if is_block else ""}">{content_html}</div>
     </div>
 </div>"""
 
@@ -1638,7 +1725,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 限制超长内容的显示，防止 DOM 过大导致卡顿
         if log_type in ("thinking", "ai_response") and len(content) > 10000:
             escaped = self._escape_html(content[:10000])
-            return f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>', False
+            return (
+                f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>',
+                False,
+            )
 
         escaped = self._escape_html(content)
 

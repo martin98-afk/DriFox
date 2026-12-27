@@ -3,7 +3,7 @@
 
 import pytest
 
-from app.plugins.contracts.plugin_config import (
+from plugins.extension_host.contracts.plugin_config import (
     PluginConfigField,
     PluginConfigSchema,
     parse_config_schema,
@@ -107,7 +107,7 @@ class TestPluginConfigRegistry:
         )
 
     def test_register_and_get(self):
-        from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+        from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
         reg = PluginConfigRegistry()
         schema = self._make_schema()
@@ -116,7 +116,7 @@ class TestPluginConfigRegistry:
         assert [s.plugin_name for s in reg.list_schemas()] == ["p1"]
 
     def test_register_overwrites_same_plugin(self):
-        from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+        from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
         reg = PluginConfigRegistry()
         reg.register(self._make_schema("p1"))
@@ -124,7 +124,7 @@ class TestPluginConfigRegistry:
         assert len(reg.list_schemas()) == 1
 
     def test_unregister_plugin(self):
-        from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+        from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
         reg = PluginConfigRegistry()
         reg.register(self._make_schema("p1"))
@@ -133,6 +133,6 @@ class TestPluginConfigRegistry:
         reg.unregister_plugin("p1")  # 幂等
 
     def test_get_instance_singleton(self):
-        from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+        from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
         assert PluginConfigRegistry.get_instance() is PluginConfigRegistry.get_instance()

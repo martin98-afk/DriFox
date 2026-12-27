@@ -108,7 +108,7 @@ class ContextTier(Protocol):
 1. 只读输入：不得修改 `view.llm_config` / `budget` / `target_tokens` / `stage`
 2. 异常隔离：抛错由 pipeline 捕获并跳过，本层不吞异常
 3. 幂等：同一 view 重复 apply 应产出 `saved_tokens == 0`
-4. 阈值外置：不得硬编码阈值，一律走 config（`app.core.context.config`）
+4. 阈值外置：不得硬编码阈值，一律走 config（`plugin.config.read`）
 
 **cache_impact 门控**：`invalidate` 层常态不跑，仅在 `used_tokens > budget` 真的超预算时才放行。优先保 prompt cache，只在压不下去就发不出去时牺牲前缀。
 
@@ -199,7 +199,7 @@ class ContextBudgetResolver(Protocol):
 | 症状 | 原因 |
 |---|---|
 | 模型名打到别家端点，400 | transport 把 per-request client 存进实例属性了，多 worker 串了 |
-| 改了 tier 阈值不生效 | 阈值写在 tier 里硬编码了，须走 `app.core.context.config` |
+| 改了 tier 阈值不生效 | 阈值写在 tier 里硬编码了，须走 `plugin.config.read` |
 | 插件 tier 不跑 | `should_apply` 恒 False，或 order 与内置层冲突被覆盖 |
 | 上下文完全没瘦身 | tier 全部 no-op 或 budget resolver 零注册，查日志 warning |
 | 新协议 transport 不生效 | ModelAdapter 的 `protocol_flags().extra["transport"]` 没指向该 id |

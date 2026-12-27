@@ -9,8 +9,8 @@ monkeypatch 拦 subprocess 语义：本组用例只测门禁判定函数（gate_
 import pytest
 from loguru import logger
 
-from app.core.tools import mcp_lsp_safety
-from app.core.tools.mcp_lsp_safety import (
+from plugins.tool_runtime.execution import mcp_lsp_safety
+from plugins.tool_runtime.execution.mcp_lsp_safety import (
     _SYSTEM_PLUGIN_ROOT,
     config_hash,
     confirm_by_key,
@@ -25,7 +25,7 @@ from app.core.tools.mcp_lsp_safety import (
 def _no_settings_disk_write(monkeypatch):
     """本文件用例禁止 Settings 落盘：确认迁移/白名单写真实 app.config 会污染用户配置
     （实测残留过测试条目 mcp:my-plug:fetch:<chash>）。全部改内存态。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(mcp_lsp_safety, "_PENDING_CONFIRM", set())
     monkeypatch.setattr(mcp_lsp_safety, "_SESSION_DENIED", set())
@@ -94,7 +94,7 @@ def test_non_builtin_source_need_confirm(tmp_path, log_capture):
 
 def test_confirmed_then_proceed_twice(tmp_path, log_capture):
     """确认后放行，二次启动免确认（确认白名单命中）。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     key = "mcp:my-plug:fetch"
@@ -113,7 +113,7 @@ def test_confirmed_then_proceed_twice(tmp_path, log_capture):
 
 def test_builtin_source_skips_confirmation(builtin_source, log_capture):
     """内置源免确认：确认白名单为空也直接放行。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.confirmed_plugin_servers.value or [])
@@ -144,7 +144,7 @@ def test_confirm_binds_config_content(tmp_path):
     """确认绑定启动配置指纹：同 server 名不同 args / 不同 command → 需重新确认。
 
     回归锁定：旧实现白名单 key=kind:plugin:server 不绑内容，配置被改后静默放行。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.confirmed_plugin_servers.value or [])
@@ -167,7 +167,7 @@ def test_confirm_binds_config_content(tmp_path):
 
 def test_legacy_key_migrated_on_hit(tmp_path, monkeypatch):
     """旧格式确认条目（无指纹）命中时放行，并原地替换为绑定指纹的新格式。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.confirmed_plugin_servers.value or [])
@@ -201,7 +201,7 @@ def test_need_confirm_sets_pending_and_deny_clears(tmp_path):
 
 def test_confirm_allow_whitelists_and_clears_pending(tmp_path, monkeypatch):
     """允许后：写白名单（内存）+ 清待确认，二次启动直接放行。monkeypatch 阻止真实写盘。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(
         Settings,
@@ -231,7 +231,7 @@ def test_lsp_gate_key_uses_args_attribute(monkeypatch):
     """
     from types import SimpleNamespace
 
-    from app.widgets.cards.settings.llm_settings_card import CapabilityActions
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import CapabilityActions
 
     cfg = SimpleNamespace(
         command="pyright-langserver", args=["--stdio"], plugin_name="my-lsp-plug", name="pyright"

@@ -1,0 +1,34 @@
+{"bench": "mcp", "size": 100, "case": "refresh", "phase": "before", "medians_ms": [4.2e-05, 4.2e-05, 5e-05, 4.2e-05]}
+{"bench": "mcp", "size": 100, "case": "search_exact", "phase": "before", "medians_ms": [0.053302, 0.044292, 0.04361, 0.04565]}
+{"bench": "mcp", "size": 100, "case": "nested_target", "phase": "before", "medians_ms": [0.027756, 0.021775, 0.021542, 0.022285]}
+{"bench": "mcp", "size": 100, "case": "recover", "phase": "before", "medians_ms": [0.01054, 0.011231, 0.010415, 0.010485]}
+{"bench": "mcp", "size": 100, "case": "local", "phase": "before", "medians_ms": [0.010247, 0.010739, 0.010945, 0.010435]}
+{"bench": "mcp", "size": 10000, "case": "refresh", "phase": "before", "medians_ms": [4.2e-05, 4.2e-05, 4.2e-05, 4.2e-05]}
+{"bench": "mcp", "size": 10000, "case": "search_exact", "phase": "before", "medians_ms": [5.016521, 4.389334, 4.569104, 5.1325]}
+{"bench": "mcp", "size": 10000, "case": "nested_target", "phase": "before", "medians_ms": [6.137291, 6.693375, 3.465791, 3.337312]}
+{"bench": "mcp", "size": 10000, "case": "recover", "phase": "before", "medians_ms": [0.983187, 1.087687, 0.99325, 1.054]}
+{"bench": "mcp", "size": 10000, "case": "local", "phase": "before", "medians_ms": [2.362454, 1.106264, 1.631654, 1.001423]}
+{"bench": "mcp", "size": 100, "case": "refresh", "phase": "current", "medians_ms": [0.003275, 0.003617, 0.002933, 0.003367]}
+{"bench": "mcp", "size": 100, "case": "search_exact", "phase": "current", "medians_ms": [0.01014, 0.01001, 0.012685, 0.016335]}
+{"bench": "mcp", "size": 100, "case": "nested_target", "phase": "current", "medians_ms": [0.000658, 0.000669, 0.000644, 0.000567]}
+{"bench": "mcp", "size": 100, "case": "recover", "phase": "current", "medians_ms": [0.00206, 0.00209, 0.002002, 0.001585]}
+{"bench": "mcp", "size": 100, "case": "local", "phase": "current", "medians_ms": [0.000566, 0.000558, 0.000535, 0.000567]}
+{"bench": "mcp", "size": 10000, "case": "refresh", "phase": "current", "medians_ms": [0.517983, 0.509792, 0.547308, 0.4601]}
+{"bench": "mcp", "size": 10000, "case": "search_exact", "phase": "current", "medians_ms": [0.012021, 0.011208, 0.008104, 0.010167]}
+{"bench": "mcp", "size": 10000, "case": "nested_target", "phase": "current", "medians_ms": [0.000709, 0.000687, 0.00073, 0.000687]}
+{"bench": "mcp", "size": 10000, "case": "recover", "phase": "current", "medians_ms": [0.002167, 0.002105, 0.002208, 0.002105]}
+{"bench": "mcp", "size": 10000, "case": "local", "phase": "current", "medians_ms": [0.00061, 0.00058, 0.000541, 0.000528]}
+{"bench": "replay", "phase": "before", "case": "answer", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": [], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [5191], "tools_json_tokens": [3092]}
+{"bench": "replay", "phase": "before", "case": "read", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [5371], "tools_json_tokens": [3092]}
+{"bench": "replay", "phase": "before", "case": "parallel", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read", "read", "read"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [5601], "tools_json_tokens": [3092]}
+{"bench": "replay", "phase": "before", "case": "compare", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read", "read", "read"], "requests": 2, "encoding": "o200k_base", "request_json_tokens": [5189, 5469], "tools_json_tokens": [3092, 3092]}
+{"bench": "replay", "phase": "before", "case": "symbols", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read"], "requests": 2, "encoding": "o200k_base", "request_json_tokens": [5201, 5324], "tools_json_tokens": [3092, 3092]}
+{"bench": "replay", "phase": "before", "case": "search", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["grep"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [5322], "tools_json_tokens": [3092]}
+{"bench": "replay", "phase": "before", "case": "edit", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read", "edit"], "requests": 2, "encoding": "o200k_base", "request_json_tokens": [5381, 5574], "tools_json_tokens": [3092, 3092]}
+{"bench": "replay", "phase": "current", "case": "answer", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": [], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [4588], "tools_json_tokens": [2484]}
+{"bench": "replay", "phase": "current", "case": "read", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [4768], "tools_json_tokens": [2484]}
+{"bench": "replay", "phase": "current", "case": "parallel", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read", "read", "read"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [4988], "tools_json_tokens": [2484]}
+{"bench": "replay", "phase": "current", "case": "compare", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read", "read", "read"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [4992], "tools_json_tokens": [2484]}
+{"bench": "replay", "phase": "current", "case": "symbols", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [4817], "tools_json_tokens": [2484]}
+{"bench": "replay", "phase": "current", "case": "search", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["grep"], "requests": 1, "encoding": "o200k_base", "request_json_tokens": [4726], "tools_json_tokens": [2484]}
+{"bench": "replay", "phase": "current", "case": "edit", "strict_passed": true, "files_ok": true, "evidence_ok": true, "calls": ["read", "edit"], "requests": 2, "encoding": "o200k_base", "request_json_tokens": [4779, 4972], "tools_json_tokens": [2484, 2484]}

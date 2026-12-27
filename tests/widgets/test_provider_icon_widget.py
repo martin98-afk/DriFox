@@ -35,7 +35,7 @@ class TestProviderIconWidgetLetters:
     def _make_widget(self, name, size=32):
         """直接构造 ProviderIconWidget（不挂父窗体）"""
         _ensure_qapp()
-        from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderIconWidget
 
         return ProviderIconWidget(name, size)
 
@@ -103,7 +103,7 @@ class TestProviderIconWidgetInitIconClearText:
         """DeepSeek 是内置服务商 → _text 应当为空，调用 _init_icon 走图标分支"""
         from PyQt5.QtGui import QIcon, QPixmap
 
-        from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderIconWidget
 
         _ensure_qapp()
 
@@ -116,7 +116,7 @@ class TestProviderIconWidgetInitIconClearText:
             return QIcon(pix)
 
         monkeypatch.setattr(
-            "app.widgets.cards.settings.provider_setting_card.get_provider_icon",
+            "plugins.qt_frontend.widgets.cards.settings.provider_setting_card.get_provider_icon",
             fake_get_icon,
         )
 
@@ -135,8 +135,8 @@ class TestProviderIconWidgetFontScale:
         """
         from PyQt5.QtGui import QFont, QPixmap
 
-        from app.utils import design_tokens
-        from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
+        from plugins.qt_frontend.utils import design_tokens
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderIconWidget
 
         _ensure_qapp()
 
@@ -150,7 +150,7 @@ class TestProviderIconWidgetFontScale:
 
         monkeypatch.setattr(design_tokens, "scale_font_size", spy_scale)
         # 也覆盖 widgets/cards/settings/provider_setting_card 内的引用
-        from app.widgets.cards.settings import provider_setting_card as mod
+        from plugins.qt_frontend.widgets.cards.settings import provider_setting_card as mod
 
         monkeypatch.setattr(mod, "scale_font_size", spy_scale)
 
@@ -172,7 +172,7 @@ class TestProviderIconWidgetRefreshStyle:
     """refresh_style 在主题变更时不应崩"""
 
     def test_refresh_style_no_crash(self, qtbot):
-        from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderIconWidget
 
         _ensure_qapp()
         w = ProviderIconWidget("Custom Name", 24)

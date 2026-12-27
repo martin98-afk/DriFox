@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(_PROBE_DIR)))
 sys.path.insert(0, _PROBE_DIR)
 
 import chart_viewer_perf_harness as H  # noqa: E402
-from app.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html  # noqa: E402
 
 # ── 注入锚点（正则，匹配具体值；命中数为 0 立即断言失败，禁静默） ─────────────
 _ZOOM_RE = re.compile(r"(zoomOnMouseWheel: )(true|false)")

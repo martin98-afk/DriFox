@@ -5,10 +5,13 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 
-from app.core.infra.ui_event_bus import UIEventBus
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
+from plugins.foundation.infra.ui_event_bus import UIEventBus
+from drifox_zero.capabilities.pool import CapabilityDenied
+from plugins.qt_frontend.capabilities import conversation as engine_ui
+from plugins.foundation.capabilities.ui_core import _ui_events
+from plugins.qt_frontend.capabilities import ui_core
+from plugins.foundation.utils import info_bar_guard
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 @pytest.fixture
@@ -25,7 +28,7 @@ def view(reg, name, cid, host=None):
 def test_bus_same_callback_has_two_independent_owners(reg, monkeypatch):
     bus = UIEventBus()
     monkeypatch.setattr(UIEventBus, "_instance", bus)
-    reg.register("ui.events", ui_core._ui_events)
+    reg.register("ui.events", _ui_events)
     first, second = [view(reg, name, "ui.events")() for name in ("left", "right")]
     seen = []
     for api in (first, second):
@@ -42,14 +45,14 @@ def test_bus_same_callback_has_two_independent_owners(reg, monkeypatch):
 
 
 def test_activity_listener_disposes_queued_notifications_and_detaches_once(reg, monkeypatch):
-    from app.core.conversation.service import ConversationService
+    from plugins.conversation_engine.core.conversation.service import ConversationService
 
     listeners, pending, received = [], [], []
     service = SimpleNamespace(add_activity_listener=listeners.append, remove_activity_listener=listeners.remove)
     monkeypatch.setattr(ConversationService, "get_instance", lambda: service)
-    monkeypatch.setattr(ui_core, "post_to_main", lambda fn: pending.append(fn) or True)
+    monkeypatch.setattr(info_bar_guard, "post_to_main", lambda fn: pending.append(fn) or True)
     cid = "conversation.activity"
-    reg.register(cid, ui_core._conversation_activity)
+    reg.register(cid, engine_ui._conversation_activity)
     subscribe = view(reg, "first", cid)["subscribe_states"]
     for i in range(10):
         close = subscribe(received.append)
@@ -69,7 +72,7 @@ def test_activity_listener_disposes_queued_notifications_and_detaches_once(reg, 
 def test_connect_reentering_unload_does_not_leak(reg, monkeypatch):
     bus = UIEventBus()
     monkeypatch.setattr(UIEventBus, "_instance", bus)
-    reg.register("ui.events", ui_core._ui_events)
+    reg.register("ui.events", _ui_events)
     subscribe = view(reg, "probe", "ui.events")()["subscribe"]
     original = bus.subscribe
 

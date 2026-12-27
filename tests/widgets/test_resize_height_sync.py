@@ -34,9 +34,9 @@ from PyQt5.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-from app.widgets.height_commit_batch import HeightCommitBatch  # noqa: E402
-from app.widgets.message_card import CodeWebViewer  # noqa: E402
-from app.widgets.resize_orchestrator import ResizeOrchestrator  # noqa: E402
+from plugins.qt_frontend.widgets.height_commit_batch import HeightCommitBatch  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.resize_orchestrator import ResizeOrchestrator  # noqa: E402
 
 # ---------------------------------------------------------------- L0 桩
 

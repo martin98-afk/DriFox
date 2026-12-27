@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.widgets.render_crash_queue import _MIN_INTERVAL_MS, RenderCrashQueue
+from plugins.qt_frontend.widgets.render_crash_queue import _MIN_INTERVAL_MS, RenderCrashQueue
 
 
 class _FakeViewer:
@@ -180,7 +180,7 @@ def _make_viewer() -> Any:
     返回 Any：桩对象由 ``__new__`` 构造，pyright 无法推断其动态注入的属性
     （pyqtSignal / MagicMock 存根均会误报）。
     """
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     v = CodeWebViewer.__new__(CodeWebViewer)
     v._context_lost = False
@@ -249,7 +249,7 @@ def test_webgl_count_does_not_promote_render_crash(monkeypatch):
 
 def test_counters_reset_independently_on_reuse(monkeypatch):
     """两路径计数在 reset_for_reuse 中独立清零（T11 变更指令 ④）"""
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     v = MagicMock()
     v.page.return_value = None
@@ -359,7 +359,7 @@ def test_js_ready_is_the_self_heal_success_point():
     """
     import inspect
 
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     src = inspect.getsource(CodeWebViewer._on_js_ready)
     assert "self._mark_self_heal_success()" in src

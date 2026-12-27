@@ -3,7 +3,7 @@
 
 import json
 
-from app.core.sync.meta_recorder import SyncMetaRecorder, load_state, merge_clock
+from plugins.integrations.sync.meta_recorder import SyncMetaRecorder, load_state, merge_clock
 
 
 CONFIG = {
@@ -150,8 +150,8 @@ def test_restore_enabled_plugins_marks_new_members_live(monkeypatch):
     与云端旧墓碑合并时必输（种子 vs 墓碑 → 墓碑胜），插件被静默踢出启用名单，
     UI 上表现为「没停用却显示已停用」。
     """
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.ui.config import ConfigItem, QConfig
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.qt.config import ConfigItem, QConfig
 
     class _Cfg(QConfig):
         enabled_plugins = ConfigItem("Plugin", "EnabledPlugins", ["existing"])
@@ -167,7 +167,7 @@ def test_restore_enabled_plugins_marks_new_members_live(monkeypatch):
         lambda v: rec.on_item_changed("Plugin.EnabledPlugins", rec.values.get("Plugin.EnabledPlugins"), v)
     )
     monkeypatch.setattr(
-        "app.utils.config.Settings.get_instance", classmethod(lambda cls: cfg)
+        "plugins.foundation.utils.config.Settings.get_instance", classmethod(lambda cls: cfg)
     )
 
     pm = PluginManager.__new__(PluginManager)

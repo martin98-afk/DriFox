@@ -1,22 +1,22 @@
 from unittest.mock import Mock, patch
 import pytest
-from app.core.sync import config_sync as cs
+from plugins.integrations.sync import config_sync as cs
 
 
 @pytest.mark.parametrize("state,connected,pending", [("disabled", False, False), ("idle", True, False), ("disabled", True, True)])
 def test_resume_guards(monkeypatch, tmp_path, state, connected, pending):
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
     svc = cs.ConfigSyncService()
     svc._state, svc._resume_pending = state, pending
-    with patch.object(cs.Settings, "get_instance") as get_cfg, patch.object(cs.threading, "Thread") as thread:
+    with patch.object(cs.base_configuration.Settings, "get_instance") as get_cfg, patch.object(cs.threading, "Thread") as thread:
         get_cfg.return_value.personal_cloud_connected.value = connected
         assert not svc.resume_if_bound()
         thread.assert_not_called()
 
 
 def test_disconnect_during_resume_ignores_stale_result(monkeypatch, tmp_path):
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
     svc = cs.ConfigSyncService()
     generation = svc._generation
@@ -30,15 +30,15 @@ def test_disconnect_during_resume_ignores_stale_result(monkeypatch, tmp_path):
 def test_binding_survives_stale_save(qtbot, monkeypatch, tmp_path, provider):
     """旧窗口的整份配置写入，不能改变绑定或重新激活已断开的账号。"""
     import json
-    from app.core.sync.repository import Account
-    from app.utils import secret_store
+    from plugins.integrations.sync.repository import Account
+    from plugins.foundation.utils import secret_store
 
-    cfg = cs.Settings.get_instance()
+    cfg = cs.base_configuration.Settings.get_instance()
     monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
     monkeypatch.setattr(cfg.personal_cloud_connected, "value", False)
     monkeypatch.setattr(cfg.personal_cloud_auto, "value", False)
     monkeypatch.setattr(cfg.llm_saved_providers, "value", {})
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
     monkeypatch.setattr(cs.ConfigSyncService, "_load_avatar", Mock())
     store = Mock(available=True)
@@ -83,10 +83,10 @@ def test_binding_survives_stale_save(qtbot, monkeypatch, tmp_path, provider):
 
 @pytest.mark.parametrize("auto,expected_calls", [(True, 1), (False, 0)])
 def test_resume_syncs_immediately_only_when_auto_enabled(monkeypatch, tmp_path, auto, expected_calls):
-    from app.core.sync.repository import Account
-    from app.utils.config import Settings
+    from plugins.integrations.sync.repository import Account
+    from plugins.foundation.utils.config import Settings
 
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
     svc = cs.ConfigSyncService()
     cfg = Settings.get_instance()

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.loaders import _code_cache as cc
+from plugins.extension_host.loaders import _code_cache as cc
 
 
 @pytest.fixture()
@@ -196,7 +196,7 @@ from pathlib import Path
 data_dir, tag, base = sys.argv[1], sys.argv[2], int(sys.argv[3])
 os.environ["DRIFOX_DATA_DIR"] = data_dir
 sys.path.insert(0, "__REPO_ROOT__")
-from app.plugins.loaders import _code_cache as cc
+from plugins.extension_host.loaders import _code_cache as cc
 
 # 每个进程写 10 条**互不重叠**的条目，让写入内容真正不同
 for i in range(base, base + 10):
@@ -360,8 +360,8 @@ import json, os, sys, time, importlib.util
 from pathlib import Path
 data_dir, tag, base = sys.argv[1], sys.argv[2], int(sys.argv[3])
 os.environ["DRIFOX_DATA_DIR"] = data_dir
-spec = importlib.util.spec_from_file_location("cc_under_test", "__CACHE_MODULE__")
-cc = importlib.util.module_from_spec(spec); spec.loader.exec_module(cc)
+sys.path.insert(0, "__REPO_ROOT__")
+from plugins.extension_host.loaders import _code_cache as cc
 for i in range(base, base + 10):
     cc.get_code(f"U_{tag}_{i} = {i}\\ndef register(r): pass\\n", f"/x/{tag}_{i}.py")
 cc._state["scheduled"] = False
@@ -373,7 +373,7 @@ while time.time() < deadline:
     if len(list(gate.iterdir())) >= 2: break
     time.sleep(0.0001)
 cc.flush()
-'''.replace("__CACHE_MODULE__", str(Path(cc.__file__).resolve()))
+'''.replace("__REPO_ROOT__", _repo_root())
 
     writer = tmp_path / "_concurrent_writer.py"
     writer.write_text(writer_src, encoding="utf-8")

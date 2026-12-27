@@ -19,7 +19,7 @@
     4. 禁止再放宽：DOM 语义等价不可作为断言口径。
 
 纯 Python 离屏可跑（无 QApplication、无 QWebEngineView 实例化）：
-    - app.widgets.card_render_core._render_markdown_to_html_worker(snapshot)
+    - plugins.qt_frontend.widgets.card_render_core._render_markdown_to_html_worker(snapshot)
       线程池 worker，纯 CPU，生产异步渲染的实际路径（候选 6 流式分支改动面）
     - CodeWebViewer._render_markdown_to_html(stub_host, raw_md)
       主线程入口（候选 1 主题检测链 + 候选 6 主线程分支改动面）；
@@ -70,8 +70,8 @@ from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
 
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets import card_render_core as crc  # noqa: E402
-from app.widgets import card_viewers as cv  # noqa: E402
+from plugins.qt_frontend.widgets import card_render_core as crc  # noqa: E402
+from plugins.qt_frontend.widgets import card_viewers as cv  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASELINE_PATH = os.path.join(HERE, "golden_render_baseline.json")
@@ -365,8 +365,8 @@ def collect_theme_matrix() -> dict:
        等价断言依旧成立（改造后仍须两态相同）。
     """
     from unittest.mock import patch
-    from app.utils import theme_manager as tm
-    from app.utils import theme_refresh as tr
+    from plugins.qt_frontend.utils import theme_manager as tm
+    from plugins.qt_frontend.utils import theme_refresh as tr
     impl = crc._render_markdown_to_html_cached_impl
     out = {}
     ver = iter(range(1000, 1000 + 12))

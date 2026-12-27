@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import QApplication
 
 @pytest.mark.ui
 def test_workbench_drag_after_hover_preview(ui_app, qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     tm, mw = ui_app['tm'], ui_app['chat_window']
     tm.resize(1400, 750)

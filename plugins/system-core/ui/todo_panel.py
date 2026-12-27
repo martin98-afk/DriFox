@@ -20,12 +20,13 @@
 """
 
 import json
+from time import perf_counter
 from typing import Any, Dict, List, Optional
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Colors,
     DisclosureMotion,
     ElidedLabel,
@@ -37,6 +38,14 @@ from app.plugins.sdk import (
     font_size_css,
     get_font_family_css,
 )
+
+
+class _TodoListLayout(QVBoxLayout):
+    """外层按动画高度裁切，任务始终按完整清单的行距排列。"""
+
+    def setGeometry(self, rect):
+        extra = max(0, self.sizeHint().height() - rect.height())
+        super().setGeometry(rect.adjusted(0, 0, 0, extra))
 
 
 class InlineTodoPanel(QWidget):
@@ -58,8 +67,12 @@ class InlineTodoPanel(QWidget):
         self._collapsed = True  # 默认折叠（卡片内嵌场景）
         self._tabbed = False
         self._tab_count = ""
-        # 任务列表内容签名（数据未变时跳过全量重建）
-        self._last_todos_sig: Optional[str] = None
+        # 仅保存实际参与显示的字段；进度变化不重建无关的行和旋转图标。
+        self._running: list[tuple[str, str, str]] = []
+        self._details: list[tuple[str, str, str]] = []
+        self._row_timer = QTimer(self)
+        self._row_timer.setSingleShot(True)
+        self._row_timer.timeout.connect(self._continue_rows)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -96,7 +109,7 @@ class InlineTodoPanel(QWidget):
         # 普通容器 + QVBoxLayout 的 sizeHint 永远实时准确。
         self._list_wrap = QWidget(self)
         self._list_wrap.setStyleSheet("background: transparent;")
-        self._list_layout = QVBoxLayout(self._list_wrap)
+        self._list_layout = _TodoListLayout(self._list_wrap)
         self._list_layout.setContentsMargins(0, 0, 0, 0)
         self._list_layout.setSpacing(1)  # 行式条目：紧凑行距
         # 不加尾部 stretch：它会让贴底聊天布局把剩余视口高度分给任务列表。
@@ -128,22 +141,37 @@ class InlineTodoPanel(QWidget):
         self._fit_items()
 
     def _toggle_more(self):
+        Style.style_more(self._more, self._more.isChecked())
         self._fit_items()
         self._notify_height()
 
+    def _continue_rows(self):
+        if self.isVisible():
+            self._fit_items()
+            self._motion.refresh_target()
+            self._notify_height()
+
     def _fit_items(self):
-        if not self._tabbed:
-            return
-        rows = [lay.itemAt(i).widget() for lay in (self._running_layout, self._list_layout) for i in range(lay.count())]
-        for i, row in enumerate(rows):
-            row.setVisible(i < 3 or self._more.isChecked())
-        self._more.setVisible(len(rows) > 3)
-        if len(rows) > 3:
-            Style.style_more(self._more, self._more.isChecked())
-            self._more.setText("收起任务" if self._more.isChecked() else f"展开其余 {len(rows) - 3} 项任务")
-        self._list_wrap.setVisible(
-            bool(self._list_layout.count()) and (self._more.isChecked() or self._running_layout.count() < 3)
-        )
+        self._row_timer.stop()
+        total = len(self._running) + len(self._details)
+        if total <= 3 and self._more.isChecked():
+            self._more.setChecked(False)
+            Style.style_more(self._more, False)
+        self._more.setVisible(self._tabbed and total > 3)
+        if self._tabbed and total > 3:
+            self._more.setText("收起任务" if self._more.isChecked() else f"展开其余 {total - 3} 项任务")
+        # 合并面板只为前三项建行。独立面板保留常驻任务，大清单延迟到展开时再补齐。
+        running, details = self._running, self._details
+        if self._tabbed and not self._more.isChecked():
+            running = running[:3]
+            details = details[: 3 - len(running)]
+        elif not self._tabbed and self._collapsed and len(details) > 12:
+            details = details[:3]
+        self._sync_rows(self._running_layout, running, pinned=True)
+        self._sync_rows(self._list_layout, details, pinned=False)
+        self._running_wrap.setVisible(bool(running))
+        if self._tabbed:
+            self._list_wrap.setVisible(bool(details))
 
     def is_collapsed(self) -> bool:
         return self._collapsed
@@ -152,6 +180,8 @@ class InlineTodoPanel(QWidget):
         """只收起清单；进行中常驻条始终保留。"""
         self._collapsed = collapsed
         if not self._tabbed:
+            if not collapsed and len(self._details) > self._list_layout.count():
+                self._fit_items()
             self._motion.set_expanded(not collapsed, animate=animate)
         self._header.set_expanded(not collapsed)
 
@@ -164,6 +194,8 @@ class InlineTodoPanel(QWidget):
         滚到底仍可滚出一片空白）。在高度真实出现/恢复的瞬间对账。
         """
         super().showEvent(event)
+        if self._running or self._details:
+            self._fit_items()
         lay = self.layout()
         if lay is not None:
             lay.invalidate()  # 清 QBoxLayout sizeHint 缓存（滞后一拍的根源）
@@ -190,65 +222,61 @@ class InlineTodoPanel(QWidget):
         # 兜存量脏数据：content 非 str 时 dict/list 转 JSON 文本（QLabel 只收 str）
         content = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
         priority = ((t.get("priority") or "medium") if isinstance(t, dict) else "medium") or "medium"
-        return status, content, priority
+        return str(status), content, str(priority)
 
-    def _clear_items(self) -> None:
-        """清空列表项（其余彻底销毁）
-
-        ★ ``deleteLater()`` 只是"预约删除"——在事件循环真正处理前，widget 仍挂在
-        parent 的 children 链上并继续绘制。此前只 deleteLater 不 setParent(None)，
-        旧条目残影会盖在新列表第一项上（现象：第一项重复显示上一次的最后一项）。
-        """
-        while self._list_layout.count():
-            item = self._list_layout.takeAt(0)
-            w = item.widget()
-            if w is None:
-                continue
-            w.setParent(None)  # ★ 先断开父子关系，立即停止绘制
-            w.deleteLater()
-        while self._running_layout.count():
-            item = self._running_layout.takeAt(0)
-            w = item.widget()
-            if w is None:
-                continue
-            w.setParent(None)
-            w.deleteLater()
-
-    def update_todos(self, todos: List[Dict[str, Any]]) -> None:
-        """刷新任务列表（无任务时整区 hide；非空时显示，折叠态保持不打断）
-
-        ★ 数据未变时跳过重建（内容签名比对）：卡片重建补推等路径会重复推送，
-        任务多时逐条重建 widget 成本可观；签名相同 → 渲染结果相同，直接跳过。
-        """
-        todos = list(todos or [])
-        sig = json.dumps(todos, ensure_ascii=False, sort_keys=True, default=str)
-        if sig == self._last_todos_sig:
+    def _sync_rows(self, layout, wanted, *, pinned):
+        """按内容复用，重复任务各占一行；新增长尾分批加入，不阻塞点击。"""
+        current = [layout.itemAt(i).widget()._task_fields for i in range(layout.count())]
+        if current == wanted:
             return
-        self._last_todos_sig = sig
-        self._clear_items()
-        rows = [self._item_fields(t) for t in todos]
-        done = sum(status == "completed" for status, _, _ in rows)
-        total = len(todos)
-        pct = int(round(done * 100 / total)) if total else 0
 
-        # 头部统计 + 进度条 + 折叠按钮
-        self._tab_count = f"{done}/{total}" if todos else ""
-        self._header.set_extra(f"{done}/{total} 已完成" if todos else "")
-        self._progress.setValue(pct)
-        self._progress.setVisible(0 < done < total)
-        self.setVisible(bool(todos))
-        # 进行中只在常驻区显示一次。其余任务保留原顺序，避免同时驱动两个旋转图标。
-        for status, content, priority in rows:
-            running = status == "in_progress"
-            parent = self._running_wrap if running else self._list_wrap
-            layout = self._running_layout if running else self._list_layout
-            row = self._make_item(status, content, priority, parent, pinned=running)
-            layout.addWidget(row)
+        moved = {}
+        for i in reversed(range(len(current))):
+            fields = current[i]
+            if i >= len(wanted) or fields != wanted[i]:
+                moved.setdefault(fields, []).append(layout.takeAt(i).widget())
+
+        parent = layout.parentWidget()
+        deadline = perf_counter() + 0.003
+        for i, fields in enumerate(wanted):
+            if i < len(current) and fields == current[i]:
+                continue
+            if candidates := moved.get(fields):
+                row = candidates.pop()
+            else:
+                row = self._make_item(*fields, parent, pinned=pinned)
+            layout.insertWidget(i, row)
             if parent.isVisible():
                 row.show()
-        self._running_wrap.setVisible(bool(self._running_layout.count()))
+            # 不在保留的行之间中断，避免临时错位。新推送会替换后续批次的数据。
+            if len(wanted) > 12 and i >= max(5, len(current)) and i + 1 < len(wanted) and perf_counter() >= deadline:
+                self._row_timer.start(0)
+                break
+
+        for unused in moved.values():
+            for row in unused:
+                row.hide()
+                row.setParent(None)
+                row.deleteLater()
+
+    def update_todos(self, todos: List[Dict[str, Any]]) -> None:
+        """只更新有变化的任务。隐藏的条目仍计入总数和完成进度。"""
+        running, details = [], []
+        for todo in todos or ():
+            fields = self._item_fields(todo)
+            (running if fields[0] == "in_progress" else details).append(fields)
+        if running == self._running and details == self._details:
+            return
+        self._running, self._details = running, details
+        done = sum(status == "completed" for status, _, _ in details)
+        total = len(running) + len(details)
+        self._tab_count = f"{done}/{total}" if total else ""
+        self._header.set_extra(f"{done}/{total} 已完成" if total else "")
+        self._progress.setValue(round(done * 100 / total) if total else 0)
+        self._progress.setVisible(0 < done < total)
         self._fit_items()
-        has_details = bool(self._list_layout.count())
+        self.setVisible(bool(total))
+        has_details = bool(details)
         self._collapse_btn.setVisible(has_details)
         self._header.setCursor(Qt.PointingHandCursor if has_details else Qt.ArrowCursor)
         self._header.set_expanded(not self._collapsed)
@@ -258,15 +286,7 @@ class InlineTodoPanel(QWidget):
             self._header.setToolTip("")
         self._motion.refresh_target()
 
-        # 强制本面板布局立即重算：子布局（_list_wrap）invalidate 不会即时传播到
-        # 本层 sizeHint 缓存（QBoxLayout cached geom），宿主在 heightChanged 里读
-        # panel.sizeHint() 记账，不 invalidate 会拿到滞后一拍的旧值 → 面板被按旧
-        # 高度压缩（裁切）且外层滚动上界错账。
-        lay = self.layout()
-        if lay is not None:
-            lay.invalidate()  # 清 QBoxLayout sizeHint 缓存（滞后一拍的根源）
-        self.updateGeometry()
-        self.heightChanged.emit()
+        self._notify_height()
 
     def _make_item(
         self, status: str, content: str, priority: str, parent: Optional[QWidget] = None, *, pinned: bool = False
@@ -279,6 +299,7 @@ class InlineTodoPanel(QWidget):
         """
         frame = QFrame(parent or self._list_wrap)
         frame.setObjectName("taskItem")
+        frame._task_fields = status, content, priority
         frame.setProperty("pinned", pinned)
         layout = QHBoxLayout(frame)
         Style.layout_row(layout)

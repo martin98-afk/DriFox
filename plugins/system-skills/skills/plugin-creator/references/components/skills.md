@@ -130,7 +130,7 @@ SKILL.md 里写给 AI 的指引：
 插件可以在运行时注入技能，适合「技能内容由数据驱动」的场景（从数据库读、按项目目录扫描）：
 
 ```python
-from app.plugins.registries.contribution_registry import ContributionRegistry
+from drifox_zero.sdk import contribution_registry as ContributionRegistry
 
 
 def register_dynamic_skills():
@@ -189,8 +189,8 @@ def register_dynamic_skills():
 
 - 解析与发现（`get_local_skills` / `load_skill` / `get_skill_by_name`）：这三个是 **SDK 稳定面**，可直接 import：
   ```python
-  from app.plugins.sdk import get_local_skills, load_skill, get_skill_by_name
+  from drifox_zero.sdk import get_local_skills, load_skill, get_skill_by_name
   ```
-- 动态源注册表：`app/plugins/registries/contribution_registry.py`（可 import）
+- 动态贡献入口由 `drifox_zero.sdk.contribution_registry` 导出。
 - 结构范例：本技能包（`plugin-creator`）、`ui-plugin-creator`、`meta-skill-creator`（用户目录）
 - 系统案例：`plugins/system-skills/skills/`（25 个技能，**装机环境可见**，最直接的参考）

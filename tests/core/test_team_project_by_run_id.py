@@ -112,9 +112,9 @@ class TestTabPanelHeaderIconByRunId:
         """tab_panel.set_team_project 调用链读取 run_id 粒度数据源，A/B 框互不影响。"""
         from unittest.mock import MagicMock
 
-        from app.widgets.tab_panel import TabPanel
+        from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-        with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+        with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
             panel = TabPanel()
 
         # 模拟 TeamManager.get_project_for_run_id 返回不同 run_id 的不同项目
@@ -126,7 +126,7 @@ class TestTabPanelHeaderIconByRunId:
         fake_tm.DEFAULT_TEAM = "default"
 
         with patch(
-            "app.widgets.tab_manager_window.TabManagerWindow.get_instance",
+            "plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow.get_instance",
             return_value=MagicMock(_tab_panel=panel, _windows=[]),
         ):
             # 模拟两个团队框

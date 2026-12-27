@@ -29,14 +29,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.tools.registry import DANGER_DANGEROUS, DANGER_SAFE, ToolRegistry  # noqa: E402
+from plugins.tool_runtime.toolkit.registry import DANGER_DANGEROUS, DANGER_SAFE, ToolRegistry  # noqa: E402
 
 
-@pytest.fixture(autouse=True)
-def fresh_registry():
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_tools")
 
 
 def _schema(name: str) -> dict:
@@ -200,7 +196,7 @@ class TestAliasMapCache:
     """ToolNameMapper 别名缓存：失效正确 + 公开面拷贝隔离"""
 
     def test_alias_cache_invalidated_on_registry_change(self):
-        from app.tools.tool_name_mapper import ToolNameMapper
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
         _reg("agg_alias_new", aliases=["AggAliasNew"])
         assert ToolNameMapper.to_native("AggAliasNew") == "agg_alias_new"
@@ -210,7 +206,7 @@ class TestAliasMapCache:
 
     def test_alias_map_public_copy_isolation(self):
         """ALIAS_MAP 公开面为拷贝：调用方改写不得污染内部缓存"""
-        from app.tools.tool_name_mapper import ToolNameMapper
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
         _reg("agg_alias_iso", aliases=["AggAliasIso"])
         public = ToolNameMapper.ALIAS_MAP
@@ -221,8 +217,19 @@ class TestAliasMapCache:
         assert "agg_ghost" not in ToolNameMapper.ALIAS_MAP
         assert ToolNameMapper.ALIAS_MAP["agg_alias_iso"] == ["AggAliasIso"]
 
+    def test_native_tool_without_alias_wins_until_unloaded(self):
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+
+        _reg("other_tool", aliases=["fetch_job", "FetchJob"])
+        _reg("fetch_job")
+        assert ToolNameMapper.is_known("fetch_job")
+        assert ToolNameMapper.to_native("fetch_job") == "fetch_job"
+        assert ToolNameMapper.native_names(["fetch_job", "FetchJob"]) == {"fetch_job", "other_tool"}
+        ToolRegistry.get_instance().unregister("fetch_job")
+        assert ToolNameMapper.native_names(["fetch_job", "FetchJob"]) == {"other_tool"}
+
     def test_register_alias_invalidates_cache(self):
-        from app.tools.tool_name_mapper import ToolNameMapper
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
         # 先建立缓存
         ToolNameMapper.to_native("Read")

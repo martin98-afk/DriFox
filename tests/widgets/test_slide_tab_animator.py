@@ -5,8 +5,8 @@ import pytest
 from PyQt5.QtCore import QVariantAnimation
 from PyQt5.QtWidgets import QLabel, QStackedWidget, QVBoxLayout, QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets.slide_tab_animator import SlideTabAnimator
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.slide_tab_animator import SlideTabAnimator
 
 
 @pytest.fixture(autouse=True)

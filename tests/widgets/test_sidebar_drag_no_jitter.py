@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.widgets.tab_manager_window import (
+from plugins.qt_frontend.widgets.tab_manager_window import (
     _COLLAPSED_PANEL_WIDTH,
     _DEFAULT_PANEL_WIDTH,
     _EXPANDED_MIN_CONTENT_WIDTH,
@@ -165,7 +165,7 @@ def _install_sidebar_toggled_capture(tm_window) -> list:
 
 @pytest.fixture(autouse=True)
 def _reset_tab_manager_singleton():
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -202,9 +202,9 @@ def panel(qtbot):
     """裸 TabPanel（宽度/状态机可精确驱动，同 test_sidebar_smart_collapse）"""
     from unittest.mock import patch
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     qtbot.addWidget(p)
     p.add_tab("会话A")
@@ -383,7 +383,7 @@ class TestSettleOnIdle:
         # 宿主收到后必须进入收起流程（宽度目标 / 动画 / 状态任一体现）
         import re
 
-        src = open("app/widgets/tab_manager_window.py", encoding="utf-8").read()
+        src = open("plugins/qt_frontend/widgets/tab_manager_window.py", encoding="utf-8").read()
         assert re.search(r"_tab_panel\.sidebarToggled\.connect\(\s*self\._on_sidebar_toggled\s*\)", src), (
             "宿主必须把 sidebarToggled 接到 _on_sidebar_toggled，否则折叠链断裂"
         )
@@ -406,7 +406,7 @@ class TestExpandTargetAboveCollapseLine:
         展开后宽度恰骑在折叠线上 → 动画结束瞬间被 resizeEvent 再次判折叠 →
         "双击展开又弹回收起"。
         """
-        from app.widgets.tab_manager_window import _EXPANDED_MIN_FRAME_WIDTH
+        from plugins.qt_frontend.widgets.tab_manager_window import _EXPANDED_MIN_FRAME_WIDTH
 
         assert _EXPANDED_MIN_FRAME_WIDTH == _COLLAPSE_FRAME_W, "前提：旧下限确实骑在折叠线上（164）"
         # 新下限必须离折叠线有明显余量

@@ -16,7 +16,7 @@ import queue
 
 import pytest
 
-from app.core.hooks.hook_manager import (
+from plugins.conversation_engine.core.hooks.hook_manager import (
     Hook,
     HookManager,
     HookMatchRule,
@@ -158,7 +158,7 @@ class TestWorkerConsumesFiltered:
 
     @staticmethod
     def _make_worker(q: queue.Queue):
-        worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
         w = worker_cls.__new__(worker_cls)  # 绕过 __init__：仅注入本方法依赖的状态
 
         class _Backend:

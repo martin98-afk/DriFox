@@ -6,7 +6,7 @@
 
 import re
 
-from app.widgets.message_card import _inject_context_links, _render_markdown_to_html_cached_impl
+from plugins.qt_frontend.widgets.message_card import _inject_context_links, _render_markdown_to_html_cached_impl
 
 
 def test_asks_moved_to_tail_block():
@@ -278,7 +278,7 @@ def test_inline_tag_name_does_not_swallow_followups():
 
 
 def test_plain_stream_skips_protocol_scans(monkeypatch):
-    from app.widgets import card_render_core as render
+    from plugins.qt_frontend.widgets import card_render_core as render
 
     def unexpected_scan():
         raise AssertionError("没有完整追问时不扫描代码示例和插件协议区间")

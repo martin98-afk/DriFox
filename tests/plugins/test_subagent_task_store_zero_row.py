@@ -37,8 +37,8 @@ class _WarnCapture:
 
 @pytest.fixture
 def store(tmp_path):
-    from app.plugins.capabilities.providers.db_guard import PluginDBProxy
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.capabilities.db_guard import PluginDBProxy
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     DatabaseManager._instance = None
     dbm = DatabaseManager()

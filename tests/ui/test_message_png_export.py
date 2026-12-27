@@ -7,7 +7,7 @@ from PyQt5.QtCore import QPoint, Qt, QTimer
 from PyQt5.QtGui import QContextMenuEvent, QImage
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMenu
 
-from app.widgets import card_viewers, message_png_export
+from plugins.qt_frontend.widgets import card_viewers, message_png_export
 
 pytestmark = pytest.mark.ui
 

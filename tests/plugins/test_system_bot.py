@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.contracts.stream_sink import StreamEvent
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.servo_view import servo_host_path
+from plugins.conversation_engine.contracts.stream_sink import StreamEvent
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 ROOT = Path(__file__).resolve().parents[2] / "plugins" / "system-bot"
 
@@ -30,15 +30,15 @@ def bot(qtbot, tmp_path, monkeypatch):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_web_tab(bot, qtbot, monkeypatch):
-    from app.plugins.contracts.manifest_schema import validate_manifest
-    from app.plugins.managers.plugin_manager import PluginInfo, PluginManager
+    from drifox_zero.contracts.manifest_schema import validate_manifest
+    from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
 
     manifest, warnings = validate_manifest(json.loads((ROOT / ".drifox-plugin/plugin.json").read_bytes()))
     assert not warnings
     plugin = PluginInfo("system-bot", manifest, ROOT, "system")
     assert set(plugin.icon_config or {}) == {"light", "dark"}
     monkeypatch.setitem(PluginManager.get_instance()._plugins, plugin.name, plugin)
-    from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
 
     TabManagerWindow._instance = None
     tm = TabManagerWindow.create_instance()
@@ -347,8 +347,8 @@ def test_schedule_and_template(bot, qtbot, monkeypatch):
 
 
 def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
-    from app.plugins.registries.serializer_registry import SerializerRegistry
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
     requests = []
     release = threading.Event()
@@ -952,10 +952,14 @@ def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
     )
 
 
-def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
+@pytest.mark.parametrize("with_project", [False, True], ids=["fallback", "current-project"])
+def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch, tmp_path, with_project):
     from types import SimpleNamespace
 
     c = bot.controller()
+    # 同一进程先打开主窗口时已有当前项目，显式覆盖两条路径，避免依赖执行顺序。
+    current = str(tmp_path.resolve()) if with_project else ""
+    monkeypatch.setattr(c.api, "_workspaces_locked", lambda: {"current": current})
     b = c.current
     b["hostTools"] = ["list"]
     settings = SimpleNamespace(
@@ -963,7 +967,7 @@ def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
         tool_permission_policy=SimpleNamespace(value={}),
         tool_off_behavior=SimpleNamespace(value="deny"),
     )
-    monkeypatch.setattr(bot.api.hosttools, "Settings", SimpleNamespace(get_instance=lambda: settings))
+    monkeypatch.setattr(bot.api.hosttools, "base_settings", lambda: settings)
     history = []
 
     def stream(config, messages, *rest):
@@ -979,7 +983,7 @@ def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
     key = b["id"]
     qtbot.waitUntil(lambda: bool(c.pending.get(key)))
     req = c.pending[key][0]
-    assert str(c.store.workspace) in req["detail"]
+    assert req["detail"].splitlines()[0] == f"工作目录  {current or c.store.workspace}"
     settings.tool_toggles.value["list"] = False
     c.answer(key, req, True)
     qtbot.waitUntil(lambda: not c.active)
@@ -1203,8 +1207,8 @@ def test_fetch_local_preview(bot, qtbot, monkeypatch, fmt):
 
 @pytest.fixture
 def skill_library(bot, monkeypatch, tmp_path):
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.utils.utils import invalidate_skills_cache
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.foundation.utils.utils import invalidate_skills_cache
 
     # 先初始化工具，以免替换技能目录影响宿主启动。
     bot.api.hosttools.available("preview")
@@ -1276,7 +1280,7 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
 
 
 def test_registered_skill_pack_and_project(bot, qtbot, monkeypatch, tmp_path, skill_library):
-    from app.plugins.registries.contribution_registry import ContributionRegistry
+    from plugins.extension_host.registries.contribution_registry import ContributionRegistry
     from tools.eol_guard import write_text_keep_eol
 
     c = bot.controller()
@@ -1500,6 +1504,27 @@ def test_web_storage_and_starters(bot, qtbot, tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_file_wait_without_worker_opens_bot_creator(bot, qtbot):
+    bot.controller()
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(760, 680)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    js("root.getElementById('dri-schedule').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return root.textContent.includes('新建执行 Bot')")))
+    assert not js("""return !!root.querySelector('[aria-label="执行条件任务的 Bot"]')""")
+    js("""Array.from(root.querySelectorAll('button')).find(b => b.textContent === '新建执行 Bot').click();
+        return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-create-bot:not([hidden])')")))
+    assert not js("return !!root.querySelector('.pi-settings[open]')")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_schedule_from_group_draft(bot, qtbot):
     c = bot.controller()
     c.api.invoke("team.bot.save", dict(name="编辑"))
@@ -1525,11 +1550,35 @@ def test_schedule_from_group_draft(bot, qtbot):
     assert js("return input.value") == "整理周报"
     assert not c.data["schedules"] and not c.data["jobs"]
     js("""const form=root.querySelector('.dri-schedule-editor form');
+        form.querySelector('button[type=submit]').click();return true""")
+    assert "日期和时间" in js("return root.querySelector('.dri-schedule-error').textContent")
+    js("""const form=root.querySelector('.dri-schedule-editor form');
+        form.querySelector('input[type=date]').value='2001-01-01';
+        form.querySelector('input[type=time]').value='10:00';
+        form.querySelector('button[type=submit]').click();return true""")
+    assert "晚于现在" in js("return root.querySelector('.dri-schedule-error').textContent")
+    assert not c.data["schedules"]
+    js("root.querySelector('.dri-schedule-times button').click();return true")
+    assert js("""const date=root.querySelector('.dri-schedule-once input[type=date]').value;
+        const time=root.querySelector('.dri-schedule-once input[type=time]').value;
+        const delay=new Date(date+'T'+time).getTime()-Date.now();
+        return delay>8*60000 && delay<=10*60000""")
+    assert js("return root.querySelector('.dri-schedule-error').textContent") == ""
+    js("root.querySelector('.dri-schedule-actions button[type=button]').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !root.querySelector('.pi-settings[open]')")))
+    assert js("return input.value") == "整理周报"
+    assert not c.data["schedules"]
+    js("root.getElementById('dri-schedule').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-editor form')")))
+    js("""const form=root.querySelector('.dri-schedule-editor form');
         const kind=form.querySelectorAll('select')[1];kind.value='every';kind.dispatchEvent(new Event('change'));
         form.querySelector('button[type=submit]').click();return true""")
     qtbot.waitUntil(lambda: bool(c.data["schedules"]))
     task = c.data["schedules"][0]
     assert task["targetId"] == room["id"] and task["prompt"] == "整理周报" and task["when"]["kind"] == "every"
+    qtbot.waitUntil(lambda: bool(js("""return Array.from(root.querySelectorAll('.feature-card')).some(
+        card => card.textContent.includes('发送给 群聊 · 评审') && card.textContent.includes('下次执行')
+    )""")))
 
 
 def test_bot_theme_migration(bot):
@@ -1554,7 +1603,7 @@ def test_bot_theme_migration(bot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_web_host_palette_live(bot, qtbot, monkeypatch):
-    from app.utils.theme_manager import ThemeManager
+    from plugins.qt_frontend.utils.theme_manager import ThemeManager
 
     # 重载测试会切换插件根目录。用独立的管理器读取真实系统主题，避免复用临时目录的主题索引。
     monkeypatch.setattr(ThemeManager, "_instance", None)
@@ -1784,7 +1833,7 @@ def test_read_grant_bounds(bot, tmp_path, monkeypatch):
 
     ht = bot.api.hosttools
     settings = SimpleNamespace(tool_toggles=SimpleNamespace(value={}))
-    monkeypatch.setattr(ht, "Settings", SimpleNamespace(get_instance=lambda: settings))
+    monkeypatch.setattr(ht, "base_settings", lambda: settings)
     work = tmp_path / "work"
     work.mkdir()
     (work / "doc").write_bytes(b"test")

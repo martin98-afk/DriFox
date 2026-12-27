@@ -26,10 +26,10 @@ from PyQt5.QtCore import QRect
 
 # 注意：不得在此插入 "app" 到 sys.path（见 test_main_widget_scroll_anchor.py 注释）
 
-from app.widgets.servo_view import ServoView
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.servo_view import ServoView
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
 
-_SRC_PATH = "app/main_widget.py"
+_SRC_PATH = "plugins/qt_frontend/main_widget.py"
 
 
 def _src() -> str:
@@ -91,7 +91,7 @@ def _card(lazy_rendered: bool = True, idx: int = 0):
 @pytest.fixture(autouse=True)
 def _reset_global_pages():
     """隔离模块级 _global_rendered_pages 计数器（所有权在 memory_governor）"""
-    from app.core.infra import memory_governor
+    from plugins.qt_frontend.utils import memory_governor
 
     old = memory_governor._global_rendered_pages
     memory_governor._global_rendered_pages = 0
@@ -112,7 +112,7 @@ def test_recycle_path_render_is_counted_toward_quota(monkeypatch):
     （替代旧版源码字符串断言；isinstance 门控经 monkeypatch 模块内
     MessageCard 指向轻量桩类通过，生产代码零改动。）
     """
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     class _FakeMessageCard:
         def __init__(self, idx):
@@ -505,7 +505,7 @@ def test_unload_batch_counts_before_detach_pooled_success(monkeypatch):
     防止后人把统计点挪回 detach 之后——挪回后本用例立即红（递减变 2）。
     pre/post 自检：卸载后强制 recount，pre == post 才算记账与实况一致。
     """
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     class _PoolableCard:
         def __init__(self, idx):
@@ -575,7 +575,7 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
     pre/post 自检：recount 后计数与实况一致（上方 3 批置 None 后实况只剩
     下方 2 批，初始计数按实况 5 构造）。
     """
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     class _FakeMessageCard:
         def __init__(self, idx):
@@ -646,7 +646,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
     计数流验证：初始 3（上方 3 批）→ 重建 +1 = 4 → 上方批次卸载 -3 = 1。
     pre/post 自检：卸载后 recount，计数与实况一致。
     """
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     class _FakeLazyCard:
         def __init__(self, idx):
@@ -837,7 +837,7 @@ def test_hard_quota_switch_off_falls_back_to_legacy(monkeypatch):
 
 
 def test_quota_slice_rechecks_current_viewport(monkeypatch):
-    import app.main_widget as main_widget
+    import plugins.qt_frontend.main_widget as main_widget
 
     win = _make_window()
     win._batch_cards = [[_card()] for _ in range(10)]

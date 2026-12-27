@@ -20,7 +20,7 @@ def main():
     host.resize(1200, 700)
     host.setStyleSheet("background-color: #F5EFE4;")  # 模拟暖纸底
 
-    from app.widgets.video_overlay_layer import VideoOverlayLayer
+    from plugins.qt_frontend.widgets.video_overlay_layer import VideoOverlayLayer
 
     layer = VideoOverlayLayer(host)
     layer.apply_config({

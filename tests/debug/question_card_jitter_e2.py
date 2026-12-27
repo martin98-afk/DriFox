@@ -29,9 +29,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QApplication, QSplitter, QVBoxLayout, QWidget
 
-from app.widgets.cards.card_container import BottomCardContainer, ContainerType
-from app.widgets.cards.card_manager import CardManager
-from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer, ContainerType
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager
+from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
 WID_SEQ = [0]
 

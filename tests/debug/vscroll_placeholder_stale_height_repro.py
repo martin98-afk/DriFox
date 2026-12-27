@@ -113,7 +113,7 @@ def main():
 
     # 正确行为：这个姿态下 `is_layout_height_settled()` 必须判 False，
     # 回收器因此整批保留，不会装失真占位。
-    from app.widgets.message_card import MessageCard  # noqa: E402
+    from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
     probe = MessageCard(role="assistant")
     probe._lazy_rendered = True

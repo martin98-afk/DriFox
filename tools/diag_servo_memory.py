@@ -24,7 +24,7 @@ def wait_until(check):
 
 
 def measure(count, shared):
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     owner = QWidget()
     owner.show()

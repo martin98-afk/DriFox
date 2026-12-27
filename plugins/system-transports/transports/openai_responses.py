@@ -18,6 +18,7 @@
   ``call_id``（两者不同），故本模块在流内维护 item_id → call_id 映射（局部
   变量，不落实例，遵守 ProtocolTransport 无状态纪律）。
 """
+
 from __future__ import annotations
 
 import re
@@ -25,18 +26,21 @@ from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit
 
 import httpx
-
-from app.plugins.contracts.cache_usage import cache_read_tokens
-from app.plugins.contracts.request_control import current_request
-from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
-from app.plugins.contracts.stream_validation import require_stream_finish
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
+    StreamEvent,
+    StreamInterruptedError,
     build_openai_client,
+    cache_read_tokens,
+    current_request,
     messages_to_responses_input,
     normalize_reasoning_effort,
+    require_stream_finish,
     resolve_model_capabilities,
     tools_to_responses,
+    use,
 )
+
+model_adapter_registry = use("service.conversation_engine:model_adapter_registry")
 
 # 各网关的思考增量事件名（官方 + 中转兼容）
 _SUMMARY_EVENTS = (
@@ -69,6 +73,7 @@ _TRANSIENT_ERROR_MESSAGE_MARKERS = (
     "server error",
     "internal error",
 )
+
 
 def _is_transient_stream_error(code: Any, message: Any) -> bool:
     """流内错误是否属服务端瞬态故障（值得 worker 退避重试）。"""
@@ -222,9 +227,7 @@ class OpenAIResponsesTransport:
         input_items, instructions = messages_to_responses_input(
             messages, bool(caps.get("supports_vision", True)), flags=self._protocol_flags(llm_config)
         )
-        kwargs = self.build_request_kwargs(
-            llm_config, input_items, instructions, tools, auth_headers, cap_max_tokens
-        )
+        kwargs = self.build_request_kwargs(llm_config, input_items, instructions, tools, auth_headers, cap_max_tokens)
         # 等响应头阶段的读超时：worker 注入的 client 默认 read=600s，服务端
         # 不回响应头时 create() 会静默卡到 600s（重试计数停在上一 attempt）。
         # 与 worker 首字空闲阈值（180s）同源，流开始后由看门狗兜底。
@@ -267,9 +270,9 @@ class OpenAIResponsesTransport:
         序列化器按默认 flags（全关）处理，保持旧行为。
         """
         try:
-            from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
 
-            adapter = ModelAdapterRegistry.get_instance().resolve(llm_config or {})
+
+            adapter = model_adapter_registry.ModelAdapterRegistry.get_instance().resolve(llm_config or {})
             if adapter is not None:
                 return adapter.protocol_flags(llm_config or {})
         except Exception:
@@ -332,9 +335,7 @@ class OpenAIResponsesTransport:
         max_output = llm_config.get("最大输出")
         # 空串是未填写的存量值，视为未设置（发出会被网关判为非法 max_output_tokens）
         if max_output not in (None, ""):
-            kwargs["max_output_tokens"] = (
-                cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
-            )
+            kwargs["max_output_tokens"] = cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
         if auth_headers:
             kwargs["extra_headers"] = dict(auth_headers)
         return kwargs

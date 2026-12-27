@@ -32,10 +32,10 @@ let archivingTimer = 0;
 const folds = new Map();
 let foldFrame = 0;
 let movingRows = [];
-let expandMotion = false;
-let drawContext = '';
 let query = '';
 let contentHits = new Map();
+// 仅在连续输入时复用大小写转换。按原始行弱引用，关闭搜索即释放，正文命中片段不入缓存。
+let searchText = new WeakMap();
 let contentSearchSeq = 0;
 let contentSearchTimer = 0;
 let appliedQuery = null;
@@ -46,6 +46,7 @@ let stateMemberById = new Map();
 let selectedRow = null;
 const memberOwners = new Map();
 const projected = {history:new Map(), member:new Map(), project:new Map()};
+let searchIndexPending = false;
 const limitedProjects = new Map();
 let projectCounts = new Map();
 // 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
@@ -54,6 +55,15 @@ const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
 // 快捷切换在单独的列表中进行，退出时还原原树的折叠和滚动位置。
 let searchTop = null;
 let activeKey = '';
+let activePosition = -1;
+
+// 方向键连发时沿用上一行的位置。正文命中或状态推送重排行后按稳定键重新定位。
+function resultIndex(rows) {
+    if (!activeKey) return -1;
+    const current = rows[activePosition];
+    if (current && rowKey(current) === activeKey) return activePosition;
+    return rows.findIndex(item => rowKey(item) === activeKey);
+}
 let statusFilter = '';
 let contentStatus = '';
 let contentRunning = false;
@@ -71,8 +81,7 @@ const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onI
         contentStatus = '正在搜索正文…';
         contentSearchTimer = window.setTimeout(() => searchContent(seq), 260);
     }
-    host.scrollTop = 0;
-    draw();
+    draw(null, true);
 }});
 const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, overviewMenu()));
 const closeButton = control('关闭', 'close', () => state.embedded ? closeSearch() : act('close'));
@@ -85,7 +94,16 @@ const searchInfo = el('div', 'search-info');
 const clearStatus = control('清除状态筛选', null, () => setStatusFilter(''), 'clear-status');
 const summary = el('span', 'search-summary');
 summary.setAttribute('role', 'status');
-searchInfo.append(clearStatus, summary);
+const resultCount = el('span', 'result-count');
+const resultContext = el('span', 'result-context');
+const resultProgress = el('span', 'result-progress');
+resultProgress.setAttribute('aria-hidden', 'true');
+resultProgress.append(el('i'));
+summary.append(resultCount, resultContext);
+const shortcuts = el('span', 'search-shortcuts');
+const enterLabel = el('span');
+shortcuts.append(el('kbd', null, '↑↓'), '选择', el('kbd', null, '↵'), enterLabel);
+searchInfo.append(clearStatus, summary, shortcuts, resultProgress);
 searchInfo.hidden = true;
 let renderedFootTab = null;
 let renderedHintTab = null;
@@ -143,7 +161,7 @@ search.input.addEventListener('keydown', e => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || searchTop === null) return;
     const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
     if (!step && e.key !== 'Enter') return;
-    const index = list.items.findIndex(item => rowKey(item) === activeKey);
+    const index = resultIndex(list.items);
     if (index < 0) return;
     e.preventDefault();
     if (!step) {
@@ -151,6 +169,8 @@ search.input.addEventListener('keydown', e => {
         return;
     }
     const next = Math.max(0, Math.min(list.items.length - 1, index + step));
+    if (next === index) return;
+    activePosition = next;
     activeKey = rowKey(list.items[next]);
     revealResult(next);
     syncActiveResult();
@@ -164,6 +184,11 @@ function revealResult(index) {
 }
 
 function syncActiveResult() {
+    const total = activeKey ? list.items.length : 0;
+    const position = total ? activePosition + 1 : 0;
+    resultCount.textContent = total > 1 ? position + ' / ' + total : total + ' 条';
+    resultProgress.hidden = total < 2;
+    resultProgress.firstChild.style.transform = 'scaleX(' + (total ? position / total : 0) + ')';
     const previous = host.querySelector('.key-active');
     if (previous && previous.dataset.key === activeKey) return;
     if (previous) previous.classList.remove('key-active');
@@ -177,7 +202,10 @@ function syncActiveResult() {
 }
 
 function resetSearch(next = '') {
-    if (!next) search.set('');
+    if (!next) {
+        searchText = new WeakMap();
+        search.set('');
+    }
     query = next;
     activeKey = '';
     contentStatus = '';
@@ -191,14 +219,30 @@ function resetSearch(next = '') {
     window.clearTimeout(contentSearchTimer);
 }
 
-function selectResult(item) {
+// 点击立即给出一次短反馈。实际选中态只跟随宿主，不提前改 aria-current。
+let pressRow = null;
+let pressTimer = 0;
+function clearPress() {
+    if (!pressRow) return;
+    window.clearTimeout(pressTimer);
+    pressRow.classList.remove('opening');
+    pressRow = null;
+}
+
+function selectResult(item, node) {
+    clearPress();
+    if (node && node.isConnected) {
+        pressRow = node;
+        node.classList.add('opening');
+        pressTimer = window.setTimeout(clearPress, 180);
+    }
     const hit = contentHits.get(item.session_id);
     act('select', {session_id:item.id, message_id:hit ? hit.message_id : ''});
 }
 
 function openResult(item, anchor) {
     if (item.kind === 'archived' || item.team) chatMenu(anchor, item);
-    else selectResult(item);
+    else selectResult(item, anchor === search ? host.querySelector('.key-active') : anchor.closest('.list-item'));
 }
 
 const rowKey = item => item.kind + (item.zone ? ':' + item.zone : '') + ':' + item.id;
@@ -229,7 +273,8 @@ const list = kit.list(host, {
     render: renderRow,
     equal: sameTreeItem,
     revision: () => visualRevision,
-    virtualThreshold: 100,
+    // 输入时结果数量频繁跨过阈值。搜索始终只挂载可见行，保留视口和可复用的节点。
+    virtualThreshold: () => searchTop === null ? 100 : 0,
     // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
     onRender: () => {
         scheduleResizeColumns();
@@ -238,6 +283,8 @@ const list = kit.list(host, {
     },
 });
 host.addEventListener('scroll', () => {
+    clearSessionPreview();
+    clearPress();
     if (slidingRow) stopCaptionSlide(slidingRow);
     host.classList.add('scrolling');
     scheduleResizeColumns();
@@ -277,11 +324,8 @@ function fit(text, cls, fade) {
 }
 
 // 会话/项目标题 hover 滑动：溢出时按超出量平移内层文本展示全文。
-// Servo 无合成器，CSS transition 会逐帧整幅重绘；改为 JS 低帧步进（约 12fps），
-// 每步只挪一小段，停下时也不持续耗帧。
-// 节奏参数：约 36 步走完一趟、每步 80ms（原 22 步 × 70ms 速度过快读不全文字）。
+// Servo 每次平移都可能重绘页面。按实际经过时间插值，单程最多 36 步，迟到的帧直接跳过。
 const CAPTION_SLIDE_STEPS = 36;
-const CAPTION_SLIDE_INTERVAL_MS = 80;
 // 悬停后先静置一小段再滑动：鼠标快速划过列表时不该每行都闪一下（对齐 _ElidedLabel）
 const CAPTION_SLIDE_START_DELAY_MS = 300;
 let slidingRow = null;
@@ -290,29 +334,44 @@ function startCaptionSlide(row) {
     if (!state.motion || document.hidden || host.classList.contains('run-state-scrolling')) return;
     slidingRow = row;
     // 先等待悬停意图。快速划过只取消计时器，不读尺寸也不强制布局。
-    const slide = {text: null, timer: null};
+    const slide = {box: null, text: null, timer: null};
     row._slide = slide;
-    const valid = () => row._slide === slide && row.isConnected && !document.hidden && state.motion;
+    const valid = () => row.isConnected && !document.hidden && state.motion;
     slide.timer = window.setTimeout(() => {
+        if (row._slide !== slide) return;
         if (!valid()) return stopCaptionSlide(row);
         const box = row.querySelector('.caption');
         const text = row.querySelector('.caption-text');
         if (!box || !text) return stopCaptionSlide(row);
         const overflow = text.scrollWidth - box.clientWidth;
         if (overflow <= 2) return stopCaptionSlide(row);
+        slide.box = box;
         slide.text = text;
-        const step = Math.max(3, Math.ceil(overflow / CAPTION_SLIDE_STEPS));
-        let pos = 0, dir = 1;
+        const duration = Math.max(300, Math.min(2880, overflow * 24));
+        const interval = Math.max(50, Math.ceil(duration / CAPTION_SLIDE_STEPS));
+        let start = performance.now(), returning = false, previous = 0;
         const tick = () => {
+            if (row._slide !== slide) return;
             if (!valid() || !text.isConnected) return stopCaptionSlide(row);
-            pos = Math.min(overflow, pos + dir * step);
-            // 读完一趟回到标题开头，静置指针不再循环触发 Servo 整页重绘。
-            if (pos <= 0) return stopCaptionSlide(row);
-            text.style.transform = 'translateX(-' + pos + 'px)';
-            if (pos === overflow) dir = -1;
-            slide.timer = window.setTimeout(tick, pos === overflow ? 480 : CAPTION_SLIDE_INTERVAL_MS);
+            const t = Math.max(0, Math.min(1, (performance.now() - start) / duration));
+            // 两端轻缓起停，正文保持接近匀速。尺寸只在起步时读取一次。
+            const progress = t + t * (1 - t) * (t - 0.5);
+            const pos = Math.round(overflow * (returning ? 1 - progress : progress));
+            if (returning && !pos) return stopCaptionSlide(row);
+            if (pos !== previous) {
+                if (!previous) box.dataset.slide = '';
+                // 指示线占裁切盒的 1/4，水平行程为自身宽度的三倍。
+                box.style.setProperty('--read-position', (300 * pos / overflow) + '%');
+                text.style.transform = 'translateX(-' + pos + 'px)';
+                previous = pos;
+            }
+            if (t === 1) {
+                returning = true;
+                start = performance.now() + 480;
+            }
+            slide.timer = window.setTimeout(tick, t === 1 ? 480 + interval : interval);
         };
-        tick();
+        slide.timer = window.setTimeout(tick, interval);
     }, CAPTION_SLIDE_START_DELAY_MS);
 }
 
@@ -321,6 +380,10 @@ function stopCaptionSlide(row) {
     if (!slide) return;
     if (slidingRow === row) slidingRow = null;
     window.clearTimeout(slide.timer);
+    if (slide.box) {
+        slide.box.removeAttribute('data-slide');
+        slide.box.style.removeProperty('--read-position');
+    }
     if (slide.text) slide.text.style.transform = '';
     row._slide = null;
 }
@@ -328,6 +391,11 @@ function stopCaptionSlide(row) {
 document.addEventListener('visibilitychange', () => {
     if (document.hidden && slidingRow) stopCaptionSlide(slidingRow);
 });
+function cancelCaptionSlide() {
+    if (slidingRow) stopCaptionSlide(slidingRow);
+}
+window.addEventListener('resize', cancelCaptionSlide);
+window.addEventListener('blur', cancelCaptionSlide);
 
 // 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点 / 出错红点
 function stateBadge(state) {
@@ -480,6 +548,7 @@ function apply(data) {
     }
     Object.assign(state, data);
     host.classList.toggle('motion', !!state.motion);
+    searchInfo.classList.toggle('motion', !!state.motion);
     if (!state.motion && slidingRow) stopCaptionSlide(slidingRow);
     if (archiving.size) {
         const present = new Set((state.rows || []).map(row => row.id));
@@ -573,43 +642,73 @@ function nameOf(project) {
     return Object.hasOwn(prefs.aliases, project) ? prefs.aliases[project] : project;
 }
 
-function matches(...fields) {
-    return fields.some(field => field && field.toLowerCase().includes(query));
+// 摘要中定位命中文字、合并空白和生成项目路径，只对实际挂载的结果做。
+function searchDetail(item) {
+    const snippet = item.desc.replace(/\s+/g, ' ');
+    const offset = item.term ? snippet.toLowerCase().indexOf(item.term) : -1;
+    const preview = offset > 6 ? '…' + snippet.slice(offset - 5) : snippet;
+    const context = [item.projectName, item.contextLabel].filter(Boolean).join(' · ');
+    const parts = item.bodyHit || offset >= 0 ? [preview, context] : [context, preview];
+    return parts.filter(Boolean).join(' · ');
 }
 
-// 搜索结果按会话去重，团队成员可独立进入。标题优先，同一档保留原始时间顺序。
+// 搜索结果按会话去重，团队成员可独立进入。同一档按时间顺序追加，不重新排序。
 function searchRows() {
     const filtered = state.filter !== state.filterAll;
     const archive = state.tab === 'archived';
-    const results = [];
+    const groups = [[], [], [], [], []];
     const seen = new Set();
+    const projects = new Map();
+    let keepActive = false;
     function add(row, parent) {
         if (statusFilter && !(statusFilter === 'unread' ? row.unread : stateKind(row.state) === statusFilter)) return;
         const project = parent.project;
-        const name = parent.temp ? '临时会话' : nameOf(project);
+        let info = projects.get(project);
+        if (!info) {
+            const name = nameOf(project);
+            info = {name, matched: !!query && (project.toLowerCase().includes(query) || name.toLowerCase().includes(query))};
+            projects.set(project, info);
+        }
         const member = row !== parent;
         const title = member ? row.name : row.title;
         const hit = contentHits.get(row.session_id);
         const desc = hit?.snippet || (member ? row.title : row.desc) || '';
-        const text = title.toLowerCase();
         let rank = 0;
-        if (query && text !== query) {
-            if (text.startsWith(query)) rank = 1;
-            else if (text.includes(query)) rank = 2;
-            else if (hit || matches(desc, parent.branch)) rank = 3;
-            else if (matches(project, name, parent.title)) rank = 4;
-            else return;
+        if (query) {
+            let cached = searchText.get(row);
+            if (!cached || cached.title !== title) {
+                cached = {title, lower:title.toLowerCase(), desc:null, preview:''};
+                searchText.set(row, cached);
+            }
+            const pos = cached.lower.indexOf(query);
+            if (pos === 0) rank = cached.lower === query ? 0 : 1;
+            else if (pos > 0) rank = 2;
+            else if (hit) rank = 3;
+            else {
+                if (cached.desc !== desc) {
+                    cached.desc = desc;
+                    cached.preview = desc.toLowerCase();
+                }
+                if (cached.preview.includes(query) || parent.branch?.toLowerCase().includes(query)) rank = 3;
+                else if ((parent.temp ? '临时会话'.includes(query) || project.toLowerCase().includes(query) : info.matched)
+                    || (member && parent.title.toLowerCase().includes(query))) rank = 4;
+                else return;
+            }
         }
         if (seen.has(row.id)) return;
         seen.add(row.id);
-        // 正文片段最多有 80 字前缀；窄侧栏优先露出实际匹配位置。
-        const snippet = desc.replace(/\s+/g, ' ');
-        const offset = query ? snippet.toLowerCase().indexOf(query) : -1;
-        const preview = offset > 6 ? '…' + snippet.slice(offset - 5) : snippet;
-        const context = [name, member ? parent.title : parent.branch].filter(Boolean).join(' · ');
-        const detail = hit || offset >= 0 ? [preview, context] : [context, preview];
-        results.push({...row, title, desc, project, rank, detail:detail.filter(Boolean).join(' · '),
-            kind:archive ? 'archived' : member ? 'member' : 'history', flat:true, zone:'search'});
+        // 普通会话使用固定字段快照，避免每个按键为数千行逐个枚举属性。
+        // 团队成员、临时会话和归档保留各自的额外字段。
+        const item = !member && !archive && !row.temp && !row.team ? {
+            id:row.id, session_id:row.session_id, title, desc, project, branch:row.branch,
+            team:row.team, members:row.members, selected:row.selected, pinned:row.pinned,
+            state:row.state, unread:row.unread, meta:row.meta, rank, term:query, bodyHit:!!hit,
+            projectName:info.name, contextLabel:parent.branch, kind:'history', flat:true, zone:'search',
+        } : {...row, title, desc, project, rank, term:query, bodyHit:!!hit,
+            projectName:parent.temp ? '临时会话' : info.name, contextLabel:member ? parent.title : parent.branch,
+            kind:archive ? 'archived' : member ? 'member' : 'history', flat:true, zone:'search'};
+        groups[rank].push(item);
+        if (activeKey && !keepActive && rowKey(item) === activeKey) keepActive = true;
     }
     for (const row of state.rows) {
         if (archiving.has(row.id)) continue;
@@ -618,14 +717,15 @@ function searchRows() {
             for (const member of row.members) add(member, row);
         } else add(row, row);
     }
-    if (query) results.sort((a,b) => a.rank - b.rank);
-    if (!results.some(item => rowKey(item) === activeKey)) activeKey = results.length ? rowKey(results[0]) : '';
+    const results = query ? groups[0].concat(groups[1], groups[2], groups[3], groups[4]) : groups[0];
+    if (!keepActive) activeKey = results.length ? rowKey(results[0]) : '';
     clearStatus.hidden = !statusFilter;
     clearStatus.firstChild.textContent = statusFilter ? statusNames[statusFilter] + ' ×' : '';
     filterButton.classList.toggle('filtered', !!statusFilter);
     const scope = filtered ? nameOf(state.filter) : query || statusFilter ? '' : archive ? '已归档' : '最近';
-    const hint = results.length ? contentStatus || '↑↓ 选择  ↵ ' + (archive ? '操作' : '打开') : '';
-    summary.textContent = [scope, results.length + ' 条', hint].filter(Boolean).join(' · ');
+    resultContext.textContent = (results.length && contentStatus) || scope;
+    shortcuts.hidden = !results.length || !!contentStatus || !!statusFilter;
+    enterLabel.textContent = archive ? '操作' : '打开';
     if (!results.length) {
         const short = query && query.length < 3 && !archive;
         const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
@@ -810,7 +910,7 @@ function treeRows() {
         }
     }
     if (!projects.length && !temp.length && !prefs.sections.length) {
-        result.push({id:'empty', kind:'empty', title:'通过筛选恢复项目，或点击 ＋ 新建会话'});
+        result.push({id:'empty', kind:'empty', title:'通过筛选恢复项目，或选择「新建对话」'});
     }
     return result;
 }
@@ -822,7 +922,7 @@ function pushProjectRows(result, project, rows, counts) {
         errCount: counts ? counts.error : 0});
     if (folded && !folds.has(projectKey(project))) return;
     if (!rows.length) {
-        result.push({id:'empty:'+project, kind:'empty', title:'点击 ＋ 在这个项目中新建会话'});
+        result.push({id:'empty:'+project, kind:'empty', project, title:'在此项目中新建会话'});
         return;
     }
     const limit = Math.max(4, expanded.get(project) || 4);
@@ -850,6 +950,44 @@ function rowHeight() {
     return rowHeightPx;
 }
 
+// 会话预览由 Qt 绘制，避免被 Web 视口裁切。快速扫过不读布局也不跨桥。
+let previewRow = null;
+let previewTimer = null;
+function clearSessionPreview() {
+    if (!previewRow) return;
+    if (previewTimer !== null) window.clearTimeout(previewTimer);
+    else drifox.rpc('session_preview', {}).catch(report);
+    previewTimer = null;
+    previewRow = null;
+}
+function showSessionPreview() {
+    const node = previewRow;
+    if (!node) return;
+    if (!node.isConnected || document.hidden || drag) return clearSessionPreview();
+    const item = node._item;
+    const rect = node.getBoundingClientRect();
+    const clip = host.getBoundingClientRect();
+    const top = Math.round(Math.max(rect.top, clip.top));
+    const bottom = Math.round(Math.min(rect.bottom, clip.bottom));
+    if (bottom <= top) return clearSessionPreview();
+    previewTimer = null;
+    const row = {id:item.id, title:item.title, project:item.project, state:item.state,
+        role:item.kind === 'member' ? '团队成员' : item.team ? '团队' : item.kind === 'archived' ? '已归档' : ''};
+    drifox.rpc('session_preview', {row, top, bottom}).catch(report);
+}
+function scheduleSessionPreview(node) {
+    if (node === previewRow) return;
+    clearSessionPreview();
+    if (!node || drag || document.hidden) return;
+    previewRow = node;
+    previewTimer = window.setTimeout(showSessionPreview, 800);
+}
+document.addEventListener('pointerdown', clearSessionPreview, true);
+document.addEventListener('keydown', clearSessionPreview, true);
+document.addEventListener('visibilitychange', clearSessionPreview);
+window.addEventListener('blur', clearSessionPreview);
+window.addEventListener('resize', clearSessionPreview);
+
 // ── 指针 hover 补偿 ───────────────────────────────
 // 点击归档等操作移除行后，Servo 不随 DOM 变更重算 :hover 链：指针下的新行
 // 不显示按钮（光标形状也停在旧元素上）。记下最后指针坐标，draw 后按坐标给
@@ -859,6 +997,7 @@ let pointerHoverRow = null;
 
 function clearPointerHover() {
     if (!pointerHoverRow) return;
+    if (pointerHoverRow.classList.contains('project')) syncToolbarLayout();
     pointerHoverRow.classList.remove('pointer-hover');
     pointerHoverRow = null;
 }
@@ -883,43 +1022,7 @@ document.addEventListener('pointerdown', e => {
     pointerAt = {x: e.clientX, y: e.clientY};
 }, {passive: true});
 
-function draw() {
-    if (!prefs.hidden) return;
-    const archive = state.tab === 'archived';
-    const filtered = state.filter !== state.filterAll;
-    const searching = searchTop !== null;
-    searchInfo.hidden = !searching;
-    if (!searching) filterButton.classList.remove('filtered');
-    const activeIndex = searching && activeKey ? list.items.findIndex(item => rowKey(item) === activeKey) : -1;
-    limitedProjects.clear();
-    const rows = searching ? searchRows() : archive
-        ? state.rows.filter(r => !filtered || r.project === state.filter)
-            .map(r => ({...r, kind:'archived'}))
-        : treeRows();
-    if (archive && !searching) {
-        rows.unshift({id:'archive', kind:'label', title:'已归档'});
-        if (rows.length === 1) rows.push({id:'none', kind:'empty', title:'暂无归档会话'});
-    }
-    const height = rowHeight();
-    // 虚拟列表只比较已挂载节点，交给 kit.list 即可。折叠动效需要完整旧键集合。
-    const prevByKey = new Map();
-    if (!list.isVirtual() || expandMotion) {
-        for (const it of list.items) prevByKey.set(rowKey(it), it);
-    }
-    const reused = prevByKey.size ? rows.map(item => {
-        const prev = prevByKey.get(rowKey(item));
-        return prev && sameTreeItem(prev, item) ? prev : item;
-    }) : rows;
-    // 高度展开只给用户折叠/展开动作（expandMotion）；新增会话行不做透明度淡入：
-    // Servo 下 CSS 透明度进入动画逐帧整幅重绘，且停在起始帧时新行标题会持续发灰。
-    const context = [state.tab, searching, query, statusFilter, state.filter, prefs.layout].join('\u0001');
-    const animateEnter = state.motion && prevByKey.size > 0 && context === drawContext;
-    drawContext = context;
-    const expanding = expandMotion;
-    expandMotion = false;
-    const shown = animateEnter && expanding
-        ? reused.map(item => (folds.size || prevByKey.has(rowKey(item)) ? item : {...item, expanding: true}))
-        : reused;
+function indexProjected(shown) {
     // 同一会话可同时出现在最近、项目或分区。按稳定 ID 记录所有投影位置。
     for (const lookup of Object.values(projected)) lookup.clear();
     shown.forEach((item, index) => {
@@ -930,17 +1033,54 @@ function draw() {
         else if (typeof positions === 'number') lookup.set(item.id, [positions, index]);
         else positions.push(index);
     });
+}
+
+function draw(more = null, resetTop = false) {
+    if (!prefs.hidden) return;
+    const archive = state.tab === 'archived';
+    const filtered = state.filter !== state.filterAll;
+    const searching = searchTop !== null;
+    searchInfo.hidden = !searching;
+    if (!searching) filterButton.classList.remove('filtered');
+    const activeIndex = searching ? resultIndex(list.items) : -1;
+    limitedProjects.clear();
+    const rows = searching ? searchRows() : archive
+        ? state.rows.filter(r => !filtered || r.project === state.filter)
+            .map(r => ({...r, kind:'archived'}))
+        : treeRows();
+    if (archive && !searching) {
+        rows.unshift({id:'archive', kind:'label', title:'已归档'});
+        if (rows.length === 1) rows.push({id:'none', kind:'empty', title:'暂无归档会话'});
+    }
+    const height = rowHeight();
+    // 虚拟列表只比较已挂载节点，交给 kit.list 即可。
+    const prevByKey = new Map();
+    if (!searching && !list.isVirtual()) {
+        for (const it of list.items) prevByKey.set(rowKey(it), it);
+    }
+    const shown = prevByKey.size ? rows.map(item => {
+        const prev = prevByKey.get(rowKey(item));
+        return prev && sameTreeItem(prev, item) ? prev : item;
+    }) : rows;
+    // 搜索每次按键都会换一份结果，只在收到状态补丁时才需要定位未挂载的行。
+    searchIndexPending = searching;
+    if (!searching) indexProjected(shown);
+    // 更新搜索栏后再归顶，让滚动定位和虚拟列表共用这次布局。
+    if (resetTop) host.scrollTop = 0;
     list.update(shown, height);
+    if (more) animateMore(more, shown, prevByKey);
+    if (previewRow && !previewRow.isConnected) clearSessionPreview();
     if (folds.size || movingRows.length) syncFoldRows();
     if (searching) {
         // 异步正文命中或实时状态插入行时，跟随原来选中的会话，避免回车误开别的行。
-        const index = shown.findIndex(item => rowKey(item) === activeKey);
+        const index = resultIndex(shown);
+        activePosition = index;
         if (index >= 0 && activeIndex >= 0 && activeIndex !== index) revealResult(index);
         syncActiveResult();
     }
-    // 高度过渡期间（展开/折叠 expanding/exiting）getBoundingClientRect 是中间帧，
+    // 高度过渡期间 getBoundingClientRect 是中间帧，
     // 覆盖层若此刻取坐标会停在偏上处：先回退 Web 静态点，过渡结束再重报。
-    if (!list.isVirtual() && (folds.size || shown.some(item => item.expanding))) beginRunStateAnimate();
+    if (!list.isVirtual() && folds.size) beginRunStateAnimate();
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -991,8 +1131,12 @@ function scheduleResizeColumns(delay = 64) {
         drifox.rpc('resize_columns', {rows}).catch(() => { resizeColumnsSig = ''; });
     }, delay);
 }
-host.addEventListener('focusin', () => scheduleResizeColumns(0));
-host.addEventListener('focusout', () => scheduleResizeColumns(0));
+function syncToolbarLayout() {
+    scheduleResizeColumns(0);
+    scheduleRunStateOverlay();
+}
+host.addEventListener('focusin', syncToolbarLayout);
+host.addEventListener('focusout', syncToolbarLayout);
 
 // ── 运行状态圆点：动画交给 Qt 覆盖层播放预渲染帧（见 run_state_overlay.py）──
 // Servo 无合成器：Web 内 CSS 动画每帧整幅重绘回读、steps 低频又只有 2.5~5 帧/秒。
@@ -1007,7 +1151,7 @@ let runStateAnimTimer = 0;
 function runStateOverlayState() {
     // 可见范围取滚动容器 host：行被 overflow 裁掉时 getBoundingClientRect 仍会返回
     // host 外的位置，覆盖层是整页透明窗、不受 Web 裁剪，不裁剪就会画到页头/页脚上。
-    const nodes = host.querySelectorAll('.run-state.running, .run-state.waiting');
+    const nodes = host.querySelectorAll('.run-state.running, .run-state.waiting, .state-count.running .state-dot');
     if (!nodes.length) return {items: []};
     const view = host.getBoundingClientRect();
     const items = [];
@@ -1018,7 +1162,7 @@ function runStateOverlayState() {
             || r.right <= view.left || r.left >= view.right) continue;
         items.push({
             kind: node.classList.contains('waiting') ? 'waiting' : 'running',
-            ...(node.closest('.chat-side')
+            ...(node.closest('.chat-side, .project-state-counts')
                 ? {right: Math.round((window.innerWidth - r.right) * 100) / 100}
                 : {x: Math.round(r.left * 100) / 100}),
             y: Math.round(r.top * 100) / 100,
@@ -1039,7 +1183,7 @@ function runStateOverlayState() {
 function runStateOverlaySigOf(payload) {
     return payload.items.length ? JSON.stringify(payload) : '[]';
 }
-// 行高度过渡期间（非虚拟列表的展开/折叠 expanding/exiting）：getBoundingClientRect
+// 非虚拟列表高度过渡期间：getBoundingClientRect
 // 量到的是过渡中间帧，上报后覆盖层圆点会停在偏上处（动画结束无人重测）。过渡期间
 // 回退 Web 静态点并清空覆盖层，动画结束后按最终布局重新上报。
 const ROW_ANIM_MS = 260;  // 覆盖 CSS 160/140ms 动画 + 首帧布局延迟余量
@@ -1124,12 +1268,15 @@ let hoveredToolbarRow = null;
 function trackHoveredToolbar(row) {
     if (row === hoveredToolbarRow) return;
     hoveredToolbarRow = row;
-    scheduleResizeColumns(0);
+    syncToolbarLayout();
 }
 host.addEventListener('pointerover', e => {
+    scheduleSessionPreview(e.buttons || e.target.closest?.('.chat-actions') ? null :
+        e.target.closest?.('.list-item.history, .list-item.member, .list-item.archived'));
     trackHoveredToolbar(e.target.closest?.('.list-item.project, .list-item.label') || null);
 }, {passive:true});
 host.addEventListener('pointerleave', () => {
+    clearSessionPreview();
     pointerAt = null;
     clearPointerHover();
     trackHoveredToolbar(null);
@@ -1193,30 +1340,48 @@ function setRowState(node, b, parts, item) {
     setUnread(b, parts, item);
 }
 
+function memberDescription(item) {
+    return [item.desc, item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
+}
+
+// 把默认的标题后缀移到裁切区域外。保留原始标题供搜索、读屏、重命名和拖拽使用。
+function chatCaption(button, item) {
+    const suffix = ' [分支]';
+    const title = item.title || '';
+    const tagged = item.kind !== 'member' && title.length > suffix.length && title.endsWith(suffix);
+    button.classList.toggle('branch-caption', tagged);
+    return tagged ? title.slice(0, -suffix.length) : title;
+}
+
 function updateRow(node, item) {
     const parts = node._parts;
     if (!parts) return false;
     const b = parts.b;
     if (parts.kind === 'member') {
-        const tip = [item.name, item.desc].filter(Boolean).join(' · ');
-        if (b.title !== tip) b.title = tip;
+        if (node._item.desc !== item.desc || node._item.session_id !== item.session_id)
+            b.setAttribute('aria-description', memberDescription(item));
         setRowState(node, b, parts, item);
         return true;
     }
-    if (parts.detail && parts.detail.dataset.full !== item.detail) {
-        parts.detail.textContent = item.detail;
-        parts.detail.dataset.full = item.detail;
+    if (parts.detail) {
+        node.classList.toggle('key-active', rowKey(item) === activeKey);
+        const detail = searchDetail(item);
+        if (parts.detail.dataset.full !== detail) {
+            parts.detail.textContent = detail;
+            parts.detail.dataset.full = detail;
+            parts.detail._fitSig = '';
+        }
     }
     if (parts.title !== item.title) {
         b.setAttribute('aria-label', item.title);
         parts.title = item.title;
-        parts.captionText.textContent = item.title;
-        parts.captionText.dataset.full = item.title;
+        const title = chatCaption(b, item);
+        parts.captionText.textContent = title;
+        parts.captionText.dataset.full = title;
         parts.captionText._fitSig = '';
         if (node._slide) stopCaptionSlide(node);
     }
-    const tip = [item.title, item.project, item.branch, item.desc].filter(Boolean).join(' · ');
-    if (b.title !== tip) b.title = tip;
+    if (node._item.desc !== item.desc) b.setAttribute('aria-description', item.desc || '');
     const meta = formatMeta(item.meta);
     if (parts.time.textContent !== meta) parts.time.textContent = meta;
     setRowState(node, b, parts, item);
@@ -1229,17 +1394,28 @@ function updateRow(node, item) {
     return true;
 }
 
-function chatRecycleKey(item, node) {
-    if (!item || item.kind !== 'history' || item.pinned || item.team || item.temp || item.zone === 'search'
-        || item.expanding || isFoldingRow(item) || drag || marked.size || query) return '';
+function chatRecycleKey(item, node, scrolling) {
+    if (!item || item.kind !== 'history' || item.pinned || item.team || item.temp || drag || marked.size) return '';
+    const result = item.zone === 'search';
+    if (!result && (!scrolling || query || isFoldingRow(item))) return '';
     if (node && (node._slide || node === pointerHoverRow || node.contains(document.activeElement)
         || node.matches(':hover, :active, .marked, .drop-inside, .drag-source'))) return '';
-    return item.flat ? 'flat' : 'indent';
+    if (node && (node === pressRow || node === previewRow)) return '';
+    return result ? 'result' : item.flat ? 'flat' : 'indent';
 }
 
 function renderRow(node, item) {
     const prev = node._item;
-    // 仅滚动回收会让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
+    if (pressRow === node && prev && prev.id !== item.id) clearPress();
+    if (node === previewRow && prev) {
+        if (rowKey(prev) !== rowKey(item)) clearSessionPreview();
+        else if (previewTimer === null && (prev.state !== item.state || prev.title !== item.title ||
+            prev.project !== item.project)) {
+            // kit.list 在 render 返回后才换绑 _item。
+            window.queueMicrotask(showSessionPreview);
+        }
+    }
+    // 滚动或搜索换词可让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
     if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
     if (prev && (item.section || item.kind === 'project') && prev.folded !== item.folded &&
@@ -1266,7 +1442,6 @@ function renderRow(node, item) {
     delete node.dataset.project;
     delete node.dataset.pinId;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind +
-        (item.expanding ? ' expanding' : '') +
         (item.zone === 'search' && rowKey(item) === activeKey ? ' key-active' : '');
     if (item.kind === 'label') {
         if (item.section) {
@@ -1308,6 +1483,7 @@ function renderRow(node, item) {
                 node.append(reset);
             }
             const actions = el('div', 'label-actions');
+            if (prefs.layout !== 'merged') actions.classList.add('project-actions');
             actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
                 prefs.layout === 'merged'
                     ? control('新建会话','plus',() => act('new_session'))
@@ -1327,7 +1503,11 @@ function renderRow(node, item) {
             el('span','grow','新对话'), el('span','draft-note','草稿'));
         node.title = pin ? '发送首条消息后自动置顶，点击图钉可取消' : '发送首条消息后加入分区';
     } else if (item.kind === 'empty') {
-        node.append(el('span','empty-message',item.title));
+        if (item.project) {
+            node.append(control(item.title, 'plus', () => act('new_session', {project:item.project}), 'new-in-project'));
+        } else {
+            node.append(el('span','empty-message',item.title));
+        }
     } else if (item.kind === 'more') {
         const label = item.full ? '收起显示' : '展开更多 · 还剩 ' + item.remaining + ' 条';
         node.append(control(label, null, () => {
@@ -1335,8 +1515,7 @@ function renderRow(node, item) {
                 recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);
             } else if (item.full) expanded.delete(item.id);
             else expanded.set(item.id, item.count + 4);
-            expandMotion = !item.full;
-            draw();
+            draw(item);
         },'indent'));
     } else if (item.kind === 'project') {
         const p = item.id;
@@ -1371,9 +1550,10 @@ function renderRow(node, item) {
         node.onpointerdown = e => beginDrag(e, node._item);
     } else if (item.kind === 'member' && item.zone !== 'search') {
         const b = control(item.name,null,() => {
-            selectResult(item);
+            selectResult(item, node);
         },'member-row');
-        b.title = [item.name,item.desc,item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
+        b.removeAttribute('title');
+        b.setAttribute('aria-description', memberDescription(item));
         b.lastChild.dataset.fit = '';
         b.lastChild.dataset.query = query;
         const memberState = stateBadge(item.state);
@@ -1392,11 +1572,61 @@ function renderRow(node, item) {
     }
 }
 
+// 最近和各项目的分页独立；仅用户点「展开更多」带来的新行参与，普通刷新不触发。
+function moreKey(item) {
+    return item.zone === 'recent' ? 'more:recent' : 'more:' + item.foldProject;
+}
+
+function animateMore(more, shown, prevByKey) {
+    const key = moreKey(more);
+    const previous = folds.get(key);
+    folds.delete(key);
+    if (more.full || !state.motion || document.hidden || !prevByKey.size || list.isVirtual()) return;
+    const keys = new Set();
+    let visible = 0;
+    for (const item of shown) {
+        if (moreKey(item) !== key || item.kind === 'more') continue;
+        const id = rowKey(item);
+        if (previous?.keys.has(id)) visible += previous.value;
+        else if (prevByKey.has(id)) continue;
+        keys.add(id);
+    }
+    if (!keys.size) return;
+    const from = visible / keys.size;
+    folds.set(key, {keys, from, to:1, value:from, start:performance.now(), duration:160});
+    if (!foldFrame) foldFrame = requestAnimationFrame(stepFolds);
+}
+
+function pageMotion(item) {
+    const motion = folds.get(moreKey(item));
+    return motion?.keys.has(rowKey(item)) ? motion : null;
+}
+
+// 按整组可见行数从上往下分配，只裁切边界行，不把每行都压扁。
+function clipFoldRows(level) {
+    const remaining = new Map();
+    for (const row of movingRows) {
+        const motion = row[level];
+        if (motion) remaining.set(motion, (remaining.get(motion) || 0) + row.units);
+    }
+    for (const [motion, total] of remaining) remaining.set(motion, total * motion.value);
+    for (const row of movingRows) {
+        const motion = row[level];
+        if (!motion) continue;
+        const available = remaining.get(motion);
+        row.units = Math.min(row.units, available);
+        remaining.set(motion, available - row.units);
+    }
+}
+
 function paintFoldRows() {
-    for (const {node, section, project} of movingRows) {
-        const progress = (section?.value ?? 1) * (project?.value ?? 1);
-        node.style.setProperty('--fold-height', (rowHeightPx * progress) + 'px');
-        node.style.setProperty('--fold-opacity', String(progress));
+    for (const row of movingRows) row.units = 1;
+    // 外层按内层裁切后的实际占位计算，允许分页、项目和分区同时开合。
+    clipFoldRows('page');
+    clipFoldRows('project');
+    clipFoldRows('section');
+    for (const {node, units} of movingRows) {
+        node.style.setProperty('--fold-height', (rowHeightPx * units) + 'px');
     }
 }
 
@@ -1404,7 +1634,6 @@ function syncFoldRows() {
     for (const {node} of movingRows) {
         node.removeAttribute('data-folding');
         node.style.removeProperty('--fold-height');
-        node.style.removeProperty('--fold-opacity');
     }
     movingRows = [];
     if (!folds.size || list.isVirtual()) return;
@@ -1413,9 +1642,10 @@ function syncFoldRows() {
         if (!item) continue;
         const section = folds.get('section:' + item.sectionId);
         const project = folds.get(item.foldProject);
-        if (!section && !project) continue;
+        const page = pageMotion(item);
+        if (!section && !project && !page) continue;
         node.setAttribute('data-folding', '');
-        movingRows.push({node, section, project});
+        movingRows.push({node, section, project, page});
     }
     paintFoldRows();
 }
@@ -1508,17 +1738,18 @@ function renderChat(node,item) {
             draw();
         } else if (cur.kind === 'archived') chatMenu(b, cur);
         else {
-            selectResult(cur);
+            selectResult(cur, node);
         }
     }, item.pinned || item.path || item.flat ? 'pick' : 'pick indent');
-    b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
+    b.removeAttribute('title');
+    b.setAttribute('aria-description', item.desc || '');
     const caption = el('span', 'caption');
-    const captionText = fit(item.title, 'caption-text', true);
+    const captionText = fit(chatCaption(b, item), 'caption-text', true);
     caption.append(captionText);
     let detail = null;
     if (item.zone === 'search') {
         const lines = el('span', 'result-lines');
-        detail = fit(item.detail, 'result-detail', true);
+        detail = fit(searchDetail(item), 'result-detail', false);
         lines.append(caption, detail);
         b.replaceChild(lines, b.lastChild);
     } else b.replaceChild(caption, b.lastChild);
@@ -1731,7 +1962,7 @@ function sectionMenu(anchor, id) {
 const marked = new Set();
 let selectionAnchor = '';
 function isFoldingRow(row) {
-    return folds.has('section:' + row.sectionId) || folds.has(row.foldProject);
+    return folds.has('section:' + row.sectionId) || folds.has(row.foldProject) || !!pageMotion(row);
 }
 function canDragChat(row) {
     return row.kind === 'history' && !row.team && !row.temp && !isFoldingRow(row) && row.zone !== 'search';
@@ -2154,6 +2385,10 @@ function chatMenu(anchor,item) {
 
 // 键不变时只触碰受影响的位置。项目分组会把选中项提到分页末尾，此时需要重新投影。
 function patchProjected(kind, id, fields) {
+    if (searchIndexPending) {
+        indexProjected(list.items);
+        searchIndexPending = false;
+    }
     const indexes = projected[kind].get(id);
     if (indexes === undefined) return;
     for (const i of typeof indexes === 'number' ? [indexes] : indexes) {

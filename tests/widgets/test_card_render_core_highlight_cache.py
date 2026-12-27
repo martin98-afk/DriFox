@@ -33,7 +33,7 @@ def _make_py_code(lines: int) -> str:
 
 def test_highlight_cache_hit_identical():
     """同一(内容, lang, formatter)二次调用：产物一致且命中缓存"""
-    from app.widgets.card_render_core import _highlight_block_cached, _get_formatter_cached
+    from plugins.qt_frontend.widgets.card_render_core import _highlight_block_cached, _get_formatter_cached
 
     code = _make_py_code(30)
     fmt = _get_formatter_cached()
@@ -52,7 +52,7 @@ def test_highlight_cache_hit_identical():
 
 def test_oversize_block_degraded_but_complete():
     """超 4000 字符代码块：单块降级为 escape 纯文本，内容完整、容器与复制按钮保留"""
-    from app.widgets.card_render_core import (
+    from plugins.qt_frontend.widgets.card_render_core import (
         _TAIL_CODE_WRAP_MAX_CHARS,
         _wrap_code_blocks_with_copy_button_web,
         get_markdown_instance,
@@ -78,9 +78,9 @@ def test_oversize_block_degraded_but_complete():
 
 def test_normal_block_and_formalize_keep_highlight():
     """正常规模块（含 formalize 整块渲染链路）产物仍带高亮标记"""
-    from app.widgets.card_render_core import _wrap_code_blocks_with_copy_button_web, get_markdown_instance
-    from app.widgets.render.block_render import _render_text_block
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.card_render_core import _wrap_code_blocks_with_copy_button_web, get_markdown_instance
+    from plugins.qt_frontend.widgets.render.block_render import _render_text_block
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     code = _make_py_code(30)
     md = get_markdown_instance()
@@ -100,7 +100,7 @@ def test_cache_key_isolated_by_formatter():
     """不同 formatter 实例不共享缓存条目（key 含 formatter，防跨线程产物污染）"""
     from pygments.formatters import HtmlFormatter
 
-    from app.widgets.card_render_core import _highlight_block_cached
+    from plugins.qt_frontend.widgets.card_render_core import _highlight_block_cached
 
     code = _make_py_code(10)
     fmt_a = HtmlFormatter(style="dracula", noclasses=False)
@@ -122,7 +122,7 @@ def test_cache_key_isolated_by_formatter():
 def test_repeated_code_blocks_share_toolbar_styles():
     import base64
 
-    from app.widgets.card_render_core import _wrap_code_blocks_with_copy_button_web
+    from plugins.qt_frontend.widgets.card_render_core import _wrap_code_blocks_with_copy_button_web
 
     html = _wrap_code_blocks_with_copy_button_web('<pre><code class="language-python">a &lt; b</code></pre>' * 20)
     assert html.count('data-action="copy"') == html.count('data-action="save_file"') == 20
@@ -133,17 +133,17 @@ def test_repeated_code_blocks_share_toolbar_styles():
 
 
 def test_history_lexer_preparation_is_bounded_and_only_for_deferred_code(monkeypatch):
-    from concurrent.futures import Future
     from unittest.mock import Mock
 
-    from app.widgets import card_render_core as core
-    from app.widgets.ui_helpers import render_batch_to_assistant_card
+    from plugins.qt_frontend.widgets import card_render_core as core
+    from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
     monkeypatch.setattr(core, "_LEXER_CACHE", {})
     monkeypatch.setattr(core, "_lexer_warmup", None)
-    pending = Future()
-    submit = Mock(return_value=pending)
-    monkeypatch.setattr(core._RENDER_POOL, "submit", submit)
+    pool = Mock()
+    submit = pool.tryStart
+    submit.return_value = True
+    monkeypatch.setattr(core.QThreadPool, "globalInstance", lambda: pool)
     code = "```python\nprint('你好')\n```"
     card = Mock(_output_mode=None)
 
@@ -157,8 +157,11 @@ def test_history_lexer_preparation_is_bounded_and_only_for_deferred_code(monkeyp
     submit.assert_not_called()
     render(code)
     render(code)
-    submit.assert_called_once_with(core._get_lexer_cached, "python")
-    pending.set_result(None)
+    submit.assert_called_once()
+    load = Mock()
+    monkeypatch.setattr(core, "_get_lexer_cached", load)
+    submit.call_args.args[0]()
+    load.assert_called_once_with("python")
     core._LEXER_CACHE["python"] = object()
     render(code)
     assert submit.call_count == 1
@@ -167,7 +170,7 @@ def test_history_lexer_preparation_is_bounded_and_only_for_deferred_code(monkeyp
 def test_history_lexer_worker_preserves_markup_and_copy_text(monkeypatch):
     import threading
 
-    from app.widgets import card_render_core as core
+    from plugins.qt_frontend.widgets import card_render_core as core
 
     html = '<pre><code class="language-python">if x &lt; 3: print(x)</code></pre>'
     expected = core._wrap_code_blocks_with_copy_button_web(html)
@@ -186,3 +189,19 @@ def test_history_lexer_worker_preserves_markup_and_copy_text(monkeypatch):
     core._lexer_warmup.result(timeout=5)
     assert core._wrap_code_blocks_with_copy_button_web(html) == expected
     assert len(loads) == 1 and loads[0] != threading.get_ident()
+
+
+def test_history_lexer_skips_busy_pool_and_retries(monkeypatch):
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.widgets import card_render_core as core
+
+    pool = Mock()
+    pool.tryStart.side_effect = [False, True]
+    monkeypatch.setattr(core.QThreadPool, "globalInstance", lambda: pool)
+    monkeypatch.setattr(core, "_LEXER_CACHE", {})
+    monkeypatch.setattr(core, "_lexer_warmup", None)
+    core.prewarm_history_lexer("```js\nfoo()")
+    assert core._lexer_warmup is None
+    core.prewarm_history_lexer("```js\nfoo()")
+    assert pool.tryStart.call_count == 2 and core._lexer_warmup is not None

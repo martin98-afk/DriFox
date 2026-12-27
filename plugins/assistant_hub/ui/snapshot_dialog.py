@@ -11,10 +11,10 @@ from typing import Any, Dict, List
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QListWidget, QPlainTextEdit
 
-from app.plugins.sdk import ComboBox, install_fast_wheel
+from drifox_zero.sdk import ComboBox, install_fast_wheel
 
-from app.plugins.sdk import Colors, font_size_css
-from app.plugins.sdk import get_font_family_css
+from drifox_zero.sdk import Colors, font_size_css
+from drifox_zero.sdk import get_font_family_css
 
 from .overlays import OverlayBase, _dialog_btn
 

@@ -22,7 +22,7 @@ import sys
 from PyQt5.QtGui import QTextCharFormat, QTextCursor
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.bottom_input_area import (
+from plugins.qt_frontend.widgets.bottom_input_area import (
     _FILE_MENTION_PATH_PROP,
     _FILE_MENTION_TYPE,
     SendableTextEdit,

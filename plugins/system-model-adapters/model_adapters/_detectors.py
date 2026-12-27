@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict
 
-from app.plugins.sdk import detect_provider_family
+from drifox_zero.sdk import detect_provider_family
 
 # gpt-<主版本号>：主版本 >=5 走 Responses API（chat/completions 不透传 reasoning）。
 # 不逐版本加前缀：gpt-6-luna 曾因只认 gpt-5 前缀漏判（2026-11-07）。

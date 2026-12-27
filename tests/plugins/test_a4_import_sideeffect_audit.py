@@ -10,13 +10,13 @@
 import pytest
 from loguru import logger
 
-from app.plugins.loaders._ast_guard import audit_dangerous_imports
-from app.plugins.loaders.plugin_tool_loader import (
+from drifox_zero.loaders._ast_guard import audit_dangerous_imports
+from plugins.tool_runtime.loaders.plugin_tool_loader import (
     load_plugin_tools,
     unload_plugin_tools,
 )
-from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
-from app.tools.registry import ToolRegistry
+from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 
@@ -29,7 +29,7 @@ def _make_tool_plugin(root, plugin_name: str, body: str, tool_name: str):
 
 def _load_with_settings_enabled(plugin_name: str, plugin_root, log_capture):
     """按 P0-1 口径把测试插件临时加入 enabled_plugins（结束还原）。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.enabled_plugins.value or [])

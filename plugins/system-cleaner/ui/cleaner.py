@@ -2,7 +2,7 @@
 """UI 组件 — 缓存行 + 风格化弹窗
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 from typing import Optional
@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import BodyLabel, MaskDialogBase, TransparentPushButton, isDarkTheme
+from drifox_zero.sdk import BodyLabel, MaskDialogBase, TransparentPushButton, isDarkTheme
 
 from .icons import svg_pixmap
 from .scanner import _format_size
@@ -123,7 +123,10 @@ class _CacheItemRow(QWidget):
         layout.setSpacing(10)
 
         self._checkbox = QCheckBox(self)
+        self._checkbox.setAccessibleName(self._label)
+        self._checkbox.setAccessibleDescription(self._tip)
         self._checkbox.setChecked(self._checked)
+        self._checkbox.setEnabled(False)
         self._checkbox.setFixedSize(20, 20)
         self._checkbox.stateChanged.connect(self._on_toggled)
         self._update_checkbox_style()
@@ -147,7 +150,7 @@ class _CacheItemRow(QWidget):
         self._name_label = _ElidedLabel(self._label, self, min_chars=0)
         self._name_label.setStyleSheet(f"color: {_tc_init}; background: transparent; font-size: 13px;")
         # 名称列吸收多余宽度；窄宽度下允许压到省略号（右侧大小始终保留）
-        self._name_label.setToolTip(self._label)
+        self._name_label.setToolTip(f"{self._label}\n{self._tip}" if self._tip else self._label)
         layout.addWidget(self._name_label, 1)
 
         _tcs_init = "rgba(255,255,255,0.45)" if self._is_dark else "rgba(0,0,0,0.45)"
@@ -193,8 +196,8 @@ class _CacheItemRow(QWidget):
             if c.isValid():
                 chip_bg = f"rgba({c.red()},{c.green()},{c.blue()},30)"
         else:
-            alpha = 0.45 if self._is_dark else 0.35
-            color = f"rgba(255,255,255,{alpha:.2f})" if self._is_dark else f"rgba(0,0,0,{alpha:.2f})"
+            # QtSvg 不支持用 QSS 的 rgba() 表示描边，未选中时也要看得清图标。
+            color = "#b2b9c5" if self._is_dark else "#626d7e"
             chip_bg = "rgba(128,128,128,0.10)"
         self._icon_label.setPixmap(svg_pixmap(self._icon, color, size=16, dpr=self.devicePixelRatioF()))
         if hasattr(self, "_icon_chip"):
@@ -204,7 +207,7 @@ class _CacheItemRow(QWidget):
         ff = self._font_family
         fs = self._font_size
         checked = self._checkbox.isChecked()
-        opacity = 1.0 if checked else 0.35
+        opacity = 1.0 if self._checkbox.isEnabled() else 0.45
 
         if not hasattr(self, "_is_dark"):
             self._is_dark = isDarkTheme()
@@ -254,8 +257,16 @@ class _CacheItemRow(QWidget):
             }}
         """)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 侧栏缩窄时先让装饰图标让位，保留名称、复选框和大小。
+        self._icon_chip.setVisible(event.size().width() >= 264)
+
     def mousePressEvent(self, event):
-        self._checkbox.setChecked(not self._checkbox.isChecked())
+        if event.button() == Qt.LeftButton and self._checkbox.isEnabled():
+            self._checkbox.click()
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def _on_toggled(self):
@@ -273,7 +284,9 @@ class _CacheItemRow(QWidget):
 
     def set_size(self, size_bytes: int):
         self._size_bytes = size_bytes
+        self.setCursor(Qt.PointingHandCursor if size_bytes > 0 else Qt.ArrowCursor)
         if size_bytes < 0:
+            self._checkbox.setChecked(False)
             self._size_label.setText("N/A")
             self._checkbox.setEnabled(False)
         elif size_bytes == 0:
@@ -284,6 +297,9 @@ class _CacheItemRow(QWidget):
             self._size_label.setText(_format_size(size_bytes))
             self._checkbox.setEnabled(True)
         self._update_styles()
+
+    def can_clean(self) -> bool:
+        return self._size_bytes > 0
 
     def get_size(self) -> int:
         return self._size_bytes if self.is_checked() else 0
@@ -357,7 +373,7 @@ class _StyledCleanerDialog(MaskDialogBase):
             f"font-size: {max(8, fs - 1)}px; line-height: 1.6;"
         )
         layout.addWidget(content_lb)
-
+        layout.addSpacing(20)
         layout.addStretch()
 
         btn_layout = QHBoxLayout()
@@ -533,7 +549,7 @@ def _styled_cleaner_confirm(
     default_yes: bool = False,
 ) -> bool:
     """系统清理插件确认弹窗 — 从父链查找卡片缓存的颜色"""
-    tc = "rgba(255,255,255,0.9)"
+    tc = "rgba(255,255,255,0.9)" if isDarkTheme() else "rgba(0,0,0,0.88)"
     ff = ""
     fs = 14
     theme_colors: dict = {}
@@ -549,7 +565,7 @@ def _styled_cleaner_confirm(
             break
         p = p.parent()
 
-    accent_bg = theme_colors.get("accent", "") or ("#62a0ea" if isDarkTheme() else "#2878dc")
+    accent_bg = theme_colors.get("danger") or "#bd3434"
     card_bg = theme_colors.get("content_bg", "#2a2a2e" if isDarkTheme() else "#ffffff")
     border_c = theme_colors.get("border", "rgba(128,128,128,0.15)")
     hover_bg = theme_colors.get("hover_bg", "rgba(255,255,255,0.08)" if isDarkTheme() else "rgba(0,0,0,0.06)")
@@ -575,7 +591,7 @@ def _styled_cleaner_confirm(
 
 def _styled_cleaner_info(parent: QWidget, title: str, text: str, *, color_source: Optional[QWidget] = None):
     """系统清理插件信息弹窗 — 从父链查找卡片缓存的颜色"""
-    tc = "rgba(255,255,255,0.9)"
+    tc = "rgba(255,255,255,0.9)" if isDarkTheme() else "rgba(0,0,0,0.88)"
     ff = ""
     fs = 14
     theme_colors: dict = {}

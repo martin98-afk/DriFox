@@ -10,7 +10,7 @@
 import pytest
 from PyQt5.QtWidgets import QMenu, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 
@@ -36,7 +36,7 @@ def test_priority_override(fresh_registry):
 
 def test_message_card_injection(qtbot, fresh_registry):
     """消息卡片菜单注入：插件项追加到菜单末尾；enabled False 置灰；点击触发 action_func"""
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     calls = []
 
@@ -69,7 +69,7 @@ def test_message_card_injection(qtbot, fresh_registry):
 
 def test_message_card_injection_empty(fresh_registry):
     """无插件注册 → 注入零项（菜单结构不变）"""
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     viewer = CodeWebViewer.__new__(CodeWebViewer)
     menu = QMenu()
@@ -82,7 +82,7 @@ def test_message_card_injection_empty(fresh_registry):
 
 def test_tab_panel_injection(qtbot, fresh_registry):
     """tab 菜单注入：插件项追加；点击触发 action_func（context 含 tab_index）"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     calls = []
 

@@ -5,8 +5,8 @@ import sys
 
 import pytest
 
-from app.widgets.cards.settings.web_settings_page import _document
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.cards.settings.web_settings_page import _document
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
 
 @pytest.fixture
@@ -80,6 +80,28 @@ def test_theme_grid_and_grouped_rows_reflow(settings_dom, qtbot):
         )
         assert js("document.body.scrollWidth <= window.innerWidth + 1")
     assert js("state.values.theme") == "1"
+
+
+def test_setting_reveal_survives_rebuild_without_reusing_removed_rows(settings_dom):
+    _, js = settings_dom
+    assert js("""(() => {
+        const key = 'plugin["选项"]';
+        const rows = state.sections[0].rows;
+        rows[0].key = key;
+        render();
+        if (!window.__revealSetting(key, false)) return false;
+        const old = document.querySelector('.search-target');
+        render();
+        const active = document.querySelector('.search-target');
+        if (active === old || active?.dataset.setting !== key) return false;
+        window.__revealSetting('mode', false);
+        if (active.classList.contains('search-target')) return false;
+        const [removed] = rows.splice(1, 1);
+        render();
+        rows.push(removed);
+        render();
+        return !document.querySelector('.search-target') && window.__revealSetting('absent', false) === null;
+    })()""")
 
 
 def test_dropdown_keyboard_and_anchor(settings_dom, qtbot):

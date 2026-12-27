@@ -9,7 +9,7 @@ models.dev 映射 / family 能力。
 models.dev 快照无此供应商记录，模型列表留空（用户手动填或刷新）。
 """
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 
 def register(registry):

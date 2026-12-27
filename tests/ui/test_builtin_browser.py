@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.plugin_webview import WebView
-from app.widgets.servo_view import servo_host_path
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 
 @pytest.mark.ui
@@ -59,7 +59,7 @@ def test_workbench_recent_page_and_nonadjacent_browser_opener(ui_app, qtbot, mon
     from PyQt5.QtCore import QPoint, Qt
     from PyQt5.QtTest import QTest
 
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=30000)
     registry = UIPluginRegistry.get_instance()
@@ -140,7 +140,7 @@ def test_failed_card_constructor_releases_widget(qtbot):
     from PyQt5.QtCore import QCoreApplication, QEvent
     from PyQt5.QtWidgets import QWidget
 
-    from app.plugins.registries.ui_plugin_registry import _create_floating_card
+    from plugins.qt_frontend.ui_plugin_registry import _create_floating_card
 
     parent = QWidget()
     qtbot.addWidget(parent)
@@ -191,7 +191,7 @@ def test_video_routing_uses_same_servo_view_as_other_remote_pages(ui_app, qtbot,
     """视频、普通网页共用远程视图。本地文档切回隔离视图。"""
     from PyQt5.QtCore import QUrl
 
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
@@ -271,7 +271,7 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
         )
     from ui_plugin_system_browser import browser_window
     from ui_plugin_system_browser.browser_window import _get_current_card
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     # 保留实际的标签创建、远程视图挂载和工具栏命中，不向外部视频网站发请求。
     opened = []

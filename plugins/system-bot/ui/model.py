@@ -9,9 +9,15 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any
 
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for, use
 
 from .store import uid
+
+mcp_clients = use("service.tool_runtime:mcp_clients")
+model_adapter_registry = use("service.conversation_engine:model_adapter_registry")
+pipeline = use("service.conversation_engine:pipeline")
+serializer_registry = use("service.conversation_engine:serializer_registry")
+transport_registry = use("service.conversation_engine:transport_registry")
 
 
 def capability(name: str) -> Callable[..., Any]:
@@ -84,28 +90,37 @@ class Cancellation:
 
 
 def stream(config, messages, tools, session, token):
-    from app.core.context.pipeline import ContextPipeline
-    from app.core.workers.protocol_dispatch import resolve_transport_target
-    from app.plugins.contracts.message_serializer import ProtocolFlags, SerializeContext
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
-    from app.plugins.registries.serializer_registry import SerializerRegistry
-    from app.plugins.registries.transport_registry import TransportRegistry
-    from app.plugins.sdk import build_openai_client, resolve_extra_headers, resolve_model_capabilities
 
-    adapter = ModelAdapterRegistry.get_instance().resolve(config)
+    from drifox_zero.sdk import (
+        ProtocolFlags,
+        SerializeContext,
+        build_openai_client,
+        resolve_extra_headers,
+        resolve_model_capabilities,
+        resolve_transport_target,
+    )
+
+    adapter = model_adapter_registry.ModelAdapterRegistry.get_instance().resolve(config)
     flags = adapter.protocol_flags(config) if adapter else ProtocolFlags()
     target = resolve_transport_target(config, flags)
     transport = (
-        TransportRegistry.get_instance().resolve(target) if isinstance(target, str) or target is None else target
+        transport_registry.TransportRegistry.get_instance().resolve(target)
+        if isinstance(target, str) or target is None
+        else target
     )
     if transport is None or (isinstance(target, str) and target != transport.id):
         raise ValueError("所选模型的传输插件未加载")
-    projected = ContextPipeline().project_for_send(messages, config).messages
+    projected = pipeline.ContextPipeline().project_for_send(messages, config).messages
     api = None
     if transport.id != "openai_responses":
         vision = bool(resolve_model_capabilities(config).get("supports_vision", True))
         ctx = SerializeContext(supports_vision=vision, flags=replace(flags, use_responses_api=False))
-        api = SerializerRegistry.get_instance().resolve(flags.serializer_id).serialize(projected, ctx).messages
+        api = (
+            serializer_registry.SerializerRegistry.get_instance()
+            .resolve(flags.serializer_id)
+            .serialize(projected, ctx)
+            .messages
+        )
     key = config.get("API_KEY") or ""
     headers = {}
     if config.get("认证方式") == "bce":
@@ -136,9 +151,9 @@ def schema(name, description, *fields):
 
 
 def mcp_schemas():
-    from app.tools.mcp_tools import MCPClientManager
 
-    return {s["function"]["name"]: s for s in MCPClientManager.get_instance().get_tool_schemas()}
+
+    return {s["function"]["name"]: s for s in mcp_clients().get_tool_schemas()}
 
 
 def allowed_tools(bot, folder):
@@ -206,9 +221,9 @@ def execute(name, args, tools, folder, ask, token):
         with path.open("xb") as file:
             file.write(content.encode())
         return "已创建 " + path.name
-    from app.tools.mcp_tools import MCPClientManager
 
-    manager = MCPClientManager.get_instance()
+
+    manager = mcp_clients()
     bound = manager.nested_target(name)
     if not bound or not ask(name, json.dumps(args, ensure_ascii=False, indent=2)):
         return ToolFailure("工具已断开或用户拒绝")
@@ -221,20 +236,35 @@ class Calls:
     """兼容仅首块携带 ID、后续只带 index 和一次性交付完整参数的传输器。"""
 
     def __init__(self):
-        self.rows = {}
+        self._rows = {}
         self.indices = {}
+        self._pieces = {}
+
+    @property
+    def rows(self):
+        # 只在消费调用时合并分片。读取中间状态后仍可继续追加或由完整参数覆盖。
+        for key, parts in self._pieces.items():
+            self._rows[key]["function"]["arguments"] = "".join(parts)
+        self._pieces.clear()
+        return self._rows
 
     def add(self, event):
         key = event.tool_call_id or self.indices.get(event.index)
         if not key:
             key = uid()
         self.indices[event.index] = key
-        row = self.rows.setdefault(key, dict(id=key, type="function", function=dict(name="", arguments="")))
+        row = self._rows.get(key)
+        if row is None:
+            row = self._rows[key] = dict(id=key, type="function", function=dict(name="", arguments=""))
         if event.name:
             row["function"]["name"] = event.name
         if event.thought_signature:
             row["thought_signature"] = event.thought_signature
         if event.type == "tool_args_delta":
-            row["function"]["arguments"] += event.text
+            parts = self._pieces.get(key)
+            if parts is None:
+                parts = self._pieces[key] = [row["function"]["arguments"]]
+            parts.append(event.text)
         elif event.type == "tool_call_done" and event.arguments:
+            self._pieces.pop(key, None)
             row["function"]["arguments"] = event.arguments

@@ -6,9 +6,9 @@ from time import perf_counter
 import pytest
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from app.ui import ExpandSettingCard
-from app.utils.design_tokens import Animations
-from app.widgets.cards.settings.expand_height_mixin import DynamicHeightExpandCardMixin
+from plugins.qt_frontend.qt import ExpandSettingCard
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.cards.settings.expand_height_mixin import DynamicHeightExpandCardMixin
 
 pytestmark = pytest.mark.perf
 

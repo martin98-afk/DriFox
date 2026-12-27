@@ -35,10 +35,10 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.card_viewers import CodeWebViewer
-from app.widgets.render import BlockCache, RenderCtx
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx
 
-_SRC_VIEWERS = Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
+_SRC_VIEWERS = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
 
 def _ensure_qapp():
     return QApplication.instance() or QApplication(sys.argv)

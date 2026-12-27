@@ -37,8 +37,7 @@ def third_party_plugin(tmp_path, monkeypatch):
     # 平台模块：注册 GatewayPlatformDef
     (plug / "pt_awesome.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from app.gateway.base import BasePlatformAdapter\n"
-        "from app.plugins.contracts.gateway_platform import GatewayPlatformDef\n"
+        "from drifox_zero.sdk import BasePlatformAdapter, ChatInfo, GatewayPlatformDef, SendResult\n"
         "\n"
         "class PtAwesomeAdapter(BasePlatformAdapter):\n"
         "    platform_id = 'pt-awesome'\n"
@@ -72,22 +71,22 @@ def third_party_plugin(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     # 旁路 _is_plugin_enabled（测试只验扫描 + 注册语义，不卷入 PluginManager）
-    from app.plugins.loaders import runtime_component_loader as rcl
+    from plugins.extension_host.loaders import runtime_component_loader as rcl
 
     monkeypatch.setattr(rcl, "_plugin_roots", lambda: [tmp_path / "plugins"])
     monkeypatch.setattr(rcl, "_is_plugin_enabled", lambda name: True)
     # 隔离 app_data_dir：避免污染真实用户目录
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     yield tmp_path
-    from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+    from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
     GatewayPlatformRegistry.get_instance().unregister_source("plugin:pt-awesome")
 
 
 def _loader_for_gateways():
     """构造独立的 RuntimeComponentLoader 实例（不触发全局 watcher）。"""
-    from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
-    from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+    from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
     return RuntimeComponentLoader("gateways", GatewayPlatformRegistry.get_instance())
 
@@ -100,7 +99,7 @@ def _loader_for_gateways():
 class TestThirdPartyFullChain:
     def test_loader_scans_and_registers_with_source(self, third_party_plugin):
         """loader 扫描 → registry 注册（source='plugin:pt-awesome'）。"""
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
         reg = GatewayPlatformRegistry.get_instance()
         loaded = _loader_for_gateways().scan_roots()
@@ -113,8 +112,8 @@ class TestThirdPartyFullChain:
 
     def test_manager_picks_up_third_party_adapter(self, third_party_plugin):
         """PlatformManager._load_adapters 拾取第三方平台，adapter 自报 platform_id。"""
-        from system_im_core.manager import PlatformManager
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from im_services.core.manager import PlatformManager
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
         # 1) 扫临时插件目录 → 注册 def
         _loader_for_gateways().scan_roots()
@@ -150,9 +149,9 @@ class TestThirdPartyConfigChain:
           - 通过 PluginConfigStore.set_values 写入临时 app_data_dir
           - 用 builder 读 store.get(key)，断言读出的 token 与写入一致
         """
-        from app.plugins.contracts.plugin_config import parse_config_schema
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
-        from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+        from plugins.extension_host.contracts.plugin_config import parse_config_schema
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
         # 1) 注册 config_schema（模拟 PluginManager 扫描 plugin.json 的行为）
         schema = parse_config_schema(
@@ -174,14 +173,14 @@ class TestThirdPartyConfigChain:
         PluginConfigRegistry.get_instance().register(schema)
         try:
             # 2) 第三方插件 def：配置自管（闭包读本插件存储）
-            from app.plugins.loaders import runtime_component_loader as rcl
+            from plugins.extension_host.loaders import runtime_component_loader as rcl
 
             rcl._plugin_roots()  # sanity: fixture 已 monkeypatch
 
-            from app.plugins.contracts.gateway_platform import GatewayPlatformDef
+            from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
 
             def _values() -> dict:
-                from app.plugins.managers.plugin_config_store import PluginConfigStore
+                from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
                 store = PluginConfigStore()
                 return {"bot_token": store.get("pt-awesome", "bot_token") or ""}
@@ -190,7 +189,7 @@ class TestThirdPartyConfigChain:
                 return bool(_values()["bot_token"]), "Bot Token 未配置"
 
             # 3) 写入用户配置（模拟设置面板保存）
-            from app.plugins.managers.plugin_config_store import PluginConfigStore
+            from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
             PluginConfigStore().set_values("pt-awesome", {"bot_token": "e2e-user-token"})
 
@@ -230,7 +229,7 @@ class TestUserOverridesSystem:
         loader.proxy 的 occupied 覆盖判定。本测试仅断言扫描行为契约不变：
         临时 user 根下第三方插件经 scan_roots 后出现在 registry 中。
         """
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
         _loader_for_gateways().scan_roots()
         d = GatewayPlatformRegistry.get_instance().get("pt-awesome")

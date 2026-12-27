@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import QLineEdit
 
 
 def test_route_only_matching_events_and_propagate_result(qapp):
-    from app.utils.ui_event_guard import install_event_guard
+    from plugins.qt_frontend.utils.ui_event_guard import install_event_guard
 
     class Listener(QObject):
         def eventFilter(self, obj, event):
@@ -33,7 +33,7 @@ def test_route_only_matching_events_and_propagate_result(qapp):
 
 
 def test_plain_typing_skips_text_selection(qtbot, monkeypatch):
-    from app.utils import mac_text_keys
+    from plugins.qt_frontend.utils import mac_text_keys
 
     editor = QLineEdit()
     qtbot.addWidget(editor)

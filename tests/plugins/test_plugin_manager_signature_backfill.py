@@ -15,7 +15,7 @@ import pytest
 
 def _make_pm():
     """最小化 PluginManager 实例（沿用 mcp_cache 测试的构造口径）。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager.__new__(PluginManager)
     pm._initialized = True
@@ -48,7 +48,7 @@ def test_backfill_idempotent_when_already_set():
 
 def test_initialize_hit_defers_signature(monkeypatch):
     """命中路径：签名置 None + singleShot(2000, 补算) 被调度，不同步算。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager.__new__(PluginManager)
     pm._initialized = False
@@ -64,12 +64,7 @@ def test_initialize_hit_defers_signature(monkeypatch):
 
     scheduled = []
 
-    class _FakeQTimer:
-        @staticmethod
-        def singleShot(msec, callback):
-            scheduled.append((msec, callback))
-
-    monkeypatch.setattr("PyQt5.QtCore.QTimer", _FakeQTimer)
+    monkeypatch.setattr("plugins.foundation.infra.dispatch.call_later", lambda ms, fn: scheduled.append((ms, fn)))
     monkeypatch.setattr(pm, "_migrate_split_system_states", lambda: None)
     monkeypatch.setattr(pm, "_try_load_from_discovery_cache", lambda: True)
     monkeypatch.setattr(pm, "_restore_enabled_from_settings", lambda: None)

@@ -8,9 +8,9 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent, QPoint
 from PyQt5.QtWidgets import QToolButton, QWidget
 
-from app.utils.utils import get_icon
-from app.widgets.custom_title_bar import _PageGridMenu
-from app.widgets.tab_panel import _PluginGridMenu
+from plugins.qt_frontend.utils.appearance import get_icon
+from plugins.qt_frontend.widgets.custom_title_bar import _PageGridMenu
+from plugins.qt_frontend.widgets.tab_panel import _PluginGridMenu
 
 pytestmark = pytest.mark.perf
 

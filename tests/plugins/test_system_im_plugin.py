@@ -82,17 +82,16 @@ def test_manifest_declares_system_plugin():
     assert data["name"] == "system-im"
     assert data["type"] == "system"
     assert data["components"]["ui"] is True
-    prefixes = data["module_prefixes"]
-    for prefix in ("system_im_core", "system_im_engine", "system_im_service"):
-        assert prefix in prefixes
+    assert data["components"]["services"] is True
+    assert "module_prefixes" not in data
     caps = set(data["capabilities"])
-    assert {"engine.session", "engine.session.resume", "session.persist"} <= caps
+    assert {"session.background", "model.enumerate", "provider.list", "agent.read", "project.read"} <= caps
+    assert caps.isdisjoint({"engine.session", "engine.session.resume", "session.persist", "model.config", "host.raw"})
 
 
-def test_core_loader_registers_core_package():
+def test_service_package_uses_local_core():
     """core 包按固定名注册，子模块可被正常 import（engine/service 依赖它）。"""
-    _load_ui_module().core_loader.load_core()
-    import system_im_core.manager as manager_mod
+    import im_services.core.manager as manager_mod
 
     assert hasattr(manager_mod, "create_platform_manager")
 
@@ -110,7 +109,17 @@ def test_platform_row_state_mapping():
     for info, expected in cases:
         row = card_mod._PlatformRow("wecom", "企业微信")
         row.update_state(info)
-        assert row.state_label.text() == expected, info
+        assert row.state_label.text() == expected
+    info = {"enabled": True, "connected": False, "available": True, "connecting": True, "connecting_seconds": 19}
+    row.update_state(info)
+    assert row.state_label.text() == "连接中（已等待 19 秒）"
+    assert not row.reconnect_btn.isEnabled()
+    row.update_state({**info, "connecting": False})
+    assert row.state_label.text() == "未连接"
+    assert row.reconnect_btn.isEnabled()
+    row.update_state({**info, "running": False})
+    assert row.state_label.text() == "服务已停止"
+    assert not row.reconnect_btn.isEnabled(), info
 
 
 def test_platform_row_forwards_toggle_and_reconnect(monkeypatch):
@@ -124,48 +133,97 @@ def test_platform_row_forwards_toggle_and_reconnect(monkeypatch):
     assert fake.calls == [("set_platform_enabled", "feishu", True), ("restart_platform", "feishu")]
 
 
-def test_register_ui_registers_service_and_settings_card(monkeypatch):
-    """register_ui：服务进 WindowServiceRegistry 全局槽 + 设置卡挂 plugins 分区。"""
+def test_session_provider_controls_platform_services_independently_of_settings(qapp, monkeypatch):
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from drifox_zero.sdk import GatewayPlatformDef
+    from im_services.core.platforms import platforms
+    from im_services.gateway import GatewayService
+
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "get_instance", lambda: reg)
+    ensure_registered("ui")
     ui = _load_ui_module()
-    fake = _FakeService()
+    caps = reg.build_pool(plugin="system-im", host=None, surface="ui", declared=_manifest()["capabilities"])
+    from im_services import register_services
+    from drifox_zero.capabilities.bootstrap import reload_system
+    monkeypatch.setattr(GatewayService, "_instance", None)
+    svc = GatewayService()
+    calls = []
+    monkeypatch.setattr(GatewayService, "get_instance", lambda: svc)
+    monkeypatch.setattr(svc, "start", lambda: calls.append("start"))
+    monkeypatch.setattr(svc, "shutdown", lambda: calls.append("shutdown"))
+    reg.register("plugin.config.read", lambda _: lambda k, default: default, surface="ui", owner="core:ui")
 
-    class _Registry:
-        def __init__(self):
-            self.cards = []
-
+    class Registry:
         def register_settings_card(self, *args, **kwargs):
-            self.cards.append((args, kwargs))
+            assert args[:2] == ("system-im", "im_gateway")
+            assert kwargs["section"] == "plugins"
 
-    monkeypatch.setattr(ui, "_ensure_service", lambda: fake)
-    monkeypatch.setattr(ui, "_service_enabled_pref", lambda: True)
-    registry = _Registry()
+    cid = "service.system-im:register_platform"
+    consumer = reg.build_pool(plugin="test-adapter", surface="ui", host=None, declared={cid})
+    def attach(ready):
+        definition = GatewayPlatformDef("sample", "演示", lambda: None)
+        return ready[cid]("test-adapter", definition)
+
+    handle = consumer.inject(cid, attach)
     try:
-        ui.register_ui(registry)
-        assert fake.calls == [("start",)]
-        assert len(registry.cards) == 1
-        args, kwargs = registry.cards[0]
-        assert args[0] == "system-im" and args[1] == "im_gateway"
-        assert kwargs["section"] == "plugins"
+        assert handle.snapshot()["status"] == "waiting"
+        ui.register_ui(Registry())
+        assert calls == []
+        register_services(caps)
+        assert calls == ["start"]
+        assert platforms.get("sample").source == "plugin:test-adapter"
+        assert handle.snapshot()["status"] == "active"
+        old = consumer[cid]
+        assert caps["service.system-im:control"]("status")["ok"]
+        from plugins.integrations.capabilities.platform import im_action
 
-        from app.plugins.registries.window_services import get_window_services
+        assert im_action("control")("status")["ok"]
+        from drifox_zero.sdk import get_platform_manager
+        from unittest.mock import MagicMock
 
-        assert get_window_services().get("im_gateway") is fake
+        assert get_platform_manager() is None
+        manager = MagicMock()
+        svc._manager = manager
+        controls = get_platform_manager()
+        assert not hasattr(controls, "get_adapter")
+        controls.rebuild_plugin_platforms("sample", restart_if_running=True)
+        manager.rebuild_plugin_platforms.assert_called_once_with("sample", restart_if_running=True)
+        ui.register_ui(Registry())
+        assert calls == ["start"]
+        assert reload_system("conversation_engine", enabled=False)
+        assert calls == ["start", "shutdown"]
+        manager.remove_adapters.assert_called_once_with(["sample"], wait=True)
+        assert get_platform_manager() is None
+        assert platforms.get("sample") is None
+        assert handle.snapshot()["status"] == "waiting"
+        with pytest.raises(PermissionError):
+            old("test-adapter", None)
+        assert reload_system("conversation_engine")
+        assert platforms.get("sample")
+        manager.activate_platform.assert_called_once_with("sample")
+        handle()
+        assert platforms.get("sample") is None
     finally:
-        ui.unload_ui()
-    assert get_window_services().get("im_gateway") is None
+        handle()
+        reg.release_plugin("system-im")
 
 
 def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
     """卡片刷新：总开关随 running 同步，平台行数量与注册表一致。"""
     card_mod = _load_card_module()
-    from app.plugins.contracts.gateway_platform import GatewayPlatformDef
-    from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+    from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
+    from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
     reg = GatewayPlatformRegistry.get_instance()
     for pid, name in (("wecom", "企业微信"), ("feishu", "飞书")):
         reg.register(
             GatewayPlatformDef(platform_id=pid, display_name=name, adapter_factory=lambda cfg: None, source="test:im")
         )
+    monkeypatch.setattr(
+        card_mod, "caps_for", lambda cid, **kw: lambda: [(d.platform_id, d.display_name) for d in reg.list_platforms()]
+    )
     fake = _FakeService(
         {
             "running": True,
@@ -217,3 +275,19 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
         assert not card._timer.isActive()
     finally:
         reg.unregister_source("test:im")
+
+def test_empty_gateway_distinguishes_enabled_from_connected(monkeypatch, qtbot):
+    card_mod = _load_card_module()
+    status = {"running": True, "session_count": 0, "platforms": {}}
+    monkeypatch.setattr(card_mod, "_resolve_service", lambda: _FakeService(status))
+    monkeypatch.setattr(card_mod, "caps_for", lambda *args, **kwargs: lambda: [])
+    card = card_mod.ImGatewaySettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    assert card._service_switch.isChecked()
+    assert card._service_state.text() == "已开启，等待接入平台"
+    assert card._empty_label.isVisible() and "安装并启用" in card._empty_label.text()
+    status["running"] = False
+    card._refresh()
+    assert card._service_state.text() == "已停止"
+    assert not card._service_switch.isChecked()

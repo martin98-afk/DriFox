@@ -28,7 +28,7 @@ app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscree
 
 def grab_skeleton_source() -> str:
     """拿到 _load_skeleton 里拼骨架的那段 f-string 源码（不实例化 WebView）。"""
-    src = (_ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    src = (_ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
     i = src.find("def _load_skeleton")
     j = src.find("def _on_js_ready", i)
     return src[i:j]

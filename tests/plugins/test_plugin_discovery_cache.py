@@ -19,8 +19,8 @@ from unittest.mock import patch
 
 import pytest
 
-import app.plugins.managers.plugin_manager as pm_mod
-from app.plugins.managers.plugin_manager import PluginManager
+import plugins.extension_host.managers.plugin_manager as pm_mod
+from plugins.extension_host.managers.plugin_manager import PluginManager
 
 
 def _make_plugin(base: Path, name: str, manifest_extra: dict | None = None) -> Path:
@@ -62,11 +62,11 @@ def _make_pm(env: _Env, monkeypatch) -> PluginManager:
     # Settings 相关：不碰真实单例（allow_user_override 默认 True）
     fake_settings = SimpleNamespace(allow_user_override=SimpleNamespace(value=True))
     monkeypatch.setattr(
-        "app.utils.config.Settings.get_instance", classmethod(lambda cls: fake_settings)
+        "plugins.foundation.utils.config.Settings.get_instance", classmethod(lambda cls: fake_settings)
     )
     monkeypatch.setattr(pm_mod, "ensure_deps_on_path", lambda p: None)
     # 缓存落盘路径按方案口径 get_app_data_dir()/cache/——patch 指向隔离目录
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: env.data)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: env.data)
     # initialize/rescan 的 UI 与 Settings 副作用不在本测试面
     monkeypatch.setattr(pm, "_restore_enabled_from_settings", lambda: None)
     monkeypatch.setattr(pm, "_migrate_split_system_states", lambda: None)
@@ -244,3 +244,76 @@ def test_plugins_dir_signature_detects_manifest_content_change(tmp_path, monkeyp
         "manifest 内容变更后 rescan 不得短路（旧实现正是走此分支吞掉变更）"
     )
     assert any("Rescan done" in m for m in logs), "rescan 应完成全量重扫"
+
+
+def test_startup_reuses_verified_signature_without_masking_a_later_save(tmp_path, monkeypatch):
+    from tools.eol_guard import write_text_keep_eol
+
+    env = _Env(tmp_path)
+    root = _make_plugin(env.system, "sample")
+    manifest = root / ".drifox-plugin/plugin.json"
+    pm = None
+    for _ in range(2):
+        pm = _make_pm(env, monkeypatch)
+        monkeypatch.setattr(pm, "_schedule_preload_plugin_tools", lambda: None)
+        with patch.object(pm, "_plugins_dir_signature", wraps=pm._plugins_dir_signature) as calls:
+            pm.initialize(env.data)
+        assert calls.call_count == 1
+        assert pm._last_scan_signature == pm._plugins_dir_signature(include_mtime=False)
+
+    old = manifest.stat()
+    write_text_keep_eol(manifest, manifest.read_text().replace("1.0.0", "2.0.0"))
+    os.utime(manifest, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert pm is not None
+    pm._backfill_scan_signature()
+    assert [plugin.name for plugin in pm.rescan(load_ui=False)["changed"]] == ["sample"]
+    updated = pm.get_plugin("sample")
+    assert updated is not None and updated.version == "2.0.0"
+
+
+def test_discovery_uses_current_directory_time(tmp_path, monkeypatch):
+    """模拟子目录已创建清单、上级枚举的目录修改时间仍滞后的情形。"""
+    from contextlib import contextmanager
+
+    env = _Env(tmp_path)
+    root = _make_plugin(env.system, "sample")
+    pm = _make_pm(env, monkeypatch)
+    scandir = os.scandir
+
+    @contextmanager
+    def stale_directory(path):
+        with scandir(path) as entries:
+            if path == env.system:
+                child = next(entries)
+                yield [SimpleNamespace(name=child.name, path=child.path, stat=lambda: SimpleNamespace(st_mtime_ns=1))]
+            else:
+                yield entries
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "scandir", stale_directory)
+        first = pm._plugins_dir_signature()
+    assert first[0][-1] == (("sample", root.stat().st_mtime_ns),)
+    assert first == pm._plugins_dir_signature()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 清单元数据")
+def test_windows_manifest_stamp_matches_handle(tmp_path, monkeypatch):
+    from plugins.extension_host.managers import _manifest_stamp as stamps
+    from tools.eol_guard import write_text_keep_eol
+
+    path = tmp_path / "子目录" / "plugin.json"
+    path.parent.mkdir()
+    write_text_keep_eol(path, '{"version": 1}')
+    old = path.stat()
+
+    def compare():
+        by_path = stamps.manifest_stamp(str(path))
+        with monkeypatch.context() as patcher:
+            patcher.setattr(stamps, "_query", None)
+            assert by_path is not None and by_path == stamps.manifest_stamp(str(path))
+        return by_path
+
+    first = compare()
+    write_text_keep_eol(path, '{"version": 2}')
+    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert compare() != first

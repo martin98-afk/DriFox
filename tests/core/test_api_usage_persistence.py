@@ -16,7 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from app.core.infra.token_estimator import (
+from plugins.foundation.infra.token_estimator import (
     CALIBRATION_MAX,
     CALIBRATION_MIN,
     blend_calibration,
@@ -66,7 +66,7 @@ def test_resolve_calibration_model_mismatch_resets():
 
 def test_create_session_from_record_passes_api_usage():
     """历史会话加载：API 权威值与三态标记必须落到 ChatSession 上"""
-    from app.widgets.ui_helpers import create_session_from_record
+    from plugins.qt_frontend.widgets.ui_helpers import create_session_from_record
 
     record = {
         "session_id": "abc123",
@@ -94,7 +94,7 @@ def test_create_session_from_record_passes_api_usage():
 
 def test_create_session_from_record_legacy_keeps_unknown():
     """老记录无该列 → 三态为 None（未知，按"来自 API"处理），不能是 False"""
-    from app.widgets.ui_helpers import create_session_from_record
+    from plugins.qt_frontend.widgets.ui_helpers import create_session_from_record
 
     record = {
         "session_id": "legacy1",
@@ -110,7 +110,7 @@ def test_create_session_from_record_legacy_keeps_unknown():
 
 def test_history_manager_keeps_existing_api_usage_fields():
     """save/update 不带这些字段时必须沿用现值（旧实现默认 0 = 每存一次清零）"""
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     existing = {
         "last_api_prompt_tokens": 42123,
@@ -132,7 +132,7 @@ def test_history_manager_keeps_existing_api_usage_fields():
 
 def test_history_manager_unknown_flag_stays_none():
     """未知标记（None）不得被落成 False —— False 意味着"这是本地估算值" """
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     resolved = HistoryManager._resolve_api_usage_fields(
         None,
@@ -148,9 +148,17 @@ def test_history_manager_unknown_flag_stays_none():
     assert resolved["last_api_prompt_from_usage"] is None
 
 
+def test_sql_usage_flags_are_restored_as_tristate_booleans():
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+
+    for raw, expected in ((None, None), (0, False), (1, True)):
+        session = ChatSession.from_dict({"last_api_prompt_from_usage": raw})
+        assert session.last_api_prompt_from_usage is expected
+
+
 def test_sql_tri_state_mapping():
     """落库映射：True→1 / False→0 / None→NULL"""
-    from app.core.store.session_repository import _to_sql_bool_or_null
+    from plugins.session_storage.store.session_repository import _to_sql_bool_or_null
 
     assert _to_sql_bool_or_null(True) == 1
     assert _to_sql_bool_or_null(False) == 0
@@ -162,7 +170,7 @@ def test_sql_tri_state_mapping():
 
 def _make_engine(messages, system_prompt="你是助手", budget=200000):
     """构造最小可用 UIEngine（复用 test_engine_snapshot_optimization 的模式）"""
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     session = SimpleNamespace()
     session.messages = messages
@@ -253,3 +261,33 @@ def test_calibration_not_updated_when_messages_grew():
         from_api=True,
     )
     assert session.token_calibration == 0.0
+
+
+def test_detached_usage_keeps_measurement_when_engine_has_no_snapshot():
+    """IM 和独立前端可使用没有实现用量快照的会话引擎。"""
+    from plugins.conversation_engine.core.context.usage import session_usage
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+
+    session = ChatSession()
+    session.add_user_message("开头")
+    session.record_prompt_usage(341000, True)
+    config = {"模型名称": "example", "上下文长度": 550000}
+    backend = ChatBackend()
+    runner = SimpleNamespace(engine=SimpleNamespace())
+    backend._session_runners[session.session_id] = runner
+    try:
+        for engine in (
+            SimpleNamespace(),
+            SimpleNamespace(get_context_usage_snapshot=lambda *a, **kw: {"incomplete": True}),
+        ):
+            runner.engine = engine
+            snapshot = session_usage(backend, session, config)
+            assert snapshot["used_tokens"] == 341000
+            assert snapshot["from_api"] is True
+        session.record_prompt_usage(341000, False)
+        local = session_usage(backend, session, config)
+        assert 0 < local["used_tokens"] < 100
+        assert local["from_api"] is False
+    finally:
+        backend._session_runners.pop(session.session_id)

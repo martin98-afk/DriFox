@@ -13,13 +13,13 @@ import pytest
 @pytest.fixture()
 def team_env(monkeypatch):
     tmp = Path(tempfile.mkdtemp(prefix="drifox_gate_test_"))
-    from app.core.team import team_manager as tmm
+    from plugins.tool_runtime.team import team_manager as tmm
 
     monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp))
     tmm.TeamManager.reset_instance()
 
-    from app.plugins.capabilities.facets import build_facet
-    import app.plugins.sdk as sdk
+    from plugins.tool_runtime.capabilities.facets import build_facet
+    import drifox_zero.sdk as sdk
 
     def fake_caps_for(cap_id, plugin="", surface=""):
         if cap_id in ("team.read", "team.send", "team.manage"):

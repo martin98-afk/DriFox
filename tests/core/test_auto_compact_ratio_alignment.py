@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.tools.tool_executor import ToolExecutor
+from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 
 
 def _make_executor(backend) -> ToolExecutor:
@@ -120,7 +120,7 @@ class TestHookRatioMatchesRing:
 
     def test_overlong_tool_result_not_inflated(self):
         """超长工具结果：hook 注入值必须等于快照 used（截断口径），而非原文估算"""
-        from app.core.infra.token_estimator import count_messages_tokens, per_message_tokens
+        from plugins.foundation.infra.token_estimator import count_messages_tokens, per_message_tokens
 
         big = "line %d: data\n" * 3000  # ~21k 字符 ≈ 5k token
         messages = [
@@ -138,7 +138,7 @@ class TestHookRatioMatchesRing:
 
         # 圆环（engine 快照）在无 API 值时的 used = est_total（含截断投影）
         # 这里不构建完整 engine，用同一截断函数构造快照返回值模拟圆环口径
-        from app.core.context.builder import prune_tool_result
+        from plugins.conversation_engine.core.context.builder import prune_tool_result
 
         approx = []
         for m in messages:
@@ -165,7 +165,7 @@ class TestChatWorkerHookInjectionAlignment:
     """chat_worker PreAssistantMessage 注入同样走快照口径"""
 
     def test_injection_uses_snapshot(self):
-        from app.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
         session = _make_session([{"role": "user", "content": "hi"}], api_tokens=777, api_count=1, from_api=True)
         backend = _make_backend(session, snapshot_ret={"used_tokens": 777, "budget_tokens": 1000})
@@ -180,7 +180,7 @@ class TestChatWorkerHookInjectionAlignment:
         assert kwargs.get("from_api") is True
 
     def test_injection_fallback(self):
-        from app.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
         session = _make_session([{"role": "user", "content": "x" * 500}])
         backend = _make_backend(session, snapshot_ret={})

@@ -22,6 +22,8 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 
 安装版用 plugin_workspace 的 check 检查草稿结构。外部市场有单独的发布规范，仅发布时参考 publishing.md。
 
+源码版可执行 `python cli.py plugin check DIR --strict`。对可信的纯服务插件再执行 `python cli.py plugin test DIR --json`，可重复传 `--with-plugin 同级目录` 验证前置插件换代。仅显式启用的独立服务可在 `service_process` 中设置 `lazy`、`idle_timeout_ms` 和 `restart_limit`，默认均关闭。有状态服务休眠前须配齐 `dump_live` 和 `restore_live`。`sandbox` 的实验值 `scoped` 只支持 macOS 源码版纯计算，不能用于不可信代码。原生和 Web 卡片可在源码版使用 `python cli.py plugin preview DIR --out 输出目录` 检查两种宽度。
+
 ## 字段总表
 
 ### 必填字段
@@ -178,7 +180,7 @@ API Set 虚拟名须当系统库排除。
 
 ## 能力声明（capabilities + api_version）
 
-新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化 / 浮动卡壳 / 桥 / 后台线程等）统一走 `from app.plugins.sdk import caps_for`，并显式传 `plugin=PLUGIN_NAME, surface="ui"`（缺省按调用栈文件名推断，包装函数/线程入口会推断失败），不要直连主程序内部模块。
+新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化 / 浮动卡壳 / 桥 / 后台线程等）统一走 `from drifox_zero.sdk import caps_for`，并显式传 `plugin=PLUGIN_NAME, surface="ui"`（缺省按调用栈文件名推断，包装函数/线程入口会推断失败），不要直连主程序内部模块。
 
 ```json
 {
@@ -210,7 +212,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 
 双方须显式声明同一个 `service.<提供方清单名>:<操作名>`，例如 `service.data-store:read`。操作名以小写字母开头，只含小写字母、数字和下划线，最多 64 个字符。服务按高风险操作审核。`*`、`service.*` 及旧版兼容清单均不授予服务。UI 和工具入口各自独立。
 
-- 提供方通过 `app.plugins.sdk.pool_for()` 取得能力池，在自己的命名空间调用 `caps.provide(id, fn)` 发布函数。返回值可提前撤销服务，重复调用安全。只返回使用方所需的数据。
+- 提供方通过 `drifox_zero.sdk.pool_for()` 取得能力池，在自己的命名空间调用 `caps.provide(id, fn)` 发布函数。返回值可提前撤销服务，重复调用安全。只返回使用方所需的数据。
 - 使用方调用 `handle = caps.inject(id, setup)`。`setup(ready)` 中的 `ready[id]` 是当前函数。每轮资源用 `ready.on_dispose(close)` 登记。组合服务用 `ready.provide(id, fn)` 在初始化成功后一起发布。
 - `handle.snapshot()` 显示当前状态及缺少的必需项。`handle.retry()` 只重试失败的绑定，`handle()` 停止本次登记。服务撤销后请勿复用旧函数。
 - 离线测试可把服务函数放进 `make_context(..., values={id: fn})`，也可以从 `plugin_testkit` 导入 `CapabilityRegistry`，将同一个实例通过 `registry=` 传给两个插件的 `make_context`，验证晚加载、撤销和恢复。
@@ -240,6 +242,14 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 与 `expected_session_id` 定向） | ui, tool |
 | `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
 | `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
+| `session.library` | 在首次打开前调用以接入当前用户普通对话，其他插件和 IM 的专属会话仍然隔离 | ui |
+| `session.approval` | 自绘当前人工审批和提问，按会话、请求和调用标识提交决定 | ui |
+| `session.active` | 单独授权接续桌面当前会话、草稿、运行中正文和事件 | ui |
+| `session.command` | 按客户端和会话 ID 管理对话、控制生成、回答问题和审批 | ui |
+| `session.state` | 查询协议、可选配置、所属会话列表及当前快照 | ui |
+| `session.events` | 订阅所属会话的增量事件并在卸载时自动退订 | ui |
+| `session.background` | 按插件和通道路由创建、恢复、配置、发送和停止后台会话，复用主程序会话调度 | ui |
+| `session.thread` | 值式接口字典。创建后台普通会话，按发起会话授权读取目标状态、可见正文和订阅状态变化 | tool |
 | `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |
 | `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
@@ -250,22 +260,31 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `subagent.run` | 派生子智能体 | tool |
 | `workdir.read` / `workdir.write` | 工作目录读 / 切换 | ui（read 含 tool） |
 | `project.read` / `project.write` | 项目读（当前/清单/元数据/根目录）/ 写（切换·新建·归档·导入导出·拖拽） | ui |
+| `project.roots` | 读取已打开窗口的项目根路径，优先当前窗口 | ui |
 | `project.workdir` | **写库式**切换项目工作目录（关键文档登记 + 持久化 + 根目录标记恢复）；与 `workdir.write`（会话内）互补 | ui |
 | `branch.refresh` | 失效分支检测缓存并刷新标题栏分支标签 | ui |
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
 | `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
+| `file.history` | 为当前文件工具提交登记可校验的修改前后版本 | tool |
 | `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
+| `ui.panels` | 查询设置与插件面板，新建独立视图嵌入前端容器 | ui |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
+| `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
+| `ui.post` | 将当前插件的回调投递到 Qt 主线程 | ui |
+| `ui.welcome.refresh` | 请求刷新本插件当前显示的欢迎页 | ui |
+| `ui.tray.notify` | 通过系统托盘发送通知 | ui |
 | `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |
 | `ui.widgets.edge_navigator` | 在插件视口创建带预览和书签的刻度导航控件 | ui |
 | `engine.session` / `engine.stack` | 创建引擎会话（消耗 token）/ 执行栈工厂 | ui |
 | `engine.session.resume` | 按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用） | ui |
 | `platform.send` / `platform.read` | 通讯平台收发 | ui |
+| `platform.status` | 读取本插件注册的网关连接状态 | ui |
 | `platform.control` | 启停 IM 网关服务或单个平台连接（含重连、启用状态切换） | ui |
 | `mcp.call` / `mcp.register` / `lsp.query` | MCP 调用 / 注册进程内 MCP server（gateway，接入方式见 components/mcp.md）/ LSP 查询 | tool / **ui** |
+| `log.routes` | 读取宿主日志分流的子系统名，不含日志内容 | tool |
 | `net.http` | 通用 HTTP(S) 请求（数据外发）：宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体限 10MB；自带代理或镜像重试的请求不要用它 | ui, tool |
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
 | `ui.clipboard.write` | 写入系统剪贴板文本 | ui |
@@ -283,13 +302,17 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `window.focus_main` | 恢复主程序窗口并请求前台焦点 | ui |
 | `plugin.trial` | 插件扩展专用的 UI 试制与确认安装 | ui |
 | `plugin.read` / `plugin.control` | 已安装插件列表 / 重载启停其他插件 | ui |
+| `plugin.preferences` | 独立设置页管理插件公开配置表单，不含隐藏和凭据字段 | ui |
 | `plugin.entries` | 侧栏分组、激活、方位与固定状态 | ui |
 | `plugin.enable` | 启停其他插件并刷新界面，高权限，拒绝禁用自身 | ui |
 | `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |
 | `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 限 `config_schema` 字段或 `config_keys` 声明的自管键） | ui, tool / **ui** |
+| `plugin.config.reset` | 重置当前插件自己的配置 | ui |
+| `plugin.tools.manage` | 查询或切换当前插件自己的工具组件及指定工具 | ui |
 | `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |
+| `team.member.open` | 从当前成员会话切换到同一团队的指定成员会话 | ui |
 | `team.read` / `team.send` | 团队成员与运行状态 / 派发任务邮件（send 仅 tool） | ui, tool / **tool** |
 | `team.manage` / `team.spawn` / `action.queue` | 建队退出加人踢人群发 / 为团队拉起成员窗口 / 窗口动作队列只读（peek） | **tool** / ui, tool / **tool** |
 | `team.session` | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） | ui |
@@ -316,7 +339,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | 场景 | 入口 |
 |---|---|
 | 有 `ctx`（浮动卡 / 工作台页 / 输入按钮回调） | `ctx["capabilities"][cap_id]`，或 `ctx["services"][legacy_key]` |
-| **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from app.plugins.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
+| **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from drifox_zero.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
 
 ⚠ **独立弹窗（`register_window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
 注入 `context_provider`，不注入 `services` / `capabilities`。弹窗内一律走
@@ -332,7 +355,7 @@ host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for
 失败（如 `theme.read` 报 `'NoneType' object has no attribute ...`）。取到
 `None` 要有兜底，不能假设一定可用。
 
-能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`app.plugins.sdk` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
+能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`drifox_zero.sdk` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
 
 ---
 
@@ -441,20 +464,22 @@ host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for
 
 存储位置：`<app_data>/plugin_data/<plugin>/config.json`（`<plugin>` = plugin.json 的 `name`；旧版散存位置由主程序自动迁移，无需手工处理）。
 
-插件代码读取（tools/gateways 等任意组件通用）：
+插件在清单中声明 `plugin.config.read` 后，可以在本插件的回调中读配置。写入还需要 `plugin.config.write`，可写键必须在 `config_schema` 或 `config_keys` 里声明。
 
 ```python
-from app.plugins.managers.plugin_config_store import PluginConfigStore
+from drifox_zero.sdk import caps_for
 
-store = PluginConfigStore()
-endpoint = store.get("my-plugin", "endpoint") or "wss://example.com/ws"  # ③ 默认兜底
-secret = store.get("my-plugin", "api_secret") or ""
+read = caps_for("plugin.config.read")
+if read is not None:
+    endpoint = read("endpoint", "wss://example.com/ws")
+    secret = read("api_secret", "")
 ```
 
-设置卡保存回调（gateway 组件完整链路见 `examples/config-schema-plugin/`）：
+在设置卡的保存回调里合并写入本插件的字段，并检查返回值。
 
 ```python
-PluginConfigStore().set_values("my-plugin", {"endpoint": endpoint, "api_secret": secret})
+write = caps_for("plugin.config.write", surface="ui")
+saved = write is not None and write({"endpoint": endpoint, "api_secret": secret})
 ```
 
 ### 什么时候不要用 E1 自动卡

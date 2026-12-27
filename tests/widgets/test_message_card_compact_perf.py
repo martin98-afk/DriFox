@@ -15,7 +15,7 @@ MessageCard 简洁模式渲染基线测试。
 
 import time
 
-from app.widgets.message_card import _render_markdown_to_html_cached_impl
+from plugins.qt_frontend.widgets.message_card import _render_markdown_to_html_cached_impl
 
 
 def _gen_long_md(num_tool_blocks: int = 50, num_think_blocks: int = 50) -> str:

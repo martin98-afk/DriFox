@@ -5,7 +5,7 @@
 api.anthropic.com 与按模型硬分流的中转站（典型 OAIPro：gpt 系只认
 chat/completions，claude 系只认 /v1/messages，打错端点报 403）。
 
-分层（对齐 app.plugins.contracts.protocol_transport）：
+分层（对齐 plugins.conversation_engine.contracts.protocol_transport）：
 - 请求组装：OpenAI 形态 api_messages → Anthropic Messages 形态（含角色合并、
   tool_calls ↔ tool_use、tool role ↔ tool_result、多模态 image_url → image）
 - 请求发出：httpx POST + SSE 行读
@@ -31,17 +31,25 @@ from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit
 
 import httpx
-
-from app.plugins.contracts.cache_usage import cache_read_tokens
-from app.plugins.contracts.request_control import ResponseTimeout, TransportHTTPError, UploadTimeout, current_request
-from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
-from app.plugins.sdk import normalize_reasoning_effort, resolve_model_capabilities
+from drifox_zero.sdk import (
+    ResponseTimeout,
+    StreamEvent,
+    StreamInterruptedError,
+    TransportHTTPError,
+    UploadTimeout,
+    cache_read_tokens,
+    current_request,
+    normalize_reasoning_effort,
+    resolve_model_capabilities,
+    use,
+)
 
 try:
-    from app.plugins.sdk import build_model_http_client
+    from drifox_zero.sdk import build_model_http_client
 except ImportError:
-    # 已启动的宿主可能仍持有更新前的 SDK 导出表，系统插件热重载时复用同一实现。
-    from app.utils.model_http import build_model_http_client
+    # 热更新时静态导出表可能尚未刷新，仍需经过能力池授权。
+
+    build_model_http_client = use("service.foundation:model_http").build_model_http_client
 
 logger = logging.getLogger(__name__)
 

@@ -5,7 +5,7 @@ from threading import Event
 from unittest.mock import Mock
 
 import pytest
-from PyQt5.QtCore import QCoreApplication, QEvent
+from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 from PyQt5.QtWidgets import QApplication
 
 from tools.eol_guard import write_text_keep_eol
@@ -144,7 +144,8 @@ def test_loading_keeps_query_and_does_not_block_close(qtbot, monkeypatch):
     def read(limit):
         started.set()
         finish.wait(5)
-        return _records(limit)
+        assert limit is None
+        return _records()
 
     monkeypatch.setattr(ui, "get_records", read)
     monkeypatch.setattr(ui, "records_signature", lambda: (1, 2))
@@ -194,14 +195,79 @@ def test_search_returns_to_same_record_and_offset(history, qapp):
 
 
 def test_delete_filtered_record_keeps_scroll_position(history, monkeypatch, qapp):
-    monkeypatch.setattr(ui, "delete_record", lambda record_id: True)
+    monkeypatch.setattr(ui, "delete_record", lambda record_id, *, expected: record_id == expected["id"])
     monkeypatch.setattr(ui.InfoBar, "success", Mock())
     history._search_input.setText("会话")
     bar = history._scroll.verticalScrollBar()
     bar.setValue(bar.maximum())
     qapp.processEvents()
-    _visible(history)[-1].deleted.emit(499)
+    monkeypatch.setattr(ui.QMessageBox, "question", Mock(return_value=ui.QMessageBox.Yes))
+    _visible(history)[-1]._delete_btn.click()
     qapp.processEvents()
     assert history._status_lb.text() == "499 / 499"
     assert bar.value() == bar.maximum() > 0
     assert _visible(history)[-1]._record["id"] == 498
+
+
+def test_delete_rechecks_record_after_confirmation(qtbot, tmp_path, monkeypatch):
+    db = import_module("plugins.share-history.ui.db")
+    monkeypatch.setattr(db, "get_share_dir", lambda: tmp_path)
+    rows = _records(2)
+    assert db._save_records(rows)
+    card = ui.ShareHistoryCard()
+    qtbot.addWidget(card)
+    card.resize(410, 580)
+    card.show()
+    qtbot.waitUntil(lambda: card._loaded)
+    row = _visible(card)[0]
+    rid = row._record["id"]
+
+    def replace_before_confirm(*args):
+        rows[rid]["title"] = "确认期间同步的新记录"
+        assert db._save_records(rows)
+        return ui.QMessageBox.Yes
+
+    monkeypatch.setattr(ui.QMessageBox, "question", replace_before_confirm)
+    monkeypatch.setattr(ui.InfoBar, "error", Mock())
+    row._delete_btn.click()
+    ui.InfoBar.error.assert_called_once()
+    assert db.get_records() == rows
+    assert not (tmp_path / "records.deleted.json").exists()
+
+
+def test_search_entire_share_history_and_clear_scope(qtbot, tmp_path, monkeypatch):
+    db = import_module("plugins.share-history.ui.db")
+    monkeypatch.setattr(db, "get_share_dir", lambda: tmp_path)
+    rows = _records(502)
+    rows[-1]["extra_info"] = '{"project":"PaperWorks"}'
+    assert db._save_records(rows)
+    card = ui.ShareHistoryCard()
+    qtbot.addWidget(card)
+    card.resize(410, 580)
+    card.show()
+    qtbot.waitUntil(lambda: card._loaded)
+    assert card._status_lb.text() == "共 502 条"
+    confirm = Mock(return_value=ui.QMessageBox.Yes)
+    monkeypatch.setattr(ui.QMessageBox, "question", confirm)
+    monkeypatch.setattr(ui.InfoBar, "success", Mock())
+    monkeypatch.setattr(ui.InfoBar, "error", Mock())
+    card._search_input.setText("paperworks 2026-12 501")
+    assert card._status_lb.text() == "1 / 502"
+    assert card._clear_btn.isHidden() and not card._clear_btn.isEnabled()
+    card._clear_btn.click()
+    confirm.assert_not_called()
+    qtbot.keyClick(card._search_input, Qt.Key_Escape)
+    assert card._clear_btn.isEnabled() and not card._search_input.text()
+
+    # 即使总数和编号都没变，确认窗口期间被同步替换的记录也不能删除。
+    rows[0]["title"] = "同步的新记录"
+    assert db._save_records(rows)
+    card._clear_btn.click()
+    assert "502" in confirm.call_args.args[2]
+    assert db.get_records()[0]["title"] == "同步的新记录"
+    ui.InfoBar.error.assert_called_once()
+    card._refresh_btn.click()
+    qtbot.waitUntil(lambda: card._clear_btn.isEnabled())
+    card._clear_btn.click()
+    assert db.get_records() == [] and not card._clear_btn.isEnabled()
+    ui.InfoBar.success.assert_called_once()

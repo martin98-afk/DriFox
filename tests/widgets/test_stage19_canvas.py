@@ -8,8 +8,8 @@ from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QWidget
 import pytest
 
-from app.widgets.servo_canvas import _SNAPSHOTS
-from app.widgets.servo_view import ServoView, _decode_frame_notice
+from plugins.qt_frontend.widgets.servo_canvas import _SNAPSHOTS
+from plugins.qt_frontend.widgets.servo_view import ServoView, _decode_frame_notice
 from tests.widgets.test_adaptive_canvas import area, parked_page  # noqa: F401
 from tests.widgets.test_history_first_paint import _Host, _make_gate, _state, clock  # noqa: F401
 

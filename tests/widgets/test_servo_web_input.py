@@ -9,7 +9,7 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QWidget
 import pytest
 
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 

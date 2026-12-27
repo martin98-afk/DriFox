@@ -5,9 +5,9 @@ from time import perf_counter_ns
 
 import pytest
 
-from app.utils.design_tokens import qcolor_from_token
-from app.widgets.card_render_core import _tail_before_unclosed_block
-from app.widgets.elided_label import _ElidedLabel
+from plugins.qt_frontend.utils.design_tokens import qcolor_from_token
+from plugins.qt_frontend.widgets.card_render_core import _tail_before_unclosed_block
+from plugins.qt_frontend.widgets.elided_label import _ElidedLabel
 
 pytestmark = pytest.mark.perf
 
@@ -33,7 +33,7 @@ def test_long_unclosed_tail(qapp):
 def test_sidebar_layout_and_hover(qtbot, qapp, monkeypatch):
     from PyQt5.QtCore import QEvent
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     title = "在工作区中搜索最近一周的会话记录 · DriFox 0123456" * 5

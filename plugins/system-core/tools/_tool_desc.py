@@ -39,7 +39,7 @@ def description_param(example: str, required: bool = True) -> dict:
     return {
         DESCRIPTION_KEY: {
             "type": "string",
-            "description": f"{prefix}简述意图，如「{example}」，勿复述参数。",
+            "description": f"{prefix}简述目的，如「{example}」。",
         }
     }
 

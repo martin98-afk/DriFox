@@ -7,13 +7,13 @@ import pytest
 
 
 def test_kernel_known_components_contains_runtime_types():
-    from app.plugins.kernel import KNOWN_COMPONENTS
+    from drifox_zero.kernel import KNOWN_COMPONENTS
 
     assert {"model_adapters", "loop_policies", "storages"} <= KNOWN_COMPONENTS
 
 
 def test_component_probes_detect_runtime_dirs(tmp_path):
-    from app.plugins.managers.plugin_manager import _detect_components
+    from plugins.extension_host.managers.plugin_manager import _detect_components
 
     (tmp_path / "model_adapters").mkdir()
     (tmp_path / "model_adapters" / "anthropic.py").write_text("", encoding="utf-8")
@@ -30,7 +30,7 @@ def test_component_probes_detect_runtime_dirs(tmp_path):
 
 
 def test_tools_probe_requires_register_entry(tmp_path):
-    from app.plugins.managers.plugin_manager import _detect_components
+    from plugins.extension_host.managers.plugin_manager import _detect_components
 
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -50,7 +50,7 @@ def test_tools_probe_requires_register_entry(tmp_path):
 
 def test_reloaders_dispatch_runtime_components(monkeypatch, plugin_reload_host):
     """reloader 分派链：model_adapters → runtime loader scan"""
-    from app.plugins import kernel
+    from drifox_zero import kernel
 
     reg = kernel.ComponentReloaderRegistry()
     calls = []
@@ -71,7 +71,7 @@ def test_reloaders_dispatch_runtime_components(monkeypatch, plugin_reload_host):
     fake_pm.get_plugin.return_value.manifest = {}
     fake_pm.rescan_plugin = MagicMock()
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
     result = host._reload_single_plugin("demo-plugin", "model_adapters")
@@ -81,7 +81,7 @@ def test_reloaders_dispatch_runtime_components(monkeypatch, plugin_reload_host):
 
 def test_builtin_reloaders_cover_runtime_types():
     """内置 reloader 注册表包含三个运行时组件"""
-    from app.plugins.builtin_reloaders import (  # noqa: F401
+    from plugins.extension_host.builtin_reloaders import (  # noqa: F401
         _reload_model_adapters,
         _reload_loop_policies,
         _reload_storages,
@@ -89,13 +89,13 @@ def test_builtin_reloaders_cover_runtime_types():
 
 
 def test_kernel_known_components_contains_engines():
-    from app.plugins.kernel import KNOWN_COMPONENTS
+    from drifox_zero.kernel import KNOWN_COMPONENTS
 
     assert "engines" in KNOWN_COMPONENTS
 
 
 def test_component_probes_detect_engines_dir(tmp_path):
-    from app.plugins.managers.plugin_manager import _detect_components
+    from plugins.extension_host.managers.plugin_manager import _detect_components
 
     (tmp_path / "engines").mkdir()
     (tmp_path / "engines" / "demo.py").write_text("", encoding="utf-8")
@@ -109,15 +109,15 @@ def test_component_probes_detect_engines_dir(tmp_path):
 
 def test_builtin_reloaders_cover_engines():
     """内置 reloader 注册表包含 engines — 与四类运行时组件并列"""
-    from app.plugins.builtin_reloaders import (  # noqa: F401
+    from plugins.extension_host.builtin_reloaders import (  # noqa: F401
         RELOADED_COMPONENTS,
         _reload_engines,
     )
-    from app.plugins.kernel import ComponentReloaderRegistry
+    from drifox_zero.kernel import ComponentReloaderRegistry
 
     assert "engines" in RELOADED_COMPONENTS
     reg = ComponentReloaderRegistry()
-    from app.plugins import builtin_reloaders
+    from plugins.extension_host import builtin_reloaders
 
     builtin_reloaders.register_builtin_reloaders(reg)
     assert "engines" in reg.known_components()

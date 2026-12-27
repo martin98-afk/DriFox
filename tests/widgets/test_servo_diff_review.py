@@ -8,13 +8,13 @@ from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import QApplication, QTextEdit, QWidget
 
-from app.utils.diff_html import DiffHtmlGenerator, ToolPayloadHtmlGenerator
-from app.utils.diff_viewer import DiffViewerWindow
-from app.utils.input_context import read_context
-from app.widgets.cards.settings.diff_viewer_card import DiffViewerCard
-from app.widgets.diff_review_bridge import ReviewBridge
-from app.widgets.diff_review_tab import DiffReviewView
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.utils.diff_html import DiffHtmlGenerator, ToolPayloadHtmlGenerator
+from plugins.qt_frontend.utils.diff_viewer import DiffViewerWindow
+from plugins.qt_frontend.utils.input_context import read_context
+from plugins.qt_frontend.widgets.cards.settings.diff_viewer_card import DiffViewerCard
+from plugins.qt_frontend.widgets.diff_review_bridge import ReviewBridge
+from plugins.qt_frontend.widgets.diff_review_tab import DiffReviewView
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 class ContextInput(QTextEdit):

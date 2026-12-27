@@ -7,7 +7,7 @@ T19 批次1 上收：fresh_registry（UIPluginRegistry 变体）原散布于本�
 """
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 @pytest.fixture()
@@ -18,7 +18,7 @@ def tool_settings_snapshot():
     的用例显式声明，退出时还原进参值（D3 隔离方案的一部分：避免测试态
     写穿到真实配置，与 tests/conftest.py 的 DRIFOX_DATA_DIR 隔离互补）。
     """
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     s = Settings.get_instance()
     snap = (s.tool_toggles.value, s.tool_off_behavior.value, s.tool_permission_policy.value)
@@ -61,5 +61,16 @@ def isolated_secret_store(monkeypatch):
             self.data.pop(account, None)
 
     _MemorySecretStore.data = {}
-    monkeypatch.setattr("app.utils.secret_store.SecretStore", _MemorySecretStore)
+    monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore", _MemorySecretStore)
     return _MemorySecretStore
+
+
+@pytest.fixture(autouse=True)
+def preserve_capability_runtime(monkeypatch):
+    """隔离重置单例的测试。已加载的序列化器与其他插件仍属于原来的授权代。"""
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    if CapabilityRegistry._instance is not None:
+        monkeypatch.setattr(CapabilityRegistry, "_instance", CapabilityRegistry._instance)
+        monkeypatch.setattr(bootstrap, "_READY", dict(bootstrap._READY))

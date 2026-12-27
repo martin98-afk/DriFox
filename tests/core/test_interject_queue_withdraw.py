@@ -25,8 +25,8 @@ import threading
 import types
 from types import SimpleNamespace
 
-from app.core.conversation.backend import ChatBackend
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 # ============ 桩工具 ============
 

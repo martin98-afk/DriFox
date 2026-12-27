@@ -175,7 +175,7 @@ class TraceCollector(QObject):
         if main_widget is None:
             return None
         try:
-            from app.plugins.sdk import pool_for
+            from drifox_zero.sdk import pool_for
 
             return pool_for("agent_trace", surface="ui", host=main_widget)
         except Exception as e:
@@ -373,7 +373,7 @@ class TraceCollector(QObject):
 
         callbacks = []
         try:
-            from app.plugins.sdk import UIEventBus
+            from drifox_zero.sdk import UIEventBus
 
             bus = UIEventBus.get_instance()
             for ev_name, cb in (
@@ -389,7 +389,7 @@ class TraceCollector(QObject):
         def _stop() -> None:
             alive["ok"] = False
             try:
-                from app.plugins.sdk import UIEventBus
+                from drifox_zero.sdk import UIEventBus
 
                 bus = UIEventBus.get_instance()
                 for ev_name, cb in callbacks:

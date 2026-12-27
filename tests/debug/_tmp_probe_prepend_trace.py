@@ -26,8 +26,8 @@ app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"
 
 
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 VIEWPORT_H = 400
 
@@ -48,7 +48,7 @@ class Win:
 
 
 def build_window(total_batches=24, visible=8):
-    from app.ui import SingleDirectionScrollArea
+    from plugins.qt_frontend.qt import SingleDirectionScrollArea
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     for key, value in {

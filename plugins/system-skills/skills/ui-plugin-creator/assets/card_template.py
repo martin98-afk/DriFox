@@ -14,7 +14,7 @@
   5. 修改 plugins/<your-plugin>/ui/__init__.py 注册
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 stdlib 完成
 """
 
@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from loguru import logger
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     AppIcon,
     TextLabel,
     IconWidget,

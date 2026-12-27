@@ -1,13 +1,7 @@
 # -*- coding: utf-8 -*-
-"""子智能体任务管理器（system-subagent 插件所有物）
+"""负责子任务派发、线程控制、归档和回信。
 
-从 ``app/core/workers/subagent_worker.py`` 迁出：批次编排、完成链（单条与批次
-结果注入）、stall 检测、任务归档、任务状态查询。执行器 ``SubAgentExecutor``
-仍留主程序 core，本模块只按公开原语驱动它（``cancel`` /
-``respond_permission`` / ``get_logs`` / ``get_summary`` / 信号）。
-
-宿主依赖（agent_manager / tool_executor / session_store / 模型解析回调）由
-``ChatBackend`` 经工厂注入，插件不自行构造。
+运行时通过能力池取得父会话连接、执行器和存储。界面只订阅进度与审批事件。
 """
 
 import ast
@@ -18,13 +12,15 @@ from functools import partial, wraps
 from typing import Any, Callable, Dict, List, Optional
 
 import orjson
+from drifox_zero.sdk import MODEL_TIERS, ToolResult, normalize_model_profiles, use
 from loguru import logger
-from PyQt5.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from drifox_zero.sdk import MainTimer, ServiceEvent, is_main_thread
 
-from app.core.workers.subagent_worker import SubAgentExecutor
-from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
-from app.plugins.registries.subagent_executor_registry import create_executor
-from app.tools.result import ToolResult
+databases = use("service.session_storage:databases")
+subagent_executor_registry = use("service.conversation_engine:subagent_executor_registry")
+tools_registry = use("service.tool_runtime:registry")
+
+SubAgentExecutor = use("service.conversation_engine:subagent_worker").SubAgentExecutor
 
 # [H5-2] 归档内存 result 上限：DB（storage.db）优先存全文，UI 读取走 DB；
 # 内存归档仅作 DB 写失败时的回退与近期查询缓存。32KB 上限防 200 条
@@ -35,6 +31,37 @@ _ARCHIVED_RESULT_MAX_CHARS = 32 * 1024
 # 对话上下文（独立于内存的功能缺陷），16KB 足够还原结论，超长内容应由
 # 子任务落盘后用 read 取回。
 _INJECTED_RESULT_MAX_CHARS = 16 * 1024
+
+
+def _tool_payload(raw):
+    """历史工具消息既有 JSON，也有 Python 字典的文本表示。"""
+    if isinstance(raw, str):
+        try:
+            raw = orjson.loads(raw)
+        except orjson.JSONDecodeError:
+            try:
+                raw = ast.literal_eval(raw)
+            except (SyntaxError, ValueError, RecursionError):
+                return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _queried_finals(message, finals):
+    if message.get("name") != "subagent_status" or not message.get("tool_call_id") or not message.get("success", True):
+        return
+    content = message.get("content")
+    # 大输出可能已落盘或被裁剪。无法证实已完整送达时，保留原始投递。
+    if isinstance(content, str) and (len(content) > 256 * 1024 or not any(tid in content for tid in finals)):
+        return
+    tasks = _tool_payload(content).get("tasks")
+    if not isinstance(tasks, list):
+        return
+    for task in tasks:
+        if not isinstance(task, dict) or task.get("status") != "finished":
+            continue
+        event = finals.get(str(task.get("task_id") or ""))
+        if event and task.get("result") and task["result"] == event["body"]:
+            yield event["event_id"]
 
 
 def _dispatch_receipts(messages, thread_id, turn_id=""):
@@ -49,20 +76,15 @@ def _dispatch_receipts(messages, thread_id, turn_id=""):
             user_turn = msg["_turn_id"]
         if not user_turn or msg.get("role") != "tool" or not msg.get("success", True):
             continue
-        if msg.get("name") not in {"subagent", "subagent_para", "subagent_thread", "subagent_reply"} or not msg.get("tool_call_id"):
+        if msg.get("name") not in {"subagent", "subagent_para", "subagent_thread", "subagent_reply"} or not msg.get(
+            "tool_call_id"
+        ):
             continue
         data = msg.get("content")
-        if isinstance(data, str):
-            if thread_id not in data:
-                continue
-            try:
-                data = orjson.loads(data)
-            except orjson.JSONDecodeError:
-                try:
-                    data = ast.literal_eval(data)
-                except SyntaxError, ValueError, RecursionError:
-                    continue
-        if not isinstance(data, dict) or not isinstance(data.get("task_ids"), list):
+        if isinstance(data, str) and thread_id not in data:
+            continue
+        data = _tool_payload(data)
+        if not isinstance(data.get("task_ids"), list):
             continue
         if (
             msg["name"] in ("subagent", "subagent_para")
@@ -297,9 +319,9 @@ class SubAgentTaskStore:
         if self._db.query(f"SELECT COUNT(*) AS c FROM {self._table}"):
             return 0
         try:
-            from app.utils.db_manager import DatabaseManager
 
-            ok, rows = DatabaseManager().execute_sql("SELECT * FROM sub_agent_logs")
+
+            ok, rows = databases.DatabaseManager().execute_sql("SELECT * FROM sub_agent_logs")
         except Exception as e:  # noqa: BLE001 - 旧表不存在是正常态
             logger.debug(f"[SubAgentManager] 旧任务表不可读，跳过导入: {e}")
             return 0
@@ -327,11 +349,11 @@ class SubAgentTaskStore:
 
 
 def _dispatch_on_manager_thread(method):
-    """在窗口管理器所属线程创建、接线并启动 QThread；工具线程只等派发回执。"""
+    """在主线程启动任务，工具线程只等派发回执。"""
 
     @wraps(method)
     def submit(self, *args, **kwargs):
-        if QCoreApplication.instance() is None or QThread.currentThread() == self.thread():
+        if is_main_thread():
             return method(self, *args, **kwargs)
         try:
             return self._call_on_manager_thread(partial(method, self, *args, **kwargs))
@@ -344,16 +366,53 @@ def _dispatch_on_manager_thread(method):
     return submit
 
 
-class SubAgentManager(QObject):
+def build_subagent_inbox_delivery(event: Dict[str, Any], *, label: str) -> tuple[Dict[str, Any], str, str]:
+    """构造收件箱投递 (envelope, model_text, hook_event) 三元组。
+
+    envelope 给 UI 展示内联引用段（干净正文/任务标签/任务描述/id）；
+    model_text 给主智能体模型看（保持原有完整指引格式不变）。
+    """
+    kwargs = dict(event)
+    kind = str(kwargs.get("kind") or "report")
+    event_id = str(kwargs["event_id"])
+    hook_event = "SubAgentFinished" if kind == "final" else "SubAgentMessage"
+    title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
+    thread_id = str(kwargs.get("thread_id") or "")
+    turn_id = str(kwargs.get("turn_id") or "")
+    prompt = str(kwargs.get("prompt") or "")
+    body = str(kwargs.get("body") or "")
+    terminal = str(kwargs.get("terminal") or "")
+    text = f"{title} [{label}] {prompt[:160]} (thread_id={thread_id}, turn_id={turn_id})"
+    if kind == "question":
+        text += f"。请用 subagent_thread(action=send, question_id={event_id}) 回答。"
+    if terminal:
+        text += f" [{terminal}]"
+    envelope = {
+        "kind": kind,
+        "label": str(label or kwargs.get("agent") or "子代理"),
+        "agent": str(kwargs.get("agent") or ""),
+        "prompt": prompt,
+        "body": body,
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+        "event_id": event_id,
+        "terminal": terminal,
+        **({"answered": True} if kind == "question" and kwargs.get("answer") else {}),
+    }
+    text = f"{text}\n{body}"
+    return envelope, text, hook_event
+
+
+class SubAgentManager:
     """子智能体管理器 - 管理子智能体任务分发"""
 
-    _dispatch_requested = pyqtSignal(object, object)
-    task_started = pyqtSignal(str, str, str)  # task_id, agent_name, task_description
-    task_finished = pyqtSignal(str, str)  # task_id, result
-    delivery_status = pyqtSignal(str, str)  # task_id, status
-    batch_finished = pyqtSignal(str, int)  # callback_content, failed（批次全部完成时触发）
+    _dispatch_requested = ServiceEvent()
+    task_started = ServiceEvent()  # task_id, agent_name, task_description
+    task_finished = ServiceEvent()  # task_id, result
+    delivery_status = ServiceEvent()  # task_id, status
+    batch_finished = ServiceEvent()  # callback_content, failed（批次全部完成时触发）
     # ★ T24：子智能体 ask 权限请求转发（window_id, task_id, tool_name, arguments）→ 主线程弹窗
-    permission_requested = pyqtSignal(str, str, str, dict)
+    permission_requested = ServiceEvent()
 
     # [B2-3] 运行中任务硬上限：防御 exec 线程卡死（isFinished 恒 False）
     # 导致 _running_tasks 条目只增不减。超限**拒绝新任务**，而非挤出旧条目——
@@ -374,11 +433,13 @@ class SubAgentManager(QObject):
 
     def __init__(self, agent_manager, tool_executor, get_llm_config: Callable):
         super().__init__()
-        self._dispatch_requested.connect(self._run_dispatch, Qt.QueuedConnection)
+        self._dispatch_requested.connect(self._run_dispatch, mode="queued")
+        self._parent_session = None
         self._agent_manager = agent_manager
         self._tool_executor = tool_executor
         self._get_llm_config = get_llm_config
         self._running_tasks: Dict[str, SubAgentExecutor] = {}
+        self.task_finished.connect(self._archive_task)
         # H1：有界字典，防止 _finished_tasks 无限增长（进程生命周期内巨漏）；上限 200，超出弹最旧
         self._finished_tasks = _BoundedTaskDict(
             maxlen=200
@@ -421,9 +482,7 @@ class SubAgentManager(QObject):
         self._stall_timeout: int = 300  # 日志静默超时秒数（默认 5 分钟）
         # 单次 API/工具在途硬上限：超过即真死锁，避免豁免变成永久泄漏
         self.IN_FLIGHT_MAX_SECONDS = 1800
-        self._stall_timer = QTimer(self)
-        self._stall_timer.setInterval(10000)  # 每 10 秒检查一次
-        self._stall_timer.timeout.connect(self._check_stalled_tasks)
+        self._stall_timer = MainTimer(self._check_stalled_tasks, 10_000, repeat=True)
 
     def _default_session_id(self) -> str:
         """当前会话 id：优先 _active_session_id()（窗口当前会话），退回 _current_session_id。"""
@@ -439,6 +498,8 @@ class SubAgentManager(QObject):
     def _session_workdir(self, session_id: str) -> str:
         """按会话解析工作目录：派发在主线程执行，不能读前台共享 executor 的当前目录。"""
         sid = str(session_id or "")
+        if self._parent_session is not None:
+            return self._parent_session.get_session_workdir(sid)
         backend = getattr(self._tool_executor, "_backend", None) if self._tool_executor else None
         getter = getattr(backend, "get_session_workdir", None)
         if sid and callable(getter):
@@ -519,20 +580,20 @@ class SubAgentManager(QObject):
 
     def start_stall_detector(self):
         """启动 stall 检测定时器（默认在 SubAgentManager 初始化时未启动，由外部调用）"""
-        if not self._stall_timer.isActive():
+        if not self._stall_timer.active:
             self._stall_timer.start()
             logger.info("[SubAgentManager] Stall 检测器已启动")
 
     def stop_stall_detector(self):
         """停止 stall 检测定时器"""
-        if self._stall_timer.isActive():
+        if self._stall_timer.active:
             self._stall_timer.stop()
             logger.info("[SubAgentManager] Stall 检测器已停止")
 
     def _check_stalled_tasks(self):
         """
         检查所有运行中任务的最后活跃时间，如果日志静默超过 stall_timeout 则 cancel。
-        由 QTimer 定时触发（默认每 10 秒）。
+        由主循环定时触发（默认每 10 秒）。
 
         「日志静默」不等于卡死：长思考流式聚合、API 重试退避、长工具执行期间
         都不产日志。executor 暴露在途阶段（get_in_flight_duration），在途且未超
@@ -588,7 +649,7 @@ class SubAgentManager(QObject):
             agent_name = executor.agent_name
             task_description = executor.task_description
             logs = executor.get_logs()
-            task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
+            task_session_id = getattr(executor, "_task_session_id", "") or self._default_session_id()
             self._finished_tasks[task_id] = {
                 "result": "",
                 "error": error_msg,
@@ -628,16 +689,13 @@ class SubAgentManager(QObject):
             self._on_executor_finished(task_id, "")
 
     @staticmethod
-    def _connect_cb(signal, callback, connection_type: int = None):
-        """连接回调；connection_type 为 None 时沿用 Qt 默认（AutoConnection）。
-
-        抽成方法是为了让「同步等待型」调用方能显式指定 DirectConnection——
-        详见 execute_task 的 connection_type 文档。
-        """
-        if connection_type is None:
+    def _connect_cb(signal, callback, connection_type: int | str | None = None):
+        """同步等结果的调用方可指定 direct。兼容原有插件使用的数值 1 和 2。"""
+        if connection_type in (None, 0, "auto"):
             signal.connect(callback)
         else:
-            signal.connect(callback, connection_type)
+            mode = {1: "direct", 2: "queued"}.get(connection_type, connection_type)
+            signal.connect(callback, mode=mode)
 
     # ========== 完成链（manager 自持：计数/流式注入/全完成判定） ==========
 
@@ -648,9 +706,9 @@ class SubAgentManager(QObject):
         ``subagent_para`` 作为回退，覆盖插件混版窗口。
         """
         try:
-            from app.tools.registry import ToolRegistry
 
-            reg = ToolRegistry.get_instance()
+
+            reg = tools_registry()
             for tool_name in ("subagent", "subagent_para"):
                 entry = reg.get(tool_name)
                 injector = (getattr(entry, "metadata", None) or {}).get("subagent_result_injector")
@@ -663,20 +721,22 @@ class SubAgentManager(QObject):
         return None
 
     def _get_session_send(self):
-        """session.send 裸 callable（由窗口宿主从能力池注入）。"""
+        """返回本连接的 session.send 能力。"""
         if self._session_send is None:
             logger.warning("[SubAgentManager] session.send 不可用，跳过结果注入")
             return None
         return self._session_send
 
     def set_session_send(self, send: Optional[Callable[..., Any]]) -> None:
-        """注入 session.send（host 从能力池取；不注入则结果注入降级为跳过）。"""
+        """由服务入口绑定父连接，投递时还需精确指定会话。"""
         self._session_send = send
 
-    def deliver_parent_events(self):
+    def deliver_parent_events(self) -> bool:
+        """返回是否仍有本连接待交付的来信。用户手动停止后留待下次输入的信不阻止换代。"""
         store = self.thread_store
         if store is None or self._current_session is None or self._session_storage is None:
-            return
+            return False
+        pending = False
         # [并发会话] 投递驱动覆盖「当前会话 + 收件箱有未确认投递的所有会话」：
         # 只轮询当前会话会让后台会话（无头继续跑）的子代理事件永久滞留收件箱。
         sids: list = []
@@ -695,42 +755,70 @@ class SubAgentManager(QObject):
                     sids.append(sid)
         except Exception as exc:  # noqa: BLE001 - 旧 store 无该方法时退化为只投当前会话
             logger.debug(f"[SubAgentManager] pending_session_ids 不可用: {exc}")
+            pending = True
         for sid in sids:
             try:
-                self._deliver_session_events(sid, cur if sid == cur_sid else None)
+                if self._parent_session and not self._parent_session.owns(sid):
+                    continue
+                target = self._parent_session.get_current_session(sid) if self._parent_session else (
+                    cur if sid == cur_sid else None
+                )
+                if self._deliver_session_events(sid, target):
+                    pending = True
             except Exception as exc:  # noqa: BLE001 - 单会话投递失败不拦其它会话
+                pending = True
                 logger.warning(f"[SubAgentManager] 会话 {sid[:8]} 通知投递失败: {exc}")
+        return pending
 
-    def _deliver_session_events(self, sid: str, current) -> None:
-        """把 sid 会话的未确认收件箱投递逐条注入（current 非空 = 它是窗口当前会话）。"""
+    def _deliver_session_events(self, sid: str, current) -> bool:
+        """只确认主会话真实保存的消息，允许目标会话在后台继续。"""
         store = self.thread_store
         if store is None or self._session_storage is None:
-            return
+            return False
         pending = store.deliveries(sid)
         if not pending:
-            return
+            return False
 
         # 入队、出现在内存、真正保存到父会话是三个时刻，只有最后一步可确认。
-        from app.core.conversation.message_content import normalize_message
+        from drifox_zero.sdk import normalize_message
+
+        # 父模型可能已经通过查询工具拿到了完整结果。只认这个会话里真实的成功工具回执，
+        # 不能把「查到状态」当成「读过结果」，也不能顺带确认汇报或提问。
+        finals = {e["turn_id"]: e for e in pending if e["kind"] == "final" and e["terminal"] == "finished"}
+
+        waiting = set()
 
         def received(messages):
-            result = set()
+            # 投递号映射到实际的保存凭据。通过查询工具收到完整结果时，只有工具调用号。
+            result = {}
             for raw in messages or []:
+                if not isinstance(raw, dict):
+                    continue
+                if finals and raw.get("role") == "tool":
+                    for event_id in _queried_finals(raw, finals):
+                        result.setdefault(event_id, raw["tool_call_id"])
+                    continue
                 m = raw
                 if (
-                    isinstance(raw, dict)
-                    and raw.get("role") == "user"
+                    raw.get("role") == "user"
                     and raw.get("_hook_event") in {"SubAgentFinished", "SubAgentMessage"}
                     and raw.get("_hook_injected") is not True
                 ):
                     m = normalize_message(raw) or raw
                 if m.get("role") == "user" and m.get("_hook_injected") is True and m.get("_delivery_id"):
-                    result.add(m.get("_delivery_id"))
+                    mail = m.get("_subagent_mail")
+                    if isinstance(mail, dict) and mail.get("pending"):
+                        waiting.add(m["_delivery_id"])
+                    else:
+                        result[m["_delivery_id"]] = m["_delivery_id"]
             return result
 
         saved_messages = (self._session_storage().get(sid) or {}).get("messages") or []
         saved = received(saved_messages)
-        live = received(current.messages) if current is not None else set()
+        live = received(current.messages) if current is not None else {}
+        persist = getattr(self._parent_session, "persist_mail_receipt", None)
+        deferred_mail = getattr(self._parent_session, "deferred_mail", None)
+        deferred = deferred_mail(sid) if callable(deferred_mail) else set()
         # 会话最后一次活动时间：事件早于它说明用户在该任务结束后又继续说过话，
         # 打开这类历史会话只标记已读，不补发。
         activity_ts = self._last_activity_ts(saved_messages)
@@ -740,23 +828,33 @@ class SubAgentManager(QObject):
                 activity_ts = live_ts
         for event in pending:
             key = event["event_id"]
-            kind = event["kind"]
-            title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
             label = self._preset_label(event["agent"])
-            text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
-            if kind == "question":
-                text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
-            terminal = str(event.get("terminal") or "")
-            if terminal:
-                text += f" [{terminal}]"
-            hook_event = "SubAgentFinished" if kind == "final" else "SubAgentMessage"
+            envelope, text, hook_event = build_subagent_inbox_delivery(event, label=label)
             if key in saved:
                 store.acknowledge(key)
                 continue
             if key in live:
+                if getattr(current, "is_temp", False) is True:
+                    store.acknowledge(key)
+                else:
+                    store.hold_live(key)
+                    # 繁忙时由工作线程保存。空闲时若仍只有内存记录，补存一次整个会话，
+                    # 后续心跳以实际读回的投递号确认。查询工具读到的最终结果不重复发送。
+                    if callable(persist) and not self._engine_busy(sid):
+                        persist(sid, live[key])
+                        persist = None
+                continue
+            if key in deferred:
+                # 用户停止或策略限额留下的信仍有效，等下次真实请求读取，避免反复抢租约。
                 store.hold_live(key)
                 continue
-            if self._suppress_delivery(event, activity_ts, sid):
+            if key in waiting:
+                # 预写占位不是 worker 的阅读回执。忙时继续等，空闲时可立即重新调度。
+                if self._engine_busy(sid):
+                    store.hold_live(key)
+                    continue
+                store.release(key)
+            elif self._suppress_delivery(event, activity_ts, sid):
                 # 历史/失败终态不作为新消息补发：开新轮会打断用户且浪费模型调用。
                 # 结果仍可在子代理面板与会话卡查看，收件箱只需标记已读。
                 logger.debug(
@@ -771,12 +869,15 @@ class SubAgentManager(QObject):
             accepted = False
             if send:
                 try:
-                    accepted = bool(send(
-                        text + "\n" + event["body"],
-                        expected_session_id=sid,
-                        event_id=key,
-                        hook_event=hook_event,
-                    ))
+                    accepted = bool(
+                        send(
+                            text,
+                            expected_session_id=sid,
+                            event_id=key,
+                            hook_event=hook_event,
+                            **({"subagent_mail": envelope} if envelope else {}),
+                        )
+                    )
                 except Exception as exc:  # noqa: BLE001 - 通知留在收件箱重试
                     logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {key}: {exc}")
             if not accepted:
@@ -784,6 +885,8 @@ class SubAgentManager(QObject):
             else:
                 store.extend_lease(key)
             break
+        # 本轮刚确认的记录下一轮自然消失。只要还在投递或等保存，就保留当前服务实例。
+        return any(event["event_id"] not in deferred for event in pending)
 
     def _suppress_delivery(self, event: Dict[str, Any], activity_ts: Optional[float], session_id: str = "") -> bool:
         """终态事件补投门槛（只在收件箱通道生效）。
@@ -791,7 +894,7 @@ class SubAgentManager(QObject):
         - 失败类（error/cancelled/stalled/interrupted）在引擎空闲时不主动
           发消息开新轮；结果留在子代理面板与会话卡。流式中仍按 hook 静默
           注入当前轮，不丢信息。
-        - 历史轮次：引擎空闲且事件创建时间早于会话最后一条消息，说明用户
+        - 历史轮次：引擎空闲且事件创建时间早于用户最后一条发言，说明用户
           在该任务结束后又继续说过话，打开历史会话只标记已读不补发。
         - 旧库事件没有 created_at：一律按历史处理。
 
@@ -831,7 +934,13 @@ class SubAgentManager(QObject):
 
     @classmethod
     def _last_activity_ts(cls, messages: Any) -> Optional[float]:
+        # 只有用户继续发言才表示已进入别的话题。模型回答、内部汇报和工具结果
+        # 都可能恰好在子任务结束和收件箱下一次轮询之间落盘。
         for message in reversed(list(messages or [])):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            if message.get("_hook_injected") or message.get("_hook_event") or message.get("_delivery_id"):
+                continue
             ts = cls._message_ts(message)
             if ts is not None:
                 return ts
@@ -981,7 +1090,6 @@ class SubAgentManager(QObject):
                 raise TimeoutError("窗口未能及时处理子任务派发，请重试") from None
             return receipt.result()  # 已开始执行，必须取实际回执，避免重复提交。
 
-    @pyqtSlot(object, object)
     def _run_dispatch(self, receipt, launch):
         if receipt.set_running_or_notify_cancel():
             try:
@@ -1026,8 +1134,7 @@ class SubAgentManager(QObject):
         return {
             "enabled": True,
             "profiles": [
-                {"id": p["id"], "label": p["label"], "description": p["description"]}
-                for p in self._profile_catalog()
+                {"id": p["id"], "label": p["label"], "description": p["description"]} for p in self._profile_catalog()
             ],
         }
 
@@ -1054,9 +1161,11 @@ class SubAgentManager(QObject):
         if read is not None:
             if not read("tiered_models", False):
                 return ""
-            profile_id = requested or ("" if model else str(
-                getattr(agent, "model_profile", "") or getattr(agent, "model_tier", "") or ""
-            ).strip().lower())
+            profile_id = requested or (
+                ""
+                if model
+                else str(getattr(agent, "model_profile", "") or getattr(agent, "model_tier", "") or "").strip().lower()
+            )
             if profile_id:
                 profiles = {item["id"]: item for item in self._profile_catalog()}
                 profile = profiles.get(profile_id)
@@ -1079,7 +1188,7 @@ class SubAgentManager(QObject):
         share_context: bool = False,  # 是否共享主智能体上下文
         session_id: str = "",  # 所属会话 ID（任务创建时锁定，避免跨会话覆盖）
         llm_config: Dict = None,  # 可选：预解析的 LLM 配置（支持覆盖模型）
-        connection_type: int = None,  # 回调连接方式；None=沿用默认 AutoConnection
+        connection_type: int | str | None = None,  # 回调连接方式；None=沿用默认 AutoConnection
         thread_id: str = "",
         parent_thread_id: str = "",
         source_turn: str = "",
@@ -1096,18 +1205,15 @@ class SubAgentManager(QObject):
                         避免同一窗口内切换会话后异步回调用错 session_id。
             llm_config: 预解析的 LLM 配置（可选）。传入时跳过内部 _get_llm_config() 调用，
                         用于 --model=xxx 覆盖模型/服务商的场景。
-            connection_type: on_finished/on_error/on_progress 的连接方式（Qt.ConnectionType）。
-                默认 None 表示沿用 Qt 默认（AutoConnection）。
-
-                ★ 调用方若要在回调里做「同步等待」（典型：workflow 插件 agent() 派发后
-                用 threading.Event.wait() 阻塞等结果），必须显式传 Qt.DirectConnection(1)：
-                AutoConnection 会把回调排进**发起连接那个线程**的事件循环，而该线程此刻正
-                阻塞在 wait() 上——若它是普通 Python 线程（无 Qt 事件循环）更永不会投递，
-                结果是子任务早已跑完、回调永不触发的**永久死锁**（无超时则永远不返回）。
-                DirectConnection 让回调直接在 executor 线程里执行，等待方即可被唤醒。
+            connection_type: 等待结果的线程传 direct，在执行线程内通知等待者，避免阻塞主循环。
         """
         # 在任务创建时即锁定 session_id，不依赖后续的全局状态
         task_session_id = session_id or self._default_session_id()
+        parent = self._parent_session
+        if parent and (not task_session_id or not parent.owns(task_session_id)):
+            if on_error:
+                on_error("父会话不可用")
+            return False
 
         # 验证 agent 是否存在且是有效的子智能体类型
         agent = self._agent_manager.get_agent(agent_name)
@@ -1173,7 +1279,7 @@ class SubAgentManager(QObject):
                     if not llm_config:
                         raise ValueError(f"找不到模型配置 {selected}")
                 else:
-                    llm_config = self._get_llm_config()
+                    llm_config = self._get_llm_config(task_session_id) if parent else self._get_llm_config()
             else:
                 model_ref = model  # 续聊由调用方传入已经确认的完整模型引用
             if not llm_config:
@@ -1186,9 +1292,10 @@ class SubAgentManager(QObject):
 
             # 如果启用共享上下文，将获取完整的上下文信息
             full_context = parent_context
-            if share_context and self._get_history_messages:
+            history = partial(parent.history, task_session_id) if parent else self._get_history_messages
+            if share_context and history:
                 try:
-                    history_messages = self._get_history_messages() or []
+                    history_messages = history() or []
                     if history_messages:
                         # 格式化历史消息
                         history_lines = []
@@ -1214,13 +1321,22 @@ class SubAgentManager(QObject):
             # 轮数上限：agent.steps 显式声明优先（None=激活策略兜底，默认 subagent 策略 30）
             max_iterations = agent.steps
 
-            executor = create_executor(
+            spawn = subagent_executor_registry.create_executor
+            if parent:
+                spawn = partial(parent.spawn, spawn)
+            executor = spawn(
                 SubAgentExecutor,
                 getattr(agent, "executor", None),
                 task_id=task_id,
                 agent_name=agent_name,
                 task_description=task_description,
-                model_profile=str(model_profile or model_tier or getattr(agent, "model_profile", "") or getattr(agent, "model_tier", "") or ""),
+                model_profile=str(
+                    model_profile
+                    or model_tier
+                    or getattr(agent, "model_profile", "")
+                    or getattr(agent, "model_tier", "")
+                    or ""
+                ),
                 llm_config=llm_config,
                 agent_manager=self._agent_manager,
                 tool_executor=self._tool_executor,
@@ -1239,8 +1355,8 @@ class SubAgentManager(QObject):
                 )
 
             # 【新增】设置历史消息获取回调
-            if self._get_history_messages:
-                executor.set_history_getter(self._get_history_messages)
+            if history:
+                executor.set_history_getter(history)
 
             if executor_ref is not None:
                 executor_ref["executor"] = executor
@@ -1261,11 +1377,6 @@ class SubAgentManager(QObject):
             # 为 None 的 subagent_para 路径），批次计数永久缺口 → 批次汇总/
             # 单条注入永不触发，模型永远等不到 [后台任务状态] 通知。
             executor.error_occurred.connect(self._on_executor_error)
-
-            # finished（run() 返回、OS 线程退出）后自动析构 C++ 对象，防 executor
-            # 无主滞留；对照 share_card.py 上传线程先例。禁止挪到 pop 点——那里
-            # deleteLater 有析构抢跑 OS 线程的 qFatal 理论窗口。
-            executor.finished.connect(executor.deleteLater)
 
             # ★ T24：转发子智能体 ask 权限请求到主线程（带 window_id 供多窗口定位弹窗）
             executor.permission_requested.connect(self._forward_permission_request)
@@ -1336,8 +1447,11 @@ class SubAgentManager(QObject):
         精确定位弹窗归属。
         """
         executor = self._running_tasks.get(task_id)
-        window_id = ""
-        if executor is not None and executor.tool_executor is not None:
+        if not self.permission_requested.has_listeners():
+            self.respond_permission(task_id, False)
+            return
+        window_id = self._parent_session.scope_id if self._parent_session else ""
+        if not window_id and executor is not None and executor.tool_executor is not None:
             backend = getattr(executor.tool_executor, "_backend", None)
             if backend is not None:
                 window_id = getattr(backend, "_window_id", "") or ""
@@ -1383,8 +1497,6 @@ class SubAgentManager(QObject):
         return self.thread_store.lookup(owner, thread_id, source_turn)
 
     def wait_threads(self, session_id, thread_ids, *, after=0, timeout=10, turn_id=""):
-        from PyQt5.QtCore import QCoreApplication, QThread
-
         if (
             not isinstance(thread_ids, list)
             or not 1 <= len(thread_ids) <= 64
@@ -1392,8 +1504,7 @@ class SubAgentManager(QObject):
         ):
             raise ValueError("请提供 1 至 64 个子线程 ID")
         rows = [self.control_thread(session_id, "status", tid, turn_id=turn_id) for tid in dict.fromkeys(thread_ids)]
-        app = QCoreApplication.instance()
-        seconds = 0 if app and QThread.currentThread() == app.thread() else min(10, max(0, timeout))
+        seconds = 0 if is_main_thread() else min(10, max(0, timeout))
         deadline = time.monotonic() + seconds
         store = self.thread_store
         while True:
@@ -1408,10 +1519,17 @@ class SubAgentManager(QObject):
     def control_thread(
         self, session_id, action, thread_id, *, turn_id="", message="", question_id="", after=0, limit=50, timeout=0
     ):
-        if action in {"send", "close"} and QCoreApplication.instance() and QThread.currentThread() != self.thread():
+        if action in {"send", "close"} and not is_main_thread():
             # 与卡片的点击在同一线程依序解析最新轮次并派发，避免两次发送同时选中旧基线。
-            launch = partial(self.control_thread, session_id, action, thread_id,
-                             turn_id=turn_id, message=message, question_id=question_id)
+            launch = partial(
+                self.control_thread,
+                session_id,
+                action,
+                thread_id,
+                turn_id=turn_id,
+                message=message,
+                question_id=question_id,
+            )
             try:
                 return self._call_on_manager_thread(launch)
             except TimeoutError as exc:
@@ -1484,6 +1602,12 @@ class SubAgentManager(QObject):
             if action != "send":
                 raise ValueError("只有 send 可以回答问题")
             store.answer_question(session_id, run_id, question_id, message)
+            mark_answered = getattr(self._parent_session, "mark_mail_answered", None)
+            if callable(mark_answered):
+                try:
+                    mark_answered(session_id, question_id)
+                except Exception as exc:  # noqa: BLE001 - 答复已保存，不能让客户端重复发送
+                    logger.warning(f"[SubAgentManager] 更新答复状态失败: {exc}")
             receipt = {"thread_id": thread_id, "turn_id": run_id, "answered": question_id}
             if row["status"] == "interrupted" and all(q["answer"] is not None for q in store.questions(run_id)):
                 try:
@@ -1550,7 +1674,10 @@ class SubAgentManager(QObject):
         agent = self._agent_manager.get_agent(row["agent"])
         external = bool(agent and getattr(agent, "executor", None) and agent.is_external())
         model = row["model"]
-        config = {"model": model} if external else self._get_llm_config()
+        if external:
+            config = {"model": model}
+        else:
+            config = self._get_llm_config(session_id) if self._parent_session else self._get_llm_config()
         current_model = (config or {}).get("模型名称") or (config or {}).get("model")
         if not external and model and (":" in model or current_model != model):
             config = self._model_config_for(model) if self._model_config_for else None
@@ -1618,7 +1745,7 @@ class SubAgentManager(QObject):
                 tool_call_count = executor.tool_call_count
                 elapsed = int(time.time() - executor.start_time) if executor.start_time else 0
 
-                task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
+                task_session_id = getattr(executor, "_task_session_id", "") or self._default_session_id()
                 # 如果 _on_sub_agent_task_finished 已经写入过，避免覆盖已有字段
                 if task_id not in self._finished_tasks:
                     self._finished_tasks[task_id] = {
@@ -1661,7 +1788,7 @@ class SubAgentManager(QObject):
                 finished.append(task_id)
         return finished
 
-    def cancel_all(self, reason="Task cancelled: window closed"):
+    def cancel_all(self, reason="Task cancelled: window closed", *, persist=True):
         """取消所有运行中的子智能体任务 + 停止 Stall 检测器
 
         用于窗口关闭时清理当前窗口的所有子智能体任务，防止线程泄漏。
@@ -1676,7 +1803,7 @@ class SubAgentManager(QObject):
                 agent_name = executor.agent_name
                 task_description = executor.task_description
                 logs = executor.get_logs()
-                task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
+                task_session_id = getattr(executor, "_task_session_id", "") or self._default_session_id()
 
                 # 写入 finished_tasks（与 _check_stalled_tasks / cancel_task 一致）
                 error_msg = reason
@@ -1685,6 +1812,20 @@ class SubAgentManager(QObject):
                     executor.cancel(error_msg)
                 except TypeError:
                     executor.cancel()
+                # 此后执行器可能仍阻塞在网络调用。由连接在撤销存储能力前完成结算，
+                # 晚到的线程回调不得覆盖取消状态或再写入已经关闭的数据库。
+                self._settled_tasks.add(task_id)
+                if hasattr(executor, "set_log_store_callback"):
+                    executor.set_log_store_callback(None)
+                if self.thread_store is not None:
+                    executor.thread_store = None
+                if not persist:
+                    # 主动停用插件时能力已撤销。下一代服务在取得新授权后再对账。
+                    continue
+                if self.thread_store is not None:
+                    if not self.thread_store.finish(task_id, "cancelled", error_msg):
+                        # 线程已成功提交终态，只有 UI 回调尚未处理。
+                        continue
                 self._finished_tasks[task_id] = {
                     "result": "",
                     "error": error_msg,
@@ -1705,7 +1846,8 @@ class SubAgentManager(QObject):
                     logs,
                     session_id=task_session_id,
                 )
-                # 发送完成信号让 UI 知道
+                # 先摘掉执行器，避免同步的归档订阅者把 cancelled 改写为 finished。
+                self._running_tasks.pop(task_id, None)
                 try:
                     self.task_finished.emit(task_id, "")
                 except Exception:
@@ -1714,6 +1856,12 @@ class SubAgentManager(QObject):
                 logger.warning(f"[SubAgentManager] cancel_all: 取消任务 {task_id} 时出错: {e}")
 
         self._running_tasks.clear()
+
+    def _archive_task(self, task_id, result):
+        """即使没有面板订阅，也要归档并释放已结束的执行器。"""
+        executor = self._running_tasks.get(task_id)
+        if executor is not None:
+            self.mark_task_finished(task_id, result, getattr(executor, "_execution_error", None) or "")
 
     def mark_task_finished(self, task_id: str, result: str, error: str = "") -> Dict:
         """任务完成归档：写入内存 _finished_tasks，并把数据库状态推进到 finished。
@@ -1730,7 +1878,7 @@ class SubAgentManager(QObject):
         if executor is not None:
             agent_name = executor.agent_name
             task_description = executor.task_description
-            task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
+            task_session_id = getattr(executor, "_task_session_id", "") or self._default_session_id()
             logs = executor.get_logs()
             summary = executor.get_summary()
             final_error = error or ""
@@ -1780,7 +1928,12 @@ class SubAgentManager(QObject):
         if self._task_store is not None:
             try:
                 saved = self._task_store.update_status(
-                    task_id, "finished", result, final_error, logs, summary,
+                    task_id,
+                    "finished",
+                    result,
+                    final_error,
+                    logs,
+                    summary,
                     **({"event_logs": True} if self.thread_store is not None else {}),
                 )
                 if saved is not False:
@@ -1825,7 +1978,9 @@ class SubAgentManager(QObject):
                     self._archived_frozen.add(task_id)
                 summary = dict(db_task.get("summary") or {})
                 if not summary.get("display_name"):
-                    summary["display_name"] = self._preset_label(db_task.get("agent_name") or summary.get("agent_name", ""))
+                    summary["display_name"] = self._preset_label(
+                        db_task.get("agent_name") or summary.get("agent_name", "")
+                    )
                 turn = (
                     self.thread_store.find_turn(db_task.get("session_id", ""), task_id) if self.thread_store else None
                 )
@@ -1871,7 +2026,8 @@ class SubAgentManager(QObject):
                 "summary": {
                     "task_id": task_id,
                     "agent_name": task_info.get("agent_name", ""),
-                    "display_name": task_info.get("display_name") or self._preset_label(task_info.get("agent_name", "")),
+                    "display_name": task_info.get("display_name")
+                    or self._preset_label(task_info.get("agent_name", "")),
                     "task_description": task_info.get("task_description", ""),
                     "result": task_info.get("result", ""),
                     "error": task_info.get("error", ""),
@@ -2156,14 +2312,12 @@ class SubAgentManager(QObject):
         return ToolResult(True, content={"tasks": tasks_info})
 
 
-def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
-    """宿主工厂入口：窗口宿主 ``SubAgentHost`` 调用本函数建实例。
+def create_manager(backend: Any = None, caps: Any = None, *, parent=None) -> SubAgentManager:
+    """服务按父连接创建实例，已有的独立调用方仍可传入 backend。"""
+    if parent is not None:
+        backend = parent
 
-    依赖全部取自宿主公开面：``agent_manager`` / ``tool_executor``（backend 属性）
-    与能力池（模型解析）。子智能体默认模型的解析属业务，留在本插件内。
-    """
-
-    def _get_llm_config() -> Dict:
+    def _get_llm_config(sid="") -> Dict:
         saved = ""
         if caps is not None and "plugin.config.read" in caps:
             try:
@@ -2179,6 +2333,8 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
                     resolved = None
                 if resolved:
                     return resolved
+            if parent and sid:
+                return parent.config(sid)
             if "model.config" in caps:
                 try:
                     current = caps["model.config"]()
@@ -2202,6 +2358,7 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
         manager._current_session = backend.get_current_session
         manager._session_storage = getattr(backend, "get_session_storage", None)
         manager._active_session_id = lambda: getattr(backend.get_current_session(), "session_id", "")
+
     # 与 ui_core._engine_busy 同源：优先按目标会话 runner 引擎判忙（并发会话不串判据），
     # 拿不到 session_id 时退回窗口当前引擎。
     def _engine_busy_for(sid: str = "") -> bool:
@@ -2214,5 +2371,6 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
                     pass
         return bool(getattr(getattr(backend, "chat_engine", None), "is_streaming", False))
 
-    manager._engine_busy_getter = _engine_busy_for
+    manager._parent_session = parent
+    manager._engine_busy_getter = parent.busy if parent else _engine_busy_for
     return manager

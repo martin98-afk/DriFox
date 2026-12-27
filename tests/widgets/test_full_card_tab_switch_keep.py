@@ -23,15 +23,15 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID, CardManager
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID, CardManager
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture(autouse=True)
 def reset_state():
     """重置 TabManagerWindow / UIPluginRegistry 单例（跨测试隔离）"""
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None

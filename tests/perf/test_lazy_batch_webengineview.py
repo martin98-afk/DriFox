@@ -1,40 +1,65 @@
-# -*- coding: utf-8 -*-
-"""
-性能回归测试（#1 性能瓶颈报告 Top②）：WebEngineView 懒加载分批渲染 + Chromium 实例上限回收
+"""用实际分批渲染方法验证延迟重试和随配额变化的 LRU 回收。"""
 
-(a) 对应瓶颈：历史消息中的 Markdown WebEngineView 一次性全部实例化，Chromium 实例过多
-    导致内存与启动开销大。第一批修复改为懒加载分批（_process_next_lazy_batch），并设
-    Chromium 实例上限（_max_rendered_cards）+ LRU 回收（_recycle_lru_batches）。
-
-(b) 本测试未修改任何业务代码，仅静态分析：用 pathlib 读取 app/main_widget.py 源码文本
-    + re 匹配，不 import PyQt5、不实例化任何 GUI 对象。
-
-(c) 环境要求：pytest>=7 / Python3 / 对 app/ 源码有读权限 / 无需显示器 /
-    无新三方依赖 / 跨平台 Windows 优先。
-"""
-
-from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SRC = REPO_ROOT / "app" / "main_widget.py"
+
+@pytest.fixture
+def batch(monkeypatch):
+    from plugins.qt_frontend import main_widget
+
+    scheduled = []
+    timer = SimpleNamespace(singleShot=lambda ms, slot: scheduled.append((ms, slot)))
+    monkeypatch.setattr(main_widget, "QTimer", timer)
+    host = SimpleNamespace(
+        _extend_jump_scroll_lock=lambda: None,
+        _loading_session=False,
+        _is_widget_alive=lambda _: True,
+        _is_lazy_render_page_active=lambda: True,
+        _has_recent_user_scroll_input=lambda: False,
+        _rendered_card_count=2,
+        _max_rendered_cards=10,
+        _effective_max_rendered_cards=lambda: 3,
+        _recycle_lru_batches=Mock(),
+        _recount_rendered_after_lazy=Mock(),
+        _log_render_quota=Mock(),
+    )
+    host._process_next_lazy_batch = main_widget.OpenAIChatToolWindow._process_next_lazy_batch.__get__(host)
+    host._sync_global_rendered_pages = lambda count: setattr(host, "_rendered_card_count", count)
+    card = SimpleNamespace(_lazy_rendered=False, _render_deferred=True, viewer=Mock(spec=main_widget.ServoView))
+    card.ensure_rendered = Mock()
+    host._pending_lazy_cards = [card]
+    return host, card, scheduled
 
 
-@pytest.fixture(scope="module")
-def src_text() -> str:
-    return SRC.read_text(encoding="utf-8")
+def test_static_lazy_batch_present(batch):
+    """全部延迟的卡片只尝试一次，80ms 后重试。成功渲染后结束调度。"""
+    host, card, scheduled = batch
+    host._process_next_lazy_batch()
+    card.ensure_rendered.assert_called_once_with()
+    assert host._pending_lazy_cards == [card]
+    assert scheduled == [(80, host._process_next_lazy_batch)]
+    card.ensure_rendered.side_effect = lambda: setattr(card, "_lazy_rendered", True)
+    _, retry = scheduled.pop()
+    retry()
+    assert card.ensure_rendered.call_count == 2
+    assert host._rendered_card_count == 3
+    assert not host._pending_lazy_cards and not scheduled
+    host._recycle_lru_batches.assert_not_called()
 
 
-def test_static_lazy_batch_present(src_text: str):
-    """静态扫描：确认懒加载分批渲染机制存在。"""
-    assert "def _process_next_lazy_batch" in src_text
-    assert "ensure_rendered()" in src_text
-    assert "QTimer.singleShot(80, self._process_next_lazy_batch)" in src_text
-
-
-def test_perf_rendered_cards_bounded(src_text: str):
-    """性能/回归断言：Chromium 实例上限常量存在，且 LRU 回收受上限约束。"""
-    assert "_max_rendered_cards" in src_text
-    assert "_recycle_lru_batches" in src_text
-    assert "self._rendered_card_count > self._max_rendered_cards" in src_text
+def test_perf_rendered_cards_bounded(batch):
+    """超过动态上限时，即使未触及默认值，也必须异步回收一次。"""
+    host, card, scheduled = batch
+    host._effective_max_rendered_cards = lambda: 2
+    card.ensure_rendered.side_effect = lambda: setattr(card, "_lazy_rendered", True)
+    host._process_next_lazy_batch()
+    assert host._rendered_card_count == 3
+    assert len(scheduled) == 1
+    delay, recycle = scheduled[0]
+    assert delay == 0
+    host._recycle_lru_batches.assert_not_called()
+    recycle()
+    host._recycle_lru_batches.assert_called_once_with()

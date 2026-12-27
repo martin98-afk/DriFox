@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """对拍脚本：候选 2 — _get_think_preview（等价验证）
 
-reference = 改前实现（2026-11-14 从 app/widgets/card_render_core.py:1165-1259
+reference = 改前实现（2026-11-14 从 plugins/qt_frontend/widgets/card_render_core.py:1165-1259
 逐字复制，含 _CONCLUSION_MARKERS/_PREVIEW_TARGET_LEN/_PREVIEW_MIN_CONCLUSION_BODY
 依赖常量）。被测 = 当前产品实现（真导入，QT_QPA_PLATFORM=offscreen）。
 
@@ -138,7 +138,7 @@ def reference_get_think_preview(content: str, max_length: int = 160) -> str:
 
 # ── 被测：当前产品实现 ──────────────────────────────────────────────────────
 def load_current():
-    from app.widgets.card_render_core import _get_think_preview
+    from plugins.qt_frontend.widgets.card_render_core import _get_think_preview
 
     return _get_think_preview
 
@@ -195,14 +195,14 @@ def _rand_text(rng: random.Random) -> str:
 def main() -> int:
     print("=" * 64)
     print("[对拍] 候选 2 — _get_think_preview")
-    print("reference: app/widgets/card_render_core.py:1165 (改前实现内嵌)")
+    print("reference: plugins/qt_frontend/widgets/card_render_core.py:1165 (改前实现内嵌)")
     try:
         current = load_current()
     except Exception:
         print("[SKIP] 被测导入失败，不判定：")
         traceback.print_exc()
         return 2
-    print("被测    : app.widgets.card_render_core._get_think_preview (真导入, offscreen)")
+    print("被测    : plugins.qt_frontend.widgets.card_render_core._get_think_preview (真导入, offscreen)")
 
     rng = random.Random(20261114)
     total, passed = 1000, 0

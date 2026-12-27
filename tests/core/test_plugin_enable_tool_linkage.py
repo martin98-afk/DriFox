@@ -28,9 +28,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.plugins.managers.plugin_manager import PluginManager
-from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
-from app.tools.registry import ToolRegistry
+from plugins.extension_host.managers.plugin_manager import PluginManager
+from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 # 临时插件名：需在 enabled_plugins 白名单，否则被加载过滤跳过
 _TEST_PLUGIN = "enable-link-test"
@@ -39,7 +39,8 @@ _TEST_PLUGIN = "enable-link-test"
 @pytest.fixture(autouse=True)
 def _cleanup_state(tmp_path, monkeypatch, qapp):
     """使用隔离的真实发现根和内核分发，不依赖其他测试的初始化副作用。"""
-    from app.plugins import builtin_reloaders, kernel
+    from plugins.extension_host import builtin_reloaders
+    from drifox_zero import kernel
 
     pm = PluginManager()
     monkeypatch.setattr(PluginManager, "_instance", pm)
@@ -53,7 +54,7 @@ def _cleanup_state(tmp_path, monkeypatch, qapp):
     monkeypatch.setattr(kernel, "_registry", dispatcher)
     monkeypatch.setattr(builtin_reloaders, "_BUILTIN_REGISTERED", [])
     builtin_reloaders.register_builtin_reloaders(dispatcher)
-    cfg = __import__("app.utils.config", fromlist=["Settings"]).Settings.get_instance()
+    cfg = __import__("plugins.foundation.utils.config", fromlist=["Settings"]).Settings.get_instance()
     saved_enabled = list(cfg.enabled_plugins.value or [])
     saved_disabled = list(cfg.disabled_plugins.value or [])
     cfg.enabled_plugins.value = saved_enabled + [_TEST_PLUGIN]
@@ -71,7 +72,7 @@ def _make_plugin_dir(tmp_path: Path, name: str) -> Path:
     tools_dir = plugin_dir / "tools"
     tools_dir.mkdir(parents=True)
     (tools_dir / "link_tool.py").write_text(
-        "from app.tools.registry import DANGER_SAFE\n"
+        "from plugins.tool_runtime.toolkit.registry import DANGER_SAFE\n"
         "def register(registry):\n"
         "    registry.register('link_tool', {'type': 'function', 'function': {'name': 'link_tool'}},\n"
         "                impl=lambda **kw: 'ok', danger=DANGER_SAFE)\n",
@@ -108,7 +109,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # 禁用状态 → 工具未注册
@@ -129,7 +130,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # 先启用 → 工具注册
@@ -148,7 +149,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         pm.enable_plugin(_TEST_PLUGIN)
@@ -166,7 +167,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         pm.enable_plugin(_TEST_PLUGIN)
@@ -203,7 +204,7 @@ class TestPersistAcrossRestart:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # 先确保启用（工具注册），再禁用
@@ -213,7 +214,7 @@ class TestPersistAcrossRestart:
         assert "link_tool" not in ToolRegistry.get_instance().names()
 
         # D8 双写断言：enabled 移除 + disabled 加入
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         assert _TEST_PLUGIN not in (cfg.enabled_plugins.value or [])
@@ -239,14 +240,14 @@ class TestPersistAcrossRestart:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # disable → enable 恢复
         pm.disable_plugin(_TEST_PLUGIN)
         pm.enable_plugin(_TEST_PLUGIN)
 
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         assert _TEST_PLUGIN in (cfg.enabled_plugins.value or [])

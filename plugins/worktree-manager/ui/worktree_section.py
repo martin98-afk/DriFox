@@ -29,12 +29,12 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import ComboBox
+from drifox_zero.sdk import ComboBox
 
-from app.plugins.sdk import Colors, font_size_css, readable_text_on
-from app.plugins.sdk import GitWorktreeDetector
-from app.plugins.sdk import get_font_family_css, get_icon
-from app.plugins.sdk import ElidedLabel
+from drifox_zero.sdk import Colors, font_size_css, readable_text_on
+from drifox_zero.sdk import GitWorktreeDetector
+from drifox_zero.sdk import get_font_family_css, get_icon
+from drifox_zero.sdk import ElidedLabel
 
 # Windows 下隐藏 cmd 窗口
 _CREATION_FLAGS = 0
@@ -47,7 +47,7 @@ DESCRIPTION_MAX_LEN = 60
 
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -166,7 +166,7 @@ def _show_infobar(widget, text: str, success: bool = True, tip: str = "", durati
     失败时把 git 原始错误塞进 tooltip，正文只留一行摘要。
     """
     try:
-        from app.plugins.sdk import InfoBar, InfoBarPosition
+        from drifox_zero.sdk import InfoBar, InfoBarPosition
 
         parent = None
         try:
@@ -728,7 +728,7 @@ class _WorktreeRow(QWidget):
         ConfirmDialog 用 close() 而非 accept()，exec_() 返回值恒为假，
         必须连 confirmed 信号触发，不能用返回值判断。
         """
-        from app.plugins.sdk import ConfirmDialog
+        from drifox_zero.sdk import ConfirmDialog
 
         dialog = ConfirmDialog(
             title="删除工作树",
@@ -807,7 +807,7 @@ class _AddWorktreeRow(QWidget):
         layout.addWidget(add_label)
 
     def _on_add(self):
-        from app.plugins.sdk import SingleInputDialog
+        from drifox_zero.sdk import SingleInputDialog
 
         dialog = SingleInputDialog(
             title="新建 Worktree",

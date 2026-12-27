@@ -1,12 +1,38 @@
 # benchmarks/harness — 跨 harness 同题跑分
 
+[六端长推理与多轮交付实测](LONG_RUNTIME.md)加入 Pi、DSH、Claude Code，列出五题验收得分、各次交付的变化，以及六端都答对的四题用了多少轮。
+
+[Fox Runtime、HanaAgent 与 Codex 的 DeepSeek V4.1 Flash 实测](CROSS_RUNTIME.md)用五道多文件难题比较整题全对率、160 项隐藏验收、端到端耗时和逐请求 token，另附可离线复核的交付物。
+
+[同一模型下的四种会话模式](TEAM_MODES.md)比较单会话、多子会话、独立线程和智能体团队的真实桌面耗时、用量和交付正确性。
+
+[四种会话模式的进阶评测](CHALLENGES.md)放开拆题，比较多文件工程任务的逐版隐藏得分、协作过程和交付开销。
+
 同一题单、同一 prompt、同一判分器，只换 harness，用来回答「同一模型下，不同 agent harness 的完成率差多少」。
+
+[Fox 六项策略与自我优化实测](FOX_ADAPTIVE.md)包含隔离桌面验证、OpenCode 真实模型的同题比较和连续学习记录。
+
+[Fox 四项能力与内置运行时对比](FOX_GOVERNANCE.md)记录 OpenCode 同模型实测、上下文账本开销与续聊验证。[接入初期的基线](AGENT_RUNTIMES.md)保留原始同题回放和故障恢复结果。
+
+[工具分发与参数纠错](DISPATCH_COST.md)记录流式调用、截断写入、缺参补读的整轮对照和微基准。
+
+[文件编辑与失败恢复基准](EDIT_RECOVERY.md)提供七个编辑场景、三模型配对、逐字节验收和本地性能对照。
 
 [文件任务实测与逐题用量](FILE_TASKS.md)记录两个模型、七项文件任务的耗时、回复验收及工具基准。
 
 同一模型在不同 DriFox 版本上的真实耗时、用量和严格完成率见[单任务配对测试](TASK_SPEED.md)。长期运行、压缩质量与交接验收见[可靠性测试说明](RELIABILITY.md)。
 
 两个 MiniMax 模型的小文件任务逐题数据见[冷启动实测](EXPLICIT_READS.md)，包含格式错误、请求上限和变慢的样本。
+
+[工具检索和请求量对照](TOOL_DISCOVERY.md)记录了大目录检索的一致性检查、预读边界和七项离线任务的请求量。
+
+[文件工具与注册表基准](TOOL_PATHS.md)记录了分页、搜索、工具投影和整轮回放的对照数据。
+
+[多符号读取与多词检索](SYMBOL_SEARCH.md)给出按名预读、同名纠错、稀疏及密集命中对照，也说明了真实模型测试的限制。
+
+[MCP 路由与精确查询](MCP_DISPATCH.md)记录目录刷新开销、重名保护、按名查找和七题回放的逐轮用量。
+
+[固定版本的工具快照对照](TOOL_SNAPSHOT_COST.md)包含逐题请求量、缓存失效条件、首次与重复读取耗时，以及隔离的 OpenCode CLI 测试方式。
 
 ## 固定题的请求次数和用量
 
@@ -17,9 +43,11 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/perf/test_harness_
 .venv/bin/python -m benchmarks.harness.efficiency search
 ```
 
-可选题目为 `answer`、`read`、`parallel`、`search`、`edit`。提供 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY` 后，显式加 `--live --model 模型名` 才会产生模型费用。只在受信任的源码和内置插件下运行。默认不发送工作目录原路径，目录中只有合成文件和应用自动生成的项目配置。拒绝命令与题目以外的写入。
+可选题目为 `answer`、`read`、`parallel`、`compare`、`symbols`、`search`、`edit`。提供 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY` 后，显式加 `--live --model 模型名` 才会产生模型费用。只在受信任的源码和内置插件下运行。默认不发送工作目录原路径，目录中只有合成文件和应用自动生成的项目配置。拒绝命令与题目以外的写入。
 
-实测模式通过本机回环服务把工具和消息转换为非流式 Anthropic Messages 请求。每轮的 `system` 和 `tools` 为字符数，`input` 和 `output` 为接口用量，`cached` 已计入输入。按所有轮次输入和输出之和统计用量，不按价格折算。`passed` 去除界面的计划和追问标签后核对答案，`strict_passed` 同时要求原始回答符合格式。两版都通过同一判分标准才比较成功任务耗时。请将回放、付费回环和原生流式三类数据分开报告。
+用 `--opencode-free deepseek-v4.1-flash-free --max-requests 3` 可单独测试 OpenCode 的 Chat Completions 接口。仅接受以 `-free` 结尾的模型 ID。设置 `OPENCODE_API_KEY` 时使用官方推理接口，否则尝试匿名 Zen 接口。请先核对[官方模型与价格](https://opencode.ai/docs/console/models/)，免费路由的可用性和限额会变化。脚本不读取本机应用凭据，不降级到付费模型。直接 HTTP 测试的 `requests` 包含失败请求，`rounds` 只记录已解析的响应。每题请求上限默认为 7，可用 `--max-requests` 降低。
+
+`--live` 模式通过本机回环服务把工具和消息转换为非流式 Anthropic Messages 请求。每轮的 `system` 和 `tools` 为字符数，`input` 和 `output` 为接口用量，`cached` 已计入输入。按所有轮次输入和输出之和统计用量，不按价格折算。`passed` 去除界面的计划和追问标签后核对答案，`strict_passed` 同时要求原始回答符合格式。两版都通过同一判分标准才比较成功任务耗时。请将回放、付费回环和原生流式三类数据分开报告。
 
 ## 长工具任务的请求量与耗时
 
@@ -73,6 +101,6 @@ uv run python benchmarks/harness/report.py --glob "tmp/harness_runs/*exercism*" 
 ## 已知坑
 
 - **opencode CLI 本机不可用**：1.19.6 在 init 后 `EISDIR: illegal operation on a directory, fstat`；1.18.8 改为 `FileSystem.open (...\log\opencode.log)` 失败。`--pure`、干净 `XDG_*` 目录同样复现，与本仓库代码无关，无法接入。
-- **HanaAgent 无 headless 入口**：`%LOCALAPPDATA%\Programs\HanaAgent` 只有 Electron GUI，不能脚本化跑题。
+- **HanaAgent 入口因安装包而异**。早期 Windows 测试在 `%LOCALAPPDATA%\Programs\HanaAgent` 只找到 Electron GUI。macOS 1.6.74-beta 可使用独立的 `hana-server`，见[三端入口](cross_clients.py)。
 - **并发**：多 harness 同时跑会拉高单题耗时（API 限流 + 本机 CPU），通过率不受影响，延迟数字只在同批次内可比。
 - **题集天花板**：Exercism practice 难度中低，强 harness 容易接近满分，区分度不足；要真实能力定位需 SWE-bench Verified / Terminal-Bench，两者判分强依赖 Linux 容器，本机未装 Docker 时无法跑。

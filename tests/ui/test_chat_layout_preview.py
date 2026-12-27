@@ -5,8 +5,8 @@ import pytest
 @pytest.mark.ui
 @pytest.mark.parametrize('case', ['width_preset', 'bottom_dock', 'window_width'])
 def test_chat_layout_does_not_replace_body(ui_app, qtbot, monkeypatch, case):
-    from app.widgets import tab_manager_window as module
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets import tab_manager_window as module
+    from plugins.qt_frontend.widgets.message_card import MessageCard
     tm, mw = ui_app['tm'], ui_app['chat_window']
     tm.resize(1450, 740)
     tm.set_workbench_visible(False, animate=False)
@@ -55,7 +55,7 @@ def test_chat_layout_does_not_replace_body(ui_app, qtbot, monkeypatch, case):
 
 @pytest.mark.ui
 def test_streaming_reply_tracks_main_window_resize(ui_app, qtbot, monkeypatch):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     tm, chat = ui_app["tm"], ui_app["chat_window"]
     tm.set_workbench_visible(False, animate=False)

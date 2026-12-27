@@ -24,14 +24,14 @@ def env():
     registry = MagicMock()
 
     with (
-        patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=pm),
-        patch("app.core.services.plugin_host_service.run_on_main_thread", side_effect=_run_on_main_thread),
+        patch("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", return_value=pm),
+        patch("plugins.extension_host.host.run_on_main_thread", side_effect=_run_on_main_thread),
         patch(
-            "app.plugins.capabilities.providers.plugin_host.reload_components",
+            "plugins.foundation.capabilities.plugin_host.reload_components",
             reload_components,
         ),
         patch(
-            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
             return_value=registry,
         ),
     ):
@@ -39,7 +39,7 @@ def env():
 
 
 def _api(caller=""):
-    from app.plugins.capabilities.providers.plugin_host import enable_disable
+    from plugins.foundation.capabilities.plugin_host import enable_disable
 
     ctx = MagicMock(plugin=caller, surface="ui", registry=None)
     return enable_disable(host=MagicMock(_window_id="w1"), ctx=ctx)
@@ -98,7 +98,7 @@ class TestPluginEnable:
         assert result["reason"] == "missing"
 
     def test_main_thread_bridge_unavailable(self, env):
-        with patch("app.core.services.plugin_host_service.run_on_main_thread", return_value=False):
+        with patch("plugins.extension_host.host.run_on_main_thread", return_value=False):
             result = _api()("demo", True)
         assert result["reason"] == "unavailable" and result["ok"] is False
 
@@ -115,6 +115,6 @@ class TestPluginEnable:
         assert "boom" in result["detail"]
 
     def test_main_thread_timeout(self, env):
-        with patch("app.core.services.plugin_host_service.run_on_main_thread", return_value=True):
+        with patch("plugins.extension_host.host.run_on_main_thread", return_value=True):
             result = _api()("demo", True)
         assert result["reason"] == "timeout" and result["ok"] is False

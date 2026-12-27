@@ -17,10 +17,10 @@ from PyQt5.QtWidgets import QApplication
 
 app = QApplication(["probe", "-platform", "offscreen"])
 
-import app.utils.design_tokens as design_tokens
-from app.ui import Action, AppIcon, Theme, setTheme
+import plugins.qt_frontend.utils.design_tokens as design_tokens
+from plugins.qt_frontend.qt import Action, AppIcon, Theme, setTheme
 
-from app.widgets.modules.tray_menu import TrayContextMenu
+from plugins.qt_frontend.widgets.modules.tray_menu import TrayContextMenu
 
 
 def set_font(family, delta=0):

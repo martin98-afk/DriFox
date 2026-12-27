@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation import events as ev
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation import events as ev
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 class _FakeEngine:
@@ -144,7 +144,7 @@ def test_backend_forwards_background_question_and_routes_answer(qapp):
 
 
 def test_window_bridges_background_question_to_question_control(qapp):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     bg_since = 1234.5
     backend = SimpleNamespace(

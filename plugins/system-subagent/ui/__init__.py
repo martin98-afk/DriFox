@@ -3,14 +3,14 @@
 
 三块载体 + 一份宿主运行时：
 
-1. **窗口宿主**：``SubAgentHost`` 为每个窗口建管理器并注册到 ``WindowServiceRegistry``
-   （key = ``subagent``），主程序与工具侧按 window_id 取用——子智能体字段不再落在主程序。
+1. **窗口宿主**：``SubAgentHost`` 将每个窗口的子任务视图注册到 ``WindowServiceRegistry``
+   （key = ``subagent``），任务管理器随父连接存活，工具直接消费服务。
 2. **运行区**：``register_card_inline_panel`` 注册消息卡内嵌运行面板，由
    ``SubAgentRunBridge`` 把该窗口管理器的事件投影到最新 assistant 卡片上（迁卡语义同任务看板）。
 3. **会话卡**：``register_floating_card(container="right")`` 注册子智能体会话面板，
    数据经 ``SubAgentSessionService`` 灌入（主程序只调服务，不持有卡片实例）。
 
-模块级 ``_host`` / ``_bridge`` 必须活到插件卸载：它们持有管理器与信号连接。
+模块级 ``_host`` / ``_bridge`` 必须活到插件卸载：它们持有视图订阅。
 """
 
 from loguru import logger
@@ -21,7 +21,7 @@ from .model_profiles_card import ModelProfilesCard
 from .run_bridge import PANEL_ID, SubAgentRunBridge
 from .run_panel import SubAgentRunPanel
 from .session_card import SubAgentSessionCard
-from .session_service import CARD_ID, SERVICE_NAME, SubAgentSessionService
+from .session_service import CARD_ID, SubAgentSessionService
 
 _PLUGIN_NAME = "system-subagent"
 
@@ -48,6 +48,28 @@ def register_ui(registry) -> None:
         logger.warning(f"[system-subagent] 运行面板注册失败: {e}")
         return
     try:
+        from .mail_quote import register_mail_quote_renderer
+
+        register_mail_quote_renderer(registry)
+        from .turn_divider import render_input, render_turn
+
+        registry.register_content_renderer(
+            plugin_name=_PLUGIN_NAME,
+            type_name="subagent_turn",
+            render_func=render_turn,
+            priority=20,
+            metadata={"description": "子代理任务轮次、说明和执行状态"},
+        )
+        registry.register_content_renderer(
+            plugin_name=_PLUGIN_NAME,
+            type_name="subagent_input",
+            render_func=render_input,
+            priority=20,
+            metadata={"description": "子代理执行中补充的任务说明"},
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[system-subagent] 子代理消息引用段渲染器注册失败: {e}")
+    try:
         registry.register_floating_card(
             plugin_name=_PLUGIN_NAME,
             card_id=CARD_ID,
@@ -61,7 +83,14 @@ def register_ui(registry) -> None:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 会话卡注册失败: {e}")
     try:
-        registry.register_service(SERVICE_NAME, SubAgentSessionService(registry), plugin_name=_PLUGIN_NAME)
+        from drifox_zero.sdk import pool_for
+
+        registry.publish_service(
+            "service.system-subagent:subagent_session",
+            pool_for(surface="ui"),
+            SubAgentSessionService(registry),
+            methods=("show", "hide"),
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 会话服务注册失败: {e}")
     try:
@@ -104,7 +133,7 @@ def register_ui(registry) -> None:
 
 
 def unload_ui(registry) -> None:
-    """停心跳、停宿主（取消任务 + 摘服务）、注销命令处理器、摘除面板。"""
+    """停心跳、解绑窗口视图、注销命令处理器、摘除面板。"""
     global _host, _bridge
     try:
         from .command_handler import unregister_commands

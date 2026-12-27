@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from app.core.store import message_log
-from app.core.store.serde import serialize
-from app.core.store.session_store import SessionStore
-from app.plugins.registries.storage_registry import StorageRegistry
-from app.utils.db_manager import DatabaseManager
-from app.utils.history_manager import HistoryManager
+from plugins.session_storage.store import message_log
+from plugins.session_storage.store.serde import serialize
+from plugins.session_storage.store.session_store import SessionStore
+from plugins.session_storage.registries.storage_registry import StorageRegistry
+from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 @pytest.fixture
@@ -87,6 +87,36 @@ def test_index_uses_current_occurrence_and_scope_without_scanning(history, monke
     assert history.search_session_content("从未出现", session_ids=["a", "b"]) == []
 
 
+def test_dense_search_validates_candidates_before_returning_latest(history, monkeypatch):
+    from plugins.session_storage.store import session_search
+
+    messages = [msg(f"主题归档 {i}") for i in range(160)]
+    put(history, "old", messages)
+    # 最新的 10 条命中已撤销，尾部一条只与候选前缀相同，不能出现在结果中。
+    tail = [msg(f"无关回复 {i}") for i in range(800)]
+    put(history, "old", messages[:150] + tail)
+    real_candidates = message_log.search_candidates
+
+    def candidates(conn, query):
+        yield from real_candidates(conn, query)
+        yield "old", message_log.digest(tail[-1])[:2] + bytes(message_log.DIGEST_SIZE - 2)
+
+    monkeypatch.setattr(message_log, "search_candidates", candidates)
+    verified = []
+    original = session_search.make_hit
+
+    def verify(sid, index, *args):
+        verified.append(index)
+        return original(sid, index, *args)
+
+    monkeypatch.setattr(session_search, "make_hit", verify)
+    hits = history.search_session_content("主题归档", session_ids=["old"])
+    assert [hit["message_index"] for hit in hits] == [149]
+    assert hits[0]["message_id"] == message_log.stable_message_id(149, message_log.digest(messages[149]))
+    assert verified[0] == 949 and verified[-1] == 149
+    assert len(verified) < 40
+
+
 def test_undo_dedup_delete_and_false_positive(history):
     conn = history._session_store.store._db._conn
     for _ in range(5):
@@ -148,3 +178,74 @@ def test_broad_match_keeps_late_hits_and_newest_only(history, monkeypatch):
     monkeypatch.setattr(history._session_store, "search_session_content", lambda *a, **kw: None)
     assert history.search_session_content("公共内容", session_ids=ids, page_size=4) == hits
     assert history.search_session_content("公共内容", session_ids=ids, is_cancelled=lambda: True) == []
+
+
+def test_sparse_search_aligns_keys_and_prefers_latest_occurrence():
+    from plugins.session_storage.store.session_search import _positions
+
+    size = message_log.DIGEST_SIZE
+    a, b, c = [bytes([byte]) * size for byte in range(1, 4)]
+    split = a[1:] + b[:1]
+    refs = [c] * 1500
+    refs[0] = split
+    refs[1] = refs[1499 - 128] = a
+    refs[1499 - 127] = b
+    keys = {a, b, split, bytes(size)}
+    packed = bytearray(b"".join(refs))
+    assert list(_positions(packed, keys)) == [(1372, b), (1371, a), (0, split)]
+    assert list(_positions(packed, {split})) == [(0, split)]
+    assert list(_positions(packed, {a[:1], b})) == [(1372, b)]
+    assert list(_positions(packed, set())) == []
+
+
+def test_sparse_search_verifies_fts_candidates_after_undo(history):
+    older = msg("精确匹配 abcdef")
+    false_positive = msg("abc bcd cde def")
+    before = [older, older] + [msg("其他内容")] * 130 + [false_positive]
+    put(history, "sparse", [*before, msg("已撤销的 abcdef")])
+    put(history, "sparse", before)
+    hits = history.search_session_content("abcdef", session_ids=["sparse"])
+    assert [hit["message_index"] for hit in hits] == [1]
+    assert hits[0]["snippet"] == older["content"]
+
+
+@pytest.mark.parametrize("needle", ["ss中", "🦊strasse", "i\u0307", "不存在", "x", pytest.param("x" * 4300, id="long")])
+def test_long_search_folded_offsets_and_snippets(needle):
+    from plugins.session_storage.store.session_search import make_hit
+
+    # 第一块末尾的 ß 会扩展成 ss，第二处命中跨过下一块边界。
+    text = "ß" * 16384 + "中" + "x" * 16382 + "🦊Straßeİ" + "尾" * 500
+    offset = text.casefold().find(needle)
+    hit = make_hit("test", 42, "ref", msg(text), needle)
+    if offset < 0:
+        assert hit is None
+        return
+    assert hit is not None and hit["match_offset"] == offset
+    start, end = max(0, offset - 80), min(len(text), offset + len(needle) + 120)
+    assert hit["snippet"] == ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+@pytest.mark.parametrize("count, pending", [(12, False), (160, False), (12, True)])
+def test_repeated_search_candidates_read_each_body_once(history, monkeypatch, count, pending):
+    from plugins.session_storage.store import session_search
+
+    false_positives = [msg(f"abc bcd cde def {i}") for i in range(count)]
+    target = msg("精确匹配 abcdef")
+    messages = [target, target] + false_positives * 20
+    put(history, "duplicates", messages)
+    if pending:
+        conn = history._session_store.store._db._conn
+        with conn:
+            conn.execute("INSERT OR IGNORE INTO session_search_pending VALUES (?)", ("duplicates",))
+    read = []
+    decode = session_search.deserialize
+
+    def counted(raw):
+        read.append(raw)
+        return decode(raw)
+
+    monkeypatch.setattr(session_search, "deserialize", counted)
+    hits = history.search_session_content("abcdef", session_ids=["duplicates"])
+    assert [hit["message_index"] for hit in hits] == [1]
+    assert hits[0]["message_id"] == message_log.stable_message_id(1, message_log.digest(target))
+    assert len(read) == len(set(read)) == len(false_positives) + 1

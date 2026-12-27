@@ -81,7 +81,7 @@ def _pump(ms: int):
 class _Host:
     """真机结构：QVBoxLayout(对话区[拉伸], BottomCardContainer)
 
-    对齐 app/main_widget.py 的装配（容器宽度由父布局分配，与高度解耦）。
+    对齐 plugins/qt_frontend/main_widget.py 的装配（容器宽度由父布局分配，与高度解耦）。
     """
 
     def __init__(self, width: int, height: int = 800):
@@ -96,9 +96,9 @@ class _Host:
         chat = QWidget()
         chat.setStyleSheet("background:#333;")
 
-        from app.widgets.cards.card_container import BottomCardContainer
-        from app.widgets.cards.card_manager import CardManager, ContainerType
-        from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+        from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+        from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
+        from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
         self.container = BottomCardContainer()
         outer.addWidget(chat, 1)
@@ -180,7 +180,8 @@ def _find_critical_widths(limit: int = MAX_CRITICAL_CASES):
     host.ask()
     _pump(150)
     try:
-        for win_w in SCAN_RANGE:
+        # 不同平台的中文字体宽度有差异。优先扫描原复现场景，再往窄窗口寻找换行边界。
+        for win_w in (*SCAN_RANGE, *range(SCAN_RANGE.start - 1, 479, -4)):
             host.win.setFixedSize(win_w, 800)
             _pump(12)
             old_basis, real_basis, _content_w, _card_w = host.measurement_basis()

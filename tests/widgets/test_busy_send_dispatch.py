@@ -10,14 +10,14 @@ finished_with_content 尚未派发）。此时按「繁忙」处理会把消息�
 复核，worker 已退出时复位滞后标志并改走新一轮发送。
 """
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_widget(*, ui_streaming: bool, engine_streaming):
     """构造最小 widget：__new__ 绕过 Qt 初始化，仅注入判定链路依赖的属性"""
     w = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     engine = None if engine_streaming is None else type("E", (), {"is_streaming": engine_streaming})()
-    w.backend = type("B", (), {"chat_engine": engine})()
+    w.backend = type("B", (), {"engine_state": engine})()
     w._is_streaming = ui_streaming
     from unittest.mock import Mock
 
@@ -54,7 +54,7 @@ class TestScheduleBusySend:
         PySide6 的 singleShot 只接受 (msec, receiver, callable)，业务参数直传会抛
         「singleShot expected at most 4 arguments, got 6」——必须包在 lambda/partial 内。
         """
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         captured: dict = {}
 

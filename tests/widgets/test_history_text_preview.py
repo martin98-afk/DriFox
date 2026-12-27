@@ -4,7 +4,7 @@ from PyQt5.QtWidgets import QWidget
 
 
 def test_cold_history_paints_only_current_public_text(qtbot, monkeypatch):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     # 固定在网页没有交付第一帧的状态，比较实际绘制的像素。
     monkeypatch.setattr(CodeWebViewer, "_load_skeleton", lambda self: None)

@@ -26,7 +26,7 @@ def _qapp(_app_keepalive):
 @pytest.fixture
 def isolated_cfg(tmp_path, monkeypatch):
     """隔离 SandboxConfig：单例指向 tmp_path 配置文件（沙箱默认显式开启）"""
-    from app.tools.sandbox import SandboxConfig
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
 
     SandboxConfig.reset_instance()
     cfg = SandboxConfig(config_path=str(tmp_path / "sandbox_config.json"))
@@ -39,7 +39,7 @@ def isolated_cfg(tmp_path, monkeypatch):
 @pytest.fixture
 def data_dir(tmp_path, monkeypatch):
     """隔离 app_data_dir（快照统计/清理都基于它）"""
-    from app.utils import utils as utils_mod
+    from plugins.foundation.utils import app_paths as utils_mod
 
     d = tmp_path / "appdata"
     d.mkdir()
@@ -48,14 +48,14 @@ def data_dir(tmp_path, monkeypatch):
 
 
 def _make_card():
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     return SecurityCenterCard()
 
 
 def test_card_instantiates_and_binds_config(isolated_cfg):
     """总开关反映配置；切开关写回配置"""
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     card = SecurityCenterCard()
     # 总开关反映配置（fixture 显式开启）
@@ -72,7 +72,7 @@ def test_card_instantiates_and_binds_config(isolated_cfg):
 
 def test_path_list_editor_roundtrip(isolated_cfg):
     """名单增删回调写回配置（card 级接口按 key 路由）"""
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     card = SecurityCenterCard()
     card._add_path_entry("whitelist", "D:/other_proj")
@@ -83,7 +83,7 @@ def test_path_list_editor_roundtrip(isolated_cfg):
 
 def test_command_and_network_lists_route_to_config(isolated_cfg):
     """命令/网络名单编辑路由到正确的配置键"""
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     card = SecurityCenterCard()
     card._add_path_entry("allow_prefixes", "git")
@@ -96,7 +96,7 @@ def test_command_and_network_lists_route_to_config(isolated_cfg):
 
 def test_duplicate_add_is_idempotent(isolated_cfg):
     """重复添加同一名单条目不产生重复项"""
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     card = SecurityCenterCard()
     card._add_path_entry("blacklist", "D:/secrets")
@@ -161,7 +161,7 @@ def test_job_limits_change_persists_without_restart(isolated_cfg):
     """改动即时落盘：create_quota_job 下次读取即可见（无需重启）"""
     card = _make_card()
     card.job_spins["memory_mb"].setValue(512)
-    from app.tools.sandbox import SandboxConfig
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
 
     assert SandboxConfig.get_instance().get("job_limits.memory_mb") == 512
 
@@ -196,7 +196,7 @@ def test_clean_btn_disabled_when_limit_zero(isolated_cfg):
 def test_clean_btn_noop_when_limit_zero(isolated_cfg, data_dir, monkeypatch):
     """limit=0 时点击不触发清理（双保险，防止绕过禁用态调用）"""
     calls = []
-    import app.utils.file_operation_recorder as rec_mod
+    import plugins.foundation.utils.file_operation_recorder as rec_mod
 
     monkeypatch.setattr(rec_mod, "cleanup_backups_partitioned", lambda *a, **k: calls.append((a, k)) or {})
     card = _make_card()
@@ -205,10 +205,10 @@ def test_clean_btn_noop_when_limit_zero(isolated_cfg, data_dir, monkeypatch):
     assert calls == [], "0 = 不限时不得执行清理"
 
 
-def test_clean_btn_calls_cleanup_partitioned(isolated_cfg, data_dir, monkeypatch):
+def test_clean_btn_calls_cleanup_partitioned(isolated_cfg, data_dir, monkeypatch, qtbot):
     """点清理 → 调 cleanup_backups_partitioned 且路径指向 backups 根、limit 传当前值"""
     calls = []
-    import app.utils.file_operation_recorder as rec_mod
+    import plugins.foundation.utils.file_operation_recorder as rec_mod
 
     def _fake(backups_dir, limit_mb):
         calls.append((backups_dir, limit_mb))
@@ -218,6 +218,10 @@ def test_clean_btn_calls_cleanup_partitioned(isolated_cfg, data_dir, monkeypatch
     card = _make_card()
     card.backup_limit_spin.setValue(777)
     card._on_clean_backups()
+    assert not card.clean_btn.isEnabled()
+    card._on_clean_backups()
+    qtbot.waitUntil(lambda: card._backup_cleanup is None)
+    assert card.clean_btn.isEnabled()
     assert len(calls) == 1
     path, limit = calls[0]
     assert str(path).endswith("backups")
@@ -237,14 +241,14 @@ def test_backup_hint_text_reflects_limit(isolated_cfg):
 
 def test_deleted_snapshot_stats_empty(isolated_cfg, data_dir):
     """目录不存在 → (0, 0)"""
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     assert SecurityCenterCard._deleted_dir_stats() == (0, 0)
 
 
 def test_deleted_snapshot_stats_counts(isolated_cfg, data_dir):
     """造 tmp 目录 + 文件 → (N, bytes)"""
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     d = data_dir / "backups" / "deletes"
     d.mkdir(parents=True)
@@ -257,7 +261,7 @@ def test_deleted_snapshot_stats_counts(isolated_cfg, data_dir):
 
 def test_deleted_snapshot_stats_recurses(isolated_cfg, data_dir):
     """目录型快照（copytree 产物）应递归统计"""
-    from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     sub = data_dir / "backups" / "deletes" / "20260921_120000_dir" / "inner"
     sub.mkdir(parents=True)
@@ -298,7 +302,7 @@ def test_snapshot_clear_requires_confirmation(isolated_cfg, data_dir, monkeypatc
     card._on_snapshot_stats_ready(*card._deleted_dir_stats())
     assert card.snapshot_clear_btn.isEnabled() is True
 
-    import app.widgets.common_dialogs as cd
+    import plugins.qt_frontend.widgets.common_dialogs as cd
 
     class _FakeDialog:
         def __init__(self, **kwargs):
@@ -320,7 +324,7 @@ def test_snapshot_clear_removes_when_confirmed(isolated_cfg, data_dir, monkeypat
 
     card = _make_card()
     card._on_snapshot_stats_ready(*card._deleted_dir_stats())
-    import app.widgets.common_dialogs as cd
+    import plugins.qt_frontend.widgets.common_dialogs as cd
 
     class _FakeDialog:
         def __init__(self, **kwargs):
@@ -338,7 +342,7 @@ def test_snapshot_clear_removes_when_confirmed(isolated_cfg, data_dir, monkeypat
 def test_snapshot_clear_noop_when_empty(isolated_cfg, data_dir, monkeypatch):
     """无快照时不弹确认框（避免空操作打扰）"""
     shown = []
-    import app.widgets.common_dialogs as cd
+    import plugins.qt_frontend.widgets.common_dialogs as cd
 
     class _FakeDialog:
         def __init__(self, **kwargs):
@@ -360,7 +364,7 @@ def _security_card_source() -> str:
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent.parent
-    return (root / "app" / "widgets" / "cards" / "settings" / "security_center_card.py").read_text(encoding="utf-8")
+    return (root / "plugins" / "qt_frontend" / "widgets" / "cards" / "settings" / "security_center_card.py").read_text(encoding="utf-8")
 
 
 def test_whitelist_copy_clarifies_write_only(isolated_cfg):
@@ -505,7 +509,7 @@ def test_open_backup_dir_reuses_cross_platform_helper(isolated_cfg):
 
 def test_approval_group_defaults(isolated_cfg):
     """默认人工审批持续等待，设置正数超时后默认拒绝，模型跟随主模型。"""
-    from app.tools.sandbox import read_approval_policy
+    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
 
     card = _make_card()
     assert card.approval_mode_combo.currentData() == "manual"
@@ -680,7 +684,7 @@ def test_checks_gate_rules_independently_of_execution_settings(isolated_cfg):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 文件工具权限")
 def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
-    from app.tools.sandbox import SandboxConfig
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
 
     card = _make_card()
     combo = card.file_access_combo

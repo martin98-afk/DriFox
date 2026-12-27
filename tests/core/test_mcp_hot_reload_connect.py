@@ -18,7 +18,7 @@ _on_plugin_hot_reload）只刷新服务器列表 + 断开孤儿连接（disconne
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
 
 class _FakeCfg:
@@ -109,7 +109,7 @@ class TestRefreshConnections:
         错位（回落未对齐），守卫实际失效却测试全绿。"""
         srv = _server("browser")
         srv["_source"] = str(Path.home() / ".drifox" / "plugins" / "browser" / ".mcp.json")
-        from app.core.tools.mcp_lsp_safety import gate_server_launch
+        from plugins.tool_runtime.execution.mcp_lsp_safety import gate_server_launch
 
         gate_server_launch("mcp", "browser", "browser", ["echo"], source=srv["_source"], command="echo")
         try:
@@ -117,6 +117,6 @@ class TestRefreshConnections:
             card.refresh_connections()
             assert [name for name, _ in mgr._connect_calls] == ["on"]
         finally:
-            from app.core.tools import mcp_lsp_safety
+            from plugins.tool_runtime.execution import mcp_lsp_safety
 
             mcp_lsp_safety._PENDING_CONFIRM.discard("mcp:browser:browser")

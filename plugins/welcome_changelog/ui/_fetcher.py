@@ -8,7 +8,7 @@
   都在**主线程**执行，避免 MessageCard 子线程触碰 PyQt 控件。
 
 模块级单例：
-- ``_changelog_cache``：进程内缓存 ``{releases, fetched_at, etag}``
+- ``_cache``：进程内缓存 ``{releases, fetched_at, etag}``
 - ``_bridge``：主线程 QObject 桥接器（懒构造，需 Qt 事件循环）
 - ``_active_fetcher``：当前在跑的 fetcher（避免并发）
 """
@@ -44,7 +44,7 @@ def _caps(cap_id):
     原实现自建 ``host=None`` 池并自报 ``declared={cap_id, ...}``：等于插件给
     自己发权限，manifest 声明永不生效。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -80,6 +80,7 @@ def get_cached_state() -> dict:
         dict 含以下键：
           - ``releases``: list | None（命中有效缓存时为 list，否则 None）
           - ``last_error``: str | None（最近一次 fetcher 错误信息）
+          - ``previous``: list（缓存过期后，重新加载期间仍可阅读的历史版本）
           - ``loading``: bool（fetcher 是否正在跑）
     """
     with _cache_lock:
@@ -87,9 +88,10 @@ def get_cached_state() -> dict:
         if _cache and (time.time() - _cache.get("fetched_at", 0)) < _CACHE_TTL:
             releases = list(_cache.get("releases") or [])
         last_error = _cache.get("last_error")
+        previous = list(_cache.get("releases") or []) if releases is None else []
     with _fetcher_lock:
-        loading = _active_fetcher is not None and _active_fetcher.isRunning()
-    return {"releases": releases, "last_error": last_error, "loading": loading}
+        loading = _active_fetcher is not None
+    return {"releases": releases, "last_error": last_error, "loading": loading, "previous": previous}
 
 
 def get_cached_releases() -> Optional[list]:
@@ -109,11 +111,20 @@ def start_fetch() -> None:
     _ensure_fetcher()
 
 
+def retry_fetch(_content: str, _ctx: dict) -> None:
+    """只重试失败的请求，连续点击不会并发刷新。"""
+    with _cache_lock:
+        if not _cache.pop("last_error", None):
+            return
+    _ensure_fetcher()
+    _publish_refresh()
+
+
 def _ensure_fetcher() -> None:
     """启动 fetcher；同一时刻只允许一个活动实例。"""
     global _active_fetcher
     with _fetcher_lock:
-        if _active_fetcher is not None and _active_fetcher.isRunning():
+        if _active_fetcher is not None:
             return
         etag = _cache.get("etag", "")
         fetcher = ChangelogFetcher(etag=etag)
@@ -126,32 +137,17 @@ def _ensure_fetcher() -> None:
 
 
 def _on_finished_main(payload: list) -> None:
-    """主线程槽：fetcher 成功回调。"""
+    """304 也要续期并通知正在显示加载状态的页面。"""
     global _active_fetcher
     with _fetcher_lock:
         _active_fetcher = None
-    try:
-        if isinstance(payload, list) and payload and isinstance(payload[0], dict) and "releases" in payload[0]:
+    with _cache_lock:
+        if payload:
             data = payload[0]
-            new_releases = data.get("releases") or []
-            new_etag = data.get("etag", "")
-            with _cache_lock:
-                old_tags = [r.get("tag_name", "") for r in _cache.get("releases", [])]
-                new_tags = [r.get("tag_name", "") for r in new_releases]
-                if old_tags and old_tags == new_tags:
-                    # tag 未变（GitHub etag 重生成等）→ 仅刷新 etag/fetched_at，不派发
-                    _cache["etag"] = new_etag or _cache.get("etag", "")
-                    _cache["fetched_at"] = time.time()
-                    return
-                _cache["releases"] = new_releases
-                _cache["etag"] = new_etag
-                _cache["fetched_at"] = time.time()
-        else:
-            # 304 等空 payload：缓存仍新鲜，无需重渲染
-            return
-    except Exception as e:
-        logger.warning(f"[{_PLUGIN_NAME}] 处理 fetcher 结果失败: {e}")
-        return
+            _cache["releases"] = data["releases"]
+            _cache["etag"] = data.get("etag", "")
+        _cache.pop("last_error", None)
+        _cache["fetched_at"] = time.time()
     _publish_refresh()
 
 
@@ -163,7 +159,6 @@ def _on_error_main(msg: str) -> None:
     logger.warning(f"[{_PLUGIN_NAME}] 拉取失败: {msg}")
     with _cache_lock:
         _cache["last_error"] = msg
-        # 失败不更新 fetched_at，避免 TTL 内反复拉取；下次手动重试需 clear_cache_for_tests
     _publish_refresh()
 
 
@@ -219,7 +214,7 @@ class ChangelogFetcher(QThread):
 
     def run(self) -> None:
         if not callable(self._request):
-            self.error.emit("缺少 net.http 能力")
+            self.error.emit("无法连接更新服务，请检查更新日志插件的网络权限。")
             return
         headers = {
             "Accept": "application/vnd.github+json",
@@ -230,23 +225,25 @@ class ChangelogFetcher(QThread):
         url = f"https://api.github.com/repos/{_REPO}/releases?per_page=5"
         try:
             out = self._request(url, headers=headers, timeout=8.0)
-        except Exception as e:
-            self.error.emit(f"网络错误：{e}")
+            status = int(out.get("status") or 0)
+        except Exception:
+            self.error.emit("暂时无法连接 GitHub，请检查网络后重试。")
             return
-        if not out.get("ok"):
-            self.error.emit(f"网络错误：{out.get('error', '')}")
-            return
-        status = int(out.get("status") or 0)
         if status == 304:
             self.finished.emit([])
             return
-        if status != 200:
-            self.error.emit(f"GitHub API {status}：{str(out.get('text') or '')[:120]}")
+        if status == 429 or (status == 403 and "rate limit" in str(out.get("text")).lower()):
+            self.error.emit("GitHub 暂时限制了请求次数，请稍后重试。")
+            return
+        if status != 200 or not out.get("ok"):
+            self.error.emit("暂时无法获取更新日志，请检查网络后重试。")
             return
         try:
-            data = json.loads(out.get("text") or "[]")
-        except Exception as e:
-            self.error.emit(f"解析失败：{e}")
+            data = json.loads(out.get("text") or "")
+            if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+                raise ValueError
+        except (TypeError, ValueError):
+            self.error.emit("更新日志格式异常，请稍后重试。")
             return
         new_etag = self._header(out.get("headers") or {}, "ETag")
         releases: List[dict] = []
@@ -262,8 +259,8 @@ class ChangelogFetcher(QThread):
             )
         except ImportError:
             md = None
-        for item in data:
-            body_md = item.get("body") or ""
+        for item in data[:_MAX_RELEASES]:
+            body_md = str(item.get("body") or "")
             if md is not None:
                 try:
                     body_html = md.convert(body_md)
@@ -274,10 +271,10 @@ class ChangelogFetcher(QThread):
                 body_html = escape(body_md).replace("\n", "<br>")
             releases.append(
                 {
-                    "tag_name": item.get("tag_name", ""),
-                    "name": item.get("name", ""),
+                    "tag_name": str(item.get("tag_name") or ""),
+                    "name": str(item.get("name") or ""),
                     "body_html": body_html,
-                    "published_at": item.get("published_at", ""),
+                    "published_at": str(item.get("published_at") or ""),
                     "html_url": item.get("html_url", ""),
                 }
             )

@@ -22,8 +22,8 @@ from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 VIEWPORT_H = 400
 N = 12
@@ -40,7 +40,7 @@ class Harness(OpenAIChatToolWindow):
 
 def build():
     """真 SingleDirectionScrollArea + 真实方法（_on_message_card_height_changed 走真实实现）。"""
-    from app.ui import SingleDirectionScrollArea
+    from plugins.qt_frontend.qt import SingleDirectionScrollArea
 
     win = Harness.__new__(Harness)
     for key, value in {

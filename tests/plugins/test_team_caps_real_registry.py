@@ -22,18 +22,18 @@ import pytest
 
 @pytest.fixture()
 def caps_env(monkeypatch, tmp_path):
-    from app.core.team import team_manager as tmm
+    from plugins.tool_runtime.team import team_manager as tmm
 
     monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
     tmm.TeamManager.reset_instance()
 
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
 
-    from app.plugins.capabilities.facets import ReadOnlyFacade
+    from drifox_zero.capabilities.facets import ReadOnlyFacade
 
     ensure_registered = bootstrap.ensure_registered
     registry = CapabilityRegistry.get_instance()
@@ -63,7 +63,7 @@ def test_team_spawn_value_style_dict_structured_reject(caps_env):
 
 def test_team_spawn_uses_immediate_handler_when_registered(caps_env):
     """注册了 team_spawn 实时处理器时，spawn_members 走实时路径（不入队）。"""
-    from app.core.conversation.action_queue import (
+    from plugins.conversation_engine.core.conversation.action_queue import (
         get_action_queue,
         register_immediate_handler,
         unregister_immediate_handler,
@@ -105,13 +105,13 @@ def test_team_facets_factory_style_readonly_facade(caps_env):
 
 
 def test_background_team_actions_keep_caller_identity(caps_env, monkeypatch):
-    from app.core.conversation.action_queue import get_action_queue
-    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
+    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+    from plugins.tool_runtime.execution.execution_context import activate_tool_context, reset_tool_context
 
     backend = SimpleNamespace(_window_id="team-host", get_current_session=lambda: SimpleNamespace(session_id="front"))
     host = SimpleNamespace(_backend=backend)
-    from app.plugins.capabilities import resolve
-    from app.plugins.sdk import caps_for
+    from plugins.extension_host.capabilities import resolve
+    from drifox_zero.sdk import caps_for
 
     monkeypatch.setattr(resolve, "active_main_widget", lambda: SimpleNamespace(backend=backend))
     queue = get_action_queue()
@@ -143,8 +143,8 @@ def test_action_queue_factory_exposes_only_peek(caps_env):
 
 def test_pool_shape_matches_catalog_value_style(caps_env):
     """pool 值形态 ↔ catalog.value_style 一致（catalog 标错在此被抓）。"""
-    from app.plugins.capabilities.catalog import CATALOG
-    from app.plugins.capabilities.facets import ReadOnlyFacade
+    from drifox_zero.capabilities.catalog import CATALOG
+    from drifox_zero.capabilities.facets import ReadOnlyFacade
 
     pool = caps_env["build"](host=SimpleNamespace())
     for cap_id in ("team.spawn", "team.read", "team.send", "team.manage", "action.queue"):

@@ -34,11 +34,11 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 
 try:
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     Settings.get_instance().ui_compact_tool_area.value = True
 except Exception:  # noqa: BLE001
@@ -113,11 +113,11 @@ SAMPLE_JS = r"""
 })()
 """
 
-from app.widgets.card_render_core import (  # noqa: E402
+from plugins.qt_frontend.widgets.card_render_core import (  # noqa: E402
     _has_unclosed_chart_fence,
     _has_unclosed_registered_tag,
 )
-from app.widgets.card_viewers import _has_unclosed_think  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import _has_unclosed_think  # noqa: E402
 
 _SENT = (
     "这是一段用于复现白屏问题的中文长文本，句子之间用中文句号分隔，段落内部没有空行。"

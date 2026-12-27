@@ -13,7 +13,7 @@ UI 组件保持卸载态，直到重启或手动禁用再启用才恢复。
 import types
 from importlib import import_module
 
-from app.plugins.managers import plugin_manager as pm_mod  # noqa: E402
+from plugins.extension_host.managers import plugin_manager as pm_mod  # noqa: E402
 
 
 def test_update_reload_reloads_plugin_ui(monkeypatch):

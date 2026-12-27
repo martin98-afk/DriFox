@@ -5,16 +5,19 @@ from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication
 
-from app.utils.motion import Animations
-from app.widgets.cards.settings import model_selector_card as picker
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.cards.settings import model_selector_card as picker
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 
 
 @pytest.fixture
 def page(qtbot, monkeypatch):
-    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda *args: {"supports_vision": True})
+    monkeypatch.setattr(
+        "plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model",
+        lambda *args: {"supports_vision": True},
+    )
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     card = picker.ModelSelectorCardContent()
     qtbot.addWidget(card)
@@ -202,3 +205,23 @@ def test_picker_scroll_keeps_row_creation_close_to_distance(page):
     })()""")
     # 允许非整数行高产生一行舍入差，不把两次滚动的建行工作挤到同一帧。
     assert 0 < burst <= 5
+
+
+def test_repeated_filter_and_fold_keep_matches_and_keyboard_hint(page):
+    _, js = page
+    assert js("""(() => {
+        input.value = 'model-16';
+        input.oninput();
+        const matches = groups.map(g => g.matches);
+        const first = active.node;
+        const hint = first.querySelector('.info');
+        const noMotion = getComputedStyle(hint).animationName === 'none';
+        const height = first.offsetHeight;
+        point(visible[1]);
+        const stable = first.offsetHeight === height && !first.classList.contains('pointed');
+        fold(groups[1]);
+        if (visible.length !== 20 || active) return false;
+        input.oninput();
+        return noMotion && stable && groups.every((g, i) => g.matches === matches[i])
+            && active.node === first && visible.length === 30 && list.querySelectorAll('.pointed').length === 1;
+    })()""")

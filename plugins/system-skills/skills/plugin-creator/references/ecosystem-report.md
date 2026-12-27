@@ -4,6 +4,8 @@ description: 插件生态实测报告——286+82 个真实插件的 import 越�
 
 # 插件生态实测报告
 
+> 这份历史快照保留了扫描时的模块名和旧示例。当前插件开发请使用 [公开接口](plugin-surface.md) 和 [服务组件](components/services.md)。
+
 数据来源：两个真实仓库的全量静态扫描（AST 解析，排除 `deps/` / `_vendor/` / `__pycache__`）。
 
 | 仓库 | 插件数 | py 文件 |
@@ -43,13 +45,13 @@ description: 插件生态实测报告——286+82 个真实插件的 import 越�
 
 | 越界模块 | SDK 替代 | 修法 |
 |---|---|---|
-| `app.tools.result` | `ToolResult` | `from app.plugins.sdk import ToolResult` |
-| `app.utils.utils` | `get_local_skills` / `load_skill` / `get_skill_by_name` / `get_app_data_dir` / `format_relative_time` / `normalize_tool_name` | 全部从 `app.plugins.sdk` 取 |
+| `app.tools.result` | `ToolResult` | `from drifox_zero.sdk import ToolResult` |
+| `app.utils.utils` | `get_local_skills` / `load_skill` / `get_skill_by_name` / `get_app_data_dir` / `format_relative_time` / `normalize_tool_name` | 全部从 `drifox_zero.sdk` 取 |
 | `app.utils.design_tokens` | `Colors` / `scale_font_size` / `scale_icon_size` / `font_size_css` / `readable_text_on` / `alpha_tint` | 同上 |
 | `app.utils.theme_manager` | `Colors` / `qcolor_from_token` / `bind_theme_qss` / `replay_theme_qss` | 同上 |
 | `app.tools.registry`（仅 `make_summarize_from_preview`） | `make_summarize_from_preview` | 同上 |
 
-**为什么大家还在越界**：`from app.utils.utils import get_local_skills` 和 `from app.plugins.sdk import get_local_skills` 在开发时都能跑，**前者更符合直觉**（IDE 里 `app.utils.utils` 一敲就有补全）。越界不会被立即惩罚，等到主程序重构才炸——那时候插件作者早忘了自己依赖过什么。
+**为什么大家还在越界**：`from app.utils.utils import get_local_skills` 和 `from drifox_zero.sdk import get_local_skills` 在开发时都能跑，**前者更符合直觉**（IDE 里 `app.utils.utils` 一敲就有补全）。越界不会被立即惩罚，等到主程序重构才炸——那时候插件作者早忘了自己依赖过什么。
 
 ---
 
@@ -59,7 +61,7 @@ description: 插件生态实测报告——286+82 个真实插件的 import 越�
 
 **现状**：所有 8 个网关插件（钉钉、Discord、飞书、QQ、Slack、Telegram、微信、企微）都这么写：
 
-```python
+```text
 from app.gateway.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -87,7 +89,7 @@ class GatewayPlatformDef:
 
 **修法（需宿主侧改）**：把 `BasePlatformAdapter` 及其配套类型提升为稳定契约，二选一：
 
-- 加入 `app.plugins.sdk` 的 `_STABLE`，插件 `from app.plugins.sdk import BasePlatformAdapter`
+- 加入 `drifox_zero.sdk` 的 `_STABLE`，插件 `from drifox_zero.sdk import BasePlatformAdapter`
 - 在 `app/plugins/contracts/gateway_platform` 里重新导出并声明 Protocol
 
 ### 缺口 2：`gateway_access` 完全无契约
@@ -171,14 +173,17 @@ _split_<platform> / _format_<platform>_text / _is_group_chat
 
 按上面的「可修清单」批量替换：
 
-```python
+```text
 # 改前（越界）
 from app.tools.result import ToolResult
 from app.utils.utils import load_skill
 from app.utils.design_tokens import Colors
 
+```
+
+```python
 # 改后（SDK 稳定面）
-from app.plugins.sdk import ToolResult, load_skill, Colors
+from drifox_zero.sdk import ToolResult, load_skill, Colors
 ```
 
 55 处属于这一类，改完 `import` 语义完全不变，只是来源变了。
@@ -213,8 +218,8 @@ from app.plugins.sdk import ToolResult, load_skill, Colors
 python -c @"
 import ast, os, collections
 ALLOW = ('app.plugins.contracts','app.plugins.registries',
-         'app.plugins.managers.plugin_config_store','app.plugins.sdk',
-         'app.plugins.capabilities','app.plugins.deps_loader',
+         'app.plugins.managers.plugin_config_store','drifox_zero.sdk',
+         'drifox_zero.capabilities','app.plugins.deps_loader',
          'app.plugins.managers.plugin_manager','app.core.sync.config_sync')
 base = os.path.expanduser('~/.drifox/plugins')
 viol = collections.Counter()

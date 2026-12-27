@@ -25,7 +25,7 @@ def _host():
 
 
 def _dialog(**kwargs):
-    from app.widgets.common_dialogs import ConfirmDialog
+    from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
     return ConfirmDialog(
         title=kwargs.get("title", "删除服务商"),
@@ -65,7 +65,7 @@ def _run_with_actions(qapp, dlg, actions, timeout_ms=3000):
 class TestMaskDialogCloseGuard:
     def test_normal_close_unaffected(self, qapp):
         """正常关闭仍走淡出动画，不应等兜底定时器"""
-        from app.ui.dialogs import FALLBACK_MS
+        from plugins.qt_frontend.qt.dialogs import FALLBACK_MS
 
         dlg = _dialog()
         got = {"cancelled": False}
@@ -79,7 +79,7 @@ class TestMaskDialogCloseGuard:
 
     def test_effect_cleared_mid_fade_still_closes(self, qapp):
         """淡出动画被清 effect 打断：仍在 FALLBACK_MS 内收尾"""
-        from app.ui.dialogs import FALLBACK_MS
+        from plugins.qt_frontend.qt.dialogs import FALLBACK_MS
 
         dlg = _dialog()
         got = {"cancelled": False}
@@ -120,7 +120,7 @@ class TestMaskDialogCloseGuard:
         """复用同一实例再次显示时，上一轮的兜底不得关掉新一轮弹窗"""
         from PyQt5.QtCore import QTimer
 
-        from app.ui.dialogs import FALLBACK_MS
+        from plugins.qt_frontend.qt.dialogs import FALLBACK_MS
 
         dlg = _dialog(title="复用", content="第一轮")
         got = {"count": 0}

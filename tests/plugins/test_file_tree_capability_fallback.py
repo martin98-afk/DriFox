@@ -34,11 +34,11 @@ class _Reg:
 def _patch_caps(monkeypatch, fake):
     """patch 能力入口。
 
-    ⚠️ 必须打在 ``app.plugins.sdk`` 的模块字典上：sdk 是 PEP 562 懒代理，
+    ⚠️ 必须打在 ``drifox_zero.sdk`` 的模块字典上：sdk 是 PEP 562 懒代理，
     首次取用后把实现写进 globals() 缓存，patch 底层 resolve 模块对后续
     用例无效（实测合跑时第二例起吃到上一例的 fake）。
     """
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     monkeypatch.setitem(vars(sdk), "caps_for", fake)
 

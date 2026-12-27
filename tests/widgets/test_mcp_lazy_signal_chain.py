@@ -38,7 +38,7 @@ def settings_card(qapp, monkeypatch):
     monkeypatch.setattr(Page, "controller_action", lambda *args: None)
     from unittest.mock import patch
 
-    with patch("app.core.services.plugin_host_service.PluginHostService.get_instance"):
+    with patch("plugins.extension_host.host.PluginHostService.get_instance"):
         c = Page()
         c._view = None
         yield c
@@ -122,10 +122,7 @@ def test_controller_has_no_lazy_card_direct_wiring():
 
     src = (
         Path(__file__).resolve().parent.parent.parent
-        / "app"
-        / "widgets"
-        / "cards"
-        / "global_card_controller.py"
+        / "plugins" / "qt_frontend" / "widgets" / "cards" / "global_card_controller.py"
     ).read_text(encoding="utf-8-sig")
     for banned in (
         ".mcpListCard.showAddCard.connect",

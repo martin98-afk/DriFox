@@ -4,8 +4,8 @@ from PyQt5.QtGui import QMouseEvent, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QScrollArea, QTabWidget, QWidget
 
-from app.utils import app_state
-from app.widgets.question_edge_navigator import QuestionEdgeNavigator, QuestionPreview, question_previews
+from plugins.foundation.utils import app_state
+from plugins.qt_frontend.widgets.question_edge_navigator import QuestionEdgeNavigator, QuestionPreview, question_previews
 
 
 def test_navigation_keeps_chat_geometry_and_browses_all_rows(qapp):
@@ -42,7 +42,7 @@ def test_navigation_keeps_chat_geometry_and_browses_all_rows(qapp):
 
 
 def test_native_rail_yields_to_overlapping_notification(qapp, qtbot):
-    from app.ui import InfoBar, InfoBarPosition
+    from plugins.qt_frontend.qt import InfoBar, InfoBarPosition
 
     viewport = QWidget()
     qtbot.addWidget(viewport)

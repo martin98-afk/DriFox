@@ -3,19 +3,19 @@
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 def test_chat_area_module_contract():
-    from app.widgets.modules.chat_area_module import ChatAreaModule
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
 
     assert ChatAreaModule.module_id == "chat_area"
 
 
 def test_compose_builds_chat_area(fresh_registry, qapp):
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
-    from app.widgets.modules.chat_area_module import ChatAreaModule
-    from app.widgets.ui_composition import compose
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
+    from plugins.qt_frontend.widgets.ui_composition import compose
 
     fresh_registry.register_ui_module("chat_area", ChatAreaModule, plugin_name="system")
 
@@ -45,9 +45,9 @@ def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.modules.chat_area_module import ChatAreaModule
-    from app.widgets.modules.title_bar_module import SessionBar, TitleBarModule
-    from app.widgets.tab_manager_window import _ThemedPanel
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
+    from plugins.qt_frontend.widgets.modules.title_bar_module import SessionBar, TitleBarModule
+    from plugins.qt_frontend.widgets.tab_manager_window import _ThemedPanel
 
     frame = _ThemedPanel(radius=8)
     frame.setObjectName("chatFrame")
@@ -153,8 +153,8 @@ def test_session_bar_tracks_message_container_surface(qapp, monkeypatch):
     from PyQt5.QtGui import QColor, QPalette
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-    from app.widgets.modules import title_bar_module
-    from app.widgets.modules.title_bar_module import SessionBar
+    from plugins.qt_frontend.widgets.modules import title_bar_module
+    from plugins.qt_frontend.widgets.modules.title_bar_module import SessionBar
 
     area = QScrollArea()
     area.resize(500, 240)

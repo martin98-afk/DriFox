@@ -35,8 +35,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from PyQt5.QtCore import QObject  # noqa: E402
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget  # noqa: E402
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 BATCH = 40
 VIEWER_H = 600
@@ -187,7 +187,7 @@ def host(qapp):
     win.chat_container = container
     win.chat_layout = layout
 
-    import app.main_widget as _mw
+    import plugins.qt_frontend.main_widget as _mw
 
     _mw.render_batch_to_assistant_card = lambda *a, **kw: None
 
@@ -314,3 +314,21 @@ def test_rebuild_marker_consumed_once(host, qapp):
     """稳定估计是一次性令牌：首报消费后清除，后续上报回到常规几何判定。"""
     _delta_v, card = _rebuild_and_report(host, qapp, 38, 720, pump_before_report=False)
     assert getattr(card, "_rebuild_above_px", None) is None, "首报后必须清除重建位置估计"
+
+def test_rebuild_resolves_storage_only_for_light_messages(host, qapp):
+    calls = []
+
+    def loader():
+        calls.append("storage")
+        return lambda sid, ids: calls.append((sid, ids)) or {4: {"arguments": "补回"}}
+
+    host._get_load_msg_extras_fn = loader
+    host._current_session_id_for_extras = lambda: "session"
+    _rebuild_and_report(host, qapp, 38, 720, False)
+    assert not calls
+    host._message_batch[38][0]["_x_idx"] = 4
+    host._render_message_to_card([host._message_batch[38]], batch_offset=38)
+    assert not calls
+    _rebuild_and_report(host, qapp, 38, 720, False)
+    assert calls == ["storage", ("session", [4])]
+    assert "arguments" not in host._message_batch[38][0]

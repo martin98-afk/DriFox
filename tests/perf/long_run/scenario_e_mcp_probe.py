@@ -90,7 +90,7 @@ def _patch_plugin_servers(servers: List[dict]):
     """
     from types import SimpleNamespace
 
-    from app.plugins.managers import plugin_manager as pm_module
+    from plugins.extension_host.managers import plugin_manager as pm_module
 
     original_get_instance = pm_module.PluginManager.get_instance
 
@@ -126,7 +126,7 @@ def run_mcp_probe_scenario(
     duration_sec: float,
 ) -> dict:
     """执行 MCP 探活压测；返回基线摘要 dict。"""
-    from app.tools.mcp_tools import MCPClientManager
+    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
     start_tracemalloc()
     t0 = time.time()

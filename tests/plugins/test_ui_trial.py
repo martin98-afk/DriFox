@@ -5,14 +5,14 @@ import sys
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.core.services.plugin_host_service import PluginHostService
-from app.plugins.managers.plugin_manager import PluginManager
-from app.plugins.ui_trial import UITrial
+from plugins.extension_host.host import PluginHostService
+from plugins.extension_host.managers.plugin_manager import PluginManager
+from plugins.qt_frontend.ui_trial import UITrial
 from tools.eol_guard import write_text_keep_eol as write
 
 NAME = "studio-scratchpad"
 ENTRY = """from PyQt5.QtWidgets import QLineEdit
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 def register_ui(registry):
     registry.register_floating_card("studio-scratchpad", "studio-scratchpad", Editor, "right", title="试用输入框")
@@ -311,7 +311,7 @@ def test_restore_delete_and_erase_do_not_touch_live_plugin(project):
 def test_create_web_list_in_studio(project, qtbot):
     import json
 
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")

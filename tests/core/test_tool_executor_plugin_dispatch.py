@@ -30,15 +30,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
-@pytest.fixture(autouse=True)
-def fresh_registry():
-    """每个测试前重置 registry（测试用）"""
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_tools")
 
 
 class _FakeBuiltinTools:
@@ -64,7 +59,7 @@ class _FakeMcpManager:
 
 def _new_executor(**overrides):
     """轻量构造 ToolExecutor（__new__ 绕过 __init__，仅初始化 execute 路径依赖）。"""
-    ex = object.__new__(__import__("app.core.tools.tool_executor", fromlist=["ToolExecutor"]).ToolExecutor)
+    ex = object.__new__(__import__("plugins.tool_runtime.execution.tool_executor", fromlist=["ToolExecutor"]).ToolExecutor)
     ex._builtin_tools = overrides.get("builtin_tools", _FakeBuiltinTools())
     ex._backend = None  # 跳过 Pre/PostToolUse hook 阶段（不引入 backend 依赖）
     ex._lock = threading.Lock()
@@ -147,7 +142,7 @@ class TestPluginDispatch:
         assert captured.get("additional_workspaces", []) == ([] if temporary else ["/demo-extra"])
 
     def test_background_session_does_not_inherit_foreground_team(self, monkeypatch):
-        from app.core.team.team_manager import TeamManager
+        from plugins.tool_runtime.team.team_manager import TeamManager
 
         manager = SimpleNamespace(is_team_member=lambda sid: sid == "foreground")
         monkeypatch.setattr(TeamManager, "get_instance", lambda: manager)
@@ -202,7 +197,7 @@ class TestPluginDispatch:
 
     def test_toolresult_passthrough(self):
         """impl 返回 ToolResult 透传（含 diff 等扩展字段）"""
-        from app.tools.result import ToolResult
+        from plugins.tool_runtime.toolkit.result import ToolResult
 
         def impl(tool_ctx, **kwargs):
             return ToolResult(True, content="done", diff="--- a/x\n+++ b/x\n+new")
@@ -333,7 +328,7 @@ class _FakeSessionStore:
 
 def _write_executor(tmp_path, name, impl):
     """构造挂有真实 FileOperationRecorder 的写入组工具执行器。"""
-    from app.utils.file_operation_recorder import FileOperationRecorder
+    from plugins.foundation.utils.file_operation_recorder import FileOperationRecorder
 
     _register(name, _schema(name), impl, group="文件写入")
     store = _FakeSessionStore()
@@ -352,7 +347,7 @@ class TestWriteGroupBackupCleanup:
     """写入组工具失败后不留执行前备份与数据库记录。"""
 
     def test_failed_result_cleans_backup(self, tmp_path):
-        from app.tools.result import ToolResult
+        from plugins.tool_runtime.toolkit.result import ToolResult
 
         target = tmp_path / "a.txt"
         target.write_text("old\n", encoding="utf-8")
@@ -383,7 +378,7 @@ class TestWriteGroupBackupCleanup:
         assert target.read_text(encoding="utf-8") == "old\n"
 
     def test_successful_result_keeps_before_and_after(self, tmp_path):
-        from app.tools.result import ToolResult
+        from plugins.tool_runtime.toolkit.result import ToolResult
 
         target = tmp_path / "a.txt"
         target.write_text("old\n", encoding="utf-8")
@@ -421,7 +416,7 @@ class TestWriteGroupBackupCleanup:
         assert list((tmp_path / "backups").rglob("*.bak")) == []
 
     def test_tool_changed_after_approval_cleans_backup(self, tmp_path):
-        from app.tools.result import ToolResult
+        from plugins.tool_runtime.toolkit.result import ToolResult
 
         target = tmp_path / "a.txt"
         target.write_text("old\n", encoding="utf-8")
@@ -444,8 +439,8 @@ class TestWriteGroupBackupCleanup:
 
 
 def test_takeover_collects_only_opted_in_executor_results(monkeypatch):
-    from app.core.services import capability_management
-    from app.utils.config import Settings
+    from plugins.tool_runtime.runtime import capability_management
+    from plugins.foundation.utils.config import Settings
 
     cfg = SimpleNamespace(
         ai_capability_management=SimpleNamespace(value=False),
@@ -501,7 +496,7 @@ def test_required_falsy_value_matches_schema(spec, value, allowed):
 
 
 def test_hook_aliases_do_not_mutate_edits_or_corrections():
-    from app.core.tools.tool_executor import _hook_tool_input
+    from plugins.tool_runtime.execution.tool_executor import _hook_tool_input
 
     for key in ("edits", "corrections"):
         args = {key: [{"oldString": "a", "newString": "b"}]}
@@ -514,10 +509,98 @@ def test_hook_aliases_do_not_mutate_edits_or_corrections():
 
 
 def test_large_nested_args_not_stringified_for_debug():
-    from app.core.tools.tool_executor import _brief_args
+    from plugins.tool_runtime.execution.tool_executor import _brief_args
 
     class Item:
         def __repr__(self):
             raise AssertionError("不应遍历嵌套参数")
 
     assert "len=1000" in _brief_args({"edits": [Item()] * 1000})
+
+
+@pytest.fixture
+def versioned_tools(tmp_path):
+    from importlib import import_module
+
+    executor, store, recorder = _write_executor(tmp_path, "legacy_write", lambda **kw: None)
+
+    class Register:
+        def register(self, *args, **kwargs):
+            ToolRegistry.get_instance().register(*args, **kwargs, source="plugin:system-core")
+
+    import_module("plugins.system-core.tools.file_tools").register(Register())
+    return executor, store, recorder
+
+
+def test_native_tool_history(versioned_tools, tmp_path, monkeypatch):
+    from plugins.foundation.utils.file_versions import read_snapshot
+
+    executor, store, recorder = versioned_tools
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    target = tmp_path / "note.txt"
+    path = "~/note.txt"
+    for name, args in [
+        ("write", {"content": "abc\n"}),
+        ("edit", {"oldString": "abc", "newString": "def"}),
+        ("multi_edit", {"edits": [{"oldString": "def", "newString": "ghi"}]}),
+    ]:
+        before = target.read_bytes() if target.exists() else None
+        result = executor.execute(name, {"description": "检查备份", "path": path, **args}, call_id=f"outer:{name}")
+        assert result.success, result.error
+        row = store.rows[-1]
+        assert row["file_path"] == str(target.resolve())
+        assert row["call_id"] == f"outer:{name}"
+        backup = Path(row["backup_path"])
+        assert backup.suffix == ".dfx"
+        assert read_snapshot(backup) == before
+        assert read_snapshot(backup, True) == target.read_bytes()
+    assert len(store.rows) == 3
+    assert recorder.rollback_operations(store.rows, keep_backups=True).success_count == 1
+    assert not target.exists()
+
+
+def test_native_database_failure_blocks_write(versioned_tools, tmp_path):
+    executor, store, _ = versioned_tools
+    store.record_file_operation = lambda **kwargs: False
+    result = executor.execute("write", {"description": "检查备份", "path": "missing.txt", "content": "hello"}, call_id="failed")
+    assert not result.success and "索引" in result.error
+    assert not (tmp_path / "missing.txt").exists()
+    assert not list(tmp_path.rglob("*.dfx"))
+
+
+def test_native_post_commit_failure_keeps_version(versioned_tools, tmp_path, monkeypatch):
+    executor, store, recorder = versioned_tools
+
+    def fail(*args):
+        raise RuntimeError("diagnostics")
+
+    monkeypatch.setattr(executor, "_try_auto_lsp_diagnose", fail)
+    result = executor.execute("write", {"description": "检查备份", "path": "note.txt", "content": "hello"}, call_id="committed")
+    assert not result.success and "diagnostics" in result.error
+    assert (tmp_path / "note.txt").read_bytes() == b"hello"
+    assert recorder.rollback_operations(store.rows, keep_backups=True).success_count == 1
+    assert not (tmp_path / "note.txt").exists()
+
+
+def test_reference_edit_records_original_bytes_once(versioned_tools, tmp_path):
+    from plugins.foundation.utils.file_versions import read_snapshot
+
+    executor, store, recorder = versioned_tools
+    target = tmp_path / "example.txt"
+    original = b"\xef\xbb\xbfone\r\ntwo\r\n"
+    target.write_bytes(original)
+    args = {"path": target.name, "description": "检查行编辑备份"}
+    read = executor.execute("read", args, call_id="r")
+    assert read.success, read.error
+    result = executor.execute(
+        "edit",
+        {**args, "ref": read.data["ref"], "edits": [{"start_line": 2, "text": "next"}]},
+        call_id="e",
+    )
+    assert result.success, result.error
+    assert len(store.rows) == 1
+    assert read_snapshot(store.rows[0]["backup_path"]) == original
+    assert read_snapshot(store.rows[0]["backup_path"], True) == target.read_bytes()
+    assert recorder.rollback_operations(store.rows, keep_backups=True).success_count == 1
+    assert target.read_bytes() == original

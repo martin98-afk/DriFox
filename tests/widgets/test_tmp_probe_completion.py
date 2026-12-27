@@ -3,10 +3,10 @@ from PyQt5 import sip
 from PyQt5.QtCore import QPoint, QPointF, Qt, QEvent, pyqtSignal
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QWidget
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, _DockedPlugin
-from app.widgets.cards.card_manager import CardManager
-from app.widgets.cards.card_dock_handle import CardDockHandle
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry, _DockedPlugin
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager
+from plugins.qt_frontend.widgets.cards.card_dock_handle import CardDockHandle
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 from tests.widgets.test_floating_card_reopen_repro import _make_env, _drag_grip_to, _hover, _pump
 
 def test_completion_session_bound_docked_then_trash(qtbot):

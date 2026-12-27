@@ -6,8 +6,8 @@ from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, pyqtSignal
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QPlainTextEdit, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.cards.card_dock_handle import CardDockHandle
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.cards.card_dock_handle import CardDockHandle
 from tests.ui.test_history_first_paint import _make_messages, _reset_to_empty_session, _seed_history
 
 pytestmark = pytest.mark.ui
@@ -219,7 +219,7 @@ def test_completion_drag_keeps_edits_and_session_owner(ui_app, qtbot):
 
 def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
     """普通插件从工作台移到输入框上方，切回会话和再次换位都复用已打开的实例。"""
-    from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+    from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
     window, tm = ui_app["chat_window"], ui_app["tm"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -318,7 +318,7 @@ def test_unopened_session_entry_can_dock_directly_and_return(ui_app, qtbot):
 
 def test_local_web_panel_lays_out_at_final_height_after_docking(ui_app, qtbot):
     """窗口尺寸恢复后，百分比高度的 HTML 和底栏不能留在收起动画的 1px。"""
-    from app.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
 
     window, tm = ui_app["chat_window"], ui_app["tm"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)

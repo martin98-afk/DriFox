@@ -15,7 +15,7 @@ def px(widget, x=50, y=50):
 
 def main():
     from PyQt5.QtWidgets import QApplication, QWidget
-    from app.widgets.video_overlay_layer import VideoOverlayLayer
+    from plugins.qt_frontend.widgets.video_overlay_layer import VideoOverlayLayer
 
     app = QApplication([*sys.argv, "-platform", "offscreen"])
     layer = VideoOverlayLayer()

@@ -18,7 +18,7 @@ from PyQt5.QtCore import QPoint, QRect
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.modules import title_bar_module
+from plugins.qt_frontend.widgets.modules import title_bar_module
 
 
 class _RecordingPainter:
@@ -50,7 +50,7 @@ def _make_host(qapp):
     layout.setSpacing(0)
     host._current_project = ""
     title_bar_module.TitleBarModule().build(host)
-    from app.widgets.modules.chat_area_module import ChatAreaModule
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
 
     ChatAreaModule().build(host)
     host.resize(700, 320)

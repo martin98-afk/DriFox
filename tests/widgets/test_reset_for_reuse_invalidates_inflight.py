@@ -13,8 +13,8 @@
 
 from unittest.mock import MagicMock
 
-from app.widgets import card_viewers as cv
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets import card_viewers as cv
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 
 class _FakeFuture:

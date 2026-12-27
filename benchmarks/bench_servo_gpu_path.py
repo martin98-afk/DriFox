@@ -147,7 +147,7 @@ def run_worker(name, seconds, rounds):
         gl["global_share_after_bare"] = QOpenGLContext.globalShareContext() is not None
     result["gl"] = gl
 
-    from app.widgets.servo_view import ServoView, servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
     host = servo_host_path()
     if host is None:

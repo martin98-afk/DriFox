@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.loaders import runtime_component_loader as runtime
-from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
-from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.extension_host.loaders import runtime_component_loader as runtime
+from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -93,14 +93,19 @@ def test_selected_copy_install_uninstall_and_restart(isolated_policies, plugin_r
 
 
 def test_context_component_manifest_and_removal(plugin_reload_host, monkeypatch):
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
     pm, svc = plugin_reload_host
     monkeypatch.setattr(PluginConfigStore, "_path", lambda self, key: pm._app_data_dir / key / "config.json")
     schemas = PluginConfigRegistry()
     monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: schemas))
     name = "system-context"
+    # 复制有特权服务声明的分发插件时，也要在隔离目录模拟真实的分发根。
+    pm._SYSTEM_PLUGIN_DIR = pm._SYSTEM_PLUGIN_DIR / "plugins"
+    monkeypatch.setattr("drifox_zero.distribution.root", lambda: pm._SYSTEM_PLUGIN_DIR.parent)
+    # SDK 也可能在本测试前已导入并绑定了原分发根函数。
+    monkeypatch.setattr("drifox_zero.sdk.root", lambda: pm._SYSTEM_PLUGIN_DIR.parent, raising=False)
     plugin = pm._SYSTEM_PLUGIN_DIR / name
     shutil.copytree(Path(__file__).resolve().parents[2] / "plugins" / name, plugin)
     registry = ContextPolicyRegistry()

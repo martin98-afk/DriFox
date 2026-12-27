@@ -142,7 +142,7 @@ def run_once(mode, entry="main", duration_ms=3000, frame_ms=16,
                 )
                 # A2/A4：读 rss_sampler 最近快照（真实 app 模式下可用；synthetic 无 WebEngine）
                 try:
-                    from app.core.infra.rss_sampler import rss_sampler
+                    from plugins.foundation.infra.rss_sampler import rss_sampler
                     state["web_rss_series"].append([
                         round(time.monotonic() - tv, 3),
                         rss_sampler.rss_mb(),
@@ -181,7 +181,7 @@ def run_once(mode, entry="main", duration_ms=3000, frame_ms=16,
                 def op_tick():
                     _op_counter[0] += 1
                     try:
-                        from app.core.infra.rss_sampler import rss_sampler
+                        from plugins.foundation.infra.rss_sampler import rss_sampler
                         rss_sampler.rss_mb()  # 无副作用触碰：顺带驱动采样器新鲜度
                     except Exception:
                         pass
@@ -319,9 +319,9 @@ def _count_recycle_actions(wall_t0):
     out = {}
     try:
         try:
-            from app.utils.utils import get_app_data_dir
+            from plugins.foundation.utils.utils import get_app_data_dir
         except ImportError:
-            from app.utils import get_app_data_dir
+            from plugins.foundation.utils import get_app_data_dir
         log_dir = get_app_data_dir() / "logs"
     except Exception:
         return out
@@ -452,7 +452,7 @@ def _build_result(state, mode, entry, synthetic, enable_tracemalloc, proc):
         if mains:
             res["main_rss_sampler_end_mb"] = round(mains[-1], 2)
     try:
-        from app.core.infra.rss_sampler import rss_sampler
+        from plugins.foundation.infra.rss_sampler import rss_sampler
         by_pid = rss_sampler.web_rss_by_pid()
         snap = {
             "main_rss_mb": round(rss_sampler.rss_mb(), 2),
@@ -468,7 +468,7 @@ def _build_result(state, mode, entry, synthetic, enable_tracemalloc, proc):
 
     # ---- A5/A6 governor 计数器快照 ----
     try:
-        from app.core.infra import memory_governor as _mg
+        from plugins.foundation.infra import memory_governor as _mg
         res["governor_snapshot"] = {
             "global_rendered_pages": int(getattr(_mg, "_global_rendered_pages", 0) or 0),
             "max_global_rendered_pages": int(getattr(_mg, "_MAX_GLOBAL_RENDERED_PAGES", 32)),

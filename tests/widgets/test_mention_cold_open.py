@@ -2,7 +2,7 @@
 
 import threading
 
-from app.widgets.cards.floating.file_mention_card import FileMentionCard
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
 
 def _session(project):
@@ -116,7 +116,7 @@ def test_change_root_clears_previous_keyboard_target_and_recovers(qtbot, tmp_pat
 
 
 def test_browse_after_scan_only_reads_direct_children(qtbot, monkeypatch, tmp_path):
-    from app.widgets.cards.floating import file_mention_card as mention
+    from plugins.qt_frontend.widgets.cards.floating import file_mention_card as mention
 
     visits = []
 
@@ -174,7 +174,7 @@ def test_first_pasted_folder_and_interrupted_scan(qtbot, monkeypatch, tmp_path):
 
 
 def test_large_workspace_change_rescans_off_thread_and_keeps_folder(qtbot, monkeypatch, tmp_path):
-    from app.widgets.cards.floating import file_mention_card as mention
+    from plugins.qt_frontend.widgets.cards.floating import file_mention_card as mention
 
     monkeypatch.setattr(mention, "_SEARCH_BATCH", 2)
     card = FileMentionCard()

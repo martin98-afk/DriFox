@@ -8,7 +8,7 @@ cache_control 断点，直连官方（认证方式=anthropic）不能再落到�
 
 from types import SimpleNamespace
 
-from app.core.workers.protocol_dispatch import (
+from plugins.conversation_engine.core.workers.protocol_dispatch import (
     ANTHROPIC_TRANSPORT_ID,
     RESPONSES_TRANSPORT_ID,
     resolve_transport_target,

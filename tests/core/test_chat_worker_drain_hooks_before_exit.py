@@ -14,14 +14,14 @@ import queue
 from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtCore import QObject
+from plugins.foundation.infra.dispatch import Worker
 
 
 def _make_worker(policy):
     """构造最小可用 worker：__new__ 绕过 __init__，仅注入本方法依赖的状态。"""
-    worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
     w = worker_cls.__new__(worker_cls)
-    QObject.__init__(w)  # 补 QObject 初始化，否则访问 pyqtSignal 描述器报 super-class __init__ 未调用
+    Worker.__init__(w)
     w.tool_executor = SimpleNamespace(_backend=SimpleNamespace(_hook_message_queue=queue.Queue()))
     w._loop_policy_obj = policy
     w.llm_config = {}  # __new__ 绕过 __init__，max_rounds 预检需要
@@ -41,7 +41,7 @@ class _DefaultLikePolicy:
     id = "default-like"
 
     def should_continue(self, state):
-        from app.plugins.contracts.loop_policy import LoopDecision
+        from plugins.conversation_engine.contracts.loop_policy import LoopDecision
 
         return LoopDecision.CONTINUE if state.stop_hook_injected else LoopDecision.STOP
 
@@ -55,7 +55,7 @@ class _AlwaysStopPolicy:
     id = "always-stop"
 
     def should_continue(self, state):
-        from app.plugins.contracts.loop_policy import LoopDecision
+        from plugins.conversation_engine.contracts.loop_policy import LoopDecision
 
         return LoopDecision.STOP
 
@@ -82,7 +82,7 @@ class _LimitedContinuePolicy:
         self._max_rounds = max_rounds
 
     def should_continue(self, state):
-        from app.plugins.contracts.loop_policy import LoopDecision
+        from plugins.conversation_engine.contracts.loop_policy import LoopDecision
 
         return LoopDecision.CONTINUE
 
@@ -195,9 +195,9 @@ def test_not_cancelled_still_continues_round():
 
 def test_missing_backend_takes_finish_path():
     """tool_executor/backend/队列缺失 → 完成路径不炸（防御风格一致）"""
-    worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
     w = worker_cls.__new__(worker_cls)
-    QObject.__init__(w)
+    Worker.__init__(w)
     w.tool_executor = SimpleNamespace(_backend=None)
     w._loop_policy_obj = _DefaultLikePolicy()
     w._inject_calls = []

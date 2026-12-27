@@ -30,7 +30,7 @@ logger.remove()
 logger.add(sys.stdout, level="INFO")
 
 # 复用主入口的渲染环境（WebEngine 必须的属性/环境变量）
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 
@@ -47,7 +47,7 @@ def _log(tag: str, detail: str = "") -> None:
 
 
 def _patch_main_widget() -> None:
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     orig_height_changed = mw.OpenAIChatToolWindow._on_message_card_height_changed
     orig_maintain = mw.OpenAIChatToolWindow._maintain_bottom_anchor
@@ -87,7 +87,7 @@ def _patch_main_widget() -> None:
 
 
 def _patch_message_card() -> None:
-    import app.widgets.message_card as mc
+    import plugins.qt_frontend.widgets.message_card as mc
 
     orig_apply = mc.MessageCard._apply_viewer_height
     orig_commit = mc.MessageCard._commit_viewer_height
@@ -139,7 +139,7 @@ def main() -> None:
     _patch_main_widget()
     _patch_message_card()
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     orig_init = mw.OpenAIChatToolWindow.__init__
 

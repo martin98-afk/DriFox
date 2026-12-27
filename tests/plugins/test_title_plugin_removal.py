@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_title_request_event_contract():
     """三处触发点统一调 _publish_title_request，publish 只有一处。"""
-    src = (ROOT / "app/main_widget.py").read_text(encoding="utf-8")
+    src = (ROOT / "plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     calls = [
         n for n in ast.walk(tree)
@@ -33,11 +33,11 @@ def test_title_request_event_contract():
 
 
 def test_topic_summary_module_removed():
-    assert not (ROOT / "app/core/workers/topic_summary.py").exists()
+    assert not (ROOT / "plugins/conversation_engine/core/workers/topic_summary.py").exists()
 
 
 def test_main_widget_no_legacy_title_symbols():
-    src = (ROOT / "app/main_widget.py").read_text(encoding="utf-8")
+    src = (ROOT / "plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
     for symbol in (
         "_maybe_generate_topic_summary",
         "_on_topic_summary_generated",
@@ -54,10 +54,10 @@ def test_main_widget_no_legacy_title_symbols():
 
 def test_config_key_removed():
     # 全局 ConfigItem 已删；迁移函数里保留的旧键字面量是兼容锚点，不算残留。
-    src = (ROOT / "app/utils/config.py").read_text(encoding="utf-8")
+    src = (ROOT / "plugins/foundation/utils/config.py").read_text(encoding="utf-8")
     assert 'ConfigItem("LLM", "TitleGenDefaultModel"' not in src
     assert "llm_title_gen_default_model" not in src
 
 
 def test_title_gen_command_unregistered():
-    assert '"title-gen"' not in (ROOT / "app/main_widget.py").read_text(encoding="utf-8")
+    assert '"title-gen"' not in (ROOT / "plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")

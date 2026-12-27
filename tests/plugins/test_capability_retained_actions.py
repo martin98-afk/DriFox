@@ -4,14 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.capabilities import bootstrap, resolve
-from app.plugins.capabilities.facets import FACETS, ReadOnlyFacade
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.providers.db_guard import PluginDBProxy
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.managers.plugin_manager import PluginManager
-from app.tools.registry import ToolRegistry
+from drifox_zero.capabilities import bootstrap
+from plugins.extension_host.capabilities import resolve
+from plugins.tool_runtime.capabilities.facets import FACETS
+from drifox_zero.capabilities.facets import ReadOnlyFacade
+from drifox_zero.capabilities.pool import CapabilityDenied
+from plugins.foundation.capabilities import ui_core
+from plugins.session_storage.capabilities.db_guard import PluginDBProxy
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.managers.plugin_manager import PluginManager
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture
@@ -60,7 +62,7 @@ def test_sdk_infers_real_caller_even_when_globals_are_missing_or_foreign(env, tm
         "two": SimpleNamespace(path=root / "two", manifest={"capabilities": ["tool.inject"]}),
     }
     source = (
-        "from app.plugins.sdk import tool_registry_api\n"
+        "from drifox_zero.sdk import tool_registry_api\n"
         "def probe(g=None): return tool_registry_api('inject', module_globals=g)\n"
     )
     probes = []
@@ -151,7 +153,7 @@ def test_repeated_schema_filter_replacement_keeps_one_live_registration(env):
 
 
 def test_ui_filter_registered_via_sdk_is_released_with_ui(env, plugin_reload_host, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from tools.eol_guard import write_text_keep_eol as write
 
     _, tools = env
@@ -165,7 +167,7 @@ def test_ui_filter_registered_via_sdk_is_released_with_ui(env, plugin_reload_hos
     entry.parent.mkdir()
     write(
         entry,
-        "from app.plugins.sdk import tool_registry_api\n"
+        "from drifox_zero.sdk import tool_registry_api\n"
         "def register_ui(registry):\n"
         "    api = tool_registry_api('inject')\n"
         "    registry.saved = api['register_schema_filter']\n"
@@ -184,7 +186,7 @@ def test_ui_filter_registered_via_sdk_is_released_with_ui(env, plugin_reload_hos
 
 
 def test_filter_only_tool_trial_failure_and_replacement_use_real_sdk(env, plugin_reload_host, monkeypatch):
-    from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
     from tools.eol_guard import write_text_keep_eol as write
 
     _, tools = env
@@ -197,7 +199,7 @@ def test_filter_only_tool_trial_failure_and_replacement_use_real_sdk(env, plugin
     source = root / "tools/filters.py"
     source.parent.mkdir()
     implementation = (
-        "from app.plugins.sdk import tool_registry_api\n"
+        "from drifox_zero.sdk import tool_registry_api\n"
         "def register(registry):\n"
         "    api = tool_registry_api('inject')\n"
         "    api['register_schema_filter']('one', lambda rows, ctx: rows + [VERSION])\n"
@@ -220,7 +222,7 @@ def test_filter_only_tool_trial_failure_and_replacement_use_real_sdk(env, plugin
 
 
 def test_pauses_are_owned_by_instance_and_expire_on_cleanup_or_loss_of_access(env, monkeypatch):
-    from app.core.services import plugin_host_service as service
+    from plugins.extension_host import host as service
 
     cls = service.PluginHostService
     svc = cls.__new__(cls)
@@ -259,7 +261,7 @@ def test_pauses_are_owned_by_instance_and_expire_on_cleanup_or_loss_of_access(en
 
 
 def test_sync_and_installation_cannot_shorten_each_others_deadlines(monkeypatch):
-    from app.core.services import plugin_host_service as service
+    from plugins.extension_host import host as service
 
     cls = service.PluginHostService
     svc = cls.__new__(cls)

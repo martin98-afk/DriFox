@@ -3,15 +3,10 @@
 
 import pytest
 
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
-@pytest.fixture(autouse=True)
-def fresh_registry():
-    """每个测试前重置 registry（测试用）"""
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_tools")
 
 
 def _register(reg: ToolRegistry, name: str):

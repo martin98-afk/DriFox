@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.tools.tool_loading import conversation_tools, project_tools
+from plugins.tool_runtime.toolkit.tool_loading import conversation_tools, project_tools
 
 
 def _schemas(*names):
@@ -50,8 +50,8 @@ def test_lazy_server_hint_is_names_only_and_respects_global_switch(monkeypatch):
         {"name": "wiki", "enabled": False, "onDemand": True, "url": "private-value"},
         {"name": "blocked", "enabled": False},
     ]
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
-    monkeypatch.setattr("app.plugins.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
     schemas = _schemas("tool_search", "tool_execute", "mcp_manage")
     hint = conversation_tools(schemas)[0]["function"]["description"]
     assert "wiki" in hint and "blocked" not in hint and "private-value" not in hint
@@ -62,7 +62,7 @@ def test_lazy_server_hint_is_names_only_and_respects_global_switch(monkeypatch):
 
 
 def test_cache_follows_registry_replacement_at_equal_version(monkeypatch):
-    import app.tools as tools
+    import plugins.tool_runtime.toolkit as tools
 
     monkeypatch.setattr(tools, "_ensure_plugin_tools_loaded", lambda: None)
     for key in ("_CACHE_RESULT", "_CACHE_TIMESTAMP", "_CACHE_VERSION", "_CACHE_AGENT_REF", "_CACHE_REGISTRY_REF"):
@@ -81,7 +81,7 @@ def test_cache_follows_registry_replacement_at_equal_version(monkeypatch):
 
 
 def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
-    import app.tools as tools
+    import plugins.tool_runtime.toolkit as tools
 
     reg = Mock()
     reg.schemas.return_value = _schemas("read")
@@ -99,10 +99,10 @@ def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
 
 
 def test_ui_snapshot_keeps_mode_until_new_session(monkeypatch):
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     cfg = _config()
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
     engine = UIEngine.__new__(UIEngine)
     engine._tools_snapshot_key = lambda sid: (sid,)
     engine._current_agent = "build"
@@ -136,11 +136,11 @@ def test_large_catalog_keeps_the_same_initial_snapshot():
 
 
 def test_budget_uses_frozen_settings_and_recovers_on_a_larger_model(monkeypatch):
-    from app.core.engines.ui.engine import UIEngine
-    from app.core.infra.token_estimator import count_tools_tokens
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.foundation.infra.token_estimator import count_tools_tokens
 
     cfg = _config(pins=["calendar"])
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
     engine = UIEngine.__new__(UIEngine)
     engine._tools_snapshot_key = lambda sid: (sid,)
     engine._current_agent = "build"
@@ -162,7 +162,7 @@ def test_budget_uses_frozen_settings_and_recovers_on_a_larger_model(monkeypatch)
 
 
 def test_budget_does_not_drop_tools_if_discovery_is_unavailable():
-    from app.tools.tool_loading import fit_tool_budget
+    from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget
 
     schemas = _schemas("read", "tool_search", "bash")
     assert fit_tool_budget(schemas, {"context_limit": 500}, set()) == schemas

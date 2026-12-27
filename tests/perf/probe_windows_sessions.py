@@ -77,26 +77,26 @@ def run(mode, directory):
     os.chdir(directory)  # 同时隔离仍使用相对 .drifox 的开发态路径
     os.environ.update(DRIFOX_DATA_DIR=str(Path(directory) / '.drifox'), QT_OPENGL='angle', QT_QPA_PLATFORM='offscreen')
     os.environ.pop('DRIFOX_QT_RENDERER', None)
-    from app.utils.render_env import apply_render_env, default_config_path
+    from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     apply_render_env(default_config_path())
     from test_new_tab_baseline import QApplication, FakePage, _drain
-    from app.utils.app_paths import get_app_data_dir
+    from plugins.foundation.utils.app_paths import get_app_data_dir
 
     app = QApplication(["probe", "-platform", "offscreen"])
     app.setStyle('Fusion')
     app.setQuitOnLastWindowClosed(False)
     assert get_app_data_dir().resolve().is_relative_to(Path(directory))
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     # 独立进程内关闭与 UI 无关的联网预热；不改主程序或用户配置。
     OpenAIChatToolWindow._start_models_dev_sync = lambda self: None
     tm = TabManagerWindow.create_instance()
     tm.show()
     tm.show_boot_placeholder()
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.utils.preheat import preheat_process_level
+    from plugins.extension_host.host import PluginHostService
+    from plugins.qt_frontend.utils.preheat import preheat_process_level
 
     PluginHostService.get_instance().ensure_started()
     tm.complete_construction()

@@ -17,7 +17,7 @@ per-window 5a/5b 块执行，且只打 `_drifox_theme_epoch`（外观纪元）�
 
 import pytest
 
-from app.utils.theme_refresh import ThemeRefreshCoordinator
+from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
 
 class _FakeCard:
@@ -55,7 +55,7 @@ def _reset_coordinator():
 
 
 def _refresh(host, card):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     OpenAIChatToolWindow._safe_refresh(host, card)
 

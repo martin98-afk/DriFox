@@ -25,7 +25,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from app.widgets.message_card import MessageCard, PlainTextViewer
+from plugins.qt_frontend.widgets.message_card import MessageCard, PlainTextViewer
 
 _URL_MSG = "看这个 https://example.com/long/path/that/is/very/long?q=1 谢谢"
 

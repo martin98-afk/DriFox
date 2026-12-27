@@ -7,10 +7,10 @@ from weakref import ref
 
 import pytest
 
-from app.plugins.capabilities import catalog
-from app.plugins.capabilities.permission_review import review_manifest_permissions
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities import catalog
+from plugins.extension_host.capabilities.permission_review import review_manifest_permissions
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 READ = "service.data-store:read"
 FORMAT = "service.renderer:format"
@@ -181,7 +181,7 @@ def test_trial_and_reentrant_unload_do_not_leak_publications(reg):
     client.inject(READ, start)
     data.provide(READ, lambda: 1)
     for n in (2, 3):
-        with ExitStack() as cleanup, reg.stage_tool_reload("data-store", cleanup) as publish:
+        with ExitStack() as cleanup, reg.stage_reload("data-store", cleanup, surface="tool") as publish:
             candidate = view(reg, "data-store", READ)
             candidate.provide(READ, lambda n=n: n)
             assert calls == [1] and client[READ]() == 1
@@ -233,7 +233,7 @@ def test_deferred_start_failure_is_recoverable_without_reloading_plugin(reg):
         if len(seen) == 1:
             raise RuntimeError("try again")
 
-    with ExitStack() as cleanup, reg.stage_tool_reload("client", cleanup) as publish:
+    with ExitStack() as cleanup, reg.stage_reload("client", cleanup, surface="tool") as publish:
         handle = view(reg, "client", READ).inject(READ, setup)
         assert handle.snapshot()["status"] == "pending" and not handle.retry()
         with publish():
@@ -263,7 +263,7 @@ def test_reverting_to_legacy_manifest_drops_explicit_access(reg, monkeypatch):
 
 
 def test_reverse_index_releases_unused_ids_after_eviction_and_clear(reg, monkeypatch):
-    monkeypatch.setattr("app.plugins.capabilities.registry._CACHE_MAX", 8)
+    monkeypatch.setattr("drifox_zero.capabilities.registry._CACHE_MAX", 8)
     data = view(reg, "data-store", READ)
     reader = view(reg, "client", READ)
     for i in range(300):
@@ -335,7 +335,7 @@ def test_feedback_via_two_optional_services_is_bounded(reg):
 
 
 def test_dependency_snapshot_is_filtered_detached_and_follows_control_grant(reg):
-    from app.plugins.capabilities.providers.ui_core import _plugin_control
+    from plugins.foundation.capabilities.ui_core import _plugin_control
 
     reg.register("plugin.control", _plugin_control)
     control = view(reg, "inspector", "plugin.control", surface="ui")["plugin.control"]()
@@ -346,7 +346,7 @@ def test_dependency_snapshot_is_filtered_detached_and_follows_control_grant(reg)
     assert report == {"services": [], "bindings": [handle.snapshot()]}
     report["bindings"][0]["required"].clear()
     assert inspect_graph()["bindings"][0]["required"] == [READ]
-    with ExitStack() as cleanup, reg.stage_tool_reload("data-store", cleanup) as publish:
+    with ExitStack() as cleanup, reg.stage_reload("data-store", cleanup, surface="tool") as publish:
         data = view(reg, "data-store", READ)
         data.provide(READ, lambda: pytest.fail("diagnostics invoked the provider"))
         assert not inspect_graph()["services"]
@@ -385,7 +385,7 @@ def test_wide_fan_in_waits_for_all_and_is_not_mistaken_for_feedback(reg):
 def test_duplicate_in_trial_is_rejected_before_commit_and_withdraw_frees_the_name(reg):
     data = view(reg, "data-store", READ)
     data.provide(READ, lambda: "old")
-    with ExitStack() as cleanup, reg.stage_tool_reload("data-store", cleanup):
+    with ExitStack() as cleanup, reg.stage_reload("data-store", cleanup, surface="tool"):
         pool = view(reg, "data-store", READ)
         remove = pool.provide(READ, lambda: "candidate")
         with pytest.raises(RuntimeError, match="已注册"):

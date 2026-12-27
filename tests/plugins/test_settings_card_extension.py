@@ -10,7 +10,7 @@
 import pytest
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 
@@ -34,7 +34,7 @@ def settings_card(qtbot):
     不再实例化各插件设置卡，改为刷新页面；自定义设置卡在页面详情里实例化，
     由 tests/widgets/test_plugin_settings_page.py 覆盖。
     """
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     class _FakePage:
         def __init__(self):
@@ -202,7 +202,7 @@ def _make_sync_stub_card(qtbot):
     """设置大 tab 同步路径的 __new__ 桩：手工预置 sync 依赖的全部属性"""
     from PyQt5.QtWidgets import QFrame, QStackedWidget, QToolButton, QVBoxLayout
 
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card._plugin_tab_infos = {}
@@ -332,7 +332,7 @@ class TestSettingsTabSync:
         from PyQt5.QtCore import Qt
         from PyQt5.QtGui import QIcon, QPixmap
 
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         png = tmp_path / "plugin_icon.png"
         pix = QPixmap(18, 18)
@@ -362,7 +362,7 @@ class TestSettingsTabSync:
         from PyQt5.QtCore import Qt
         from PyQt5.QtGui import QIcon, QPixmap
 
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         png = tmp_path / "plugin_icon.png"
         pix = QPixmap(18, 18)
@@ -394,8 +394,8 @@ class TestFullwidthMode:
     """
 
     def _make_fullwidth_stub(self, qtbot, monkeypatch):
-        from app.utils.design_tokens import Animations
-        from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+        from plugins.qt_frontend.utils.design_tokens import Animations
+        from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
         # 禁动画走 setVisible 直通路径：动画模式下收起的显隐在 finished 回调，
         # 桩测试不泵动画事件，spy 断言拿不到
@@ -412,7 +412,7 @@ class TestFullwidthMode:
         return card
 
     def test_fullwidth_predicate(self):
-        from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+        from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
         assert LLMSettingsCard._is_fullwidth_tab("plugins") is True
         assert LLMSettingsCard._is_fullwidth_tab("tab:git-panel:main") is False  # 注册 tab 保持导航可见
@@ -449,7 +449,7 @@ class TestFullwidthMode:
 
     def test_stub_without_widgets_safe(self, qtbot):
         """__new__ 桩缺 _nav_frame/_back_btn 时收起/恢复不抛异常"""
-        from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+        from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
         card = LLMSettingsCard.__new__(LLMSettingsCard)
         card._apply_fullwidth_mode("plugins")
@@ -461,8 +461,8 @@ class TestFullwidthMode:
         防回归点：动画 finished 回调若丢了 setFixedWidth 恢复，导航会卡在
         maximumWidth=0，下次展开起点坏掉（宽度动画最常见的烂尾形态）。
         """
-        from app.utils.design_tokens import Animations
-        from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+        from plugins.qt_frontend.utils.design_tokens import Animations
+        from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
         monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
         card = LLMSettingsCard.__new__(LLMSettingsCard)
@@ -494,7 +494,7 @@ class TestFullwidthMode:
 
     def test_reverse_plugin_nav_from_current_width(self, qtbot, monkeypatch):
         from PyQt5.QtCore import QPropertyAnimation
-        from app.utils.design_tokens import Animations
+        from plugins.qt_frontend.utils.design_tokens import Animations
 
         card = self._make_fullwidth_stub(qtbot, monkeypatch)
         monkeypatch.setattr(Animations, "motion_enabled", lambda: True)

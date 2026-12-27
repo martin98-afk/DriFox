@@ -34,7 +34,7 @@ def register_ui(registry):
     # 文件打开接管项走能力池 file.open（授权按 manifest 声明裁剪，与宿主调用链
     # 同一口径）。能力不可用时只跳过接管，其余 UI 组件照常注册。
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         api = caps_for("file.open", plugin="file-tree", surface="ui")
         if api is None:
@@ -71,7 +71,7 @@ def _workbench_page():
     的注册表是宿主显式交给插件的对象，不是绕过授权的私有 import。
     """
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         workbench = caps_for("window.workbench", plugin="file-tree", surface="ui")
         if workbench is not None:

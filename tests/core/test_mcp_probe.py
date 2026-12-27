@@ -13,8 +13,8 @@ import time
 import httpx
 import pytest
 
-from app.core.mcp_oauth.provider import probe_authorized
-from app.tools.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
+from plugins.integrations.mcp_oauth.provider import probe_authorized
+from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
 
 # ═══════════════════════════════════════════════════════════
 # 0. 造桩
@@ -95,7 +95,7 @@ def _patch_httpx(monkeypatch, status):
 
 def _store_with(blob):
     """构造一个只读的 token store（假 PluginConfigStore，不碰磁盘）。"""
-    from app.core.mcp_oauth.token_store import PluginMcpTokenStore, oauth_storage_key
+    from plugins.integrations.mcp_oauth.token_store import PluginMcpTokenStore, oauth_storage_key
 
     st = PluginMcpTokenStore.__new__(PluginMcpTokenStore)
     st._plugin_name = "plug"

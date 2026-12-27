@@ -21,10 +21,10 @@ from PyQt5.QtWidgets import QApplication
 
 app = QApplication(["probe", "-platform", "offscreen"])
 
-import app.utils.design_tokens as design_tokens
-from app.ui import AppIcon
+import plugins.qt_frontend.utils.design_tokens as design_tokens
+from plugins.qt_frontend.qt import AppIcon
 
-from app.widgets.modules.tray_menu import TrayContextMenu
+from plugins.qt_frontend.widgets.modules.tray_menu import TrayContextMenu
 
 
 def set_font(family, delta):
@@ -53,7 +53,7 @@ def snapshot(tag, menu):
 set_font("微软雅黑", 0)
 menu = TrayContextMenu()
 menu.add_hint_action(AppIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
-from app.ui import Action
+from plugins.qt_frontend.qt import Action
 
 a1 = Action(AppIcon.HOME, "打开主界面", menu)
 menu.addAction(a1)

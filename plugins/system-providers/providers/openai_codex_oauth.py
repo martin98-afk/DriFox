@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 AUTH_BASE = "https://auth.openai.com"
@@ -320,7 +320,7 @@ _tibo_watcher_started = False
 def _notify_desktop(title: str, message: str) -> bool:
     """经能力池 ui.notify（InfoBar）弹提示；返回是否已交给宿主。"""
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         notify = caps_for("ui.notify", plugin="system-providers", surface="ui")
         if notify is not None:
@@ -338,7 +338,7 @@ def _notify_desktop(title: str, message: str) -> bool:
 
 
 def _tibo_state_path():
-    from app.plugins.sdk import get_app_data_dir
+    from drifox_zero.sdk import get_app_data_dir
 
     return get_app_data_dir() / "codex_oauth_reset_feed_state.json"
 
@@ -474,17 +474,14 @@ def _check_tibo_reset() -> None:
 def _start_tibo_watcher() -> None:
     """启动后台守护线程检查 Tibo 重置公告：不依赖当前选中的 provider。
 
-    仅在有 QApplication（真实运行）时启动，测试/无 GUI 环境不拉线程。
+    仅在桌面前端接入后启动。
     """
     global _tibo_watcher_started
     if _tibo_watcher_started:
         return
-    try:
-        from PyQt5.QtWidgets import QApplication
+    from drifox_zero.sdk import frontend_attached
 
-        if QApplication.instance() is None:
-            return
-    except Exception:
+    if not frontend_attached():
         return
     _tibo_watcher_started = True
 

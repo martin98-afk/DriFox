@@ -5,7 +5,7 @@
 key 若包含 ts_ms / 内容 hash 会失配 → 阅读位置不恢复。
 """
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def test_key_stable_when_stream_content_and_ts_ms_change():

@@ -32,7 +32,7 @@ def _make_viewer_stub():
     """__new__ 绕过 WebEngine 构造，绑定真实 refresh_theme + 最小属性"""
     from types import MethodType
 
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     v = CodeWebViewer.__new__(CodeWebViewer)
     v._last_theme_version = -1
@@ -54,7 +54,7 @@ def _ensure_qapp():
 def test_refresh_theme_no_name_error(qapp=None):
     """核心回归：refresh_theme 完整执行，不抛 NameError"""
     _ensure_qapp()
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
     ThemeRefreshCoordinator._current_theme_id = None  # 强制版本推进，绕过幂等
     v = _make_viewer_stub()
@@ -69,7 +69,7 @@ def test_refresh_theme_injects_chart_theme_js():
     置有图 + 隐藏（走图表重置单独 IPC 路径，js_calls[0] 即图表重置段）。
     """
     _ensure_qapp()
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
     ThemeRefreshCoordinator._current_theme_id = None
     v = _make_viewer_stub()

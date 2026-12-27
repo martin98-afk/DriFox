@@ -21,11 +21,11 @@ import pytest
 pytest.importorskip("PyQt5.QtWidgets")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _load_method(name: str) -> ast.FunctionDef:
-    paths = [_SRC_PATH] + sorted((_REPO_ROOT / "app" / "widgets" / "conversation").glob("*.py"))
+    paths = [_SRC_PATH] + sorted((_REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "conversation").glob("*.py"))
     for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
@@ -90,7 +90,7 @@ class TestMergeCacheEquivalence:
     """内存镜像演化 与 真库 add+get_all 演化 逐条一致（写入/读取等价性）"""
 
     def _merge(self, cache, text, attachments=None, limit=50):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         return OpenAIChatToolWindow._merge_input_history_cache(cache, text, attachments, limit)
 
@@ -121,8 +121,8 @@ class TestMergeCacheEquivalence:
 
     def test_mirror_matches_sqlite_evolution(self, tmp_path):
         """同一操作序列：真库 add+get_all 演化 == 内存镜像演化。"""
-        from app.core.store.session_store import SessionStore
-        from app.utils.db_manager import DatabaseManager
+        from plugins.session_storage.store.session_store import SessionStore
+        from plugins.session_storage.utils.db_manager import DatabaseManager
 
         SessionStore._instance = None
         DatabaseManager._instance = None

@@ -1,6 +1,6 @@
 """更改栏、回复卡差异菜单与卡片事件订阅。"""
 
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 from .card_diff import open_card_diff
 from .changes_panel import FileChangesPanel

@@ -24,7 +24,7 @@ import pytest
 pytest.importorskip("PyQt5.QtWidgets", reason="需要 PyQt5 运行时")
 
 
-_APP = Path(__file__).resolve().parents[2] / "app" / "widgets" / "cards" / "floating" / "file_mention_card.py"
+_APP = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "cards" / "floating" / "file_mention_card.py"
 
 
 def _fake_sessions(n: int) -> list:
@@ -65,7 +65,7 @@ class _SpyEngine:
 
 def _make_card():
     """最小 FileMentionCard（__new__ 绕过 UI 构造，只设 _fetch_session_items 依赖）。"""
-    from app.widgets.cards.floating.file_mention_card import FileMentionCard
+    from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
     card = FileMentionCard.__new__(FileMentionCard)
     card._SESSION_SEARCH_LIMIT = 2000
@@ -74,7 +74,7 @@ def _make_card():
 
 
 def _patch_storage(monkeypatch, engine):
-    from app.core.conversation import backend as backend_mod
+    from plugins.conversation_engine.core.conversation import backend as backend_mod
 
     monkeypatch.setattr(backend_mod, "get_session_storage", lambda: engine)
 

@@ -1,28 +1,36 @@
 # 插件能力池（Capability Pool）
 
-> 插件与主程序之间**唯一的能力调用入口**。插件声明用什么、主程序按声明注入什么。
+引擎由 `drifox-zero` 提供。对话、窗口、工具、存储和 IM 都由插件发布服务。完整接入示例见 [drifox-zero](drifox-zero.md)。
 
----
+## 0. 调用约定
 
-## 0. 一句话
+在 `plugin.json` 声明需要的操作，在回调中从 `ctx["capabilities"]` 取用。普通服务插件可以直接使用 `apply(ctx)` 的 `ctx.get(...)`。未获得的服务不应通过访问实现模块或窗口内部字段补齐。
 
-插件不再 `import app.main_widget` 或直接摸 `ctx["main_widget"]` 的内部字段，而是一律通过 `ctx["capabilities"]` 拿能力。插件在 `plugin.json` 里声明需要哪些能力，主程序按清单裁剪。
+能力池负责授权、审计和生命周期管理。进程内插件有 Python 代码执行权限，运行不可信代码需要独立的进程隔离。
 
-**能力池是权限收敛层，不是沙箱。** 它阻止"合理误用"与"隐蔽越权"，让审核有清单可读；它**不能**阻止恶意插件直接用 `os` 读文件系统。真要隔离得走 `docs/security/sandbox.md` 那条独立路线。
+### 开发时查能力
 
----
+`drifox_zero.sdk.capability_help("session.command")` 和制作工具的 `describe` 从同一份公开清单查找操作。已取得能力池时还能看到当前插件的授权状态。
+
+```python
+matches = pool.search("当前桌面对话", limit=3)
+entry = pool.describe("session.command")
+sample = pool.example("session.command", "send")
+```
+
+查询不创建能力实例，不会授权或执行示例。搜索按当前入口筛选。可用性以具体池的 `status` 为准。动态服务没有公开文档时，`describe` 仍返回 ID 和状态，缺少示例时 `example` 返回空字符串。
 
 ## 1. 插件依赖的三条边界
 
 | 类型 | 走哪 | 例子 |
 |---|---|---|
 | **能力型**（要宿主运行时状态、有副作用） | `ctx["capabilities"]` | `session.write`、`platform.send`、`stream.subscribe` |
-| **静态型**（无宿主依赖，import 期就要用） | `app.plugins.sdk` | `Colors`、`ToolResult`、`ElidedLabel`、`GitWorktreeDetector` |
+| **静态型**（无宿主依赖，import 期就要用） | `drifox_zero.sdk` | `Colors`、`ToolResult`、`ElidedLabel`、`GitWorktreeDetector` |
 | **注册型**（加载期向宿主登记扩展点） | 能挂到能力池的走能力池，纯 UI 扩展点走 `register_*` | 能力池：`file.open`、`tool.register`、`sync.register`；`register_*`：`register_content_renderer`、`register_floating_card`、欢迎页 tab |
 
 判定：需要窗口 / 会话 / 配置实例才成立的 → 能力型；不需要 → 静态型；是"告诉宿主我有这个东西" → 注册型（有对应能力时优先走能力池：授权与被裁剪、卸载清理都走同一套）。
 
-三者合起来构成插件唯一合法依赖面。除此之外的 `app.*` import 由 `tools/plugin_import_guard.py` 报违规。
+`tools/plugin_import_guard.py --strict` 检查跨插件实现导入和引擎外部依赖。新旧插件按同一规则检查。
 
 ---
 
@@ -53,7 +61,7 @@
 
 新插件使用 `"api_version": 2` 并显式声明能力。旧版全量兼容仅适用于省略清单的旧插件。插件索引就绪后，未知、已停用或被门禁拦截的插件按空清单处理。宿主查询异常时优先沿用上次有效结果，没有缓存时按空清单处理。
 
-> **⚠️ 升 `api_version` 前先确认宿主门槛**：`app/plugins/version_gate.py` 的
+> **⚠️ 升 `api_version` 前先确认宿主门槛**：`drifox-zero/drifox_zero/version_gate.py` 的
 > `HOST_PLUGIN_API_VERSION` 是硬闸，插件声明值高于它会被 `VersionGate` 拒载
 > （load_blocked，**该插件的任何组件都不加载**：工具 / UI / hooks 全无），
 > 日志只有一行 `[VersionGate] 插件 'x' 插件 api_version=2 高于宿主支持的 1，拒载`。
@@ -65,7 +73,7 @@
 
 安装与安装失败后的重试使用当前市场条目。确认只对本次审查的来源、版本、下载信息和清单有效，切换来源后迟到的审查结果会被丢弃。市场条目自报的 `type=system` 也要经过审查。市场索引顶层的 `capabilities: null` 表示原清单省略字段，真实插件清单显式写 `null` 按空清单处理。
 
-主插件下载到临时目录后、切换安装目录前，安装器复核插件名和实际能力。有限授权不能扩大、追加未审查的未知项或变成旧版兼容模式。旧版兼容或无法取得清单时的确认仍可能涵盖当前入口全部宿主能力，跨插件服务需显式声明。该检查不涵盖自动安装的前置插件和独立更新，也无法隔离同进程代码。
+主插件下载到临时目录后、切换安装目录前，安装器复核插件名和实际能力。有限授权不能扩大、追加未审查的未知项或变成旧版兼容模式。旧版兼容或无法取得清单时的确认仍可能涵盖当前入口全部宿主能力，跨插件服务需显式声明。市场会分别复核前置插件和更新。受管安装保存本地授权记录，定向热重载与重新发现会再次核对。授权记录不能隔离同进程代码。详见[更新时会发生什么](managed-extensions.md#更新时会发生什么)。
 
 ### 能力名与旧服务键
 
@@ -171,6 +179,12 @@ def bind_preview(ctx, render_snapshot, on_event):
 
 <a id="plugin-services"></a>
 
+### 后台会话与 IM 平台
+
+UI 插件显式声明高风险能力 `session.background` 后，在主线程调用 `pool["session.background"](route, session_id="", title="", project="默认项目", agent="build", model=None)`。留空 ID 会新建宿主会话，传入 ID 则核对插件名和路由后恢复。返回的字典提供 `info`、`configure`、`send`、`answer` 和 `stop`。`send(text, callback)` 只回调本次请求，返回的清理函数可单独取消该请求。`stop()` 会停止当前会话及其排队消息。模型配置由宿主解析，选择项只保存配置 ID、供应商名与模型名。
+
+平台插件只需注入 `service.system-im:register_platform` 即可交付适配器。平台本身无需申请后台会话权限。跨插件服务见[平台接入示例](gateway-platforms.md)和[IM 服务列表](../../plugins/system-im/README.md)。
+
 ### 跨插件服务的发布、重绑与排障
 
 一个插件可以发布一个可调用操作，另一个插件用现有的能力池接入。服务可以晚于使用方加载。上游退出时，使用方只停止依赖它的功能。若整个插件都必须等待另一个插件安装且版本合适，仍应使用清单的 `dependencies.plugins`。
@@ -190,7 +204,7 @@ def bind_preview(ctx, render_snapshot, on_event):
 在 `ui/__init__.py` 中发布。返回的撤销函数允许提前停用，重复调用安全。只需随插件卸载时自动撤销的服务可以忽略它。
 
 ```python
-from app.plugins.sdk import pool_for
+from drifox_zero.sdk import pool_for
 
 
 def register_ui(registry):
@@ -202,7 +216,7 @@ def register_ui(registry):
 使用方同样在 `capabilities` 数组中声明 `"service.data-store:read"`。下面是使用方的完整 UI 入口，提供方到达时打印一次读取结果。用于页面时，可以在创建页面时登记，再在页面关闭时调用返回的句柄。
 
 ```python
-from app.plugins.sdk import pool_for
+from drifox_zero.sdk import pool_for
 
 
 def register_ui(registry):
@@ -223,6 +237,24 @@ def register_ui(registry):
 - UI 和工具入口分开解析。服务按当前进程和入口共享，不按会话自动分区。调用不会自动传递消费方的窗口、授权或执行器，也不会切换调用线程。访问 Qt 对象时须在其所属线程执行。
 - 同一进程内只加载可信插件。优先返回必要的数据，避免返回宿主对象、原始配置或可继续执行的嵌套函数。已经返回的数据和已经开始的操作无法统一撤回。
 
+#### 同时发布和更新多项服务
+
+同一份配置生成的多个操作可以用 `provide_many` 一起发布。发布方在清单中精确声明全部 ID，使用方只申请自己需要的 ID。下面的 `read` 在更新时继续使用同一个函数对象，只有依赖 `write` 的功能会重新绑定。
+
+```python
+def publish_store(caps, read, write):
+    group = caps.provide_many({"service.store:read": read, "service.store:write": write})
+
+    def update_writer(new_write):
+        group.replace({"service.store:read": read, "service.store:write": new_write})
+
+    return update_writer, group
+```
+
+- `group.replace(...)` 在首次提交完成后可用。传入完整的原 ID 集合，操作必须可调用。按对象身份判断改动，全部复用时不会刷新订阅。需要通知依赖方时传入新的函数对象。
+- 同一轮更换多个操作时，直接订阅它们的同一个功能只重绑一次。旧操作引用随对应实现失效。冲突、撤权或并发更新导致替换失败时，调用方不会覆盖当前实现。
+- `group()` 可提前撤下整组，重复调用安全。任意一个发布许可被撤回，整组都会下线。需要独立撤权的操作请分别发布。句柄不能控制重载后同名的新服务。
+
 #### 服务依赖另一个服务
 
 中间插件 `renderer` 声明 `service.data-store:read` 和 `service.renderer:format`。在 `register_ui` 取得能力池后调用下面的函数。
@@ -237,6 +269,12 @@ def bind_renderer(caps):
 ```
 
 `ready.provide` 只在本轮同步初始化中有效。一次初始化声明的多个操作在回调成功返回后一起发布。若有名称冲突或初始化失败，整组不发布。上游失效时先撤回该组，再清理本轮通过 `ready.on_dispose` 或返回值登记的资源。需要随依赖重建的服务应使用 `ready.provide`。直接调用 `caps.provide` 则跟随整个入口的生命周期。
+
+可选依赖暂缺时，插件可以通过 `ready.provide` 提供降级结果。可选项上线后，即使通知仍在排队，旧结果也会失效。调用方遇到 `CapabilityDenied` 时应等待下一轮绑定。未授权的可选项不会使当前结果失效。
+
+在 `setup` 内需要独立管理订阅时，用 `events = ready.branch("ui.events")` 创建仅含这一项的子池。只可从本次实际注入的能力中选择。初始化失败、上游换代或手动停止时，宿主自动关闭该分支。可参考 [IM 网关的事件订阅](../../plugins/system-im/services/__init__.py)。
+
+通过 `ready.provide` 导出的操作会核对上游绑定，包括间接依赖。即使主线程尚未处理重绑通知，原服务已撤销或换代后，旧函数和尚未开始执行的协程也不能再返回缓存的旧结果。遇到 `CapabilityDenied` 时，等待新一轮注入，避免反复调用原句柄。已返回的数据和已经开始的外部操作不在撤回范围内。
 
 服务通知在发布锁外执行。同步链按层合并新增依赖，撤销时先处理下游，再恢复上游清理。UI 加载锁内的通知和后台发往 UI 的任务会延后，同步返回时主线程回调可能还未执行。程序对反复改变自身依赖的功能设置了保护，触发后停止该功能并写入日志。两个插件若相互等待必需服务，均会保持等待，需去掉其中一条硬依赖或把独立部分先发布。
 
@@ -255,11 +293,13 @@ def bind_renderer(caps):
 | `failed` | 根据 `error_type` 检查日志。修复临时故障后可调用 `handle.retry()` |
 | `disposed` | 登记已结束，重试不会复活它 |
 
+主线程拒收更新时，快照显示 `failed`，`error_type` 为 `DispatchError`。调度器抛错时仅保留异常类型。主线程恢复后可以调用 `handle.retry()`，依赖再次变化也会触发核对。清理函数应使用启动时保存的退订或关闭函数，插件卸载后不能重新调用读取入口。
+
 `retry()` 返回是否接受重试。执行完成后通过快照查看结果。直接登记时首次同步初始化抛错会原样传给调用方，并释放该次登记。延迟初始化或后续重绑失败时保留句柄，允许重试，其他功能继续运行。
 
 已有 `plugin.control` 权限的管理界面可用 `caps["plugin.control"]()["dependencies"]("renderer")` 检查该插件的发布项和绑定。省略插件名可查看全局快照。结果不包含服务对象、调用参数、异常消息或回溯。普通插件检查自身句柄无需申请管理权限。
 
-可运行[真实入口回归](../../tests/plugins/test_service_reload.py)、[依赖与资源回归](../../tests/plugins/test_plugin_services.py)和[三级服务基准](../perf/perf-ledger.md#service-chain-20261226)。
+可运行[真实入口回归](../../tests/plugins/test_service_reload.py)、[依赖与资源回归](../../tests/plugins/test_plugin_services.py)和[三级服务基准](../perf/perf-ledger.md#service-chain-20261226)。[重绑与 Qt 热重载实测](../perf/perf-ledger.md#injection-turnover-20261227)记录了批量替换、主线程提交和心跳间隔的复测方法。
 
 ### 给子功能传递最少能力
 
@@ -278,7 +318,7 @@ def bind_preview(ctx, render):
 
 `RestrictableCapabilityPoolView.restrict(*ids)` 接受精确 ID，创建时不初始化提供者。可以等待已声明但暂时下线的实现。空参数得到空视图，`state.kv` 和 `plugin.log` 也要显式传入。子视图的查询、旧服务键、必需和可选依赖都受该范围约束，继续派生只能缩小范围。
 
-子视图与父池共享插件本次加载的生命周期和撤权记录。卸载、试载失败或撤权后，重新授权也不会恢复已失效的函数。普通父池中的写操作、密钥访问和模型调用等也会复核授权。部分只读能力保留原函数身份，已交出的数据和任意嵌套对象无法统一撤回。
+子视图与父池共享插件本次加载的生命周期和撤权记录。卸载、试载失败或撤权后，重新授权也不会恢复已失效的函数。普通父池中的读取函数、命令表中的操作和受管工厂也会复核授权。已交出的数据和任意嵌套对象无法统一撤回。
 
 ### 查询能力为何不可用
 
@@ -298,7 +338,15 @@ def bind_preview(ctx, render):
 
 ### 热重载后的权限与引用
 
+`caps.require(*ids)` 与 `caps.group(name)` 在返回前核对整批注册条目和已构建值。如果后一个提供者在构造时替换了先前的条目，即便新实现返回同一个 Python 对象，也会拒绝这一批取值。调用方可捕获 `CapabilityDenied` 并根据 `reason` 决定是否重新取值。已执行的构造函数产生的外部副作用仍需插件自行管理。
+
+`caps.legacy(key, cap_id)` 仅在该入口无人登记此旧键时回退到获准的主实现。键被其他能力占用时拒绝访问。注册表按能力 ID 记录旧键，按入口区分归属，同时提交移除与替换。见[兼容键转移及批量取值回归](../../tests/plugins/test_capability_alias_precision.py)和[更新与撤销测量](../../tests/perf/test_capability_alias_turnover.py)。
+
 相同入口和声明集合的池可共享只读的提供者索引。插件身份、窗口、有效授权、已构造的值和释放回调仍归各自的池或作用域。提供者变化时，宿主仅让相关索引失效，旧池下次访问时更新。即使索引被移出 512 项常用缓存，只要有池引用它，仍会收到更新。无声明的兼容池不会因需要显式授权的跨插件服务变动而刷新。
+
+宿主按入口和能力 ID 建立反向索引，尚未上线的依赖也会登记。普通能力换代只访问命中的规格，兼容键转移时同时更新原属与新属能力。开放能力的变化需要刷新整个对应入口。缓存满时每次只淘汰最早插入的一项。已标记失效的规格立即退出反向索引，闲置插件保留旧池不会拖慢后续更新。
+
+调用 `registry.clear()` 会先关闭所有受管作用域，再在锁外执行清理。清理期间禁止重新建池、试载或登记新订阅。插件应在初始化时保存专用的退订或关闭函数，使用 `on_dispose` 登记，避免在清理回调中再次申请原能力。清空完成后，新建池可以绑定下一代服务。回归见 [局部更新与清空测试](../../tests/plugins/test_capability_sparse_refresh.py)。
 
 宿主可用 `with registry.registration_batch() as batch` 连续调用 `batch.register(...)`。主实现和旧键一起提交。准备抛错、注册表清空或待写条目被并发替换时整批取消。一次提交只通知同一依赖一次，通知在注册表锁外执行。清空或替换注册表后，UI 和工具入口首次取用会分别重新注册内置提供者。相关测量见[能力重绑实测](../perf/perf-ledger.md#plugin-reload-scope-20261226)。
 
@@ -315,7 +363,7 @@ def bind_preview(ctx, render):
 ### 未声明时抛异常
 
 ```python
-app.plugins.capabilities.pool.CapabilityDenied:
+drifox_zero.capabilities.pool.CapabilityDenied:
 插件 my-plugin 未获授权能力 session.write。
 在 .drifox-plugin/plugin.json 的 capabilities 数组加入 "session.write" 后重载插件
 ```
@@ -481,7 +529,7 @@ handle["close"]()
 > `file.open` 的接管项要求插件在 manifest 声明本能力：宿主打开本地文件前按 `priority` 降序问 `can_open`，命中即调 `open_file`；返回 False 视为放弃、继续问下一家。消息卡片里点工具参数文件、成果栏双击/右键「打开文件」走的是同一条链。
 >
 > ```python
-> from app.plugins.sdk import caps_for
+> from drifox_zero.sdk import caps_for
 >
 > api = caps_for("file.open")
 > if api:
@@ -555,7 +603,7 @@ handle["close"]()
 `mcp.register` 是注册型能力，池值是一个注册函数，插件经 `caps_for("mcp.register", surface="ui")` 取来调用，把工具 handler 登记进宿主进程内的 `LocalMcpGateway`：
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 register_mcp = caps_for("mcp.register", surface="ui")
 register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 ```
@@ -564,10 +612,10 @@ register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 
 ### 按面板管理任务和资源
 
-插件继续通过 `app.plugins.sdk.pool_for()` 取池。下面的例子假定清单声明了 `task.compute` 和 `session.read`，并在 Qt 主线程创建面板。
+插件继续通过 `drifox_zero.sdk.pool_for()` 取池。下面的例子假定清单声明了 `task.compute` 和 `session.read`，并在 Qt 主线程创建面板。
 
 ```python
-from app.plugins.sdk import pool_for
+from drifox_zero.sdk import pool_for
 
 
 def count_lines(data):
@@ -657,7 +705,7 @@ jump(section="auto")      # 优先配置，其次权限，最后关于
 jump()                    # 优先独立页中优先级最高的一页，否则同 auto
 ```
 
-没有回调上下文时从 `app.plugins.sdk` 导入 `caps_for`，用 `caps_for("ui.settings.open", plugin=PLUGIN_NAME, surface="ui")` 获取同一能力。调用前检查它是否可调用。插件身份由能力池绑定。`tab` 和 `section` 只能选一个，不能传宿主内部路由、其他插件名或系统页面。不存在的目标、不可用的宿主和非 UI 线程调用会返回 `False`。首次创建设置页遇到窗口拖动时，`True` 表示请求已排队，宿主恢复时会复查授权。重复打开保持页面可见。`pool["ui.settings.close"]()` 仅在本插件的设置页正显示时生效。
+没有回调上下文时从 `drifox_zero.sdk` 导入 `caps_for`，用 `caps_for("ui.settings.open", plugin=PLUGIN_NAME, surface="ui")` 获取同一能力。调用前检查它是否可调用。插件身份由能力池绑定。`tab` 和 `section` 只能选一个，不能传宿主内部路由、其他插件名或系统页面。不存在的目标、不可用的宿主和非 UI 线程调用会返回 `False`。首次创建设置页遇到窗口拖动时，`True` 表示请求已排队，宿主恢复时会复查授权。重复打开保持页面可见。`pool["ui.settings.close"]()` 仅在本插件的设置页正显示时生效。
 
 `pool["ui.card.show"](card_id)` 保持原来的开关行为。`pool["ui.card.show"](card_id, reveal=True, payload={"angle_id": angle_id})` 只展开调用方的卡，传入字典时调用页面的 `on_card_revealed(payload)`。返回成功后再关闭设置，避免跳转失败丢失当前位置。
 
@@ -792,9 +840,11 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 | `command.read` | low | 命令列表、UI 命令名、注册版本和自定义快捷键 |
 | `command.reload` | medium | 命令热重载与 UI 命令快捷键保存 |
 | `sync.register` | **high** | 登记插件同步目录。按插件归属注销，监听随启停更新；重新启用后继续使用已保存的同步基准 |
-| `team.read` | low | 团队成员 / 角色 / 运行状态（只读门面，写操作不可见） |
+| `team.read` | low | 团队成员、角色、运行状态与任务进度计数（只读） |
 | `team.send` | medium | 向团队成员派发任务邮件（写对方邮箱） |
-| `team.session` | **high** | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） |
+| `team.manage` | **high** | 管理团队与任务。成员工具审批由执行上下文提供当前 Leader 的身份，每个请求只允许一次决定 |
+| `team.member.open` | medium | UI 从当前会话进入同队成员，或核验原信与运行归属后进入跨团队、已离队的发件人会话 |
+| `team.session` | **high** | 团队面板的状态查询、创建、返回和离开，以及历史会话恢复、归档和进入成员会话 |
 
 自绘设置页可在清单顶层声明 `"config_keys": ["provider", "state"]`。这些键不生成自动配置卡。`write(key, value)` 与 `write({"provider": "one", "state": {}})` 都会先校验全部键，再合并保存一次，成功后逐键发布 `plugin.config.changed`。`read(key, default)` 读取单项，`read()` 可同时读取表单生效值和已保存的自管键。读写仍需分别声明对应的配置能力。
 
@@ -872,7 +922,7 @@ kill-on-close Job（Windows），宿主退出 / 崩溃 / 被杀时内核自动�
 要输出回传与审批的一次性命令走工具插件的 command 工具，别用这个：
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 start = caps_for("process.start")
 info = start(["magpie", "web", "--no-open"],
@@ -885,7 +935,7 @@ info = start(["magpie", "web", "--no-open"],
 credential）一律拒绝并记 warning：
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 read = caps_for("config.read")
 hosts = read("marketplace_allowed_git_hosts", default=[])
@@ -902,85 +952,53 @@ assert read("api_key", default="X") == "X"  # 密钥类字段被拒，回落 def
 
 ---
 
-## 5. 主程序侧：新增一条能力
+## 5. 给服务插件增加能力
 
-四步，缺一不可：
+普通扩展使用自己的 `service.<插件名>:<操作名>`，发布与消费双方都要声明准确的 ID。参考[服务示例](#plugin-services)。
 
-**1. catalog 登记**（`app/plugins/capabilities/catalog.py`）
+分发插件发布跨入口的通用能力时，需要在自己的清单和入口完成以下步骤。
 
-```python
-_spec("mycap.read", _L, "一句话说明", _BOTH, ["legacy_service_key"]),
+1. 在 `system_services.provides` 登记能力等级、说明和使用入口。以 UI 读取操作为例。
+
+```json
+{
+  "mycap.read": {
+    "level": "low",
+    "summary": "读取当前展示名称",
+    "surfaces": ["ui"],
+    "flags": ["guard", "factory"]
+  }
+}
 ```
 
-`_L/_M/_H/_N` = low/medium/high/none；`_UI/_TOOL/_BOTH` = 可用 surface。`legacy_keys` 是可选的旧服务键，用于 `ctx["services"]` 投影。
-
-> 未在 catalog 登记的 ID 只能以 `experimental=True` 注册，并且插件无法通过 manifest 声明它。
-
-**2. provider 实现**（`app/plugins/capabilities/providers/ui_core.py` 或 `tool_core.py`）
+2. 在本插件的 `services/__init__.py` 的 `register_system` 中注册对应的 provider。provider 会收到调用方的 host，可选第二个参数为本次能力上下文。只返回具体操作或只读快照。
 
 ```python
-def _mycap_read(host: Any):
+def _read_title(host, ctx):
     def read():
-        return host._something
+        return host.windowTitle() if host is not None else ""
 
     return read
 
 
-def register(registry) -> None:
-    registry.register("mycap.read", _mycap_read, surface="ui", owner="core:ui")
+def register_system(services):
+    if services.surface == "ui":
+        services.register("mycap.read", _read_title)
 ```
 
-单参 `(host)` 或双参 `(host, ctx)`（`ctx` 提供 `plugin` / `surface` / `registry`），按参数个数自动分派。
+3. 在消费插件的 `capabilities` 里声明 `mycap.read`，通过能力池读取。注册表拒绝其他插件替换这个 ID。对带副作用的动作，在发布端完成校验、执行和必要的状态同步。
+4. 补充边界测试，覆盖未授权、停用、替换和异常清理。运行 `pytest tests/plugins/test_capability_provider_contract.py tests/plugins/test_zero_boundaries.py`。更新文档与离线开发包。
 
-**宿主单例的只读面用 facet 声明**，别在两个 surface 各手写一份字典
-（`app/plugins/capabilities/facets.py`）：
+## 5b. 发布 SDK 符号
 
-```python
-FACETS["mycap.read"] = FacetSpec(
-    target="app.core.foo.manager:FooManager",   # 模块路径:类名，取 get_instance()
-    methods=("get_a", "get_b"),                 # 白名单即能力边界
-)
+需要导入时即可使用的类型、枚举、常量、纯函数或可继承基类时，在所属插件的 `services/api.py` 里用 `exports` 列出成员，用 `services.interface` 发布。将 `system_services.sdk` 的公开名称映射到 `接口名.成员名`。引擎只索引这些声明，不保存任何应用类名。含窗口、会话或工具执行状态的操作仍从能力池取得。
 
+| 级别 | 约定 |
+| --- | --- |
+| `stable` | 发布者在 `system_services.stable` 中明确列出。变更签名或语义时同步记录迁移说明 |
+| `provisional` | 临时公开的接口。使用前核对当前版本的实现和签名 |
 
-def _mycap_read(host: Any):
-    return build_facet("mycap.read")            # 返回 () -> ReadOnlyFacade
-```
-
-白名单外的属性访问得到 `AttributeError`（写操作天然隔离）；`tests/plugins/test_capability_provider_contract.py`
-遍历 `FACETS` 断言每个名字在目标类上真实存在，typo 在 CI 就炸——手写字典做不到这一点。
-
-**3. 单测**（`tests/plugins/test_capability_*.py`）
-
-**4. 文档**（本节表格）
-
-### 语义动作，不是服务搬家
-
-判据：provider 实现里若只有一行 `return host._x`，它是**搬家不是抽象**，应合并或重设边界。
-
-反例：`workdir.write` 若只是 `return host.backend.tool_executor.set_workdir`，那插件还是要自己处理实例缓存与团队广播。正例是内部一次做完四步，插件从此不知道这些字段存在。
-
----
-
-## 5b. sdk 是稳定契约面，不是内部实现泄露
-
-插件只能依赖 `app.plugins.sdk` 与 `ctx["capabilities"]`。直连 `app.core.xxx` /
-`app.widgets.xxx` 才是真正的不自包含——插件 import 了主程序内部模块的私有实现，
-主程序一重构插件就炸，而且没有地方能在破坏前拦住。
-
-sdk 反过来：它是显式契约面，符号分两级（`app/plugins/sdk.py::sdk_stability`）：
-
-| 级别 | 含义 | 破坏前要求 |
-|---|---|---|
-| `stable` | 主程序承诺不改签名 / 语义 | 必须在 CHANGELOG 记破坏性变更 |
-| `provisional` | 临时收录，签名可能随内部实现调整 | 不承诺，插件别写进长期逻辑 |
-
-自检：`python tools/check_sdk_imports.py` 静态核对改动文件的 sdk import 全部命中；
-`tests/plugins/test_sdk_stability_contract.py` 断言每个收录符号真能 import 到、
-且常用契约在 stable 面。
-
-**没收录怎么办**：把符号加进 `app/plugins/sdk.py` 的 `_SYMBOLS`（同时决定 stable /
-provisional），不要图省事直连内部模块。收录判定三条：无宿主运行时依赖、是常量 /
-枚举 / dataclass / 纯函数 / 可继承基类、至少一个插件在用。
+使用 `drifox_zero.sdk.sdk_stability(name)` 查询级别。运行 `python tools/check_sdk_imports.py` 检查导入，`pytest tests/plugins/test_sdk_stability_contract.py` 验证实际解析，再运行 `python plugins/system-skills/skills/plugin-creator/scripts/sync_offline_testkit.py` 同步开发资料。
 
 ---
 
@@ -1012,21 +1030,21 @@ provisional），不要图省事直连内部模块。收录判定三条：无宿
 `caps_for`，**不要**再自己 `ensure_registered` + `build_pool(host=None)`：
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 writer = caps_for("input.write")          # 未授权 / 未注册 → None
 if writer is not None:
     writer("/persona-creator")
 
 # 要多个能力或想判 in，用 pool_for
-from app.plugins.sdk import pool_for
+from drifox_zero.sdk import pool_for
 
 pool = pool_for()
 if pool is not None and "session.read" in pool:
     snap = pool["session.read"]()
 ```
 
-**host 由宿主解析**（`app/plugins/capabilities/resolve.py`）：插件绑定的窗口
+**host 由宿主解析**（`plugins/extension_host/capabilities/resolve.py`）：插件绑定的窗口
 （卡片 ctx 建立时登记）→ 活跃窗口。所以后台线程里 `window.current` /
 `session.read` / `input.read` 这类吃 host 的能力能拿到真实窗口，不再恒为 None。
 
@@ -1064,7 +1082,7 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 即说明存在绕过路径）、本地未安装但日志有使用的孤儿。日志跨插件升级前后时
 务必加 `--since`：兼容期（全量放行）时期的使用记录会污染差集判定。
 
-合法面：`app.plugins.contracts` / `app.plugins.registries` / `app.plugins.managers.plugin_config_store` / `app.plugins.sdk` / `app.plugins.capabilities` / `app.plugins.deps_loader` / `app.plugins.managers.plugin_manager`。
+普通扩展可以使用 `drifox_zero.sdk`、当前入口的注册 API 和声明过的能力。插件内实现采用相对导入。
 
 ## 跨窗口桌面会话（UI）
 

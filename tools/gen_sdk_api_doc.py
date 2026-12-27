@@ -1,20 +1,26 @@
 # -*- coding: utf-8 -*-
 """从真实模块提取 SDK 稳定符号的签名与用途，生成 API 参考文档。
 
-数据源：app/plugins/sdk.py 的 _SYMBOLS / _STABLE，以及各符号的真实实现。
+数据源为各服务插件清单中标为 stable 的 SDK 成员及其实际实现。
 不手写描述——全部取自 inspect.signature 与 docstring，保证与实现同源。
 """
 from __future__ import annotations
 
-import importlib
 import inspect
 import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "drifox-zero")]
 
-from app.plugins.sdk import _STABLE, _SYMBOLS  # noqa: E402
+from drifox_zero import configure  # noqa: E402
+
+configure(ROOT)
+from drifox_zero import sdk  # noqa: E402
+from tools.eol_guard import write_text_keep_eol  # noqa: E402
+
+_STABLE = {name for name in sdk.__all__ if sdk.sdk_stability(name) == "stable"}
 
 # 分组：按符号用途归类（顺序即文档顺序）
 GROUPS: list[tuple[str, str, list[str]]] = [
@@ -27,6 +33,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
         "IM 网关平台",
         "写网关插件（接微信/飞书/Telegram 等）必须用。适配器继承 `BasePlatformAdapter`。",
         [
+            "GatewayPlatformDef",
             "BasePlatformAdapter",
             "MessageEvent",
             "MessageType",
@@ -35,9 +42,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "MessageHandler",
             "get_gateway_data_dir",
             "get_cache_dir",
-            "get_gateway_service",
             "get_platform_manager",
-            "shutdown_gateway_service",
             "get_group_history_store",
         ],
     ),
@@ -89,6 +94,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "scale_icon_size",
             "get_ui_font_size",
             "apply_font_size_to_widget",
+            "refresh_field_styles",
             "global_font_family",
             "get_font_family_css",
             "get_unified_font",
@@ -213,6 +219,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
 
 # 无 docstring 可挂载的符号（类型别名 / 常量）在此手工补充说明
 MANUAL_DESC: dict[str, str] = {
+    "get_group_history_store": "旧平台兼容入口，转发到 IM 群消息存档服务。",
     "MessageHandler": "消息处理回调类型别名：``Callable[[MessageEvent], Any]``。网关适配器收到消息后调用它。",
     "PARAM_SCHEMA": "工具参数的 JSON Schema 片段常量。声明 tool 的 parameters 时复用。",
 }
@@ -229,19 +236,9 @@ def first_doc_line(obj) -> str:
     return ""
 
 
-def describe(name: str) -> tuple[str, str]:
-    """返回 (签名, 用途)。"""
-    entry = _SYMBOLS.get(name)
-    if entry is None:
-        return "", "（未在 _SYMBOLS 中登记）"
-    mod_name, sym = entry
-    try:
-        mod = importlib.import_module(mod_name)
-        obj = getattr(mod, sym)
-    except Exception as e:  # noqa: BLE001
-        return "", f"（导入失败：{type(e).__name__}）"
-
-    origin = f"{mod_name}.{sym}"
+def describe(name: str) -> tuple[str, str, str]:
+    """从已发布接口中提取签名、用途和类型。缺少实现时停止生成。"""
+    obj = getattr(sdk, name)
     if inspect.isclass(obj):
         try:
             sig = str(inspect.signature(obj))
@@ -275,7 +272,7 @@ def main() -> int:
     lines: list[str] = []
     lines.append("---")
     lines.append(
-        "description: SDK 稳定符号 API 参考——106 个可导入符号的签名与用途，按场景分组，"
+        "description: SDK 稳定符号 API 参考——可导入符号的签名与用途，按场景分组，"
         "由源码 docstring 自动生成"
     )
     lines.append("---")
@@ -283,19 +280,10 @@ def main() -> int:
     lines.append("# SDK 稳定符号 API 参考")
     lines.append("")
     lines.append(
-        "`from app.plugins.sdk import <符号名>`。本表由源码 docstring 自动生成，"
-        "与实现同源，不会漂移。"
+        "`from drifox_zero.sdk import <符号名>`。本表为稳定接口快照。原生 UI、WebView 等另查 [临时 SDK 清单](sdk-provisional.md)。"
     )
     lines.append("")
-    try:
-        from app.plugins.capabilities.catalog import CATALOG as _CAP_CATALOG
-
-        _cap_count = len(_CAP_CATALOG)
-    except Exception:  # noqa: BLE001 - 文档生成不应因导入失败中断
-        _cap_count = 0
-    lines.append(
-        f"**先查这份表，再查能力池（{_cap_count} 个 ID），最后才考虑越界 import。**"
-    )
+    lines.append("需要运行时状态时查 `manifest.md` 能力目录。禁止用内部导入绕过能力池。")
     lines.append("")
 
     covered: set[str] = set()
@@ -344,10 +332,10 @@ def main() -> int:
     lines.append("")
     lines.append("1. **要传数据/返结果** → 数据契约组（`ToolResult` 等）")
     lines.append("2. **要跟随主题配色字号** → 设计 token 组（`Colors` / `scale_font_size`）")
-    lines.append("3. **要读写内存状态** → 走能力池（`ctx[\"capabilities\"]`），不是 SDK")
+    lines.append("3. **要读写内存状态** → 走能力池（`ctx[\"capabilities\"]`）")
     lines.append("4. **要跨线程碰 UI** → `post_to_main`")
     lines.append("5. **要接 IM 平台** → IM 网关组（继承 `BasePlatformAdapter`）")
-    lines.append("6. **上面都没有** → 该能力不存在或不开放，报告用户，别越界 import")
+    lines.append("6. **上面都没有** → 核对当前版本公开接口，无法确认时说明缺口，禁止越界导入")
     lines.append("")
 
     out = "\n".join(lines)
@@ -355,10 +343,7 @@ def main() -> int:
         Path(__file__).resolve().parent.parent
         / "plugins/system-skills/skills/plugin-creator/references/sdk-api.md"
     )
-    # 行尾按目标文件现状保留：仓库里这份文档是 CRLF，text 模式整篇重写会翻成 LF
-    # 产生 238 行全量 diff（见项目约定「CRLF 文件禁 text 模式整篇重写」）。
-    eol = b"\r\n" if target.exists() and b"\r\n" in target.read_bytes() else b"\n"
-    target.write_bytes(out.replace("\n", eol.decode()).encode("utf-8"))
+    write_text_keep_eol(target, out)
     print(f"生成 {target}")
     print(f"覆盖 {total} 个 stable 符号（_STABLE 共 {len(_STABLE)} 个）")
     return 0

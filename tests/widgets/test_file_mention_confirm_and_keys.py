@@ -10,8 +10,8 @@
 卡片方法只测索引移动逻辑，_ensure_rendered/_update_selection 用桩替换，
 不依赖真实渲染与滚动区域尺寸。
 """
-from app.widgets.bottom_input_area import SendableTextEdit
-from app.widgets.cards.floating.file_mention_card import FileMentionCard
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 from PyQt5.QtCore import Qt
 
 
@@ -205,7 +205,7 @@ def test_select_group_returns_false_at_boundary(qapp):
 
 
 def test_select_group_scrolls_section_title_to_top(qapp):
-    from app.widgets.cards.floating.file_mention_card import ITEM_HEIGHT
+    from plugins.qt_frontend.widgets.cards.floating.file_mention_card import ITEM_HEIGHT
 
     card = _make_card(qapp, index=1)
     card._item_widgets = [object()] * len(card._filtered_items)
@@ -366,7 +366,7 @@ def test_key_dispatch_esc_dismisses_at_root(qapp):
 
 def _make_capsule(editor, path: str, prefix: str = "前文 "):
     """在文本尾部插入一枚文件胶囊，光标停在胶囊之后"""
-    from app.widgets.bottom_input_area import _OBJECT_REPLACEMENT
+    from plugins.qt_frontend.widgets.bottom_input_area import _OBJECT_REPLACEMENT
 
     editor.setPlainText(prefix)
     cursor = editor.textCursor()

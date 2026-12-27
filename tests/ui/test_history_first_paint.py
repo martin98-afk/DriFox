@@ -76,7 +76,7 @@ def _reset_to_empty_session(mw) -> None:
 
 def _card_state(mw, viewport) -> list[dict]:
     """采样布局内全部消息卡（内容坐标 + 视口坐标 + 渲染状态）。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     content = mw.chat_scroll_area.widget()
     vp_rect = viewport.rect()
@@ -320,7 +320,7 @@ def test_first_paint_short_session(ui_app, qtbot):
 
 def test_session_switch_transitions_only_the_chat_viewport(ui_app, qtbot, monkeypatch):
     """历史列表与活动条两种入口均应在卡片摘除前保留上一屏，连切只揭示最后一屏。"""
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     mw = ui_app["chat_window"]
@@ -412,7 +412,7 @@ def test_cold_history_switch_keeps_last_selection(ui_app, qtbot, monkeypatch, ne
 def test_history_plugin_receives_detached_card_messages(ui_app, qtbot):
     from PyQt5.QtWidgets import QWidget
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
@@ -469,7 +469,7 @@ def test_first_paint_long_session(ui_app, qtbot):
 
 
 def test_heavy_history_delivers_last_paragraph(ui_app, qtbot):
-    from app.widgets import card_viewers
+    from plugins.qt_frontend.widgets import card_viewers
 
     mw = ui_app["chat_window"]
     _reset_to_empty_session(mw)
@@ -498,9 +498,9 @@ def test_heavy_history_delivers_last_paragraph(ui_app, qtbot):
 def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot, monkeypatch):
     from PyQt5.QtWidgets import QLabel
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     monkeypatch.setenv("DRIFOX_RENDER_CHANNEL_AUTO", "1")
     monkeypatch.delenv("DRIFOX_QT_RENDERER", raising=False)
@@ -559,7 +559,7 @@ def test_detached_welcome_returns_to_home_after_loading_history(ui_app, qtbot):
     mw._load_session_from_record(mw.history_manager.get_session_by_session_id(sid))
     qtbot.waitUntil(lambda: mw._displayed_session_id == sid and welcome.isHidden())
 
-    from app.widgets.message_card import _EmptyWelcomeViewer
+    from plugins.qt_frontend.widgets.message_card import _EmptyWelcomeViewer
 
     mw._notify_history_data_changed(broadcast=False)
     assert mw._get_or_create_welcome_card() is welcome
@@ -658,7 +658,7 @@ def test_history_rail_first_question_then_scroll_to_middle(ui_app, qtbot):
 
 
 def test_hidden_timeline_builds_current_session_when_shown(ui_app, qtbot, monkeypatch):
-    from app import main_widget
+    from plugins.qt_frontend import main_widget
 
     mw = ui_app["chat_window"]
     preview = mw.node_preview
@@ -903,8 +903,8 @@ def test_recycle_during_history_excerpt_handoff(ui_app, qtbot):
     """网页已盖住遮罩时切走，复用的骨架必须恢复原背景。"""
     from PyQt5 import sip
 
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.history_span import HistoryCardCover
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.history_span import HistoryCardCover
 
     mw = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
@@ -955,8 +955,8 @@ def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatc
 
     from PyQt5.QtCore import QEvent, Qt
 
-    from app.core.store.session_store import SessionStore
-    from app.tools.registry import ToolRegistry
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     mw = ui_app["chat_window"]
@@ -969,7 +969,7 @@ def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatc
     gui_thread = get_ident()
     worker_threads = []
     import sys
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     ui_registry = UIPluginRegistry.get_instance()
     assert ui_registry.load_plugin("system-file-changes", Path(__file__).resolve().parents[2] / "plugins/system-file-changes")
@@ -1039,7 +1039,7 @@ def test_short_thumb_drag_into_prebuilt_history_reply(ui_app, qtbot):
 
     from PyQt5.QtCore import QEvent, Qt
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
     from tools.ui_driver import memory
 
     mw = ui_app["chat_window"]
@@ -1207,7 +1207,7 @@ def test_drag_back_into_recycled_tall_reply(ui_app, qtbot, monkeypatch):
     from PyQt5.QtGui import QImage, QRegion
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     win, mw = ui_app["tm"], ui_app["chat_window"]
     win.showNormal()

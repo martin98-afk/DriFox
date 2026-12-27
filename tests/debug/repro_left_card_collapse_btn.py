@@ -26,7 +26,7 @@ app = QApplication(["repro", "-platform", "offscreen"])
 # 借用回归测试文件的初始化/开卡 helper（保持同一套时序）
 import test_left_card_sidebar_embed as T  # noqa: E402
 
-from app.widgets.tab_manager_window import _COLLAPSED_PANEL_WIDTH, _FRAME_PADDING_X  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import _COLLAPSED_PANEL_WIDTH, _FRAME_PADDING_X  # noqa: E402
 
 
 def _state(tm, tag):
@@ -54,7 +54,7 @@ def main():
 
     # hook primary.show 抓谁在 hide 后重新 show
     import traceback
-    from app.widgets.cards.card_container import CardContainer
+    from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 
     orig_show = CardContainer.show
 
@@ -73,7 +73,7 @@ def main():
         QApplication.processEvents()
     T._pump(200)
     wr = tm._global_left_wrapper
-    from app.widgets.tab_manager_window import _DockSideWrapper
+    from plugins.qt_frontend.widgets.tab_manager_window import _DockSideWrapper
     print(f"[+200ms] primary hidden={wr._primary.isHidden()} intent="
           f"{_DockSideWrapper._child_visible_intent(wr._primary)} | "
           f"stack hidden={wr._stack.isHidden()} intent="

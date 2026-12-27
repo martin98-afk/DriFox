@@ -14,7 +14,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 from .shell import PlatformPty
 

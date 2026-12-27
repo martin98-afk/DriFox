@@ -29,7 +29,7 @@ def qapp():
 
 @pytest.fixture()
 def viewer(qapp):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     v = CodeWebViewer()
     yield v
@@ -118,3 +118,32 @@ class TestGeometryDirectDispatch:
         assert viewer._document_height == 900
         page.javaScriptConsoleMessage(0, "pywebview_height:840|0|840|0|360|0", 0, "")
         assert reports == [902, 842]
+
+    def test_short_history_keeps_placeholder_until_content_arrives(self, viewer):
+        from PyQt5.QtWidgets import QWidget
+
+        card = QWidget()
+        viewer.setParent(card)
+        card.viewer = viewer
+        text = "第 6 个回答：\n\n这是一段短回复。"
+        card._source_message = {"role": "assistant", "content": text}
+        card._content_data = [{"type": "text", "text": text}]
+        viewer._is_history = True
+        viewer._streaming = False
+        viewer._markdown_text = text
+        reports = []
+        viewer.contentHeightChanged.connect(reports.append)
+        page = viewer.page()
+        try:
+            page.javaScriptConsoleMessage(0, "pywebview_height:11|0|11|0|0|0", 0, "")
+            assert not reports and not viewer._body_geom_valid
+            # 真实单行文字即便也低于 40px，仍须及时传递给布局。
+            page.javaScriptConsoleMessage(0, "pywebview_height:29|0|29|0|15|0", 0, "")
+            assert reports == [31] and viewer._body_geom_valid
+            page.javaScriptConsoleMessage(0, "pywebview_group_height:11|0|11|0|0|0", 0, "")
+            assert viewer._document_height == 11
+            viewer._markdown_text = "---"
+            page.javaScriptConsoleMessage(0, "pywebview_height:16|0|16|0|0|0", 0, "")
+            assert reports[-1] == 18
+        finally:
+            viewer.setParent(None)

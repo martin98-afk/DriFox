@@ -1,0 +1,55 @@
+"""真实 Servo 消息骨架内的历史分组、流式追写与手动开合。"""
+
+import pytest
+
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+
+
+@pytest.fixture
+def group_js(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    viewer.resize(640, 500)
+    viewer.show()
+    qtbot.waitUntil(lambda: viewer._is_js_ready)
+    js = viewer._run_js_sync
+    assert js("""
+        (() => {
+            const root = document.getElementById('content-placeholder');
+            root.innerHTML = '<div data-block-wrapper data-block-kind="tool" style="height:90px">操作</div>' +
+                '<div data-block-wrapper data-block-kind="text">正文</div>';
+            window.regroup = (label, live) => _applyMessageGroups([[0, 1, false, label]], live, 'compact');
+            window.panelReads = 0;
+            const rect = Element.prototype.getBoundingClientRect;
+            Element.prototype.getBoundingClientRect = function() {
+                if (this.classList.contains('dfx-group-body')) panelReads++;
+                return rect.call(this);
+            };
+            regroup('检查中', true);
+            window.headerButton = root.firstElementChild;
+            window.groupPanel = headerButton.nextElementSibling;
+            return groupPanel.hasAttribute('data-group-hidden');
+        })()
+    """)
+    return js
+
+
+def test_initial_collapsed_groups_skip_geometry(group_js):
+    assert group_js("panelReads") == 0
+
+
+def test_native_reduced_motion_and_manual_open_survive_updates(group_js):
+    assert group_js("""
+        (() => {
+            const summary = headerButton.querySelector('.dfx-group-label');
+            const overview = headerButton.querySelector('.dfx-group-overview');
+            headerButton.click();
+            const motion = foldFrames.size;
+            regroup('已完成', false);
+            return [motion, groupPanel.hasAttribute('data-group-hidden'), headerButton.title,
+                    summary.isConnected, overview.isConnected, summary.textContent];
+        })()
+    """) == [0, False, "已完成", True, True, "已完成"]
+    assert group_js("headerButton.click(); groupPanel.hasAttribute('data-group-hidden')")

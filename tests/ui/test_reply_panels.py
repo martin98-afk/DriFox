@@ -13,12 +13,13 @@ from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_his
 def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_capture, tmp_path, request):
     from PyQt5.QtWidgets import QLabel
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     mw, tm = ui_app["chat_window"], ui_app["tm"]
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
-    from app.utils import app_state, theme_mode
-    from app.utils.design_tokens import Animations
+    from plugins.foundation.utils import app_state
+    from plugins.qt_frontend.utils import theme_mode
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "reply-state.json")
@@ -122,6 +123,8 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
     group.tabs["file-changes"].click()
     qtbot.waitUntil(lambda: files.isVisible() and not group._heights)
     assert group.summary.isVisible() and "+1129" in group.summary.text()
+    assert [key for key, tab in group.tabs.items() if tab._selection] == ["file-changes"]
+    ui_capture(tm, "reply-selected-dark")
     ui_capture(group, "actual-files")
     ui_capture(card, "actual-inline-files")
 
@@ -220,6 +223,8 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
         panel._rows["id"].set_description(desc)
         group.flatten.click()
         qtbot.waitUntil(lambda: group.flat and not group._heights)
+        assert all(tab._selection == 0 for tab in group.tabs.values())
+        ui_capture(tm, "reply-flat-light")
         ui_capture(group, "actual-flat-light")
         tm.set_workbench_visible(False, animate=False)
         todo.update_todos([])
@@ -274,7 +279,10 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
             assert button.mapTo(page, QPoint(0, button.height())).y() < page.height()
         file_font = files.files.itemAtPosition(0, 0).widget()._name.font().pixelSize()
         for row in panel._rows.values():
-            assert row.desc_label.isVisible() and row.model_label.isHidden()
+            # 宽面板已按当前设计展示模型名。描述、身份、模型三列必须可见且不重叠。
+            assert row.desc_label.isVisible() and row.agent_label.isVisible() and row.model_label.isVisible()
+            assert row.model_label.text() == "deepseek/deepseek-v4.1-flash"
+            assert row.agent_label.geometry().right() < row.model_label.x()
             assert row.desc_label.font().pixelSize() == file_font
             assert row.desc_label.geometry().right() < row.agent_label.x()
         ui_capture(group, "actual-history")

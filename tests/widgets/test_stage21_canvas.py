@@ -7,10 +7,10 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage
 import pytest
 
-from app.widgets import history_encode, servo_features
-from app.widgets.history_encode import PendingRows
-from app.widgets.history_frame import HistoryFrame
-from app.widgets.history_scene import RowEncoder, codec
+from plugins.qt_frontend.widgets import history_encode, servo_features
+from plugins.qt_frontend.widgets.history_encode import PendingRows
+from plugins.qt_frontend.widgets.history_frame import HistoryFrame
+from plugins.qt_frontend.widgets.history_scene import RowEncoder, codec
 
 
 @pytest.mark.parametrize("disabled", [None, 17, 18, 19, 20])
@@ -131,7 +131,7 @@ def test_borrow_requires_every_row_from_same_image():
 
 @pytest.mark.parametrize("text", ["中英文 ABC\n第二行", "换行" * 800, "https://example.org/" * 24])
 def test_history_measurement_rechecks_width_content_and_font(qtbot, text):
-    from app.widgets.card_viewers import PlainTextViewer
+    from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
 
     regular = PlainTextViewer(initial_cap=360)
     compact = PlainTextViewer(initial_cap=360)

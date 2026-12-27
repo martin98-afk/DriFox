@@ -8,7 +8,7 @@ from PyQt5.QtMultimedia import QMediaPlayer
 
 @pytest.fixture
 def layer(qapp):
-    from app.widgets.video_overlay_layer import VideoOverlayLayer
+    from plugins.qt_frontend.widgets.video_overlay_layer import VideoOverlayLayer
     w = VideoOverlayLayer()
     w.resize(64, 64)
     yield w
@@ -16,13 +16,13 @@ def layer(qapp):
 
 
 def test_cover_rect_matches_when_same_size():
-    from app.widgets.video_overlay_layer import VideoOverlayLayer
+    from plugins.qt_frontend.widgets.video_overlay_layer import VideoOverlayLayer
     r = VideoOverlayLayer._cover_rect(QSize(64, 64), QRect(0, 0, 64, 64))
     assert r == QRect(0, 0, 64, 64)
 
 
 def test_cover_rect_crops_wide_source():
-    from app.widgets.video_overlay_layer import VideoOverlayLayer
+    from plugins.qt_frontend.widgets.video_overlay_layer import VideoOverlayLayer
     # 128x64 源铺进 64x64 目标：高是限制维度（scale=1.0），宽 128 溢出左右各裁 32
     r = VideoOverlayLayer._cover_rect(QSize(128, 64), QRect(0, 0, 64, 64))
     assert r.width() == 128 and r.height() == 64
@@ -30,7 +30,7 @@ def test_cover_rect_crops_wide_source():
 
 
 def test_cover_rect_position_top_aligns_overflow():
-    from app.widgets.video_overlay_layer import VideoOverlayLayer
+    from plugins.qt_frontend.widgets.video_overlay_layer import VideoOverlayLayer
     # 竖版 1080x1920 铺进 1600x900：scale=1.48→高 2844，溢出 1944；top=顶部对齐
     r = VideoOverlayLayer._cover_rect(QSize(1080, 1920), QRect(0, 0, 1600, 900), "top")
     assert r.y() == 0 and r.x() == 0

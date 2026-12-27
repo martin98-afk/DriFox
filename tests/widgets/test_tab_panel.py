@@ -7,12 +7,12 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QWidget
 
-from app.widgets.tab_panel import TabItem, TabPanel, UIPluginRow
+from plugins.qt_frontend.widgets.tab_panel import TabItem, TabPanel, UIPluginRow
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定为列表模式：本文件断言的是列表布局（_list_layout / 团队框顺序）。
     # TabPanel 会恢复上次持久化的显示模式（Settings.tab_panel_mode），本地存了
@@ -25,7 +25,7 @@ def panel(qtbot):
 @pytest.fixture
 def isolated_app_state(tmp_path, monkeypatch):
     """app_state 隔离到 tmp_path（不读写真实缓存文件）；范式对齐 test_tab_panel_team_collapse.py"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "app_state.json")
     monkeypatch.setattr(app_state, "_cache", {})
@@ -35,7 +35,7 @@ def isolated_app_state(tmp_path, monkeypatch):
 class TestTabPanel:
     def test_personal_account_row_exists(self, panel):
         """验证底部存在 PersonalAccountRow 且其右侧为设置按钮"""
-        from app.widgets.cards.settings.personal_account_row import PersonalAccountRow
+        from plugins.qt_frontend.widgets.cards.settings.personal_account_row import PersonalAccountRow
 
         assert isinstance(panel._personal_account_row, PersonalAccountRow)
         # 验证 PersonalAccountRow 内有设置按钮
@@ -75,6 +75,44 @@ class TestTabPanel:
         layout_widgets = [panel._list_layout.itemAt(i).widget() for i in range(panel._list_layout.count())]
         known = [w for w in layout_widgets if w is not None]
         assert len(known) == 5
+
+    def test_batched_activity_rows_share_one_lazy_hover_timer_each(self, panel, qtbot):
+        from PyQt5.QtCore import QEvent
+
+        from plugins.qt_frontend.widgets.simple_hover_tooltip import (
+            _HoverTooltipFilter,
+            batch_install_hover_tooltips,
+        )
+
+        panel.begin_batch_add()
+        for i in range(4):
+            panel.add_tab(f"会话 {i}", session_id=str(i))
+            panel.update_tab_project(i, "项", "#778899")
+            panel.update_tab_streaming(i, True)
+        panel.end_batch_add()
+        item = panel._items[2]
+        assert isinstance(item, TabItem) and item._streaming and item._project_initials == "项"
+        assert item._hover_timer is None
+        item.set_compact(True)
+        for i in range(20):
+            item.set_title(f"标题 {i}")
+            item.set_question(i % 2 == 0)
+        batch_install_hover_tooltips(panel)
+        assert not item._icon_widget.findChildren(_HoverTooltipFilter)
+        assert item._icon_widget.toolTip() == "标题 19\n正在生成…"
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Enter))
+        timer = item._hover_timer
+        assert timer.interval() == 800 and timer.isActive()
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Leave))
+        assert not timer.isActive()
+        item._hover_card = MagicMock()
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Leave))
+        assert item._hover_timer is timer and timer.interval() == 140 and timer.isActive()
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Enter))
+        assert timer.interval() == 800 and timer.isActive()
+        item._suppress_hover_card()
+        assert not timer.isActive()
+        item._hover_card.hide_card.assert_called_once()
 
     def test_batch_add_nested_balance(self, panel):
         """嵌套 begin/end 成对时仅最外层结束统一重建一次（C1）"""
@@ -263,7 +301,7 @@ def _drawer_agents(panel, team_id: str) -> list:
     """从侧栏记录构造实际抽屉使用的窗口摘要，检查顺序。"""
     from types import SimpleNamespace
 
-    from app.widgets.team_member_tray import team_members
+    from plugins.qt_frontend.widgets.team_member_tray import team_members
 
     windows = [
         SimpleNamespace(_team_agent_name=item._role_text, _window_id=f"win_{i}")
@@ -387,12 +425,12 @@ class TestUIPluginRow:
 
         with (
             patch(
-                "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
+                "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
             ),
-            patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
+            patch("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
         ):
             panel.refresh_ui_plugins()
-            with patch("app.widgets.tab_panel._PluginGridMenu") as menu:
+            with patch("plugins.qt_frontend.widgets.tab_panel._PluginGridMenu") as menu:
                 menu.return_value.width.return_value = menu.return_value.height.return_value = 100
                 panel._show_custom_plugin_menu()
                 _, entries, _, _, on_context = menu.call_args.args
@@ -411,7 +449,7 @@ class TestUIPluginRow:
     )
     def test_position_requested_only_opens_a_hidden_card_at_a_valid_target(self, panel, target, visible, expected_show):
         """通过真实注册表选择位置。已可见不关闭，非法位置不改动。"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         registry = UIPluginRegistry()
         registry.register_floating_card("test", "card_1", QWidget, container="left")
@@ -449,7 +487,7 @@ class TestRefreshUIPluginsPoisonIsolation:
 
     def test_poison_row_skipped_others_kept(self, panel):
         """UIPluginRow 构造对特定卡片抛异常 → 该行跳过，其余按钮仍生成，整体不抛异常"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         reg = UIPluginRegistry.get_instance()
         reg.reset()
@@ -474,8 +512,8 @@ class TestRefreshUIPluginsPoisonIsolation:
             real_init(self, title, icon, parent, plugin_name, card_id, kind)
 
         with (
-            patch("app.widgets.tab_panel.UIPluginRow.__init__", poison_init),
-            patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
+            patch("plugins.qt_frontend.widgets.tab_panel.UIPluginRow.__init__", poison_init),
+            patch("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
         ):
             # 修复前：毒条目抛异常中断整个 refresh_ui_plugins → 这里会 propagate
             panel.refresh_ui_plugins()
@@ -504,9 +542,9 @@ class TestPluginEntryGroupResolve:
 
         with (
             patch(
-                "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
+                "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
             ),
-            patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
+            patch("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
         ):
             panel.refresh_ui_plugins()
 
@@ -531,9 +569,9 @@ class TestPluginEntryGroupResolve:
 
         with (
             patch(
-                "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
+                "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
             ),
-            patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
+            patch("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
         ):
             panel.refresh_ui_plugins()
 
@@ -581,15 +619,15 @@ class TestPluginPinFlow:
 
         with (
             patch(
-                "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
+                "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=fake_registry
             ),
-            patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
+            patch("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
         ):
             panel.refresh_ui_plugins()
             assert [entry[1] for entry in panel._custom_plugin_entries] == ["custom_card"]
 
             # 固定：弹窗右键 → 写 app_state → 刷新后条目进常驻区
-            with patch("app.widgets.tab_panel._PluginGridMenu") as menu:
+            with patch("plugins.qt_frontend.widgets.tab_panel._PluginGridMenu") as menu:
                 menu.return_value.width.return_value = menu.return_value.height.return_value = 100
                 panel._show_custom_plugin_menu()
                 _, entries, _, _, on_context = menu.call_args.args
@@ -602,7 +640,7 @@ class TestPluginPinFlow:
             assert len(panel._plugin_infos) == 1
 
             # 全部固定之后仍然能从相同入口取消固定。
-            with patch("app.widgets.tab_panel._PluginGridMenu") as menu:
+            with patch("plugins.qt_frontend.widgets.tab_panel._PluginGridMenu") as menu:
                 menu.return_value.width.return_value = menu.return_value.height.return_value = 100
                 panel._show_custom_plugin_menu()
                 _, entries, _, _, on_context = menu.call_args.args
@@ -618,7 +656,7 @@ class TestPluginPinFlow:
         filter 同时触发，同屏弹两个气泡。项目惯例（见「新建对话」行）是只挂
         行级一份，子控件不挂。
         """
-        from app.widgets.simple_hover_tooltip import _filters
+        from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters
 
         row = panel._custom_plugin_row
         icon = row._icon_label
@@ -646,11 +684,11 @@ class TestCustomEntryTakeover:
         )
         with (
             patch(
-                "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+                "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
                 return_value=fake_registry,
             ),
             patch(
-                "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+                "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
                 return_value=fake_pm,
             ),
         ):
@@ -658,7 +696,7 @@ class TestCustomEntryTakeover:
 
     @staticmethod
     def _takeover_item(label="插件扩展", on_click=None):
-        from app.plugins.registries.ui_plugin_registry import SidebarItemInfo
+        from plugins.qt_frontend.ui_plugin_registry import SidebarItemInfo
 
         return SidebarItemInfo(
             plugin_name="plugin-hub",

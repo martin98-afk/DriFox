@@ -144,7 +144,7 @@ def jwt_payload(token):
 
 
 def cache_dir(name):
-    from app.plugins.sdk import get_app_data_dir
+    from drifox_zero.sdk import get_app_data_dir
 
     directory = get_app_data_dir() / f"{name}_oauth" / "cache"
     directory.mkdir(parents=True, exist_ok=True)

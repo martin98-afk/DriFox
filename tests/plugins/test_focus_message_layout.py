@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.contracts.message_layout import layout_items
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.contracts.message_layout import layout_items
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 @pytest.fixture
@@ -32,10 +32,10 @@ def test_streaming_plan(focus):
 
 
 def test_live_phase_boundaries_match_reopened_history(focus, qtbot):
-    from app.core.conversation.message_content import group_messages_for_display, to_api_message
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.widgets.message_card import MessageCard
-    from app.widgets.ui_helpers import render_batch_to_assistant_card
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display, to_api_message
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
     live = MessageCard(role="assistant")
     replay = MessageCard(role="assistant")
@@ -74,9 +74,9 @@ def test_live_phase_boundaries_match_reopened_history(focus, qtbot):
 
 def test_legacy_history_without_phase_folds_process(focus, qtbot):
     """v0.8.0 前落库的会话没有 _output_phase：过程说明仍要折叠，最终答复保留。"""
-    from app.core.conversation.message_content import group_messages_for_display
-    from app.widgets.message_card import MessageCard
-    from app.widgets.ui_helpers import render_batch_to_assistant_card
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
     history = [
         {"role": "user", "content": "检查项目"},
@@ -101,7 +101,7 @@ def test_legacy_history_without_phase_folds_process(focus, qtbot):
 
 
 def test_qt_process_with_multiple_markdown_elements(focus, qtbot):
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     viewer = MarkdownBlockViewer()
     qtbot.addWidget(viewer)
@@ -128,7 +128,7 @@ def test_qt_process_with_multiple_markdown_elements(focus, qtbot):
 
 def test_compact_until_whole_reply_finishes(focus, qtbot):
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.markdown_block_viewer import CompactActivityGroup, MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import CompactActivityGroup, MarkdownBlockViewer
 
     owner = QWidget()
     qtbot.addWidget(owner)
@@ -158,7 +158,7 @@ def test_compact_until_whole_reply_finishes(focus, qtbot):
 
 
 def test_web_phase_only_change_replans(focus, monkeypatch):
-    from app.widgets.render import RenderCtx
+    from plugins.qt_frontend.widgets.render import RenderCtx
     from tests.widgets.test_block_render_v2_wiring import _make_viewer
 
     blocks = [{"type": "text", "text": "过程说明"}, {"type": "text", "text": "总结"}]
@@ -206,12 +206,12 @@ def test_stop_hook_live_phases_match_session_messages(qapp):
 
 
 def test_context_activity_live_replay_and_render(focus, qtbot):
-    from app.core.conversation.message_content import group_messages_for_display, to_api_message
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
-    from app.widgets.message_card import MessageCard
-    from app.widgets.render.blocks import RenderCtx
-    from app.widgets.render.message_render import render_message
-    from app.widgets.ui_helpers import render_batch_to_assistant_card
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display, to_api_message
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.message_render import render_message
+    from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
     card = MessageCard(role="assistant")
     qtbot.addWidget(card)
@@ -250,7 +250,7 @@ def test_context_activity_live_replay_and_render(focus, qtbot):
 
 
 def test_cancel_summary_settles_row(focus, qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
     card._output_mode = focus

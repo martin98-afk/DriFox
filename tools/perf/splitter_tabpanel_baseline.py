@@ -46,10 +46,10 @@ sys.path.insert(0, ROOT)
 from PyQt5.QtWidgets import (QApplication, QWidget, QSplitter, QVBoxLayout)
 from PyQt5.QtCore import Qt, QTimer, QElapsedTimer, QEvent
 
-import app.utils.icons_rc  # noqa: F401
-import app.utils.icons_light_rc  # noqa: F401
+import plugins.qt_frontend.utils.icons_rc  # noqa: F401
+import plugins.qt_frontend.utils.icons_light_rc  # noqa: F401
 
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 # 与 tab_manager_window.py 对齐的常量
 _DEFAULT_PANEL_WIDTH = 187

@@ -2,9 +2,9 @@
 
 from pathlib import Path
 import pytest
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.servo_view import servo_host_path
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 PLUGIN = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
 

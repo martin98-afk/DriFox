@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.plugins.loaders.plugin_tool_loader import _run_register
-from app.tools.registry import ToolRegistry
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tests.plugins.test_handoff_plugin_tool import _VALID
 from tests.plugins.test_local_ptc import worker as worker
 

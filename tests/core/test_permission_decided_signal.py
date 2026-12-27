@@ -42,7 +42,7 @@ class _FakeExecutor:
 
 def _make_engine(worker):
     """构造带假 executor 的 UIEngine（绕过 __init__ 的重依赖）"""
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._conversation_executor = _FakeExecutor(worker)
@@ -51,9 +51,9 @@ def _make_engine(worker):
 
 def _make_backend(engine):
     """构造只带 _chat_engine 的 backend 替身（验证门面转发）"""
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
-    backend = ChatBackend.__new__(ChatBackend)
+    backend = ChatBackend()
     backend._chat_engine = engine
     return backend
 
@@ -122,9 +122,9 @@ def test_backend_facade_deny_passes_reason():
 
 def test_backend_facade_no_engine_is_noop():
     """engine 未就绪（None）时门面静默返回，不抛异常"""
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
-    backend = ChatBackend.__new__(ChatBackend)
+    backend = ChatBackend()
     backend._chat_engine = None
     backend.decide_tool_permission("call_8", "allow")
     backend.deny_tool_permission("call_9", "x")
@@ -135,7 +135,7 @@ def test_backend_facade_no_engine_is_noop():
 
 def _make_worker_with_pending(tool_call_id="call_p", tool_name="bash"):
     """构造 worker 并预置一条待审批请求（不启动线程）"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker(
         messages=[],
@@ -175,14 +175,14 @@ def test_approve_ignores_reason_field():
 
 def test_deny_reason_produces_feedback_text():
     """拒绝理由写进 tool 结果文案（模型可见）——直测生产实现"""
-    from app.core.workers.chat_worker import _build_deny_message
+    from plugins.conversation_engine.core.workers.chat_worker import _build_deny_message
 
     assert _build_deny_message("别删这个目录") == "Error: Permission denied by user. User feedback: 别删这个目录"
 
 
 def test_deny_without_reason_text_unchanged():
     """无 reason → 结果文案与改造前逐字一致（向后兼容）"""
-    from app.core.workers.chat_worker import _build_deny_message
+    from plugins.conversation_engine.core.workers.chat_worker import _build_deny_message
 
     assert _build_deny_message("") == "Error: Permission denied by user"
 

@@ -4,10 +4,10 @@ from contextlib import ExitStack
 
 import pytest
 
-from app.plugins.capabilities.permission_review import review_manifest_permissions
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.contracts.capabilities import RestrictableCapabilityPoolView
+from plugins.extension_host.capabilities.permission_review import review_manifest_permissions
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from drifox_zero.contracts.capabilities import RestrictableCapabilityPoolView
 
 
 def test_restricted_view_stays_lazy_and_cannot_widen_even_via_legacy_keys():
@@ -79,7 +79,7 @@ def test_restricted_tool_candidate_does_not_escape_failed_registration():
     options = dict(plugin="demo", surface="tool", host=None, declared={"session.write"})
     resident = reg.build_pool(**options)
     calls = []
-    with ExitStack() as cleanup, reg.stage_tool_reload("demo", cleanup):
+    with ExitStack() as cleanup, reg.stage_reload("demo", cleanup, surface="tool"):
         child = reg.build_pool(**options).restrict("session.write")
         saved = child["session.write"]
         child.inject("session.write", calls.append)

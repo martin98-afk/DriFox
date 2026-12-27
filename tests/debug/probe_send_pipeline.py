@@ -48,7 +48,7 @@ def ms(fn):
 
 
 def probe_card(n_chars: int):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     print(f"\n===== 用户卡片 {n_chars} 字符 =====", flush=True)
     text = make_text(n_chars)
@@ -75,8 +75,8 @@ def probe_card(n_chars: int):
 
 
 def probe_store(n_chars: int):
-    from app.core.store.session_store import SessionStore
-    from app.utils.utils import get_app_data_dir
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.foundation.utils.utils import get_app_data_dir
 
     print(f"\n===== 输入历史落库 {n_chars} 字符 =====", flush=True)
     text = make_text(n_chars)
@@ -90,7 +90,7 @@ def probe_store(n_chars: int):
     history, t_get = ms(lambda: store.get_input_history())
     print(f"  get_input_history           {t_get:9.2f} ms  (条数={len(history) if history else 0})", flush=True)
 
-    from app.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
     box = SendableTextEdit()
     box._initializing = False

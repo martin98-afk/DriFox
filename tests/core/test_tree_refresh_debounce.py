@@ -34,7 +34,7 @@ def _make_tm():
     （QTimer(self) 需要有效的 QObject 身份）后手工注入依赖"""
     from PyQt5.QtCore import QObject
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = TabManagerWindow.__new__(TabManagerWindow)
     QObject.__init__(tm)

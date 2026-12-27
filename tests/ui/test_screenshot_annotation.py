@@ -5,8 +5,8 @@ from PyQt5.QtCore import QMimeData, QPointF, Qt, QTimer
 from PyQt5.QtGui import QImage
 from PyQt5.QtTest import QTest
 
-from app.widgets.bottom_input_area import AttachmentChip
-from app.widgets.image_lightbox import ImageLightbox
+from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip
+from plugins.qt_frontend.widgets.image_lightbox import ImageLightbox
 
 
 @pytest.mark.ui

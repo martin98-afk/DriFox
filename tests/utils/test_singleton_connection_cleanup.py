@@ -2,7 +2,7 @@
 """_singleton_connections 清理骨架测试（#4.9 Commit 4 配套）"""
 import gc
 
-from app.core.tools.tool_permission_controller import ToolPermissionController
+from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
 
 
 def test_copy_state_from_does_not_copy_singleton_connections():
@@ -36,3 +36,24 @@ def test_copy_state_from_does_not_copy_singleton_connections():
     del src
     gc.collect()
     assert len(dst._singleton_connections) == dst_len_before
+
+
+def test_permission_registry_listener_is_removed_on_destruction_and_cycle_collection(monkeypatch, qapp):
+    import weakref
+
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    first, second = ToolPermissionController(), ToolPermissionController()
+    first.copy_state_from(second)
+    assert len(registry._listeners) == 2
+
+    first.close()
+    assert len(registry._listeners) == 1
+    second.cycle = second
+    ref = weakref.ref(second)
+    del second
+    gc.collect()
+    assert ref() is None
+    assert not registry._listeners

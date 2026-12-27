@@ -7,7 +7,7 @@
 - 当前会话有待办 → 挂到该会话最新 assistant 卡片的内嵌任务列表面板
 - 当前会话无待办 → 通知「暂无待办事项」
 
-主程序不再持有 /todos 业务分支。跨层依赖只走 ``app.plugins.sdk``：命令处理器
+主程序不再持有 /todos 业务分支。跨层依赖只走 ``drifox_zero.sdk``：命令处理器
 表 ``FunctionCommandHandlers``、能力池 ``pool_for`` 与窗口枚举
 ``TabManagerWindow`` / ``alive_window_instances``。
 """
@@ -20,7 +20,7 @@ from loguru import logger
 from PyQt5.QtCore import QTimer, QUrl
 from PyQt5.QtGui import QDesktopServices
 
-from app.plugins.sdk import FunctionCommandHandlers, TabManagerWindow, alive_window_instances, pool_for
+from drifox_zero.sdk import FunctionCommandHandlers, TabManagerWindow, alive_window_instances, pool_for
 
 from .todo_bridge import read_todos
 

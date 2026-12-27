@@ -7,10 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.services import capability_management as service
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.tools.registry import ToolRegistry
-from app.tools.tool_loading import project_tools
+from plugins.tool_runtime.runtime import capability_management as service
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.tool_loading import project_tools
 
 
 @pytest.fixture
@@ -30,11 +30,11 @@ def env(monkeypatch, tmp_path):
     pm = Mock()
     pm.disabled_keys.return_value = frozenset()
     pm.get_global_hooks_file.return_value = tmp_path / "hooks.json"
-    monkeypatch.setattr("app.plugins.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
-    monkeypatch.setattr(service.Settings, "get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
-    monkeypatch.setattr("app.utils.utils.get_local_skills", lambda: [{"name": "mine"}, {"name": "docs"}])
-    monkeypatch.setattr("app.core.infra.window_registry.alive_window_instances", lambda: [])
+    monkeypatch.setattr("plugins.foundation.utils.utils.get_local_skills", lambda: [{"name": "mine"}, {"name": "docs"}])
+    monkeypatch.setattr("plugins.qt_frontend.window_registry.alive_window_instances", lambda: [])
     return cfg, registry, pm
 
 
@@ -78,7 +78,7 @@ def test_skill_and_tool_pins_respect_user_choices(env):
 def test_only_ai_paused_tools_can_be_restored(env, monkeypatch):
     cfg, registry, pm = env
     host = Mock()
-    monkeypatch.setattr("app.core.services.plugin_host_service.PluginHostService.get_instance", lambda: host)
+    monkeypatch.setattr("plugins.extension_host.host.PluginHostService.get_instance", lambda: host)
     schema = {"function": {"name": "wiki"}}
     registry.register("wiki", schema, danger="safe", source="plugin:docs")
     pm.is_item_enabled.side_effect = lambda p, k, n: registry.has(n)
@@ -101,13 +101,13 @@ def test_only_ai_paused_tools_can_be_restored(env, monkeypatch):
 
 
 def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
-    from app.core.hooks.hook_manager import HookManager
+    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
 
     cfg, _, pm = env
     path = pm.get_global_hooks_file()
     hm = HookManager()
-    window = SimpleNamespace(backend=SimpleNamespace(hook_manager=hm))
-    monkeypatch.setattr("app.core.infra.window_registry.alive_window_instances", lambda: [window])
+    backend = SimpleNamespace(hook_manager=hm)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,))
     assert invoke(env, "save", "hook", "tests", body="完成后运行测试").success
     assert invoke(env, "save", "hook", "tests", event="PostToolUse", matcher="Edit", body="检查变更").success
     hooks = json.loads(path.read_text())["hooks"]
@@ -124,7 +124,7 @@ def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
 def test_executable_and_user_hook_is_review_only(env, monkeypatch, kind):
     _, _, pm = env
     ui = Mock()
-    monkeypatch.setattr("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: ui)
+    monkeypatch.setattr("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: ui)
     result = invoke(env, "save", "hook", "sync", hook_type=kind, body="示例草稿")
     assert result.success and "尚未生效" in result.content
     ui.get_floating_card_widget.return_value.open_hook_draft.assert_called_once()
@@ -147,9 +147,9 @@ def test_corrupt_config_is_never_overwritten(env):
 def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qapp):
     from pathlib import Path
 
-    from app.plugins.loaders import plugin_tool_loader as loader
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     cfg = SimpleNamespace(
         ai_capability_management=SimpleNamespace(value=False),
@@ -167,7 +167,7 @@ def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qa
     monkeypatch.setattr(loader, "_is_plugin_enabled", lambda _: True)
     monkeypatch.setattr(loader, "_is_plugin_load_blocked", lambda _: False)
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
-    monkeypatch.setattr(service.Settings, "get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
     assert watcher.reload_plugin("capability-manager")
     assert not registry.has("manage_capabilities")
     service.set_management_enabled(cfg, True)
@@ -175,7 +175,7 @@ def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qa
     entry = registry.get("manage_capabilities")
     assert entry.source == "plugin:capability-manager" and entry.danger == "dangerous"
     pool = pool_registry.build_pool(surface="tool", host=None, plugin="capability-manager")
-    from app.plugins.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.pool import CapabilityDenied
 
     # 无宿主直接返回函数，绑定执行器时提供者会返回 partial。两种引用都必须随停用失效。
     bound = pool_registry.build_pool(surface="tool", host=object(), plugin="capability-manager")
@@ -192,7 +192,7 @@ def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qa
     assert not registry.has("manage_capabilities")
     assert not any(t.name == "manage_capabilities" for t in registry.list())
     assert not any("ManageCapabilities" in (t.aliases or []) for t in registry.list())
-    from app.plugins.capabilities.providers.ui_core import _config_write
+    from plugins.foundation.capabilities.ui_core import _config_write
 
     assert not _config_write(None)("ai_capability_management", True)
     assert not _config_write(None)("ai_capability_state", {"hook:mine": "owned"})
@@ -233,7 +233,7 @@ def test_manual_hook_edit_on_disk_revokes_ownership(env, monkeypatch):
     assert not invoke(env, "remove", "hook", "tests").success
     assert not invoke(env, "check", "hook", "tests").success
     ui = Mock()
-    monkeypatch.setattr("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: ui)
+    monkeypatch.setattr("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: ui)
     assert "草稿" in invoke(env, "save", "hook", "tests", body="建议").content
     assert path.read_bytes() == before
 
@@ -241,8 +241,8 @@ def test_manual_hook_edit_on_disk_revokes_ownership(env, monkeypatch):
 def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
     from pathlib import Path
 
-    from app.core.hooks.hook_manager import HookManager
-    from app.core.workers import chat_worker
+    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.conversation_engine.core.workers import chat_worker
     from tests.core.test_tool_executor_plugin_dispatch import _new_executor
 
     path = Path(__file__).resolve().parents[2] / "plugins/capability-manager/.drifox-plugin/plugin.json"
@@ -253,7 +253,7 @@ def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
     hm = HookManager()
     backend = SimpleNamespace(hook_manager=hm, tool_executor=None)
     monkeypatch.setattr(
-        "app.core.infra.window_registry.alive_window_instances", lambda: [SimpleNamespace(backend=backend)]
+        "plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
     )
     monkeypatch.setattr(chat_worker, "_check_team_member", lambda *args: False)
     listing = json.loads(executor.execute("manage_capabilities", {"action": "list", "kind": "hook"}).content)
@@ -280,7 +280,7 @@ def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
 
 
 def test_safe_mode_prevents_loading_user_hooks(env, monkeypatch):
-    monkeypatch.setattr("app.utils.safe_mode.is_safe_mode", lambda: True)
+    monkeypatch.setattr("plugins.foundation.utils.safe_mode.is_safe_mode", lambda: True)
     assert not invoke(env, "save", "hook", "note", event="Stop", body="请提醒").success
     assert not env[2].get_global_hooks_file().exists()
 

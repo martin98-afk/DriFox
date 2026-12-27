@@ -60,8 +60,8 @@ def main() -> int:
     QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication([])
 
-    from app.utils.config import Settings
-    from app.ui import Theme, setFontFamilies, setTheme
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.qt import Theme, setFontFamilies, setTheme
 
     settings = Settings.get_instance()
     try:
@@ -103,8 +103,8 @@ def main() -> int:
         def hide_splitter(self):
             pass
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
     from tools.ui_driver import place_offscreen
 
     page = _FakePage()
@@ -123,7 +123,7 @@ def main() -> int:
         return best
 
     def _bench():
-        from app.utils.design_tokens import Colors
+        from plugins.qt_frontend.utils.design_tokens import Colors
 
         B, BA = Colors.BORDER, Colors.BORDER_ACCENT
         cases = {

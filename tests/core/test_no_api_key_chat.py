@@ -42,7 +42,7 @@ def _get_app():
 
 
 def _make_worker(llm_config):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     return OpenAIChatWorker(
         messages=[],
@@ -54,7 +54,7 @@ def _make_worker(llm_config):
 
 def test_empty_key_client_uses_strip_auth_transport():
     """空 API_KEY 构造 client 不崩，且注入剥离 Authorization 头的 transport（免 key 匿名调用）"""
-    import app.utils.http_client as hc
+    import plugins.foundation.utils.http_client as hc
 
     client = hc.build_openai_client("", "http://localhost:11434/v1", timeout=123)
     assert client.api_key, "SDK 要求非空 api_key（占位值）"
@@ -67,7 +67,7 @@ def test_empty_key_client_uses_strip_auth_transport():
 
 def test_with_key_client_does_not_strip_auth():
     """有 API_KEY 时不注入剥离 transport（正常带 key 请求）"""
-    import app.utils.http_client as hc
+    import plugins.foundation.utils.http_client as hc
 
     client = hc.build_openai_client("sk-real-key", "https://api.openai.com/v1")
     assert client.api_key == "sk-real-key"
@@ -79,7 +79,7 @@ def test_strip_auth_transport_removes_authorization_header():
     """行为级：_StripAuthTransport 发出的请求不含 authorization 头"""
     import httpx
 
-    from app.utils.http_client import _StripAuthTransport
+    from plugins.foundation.utils.http_client import _StripAuthTransport
 
     seen = {}
 

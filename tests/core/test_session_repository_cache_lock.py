@@ -12,7 +12,7 @@ import pytest
 
 def _make_repo():
     """构造一个最小可用的 SessionRepository，绕过数据库初始化。"""
-    from app.core.store.session_repository import SessionRepository
+    from plugins.session_storage.store.session_repository import SessionRepository
 
     # 模拟 db_manager，is_initialized 返回 True 让 save 进入主流程
     db = MagicMock()
@@ -31,8 +31,8 @@ def test_content_hash_cache_lock_exists():
 
 @pytest.fixture
 def sqlite_repo(tmp_path, monkeypatch):
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
@@ -121,7 +121,7 @@ def test_get_invalidates_cache_atomically():
     # 预填缓存
     repo._content_hash_cache["s3"] = (1, 12345)
     # 反序列化 messages 字段为空列表
-    from app.core.store import serde
+    from plugins.session_storage.store import serde
 
     db.execute_sql.return_value = (True, [{
         "session_id": "s3",

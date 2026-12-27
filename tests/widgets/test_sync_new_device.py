@@ -44,10 +44,13 @@ def run_client(step, mode, host):
     from PyQt5.QtWidgets import QApplication
 
     app = QApplication([])
-    from app.core.sync import config_sync, repository
-    from app.core.sync.provider_vault import VAULT
-    from app.utils import secret_store
-    from app.utils.utils import get_app_data_dir
+    from plugins.qt_frontend.dispatch import install_dispatcher
+
+    install_dispatcher()
+    from plugins.integrations.sync import config_sync, repository
+    from plugins.integrations.sync.provider_vault import VAULT
+    from plugins.foundation.utils import secret_store
+    from plugins.foundation.utils.utils import get_app_data_dir
 
     root = get_app_data_dir()
     root.mkdir(parents=True, exist_ok=True)
@@ -102,9 +105,9 @@ def run_client(step, mode, host):
     repository.login_available = lambda _: True
     repository.authorize = lambda provider, *_: repository.Account(provider, "demo", "test")
     config_sync.ConfigSyncService._load_avatar = lambda *_: None
-    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
-    from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
-    from app.widgets.secret_unlock_dialog import SecretPasswordSetupDialog, SecretUnlockDialog
+    from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
+    from plugins.qt_frontend.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
+    from plugins.qt_frontend.widgets.secret_unlock_dialog import SecretPasswordSetupDialog, SecretUnlockDialog
 
     page = PersonalInfoPage()
     page.resize(900, 700)
@@ -120,7 +123,7 @@ def run_client(step, mode, host):
         font = "4"
         keys["second"] = "changed-b"
         overrides["CodeBuddy||model-a"]["思考等级"] = "low"
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     # 聊天窗口的配置读取与信号链，省略无关的会话与窗口布局。
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)

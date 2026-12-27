@@ -4,9 +4,9 @@ import base64
 
 from PyQt5.QtCore import QFile, QIODevice
 
-from app.utils import icons_light_rc, icons_rc  # noqa: F401
-from app.utils.web_icon_data import WEB_ICON_SVG
-from app.utils.web_icons import icon_css, icon_url
+from plugins.qt_frontend.utils import icons_light_rc, icons_rc  # noqa: F401
+from plugins.qt_frontend.utils.web_icon_data import WEB_ICON_SVG
+from plugins.qt_frontend.utils.web_icons import icon_css, icon_url
 from generate_icon_qrc import WEB_ICONS
 
 

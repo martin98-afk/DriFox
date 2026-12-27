@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     InfoBar,
     InfoBarPosition,
     MaskDialogBase,
@@ -42,8 +42,8 @@ from app.plugins.sdk import (
 
 from loguru import logger
 
-from app.plugins.sdk import Colors, font_size_css
-from app.plugins.sdk import get_font_family_css
+from drifox_zero.sdk import Colors, font_size_css
+from drifox_zero.sdk import get_font_family_css
 
 from assistant_hub_manager import AssistantManager
 
@@ -69,7 +69,7 @@ from .snapshot_dialog import SnapshotDialog
 
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -742,7 +742,7 @@ class AssistantCardWidget(QWidget):
     def _clear_identity_cache() -> None:
         """清主程序消息身份缓存：称呼/头像变更后新消息立即用新身份。"""
         try:
-            from app.plugins.sdk import clear_cache
+            from drifox_zero.sdk import clear_cache
 
             clear_cache()
         except Exception as e:

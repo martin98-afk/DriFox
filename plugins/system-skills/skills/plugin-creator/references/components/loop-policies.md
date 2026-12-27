@@ -14,7 +14,7 @@ your-plugin/
 └── loop_policies/*.py           ← 每个文件暴露 register(registry)
 ```
 
-### 契约接口（`app.plugins.contracts.loop_policy`，可 import）
+### 契约接口（按下方签名实现）
 
 ```python
 class LoopDecision(Enum): CONTINUE = "continue"; STOP = "stop"
@@ -40,7 +40,7 @@ class LoopPolicy(Protocol):
 # loop_policies/two_step.py
 # -*- coding: utf-8 -*-
 """放行工具迭代 1 次，第 2 次后强制 STOP"""
-from app.plugins.contracts.loop_policy import LoopDecision, LoopState
+from drifox_zero.sdk import LoopDecision, LoopState
 
 class TwoStepLoopPolicy:
     id = "two_step"
@@ -69,6 +69,6 @@ def register(registry):
 
 ### 参考
 
-- 契约：`app.plugins.contracts.loop_policy`；注册表：`app.plugins.registries.loop_policy_registry`（均可 import）
+- 在 `register(registry)` 中使用传入的注册表。数据类型以 [SDK 清单](../sdk-api.md) 为准。
 - 系统案例：`plugins/system-loop-policies/loop_policies/`
 - 引擎级案例：`plugins/assistant_hub/loop_policies/single_turn.py`（单回合钳制，记忆整理场景）

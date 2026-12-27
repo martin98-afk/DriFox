@@ -11,15 +11,15 @@ _refresh_items 重建行发生在卡片树首帧布局前，组头停在 hidden 
 import pytest
 from PyQt5.QtGui import QIcon
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
 def card_factory(monkeypatch, qapp):
     """构造 ProviderListSettingCard，注册表与配置项均为隔离替身"""
-    from app.ui import ConfigItem
+    from plugins.qt_frontend.qt import ConfigItem
 
-    from app.widgets.cards.settings import provider_setting_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_setting_card as mod
 
     def _make(providers: dict, declared: list) -> "mod.ProviderListSettingCard":
         reg = ProviderRegistry()

@@ -6,13 +6,16 @@ import json
 import os
 from pathlib import Path
 
-from app.core.tools.tool_permission_controller import resolve_tool_off_policy
-from app.tools import get_builtin_tools_schema
-from app.tools.registry import ToolRegistry
-from app.utils.config import Settings
+from drifox_zero.sdk import use
 
 from . import skills
 from .model import ToolFailure
+
+_schemas_service = use("service.tool_runtime:schemas")
+base_settings = use("service.foundation:settings")
+executors = use("service.tool_runtime:executors")
+tool_permission_controller = use("service.tool_runtime:tool_permission_controller")
+tools_registry = use("service.tool_runtime:registry")
 
 SOURCES = {
     "plugin:system-interact": {"skill"},
@@ -22,11 +25,11 @@ SOURCES = {
 
 
 def permitted(name: str) -> bool:
-    settings = Settings.get_instance()
+    settings = base_settings()
     if (settings.tool_toggles.value or {}).get(name, True) is not False:
         return True
     return (
-        resolve_tool_off_policy(
+        tool_permission_controller.resolve_tool_off_policy(
             name, None, settings.tool_permission_policy.value or {}, settings.tool_off_behavior.value or "deny"
         )
         == "ask"
@@ -38,7 +41,7 @@ def read_scope(name, args, folder, host):
     if name in host:
         if name not in {"list", "read", "scan_repo", "glob", "grep"}:
             return None
-        if (Settings.get_instance().tool_toggles.value or {}).get(name, True) is False:
+        if (base_settings().tool_toggles.value or {}).get(name, True) is False:
             return None  # 关闭但配置为 ask 的工具必须单独询问。
     elif name not in {"list_files", "read_file"}:
         return None
@@ -62,8 +65,8 @@ def read_scope(name, args, folder, host):
 
 def available(session: str):
     """单独的 Bot 会话也使用宿主过滤后的 schema，不能直接把整个注册表喂给模型。"""
-    schemas = get_builtin_tools_schema(session_id=session)
-    entries = ToolRegistry.get_instance().snapshot()
+    schemas = _schemas_service.get_builtin_tools_schema(session_id=session)
+    entries = tools_registry().snapshot()
     result = {}
     for schema in schemas:
         name = schema["function"]["name"]
@@ -108,7 +111,7 @@ class Session:
             self.executor.cleanup()
 
     def execute(self, name, args, folder, session, call_id, entry, ask, token, skill_folders=None):
-        from app.core.tools.tool_executor import ToolExecutor
+
 
         cwd = Path(folder).expanduser().resolve(strict=True)
         if not cwd.is_dir():
@@ -130,7 +133,7 @@ class Session:
             skills.check_request(args, str(cwd), skill_folders or {})
         if self.executor is None:
             self.cwd = cwd
-            self.executor = ToolExecutor(workdir=str(cwd))
+            self.executor = executors.ToolExecutor(workdir=str(cwd))
         token.check()
         result = self.executor.execute(
             name,

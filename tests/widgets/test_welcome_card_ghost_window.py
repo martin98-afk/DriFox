@@ -29,7 +29,7 @@ import ast
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-SRC = (REPO_ROOT / "app" / "widgets" / "message_card.py").read_text(encoding="utf-8")
+SRC = (REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "message_card.py").read_text(encoding="utf-8")
 _TREE = ast.parse(SRC, filename="message_card.py")
 
 
@@ -135,7 +135,7 @@ def test_schedule_render_also_guards_invisible():
     对称性：MessageCard.ensure_rendered（创建 viewer 路径）与 CodeWebViewer.
     _schedule_render（setContent 渲染路径）都必须在不可见时推迟，避免弹出幽灵窗口。
     """
-    src = (REPO_ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
     cv = _class("CodeWebViewer", ast.parse(src))
     sr = _method(cv, "_schedule_render")
     # _schedule_render 内含 `if not self.isVisible(): self._render_deferred = True; return`
@@ -159,7 +159,7 @@ def _build_tab_manager_like_tree():
     """
     from PyQt5.QtWidgets import QStackedWidget, QWidget
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     content_stack = QStackedWidget()  # 外层：覆盖层堆栈（index 0 对话区 / index 1 覆盖层）
     content_area = QStackedWidget()  # 内层：窗口堆栈（index 0 空状态 / index 1 窗口）
@@ -275,4 +275,4 @@ def _extract_method_text(src: str, class_name: str, method_name: str) -> str:
 
 def _get_main_widget_src_ast() -> str:
     repo_root = Path(__file__).resolve().parent.parent.parent
-    return (repo_root / "app" / "main_widget.py").read_text(encoding="utf-8")
+    return (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")

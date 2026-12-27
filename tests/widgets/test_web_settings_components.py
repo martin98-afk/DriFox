@@ -18,9 +18,45 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.widgets.cards.settings import llm_settings_card as mod  # noqa: E402
-from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard  # noqa: E402
-from app.widgets.cards.settings.web_settings_page import _committed_height_for  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings import llm_settings_card as mod  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings.web_settings_page import _committed_height_for  # noqa: E402
+
+
+def test_late_height_after_page_disposal(qapp):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsPageBridge
+
+    page = QWidget()
+    page.commit_height = page.setFixedHeight
+    bridge = SettingsPageBridge(page)
+    bridge.reportHeight(170)
+    assert page.height() == 170
+    sip.delete(page)
+    bridge.reportHeight(200)
+
+
+def test_height_calculation_can_outlive_page(qapp):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+    page = QWidget()
+    page._content_height = 170
+    page._content_width = page.width()
+    page._applying_height = False
+    page._committed_height = 0
+    page._wheel_forwarder = None
+
+    def limit():
+        sip.delete(page)
+        return 500
+
+    page._height_cap = limit
+    SettingsWebPage._apply_height(page)
 
 
 class TestWebHeightCap:
@@ -39,24 +75,83 @@ class TestWebHeightCap:
 class TestThemeSwitchSync:
     """切主题必须同步外观页：音乐区块挂在主题上，曲目清单随主题变。"""
 
-    def test_write_theme_style_rebuilds_appearance(self):
+    def _card(self, monkeypatch):
         card = LLMSettingsCard.__new__(LLMSettingsCard)
         cfg = MagicMock()
         cfg.ui_theme_style.value = "midnight"
-        card.cfg = cfg
-        rebuilt = []
-        card.__dict__["_rebuild_theme_swatches"] = lambda: rebuilt.append(True)
+        cfg.ui_theme_mode.value = "dark"
+        cfg.ui_music_volume.value = 42
+        cfg.set.side_effect = lambda item, value, save: setattr(item, "value", value)
+        tracks = {"forest": [("rain", "雨"), ("wind", "风")], "sun": [("birds", "鸟鸣")]}
+        card.__dict__.update(
+            cfg=cfg,
+            _page_ready={"appearance"},
+            _theme_swatch_options=MagicMock(return_value=[{"value": "midnight"}, {"value": "forest"}]),
+            _font_options=lambda: [],
+            _music_tracks=lambda: tracks.get(cfg.ui_theme_style.value, ()),
+            _current_music_track=lambda: "wind",
+            _write_track_enabled=MagicMock(),
+        )
+        monkeypatch.setattr("plugins.qt_frontend.startup_animation.animation_options", lambda: [])
+        monkeypatch.setattr("plugins.qt_frontend.utils.theme_music_store.load_disabled", lambda _: ["rain"])
+        return card
 
+    def test_theme_switch_preserves_swatches_and_updates_tracks(self, monkeypatch):
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        card = self._card(monkeypatch)
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__.update(
+            _schema=card._appearance_schema(),
+            _view=MagicMock(),
+            _values_provider=card._appearance_values,
+            _inner_scroll_top=420,
+            _loading=False,
+            _suspended=False,
+            load=MagicMock(),
+        )
+        card.appearanceWebSection = page
+        swatches = page.snapshot()["sections"][1]
         card._write_theme_style("midnight")
-        cfg.set.assert_not_called()
-        assert not rebuilt
+        card.cfg.set.assert_not_called()
+        page._view.runJavaScript.assert_not_called()
 
         card._write_theme_style("forest")
-        cfg.set.assert_called_once_with(cfg.ui_theme_style, "forest", save=True)
-        assert rebuilt
+        card.cfg.set.assert_called_once_with(card.cfg.ui_theme_style, "forest", save=True)
+        page.load.assert_not_called()
+        card._theme_swatch_options.assert_called_once()
+        state = page.snapshot()
+        assert state["sections"][1] is swatches
+        assert state["sections"][2]["rows"][1]["items"][1]["playing"]
+        assert state["values"]["track:0"] is False
+        assert state["values"]["track:1"] is True
+        page.apply_value("track:1", "false")
+        card._write_track_enabled.assert_called_once_with("wind", "false")
+        assert "swatch" not in page._view.runJavaScript.call_args.args[0]
+
+        # 隐藏期视图已释放，切换深浅仍需更新下次加载的快照和回写目标。
+        page._suspended = True
+        page._view = None
+        card.cfg.ui_theme_style.value = "sun"
+        card.cfg.ui_theme_mode.value = "light"
+        card._theme_swatch_options.return_value = [{"value": "sun"}]
+        monkeypatch.setattr(mod, "apply_light", lambda _: None)
+        card._on_config_changed = MagicMock()
+        card._on_light_mode_changed(True)
+        sections = page.snapshot()["sections"]
+        assert sections[1]["rows"][0]["options"] == [{"value": "sun"}]
+        assert sections[2]["rows"][1]["items"][0]["label"] == "鸟鸣"
+        assert "track:1" not in page._writers
+        page.apply_value("track:0", "true")
+        card._write_track_enabled.assert_called_with("birds", "true")
+
+        card._write_theme_style("midnight")
+        assert page.snapshot()["sections"][2]["title"] == "排版"
+        assert "track:0" not in page._writers
+        page.load.assert_not_called()
 
     def test_set_schema_keeps_inner_scroll(self):
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
         page.__dict__["_schema"] = {}
@@ -88,11 +183,11 @@ class TestThemeSwatchImages:
             {"id": "t2", "name": "T2", "image": self._png(tmp_path, "t2.png"), "accent": "#445566"},
         ]
         monkeypatch.setattr(
-            "app.widgets.cards.settings.theme_style_card.collect_theme_entries",
+            "plugins.qt_frontend.widgets.cards.settings.theme_style_card.collect_theme_entries",
             lambda _is_light: list(entries),
         )
         monkeypatch.setattr(
-            "app.widgets.cards.settings.theme_style_card._resolve_theme_image_source",
+            "plugins.qt_frontend.widgets.cards.settings.theme_style_card._resolve_theme_image_source",
             lambda entry: entry.get("image"),
         )
         mod._THEME_PREVIEW_CACHE.clear()
@@ -128,7 +223,7 @@ class TestThemeSwatchImages:
         assert not ticks
 
     def test_set_swatch_image_updates_schema_and_pushes(self):
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
         page.__dict__["_schema"] = {
@@ -178,7 +273,7 @@ def _stub_card(plugins, enabled=None, items_enabled=None):
 def fake_pm(monkeypatch):
     def _install(pm):
         monkeypatch.setattr(
-            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
             staticmethod(lambda: pm),
         )
         return pm
@@ -189,14 +284,14 @@ def fake_pm(monkeypatch):
 def test_plugin_manager_points_to_singleton(monkeypatch):
     sentinel = object()
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: sentinel),
     )
     assert LLMSettingsCard._plugin_manager() is sentinel
 
 
 def test_context_page_connects_after_its_initializer_is_defined():
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     html = ContextPipelinePage.document(None)
     initializer = html.index("window.connectSettings=function")
@@ -229,7 +324,7 @@ def test_context_pipeline_hides_internal_plugin_and_policy_ids():
     from importlib import import_module
     from pathlib import Path
 
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     manifest_path = Path(__file__).resolve().parents[2] / "plugins/system-context/.drifox-plugin/plugin.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -261,7 +356,7 @@ def test_context_pipeline_hides_internal_plugin_and_policy_ids():
 
 
 def test_context_message_map_colors_message_kinds():
-    from app.widgets.cards.settings.context_pipeline_page import _message_cards
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards
 
     items = _message_cards(
         "system prompt",
@@ -281,7 +376,7 @@ def test_context_message_map_colors_message_kinds():
 
 
 def test_context_preview_aligns_message_changes_without_shifting_following_messages():
-    from app.widgets.cards.settings.context_pipeline_page import _message_changes
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_changes
 
     before = [
         {"identity": "system", "kind": "system", "label": "系统提示", "tokens": 4, "text": "rules"},
@@ -318,7 +413,7 @@ def test_context_preview_aligns_message_changes_without_shifting_following_messa
 
 
 def test_context_preview_detects_changes_beyond_the_visible_excerpt():
-    from app.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
 
     before = _message_cards("", [{"role": "assistant", "content": "x" * 5000 + "A"}])
     after = _message_cards("", [{"role": "assistant", "content": "x" * 5000 + "B"}])
@@ -333,7 +428,7 @@ def test_context_preview_detects_changes_beyond_the_visible_excerpt():
 
 
 def test_context_summary_is_not_user_input():
-    from app.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
 
     user = {"role": "user", "content": "保留兼容性"}
     latest = {"role": "user", "content": "接下来呢？"}
@@ -355,7 +450,7 @@ def test_context_summary_is_not_user_input():
 
 
 def test_context_preview_keeps_distinct_tool_ids_separate():
-    from app.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
 
     item = {"role": "tool", "name": "search", "content": "ok"}
     before = _message_cards("", [{**item, "tool_call_id": "one"}])
@@ -366,9 +461,9 @@ def test_context_preview_keeps_distinct_tool_ids_separate():
 
 
 def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
-    from app.plugins.contracts.context_policy import TierOutcome
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.conversation_engine.contracts.context_policy import TierOutcome
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     class Step:
         stages = {"ingest"}
@@ -425,9 +520,9 @@ def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
 
 
 def test_custom_send_tier_is_previewed_from_its_registered_output():
-    from app.plugins.contracts.context_policy import TierOutcome
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.conversation_engine.contracts.context_policy import TierOutcome
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     class CustomRewriteTier:
         id = "community_rewriter"
@@ -472,8 +567,8 @@ def test_custom_send_tier_is_previewed_from_its_registered_output():
 
 
 def test_context_reorder_defers_preview_refresh_until_animation_finishes():
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     class Tier:
         stages = {"send"}
@@ -687,10 +782,17 @@ class TestWidthChangeHeight:
     53ms -> 1170ms）。
     """
 
+    @pytest.fixture(autouse=True)
+    def _require_app(self, qapp):
+        pass
+
     def _page(self):
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        from PyQt5.QtWidgets import QWidget
+
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
+        QWidget.__init__(page)
         page.__dict__.update(_resume_until=0.0, _placeholder_height=0, _deferred_height=None, _height_timer=MagicMock())
         page.__dict__.update(_waiting_for_content=True, _placeholder_timer=MagicMock())
         page.__dict__["_content_height"] = 12772
@@ -790,7 +892,7 @@ class TestProviderListIncrementalRefresh:
         }
 
     def _page(self, ready=True):
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
         page.__dict__.update(
@@ -807,7 +909,7 @@ class TestProviderListIncrementalRefresh:
     def _bridge(self, page):
         from types import SimpleNamespace
 
-        from app.widgets.cards.settings.llm_settings_card import _ProviderListBridge
+        from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _ProviderListBridge
 
         card = SimpleNamespace(providerWebSection=page)
         card._provider_schema = MagicMock(return_value=self._schema(1))
@@ -851,7 +953,7 @@ class TestProviderListIncrementalRefresh:
         assert pushed == []
 
     def test_providers_script_registers_incremental_updater(self):
-        from app.widgets.cards.settings.web_pages import providers
+        from plugins.qt_frontend.widgets.cards.settings.web_pages import providers
 
         assert "window.__setProviderList" in providers.SCRIPT
         assert "PROVIDER_RENDERERS[row.key]" in providers.SCRIPT
@@ -862,7 +964,7 @@ class TestHookMcpListIncrementalRefresh:
 
     @staticmethod
     def _page(row):
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
         page.__dict__.update(
@@ -879,7 +981,7 @@ class TestHookMcpListIncrementalRefresh:
     def test_mcp_refresh_pushes_list(self):
         from types import SimpleNamespace
 
-        from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+        from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
         new_row = {"type": "mcp", "key": "mcp_list", "groups": [], "summary": "1/1"}
         page, pushed = self._page({"type": "mcp", "key": "mcp_list", "groups": [], "summary": "2/2"})
@@ -901,7 +1003,7 @@ class TestHookMcpListIncrementalRefresh:
     def test_hook_refresh_pushes_list(self):
         from types import SimpleNamespace
 
-        from app.widgets.cards.settings.llm_settings_card import _HookListBridge
+        from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _HookListBridge
 
         new_row = {"type": "hooks", "key": "hooks_list", "groups": [], "total_text": "共 0 个 · 停用 0 个"}
         page, pushed = self._page(
@@ -919,7 +1021,7 @@ class TestHookMcpListIncrementalRefresh:
         page.set_schema.assert_not_called()
 
     def test_scripts_register_incremental_updaters(self):
-        from app.widgets.cards.settings.web_pages import hooks, mcp
+        from plugins.qt_frontend.widgets.cards.settings.web_pages import hooks, mcp
 
         assert "window.__setHookList" in hooks.SCRIPT
         assert "HOOK_RENDERERS[row.key]" in hooks.SCRIPT
@@ -941,7 +1043,7 @@ class TestDropdownVisibleSpace:
         from PyQt5.QtCore import QPoint
         from PyQt5.QtWidgets import QAbstractScrollArea
 
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
         page.__dict__["_suspended"] = False
@@ -980,7 +1082,7 @@ class TestDropdownVisibleSpace:
         import shutil
         import subprocess
 
-        from app.widgets.cards.settings.web_pages import base
+        from plugins.qt_frontend.widgets.cards.settings.web_pages import base
 
         node = shutil.which("node") or shutil.which("node.exe")
         if not node:
@@ -1055,8 +1157,8 @@ console.log('OK');
         assert "OK" in r.stdout
 
     def test_siblings_use_visible_placement_helpers(self):
-        from app.widgets.cards.settings import context_pipeline_page
-        from app.widgets.cards.settings.web_pages import model_selector, models
+        from plugins.qt_frontend.widgets.cards.settings import context_pipeline_page
+        from plugins.qt_frontend.widgets.cards.settings.web_pages import model_selector, models
 
         assert "window.placeMenuInVisibleSpace" in models.SCRIPT
         assert "placePickerMenu(button,menu)" in context_pipeline_page._SCRIPT

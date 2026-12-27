@@ -8,9 +8,9 @@ UI.FontSize=5 时 19px、胶囊宽 44px，挂在 28px 按钮上盖住相邻图�
 
 from PyQt5.QtWidgets import QWidget
 
-from app.ui import AppIcon, InfoBadge, InfoBadgePosition, TransparentToolButton
+from plugins.qt_frontend.qt import AppIcon, InfoBadge, InfoBadgePosition, TransparentToolButton
 
-from app.utils.design_tokens import apply_font_size_to_widget, scale_font_size
+from plugins.qt_frontend.utils.design_tokens import apply_font_size_to_widget, scale_font_size
 
 
 def test_info_badge_keeps_11px(qapp):

@@ -352,7 +352,7 @@ def test_plugin_manifest_declares_auto_tasks_off():
 
 def test_daily_tasks_enabled_when_config_true(cb, monkeypatch):
     """配置开为 true 后放行（开关不再缓存，每轮重新读）。"""
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
     monkeypatch.setattr(PluginConfigStore, "get", lambda self, p, k: True)
     assert cb._auto_task_disabled() is False

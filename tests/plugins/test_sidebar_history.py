@@ -6,13 +6,13 @@ from unittest.mock import patch
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.servo_view import servo_host_path
-from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabItem, TabPanel
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabItem, TabPanel
 
 
 @pytest.fixture
 def panel(qtbot, fresh_registry):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         panel = TabPanel()
     qtbot.addWidget(panel)
     panel.set_mode(PANEL_MODE_LIST, persist=False)
@@ -94,7 +94,7 @@ def test_history_waits_for_expanded_conversation_list(panel, fresh_registry, oth
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
-def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, monkeypatch):
+def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, monkeypatch, request):
     """通过正式插件入口挂载 Web 页，活动条只在收起后才需要原生行。"""
     from tests.plugins.test_history_web_switcher import _reader
 
@@ -119,6 +119,8 @@ def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, mo
     monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
     monkeypatch.setattr(web.HistoryPage, "_relative_time", staticmethod(str))
     import_module("plugins.history-manager.ui").register_ui(fresh_registry)
+    # 真实服务的生命周期挂在能力池，测试结束也要注销。
+    request.addfinalizer(lambda: fresh_registry.unload_plugin("history-manager"))
     panel.resize(310, 560)
     panel.refresh_ui_plugins()
     panel.show()
@@ -146,7 +148,7 @@ def test_history_unload_restores_latest_rows_and_animation(panel, fresh_registry
     """同样数量的活动会话被替换后，卸载服务也要恢复正确的行和计数。"""
     panel.resize(310, 560)
     panel.show()
-    with patch("app.widgets.tab_panel.Animations.motion_enabled", return_value=True):
+    with patch("plugins.qt_frontend.widgets.tab_panel.Animations.motion_enabled", return_value=True):
         panel.add_tab("旧会话", session_id="old")
         panel.update_tab_streaming(0, True)
         assert panel._anim_timer.isActive()

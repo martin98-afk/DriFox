@@ -5,17 +5,17 @@ from unittest.mock import patch
 
 import pytest
 
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         widget = TabPanel()
     widget.set_mode("list", persist=False)
     qtbot.addWidget(widget)
     widget.show()
-    with patch("app.widgets.tab_panel.Animations.motion_enabled", return_value=True):
+    with patch("plugins.qt_frontend.widgets.tab_panel.Animations.motion_enabled", return_value=True):
         yield widget
     widget._stop_anim_timer()
 
@@ -90,7 +90,7 @@ def test_hidden_and_resizing_panel_suspends_animation(panel, qtbot):
 
 
 def test_unread_ring_is_blue_and_blinks_by_phase():
-    from app.widgets.tab_panel import _status_ring_color
+    from plugins.qt_frontend.widgets.tab_panel import _status_ring_color
 
     bright = _status_ring_color("unread", 90.0)
     dim = _status_ring_color("unread", 270.0)

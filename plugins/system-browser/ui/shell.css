@@ -88,10 +88,23 @@ hr { border:0; border-top:1px solid var(--border); margin:6px }
 #panel>p { margin:8px 2px; line-height:1.55 }
 #panel .item { flex-direction:column; align-items:flex-start; gap:2px; }
 #panel .item small { max-width:100%; }
+#panel .item.record { flex-direction:row; align-items:center; gap:10px }
+#panel .record>svg { color:var(--muted) }
+#panel .record>div { flex:1; min-width:0 }
 @media(max-width:520px) {
   .nav { gap:0; padding-left:4px; padding-right:4px } #omnibox { margin:0 2px }
   #quick { gap:1px } .start { padding-left:18px; padding-right:18px }
 }
+@media(max-width:420px) {
+  .nav>button, #pick, #share, #menu { min-width:28px; width:28px; padding:0 }
+  #omnibox { padding-left:6px }
+  #omnibox:focus-within #protocol, #external:disabled, #pick:disabled, #share:disabled { display:none }
+  #toolTabs button { padding:0 6px }
+  #panel .record-controls { flex-wrap:wrap }
+  #panel .record-controls input { flex:1 0 100% }
+  .record-controls button:last-child { margin-left:auto }
+}
+#panel .item.key-active { background:var(--tint); color:var(--accent) }
 @media(max-height:500px) {
   .start { padding-top:12px } #orbit { width:84px; height:54px } h1 { font-size:24px; margin:0 0 12px }
 }

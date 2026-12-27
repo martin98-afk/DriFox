@@ -8,6 +8,7 @@ from PyQt5.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
+    QAbstractScrollArea,
     QButtonGroup,
     QPushButton,
     QHBoxLayout,
@@ -24,7 +25,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import AppIcon, Colors, caps_for, font_size_css, global_font_family, scale_font_size
+from drifox_zero.sdk import AppIcon, Colors, caps_for, font_size_css, global_font_family, scale_font_size
 
 from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView, ThinScrollBar
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
@@ -68,7 +69,9 @@ class TeamBoard(QWidget):
         heading = self.heading = QHBoxLayout()
         self.return_button = None
         self._return_action = None
-        self.team = QLabel((context or {}).get("team_label") or "团队任务板")
+        self._return_to_chat = (context or {}).get("return_to_chat")
+        label = (context or {}).get("team_label")
+        self.team = QLabel("默认团队" if label == "default-team" else label or "团队任务板")
         self.team.setObjectName("teamName")
         self.team.setTextFormat(Qt.TextFormat.PlainText)
         self.summary = QLabel()
@@ -159,7 +162,12 @@ class TeamBoard(QWidget):
         self.splitter.setHandleWidth(2)
         self.splitter.addWidget(self.tabs)
         self.splitter.addWidget(self.detail)
-        self.splitter.setSizes(self._restore.get("sizes", [420, 145]))
+        previous = self._restore.get("task_sizes") or (
+            self._restore.get("sizes") if not self.tabs.currentIndex() else None
+        )
+        self._task_sizes = previous if previous and all(previous) else [340, 225]
+        self.splitter.setSizes(self._task_sizes)
+        self.splitter.splitterMoved.connect(self._remember_task_sizes)
         # 表格与详情合成一张卡片：外壳统一画圆角半透明底，内部只留一条分隔线
         self.shell = QWidget(self)
         self.shell.setObjectName("viewFrame")
@@ -228,6 +236,10 @@ class TeamBoard(QWidget):
         self.filter_buttons[self.filter_keys.index(state)].setChecked(True)
         self._render_tasks()
 
+    def _remember_task_sizes(self):
+        if not self.tabs.currentIndex():
+            self._task_sizes = self.splitter.sizes()
+
     def view_state(self):
         view = self.flow if self.tabs.currentIndex() else self.table
         return {
@@ -236,6 +248,7 @@ class TeamBoard(QWidget):
             "task": self._selected,
             "event": self._event_key,
             "sizes": self.splitter.sizes(),
+            "task_sizes": self._task_sizes,
             "scroll": (
                 cast(QScrollBar, view.horizontalScrollBar()).value(),
                 cast(QScrollBar, view.verticalScrollBar()).value(),
@@ -372,21 +385,22 @@ class TeamBoard(QWidget):
                 if bar is not None:
                     bar.update()
         # 容器在样式表应用前创建：重设 QSS 后需重新 polish，否则圆角半透明背不生效
-        for widget in (self.shell,):
-            widget.style().unpolish(widget)
-            widget.style().polish(widget)
-            widget.update()
+        if (style := self.shell.style()) is not None:
+            style.unpolish(self.shell)
+            style.polish(self.shell)
+            self.shell.update()
         self.update()
 
     def set_return_action(self, action):
-        self._return_action = action
-        if action and self.return_button is None:
+        self._return_action = action or self._return_to_chat
+        if self._return_action and self.return_button is None:
             self.return_button = QPushButton(AppIcon.LEFT_ARROW.qicon(), "发起会话", self)
             self.return_button.setCursor(Qt.CursorShape.PointingHandCursor)
             self.return_button.clicked.connect(self._return_to_source)
             self.heading.insertWidget(0, self.return_button)
         if self.return_button is not None:
-            self.return_button.setVisible(bool(action))
+            self.return_button.setText("发起会话" if action else "回到对话")
+            self.return_button.setVisible(bool(self._return_action))
 
     def _return_to_source(self):
         if self._return_action:
@@ -419,11 +433,13 @@ class TeamBoard(QWidget):
                     self.summary.setText("团队已切换，请从当前团队重新打开看板")
                     return
                 if tasks["label"] and tasks["label"] != self._run_id:
-                    self.team.setText(tasks["label"])
+                    self.team.setText("默认团队" if tasks["label"] == "default-team" else tasks["label"])
                 if tasks["items"] is not None:
                     self._tasks = {t["id"]: t for t in tasks["items"]}
                     self._task_version = tasks["version"]
                     self._render_tasks()
+                elif self._detail_open and not self.tabs.currentIndex():
+                    self._show_detail()
                 if timeline is not None:
                     self._accept(timeline)
                 self._clear_summary()
@@ -447,6 +463,8 @@ class TeamBoard(QWidget):
             self._timer.setInterval(1000)
 
     def _read(self, version, include_mail, load_more):
+        if self._api is None or self._reader is None:
+            raise RuntimeError("团队读取能力不可用")
         tasks = self._api.get_team_tasks(self._window_id, version)
         timeline = self._reader.poll(load_more) if include_mail and tasks["run_id"] == self._run_id else None
         return tasks, timeline
@@ -462,8 +480,11 @@ class TeamBoard(QWidget):
         if not scroll:
             return False
         view = self.tabs.currentWidget()
-        view.horizontalScrollBar().setValue(scroll[0])
-        view.verticalScrollBar().setValue(scroll[1])
+        if not isinstance(view, QAbstractScrollArea):
+            return False
+        for bar, value in zip((view.horizontalScrollBar(), view.verticalScrollBar()), scroll):
+            if bar is not None:
+                bar.setValue(value)
         return True
 
     def _accept(self, update):
@@ -541,16 +562,19 @@ class TeamBoard(QWidget):
             self._show_detail()
 
     def _set_detail_open(self, open_: bool):
-        """详情默认收起；展开时按约 3:1 分上下，随卡片外框分隔线贴合。"""
+        """任务优先显示交付结果，消息泳道默认收起详情。切换视图时保留用户调整的任务区大小。"""
         open_ = bool(open_)
-        if open_ == self._detail_open and self.detail.isVisible() == open_:
+        if open_ == self._detail_open and self.detail.isVisible() == open_ and (not open_ or self.tabs.currentIndex()):
             return
         self._detail_open = open_
         self.detail.setVisible(open_)
         self.detail_close.setVisible(open_)
         if open_:
             total = max(self.splitter.height(), 260)
-            self.splitter.setSizes([total - max(120, total // 4), max(120, total // 4)])
+            if self.tabs.currentIndex():
+                self.splitter.setSizes([total - max(120, total // 4), max(120, total // 4)])
+            else:
+                self.splitter.setSizes(self._task_sizes)
             self._place_detail_close()
             QTimer.singleShot(0, self._place_detail_close)
 
@@ -565,7 +589,8 @@ class TeamBoard(QWidget):
         self.detail_close.setVisible(True)
         self.detail_close.raise_()
 
-    def eventFilter(self, obj, event):
+    def eventFilter(self, a0, a1):
+        obj, event = a0, a1
         if obj is self.detail and event is not None and event.type() == QEvent.Type.Resize:
             self._place_detail_close()
         return super().eventFilter(obj, event)
@@ -593,8 +618,23 @@ class TeamBoard(QWidget):
             self._event_key = (event.mail_id, event.step)
         self._show_detail()
 
+    @staticmethod
+    def _owner_runtime(session_id):
+        if session_id:
+            try:
+                read = caps_for("service.fox-runtime:summary", plugin="team-board", surface="ui")
+                row = read(session_id) if callable(read) else None
+                if isinstance(row, dict) and row:
+                    return (
+                        f"负责人最近一次 Fox 运行　{int(row['steps'])} 步　·　{int(row['verified'])} 条核验回执"
+                        f"　·　{int(row.get('failed', 0))} 次工具失败　·　{int(row['denied'])} 次拒绝"
+                    )
+            except Exception:
+                pass
+        return ""
+
     def _show_detail(self):
-        from app.core.team.team_manager import member_label as _member_label
+        from drifox_zero.sdk import member_label as _member_label
 
         heading = meta = body = result = ""
         if self.tabs.currentIndex() == 0:
@@ -605,9 +645,25 @@ class TeamBoard(QWidget):
                 meta = f"{STATES.get(task['status'], task['status'])}　·　{owner}　·　{task['created_by']} 创建"
                 if task.get("progress") is not None:
                     meta += f"　·　{task['progress']}%"
-                body = f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}"
+                details = []
+                if task.get("depends_on"):
+                    state = "已就绪" if task.get("ready") else "等待中"
+                    details.append(f"前置任务　{'、'.join(task['depends_on'])}　·　{state}")
+                if task.get("blocked_reason"):
+                    details.append("受阻原因　" + task["blocked_reason"])
+                if task.get("description"):
+                    details.append("任务说明　" + task["description"])
+                details.append(f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}")
+                if runtime := self._owner_runtime(task["window"]):
+                    details.append(runtime)
+                body = "\n".join(details)
+                result = task.get("report") or ""
                 for change in task.get("assignment_history", ()):
-                    old = _member_label(change["from_owner"], change["from_window"]) if change["from_window"] else "待认领"
+                    old = (
+                        _member_label(change["from_owner"], change["from_window"])
+                        if change["from_window"]
+                        else "待认领"
+                    )
                     new = _member_label(change["to_owner"], change["to_window"]) if change["to_window"] else "待认领"
                     body += f"\n{clock_text(change['at'])}　{_member_label(change['by'], change['by_window'])}　{old} → {new}"
                 if task.get("completed_at"):
@@ -645,9 +701,11 @@ class TeamBoard(QWidget):
             f'<div style="font-size:{scale_font_size(15)}px;font-weight:600;color:{c.ink}">{escape(heading)}</div>',
             f'<p style="color:{c.muted};font-size:{scale_font_size(12)}px">{escape(meta)}</p>',
         ]
+        if result and not self.tabs.currentIndex():
+            parts.append("<p><b>交付结果</b><br>" + escape(result).replace("\n", "<br>") + "</p>")
         if body and body != heading:
             parts.append(escape(body).replace("\n", "<br>"))
-        if result and result != body:
+        if result and result != body and self.tabs.currentIndex():
             parts.append("<p><b>处理结果</b><br>" + escape(result).replace("\n", "<br>") + "</p>")
         self.detail.setHtml(
             f"<body style=\"color:{c.ink};font-size:{scale_font_size(13)}px;font-family:'{family}'\">"

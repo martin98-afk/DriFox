@@ -4,7 +4,7 @@
 We need to understand when _cleanup is actually called in PyQt5.
 """
 
-import pytest
+from PyQt5 import sip
 
 
 def _flush_events(ms=100):
@@ -15,7 +15,7 @@ def _flush_events(ms=100):
     loop.exec()
 
 
-def test_destroyed_signal_after_child_destruction(_qt_app):
+def test_destroyed_signal_after_child_destruction(qapp):
     """Verify: when parent is destroyed, does the destroyed slot run
     even though the filter (a Qt child) is also destroyed?"""
     from PyQt5.QtCore import QObject
@@ -51,15 +51,17 @@ def test_destroyed_signal_after_child_destruction(_qt_app):
     _flush_events(200)
 
     print(f"\ncleanup_called = {cleanup_called}")
-    print(f"filter C++ alive: {f.__bool__() if hasattr(f, '__bool__') else 'n/a'}")
-    # We expect: cleanup_called should NOT contain anything,
-    # because filter is destroyed before parent's destroyed fires.
+    # QObject emits destroyed before deleting its children. The Python wrapper
+    # itself is still alive after the C++ instance is gone.
+    assert cleanup_called == [True]
+    assert sip.isdeleted(f)
+    f._standalone.deleteLater()
 
 
-def test_destroyed_with_external_widget_deleteLater(_qt_app):
+def test_destroyed_with_external_widget_deleteLater(qapp):
     """Test: when parent is destroyed AND the standalone widget is also
     deleteLater'd externally before, does cleanup get called and fail?"""
-    from PyQt5.QtCore import QObject, QTimer
+    from PyQt5.QtCore import QObject
     from PyQt5.QtWidgets import QWidget
 
     cleanup_called = []

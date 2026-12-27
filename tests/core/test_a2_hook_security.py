@@ -5,14 +5,13 @@
 单行过 / http 拒（非 https）/ https 私网拒 / https 公网过。
 恶意 fixture 全部 tmp_path；subprocess 用 monkeypatch 拦截（多行 command 不允许真实执行）。
 
-★ 相对路径的限制语义（EU-G18 起）：不受标准路径白名单限制（插件模块不可能位于
-  app.hooks/app.utils，套用白名单会废掉所有插件的 python hook），**但被限制在
-  hooks.json 同目录子树内**（拦 junction / 符号链接 / 硬链接越界）。
+★ 相对路径只在 hooks.json 同目录子树内生效（拦 junction / 符号链接 / 硬链接越界）。
+标准路径可配置外部模块，不允许动态导入其他插件的实现。
 """
 import pytest
 from loguru import logger
 
-from app.core.hooks.hook_manager import (
+from plugins.conversation_engine.core.hooks.hook_manager import (
     Hook,
     HookManager,
     HookWorker,
@@ -51,7 +50,31 @@ def test_python_standard_path_rejects_os_system(tmp_path, log_capture):
     assert any("[HookPythonAudit]" in r for r in log_capture)
     # 内置白名单外的任意模块同理；子模块前缀放行
     assert not _is_safe_python_module("subprocess")
-    assert _is_safe_python_module("app.utils.utils")
+    assert not _is_safe_python_module("plugins.foundation.utils.utils")
+
+
+def test_external_hook_modules_can_be_allowed_without_exposing_other_plugins(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine import dependencies
+    from tools.eol_guard import write_text_keep_eol
+
+    modules = ["zero_external_hook", "plugins", "app", "drifox_zero"]
+    settings = SimpleNamespace(safe_python_modules=SimpleNamespace(value=modules))
+    monkeypatch.setattr(dependencies, "base_settings", lambda: settings)
+    assert _is_safe_python_module("zero_external_hook.handlers")
+    assert not _is_safe_python_module("zero_external_hook_extra")
+    write_text_keep_eol(tmp_path / "zero_external_hook.py", 'def run(event, context): return event')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    manager = _make_sync_manager(tmp_path, registered={})
+    for module in ("plugins.foundation.utils.utils", "drifox_zero.sdk", "app.utils.utils", "zero_external_hook"):
+        hook = Hook(type="python", function=f"{module}:run", add_output_to_context=False)
+        out, ok = _make_worker(hook, "check")._execute_python()
+        sync = manager._execute_hook(hook, {"event_name": "check"}, trigger_async=False)
+        if module == "zero_external_hook":
+            assert ok and sync.success and out == sync.output == "check"
+        else:
+            assert not ok and not sync.success and "Rejected" in out and "Rejected" in sync.output
 
 
 def test_python_relative_path_bypasses_whitelist(tmp_path):
@@ -117,7 +140,7 @@ def test_command_single_line_passes(tmp_path, log_capture):
     out, ok, rc = HookWorker._run_command_sync(hook.command)
     assert ok is True and out.strip() == "hello"
     # 执行审计（插件名+事件+命令摘要）在调用侧产生
-    from app.core.hooks.hook_manager import _audit_command
+    from plugins.conversation_engine.core.hooks.hook_manager import _audit_command
 
     _audit_command(hook, "test-event", hook.command)
     audits = [r for r in log_capture if "[HookCommandAudit]" in r]
@@ -151,7 +174,7 @@ def test_http_rejects_private_network(private_url, log_capture):
     assert ok is False, reason
     assert "私网" in reason
     # Settings 开关可放行私网（临时改内存值，finally 还原）
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = cfg.hook_allow_private_network.value

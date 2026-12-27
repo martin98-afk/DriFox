@@ -109,7 +109,7 @@ class TestTeamRunInjectPoints:
 
     def test_main_widget_has_team_run_id_attr(self):
         """OpenAIChatToolWindow 应声明 _team_run_id 窗口属性。"""
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         text = src.read_text(encoding="utf-8")
         assert "self._team_run_id" in text, "main_widget 缺少 _team_run_id 窗口属性"
 
@@ -119,7 +119,7 @@ class TestTeamRunInjectPoints:
         会话化：run_id 注入迁至 _create_team_member_session（_handle_team_load →
         _spawn_team_members → _create_team_member_session）。
         """
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         text = src.read_text(encoding="utf-8")
 
         # _handle_team_load 仍负责 start_team_run（生成/复用 run_id）
@@ -149,7 +149,7 @@ class TestTeamRunInjectPoints:
 
     def test_do_join_team_reads_run_id(self):
         """_do_join_team 应读取团队已有 run_id 赋给窗口。"""
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         text = src.read_text(encoding="utf-8")
         start = text.find("    def _do_join_team(")
         assert start >= 0
@@ -162,19 +162,56 @@ class TestTeamRunInjectPoints:
         assert "get_team_run_id" in body, "_do_join_team 未读取团队 run_id"
         assert "self._team_run_id" in body, "_do_join_team 未赋值 _team_run_id"
 
-    def test_auto_save_passes_team_kwargs(self):
-        """_auto_save_current_session 的 save 调用应透传团队三参数。"""
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
-        text = src.read_text(encoding="utf-8")
-        start = text.find("    def _auto_save_current_session(")
-        assert start >= 0
-        body_end = len(text)
-        for probe in ("\n    def ", "\n    class "):
-            idx = text.find(probe, start + 10)
-            if idx >= 0:
-                body_end = min(body_end, idx)
-        body = text[start:body_end]
-        assert "team_run_id=self._team_run_id" in body, "save_session 未透传 team_run_id"
-        assert "team_name=self._team_name" in body, "save_session 未透传 team_name"
-        assert "agent_name=self._team_agent_name" in body, "save_session 未透传 agent_name"
-        assert "team_kwargs" in body, "update_session 未按保留现值语义处理团队字段"
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_auto_save_passes_team_kwargs(self, existing):
+        """同一窗口先后绑定两个团队及一个普通会话，插入和更新都以会话本体为准。"""
+        from types import MethodType, SimpleNamespace
+        from unittest.mock import Mock
+
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+        history = Mock()
+        history.update_session_by_id.return_value = existing
+        history.find_index_by_session_id.return_value = None
+        window = SimpleNamespace(
+            history_manager=history,
+            session_manager=Mock(),
+            _team_run_id="other-window",
+            _team_name="other",
+            _team_agent_name="other",
+            _session_has_history_to_save=lambda s: True,
+            _get_team_members_snapshot_json=lambda rid: f"members-{rid}",
+            _current_provider_name="",
+            _last_known_worktree="",
+            _current_project="project",
+            _api_usage_kwargs=lambda s: {},
+            _persistable_session_metadata=lambda s: s.metadata,
+            _resolve_session_project_fallback=lambda *a, **k: "project",
+            _notify_history_data_changed=Mock(),
+        )
+        window._team_kwargs_for_session = MethodType(OpenAIChatToolWindow._team_kwargs_for_session, window)
+        for key in ("alice", "bob", ""):
+            meta = {"run_id": f"run-{key}", "name": f"team-{key}", "agent": key} if key else {}
+            session = SimpleNamespace(
+                session_id=key or "normal",
+                messages=[{"role": "user", "content": "question"}],
+                metadata={"team": meta} if key else {},
+            )
+            window.session_manager.get_current_session.return_value = session
+            window._current_session_id = session.session_id
+            window._session_dirty = True
+            history.reset_mock()
+            OpenAIChatToolWindow._auto_save_current_session(window)
+            history.update_session_by_id.assert_called_once()
+            assert history.save_session.call_count == int(not existing)
+            for record in (history.update_session_by_id, history.save_session):
+                if not record.called:
+                    continue
+                kwargs = record.call_args.kwargs
+                if key:
+                    assert kwargs["team_run_id"] == f"run-{key}"
+                    assert kwargs["team_name"] == f"team-{key}"
+                    assert kwargs["agent_name"] == key
+                    assert kwargs["team_members"] == f"members-run-{key}"
+                else:
+                    assert not {"team_run_id", "team_name", "agent_name", "team_members"}.intersection(kwargs)
