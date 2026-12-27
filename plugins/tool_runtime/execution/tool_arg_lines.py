@@ -1,33 +1,93 @@
 # -*- coding: utf-8 -*-
-"""工具参数流式进度。编辑工具统计已收到的操作行数，执行后由文件 diff 接管。"""
+"""工具参数流式进度。预览只比较已收到的变更，执行后由文件 diff 接管。"""
 
+import difflib
+import io
+import json
+import operator
 import re
+from itertools import takewhile
 from typing import Dict, Tuple
 
 _PATH_KEY_PATTERN = re.compile(r'"(?:path|file_path|file|target)"\s*:\s*"([^"]*)')
 _EDIT_FIELDS = {
-    "oldString": "del",
-    "old_string": "del",
-    "oldstring": "del",
-    "newString": "add",
-    "new_string": "add",
-    "newstring": "add",
-    "text": "add",
+    "oldString": "oldString",
+    "old_string": "oldString",
+    "oldstring": "oldString",
+    "oldText": "oldString",
+    "newString": "newString",
+    "new_string": "newString",
+    "newstring": "newString",
+    "newText": "newString",
+    "text": "text",
 }
-_LINE_FIELDS = {"write": {"content": "add"}, "edit": _EDIT_FIELDS, "multi_edit": _EDIT_FIELDS}
+_LINE_FIELDS = {"write": {"content": "text"}, "edit": _EDIT_FIELDS, "multi_edit": _EDIT_FIELDS}
+_ENDINGS = tuple("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 
 
 def _range_size(item: dict) -> int:
     """替换和删除使用闭区间，省略 end_line 表示单行。插入不占用原行。"""
-    first = item.get("start_line")
+    if item.get("action") in ("insert_before", "insert_after"):
+        return 0
+    first = item.get("start_line", item.get("line"))
     last = item.get("end_line", first)
     if type(first) is int and type(last) is int and 0 < first <= last:
         return last - first + 1
     return 0
 
 
+def _changed_lines(before: list[str], text: str, partial: bool) -> tuple[int, int]:
+    """对齐上下文。新串未闭合时，未收到的原文尾部还不能判为删除。"""
+    after = text.splitlines()
+    if not before:
+        return len(after), 0
+    # 长文件大多只改中间数行。先跳过相同前缀，避免重复行触发全表匹配。
+    start = len(list(takewhile(bool, map(operator.eq, before, after))))
+    if start == min(len(before), len(after)):
+        return len(after) - start, 0 if partial else len(before) - start
+    if partial and not text.endswith(_ENDINGS):
+        # 半行可能是下一行上下文。前缀相同的部分不应在每个词元上闪现 +1。
+        last = after[-1]
+        if last not in before and any(line.startswith(last) for line in before):
+            after.pop()
+            if len(after) == start:
+                return 0, 0
+    # 覆盖写入常在同一位置恢复原文。末尾连续三行已对齐时跳过尚未输入的原文。
+    aligned = start + 3 <= len(after) <= len(before) and before[len(after) - 3 : len(after)] == after[-3:]
+    end = len(after) if partial and aligned else len(before)
+    old, new = before[start:end], after[start:]
+    # 半截文本的最后一个 } 或空行也可能恰好出现在文件末尾，不能倒着匹配到那里。
+    suffix = 0
+    if not partial or aligned:
+        suffix = len(list(takewhile(bool, map(operator.eq, reversed(old), reversed(new)))))
+        if suffix:
+            old, new = old[:-suffix], new[:-suffix]
+    matches = difflib.SequenceMatcher(None, old, new).get_matching_blocks()
+    same = sum(block.size for block in matches)
+    # 最后一块是哨兵。只有已经对齐的下一段上下文，才能确认它之前的缺行。
+    confirmed = len(old)
+    if partial and not suffix:
+        confirmed = matches[-2].a + matches[-2].size if len(matches) > 1 else 0
+    return len(new) - same, confirmed - same
+
+
+def _item_lines(item: dict, pending: str = "", before: list[str] | None = None) -> tuple[int, int]:
+    if "oldString" in item:
+        if pending == "oldString" or "newString" not in item:
+            return 0, 0
+        return _changed_lines(item["oldString"].splitlines(), item["newString"], pending == "newString")
+    if item.get("action") == "delete":
+        return 0, _range_size(item)
+    text = item.get("text", item.get("newString"))
+    if before is not None:
+        return _changed_lines(before, text, bool(pending)) if text is not None else (0, 0)
+    # 没有原文快照时，行号编辑仍可按闭区间估算。短串只收到 new 时先等 old。
+    size = _range_size(item)
+    return len(text.splitlines()) if text and ("text" in item or size) else 0, size
+
+
 def estimate_parsed_lines(tool_name: str, args: dict) -> tuple[int, int]:
-    """实参到达时延续运行框统计，避免重新序列化整段正文。"""
+    """完整参数与增量共用同一套逐项差异计算，别名只计一次。"""
     fields = _LINE_FIELDS.get(tool_name)
     if not fields:
         return 0, 0
@@ -36,43 +96,41 @@ def estimate_parsed_lines(tool_name: str, args: dict) -> tuple[int, int]:
     for item in items if isinstance(items, list) else [args]:
         if not isinstance(item, dict):
             continue
-        if tool_name != "write":
-            deleted += _range_size(item)
-        for key, value in item.items():
-            kind = fields.get(key)
-            if not kind or not isinstance(value, str):
-                continue
-            if kind == "del":
-                deleted += len(value.splitlines())
-            elif key != "text" or item.get("action") != "delete":
-                add += len(value.splitlines())
+        normalized = {k: item[k] for k in ("action", "start_line", "end_line", "line") if k in item}
+        normalized.update({fields[k]: v for k, v in item.items() if k in fields and isinstance(v, str)})
+        plus, minus = _item_lines(normalized)
+        add += plus
+        deleted += minus
     return add, deleted
 
 
 # 字符串内按普通文本段和完整转义读取。半个转义留到下次，不把孤立反斜杠算成新行。
 _STRING_PART = re.compile(r'[^"\\]+|\\u[0-9a-fA-F]{4}|\\[^u]|"')
-_ESCAPES = {"n": "\n", "r": "\r", "f": "\f"}
+_ESCAPES = {"n": "\n", "r": "\r", "f": "\f", "b": "\b", "t": "\t"}
 _NUMBER = re.compile(r"-?[0-9]+")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 class StreamingLineCounter:
-    """每个 tool_call 独立消费新增参数，不保存正文，也不反复扫描前缀。
+    """每个调用只解析新增片段。有快照时在推送帧合并批量编辑，普通写入仅增量计数。"""
 
-    只提取根对象和 edits/corrections 数组内的操作。完整 JSON 的校验仍由接收器负责。
-    """
-
-    def __init__(self, tool_name: str):
+    def __init__(self, tool_name: str, preview=None):
         self._fields = _LINE_FIELDS.get(tool_name, {})
+        self._preview = preview
         self._depth = 0
         self._in_edits = False
         self._in_string = False
         self._key: str | None = None
         self._pending = ""
-        self._scalar = ""
+        self._field = ""
+        self._value = io.StringIO()
+        self._file = {}
+        self._item = {}
+        self._edits: list[dict] = []
+        self._combined: tuple[int, int] | None = None
+        self._add = self._deleted = 0
         self._tail = ""
-        self._range: dict[str, int] = {}
-        self._add = self._deleted = self._text = 0
-        self._delete_action = False
+        self._written = 0
 
     @staticmethod
     def supports(tool_name: str) -> bool:
@@ -82,47 +140,119 @@ class StreamingLineCounter:
     def complete(self) -> bool:
         return self._depth == 0 and not self._in_string
 
+    def snapshot_lines(self, parsed: dict | None, raw_args: str = "") -> tuple[int, int] | None:
+        """用已有参数比较快照，长 JSON 只在流结束时解析一次。失败时保留逐项估算。"""
+        if self._preview is None:
+            return None
+        try:
+            return self._preview.stats(parsed if parsed is not None else json.loads(raw_args))
+        except Exception:
+            return None
+
+    def _original(self, item: dict) -> list[str] | None:
+        if self._preview is None:
+            return None
+        try:
+            return self._preview.original(self._file, item)
+        except Exception:
+            # 预览器热卸载、引用失效等均不影响模型流和工具执行。
+            self._preview = None
+            return None
+
+    def _settle(self) -> None:
+        """数组项闭合时只更新本项。整批比较延迟到下一次进度推送。"""
+        item = self._item
+        if self._preview is not None:
+            self._edits.append(item)
+            self._combined = None
+        plus, minus = _item_lines(item, before=self._original(item) if "text" in item else None)
+        self._add += plus
+        self._deleted += minus
+        self._item = {}
+
     @property
     def lines(self) -> tuple[int, int]:
-        added = self._add + (0 if self._delete_action else self._text)
-        return added, self._deleted + _range_size(self._range)
+        if self._written:
+            return self._written, 0
+        pending = self._field if self._in_string and self._field in ("oldString", "newString", "text") else ""
+        item = self._item
+        if pending and pending != "oldString":
+            item = {**item, pending: self._string_value()}
+        if "line" in item and "action" not in item:
+            # 插入常先给 line 再给 action，在操作类型明确之前不报删除。
+            item = {k: v for k, v in item.items() if k != "line"}
+        if self._preview is not None and self._fields is _EDIT_FIELDS:
+            # 同一行的两次修改、行内删除和 replaceAll 都不能按项直接累加。
+            old, new = item.get("oldString"), item.get("newString")
+            if (
+                old
+                and new is not None
+                and (not pending or (pending == "newString" and "\n" not in old and not old.startswith(new)))
+            ):
+                stats = self.snapshot_lines({**self._file, "edits": [*self._edits, item]})
+                if stats is not None:
+                    return stats
+            if self._edits and self._combined is None:
+                self._combined = self.snapshot_lines({**self._file, "edits": self._edits}) or (
+                    self._add,
+                    self._deleted,
+                )
+        add, deleted = self._combined or (self._add, self._deleted)
+        before = self._original(item) if "text" in item or _range_size(item) else None
+        plus, minus = _item_lines(item, pending, before)
+        return add + plus, deleted + minus
 
-    def _string_part(self, part: str) -> None:
+    def _start_string(self) -> None:
+        self._in_string = True
+        self._value = io.StringIO()
         key = self._key
-        if key is None or key == "action":
-            self._scalar = (self._scalar + part)[:32]
-            return
-        kind = self._fields.get(key)
-        if not kind or not (self._depth == 1 or (self._in_edits and self._depth == 3)):
-            return
-        # 带上上一段的末字符，抵消跨块半行，同时合并切开的 CRLF。
-        extra = len((self._tail + part).splitlines()) - bool(self._tail)
-        self._tail = part[-1]
-        if kind == "del":
-            self._deleted += extra
-        elif key == "text":
-            self._text += extra
-        else:
-            self._add += extra
+        self._field = ""
+        if key is None:
+            self._field = "key"
+        elif self._depth == 1 and key in ("path", "ref", "correction_ref"):
+            self._field = key
+        elif self._depth == 1 or (self._in_edits and self._depth == 3):
+            self._field = key if key in ("action", "anchor") else self._fields.get(key, "")
+            if key == "content" and self._field and self._original({}) is None:
+                # 新文件写入无需缓存正文，保留跨块半行和 CRLF 合并所需的末字符即可。
+                self._field = "write"
+                self._tail = ""
+                self._written = 0
+
+    def _string_value(self) -> str:
+        value = self._value.getvalue()
+        if not value.isascii() and _SURROGATE.search(value):
+            # 与 json.loads 一样合并 \\uD83D\\uDE00，切片刚好落在代理对中间时等下一段。
+            if self._in_string and 0xD800 <= ord(value[-1]) <= 0xDBFF:
+                value = value[:-1]
+            return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+        return value
 
     def _read_string(self, data: str, i: int) -> int:
         """消费一个完整文本段、转义或结束引号，返回下一个读取位置。"""
         match = _STRING_PART.match(data, i)
         if not match:
-            # 合法的未完转义最长为反斜杠、u 和三个十六进制数字。
             self._pending = data[i : i + 5]
             return len(data)
         part = match[0]
+        field = self._field
         if part == '"':
             self._in_string = False
-            if self._key is None:
-                self._key = self._scalar
-            elif self._key == "action":
-                self._delete_action = self._scalar == "delete"
-        else:
+            if field == "key":
+                self._key = self._value.getvalue()
+            elif field in ("path", "ref", "correction_ref"):
+                self._file[field] = self._string_value()
+                self._combined = None
+            elif field and field != "write":
+                self._item[field] = self._string_value()
+        elif field:
             if part.startswith("\\"):
                 part = chr(int(part[2:], 16)) if part[1] == "u" else _ESCAPES.get(part[1], part[1])
-            self._string_part(part)
+            if field == "write":
+                self._written += len((self._tail + part).splitlines()) - bool(self._tail)
+                self._tail = part[-1]
+            else:
+                self._value.write(part)
         return match.end()
 
     def feed(self, delta: str) -> None:
@@ -138,8 +268,7 @@ class StreamingLineCounter:
 
             ch = data[i]
             if ch == '"':
-                self._in_string = True
-                self._tail = self._scalar = ""
+                self._start_string()
             elif ch in "{[":
                 if self._depth == 1:
                     self._in_edits = ch == "[" and self._key in ("edits", "corrections") and "text" in self._fields
@@ -147,16 +276,20 @@ class StreamingLineCounter:
                 self._key = None
             elif ch in "}]":
                 if self._in_edits and self._depth == 3:
-                    self._add, self._deleted = self.lines
-                    self._range.clear()
-                    self._text = 0
-                    self._delete_action = False
+                    self._settle()
+                    self._value = io.StringIO()
                 self._depth -= 1
                 if self._depth == 1:
                     self._in_edits = False
             elif ch == ",":
                 self._key = None
-            elif self._in_edits and self._depth == 3 and self._key in ("start_line", "end_line"):
+            elif (
+                ch == "t"
+                and (self._depth == 1 or (self._in_edits and self._depth == 3))
+                and self._key in ("replaceAll", "replace_all", "identifier")
+            ):
+                self._item["identifier" if self._key == "identifier" else "replaceAll"] = True
+            elif self._in_edits and self._depth == 3 and self._key in ("start_line", "end_line", "line"):
                 number = _NUMBER.match(data, i)
                 if number:
                     # 等分隔符到达再认定行号，避免把 118 暂读成 1，虚增删除范围。
@@ -164,14 +297,14 @@ class StreamingLineCounter:
                         self._pending = number[0][:20]
                         break
                     if len(number[0]) <= 18:
-                        self._range[self._key] = int(number[0])
+                        self._item[self._key] = int(number[0])
                     i = number.end()
                     continue
             i += 1
 
 
 def estimate_streaming_lines(tool_name: str, buffer_text: str) -> Tuple[int, int]:
-    """一次性估算半截 JSON 的操作行数，流式接收器复用同一计数器。"""
+    """一次性估算半截 JSON 的变更行数，流式接收器复用同一计数器。"""
     counter = StreamingLineCounter(tool_name)
     counter.feed(buffer_text)
     return counter.lines
@@ -251,7 +384,7 @@ def build_progress_payload(
     prev_lines: Tuple[int, int] = (0, 0),
     reuse_lines: bool = False,
 ) -> Tuple[Dict[str, object], Tuple[int, int]]:
-    """构造 progress 事件参数，并返回本次行数估计（供调用方保存以实现「只增不减」）。
+    """构造 progress 事件参数，并返回本次行数估计（同一调用的最新值）。
 
     Args:
         reuse_lines: True 时直接采用 prev_lines。内置接收器传入当前增量计数，避免重复扫描。
@@ -267,9 +400,9 @@ def build_progress_payload(
         add, dele = int(prev_lines[0]), int(prev_lines[1])
     else:
         add, dele = estimate_streaming_lines(tool_name, buffer_text)
-        # 只增不减：流式期间参数只增，已计出的值不回退（防正则失配导致数字抖动）
-        add = max(add, int(prev_lines[0]))
-        dele = max(dele, int(prev_lines[1]))
+        # 新文件只增不减。替换项收到后文后可能重新对齐，不得保留过期峰值。
+        if tool_name == "write":
+            add = max(add, int(prev_lines[0]))
     if add or dele:
         payload["_add_lines"] = add
         payload["_del_lines"] = dele

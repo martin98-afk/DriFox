@@ -872,6 +872,33 @@ class ToolExecutor:
         finally:
             reset_tool_context(context_token)
 
+    def make_line_counter(self, tool_name: str, session_id: str):
+        """快照只在工具侧使用，接收器得到当前调用的增量计数器。"""
+        from drifox_zero.capabilities.bootstrap import ensure_registered
+        from drifox_zero.capabilities.registry import CapabilityRegistry
+
+        from ..toolkit.registry import ToolRegistry
+        from .tool_arg_lines import StreamingLineCounter
+
+        entry = ToolRegistry.get_instance().get(tool_name)
+        factory = entry.metadata.get("line_preview") if entry else None
+        if not callable(factory) or not session_id:
+            return None
+        ensure_registered("tool")
+        pool = CapabilityRegistry.get_instance().build_pool(
+            surface="tool", host=self, plugin=_plugin_label_from_source(entry.source)
+        )
+        if "state.kv" not in pool:
+            return None
+        preview = factory(
+            tool_name,
+            workdir=self._resolve_session_workdir(session_id),
+            session_id=session_id,
+            window_id=getattr(self._backend, "_window_id", "") or "",
+            state_get=pool["state.kv"]["get"],
+        )
+        return StreamingLineCounter(tool_name, preview)
+
     def _resolve_session_workdir(self, session_id: str) -> str:
         """Resolve a tool call's workdir without consulting the currently bound session."""
         if session_id and self._backend is not None:

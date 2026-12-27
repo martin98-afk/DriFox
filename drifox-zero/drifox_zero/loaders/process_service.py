@@ -23,12 +23,14 @@ def snapshot_files(root, component="services"):
     services = root / component
     if services.is_symlink() or root.is_symlink():
         raise PermissionError("服务目录不允许链接")
+    # 开发环境的插件根可能是相对路径。仅在边界比较时统一解析，保留原路径供快照复制。
+    boundary = services.resolve()
     files = []
     remaining = 256 * 1024 * 1024
     for index, file in enumerate(services.rglob("*")):
         if index >= 8192:
             raise ValueError("独立服务文件过多")
-        if file.is_symlink() or not file.resolve().is_relative_to(services):
+        if file.is_symlink() or not file.resolve().is_relative_to(boundary):
             raise PermissionError("服务文件不允许链接")
         relative = file.relative_to(root)
         if file.is_dir() or "__pycache__" in relative.parts or file.suffix in {".pyc", ".pyo"}:

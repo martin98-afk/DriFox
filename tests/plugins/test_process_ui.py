@@ -35,6 +35,63 @@ def wait_for(check):
         QTest.qWait(20)
 
 
+def test_lazy_card_from_relative_install_path(qtbot, tmp_path, monkeypatch):
+    """源码启动使用 .drifox/plugins，安装后第一次打开才创建子进程。"""
+    from pathlib import Path
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DRIFOX_DATA_DIR", ".drifox")
+    registry = UIPluginRegistry()
+    path = Path(".drifox/plugins/test-remote")
+    manifest = path / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    (tmp_path / ".drifox" / "test-flag").touch()
+    layout = {"lazy": True, "cards": [{"id": "side", "container": "bottom"}]}
+    write(manifest, json.dumps({"ui_process": layout}))
+    entry = path / "ui/__init__.py"
+    entry.parent.mkdir()
+    marker = tmp_path / "clicked"
+    write(
+        entry,
+        f"""
+import os
+from pathlib import Path
+from PyQt5.QtWidgets import QPushButton, QWidget
+
+assert (Path(os.environ["DRIFOX_DATA_DIR"]) / "test-flag").is_file()
+
+class Card(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(600, 400)
+        button = QPushButton("Test", self)
+        button.setGeometry(400, 280, 100, 40)
+        button.clicked.connect(lambda: Path({str(marker)!r}).touch())
+
+def register_ui(registry):
+    registry.register_floating_card("test-remote", "side", Card)
+""",
+    )
+    widget = None
+    try:
+        assert registry.load_plugin("test-remote", path)
+        controller = registry._isolated_ui["test-remote"]
+        assert not controller.snapshot()["pending"]
+        widget = registry._floating_cards["side"].widget_class()
+        widget.resize(300, 200)
+        widget.show_card()
+        wait_for(lambda: controller.snapshot()["error"] or widget._frame is not None)
+        assert not controller.snapshot()["error"]
+        assert widget._frame is not None and controller._current.process.pid != os.getpid()
+        # 固定尺寸的子窗口被压缩为一半，点击代理上实际绘出的按钮中心。
+        qtbot.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(225, 150))
+        wait_for(marker.exists)
+    finally:
+        if widget:
+            widget.close()
+        registry.unload_plugin("test-remote")
+
+
 def test_process_ui(qapp, tmp_path):
     registry = UIPluginRegistry()
     name = "test-remote"

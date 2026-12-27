@@ -736,6 +736,7 @@ class MessageCard(SimpleCardWidget):
         # 标记：内容刚加载到viewer，首次heightChanged后滚动并清除
         self._content_just_loaded = False
         self._finished_streaming_ids: set = set()  # 防止 streaming 状态回退
+        self._tool_snapshot_lines: dict[str, tuple[int, int]] = {}
         # 欢迎卡片模式数据（set_welcome_content 时填充；切换 mode 不重建 QWebEngineView）
         self._welcome_home = False
         self._welcome_mode: str = ""
@@ -5726,6 +5727,7 @@ class MessageCard(SimpleCardWidget):
         # 错误挂载 data-streaming 属性导致样式混乱
         if tool_call_id:
             self._finished_streaming_ids.add(tool_call_id)
+            self._tool_snapshot_lines.pop(tool_call_id, None)
         # 优化：懒渲染模式下直接跳过 markdown 渲染，避免不必要的计算
         if not self._lazy_rendered or not self.viewer:
             self._pending_content = self._content_data
@@ -6919,9 +6921,12 @@ class MessageCard(SimpleCardWidget):
         add_lines = 0
         del_lines = 0
         if partial_args:
+            # tool_call_started 会再次送达无预览字段的原始参数，沿用工作线程的快照统计。
+            snapshot = partial_args.get("_snapshot_lines")
+            if isinstance(snapshot, (tuple, list)) and len(snapshot) == 2 and all(type(n) is int for n in snapshot):
+                self._tool_snapshot_lines[tool_call_id] = (snapshot[0], snapshot[1])
             display = {k: v for k, v in partial_args.items() if not k.startswith("_")}
             if display:
-                add_lines, del_lines = tool_arg_lines.estimate_parsed_lines(tool_name, display)
                 try:
                     natural = _format_natural_preview(tool_name, display)
                     if natural:
@@ -6952,9 +6957,15 @@ class MessageCard(SimpleCardWidget):
                     _fallback = _FILE_EDIT_TOOLS_FALLBACK_TEXT.get(tool_name, "")
                     preview = f"{_fallback}中" if _fallback else "准备中..."
                 char_count = args_len if args_len else len(preview)
-                # 🆕 编辑类工具的增删行数（worker 从半截 JSON 估算），取代字数显示
+                # 尚无可确认的差异时，编辑工具不显示参数字符数。
+                if tool_name in _FILE_EDIT_TOOLS_FALLBACK_TEXT:
+                    char_count = 0
                 add_lines = int(partial_args.get("_add_lines") or 0)
                 del_lines = int(partial_args.get("_del_lines") or 0)
+            if tool_call_id in self._tool_snapshot_lines:
+                add_lines, del_lines = self._tool_snapshot_lines[tool_call_id]
+            elif display:
+                add_lines, del_lines = tool_arg_lines.estimate_parsed_lines(tool_name, display)
         self._inject_tool_streaming_html(
             tool_call_id,
             tool_name,
@@ -7010,6 +7021,7 @@ class MessageCard(SimpleCardWidget):
 
     def remove_tool_streaming(self, tool_call_id: str):
         """移除工具流式块 — 工具执行完成后清理"""
+        self._tool_snapshot_lines.pop(tool_call_id, None)
         # v2：运行框是块系统里的 tool_streaming 块，移出列表即由补丁删除 DOM
         if self._uses_tool_progress_blocks() and isinstance(self._content_data, list):
             before = len(self._content_data)
@@ -7474,6 +7486,7 @@ class MessageCard(SimpleCardWidget):
         self._rendered_code_blocks = []  # 代码块缓存
         self._pending_content = None  # 待渲染内容
         self._finished_streaming_ids.clear()  # 流式 ID 集合
+        self._tool_snapshot_lines.clear()
         self._tool_args_first_seen_ids.clear()
         # 🐛 F3（次要提示 2）：工具登记集合随卡片销毁清空——否则边缘场景
         # （cleanup 后 _has_active_tools() 被误调）会因残留登记误判"仍有活跃工具"。

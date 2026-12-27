@@ -125,3 +125,14 @@ def test_unrelated_file_does_not_inherit_bindings(installed):
     assert "__builtins__" not in vars(module)
     legacy_sdk.bind_imports(module, Path(module.__file__).parent)
     assert "__builtins__" not in vars(module)
+
+
+def test_legacy_log_routes_are_read_only_and_local(installed):
+    module = ModuleType("legacy_query")
+    module.__file__ = str(installed / "tools/query.py")
+    legacy_sdk.bind_imports(module, installed)
+    exec("from app.core.infra.logging_setup import LOG_ROUTES", vars(module))
+    assert isinstance(module.LOG_ROUTES, tuple)
+    assert "mcp.log" in {name for name, _, _ in module.LOG_ROUTES}
+    with pytest.raises(ImportError):
+        exec("from app.core.infra.logging_setup import setup_logging", vars(module))

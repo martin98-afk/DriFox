@@ -64,8 +64,27 @@ class _Binding:
         self.window_id = window_id
         self.main_widget = main_widget
         self.manager = manager
-        # [(signal, slot)]，解绑时逐个 disconnect
-        self.connections: List[Tuple[Any, Any]] = []
+        # 管理器与运行中的执行器可以比本次 UI 加载活得更久，按任务单独撤销订阅。
+        self.connections: Dict[str, List[Tuple[Any, str, Any]]] = {}
+
+    def connect(self, source, name: str, slot, task_id: str = "") -> None:
+        signal = getattr(source, name, None)
+        if signal is None:
+            return
+        try:
+            signal.connect(slot)
+            # Qt 发送者可能先于完成通知释放，不能缓存悬空的 pyqtBoundSignal。
+            self.connections.setdefault(task_id, []).append((source, name, slot))
+        except RuntimeError, TypeError:
+            logger.warning(f"[system-subagent] 信号连接失败 {signal}")
+
+    def disconnect(self, task_id: str) -> None:
+        for source, name, slot in self.connections.pop(task_id, []):
+            try:
+                if _alive(source):
+                    getattr(source, name).disconnect(slot)
+            except RuntimeError, TypeError, AttributeError:
+                pass
 
 
 class SubAgentRunBridge(QObject):
@@ -195,45 +214,39 @@ class SubAgentRunBridge(QObject):
     def _bind(self, window_id: str, main_widget: Any, manager: Any) -> None:
         binding = _Binding(window_id, main_widget, manager)
 
-        def _connect(signal, slot) -> None:
-            try:
-                signal.connect(slot)
-                binding.connections.append((signal, slot))
-            except (RuntimeError, TypeError) as e:
-                logger.warning(f"[system-subagent] 信号连接失败 {signal}: {e}")
-
-        _connect(
-            manager.task_started,
-            lambda tid, name, desc, _wid=window_id: self._on_task_started(_wid, tid, name, desc),
+        binding.connect(
+            manager,
+            "task_started",
+            lambda tid, name, desc: self._on_task_started(window_id, tid, name, desc),
         )
-        _connect(
-            manager.task_finished,
-            lambda tid, result, _wid=window_id: self._on_task_finished(_wid, tid, result),
+        binding.connect(manager, "task_finished", lambda tid, result: self._on_task_finished(window_id, tid, result))
+        binding.connect(
+            manager,
+            "delivery_status",
+            lambda tid, status: self._on_delivery_status(window_id, tid, status),
         )
-        delivery_signal = getattr(manager, "delivery_status", None)
-        if delivery_signal is not None:
-            _connect(
-                delivery_signal,
-                lambda tid, status, _wid=window_id: self._on_delivery_status(_wid, tid, status),
-            )
         self._bindings[window_id] = binding
         logger.debug(f"[system-subagent] 运行面板已绑定窗口 {window_id}")
 
-        # 补投影：绑定建立前已在跑的任务（插件晚加载 / 心跳间隙）
-        for task_id, rec in list(self._tasks.items()):
-            if rec.get("window_id") == window_id:
-                self._project(window_id, task_id)
+        # 先订阅，再补当前任务。UI 热重载只会创建新桥，不会重发 task_started。
+        for task_id, executor in list(getattr(manager, "_running_tasks", {}).items()):
+            self._on_task_started(
+                window_id,
+                task_id,
+                getattr(executor, "agent_name", ""),
+                getattr(executor, "task_description", ""),
+                restore=True,
+            )
 
-    @staticmethod
-    def _unbind(binding: Optional[_Binding]) -> None:
+    def _unbind(self, binding: Optional[_Binding]) -> None:
         if binding is None:
             return
-        for signal, slot in binding.connections:
-            try:
-                signal.disconnect(slot)
-            except RuntimeError, TypeError:
-                pass
-        binding.connections.clear()
+        for key in list(binding.connections):
+            binding.disconnect(key)
+        for task_id, task in list(self._tasks.items()):
+            if task["window_id"] == binding.window_id:
+                self._tasks.pop(task_id)
+                self._task_rows.pop(task_id, None)
 
     # ── manager 事件 ──
 
@@ -261,12 +274,16 @@ class SubAgentRunBridge(QObject):
                 return tid
         return task_id
 
-    def _on_task_started(self, window_id: str, task_id: str, agent_name: str, task_description: str) -> None:
+    def _on_task_started(
+        self, window_id: str, task_id: str, agent_name: str, task_description: str, *, restore: bool = False
+    ) -> None:
         binding = self._bindings.get(window_id)
-        if binding is None:
+        if binding is None or task_id in self._tasks:
             return
         manager = binding.manager
         executor = getattr(manager, "_running_tasks", {}).get(task_id)
+        if restore and executor is None:
+            return
 
         model_name = ""
         if executor is not None:
@@ -304,32 +321,50 @@ class SubAgentRunBridge(QObject):
             "started_at": float(getattr(executor, "start_time", None) or time.time()),
         }
 
-        # 执行器实时信号：工具计数与上下文用量（连接随执行器销毁自动失效）
         if executor is not None:
-            try:
-                executor.tool_call_started.connect(
-                    lambda tid, name, args, _wid=window_id: self._on_tool_call(_wid, tid)
-                )
-            except RuntimeError, TypeError:
-                pass
-            try:
-                executor.token_usage_updated.connect(
-                    lambda tid, pt, ct, tt, _wid=window_id: self._on_token_usage(_wid, tid, tt)
-                )
-            except RuntimeError, TypeError:
-                pass
-            try:
-                executor.retry_status.connect(lambda tid, msg, _wid=window_id: self._on_retry_status(_wid, tid, msg))
-            except RuntimeError, TypeError:
-                pass
-            try:
-                executor.activity_updated.connect(
-                    lambda tid, phase, detail, _wid=window_id: self._on_activity_updated(_wid, tid, phase, detail)
-                )
-            except RuntimeError, TypeError, AttributeError:
-                pass
+            binding.connect(
+                executor,
+                "tool_call_started",
+                lambda tid, name, args: self._on_tool_call(window_id, tid),
+                task_id,
+            )
+            binding.connect(
+                executor,
+                "token_usage_updated",
+                lambda tid, pt, ct, tt: self._on_token_usage(window_id, tid, tt),
+                task_id,
+            )
+            binding.connect(
+                executor,
+                "retry_status",
+                lambda tid, msg: self._on_retry_status(window_id, tid, msg),
+                task_id,
+            )
+            binding.connect(
+                executor,
+                "activity_updated",
+                lambda tid, phase, detail: self._on_activity_updated(window_id, tid, phase, detail),
+                task_id,
+            )
+            if restore:
+                self._restore_progress(task_id, executor)
 
         self._project(window_id, task_id)
+
+    def _restore_progress(self, task_id: str, executor: Any) -> None:
+        """只读取在途任务的摘要，不查询日志或发起新任务。"""
+        rec = self._tasks[task_id]
+        phase = getattr(executor, "_activity_phase", "")
+        detail = getattr(executor, "_activity_detail", "")
+        rec.update(phase=phase, phase_detail=detail, status=detail or _PHASE_LABELS.get(phase, phase))
+        summary = getattr(executor, "get_summary", None)
+        if callable(summary):
+            try:
+                info = summary()
+                rec["tool_count"] = int(info.get("tool_call_count") or 0)
+                rec["context"] = str(info.get("context_usage") or "")
+            except Exception as exc:
+                logger.debug(f"[system-subagent] 恢复运行摘要失败 {task_id}: {exc}")
 
     def _on_tool_call(self, window_id: str, task_id: str) -> None:
         rec = self._tasks.get(task_id)
@@ -399,6 +434,7 @@ class SubAgentRunBridge(QObject):
         success = True
         binding = self._bindings.get(window_id)
         if binding is not None:
+            binding.disconnect(task_id)
             # 主程序的归档槽（mark_task_finished）会先把 executor 从 _running_tasks
             # 弹出，槽序在主程序之后时读不到 executor；先查归档表里的 error。
             entry = getattr(binding.manager, "_finished_tasks", {}).get(task_id) or {}

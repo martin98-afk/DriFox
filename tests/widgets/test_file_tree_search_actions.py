@@ -120,7 +120,7 @@ def test_toolbar_create_in_populated_root(tree, tmp_path, qtbot, monkeypatch, di
     tree._on_refresh()
     qtbot.waitUntil(lambda: tree._proxy_model.rowCount() == 1)
     name = "drafts" if directory else "draft.md"
-    monkeypatch.setattr(cards.QInputDialog, "getText", lambda *args: (name, True))
+    monkeypatch.setattr(cards, "_styled_input_dialog", lambda *args, **kwargs: (name, True))
     qtbot.mouseClick(tree._create_btn, Qt.LeftButton)
     menu = QApplication.activePopupWidget()
     assert menu is not None
@@ -132,16 +132,50 @@ def test_toolbar_create_in_populated_root(tree, tmp_path, qtbot, monkeypatch, di
 
 
 def test_empty_create(tree, tmp_path, qtbot, monkeypatch):
-    monkeypatch.setattr(cards.QInputDialog, "getText", lambda *args: ("notes", True))
+    monkeypatch.setattr(cards, "_styled_input_dialog", lambda *args, **kwargs: ("notes", True))
     qtbot.mouseClick(tree._new_folder, Qt.LeftButton)
     assert (tmp_path / "notes").is_dir()
     assert tree._stack.currentWidget() is tree._scroll_area
     assert tree._proxy_model.index(0, 0).data() == "notes"
 
 
+def test_styled_input_dialog_uses_theme_mask_and_returns_text(tree):
+    """新建文件/文件夹的输入弹窗走 MaskDialogBase 主题样式，而非原生 QInputDialog"""
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QDialog
+
+    seen = {}
+
+    def find_dialog():
+        for dlg in tree.findChildren(QDialog):
+            if hasattr(dlg, "_edit"):
+                return dlg
+        return None
+
+    def confirm():
+        dialog = find_dialog()
+        seen["themed"] = dialog is not None and dialog.widget.objectName() == "fileTreeStyledDialog"
+        dialog._edit.setText("  demo.md  ")
+        dialog._accept()
+
+    QTimer.singleShot(50, confirm)
+    text, ok = cards._styled_input_dialog(
+        tree._colors, "新建文件", hint="请输入文件名", parent_widget=tree
+    )
+    assert seen["themed"]
+    assert ok and text.strip() == "demo.md"
+
+    def cancel():
+        find_dialog().reject()
+
+    QTimer.singleShot(50, cancel)
+    text, ok = cards._styled_input_dialog(tree._colors, "新建文件", parent_widget=tree)
+    assert not ok and text == ""
+
+
 def test_create_selects_entry_and_explains_hidden_file(tree, tmp_path, qtbot, monkeypatch):
     names = iter(["report.md", ".config", "report.md", "readonly"])
-    monkeypatch.setattr(cards.QInputDialog, "getText", lambda *args: (next(names), True))
+    monkeypatch.setattr(cards, "_styled_input_dialog", lambda *args, **kwargs: (next(names), True))
     notices = []
     errors = []
     monkeypatch.setattr(tree, "_notify", lambda message, **kwargs: notices.append(message))

@@ -75,6 +75,29 @@ def test_expanded_todo_list_does_not_fill_bottom_aligned_chat(qapp):
         qapp.processEvents()
 
 
+def test_todo_collapse_clips_rows_without_changing_spacing(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    host = QWidget()
+    qtbot.addWidget(host)
+    panel = _load_todo_panel_cls()(host)
+    QVBoxLayout(host).addWidget(panel, 0, Qt.AlignTop)
+    host.resize(640, 720)
+    panel.update_todos(_todos(6))
+    panel._set_collapsed(False)
+    host.show()
+    qtbot.waitExposed(host)
+    body = panel._list_wrap
+    rows = [panel._list_layout.itemAt(i).widget() for i in range(6)]
+    original = [row.geometry() for row in rows]
+    full = body.height()
+    panel._on_collapse_clicked()
+    anim = panel._motion._anim
+    anim.pause()
+    anim.setCurrentTime(anim.duration() // 2)
+    qtbot.waitUntil(lambda: 0 < body.height() < full)
+    assert [row.geometry() for row in rows] == original
+
+
 def test_real_card_disclosure_frames_and_reversal(qapp, monkeypatch):
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     host = QWidget()

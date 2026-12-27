@@ -17,6 +17,7 @@
     "service.conversation_engine:activity",
     "service.conversation_engine:activity_feed",
     "service.conversation_engine:agents",
+    "service.conversation_engine:agent_runtimes",
     "service.conversation_engine:approval_review",
     "service.conversation_engine:builtin_commands",
     "service.conversation_engine:chat_session",

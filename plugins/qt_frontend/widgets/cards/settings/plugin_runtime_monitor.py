@@ -350,6 +350,7 @@ def _describe(data):
             reasons = {
                 "unsupported_initializer": "不支持在线执行该初始化表达式",
                 "callback_signature_changed": "回调参数或同步方式已改变。请保持原签名，新参数可用带默认值的仅关键字参数。",
+                "dataclass_field_changed": "数据类字段已改变，构造函数仍使用旧版。请重启后加载新定义。",
                 "closure_changed": "回调捕获的变量已改变。请恢复原闭包，或重启后加载新定义。",
                 "definition_rejected": "定义不兼容或运行时绑定已改变",
                 "syntax_error": "源码存在语法错误",

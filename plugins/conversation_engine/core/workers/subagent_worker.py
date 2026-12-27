@@ -25,6 +25,7 @@ PROVIDER_MANAGED_KEYS = constants.PROVIDER_MANAGED_KEYS
 QUOTA_EXCLUDE_KEYS = constants.provider_quota_exclude_keys
 from ..context.budget import check_request_budget
 from ..conversation.message_content import extract_reasoning_delta
+from ..conversation.subagent_quote import visible_reply
 from ...dependencies import startup_probe
 from ..modelmeta.model_capabilities import (
     ABSOLUTE_FALLBACK_CEILING,
@@ -651,7 +652,7 @@ class SubAgentExecutor(dispatch.Worker):
             # run() 最外层 except，由 error_occurred 出口统一结算（DB 落 error 态）。
             while True:
                 try:
-                    result = self._execute_agent_loop(messages, tools, self.llm_config)
+                    result = self._execute_agent_loop(messages, tools, self.llm_config) or "无执行结果"
                 except Exception:
                     if self._is_cancelled:
                         break  # 流或退避被打断，统一按 cancel(reason) 归档。
@@ -692,7 +693,7 @@ class SubAgentExecutor(dispatch.Worker):
                 return
 
             # 直接使用执行结果（迭代结束时已自动总结）
-            self._last_result = result if result else "无执行结果"
+            self._last_result = result
 
             # 任务完成，保存最终状态
             if self._log_store_callback:
@@ -755,6 +756,8 @@ class SubAgentExecutor(dispatch.Worker):
     def send_parent(self, kind, message):
         if self.thread_store is None or self._is_cancelled:
             raise ValueError("当前子任务没有可用的父会话")
+        if isinstance(message, str):
+            message = visible_reply(message)
         event_id = self.thread_store.publish(self.task_id, kind, message)
         if kind == "question":
             self._parent_questions.append(event_id)
@@ -803,7 +806,6 @@ class SubAgentExecutor(dispatch.Worker):
             store.checkpoint(self.task_id, current_messages)
         self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
         response_content = ""
-        current_reasoning = ""  # DeepSeek V4 thinking mode
         iteration_count = 0
         # 工具「本轮收尾」请求（ToolResult.end_turn），每次任务重置
         self._end_turn_requested = False
@@ -879,10 +881,7 @@ class SubAgentExecutor(dispatch.Worker):
                     if current_reasoning:
                         reply["reasoning_content"] = current_reasoning
                     store.checkpoint(self.task_id, [*current_messages, reply])
-                # 【修复】将 reasoning_content 以 <think> 标签嵌入结果文本，
-                # 前端 _inject_think_cards 会自动渲染为可折叠思考块
-                if current_reasoning:
-                    return f"<think>{current_reasoning}</think>\n\n{response_content}"
+                # 思考已单独记入本轮日志和检查点。收件箱、任务摘要和父模型只接收正文。
                 return response_content
 
             # DeepSeek V4 thinking mode: 需要传递 reasoning_content
@@ -946,18 +945,12 @@ class SubAgentExecutor(dispatch.Worker):
             # 工具请求本轮收尾（ToolResult.end_turn）：不再发起下一轮 API 调用
             if getattr(self, "_end_turn_requested", False):
                 self._add_log("progress", "工具要求本轮收尾，提前结束子代理循环")
-                if current_reasoning:
-                    return f"<think>{current_reasoning}</think>\n\n{response_content}"
                 return response_content
             # [T4-3] 已删除 `QCoreApplication.processEvents()` 与 `time.sleep(0.2)`：
             # 本循环运行在子智能体的 QThread 子线程里，子线程没有 Qt 事件循环，
             # processEvents() 是纯空转；sleep 只阻塞子线程自己，对主线程无任何
             # 让出效果，却让每轮工具循环多花 200ms。勿回加。
 
-        # 【修复】将 reasoning_content 以 <think> 标签嵌入结果文本，
-        # 前端 _inject_think_cards 会自动渲染为可折叠思考块
-        if current_reasoning:
-            return f"<think>{current_reasoning}</think>\n\n{response_content}"
         return response_content
 
     # ===== LoopPolicy 接入（scope="subagent"）=====
@@ -1048,9 +1041,7 @@ class SubAgentExecutor(dispatch.Worker):
 
     def _filter_thinking_content(self, content: str) -> str:
         """过滤掉思考内容，只保留纯回复"""
-        if not content:
-            return content
-        return _THINKING_PATTERN.sub("", content)
+        return visible_reply(content)
 
     def _serialize_for_api(self, messages: List[Dict], llm_config: Dict = None, revoke_after: bool = True):
         """序列化单入口（Phase C）：adapter flags → serializer_id → 序列化器 → SerializeResult。
@@ -2180,6 +2171,7 @@ class ExternalSubAgentExecutor(SubAgentExecutor):
             result = self.execute_turn(history, llm_config.get("model") or "")
         if not isinstance(result, str):
             raise TypeError("外部执行器须返回文本")
+        result = visible_reply(result)
         if self.thread_store is not None and not self.cancelled:
             self.thread_store.checkpoint(self.task_id, [*history, {"role": "assistant", "content": result}])
         return result

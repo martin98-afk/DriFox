@@ -52,6 +52,7 @@ _PY_SUBDIRS = frozenset(
         "serializers",
         "gateways",
         "engines",
+        "agent_runtimes",
         "context_tiers",
         "budget_resolvers",
     }

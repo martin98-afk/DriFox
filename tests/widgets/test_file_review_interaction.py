@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from plugins.qt_frontend.widgets import file_undo_review, ui_helpers
 from plugins.qt_frontend.widgets.diff_report_task import DiffReportQueue
@@ -110,6 +110,56 @@ def test_close_with_pending_selection_drops_both_previews(qtbot, review, delayed
         release.set()
     assert len(calls) == 1
     load.assert_not_called()
+
+
+def test_more_files_clips_rows_and_reverses(qtbot, monkeypatch, owner, changes):
+    monkeypatch.setattr(panel_module.Animations, "motion_enabled", staticmethod(lambda: True))
+    panel = panel_module.FileChangesPanel(owner)
+    QVBoxLayout(owner).addWidget(panel, 0, Qt.AlignTop)
+    owner.resize(660, 760)
+    rows = changes + [dict(changes[0], path=f"extra{i}.py") for i in range(5)]
+    panel.set_changes(rows, owner, "test")
+    owner.show()
+    qtbot.waitExposed(owner)
+    first = panel.files.itemAt(0).widget()
+    pitch = panel.files.itemAt(1).widget().y() - first.y()
+    closed = panel.more.y()
+    positions = []
+    panel.heightChanged.connect(lambda: positions.append(panel.sizeHint().height()))
+    panel.more.setFocus()
+    qtbot.keyClick(panel.more, Qt.Key_Space)
+    motion = panel._file_motion
+    motion.pause()
+    qtbot.waitUntil(lambda: panel.files.count() == len(rows))
+    motion.setCurrentTime(motion.duration() // 3)
+    qtbot.waitUntil(lambda: panel.more.y() > closed)
+    full = closed + 5 * pitch
+    assert closed < panel.more.y() < full
+    assert [panel.files.itemAt(i).widget().y() for i in range(8)] == [first.y() + i * pitch for i in range(8)]
+    mid = panel.sizeHint().height()
+    panel.more.click()
+    assert abs(panel.sizeHint().height() - mid) <= 1
+    qtbot.waitUntil(lambda: panel.files.count() == 3 and panel.more.y() == closed)
+    assert first is panel.files.itemAt(0).widget()
+    assert len(set(positions)) >= 3
+
+    panel.more.click()
+    qtbot.waitUntil(lambda: panel.more.y() == full and motion.state() == motion.Stopped)
+    panel.more.click()
+    motion.pause()
+    motion.setCurrentTime(motion.duration() // 3)
+    qtbot.waitUntil(lambda: panel.more.y() < full)
+    panel.set_changes([dict(rows[0], additions=7), *rows[1:]], owner, "test")
+    assert first._added.text() == "+7"
+    assert panel.files.count() == 8 and panel.more.y() > closed
+    panel.more.click()
+    qtbot.waitUntil(lambda: panel.more.y() == full and motion.state() == motion.Stopped)
+    monkeypatch.setattr(panel_module.Animations, "motion_enabled", staticmethod(lambda: False))
+    panel.more.click()
+    assert panel.files.count() == 3
+    panel.more.click()
+    qtbot.waitUntil(lambda: panel.files.count() == len(rows))
+    assert panel.sizeHint().height() >= full
 
 
 def test_keeps_updated_row_and_cancels_pending_batches(qtbot, monkeypatch, owner, changes):

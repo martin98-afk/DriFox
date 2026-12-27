@@ -18,6 +18,8 @@ from drifox_zero.loaders import _service_code
 from drifox_zero.loaders._entrypoint import call_entry, execute_entry
 from drifox_zero.loaders._source_file import read_source
 
+from ._trial import ServiceSetups, prepare_injections
+
 logger = logging.getLogger(__name__)
 
 
@@ -162,7 +164,10 @@ def _stage(reg, plugin, scope, *, standalone, surface):
         raise TypeError(f"{plugin.name} 缺少 apply 或 register_services 入口")
     from ._entrypoint import check_health
 
-    check_health(module)
+    if scope.pending_setups.injections:
+        scope.pending_setups.health = lambda: check_health(module)
+    else:
+        check_health(module)
 
 
 def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, current=None):
@@ -206,9 +211,13 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, curren
             if plugin.name in candidates:
                 raise ValueError(f"重复的服务入口 {plugin.name}")
             scope = candidates[plugin.name] = PluginScope(plugin.name, "services")
-            scope.pending_setups = {}
+            scope.pending_setups = ServiceSetups()
             scope._service_inputs = {}
             _stage(reg, plugin, scope, standalone=standalone, surface=surface)
+        validate = prepare_injections(reg, previous, candidates)
+        for scope in candidates.values():
+            if scope.pending_setups.health is not None:
+                scope.pending_setups.health()
         # 整批注册、健康检查完成后统一复核。后一个插件也可能改写先前入口或子模块。
         for plugin in plugins:
             scope = candidates[plugin.name]
@@ -237,6 +246,8 @@ def _load_batch(reg, plugins, *, standalone=False, remove=(), owner=None, curren
                 candidate = candidates.get(name)
                 if reg._service_scopes.get(name) is not prior or (candidate and candidate.closed):
                     raise RuntimeError(f"{name} 在试载期间已被替换或卸载")
+            if validate is not None:
+                validate()
             retired = list(reversed(previous.values()))
             commit = prepare_swap(reg, retired, candidates.values())
             notify = commit()

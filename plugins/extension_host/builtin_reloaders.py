@@ -394,8 +394,8 @@ def _reload_gateways(ctx: ReloadContext) -> Any:
     return False
 
 
-def _reload_context_policies(ctx: ReloadContext) -> Any:
-    """两类贡献各自替换，仅整插件卸载时由宿主分别派发清理。"""
+def _reload_runtime_component(ctx: ReloadContext) -> Any:
+    """按组件各自替换，仅整插件卸载时由宿主分别派发清理。"""
     from .loaders.runtime_component_loader import _persistent_loader
 
     loader = _persistent_loader(ctx.component)
@@ -447,8 +447,9 @@ def register_builtin_reloaders(registry: ComponentReloaderRegistry) -> None:
         "transports": _reload_transports,
         "stream_sinks": _reload_stream_sinks,
         "engines": _reload_engines,
-        "context_tiers": _reload_context_policies,
-        "budget_resolvers": _reload_context_policies,
+        "agent_runtimes": _reload_runtime_component,
+        "context_tiers": _reload_runtime_component,
+        "budget_resolvers": _reload_runtime_component,
         # 发现结果已由 PluginManager 刷新。绘制入口只在下次启动的独立进程加载。
         "startup_animation": lambda ctx: True,
     }

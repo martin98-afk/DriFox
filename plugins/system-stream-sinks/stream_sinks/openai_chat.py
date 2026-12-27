@@ -443,42 +443,60 @@ class OpenAIChatStreamSink:
 
                 name = buffer["function"]["name"]
                 raw_args = buffer["function"]["arguments"]
-                if name and raw_args:
+                # 完整参数之后可能还有单独的空白包。原文照常保留，避免重新创建空计数器覆盖末帧。
+                # 尚在 JSON 字符串中的空格则必须继续喂给原来的计数器。
+                padding = tc_id not in line_counters and not args_delta.strip() and StreamingLineCounter.supports(name)
+                if name and raw_args and not padding:
                     args_len = len(raw_args)
                     # 短对象仅在可能闭合时预览。保留 buffer 到流结束，防止后续
                     # 片段被丢弃，或仅凭合法前缀就执行了写操作。
-                    parsed = False
+                    parsed_args = None
                     if args_len <= 1000 and args_delta and raw_args.rstrip().endswith("}"):
                         try:
-                            parsed_args = json.loads(raw_args)
+                            obj = json.loads(raw_args)
+                            if isinstance(obj, dict):
+                                parsed_args = obj
                         except ValueError:
                             pass
-                        else:
-                            if isinstance(parsed_args, dict):
-                                parsed = True
-                                line_counters.pop(tc_id, None)
-                                ctx.emit("tool_args_updated", tc_id, name, parsed_args)
 
-                    if not parsed:
-                        # 每个调用独立消费新增片段。节流只影响推送，最后一包不受时间门槛限制。
-                        counter = line_counters.get(tc_id)
-                        if counter is None and StreamingLineCounter.supports(name):
-                            counter = line_counters[tc_id] = StreamingLineCounter(name)
-                        if counter is not None:
-                            counter.feed(args_delta)
-                        prev = ctx.last_progress_len.get(tc_id, 0)
-                        now_ms = time.monotonic() * 1000.0
-                        flush = counter is not None and counter.complete and args_len > prev
-                        if flush or should_emit_progress(prev, args_len, ctx.last_progress_ts.get(tc_id, 0.0), now_ms):
-                            ctx.last_progress_len[tc_id] = args_len
-                            ctx.last_progress_ts[tc_id] = now_ms
-                            lines = counter.lines if counter is not None else (0, 0)
+                    # 每个调用独立消费新增片段。节流只影响推送，最后一包不受时间门槛限制。
+                    counter = line_counters.get(tc_id)
+                    if counter is None and StreamingLineCounter.supports(name):
+                        factory = getattr(ctx, "make_line_counter", None)
+                        try:
+                            counter = factory(name) if callable(factory) else None
+                        except Exception as exc:
+                            logger.debug(f"[StreamSink] 跳过快照预览 {name}: {type(exc).__name__}")
+                        counter = line_counters[tc_id] = counter or StreamingLineCounter(name)
+                    if counter is not None and parsed_args is None:
+                        counter.feed(args_delta)
+                    prev = ctx.last_progress_len.get(tc_id, 0)
+                    now_ms = time.monotonic() * 1000.0
+                    flush = counter is not None and counter.complete and args_len > prev
+                    if (
+                        parsed_args is not None
+                        or flush
+                        or should_emit_progress(prev, args_len, ctx.last_progress_ts.get(tc_id, 0.0), now_ms)
+                    ):
+                        ctx.last_progress_len[tc_id] = args_len
+                        ctx.last_progress_ts[tc_id] = now_ms
+                        snapshot = None
+                        if counter is not None and (parsed_args is not None or flush):
+                            snapshot = counter.snapshot_lines(parsed_args, raw_args)
+                            line_counters.pop(tc_id, None)
+                        if parsed_args is not None:
+                            progress_args = parsed_args
+                        else:
+                            lines = snapshot or (counter.lines if counter is not None else (0, 0))
                             progress_args, _ = build_progress_payload(
                                 name, raw_args, args_len, extract_partial_path(raw_args), lines, reuse_lines=True
                             )
                             ctx.last_est_len[tc_id] = args_len
                             ctx.last_line_est[tc_id] = lines
-                            ctx.emit("tool_args_updated", tc_id, name, progress_args)
+                        if snapshot is not None:
+                            # 仅进度事件携带，绝不写回传给工具和模型的 arguments。
+                            progress_args["_snapshot_lines"] = snapshot
+                        ctx.emit("tool_args_updated", tc_id, name, progress_args)
 
                 chunk_count += 1
                 _check_mem_diag()

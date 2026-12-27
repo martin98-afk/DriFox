@@ -8,6 +8,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QPointF, QSize, Qt, QThreadPool, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
+    QWIDGETSIZE_MAX,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -196,6 +197,14 @@ class _FileChangeRow(QFrame):
         super().keyPressEvent(event)
 
 
+class _FileGrid(QGridLayout):
+    """外层只裁切底部，避免过渡中 Qt 把文件行挤在一起。"""
+
+    def setGeometry(self, rect):
+        extra = max(0, self.sizeHint().height() - rect.height())
+        super().setGeometry(rect.adjusted(0, 0, 0, extra))
+
+
 class FileChangesPanel(QFrame):
     heightChanged = pyqtSignal()
     summaryChanged = pyqtSignal()
@@ -218,11 +227,15 @@ class FileChangesPanel(QFrame):
         self._row_timer.timeout.connect(self._append_rows)
         self._row_root = None
         self._reports = None
-        self.files = QGridLayout()
+        self._file_wrap = QWidget(self)
+        self.files = _FileGrid(self._file_wrap)
+        self.files.setContentsMargins(0, 0, 0, 0)
         self.files.setColumnStretch(0, 1)
         self.files.setHorizontalSpacing(8)
         self.files.setVerticalSpacing(1)
-        body_layout.addLayout(self.files)
+        body_layout.addWidget(self._file_wrap)
+        self._file_motion = QVariantAnimation(self)
+        self._file_motion.valueChanged.connect(self._step_files)
         self.more = QPushButton(self)
         self.more.setObjectName("moreFiles")
         self.more.setCursor(Qt.PointingHandCursor)
@@ -316,6 +329,8 @@ class FileChangesPanel(QFrame):
         self.host, self.session_id = host, sid
         if not rebound and self.rows == rows:
             return
+        if rebound or len(rows) <= 3:
+            self._stop_files()
         self.rows = rows
         self.summaryChanged.emit()
         self._render_rows()
@@ -346,9 +361,59 @@ class FileChangesPanel(QFrame):
         }
 
     def toggle_files(self):
+        self._row_timer.stop()
+        self._file_motion.stop()
         self.expanded = not self.expanded
         Style.style_more(self.more, self.expanded)
-        self._render_rows()
+        if not self.isVisible() or len(self.rows) <= 3 or not Animations.motion_enabled():
+            self._stop_files()
+            self._render_rows()
+            return
+
+        # 先锁住当前可见高度再增行；收起时保留后续行，等裁切到前三行才回收。
+        start = self._file_wrap.height()
+        self._file_wrap.setMaximumHeight(start)
+        if self.expanded:
+            self._render_rows()
+        else:
+            self._retained_rows = self.files.count()
+            self._update_more()
+        self._file_height = float(start)
+        self._file_progress = 0.0
+        if not retarget(
+            self._file_motion,
+            0.0,
+            1.0,
+            duration=Animations.ENTER_MS if self.expanded else Animations.EXIT_MS,
+            curve=Animations.EASE_ENTER if self.expanded else Animations.EASE_EXIT,
+            on_finished=self._finish_files,
+        ):
+            self._finish_files()
+
+    def _step_files(self, progress):
+        # 大清单分帧建行，按剩余进度追随最新自然高度，不因新一批到达重启动画。
+        if self.expanded:
+            target = self.files.sizeHint().height()
+        else:
+            target = sum(self.files.itemAt(i).sizeHint().height() for i in range(3)) + 2 * self.files.verticalSpacing()
+        fraction = (progress - self._file_progress) / (1.0 - self._file_progress)
+        self._file_progress = progress
+        self._file_height += (target - self._file_height) * fraction
+        height = round(self._file_height)
+        if height != self._file_wrap.maximumHeight():
+            self._file_wrap.setMaximumHeight(height)
+            self._notify_height()
+
+    def _stop_files(self):
+        self._file_motion.stop()
+        self._file_wrap.setMaximumHeight(QWIDGETSIZE_MAX)
+
+    def _finish_files(self):
+        self._stop_files()
+        if self.expanded:
+            self._notify_height()
+        else:
+            self._render_rows()
 
     def _session_workdir(self):
         """按面板归属会话取工作目录；后台会话不能用窗口当前会话的目录。"""
@@ -364,10 +429,16 @@ class FileChangesPanel(QFrame):
                 return path
         return self.host._get_current_workdir()
 
+    def _row_limit(self):
+        if self.expanded:
+            return len(self.rows)
+        # 收起期间的后台更新仍复用可见行，不提前删掉裁切区内的文件。
+        return min(self._retained_rows if self._file_motion.state() != QVariantAnimation.Stopped else 3, len(self.rows))
+
     def _render_rows(self):
         self._row_timer.stop()
         root = self._session_workdir()
-        limit = len(self.rows) if self.expanded else min(3, len(self.rows))
+        limit = self._row_limit()
         # 后台统计刷新和开合都保留相同的前缀。更新统计时不重建已有的文件行。
         keep = 0
         geometry_changed = False
@@ -386,30 +457,36 @@ class FileChangesPanel(QFrame):
             widget.hide()
             widget.deleteLater()
             geometry_changed = True
-        self.more.setVisible(len(self.rows) > 3)
-        text = "收起" if self.expanded else f"展开其余 {max(0, len(self.rows) - 3)} 个文件"
-        if self.more.text() != text:
-            self.more.setText(text)
-            geometry_changed = True
-        if geometry_changed:
-            self._fit_actions(self.width())
+        button_changed = self._update_more()
         if keep < limit:
             self._append_rows()
-        elif geometry_changed:
+        elif geometry_changed or button_changed:
             self._notify_height()
+
+    def _update_more(self):
+        self.more.setVisible(len(self.rows) > 3)
+        text = "收起" if self.expanded else f"展开其余 {max(0, len(self.rows) - 3)} 个文件"
+        if self.more.text() == text:
+            return False
+        self.more.setText(text)
+        self._fit_actions(self.width())
+        return True
 
     def _append_rows(self):
         # 小清单一次可用。大批量更改分帧建行，下一拍只读取最新数据。
         deadline = perf_counter() + 0.003
         root = self._row_root
-        limit = len(self.rows) if self.expanded else min(3, len(self.rows))
+        limit = self._row_limit()
         for index in range(self.files.count(), limit):
             change = self.rows[index]
             path = Path(change["path"])
             display = path.relative_to(root) if root and path.is_relative_to(root) else path
-            row = _FileChangeRow(path, display, change, self)
+            row = _FileChangeRow(path, display, change, self._file_wrap)
             row.activated.connect(self._open_row_diff)
             self.files.addWidget(row, index, 0, 1, 3)
+            # 已显示的父控件下 Qt 默认下一拍才 show，新行要参与本帧的高度测量。
+            if self._file_wrap.isVisible():
+                row.show()
             if index >= 5 and index + 1 < limit and perf_counter() >= deadline:
                 self._row_timer.start(1)
                 break
@@ -510,6 +587,7 @@ class FileChangesPanel(QFrame):
 
     def deactivate(self):
         self._row_timer.stop()
+        self._stop_files()
         if self._reports is not None:
             self._reports.clear()
         if self.undo_view is not None and not sip.isdeleted(self.undo_view):

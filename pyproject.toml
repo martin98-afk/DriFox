@@ -23,6 +23,7 @@ classifiers = [
 # 核心运行时依赖
 dependencies = [
     "drifox-zero",
+    "fox-runtime",
     "Pillow>=11",
     "loguru>=0.7.0",
     "openai>=1.0.0",
@@ -134,7 +135,7 @@ quote-style = "double"
 
 # pytest 配置
 [tool.pytest.ini_options]
-pythonpath = ["drifox-zero", "."]
+pythonpath = ["drifox-zero", "fox-runtime/src", "."]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
@@ -186,6 +187,7 @@ exclude = ["plugins.*.deps*", "plugins.*.node_modules*"]
 
 [tool.uv.sources]
 drifox-zero = { path = "drifox-zero", editable = true }
+fox-runtime = { path = "fox-runtime", editable = true }
 
 # uv 多平台依赖解析配置
 # 声明项目需要支持的目标平台，确保 uv lock 生成的锁文件兼容所有平台

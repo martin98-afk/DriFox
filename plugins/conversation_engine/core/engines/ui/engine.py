@@ -123,6 +123,8 @@ class UIEngine(BaseEngine):
             interactive_check_callback=self._check_tool_permission,
             hook_policy_id=hook_policy_id,
         )
+        # 热更新不会重新生成旧 dataclass 的 __init__，在实例上标记主对话。
+        config.primary_runtime = True
         self._conversation_executor = ConversationExecutor(
             core=self._conversation_core,
             config=config,

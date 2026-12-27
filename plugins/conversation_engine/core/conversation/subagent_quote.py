@@ -3,7 +3,7 @@
 
 核心约束：
 - 持久层消息始终是 ``role="user"``、``_hook_injected=True``，附带 ``_subagent_mail`` 信封；
-  模型上下文序列化保持原样（当成主代理收到的内部触发上下文读）。
+  模型与界面只接收回复正文，子代理思考留在它自己的检查点和日志中。
 - 展示层只把 ``group_messages_for_display`` 批次里的条目投影成 ``_subagent_quote=True``
   占位，由 UI 层转成 ``custom_type="subagent_mail"`` 的 custom 块渲染。
 """
@@ -23,6 +23,53 @@ _LEGACY_THREAD = re.compile(r"\(thread_id=([^,)\s]+),\s*turn_id=([^)\s]+)\)")
 _LEGACY_TASK_ID = re.compile(r"\(id:\s*([^)]*)\)")
 
 
+# 有些供应商把推理放在 content 内。只在拼齐流之后处理，代码中的标签仍是正文。
+_REPLY_MARKER = re.compile(r"(`+|~{3,})|<(/?)think\s*>", re.IGNORECASE)
+
+
+def visible_reply(text: str) -> str:
+    """去掉子代理结果中的思考块。截断的思考不能成为主会话的回信。"""
+    if not text or "<" not in text:
+        return text
+    parts = []
+    code = ""
+    depth = start = 0
+    for marker in _REPLY_MARKER.finditer(text):
+        if delimiter := marker[1]:
+            if not code:
+                code = delimiter
+            elif delimiter == code:
+                code = ""
+        elif code:
+            continue
+        elif marker[2]:
+            if depth:
+                depth -= 1
+                if not depth:
+                    start = marker.end()
+        else:
+            if not depth:
+                parts.append(text[start : marker.start()])
+            depth += 1
+    if not parts:
+        return text
+    if not depth:
+        parts.append(text[start:])
+    return "".join(parts).strip()
+
+
+def public_mail_content(text: str, mail: dict | None) -> tuple[str, dict | None]:
+    """兼容旧收件箱和存档。同步替换模型正文与展示信封，保留投递号和任务指令。"""
+    raw = mail.get("body") if mail else None
+    if isinstance(raw, str) and raw:
+        reply = visible_reply(raw) or "无执行结果"
+        if reply != raw:
+            mail = {**mail, "body": reply}
+        if text.endswith(raw):
+            return (text if reply == raw else text[: -len(raw)] + reply), mail
+    return visible_reply(text) or "无执行结果", mail
+
+
 def is_pending_mail(message: dict) -> bool:
     mail = message.get("_subagent_mail")
     return isinstance(mail, dict) and mail.get("pending") is True
@@ -33,6 +80,8 @@ def clean_quote_envelope(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     body = str(raw.get("body") or "").strip()
+    if body:
+        body = visible_reply(body) or "无执行结果"
     if body and body.startswith("<") and "-hook>" in body:
         # 兼容部分路径把 _format_hook_output 包裹后的文本塞入 body 的情况
         body = re.sub(r"<[^>]*-hook>.*", "", body, flags=re.DOTALL).strip()
@@ -63,7 +112,10 @@ def extract_quote_meta(msg: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(msg, dict):
         return None
     if msg.get("_subagent_quote") and isinstance(msg.get("_quote_meta"), dict):
-        return dict(msg["_quote_meta"])
+        meta = dict(msg["_quote_meta"])
+        if meta.get("body"):
+            meta["body"] = visible_reply(str(meta["body"])) or "无执行结果"
+        return meta
     event = msg.get("_hook_event")
     has_envelope = isinstance(msg.get("_subagent_mail"), dict)
     if event not in QUOTE_HOOK_EVENTS and not has_envelope:
@@ -86,7 +138,7 @@ def extract_quote_meta(msg: Any) -> Optional[Dict[str, Any]]:
         return {
             "kind": default_kind,
             "label": "子代理",
-            "body": text,
+            "body": visible_reply(text) or "无执行结果",
             "prompt": "",
             "thread_id": "",
             "turn_id": "",
@@ -137,7 +189,7 @@ def extract_quote_meta(msg: Any) -> Optional[Dict[str, Any]]:
     return {
         "kind": kind,
         "label": label,
-        "body": body or rest,
+        "body": visible_reply(body or rest) or "无执行结果",
         "prompt": prompt,
         "thread_id": thread_id,
         "turn_id": turn_id,

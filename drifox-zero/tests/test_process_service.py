@@ -28,6 +28,34 @@ def register_services(pool):
 """
 
 
+class SnapshotTests(unittest.TestCase):
+    def test_relative_root_keeps_paths_and_never_follows_plugin_links(self):
+        from contextlib import chdir
+
+        from drifox_zero.loaders.process_service import snapshot_files
+
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            root = Path(".drifox/plugins/demo")
+            entry = root / "services/__init__.py"
+            entry.parent.mkdir(parents=True)
+            entry.touch()
+            self.assertEqual(list(snapshot_files(root)), [(entry, b"")])
+            alias = root.parent / "alias"
+            for path, target, plugin, component in (
+                (alias, root, alias, "services"),
+                (root / "ui", entry.parent, root, "ui"),
+                (entry.parent / "copy.py", entry, root, "services"),
+            ):
+                with self.subTest(path=path):
+                    try:
+                        path.symlink_to(target.resolve(), target_is_directory=target.is_dir())
+                    except OSError:
+                        self.skipTest("当前平台无法创建测试链接")
+                    with self.assertRaises(PermissionError):
+                        list(snapshot_files(plugin, component))
+                    path.unlink()
+
+
 class ProcessTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

@@ -155,3 +155,25 @@ def test_full_args_keep_badge_until_result(monkeypatch):
     for frame, expected in [(before, "+1/-3"), (after, "+2/-3")]:
         badge = BeautifulSoup(frame.html, "html.parser").select_one(".tool-diff-stats")
         assert badge.get_text(strip=True) == expected
+
+
+def test_snapshot_badge_survives_start_event_and_zero_changes(monkeypatch):
+    from plugins.qt_frontend.widgets.render.block_render import render_block
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
+
+    card = _make_card(monkeypatch)
+    card.viewer._render_v2 = True
+    card._content_data = []
+    ctx = RenderCtx(streaming=True)
+    args = {"path": "x", "edits": [{"start_line": 1, "end_line": 3, "text": "a\nnew\nc\n"}]}
+
+    def badge(payload):
+        card.update_tool_streaming("t8", "edit", payload)
+        frame = render_block(card._find_tool_progress("t8"), ctx, completed=False)
+        return BeautifulSoup(frame.html, "html.parser").select_one(".tool-streaming-badge")
+
+    assert badge({"_status": "loading", "_args_len": 127, "_path": "x"}) is None
+    assert badge({**args, "_snapshot_lines": (1, 1)}).get_text(strip=True) == "+1/-1"
+    assert badge(args).get_text(strip=True) == "+1/-1"
+    assert badge({**args, "_snapshot_lines": [0, 0]}) is None
+    assert badge(args) is None

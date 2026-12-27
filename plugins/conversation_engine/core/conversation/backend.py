@@ -662,6 +662,11 @@ class ChatBackend:
                     service.publish(session_id, ev.SUBAGENT_MAIL_DELIVERED, {"payload": payload})
 
             clean_mail = dict(subagent_mail) if isinstance(subagent_mail, dict) and subagent_mail else None
+            # 热重载前已产生的旧回信也可能尚在收件箱中，入队和预写必须用同一份正文。
+            if clean_mail or event in ("SubAgentFinished", "SubAgentMessage"):
+                from .subagent_quote import public_mail_content
+
+                body, clean_mail = public_mail_content(body, clean_mail)
             mail_item = {
                 "role": "user",
                 "content": body,

@@ -97,6 +97,8 @@ class ConversationConfig:
     # 用途：插件自建引擎声明自己的循环语义，如「一问一答、不给工具」的轻量
     # 调用直接复用内置 minimal。未设置时回落全局激活策略。
     loop_policy_id: Optional[str] = None
+    # 只有主对话跟随用户选择。插件自建的 EngineSession 保持自己的执行方式。
+    primary_runtime: bool = False
 
 
 # ============================================================

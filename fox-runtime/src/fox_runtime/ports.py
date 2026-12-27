@@ -26,6 +26,20 @@ class ModelPort(Protocol):
     async def complete(self, request: ModelRequest, *, cancel_event: Any) -> AssistantResponse: ...
 
 
+class BoundTurnPort(ModelPort, Protocol):
+    """The host binds one request, its approved tool batch and its durable conversation."""
+
+    @property
+    def cancelled(self) -> bool: ...
+
+    @property
+    def failure(self) -> str: ...
+
+    def execute_tools(self) -> MaybeAwaitable: ...
+
+    def finish(self) -> MaybeAwaitable: ...
+
+
 class PermissionDecision(StrEnum):
     ALLOW = "allow"
     DENY = "deny"

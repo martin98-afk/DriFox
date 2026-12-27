@@ -237,7 +237,7 @@ def test_long_write_flushes_throttled_tail(mod, monkeypatch):
     ctx = _Ctx()
     monkeypatch.setattr(mod, "should_emit_progress", lambda prev, *args: not prev)
     events = [mod.StreamEvent(type="tool_call_begin", tool_call_id="w", name="write")]
-    for chunk in ['{"content":"' + "a" * 2048, r"\nb\n", r'c\n"}']:
+    for chunk in ['{"content":"' + "a" * 2048, r"\nb\n", r'c\n"}', "  \n", ""]:
         events.append(mod.StreamEvent(type="tool_args_delta", tool_call_id="w", text=chunk))
     mod.OpenAIChatStreamSink().consume(events, ctx)
     updates = [args[-1] for event, args in ctx.emitted if event == "tool_args_updated"]
@@ -278,3 +278,82 @@ def test_new_call_id_takes_precedence_over_reused_index(mod):
         "a": '{"path":"a"}',
         "b": '{"path":"b"}',
     }
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "expected"),
+    [
+        ("edit", {"oldString": "a\nold\nz", "newString": "a\nnew\nz"}, (1, 1)),
+        ("edit", {"oldString": "old", "newString": ""}, (1, 1)),
+        ("edit", {"oldString": "a", "newString": "A", "replaceAll": True}, (2, 2)),
+        ("edit", {"edits": [{"start_line": 1, "end_line": 3, "text": "a\nnew\nz"}]}, (1, 1)),
+        ("write", {"content": "a\nnew\nz\na\n"}, (1, 1)),
+        ("write", {"content": "a\n" + "n" * 1500 + "\nz\na\n"}, (1, 1)),
+        (
+            "multi_edit",
+            {"edits": [{"oldString": "ol", "newString": "OL"}, {"oldString": "d", "newString": "D"}]},
+            (1, 1),
+        ),
+    ],
+)
+def test_snapshot_progress_matches_real_tool_diff(mod, tmp_path, monkeypatch, name, body, expected):
+    import json
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    ft = import_module("plugins.system-core.tools.file_tools")
+    registry = ToolRegistry()
+
+    class Register:
+        def register(self, *args, **kwargs):
+            registry.register(*args, **kwargs, source="plugin:system-core")
+
+    ft.register(Register())
+    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
+    executor = ToolExecutor.__new__(ToolExecutor)
+    executor._backend = SimpleNamespace(_window_id="w", get_session_workdir=lambda sid: str(tmp_path))
+    executor._window_state = {}
+    executor._window_state_lock = threading.Lock()
+    worker = SimpleNamespace(tool_executor=executor, session_id="s")
+    ctx = _Ctx()
+    ctx.make_line_counter = StreamSinkContext(worker).make_line_counter
+    tool_ctx = {
+        "session_id": "s",
+        "window_id": "w",
+        "workdir": str(tmp_path),
+        "services": {"window_state": {"get": executor.window_state_get, "set": executor.window_state_set}},
+    }
+    path = tmp_path / "demo.txt"
+    original = b"a\nold\nz\na\n"
+    path.write_bytes(original)
+    assert ft._read_impl(tool_ctx, path=path.name).success
+    args = {"path": path.name, **body}
+    raw = json.dumps(args)
+    events = [mod.StreamEvent(type="tool_call_begin", tool_call_id="t", name=name)]
+    events.extend(mod.StreamEvent(type="tool_args_delta", tool_call_id="t", text=char) for char in raw)
+    monkeypatch.setattr(mod, "should_emit_progress", lambda *args: True)
+    mod.OpenAIChatStreamSink().consume(events, ctx)
+    updates = [args[-1] for event, args in ctx.emitted if event == "tool_args_updated"]
+    assert path.read_bytes() == original
+    assert ctx.current_tool_calls["t"]["function"]["arguments"] == raw
+    assert updates[-1]["_snapshot_lines"] == expected
+    if "content" in body or "start_line" in body.get("edits", [{}])[0]:
+        progress = [(u.get("_add_lines", 0), u.get("_del_lines", 0)) for u in updates[:-1]]
+        assert (1, 0) in progress and (1, 1) in progress
+        assert all(plus <= 1 and minus <= 1 for plus, minus in progress)
+    if name == "multi_edit":
+        counts = [(u.get("_add_lines", 0), u.get("_del_lines", 0)) for u in updates[:-1]]
+        assert (1, 1) in counts
+        assert set(counts) == {(0, 0), (1, 1)}
+    if body.get("replaceAll"):
+        assert (updates[-2]["_add_lines"], updates[-2]["_del_lines"]) == expected
+    worker.session_id = "another"
+    assert ctx.make_line_counter(name).snapshot_lines(args) is None
+    result = registry.get(name).impl(tool_ctx, **args)
+    assert result.success, result.error
+    changed = result.diff.splitlines()[2:]
+    assert (sum(s.startswith("+") for s in changed), sum(s.startswith("-") for s in changed)) == expected

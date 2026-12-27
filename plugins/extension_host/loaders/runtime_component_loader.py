@@ -886,6 +886,7 @@ _LOADER_SPECS: dict[str, tuple[str, Callable[[], Any]]] = {
     "transports": ("_transport_loader", lambda: dependencies.transport_registry.TransportRegistry.get_instance()),
     "stream_sinks": ("_stream_sink_loader", lambda: dependencies.stream_sink_registry.StreamSinkRegistry.get_instance()),
     "gateways": ("_gateway_loader", lambda: dependencies.gateway_platform_registry.GatewayPlatformRegistry.get_instance()),
+    "agent_runtimes": ("_agent_runtime_loader", lambda: dependencies.agent_runtimes.AgentRuntimeRegistry.get_instance()),
     "engines": ("_engine_loader", lambda: dependencies.engine_registry.EngineRegistry.get_instance()),
     "context_tiers": ("_context_tier_loader", lambda: dependencies.context_policy_registry.ContextPolicyRegistry.get_instance()),
     "budget_resolvers": ("_budget_resolver_loader", lambda: dependencies.context_policy_registry.ContextPolicyRegistry.get_instance()),

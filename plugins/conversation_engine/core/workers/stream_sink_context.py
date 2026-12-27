@@ -141,6 +141,12 @@ class StreamSinkContext:
         signal = getattr(worker, attr, None)
         worker._emit_with_callback(signal_name, signal, *args)
 
+    def make_line_counter(self, tool_name: str):
+        """按发起会话构建计数器，不暴露工具执行器。"""
+        worker = vars(self._worker)
+        factory = getattr(worker.get("tool_executor"), "make_line_counter", None)
+        return factory(tool_name, worker.get("session_id")) if callable(factory) else None
+
     def get_reasoning_content(self) -> str:
         """等价 worker._get_reasoning_content()（截断检测用）"""
         worker = object.__getattribute__(self, "_worker")

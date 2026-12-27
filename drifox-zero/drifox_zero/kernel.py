@@ -19,7 +19,7 @@ _COMPONENTS = {
     for key, priority in info["system_services"].get("components", {}).items()
 }
 _COMPONENTS.setdefault("services", 0)
-COMPONENT_ORDER = tuple(sorted(_COMPONENTS, key=_COMPONENTS.get))
+COMPONENT_ORDER = tuple(sorted(_COMPONENTS, key=_COMPONENTS.__getitem__))
 KNOWN_COMPONENTS = set(COMPONENT_ORDER)
 ROOT_FILE_COMPONENTS = {
     ".drifox-plugin": "__manifest__",

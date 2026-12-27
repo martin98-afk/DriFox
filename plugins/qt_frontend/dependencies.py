@@ -5,6 +5,7 @@ from drifox_zero.application import link
 action_queue = link("service.conversation_engine:action_queue")
 activity_feed = link("service.conversation_engine:activity_feed")
 agents = link("service.conversation_engine:agents")
+agent_runtimes = link("service.conversation_engine:agent_runtimes")
 approval_review = link("service.conversation_engine:approval_review")
 builtin_commands = link("service.conversation_engine:builtin_commands")
 chat_session = link("service.conversation_engine:chat_session")

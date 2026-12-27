@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 from queue import Queue
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -243,27 +244,56 @@ def test_quote_html_reflects_inline_quote_design_and_escaping():
     out = renderer_mod.render_subagent_mail_quote(data, None)
 
     assert 'class="smp-quote' in out
-    head = out.split('<div class="smp-head">', 1)[1].split('</div>', 1)[0]
+    head = out.split('<div class="smp-head">', 1)[1].split("</div>", 1)[0]
     assert 'class="smp-icon"' in head
     assert 'class="smp-foot"' in head and "查看子会话" in head
     assert out.count('class="context-tag"') == 1
     assert out.index('class="smp-head"') < out.index('class="smp-body"')
     assert "<script>" not in out and "&lt;script&gt;" in out
     assert "代码探索" in out
-    assert "向你提问" in out
+    assert "向主智能体提问" in head and "待回复" in head
     assert 'data-type="subagent-open-session"' in out
     raw = out.split('data-content="', 1)[1].split('"', 1)[0]
     assert html.unescape(raw) == "turn-xyz"
 
 
-def test_quote_status_icons_do_not_depend_on_inline_svg():
-    mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
-    for kind in ("report", "question", "final"):
-        out = mod.render_subagent_mail_quote(_mail(kind=kind)["_subagent_mail"])
-        head = out.split('<div class="smp-head">', 1)[1].split('</div>', 1)[0]
-        assert '<svg' not in head
-        assert '<span class="smp-icon" aria-hidden="true">' in head
-        assert f'[data-kind="{kind}"] .smp-icon::before' in out
+@pytest.mark.parametrize(
+    ("kind", "answered", "label"),
+    [
+        ("report", False, "进展更新"),
+        ("question", False, "待回复"),
+        ("question", True, "已回复"),
+        ("final", False, "任务完成"),
+    ],
+)
+def test_quote_single_status_and_accessible_session_button(kind, answered, label):
+    render = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py").render_subagent_mail_quote
+    data = dict(_mail(kind=kind, label='探索 "<agent>"')["_subagent_mail"], answered=answered)
+    card = render(data).split("</style>", 1)[1]
+    head = card.split('<div class="smp-head">', 1)[1].split("</div>", 1)[0]
+    toggle, session, _ = head.split("</button>")
+    assert "<svg" not in head and '<span class="smp-icon" aria-hidden="true">' in toggle
+    assert f'data-kind="{kind}"' in card
+    assert "<agent>" not in head
+    assert f">{label}</span>" in toggle
+    assert html.unescape(re.sub(r"<[^>]+>", "", toggle)) == data["label"] + label
+    assert '<button type="button" class="context-tag"' in session
+    assert 'aria-label="查看 探索 &quot;&lt;agent&gt;&quot; 的子会话"' in session
+    assert 'data-content="turn-xyz"' in session
+    assert 'data-type="subagent-open-session"' in session and "data-action=" not in session
+
+
+def test_quote_no_dead_session_button_and_safe_preview():
+    render = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py").render_subagent_mail_quote
+    text = '**检查完成**，请看 `<script>` 和 "**普通文字**"。\n\n进度\n步骤\n结果'
+    data = _mail(body=text, thread_id="", turn_id="", event_id="")["_subagent_mail"]
+    card = render(data).split("</style>", 1)[1]
+    assert 'class="context-tag"' not in card
+    assert 'data-expanded="false"' in card
+    assert 'data-preview="检查完成，请看 &lt;script&gt; 和 &quot;普通文字&quot;。"' in card
+    assert "<script>" not in card and "<code>&lt;script&gt;</code>" in card
+    assert "<strong>检查完成</strong>" in card
+    assert "<code>**原样**</code>" in render(dict(data, body="`**原样**`"))
 
 
 def test_quote_collapse_defaults_and_independent_session_link():
@@ -280,6 +310,7 @@ def test_quote_collapse_defaults_and_independent_session_link():
 
 def test_quote_collapse_is_per_delivery_and_preview_is_escaped():
     render = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py").render_subagent_mail_quote
+
     def key(data):
         return render(data).split('data-block-key="', 1)[1].split('"', 1)[0]
 
@@ -295,12 +326,12 @@ def test_quote_html_uses_inherits_body_font_and_no_duplicated_tail_tag():
     mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
     out_f = mod.render_subagent_mail_quote(_mail(body="在 `/Users/a` 下跑", kind="final")["_subagent_mail"], None)
     assert "font-size: var(--dfx-font-size" in out_f
-    head_f = out_f.split('<div class="smp-head">', 1)[1].split('</div>', 1)[0]
+    head_f = out_f.split('<div class="smp-head">', 1)[1].split("</div>", 1)[0]
     assert "· 任务完成 · 完成" not in head_f and 'class="smp-tag"' not in head_f
     assert "任务完成" in out_f
     assert "<code>/Users/a</code>" in out_f
     out_q = mod.render_subagent_mail_quote(_mail(kind="question")["_subagent_mail"], None)
-    assert "· 向你提问" in out_q and "待回复" in out_q and out_q.count("待回复") == 1
+    assert "向主智能体提问" in out_q and out_q.count("待回复") == 1
     answered = dict(_mail(kind="question")["_subagent_mail"], answered=True)
     out_done = mod.render_subagent_mail_quote(answered, None)
     assert "已回复" in out_done and "待回复" not in out_done

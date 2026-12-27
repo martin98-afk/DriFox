@@ -275,7 +275,10 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         js(f"""document.querySelector('[data-key="{key}"]').click()""")
         qtbot.waitUntil(lambda: item.value != before)
     assert _should_use_qt_renderer("正文")
-    for key, value in (("busy_enter", "queue"), ("session_auto_archive_days", "14"), ("notify_sound", "wood")):
+    for key, value in (
+        ("agent_runtime", "fox-runtime"), ("busy_enter", "queue"),
+        ("session_auto_archive_days", "14"), ("notify_sound", "wood"),
+    ):
         js(f"""
             const box = document.querySelector('[data-key="{key}"]');
             box.querySelector('.select').click();
@@ -293,11 +296,15 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     for attr in card._COMMON_ITEMS.values():
         item = getattr(cfg, attr)
         assert on_disk[item.group][item.name] == item.value
+    cfg.llm_agent_runtime.value = "builtin"
     cfg.llm_notify_sound.value = "none"
     qtbot.waitUntil(lambda: js("""return document.querySelector('[data-action="preview_notify_sound"]').disabled"""))
     cfg.load()
     qtbot.waitUntil(
         lambda: js("""return document.querySelector('[data-key="notify_sound"] .select').textContent""") == "木敲"
+    )
+    qtbot.waitUntil(
+        lambda: js("""return document.querySelector('[data-key="agent_runtime"] .select').textContent""") == "Fox Runtime"
     )
     card.hide()
     page._view.shutdownRenderer()

@@ -78,6 +78,9 @@
       "CACHE_INVALIDATE": "context_policy.CACHE_INVALIDATE",
       "CACHE_NONE": "context_policy.CACHE_NONE",
       "CACHE_PRESERVE": "context_policy.CACHE_PRESERVE",
+      "AgentRuntime": "agent_runtime.AgentRuntime",
+      "AgentStep": "agent_runtime.AgentStep",
+      "AgentTurn": "agent_runtime.AgentTurn",
       "ChatEngine": "chat_engine.ChatEngine",
       "ClassEngineFactory": "dialogue_engine.ClassEngineFactory",
       "CommandNeedDegrade": "command_parser.CommandNeedDegrade",
@@ -472,6 +475,7 @@
       "transports": 190,
       "stream_sinks": 200,
       "engines": 210,
+      "agent_runtimes": 215,
       "context_tiers": 220,
       "budget_resolvers": 230
     },

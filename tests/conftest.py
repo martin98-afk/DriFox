@@ -99,6 +99,7 @@ def _ensure_split_system_plugins_enabled():
         # 形态的用例（如 schema_cache 的 agent 维度断言）失败（诊 #16）。
         _standalone_plugins = (
             "assistant_hub",
+            "fox-runtime",
             "plugin-marketplace",
             "system-handoff",
             "system-subagent",

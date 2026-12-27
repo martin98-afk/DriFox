@@ -95,7 +95,8 @@ class _Views:
                 target = widget.focusWidget() or widget
                 event = QKeyEvent(QEvent.Type(kind), a, Qt.KeyboardModifiers(mods), b)
             else:
-                point = QPoint(a, b)
+                # 固定尺寸或最小尺寸会限制 resize。抓图按目标帧缩放，命中测试要映回实际控件坐标。
+                point = QPoint(a * widget.width() // width, b * widget.height() // height)
                 target = widget.childAt(point) or widget
                 if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
                     self.pressed[key] = target
@@ -154,11 +155,13 @@ def _serve(channel, directory, config):
         distribution.root()
     except RuntimeError:
         distribution.configure(Path(__file__).resolve().parents[3], mode="ui-preview")
+    owner, ids, tabs, data_dir = config
+    # 切到临时快照后仍使用启动该视图的宿主数据目录。
+    os.environ["DRIFOX_DATA_DIR"] = data_dir
     os.chdir(directory)
     sys.dont_write_bytecode = True
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
-    owner, ids, tabs = config
     views = _Views(owner)
     entry = Path(directory) / "ui/__init__.py"
     spec = importlib.util.spec_from_file_location("_drifox_remote_ui", entry)
@@ -213,9 +216,11 @@ class Controller(Supervisor):
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ui-frame")
 
     def _start_worker(self):
+        from ..dependencies import base_paths
+
         ids = tuple(key for key, _, kind in self.layout if kind != "tab")
         tabs = tuple(key for key, _, kind in self.layout if kind == "tab")
-        config = self.owner, ids, tabs
+        config = self.owner, ids, tabs, str(base_paths.get_app_data_dir().resolve())
         return _Worker(self.path, config, self.timeout, entry=_serve, component="ui")
 
     def close(self):

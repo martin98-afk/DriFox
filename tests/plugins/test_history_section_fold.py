@@ -34,7 +34,23 @@ def test_section_fold_reverses_in_place_and_keeps_other_sections(qtbot, monkeypa
         header('custom:x').click();
         if (recentButton !== header('recent') || recentButton.getAttribute('aria-expanded') !== 'false' ||
             folds.size !== 2 || !host.querySelector('[data-folding]')) return false;
-        const before = folds.get('section:recent').value;
+        // 正反向都只裁切末行，标题和右侧操作区不能跟着可见高度缩放或上移。
+        const recent = folds.get('section:recent');
+        const rows = movingRows.filter(r => r.section === recent).map(r => r.node);
+        const rect = node => node.getBoundingClientRect();
+        const offset = node => rect(node.querySelector('.caption-text')).top - rect(node).top;
+        const normal = offset(rows[0]);
+        for (const count of [5.5, 2.25, 5.5]) {
+            recent.value = count / rows.length;
+            paintFoldRows();
+            for (const [i, node] of rows.entries()) {
+                const expected = rowHeightPx * Math.max(0, Math.min(1, count - i));
+                if (Math.abs(rect(node).height - expected) > 1) return false;
+                if (expected && (Math.abs(offset(node) - normal) > 1 ||
+                    Math.abs(rect(node.querySelector('.chat-side')).height - rowHeightPx) > 1)) return false;
+            }
+        }
+        const before = recent.value;
         recentButton.click();
         draw();
         return folds.get('section:recent').from === before;
@@ -44,7 +60,7 @@ def test_section_fold_reverses_in_place_and_keeps_other_sections(qtbot, monkeypa
     assert js("list.items.some(r => r.sectionId === 'custom:x')") is False
     assert js("host.querySelectorAll('[data-folding]').length") == 0
     qtbot.waitUntil(lambda: saved.get("collapsed") == ["custom:x"])
-    # 项目与其所在的分区同时开合时，行高由两层进度共同决定，按钮保持焦点。
+    # 项目先裁切子行，分区再按项目当前可见高度裁切，按钮保持焦点。
     assert js("""(() => {
         const project = host.querySelector('.project-name');
         project.focus();
@@ -54,15 +70,47 @@ def test_section_fold_reverses_in_place_and_keeps_other_sections(qtbot, monkeypa
         header('projects').click();
         const nested = movingRows.find(r => r.project && r.section);
         if (!nested) return false;
-        nested.project.value = nested.section.value = 0.5;
+        const children = movingRows.filter(r => r.project === nested.project);
+        nested.project.value = 0.5;
         paintFoldRows();
-        const actual = nested.node.getBoundingClientRect().height;
+        const heights = () => children.map(r => r.node.getBoundingClientRect().height / rowHeightPx);
+        // 4 条会话 + 展开更多；收起一半后只显示 2.5 行。
+        const projectOnly = heights();
+        nested.section.value = 0.5;
+        paintFoldRows();
+        // 分区含 1 行项目标题，(1 + 2.5) / 2 后首个会话仅露出 0.75 行。
+        const both = heights();
         header('projects').click();
         project.click();
-        return Math.abs(actual - rowHeightPx / 4) <= 1;
+        const matches = (actual, expected) => actual.length === expected.length &&
+            actual.every((v, i) => Math.abs(v - expected[i]) < 0.01);
+        return matches(projectOnly, [1, 1, 0.5, 0, 0]) && matches(both, [0.75, 0, 0, 0, 0]);
     })()""") is True
     qtbot.waitUntil(lambda: js("folds.size") == 0)
     assert js("!prefs.folded.length && !prefs.collapsed.includes('projects')") is True
+    # 两个入口的「展开更多」只裁新增行；刷新列表时也应延续当前帧。
+    for zone in ("recent", "project"):
+        js(f"window.moreZone = '{zone}'")
+        assert js("""(() => {
+            const recent = moreZone === 'recent';
+            const more = [...host.querySelectorAll('.more')].find(n => (n._item.zone === 'recent') === recent);
+            const old = new Set(list.items.map(rowKey));
+            more.querySelector('button').click();
+            const added = [...host.querySelectorAll('.history')].filter(n => !old.has(rowKey(n._item)));
+            if (!added.length || folds.size !== 1) return false;
+            const motion = [...folds.values()][0];
+            motion.value = (added.length - 0.5) / added.length;
+            paintFoldRows();
+            draw();
+            const normal = host.querySelector('.history:not([data-folding])');
+            const rect = n => n.getBoundingClientRect();
+            const offset = n => rect(n.querySelector('.caption-text')).top - rect(n).top;
+            return added.every((node, i) => node.isConnected &&
+                Math.abs(rect(node).height - rowHeightPx * (i === added.length - 1 ? 0.5 : 1)) < 1 &&
+                Math.abs(offset(node) - offset(normal)) < 1);
+        })()""") is True
+        qtbot.waitUntil(lambda: js("folds.size") == 0)
+        assert js("host.querySelectorAll('[data-folding]').length") == 0
     js("state.motion = false; header('custom:x').click()")
     assert js("!folds.size && list.items.some(r => r.sectionId === 'custom:x')") is True
     js("""

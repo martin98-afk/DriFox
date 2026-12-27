@@ -149,3 +149,62 @@ def test_effort_meter_transitions_and_custom_levels(qtbot, monkeypatch):
     button.set_level("none", levels)
     assert button._amount == 0 and motion.state() == motion.Stopped
     assert button.label.text() == "关闭"
+
+
+def test_servo_session_runtime_is_immediate_and_separate_from_model(window, qtbot):
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    window.cfg.llm_agent_runtime = SimpleNamespace(value="builtin")
+    session = SimpleNamespace(session_id="test-a", metadata={"model": {"model_name": "model"}})
+    window.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    window._save_current_session_to_history = Mock()
+    picker = ModelSelectorCardContent()
+    qtbot.addWidget(picker)
+    picker.runtimeSelected.connect(window._set_session_runtime)
+    saved = []
+    picker.paramsApplied.connect(saved.append)
+    picker.resize(600, 450)
+    picker.show()
+    qtbot.waitUntil(lambda: picker._ready, timeout=10000)
+    picker.show_params("Test", {"温度": 0.4}, "model", runtime=window._session_runtime_field())
+
+    def js(code):
+        results = []
+        picker._view.runJavaScript("(()=>{" + code + "})()", results.append)
+        qtbot.waitUntil(lambda: bool(results), timeout=5000)
+        return results[0]
+
+    try:
+        for value in ("fox-runtime", "builtin", ""):
+            label = js(f"""
+                const button = document.getElementById('pf_agent_runtime');
+                button.click();
+                button.parentNode.querySelector('[data-v="{value}"]').click();
+                return button.textContent;
+            """)
+            qtbot.waitUntil(lambda: session.metadata.get("agent_runtime", "") == value)
+            assert label == window._session_runtime_field()["labels"][value]
+        assert window._save_current_session_to_history.call_count == 3
+        assert window.cfg.llm_agent_runtime.value == "builtin"
+        window._set_session_runtime("test-b", "fox-runtime")
+        assert session.metadata == {"model": {"model_name": "model"}}
+        assert not saved
+        js("pset('温度', 0.5); flushParams()")
+        qtbot.waitUntil(lambda: bool(saved))
+        assert saved[-1]["温度"] == 0.5 and "agent_runtime" not in saved[-1]
+    finally:
+        picker.hide()
+        picker._view.shutdownRenderer()
+
+
+def test_reloading_active_runner_uses_latest_session_runtime(window):
+    session = SimpleNamespace(metadata={"agent_runtime": "builtin", "_pending": "keep"})
+    window._merge_record_metadata_into_session(session, {"metadata": {"agent_runtime": "fox-runtime"}})
+    assert session.metadata["agent_runtime"] == "fox-runtime"
+    window._merge_record_metadata_into_session(session, {"metadata": session.metadata})
+    assert session.metadata["agent_runtime"] == "fox-runtime"
+    window._merge_record_metadata_into_session(session, {"metadata": {}})
+    assert session.metadata == {"_pending": "keep"}

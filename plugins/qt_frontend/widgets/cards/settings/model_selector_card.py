@@ -200,6 +200,11 @@ class _PickerBridge(QObject):
     def params(self):
         self.card.paramsRequested.emit()
 
+    @pyqtSlot(str, str)
+    def runtimeChosen(self, session_id, runtime_id):
+        if self is self.card._bridge and self.card.showing_params:
+            self.card.runtimeSelected.emit(session_id, runtime_id)
+
     @pyqtSlot(str)
     def paramsChanged(self, text):
         if self is self.card._bridge:
@@ -241,6 +246,7 @@ class ModelSelectorCardContent(QWidget):
     addRequested = pyqtSignal()
     paramsRequested = pyqtSignal()
     paramsApplied = pyqtSignal(dict)
+    runtimeSelected = pyqtSignal(str, str)
     closeRequested = pyqtSignal()
     heightChanged = pyqtSignal(int)
 
@@ -416,11 +422,13 @@ class ModelSelectorCardContent(QWidget):
 
     # ── 二级页：模型参数（网页渲染，Qt 只构造并下发字段描述） ──────
 
-    def show_params(self, title: str, config: dict, model_name: str):
+    def show_params(self, title: str, config: dict, model_name: str, *, runtime=None):
         payload = {
             "subtitle": f"{title} · {model_name}" if model_name else title,
             "groups": _param_groups(config, title, model_name),
         }
+        if runtime:
+            payload["groups"].insert(0, {"name": "当前会话", "fields": [runtime]})
         self._params_payload = json.dumps(payload, ensure_ascii=False)
         self._params_open = True
         self._flush_params()

@@ -75,6 +75,7 @@ _COMPONENT_CN = {
     "team_templates": "团队模板",
     "model_adapters": "模型适配器",
     "loop_policies": "循环策略",
+    "agent_runtimes": "主智能体运行时",
     "storages": "会话存储",
     "serializers": "消息序列化",
     "gateways": "通讯网关",

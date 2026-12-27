@@ -45,6 +45,10 @@ class _CallbackSignatureChanged(ValueError):
     """原调用方仍持有回调，无法在运行中改变其调用约定。"""
 
 
+class _DataclassFieldChanged(ValueError):
+    """替换类属性无法同步 dataclass 已生成的构造函数和字段元数据。"""
+
+
 class _ClosureChanged(ValueError):
     """回调捕获的局部变量已经改变。"""
 
@@ -567,6 +571,12 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
             new_doc = _doc_value(after)
             _set(undo, owner, name, inspect.cleandoc(new_doc) if new_doc is not None else None)
         return
+    if (
+        isinstance(owner, type)
+        and "__dataclass_fields__" in vars(owner)
+        and (isinstance(before, ast.AnnAssign) or isinstance(after, ast.AnnAssign))
+    ):
+        raise _DataclassFieldChanged(f"数据类字段变化，需要重新装载 {owner.__qualname__}.{name}")
     if after is None:
         _withdraw(item, undo)
         return
@@ -1021,6 +1031,8 @@ def _apply_batch(name, directory, paths, reload, record, epoch):
                 reason = "definition_rejected"
                 if isinstance(exc, _CallbackSignatureChanged):
                     reason = "callback_signature_changed"
+                elif isinstance(exc, _DataclassFieldChanged):
+                    reason = "dataclass_field_changed"
                 elif isinstance(exc, _ClosureChanged):
                     reason = "closure_changed"
                 elif isinstance(node, ast.ImportFrom):

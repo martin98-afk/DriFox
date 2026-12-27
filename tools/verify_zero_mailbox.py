@@ -17,6 +17,7 @@ IDLE_READ = "主会话已收到空闲时的汇报"
 QUESTION = "需要确认乙目录"
 ANSWER = "同意选择乙目录"
 FINAL = "子任务已读答复丙"
+REASONING = "仅限子会话的推理测试标记"
 READ = "主会话已收到进展"
 ACK = "主会话已回答问题"
 DONE = "主会话已收到最终结果"
@@ -63,6 +64,9 @@ class Mailbox:
             }
 
         if START in body:
+            # 直接核对父模型实际收到的请求，防止仅在 UI 里把推理隐藏。
+            if REASONING in body:
+                self.mark("reasoning_leaked")
             if CHECKED in body:
                 self.mark("followup_read")
                 handler.reply = CLOSED
@@ -135,7 +139,8 @@ class Mailbox:
             self.mark("followup")
             write(self.data / "followup", "yes")
             self.wait_for("complete")
-            handler.reply = CHECKED
+            # 兼容直接把思考标签混入 content 的服务商，分片可能切在标签中间。
+            handler.reply = f"<think>{REASONING}</think>\n\n{CHECKED}"
             return None
         if TASK not in body:
             return None
@@ -156,6 +161,7 @@ class Mailbox:
         if ANSWER in body:
             self.wait_for("finish")
             self.mark("child_resumed")
+            handler.send_delta({"reasoning_content": REASONING})
             handler.reply = FINAL
         else:
             self.mark("no_answer")
@@ -337,6 +343,21 @@ def drive_mailbox(app, root, chat, tm, wait):
 
     yield from wait(reloaded, "subagent view reloaded")
     assert manager.get_running_tasks() == tasks
+    # 热重载后，旧消息卡上的运行行须继续展示同一个任务及其已执行的工具。
+    panel = first.get_inline_panel("subagent_run")
+    assert panel is not None and len(panel.task_ids()) == 1
+    row = panel._rows[panel.task_ids()[0]]
+    assert row.is_running and row.current_task_id == tasks[0] and row._tool_count == 1
+    header = panel._header
+    metrics = yield from dom(first, """JSON.stringify([
+        document.querySelector('.smp-avatar').offsetWidth,
+        document.querySelector('.smp-icon').offsetWidth,
+        ...['.smp-who', '.smp-body', '.smp-verb'].map(selector =>
+            Math.round(parseFloat(getComputedStyle(document.querySelector(selector)).fontSize)))
+    ])""")
+    title = header._title_label.font().pixelSize()
+    expected = [header._icon_label.width(), 16, title, title, header._extra_label.font().pixelSize()]
+    assert json.loads(metrics) == expected, (metrics, expected)
     assert services.get("sibling", scope=chat._window_id) is sibling
     assert services.unregister("sibling", sibling, scope=chat._window_id)
     history = chat.history_manager
@@ -415,6 +436,11 @@ def drive_mailbox(app, root, chat, tm, wait):
     assert len({m["_delivery_id"] for m in delivered}) == len(delivered) == 4, len(delivered)
     assert all(not m["_subagent_mail"].get("pending") for m in delivered)
     assert delivered[2]["_subagent_mail"]["answered"]
+    assert delivered[-1]["_subagent_mail"]["body"] == FINAL
+    assert REASONING not in str(delivered) and "reasoning_leaked" not in steps
+    logs = manager.get_task_logs(tasks[0])
+    assert logs["summary"]["result"] == FINAL
+    assert any(log["type"] == "thinking" and log["content"] == REASONING for log in logs["logs"])
 
     label = yield from dom(cards()[-2], "document.querySelector('.smp-tag')?.textContent")
     assert label == "已回复", label
@@ -484,6 +510,8 @@ def drive_mailbox(app, root, chat, tm, wait):
                 answered=True,
                 opened_from_quote=True,
                 between_tools=True,
+                reply_metrics=json.loads(metrics),
+                reasoning_isolated=True,
                 deferred_service=True,
             )
         ),

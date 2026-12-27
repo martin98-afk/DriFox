@@ -896,7 +896,8 @@ function pfield(f) {
     cur.type = 'button';
     cur.className = 'pchoose';
     cur.id = lab.htmlFor;
-    cur.textContent = f.value || '';
+    const label = v => f.labels && f.labels[v] || v;
+    cur.textContent = label(f.value) || '';
     cur.setAttribute('aria-expanded', 'false');
     const menu = document.createElement('div');
     menu.className = 'pmenu';
@@ -904,15 +905,19 @@ function pfield(f) {
     (f.options || []).forEach(o => {
       const item = document.createElement('button');
       item.type = 'button';
-      item.textContent = o;
+      item.textContent = label(o);
       item.setAttribute('data-v', o);
       if (o === f.value) item.className = 'on';
       item.onclick = () => {
-        cur.textContent = o;
+        cur.textContent = label(o);
         // 选中后要把 .on 挪过去，否则下次展开高亮的还是旧值
         Array.prototype.forEach.call(menu.querySelectorAll('button'), b => { b.className = ''; });
         item.className = 'on';
-        pset(f.key, o);
+        if (f.sessionId) {
+          if (api) api.runtimeChosen(f.sessionId, o);
+        } else {
+          pset(f.key, o);
+        }
         menu.hidden = true;
         cur.setAttribute('aria-expanded', 'false');
       };
@@ -1033,7 +1038,7 @@ window.renderParams = payload => {
     head.textContent = g.name;
     pbody.appendChild(head);
     (g.fields || []).forEach(f => {
-      pvalues[f.key] = f.value;
+      if (!f.sessionId) pvalues[f.key] = f.value;
       pbody.appendChild(pfield(f));
     });
   });

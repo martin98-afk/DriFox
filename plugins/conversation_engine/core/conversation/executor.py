@@ -120,7 +120,17 @@ class ConversationExecutor:
             # 可选：LoopPolicy 插件 id（引擎级声明，不改全局激活槽）
             "loop_policy_id": getattr(self._config, "loop_policy_id", None),
         }
-        self._current_worker = self._worker_factory(**worker_kwargs)
+        worker = self._worker_factory(**worker_kwargs)
+        # 分批更新时仍可能拿到旧版工作线程。只给支持运行时的内置线程绑定本轮选择。
+        if (
+            getattr(self._config, "primary_runtime", False)
+            and self._worker_factory is OpenAIChatWorker
+            and hasattr(worker, "agent_runtime")
+        ):
+            from ...registries.agent_runtime_registry import resolve_runtime
+
+            worker.agent_runtime = resolve_runtime(session)
+        self._current_worker = worker
         if session_ticket:
             self._current_worker._session_ticket = session_ticket
 

@@ -13,6 +13,7 @@
   "capabilities": [
     "service.conversation_engine:agent_policy",
     "service.conversation_engine:agents",
+    "service.conversation_engine:agent_runtimes",
     "service.conversation_engine:builtin_commands",
     "service.conversation_engine:chat_session",
     "service.conversation_engine:context_policy_registry",
@@ -36,6 +37,7 @@
     "service.foundation:execution",
     "service.foundation:http_client",
     "service.foundation:info_bar_guard",
+    "service.foundation:log_routes",
     "service.foundation:paths",
     "service.foundation:resources",
     "service.foundation:safe_mode",

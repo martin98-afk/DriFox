@@ -102,6 +102,7 @@ class CapabilityRegistry:
         # 同步发布 provider、规格和作用域。provider、清理回调及 订阅断连均在锁外执行。
         self._lock = RLock()
         self._clearing = False
+        self._realms = WeakValueDictionary()
         self._listeners: dict[str, dict[object, Any]] = {}
         # 引导就绪只属于当前实例的这次注册，不能跨 clear 或更换单例复用。
         self._bootstrap_token = object()

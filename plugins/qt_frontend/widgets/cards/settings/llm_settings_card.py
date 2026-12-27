@@ -2560,6 +2560,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "single_instance": "单实例限制",
             "message_identity": "消息身份行",
             "qt_renderer": "纯 Qt 消息渲染",
+            "agent_runtime": "主智能体运行时 Agent Runtime Fox 内置 引擎",
             "busy_enter": "繁忙时 Enter 键行为 回车发送 发送方式 换行 插话发送 排队发送",
             "notify_enabled": "系统通知 智能体完成通知 消息提醒",
             "notify_skip_focused": "窗口在焦点时不通知",
@@ -3426,6 +3427,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "single_instance": "enable_single_instance",
         "message_identity": "ui_message_identity",
         "qt_renderer": "qt_message_renderer",
+        "agent_runtime": "llm_agent_runtime",
         "busy_enter": "busy_enter_behavior",
         "notify_enabled": "llm_notify_enabled",
         "notify_skip_focused": "llm_notify_skip_focused",
@@ -3433,6 +3435,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "crash_notify": "crash_notify_on_startup",
         "session_auto_archive_days": "session_auto_archive_days",
     }
+
+    def _runtime_options(self):
+        from ....dependencies import agent_runtimes
+
+        options = agent_runtimes.runtime_options()
+        saved = self.cfg.llm_agent_runtime.value
+        if saved and saved not in {item["value"] for item in options}:
+            options.append({"value": saved, "label": "运行时不可用 · 暂用内置"})
+        return options
 
     def _build_common_page(self):
         """通用设置页：项目目录 / 启动 / 消息输入 / 通知（Servo 渲染）"""
@@ -3450,6 +3461,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         # 分区标题改由 HTML 渲染，这里保留空列表兼容 refresh_style 的遍历
         self._common_sections = []
 
+        self._agent_runtime_options = self._runtime_options()
         self.commonWebSection = SettingsWebPage(
             {
                 "sections": [
@@ -3499,6 +3511,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     {
                         "title": "消息与输入",
                         "rows": [
+                            {
+                                "type": "select",
+                                "key": "agent_runtime",
+                                "title": "主智能体运行时",
+                                "desc": "从下一条消息生效。可在模型参数中为当前会话单独选择",
+                                "options": self._agent_runtime_options,
+                            },
                             {
                                 "type": "switch",
                                 "key": "message_identity",
@@ -3621,6 +3640,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         item = getattr(self.cfg, self._COMMON_ITEMS[key])
         old = item.value
         value = {"true": True, "false": False}.get(raw) if isinstance(old, bool) else raw
+        if key == "agent_runtime":
+            from ....dependencies import agent_runtimes
+
+            if value not in {item["value"] for item in agent_runtimes.runtime_options()}:
+                self._sync_common_value(key, old)
+                return
         if not item.validator.validate(value) or (
             sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
         ):
@@ -5825,6 +5850,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self.llmProviderCard._refresh_items()
         self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
         self._sync_page_column_width()
+        if tab_id == "common" and getattr(self, "commonWebSection", None) is not None:
+            options = self._runtime_options()
+            if options != self._agent_runtime_options:
+                self._agent_runtime_options = options
+                self.commonWebSection.set_options("agent_runtime", options)
         if tab_id == "appearance":
             from ....startup_animation import animation_options
 

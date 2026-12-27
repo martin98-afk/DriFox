@@ -1,8 +1,54 @@
 # 对话引擎（UIEngine）插件开发指南
 
-> 适用对象：需要替换 / 扩展主程序对话引擎行为（消息渲染、流式输出、工具调用装配、
-> 卡片接线等）的插件开发者。对齐五类运行时组件（model_adapters / loop_policies /
-> storages / serializers / engines）对称约定，零插件时零行为变化。
+桌面渲染、卡片和信号接线由 `engines` 负责。只需更换主对话循环时，注册
+`agent_runtimes` 即可保留原有界面、工具、审批和会话。
+
+## 切换主 Agent 运行时
+
+- 全局从「设置 → 通用 → 消息与输入 → 主智能体运行时」选择。配置项是 `LLM.AgentRuntime`，初始值为 `builtin`。
+- 单个会话从底部模型选择器打开「模型参数 → 当前会话 → 主智能体运行时」，选「跟随全局」、DriFox 内置或 Fox Runtime。会话覆盖保存在 `metadata.agent_runtime`，跟随全局时删除此键。临时对话仍不落库。
+- 主对话在创建工作线程时绑定一次选择。切换、卸载或热更新对下一次发送生效。已选插件不可用时，本轮使用内置并保留原选择。执行中出错按原有错误路径保存部分回复，禁止回退重跑。
+- 桌面和 CLI 的主对话共用选择逻辑。插件自建的执行器、独立子代理及其循环策略保持原配置。
+
+### 注册主循环
+
+在 `.drifox-plugin/plugin.json` 中声明 `"components": {"agent_runtimes": true}`。
+在 `agent_runtimes/driver.py` 中注册无状态实例。实例可能同时服务多个会话，每轮状态必须留在 `run` 内。
+
+```python
+from drifox_zero.sdk import AgentTurn
+
+
+class Example:
+    id = "example"
+    label = "示例运行时"
+
+    def run(self, turn: AgentTurn) -> None:
+        while not turn.cancelled:
+            step = turn.infer()
+            if step is None:
+                return
+            if step.kind == "tools" and not turn.execute_tools():
+                return
+            if step.kind == "answer" and not turn.finish():
+                return
+            # retry 表示待补参数或重试，直接进入下一次推理。
+
+
+def register(registry):
+    registry.register(Example())
+```
+
+`builtin` 是保留标识。公开类型 `AgentRuntime`、`AgentTurn` 和 `AgentStep` 均由
+`drifox_zero.sdk` 导出。每轮只能在原工作线程同步驱动。每次推理只允许提交一次对应的工具批次或回复。
+`AgentStep` 提供调用 ID、名称、数字用量和上下文计数。原始工具参数、权限决策、发送协议、
+消息历史及流式回调都留在宿主。工具和回复操作返回真表示有后续步骤，包含 Stop 钩子与排队消息。
+宿主沿用原有轮数、寿命限制和取消策略。
+
+[Fox 插件](../../plugins/fox-runtime/agent_runtimes/fox.py) 使用本地 `fox-runtime` 包。
+从源码更新时用项目的 `uv sync` 同步依赖。每回合由 `AgentEngine.run` 驱动，借助 `BoundTurnPort`
+提交一次宿主操作后再取下一步。事件和逐轮用量在回合内生成，持久化继续使用 DriFox 会话库，
+避免再次裁剪上下文或执行工具。复现方法及验证范围见[对比基准](../../benchmarks/harness/AGENT_RUNTIMES.md)。
 
 ---
 

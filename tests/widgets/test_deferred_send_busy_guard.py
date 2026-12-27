@@ -170,3 +170,34 @@ def test_failed_send_after_reentrant_switch_leaves_new_reply_intact(monkeypatch)
     assert w._current_assistant_card is new
     assert w._is_streaming and not new.deleted
     assert w._deferred_send_pending == 1
+
+
+def test_rejected_send_restores_only_unstored_input_and_keeps_new_drafts(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.main_widget import InfoBar
+
+    warning = Mock()
+    monkeypatch.setattr(InfoBar, "warning", warning)
+    for draft, stored in (("", False), ("新草稿", False), ("", True)):
+        w = _make_widget(monkeypatch)
+        w.window = lambda: None
+        w._attachments = []
+        w.input_area = SimpleNamespace(toPlainText=lambda: draft)
+        w._restore_input_after_undo = Mock()
+        w.backend = Mock(engine_state=None, tool_executor=None, send_message_to_engine=Mock(return_value=False))
+        card, user = _FakeCard(), Mock(_turn_id="send-1", _restore_on_rejection=True)
+        w._current_assistant_card = card
+        messages = [{"role": "user", "_turn_id": "send-1"}] if stored else []
+        session = SimpleNamespace(session_id="test", messages=messages)
+        warning.reset_mock()
+        w._finish_deferred_send("看下 /tmp/file", None, None, ["/tmp/file"], "看下 [[file]]", session, card, None, user)
+        assert card.deleted and user.deleteLater.called == (not stored)
+        assert not w._is_streaming and w._current_assistant_card is None
+        if not stored and not draft:
+            w._restore_input_after_undo.assert_called_once_with(user, "看下 [[file]]", ["/tmp/file"])
+        else:
+            w._restore_input_after_undo.assert_not_called()
+        if not stored:
+            warning.assert_called_once()

@@ -1084,6 +1084,12 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             normalized["content"] = _clean_multimodal_blocks(raw_content)
         else:
             normalized["content"] = content_to_text(raw_content)
+        if (internal_subagent or "_subagent_mail" in normalized) and isinstance(normalized["content"], str):
+            from .subagent_quote import public_mail_content
+
+            normalized["content"], mail = public_mail_content(normalized["content"], normalized.get("_subagent_mail"))
+            if mail is not None:
+                normalized["_subagent_mail"] = mail
         params = message.get("params")
         normalized["params"] = dict(params) if isinstance(params, dict) else {}
         # 图片附件路径标记（UI 恢复会话时渲染缩略图预览用），同 _hook_event 一样

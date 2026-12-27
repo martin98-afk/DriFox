@@ -43,8 +43,8 @@ from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QProxyStyle,
@@ -442,6 +442,152 @@ def _styled_message_box(
     dialog = _Dialog(parent_widget)
     dialog.exec_()
     return dialog._result
+
+
+def _styled_input_dialog(
+    colors: dict,
+    title: str,
+    hint: str = "",
+    placeholder: str = "",
+    default_text: str = "",
+    confirm_text: str = "确定",
+    cancel_text: str = "取消",
+    parent_widget: Optional[QWidget] = None,
+) -> Tuple[str, bool]:
+    """创建适配主题色的单行输入弹框 — 统一 MaskDialogBase 风格
+
+    原生 QInputDialog 不跟主题（浅色底、系统字体、英文按钮），
+    文件树里其余弹框都走 _styled_message_box 的 Mask 风格，这里保持一致。
+    """
+    bg = colors.get("card_bg", QColor(33, 33, 38))
+    tc = colors.get("text", QColor(255, 255, 255))
+    secondary = colors.get("text_secondary", QColor(170, 170, 170))
+    accent = colors.get("accent", QColor(102, 198, 255))
+    border = colors.get("border", QColor(61, 61, 61))
+    font_size = colors.get("font_size", 14)
+    ff = colors.get("font_family", "Microsoft YaHei")
+    is_dark = colors.get("is_dark", True)
+
+    hover_bg = bg.lighter(115) if is_dark else bg.darker(110)
+    input_bg = bg.lighter(112) if is_dark else bg.darker(104)
+
+    class _Dialog(MaskDialogBase):
+        def __init__(self, pw):
+            super().__init__(pw)
+            self._result = ""
+            self._accepted = False
+            self._setup()
+
+        def _setup(self):
+            self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
+            self.setClosableOnMaskClicked(True)
+            self.setDraggable(True)
+            self.setMaskColor(QColor(0, 0, 0, 76))
+
+            self.widget.setObjectName("fileTreeStyledDialog")
+            self.widget.setStyleSheet(
+                f"#fileTreeStyledDialog {{"
+                f"  background-color: {bg.name()};"
+                f"  border: 1px solid {border.name()};"
+                f"  border-radius: 8px;"
+                f"}}"
+            )
+
+            layout = QVBoxLayout(self.widget)
+            layout.setContentsMargins(28, 28, 28, 20)
+            layout.setSpacing(0)
+
+            title_lb = BodyLabel(title, self.widget)
+            title_lb.setWordWrap(True)
+            title_lb.setStyleSheet(
+                f"color: {tc.name()}; background: transparent; "
+                f"font-family: '{ff}'; font-size: {font_size + 2}px; font-weight: bold;"
+            )
+            layout.addWidget(title_lb)
+            layout.addSpacing(6)
+
+            if hint:
+                hint_lb = BodyLabel(hint, self.widget)
+                hint_lb.setWordWrap(True)
+                hint_lb.setStyleSheet(
+                    f"color: {secondary.name()}; background: transparent; "
+                    f"font-family: '{ff}'; font-size: {font_size - 1}px;"
+                )
+                layout.addWidget(hint_lb)
+            layout.addSpacing(10)
+
+            self._edit = QLineEdit(self.widget)
+            self._edit.setPlaceholderText(placeholder)
+            self._edit.setText(default_text)
+            self._edit.setFixedHeight(36)
+            self._edit.setStyleSheet(
+                f"QLineEdit {{"
+                f"  background-color: {input_bg.name()}; color: {tc.name()};"
+                f"  border: 1px solid {border.name()}; border-radius: 8px;"
+                f"  padding: 4px 10px; font-family: '{ff}'; font-size: {font_size - 1}px;"
+                f"}}"
+                f"QLineEdit:focus {{ border-color: {accent.name()}; }}"
+            )
+            self._edit.returnPressed.connect(self._accept)
+            layout.addWidget(self._edit)
+            layout.addSpacing(16)
+
+            btn_layout = QHBoxLayout()
+            btn_layout.setSpacing(10)
+
+            def _make_btn(label_text: str, is_primary: bool):
+                btn = TransparentPushButton(label_text, self.widget)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setFixedHeight(36)
+                if is_primary:
+                    btn.setStyleSheet(
+                        f"QPushButton {{"
+                        f"  background-color: {accent.name()}; color: {_on_solid(accent.name())};"
+                        f"  border: none; border-radius: 8px; padding: 4px 28px;"
+                        f"  font-family: '{ff}'; font-size: {font_size - 1}px; font-weight: bold;"
+                        f"}}"
+                    )
+                else:
+                    btn.setStyleSheet(
+                        f"QPushButton {{"
+                        f"  background-color: {bg.name()}; color: {tc.name()};"
+                        f"  border: 1px solid {border.name()}; border-radius: 8px;"
+                        f"  padding: 4px 28px; font-family: '{ff}';"
+                        f"  font-size: {font_size - 1}px;"
+                        f"}}"
+                        f"QPushButton:hover {{"
+                        f"  background-color: {hover_bg.name()}; border-color: {accent.name()};"
+                        f"}}"
+                    )
+                return btn
+
+            btn_layout.addStretch()
+            cancel_btn = _make_btn(cancel_text, False)
+            cancel_btn.clicked.connect(self.reject)
+            confirm_btn = _make_btn(confirm_text, True)
+            confirm_btn.setDefault(True)
+            confirm_btn.clicked.connect(self._accept)
+            btn_layout.addWidget(cancel_btn)
+            btn_layout.addWidget(confirm_btn)
+            layout.addLayout(btn_layout)
+
+            self._hBoxLayout.addWidget(self.widget, 0, Qt.AlignCenter)
+            self.widget.setMinimumSize(420, 200)
+            self.widget.setMaximumSize(620, 720)
+
+        def _accept(self):
+            self._result = self._edit.text()
+            self._accepted = True
+            self.accept()
+
+        def showEvent(self, event):  # noqa: N802 (Qt 命名)
+            super().showEvent(event)
+            self._edit.setFocus()
+            self._edit.selectAll()
+
+    dialog = _Dialog(parent_widget)
+    dialog.exec_()
+    return dialog._result, dialog._accepted
 
 
 class _SearchEdit(ChoiceSearch):
@@ -2148,7 +2294,14 @@ class FileTreeCard(QWidget):
         from .scanner import _should_show
 
         kind = "文件夹" if directory else "文件"
-        name, ok = QInputDialog.getText(self.window(), f"新建{kind}", f"请输入{kind}名")
+        name, ok = _styled_input_dialog(
+            self._colors,
+            f"新建{kind}",
+            hint=f"请输入{kind}名，不要包含路径分隔符",
+            placeholder=f"请输入{kind}名",
+            confirm_text="新建",
+            parent_widget=self.window(),
+        )
         name = name.strip()
         if not ok or not name:
             return

@@ -87,6 +87,8 @@ def _select(get_instance, *members, owner=None, aliases=None):
 def _member(owner, path, key):
     if (path == "plugins.sdk" and key in sdk.__all__) or key in _CONTRACTS.get(path, ()):
         return getattr(sdk, key)
+    if path == "core.infra.logging_setup" and key == "LOG_ROUTES":
+        return deps.log_routes()
     if path == "core.agent" and key == "AgentManager":
         return _select(deps.agents, "get_agent", "list_agents", "list_primary_agents", "list_subagents")
     if path == "core.agent" and key in {"Agent", "create_agent_manager"}:

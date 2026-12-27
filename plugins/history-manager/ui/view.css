@@ -290,22 +290,21 @@ html, body { overflow: hidden; }
     display: flex;
 }
 /* 新增会话行不做透明度淡入：Servo 下 CSS 动画逐帧整幅重绘，停在起始帧还会让标题持续发灰。
-   加载更多行可展开；分区及项目开合由同一动画帧驱动。 */
-#root .tree-body:not(.list-virtual) .list-item.expanding {
-    animation: tree-row-expand 160ms ease-out both;
-    overflow: hidden;
-}
+   加载更多、分区及项目开合统一按组裁切。 */
 #root .tree-body:not(.list-virtual) .list-item[data-folding] {
     animation: none;
     height: var(--fold-height);
-    opacity: var(--fold-opacity);
     pointer-events: none;
+    align-items: flex-start;
+}
+/* 外层只负责裁切。内层保持正常行高和顶部位置，避免半行时文字、图标向上漂移。 */
+#root .tree-body .list-item[data-folding] > * {
+    height: var(--row-height);
+}
+#root .tree-body .list-item[data-folding] > span {
+    line-height: var(--row-height);
 }
 .tree-body.motion .section-caret { transition: transform 140ms ease-out; }
-@keyframes tree-row-expand {
-    from { height: 0; opacity: 0; }
-    to { height: var(--row-height); opacity: 1; }
-}
 
 /* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
    符号为静态小号（不挂 .run-state，避免被 Qt 覆盖层按 14px 帧重画）；
@@ -339,7 +338,7 @@ html, body { overflow: hidden; }
 #root .tree-body .project:hover > .project-state-counts,
 #root .tree-body .project.pointer-hover > .project-state-counts,
 #root .tree-body .project:focus-within > .project-state-counts { display: none; }
-/* 折叠/展开的几何动画只在非虚拟行生效（见上）；虚拟列表只做透明度淡入。 */
+/* 虚拟列表始终使用固定行高。 */
 #root .tree-body .indent { padding-left: 24px; }
 .tree-body .more { color: var(--text-muted); font-size: .82em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }

@@ -94,6 +94,25 @@ def test_busy_deliver_prewrites_session_and_hook_queue_and_emits_once():
     assert event["payload"]["delivery_id"] == "ev-b1"
 
 
+@pytest.mark.parametrize("busy", [False, True])
+def test_outstanding_legacy_result_is_clean_before_wakeup_or_queue(busy):
+    backend, session, queue = _mk_backend(busy=busy)
+    raw = "<think>测试专用思考</think>\n\n检查通过"
+    mail = dict(kind="final", label="build", body=raw, event_id="e1", turn_id="t1")
+    assert backend.deliver_internal_message(
+        f"子代理任务完成 [build] (id: t1)\n{raw}",
+        event_id="e1",
+        hook_event="SubAgentFinished",
+        expected_session_id="s1",
+        subagent_mail=mail,
+    )
+    for item in [*session.messages, *([queue.get_nowait()] if busy else [])]:
+        assert item["_subagent_mail"]["body"] == "检查通过"
+        assert item["content"] == "子代理任务完成 [build] (id: t1)\n检查通过"
+    assert mail["body"] == raw
+    assert backend._service.publish.call_args.args[2]["payload"]["mail"]["body"] == "检查通过"
+
+
 def test_deliver_duplicate_against_session_writes_only_once():
     b, sess, q = _mk_backend(busy=True)
     _, _, _, envelope = _env_payload()

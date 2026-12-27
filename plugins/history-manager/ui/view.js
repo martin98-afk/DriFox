@@ -32,8 +32,6 @@ let archivingTimer = 0;
 const folds = new Map();
 let foldFrame = 0;
 let movingRows = [];
-let expandMotion = false;
-let drawContext = '';
 let query = '';
 let contentHits = new Map();
 let contentSearchSeq = 0;
@@ -998,7 +996,7 @@ document.addEventListener('pointerdown', e => {
     pointerAt = {x: e.clientX, y: e.clientY};
 }, {passive: true});
 
-function draw() {
+function draw(more = null) {
     if (!prefs.hidden) return;
     const archive = state.tab === 'archived';
     const filtered = state.filter !== state.filterAll;
@@ -1016,25 +1014,15 @@ function draw() {
         if (rows.length === 1) rows.push({id:'none', kind:'empty', title:'暂无归档会话'});
     }
     const height = rowHeight();
-    // 虚拟列表只比较已挂载节点，交给 kit.list 即可。折叠动效需要完整旧键集合。
+    // 虚拟列表只比较已挂载节点，交给 kit.list 即可。
     const prevByKey = new Map();
-    if ((!searching && !list.isVirtual()) || expandMotion) {
+    if (!searching && !list.isVirtual()) {
         for (const it of list.items) prevByKey.set(rowKey(it), it);
     }
-    const reused = prevByKey.size ? rows.map(item => {
+    const shown = prevByKey.size ? rows.map(item => {
         const prev = prevByKey.get(rowKey(item));
         return prev && sameTreeItem(prev, item) ? prev : item;
     }) : rows;
-    // 高度展开只给用户折叠/展开动作（expandMotion）；新增会话行不做透明度淡入：
-    // Servo 下 CSS 透明度进入动画逐帧整幅重绘，且停在起始帧时新行标题会持续发灰。
-    const context = [state.tab, searching, query, statusFilter, state.filter, prefs.layout].join('\u0001');
-    const animateEnter = state.motion && prevByKey.size > 0 && context === drawContext;
-    drawContext = context;
-    const expanding = expandMotion;
-    expandMotion = false;
-    const shown = animateEnter && expanding
-        ? reused.map(item => (folds.size || prevByKey.has(rowKey(item)) ? item : {...item, expanding: true}))
-        : reused;
     // 同一会话可同时出现在最近、项目或分区。按稳定 ID 记录所有投影位置。
     for (const lookup of Object.values(projected)) lookup.clear();
     shown.forEach((item, index) => {
@@ -1046,6 +1034,7 @@ function draw() {
         else positions.push(index);
     });
     list.update(shown, height);
+    if (more) animateMore(more, shown, prevByKey);
     if (previewRow && !previewRow.isConnected) clearSessionPreview();
     if (folds.size || movingRows.length) syncFoldRows();
     if (searching) {
@@ -1055,9 +1044,9 @@ function draw() {
         if (index >= 0 && activeIndex >= 0 && activeIndex !== index) revealResult(index);
         syncActiveResult();
     }
-    // 高度过渡期间（展开/折叠 expanding/exiting）getBoundingClientRect 是中间帧，
+    // 高度过渡期间 getBoundingClientRect 是中间帧，
     // 覆盖层若此刻取坐标会停在偏上处：先回退 Web 静态点，过渡结束再重报。
-    if (!list.isVirtual() && (folds.size || shown.some(item => item.expanding))) beginRunStateAnimate();
+    if (!list.isVirtual() && folds.size) beginRunStateAnimate();
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -1156,7 +1145,7 @@ function runStateOverlayState() {
 function runStateOverlaySigOf(payload) {
     return payload.items.length ? JSON.stringify(payload) : '[]';
 }
-// 行高度过渡期间（非虚拟列表的展开/折叠 expanding/exiting）：getBoundingClientRect
+// 非虚拟列表高度过渡期间：getBoundingClientRect
 // 量到的是过渡中间帧，上报后覆盖层圆点会停在偏上处（动画结束无人重测）。过渡期间
 // 回退 Web 静态点并清空覆盖层，动画结束后按最终布局重新上报。
 const ROW_ANIM_MS = 260;  // 覆盖 CSS 160/140ms 动画 + 首帧布局延迟余量
@@ -1368,7 +1357,7 @@ function updateRow(node, item) {
 
 function chatRecycleKey(item, node) {
     if (!item || item.kind !== 'history' || item.pinned || item.team || item.temp || item.zone === 'search'
-        || item.expanding || isFoldingRow(item) || drag || marked.size || query) return '';
+        || isFoldingRow(item) || drag || marked.size || query) return '';
     if (node && (node._slide || node === pointerHoverRow || node.contains(document.activeElement)
         || node.matches(':hover, :active, .marked, .drop-inside, .drag-source'))) return '';
     return item.flat ? 'flat' : 'indent';
@@ -1412,7 +1401,6 @@ function renderRow(node, item) {
     delete node.dataset.project;
     delete node.dataset.pinId;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind +
-        (item.expanding ? ' expanding' : '') +
         (item.zone === 'search' && rowKey(item) === activeKey ? ' key-active' : '');
     if (item.kind === 'label') {
         if (item.section) {
@@ -1486,8 +1474,7 @@ function renderRow(node, item) {
                 recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);
             } else if (item.full) expanded.delete(item.id);
             else expanded.set(item.id, item.count + 4);
-            expandMotion = !item.full;
-            draw();
+            draw(item);
         },'indent'));
     } else if (item.kind === 'project') {
         const p = item.id;
@@ -1544,11 +1531,61 @@ function renderRow(node, item) {
     }
 }
 
+// 最近和各项目的分页独立；仅用户点「展开更多」带来的新行参与，普通刷新不触发。
+function moreKey(item) {
+    return item.zone === 'recent' ? 'more:recent' : 'more:' + item.foldProject;
+}
+
+function animateMore(more, shown, prevByKey) {
+    const key = moreKey(more);
+    const previous = folds.get(key);
+    folds.delete(key);
+    if (more.full || !state.motion || document.hidden || !prevByKey.size || list.isVirtual()) return;
+    const keys = new Set();
+    let visible = 0;
+    for (const item of shown) {
+        if (moreKey(item) !== key || item.kind === 'more') continue;
+        const id = rowKey(item);
+        if (previous?.keys.has(id)) visible += previous.value;
+        else if (prevByKey.has(id)) continue;
+        keys.add(id);
+    }
+    if (!keys.size) return;
+    const from = visible / keys.size;
+    folds.set(key, {keys, from, to:1, value:from, start:performance.now(), duration:160});
+    if (!foldFrame) foldFrame = requestAnimationFrame(stepFolds);
+}
+
+function pageMotion(item) {
+    const motion = folds.get(moreKey(item));
+    return motion?.keys.has(rowKey(item)) ? motion : null;
+}
+
+// 按整组可见行数从上往下分配，只裁切边界行，不把每行都压扁。
+function clipFoldRows(level) {
+    const remaining = new Map();
+    for (const row of movingRows) {
+        const motion = row[level];
+        if (motion) remaining.set(motion, (remaining.get(motion) || 0) + row.units);
+    }
+    for (const [motion, total] of remaining) remaining.set(motion, total * motion.value);
+    for (const row of movingRows) {
+        const motion = row[level];
+        if (!motion) continue;
+        const available = remaining.get(motion);
+        row.units = Math.min(row.units, available);
+        remaining.set(motion, available - row.units);
+    }
+}
+
 function paintFoldRows() {
-    for (const {node, section, project} of movingRows) {
-        const progress = (section?.value ?? 1) * (project?.value ?? 1);
-        node.style.setProperty('--fold-height', (rowHeightPx * progress) + 'px');
-        node.style.setProperty('--fold-opacity', String(progress));
+    for (const row of movingRows) row.units = 1;
+    // 外层按内层裁切后的实际占位计算，允许分页、项目和分区同时开合。
+    clipFoldRows('page');
+    clipFoldRows('project');
+    clipFoldRows('section');
+    for (const {node, units} of movingRows) {
+        node.style.setProperty('--fold-height', (rowHeightPx * units) + 'px');
     }
 }
 
@@ -1556,7 +1593,6 @@ function syncFoldRows() {
     for (const {node} of movingRows) {
         node.removeAttribute('data-folding');
         node.style.removeProperty('--fold-height');
-        node.style.removeProperty('--fold-opacity');
     }
     movingRows = [];
     if (!folds.size || list.isVirtual()) return;
@@ -1565,9 +1601,10 @@ function syncFoldRows() {
         if (!item) continue;
         const section = folds.get('section:' + item.sectionId);
         const project = folds.get(item.foldProject);
-        if (!section && !project) continue;
+        const page = pageMotion(item);
+        if (!section && !project && !page) continue;
         node.setAttribute('data-folding', '');
-        movingRows.push({node, section, project});
+        movingRows.push({node, section, project, page});
     }
     paintFoldRows();
 }
@@ -1884,7 +1921,7 @@ function sectionMenu(anchor, id) {
 const marked = new Set();
 let selectionAnchor = '';
 function isFoldingRow(row) {
-    return folds.has('section:' + row.sectionId) || folds.has(row.foldProject);
+    return folds.has('section:' + row.sectionId) || folds.has(row.foldProject) || !!pageMotion(row);
 }
 function canDragChat(row) {
     return row.kind === 'history' && !row.team && !row.temp && !isFoldingRow(row) && row.zone !== 'search';

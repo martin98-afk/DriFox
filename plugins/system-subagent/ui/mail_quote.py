@@ -4,104 +4,155 @@
 只负责展示：不改变 session.messages 的 role="user" 上下文身份（喂模型、reasoning 配对、
 邮箱投递确认照旧）。状态、代理名与会话入口共用标题行，正文在下方独立排版。
 """
+
 from __future__ import annotations
 
 import hashlib
 from html import escape
 import json
+import re
 from typing import Any, Callable, Dict, Optional
 
 CUSTOM_TYPE = "subagent_mail"
 ACTION_NAME = "subagent-open-session"
 
 _VERB_LABELS = {
-    "report": "回报进展",
-    "question": "向你提问",
+    "report": "进展更新",
+    "question": "向主智能体提问",
     "final": "任务完成",
 }
 
-# 取宿主的主题变量和根字号，切换主题或调整字体时无需重建引用段。
+# 使用宿主的折叠协议和主题变量，保持消息字号、配色和每封信的开合行为同步。
 _QUOTE_CSS = """
 .smp-quote {
-    --smp-tone: var(--accent);
-    --smp-ink: color-mix(in srgb, var(--smp-tone) 52%, var(--text));
-    margin: 14px 0 8px;
-    padding: 10px 14px;
-    border: 1px solid color-mix(in srgb, var(--smp-tone) 18%, transparent);
-    border-radius: var(--r-md, 10px);
-    background: color-mix(in srgb, var(--smp-tone) 5%, transparent);
+    /* 与 InlinePanelHeader 对齐，字号跟随设置，图标及其底座保持固定。 */
+    --smp-size: 24px;
+    --smp-gap: 8px;
+    --smp-muted: var(--text-secondary);
+    --smp-detail: max(9px, calc(11px + (var(--dfx-font-size, 1rem) - 14px) * .6));
+    --smp-tint: var(--accent);
+    --smp-ink: color-mix(in srgb, var(--smp-tint) 53%, var(--text));
     font-size: var(--dfx-font-size, 1rem);
     color: var(--text);
+    /* 消息视图水平留白 14px，运行栏为 10px。 */
+    margin: .55em -4px;
+    padding: 4px 0;
 }
-.smp-quote.smp-q { --smp-tone: var(--accent-warm); }
-.smp-quote.smp-f { --smp-tone: var(--success); }
-.smp-quote .smp-head {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px;
-    font-size: 0.9em; line-height: 1.45;
+.smp-quote .smp-head, .smp-quote .smp-body {
+    font-size: max(8px, calc(1em - 2px));
+}
+.smp-quote[data-kind="question"] { --smp-tint: var(--accent-warm); }
+.smp-quote[data-kind="final"] { --smp-tint: var(--success); }
+.smp-quote .smp-head { position: relative; }
+.smp-quote .smp-head, .smp-quote .cm-collapsible__summary {
+    display: flex; align-items: flex-start; gap: var(--smp-gap); min-width: 0;
 }
 .smp-quote .cm-collapsible__summary {
-    flex: 1 1 auto; min-width: 0; width: auto; padding: 0;
-    flex-wrap: wrap; gap: 4px 7px; color: inherit; font: inherit;
+    flex: 1; width: auto; margin: 0; padding: 0 .25em 0 0;
+    background: transparent; color: inherit; border: 0; cursor: pointer;
+    font: inherit; line-height: 1.25; border-radius: 6px;
 }
-.smp-quote .cm-collapsible__summary::before {
-    content: ""; width: 0.4em; height: 0.4em; margin-right: 3px;
-    border-right: 0.12em solid; border-bottom: 0.12em solid;
-    transform: rotate(-45deg); color: var(--text-muted);
-}
-.smp-quote[data-expanded="true"] .cm-collapsible__summary::before {
-    transform: translateY(-0.1em) rotate(45deg);
-}
-.smp-quote[data-expanded="false"] .cm-collapsible__summary::after {
-    content: attr(data-preview); flex: 1 1 5em; min-width: 0;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted);
-}
-.smp-quote .cm-collapsible__summary:hover::before { color: var(--smp-ink); }
-.smp-quote .smp-who {
-    display: inline-flex; align-items: center; gap: 7px; min-width: 0;
-    overflow-wrap: anywhere; font-weight: 600;
-}
-/* Servo 中内联 SVG 可能只显示圆底，状态符号直接由 CSS 绘制。 */
-.smp-quote .smp-icon {
+.smp-quote .smp-avatar {
     display: inline-flex; align-items: center; justify-content: center;
-    flex: none; width: 1.6em; height: 1.6em; line-height: 1;
-    border-radius: 50%; color: var(--smp-ink);
-    background: color-mix(in srgb, var(--smp-tone) 15%, transparent);
+    width: var(--smp-size); height: var(--smp-size); flex: none;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    border-radius: 6px;
 }
-.smp-quote[data-kind="report"] .smp-icon::before {
-    content: ""; width: 0.2em; height: 0.2em; border-radius: 50%;
-    background: currentColor; box-shadow: -0.34em 0 currentColor, 0.34em 0 currentColor;
+/* 与插件工作流图标一致的两个相连方框，避免 Servo 的内联 SVG 空白。 */
+.smp-quote .smp-icon {
+    position: relative; width: 16px; height: 16px;
 }
-.smp-quote[data-kind="question"] .smp-icon::before {
-    content: "?"; font-weight: 700;
+.smp-quote .smp-icon::before, .smp-quote .smp-icon::after, .smp-quote .smp-icon i {
+    content: ""; position: absolute; box-sizing: border-box;
+    width: 6.67px; height: 6.67px; border: 1.33px solid; border-radius: 2px;
 }
-.smp-quote[data-kind="final"] .smp-icon::before {
-    content: ""; width: 0.67em; height: 0.32em; margin-bottom: 0.16em;
-    border-left: 0.14em solid; border-bottom: 0.14em solid; transform: rotate(-45deg);
+.smp-quote .smp-icon::before { top: 1.33px; left: 1.33px; }
+.smp-quote .smp-icon::after { bottom: 1.33px; right: 1.33px; }
+.smp-quote .smp-icon i {
+    top: 7px; left: 4px; border-width: 0 0 1.33px 1.33px;
+    width: 5px; height: 5px; border-radius: 0 0 0 2px;
 }
-.smp-quote .smp-verb { color: var(--smp-ink); white-space: nowrap; }
-.smp-quote .smp-tag {
-    padding: 1px 6px; border-radius: 6px; color: var(--smp-ink);
-    background: color-mix(in srgb, var(--smp-tone) 14%, transparent);
-    font-size: 0.92em; font-weight: 500; white-space: nowrap;
+.smp-quote .smp-id {
+    display: flex; align-items: center; flex-wrap: wrap; min-width: 0;
+    gap: 0 var(--smp-gap); min-height: var(--smp-size);
 }
-.smp-quote .smp-tag.answered { color: var(--text-muted); background: var(--row-hover); }
+.smp-quote .smp-who {
+    font-weight: 500; min-width: 0; overflow-wrap: anywhere;
+}
+.smp-quote .smp-state {
+    display: inline-flex; gap: var(--smp-gap); align-items: center; flex: none;
+}
+.smp-quote .smp-verb, .smp-quote .smp-tag {
+    flex: none; font-size: var(--smp-detail); line-height: 1.4; color: var(--smp-ink);
+    display: inline-flex; align-items: center; gap: .45em; white-space: nowrap;
+}
+.smp-quote .smp-tag.answered { color: var(--smp-muted); }
+.smp-quote .smp-verb::before, .smp-quote .smp-tag::before {
+    content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--smp-tint);
+}
+.smp-quote .smp-tag.answered::before { background: currentColor; }
+.smp-quote .smp-caret {
+    flex: none; width: 6px; height: 6px; margin-right: 3px;
+    color: var(--smp-muted); transform: rotate(-45deg);
+    border-right: 1.65px solid; border-bottom: 1.65px solid;
+}
+.smp-quote[data-expanded="true"] .smp-caret { transform: translateY(-1px) rotate(45deg); }
+.smp-quote .cm-collapsible__summary:hover .smp-caret { color: var(--text); }
+.smp-quote[data-expanded="false"] .cm-collapsible__summary::after {
+    content: attr(data-preview); font-size: var(--smp-detail); color: var(--smp-muted);
+    flex: 1 1 0; min-width: 0; line-height: 24px; max-height: 24px;
+    overflow: hidden; white-space: normal; word-break: break-all;
+}
+.smp-quote .smp-foot { flex: none; display: flex; }
+.smp-quote .smp-foot .context-tag {
+    display: inline-flex; align-items: center; gap: 6px; box-sizing: border-box;
+    min-width: 24px; min-height: 24px; padding: 2px 5px; margin: 0; border: 0; border-radius: 6px;
+    background: transparent; color: var(--smp-muted); cursor: pointer;
+    font: inherit; font-size: var(--smp-detail); line-height: 1.4; white-space: nowrap;
+}
+.smp-quote .smp-foot .context-tag::before {
+    content: ""; width: 12px; height: 10px;
+    border: 1.33px solid; border-radius: 2px;
+    background: linear-gradient(to right, transparent 63%, currentColor 63% 74%, transparent 74%);
+}
+.smp-quote .smp-foot .context-tag:hover { background: var(--row-hover); color: var(--text); }
+.smp-quote .cm-collapsible__summary:focus:not(:focus-visible) { box-shadow: none; }
+.smp-quote .smp-head button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (prefers-reduced-motion: no-preference) {
+    html:not([data-reduce-motion]) .smp-quote .smp-caret { transition: transform 140ms ease; }
+}
 .smp-quote .smp-body {
-    padding-top: 4px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
+    padding-top: 2px; padding-left: calc(var(--smp-size) + var(--smp-gap));
+    line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.smp-quote[data-expanded="true"] .smp-head::before {
+    content: ""; position: absolute; left: calc(var(--smp-size) * .5); pointer-events: none;
+    top: calc(var(--smp-size) + 2px); bottom: calc(-.775em - 2px);
+    width: 14px; border-bottom-left-radius: 8px;
+    border-left: 1.5px solid; border-bottom: 1.5px solid;
+    color: color-mix(in srgb, var(--text-muted) 44%, transparent);
 }
 .smp-quote .smp-body code {
-    font-family: var(--dfx-font-mono, monospace); font-size: 0.93em;
-    padding: 1px 5px; border-radius: 4px;
+    font-family: var(--dfx-font-mono, monospace); font-size: .91em;
+    padding: .06em .28em; border-radius: .26em;
+    --panel-soft: color-mix(in srgb, var(--text) 6%, transparent);
+    white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.smp-quote .smp-foot { margin-left: auto; white-space: nowrap; }
-.smp-quote .smp-foot .context-tag {
-    padding: 2px 6px; margin: 0 -6px 0 0; border: 0; border-radius: 6px;
-    background: transparent; color: var(--text-muted); cursor: pointer;
-    font-weight: 400; font-size: inherit; vertical-align: baseline;
+@media (max-width: 420px) {
+    .smp-quote .smp-foot .context-tag span { display: none; }
+    .smp-quote[data-expanded="false"] .cm-collapsible__summary { flex-wrap: wrap; row-gap: 0; }
+    .smp-quote[data-expanded="false"] .smp-id { flex: 1 1 0; }
+    .smp-quote[data-expanded="false"] .cm-collapsible__summary::after {
+        flex-basis: 100%; margin-left: calc(var(--smp-size) + var(--smp-gap));
+    }
 }
-.smp-quote .smp-foot .context-tag:hover {
-    background: var(--row-hover); color: var(--text);
+@media (max-width: 340px) {
+    .smp-quote .smp-id { gap: 0 .4em; }
+    .smp-quote .smp-state { gap: .4em; }
 }
 """
+
 
 def _clean_meta(data: Any) -> Dict[str, str]:
     if not isinstance(data, dict):
@@ -126,18 +177,26 @@ def _clean_meta(data: Any) -> Dict[str, str]:
     }
 
 
-def _render_inline_body(text: str) -> str:
-    """转义正文并把 `` `inline code` `` 渲染为 `<code>`，其余纯文本保留 pre-wrap 换行。"""
-    import re
+# 回信只解析行内代码和加粗，所有内容仍经过 HTML 转义，不执行嵌入内容。
+_INLINE = re.compile(r"`([^`\n]+)`|\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*")
 
-    parts = re.split(r"(`[^`\n]+`)", str(text or ""))
-    out = []
-    for part in parts:
-        if len(part) >= 3 and part.startswith("`") and part.endswith("`"):
-            out.append(f"<code>{escape(part[1:-1])}</code>")
-        else:
-            out.append(escape(part))
-    return "".join(out)
+
+def _wrap_identifiers(escaped: str) -> str:
+    # Servo 在行内代码中仍可能忽略 overflow-wrap。用软换行点保留复制原文和英文单词边界。
+    def split(match: re.Match[str]) -> str:
+        # 优先在连接符后换行，避免把文件扩展名单独拆开。
+        return "<wbr>".join(re.findall(r"[^_-]{1,12}[_-]?|[_-]", match[0]))
+
+    return re.sub(r"[\w.-]{14,}", split, escaped, flags=re.ASCII)
+
+
+def _render_inline_body(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        if match[1]:
+            return f"<code>{match[1]}</code>"
+        return f"<strong>{match[2]}</strong>"
+
+    return _INLINE.sub(replace, _wrap_identifiers(escape(text)))
 
 
 def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str:
@@ -146,12 +205,10 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
     if not meta:
         return ""
     kind = meta["kind"]
-    cls = "smp-quote" + (" smp-q" if kind == "question" else (" smp-f" if kind == "final" else ""))
     who = escape(meta["label"])
-    verb = escape(_VERB_LABELS[kind])
-    tag_html = ""
+    status = f'<span class="smp-verb">{_VERB_LABELS[kind]}</span>'
     if kind == "question":
-        tag_html = (
+        status = (
             '<span class="smp-tag answered">已回复</span>'
             if data.get("answered") is True
             else '<span class="smp-tag">待回复</span>'
@@ -160,31 +217,32 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
     body_html = _render_inline_body(body)
     expanded = "false" if len(body) > 160 or body.count("\n") >= 4 else "true"
     first_line = body.partition("\n")[0].strip()
+    first_line = _INLINE.sub(lambda part: part[1] or part[2], first_line)
     preview = escape(first_line[:80] + ("…" if len(first_line) > 80 else ""))
     # 同一 turn 可有多封回报。按投递保留手动开合状态，旧消息没有事件 ID 时按内容区分。
     identity = meta["event_id"] or json.dumps([meta["thread_id"], meta["turn_id"], kind, meta["label"], body])
     block_key = hashlib.blake2s(identity.encode("utf-8"), digest_size=12).hexdigest()
-    # data-content 仅放可安全穿越 console.log('pywebview_action:context|||..|||..') 的 ID token，
-    # 不放包含中文/%/||| 的 JSON（JS 侧不做 encodeURIComponent）。
+    # 使用 data-type 派发 context-tag。宿主会把 button[data-action] 优先当成代码按钮。
     open_token = meta["turn_id"] or meta["thread_id"] or meta["event_id"]
     session_link = ""
     if open_token:
         safe_token = escape(open_token, quote=True)
         session_link = (
             '<span class="smp-foot">'
-            f'<span class="context-tag" data-type="{ACTION_NAME}" data-action="{ACTION_NAME}" '
-            f'data-content="{safe_token}" title="在右侧查看该子代理的运行过程">查看子会话 ↗</span>'
-            '</span>'
+            f'<button type="button" class="context-tag" data-type="{ACTION_NAME}" '
+            f'data-content="{safe_token}" title="查看子会话" aria-label="查看 {who} 的子会话">'
+            "<span>子会话</span></button></span>"
         )
     return (
         f"<style>{_QUOTE_CSS}</style>"
-        f'<div class="{cls} cm-collapsible" data-kind="{escape(kind, quote=True)}" '
+        f'<div class="smp-quote cm-collapsible" data-kind="{kind}" '
         f'data-block-key="smp-{block_key}" data-expanded="{expanded}">'
         '<div class="smp-head">'
         f'<button type="button" class="cm-collapsible__summary" aria-expanded="{expanded}" '
-        f'data-preview="{preview}" title="展开或收起子代理消息"><span class="smp-who">'
-        f'<span class="smp-icon" aria-hidden="true"></span>{who}</span>'
-        f'<span class="smp-verb">· {verb}</span>{tag_html}</button>{session_link}</div>'
+        f'data-preview="{preview}" title="{who} · {_VERB_LABELS[kind]}，展开或收起回信">'
+        '<span class="smp-avatar"><span class="smp-icon" aria-hidden="true"><i></i></span></span>'
+        f'<span class="smp-id"><span class="smp-who">{_wrap_identifiers(who)}</span><span class="smp-state">{status}'
+        f'<span class="smp-caret" aria-hidden="true"></span></span></span></button>{session_link}</div>'
         f'<div class="cm-collapsible__body"><div class="smp-body">{body_html}</div></div></div>'
     )
 
@@ -203,7 +261,7 @@ _defaults = _default_caps_for
 
 
 def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> None:
-    """点击引用段的「查看子会话 ↗」：复用右侧现有 SubAgentSessionCard，不开重复卡片。
+    """点击回信右侧的「子会话」：复用右侧现有 SubAgentSessionCard，不开重复卡片。
 
     content 为投递信封里的 turn_id（同持久任务表 task_id）；若拿 turn_id 查不到日志，
     兜底用 thread_id 询问运行中的 manager 最新 task_id。

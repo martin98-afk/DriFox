@@ -581,6 +581,14 @@ class _ArtifactHeader(InlinePanelHeader):
         self.add_accessory(self._options_btn)
 
 
+class _ArtifactGridLayout(QGridLayout):
+    """画廊与清单交接时只裁切底部，保留各列的完整行高和间距。"""
+
+    def setGeometry(self, rect):
+        extra = max(0, self.sizeHint().height() - rect.height())
+        super().setGeometry(rect.adjusted(0, 0, 0, extra))
+
+
 class InlineArtifactPanel(QWidget):
     """成果栏：分隔条 + 行式清单（默认折叠）
 
@@ -664,7 +672,7 @@ class InlineArtifactPanel(QWidget):
         # 列表容器：浅底圆角卡片；不用 QScrollArea（sizeHint 缓存失真，见模块注释），全量展示
         self._list_wrap = QFrame(self)
         self._list_wrap.setObjectName("artifactListCard")
-        self._list_layout = QGridLayout(self._list_wrap)
+        self._list_layout = _ArtifactGridLayout(self._list_wrap)
         self._list_layout.setContentsMargins(8, 6, 8, 6)
         self._list_layout.setHorizontalSpacing(_LIST_COL_GAP)
         self._list_layout.setVerticalSpacing(_LIST_GAP)

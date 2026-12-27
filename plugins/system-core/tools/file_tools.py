@@ -26,7 +26,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import operator
-from itertools import chain, islice, takewhile
+from itertools import accumulate, chain, islice, takewhile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -825,6 +825,112 @@ def _write_result(ctx, content, diff, **data):
         else:
             content += "（无法回读验证，请核对现状）"
     return ToolResult(True, content=content, diff=diff, data=data or None)
+
+
+class _LinePreview:
+    """仅读取本会话已有的不可变快照。预览不签发引用、不提交事务、不读写目标文件。"""
+
+    @classmethod
+    def create(cls, tool_name, *, workdir, session_id, window_id, state_get):
+        store = state_get("file_edit_v2")
+        if store is None:
+            return None
+        return cls(tool_name, store, (window_id, session_id, str(workdir)))
+
+    def __init__(self, tool_name, store, owner):
+        self.write = tool_name == "write"
+        self.store = store
+        self.owner = owner
+        self.workdir = Path(owner[2])
+        self.key = None
+        self.snapshot = None
+
+    def _load(self, args):
+        path = args.get("path")
+        ref = args.get("ref") or args.get("correction_ref") or None
+        if not path:
+            return None
+        if self.key == (path, ref):
+            return self.snapshot
+        self.key, self.snapshot = (path, ref), None
+        try:
+            snap = self.store.find(self.owner, _resolve(self.workdir, path), ref)
+        except ValueError, OSError:
+            return None
+        self.current = _edit_engine.decode(snap.raw)
+        self.before = self.current.splitlines()
+        if self.write:
+            self.snapshot = snap
+            return snap
+        self.rows = _edit_engine.lines(self.current)
+        self.offsets = list(accumulate(map(len, self.rows), initial=0))
+        self.ending = next((_edit_engine.eol(row) for row in self.rows if _edit_engine.eol(row)), "\n")
+        if not ref and not snap.full_visible:
+            matching = self.store.matching(self.owner, snap.path, snap.raw)
+            if len(matching) > 1:
+                spans = _edit_engine._coalesce(span for s in matching for span in _edit_engine._ranges(s, self.offsets))
+                visible, windows = _edit_engine._scope_from_offsets(spans, self.offsets)
+                snap = snap._replace(visible=tuple(visible), windows=tuple(windows))
+        self.snapshot = snap
+        return snap
+
+    def original(self, args, item):
+        """只比较本次行编辑覆盖的原文。插入没有旧行。"""
+        snap = self._load(args)
+        if snap is None:
+            return None
+        if self.write:
+            return self.before
+        if item.get("action") in ("insert_before", "insert_after"):
+            return []
+        first = item.get("start_line", item.get("line"))
+        last = item.get("end_line", first)
+        if (
+            type(first) is int
+            and type(last) is int
+            and 1 <= first <= last <= len(self.rows)
+            and _edit_engine._visible(snap, first, last)
+        ):
+            return [row.rstrip("\r\n") for row in self.rows[first - 1 : last]]
+        return None
+
+    def stats(self, args):
+        """复用执行端的定位和 diff，合并同一行的多次替换及 replaceAll。"""
+        snap = self._load(args)
+        if snap is None or args.get("resume"):
+            return None
+        if self.write:
+            result = args["content"]
+        else:
+            args = _edit_fields(args)
+            items = _normalize_edits(args.get("edits")) or [{k: args[k] for k in _SHORT_FIELDS if k in args}]
+            parts = []
+            search = _edit_engine.TextSearch(self.current)
+            budget = _edit_engine.MAX_BYTES
+            for number, item in enumerate(items, 1):
+                if "oldString" in item:
+                    if item.get("replaceAll"):
+                        # 预览不展开超出快照预算的大批量替换，避免提前构造巨量匹配和结果。
+                        old = item["oldString"].replace("\r\n", "\n").replace("\r", "\n")
+                        source = self.current
+                        if "\n" in old:
+                            source = source.replace("\r\n", "\n").replace("\r", "\n")
+                        occurrences = source.count(old)
+                        budget -= occurrences * max(64, len(item["newString"]))
+                        if budget < 0:
+                            return None
+                    hits = _edit_engine._text_parts(
+                        item, snap, self.current, self.offsets, self.ending, hints=False, search=search
+                    )
+                    parts.extend((a, b, text, number) for a, b, text in hits)
+                else:
+                    a, b, text = _edit_engine._line_part(self.rows, self.rows, snap, item, self.ending)
+                    parts.append((self.offsets[a], self.offsets[b], text, number))
+            result = _edit_engine._render(self.current, _edit_engine._ordered(parts))
+        diff = _unified_diff_fast(self.before, result.splitlines(), "", "")
+        added = sum(row.startswith("+") and not row.startswith("+++") for row in diff)
+        deleted = sum(row.startswith("-") and not row.startswith("---") for row in diff)
+        return added, deleted
 
 
 def _reference_edit(ctx, path, ref, kwargs):
@@ -2015,7 +2121,7 @@ def register(registry):
         summarize=_make_file_summarize("write"),
         render=_render_edit_diff_body,  # 全部 diff 渲染走插件闭包（主程序无兜底）
         keep_in_content=True,  # diff 卡常驻正文，不迁入工具折叠区
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_create"},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_create", "line_preview": _LinePreview.create},
     )
     registry.register(
         "edit", _EDIT_SCHEMA, impl=_edit_impl,
@@ -2028,7 +2134,7 @@ def register(registry):
         summarize=_make_file_summarize("edit"),
         # reconstruct_diff：历史消息 diff 缺失时，渲染层按 operations 参数重建伪 diff
         # （仅 edit 的 operations/anchor/lines 结构支持重建）
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch"},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch", "line_preview": _LinePreview.create},
     )
     registry.register(
         "multi_edit", _MULTI_EDIT_SCHEMA, impl=_multi_edit_impl,
@@ -2039,7 +2145,7 @@ def register(registry):
         keep_in_content=True,
         preview=_desc_preview(_make_file_preview("multi_edit"), _file_path_tail),
         summarize=_make_file_summarize("multi_edit"),
-        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_batch"},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_batch", "line_preview": _LinePreview.create},
     )
     registry.register(
         "grep", _GREP_SCHEMA, impl=_grep_impl,

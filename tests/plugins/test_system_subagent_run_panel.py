@@ -555,6 +555,50 @@ class _FakeBackend:
 
         return SimpleNamespace(session_id=self._ui_session_id)
 
+
+def test_bridge_reload_restores_only_the_matching_live_row(bridge_env):
+    bridge, _, host, manager, card = bridge_env
+    host.backend = _FakeBackend("current")
+    manager._task_thread_ids = {"t1": "thread1", "t2": "thread2"}
+    active = _FakeExecutor("coder", "核查来信", {"model": "demo"})
+    active._task_session_id = "current"
+    active.get_summary = lambda: {"tool_call_count": 3, "context_usage": "1.5K tokens"}
+    active._activity_phase = "waiting_model"
+    other = _FakeExecutor("writer", "后台任务")
+    other._task_session_id = "other"
+    manager._running_tasks.update(t1=active, t2=other)
+    manager.task_started.emit("t1", "coder", "核查来信")
+    bridge.stop()
+    bridge.start()
+    panel = card.get_inline_panel(PANEL_ID)
+    assert panel is not None and panel.has_task("thread1") and not panel.has_task("thread2")
+    row = panel._rows["thread1"]
+    assert row.model_name == "demo" and row._tool_count == 3 and row._context_info == "1.5K tokens"
+    assert bridge._tasks["t1"]["status"] == "等待模型响应"
+    # 启动信号可能在补挂面板后才送到，避免重置已有行或重复订阅。
+    manager.task_started.emit("t1", "coder", "核查来信")
+    active.tool_call_started.emit("t1", "list", {})
+    assert row._tool_count == 4 and len(panel._rows) == 1
+    manager._running_tasks.pop("t1")
+    manager.task_finished.emit("t1", "已完成")
+    assert row._is_finished
+    assert active.receivers(active.tool_call_started) == 0
+
+
+def test_bridge_reload_disconnects_old_task_callbacks(bridge_env):
+    bridge, _, _, manager, _ = bridge_env
+    worker = _FakeExecutor("build", "复核回信")
+    manager._running_tasks["t1"] = worker
+    manager.task_started.emit("t1", "build", "复核回信")
+    for _ in range(3):
+        assert worker.receivers(worker.tool_call_started) == 1
+        bridge.stop()
+        assert worker.receivers(worker.tool_call_started) == 0
+        assert worker.receivers(worker.token_usage_updated) == 0
+        assert worker.receivers(worker.retry_status) == 0
+        bridge.start()
+
+
 def test_bridge_does_not_migrate_rows_across_sessions(bridge_env, qapp):
     """切到别的会话后，工具事件不得把行挂到新会话卡片，也不得摘除原会话面板。"""
     bridge, _reg, host, manager, card = bridge_env

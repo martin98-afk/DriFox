@@ -124,6 +124,12 @@ def _info_bar_guard():
     return exports(info_bar_guard, "post_to_main")
 
 
+def _log_routes():
+    from ..infra.logging_setup import LOG_ROUTES
+
+    return tuple(LOG_ROUTES)
+
+
 def _logging_setup():
     from ..infra import logging_setup
 
@@ -335,6 +341,7 @@ def register(services):
     services.interface("http_client", _http_client)
     services.interface("identities", _identities)
     services.interface("info_bar_guard", _info_bar_guard)
+    services.provide("log_routes", _log_routes)
     services.interface("logging_setup", _logging_setup)
     services.interface("memory_governor", _memory_governor)
     services.interface("model_http", _model_http)

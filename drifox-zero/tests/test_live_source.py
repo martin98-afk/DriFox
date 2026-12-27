@@ -754,6 +754,40 @@ def __drifox_health__(): return False
         self.assertFalse(hasattr(module, "existing"))
         self.assertEqual(instance.label(), "a2")
 
+    def test_dataclass_field_changes_cannot_publish_new_callers_with_an_old_constructor(self):
+        source = """from dataclasses import dataclass
+@dataclass
+class Config:
+    active: bool = False
+def create():
+    return Config()
+"""
+        self.make_file("other.py", source)
+        module = self.load(self.extra)
+        live_source._sources.pop(self.extra)
+        live_source.track("example", self.directory)
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        for change in ("    runtime: bool = True", "    active: bool = True"):
+            with self.subTest(change=change):
+                field = "    active: bool = False"
+                new = field + "\n" + change if "runtime" in change else change
+                update = source.replace(field, new)
+                if "runtime" in change:
+                    update = update.replace("return Config()", "return Config(runtime=True)")
+                self.make_file("other.py", update)
+                with self.assertRaises(ValueError):
+                    self.refresh(self.path, self.extra)
+                receipt = live_source.reload_status("example")
+                self.assertEqual(receipt["reason"], "dataclass_field_changed")
+                self.assertEqual(receipt["file"], "other.py")
+                self.assertFalse(module.create().active)
+                self.assertFalse(hasattr(module.Config, "runtime"))
+                self.assertEqual(self.view.CAPTION, "a")
+        self.make_file("other.py", source.replace("return Config()", "return Config(active=True)"))
+        self.assertTrue(self.refresh(self.extra))
+        self.assertTrue(module.create().active)
+        self.assertEqual(self.view.CAPTION, "b")
+
     def test_appending_optional_keyword_preserves_existing_slots(self):
         slot = self.view.View.scale
         update = SOURCE.replace("*, k=2", "*, k=2, offset=0").replace("return n*k", "return n*k + offset")

@@ -2453,7 +2453,7 @@ class PluginHostService:
             bound = enabled and (
                 comp in {
                     "model_adapters", "loop_policies", "storages", "serializers", "tools",
-                    "stream_sinks", "transports", "hook_policies", "engines", "context_tiers", "budget_resolvers",
+                    "stream_sinks", "transports", "hook_policies", "engines", "agent_runtimes", "context_tiers", "budget_resolvers",
                 }
                 or (comp == "services" and bundled().get(work.name, {}).get("system_services", {}).get("turn_bound"))
             )

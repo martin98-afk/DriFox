@@ -611,6 +611,9 @@ class CapabilityPool(Mapping):
         池实例可以有多个（每个 ctx 一个、host 无关调用点共用缓存池），
         "某插件在某 surface 用过某能力"全局只需记一行。
         """
+        # 审计按公开能力名去重。局部服务的代号仅参与路由，不能让长寿命的注册表留住租户标签。
+        if isinstance(cap_id, catalog.ScopedService):
+            cap_id = cap_id.logical
         reg = self._registry
         if reg is not None:
             key = (self._plugin, self._surface, cap_id)

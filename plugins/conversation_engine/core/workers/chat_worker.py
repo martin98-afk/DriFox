@@ -523,6 +523,8 @@ class OpenAIChatWorker(dispatch.Worker):
         hook_policy=None,
         hook_policy_id: Optional[str] = None,
         loop_policy_id: Optional[str] = None,
+        *,
+        agent_runtime=None,
     ):
         super().__init__()
         self.messages = messages
@@ -546,6 +548,11 @@ class OpenAIChatWorker(dispatch.Worker):
         self._hook_policy_obj = None  # 懒解析缓存（首查时从 registry 取策略对象）
         # 可选：LoopPolicy 插件 id（引擎级声明，优先级高于全局激活策略）
         self._loop_policy_id = loop_policy_id
+        # 旧进程尚未导入新契约，定义热更新时不能依赖模块级新绑定。
+        from ...contracts.agent_runtime import AgentRuntime, AgentTurn
+
+        self.agent_runtime: AgentRuntime | None = agent_runtime
+        self._agent_turn: AgentTurn | None = None
         if self.session_id:
             logger.debug(f"[ChatWorker] session_id={self.session_id[:12]}...")
         else:
@@ -2995,7 +3002,42 @@ class OpenAIChatWorker(dispatch.Worker):
                 f"expected={(self._permission_pending or {}).get('tool_call_id')}"
             )
 
+    def _agent_step(self, has_tools: bool, context_tokens: int):
+        """只投影调用标识和用量数字，避免把可变的供应商详情或原始工具参数交给插件。"""
+        from ...contracts.agent_runtime import AgentStep
+
+        usage = {k: v for k, v in (self._last_usage or {}).items() if isinstance(v, (int, float))}
+        if not has_tools:
+            return AgentStep("answer", usage=usage, context_tokens=context_tokens)
+        calls = tuple(
+            (str(call.get("id") or key), str((call.get("function") or {}).get("name") or ""))
+            for key, call in (self._current_tool_calls or {}).items()
+        )
+        return AgentStep("tools", calls, usage, context_tokens)
+
+    def _drive_agent_runtime(self, turn) -> None:
+        """插件只拥有本轮驱动权。中途异常交给 run 保存部分回复，绝不重试整个回合。"""
+        from ...registries.agent_runtime_registry import BUILTIN
+
+        if getattr(self, "_agent_turn", None) is not None:
+            raise RuntimeError("同一工作线程已有运行中的主对话")
+        runtime = getattr(self, "agent_runtime", None) or BUILTIN
+        self._agent_turn = turn
+        try:
+            runtime.run(turn)
+            if not turn.done and not turn.cancelled:
+                raise RuntimeError(f"运行时 {runtime.id} 在回合结束前退出")
+        except Exception:
+            if not turn.done:
+                raise
+            # 完成回调已发出。插件退出时的错误不能再次落库或触发第二个终态。
+            logger.exception(f"[AgentRuntime] {runtime.id} 在回合结算后退出异常")
+        finally:
+            self._agent_turn = None
+            turn.close()
+
     def run(self):
+        from ...contracts.agent_runtime import AgentStep, AgentTurn
         from ..context.activity import handoff_content_from_message
         from ...dependencies import turn_snapshot
         from ...session_events import TurnEvents
@@ -3065,7 +3107,12 @@ class OpenAIChatWorker(dispatch.Worker):
             self._continuation_count = 0
             progress = ToolProgress()
 
-            while not self._is_cancelled:
+            # 仅闭包持有会话、原始参数和已审批目标。运行时只决定下一步，不能替换待执行的调用。
+            phase = ""
+            interject_tool_results = review = evidence = events = None
+
+            def infer() -> AgentStep | None:
+                nonlocal phase, interject_tool_results, review, evidence, events
                 # [ThreadGuard] 每轮开头打活动点：主循环推进 = 线程在干活（不是卡死），
                 # 不能拿 WorkerLifetime 的 `_run_started_at` 当活动判据（它只在起点写一次）。
                 self.mark_active()
@@ -3281,7 +3328,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     if self._is_cancelled:
                         self._cancel_with_stop_hook(current_messages, current_session_messages)
                         return
-                    continue
+                    return AgentStep("retry")
                 if self._is_cancelled:
                     self._cancel_with_stop_hook(current_messages, current_session_messages)
                     return
@@ -3319,7 +3366,7 @@ class OpenAIChatWorker(dispatch.Worker):
                         if answer is None:
                             # 不把被拒草稿拼入 API 缓存、会话或 Stop hook。下轮仍走正常预算和审批。
                             self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                            continue
+                            return AgentStep("retry")
                         if evidence and evidence.activity:
                             self._publish_context_activity(evidence.activity)
                         if answer != draft:
@@ -3336,145 +3383,148 @@ class OpenAIChatWorker(dispatch.Worker):
                     phase = "stop_continuation"
                 self.output_phase_finished.emit(phase)
 
-                if not tool_calls_found:
-                    progress.record([])
-                    response_sequence = self._build_response_message_sequence()
-                    current_messages.extend(response_sequence)
-                    current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
-                    self._current_session_messages = list(current_session_messages)
-                    # 更新 API 消息缓存：追加响应消息
-                    self._append_to_api_cache(response_sequence)
-                    # 性能优化：在发送前才合成完整响应字符串
-                    self.full_response = "".join(self._response_chunks)
-                    # 🔧 Stop hook 续命恢复：prepend 上次保存的响应文本
-                    # 当 Stop hook 注入消息导致续命时（_stop_hook_active=True），
-                    # _prev_stophook_response 保存了上一轮（续命前）的完整响应文本。
-                    # 在此 prepend 到本轮新生成的响应之前，避免内容丢失。
-                    if self._stop_hook_active:
-                        prev_resp = getattr(self, "_prev_stophook_response", None)
-                        if prev_resp:
-                            self.full_response = prev_resp + self.full_response
-                            self._prev_stophook_response = None
+                return self._agent_step(tool_calls_found, ctx_count)
 
-                    # ====== PostAssistantMessage hook：assistant 响应后触发 ======
+            def finish() -> bool | None:
+                progress.record([])
+                response_sequence = self._build_response_message_sequence()
+                current_messages.extend(response_sequence)
+                current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
+                self._current_session_messages = list(current_session_messages)
+                # 更新 API 消息缓存：追加响应消息
+                self._append_to_api_cache(response_sequence)
+                # 性能优化：在发送前才合成完整响应字符串
+                self.full_response = "".join(self._response_chunks)
+                # 🔧 Stop hook 续命恢复：prepend 上次保存的响应文本
+                # 当 Stop hook 注入消息导致续命时（_stop_hook_active=True），
+                # _prev_stophook_response 保存了上一轮（续命前）的完整响应文本。
+                # 在此 prepend 到本轮新生成的响应之前，避免内容丢失。
+                if self._stop_hook_active:
+                    prev_resp = getattr(self, "_prev_stophook_response", None)
+                    if prev_resp:
+                        self.full_response = prev_resp + self.full_response
+                        self._prev_stophook_response = None
+
+                # ====== PostAssistantMessage hook：assistant 响应后触发 ======
+                self._trigger_worker_hook(
+                    "PostAssistantMessage",
+                    current_messages,
+                    current_session_messages,
+                    extra_context={"assistant_response": self.full_response},
+                )
+
+                # ====== Stop hook：正常完成退出循环前触发 ======
+                # Stop hook 通过正常的 hook 消息注入（add_to_context=True）来决定
+                # 是否继续工具迭代，不再依赖 block 决策：
+                #   - 第一次 Stop 触发时 _stop_hook_active=False
+                #   - 如果 Stop hook 向消息列表注入了内容，_stop_hook_active 翻转为 True，
+                #     继续一轮让 LLM 看到注入的消息并响应
+                #   - 重跑出来的 Stop 时 _stop_hook_active=True，直接跳过 hook 执行、
+                #     放行退出，避免重复注入消息
+                # 这限制了续命最多 1 次，避免无限循环。
+                if not self._stop_hook_active:
+                    # 第一次 Stop：正常触发 hook
+                    stop_extra_ctx = {
+                        "stop_hook_active": self._stop_hook_active,
+                        "last_assistant_message": self.full_response,
+                        "reason": "completed",
+                    }
+                    # 记录 Stop hook 触发前的消息数，用于检测是否有 hook 消息注入
+                    before_stop_count = len(current_messages)
                     self._trigger_worker_hook(
-                        "PostAssistantMessage",
+                        "Stop",
                         current_messages,
                         current_session_messages,
-                        extra_context={"assistant_response": self.full_response},
+                        extra_context=stop_extra_ctx,
                     )
 
-                    # ====== Stop hook：正常完成退出循环前触发 ======
-                    # Stop hook 通过正常的 hook 消息注入（add_to_context=True）来决定
-                    # 是否继续工具迭代，不再依赖 block 决策：
-                    #   - 第一次 Stop 触发时 _stop_hook_active=False
-                    #   - 如果 Stop hook 向消息列表注入了内容，_stop_hook_active 翻转为 True，
-                    #     继续一轮让 LLM 看到注入的消息并响应
-                    #   - 重跑出来的 Stop 时 _stop_hook_active=True，直接跳过 hook 执行、
-                    #     放行退出，避免重复注入消息
-                    # 这限制了续命最多 1 次，避免无限循环。
-                    if not self._stop_hook_active:
-                        # 第一次 Stop：正常触发 hook
-                        stop_extra_ctx = {
-                            "stop_hook_active": self._stop_hook_active,
-                            "last_assistant_message": self.full_response,
-                            "reason": "completed",
-                        }
-                        # 记录 Stop hook 触发前的消息数，用于检测是否有 hook 消息注入
-                        before_stop_count = len(current_messages)
-                        self._trigger_worker_hook(
-                            "Stop",
-                            current_messages,
-                            current_session_messages,
-                            extra_context=stop_extra_ctx,
-                        )
+                    # 检查 Stop hook 是否有消息注入到消息列表（通过正常的 add_to_context 机制）
+                    # 如果有注入且未触发过续命（_stop_hook_active=False），则继续一轮工具迭代
+                    stop_injected = len(current_messages) - before_stop_count
+                    if stop_injected > 0:
+                        # LoopPolicy 门控：策略拒绝续命则直接走完成路径（默认策略恒 CONTINUE → 零行为变化）
+                        from ...contracts.loop_policy import LoopDecision, LoopState
 
-                        # 检查 Stop hook 是否有消息注入到消息列表（通过正常的 add_to_context 机制）
-                        # 如果有注入且未触发过续命（_stop_hook_active=False），则继续一轮工具迭代
-                        stop_injected = len(current_messages) - before_stop_count
-                        if stop_injected > 0:
-                            # LoopPolicy 门控：策略拒绝续命则直接走完成路径（默认策略恒 CONTINUE → 零行为变化）
-                            from ...contracts.loop_policy import LoopDecision, LoopState
-
-                            try:
-                                _lp_decision = self._loop_policy().should_continue(
-                                    LoopState(round_count=self._loop_round_count, stop_hook_injected=True)
-                                )
-                            except Exception as exc:
-                                # 异常安全：策略 should_continue 拖异常时回退 CONTINUE 维持现状
-                                logger.warning(
-                                    f"[LoopPolicy] should_continue 调用异常（Stop hook 门控），回退 CONTINUE: {exc!r}"
-                                )
-                                _lp_decision = LoopDecision.CONTINUE
-                            if _lp_decision is LoopDecision.STOP:
-                                # 策略拒绝续命 → 直接走完成路径（默认策略恒 CONTINUE → 不进入）
-                                # 对齐正常完成路径（约 :1850-1857）的四行式信号序列
-                                logger.warning("[LoopPolicy] 策略拒绝 Stop hook 续命，走完成路径")
-                                self._emit_with_callback(
-                                    "finished_with_messages",
-                                    self.finished_with_messages,
-                                    current_session_messages,
-                                )
-                                final_response = self.full_response
-                                self._clear_pending_response_state()
-                                self._emit_with_callback(
-                                    "finished_with_content",
-                                    self.finished_with_content,
-                                    final_response,
-                                )
-                                return
-                            if _lp_decision is LoopDecision.CONTINUE:
-                                self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                                # 1. 翻转 _stop_hook_active：下一轮 Stop 时直接跳过 hook 执行
-                                self._stop_hook_active = True
-                                # 2. 发射 finished_with_messages 让 UI 看到注入的消息（可选）
-                                self._emit_with_callback(
-                                    "finished_with_messages",
-                                    self.finished_with_messages,
-                                    current_session_messages,
-                                )
-                                logger.info(
-                                    f"[Stop hook] {stop_injected} message(s) injected via hook, force continuation."
-                                )
-                                # 🔧 修复：保存本轮 full_response，避免 next round 被覆盖
-                                # _clear_pending_response_state 会清空 _response_chunks，
-                                # 下一轮 API 调用后 full_response 仅保留新文本，上一轮文本丢失。
-                                self._prev_stophook_response = self.full_response
-                                # 3. 清理 pending state 后回到 while 顶部重跑 API
-                                self._clear_pending_response_state()
-                                continue  # 跳回 while 顶部，再来一轮
-
-                    # 真正结束：重置状态
-                    self._stop_hook_active = False
-
-                    # ★ 退出前 hook 队列收尾：非空则注入并续跑一轮，防止用户插话 /
-                    # TeamMail / SubAgentFinished 等消息孤儿化（详见方法 docstring）。
-                    # 返回 False（队列空或策略拒绝续轮）时方法内部已按 T23 以
-                    # include_team_mail=False 兜底消费，TeamMail 保持 pending。
-                    if self._drain_pending_hooks_before_exit(current_session_messages):
-                        self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                        if self._stop_if_over_limit(current_session_messages):
+                        try:
+                            _lp_decision = self._loop_policy().should_continue(
+                                LoopState(round_count=self._loop_round_count, stop_hook_injected=True)
+                            )
+                        except Exception as exc:
+                            # 异常安全：策略 should_continue 拖异常时回退 CONTINUE 维持现状
+                            logger.warning(
+                                f"[LoopPolicy] should_continue 调用异常（Stop hook 门控），回退 CONTINUE: {exc!r}"
+                            )
+                            _lp_decision = LoopDecision.CONTINUE
+                        if _lp_decision is LoopDecision.STOP:
+                            # 策略拒绝续命 → 直接走完成路径（默认策略恒 CONTINUE → 不进入）
+                            # 对齐正常完成路径（约 :1850-1857）的四行式信号序列
+                            logger.warning("[LoopPolicy] 策略拒绝 Stop hook 续命，走完成路径")
+                            self._emit_with_callback(
+                                "finished_with_messages",
+                                self.finished_with_messages,
+                                current_session_messages,
+                            )
+                            final_response = self.full_response
+                            self._clear_pending_response_state()
+                            self._emit_with_callback(
+                                "finished_with_content",
+                                self.finished_with_content,
+                                final_response,
+                            )
                             return
-                        self._clear_pending_response_state()
-                        continue
+                        if _lp_decision is LoopDecision.CONTINUE:
+                            self._continuation_count = getattr(self, "_continuation_count", 0) + 1
+                            # 1. 翻转 _stop_hook_active：下一轮 Stop 时直接跳过 hook 执行
+                            self._stop_hook_active = True
+                            # 2. 发射 finished_with_messages 让 UI 看到注入的消息（可选）
+                            self._emit_with_callback(
+                                "finished_with_messages",
+                                self.finished_with_messages,
+                                current_session_messages,
+                            )
+                            logger.info(
+                                f"[Stop hook] {stop_injected} message(s) injected via hook, force continuation."
+                            )
+                            # 🔧 修复：保存本轮 full_response，避免 next round 被覆盖
+                            # _clear_pending_response_state 会清空 _response_chunks，
+                            # 下一轮 API 调用后 full_response 仅保留新文本，上一轮文本丢失。
+                            self._prev_stophook_response = self.full_response
+                            # 3. 清理 pending state 后回到 while 顶部重跑 API
+                            self._clear_pending_response_state()
+                            return True
 
-                    if not self._is_cancelled and (
-                        getattr(self._session_events, "_quality_latest", None)
-                        or getattr(self._session_events, "_task_path", None)
-                    ):
-                        from ...dependencies import capability_quality
+                # 真正结束：重置状态
+                self._stop_hook_active = False
 
-                        capability_quality.deliver(self._session_events, current_session_messages, self.full_response)
-                    self._emit_with_callback(
-                        "finished_with_messages", self.finished_with_messages, current_session_messages
-                    )
-                    # 🔧 修复：先保存 full_response，再清理状态（_clear_pending_response_state
-                    # 内部的 _sync_state_from_state 会用 state 中的旧值覆盖 self.full_response）
-                    final_response = self.full_response
+                # ★ 退出前 hook 队列收尾：非空则注入并续跑一轮，防止用户插话 /
+                # TeamMail / SubAgentFinished 等消息孤儿化（详见方法 docstring）。
+                # 返回 False（队列空或策略拒绝续轮）时方法内部已按 T23 以
+                # include_team_mail=False 兜底消费，TeamMail 保持 pending。
+                if self._drain_pending_hooks_before_exit(current_session_messages):
+                    self._continuation_count = getattr(self, "_continuation_count", 0) + 1
+                    if self._stop_if_over_limit(current_session_messages):
+                        return
                     self._clear_pending_response_state()
-                    self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
-                    return
+                    return True
 
+                if not self._is_cancelled and (
+                    getattr(self._session_events, "_quality_latest", None)
+                    or getattr(self._session_events, "_task_path", None)
+                ):
+                    from ...dependencies import capability_quality
+
+                    capability_quality.deliver(self._session_events, current_session_messages, self.full_response)
+                self._emit_with_callback(
+                    "finished_with_messages", self.finished_with_messages, current_session_messages
+                )
+                # 🔧 修复：先保存 full_response，再清理状态（_clear_pending_response_state
+                # 内部的 _sync_state_from_state 会用 state 中的旧值覆盖 self.full_response）
+                final_response = self.full_response
+                self._clear_pending_response_state()
+                self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
+                return
+
+            def execute_tools() -> bool | None:
                 # [MEM] 执行工具前
                 tool_count = len(self._current_tool_calls) if self._current_tool_calls else 0
                 self._mem_snapshot("before_tool_exec", tool_count=tool_count, msg_count=len(current_messages))
@@ -3554,7 +3604,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     self._question_pending = None
                     self._pending_answer = None
                     self._answer_event.clear()
-                    continue
+                    return True
 
                 progress.record(tool_results if interject_tool_results is None else [])
                 # [MEM] 工具执行完成
@@ -3736,6 +3786,11 @@ class OpenAIChatWorker(dispatch.Worker):
                     freed = before_gc - after_gc
                     if freed > 1000:
                         logger.debug(f"[MEM] GC后释放 {freed} 个对象")
+                return True
+
+            self._drive_agent_runtime(
+                AgentTurn(self.session_id, infer, execute_tools, finish, lambda: self._is_cancelled)
+            )
 
         except Exception as e:
             logger.exception("请求失败!")
@@ -4723,6 +4778,8 @@ class OpenAIChatWorker(dispatch.Worker):
     def _fail_limit(self, messages: list, code: str, reason: str) -> None:
         """保留已完成的工具结果，错误终态同时驱动引擎收尾与 CLI 非零退出。"""
         self._defer_unread_mail()
+        if turn := getattr(self, "_agent_turn", None):
+            turn.failure = code
         logger.warning(f"[WorkerLimit] {code} {reason}")
         self._emit_with_callback("finished_with_messages", self.finished_with_messages, messages)
         self._clear_pending_response_state()

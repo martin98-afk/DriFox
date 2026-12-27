@@ -181,6 +181,18 @@ def _dialogue_engine():
     return exports(dialogue_engine, "ClassEngineFactory", "ENGINE_SLOT_UI", "EngineFactory")
 
 
+def _agent_runtime():
+    from ..contracts import agent_runtime
+
+    return exports(agent_runtime, "AgentRuntime", "AgentStep", "AgentTurn")
+
+
+def _agent_runtimes():
+    from ..registries import agent_runtime_registry
+
+    return exports(agent_runtime_registry, "AgentRuntimeRegistry", "runtime_options")
+
+
 def _engine_registry():
     from ..registries import engine_registry
 
@@ -560,6 +572,8 @@ def register(services):
     services.interface("conversation_activity", _conversation_activity)
     services.interface("dialogue_engine", _dialogue_engine)
     services.interface("engine_registry", _engine_registry)
+    services.interface("agent_runtime", _agent_runtime)
+    services.interface("agent_runtimes", _agent_runtimes)
     services.interface("hook_events", _hook_events)
     services.interface("hook_policy", _hook_policy)
     services.interface("hook_policy_registry", _hook_policy_registry)

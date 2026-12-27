@@ -448,6 +448,34 @@ def test_expand_collapse_without_motion_lands_final_state(panel, monkeypatch):
     assert panel._list_wrap.maximumHeight() == _panel_mod._QWIDGETSIZE_MAX
 
 
+@pytest.mark.parametrize("width", [560, 880])
+def test_artifact_collapse_clips_grid_without_moving_rows(qtbot, monkeypatch, width):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QVBoxLayout, QWidget
+
+    monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", staticmethod(lambda: True))
+    host = QWidget()
+    qtbot.addWidget(host)
+    panel = InlineArtifactPanel(host)
+    QVBoxLayout(host).addWidget(panel, 0, Qt.AlignTop)
+    host.resize(width, 800)
+    host.show()
+    panel.update_artifacts(_img_items(8))
+    qtbot.waitExposed(host)
+    panel._on_collapse_clicked()
+    qtbot.waitUntil(lambda: panel._list_anim is None)
+    body = panel._list_wrap
+    rows = [panel._list_layout.itemAt(i).widget() for i in range(8)]
+    original = [row.geometry() for row in rows]
+    full = body.height()
+    panel._on_collapse_clicked()
+    anim = panel._list_anim
+    anim.pause()
+    anim.setCurrentTime(anim.duration() // 2)
+    qtbot.waitUntil(lambda: 0 < body.height() < full)
+    assert [row.geometry() for row in rows] == original
+
+
 def test_animating_sizehint_reports_clamped_height(qapp):
     """等高交接动画：动画中 sizeHint ≈ 折叠态占高（宿主补偿不跳变，标题不抖）"""
     from PyQt5.QtWidgets import QVBoxLayout, QWidget

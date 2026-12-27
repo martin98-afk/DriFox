@@ -39,6 +39,14 @@ from drifox_zero.sdk import (
 )
 
 
+class _TodoListLayout(QVBoxLayout):
+    """外层按动画高度裁切，任务始终按完整清单的行距排列。"""
+
+    def setGeometry(self, rect):
+        extra = max(0, self.sizeHint().height() - rect.height())
+        super().setGeometry(rect.adjusted(0, 0, 0, extra))
+
+
 class InlineTodoPanel(QWidget):
     """任务看板：分隔条 + 进度条 + 进行中常驻条 + 行式清单。
 
@@ -96,7 +104,7 @@ class InlineTodoPanel(QWidget):
         # 普通容器 + QVBoxLayout 的 sizeHint 永远实时准确。
         self._list_wrap = QWidget(self)
         self._list_wrap.setStyleSheet("background: transparent;")
-        self._list_layout = QVBoxLayout(self._list_wrap)
+        self._list_layout = _TodoListLayout(self._list_wrap)
         self._list_layout.setContentsMargins(0, 0, 0, 0)
         self._list_layout.setSpacing(1)  # 行式条目：紧凑行距
         # 不加尾部 stretch：它会让贴底聊天布局把剩余视口高度分给任务列表。

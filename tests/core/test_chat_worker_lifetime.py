@@ -263,7 +263,7 @@ def test_wiring_drain_guard_rejects_when_exceeded():
     src = _source()
     anchor = src.index("if self._drain_pending_hooks_before_exit(current_session_messages):")
     block = src[anchor : anchor + 600]
-    assert block.index("_stop_if_over_limit") < block.index("continue")
+    assert block.index("_stop_if_over_limit") < block.index("return True")
 
 
 def test_wiring_question_and_permission_event_waits():

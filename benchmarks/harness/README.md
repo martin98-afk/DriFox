@@ -2,6 +2,8 @@
 
 同一题单、同一 prompt、同一判分器，只换 harness，用来回答「同一模型下，不同 agent harness 的完成率差多少」。
 
+[主 Agent 运行时对比](AGENT_RUNTIMES.md)记录 DriFox 内置与 Fox Runtime 的同题回放、跨运行时续聊和故障恢复。
+
 [工具分发与参数纠错](DISPATCH_COST.md)记录流式调用、截断写入、缺参补读的整轮对照和微基准。
 
 [文件编辑与失败恢复基准](EDIT_RECOVERY.md)提供七个编辑场景、三模型配对、逐字节验收和本地性能对照。

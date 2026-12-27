@@ -2350,6 +2350,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         content.addRequested.connect(self._on_add_provider_from_card)
         content.paramsRequested.connect(self._show_model_params_in_picker)
         content.paramsApplied.connect(self._on_config_applied)
+        content.runtimeSelected.connect(self._set_session_runtime)
         content.closeRequested.connect(self._model_selector_card.dismiss)
         self._model_selector_card.attach_content(content)
 
@@ -9896,7 +9897,44 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if content is None:
             return
         title, config, model_name = self._model_config_payload()
-        content.show_params(title, config, model_name)
+        content.show_params(title, config, model_name, runtime=self._session_runtime_field())
+
+    def _session_runtime_field(self):
+        from .dependencies import agent_runtimes
+
+        session = self.session_manager.get_current_session()
+        if not session or not session.session_id:
+            return None
+        labels = {row["value"]: row["label"] for row in agent_runtimes.runtime_options()}
+        default = labels.get(self.cfg.llm_agent_runtime.value, labels["builtin"])
+        selected = session.metadata.get("agent_runtime") or ""
+        if not isinstance(selected, str):
+            selected = ""
+        if selected and selected not in labels:
+            labels[selected] = "运行时不可用 · 暂用内置"
+        labels = {"": f"跟随全局 · {default}", **labels}
+        return {
+            "key": "agent_runtime", "type": "select", "label": "主智能体运行时",
+            "sessionId": session.session_id, "options": list(labels), "labels": labels, "value": selected,
+        }
+
+    def _set_session_runtime(self, session_id: str, runtime_id: str) -> None:
+        from .dependencies import agent_runtimes
+
+        session = self.session_manager.get_current_session()
+        if not session or session.session_id != session_id:
+            return
+        if runtime_id and runtime_id not in {opt["value"] for opt in agent_runtimes.runtime_options()}:
+            self._show_model_params_in_picker()
+            return
+        if (session.metadata.get("agent_runtime") or "") == runtime_id:
+            return
+        if runtime_id:
+            session.metadata["agent_runtime"] = runtime_id
+        else:
+            session.metadata.pop("agent_runtime", None)
+        self._session_dirty = True
+        self._save_current_session_to_history()
 
     def _close_history_panel(self):
         """历史会话卡让位收出口：隐藏左侧停靠区「历史会话」浮动卡
@@ -23912,6 +23950,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             source_message={"role": "user", "content": user_text, "_hook_event": hook_event} if hook_event else None,
         )
         user_card._turn_id = turn_id
+        user_card._restore_on_rejection = not (preserve_input or hook_event or ephemeral)
         if ephemeral:
             # 交接自动继续：卡片占位保持 batch 结构一致，但用户不可见
             # （session 里也没有这条消息，切走再切回重建时自然消失）
@@ -24206,6 +24245,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._current_assistant_card = None
             if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
                 self._pending_fresh_draft_card = None
+            self._response_start_time = None
+            if user_card is not None and getattr(user_card, "_restore_on_rejection", False) is True:
+                # 引擎创建失败时提问尚未写入会话，屏幕上的气泡只是占位。不要覆盖发送后新写的草稿。
+                stored = session and any(engine_messages.user_turn_id(msg) == turn_id for msg in session.messages)
+                detail = "提问已保留在当前会话中。"
+                if not stored:
+                    user_card.deleteLater()
+                    if not self.input_area.toPlainText() and not self._attachments:
+                        original = raw_input_text if raw_input_text is not None else user_text
+                        self._restore_input_after_undo(user_card, original, input_attachments)
+                        detail = "已恢复输入，请稍后重试。"
+                    else:
+                        detail = "已保留新草稿，原提问可从输入历史找回。"
+                InfoBar.warning("对话未能启动", detail, parent=self.window(), duration=5000)
             return
 
         # 同步 batch 结构：_message_batch 已包含新 user batch
@@ -26465,12 +26518,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if session is None or not isinstance(session_record, dict):
             return
         db_meta = session_record.get("metadata")
-        if not isinstance(db_meta, dict) or not db_meta:
+        if not isinstance(db_meta, dict):
             return
         cur = getattr(session, "metadata", None)
         if not isinstance(cur, dict):
             cur = {}
             session.metadata = cur
+        # 活动 runner 可能仍持有旧选择。历史中已移除覆盖时也要恢复为跟随全局。
+        if cur is not db_meta:
+            cur.pop("agent_runtime", None)
         for key, value in db_meta.items():
             if key == "model" and isinstance(value, dict) and str(value.get("model_name") or ""):
                 cur["model"] = dict(value)

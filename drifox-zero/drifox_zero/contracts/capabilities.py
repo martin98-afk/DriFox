@@ -83,11 +83,12 @@ class ScopedCapabilityPoolView(CapabilityPoolView, Protocol):
 class InjectedCapabilities(dict[str, Any]):
     """一次 setup 的能力快照。清理跟随本轮绑定，初始化中途失败也会执行。"""
 
-    __slots__ = ("_branch", "_exports", "_register")
+    __slots__ = ("_branch", "_exports", "_register", "_withdraw")
 
     def __init__(self, values: dict[str, Any], register: Callable[[Callable[[], object]], Callable[[], None]]):
         super().__init__(values)
         self._register = register
+        self._withdraw: Callable[[], None] | None = None
         self._branch: Callable[..., ManagedCapabilityPoolView] | None = None
         self._exports: dict[str, Callable[..., Any]] | None = None
 
