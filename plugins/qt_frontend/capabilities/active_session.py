@@ -96,6 +96,52 @@ def active_session(host, ctx):
     return invoke
 
 
+def decision_payload(request):
+    """以调用参数生成待确认的差异。无磁盘读取，与最终执行结果分开。"""
+    from difflib import unified_diff
+    import json
+
+    data = dict(request)
+    args = data.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return data
+        data["arguments"] = args
+    if not isinstance(args, dict) or data.get("type") != "permission_requested":
+        return data
+    edits = args.get("edits", [args])
+    if not isinstance(edits, list) or len(edits) > 100:
+        return data
+    preview = []
+    remaining = 30000
+    for edit in edits:
+        if not isinstance(edit, dict):
+            return data
+        old = edit.get("oldString", edit.get("old_string", edit.get("oldText")))
+        new = edit.get("newString", edit.get("new_string", edit.get("newText")))
+        if not isinstance(old, str) or not isinstance(new, str):
+            continue
+        remaining -= len(old) + len(new)
+        if remaining < 0:
+            return data
+        if old != new:
+            before, after = old.splitlines(), new.splitlines()
+            if before == after:
+                preview.extend(
+                    [
+                        "-" + old.replace("\r", "\\r").replace("\n", "\\n"),
+                        "+" + new.replace("\r", "\\r").replace("\n", "\\n"),
+                    ]
+                )
+            else:
+                preview.extend(list(unified_diff(before, after, lineterm=""))[2:])
+    if preview:
+        data["proposal"] = "\n".join(preview)
+    return data
+
+
 def manual_request(owner, sid):
     if not owner or not (
         getattr(owner, "_manual_permission_id", None) or getattr(owner, "_question_tool_call_id", None)
@@ -143,7 +189,7 @@ def session_approval(host, ctx):
             raise PermissionError("活动会话已切换")
         pending = manual_request(owner, session_id)
         if action == "pending":
-            return pending
+            return decision_payload(pending) if pending else None
         if action != "respond" or not isinstance(text, str):
             raise ValueError("无效的审批响应")
         if not pending or pending["call_id"] != call_id or pending["request_id"] != request_id:

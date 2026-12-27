@@ -243,6 +243,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
 | `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
 | `session.library` | 在首次打开前调用以接入当前用户普通对话，其他插件和 IM 的专属会话仍然隔离 | ui |
+| `session.approval` | 自绘当前人工审批和提问，按会话、请求和调用标识提交决定 | ui |
 | `session.active` | 单独授权接续桌面当前会话、草稿、运行中正文和事件 | ui |
 | `session.command` | 按客户端和会话 ID 管理对话、控制生成、回答问题和审批 | ui |
 | `session.state` | 查询协议、可选配置、所属会话列表及当前快照 | ui |
@@ -269,6 +270,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `file.history` | 为当前文件工具提交登记可校验的修改前后版本 | tool |
 | `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
+| `ui.panels` | 查询设置与插件面板，新建独立视图嵌入前端容器 | ui |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
 | `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
 | `ui.post` | 将当前插件的回调投递到 Qt 主线程 | ui |
@@ -300,6 +302,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `window.focus_main` | 恢复主程序窗口并请求前台焦点 | ui |
 | `plugin.trial` | 插件扩展专用的 UI 试制与确认安装 | ui |
 | `plugin.read` / `plugin.control` | 已安装插件列表 / 重载启停其他插件 | ui |
+| `plugin.preferences` | 独立设置页管理插件公开配置表单，不含隐藏和凭据字段 | ui |
 | `plugin.entries` | 侧栏分组、激活、方位与固定状态 | ui |
 | `plugin.enable` | 启停其他插件并刷新界面，高权限，拒绝禁用自身 | ui |
 | `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |

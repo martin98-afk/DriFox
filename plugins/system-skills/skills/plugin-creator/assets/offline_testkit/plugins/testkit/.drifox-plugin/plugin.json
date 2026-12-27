@@ -403,6 +403,26 @@
           "ui"
         ]
       },
+      "plugin.preferences": {
+        "contract": {
+          "actions": [
+            "list",
+            "set"
+          ],
+          "example": "pool['plugin.preferences']('list', plugin='system-context')",
+          "signature": "(action, *, plugin, key='', expected=None, value=None)",
+          "version": 1
+        },
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "为自制设置页读写已注册插件的可见非密钥表单项，排除环境变量和隐藏字段",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "plugin.read": {
         "level": "low",
         "summary": "已安装插件列表/元数据",
@@ -557,6 +577,26 @@
         ],
         "level": "high",
         "summary": "原位连接当前桌面对话，订阅运行中回复并交接文字草稿",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.approval": {
+        "contract": {
+          "actions": [
+            "pending",
+            "respond"
+          ],
+          "example": "pool['session.approval']('pending', session_id=sid)",
+          "signature": "(action, *, session_id, request_id='', call_id='', decision='', text='')",
+          "version": 1
+        },
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "允许自制前端接收人工审批与提问，按会话、请求和调用标识提交决定",
         "surfaces": [
           "ui"
         ]
@@ -1119,6 +1159,26 @@
         ],
         "level": "low",
         "summary": "弹 InfoBar 通知（kind=success/warning/error/info，duration 毫秒）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.panels": {
+        "contract": {
+          "actions": [
+            "list",
+            "create"
+          ],
+          "example": "pool['ui.panels']('list')",
+          "signature": "(action, *, panel='', parent=None)",
+          "version": 1
+        },
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "枚举设置页和已注册插件视图，按需在独立前端容器中创建新面板",
         "surfaces": [
           "ui"
         ]

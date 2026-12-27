@@ -573,6 +573,18 @@
           "ui"
         ]
       },
+      "plugin.preferences": {
+        "level": "high",
+        "summary": "为自制设置页读写已注册插件的可见非密钥表单项，排除环境变量和隐藏字段",
+        "surfaces": ["ui"],
+        "flags": ["guard", "factory"],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, plugin, key='', expected=None, value=None)",
+          "actions": ["list", "set"],
+          "example": "pool['plugin.preferences']('list', plugin='system-context')"
+        }
+      },
       "ui.panels": {
         "level": "high",
         "summary": "枚举设置页和已注册插件视图，按需在独立前端容器中创建新面板",

@@ -4,16 +4,18 @@ from typing import Any, Iterator
 
 # 只公开能安全穿过 JSON 边界的操作。不要向网页透传服务、任意 Python 方法或令牌。
 _METHODS = {
+    "team.session": "describe start leave back restore archive enter_member",
     "session.history": "list archived projects message_window search_content team_sessions temp_sessions",
     "session.history.write": "rename set_pinned move_to_project archive restore",
     "project.read": "current list meta root_dirs",
-    "project.write": "create rename open_folder",
+    "project.write": "create rename open_folder pick_folder edit",
     "conversation.activity": "sessions states",
     "plugin.entries": "entries grouped pinned set_pinned activate popout move",
     "ui.dialog": "confirm prompt pick_file pick_dir save_file",
 }
 _DIRECT = {
     "model.set": "model.set",
+    "plugin.enable": "plugin.enable",
     "ui.notify": "ui.notify",
     "ui.clipboard.write": "ui.clipboard.write",
     "ui.url.open": "ui.url.open",
@@ -27,6 +29,7 @@ _CAPS = frozenset(cap for cap, _ in _ACTIONS.values()) | {
     "ui.panels",
     "session.approval",
     "plugin.read",
+    "plugin.preferences",
 }
 
 
@@ -80,7 +83,7 @@ def _settings(ready) -> "Iterator[dict[str,Any]]":
                 group=group,
                 value=value,
                 default=item.defaultValue,
-                options=list(getattr(item.validator, "options", ())),
+                options=[] if type(value) is bool else list(getattr(item.validator, "options", ())),
                 range=list(getattr(item.validator, "range", ())),
                 restart=item.restart,
             )
@@ -98,6 +101,14 @@ def _save(ready, *, key, expected, value):
         raise ValueError("超出设置范围")
     if not ready["config.write"](key, value):
         raise RuntimeError("未保存设置")
+    from .ui_core import _resolve_tab_window
+
+    manager = _resolve_tab_window()
+    if manager is not None:
+        for window in tuple(getattr(manager, "_windows", ())):
+            refresh = getattr(window, "_on_settings_config_changed", None)
+            if refresh:
+                refresh()
     return ready["config.read"](key)
 
 
@@ -134,6 +145,8 @@ def invoke(link, action, params):
                 actions.append("settings.set")
         if "plugin.read" in enabled:
             actions.append("plugins.list")
+        if "plugin.preferences" in enabled:
+            actions.extend(["preferences.list", "preferences.set"])
         if "ui.panels" in enabled:
             actions.append("panels.list")
         return {
@@ -145,6 +158,8 @@ def invoke(link, action, params):
         return link.state(query="options", **params)
     if action == "teams":
         return link.state(query="teams")
+    if action in ("preferences.list", "preferences.set") and "plugin.preferences" in enabled:
+        return ready["plugin.preferences"](action.split(".")[1], **params)
     if action == "panels.list" and "ui.panels" in enabled:
         return ready["ui.panels"]("list")
     if action == "plugins.list" and "plugin.read" in enabled:
@@ -163,4 +178,17 @@ def invoke(link, action, params):
     methods: Any = target() if callable(target) else target
     if action == "plugin.entries.activate" and params.keys() - {"kind", "key"}:
         raise ValueError("仅接受 kind 与 key")
-    return methods[method](**params)
+    result = methods[method](**params)
+    if action == "plugin.entries.entries":
+        return [_entry(row) for row in result]
+    if action == "plugin.entries.grouped":
+        return {key: [_entry(row) for row in rows] for key, rows in result.items()}
+    return result
+
+
+def _entry(row):
+    # 入口不一定是一个面板。只给带内容工厂的入口提供可嵌入的 ID。
+    kind, key = row["kind"], row["key"]
+    if kind == "sidebar" and row.get("card_id"):
+        kind, key = "card", row["card_id"]
+    return dict(row, id=f"{kind}:{key}") if kind in ("card", "window") else row

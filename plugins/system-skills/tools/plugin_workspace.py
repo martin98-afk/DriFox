@@ -38,7 +38,24 @@ def _workspace(
             import json
             from drifox_zero.sdk import capability_help
 
-            items = capability_help(query or name, limit=6)
+            lookup = (query or name).strip()
+            web_actions = {
+                "settings.list": "config.read",
+                "settings.set": "config.write",
+                "ui_compact_tool_area": "config.read",
+                "panels.list": "ui.panels",
+                "plugins.list": "plugin.read",
+                "plugin.entries.entries": "plugin.entries",
+                "drifox.mount": "ui.panels",
+                "drifox.respond": "session.approval",
+            }
+            if lookup in web_actions:
+                cap = web_actions[lookup]
+                return ToolResult(
+                    True,
+                    content=f"{lookup} 是 Web 模板操作或字段。把 {cap} 追加到草稿 .drifox-plugin/plugin.json 的 capabilities 数组即可。调用方法见 guide(ui='web-frontend')，不需要单独申请或查找 JS 方法的宿主能力。",
+                )
+            items = capability_help(lookup, limit=6)
             if not items:
                 raise ValueError("未找到公开契约，请尝试 session、模型、会话等关键词")
             return ToolResult(True, content="公开契约，不代表已授权或已加载。" + json.dumps(items, ensure_ascii=False))
@@ -116,7 +133,10 @@ def register(registry):
                         "items": {
                             "type": "object",
                             "properties": {
-                                "action": {"enum": ["click", "drag", "type", "enter", "contains"], "type": "string"},
+                                "action": {
+                                    "enum": ["click", "drag", "type", "enter", "contains", "scroll", "panel"],
+                                    "type": "string",
+                                },
                                 "target": {"type": "string"},
                                 "points": {
                                     "type": "array",

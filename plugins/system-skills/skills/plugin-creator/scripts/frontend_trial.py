@@ -256,7 +256,7 @@ def trial(draft, host, steps=None, *, report=None, challenge=None):
     for step in steps:
         if (
             not isinstance(step, dict)
-            or step.get("action") not in ("click", "drag", "type", "enter", "contains")
+            or step.get("action") not in ("click", "drag", "type", "enter", "contains", "scroll", "panel")
             or not isinstance(step.get("target"), str)
             or not step["target"].strip()
             or len(step["target"]) > 100

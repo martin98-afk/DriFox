@@ -91,12 +91,13 @@
       let w=Math.min(innerWidth,Math.round(rect.right))-x, h=Math.min(innerHeight,Math.round(rect.bottom))-y;
       const bounds=[x,y,w,h];
       const key=bounds.join(",");
-      if (entry.last===key) return;
+      const hidden=w<1 || h<1 || getComputedStyle(element).visibility==="hidden";
+      if (entry.last===(hidden?"hidden":key)) return;
       entry.busy=true;
       try {
-        if(w<1 || h<1 || getComputedStyle(element).visibility==="hidden") {
+        if(hidden) {
           await call("panels.mount",{slot});
-          entry.last="";
+          entry.last="hidden";
         } else {
           await call("panels.mount",{slot,panel,bounds});
           entry.last=key;
@@ -112,6 +113,9 @@
     }
     async function mount(element,panel) {
       if (!element || !element.isConnected || !panel) throw new Error("请提供可见的面板容器和面板 ID");
+      const initial=element.getBoundingClientRect();
+      if (initial.bottom>innerHeight || initial.top<0 || initial.right>innerWidth || initial.left<0)
+        element.scrollIntoView({block:"nearest",inline:"nearest"});
       const prev=panels.get(element);
       const entry={element,panel,slot:prev?.slot || String(++nextSlot)};
       panels.set(element,entry);
@@ -121,7 +125,7 @@
         throw e;
       }
       if(!syncTimer && panels.size) syncTimer=setInterval(()=>{
-        for (const e of panels.values()) place(e).catch(err=>{panels.delete(e.element); warn(err.message)});
+        for (const e of panels.values()) place(e).catch(err=>{unmount(e.element).catch(()=>{}); warn(err.message)});
       },120);
     }
     window.drifox=Object.freeze({
@@ -151,6 +155,15 @@
         }
         window.dispatchEvent(new CustomEvent("drifox-ready",{detail:window.drifox}));
       }
+      if (window.drifoxManual===true) {
+        current=state.id;
+        document.documentElement.dataset.frontBusy=state.running?"1":"0";
+        try {
+          window.renderChat(state);
+          document.documentElement.dataset.frontReady="1";
+        } catch(e) { warn(String(e)); }
+        return;
+      }
       if (current !== state.id) {
         if (current) drafts.set(current, box.value);
         box.value = drafts.has(state.id) ? drafts.get(state.id) : state.draft;
@@ -167,7 +180,8 @@
       try {
         const follow = state.sent || window.drifoxRich.follow();
         window.renderChat(state);
-        window.drifoxRich.decorate(state,text=>action('copy',current,text));
+        if (window.renderMarkdown) window.renderMarkdown(state);
+        else window.drifoxRich.decorate(state,text=>action('copy',current,text));
         showTools(state);
         if (follow) requestAnimationFrame(window.drifoxRich.bottom);
         document.documentElement.dataset.frontReady = "1";
@@ -178,6 +192,7 @@
       pending = true;
       action("send",current,box.value);
     }
+    if (window.drifoxManual===true) { action("ready"); return; }
     box.addEventListener("keydown", event => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();

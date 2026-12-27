@@ -6,11 +6,12 @@
 
 ## 自制完整桌面（按用户需求选用）
 
-在 .drifox-plugin/plugin.json 的 capabilities 数组保留原四项，按下列功能追加准确的能力名。不要给普通聊天多申请权限。JS 在 window.addEventListener("drifox-ready",async()=>{...}) 内调用 await drifox.call("操作名",参数对象)，失败用 try/catch 报错。表单/列表由你自己设计，只渲染实际返回数据，不写假数据。独立抽屉默认关闭，打开不遮住停止和退出。
+在草稿 .drifox-plugin/plugin.json 的 capabilities 数组保留原四项，用 edit 按下列功能追加准确的能力名。这样就完成声明，隔离试运行会装载，直接写页面。以下 JS 方法名只在页面里用，无需另查 describe 或申请工具。不要给普通聊天多申请权限。JS 在 window.addEventListener("drifox-ready",async()=>{...}) 内调用 await drifox.call("操作名",参数对象)，失败用 try/catch 报错。表单/列表由你自己设计，只渲染实际返回数据，不写假数据。独立抽屉默认关闭，打开不遮住停止和退出。
 - 设置页追加 config.read 和 config.write。const rows=await drifox.call("settings.list") 返回数组 [{key,title,group,value,options,range,default,restart}]。例如 ui_compact_tool_area 是布尔项。用户点击保存时 await drifox.call("settings.set",{key:row.key,expected:row.value,value:新值})，再读列表确认。
 - 插件展示追加 plugin.entries，await drifox.call("plugin.entries.entries") 返回 [{kind,key,title,plugin_name,card_id,group,pinned}]，点击可调 plugin.entries.activate，参数 {kind,key}。另加 plugin.read 可用 plugins.list 读取全部已装插件 [{name,title,enabled,version,system,description}]。要把现有插件真的嵌入自制页面，追加 ui.panels，await drifox.call("panels.list") 返回 [{id,title,kind,plugin,group,key}]，调用 await drifox.mount(可见的DOM容器,行.id)，关闭时 await drifox.unmount(原容器)。也支持 settings:provider 等九个内置设置页。容器应可见且有宽高，关闭按钮放在它外面。
 - 历史会话选择追加 session.library，原有 state.sessions 和 data-session 按钮自动支持历史。需要搜索与置顶再加 session.history、session.history.write，操作 session.history.search_content 传 {query}，session.history.write.set_pinned 传 {session_id,pinned}。drifox.call("sessions") 刷新列表。模型项目数据 await drifox.call("options")。drifox.call("describe") 列可用操作。
-- 如需自绘审批，在 capabilities 增加 session.approval 并在 index.html 脚本顶层写 window.renderDecision = function(r){...}。r 为 null 关闭面板，否则展示 r.name、r.arguments（对象）、r.type、r.session_id。用户点击才调用 await drifox.respond(r,"allow") 或 await drifox.respond(r,"deny",原因)，若 r.type==="question_requested" 展示 r.questions 或 r.question 并用 await drifox.respond(r,"answer",回答)。用 textContent 放外部数据。不要自动批准。未接入则默认原位确认。
+- 如需自绘审批，在 capabilities 增加 session.approval 并在 index.html 脚本顶层写 window.renderDecision = function(r){...}。r 为 null 关闭面板，否则展示 r.name、r.arguments（对象）、r.proposal（有值时为请求差异）、r.type、r.session_id。用户点击才调用 await drifox.respond(r,"allow") 或 await drifox.respond(r,"deny",原因)，若 r.type==="question_requested" 展示 r.questions 或 r.question 并用 await drifox.respond(r,"answer",回答)。用 textContent 放外部数据。不要自动批准。未接入则默认原位确认。
+- 选用 plugin.preferences 后 preferences.list 传 {plugin} 读取插件可见字段。preferences.set 传 {plugin,key,expected,value}。隐藏字段、凭据、环境变量配置在原生面板中处理。
 - 选用 team.read 后 drifox.call("teams") 返回团队。window 监听 drifox-event 可看事件标识，实际聊天以 renderChat 为准。
 
 ## HTML 接口
@@ -28,6 +29,8 @@
 
 ## 自主验证
 
-取得试运行授权后，调用 plugin_workspace(action="compare",name="短名",ui="web-frontend")。单案用 trial。工具通过真实 DriFox 和 Servo 试收发，用回环模型，不访问个人会话。可传 steps=[{"action":"click","target":"whale"},{"action":"contains","target":"tip","text":"唤醒"}] 追加交互测试，target 是元素 id 不含 #。动作在新建会话后执行，支持 click、drag、type、enter、contains，点击坐标 points=[x,y] 或拖动 [x,y,to_x,to_y] 为控件内 0 到 1 相对位置。
+取得试运行授权后，调用 plugin_workspace(action="compare",name="短名",ui="web-frontend")。单案用 trial。工具通过真实 DriFox 和 Servo 试收发，用回环模型，不访问个人会话。可传 steps=[{"action":"click","target":"whale"},{"action":"contains","target":"tip","text":"唤醒"}] 追加交互测试，target 是元素 id 不含 #。动作在新建会话后执行，支持 click、drag、type、enter、contains、scroll。scroll 先把目标滚入视口，点击坐标 points=[x,y] 或拖动 [x,y,to_x,to_y] 为控件内 0 到 1 相对位置。
+
+验证原生面板可追加 {"action":"panel","target":"card:plugin-hub"}，target 是 panels.list 中的面板 ID。实测可见内容至少 120 × 72 才算通过。
 
 修复失败的地方，重新 compare。看到宽窄窗对照图后，判断文字对比、动画、交互和视觉层级，及时用 choose 选择获胜方案（参数 name、ui="web-frontend"、round_id、winner、reason）。已有可用稿时不必无限修改。用 review 可重看，指定 winner 可取单案实测图。多案后续失败自动回滚。选好后停止，不能正式安装。

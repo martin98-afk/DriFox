@@ -136,3 +136,71 @@ def panels(host, ctx):
             raise
 
     return invoke
+
+
+def _visible_field(field):
+    if field.env or field.type not in ("bool", "number", "select", "text", "textarea", "model"):
+        return False
+    return not any(
+        word in field.key.lower()
+        for word in ("secret", "password", "token", "key", "credential", "cookie", "authorization")
+    )
+
+
+def _validate(field, value):
+    if field.type == "bool":
+        if type(value) is not bool:
+            raise ValueError("开关必须是布尔值")
+    elif field.type == "number":
+        if type(value) is not int or not (field.min if field.min is not None else 0) <= value <= (
+            field.max if field.max is not None else 2147483647
+        ):
+            raise ValueError("数值超出范围")
+    elif not isinstance(value, str) or len(value) > 65536:
+        raise ValueError("需要有效文本")
+    elif field.type == "select" and value not in dict(field.options):
+        raise ValueError("选项不存在")
+    if field.required and value == "":
+        raise ValueError("必填项不能为空")
+
+
+def preferences(host, ctx):
+    """和插件自己的 plugin.config.* 分开，仅显式授权的设置前端可用。"""
+    from ..dependencies import event_bus, plugin_config_registry, plugin_config_store
+
+    def invoke(action, *, plugin, key="", expected=None, value=None):
+        schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(plugin)
+        if not schema:
+            if action == "list":
+                return []
+            raise ValueError("插件没有配置项")
+        fields = {f.key: f for f in schema.form_fields if _visible_field(f)}
+        store = plugin_config_store.PluginConfigStore()
+        if action == "list":
+            return [
+                dict(
+                    key=f.key,
+                    title=f.label,
+                    type=f.type,
+                    description=f.description,
+                    options=list(f.options),
+                    min=f.min,
+                    max=f.max,
+                    step=f.step,
+                    required=f.required,
+                    value=store.get(plugin, f.key),
+                )
+                for f in fields.values()
+            ]
+        if action != "set" or key not in fields:
+            raise ValueError("未知的可编辑设置")
+        _validate(fields[key], value)
+        current = store.get(plugin, key)
+        if type(current) is not type(expected) or current != expected:
+            raise ValueError("插件配置已变化，请重新加载")
+        if not store.set_values(plugin, {key: value}):
+            raise RuntimeError("未保存插件配置")
+        event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,))
+        return store.get(plugin, key)
+
+    return invoke

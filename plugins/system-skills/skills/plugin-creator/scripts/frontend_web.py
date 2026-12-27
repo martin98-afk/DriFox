@@ -9,7 +9,7 @@ from typing import Callable, cast
 from PyQt5 import sip
 from PyQt5.QtCore import QPoint, Qt, QPointF, QEvent
 from PyQt5.QtGui import QMouseEvent
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 from PyQt5.QtTest import QTest
 
 
@@ -143,6 +143,22 @@ _OBSERVE = """(()=>{
 })()"""
 
 
+def _readable_panel(frame):
+    layout = frame.layout()
+    if not layout or not layout.count():
+        return False
+    item = layout.itemAt(0)
+    content = item.widget() if item is not None else None
+    if not content or not content.isVisible():
+        return False
+    bounds = content.rect()
+    parent = content.parentWidget()
+    while parent is not None:
+        bounds = bounds.intersected(parent.rect().translated(content.mapFrom(parent, QPoint(0, 0))))
+        parent = parent.parentWidget()
+    return bounds.width() >= 120 and bounds.height() >= 72
+
+
 def drive(host, view, screen, case, base, result, active, sid):
     result.update(engine="Servo", widgets=1)
     steps = result["steps"]
@@ -231,6 +247,25 @@ def drive(host, view, screen, case, base, result, active, sid):
         text = step.get("text", "")
         if action in ("click", "drag"):
             yield from _click(host, screen, key, step.get("points", []))
+        elif action == "scroll":
+            _check(
+                (yield from _js(screen, "el && (el.scrollIntoView({block:'center'}),true)", key)), f"没有找到 #{key}"
+            )
+            yield 260
+        elif action == "panel":
+            for _ in range(32):
+                frames = [
+                    child
+                    for child in screen.findChildren(QWidget)
+                    if child.objectName() == "drifoxFrontendPanel"
+                    and child.property("panel") == key
+                    and child.isVisible()
+                ]
+                if any(_readable_panel(frame) for frame in frames):
+                    break
+                yield 90
+            else:
+                raise ValueError(f"{key} 没有可用的面板区域，请检查容器显隐、滚动位置和尺寸")
         elif action == "type":
             yield from _type(screen, key, text)
         elif action == "contains":

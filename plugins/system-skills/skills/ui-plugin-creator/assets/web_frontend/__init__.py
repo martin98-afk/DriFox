@@ -221,6 +221,27 @@ class Bridge(QObject):
         return True
 
     def _call(self, action, params):
+        if action == "describe":
+            info = self.api.desktop("describe")
+            extra = [
+                "session.open",
+                "sessions",
+                "session.snapshot",
+                "session.send",
+                "session.stop",
+                "session.configure",
+                "session.draft",
+                "exit",
+                *self.actions,
+            ]
+            if "ui.panels" in info["capabilities"]:
+                extra.append("panels.mount")
+            if "session.approval" in info["capabilities"]:
+                extra.extend(["approval.render", "approval.respond"])
+            return dict(info, actions=sorted(set(info["actions"] + extra)))
+        if action == "exit":
+            QTimer.singleShot(0, self.api.exit)
+            return True
         if action == "panels.mount":
             return self._panel(**params)
         if action == "approval.render":
@@ -245,6 +266,28 @@ class Bridge(QObject):
             )
             self.push()
             return self.sid
+        if (
+            action in ("session.stop", "session.configure", "session.send", "session.draft")
+            and params.get("session_id") != self.sid
+        ):
+            raise ValueError("请传入当前 session_id")
+        if action == "session.stop":
+            return self.api.command("stop", session_id=self.sid, request_id=params["request_id"])
+        if action == "session.configure" and self.sid != self.api.current:
+            choice = {k: v for k, v in params.items() if k in ("agent", "model")}
+            result = self.api.command("configure", session_id=self.sid, **choice)
+            self.push()
+            return result
+        if action == "session.send" and self.sid != self.api.current:
+            result = self.api.command(
+                "send",
+                session_id=self.sid,
+                text=params["text"],
+                features=["permission", "question"],
+                request_id=params.get("request_id", ""),
+            )
+            self.push()
+            return result
         if action == "session.snapshot":
             return self.api.state(self.sid)
         if action == "session.draft" and self.sid == self.api.current:
@@ -256,7 +299,7 @@ class Bridge(QObject):
                 text=params["text"],
                 with_attachments=params.get("with_attachments") is True,
             )
-        if action.startswith("plugin.") and action in self.actions:
+        if action in self.actions:
             return self.actions[action](**params)
         return self.api.desktop(action, **params)
 
@@ -312,7 +355,7 @@ class Bridge(QObject):
                 requestId=state.get("request_id", ""),
                 usage=state.get("usage") or {},
                 model=state.get("model_name", ""),
-                features=list(getattr(self.api, 'features', ())),
+                features=list(getattr(self.api, "features", ())),
                 draft=state.get("draft", ""),
                 sent=sent,
                 design=self.api.design,
@@ -376,7 +419,7 @@ def create(parent, api):
         from importlib import import_module
 
         handlers = import_module(".actions", __package__).register_actions(api)
-        bridge.actions = {f"plugin.{k}": fn for k, fn in handlers.items() if callable(fn)}
+        bridge.actions = {f"custom.{k}": fn for k, fn in handlers.items() if callable(fn)}
     channel.registerObject("desktop", bridge)
     view.page().setWebChannel(channel)
     document = (_UI / "index.html").read_text(encoding="utf-8")

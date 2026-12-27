@@ -8,7 +8,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, QTimer, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
 
-from .active_session import manual_request
+from .active_session import decision_payload, manual_request
 from .web_markdown import markdown_html, math_assets
 
 _WEB = Path(__file__).resolve().parents[1] / "resources/web"
@@ -162,7 +162,7 @@ class WebChat(QObject):
                             self.key = None
                             return
                     else:
-                        request = dict(pending, session_id=key[0], request_id=key[1])
+                        request = decision_payload(dict(pending, session_id=key[0], request_id=key[1]))
                     self.renderer(request)
                     return
                 except PermissionError, ValueError, TypeError, RuntimeError, KeyError:

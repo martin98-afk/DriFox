@@ -95,9 +95,15 @@ class _Connection:
                 raise PermissionError("需要 session.approval")
             if self._active and session_id == self.current:
                 return self._ready["session.approval"]("pending", session_id=session_id)
+            from .active_session import decision_payload
+
             snap = self.state(session_id)
             request = snap.get("pending")
-            return dict(request, session_id=session_id, request_id=snap.get("request_id")) if request else None
+            return (
+                decision_payload(dict(request, session_id=session_id, request_id=snap.get("request_id")))
+                if request
+                else None
+            )
         if query == "teams":
             if self._teams is None:
                 raise PermissionError("请声明 team.read 并启用 teams")

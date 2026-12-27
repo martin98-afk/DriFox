@@ -246,7 +246,7 @@ def workspace(
         _create(dest, keys, title or name, position, ui)
         if ui in _FULL_WINDOW:
             if ui == "web-frontend":
-                return f"创建完成 {dest}。整窗命令 /{name.replace('-', '')}。已提供会话桥接，只需写 ui/index.html 和可选 ui/designs.json。按 guide 用 trial 或 compare 试运行。"
+                return f"创建完成 {dest}。整窗命令 /{name.replace('-', '')}。已有会话桥接。需要设置、审批、插件页时按 guide 编辑草稿 .drifox-plugin/plugin.json 的 capabilities 数组即可，网页操作名无需逐项查询。直接写 ui/index.html 和可选 ui/designs.json，用 trial 或 compare 试运行。"
             if ui == "frontend":
                 return f"已创建空白前端 {dest}，按 guide 从零做多套设计，用 compare(name={name},ui=frontend) 运行、观察和修复，再 choose 选优。单案可用 trial。"
             return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查，保留 ui={ui} 参数。"
