@@ -94,11 +94,14 @@ const summary = el('span', 'search-summary');
 summary.setAttribute('role', 'status');
 const resultCount = el('span', 'result-count');
 const resultContext = el('span', 'result-context');
+const resultProgress = el('span', 'result-progress');
+resultProgress.setAttribute('aria-hidden', 'true');
+resultProgress.append(el('i'));
 summary.append(resultCount, resultContext);
 const shortcuts = el('span', 'search-shortcuts');
 const enterLabel = el('span');
 shortcuts.append(el('kbd', null, '↑↓'), '选择', el('kbd', null, '↵'), enterLabel);
-searchInfo.append(clearStatus, summary, shortcuts);
+searchInfo.append(clearStatus, summary, shortcuts, resultProgress);
 searchInfo.hidden = true;
 let renderedFootTab = null;
 let renderedHintTab = null;
@@ -164,6 +167,7 @@ search.input.addEventListener('keydown', e => {
         return;
     }
     const next = Math.max(0, Math.min(list.items.length - 1, index + step));
+    if (next === index) return;
     activePosition = next;
     activeKey = rowKey(list.items[next]);
     revealResult(next);
@@ -178,6 +182,11 @@ function revealResult(index) {
 }
 
 function syncActiveResult() {
+    const total = activeKey ? list.items.length : 0;
+    const position = total ? activePosition + 1 : 0;
+    resultCount.textContent = total > 1 ? position + ' / ' + total : total + ' 条';
+    resultProgress.hidden = total < 2;
+    resultProgress.firstChild.style.transform = 'scaleX(' + (total ? position / total : 0) + ')';
     const previous = host.querySelector('.key-active');
     if (previous && previous.dataset.key === activeKey) return;
     if (previous) previous.classList.remove('key-active');
@@ -534,6 +543,7 @@ function apply(data) {
     }
     Object.assign(state, data);
     host.classList.toggle('motion', !!state.motion);
+    searchInfo.classList.toggle('motion', !!state.motion);
     if (!state.motion && slidingRow) stopCaptionSlide(slidingRow);
     if (archiving.size) {
         const present = new Set((state.rows || []).map(row => row.id));
@@ -697,7 +707,6 @@ function searchRows() {
     clearStatus.firstChild.textContent = statusFilter ? statusNames[statusFilter] + ' ×' : '';
     filterButton.classList.toggle('filtered', !!statusFilter);
     const scope = filtered ? nameOf(state.filter) : query || statusFilter ? '' : archive ? '已归档' : '最近';
-    resultCount.textContent = results.length + ' 条';
     resultContext.textContent = (results.length && contentStatus) || scope;
     shortcuts.hidden = !results.length || !!contentStatus || !!statusFilter;
     enterLabel.textContent = archive ? '操作' : '打开';
@@ -1331,6 +1340,7 @@ function updateRow(node, item) {
         return true;
     }
     if (parts.detail) {
+        node.classList.toggle('key-active', rowKey(item) === activeKey);
         const detail = searchDetail(item);
         if (parts.detail.dataset.full !== detail) {
             parts.detail.textContent = detail;
@@ -1360,12 +1370,14 @@ function updateRow(node, item) {
     return true;
 }
 
-function chatRecycleKey(item, node) {
-    if (!item || item.kind !== 'history' || item.pinned || item.team || item.temp || item.zone === 'search'
-        || isFoldingRow(item) || drag || marked.size || query) return '';
+function chatRecycleKey(item, node, scrolling) {
+    if (!item || item.kind !== 'history' || item.pinned || item.team || item.temp || drag || marked.size) return '';
+    const result = item.zone === 'search';
+    if (!result && (!scrolling || query || isFoldingRow(item))) return '';
     if (node && (node._slide || node === pointerHoverRow || node.contains(document.activeElement)
         || node.matches(':hover, :active, .marked, .drop-inside, .drag-source'))) return '';
-    return item.flat ? 'flat' : 'indent';
+    if (node && (node === pressRow || node === previewRow)) return '';
+    return result ? 'result' : item.flat ? 'flat' : 'indent';
 }
 
 function renderRow(node, item) {
@@ -1379,7 +1391,7 @@ function renderRow(node, item) {
             window.queueMicrotask(showSessionPreview);
         }
     }
-    // 仅滚动回收会让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
+    // 滚动或搜索换词可让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
     if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
     if (prev && (item.section || item.kind === 'project') && prev.folded !== item.folded &&

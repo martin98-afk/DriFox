@@ -40,12 +40,14 @@ html, body { overflow: hidden; }
     #root .tree-head .search .clear { right: 1px; }
 }
 .search-info {
+    position: relative;
     display: flex;
     align-items: center;
     flex: none;
     gap: 6px;
-    min-height: 24px;
-    padding: 1px 5px 4px;
+    min-height: 28px;
+    padding: 1px 4px 5px;
+    margin-bottom: 4px;
     font-size: .82em;
     color: var(--text-secondary);
 }
@@ -54,10 +56,31 @@ html, body { overflow: hidden; }
 .search-summary { flex: 1; min-width: 0; overflow: hidden; }
 .result-count {
     flex: none;
-    color: var(--text);
+    color: var(--accent);
+    background: var(--hover);
+    border-radius: 6px;
+    padding: 1px 6px;
     font-weight: var(--fw-medium);
     font-variant-numeric: tabular-nums;
 }
+.result-progress {
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    bottom: 0;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--hover);
+    pointer-events: none;
+}
+.result-progress i {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--accent);
+    transform-origin: left;
+}
+.search-info.motion .result-progress i { transition: transform var(--dur-hover) var(--ease-hover); }
 .result-context { overflow: hidden; text-overflow: ellipsis; }
 .search-shortcuts kbd {
     font: inherit;
@@ -80,6 +103,7 @@ html, body { overflow: hidden; }
 /* 键盘选中和工作台搜索使用同一条强调色竖线，避免焦点框挤到双行文字。 */
 #root .tree-body .list-item.key-active {
     background: var(--selected);
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 .result-lines {
     flex: 1;

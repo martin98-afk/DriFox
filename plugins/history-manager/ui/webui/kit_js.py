@@ -623,25 +623,25 @@ kit.list = function (host, opts) {
         mountedEnd = end;
         const wanted = new Map();
         for (let i = start; i < end; i += 1) wanted.set(String(keyOf(items[i])), i);
-        // 仅本帧滚出视口、结构相同的行可复用，不常驻额外 DOM。
+        // 只在本帧复用同结构的行。搜索换词时尽量保持节点在原位置，保留已建的按钮和图标。
         const spare = new Map();
         for (const [key, node] of nodes) {
             if (wanted.has(key)) continue;
-            const kind = scrolling && o.recycleKey && o.recycleKey(node._item, node);
+            const kind = virtual && o.recycleKey && o.recycleKey(node._item, node, scrolling);
             if (kind) {
                 if (!spare.has(kind)) spare.set(kind, []);
                 spare.get(kind).push(node);
-            }
-            node.remove();
+            } else node.remove();
             nodes.delete(key);
         }
+        for (const pool of spare.values()) pool.reverse();
         const ordered = [];
         let rendered = false;
         const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
         for (const [key, index] of wanted) {
             let node = nodes.get(key);
             if (!node) {
-                const kind = spare.size && o.recycleKey(items[index]);
+                const kind = spare.size && o.recycleKey(items[index], null, scrolling);
                 node = (kind && spare.get(kind)?.pop()) || el('div', 'list-item');
                 node.dataset.key = key;
                 nodes.set(key, node);
@@ -668,6 +668,7 @@ kit.list = function (host, opts) {
             node._renderRevision = revision;
             ordered.push(node);
         }
+        for (const pool of spare.values()) for (const node of pool) node.remove();
         const parent = virtual ? viewport : host;
         for (let i = 0; i < ordered.length; i += 1) {
             if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i], parent.children[i] || null);

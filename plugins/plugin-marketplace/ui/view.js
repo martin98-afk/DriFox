@@ -441,10 +441,59 @@ function openInstallConfirm(name, review, pending) {
 
 function closeInstallConfirm() {
     if (!installConfirm) return;
+    const { review, submitted } = installConfirm;
+    if (review.operation === 'update_all' && !submitted) {
+        call('confirm_update_all', { ticket: review.ticket, cancel: true });
+    }
     installConfirm = null;
     confirmBackdrop.classList.remove('open');
     confirmModal.classList.remove('open');
     if (!detailName && !filterOpen) app.body.classList.remove('mk-locked');
+}
+
+function appendUpdateChanges(body, review) {
+    if (review.pending) return;
+    const changes = review.changes || [];
+    const skipped = review.skipped || [];
+    if (skipped.length) {
+        body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '无法核实权限，本次跳过：' + skipped.join('、')));
+    }
+    if (changes.length) {
+        body.appendChild(el('div', 'mk-cfsum', '以下 ' + changes.length + ' 个插件申请新增权限或放宽限制，确认后将一并授权。'));
+    }
+    for (const change of changes) {
+        const list = el('div', 'mk-cflist');
+        const plugin = pluginMap.get(change.name);
+        const display = plugin && plugin.display;
+        const title = display && display !== change.name ? display + ' · ' + change.name : change.name;
+        const heading = el('div', 'mk-cfrow');
+        heading.appendChild(el('strong', 'mk-cftext', title));
+        heading.appendChild(el('span', 'mk-author', (change.previous_version || '旧版') + ' → ' + change.version));
+        list.appendChild(heading);
+        for (const id of change.added) {
+            const item = change.required.find(entry => entry.id === id);
+            const row = el('div', 'mk-cfrow');
+            const high = item && item.level === 'high';
+            row.appendChild(el('span', 'mk-cflvl' + (high ? ' high' : ''), (item && item.level_label) || '变更'));
+            const summary = item && item.summary;
+            row.appendChild(el('span', 'mk-cftext', summary && summary !== id ? summary + ' · ' + id : id));
+            list.appendChild(row);
+        }
+        body.appendChild(list);
+    }
+    if (review.total > changes.length) {
+        body.appendChild(el('div', 'mk-cfsum', '无新增权限：' + (review.total - changes.length) + ' 个插件。'));
+    }
+}
+
+function submitUpdateBatch() {
+    const dialog = installConfirm;
+    if (!dialog || dialog.submitted || dialog.pending) return;
+    dialog.submitted = true;
+    call('confirm_update_all', { ticket: dialog.review.ticket }).then((res) => {
+        if (installConfirm === dialog) closeInstallConfirm();
+        if (res && res.ok) toast(res.message, 'ok');
+    });
 }
 
 function renderInstallConfirm() {
@@ -452,16 +501,18 @@ function renderInstallConfirm() {
     const name = installConfirm.name;
     const p = pluginMap.get(name) || { name: name };
     const review = installConfirm.review || {};
-    const updating = review.operation === 'update';
+    const batch = review.operation === 'update_all';
+    const updating = batch || review.operation === 'update';
     const verb = review.operation === 'local' ? '授权' : (updating ? '更新' : '安装');
     confirmModal.setAttribute('aria-label', verb + '前权限审查');
     confirmModal.textContent = '';
 
     const head = el('div', 'mk-cfhead');
-    head.appendChild(iconNode(p, false));
+    if (!batch) head.appendChild(iconNode(p, false));
     const idBox = el('div', 'mk-id');
-    idBox.appendChild(el('div', 'mk-name', p.display || p.name || name));
-    idBox.appendChild(el('div', 'mk-author', verb + '前权限审查'));
+    idBox.appendChild(el('div', 'mk-name', batch ? '批量更新权限确认' : (p.display || p.name || name)));
+    const subtitle = batch ? (review.pending ? '正在核对权限' : '将更新 ' + review.total + ' 个插件') : verb + '前权限审查';
+    idBox.appendChild(el('div', 'mk-author', subtitle));
     head.appendChild(idBox);
     head.appendChild(iconBtn('close', '取消' + verb, () => closeInstallConfirm()));
     confirmModal.appendChild(head);
@@ -469,6 +520,7 @@ function renderInstallConfirm() {
     const pending = !!installConfirm.pending || !!review.pending;
     const body = el('div', 'mk-cfbody');
     if (pending) body.appendChild(el('div', 'mk-cfsum', '正在读取插件清单…'));
+    if (batch) appendUpdateChanges(body, review);
     if (review.added && review.added.length) {
         body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '本次新增权限或放宽限制 · ' + review.added.join('、')));
     }
@@ -505,11 +557,13 @@ function renderInstallConfirm() {
         onClick: () => closeInstallConfirm(),
     }));
     foot.appendChild(el('span', 'mk-grow'));
-    const okBtn = kit.button('确认并' + verb, {
-        size: 'sm', variant: 'primary', disabled: pending,
+    const label = batch && !pending ? '确认更新 ' + review.total + ' 个插件' : '确认并' + verb;
+    const okBtn = kit.button(label, {
+        size: 'sm', variant: 'primary', disabled: pending || (batch && !review.total),
         onClick: () => {
             if (okBtn.disabled) return;
             okBtn.disabled = true;
+            if (batch) return submitUpdateBatch();
             call('confirm_install', { name: name, ticket: review.ticket }).then((res) => {
                 if (res && res.ok) closeInstallConfirm();
                 else okBtn.disabled = false;
@@ -1599,8 +1653,13 @@ function onSearchInput(value) {
 }
 
 function onUpdateAll() {
+    if (installConfirm || updateAllBtn.disabled) return;
+    updateAllBtn.disabled = true;
     call('update_all').then((res) => {
-        if (res && res.ok && res.message) toast(res.message, 'ok');
+        updateAllBtn.disabled = false;
+        if (!res || !res.ok) return;
+        if (res.review_required) openInstallConfirm('', res.review, res.review_pending);
+        else toast(res.message, 'ok');
     });
 }
 
@@ -1668,7 +1727,11 @@ drifox.on('detail', (pl) => {
 });
 drifox.on('install_review', (pl) => {
     if (!pl || !installConfirm || installConfirm.name !== pl.name) return;
-    installConfirm.review = pl.review || {};
+    const review = pl.review || {};
+    const batch = installConfirm.review.operation === 'update_all';
+    if (batch && installConfirm.review.ticket !== review.ticket) return;
+    installConfirm.review = review;
     installConfirm.pending = false;
+    if (batch && !review.changes.length && !review.skipped.length) return submitUpdateBatch();
     renderInstallConfirm();
 });

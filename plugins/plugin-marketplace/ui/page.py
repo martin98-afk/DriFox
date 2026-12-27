@@ -113,6 +113,9 @@ class MarketplacePage(WebUIPage):
     def rpc_update_all(self) -> dict:
         return self._ctl.update_all()
 
+    def rpc_confirm_update_all(self, ticket: str = "", cancel: bool = False) -> dict:
+        return self._ctl.confirm_update_all(ticket, cancel=cancel)
+
     def rpc_detail(self, name: str = "") -> dict:
         return self._ctl.detail(name)
 

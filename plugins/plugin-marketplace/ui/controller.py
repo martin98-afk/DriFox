@@ -23,6 +23,7 @@ import traceback
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -459,6 +460,16 @@ def _unknown_permission_review() -> dict:
 # ── 工作线程信号桥 ──────────────────────────────────────────
 
 
+@dataclass
+class _UpdateBatch:
+    targets: dict[str, dict]
+    local: dict[str, dict]
+    ticket: str = field(default_factory=lambda: secrets.token_hex(16))
+    pending: set[str] = field(default_factory=set)
+    # 只有新增权限的插件才接收单独的授权；其他插件沿用安装器的旧版上限。
+    checks: dict[str, dict | None] = field(default_factory=dict)
+
+
 class _Emitter(QObject):
     taskDone = pyqtSignal(object, bool)
     taskFailed = pyqtSignal(object, str)
@@ -540,6 +551,7 @@ class MarketplaceController(QObject):
         self._review_operations: dict[str, str] = {}
         self._review_plans: dict[str, list[dict]] = {}
         self._pending_reviews: dict[str, set[str]] = {}
+        self._update_batch: _UpdateBatch | None = None
         self._local_reviews: dict[str, tuple[Path, dict]] = {}
         # 权限审查用的远端清单缓存（key = name@version）/ 拉取中 / 拉取失败
         self._review_manifest_cache: dict[str, dict] = {}
@@ -1560,13 +1572,19 @@ class MarketplaceController(QObject):
     def _on_review_fetched(self, key: str, name: str, manifest, err: str) -> None:
         self._review_fetching.discard(key)
         waiting = [owner for owner, keys in self._pending_reviews.items() if key in keys]
-        if not waiting:
+        batch = self._update_batch
+        for_batch = batch is not None and key in batch.pending
+        if not waiting and not for_batch:
             return
         if isinstance(manifest, dict):
             self._review_manifest_cache[key] = manifest
         else:
             self._review_manifest_failed.add(key)
             logger.warning(f"[Marketplace] 读取插件清单失败（{name}）: {err}")
+        if for_batch:
+            batch.pending.remove(key)
+            if not batch.pending:
+                self.install_review.emit({"name": "", "review": self._batch_review(batch)})
         for owner in waiting:
             pending = self._pending_reviews[owner]
             pending.discard(key)
@@ -1893,16 +1911,77 @@ class MarketplaceController(QObject):
         self._refresh_row_states()
         self.toast.emit({"text": f"{name} {action}失败：{str(err)[:120]}", "tone": "danger"})
 
+    def _update_candidates(self) -> dict[str, dict]:
+        candidates = {}
+        for meta in self._all_plugins or []:
+            name = meta.get("name", "")
+            if name in self._installed_set and self._has_update(meta, True) and not self._is_plugin_task_active(name):
+                candidates.setdefault(name, meta)
+        return candidates
+
     def update_all(self) -> dict:
-        queued = 0
-        for p in list(self._all_plugins or []):
-            name = p.get("name", "")
-            if name in self._installed_set and self._has_update(p, True):
-                self._async_update(p)
-                queued += 1
-        if queued:
-            return {"ok": True, "message": f"已加入更新队列：{queued} 个插件"}
-        return {"ok": False, "message": "没有待更新的插件"}
+        self._update_batch = None
+        targets = self._update_candidates()
+        if not targets:
+            return {"ok": False, "message": "没有待更新的插件"}
+        local = get_installer().get_manifest_map()
+        batch = _UpdateBatch(deepcopy(targets), {n: deepcopy(local[n]) for n in targets if local.get(n)})
+        self._update_batch = batch
+        for name, meta in batch.targets.items():
+            if name in batch.local and self._preview_manifest(meta) is None:
+                key = self._review_key(meta)
+                self._review_manifest_failed.discard(key)
+                if self._start_review_manifest_fetch(name, meta):
+                    batch.pending.add(key)
+        review = self._batch_review(batch)
+        if not batch.pending and not review["changes"] and not review["skipped"]:
+            return self.confirm_update_all(batch.ticket)
+        return {"ok": True, "review_required": True, "review_pending": bool(batch.pending), "review": review}
+
+    def _batch_review(self, batch: _UpdateBatch) -> dict:
+        result = {"operation": "update_all", "ticket": batch.ticket, "total": len(batch.targets)}
+        if batch.pending:
+            return {**result, "pending": True}
+        changes, skipped = [], []
+        for name, meta in batch.targets.items():
+            local = batch.local.get(name)
+            manifest = self._preview_manifest(meta)
+            if not local or manifest is None:
+                skipped.append(name)
+                continue
+            current = grants.summarize(manifest)
+            added = grants.additions(grants.summarize(local), current)
+            batch.checks[name] = current if added else None
+            if added:
+                changes.append({
+                    "name": name, "previous_version": local.get("version"), "version": meta.get("version"),
+                    "added": added, "required": [i for i in current["required"] if i["id"] in added],
+                })
+        return {**result, "changes": changes, "skipped": skipped, "total": len(batch.checks)}
+
+    def confirm_update_all(self, ticket: str, cancel: bool = False) -> dict:
+        batch = self._update_batch
+        expired = {"ok": False, "message": "更新清单已变化，请重新点击全部更新"}
+        if not batch or batch.ticket != ticket:
+            return expired
+        if cancel:
+            self._update_batch = None
+            return {"ok": True}
+        if batch.pending:
+            return {"ok": False, "message": "正在读取插件清单"}
+        self._update_batch = None
+        if not batch.checks:
+            return {"ok": False, "message": "未能核实插件权限，请稍后重试"}
+        # 整批复核完成后才允许首个任务入队，不能部分使用过期的审查结果。
+        candidates = self._update_candidates()
+        local = get_installer().get_manifest_map()
+        for name in batch.checks:
+            if (name not in candidates or local.get(name) != batch.local[name]
+                    or self._review_key(candidates[name]) != self._review_key(batch.targets[name])):
+                return expired
+        for name, check in batch.checks.items():
+            self._async_update(batch.targets[name], review=check)
+        return {"ok": True, "message": f"已加入更新队列：{len(batch.checks)} 个插件"}
 
     def cancel(self, name: str) -> dict:
         ok = self._cancel_task(name)
