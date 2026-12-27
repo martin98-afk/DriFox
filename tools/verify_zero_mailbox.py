@@ -148,6 +148,7 @@ class Mailbox:
 def drive_mailbox(app, root, chat, tm, wait):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
+    from drifox_zero.capabilities.registry import CapabilityRegistry
     from plugins.qt_frontend.window_services import get_window_services
 
     from plugins.qt_frontend.widgets.message_card import MessageCard
@@ -341,9 +342,27 @@ def drive_mailbox(app, root, chat, tm, wait):
     assert [h["status"] for h in headers()] == ["finished", "running"]
     yield 550
     assert tm.grab().save(str(root / "stage-turn-running.png"))
+    # 第二轮正在等模型返回。连续两次保存服务源码，不得取消任务或留下一条假运行记录。
+    registry = CapabilityRegistry.get_instance()
+    old = registry._service_scopes["system-subagent"]
+    service_file = root / "plugins/system-subagent/services/__init__.py"
+    source = service_file.read_text(encoding="utf-8")
+    running = manager.get_running_tasks()
+    assert len(running) == 1
+    for revision in (1, 2):
+        write(service_file, source + f"\n# acceptance {revision}\n")
+        yield 850
+        assert registry._service_scopes["system-subagent"] is old
+        assert manager.get_running_tasks() == running
     write(data / "complete", "yes")
     yield from wait(lambda: received(CLOSED) and not chat._is_streaming, "second receipt", 16)
     yield from wait(lambda: [h["status"] for h in headers()] == ["finished", "finished"], "two completed turns")
+    def service_updated():
+        view = chat._subagent_service()
+        return old.closed and view is not None and view.manager is not None and view.manager is not manager
+
+    yield from wait(service_updated, "deferred service updated", 12)
+    assert chat._subagent_service().manager.get_task_logs(running[0])["status"] == "finished"
     yield 500
     assert tm.grab().save(str(root / "stage-turns.png"))
     assert [h["number"] for h in headers()] == [1, 2]
@@ -363,5 +382,5 @@ def drive_mailbox(app, root, chat, tm, wait):
     write(root / "result.json", json.dumps(dict(
         steps=steps, deliveries=len(delivered), draft=True, same_session=True, reloaded=True,
         switches=switches, background=True, order=True, turns=len(headers()), total_deliveries=len(pairs),
-        answered=True, opened_from_quote=True, between_tools=True,
+        answered=True, opened_from_quote=True, between_tools=True, deferred_service=True,
     )))

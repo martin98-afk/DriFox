@@ -404,9 +404,22 @@ class PluginHostService:
         from .dependencies import deferred_task_queue
 
         # 界面可以先于延迟监听队列就绪。先在后台保留可刷新插件的源码，不提前注册重载器。
-        self._source_warmup = threading.Thread(
-            target=track_sources, kwargs={"refresh_only": True}, daemon=True, name="plugin-source-preload"
-        )
+        def preload():
+            from .loaders.tool_preflight import close_compiler, prepare_changes
+
+            # 先预编译较大的 UI 入口，启动期只在主线程复核源码并注册 Qt 对象。
+            try:
+                for plugin in pm.list_plugins():
+                    if (plugin.has_component("ui") and "ui_process" not in plugin.manifest
+                            and not plugin_inactive(plugin) and pm.is_component_enabled(plugin.name, "ui")):
+                        prepare_changes([(1, str(plugin.path / "ui/__init__.py"))], ui=True)
+            except Exception:
+                logger.debug("[PluginHost] 跳过启动期 UI 预编译", exc_info=True)
+            finally:
+                close_compiler()
+                track_sources(refresh_only=True)
+
+        self._source_warmup = threading.Thread(target=preload, daemon=True, name="plugin-source-preload")
         self._source_warmup.start()
         self._pm_for_deferred = pm
         queue = deferred_task_queue.DeferredTaskQueue()
@@ -2374,7 +2387,10 @@ class PluginHostService:
             if comp == "services":
                 ctx.source_paths = work.source_paths
             bound = enabled and (
-                comp in {"model_adapters", "loop_policies", "storages", "serializers", "tools"}
+                comp in {
+                    "model_adapters", "loop_policies", "storages", "serializers", "tools",
+                    "stream_sinks", "transports", "hook_policies", "engines", "context_tiers", "budget_resolvers",
+                }
                 or (comp == "services" and bundled().get(work.name, {}).get("system_services", {}).get("turn_bound"))
             )
             # 共享服务使用会话分派，组件使用写时快照。只串行化提交，不等待其它回合结束。

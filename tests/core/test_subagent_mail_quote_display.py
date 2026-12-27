@@ -266,6 +266,31 @@ def test_quote_status_icons_do_not_depend_on_inline_svg():
         assert f'[data-kind="{kind}"] .smp-icon::before' in out
 
 
+def test_quote_collapse_defaults_and_independent_session_link():
+    render = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py").render_subagent_mail_quote
+    for body, expanded in (("已发送。", "true"), ("一\n二\n三\n四\n五", "false"), ("长" * 240, "false")):
+        out = render(_mail(body=body)["_subagent_mail"])
+        card = out.split("</style>", 1)[1]
+        assert 'cm-collapsible"' in card and f'data-expanded="{expanded}"' in card
+        button, rest = card.split("</button>", 1)
+        assert 'class="cm-collapsible__summary"' in button and f'aria-expanded="{expanded}"' in button
+        assert 'class="context-tag"' in rest and 'class="cm-collapsible__body"' in rest
+        assert f'<div class="smp-body">{body}</div>' in rest
+
+
+def test_quote_collapse_is_per_delivery_and_preview_is_escaped():
+    render = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py").render_subagent_mail_quote
+    def key(data):
+        return render(data).split('data-block-key="', 1)[1].split('"', 1)[0]
+
+    mail = _mail(body='"<first>\n二\n三\n四\n五', kind="question")["_subagent_mail"]
+    assert 'data-preview="&quot;&lt;first&gt;"' in render(mail)
+    assert key(mail) == key(dict(mail, answered=True))
+    assert key(mail) != key(dict(mail, event_id="evt-002"))
+    legacy = dict(mail, event_id="")
+    assert key(legacy) != key(dict(legacy, body="另一次进展"))
+
+
 def test_quote_html_uses_inherits_body_font_and_no_duplicated_tail_tag():
     mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
     out_f = mod.render_subagent_mail_quote(_mail(body="在 `/Users/a` 下跑", kind="final")["_subagent_mail"], None)

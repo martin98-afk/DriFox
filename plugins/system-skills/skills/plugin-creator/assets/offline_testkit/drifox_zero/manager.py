@@ -105,6 +105,9 @@ class PluginManager:
         info = json.loads(raw)
         if not isinstance(info, dict) or info.get("name") != name or "system_services" in info:
             raise ValueError(f"无效的普通插件清单 {name}")
+        if "ui_process" in info:
+            # 独立引擎没有 Qt 宿主，也不能因附带 services 目录在本进程执行 UI 插件。
+            return None
         caps, components = info.get("capabilities", []), info.get("components", {})
         if not isinstance(caps, list) or not all(isinstance(item, str) and item.strip() for item in caps):
             raise ValueError(f"能力声明格式有误 {name}")

@@ -78,6 +78,22 @@ def verify(bundle, output):
                    DRIFOX_DATA_DIR=str(root/"data"), DRIFOX_NO_CODEBUDDY_REFRESH="1", DRIFOX_SERVO_SWEEP="0",
                    DRIFOX_STARTUP_PROBE="1", PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring",
                    NO_PROXY="localhost,127.0.0.1,::1")
+        remote = root / "data/plugins/pack-ui"
+        (remote / ".drifox-plugin").mkdir(parents=True)
+        (remote / "ui").mkdir()
+        write(remote / ".drifox-plugin/plugin.json", json.dumps(dict(
+            name="pack-ui", version="1.0.0", api_version=2, components=dict(ui=True),
+            ui_process={"windows":[{"id":"probe-remote"}]}
+        )))
+        write(remote / "ui/__init__.py", """import os
+from PyQt5.QtWidgets import QPushButton
+class Probe(QPushButton):
+    def __init__(self):
+        super().__init__('UI')
+        self.clicked.connect(lambda: os._exit(38))
+def register_ui(registry):
+    registry.register_window('pack-ui','probe-remote',Probe)
+""")
         with loopback(project, root):
             for helper in ("fake_llm.py","verify_zero_stream.py","eol_guard.py"):
                 source = (root/"tools"/helper).read_text(encoding="utf-8")
@@ -99,6 +115,10 @@ def verify(bundle, output):
             result = json.loads((root/"result.json").read_bytes())
             ticks = json.loads((root/"ticks").read_bytes())
             gaps = sorted((b-a)*1000 for a,b in zip(ticks,ticks[1:]))
+            live = [t for t in ticks if t >= float((root/"stream_start").read_text())]
+            live_gaps = sorted((b-a)*1000 for a,b in zip(live,live[1:]))
+            result.update(stream_p99_ms=round(live_gaps[int(len(live_gaps)*.99)],1),
+                          stream_max_ms=round(live_gaps[-1],1))
             result.update(first_tick_ms=round((ticks[0]-start)*1000,1),
                           p99_tick_ms=round(gaps[int(len(gaps)*.99)],1), max_tick_ms=round(gaps[-1],1))
             write(output/"metrics.json",json.dumps(result,indent=2))

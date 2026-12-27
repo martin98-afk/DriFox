@@ -211,13 +211,26 @@ def drive_stream(app, root):
     assert box.send_btn.isEnabled()
     import sys
 
-    if getattr(sys, "frozen", False):
+    frozen = getattr(sys, "frozen", False)
+    if frozen:
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
         from PyQt5.QtCore import QEvent, QPointF, Qt
         from PyQt5.QtGui import QMouseEvent
 
-        for kind, buttons in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
-            event = QMouseEvent(kind, QPointF(box.send_btn.rect().center()), Qt.LeftButton, buttons, Qt.NoModifier)
-            app.sendEvent(box.send_btn, event)
+        def click(widget):
+            for kind, buttons in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+                event = QMouseEvent(kind, QPointF(widget.rect().center()), Qt.LeftButton, buttons, Qt.NoModifier)
+                app.sendEvent(widget, event)
+
+        ui = UIPluginRegistry.get_instance()
+        yield from wait(lambda: "pack-ui" in ui._isolated_ui, "independent UI registered")
+        remote = ui._windows["probe-remote"].widget_class()
+        remote.resize(120, 40)
+        remote.show()
+        yield from wait(lambda: remote._frame is not None, "independent UI rendered")
+        assert remote.controller._current.process.pid != os.getpid()
+        write(root / "stream_start", str(time.monotonic()))
+        click(box.send_btn)
     else:
         from PyQt5.QtCore import Qt
         from PyQt5.QtTest import QTest
@@ -250,6 +263,11 @@ def drive_stream(app, root):
     previous = registry._service_modules[engine]
     generation = reload_status(engine).get("generation", 0)
     yield from wait(lambda: (root / "both-started").exists(), "both requests in flight")
+    if frozen:
+        click(remote)
+        yield from wait(lambda: not remote.controller.snapshot()["ready"], "UI crash contained")
+        remote.close()
+        assert chat._is_streaming
     worker = registry._service_scopes["isolated-probe"].worker
     yield from wait(lambda: worker.snapshot()["ready"], "isolated process started")
     pid = worker._current.process.pid
@@ -362,6 +380,7 @@ def drive_stream(app, root):
         root / "result.json",
         json.dumps(
             dict(
+                **({"ui_process_crash_contained": True} if frozen else {}),
                 before=len(before),
                 at_reload=len(partial),
                 delivered=len(expected),

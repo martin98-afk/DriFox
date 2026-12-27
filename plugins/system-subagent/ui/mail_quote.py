@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 from html import escape
 import json
 from typing import Any, Callable, Dict, Optional
@@ -36,8 +37,25 @@ _QUOTE_CSS = """
 .smp-quote.smp-f { --smp-tone: var(--success); }
 .smp-quote .smp-head {
     display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px;
-    margin-bottom: 4px; font-size: 0.9em; line-height: 1.45;
+    font-size: 0.9em; line-height: 1.45;
 }
+.smp-quote .cm-collapsible__summary {
+    flex: 1 1 auto; min-width: 0; width: auto; padding: 0;
+    flex-wrap: wrap; gap: 4px 7px; color: inherit; font: inherit;
+}
+.smp-quote .cm-collapsible__summary::before {
+    content: ""; width: 0.4em; height: 0.4em; margin-right: 3px;
+    border-right: 0.12em solid; border-bottom: 0.12em solid;
+    transform: rotate(-45deg); color: var(--text-muted);
+}
+.smp-quote[data-expanded="true"] .cm-collapsible__summary::before {
+    transform: translateY(-0.1em) rotate(45deg);
+}
+.smp-quote[data-expanded="false"] .cm-collapsible__summary::after {
+    content: attr(data-preview); flex: 1 1 5em; min-width: 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted);
+}
+.smp-quote .cm-collapsible__summary:hover::before { color: var(--smp-ink); }
 .smp-quote .smp-who {
     display: inline-flex; align-items: center; gap: 7px; min-width: 0;
     overflow-wrap: anywhere; font-weight: 600;
@@ -68,7 +86,7 @@ _QUOTE_CSS = """
 }
 .smp-quote .smp-tag.answered { color: var(--text-muted); background: var(--row-hover); }
 .smp-quote .smp-body {
-    line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
+    padding-top: 4px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .smp-quote .smp-body code {
     font-family: var(--dfx-font-mono, monospace); font-size: 0.93em;
@@ -138,7 +156,14 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
             if data.get("answered") is True
             else '<span class="smp-tag">待回复</span>'
         )
-    body_html = _render_inline_body(meta["body"])
+    body = meta["body"]
+    body_html = _render_inline_body(body)
+    expanded = "false" if len(body) > 160 or body.count("\n") >= 4 else "true"
+    first_line = body.partition("\n")[0].strip()
+    preview = escape(first_line[:80] + ("…" if len(first_line) > 80 else ""))
+    # 同一 turn 可有多封回报。按投递保留手动开合状态，旧消息没有事件 ID 时按内容区分。
+    identity = meta["event_id"] or json.dumps([meta["thread_id"], meta["turn_id"], kind, meta["label"], body])
+    block_key = hashlib.blake2s(identity.encode("utf-8"), digest_size=12).hexdigest()
     # data-content 仅放可安全穿越 console.log('pywebview_action:context|||..|||..') 的 ID token，
     # 不放包含中文/%/||| 的 JSON（JS 侧不做 encodeURIComponent）。
     open_token = meta["turn_id"] or meta["thread_id"] or meta["event_id"]
@@ -153,11 +178,14 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
         )
     return (
         f"<style>{_QUOTE_CSS}</style>"
-        f'<div class="{cls}" data-kind="{escape(kind, quote=True)}">'
-        '<div class="smp-head"><span class="smp-who">'
+        f'<div class="{cls} cm-collapsible" data-kind="{escape(kind, quote=True)}" '
+        f'data-block-key="smp-{block_key}" data-expanded="{expanded}">'
+        '<div class="smp-head">'
+        f'<button type="button" class="cm-collapsible__summary" aria-expanded="{expanded}" '
+        f'data-preview="{preview}" title="展开或收起子代理消息"><span class="smp-who">'
         f'<span class="smp-icon" aria-hidden="true"></span>{who}</span>'
-        f'<span class="smp-verb">· {verb}</span>{tag_html}{session_link}</div>'
-        f'<div class="smp-body">{body_html}</div></div>'
+        f'<span class="smp-verb">· {verb}</span>{tag_html}</button>{session_link}</div>'
+        f'<div class="cm-collapsible__body"><div class="smp-body">{body_html}</div></div></div>'
     )
 
 

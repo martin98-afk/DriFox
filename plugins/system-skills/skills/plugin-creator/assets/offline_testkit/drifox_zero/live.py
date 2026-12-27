@@ -6,6 +6,8 @@ import json
 from threading import RLock
 from weakref import WeakSet
 
+from . import turns
+
 _lock = RLock()
 _handles = WeakSet()
 
@@ -23,7 +25,7 @@ class LiveObject[T]:
     @property
     def current(self) -> T:
         with _lock:
-            return self._value
+            return turns.resolve(self, self._value)
 
 
 def _swap(items, index):
@@ -48,13 +50,14 @@ def rebuild(previous, candidate, undo):
         handles = [item for item in _handles if type(item._value) is previous]
     items = []
     for handle in handles:
-        old = handle.current
+        old = handle._value
         state = json.loads(json.dumps(old.dump_live(), allow_nan=False))
         new = candidate.restore_live(version, state)
         if type(new) is not candidate:
             raise TypeError("restore_live 必须返回候选类的实例")
         undo.callback(_close, new)
-        undo.after_commit(_close, old)
+        turns.remember(handle, old)
+        undo.after_commit(turns.retire_when_unused, handle, lambda obj, old=old: obj is old, _close, old)
         items.append((handle, old, new))
     undo.callback(_swap, items, 1)
     _swap(items, 2)

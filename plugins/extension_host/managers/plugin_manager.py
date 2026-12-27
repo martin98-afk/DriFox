@@ -88,6 +88,48 @@ def _normalize_plugin_name(raw: object, fallback: str) -> Optional[str]:
         return fallback
     return None
 
+def _standalone_ui(path, name):
+    """仅自动识别无宿主上下文、以字面量注册的独立窗口和卡片。"""
+    from drifox_zero.loaders._source_file import read_source
+
+    try:
+        entry = path / "ui/__init__.py"
+        if entry.parent.is_symlink() or (path / "deps").exists():
+            return None
+        source = read_source(entry, 65537)
+        if len(source) > 65536:
+            return None
+        tree = ast.parse(source)
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "register_ui"]
+        if len(functions) != 1 or len(functions[0].args.args) != 1 or functions[0].decorator_list:
+            return None
+        function = functions[0]
+        layout = {}
+        for node in function.body:
+            if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+                return None
+            call = node.value
+            if (not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name)
+                    or call.func.value.id != function.args.args[0].arg):
+                return None
+            kind = {"register_window": "windows", "register_floating_card": "cards"}.get(call.func.attr)
+            if not kind or len(call.args) != 3 or ast.literal_eval(call.args[0]) != name:
+                return None
+            if not isinstance(call.args[2], ast.Name):
+                return None
+            item = {"id": ast.literal_eval(call.args[1])}
+            for kw in call.keywords:
+                if kw.arg not in (("title", "container") if kind == "cards" else ("title",)):
+                    return None
+                item[kw.arg] = ast.literal_eval(kw.value)
+            if not all(isinstance(value, str) for value in item.values()):
+                return None
+            layout.setdefault(kind, []).append(item)
+        return layout or None
+    except (OSError, ValueError, SyntaxError, RecursionError, TypeError):
+        return None
+
+
 def _resolve_system_plugin_dir() -> Path:
     """系统插件根：单一事实源。
 
@@ -2121,6 +2163,11 @@ class PluginManager:
             # 防止 manifest 声明了实际不存在的组件（如 browser 声明 commands
             # 但无 commands/ 目录）导致热更新触发全量命令重载
             manifest["components"] = _detect_components(plugin_dir)
+            if (plugin_type == "user" and not manifest.get("capabilities")
+                    and not {"ui_process", "service_process"}.intersection(manifest)
+                    and {key for key, present in manifest["components"].items() if present} == {"ui"}):
+                if layout := _standalone_ui(plugin_dir, plugin_name):
+                    manifest["ui_process"] = layout
             prior = self._plugins.get(plugin_name)
             if prior and "ui_process" in prior.manifest and "ui_process" not in manifest:
                 raise PermissionError("独立 UI 不能在运行时撤掉进程隔离")
