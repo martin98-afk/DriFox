@@ -128,8 +128,14 @@ class Bridge:
         if rec["finish"] == "length":
             self.event(
                 "response.incomplete",
-                response=dict(id=self.rid, status="incomplete", model=MODEL, output=output, usage=usage,
-                              incomplete_details={"reason": "max_output_tokens"}),
+                response=dict(
+                    id=self.rid,
+                    status="incomplete",
+                    model=MODEL,
+                    output=output,
+                    usage=usage,
+                    incomplete_details={"reason": "max_output_tokens"},
+                ),
             )
             return
         self.event(

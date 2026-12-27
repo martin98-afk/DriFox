@@ -6,7 +6,7 @@
 
 整套新界面默认主动做至少两种真正不同的设计。先在草稿 ui/designs.json 写一个简单对象，如 `{"dawn":{"side":"left","paper":"#fff6ed"},"dusk":{"side":"right","paper":"#142036"}}`，键为两个至四个不同的英文短名，值为自己设计的任意参数字典。每个参数都在界面实际使用。视图类放在 ui/ 目录内。构造时 `style = api.design` 就是当前一案的字典，`api.design_name` 是方案名。主动改变主要空间布局、信息层级、视觉风格，不能只换颜色。不要写 active-design.json。
 
-代码完成直接调用 `plugin_workspace(action="compare",name="短名",ui="frontend")`。工具自动实际运行所有方案、点击和收发、测试宽窄窗并提供真实对照图。失败检查报错修复后重试。改坏时先前保留版会自动恢复，失败源码另存。成功后观察图片与尺寸、可读性、交互，必须调用 `choose`，同时传 name、ui="frontend"、返回的 round_id、winner（方案名）和 reason（结合具体画面与测量说明取舍）。看不到图就 read 返回的 comparison.png。可用 review(name=短名,winner=方案名) 放大看单案或交互后的画面。多方案还会做第二轮连续发送，点击停止，并向本地服务端核实断流。正式选版前可继续编辑通过的工作稿，追加自绘操作请直接在 compare 传 steps，让最后选出的版本也经过操作验证。choose 之后收工，勿继续编辑。单方案旧插件仍可用 trial。
+代码完成直接调用 `plugin_workspace(action="compare",name="短名",ui="frontend")`。工具自动实际运行所有方案、点击和收发、测试宽窄窗并提供真实对照图。失败检查报错修复后重试。改坏时先前保留版会自动恢复，失败源码另存。成功后观察图片与尺寸、可读性、交互，必须调用 `choose`，同时传 name、ui="frontend"、返回的 round_id、winner（方案名）和 reason（结合具体画面与测量说明取舍）。看不到图就 read 返回的 comparison.png。可用 review(name=短名,winner=方案名) 放大看单案或交互后的画面。多方案还会做第二轮连续发送，点击停止，并向本地服务端核实断流。已试过多套，至少一套交互完整、可读性良好时，主动选优，不必把所有落选案修到完美。上下文压缩后用 list 查待选版，review 重看，再 choose。正式选版前可继续编辑通过的工作稿，追加自绘操作请直接在 compare 传 steps，让最后选出的版本也经过操作验证。choose 之后收工，勿继续编辑。单方案旧插件仍可用 trial。
 
 ## 推荐入口
 

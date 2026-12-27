@@ -338,6 +338,34 @@ def at_limit(row, seconds):
     return next((v["score"] for v in reversed(row["versions"]) if v["time"] <= seconds), 0)
 
 
+def version_costs(row):
+    """每次落盘前已发起的所有请求，按整次最终用量归集。流式重叠时包括后续输出。"""
+    started = known = missing = 0
+    calls = sorted(row["calls"], key=lambda c: c["at"])
+    for version in row["versions"]:
+        while started < len(calls) and calls[started]["at"] <= version["time"]:
+            req = calls[started]
+            started += 1
+            known += (req["prompt"] or 0) + (req["completion"] or 0)
+            missing += int(req["prompt"] is None or req["completion"] is None)
+        yield version, started, known, missing
+
+
+def at_budget(row, *, requests=None, tokens=None) -> tuple[int, int]:
+    """回看预算内最后一版分数。缺用量时给出可能的最低和最高分，不能假设分数单调上升。"""
+    if (tokens is None) == (requests is None):
+        raise ValueError("分别指定请求数或 token 上限")
+    low = high = 0
+    for v, count, known, missing in version_costs(row):
+        if (requests is not None and count > requests) or (tokens is not None and known > tokens):
+            break
+        if tokens is not None and missing:
+            low, high = min(low, v["score"]), max(high, v["score"])
+        else:
+            low = high = v["score"]
+    return low, high
+
+
 def check_record(row, *, stress=True):
     """按匿名工具回执复核协作，按交付物重新运行判分，独立加总请求用量。界面以实测记录为准。"""
     ident = row["id"]

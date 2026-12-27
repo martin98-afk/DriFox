@@ -55,6 +55,15 @@ def observe(view, image, editor, send, labels):
     )
     data["focus"] = editor.focusPolicy() != Qt.FocusPolicy.NoFocus
     data["scroll"] = any(w.isVisible() for w in view.findChildren(QAbstractScrollArea) if w is not editor)
+    data["anchors"] = {
+        name: rect(w)
+        for w in view.findChildren(QAbstractButton)
+        if w.isVisible() and (name := w.objectName()) in {"frontExit", "frontNew", "frontStop"}
+    }
+    return assess(image, data)
+
+
+def assess(image, data):
     d = data["editor"]
     s = data["send"]
     data["send_gap"] = round(
@@ -64,11 +73,6 @@ def observe(view, image, editor, send, labels):
         image.pixel(x, y) & 0xF0F0F0 for x in range(0, image.width(), 10) for y in range(0, image.height(), 10)
     )
     data["colors"] = [f"#{c:06x}" for c, _ in pixels.most_common(4)]
-    data["anchors"] = {
-        name: rect(w)
-        for w in view.findChildren(QAbstractButton)
-        if w.isVisible() and (name := w.objectName()) in {"frontExit", "frontNew", "frontStop"}
-    }
     warnings = []
     if min(data["contrast_estimate"]) < 3:
         warnings.append("实绘文字与背景反差可能偏低")
@@ -80,7 +84,7 @@ def observe(view, image, editor, send, labels):
         warnings.append("存在不足 28px 的小按钮")
     if data["send_gap"] > 85:
         warnings.append("发送离输入区较远")
-    if d[3] < 42 or d[3] > view.height() * 0.35:
+    if d[3] < 42 or d[3] > image.height() / image.devicePixelRatio() * 0.35:
         warnings.append("输入区占比异常")
     if not data["focus"]:
         warnings.append("不能键盘聚焦")

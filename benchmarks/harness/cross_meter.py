@@ -15,6 +15,32 @@ from .cross_clients import MODEL
 URL = "https://opencode.ai/zen/go/v1/chat/completions"
 
 
+MESSAGES_URL = URL.removesuffix("chat/completions") + "messages"
+
+
+def collect_messages(rec, chunk):
+    """原生 Messages 流的输入量分为普通、读缓存、建缓存三栏。"""
+    msg = chunk.get("message", chunk)
+    if "model" in msg:
+        rec["model"] = msg["model"]
+    block = chunk.get("content_block", {})
+    if block.get("type") == "tool_use":
+        rec["calls"].append(block["name"])
+    stop = chunk.get("delta", {}).get("stop_reason") or msg.get("stop_reason")
+    if stop:
+        rec["finish"] = {"end_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length"}.get(stop, stop)
+    if usage := msg.get("usage"):
+        count = usage.get("opencode", {}).get("tokens", {})
+        cached = usage.get("cache_read_input_tokens", 0)
+        entered = usage.get("input_tokens", 0) + cached + usage.get("cache_creation_input_tokens", 0)
+        output = usage.get("output_tokens", 0)
+        rec.update(
+            input=entered, output=output, total=entered + output, cached=cached, reasoning=count.get("reasoning")
+        )
+    if chunk.get("type") == "error":
+        rec["error"] = "upstream"
+
+
 def collect(rec, chunk):
     if model := chunk.get("model"):
         rec["model"] = model
@@ -71,11 +97,16 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False)
                 ):
                     raise ValueError("unexpected payload")
                 bridge = None
+                gather = collect_messages if is_messages else collect
+                upstream_url = MESSAGES_URL if is_messages else URL
+                auth = headers
                 if is_messages:
-                    from .long_messages import MessagesBridge
-
-                    bridge = MessagesBridge(self.wfile)
-                    body = bridge.translate(body)
+                    auth = {
+                        "x-api-key": headers["Authorization"].split()[-1],
+                        "x-opencode-session": headers["x-opencode-session"],
+                        "anthropic-version": "2023-06-01",
+                    }
+                    rec["protocol"] = "messages"
                 if path == "/v1/responses":
                     from .cross_bridge import Bridge
 
@@ -96,9 +127,9 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False)
                     body.pop(k, None)
                 body["max_tokens"] = max_output
                 rec["upstream_limit"] = body["max_tokens"]
-                if rec["stream"]:
+                if rec["stream"] and not is_messages:
                     body["stream_options"] = {"include_usage": True}
-                with httpx.stream("POST", URL, headers=headers, json=body, timeout=100, trust_env=False) as res:
+                with httpx.stream("POST", upstream_url, headers=auth, json=body, timeout=100, trust_env=False) as res:
                     rec["http"] = res.status_code
                     if not res.is_success:
                         rec["rejected"] = True
@@ -111,18 +142,20 @@ def handler(records, gate, headers, limit, max_output=32768, messages_api=False)
                     started = True
                     if not rec["stream"]:
                         content = res.read()
-                        collect(rec, json.loads(content))
+                        gather(rec, json.loads(content))
                         self.wfile.write(content)
                         return
                     tick = time.monotonic()
                     for line in res.iter_lines():
-                        if bridge and time.monotonic() - tick > 10:
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
+                        if bridge and bridge.sequence and time.monotonic() - tick > 10:
+                            bridge.event(
+                                "response.in_progress",
+                                response=dict(id=bridge.rid, status="in_progress", model=MODEL, output=[]),
+                            )
                             tick = time.monotonic()
                         if line.startswith("data:") and line[5:].strip().startswith("{"):
                             chunk = json.loads(line[5:])
-                            collect(rec, chunk)
+                            gather(rec, chunk)
                             if bridge:
                                 bridge.feed(chunk)
                         if not bridge:

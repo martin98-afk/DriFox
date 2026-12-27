@@ -178,11 +178,17 @@ def test_multi_design_choice_and_rollback(tmp_path, monkeypatch):
     original = entry.read_bytes()
     write(draft / "ui/designs.json", json.dumps({"light": {"paper": "#ffffff"}, "blue": {"paper": "#a1bbfd"}}))
     args = dict(name=draft.name, ui="frontend")
-    match = run("compare", **args)
+    write(entry, original.decode().replace("setFixedHeight(38)", "setFixedHeight(12)"))
+    first = run("compare", **args)
+    assert first.success and "待选版" in run("list").content
+    assert "发送热区偏小" in first.data["rows"][0]["risks"]
+    write(entry, original.decode())
+    match = run("trial", name=draft.name)
     assert match.success, match.error
+    assert match.data["baseline"]["provisional"] and match.data["baseline"]["round_id"] == match.data["round_id"]
     assert match.image_data["mime"] == "image/png"
-    assert match.data["order"] == ["light", "blue"]
-    a, b = match.data["rows"]
+    assert match.data["order"] == ["light", "blue", "previous"]
+    a, b = match.data["rows"][:2]
     assert a["views"]["wide"]["主色"] != b["views"]["wide"]["主色"]
     assert run("review", **args).data == match.data
     assert run("review", winner="light", **args).image_data["mime"] == "image/png"
@@ -190,6 +196,7 @@ def test_multi_design_choice_and_rollback(tmp_path, monkeypatch):
     options = dict(round_id=match.data["round_id"], reason="深蓝按钮在浅蓝背景上位置更突出")
     assert not run("choose", **args, winner="bad", **options).success
     assert run("choose", **args, winner="blue", **options).success
+    assert "待选版" not in run("list").content
     assert not run("choose", **args, winner="light", **options).success
     active = draft / "ui/active-design.json"
     assert json.loads(active.read_bytes())["name"] == "blue"
