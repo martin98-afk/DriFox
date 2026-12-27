@@ -2,7 +2,10 @@
 
 import json
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QVariantAnimation, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import (
+    QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, Qt, QTimer, QVariantAnimation, pyqtSignal, pyqtSlot,
+)
+from PyQt5.QtGui import QRegion
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import (
     QApplication,
@@ -351,6 +354,8 @@ class ModelSelectorCardContent(QWidget):
         from .web_pages import model_selector
 
         view = self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
+        # 独立浮窗不随主窗分栏拉伸，不能用分栏预览的旧图覆盖首帧。
+        view._preview_splitter_resize = False
         self._layout.addWidget(view)
         view.resize(self.size())
         channel = QWebChannel(view)
@@ -482,9 +487,7 @@ class ModelSelectorPopup(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._anchor = anchor
         self._content_height = 0
-        # 向上展开：窗口高度 1 → 全高，surface 固定全高并底对齐，多出来的上半
-        # 部分由窗口裁掉。surface 尺寸全程不变 —— Servo 视口不抖动，也就不会
-        # 每帧重排（逐帧改高度做展开，代价正在这里）。
+        # 只裁剪子控件：原生窗口与 Servo 视口在展开期间都保持不动。
         self.surface = QFrame(self)
         self.surface.setObjectName("modelPickerSurface")
         self._surface_layout = QVBoxLayout(self.surface)
@@ -492,6 +495,7 @@ class ModelSelectorPopup(QWidget):
         self.content = None
         self._pending_height = 0
         # 页面失联时也要能展开，露出 Servo 的错误提示。
+        self._waiting_frame = False
         self._open_timer = QTimer(self)
         self._open_timer.setSingleShot(True)
         self._open_timer.timeout.connect(self._start_reveal)
@@ -511,7 +515,34 @@ class ModelSelectorPopup(QWidget):
         self._reveal.setStartValue(0.0)
         self._reveal.setEndValue(0.0)
         self._reveal.valueChanged.connect(self._on_reveal)
+        self._init_frame_timer()
         self.refresh_style()
+
+    def _init_frame_timer(self):
+        self._frame_clock = QElapsedTimer()
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setTimerType(Qt.PreciseTimer)
+        self._frame_timer.setSingleShot(True)
+        self._frame_timer.timeout.connect(self._advance_reveal)
+
+    def migrate_live(self, *, changes, undo):
+        # 旧实例只自动补字面量，QTimer 和信号连接不会随 __init__ 的更新重放。
+        if not hasattr(self, "_frame_timer"):
+            self._init_frame_timer()
+            undo.callback(self._frame_timer.deleteLater)
+            undo.callback(delattr, self, "_frame_timer")
+            undo.callback(delattr, self, "_frame_clock")
+            if self.isVisible():
+                undo.after_commit(self._recover_reveal)
+        return True
+
+    def _recover_reveal(self):
+        # 已经卡在零进度或关闭途中时，透明 Tool 窗仍在全局过滤鼠标按下。
+        if self._dismissing or self._reveal_progress <= 0:
+            self._dismissing = False
+            self.hide()
+        else:
+            self._sync_geometry()
 
     def attach_content(self, content):
         self.content = content
@@ -540,10 +571,17 @@ class ModelSelectorPopup(QWidget):
         height = max(self.MIN_HEIGHT, min(int(height), self.MAX_HEIGHT))
         self._pending_height = height
         if self._open_timer.isActive():
-            # 此时浮层仍是 1px，直接定好最终视口，避免展开后再跑一次高度动画。
+            # 此时浮层完全透明，直接定好最终视口，避免展开后再跑一次高度动画。
             self._content_height = height
             self._sync_geometry()
-            self._start_reveal()
+            # 网页量到高度时，Servo 可能还在画旧视口。等新帧再揭开窗口。
+            view = self.content._view
+            if view is None:
+                self._start_reveal()
+            elif not self._waiting_frame:
+                self._waiting_frame = True
+                view.framePresented.connect(self._on_open_frame)
+                self._open_timer.start(250)
             return
         if not self.isVisible():
             self._content_height = height
@@ -555,8 +593,8 @@ class ModelSelectorPopup(QWidget):
         if height == self._content_height:
             return
         self._content_height = height
-        if self._reveal.state() == QVariantAnimation.Running and self._reveal_progress < 0.999:
-            # 展开动画正在跑：此时改全高会让窗口高度 = 1+(full-1)*进度 中途回缩，
+        if self._reveal.state() != QVariantAnimation.Stopped and self._reveal_progress < 1.0:
+            # 展开动画正在跑：此时改全高会让可见区域中途回缩，
             # 观感是「弹到一半又缩回去」。先记账，动画收尾再应用。
             self._pending_full = True
             return
@@ -583,10 +621,31 @@ class ModelSelectorPopup(QWidget):
         if not self._open_timer.isActive():
             self._start_reveal()
 
-    def _start_reveal(self):
+    def _on_open_frame(self):
+        view = self.content._view
+        image = view._image
+        scale = view.devicePixelRatioF()
+        if image.width() != round(view.width() * scale) or image.height() != round(view.height() * scale):
+            return
+        # 同尺寸首帧可能是透明图或旧版面被截短。底边须同时有背景和圆角。
+        bottom = image.height() - 1
+        if image.pixelColor(image.width() // 2, bottom).alpha() and not image.pixelColor(0, bottom).alpha():
+            self._start_reveal()
+
+    def _stop_waiting(self):
         self._open_timer.stop()
-        if self.isVisible() and not self._dismissing:
-            self._animate_reveal(1.0)
+        if self._waiting_frame:
+            self.content._view.framePresented.disconnect(self._on_open_frame)
+            self._waiting_frame = False
+
+    def _start_reveal(self):
+        try:
+            self._stop_waiting()
+            if self.isVisible() and not self._dismissing:
+                self._animate_reveal(1.0)
+        except Exception:
+            self.hide()
+            raise
 
     def _sync_geometry(self):
         point = QPoint(0, 0)
@@ -624,10 +683,17 @@ class ModelSelectorPopup(QWidget):
                 self._full_height = height
         else:
             self._full_height = height
-        self._apply_reveal()
+        self._place_surface()
 
     def _on_full_height(self, value):
         self._full_height = float(value)
+        self._place_surface()
+
+    def _place_surface(self):
+        # 顶层窗只在排版时定位。分数缩放下逐帧改 y 和高度会导致底边跳 1px。
+        full = round(self._full_height)
+        self.setGeometry(self._geo_x, self._geo_bottom - full, self.width(), full)
+        self.surface.setGeometry(self.rect())
         self._apply_reveal()
 
     def _on_reveal(self, value):
@@ -640,32 +706,43 @@ class ModelSelectorPopup(QWidget):
                 self._sync_geometry()
 
     def _apply_reveal(self):
-        """按进度摆窗口与 surface：底边钉死，窗口高度从 1px 长到全高。
+        """只向上揭开 surface。空 mask 等于取消裁剪，零进度时把裁剪区放在底边外。"""
+        full = self.surface.height()
+        height = round(full * self._reveal_progress)
+        if height < full:
+            self.surface.setMask(QRegion(0, full - height, self.width(), max(1, height)))
+        else:
+            self.surface.clearMask()
 
-        surface 恒为全高、底对齐窗口，于是它只是被窗口「揭盖」，自身尺寸
-        不变 —— 这是展开过程不触发 Servo 重排的关键。
-        """
-        if self._full_height <= 0:
+    def _advance_reveal(self):
+        # Qt5 的全局动画时钟约 16ms 一拍。高刷屏按实际耗时推进，迟到不补旧帧。
+        if self._reveal.state() != QVariantAnimation.Paused:
             return
-        full = int(round(self._full_height))
-        height = max(1, int(round(1 + (full - 1) * self._reveal_progress)))
-        # 一次 setGeometry 同时改位置与高度：拆成 setFixedHeight + move 会走两次
-        # SetWindowPos，透明顶层窗每多一次都要重排合成。
-        self.setGeometry(self._geo_x, self._geo_bottom - height, self.width(), height)
-        self.surface.setGeometry(0, height - full, self.width(), full)
+        ms = self._frame_clock.nsecsElapsed() / 1e6
+        self._reveal.setCurrentTime(round(ms))
+        if self._reveal.state() == QVariantAnimation.Paused:
+            next_ms = (round(ms / self._frame_ms) + 1) * self._frame_ms
+            self._frame_timer.start(max(1, round(next_ms - self._frame_clock.nsecsElapsed() / 1e6)))
 
     def _animate_reveal(self, target):
+        self._frame_timer.stop()
         rising = target > self._reveal_progress
         started = retarget(
             self._reveal,
             self._reveal_progress,
             target,
             duration=Animations.ENTER_MS if rising else Animations.EXIT_MS,
-            curve=Animations.EASE_ENTER if rising else Animations.EASE_EXIT,
+            curve=QEasingCurve.InOutSine,
             epsilon=0.001,
             on_finished=self._on_reveal_finished if target <= 0.0 else None,
         )
         if started:
+            hz = min(self.screen().refreshRate(), 120)
+            if hz > 65:
+                self._reveal.pause()
+                self._frame_ms = 1000 / hz
+                self._frame_clock.start()
+                self._frame_timer.start(round(self._frame_ms))
             return
         # 减少动态效果或已到位：直接定格，保留状态变化、去掉运动过程
         self._reveal_progress = target
@@ -687,10 +764,14 @@ class ModelSelectorPopup(QWidget):
         """反向展开再关闭：点外部、Esc、切走 app 都走这里。"""
         if self._dismissing or not self.isVisible():
             return
-        self._open_timer.stop()
-        self._full_anim.stop()
-        self._dismissing = True
-        self._animate_reveal(0.0)
+        try:
+            self._stop_waiting()
+            self._full_anim.stop()
+            self._dismissing = True
+            self._animate_reveal(0.0)
+        except Exception:
+            self.hide()
+            raise
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -700,22 +781,27 @@ class ModelSelectorPopup(QWidget):
             app.installEventFilter(self)
 
     def hideEvent(self, event):
-        self._open_timer.stop()
-        self._height_timer.stop()
-        self._reveal.stop()
-        self._full_anim.stop()
-        self._pending_full = False
+        # 先释放应用级拦截；动画清理失败也不能让整个窗口失去鼠标响应。
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
+        self._dismissing = False
+        self._stop_waiting()
+        self._height_timer.stop()
+        self._frame_timer.stop()
+        self._reveal.stop()
+        self._full_anim.stop()
+        self._pending_full = False
         super().hideEvent(event)
 
     def eventFilter(self, watched, event):
         kind = event.type()
-        if not self.isVisible():
+        if not self.isVisible() or self._dismissing:
             return super().eventFilter(watched, event)
         if kind == QEvent.MouseButtonPress:
-            if not self.frameGeometry().contains(event.globalPos()):
+            pos = self.surface.mapFromGlobal(event.globalPos())
+            mask = self.surface.mask()
+            if not self.surface.rect().contains(pos) or (not mask.isEmpty() and not mask.contains(pos)):
                 self.dismiss()
                 # 吞掉这次按下：等价 popup 的 WA_NoMouseReplay，禁止下层控件
                 # 在浮层关闭后「接力」响应（否则点模型按钮会关掉又立刻重开）。

@@ -154,6 +154,8 @@ header > .caps { text-align:right; padding-right:6px }
    而不是紧跟 header 悬在中间 */
 footer { border-top:1px solid var(--line); background:var(--band); padding:8px var(--pad);
   gap:6px; margin-top:auto }
+/* 与底板圆角一致，Qt 据此区分已贴底的页脚和旧视口的截断帧。 */
+body > footer { border-radius:0 0 10px 10px }
 .action, footer > label { height:2.1em; border:1px solid var(--stroke); border-radius:var(--r-control); padding:0 7px;
   gap:5px; background:var(--field); font-size:.92em }
 .action { flex:none; width:2.1em; padding:0; justify-content:center; font-weight:500 }

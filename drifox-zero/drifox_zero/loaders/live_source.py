@@ -113,6 +113,7 @@ class Change:
     name: str
     before: ast.stmt | None
     after: ast.stmt | None
+    previous_type: type | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +138,8 @@ class _Edit:
         if self.after is None and not isinstance(self.before, (ast.Expr, ast.ImportFrom)):
             if self.name not in _introduced.get(owner, {}):
                 raise ValueError(f"删除原始定义需要重新加载插件 {self.name}")
-        return Change(module, owner, self.name, self.before, self.after)
+        previous = vars(owner).get(self.name) if isinstance(self.before, ast.ClassDef) else None
+        return Change(module, owner, self.name, self.before, self.after, previous)
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,8 +525,16 @@ def _signature(code, *, extra_keywords=0):
     )
 
 
-def _declaration(module, node):
-    """只构造已知不可变值，不执行模块提供的工厂或任意 AST。"""
+def _declaration(module, node, name=""):
+    """只构造已知声明值，不执行模块提供的工厂或任意 AST。"""
+    if isinstance(node, ast.Dict) and name.isupper() and node.keys:
+        # 非空常量表只允许不可变字面量键值；不接纳空缓存、解包和嵌套可变对象。
+        table = {}
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                raise ValueError("常量表不支持解包")
+            table[_literal(key)] = _literal(value)
+        return table
     if not isinstance(node, ast.Call):
         return _literal(node)
     target = node.func
@@ -674,10 +684,10 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
         if before is not None and (
             not isinstance(before, (ast.Assign, ast.AnnAssign))
             or before.value is None
-            or vars(owner).get(name) != _declaration(item.module, before.value)
+            or vars(owner).get(name) != _declaration(item.module, before.value, name)
         ):
             raise ValueError(f"运行时已更改 {name}，保留当前值")
-        _install(item, _declaration(item.module, after.value), undo)
+        _install(item, _declaration(item.module, after.value, name), undo)
         return
     if not isinstance(after, (ast.FunctionDef, ast.AsyncFunctionDef)) or (
         before is not None and not isinstance(before, (ast.FunctionDef, ast.AsyncFunctionDef))

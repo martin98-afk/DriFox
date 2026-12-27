@@ -2285,24 +2285,39 @@ class ServoView(QWidget):
             self._draw_resized_columns(painter, image)
             return
 
-        # 通用页不知道 DOM 列边界。保留两端按钮、圆角和滚动条的原始比例，
-        # 只在发生变化的轴上伸缩中段。单轴拖动最多画 3 段，交点拖动最多 9 块。
-        def spans(pixels: int, target: int):
-            # 每段都列出源图物理起点、长度和目标逻辑起点、长度。
-            edge = min(64, round(pixels / ratio) // 4, target // 4)
-            if not edge or round(target * ratio) == pixels:
-                return ((0, pixels, 0, target),)
-            border = round(edge * ratio)
-            return (
-                (0, border, 0, edge),
-                (border, pixels - 2 * border, edge, target - 2 * edge),
-                (pixels - border, border, target - edge, edge),
-            )
+        # 通用页没有 DOM 列边界。只在右侧/底部找到连续的背景带时平移边栏，
+        # 缩小时裁掉多余内容，放大时只补一列/行背景，不能把正文当成九宫格拉伸。
+        def spans(source: int, target: int, horizontal: bool):
+            # 源起点、源长度、目标起点、目标长度均为物理像素。
+            length = min(source, target)
+            if source != target:
+                pad = round(4 * ratio)
+                for inset in (40, 48, 32, 56, 64, 24, 16, 8):
+                    edge = round(inset * ratio)
+                    if edge + pad >= length:
+                        continue
+                    split = source - edge
+                    # 相邻切片错开 1px 比较，整条带内每行（列）都必须沿拖动方向等色。
+                    start = split - pad
+                    if horizontal:
+                        a = image.copy(start, 0, 2 * pad, image.height())
+                        b = image.copy(start + 1, 0, 2 * pad, image.height())
+                    else:
+                        a = image.copy(0, start, image.width(), 2 * pad)
+                        b = image.copy(0, start + 1, image.width(), 2 * pad)
+                    if a != b:
+                        continue
+                    yield 0, length - edge, 0, length - edge
+                    if target > source:
+                        yield split, 1, split, target - source
+                    yield split, edge, target - edge, edge
+                    return
+            # 图片、渐变或密集文字没有安全拼缝，保留原尺寸等待新帧。
+            yield 0, length, 0, length
 
-        columns = spans(image.width(), self.width())
-        # 高分屏直接采样，避免每拍给数百万像素做双线性插值。
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, ratio < 2)
-        for sy, sh, y, h in spans(image.height(), self.height()):
+        painter.scale(1 / ratio, 1 / ratio)
+        columns = tuple(spans(image.width(), round(self.width() * ratio), True))
+        for sy, sh, y, h in spans(image.height(), round(self.height() * ratio), False):
             for sx, sw, x, w in columns:
                 painter.drawImage(QRectF(x, y, w, h), image, QRectF(sx, sy, sw, sh))
 

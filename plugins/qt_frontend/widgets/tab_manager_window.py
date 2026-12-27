@@ -1860,6 +1860,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.workbench_panel.user_content_requested.connect(self._on_workbench_user_content_requested)
         # 双击页签 = 切换工作台撑满/退出撑满（不必再点标题栏全屏按钮）
         self.workbench_panel.tab_double_clicked.connect(self.toggle_workbench_fullscreen)
+        self._wire_workbench_chat_tab()
         # 页面请求切换工作目录 → 转发给当前活跃窗口（实例缓存/分支标签/团队广播）
         self.workbench_panel.workingDirChanged.connect(self._on_workbench_working_dir_changed)
         self.titleBar.workbench_toggle_requested.connect(self.toggle_workbench)
@@ -2143,13 +2144,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         ★ setSizes 传值少于窗格数时，QSplitter 会把缺省窗格压到 0（实测：
         三窗格 [200,300,400] → setSizes([60,840]) → [59,819,0]）。三窗格布局
         下折叠左侧若只传两值，右侧工作台宽度会被清掉/回退到最小宽度。
-        这里显式保留工作台当前宽度，chat 吃剩余空间。"""
+        常规模式保留工作台宽度；撑满模式下，左栏以外的空间全部给工作台。"""
         try:
             sizes = self._splitter.sizes()
         except Exception:
             sizes = []
         total = sum(sizes) if sizes else self.width()
         if len(sizes) >= 3:
+            if self.is_workbench_fullscreen():
+                # 分栏禁止折叠，给对话框预留最小宽度，避免 Qt 每次从左栏扣掉 1px。
+                chat = self._chat_frame.minimumWidth()
+                return [left_w, chat, max(0, total - left_w - chat)]
             wb = sizes[2]
             lent = getattr(self, "_wb_yielded_width", None)
             if lent is not None and self.is_workbench_visible():
@@ -2217,6 +2222,48 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def is_workbench_fullscreen(self) -> bool:
         return bool(getattr(self, "_wb_fullscreen", False))
 
+    def _wire_workbench_chat_tab(self, undo=None) -> None:
+        panel = self.workbench_panel
+        # 存量窗口不会重跑 complete_construction 和 _ensure_view_registered。
+        connections = [
+            panel._chat_tab.clicked.connect(self._return_to_chat),
+            self.windowTitleChanged.connect(self._sync_workbench_chat_tab),
+        ]
+        view = self.get_current_window()
+        if view is not None and hasattr(view, "ai_state_changed"):
+            connections.append(view.ai_state_changed.connect(self._sync_workbench_chat_tab))
+        if undo is not None:
+            for connection in connections:
+                undo.callback(self.disconnect, connection)
+            self._sync_workbench_chat_tab()
+
+    def _return_to_chat(self) -> None:
+        self.set_workbench_fullscreen(False)
+
+    def _sync_workbench_chat_tab(self) -> None:
+        if not self.is_workbench_fullscreen():
+            return
+        view = self.get_current_window()
+        if view is None:
+            self.workbench_panel.set_chat_tab(None)
+            return
+        # 宿主标题已包含团队共享标题和临时会话前缀，可能早于子视图更新。
+        title = self.windowTitle()
+        if title == "飘狐-DriFox" and not view.windowTitle():
+            title = "新对话"
+        state = getattr(view, "_ai_state", "idle")
+        # 切回正在后台运行的会话时，视图可能尚未收到新的流式事件。
+        strip = getattr(self, "_activity_strip", None)
+        if strip is not None:
+            activity = strip.state_for(self._current_view_session_id())
+            if activity == "waiting_answer":
+                state = "question"
+            elif activity == "error":
+                state = "error"
+            elif activity == "running" and state == "idle":
+                state = "streaming"
+        self.workbench_panel.set_chat_tab(title, state)
+
     def toggle_workbench_fullscreen(self) -> None:
         """扩展按钮：工作台撑满对话区 ↔ 退出撑满（左栏宽度不动）"""
         if not self.is_workbench_visible():
@@ -2242,6 +2289,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if full == self.is_workbench_fullscreen():
             return
         self._wb_fullscreen = full
+        if full:
+            self._sync_workbench_chat_tab()
+        else:
+            panel.set_chat_tab(None)
         title_bar = getattr(self, "titleBar", None)
         if title_bar is not None:
             title_bar.set_workbench_fullscreen(full)
@@ -2347,6 +2398,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if frame is not None:
             frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
         if panel is not None:
+            panel.set_chat_tab(None)
             panel.setMaximumWidth(PANEL_WIDTH_MAX)
         title_bar = getattr(self, "titleBar", None)
         if title_bar is not None:
@@ -6829,6 +6881,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._window_to_index = {id(view): 0}
         try:
             view.windowTitleChanged.connect(self._sync_window_title, Qt.ConnectionType.UniqueConnection)
+            view.ai_state_changed.connect(self._sync_workbench_chat_tab, Qt.ConnectionType.UniqueConnection)
         except (AttributeError, TypeError, RuntimeError):
             pass
         return 0
@@ -6996,8 +7049,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 正在看的那一行直接消失（见 ActivityStrip._on_removed）
             strip.set_active_session(cur_sid)
             strip.apply(session_id, row)
-            if row is not None and cur_sid == session_id:
-                strip.set_active_session(session_id)
+            if cur_sid == session_id:
+                if row is not None:
+                    strip.set_active_session(session_id)
+                self._sync_workbench_chat_tab()
         except Exception:
             logger.exception("[TabManagerWindow] 活动会话条更新失败")
             return
@@ -7141,8 +7196,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 )
             except Exception:
                 pass
-            # 切换 tab 时同步宿主窗口标题
+            # 同名会话切换不发 windowTitleChanged，仍需同步状态。
             self._sync_window_title()
+            self._sync_workbench_chat_tab()
             # 🆕 会话数据即时同步：切回窗口时历史卡片/欢迎卡片可能已过期
             # （切走期间其他窗口对话/删除/重命名会话 → 本窗口 isVisible=False
             # 期间 refresh_history_card_if_visible 被跳过，且欢迎卡片缓存未失效）。
@@ -7807,6 +7863,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._adopt_draft_workbench()
         idx = self._ensure_view_registered(window)
         self._sync_window_title()
+        self._sync_workbench_chat_tab()
         self.tabCountChanged.emit(len(self._windows))
         return idx
 

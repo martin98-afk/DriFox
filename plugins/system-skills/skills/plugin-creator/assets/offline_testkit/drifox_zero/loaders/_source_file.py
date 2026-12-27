@@ -39,11 +39,14 @@ def read_source(path: Path, limit: int = -1, *, confined: bool = False) -> bytes
             with os.fdopen(fd, "rb", closefd=False) as stream:
                 source = stream.read(limit)
         after = path.lstat()
+        # Windows 路径 stat 的 st_ctime 是创建时间，fstat 的才是变更时间，跨来源比较永远
+        # 不相等；改在同一句柄上取第二次 fstat 比对（POSIX 同一 inode 语义不变）。
+        current = os.fstat(fd)
         if (
             not os.path.samestat(opened, after)
             or opened.st_mtime_ns != after.st_mtime_ns
             or opened.st_size != after.st_size
-            or opened.st_ctime_ns != after.st_ctime_ns
+            or opened.st_ctime_ns != current.st_ctime_ns
         ):
             raise OSError(f"读取期间源码仍在保存 {path.name}")
     finally:

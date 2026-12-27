@@ -582,6 +582,42 @@ def __drifox_health__(): return False
         self.assertTrue(self.refresh(self.path))
         self.assertNotIn("file", live_source.reload_status("example"))
 
+    def test_constant_table_updates_but_not_runtime_state(self):
+        first = SOURCE + '    _STATES = {"idle": ("空闲", "chat")}\n'
+        self.make_file("view.py", first)
+        self.assertTrue(self.refresh(self.path))
+        changed = first.replace("空闲", "就绪")
+        self.make_file("view.py", changed)
+        self.assertTrue(self.refresh(self.path))
+        table = self.view.View._STATES
+        self.assertEqual(table["idle"], ("就绪", "chat"))
+        for declaration in ('CACHE = {"x": []}', 'cache2 = {"x": 1}', 'BAD = {"x": cache.append(1)}'):
+            self.make_file("view.py", changed + declaration + "\n")
+            with self.assertRaises(ValueError):
+                self.refresh(self.path)
+        self.assertEqual(self.view.cache, [])
+        table["idle"] = ("运行值", "chat")
+        self.make_file("view.py", first)
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertIs(self.view.View._STATES, table)
+        self.assertEqual(table["idle"][0], "运行值")
+
+    def test_schema_upgrade_passes_previous_class_to_views(self):
+        source = 'class Leaf:\n    LIVE_SCHEMA = 1\n'
+        self.make_file("other.py", source)
+        module = self.load(self.extra)
+        live_source._sources.pop(self.extra)
+        live_source.track("example", self.directory)
+        old = module.Leaf
+        self.info["system_services"]["refresh"] = "sync"
+        self.make_file("other.py", source.replace("1", "2"))
+        seen = []
+        with patch("drifox_zero.application._resolve", return_value=lambda changes, undo: seen.extend(changes)):
+            self.assertTrue(self.refresh(self.extra))
+        self.assertIs(seen[0].previous_type, old)
+        self.assertIsNot(old, module.Leaf)
+
     def test_fake_event_and_shadowed_factories_are_never_called(self):
         calls = []
         self.view.dispatch = types.SimpleNamespace(Event=lambda: calls.append(1))
