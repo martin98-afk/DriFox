@@ -1,6 +1,7 @@
 """按会话连接托管子任务。视图仅订阅进度、显示审批和查询日志。"""
 
 from concurrent.futures import Future
+from functools import partial
 
 from drifox_zero.sdk import MainTimer, is_main_thread, post_to_main, use
 from loguru import logger
@@ -76,7 +77,8 @@ class Managers:
         manager.set_task_store(store)
         if db is not None:
             manager.thread_store = AgentThreadStore(db, module.SubAgentExecutor.process_id)
-        manager.set_session_send(parent.send)
+        # 统一命令同时负责可靠投递和空闲唤醒。后台会话始终按原连接定向。
+        manager.set_session_send(partial(self.pool["session.send"], window_id=scope_id))
         self.active[scope_id] = manager, parent.on_close(lambda: self.drop(scope_id))
         manager.start_stall_detector()
         if not self.delivery.active:
@@ -104,4 +106,4 @@ def register_services(pool):
         ready.on_dispose(managers.close)
         ready.provide("service.system-subagent:runtime", managers.get)
 
-    pool.inject(["plugin.config.read", "model.config", "model.config_for", "storage.db"], provide)
+    pool.inject(["plugin.config.read", "model.config", "model.config_for", "storage.db", "session.send"], provide)

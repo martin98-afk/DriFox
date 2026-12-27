@@ -281,7 +281,7 @@ class AgentThreadStore:
                 (
                     f"INSERT OR IGNORE INTO {self.inbox} "
                     "(event_id,session_id,thread_id,turn_id,kind,body,terminal,created_at) "
-                    f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,?,datetime('now') "
+                    f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,?,strftime('%Y-%m-%d %H:%M:%f','now') "
                     f"FROM {self.turns} WHERE turn_id=?{condition}",
                     (str(result or ""), status, turn_id) + ((turn_id,) if condition else ()),
                 ),
@@ -351,7 +351,7 @@ class AgentThreadStore:
         self.ensure()
         return self.execute(
             f"SELECT n.*,t.agent,t.prompt, "
-            "CAST(strftime('%s',n.created_at) AS INTEGER) AS created_ts "
+            "ROUND((julianday(n.created_at)-2440587.5)*86400.0,3) AS created_ts "
             f"FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
             "WHERE n.session_id=? AND n.acknowledged=0 ORDER BY n.seq",
             (session_id,),

@@ -62,3 +62,21 @@ def test_same_session_survives_frontend_replacement():
 def test_desktop_history_clicks_survive_reload_and_rollback():
     result = verify(history=True)
     assert result["history"] == ["startup", "updated", "rollback", "restored", "migration", "recovered"]
+
+
+@pytest.mark.ui
+def test_desktop_build_subagent_uses_parent_workspace():
+    result = verify(subagent=True)
+    assert result["agent"] == "build" and result["received"]
+    assert result["steps"][:3] == ["subagent", "list", "listed"]
+    assert result["steps"][-1] == "received"
+
+
+@pytest.mark.ui
+def test_child_report_question_and_completion_reach_parent_without_manual_polling():
+    result = verify(mailbox=True)
+    assert result["steps"] == [
+        "dispatch", "report", "read", "idle_report", "idle_read", "question", "answer", "answered", "child_resumed", "done",
+    ]
+    assert result["deliveries"] == 4
+    assert result["draft"] and result["same_session"] and result["reloaded"]

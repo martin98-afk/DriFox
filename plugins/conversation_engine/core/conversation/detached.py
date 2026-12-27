@@ -46,6 +46,16 @@ class DetachedRuntime:
 _runtimes = {}
 
 
+def delivery_target(scope_id, sid):
+    """后台连接也能接收定向内部消息。不能借用其它连接或按当前焦点推断。"""
+    if scope_id and sid:
+        for runtime in tuple(_runtimes.values()):
+            backend = runtime.backend
+            if backend._window_id == scope_id and sid in backend._owned_session_ids:
+                return runtime
+    return None
+
+
 def runtime_for(ctx, capability, *, shared=None):
     """后台和前端分别持有自己的运行环境，所有会话共用进程的调度和存储服务。"""
     if not ctx.plugin:

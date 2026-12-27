@@ -64,6 +64,11 @@ Path(__file__).with_name("guard-active").touch()
 
 @contextmanager
 def _model(root, requests):
+    from tools.verify_zero_mailbox import Mailbox, START, TASK
+    from tools.verify_zero_subagent import Delegation, PROMPT
+
+    delegate = Delegation(Path(__file__).resolve().parents[1], root)
+    mailbox = Mailbox(root)
     interactions = []
     plain = []
     probe = root / "probe.txt"
@@ -75,6 +80,10 @@ def _model(root, requests):
 
         def tool_request(self, request):
             body = json.dumps(request.get("messages"), ensure_ascii=False)
+            if START in body or TASK in body:
+                return mailbox.tool_request(self, request["messages"])
+            if PROMPT in body or "只输出列表和总结" in body:
+                return delegate.tool_request(self, request["messages"])
             if "verify-text-only" in body:
                 # 即使供应商无视已公布的工具列表，也不能让无交互客户端无限等待。
                 if not plain:
@@ -111,7 +120,7 @@ def _model(root, requests):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as server:
         config = {
-            "General": {"UseSystemKeyring": False, "SecretMode": "none"},
+            "General": {"UseSystemKeyring": False, "SecretMode": "none", "AutoCheckUpdate": False},
             "Tools": {"Toggles": {"read": False}, "PermissionPolicy": {"read": "ask"}},
             "LLM": {
                 "SelectedModel": "fake",
@@ -133,10 +142,14 @@ def _model(root, requests):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield
+            yield delegate, mailbox
         finally:
             server.shutdown()
             thread.join(3)
+    assert mailbox.steps[-1] == "done" and mailbox.steps.count("answer") == 1
+    assert mailbox.steps.count("child_resumed") == 1
+    assert delegate.steps[0] == "subagent" and delegate.steps.count("list") == 1
+    assert delegate.steps[-1] == "received"
     assert plain == ["question", "read", True], plain
     assert interactions == ["question", "read", "read", (True, True)], interactions
 
@@ -168,12 +181,12 @@ def verify(python=sys.executable, *, desktop_source=False):
         def client(target):
             run = subprocess.run(
                 [node, "tests/fixtures/frontend_client.mjs", target], cwd=root,
-                env=env, stdout=subprocess.PIPE, stderr=log, timeout=38,
+                env=env, stdout=subprocess.PIPE, stderr=log, timeout=60,
             )
             assert run.returncode == 0, (root / "runtime.log").read_text(errors="replace")[-2600:]
             result.update(json.loads(run.stdout))
 
-        with _model(root, requests), (root / "runtime.log").open("wb") as log:
+        with _model(root, requests) as (delegate, mailbox), (root / "runtime.log").open("wb") as log:
             server = subprocess.Popen(
                 [python, "cli.py", "serve", "--port", "0"], cwd=root, env=env,
                 stdout=subprocess.PIPE, stderr=log,
@@ -207,7 +220,7 @@ def verify(python=sys.executable, *, desktop_source=False):
             raise AssertionError((root / "qt-import.log").read_text()[-1900:])
         runtime_log = (root / "runtime.log").read_text(errors="replace")
         assert "Traceback" not in runtime_log and "Failed to cleanup" not in runtime_log, runtime_log[-2400:]
-        assert requests == ["/v1/chat/completions"] * 12, requests
+        assert requests == ["/v1/chat/completions"] * (12 + delegate.requests + mailbox.requests), requests
         return dict(result, model_calls=len(requests), qt_imports=0, cli=True)
 
 

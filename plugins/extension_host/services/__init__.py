@@ -24,12 +24,20 @@ def _host_version():
     return base_settings().current_version
 
 
+def _inspect(*args, **kwargs):
+    from ..capabilities.inspection import inspect_plugins
+
+    return inspect_plugins(*args, **kwargs)
+
+
 def register_system(services):
     if services.surface == "runtime":
         from .api import register as register_api
 
         register_api(services)
         services.provide("manager", _manager)
+        services.provide("inspect", _inspect)
         services.provide("task_limits", _task_limits)
         services.provide("host_version", _host_version)
-        return
+    elif services.surface == "tool":
+        services.register("service.extension_host:inspect", lambda _: _inspect)

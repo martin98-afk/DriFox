@@ -175,6 +175,38 @@ def test_reopen_left_card_before_exit_finishes(ui_app, qtbot, monkeypatch):
 
 
 @pytest.mark.ui
+def test_left_card_tracks_sidebar_button_each_frame(ui_app, qtbot):
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    tm = ui_app["tm"]
+    tb = tm.titleBar
+    if not tb._is_mac:
+        pytest.skip("macOS 全尺寸标题栏")
+    tm._tab_panel.set_collapsed(False)
+    tm._on_sidebar_toggled(False, animate=False, auto=True)
+    qtbot.wait(100)
+    btn = tb._sidebar_btn
+    card_id = "t-left-button"
+    reg = UIPluginRegistry.get_instance()
+    try:
+        _toggle_left_card(tm, card_id, True)
+        qtbot.waitUntil(lambda: tm._left_card_anim is not None and bool(tm._left_card_anim.state()))
+        anim = tm._left_card_anim
+        for pct in (25, 50, 75, 95, 100):
+            anim.setCurrentTime(anim.duration() * pct // 100)
+            assert tb.width() == max(tm._tab_panel.width(), tb.MAC_TRAFFIC_LIGHT_PAD + btn.width() + 8)
+            button_rect = btn.rect().translated(btn.mapToGlobal(btn.rect().topLeft()))
+            if any(r.intersects(button_rect) for r in tm._front_card_rects()):
+                assert btn.icon().isNull(), pct
+        assert tb._sidebar_toggle_occluded
+        reg.toggle_floating_card(card_id)
+        qtbot.waitUntil(tm._global_left_wrapper.isHidden)
+        assert btn.isEnabled() and not btn.icon().isNull()
+    finally:
+        reg.unload_plugin("t-left-toggle")
+
+
+@pytest.mark.ui
 def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.widgets.question_edge_navigator import QuestionPreview

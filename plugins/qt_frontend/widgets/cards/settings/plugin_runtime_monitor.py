@@ -1,0 +1,283 @@
+"""插件运行监控。只在页面可见时读取汇总与选中行的详情，不访问插件实现。"""
+
+from PyQt5.QtCore import QEvent, QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt5.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QHBoxLayout,
+    QPlainTextEdit,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .... import dependencies
+from ....qt.controls import CaptionLabel, PushButton, SearchLineEdit, StrongBodyLabel
+from ....utils.design_tokens import Colors, get_unified_scrollbar_style
+from .plugin_settings_page import _RUNTIME_TEXT, _apply_font, _component_display_name
+
+
+class PluginRuntimeMonitor(QWidget):
+    back = pyqtSignal()
+    openPlugin = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._page = 1
+        self._detail_page = 1
+        self._last_rows = None
+        self._timer = QTimer(self, interval=3000)
+        self._timer.timeout.connect(self.refresh)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        header = QHBoxLayout()
+        close = PushButton("返回插件设置", self)
+        close.clicked.connect(self.back)
+        header.addWidget(close)
+        header.addWidget(StrongBodyLabel("运行监控", self))
+        header.addStretch()
+        update = PushButton("刷新", self)
+        update.setShortcut("F5")
+        update.setToolTip("每 3 秒更新，按 F5 立即刷新")
+        update.clicked.connect(self.refresh)
+        header.addWidget(update)
+        layout.addLayout(header)
+        self._summary = CaptionLabel("", self)
+        self._summary.setWordWrap(True)
+        layout.addWidget(self._summary)
+        filters = QHBoxLayout()
+        self._search = SearchLineEdit(self)
+        self._search.setPlaceholderText("搜索插件名或标识")
+        self._search.setAccessibleName("筛选插件运行状态")
+        self._debounce = QTimer(self, interval=180, singleShot=True)
+        self._debounce.timeout.connect(self._filter)
+        self._search.textChanged.connect(lambda: self._debounce.start())
+        self._search.returnPressed.connect(self._filter)
+        filters.addWidget(self._search, 1)
+        self._issues = PushButton("仅需关注", self)
+        self._issues.setCheckable(True)
+        self._issues.setToolTip("装卸异常、被拦截、等待或失败的能力绑定；不含已恢复的历史错误")
+        self._issues.toggled.connect(self._filter)
+        filters.addWidget(self._issues)
+        layout.addLayout(filters)
+
+        splitter = QSplitter(Qt.Vertical, self)
+        splitter.setChildrenCollapsible(False)
+        self._table = QTableWidget(0, 7, splitter)
+        self._table.setAccessibleName("插件运行监控，按回车查看插件设置")
+        self._table.setHorizontalHeaderLabels(["插件", "装载状态", "发布项", "资源", "等待 / 失败", "最慢耗时", "历史错误"])
+        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._table.setShowGrid(False)
+        self._table.verticalHeader().hide()
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self._table.setMinimumHeight(72)
+        self._table.currentCellChanged.connect(self._selection_changed)
+        self._table.cellDoubleClicked.connect(self._open_selected)
+        self._table.installEventFilter(self)
+        self._detail = QPlainTextEdit(splitter)
+        self._detail.setAccessibleName("选中插件的运行详情")
+        self._detail.setReadOnly(True)
+        self._detail.setMinimumHeight(44)
+        self._detail.setTabChangesFocus(True)
+        splitter.setSizes([320, 190])
+        layout.addWidget(splitter, 1)
+        footer = QHBoxLayout()
+        self._previous = PushButton("上一页", self)
+        self._next = PushButton("下一页", self)
+        self._previous.clicked.connect(lambda: self._move(-1))
+        self._next.clicked.connect(lambda: self._move(1))
+        self._position = CaptionLabel("", self)
+        for control in (self._previous, self._position, self._next):
+            footer.addWidget(control)
+        footer.addStretch()
+        self._more = PushButton("更多详情", self)
+        self._more.clicked.connect(self._next_detail)
+        self._more.hide()
+        footer.addWidget(self._more)
+        self._open = PushButton("插件详情", self)
+        self._open.clicked.connect(self._open_selected)
+        footer.addWidget(self._open)
+        layout.addLayout(footer)
+        self.refresh_style()
+
+    def refresh_style(self):
+        _apply_font(self)
+        self._table.verticalHeader().setDefaultSectionSize(max(32, self._table.fontMetrics().height() + 14))
+        self.setStyleSheet(
+            f"QTableWidget, QPlainTextEdit {{background:{Colors.CARD_BG.format(alpha=130)};"
+            f"color:{Colors.TEXT_PRIMARY};border:1px solid {Colors.BORDER};border-radius:8px;}}"
+            f"QHeaderView::section {{background:{Colors.HOVER_BG};color:{Colors.TEXT_SECONDARY};"
+            "border:0;padding:6px 9px;} QTableWidget::item {padding:4px 9px;}"
+            f"QTableWidget::item:selected {{background:{Colors.SELECTED_BG};color:{Colors.TEXT_PRIMARY};}}"
+            + get_unified_scrollbar_style(8)
+        )
+        self._last_rows = None
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self.refresh()
+        self._timer.start()
+
+    def hideEvent(self, event):  # noqa: N802
+        self._timer.stop()
+        self._debounce.stop()
+        super().hideEvent(event)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self._table and event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._open_selected()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _selected(self):
+        item = self._table.item(self._table.currentRow(), 0)
+        return item.data(Qt.UserRole) if item else ""
+
+    def _open_selected(self):
+        if name := self._selected():
+            self.openPlugin.emit(name)
+
+    def _filter(self):
+        self._debounce.stop()
+        self._page = 1
+        self.refresh()
+
+    def _move(self, step):
+        self._page = max(1, self._page + step)
+        self.refresh()
+
+    def refresh(self):
+        if not self.isVisible():
+            return
+        params = dict(query=self._search.text(), issues_only=self._issues.isChecked(), limit=30)
+        try:
+            report = dependencies.inspect_plugins("overview", page=self._page, **params)
+            if self._page > 1 and not report["items"]:
+                self._page = 1
+                report = dependencies.inspect_plugins("overview", page=1, **params)
+        except Exception as exc:
+            self._summary.setText(f"运行监控不可用（{type(exc).__name__}），请刷新或重启后再试")
+            self._position.clear()
+            self._previous.setEnabled(False)
+            self._next.setEnabled(False)
+            self._set_rows([])
+            return
+        stats = report["summary"]
+        active = sum(t["active"] for t in report["tasks"])
+        queued = sum(t["queued"] for t in report["tasks"])
+        self._summary.setText(
+            f"插件 {stats['plugins']}   ·   需关注 {stats['attention']}   ·   托管资源 {stats['resources']}   ·   "
+            f"任务 {active} 运行 / {queued} 排队   ·   每 3 秒刷新"
+        )
+        self._position.setText(f"第 {self._page} 页 · {report['total']} 项")
+        self._previous.setEnabled(self._page > 1)
+        self._next.setEnabled(report["has_more"])
+        self._set_rows(report["items"])
+
+    def _set_rows(self, rows):
+        if rows != self._last_rows:
+            selected = self._selected()
+            scroll = self._table.verticalScrollBar()
+            position = scroll.value()
+            target = 0
+            with QSignalBlocker(self._table):
+                self._table.setRowCount(len(rows))
+                for i, row in enumerate(rows):
+                    if row["name"] == selected:
+                        target = i
+                    values = (
+                        row["title"],
+                        _RUNTIME_TEXT[row["state"]],
+                        row["services"],
+                        row["resources"],
+                        f"{row['waiting']} / {row['binding_errors']}",
+                        "—" if row["max_ms"] is None else f"{row['max_ms']:.2f} ms",
+                        row["errors"],
+                    )
+                    for col, value in enumerate(values):
+                        item = QTableWidgetItem(str(value))
+                        item.setData(Qt.UserRole, row["name"])
+                        item.setToolTip(row["name"])
+                        if col and row["attention"] and col in (1, 4):
+                            from PyQt5.QtGui import QColor
+
+                            item.setForeground(QColor(Colors.ERROR))
+                        self._table.setItem(i, col, item)
+                if rows:
+                    self._table.setCurrentCell(target, 0)
+                    scroll.setValue(position if self._selected() == selected else 0)
+            if self._selected() != selected:
+                self._detail_page = 1
+            self._last_rows = rows
+        self._refresh_detail()
+
+    def _selection_changed(self):
+        self._detail_page = 1
+        self._refresh_detail()
+
+    def _next_detail(self):
+        self._detail_page = 1 if self._more.text() == "首屏详情" else self._detail_page + 1
+        self._refresh_detail()
+
+    def _refresh_detail(self):
+        name = self._selected()
+        self._open.setEnabled(bool(name))
+        if not name:
+            self._more.hide()
+            self._detail.setPlainText("没有匹配的插件")
+            return
+        try:
+            report = dependencies.inspect_plugins("detail", plugin=name, page=self._detail_page, limit=30)
+        except Exception as exc:
+            self._more.hide()
+            self._detail.setPlainText(f"无法读取 {name} 的运行详情（{type(exc).__name__}）")
+            return
+        self._more.setVisible(report["has_more"] or self._detail_page > 1)
+        self._more.setText("更多详情" if report["has_more"] else "首屏详情")
+        text = _describe(report)
+        if self._detail.toPlainText() != text:
+            scroll = self._detail.verticalScrollBar()
+            position = scroll.value() if self._detail.property("plugin") == name else 0
+            self._detail.setProperty("plugin", name)
+            self._detail.setPlainText(text)
+            scroll.setValue(position)
+
+
+def _describe(data):
+    source = {"system": "内置", "user": "用户", "claude": "Claude"}.get(data["source"], data["source"])
+    lines = [
+        f"{data['name']}  ·  v{data['version']}  ·  {source}  ·  {'已启用' if data['enabled'] else '已停用'}"
+        f"  ·  {data['scopes']} 个作用域 / {data['resources']} 项清理动作",
+    ]
+    if data["reason"]:
+        lines.append(data["reason"])
+    for key, reason in data["issues"].items():
+        lines.append(f"异常 · {_component_display_name(key)}：{reason}")
+    if data["components"]:
+        lines.append("组件：" + "，".join(f"{_component_display_name(k)} {_RUNTIME_TEXT[v]}" for k, v in data["components"].items()))
+    if data["dependencies"]:
+        lines.append("前置插件：" + "、".join(d["name"] + ("（可选）" if d["optional"] else "") for d in data["dependencies"]))
+    for title, key in (("依赖此插件", "dependents"), ("使用其服务", "consumers")):
+        if data[key]:
+            lines.append(f"{title}：" + "、".join(data[key]))
+    for item in data["bindings"]:
+        labels = {"active": "已绑定", "waiting": "等待", "failed": "绑定失败", "updating": "更新中", "pending": "待发布"}
+        detail = item["missing"] or item["required"]
+        lines.append(f"{labels.get(item['status'], item['status'])} [{item['surface']}] {'、'.join(detail)} {item['error_type']}")
+    if data["published"]:
+        lines.append("已发布：" + "、".join(f"{s['id']} [{s['surface']}]" for s in data["published"]))
+    for task in data["tasks"]:
+        lines.append(f"{task['kind']}：运行 {task['active']}，排队 {task['queued']}，未释放 {task['outstanding']}")
+    if data["metrics"]:
+        lines.append("近期累计采样（非当前故障）")
+    for m in data["metrics"]:
+        lines.append(
+            f"{m['operation']} · {m['calls']} 次 · 均值 {m['avg_ms']:.2f} ms · 最慢 {m['max_ms']:.2f} ms"
+            f" · 错误 {m['errors']} · 超时 {m['timeouts']} · 拒绝 {m['rejected']} · 断开 {m['tripped']}"
+        )
+    return "\n".join(lines)

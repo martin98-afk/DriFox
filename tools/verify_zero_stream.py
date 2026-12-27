@@ -16,10 +16,15 @@ _CHUNKS = 40
 
 
 @contextmanager
-def loopback(project, root, *, handoff=False, subagent=False):
+def loopback(project, root, *, handoff=False, subagent=False, mailbox=False):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     requests = []
-    if subagent:
+    if mailbox:
+        from tools.verify_zero_mailbox import Mailbox
+
+        delegate = Mailbox(root)
+        shutil.copy2(project / "tools/verify_zero_mailbox.py", root / "tools")
+    elif subagent:
         from tools.verify_zero_subagent import Delegation
 
         delegate = Delegation(project, root)
@@ -30,7 +35,7 @@ def loopback(project, root, *, handoff=False, subagent=False):
         interval = 0.01 if subagent else 0.1
 
         def tool_request(self, request):
-            if subagent:
+            if subagent or mailbox:
                 return delegate.tool_request(self, request.get("messages", []))
             return None
 
@@ -55,7 +60,7 @@ def loopback(project, root, *, handoff=False, subagent=False):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as server:
         config = {
-            "General": {"UseSystemKeyring": False, "SecretMode": "none"},
+            "General": {"UseSystemKeyring": False, "SecretMode": "none", "AutoCheckUpdate": False},
             "LLM": {
                 "SelectedModel": "fake",
                 "SavedProviders": {
@@ -78,7 +83,7 @@ def loopback(project, root, *, handoff=False, subagent=False):
         finally:
             server.shutdown()
             thread.join(timeout=3)
-    if not subagent:
+    if not subagent and not mailbox:
         assert requests == ["/v1/chat/completions"] * (4 if handoff else 2), requests
 
 
@@ -148,6 +153,11 @@ def drive_stream(app, root):
     yield from wait(lambda: (data / "connected").exists(), "adapter connected")
     box, backend = chat.input_area, chat.backend
     yield from wait(lambda: chat._current_model_name == "fake-llm", "model ready")
+    if (root / "tools/verify_zero_mailbox.py").exists():
+        from tools.verify_zero_mailbox import drive_mailbox
+
+        yield from drive_mailbox(app, root, chat, tm, wait)
+        return
     if (root / "tools/verify_zero_subagent.py").exists():
         from tools.verify_zero_subagent import drive_subagent
 

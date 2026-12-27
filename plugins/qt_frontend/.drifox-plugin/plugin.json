@@ -59,6 +59,7 @@
     "service.extension_host:components",
     "service.extension_host:host",
     "service.extension_host:host_service",
+    "service.extension_host:inspect",
     "service.extension_host:manager",
     "service.extension_host:plugin_config_registry",
     "service.extension_host:plugin_config_store",

@@ -6,7 +6,6 @@ import json
 import re
 import threading
 import time
-from pathlib import Path
 
 from tools.eol_guard import write_text_keep_eol as write
 
@@ -22,6 +21,7 @@ class Delegation:
         self.root = root
         self.steps = []
         self.ready = threading.Event()
+        self.requests = 0
         self.result = ""
 
     def tool_request(self, handler, messages):
@@ -34,7 +34,12 @@ class Delegation:
             }
 
         body = json.dumps(messages, ensure_ascii=False)
-        last = str(messages[-1].get("content", ""))
+        last = next((str(message.get("content")) for message in reversed(messages) if message.get("role") == "tool"), "")
+        if "对话标题助手" in body or "根据对话生成标题" in body:
+            handler.reply = "验证子代理派发"
+            return None
+        handler.chunks = 3
+        self.requests += 1
         if PROMPT in body:
             if "subagent" not in self.steps:
                 return tool("subagent", {"agent": "build", "task": (
@@ -43,12 +48,13 @@ class Delegation:
                 )})
             match = re.search(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", last)
             if "subagent_status" in self.steps and SUMMARY in last and "plugins" in last and "main.py" in last:
-                self.steps.append("received")
+                if self.steps[-1] != "received":
+                    self.steps.append("received")
                 handler.reply = self.result
                 write(self.root / "data/delegation.json", json.dumps(self.steps))
                 return None
             if match and self.steps.count("subagent_status") < 4:
-                self.ready.wait(6)
+                self.ready.wait(12)
                 time.sleep(0.35)
                 return tool("subagent_status", {"task_ids": [match.group(0)], "with_result": True})
             print("DISPATCH FAILED", last[:360], flush=True)
@@ -83,7 +89,7 @@ def drive_subagent(app, root, chat, tm, wait):
     proof = root / "data/delegation.json"
     assert proof.is_file(), "父会话未收到子代理目录检查的结果"
     messages = chat.backend.get_current_session().messages
-    reply = [m["content"] for m in messages if m["role"] == "assistant"][-1]
+    reply = next(m["content"] for m in reversed(messages) if m["role"] == "assistant" and m.get("content"))
     assert SUMMARY in reply and "main.py" in reply and "plugins" in reply
     steps = json.loads(proof.read_bytes())
     assert steps[0] == "subagent" and steps.count("list") == 1 and steps[-1] == "received"

@@ -27,13 +27,6 @@ def child_session(scope_id):
         getter = backend._session_model_config_getter(sid)
         return getter() if callable(getter) else {}
 
-    def send(text, *, event_id="", expected_session_id="", hook_event="SessionSend", **_):
-        if not expected_session_id or not backend.owns_session(expected_session_id):
-            return False
-        return backend.deliver_internal_message(
-            text, expected_session_id=expected_session_id, event_id=event_id, hook_event=hook_event
-        )
-
     def spawn(create_executor, fallback, spec, **options):
         if not backend.is_initialized or executor_for(scope_id) is not executor:
             raise RuntimeError("父会话已结束")
@@ -50,7 +43,6 @@ def child_session(scope_id):
         owns=backend.owns_session,
         config=config,
         history=history,
-        send=send,
         spawn=spawn,
         on_close=on_close,
     )

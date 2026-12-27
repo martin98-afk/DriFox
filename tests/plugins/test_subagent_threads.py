@@ -460,6 +460,22 @@ def test_fresh_success_final_delivers_once(store, manager, tmp_path, monkeypatch
     assert sent[0][1]["event_id"] == "final-first"
 
 
+@pytest.mark.parametrize("role,extra", [
+    ("assistant", {}), ("tool", {}), ("user", {"_hook_event": "SubAgentMessage", "_hook_injected": True}),
+])
+def test_parent_reply_between_child_finish_and_poll_is_not_a_new_user_turn(
+    store, manager, tmp_path, monkeypatch, role, extra
+):
+    """用户没开新话题，不能因父轮先保存回复就丢掉完成通知。"""
+    sent = _prepare_delivery(
+        store, manager, tmp_path, monkeypatch, terminal="finished", event_age="-2 seconds",
+        messages=[_msg_at(1), dict(_msg_at(0), role=role, **extra)],
+    )
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert [params["event_id"] for _, params in sent] == ["final-first"]
+
+
 def test_legacy_inbox_without_created_at_migrates(store):
     """旧库（无 created_at 列）自动补列；旧行 NULL 由投递侧按历史处理。"""
     store.execute(

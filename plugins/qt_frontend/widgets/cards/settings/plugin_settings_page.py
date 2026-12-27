@@ -831,7 +831,14 @@ class PluginSettingsPage(QWidget):
         self._search.textChanged.connect(self._on_search_text_changed)
         self._search.searchSignal.connect(self._apply_filter)
 
-        sidebar_layout.addWidget(self._search)
+        self._monitor = None
+        self._monitor_button = PushButton("运行监控", self._sidebar)
+        self._monitor_button.clicked.connect(self._open_monitor)
+        search = QHBoxLayout()
+        search.setSpacing(6)
+        search.addWidget(self._search, 1)
+        search.addWidget(self._monitor_button)
+        sidebar_layout.addLayout(search)
         self._status_combo = ComboBox(self._sidebar)
         # 下限 32 对齐搜索框；上限不锁，字号调大时按 sizeHint 长高，避免裁字
         self._status_combo.setMinimumHeight(32)
@@ -855,7 +862,8 @@ class PluginSettingsPage(QWidget):
         self._result_count.setObjectName("resultCount")
         sidebar_layout.addWidget(self._result_count)
 
-        body = QHBoxLayout()
+        self._settings_body = QWidget(self)
+        body = QHBoxLayout(self._settings_body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(10)
         self._panes = body
@@ -907,7 +915,7 @@ class PluginSettingsPage(QWidget):
         detail_layout.addWidget(self._detail)
         body.addWidget(self._detail_frame, 1)
 
-        layout.addLayout(body, 1)
+        layout.addWidget(self._settings_body, 1)
         # 两栏外的空白（标题行/搜索框/详情头部）滚轮交给各自的滚动区，
         # 否则滚不动：外层已禁滚，事件到这里就断了。
         self._sidebar.installEventFilter(self)
@@ -1008,6 +1016,24 @@ class PluginSettingsPage(QWidget):
 
     # ── 数据与刷新 ────────────────────────────────────────
 
+    def _open_monitor(self) -> None:
+        if self._monitor is None:
+            from .plugin_runtime_monitor import PluginRuntimeMonitor
+
+            self._monitor = PluginRuntimeMonitor(self)
+            self._monitor.back.connect(self._close_monitor)
+            self._monitor.openPlugin.connect(lambda name: self.select_plugin(name, "about"))
+            self.layout().addWidget(self._monitor, 1)
+        self._settings_body.hide()
+        self._monitor.show()
+        self._monitor._search.setFocus()
+
+    def _close_monitor(self) -> None:
+        if self._monitor is not None and not self._monitor.isHidden():
+            self._monitor.hide()
+            self._settings_body.show()
+            self._monitor_button.setFocus()
+
     def _retry_plugin(self, name: str) -> None:
         from ....dependencies import host_service
 
@@ -1019,6 +1045,8 @@ class PluginSettingsPage(QWidget):
 
     def reload(self, force: bool = False) -> None:
         """重建条目与列表（插件装卸 / 热重载 / 设置页打开时调用）"""
+        if self._monitor is not None and self._monitor.isVisible():
+            self._monitor.refresh()
         entries = self._collect_entries()
         if not force and self._signature(entries) == getattr(self, "_sig", None):
             self._update_counts()
@@ -1254,6 +1282,7 @@ class PluginSettingsPage(QWidget):
         if target not in routes:
             return False
 
+        self._close_monitor()
         if self._search_timer.isActive():
             self._apply_filter()
         if name not in self._visible_names:
@@ -1336,6 +1365,9 @@ class PluginSettingsPage(QWidget):
         _font_px(self._detail._meta, -1)
         _refresh_hint_fonts(self._detail)
         self._detail_frame.setStyleSheet(_detail_frame_css())
+        if self._monitor is not None:
+            self._monitor.refresh_style()
+            self._monitor.refresh()
         _apply_font(self)
         self._size_sidebar()
         _paint_theme_colors(self)

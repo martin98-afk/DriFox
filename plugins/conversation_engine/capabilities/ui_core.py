@@ -504,10 +504,16 @@ def _session_control(host: Any):
             if not expected_session_id or not str(text or "").strip():
                 return False
             target = _live_session(window_id or wid, expected_session_id)
-            if not target:
-                return False
-            # 可靠内部投递走 backend mailbox。空闲时直接追加隐藏消息并落库，
-            # 不能再经 action_queue 进入普通用户轮次。
+            options = {}
+            if target is None:
+                from ..core.conversation.detached import delivery_target
+
+                target = delivery_target(window_id or wid, expected_session_id)
+                if target is None:
+                    return False
+                # 自动续轮不假定原客户端仍然在线，不能留下无人处理的交互。
+                options = {"_interactive_permissions": False, "_excluded_tools": ("question",)}
+            # 先可靠写入。空闲会话通过同一个运行器承接后续回复，不伪造用户轮次。
             backend_delivery = getattr(type(target.backend), "deliver_internal_message", None)
             if callable(backend_delivery):
                 # mailbox 内部已经按 expected_session_id 判断忙态。这里沿用同一
@@ -545,6 +551,7 @@ def _session_control(host: Any):
                             str(expected_session_id),
                             str(text),
                             session=target_session,
+                            **options,
                             _hook_event=hook_event,
                             _delivery_id=str(event_id),
                             _hook_injected=True,

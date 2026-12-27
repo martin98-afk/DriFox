@@ -151,5 +151,5 @@ def test_headless_cli_im_and_independent_clients():
     from tools.verify_headless import verify
     result = verify()
     assert result["qt_imports"] == 0
-    assert all(result[key] for key in ("http", "auth", "stdio", "reconnected", "resumed", "cancelled", "cli", "im"))
+    assert all(result[key] for key in ("http", "auth", "stdio", "reconnected", "resumed", "cancelled", "cli", "im", "subagent", "mailbox"))
     assert result["question"] and result["permissions"] == 2 and result["text_only"]

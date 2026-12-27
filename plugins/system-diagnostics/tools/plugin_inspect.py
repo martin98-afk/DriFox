@@ -1,0 +1,74 @@
+"""面向模型的只读插件自检。唯一入口是本次工具调用获准的检查服务。"""
+
+import json
+
+from drifox_zero.sdk import ToolResult, make_summarize_from_preview
+
+_INSPECT = "service.extension_host:inspect"
+_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "plugin_inspect",
+        "description": (
+            "只读排查当前 DriFox 进程的插件运行状态、能力池与依赖。"
+            "overview 查插件，issues_only=true 查装卸异常、等待及失败绑定；"
+            "detail 按插件名查组件、缺失服务 missing、上下游、占用和耗时；"
+            "capabilities 按关键词查能力 ID、提供者、入口、风险与注册情况，指定 plugin 可对照声明。"
+            "已注册不等于获授权。历史统计不代表当前故障。不可执行能力或修改插件。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["overview", "detail", "capabilities"]},
+                "plugin": {"type": "string", "description": "插件标识名，detail 必填；非展示名"},
+                "query": {"type": "string", "description": "插件名或展示名；查能力时匹配 ID、说明、提供者"},
+                "surface": {"type": "string", "enum": ["tool", "ui", "runtime"]},
+                "issues_only": {"type": "boolean", "description": "overview 仅列当前需关注的插件"},
+                "page": {"type": "integer", "minimum": 1, "description": "默认 1，has_more 为真时翻页"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "每页每组条数，默认 20"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def _impl(tool_ctx, **kwargs):
+    pool = (tool_ctx or {}).get("capabilities")
+    if pool is None or _INSPECT not in pool:
+        reason = pool.status(_INSPECT) if hasattr(pool, "status") else "missing_pool"
+        return ToolResult(False, error=f"当前入口无法查询插件（{reason}），请核对宿主服务与诊断工具的授权。")
+    try:
+        report = pool[_INSPECT](**kwargs)
+        content = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+    except ValueError as exc:
+        return ToolResult(False, error=str(exc))
+    except TypeError:
+        return ToolResult(False, error="检查参数无效，请按 plugin_inspect 定义传参。")
+    except Exception as exc:
+        return ToolResult(False, error=f"插件检查不可用（{type(exc).__name__}），请核对宿主和授权状态。")
+    return ToolResult(True, content=content, data=report)
+
+
+def _preview(args):
+    if args.get("action") == "capabilities":
+        return "查询插件能力池"
+    return f"检查插件 {args.get('plugin') or '运行状态'}"
+
+
+def register(registry):
+    registry.register(
+        "plugin_inspect",
+        _SCHEMA,
+        impl=_impl,
+        danger="safe",
+        icon="工具",
+        cn_name="插件自检",
+        group="插件诊断",
+        description="查询插件运行状态、能力池、依赖、资源和异常",
+        metadata={"legacy_services": ()},
+        render_mode="inline",
+        preview=_preview,
+        summarize=make_summarize_from_preview(_preview),
+    )

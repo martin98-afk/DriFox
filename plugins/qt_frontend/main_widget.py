@@ -22945,7 +22945,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             etype = str((event or {}).get("type") or "")
         except Exception:  # noqa: BLE001 - 事件结构异常忽略
             return
-        if etype in (run_events.PERMISSION_REQUESTED, run_events.QUESTION_REQUESTED):
+        if etype == "run_started":
+            delivery_id = event.get("delivery_id")
+            if not delivery_id and not self._is_streaming:
+                # 热更新时尚在运行的旧服务只把回执写入了会话，未附到开始事件中。
+                session = self.backend.get_current_session(session_id)
+                last = session.messages[-1] if session and session.messages else {}
+                if last.get("_hook_injected") and last.get("_hook_event") in ("SubAgentMessage", "SubAgentFinished"):
+                    delivery_id = last.get("_delivery_id")
+            if delivery_id:
+                self._start_internal_reply(delivery_id)
+        elif etype in (run_events.PERMISSION_REQUESTED, run_events.QUESTION_REQUESTED):
             # 当前绑定会话的引擎回调分发器（backend._make_session_callback）会同步
             # 调 UI 回调弹卡+通知；本信号是同一事件的服务侧投影，再 restore 会把
             # 卡重建一次、_notify_if_inactive 再发一遍（多会话下表现为重复通知）。
@@ -22975,6 +22985,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 lambda sid=str(session_id), kind=etype, payload=dict(event or {}):
                     self._finish_resumed_session_stream(sid, kind, payload),
             )
+
+    def _start_internal_reply(self, delivery_id):
+        """服务发起的内部续轮只创建回复卡，保留用户草稿和前一条回复。"""
+        current = self._current_assistant_card
+        if current is not None and getattr(current, "_turn_id", "") == delivery_id:
+            return
+        model, config_id = self._current_model_name, self._current_provider_name
+        card = self._append_assistant_message(model_name=model, config_id=config_id)
+        card._turn_id = delivery_id
+        self._reply_token = object()
+        self._current_assistant_card = card
+        self._response_start_time = time.time()
+        self._is_streaming = True
+        self._toggle_send_stop(True)
+        card.start_elapsed_tracking()
+        self._sync_batch_structures()
+        self._fix_new_card_message_index()
+        self._register_new_cards_into_batches()
 
     def _finish_resumed_session_stream(self, session_id: str, event_type: str, event: dict) -> None:
         """Apply a service terminal event if its original UI callback missed this view."""

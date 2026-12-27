@@ -156,9 +156,61 @@ async function mobile(url) {
   assert.ok((await basic.clear(simple)).accepted)
   assert.equal((await basic.state(simple)).messages.length, 0)
   await basic.close(simple)
+  await delegate(second)
+  await mailbox(second)
   await second.close(sid)
   await assert.rejects(() => second.state(sid), { code: "session_unavailable" })
-  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true, question: true, permissions: 2, text_only: true }))
+  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true, question: true, permissions: 2, text_only: true, subagent: true, mailbox: true }))
+}
+
+async function mailbox(client) {
+  const {session_id: sid} = await client.open({title: "父子回信"})
+  await client.send(sid, "主会话投递验收", "mail")
+  const sources = [], completed = []
+  for await (const event of client.events(sid)) {
+    assert.ok(!["error", "permission_requested", "question_requested"].includes(event.type), JSON.stringify(event))
+    if (event.type === "run_started") sources.push(event.source || "user")
+    if (event.type !== "run_finished") continue
+    assert.ok(event.ok)
+    const snapshot = await client.state(sid)
+    const reply = snapshot.messages.at(-1)?.content
+    completed.push(event.request_id)
+    if (completed.length === 1) {
+      assert.match(reply, /主会话已收到进展/)
+      await writeFile("data/idle", "yes")
+    } else if (completed.length === 2) {
+      assert.match(reply, /主会话已收到空闲时的汇报/)
+      await writeFile("data/ask", "yes")
+    } else if (completed.length === 4) {
+      assert.match(reply, /主会话已收到最终结果/)
+      assert.deepEqual(sources, ["user", "SubAgentMessage", "SubAgentMessage", "SubAgentFinished"])
+      assert.equal(new Set(completed).size, 4)
+      assert.equal(snapshot.messages.filter(m => m.role === "user").length, 1)
+      break
+    } else {
+      assert.match(reply, /主会话已回答问题/)
+      await writeFile("data/finish", "yes")
+    }
+  }
+  await client.close(sid)
+}
+
+async function delegate(client) {
+  const {session_id: sid} = await client.open({title: "子代理验收"})
+  const {request_id} = await client.send(sid, "验证一次独立的子代理派发", "delegate")
+  for await (const event of client.events(sid)) {
+    assert.ok(!["error", "permission_requested", "question_requested"].includes(event.type), JSON.stringify(event))
+    if (event.type === "run_finished") {
+      assert.equal(event.request_id, request_id)
+      assert.ok(event.ok)
+      break
+    }
+  }
+  const reply = (await client.state(sid)).messages.at(-1)?.content
+  assert.match(reply, /main\.py/)
+  assert.match(reply, /plugins/)
+  assert.match(reply, /这是一个使用 Python 和插件架构的桌面对话项目。/)
+  await client.close(sid)
 }
 
 async function interactive(client) {

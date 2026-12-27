@@ -67,11 +67,27 @@ def drive_services(root, chat, registry, report):
         results[key] = value
         return value
 
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    entry = ToolRegistry.get_instance().get("plugin_inspect")
+    assert entry is not None and entry.source == "plugin:system-diagnostics"
+
+    def inspect_consumer():
+        run = chat.backend.tool_executor._execute_registered_tool(
+            entry, {"action": "detail", "plugin": "zero-consumer"}, chat.backend.selected_session_id
+        )
+        result = run()
+        assert result.success, result.error
+        return result.data
+
+    initial = inspect_consumer()
+    assert initial["waiting"] == 1 and initial["bindings"][0]["missing"] == [_QUERY]
     results = report["consumer"] = {}
     write(target, version(1))
     yield from wait(lambda: _DOWNSTREAM in viewer)
     first = viewer[_DOWNSTREAM]
     assert snapshot("published") == (1, 44, 1, 0)
+    assert inspect_consumer()["waiting"] == 0
     # 入口试载失败不会撤销已绑定服务。
     write(
         target,
@@ -97,3 +113,20 @@ def drive_services(root, chat, registry, report):
     yield from wait(lambda: _DOWNSTREAM not in viewer)
     assert directory not in _retry
     results["withdrawn"] = True
+    assert inspect_consumer()["waiting"] == 1
+    chat._open_settings_popup()
+    settings = chat._settings_popup
+    settings._set_active_page("plugins")
+    yield 500
+    page = settings.pluginSettingsPage
+    page._monitor_button.click()
+    yield 150
+    monitor = page._monitor
+    assert monitor.isVisible() and monitor._timer.isActive()
+    monitor._search.setText("zero-consumer")
+    monitor._search.returnPressed.emit()
+    assert monitor._selected() == "zero-consumer" and _QUERY in monitor._detail.toPlainText()
+    assert monitor.grab().save(str(root / "stage-plugin-monitor.png"))
+    report["plugin_inspect"] = {"waiting": [1, 0, 1], "missing": _QUERY, "monitor": True}
+    monitor.back.emit()
+    assert not monitor._timer.isActive()

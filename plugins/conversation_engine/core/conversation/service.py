@@ -605,11 +605,12 @@ class ConversationService:
             rt.current_request_id = req.request_id
             rt.refresh_idle(now)
             self._running[sid] = req
-            event, sinks = self._emit_locked(
-                sid,
-                ev.RUN_STARTED,
-                {"request_id": req.request_id, "title": req.title, "project": req.project},
-            )
+            payload = {"request_id": req.request_id, "title": req.title, "project": req.project}
+            if req.extra.get("_hook_injected") and req.extra.get("_delivery_id"):
+                # 由内部投递唤醒时，前端需要为新回复准备独立视图。正文仍只存在于模型上下文。
+                payload["delivery_id"] = str(req.extra["_delivery_id"])
+                payload["source"] = str(req.extra.get("_hook_event") or "SessionSend")
+            event, sinks = self._emit_locked(sid, ev.RUN_STARTED, payload)
             deliveries.append((sinks, event))
             dispatches.append((sid, req))
         return dispatches, deliveries

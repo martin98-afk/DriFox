@@ -700,12 +700,17 @@ class SubAgentManager:
             logger.debug(f"[SubAgentManager] pending_session_ids 不可用: {exc}")
         for sid in sids:
             try:
-                self._deliver_session_events(sid, cur if sid == cur_sid else None)
+                if self._parent_session and not self._parent_session.owns(sid):
+                    continue
+                target = self._parent_session.get_current_session(sid) if self._parent_session else (
+                    cur if sid == cur_sid else None
+                )
+                self._deliver_session_events(sid, target)
             except Exception as exc:  # noqa: BLE001 - 单会话投递失败不拦其它会话
                 logger.warning(f"[SubAgentManager] 会话 {sid[:8]} 通知投递失败: {exc}")
 
     def _deliver_session_events(self, sid: str, current) -> None:
-        """把 sid 会话的未确认收件箱投递逐条注入（current 非空 = 它是窗口当前会话）。"""
+        """只确认主会话真实保存的消息，允许目标会话在后台继续。"""
         store = self.thread_store
         if store is None or self._session_storage is None:
             return
@@ -796,7 +801,7 @@ class SubAgentManager:
         - 失败类（error/cancelled/stalled/interrupted）在引擎空闲时不主动
           发消息开新轮；结果留在子代理面板与会话卡。流式中仍按 hook 静默
           注入当前轮，不丢信息。
-        - 历史轮次：引擎空闲且事件创建时间早于会话最后一条消息，说明用户
+        - 历史轮次：引擎空闲且事件创建时间早于用户最后一条发言，说明用户
           在该任务结束后又继续说过话，打开历史会话只标记已读不补发。
         - 旧库事件没有 created_at：一律按历史处理。
 
@@ -836,7 +841,13 @@ class SubAgentManager:
 
     @classmethod
     def _last_activity_ts(cls, messages: Any) -> Optional[float]:
+        # 只有用户继续发言才表示已进入别的话题。模型回答、内部汇报和工具结果
+        # 都可能恰好在子任务结束和收件箱下一次轮询之间落盘。
         for message in reversed(list(messages or [])):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            if message.get("_hook_injected") or message.get("_hook_event") or message.get("_delivery_id"):
+                continue
             ts = cls._message_ts(message)
             if ts is not None:
                 return ts

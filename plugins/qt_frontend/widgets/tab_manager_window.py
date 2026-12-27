@@ -4549,6 +4549,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         sizes[p_idx] = panel_w
         sizes[w_idx] = max(0, frame_w - panel_w - _FRAME_PADDING_X)
         sp.setSizes(sizes)
+        # setSizes 不发 splitterMoved；须在内层窗格落位后按本帧几何裁剪标题栏。
+        if _IS_MAC and getattr(self.titleBar, "sidebar_pages", False):
+            self._sync_mac_sidebar_controls()
 
     def _on_left_card_anim_finished(self) -> None:
         """动画收尾：精确落位到终值后走统一收尾"""
@@ -8369,6 +8372,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             btn.clearFocus()
             btn.setToolTip("收起侧边栏")
 
+    def _sync_mac_sidebar_controls(self) -> None:
+        tb = self.titleBar
+        left_width = self._tab_panel.width() if hasattr(self, "_tab_panel") else _DEFAULT_PANEL_WIDTH
+        toggle_right = tb.MAC_TRAFFIC_LIGHT_PAD + tb._sidebar_btn.width() + 8
+        tb.setGeometry(0, 0, max(left_width, toggle_right), tb.height())
+        self._sync_mac_sidebar_toggle_visibility()
+
     def _sync_window_controls_geometry(self) -> None:
         """即使跳过基类的 resizeEvent，窗口按钮也始终贴住右上角。"""
         tb = getattr(self, "titleBar", None)
@@ -8376,9 +8386,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         # mac 主窗控制栏仅覆盖左侧栏上缘
         if _IS_MAC and getattr(tb, "sidebar_pages", False):
-            left_width = self._tab_panel.width() if hasattr(self, "_tab_panel") else _DEFAULT_PANEL_WIDTH
-            toggle_right = tb.MAC_TRAFFIC_LIGHT_PAD + tb._sidebar_btn.width() + 8
-            tb.setGeometry(0, 0, max(left_width, toggle_right), tb.height())
+            self._sync_mac_sidebar_controls()
             button = tb._workbench_btn
             button.setParent(self)
             button.move(self.width() - button.width() - 10, 5)
@@ -8389,8 +8397,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 full_btn.move(button.x() - full_btn.width() - 4, 5)
                 full_btn.raise_()
             tb.raise_()
-            # 窗口/侧栏尺寸变化会改卡片与按钮的相对位置，重新判定让位
-            self._sync_mac_sidebar_toggle_visibility()
             self._sync_workbench_tab_inset()
             return
         # 窗口按钮只占自身宽度。工作台的动画和中栏标题使用各自窗格的边界。
