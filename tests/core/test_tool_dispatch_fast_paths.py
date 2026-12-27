@@ -17,6 +17,21 @@ from tests.core.test_tool_selection import setup as setup
 from tests.core.test_capability_learning import lab as lab
 
 
+def test_builtin_tools_only_project_required_legacy_services():
+    registry = ToolRegistry()
+    for module in (
+        "system-core.tools.terminal_tools",
+        "system-web.tools.web_tools",
+        "system-interact.tools.interaction_tools",
+        "system-question.tools.question_tools",
+    ):
+        proxy = SimpleNamespace(register=partial(registry.register, source=f"plugin:{module.split('.')[0]}"))
+        import_module(f"plugins.{module}").register(proxy)
+    for name in ("bash", "websearch", "webfetch", "skill", "manage_skill", "question"):
+        assert registry.get(name).metadata["legacy_services"] == ()
+    assert registry.get("mcp_manage").metadata["legacy_services"] == ("mcp",)
+
+
 def test_context_detection_matches_signature():
     def modern(*args, tool_ctx=None, **kwargs):
         return tool_ctx

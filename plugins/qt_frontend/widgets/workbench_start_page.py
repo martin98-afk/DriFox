@@ -661,8 +661,8 @@ _START_JS = r"""
       var track = document.createElement('div');
       track.className = 'result-track';
       if (!resultStep) {
-        var font = parseFloat(getComputedStyle(list).getPropertyValue('--fs-12-5')) || 13;
-        resultStep = Math.max(28, Math.ceil(font * 1.5) + 12);
+        // 网页入口和插件使用同一行样式，按实际字号取整。筛选跨过阈值时保持行距。
+        resultStep = Math.max(28, Math.ceil(web.getBoundingClientRect().height));
       }
       track.style.height = (hits.length * resultStep) + 'px';
       list.replaceChildren(track);

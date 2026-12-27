@@ -35,9 +35,11 @@ def test_search_large_catalog_wrap_scroll_and_replace(start_page, qtbot, monkeyp
     widget.refresh_theme()
     qtbot.waitUntil(lambda: not widget._push_pending)
     assert js("targetRow().title==='工具 38' && getComputedStyle(targetRow()).animationName==='none'")
+    step = js("targetRow().getBoundingClientRect().height")
     js("""window.findText=q=>{box.value=q;box.dispatchEvent(new Event('input'))};
         findText('工具 59');findText('工具');findText('工具 599')""")
     assert js("!results.querySelector('.result-track') && targetRow().title==='工具 599'")
+    assert abs(js("targetRow().getBoundingClientRect().height") - step) < 1
     js("findText('工具');key('ArrowUp');key('ArrowUp')")
     widget.set_entries([entries[-1], *entries[:200]])
     qtbot.waitUntil(lambda: not widget._push_pending)

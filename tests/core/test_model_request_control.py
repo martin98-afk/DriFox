@@ -201,8 +201,9 @@ def test_anthropic_error_status_and_backoff(protocols, monkeypatch, status, labe
         ),
         ("anthropic_messages", "rate_limit_error", "已达到Token Plan用量上限"),
         ("openai_chat", "FreeUsageLimitError", "Free usage limit reached. Free models work in OpenCode."),
+        ("openai_chat", "FreeUsageLimitError", "请稍后再试。"),
     ],
-    ids=["quota-code", "plan-exhausted", "plan-exhausted-compact", "free-exhausted"],
+    ids=["quota-code", "plan-exhausted", "plan-exhausted-compact", "free-exhausted", "free-code"],
 )
 def test_quota_exhausted_429_fails_fast_with_error_card(protocols, monkeypatch, protocol, code, detail):
     """额度耗尽应一次尝试后立即发 [配额不足]，交给 UI 报错卡片展示。"""

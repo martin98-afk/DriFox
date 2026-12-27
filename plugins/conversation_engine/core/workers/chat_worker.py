@@ -6521,17 +6521,15 @@ class OpenAIChatWorker(dispatch.Worker):
             message = "[余额不足] 服务商要求付费（HTTP 402），请检查账户余额。"
         elif isinstance(status, int) and 500 <= status < 600:
             message = f"[服务繁忙] 模型服务暂时不可用（HTTP {status}），请稍后再试。"
+        elif status == 429:
+            from .error_handler.error_classifier import is_billing_message
+
+            if is_billing_message(error_msg):
+                message = "[配额不足] 模型用量已达上限（HTTP 429），请稍后再试或切换模型。"
+            elif isinstance(error, TransportHTTPError):
+                message = "[速率限制] 服务商请求过于频繁（HTTP 429），请稍后再试。"
         elif isinstance(error, TransportHTTPError):
-            if status == 429:
-                try:
-                    from .error_handler.error_classifier import BILLING_PATTERNS
-                except Exception:
-                    BILLING_PATTERNS = ()
-                if any(p in error_msg.lower() for p in BILLING_PATTERNS):
-                    message = "[配额不足] 模型用量已达上限（HTTP 429），请稍后再试或切换模型。"
-                else:
-                    message = "[速率限制] 服务商请求过于频繁（HTTP 429），请稍后再试。"
-            elif status == 413:
+            if status == 413:
                 message = "[请求体过大] 请求超出服务商大小限制（HTTP 413），请减少附件或缩短对话。"
             else:
                 message = f"[请求错误] {error_msg[:300]}"

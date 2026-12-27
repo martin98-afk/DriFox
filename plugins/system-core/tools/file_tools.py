@@ -495,6 +495,15 @@ def _skip_lines(text: str, offset: int, count: int) -> int:
     return offset
 
 
+def _requested_symbols(names):
+    """预览与执行共用同一组去重后的名称，遇到无效项时整批拒绝。"""
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
+        return []
+    return list(dict.fromkeys(n.strip() for n in names))
+
+
 def _read_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
@@ -515,13 +524,9 @@ def _read_impl(tool_ctx, **kwargs):
             mode = "symbols"
         if mode not in ("range", "outline", "symbols"):
             return ToolResult(False, error="mode 仅支持 range、outline、symbols")
-        if mode == "symbols":
-            names = kwargs.get("symbols") or []
-            if isinstance(names, str):
-                names = [names]
-            if not isinstance(names, list) or not names or not all(isinstance(n, str) and n.strip() for n in names):
-                return ToolResult(False, error="symbols 模式需要非空符号名数组，先用 mode=outline 获取符号名")
-            names = list(dict.fromkeys(n.strip() for n in names))
+        names = _requested_symbols(kwargs.get("symbols")) if mode == "symbols" else None
+        if mode == "symbols" and not names:
+            return ToolResult(False, error="symbols 模式需要非空符号名数组，先用 mode=outline 获取符号名")
         if full_path.is_dir():
             if mode != "range":
                 return ToolResult(False, error="结构读取需要文件路径，请先用 glob 定位文件")
@@ -1888,10 +1893,7 @@ def _make_file_preview(tool_name: str):
             if mode == "outline":
                 desc = label + " (符号大纲)"
             elif mode == "symbols":
-                names = tool_args.get("symbols")
-                if isinstance(names, str):
-                    names = [names]
-                count = len({n.strip() for n in names if isinstance(n, str) and n.strip()}) if isinstance(names, list) else 0
+                count = len(_requested_symbols(tool_args.get("symbols")))
                 desc = label + (f" ({count} 个符号)" if count else " (按符号)")
             else:
                 desc = label

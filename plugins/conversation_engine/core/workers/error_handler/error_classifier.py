@@ -141,9 +141,17 @@ BILLING_PATTERNS = [
     "exceeded_current_quota",
     "quota exceeded",
     "usage limit",
+    "freeusagelimiterror",
     "account is deactivated",
     "plan does not include",
 ]
+
+
+def is_billing_message(message: str) -> bool:
+    """重试决策和错误提示使用相同的额度耗尽规则。"""
+    lower = message.lower()
+    return any(pattern in lower for pattern in BILLING_PATTERNS)
+
 
 # 频率限制模式（瞬时，可恢复）
 RATE_LIMIT_PATTERNS = [
@@ -749,7 +757,7 @@ class ErrorClassifier:
         elif status_code == 429:
             # 频率限制
             # 区分瞬时限速和额度耗尽
-            if any(p in error_msg for p in BILLING_PATTERNS):
+            if is_billing_message(error_msg):
                 return result_fn(
                     FailoverReason.billing,
                     retryable=False,
@@ -825,7 +833,7 @@ class ErrorClassifier:
         """根据错误消息模式分类"""
 
         # 计费相关（优先于频率限制）
-        if any(p in error_msg for p in BILLING_PATTERNS):
+        if is_billing_message(error_msg):
             return result_fn(
                 FailoverReason.billing,
                 retryable=False,

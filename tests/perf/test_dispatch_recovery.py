@@ -1,6 +1,7 @@
 """用本地 SSE 驱动真实 CLI，逐轮核对回传证据、参数和落盘结果。"""
 
 import json
+import re
 import subprocess
 import sys
 
@@ -37,7 +38,12 @@ class _Recovery:
             )
         if len(self.trace) == 2:
             return _batch(("fixed", "read", '{"path":"west.txt",}'))
-        return {"content": "82"}
+        # 第三轮若没有看到补读结果，模拟模型再发一次严格 JSON 请求。
+        rows = {m["tool_call_id"]: m["content"] for m in body["messages"] if m["role"] == "tool"}
+        if len(self.trace) == 3 and "fixed" not in rows:
+            return _batch(("retry", "read", '{"path":"west.txt"}'))
+        values = [int(n) for row in rows.values() for n in re.findall(r"queue=(\d+)", row)]
+        return {"content": str(sum(values)) if len(values) == 3 else "证据不足"}
 
 
 @pytest.mark.perf

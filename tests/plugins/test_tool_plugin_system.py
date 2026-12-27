@@ -568,15 +568,14 @@ def register(registry):
         pre_loaded = set(watcher._loaded.get("user-override-plug", set()))
         assert pre_loaded, "watcher 应记录 user 插件工具"
 
-        # spy：记录所有被 unregister 的工具名
-        unregistered: list[str] = []
-        orig_unregister = reg.unregister
+        # 热重载一次发布新表。记录观察者实际可见的状态，核对无关工具的对象身份。
+        before = reg.snapshot()
+        published = []
 
-        def _spy(name):
-            unregistered.append(name)
-            return orig_unregister(name)
+        def observe(_version):
+            published.append(reg.snapshot())
 
-        monkeypatch.setattr(reg, "unregister", _spy)
+        unsubscribe = reg.subscribe(observe)
 
         # 模拟热更新：read 改 cn_name + 新增 readme 工具
         (user_root / "user-override-plug" / "tools" / "override.py").write_text(
@@ -600,12 +599,18 @@ def register(registry):
 """,
             encoding="utf-8",
         )
-        watcher.reload_plugin("user-override-plug")
+        try:
+            assert watcher.reload_plugin("user-override-plug")
+        finally:
+            unsubscribe()
 
-        # 1) 只注销了 user 插件名下旧工具（精准）
-        assert set(unregistered) == pre_loaded, f"应只注销 user 插件旧工具 {pre_loaded}，实际注销 {set(unregistered)}"
-        # 2) 他插件（system）工具未被注销——write 是独立 system 工具
-        assert "write" not in unregistered, "system 工具 write 不应被 unregister"
+        # 1) 不暴露中间状态，观察者一次收到完整的新定义。
+        after = reg.snapshot()
+        assert len(published) == 1 and published[0] == after
+        assert after.keys() == before.keys() | {"readme"}
+        # 2) 旧表中仅目标插件的条目被替换。
+        assert {name for name, old in before.items() if old is not after[name]} == pre_loaded
+        assert before["write"] is after["write"]
         # 3) read 仍由 user 覆盖且内容更新（跨根覆盖保持 + 新代码生效）
         r = reg.get("read")
         assert r is not None and r.source == "plugin:user-override-plug", (
