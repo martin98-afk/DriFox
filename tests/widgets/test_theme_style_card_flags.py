@@ -5,8 +5,8 @@
 角标必须两种都认，否则新主题在卡片上看不出是动态的。
 """
 
-from app.utils import theme_manager as tm
-from app.widgets.cards.settings.theme_style_card import collect_theme_entries, _has_animation
+from plugins.qt_frontend.utils import theme_manager as tm
+from plugins.qt_frontend.widgets.cards.settings.theme_style_card import collect_theme_entries, _has_animation
 
 _TID = "__card_flag__"
 

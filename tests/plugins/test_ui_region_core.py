@@ -4,8 +4,8 @@
 
 import pytest
 
-from app.plugins.contracts.ui_slots import MENU, SlotEntry
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.contracts.ui_slots import MENU, SlotEntry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 

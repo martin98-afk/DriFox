@@ -217,8 +217,8 @@ def test_text_view_overlay_readonly(qtbot=None):
 
 
 def test_profile_choices_uses_declared_service_and_survives_reload(plugin_reload_host, monkeypatch):
-    from app.plugins.capabilities.pool import CapabilityDenied
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     pm, _ = plugin_reload_host
     monkeypatch.setattr(pm, "_SYSTEM_PLUGIN_DIR", _ROOT / "plugins")
@@ -226,8 +226,8 @@ def test_profile_choices_uses_declared_service_and_survives_reload(plugin_reload
         assert pm.rescan_plugin(name)
     reg = CapabilityRegistry()
     monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     page = _load("subagent_page", "subagent_page.py")
     path = _ROOT / "plugins/system-subagent/ui/profile_choices.py"
     spec = importlib.util.spec_from_file_location("profile_choices", path)
@@ -263,8 +263,8 @@ def test_profile_choices_uses_declared_service_and_survives_reload(plugin_reload
 
 
 def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
-    from app.plugins.registries.contribution_registry import ContributionRegistry
-    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.extension_host.registries.contribution_registry import ContributionRegistry
+    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     page = _load("subagent_page", "subagent_page.py")
     monkeypatch.setattr(page, "_persona_choices", lambda: ["none"])

@@ -8,14 +8,14 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 
-from app.widgets.tab_panel import TabItem, TabPanel
+from plugins.qt_frontend.widgets.tab_panel import TabItem, TabPanel
 
 
 @pytest.fixture
 def panel(qtbot):
     from unittest.mock import patch
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定为列表模式：本文件断言的是列表布局 + 折叠态（_list_layout /
     # 紧凑图标）。TabPanel 会恢复上次持久化的模式（Settings.tab_panel_mode），
@@ -652,9 +652,9 @@ def custom_registry(panel):
     manager = MagicMock()
     manager.get_plugin.return_value = MagicMock(is_system=False, overridden_by="")
     with (
-        patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry),
-        patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=manager),
-        patch("app.widgets.tab_panel._get_pinned", return_value=[]),
+        patch("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry),
+        patch("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", return_value=manager),
+        patch("plugins.qt_frontend.widgets.tab_panel._get_pinned", return_value=[]),
     ):
         panel.refresh_ui_plugins()
         yield registry
@@ -682,7 +682,7 @@ def test_custom_plugin_grid_survives_refresh(panel, custom_registry, compact):
 def test_custom_plugin_grid_activates_entry_once(panel, custom_registry, compact):
     panel.set_collapsed(compact)
     with (
-        patch("app.widgets.tab_panel._PluginGridMenu") as grid,
+        patch("plugins.qt_frontend.widgets.tab_panel._PluginGridMenu") as grid,
         patch.object(panel, "_on_ui_plugin_clicked") as activate,
     ):
         grid.return_value.width.return_value = grid.return_value.height.return_value = 100

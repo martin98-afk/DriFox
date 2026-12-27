@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.contracts.message_layout import ORIGINAL, OutputMode, register_output_mode, selected_mode
-from app.plugins.managers.plugin_config_store import PluginConfigStore
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.contracts.message_layout import ORIGINAL, OutputMode, register_output_mode, selected_mode
+from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 NAME = 'system-message-output'
 PATH = Path(__file__).resolve().parents[2] / 'plugins' / NAME
@@ -12,7 +12,7 @@ PATH = Path(__file__).resolve().parents[2] / 'plugins' / NAME
 
 @pytest.mark.parametrize('legacy,expected', [(True, 'focus-summary'), (False, 'original')])
 def test_load_choose_reload_unload(qapp, qtbot, monkeypatch, tmp_path, output_config_schema, legacy, expected):
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     monkeypatch.setattr(cfg.ui_compact_tool_area, 'value', legacy)
@@ -49,7 +49,7 @@ def test_plugin_host_imports_only_sdk_capabilities_and_settings_controls():
             if isinstance(node, ast.Import):
                 assert all(not alias.name.startswith('app.') for alias in node.names), file
             elif isinstance(node, ast.ImportFrom) and (node.module or '').startswith('app.'):
-                assert node.module == "app.plugins.sdk", file
+                assert node.module == "drifox_zero.sdk", file
                 allowed = {"caps_for"}
                 if file.name == "settings.py":
                     allowed.update({"BodyLabel", "CaptionLabel", "RadioButton", "StrongBodyLabel"})
@@ -57,16 +57,16 @@ def test_plugin_host_imports_only_sdk_capabilities_and_settings_controls():
 
 
 def test_dynamic_summaries(qapp, monkeypatch):
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
     import importlib.util
     sandbox = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, 'get_instance', lambda: sandbox)
     spec = importlib.util.spec_from_file_location('summary_test_files', PATH.parent / 'system-core/tools/file_tools.py')
     files = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(files)
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
     files.register(_PluginRegistryProxy(sandbox, 'system-core'))
-    from app.plugins.contracts.message_layout import summary_items
+    from plugins.qt_frontend.contracts.message_layout import summary_items
 
     reg = UIPluginRegistry()
     assert reg.load_plugin(NAME, PATH)
@@ -77,7 +77,7 @@ def test_dynamic_summaries(qapp, monkeypatch):
                            arguments={'path': p, 'token': 'secret'}, result='private result') for n, p in zip(names, paths)]
             return summary_items(['tool'] * len(blocks), blocks)
         mixed = items(['grep', 'read', 'read', 'list', 'read', 'glob'], ['dir', 'a', 'b', 'dir', 'c', 'dir'])
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
         tools = ToolRegistry.get_instance()
         tools.register('dfx_test_archive', {}, cn_name='归档', source='plugin:test-summary', danger='safe')
         try:

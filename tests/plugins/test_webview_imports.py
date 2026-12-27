@@ -8,9 +8,9 @@ from types import ModuleType
 from PyQt5.QtCore import QUrl
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.plugins.sdk import WebView
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from drifox_zero.sdk import WebView
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tools.eol_guard import write_text_keep_eol
 
 _ROOT = """from PyQt5.QtWebEngineWidgets import QWebEngineView as EntryView
@@ -210,7 +210,7 @@ def test_remote_servo_uses_explicit_connect_proxy(qtbot, monkeypatch):
         monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy.server_port}")
         monkeypatch.setenv("no_proxy", "")
         # 代理配置由子进程启动时继承，不能复用上个用例创建的远程宿主。
-        monkeypatch.setattr("app.widgets.servo_view._global_plugin_servo_owner", None)
+        monkeypatch.setattr("plugins.qt_frontend.widgets.servo_view._global_plugin_servo_owner", None)
         view = WebView()
         qtbot.addWidget(view)
         view.setUrl(QUrl("http://proxy-test.invalid/page"))

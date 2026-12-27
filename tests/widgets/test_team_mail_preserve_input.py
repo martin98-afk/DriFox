@@ -23,17 +23,18 @@ import pytest
 
 
 _PATCHES = [
-    "app.main_widget.CommandManager.get_instance",
-    "app.main_widget.get_model_capabilities",
+    "plugins.conversation_engine.core.commands.command_manager.CommandManager.get_instance",
+    "plugins.qt_frontend.main_widget.get_model_capabilities",
     "PyQt5.QtCore.QTimer.singleShot",  # _on_send_clicked / _process_team_task 内部 from PyQt5.QtCore import QTimer
 ]
 
 def _make_main_widget_instance():
     """构造跳过 __init__ 的 OpenAIChatToolWindow 实例（重依赖隔离）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._is_destroyed = False
+    inst._is_new_chat_draft = False
     inst._window_id = "win_test"
     inst._exclusive_ui_modes = set()
     inst._attachments = []
@@ -70,8 +71,8 @@ def _make_main_widget_instance():
 def _patch_send_dependencies():
     """patch _on_send_clicked 内部依赖：命令管理器 / 模型能力 / 延迟发送定时器"""
     stack = ExitStack()
-    stack.enter_context(patch("app.main_widget.CommandManager.get_instance", return_value=MagicMock()))
-    stack.enter_context(patch("app.main_widget.get_model_capabilities", return_value={}))
+    stack.enter_context(patch("plugins.conversation_engine.core.commands.command_manager.CommandManager.get_instance", return_value=MagicMock()))
+    stack.enter_context(patch("plugins.qt_frontend.main_widget.get_model_capabilities", return_value={}))
     # _on_send_clicked / _process_team_task 内部 from PyQt5.QtCore import QTimer
     stack.enter_context(patch("PyQt5.QtCore.QTimer.singleShot"))
     return stack
@@ -84,7 +85,7 @@ def _patch_send_dependencies():
 
 def test_process_team_task_passes_preserve_input(qapp):
     """⚠️ 核心约束：团队邮件自动发送必须 preserve_input=True，禁止清空用户输入框"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     inst = _make_main_widget_instance()
     inst._team_processing = True  # _check_and_process_pending 置位语义
@@ -140,9 +141,9 @@ def test_on_send_clicked_preserve_input_keeps_input_area(qapp):
 
 @pytest.mark.parametrize("event", ["SessionSend", "SubAgentFinished", "PluginReminder"])
 def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.conversation.message_content import find_turn_index, get_user_round_ranges, group_messages_for_display
-    from app.widgets.question_edge_navigator import locate_question_batch, question_previews
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.message_content import find_turn_index, get_user_round_ranges, group_messages_for_display
+    from plugins.qt_frontend.widgets.question_edge_navigator import locate_question_batch, question_previews
 
     inst = _make_main_widget_instance()
     session = ChatSession()
@@ -155,7 +156,7 @@ def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
     assert turn_id and inst._append_assistant_message.return_value._turn_id == turn_id
 
     # 走后台预处理的真实会话写入路径，替代外部模型请求。
-    from app.core.engines.ui.engine import _PreSendWorker
+    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
 
     def send(text, **kwargs):
         worker = _PreSendWorker(
@@ -247,7 +248,7 @@ def test_first_send_on_new_tab_keeps_event_loop_responsive(qtbot, cancel):
             inst._deferred_send_pending = 0
         ready.set()
 
-    with patch("app.main_widget.CommandManager.get_instance") as commands:
+    with patch("plugins.conversation_engine.core.commands.command_manager.CommandManager.get_instance") as commands:
         commands.return_value.execute.return_value = None
         inst._on_send_clicked("第一条消息", preserve_input=True)
     assert inst._deferred_send_pending == 1 and not ready.is_set()

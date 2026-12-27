@@ -4,9 +4,9 @@ import threading
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from plugins.foundation.capabilities import ui_core
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 def test_provider_change_refreshes_held_pool_and_hostless_cache():

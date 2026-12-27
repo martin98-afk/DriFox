@@ -21,12 +21,11 @@ from unittest.mock import ANY, MagicMock
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 
 
 def _make_host() -> PluginHostService:
     svc = PluginHostService.__new__(PluginHostService)
-    QObject.__init__(svc)
     svc._agent_manager = None
     # [T31] __new__ 绕过 __init__，补延迟队列/LSP 幂等标志
     import threading
@@ -67,14 +66,14 @@ def deferred_spied(monkeypatch):
     monkeypatch.setattr(svc, "_start_plugin_watcher", lambda: None)
 
     # _do_deferred 内部函数级 import 的模块依赖 → patch 源模块
-    import app.plugins.builtin_reloaders as br
-    import app.plugins.kernel as kernel
-    import app.plugins.loaders.plugin_tool_loader as ptl
-    import app.plugins.loaders.provider_loader as pl
-    import app.plugins.loaders.runtime_component_loader as rcl
-    import app.plugins.registries.provider_registry as pr
-    import system_im_service as gs
-    import app.core.lsp.lsp_manager as lm
+    import plugins.extension_host.builtin_reloaders as br
+    import drifox_zero.kernel as kernel
+    import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
+    import plugins.conversation_engine.loaders.provider_loader as pl
+    import plugins.extension_host.loaders.runtime_component_loader as rcl
+    import plugins.conversation_engine.registries.provider_registry as pr
+    import im_services.gateway as gs
+    import plugins.tool_runtime.lsp.lsp_manager as lm
 
     monkeypatch.setattr(br, "bind_runtime", lambda *a, **k: None)
     monkeypatch.setattr(br, "register_builtin_reloaders", lambda *a, **k: None)
@@ -148,7 +147,7 @@ class TestLspOnDemandStart:
 
         # fixture patch 的 get_lsp_manager 返回同一 MagicMock，直接取回校验：
         # 注册仍发生，预热不发生
-        import app.core.lsp.lsp_manager as lm
+        import plugins.tool_runtime.lsp.lsp_manager as lm
 
         lsp_mgr = lm.get_lsp_manager()
         assert lsp_mgr.initialize.called, "启动延迟链应注册 LSP 服务器"
@@ -159,9 +158,9 @@ class TestInitMcpConnectionsSemantics:
     """_init_mcp_connections 真实守卫语义（调用链 spy 之外的内在正确性）"""
 
     def test_connects_enabled_servers(self, monkeypatch):
-        import app.tools.mcp_tools as mt
-        import app.plugins.managers.plugin_manager as pmm
-        import app.utils.config as cfgmod
+        import plugins.tool_runtime.toolkit.mcp_tools as mt
+        import plugins.extension_host.managers.plugin_manager as pmm
+        import plugins.foundation.utils.config as cfgmod
 
         svc = _make_host()
 
@@ -182,10 +181,10 @@ class TestInitMcpConnectionsSemantics:
 
     @pytest.mark.parametrize("existing", [False, True])
     def test_disabled_servers_only_sync_existing_client(self, monkeypatch, existing):
-        from app.core.services import mcp_sdk_bootstrap
-        from app.plugins.managers.plugin_manager import PluginManager
-        from app.tools.mcp_tools import MCPClientManager
-        from app.utils.config import Settings
+        from plugins.tool_runtime.runtime import mcp_sdk_bootstrap
+        from plugins.extension_host.managers.plugin_manager import PluginManager
+        from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+        from plugins.foundation.utils.config import Settings
 
         svc = _make_host()
         monkeypatch.setattr(svc, "_discover_mcp_servers", lambda: None)
@@ -214,8 +213,8 @@ class TestInitMcpConnectionsSemantics:
         warmup.assert_called_once_with()
 
     def test_skip_when_global_off(self, monkeypatch):
-        import app.tools.mcp_tools as mt
-        import app.utils.config as cfgmod
+        import plugins.tool_runtime.toolkit.mcp_tools as mt
+        import plugins.foundation.utils.config as cfgmod
 
         svc = _make_host()
 
@@ -231,7 +230,7 @@ class TestInitMcpConnectionsSemantics:
         mcp_mgr.connect_all_background.assert_not_called()
 
     def test_skip_when_already_connected(self, monkeypatch):
-        import app.tools.mcp_tools as mt
+        import plugins.tool_runtime.toolkit.mcp_tools as mt
 
         svc = _make_host()
 

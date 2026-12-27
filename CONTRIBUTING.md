@@ -32,24 +32,19 @@ This project is a Python desktop AI assistant built with PyQt5. It has its own e
 DriFox/
 ├── main.py                    # Entry point
 ├── cli.py                     # CLI entry
-├── app/
-│   ├── main_widget.py         # Main window (OpenAIChatToolWindow)
-│   ├── side_dock_area.py      # Floating window container (ToolPopupDialog)
-│   ├── agents/                # Agent definitions (Markdown + YAML)
-│   ├── skills/                # Built-in skills (SKILL.md format)
-│   ├── tools/                 # Tool implementations
-│   ├── core/                  # Core engine
-│   │   ├── conversation/
-│   │   │   └── backend.py     # ChatBackend: sole backend facade (HTTP+SSE / IM / card bridge)
-│   │   ├── context/           # Context tier pipeline (builder, budget, tool prune)
-│   │   ├── hooks/
-│   │   │   └── hook_manager.py
-│   │   └── agent.py
-│   ├── plugins/
-│   │   ├── contracts/         # EngineHost & capability contracts
-│   │   └── capabilities/      # Capability catalog
-│   └── widgets/               # UI components
-├── plugins/                   # System plugins (providers, tools, UI, gateways)
+├── drifox-zero/               # Standalone standard library plugin engine
+│   ├── drifox_zero/           # Context, scopes, capabilities, discovery and reload
+│   └── tests/                 # Can run with python -I -S
+├── plugins/
+│   ├── qt_frontend/           # Desktop entry, windows, widgets and live UI updates
+│   ├── conversation_engine/   # Conversations, sessions and model contracts
+│   ├── session_storage/       # Persistence and history
+│   ├── tool_runtime/          # Tools, tasks, team, MCP and LSP
+│   ├── extension_host/        # Component loaders, installation and file monitoring
+│   ├── foundation/            # Application configuration, state and infrastructure
+│   ├── integrations/          # Platform contracts, authentication and sync
+│   ├── cli/                   # CLI implementation
+│   └── system-*/              # Bundled extensions, including IM
 ├── .drifox/                   # App data (sessions.db, skills, backups)
 └── pyproject.toml + uv.lock   # Dependencies (managed with uv)
 ```

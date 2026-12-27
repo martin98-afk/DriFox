@@ -3,7 +3,7 @@
 
 背景：能力声明六键（声明_支持思考/图像/上下文长度/最大输出/思考参数/思考强度）
 曾常驻渲染在模型参数卡（P1-9 段三）。用户决策：参数卡不再显示，声明能力
-继续走后端 resolve 链（app/core/modelmeta/model_capabilities.py，零改动）。
+继续走后端 resolve 链（plugins/conversation_engine/core/modelmeta/model_capabilities.py，零改动）。
 
 两道红线：
 1. 六键一个都不许渲染成控件（含 set_config 的常驻补齐路径）
@@ -12,7 +12,7 @@
 """
 
 import pytest
-from app.ui import BodyLabel
+from plugins.qt_frontend.qt import BodyLabel
 
 DECL_KEYS = (
     "声明_支持思考",
@@ -27,7 +27,7 @@ DECL_KEYS = (
 @pytest.fixture()
 def card(qapp):
     """qapp 用 tests/conftest.py 的 session 级共享单例（勿自建 QApplication）。"""
-    from app.widgets.cards.settings.model_config_card import ModelConfigCard
+    from plugins.qt_frontend.widgets.cards.settings.model_config_card import ModelConfigCard
 
     return ModelConfigCard()
 

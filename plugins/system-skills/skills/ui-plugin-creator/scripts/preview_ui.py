@@ -4,11 +4,11 @@ import argparse
 import ast
 import json
 import os
-from pathlib import Path
 import runpy
 import sys
 import tempfile
 import time
+from pathlib import Path
 from uuid import uuid4
 
 
@@ -64,10 +64,9 @@ def wait_for_page(widget) -> None:
 
 
 def render(entry, position: str, folder: Path) -> None:
+    from drifox_zero.sdk import theme_manager
     from PyQt5.QtCore import QCoreApplication, QEvent
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
-
-    from app.plugins.sdk import theme_manager
 
     host = QWidget()
     host.setObjectName("previewHost")
@@ -98,29 +97,11 @@ def render(entry, position: str, folder: Path) -> None:
 
 
 def preview(root: Path, name: str, out: Path, entry_id: str) -> None:
+    from drifox_zero.application import launch
     from PyQt5.QtWidgets import QApplication
 
-    from app.plugins.capabilities import catalog
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
     app = QApplication.instance() or QApplication(["DriFox UI preview"])
-    manager = PluginManager.get_instance()
-    info = manager._scan_one_plugin_dir(root, "user", activate=False)
-    if not info or info.load_blocked or not info.has_component("ui"):
-        raise ValueError("宿主拒绝加载，请检查清单、API 版本和 UI 目录")
-    if info.manifest_warnings:
-        raise ValueError(f"清单有问题 {info.manifest_warnings}")
-    unknown = catalog.unknown_declared(info.manifest.get("capabilities", []))
-    if unknown:
-        raise ValueError(f"未识别的能力 {unknown}")
-    manager._plugins[name] = info
-    registry = UIPluginRegistry.get_instance()
-    try:
-        if not registry.load_plugin(name, root):
-            raise ValueError("真实 UI 注册失败，请查看 register_ui 和导入错误")
-        entries = [(k, v.container, v) for k, v in registry.get_floating_cards().items() if v.plugin_name == name]
-        entries += [(w.window_id, "window", w) for w in registry.get_window_infos() if w.plugin_name == name]
+    with launch("ui-preview", root, name) as entries:
         matches = [e for e in entries if not entry_id or e[0] == entry_id]
         if len(matches) != 1:
             raise ValueError(f"请用 --entry 选择一个已注册的卡片或窗口 {[e[0] for e in entries]}")
@@ -136,9 +117,7 @@ def preview(root: Path, name: str, out: Path, entry_id: str) -> None:
             (pending / "preview.json").write_bytes(json.dumps(receipt, ensure_ascii=False).encode())
             pending.rename(folder)
         print(f"已注册 {name} / {key} ({position})\n{folder / 'narrow.png'}\n{folder / 'wide.png'}")
-    finally:
-        registry.unload_plugin(name)
-        app.processEvents()
+    app.processEvents()
 
 
 def read_receipt(project: Path, name: str) -> dict:
@@ -251,11 +230,15 @@ def main() -> None:
         if out.is_relative_to(root):
             raise ValueError("--out 必须在插件目录外")
         host = args.host_root or next(
-            (p for p in Path(__file__).resolve().parents if (p / "app/plugins/sdk.py").is_file()), None
+            (p for p in Path(__file__).resolve().parents if (p / "drifox-zero/drifox_zero/sdk.py").is_file()), None
         )
-        if host is None or not (host / "app/plugins/sdk.py").is_file():
+        if host is None or not (host / "drifox-zero/drifox_zero/sdk.py").is_file():
             raise ValueError("缺少宿主，请用 DriFox 的 Python 环境并指定 --host-root，或仅运行 --check-only")
         sys.path.insert(0, str(host.resolve()))
+        sys.path.insert(0, str(host.resolve() / "drifox-zero"))
+        from drifox_zero import configure
+
+        configure(host)
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         with tempfile.TemporaryDirectory(prefix="drifox-preview-") as data:
             os.environ["DRIFOX_DATA_DIR"] = data

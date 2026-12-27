@@ -8,7 +8,7 @@
 - 限流：超大文本只显示前 N 行，超大图片按长边缩放载入，超标文件拒绝预览
 
 设计约束（闭包）：
-- 不导入 app.core / app.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
+- 不导入 plugins.conversation_engine.core / plugins.qt_frontend.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
 - 纯 PyQt5 + 插件 SDK，文件读写走 stdlib
 """
 
@@ -91,9 +91,9 @@ try:
 except Exception:  # pragma: no cover
     QGraphicsVideoItem = None
     QVideoWidget = None
-from app.plugins.sdk import TransparentToolButton
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import TransparentToolButton
+from drifox_zero.sdk import AppIcon
+from drifox_zero.sdk import caps_for
 
 from .diffview import (
     DiffModel,
@@ -3894,7 +3894,7 @@ class FilePreviewPage(QWidget):
         try:
             from PyQt5.QtWebChannel import QWebChannel
 
-            from app.plugins.sdk import WebView
+            from drifox_zero.sdk import WebView
 
             web = WebView(self._md_stack)
             web.setAttribute(Qt.WA_TranslucentBackground, True)

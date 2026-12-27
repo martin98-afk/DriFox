@@ -81,7 +81,7 @@ def test_macos_fetch_uses_pinned_host_and_installs_runtime(tmp_path, monkeypatch
     monkeypatch.setattr(fetch_servo_host.urllib.request, "urlopen", download)
     monkeypatch.setattr(servo_macos_runtime, "fetch_runtime", destinations.append)
     host = fetch_servo_host.fetch(tmp_path)
-    tag = (fetch_servo_host.ROOT / "native/servo-host/VERSION").read_text(encoding="utf-8").strip()
+    tag = (fetch_servo_host.ROOT / "plugins/qt_frontend/resources/servo/VERSION").read_text(encoding="utf-8").strip()
     assert requests[0].endswith(f"/{tag}/drifox-servo-host-macos-arm64")
     assert host.read_bytes() == b"servo"
     assert destinations == [tmp_path / "lib"]

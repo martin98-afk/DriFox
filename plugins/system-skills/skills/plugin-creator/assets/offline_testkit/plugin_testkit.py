@@ -3,8 +3,14 @@
 import json
 from pathlib import Path
 
-from app.plugins.capabilities import catalog
-from app.plugins.capabilities.registry import CapabilityRegistry
+import drifox_zero
+
+_kit = Path(__file__).resolve().parent
+if Path(drifox_zero.__file__).resolve().is_relative_to(_kit):
+    drifox_zero.configure(_kit)
+
+from drifox_zero.capabilities import catalog
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 def make_context(plugin_dir, *, surface, values, registry=None):

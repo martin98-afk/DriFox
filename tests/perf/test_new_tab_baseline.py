@@ -60,8 +60,8 @@ class FakePage(QWidget):
 
     def __init__(self):
         super().__init__()
-        from app.utils.config import Settings
-        from app.ui import setFontFamilies
+        from plugins.foundation.utils.config import Settings
+        from plugins.qt_frontend.qt import setFontFamilies
 
         self.cfg = Settings.get_instance()
         setFontFamilies([self.cfg.llm_font_family.value])
@@ -150,8 +150,8 @@ def _rec(win, key: str, ms: float) -> None:
 
 def _install_timing_hooks(monkeypatch):
     """类级计时包装（monkeypatch 自动 restore，不改业务代码）"""
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     def _wrap(cls, name):
         orig = cls.__dict__[name]
@@ -307,7 +307,7 @@ def _spawn_and_measure(tm, source):
 
 @pytest.fixture(scope="module")
 def tab_env():
-    from app.utils.render_env import apply_render_env, default_config_path
+    from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     # 渲染环境 → 环境变量（QT_OPENGL=angle 等，绕开 Intel OpenGL ICD 崩溃路径）
     apply_render_env(default_config_path())
@@ -319,8 +319,8 @@ def tab_env():
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     # module 级手动 monkeypatch（monkeypatch fixture 是 function 级，scope 冲突）
     mp = pytest.MonkeyPatch()
@@ -479,7 +479,7 @@ def test_new_tab_ui_elements_present(tab_env, monkeypatch):
 
     # 批1 断言：batch_install_hover_tooltips 不在窗口同步构造段内执行
     # （build 内为函数级 from-import，须 patch 源模块属性）
-    import app.widgets.simple_hover_tooltip as _sht
+    import plugins.qt_frontend.widgets.simple_hover_tooltip as _sht
 
     calls = []
     monkeypatch.setattr(_sht, "batch_install_hover_tooltips", lambda h: calls.append(1))
@@ -532,8 +532,8 @@ def test_new_tab_ui_elements_present(tab_env, monkeypatch):
 
 
 def test_hidden_welcome_pauses_and_reuses_native_viewer(tab_env, qtbot):
-    from app.widgets.bottom_input_area import SendableTextEdit
-    from app.widgets.message_card import _EmptyWelcomeViewer
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.message_card import _EmptyWelcomeViewer
 
     tm = tab_env["tm"]
     view = tm.spawn_tab(tab_env["w0"], new_session=True)
@@ -567,7 +567,7 @@ def test_two_tabs_context_independence(tab_env):
     # _on_project_selected 依赖历史插件卡片（set_current_project），
     # 主程序中该入口只能从已创建的历史浮动卡触发；测试先按侧栏点击同款
     # 链路（toggle_floating_card）把卡建出来，复现此前置。
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     UIPluginRegistry.get_instance().toggle_floating_card("history-manager", main_widget=win_a)
     _drain(500)
@@ -618,7 +618,7 @@ def test_two_tabs_context_independence(tab_env):
     # 清理：_on_project_selected 会把项目写进全局状态（app_state.json），
     # 残留会污染后续进程的默认项目（w0 继承脏值）。恢复为基线项目。
     try:
-        from app.utils import app_state
+        from plugins.foundation.utils import app_state
 
         app_state.set("current_project", baseline_project)
     except Exception:

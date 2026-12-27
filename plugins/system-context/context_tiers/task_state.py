@@ -2,8 +2,8 @@
 
 import re
 
-from app.plugins.contracts.context_policy import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
-from app.plugins.sdk import count_messages_tokens
+from drifox_zero.sdk import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
+from drifox_zero.sdk import count_messages_tokens
 
 _FIELD = re.compile(
     r"^\s*(?:[-*]\s*)?(目标|任务目标|已确认|已决定|决策|待办|未完成|已完成|取消|goal|decision|todo|done)\s*[:：]\s*(.+)",

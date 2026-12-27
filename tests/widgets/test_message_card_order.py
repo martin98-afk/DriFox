@@ -35,7 +35,7 @@ from pathlib import Path
 
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _ensure_qapp():
@@ -150,7 +150,7 @@ def test_no_anchor_falls_back_to_append():
 
 def test_render_markdown_no_reasoning_front_concat():
     """AST：_render_markdown_to_html_cached 不再前置拼接 reasoning（Bug B 修复 C 层）。"""
-    src_path = Path(__file__).resolve().parent.parent.parent / "app" / "widgets" / "message_card.py"
+    src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "widgets" / "message_card.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
 
     target = None
@@ -241,7 +241,7 @@ def test_append_reasoning_no_block_anywhere_creates_new():
 
 
 def _extract_src() -> str:
-    p = Path(__file__).resolve().parent.parent.parent / "app" / "widgets" / "message_card.py"
+    p = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "widgets" / "message_card.py"
     return p.read_text(encoding="utf-8")
 
 
@@ -352,7 +352,7 @@ def test_maybe_finish_thinking_moves_out_of_content_placeholder():
 # 方案 D 行为级回归（不触发 DOM，验证 data-order 与 posMap 同尺度）
 # ──────────────────────────────────────────────
 
-from app.widgets.message_card import _count_think_tool_prefix  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import _count_think_tool_prefix  # noqa: E402
 
 
 def _data_order(card: MessageCard, tool_call_id: str) -> float:
@@ -690,12 +690,12 @@ def test_skeleton_cache_version_bumped_for_v34():
 def test_lazy_card_keeps_detached_blocks_and_renders_only_on_mount(qapp, monkeypatch):
     from unittest.mock import Mock
 
-    import app.widgets.message_card as mc
+    import plugins.qt_frontend.widgets.message_card as mc
 
     card = mc.MessageCard(role="assistant")
     card._lazy_rendered = False
-    render = Mock(wraps=mc.content_to_markdown)
-    monkeypatch.setattr(mc, "content_to_markdown", render)
+    render = Mock(wraps=mc.engine_messages.content_to_markdown)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.message_content.content_to_markdown", render)
     source = [{"type": "tool_result", "name": "bulk", "arguments": {"rows": ["<tool>visible"]}}]
     card.set_content(source)
     source[0]["arguments"]["rows"][0] = "caller mutation"

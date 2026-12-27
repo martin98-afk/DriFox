@@ -16,7 +16,7 @@ import pytest
 
 def _make_pm():
     """构造一个最小化、不依赖真实文件系统的 PluginManager 实例。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager.__new__(PluginManager)
     pm._initialized = True
@@ -85,7 +85,7 @@ class TestMcpConfigBomTolerance:
 
     @staticmethod
     def _make_pm_with_mcp():
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         pm = PluginManager.__new__(PluginManager)
         pm._initialized = True
@@ -96,7 +96,7 @@ class TestMcpConfigBomTolerance:
 
     def test_bom_config_parses_and_servers_nonempty(self, tmp_path):
         """带 UTF-8 BOM 的 .mcp.json → 解析成功且 server 列表非空"""
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         mcp_file = tmp_path / "with-bom" / ".mcp.json"
         mcp_file.parent.mkdir()
@@ -113,7 +113,7 @@ class TestMcpConfigBomTolerance:
 
     def test_no_bom_config_unaffected(self, tmp_path):
         """无 BOM 的 .mcp.json → 行为不变（回归）"""
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         mcp_file = tmp_path / "no-bom" / ".mcp.json"
         mcp_file.parent.mkdir()

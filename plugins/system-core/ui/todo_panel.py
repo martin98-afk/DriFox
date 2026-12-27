@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Colors,
     DisclosureMotion,
     ElidedLabel,

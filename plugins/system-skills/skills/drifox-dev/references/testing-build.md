@@ -82,7 +82,7 @@ python build.py                   # Windows + Linux
 
 | 文件 | 字段 |
 |------|------|
-| `app/utils/config.py` | 版本常量 |
+| `plugins/foundation/utils/config.py` | 版本常量 |
 | `pyproject.toml` | version |
 | `dist/installer.iss` | 安装包版本 |
 | `README.md` | 版本徽章 / 说明 |

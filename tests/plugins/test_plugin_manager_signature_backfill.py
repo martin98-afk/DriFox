@@ -15,7 +15,7 @@ import pytest
 
 def _make_pm():
     """最小化 PluginManager 实例（沿用 mcp_cache 测试的构造口径）。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager.__new__(PluginManager)
     pm._initialized = True
@@ -48,7 +48,7 @@ def test_backfill_idempotent_when_already_set():
 
 def test_initialize_hit_defers_signature(monkeypatch):
     """命中路径：签名置 None + singleShot(2000, 补算) 被调度，不同步算。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager.__new__(PluginManager)
     pm._initialized = False

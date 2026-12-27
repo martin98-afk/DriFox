@@ -8,9 +8,9 @@ tests/core/test_message_content_custom.py 与 tests/test_reasoning_content_requi
 
 import pytest
 
-from app.core.conversation import message_content as mc
-from app.plugins.contracts.message_serializer import SerializeContext
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.core.conversation import message_content as mc
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
 from importlib import import_module
 OpenAIChatSerializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer
 
@@ -117,7 +117,7 @@ def test_responses_return_shape_tuple():
 
 def test_register_convention():
     """register(registry) 对称约定：注册 id="openai" 的实例"""
-    from app.plugins.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
     class _FakeReg:
         def __init__(self):

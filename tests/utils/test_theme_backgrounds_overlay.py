@@ -2,7 +2,7 @@
 """backgrounds.overlay 区块解析：normalize 字段、缺省路径"""
 from pathlib import Path
 
-from app.utils.theme_manager import ThemeManager
+from plugins.qt_frontend.utils.theme_manager import ThemeManager
 
 OVERLAY_YAML = """
 name: 测试主题

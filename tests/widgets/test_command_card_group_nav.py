@@ -4,8 +4,8 @@
 分区与列表分隔线一致：置顶 / 内置命令 / UI 插件 / 技能 / 智能体。
 """
 
-from app.widgets.bottom_input_area import SendableTextEdit
-from app.widgets.cards.floating.command_card import CommandCard
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtGui import QKeyEvent
 

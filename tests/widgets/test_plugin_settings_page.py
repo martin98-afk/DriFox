@@ -14,10 +14,10 @@ pytest.importorskip("PyQt5")
 
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.plugins.contracts.plugin_config import parse_config_schema
-from app.plugins.managers.plugin_manager import PluginInfo
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.widgets.cards.settings import plugin_settings_page as page_mod
+from plugins.extension_host.contracts.plugin_config import parse_config_schema
+from plugins.extension_host.managers.plugin_manager import PluginInfo
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.qt_frontend.widgets.cards.settings import plugin_settings_page as page_mod
 
 
 class _FakePM:
@@ -45,7 +45,7 @@ def _info(tmp_path: Path, name: str, **manifest) -> PluginInfo:
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch, qapp):
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     reg = PluginConfigRegistry.get_instance()
     reg.register(
         parse_config_schema(
@@ -75,7 +75,7 @@ def env(tmp_path, monkeypatch, qapp):
     ]
     fake = _FakePM(plugins, enabled={"browser", "git-panel"})
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         classmethod(lambda cls: fake),
     )
     yield fake
@@ -246,8 +246,8 @@ def test_plugin_panes_fill_settings_and_scroll_independently(env, qapp, qtbot, m
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QScrollArea
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: False))
     card = LLMSettingsCard()
@@ -302,7 +302,7 @@ def test_plugin_panes_fill_settings_and_scroll_independently(env, qapp, qtbot, m
 
 
 def test_settings_search_opens_matching_page(env, qapp):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard()
     for query, target in (
@@ -367,7 +367,7 @@ def test_detail_shows_config_form_for_schema_plugin(env, qapp):
     assert detail._form is not None
     assert detail._form._rows["api_key"] is not None
     # 必填缺失在配置页顶部提示
-    from app.ui import CaptionLabel
+    from plugins.qt_frontend.qt import CaptionLabel
 
     texts = [w.text() for w in detail._pages["config"].widget().findChildren(CaptionLabel)]
     assert any("在线 Key" in t for t in texts)
@@ -395,7 +395,7 @@ def test_detail_without_schema_has_permissions_and_about(env, qapp):
 @pytest.fixture()
 def fresh_ui_registry(monkeypatch):
     """每用例独立 UIPluginRegistry（防单例状态污染）"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
@@ -435,8 +435,8 @@ def test_open_custom_settings_pages_follow_theme_without_losing_input(env, qtbot
 
     from PyQt5.QtWidgets import QLineEdit
 
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     class SettingsEditor(QLineEdit):
         def refresh_style(self):
@@ -476,7 +476,7 @@ def test_detail_shows_system_card_frame_custom_card(env, qapp, fresh_ui_registry
     显隐），详情页内嵌没有 CardManager；宿主不显式 show 就会整页空白
     （system-im 设置卡实测踩到）。
     """
-    from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
     class _FrameCard(BaseSettingsCard):
         def __init__(self, parent=None):
@@ -500,7 +500,7 @@ def test_auto_config_card_not_rendered_twice(env, qapp, fresh_ui_registry):
 
     自动卡由 PluginConfigForm 渲染；若也当自定义卡实例化，会出现两份同样的配置面。
     """
-    from app.widgets.cards.settings.plugin_config_card import make_card_class
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_card import make_card_class
 
     fresh_ui_registry.register_settings_card(
         "voice-reply",
@@ -556,7 +556,7 @@ def test_row_and_detail_font_scaled(env, qapp):
 
 def test_about_page_sections(env, qapp):
     """关于页按分组组织：描述独立成段 + 四组标题 + 目录可复制按钮"""
-    from app.ui import PushButton
+    from plugins.qt_frontend.qt import PushButton
 
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)
@@ -697,8 +697,8 @@ def test_context_model_first_and_searchable_collapsed_groups(env, qapp, tmp_path
 
     from PyQt5.QtWidgets import QSpinBox
 
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.widgets.cards.settings.model_picker import ModelPickerRow
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.qt_frontend.widgets.cards.settings.model_picker import ModelPickerRow
 
     name = "system-context"
     manifest = json.loads((Path(__file__).parents[2] / "plugins" / name / ".drifox-plugin/plugin.json").read_text())
@@ -811,7 +811,7 @@ def test_filter_reset_only_selects_once_and_cancels_pending_search(env, qtbot, m
 
 
 def test_selected_row_follows_layout_and_respects_motion(env, qtbot, qapp, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     page = page_mod.PluginSettingsPage()
@@ -904,12 +904,12 @@ def test_plugin_link_reveals_late_row_and_selects_section(env, qapp, tmp_path):
 
 def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_path):
     """同一插件有多个独立页，也能显式跳回设置列表的小页签。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.cards import global_card_controller as controllers
-    from app.widgets.cards.card_container import TopCardContainer
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.cards import global_card_controller as controllers
+    from plugins.qt_frontend.widgets.cards.card_container import TopCardContainer
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     registry = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", registry)

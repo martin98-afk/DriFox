@@ -12,7 +12,7 @@ from itertools import count
 from threading import Lock
 from pathlib import Path
 
-from app.tools.result import ToolResult
+from drifox_zero.sdk import ToolResult
 
 _LEGACY = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
 _RUNTIME = str(Path(__file__).resolve().parents[1] / "runtime.py")

@@ -3,7 +3,7 @@
 
 import pytest
 
-from system_im_core.media import build_user_content
+from im_services.core.media import build_user_content
 
 
 @pytest.fixture()

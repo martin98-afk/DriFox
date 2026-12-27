@@ -13,7 +13,7 @@ exec(
     open(os.path.join(_HERE, "vscroll_recycle_rebuild_repro.py"), encoding="utf-8").read().split("def main()")[0]
 )
 
-import app.main_widget as mw  # noqa: E402
+import plugins.qt_frontend.main_widget as mw  # noqa: E402
 from PyQt5.QtWidgets import QScrollBar  # noqa: E402
 
 win = build_window()

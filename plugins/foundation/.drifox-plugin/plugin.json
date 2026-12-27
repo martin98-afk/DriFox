@@ -1,0 +1,317 @@
+{
+  "name": "foundation",
+  "display_name": {
+    "zh": "应用基础服务"
+  },
+  "description": "负责配置、运行环境、任务、网络、密钥及资源管理服务",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.conversation_engine:context_policy",
+    "service.conversation_engine:provider_profiles",
+    "service.conversation_engine:provider_registry",
+    "service.conversation_engine:request_control",
+    "service.conversation_engine:stream_sink",
+    "service.extension_host:contribution_registry",
+    "service.extension_host:host",
+    "service.extension_host:host_service",
+    "service.extension_host:manager",
+    "service.extension_host:plugin_config_store",
+    "service.extension_host:task_limits",
+    "service.integrations:gateway_platform_registry",
+    "service.integrations:meta_recorder",
+    "service.integrations:provider_vault",
+    "service.integrations:repository",
+    "service.qt_frontend:card_render_core",
+    "service.qt_frontend:controls",
+    "service.qt_frontend:info_bar",
+    "service.qt_frontend:message_card",
+    "service.qt_frontend:registry",
+    "service.qt_frontend:render_env",
+    "service.qt_frontend:render_helpers",
+    "service.qt_frontend:tab_manager",
+    "service.qt_frontend:theme",
+    "service.qt_frontend:webviews",
+    "service.session_storage:session_records",
+    "service.tool_runtime:registry"
+  ],
+  "system_services": {
+    "sdk": {
+      "DEFAULT_DARK_THEME": "configuration.DEFAULT_DARK_THEME",
+      "DEFAULT_LIGHT_THEME": "configuration.DEFAULT_LIGHT_THEME",
+      "EV_PLUGIN_ENTRIES_CHANGED": "events.EV_PLUGIN_ENTRIES_CHANGED",
+      "EV_PROJECT_CHANGED": "events.EV_PROJECT_CHANGED",
+      "EV_THEME_CHANGED": "events.EV_THEME_CHANGED",
+      "EV_WELCOME_TAB_REFRESHED": "events.EV_WELCOME_TAB_REFRESHED",
+      "GitWorktreeDetector": "git_worktree.GitWorktreeDetector",
+      "IMAGE_EXTENSIONS": "constants.IMAGE_EXTENSIONS",
+      "PARAM_SCHEMA": "constants.PARAM_SCHEMA",
+      "UIEventBus": "events.UIEventBus",
+      "WorktreeInfo": "git_worktree.WorktreeInfo",
+      "alpha_tint": "project_meta.alpha_tint",
+      "build_model_http_client": "model_http.build_model_http_client",
+      "build_openai_client": "http_client.build_openai_client",
+      "chat_completion_text": "http_client.chat_completion_text",
+      "clear_cache": "identities.clear_cache",
+      "count_messages_tokens": "tokens.count_messages_tokens",
+      "estimate_tokens": "tokens.estimate_tokens",
+      "extract_project_initials": "project_meta.extract_project_initials",
+      "get_app_data_dir": "paths.get_app_data_dir",
+      "get_local_skills": "resources.get_local_skills",
+      "get_project_color": "project_meta.get_project_color",
+      "get_skill_by_name": "resources.get_skill_by_name",
+      "load_skill": "resources.load_skill",
+      "post_to_main": "info_bar_guard.post_to_main",
+      "provider_quota_exclude_keys": "constants.provider_quota_exclude_keys",
+      "restart_application": "restart.restart_application",
+      "trace_enabled": "startup_probe.trace_enabled",
+      "delay_on_main": "dispatch.call_later",
+      "frontend_attached": "dispatch.frontend_attached"
+    },
+    "provides": {
+      "net.http": {
+        "level": "high",
+        "summary": "通用 HTTP(S) 请求（数据外发）：宿主统一超时/代理/证书/UA，仅 http(s) 协议，响应体限 10MB",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "ui.events": {
+        "level": "low",
+        "summary": "订阅/发布 UI 事件总线（主题切换/欢迎页刷新/全局对话报错 conversation_error 等）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "plugin.read": {
+        "level": "low",
+        "summary": "已安装插件列表/元数据",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.config.read": {
+        "level": "low",
+        "summary": "读本插件自己的配置项，省略键名返回全部生效值",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "plugin.config.write": {
+        "level": "medium",
+        "summary": "写本插件自己的配置项（仅 config_schema 字段或 config_keys 声明的自管键）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "plugin.control": {
+        "level": "high",
+        "summary": "重载/启停其他插件",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "factory"
+        ]
+      },
+      "plugin.enable": {
+        "level": "high",
+        "summary": "启用/禁用其他插件（写配置 + 主线程全组件补载 + plugin_changed；拒绝对自身禁用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.reload_components": {
+        "level": "high",
+        "summary": "插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.deps": {
+        "level": "low",
+        "summary": "查询本插件依赖安装状态（缺失清单/环境问题；安装由插件市场流程负责）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "storage.data_dir": {
+        "level": "low",
+        "summary": "插件持久化数据根目录（插件自拼 plugin_data/<name>/）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "secret.read": {
+        "level": "medium",
+        "summary": "读本插件自己的凭据（系统密钥库，account 自动带 plugin:<name>: 前缀）；可传 fallback_config_key 兼容旧明文配置并懒迁移",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "secret.write": {
+        "level": "medium",
+        "summary": "写本插件自己的凭据（系统密钥库；不可用时返回 False，不落明文磁盘）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "plugin.log": {
+        "level": "none",
+        "summary": "带 plugin=<name> 前缀的 logger",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "open"
+        ]
+      },
+      "state.kv": {
+        "level": "none",
+        "summary": "窗口级 KV 存储（无系统权限）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "window_state"
+        ],
+        "flags": [
+          "open"
+        ]
+      },
+      "cache.purge": {
+        "level": "low",
+        "summary": "清理主程序进程内 LRU 缓存（内存释放）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "task.compute": {
+        "level": "medium",
+        "summary": "受信任的纯 Python 计算，收发字节串，源码版使用独立解释器，打包版使用线程",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "task.background": {
+        "level": "medium",
+        "summary": "在宿主线程池跑插件后台任务（返回 handle：cancelled/progress；完成回调回主线程）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "managed"
+        ]
+      },
+      "app.restart": {
+        "level": "high",
+        "summary": "重启宿主程序（拉起新进程并退出当前实例；销毁性，会丢弃未保存的界面状态）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "config.read": {
+        "level": "medium",
+        "summary": "按 key 读主程序配置项（非敏感标量；不含密钥，密钥走 model.config）",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "get_setting"
+        ]
+      },
+      "config.write": {
+        "level": "medium",
+        "summary": "按 key 写主程序配置项（仅已声明项；密钥类字段一律拒绝）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      }
+    },
+    "extensions": {
+      "diagnostics": "diagnostics",
+      "dispatcher": "dispatcher",
+      "cache_directory": "cache_directory"
+    },
+    "components": {
+      "skills": 50
+    },
+    "manifest_fields": {
+      "task_limits": "dict"
+    },
+    "stable": [
+      "EV_PLUGIN_ENTRIES_CHANGED",
+      "EV_PROJECT_CHANGED",
+      "EV_THEME_CHANGED",
+      "EV_WELCOME_TAB_REFRESHED",
+      "GitWorktreeDetector",
+      "PARAM_SCHEMA",
+      "UIEventBus",
+      "WorktreeInfo",
+      "alpha_tint",
+      "clear_cache",
+      "count_messages_tokens",
+      "estimate_tokens",
+      "extract_project_initials",
+      "get_app_data_dir",
+      "get_local_skills",
+      "get_project_color",
+      "get_skill_by_name",
+      "load_skill",
+      "post_to_main",
+      "provider_quota_exclude_keys",
+      "restart_application"
+    ]
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "constants.py": [
+      "services"
+    ],
+    "infra": [
+      "services"
+    ],
+    "utils": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ]
+  }
+}

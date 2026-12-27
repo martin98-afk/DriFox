@@ -100,9 +100,9 @@ def test_servo_welcome_layout_and_keyboard(panel, qtbot, monkeypatch):
 
     from PyQt5.QtCore import Qt
 
-    import app.widgets.message_card as mc
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.servo_view import servo_host_path
+    import plugins.qt_frontend.widgets.message_card as mc
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要 Servo 宿主")

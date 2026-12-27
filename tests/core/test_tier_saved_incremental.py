@@ -22,10 +22,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.core.context.pipeline import ContextPipeline  # noqa: E402
-from app.core.context.view import ContextView  # noqa: E402
-from app.core.infra import token_estimator  # noqa: E402
-from app.core.infra.token_estimator import count_messages_tokens, per_message_tokens  # noqa: E402
+from plugins.conversation_engine.core.context.pipeline import ContextPipeline  # noqa: E402
+from plugins.conversation_engine.core.context.view import ContextView  # noqa: E402
+from plugins.foundation.infra import token_estimator  # noqa: E402
+from plugins.foundation.infra.token_estimator import count_messages_tokens, per_message_tokens  # noqa: E402
 
 
 def _big_tool(i: int, size: int = 40_000) -> dict:
@@ -113,7 +113,7 @@ def test_three_tiers_no_full_recount(tier_mod, tier_cls, make_msg):
 
 def test_pipeline_saved_semantics_via_replace(monkeypatch):
     """端到端：pipeline.run 产出的 TierStat.saved_tokens == before-after 且 >0。"""
-    from app.plugins.contracts.context_policy import ContextTier, TierOutcome
+    from plugins.conversation_engine.contracts.context_policy import ContextTier, TierOutcome
 
     class _BigToolTier:
         id = "big_tool_stub"
@@ -148,7 +148,7 @@ def test_pipeline_saved_semantics_via_replace(monkeypatch):
 
 def test_circuit_breaker_uses_incremental_saved(monkeypatch):
     """熔断判定走增量 saved：连续无收益（before==after）→ note_failure 计数递增。"""
-    from app.plugins.contracts.context_policy import TierOutcome
+    from plugins.conversation_engine.contracts.context_policy import TierOutcome
 
     class _NoopTier:
         id = "noop"

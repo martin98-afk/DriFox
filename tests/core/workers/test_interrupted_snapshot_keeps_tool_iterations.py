@@ -23,7 +23,7 @@
 本测试使用真实构造器装配状态和模型元数据（不启动线程、不发请求）。
 """
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 _TOOL_CALL_ASSISTANT = {
     "role": "assistant",

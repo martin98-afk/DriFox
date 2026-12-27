@@ -11,7 +11,7 @@ import pytest
 @pytest.fixture()
 def team_env(monkeypatch):
     tmp = Path(tempfile.mkdtemp(prefix="drifox_member_short_id_"))
-    from app.core.team import team_manager as tmm
+    from plugins.tool_runtime.team import team_manager as tmm
 
     monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp))
     tmm.TeamManager.reset_instance()
@@ -81,7 +81,7 @@ class _StubController:
 
 
 def _make_engine(agent_name, session_role, controller, agents):
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     eng = UIEngine.__new__(UIEngine)
     eng._backend = SimpleNamespace(tool_permission_controller=controller)
@@ -101,7 +101,7 @@ def _make_engine(agent_name, session_role, controller, agents):
 
 
 def _agents():
-    from app.core.conversation.agent import Agent
+    from plugins.conversation_engine.core.conversation.agent import Agent
 
     return {
         "plan": Agent(name="plan", description="plan", mode="all", permission={"*": "allow", "write": "deny"}),

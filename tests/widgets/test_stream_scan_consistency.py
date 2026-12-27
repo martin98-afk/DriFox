@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """流式增量扫描（StreamScan）一致性测试（T-017 交付物）。
 
-被测契约（T-012 设计，实现落在 app/widgets/stream_scan.py）：
+被测契约（T-012 设计，实现落在 plugins/qt_frontend/widgets/stream_scan.py）：
     StreamScan.initial() -> StreamScan
     StreamScan.advance(text) -> StreamScan   # text = 追加后的全文；返回态 n == len(text)
                                              # 若 len(text) < n（文本被截短）必须 raise ValueError
@@ -39,11 +39,11 @@ if str(PROJECT_ROOT) not in sys.path:
 # 纯逻辑测试，不建窗口；仍按仓库惯例走 offscreen，避免误开真窗
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-pytest.importorskip("app.widgets.stream_scan", reason="T-014 尚未落地 StreamScan")
+pytest.importorskip("plugins.qt_frontend.widgets.stream_scan", reason="T-014 尚未落地 StreamScan")
 
-from app.widgets.stream_scan import StreamScan  # noqa: E402
+from plugins.qt_frontend.widgets.stream_scan import StreamScan  # noqa: E402
 
-from app.widgets.card_render_core import (  # noqa: E402
+from plugins.qt_frontend.widgets.card_render_core import (  # noqa: E402
     _first_unclosed_chart_fence_pos,
     _has_unclosed_think_or_tool,
     _registered_tag_names_safe,
@@ -51,7 +51,7 @@ from app.widgets.card_render_core import (  # noqa: E402
     _svg_stream_prefix,
     _tail_before_unclosed_block,
 )
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
 
 # 协议标记（注意：源码里就是无空格的 <think / </think / <tool / </tool）
 T_OPEN, T_CLOSE = "<think", "</think"
@@ -531,7 +531,7 @@ def test_full_unclosed_tilde_fence_with_blank_line_inside():
 
 def test_backticks_greedy_non_overlapping_matches_count():
     """```` + ` 逐批追加：backticks 必须与从 0 扫的非重叠口径逐项相等。"""
-    from app.widgets.stream_scan import _collect_backticks
+    from plugins.qt_frontend.widgets.stream_scan import _collect_backticks
 
     text = ""
     state = StreamScan.initial()

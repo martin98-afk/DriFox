@@ -14,8 +14,8 @@ from PyQt5.QtWidgets import QApplication, QWidget
 
 import pytest
 
-from app.widgets.tab_manager_window import TabManagerWindow
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 def _toggle_left_card(tm, card_id):

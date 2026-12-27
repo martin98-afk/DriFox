@@ -7,7 +7,7 @@
 import pytest
 from loguru import logger
 
-from app.plugins.managers.plugin_manager import PluginInfo, PluginManager
+from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
 
 
 
@@ -55,7 +55,7 @@ def test_same_name_override_marked_and_logged(tmp_path, log_capture):
 
 def test_override_disabled_user_skipped(tmp_path, log_capture, monkeypatch):
     """allow_user_override=false → 用户版跳过、系统版生效。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = cfg.allow_user_override.value

@@ -3,7 +3,7 @@
 
 from types import MethodType, SimpleNamespace
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def test_member_session_saves_hook_messages_after_session_start():

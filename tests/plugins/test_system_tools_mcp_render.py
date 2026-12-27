@@ -72,8 +72,8 @@ def test_auth_expired_rendered_with_reauth_hint():
 
 
 def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.utils.utils import get_local_skills, invalidate_skills_cache
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.foundation.utils.utils import get_local_skills, invalidate_skills_cache
 
     class BundledSkills:
         def is_initialized(self):

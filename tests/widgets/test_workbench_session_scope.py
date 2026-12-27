@@ -14,12 +14,12 @@ import pytest
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture(autouse=True)
 def _reset_tab_manager_singleton():
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -39,7 +39,7 @@ def tm_window(qtbot):
 
 @pytest.fixture
 def add_chat(tm_window, monkeypatch):
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     class Chat(QWidget):
         ai_state_changed = pyqtSignal(str)
@@ -60,7 +60,7 @@ def add_chat(tm_window, monkeypatch):
 @pytest.mark.parametrize("mode", ["manual", "auto", "hidden"])
 def test_promote_draft_keeps_live_workbench_and_card_ownership(tm_window, qtbot, mode):
     """首发只登记草稿。窄窗不重新分配左右栏，手动关闭和自动收起仍按原意执行。"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     chat = QWidget()
     chat._window_id = "draft-window"
@@ -222,7 +222,7 @@ def test_auto_expanded_user_switches_to_content_becomes_manual(tm_window, add_ch
 
 
 def test_drop_scope_state_clears_cards_and_plugin_tabs(qapp):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry.get_instance()
     widget = QWidget()

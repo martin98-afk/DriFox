@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.plugins import kernel
+from drifox_zero import kernel
 
 
 class TestKernelRegistration:
@@ -25,7 +25,7 @@ class TestKernelRegistration:
 @pytest.fixture()
 def _patch_plugin_loader(monkeypatch, tmp_path):
     """构造独立插件根 + 旁路 _is_plugin_enabled（与运行时 loader 一致即可）"""
-    from app.plugins.loaders import runtime_component_loader as rcl
+    from plugins.extension_host.loaders import runtime_component_loader as rcl
 
     monkeypatch.setattr(
         rcl,
@@ -43,7 +43,7 @@ class TestLoaderScansGatewayPlugins:
         plug.mkdir(parents=True)
         (plug / "mypt.py").write_text(
             "# -*- coding: utf-8 -*-\n"
-            "from app.plugins.contracts.gateway_platform import GatewayPlatformDef\n"
+            "from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef\n"
             "\n"
             "\n"
             "def _factory(cfg):\n"
@@ -57,8 +57,8 @@ class TestLoaderScansGatewayPlugins:
             "    ))\n",
             encoding="utf-8",
         )
-        from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
         reg = GatewayPlatformRegistry()
         try:
@@ -77,7 +77,7 @@ class TestLoaderScansGatewayPlugins:
         plug.mkdir(parents=True)
         (plug / "_shared.py").write_text(
             "# -*- coding: utf-8 -*-\n"
-            "from app.plugins.contracts.gateway_platform import GatewayPlatformDef\n"
+            "from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef\n"
             "\n"
             "\n"
             "def _factory(cfg):\n"
@@ -93,7 +93,7 @@ class TestLoaderScansGatewayPlugins:
         )
         (plug / "real.py").write_text(
             "# -*- coding: utf-8 -*-\n"
-            "from app.plugins.contracts.gateway_platform import GatewayPlatformDef\n"
+            "from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef\n"
             "\n"
             "\n"
             "def _factory(cfg):\n"
@@ -107,8 +107,8 @@ class TestLoaderScansGatewayPlugins:
             "    ))\n",
             encoding="utf-8",
         )
-        from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+        from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+        from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
         reg = GatewayPlatformRegistry()
         try:
@@ -123,8 +123,8 @@ class TestLoaderScansGatewayPlugins:
 class TestReloaderRegistered:
     def test_reload_gateways_registered_in_builtin(self, monkeypatch):
         """builtin_reloaders 注册的 mapping 含 gateways（与 kernel 对齐）"""
-        from app.plugins import builtin_reloaders as br
-        from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext
+        from plugins.extension_host import builtin_reloaders as br
+        from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext
 
         reg = ComponentReloaderRegistry()
         # 使用独立注册表并验证真实分派，避免触碰其他测试的网关实例。

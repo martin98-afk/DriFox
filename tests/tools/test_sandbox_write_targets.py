@@ -11,7 +11,7 @@ AI 可经 bash 写工作目录外任意位置，绕开「写只在工作目录�
 
 import pytest
 
-from app.tools.sandbox import SandboxConfig, sandbox_check_tool, write_targets
+from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool, write_targets
 
 
 def _cfg(whitelist=None, blacklist=None, enabled=True):

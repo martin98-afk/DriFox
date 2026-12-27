@@ -17,12 +17,12 @@ TeamMail 标记同时用于两种形态，显示语义相反：
 
 from types import MethodType, SimpleNamespace
 
-from app.core.conversation.message_content import (
+from plugins.conversation_engine.core.conversation.message_content import (
     _is_hook_injected_team_mail,
     _is_hook_message,
     group_messages_for_display,
 )
-from app.widgets.ui_helpers import build_node_preview_data
+from plugins.qt_frontend.widgets.ui_helpers import build_node_preview_data
 
 
 def _user(content="用户问题", ts="2026-01-01 09:00:00"):
@@ -54,7 +54,7 @@ def _hook(content="<system-reminder><pre-user-message-hook>系统注入</pre-use
 
 def _mail_preview_data(messages):
     """模拟 main_widget._build_node_to_batch_mapping（MethodType 绑定真实方法）。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     batches = group_messages_for_display(messages)
     fake = SimpleNamespace(_message_batch=batches, _node_batch_map_cache=None)
@@ -209,7 +209,7 @@ class TestGetUserRoundRangesTeamMail:
 
     def test_injected_mail_not_a_round(self):
         """用户A + 注入邮件X + 用户B → 2 个 round，邮件并入下一个 round 的删除范围。"""
-        from app.core.conversation.message_content import get_user_round_ranges
+        from plugins.conversation_engine.core.conversation.message_content import get_user_round_ranges
 
         msgs = [_user("A"), _mail_injected("邮件X"), _user("B")]
         ranges = get_user_round_ranges(msgs)
@@ -220,7 +220,7 @@ class TestGetUserRoundRangesTeamMail:
 
     def test_plain_mail_is_a_round(self):
         """普通任务邮件是真实用户消息 → 独立成 round。"""
-        from app.core.conversation.message_content import get_user_round_ranges
+        from plugins.conversation_engine.core.conversation.message_content import get_user_round_ranges
 
         msgs = [_user("A"), _mail_plain("邮件X"), _user("B")]
         ranges = get_user_round_ranges(msgs)
@@ -230,7 +230,7 @@ class TestGetUserRoundRangesTeamMail:
 
     def test_round_index_matches_display_batches(self):
         """注入邮件场景：round 数 = user batch 数（撤回/差异定位不漂移）。"""
-        from app.core.conversation.message_content import get_user_round_ranges
+        from plugins.conversation_engine.core.conversation.message_content import get_user_round_ranges
 
         msgs = [_user("A"), _mail_injected("邮件X"), _user("B")]
         ranges = get_user_round_ranges(msgs)
@@ -244,7 +244,7 @@ class TestGetUserRoundRangesTeamMail:
         注意：用 PreUserMessage（非 SessionStart —— SessionStart 是会话级，
         不并入任何 round）。
         """
-        from app.core.conversation.message_content import get_user_round_ranges
+        from plugins.conversation_engine.core.conversation.message_content import get_user_round_ranges
 
         pre_hook = {"role": "user", "content": "<reminder>pre</reminder>", "_hook_event": "PreUserMessage"}
         msgs = [_user("A"), pre_hook, _mail_injected("邮件X"), _user("B")]
@@ -254,7 +254,7 @@ class TestGetUserRoundRangesTeamMail:
 
     def test_stop_block_user_still_merged(self):
         """回归：非 TeamMail 的 hook 合成 user（StopBlock）仍并入前一个真实 round。"""
-        from app.core.conversation.message_content import get_user_round_ranges
+        from plugins.conversation_engine.core.conversation.message_content import get_user_round_ranges
 
         stop = {"role": "user", "content": "x", "_hook_event": "StopBlock"}
         msgs = [_user("A"), stop, _user("B")]
@@ -263,7 +263,7 @@ class TestGetUserRoundRangesTeamMail:
 
     def test_plain_session_unchanged(self):
         """回归：无 TeamMail 的普通会话 round_ranges 不变。"""
-        from app.core.conversation.message_content import get_user_round_ranges
+        from plugins.conversation_engine.core.conversation.message_content import get_user_round_ranges
 
         msgs = [_user("A"), _assistant("回复1"), _user("B"), _assistant("回复2")]
         ranges = get_user_round_ranges(msgs)
@@ -279,7 +279,7 @@ class TestGetUserRoundRangesTeamMail:
         import textwrap
         from pathlib import Path
 
-        src_path = Path(__file__).resolve().parent.parent.parent / "app" / "core" / "conversation" / "message_content.py"
+        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "conversation" / "message_content.py"
         tree = ast.parse(src_path.read_text(encoding="utf-8"))
 
         target = None

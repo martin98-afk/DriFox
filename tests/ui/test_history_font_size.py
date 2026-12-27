@@ -7,7 +7,7 @@ def test_history_body_uses_same_font_and_viewport_as_new_reply(ui_app, qtbot):
     from PyQt5.QtGui import QNativeGestureEvent, QWheelEvent
     from PyQt5.QtWidgets import QApplication
 
-    from app.utils.design_tokens import scale_font_size
+    from plugins.qt_frontend.utils.design_tokens import scale_font_size
     from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_history
 
     mw = ui_app["chat_window"]

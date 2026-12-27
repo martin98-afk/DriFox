@@ -2,7 +2,7 @@
 """工作台页签拖拽排序：_reorder_tab 同步 _tab_order / stack / 当前选中页签。"""
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.workbench_panel import WorkbenchPanel
+from plugins.qt_frontend.widgets.workbench_panel import WorkbenchPanel
 
 
 class _Host(QWidget):
@@ -80,7 +80,7 @@ def test_reorder_tab_keeps_order_and_current(qapp):
 def test_drag_flow_moves_tab_with_animation(qapp, monkeypatch):
     from PyQt5.QtCore import QPoint
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
     host, panel, widgets = _make_panel()
@@ -145,7 +145,7 @@ def test_drag_flow_moves_tab_with_animation(qapp, monkeypatch):
 def test_reduced_motion_drops_without_waiting(qapp, monkeypatch):
     from PyQt5.QtCore import QPoint
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: False))
     host, panel, _ = _make_panel()
@@ -190,7 +190,7 @@ def test_tab_wheel_prefers_trackpad_pixels(qapp):
     from PyQt5.QtCore import QPoint, QPointF, Qt
     from PyQt5.QtGui import QWheelEvent
 
-    from app.widgets.workbench_panel import _TabScrollArea
+    from plugins.qt_frontend.widgets.workbench_panel import _TabScrollArea
 
     area = _TabScrollArea()
     bar = area.horizontalScrollBar()

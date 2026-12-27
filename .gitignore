@@ -37,6 +37,7 @@ docs/perf/*
 !docs/perf/perf-ledger.md
 !docs/perf/session-storage.md
 docs/plugins/*
+!docs/plugins/drifox-zero.md
 !docs/plugins/gateway-platforms.md
 !docs/plugins/runtime-engines.md
 !docs/plugins/ui-modules.md

@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.bottom_input_area import SendableTextEdit, _PLACEHOLDER_RE  # noqa: E402
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit, _PLACEHOLDER_RE  # noqa: E402
 
 
 def make_text(n_chars: int, line_len: int = 80) -> str:

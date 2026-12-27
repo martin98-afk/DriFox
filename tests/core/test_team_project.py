@@ -14,7 +14,7 @@
 
 风格对齐 tests/core/test_team_run_id.py：
 - fresh_tm fixture（tmp_path + monkeypatch 隔离 TeamManager）
-- 窗口行为用例用 object.__new__ 轻量实例 + mock _instances，避免完整 UI 初始化
+- 窗口行为用例用 object.__new__ 轻量实例 + mock 窗口注册表，避免完整 UI 初始化
 - 注入点静态校验读 main_widget.py 源码文本
 """
 
@@ -25,7 +25,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 
-_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 
@@ -124,7 +124,7 @@ class TestTeamProjectBroadcast:
     @staticmethod
     def _make_win(agent_name="", run_id="", team_name="", window_id="", project="P0"):
         """object.__new__ 轻量窗口替身（绕过 __init__，仅设广播所需属性）。"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         win._window_id = window_id
@@ -138,8 +138,6 @@ class TestTeamProjectBroadcast:
 
     def test_broadcast_only_to_same_team_members(self, fresh_tm):
         """A4+A6+A7: 广播仅发给同团队（同 run_id）成员；非成员/他团队不受影响。"""
-        from app.main_widget import OpenAIChatToolWindow
-
         # 团队 run_1：sender + member1 + member2（均注册为 default 团队成员）
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01")
         member1 = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02")
@@ -152,7 +150,7 @@ class TestTeamProjectBroadcast:
         for w in (sender, member1, member2, other_team):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch.object(OpenAIChatToolWindow, "_instances", [sender, member1, member2, other_team, nonmember]):
+        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member1, member2, other_team, nonmember]):
             sender._broadcast_team_project("P1")
 
         # 团队级 project 已写入（#5a-fix Plan C：按 run_id 粒度）
@@ -169,14 +167,12 @@ class TestTeamProjectBroadcast:
 
     def test_broadcast_does_not_forward(self, fresh_tm):
         """A4: 广播仅发送方触发一次，接收方不转发（无递归调用）。"""
-        from app.main_widget import OpenAIChatToolWindow
-
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01")
         member1 = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02")
         fresh_tm.join_team(sender._window_id, "build")
         fresh_tm.join_team(member1._window_id, "plan")
 
-        with patch.object(OpenAIChatToolWindow, "_instances", [sender, member1]):
+        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member1]):
             sender._broadcast_team_project("P1")
 
         # 接收方 _apply_team_project 不调用任何转发/广播方法
@@ -190,8 +186,6 @@ class TestTeamProjectBroadcast:
         sender 在项目 P0 广播切到 P1：同团队、同 run_id 但当前项目为 P9 的
         接收方（独立/其他项目窗口）应被跳过，避免 A 项目团队误广播到 B 项目窗口。
         """
-        from app.main_widget import OpenAIChatToolWindow
-
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01", project="P0")
         # 接收方项目与发送方切换前一致（P0）→ 应收到广播
         member_same = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02", project="P0")
@@ -201,7 +195,7 @@ class TestTeamProjectBroadcast:
         for w in (sender, member_same, member_diff):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch.object(OpenAIChatToolWindow, "_instances", [sender, member_same, member_diff]):
+        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member_same, member_diff]):
             sender._broadcast_team_project("P1", prev_project="P0")
 
         # 团队级 project 已写入（#5a-fix Plan C：按 run_id 粒度）
@@ -213,8 +207,6 @@ class TestTeamProjectBroadcast:
 
     def test_broadcast_prev_project_defaults_to_sender_current(self, fresh_tm):
         """P2-B: 未显式传 prev_project 时，兜底用发送方当前项目做一致性校验。"""
-        from app.main_widget import OpenAIChatToolWindow
-
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01", project="P0")
         member_same = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02", project="P0")
         member_diff = self._make_win(agent_name="review", run_id="run_1", window_id="win_03", project="P5")
@@ -222,7 +214,7 @@ class TestTeamProjectBroadcast:
         for w in (sender, member_same, member_diff):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch.object(OpenAIChatToolWindow, "_instances", [sender, member_same, member_diff]):
+        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member_same, member_diff]):
             # 不传 prev_project → 兜底 sender._current_project == "P0"
             sender._broadcast_team_project("P1")
 
@@ -236,7 +228,7 @@ class TestTeamProjectApply:
     @staticmethod
     def _make_target(project="P0"):
         """构造可调用 _apply_team_project 的轻量窗口替身。"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         win._is_destroyed = False
@@ -249,7 +241,7 @@ class TestTeamProjectApply:
         )
         win._project_label = Mock()
         win._memory_card_popup = None
-        win._history_popup_card = None
+        win._history_service = Mock(return_value=None)
         win._current_history_project = project
         win.cfg = SimpleNamespace(enable_tab_manager=SimpleNamespace(value=False))
         win._refresh_project_branch_style = Mock()

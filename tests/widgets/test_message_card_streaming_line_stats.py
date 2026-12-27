@@ -14,8 +14,8 @@ from PyQt5.QtWidgets import QApplication
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 _APP = QApplication.instance() or QApplication(sys.argv)
 
-from app.widgets import message_card as mc  # noqa: E402
-from app.widgets.message_card import MessageCard, _render_tool_streaming_block  # noqa: E402
+from plugins.qt_frontend.widgets import message_card as mc  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard, _render_tool_streaming_block  # noqa: E402
 
 
 class _StubPage:
@@ -136,8 +136,8 @@ def test_update_tool_streaming_fallback_text_without_path(monkeypatch):
 
 
 def test_full_args_keep_badge_until_result(monkeypatch):
-    from app.widgets.render.block_render import render_block
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.block_render import render_block
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     card = _make_card(monkeypatch)
     card.viewer._render_v2 = True

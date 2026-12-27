@@ -16,9 +16,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -34,8 +34,8 @@ def _fresh():
 
 def _api(monkeypatch, plugin="demo", declared=None):
     """取 file.open 门面（显式 declared，不走 manifest 解析）。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("ui")
     pool = CapabilityRegistry.get_instance().build_pool(
@@ -63,8 +63,8 @@ def _opener(calls, accept=True):
 
 
 def test_catalog_registered():
-    from app.plugins.capabilities import catalog
-    from app.plugins.contracts.capabilities import CapabilityLevel
+    from drifox_zero.capabilities import catalog
+    from drifox_zero.contracts.capabilities import CapabilityLevel
 
     spec = catalog.get("file.open")
     assert spec is not None
@@ -103,7 +103,7 @@ def test_register_rejects_bad_args(monkeypatch):
 
 def test_register_denied_without_declaration(monkeypatch):
     """插件未声明 file.open：注册被拒（门控在宿主注册表侧）。"""
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     monkeypatch.setattr(CapabilityRegistry, "resolve_declared", lambda self, plugin: frozenset())
     api = _api(monkeypatch, declared={"file.open"})
@@ -115,7 +115,7 @@ def test_register_denied_without_declaration(monkeypatch):
 
 def test_register_allowed_for_legacy_plugin(monkeypatch):
     """旧插件未写 capabilities 清单（declared=None）按兼容期放行。"""
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     monkeypatch.setattr(CapabilityRegistry, "resolve_declared", lambda self, plugin: None)
     api = _api(monkeypatch)

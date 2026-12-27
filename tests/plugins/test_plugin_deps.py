@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.managers.plugin_manager import PluginInfo
-from app.plugins.plugin_deps import (
+from plugins.extension_host.managers.plugin_manager import PluginInfo
+from drifox_zero.plugin_deps import (
     MAX_DECLARED,
     PLUGIN_NAME_RE,
     PluginDep,
@@ -34,7 +34,7 @@ def _plugin(name: str, version: str = "1.0.0", deps=None) -> SimpleNamespace:
 
 def test_name_re_matches_manager_rule():
     """两处插件名规则必须一致（本模块不能 import PluginManager，靠断言守）。"""
-    from app.plugins.managers.plugin_manager import _PLUGIN_NAME_RE
+    from plugins.extension_host.managers.plugin_manager import _PLUGIN_NAME_RE
 
     assert PLUGIN_NAME_RE.pattern == _PLUGIN_NAME_RE.pattern
 
@@ -293,7 +293,7 @@ def test_load_blocked_includes_plugin_deps_reason():
 
 def test_plugin_deps_reason_not_persisted_in_discovery_cache():
     """门禁结果不进发现缓存：依赖关系可能随安装/禁用变化，缓存里的判定会过期。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = PluginInfo(name="a", manifest={}, path=__import__("pathlib").Path("."))
     info.plugin_deps_reason = "未安装或已禁用 base"
@@ -311,7 +311,7 @@ def _bare_manager(plugins: dict):
     """构造一个只填了 _plugins 的 PluginManager（不扫盘、不读 Settings）。"""
     from pathlib import Path
 
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager.__new__(PluginManager)
     pm._plugins = plugins

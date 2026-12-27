@@ -14,7 +14,7 @@ import time
 os.environ["DRIFOX_DATA_DIR"] = tempfile.mkdtemp(prefix="drifox_close_probe_")
 print("=== PROBE START ===", flush=True)
 
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 _RS = apply_render_env(default_config_path())
 
@@ -30,9 +30,9 @@ app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"
 
 
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.utils.config import Settings  # noqa: E402
-from app.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.foundation.utils.config import Settings  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
 
 settings = Settings.get_instance()
 
@@ -268,7 +268,7 @@ if "--with-title-task" in os.sys.argv:
 log("关窗后晚归回调安全性验证——对已消失窗口提交标题")
 try:
     # 新架构：晚归提交走 session.title.commit，window_id 解析失败即返回 False
-    from app.plugins.capabilities.providers.title_core import _session_title_commit
+    from plugins.qt_frontend.capabilities.title_core import _session_title_commit
 
     commit = _session_title_commit(_wb_ref)
     ok = commit("gone-window", "晚归标题")

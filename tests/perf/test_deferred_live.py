@@ -8,15 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.context.builder import ContextBudgetAllocator
-from app.core.conversation.adapters.ui import UIConversationAdapter
-from app.core.conversation.chat_session import ChatSession
-from app.core.engines.ui.engine import UIEngine, _PreSendWorker
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins import sdk
-from app.tools.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX
-from app.tools.tool_loading import project_tools
-from app.utils.config import Settings
+from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
+from plugins.conversation_engine.core.conversation.adapters.ui import UIConversationAdapter
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.engines.ui.engine import UIEngine, _PreSendWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from drifox_zero import sdk
+from plugins.tool_runtime.toolkit.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX
+from plugins.tool_runtime.toolkit.tool_loading import project_tools
+from plugins.foundation.utils.config import Settings
 from tests.core.test_capability_learning import lab as lab
 
 pytestmark = pytest.mark.perf
@@ -83,7 +83,7 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal", arm="after
 
     blind = case in ("blind", "group", "selector")
     if blind:
-        from app.core.services import capability_hint
+        from plugins.tool_runtime.runtime import capability_hint
 
         monkeypatch.setattr(capability_hint, "suggest", lambda *_: "")
     lab.ex._workdir = str(tmp_path)

@@ -26,8 +26,8 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.message_card import MessageCard  # noqa: E402
-from app.widgets.servo_view import servo_host_path  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.servo_view import servo_host_path  # noqa: E402
 
 
 WIDGET_FENCE = """```widget

@@ -1,0 +1,361 @@
+{
+  "name": "tool_runtime",
+  "display_name": {
+    "zh": "工具运行时"
+  },
+  "description": "负责工具调度、团队、能力学习、执行策略、LSP 与 MCP 服务",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.conversation_engine:action_queue",
+    "service.conversation_engine:agent_policy",
+    "service.conversation_engine:agents",
+    "service.conversation_engine:budget",
+    "service.conversation_engine:completion",
+    "service.conversation_engine:context_policy",
+    "service.conversation_engine:context_settings",
+    "service.conversation_engine:hook_events",
+    "service.conversation_engine:messages",
+    "service.conversation_engine:model_metadata",
+    "service.conversation_engine:pipeline",
+    "service.conversation_engine:selector_data",
+    "service.conversation_engine:session_events",
+    "service.conversation_engine:session_hooks",
+    "service.conversation_engine:usage",
+    "service.extension_host:bind_imports",
+    "service.extension_host:capabilities",
+    "service.extension_host:code_cache",
+    "service.extension_host:host",
+    "service.extension_host:host_service",
+    "service.extension_host:manager",
+    "service.extension_host:plugin_config_store",
+    "service.extension_host:plugin_management",
+    "service.extension_host:roots",
+    "service.extension_host:tool_preflight",
+    "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.foundation:events",
+    "service.foundation:file_operation_recorder",
+    "service.foundation:paths",
+    "service.foundation:resources",
+    "service.foundation:safe_mode",
+    "service.foundation:settings",
+    "service.foundation:tokens",
+    "service.integrations:oauth",
+    "service.integrations:provider",
+    "service.integrations:sync",
+    "service.qt_frontend:common_dialogs",
+    "service.qt_frontend:dispatch",
+    "service.qt_frontend:hook_setting_card",
+    "service.qt_frontend:mcp_confirm_bar",
+    "service.qt_frontend:registry",
+    "service.qt_frontend:window_services",
+    "service.qt_frontend:windows"
+  ],
+  "system_services": {
+    "sdk": {
+      "CapabilityIndex": "capability_index.CapabilityIndex",
+      "DANGER_SAFE": "tool_classifier.DANGER_SAFE",
+      "HARD_PERSIST_LIMIT": "tool_result_persister.HARD_PERSIST_LIMIT",
+      "LINE_ESTIMATE_STEP": "tool_arg_lines.LINE_ESTIMATE_STEP",
+      "MODES": "tool_selection.MODES",
+      "ProcessJob": "process_job.ProcessJob",
+      "RegistryProxy": "sdk_tool_registry.RegistryProxy",
+      "StreamingLineCounter": "tool_arg_lines.StreamingLineCounter",
+      "TeamManager": "team_members.TeamManager",
+      "TemplateManager": "template_manager.TemplateManager",
+      "ToolNameMapper": "tool_names.ToolNameMapper",
+      "ToolResult": "results.ToolResult",
+      "TurnSnapshots": "turn_snapshot.TurnSnapshots",
+      "build_progress_payload": "tool_arg_lines.build_progress_payload",
+      "can_defer": "tool_loading.can_defer",
+      "check_restricted_write": "sandbox.check_restricted_write",
+      "classify_command": "command_safety.classify_command",
+      "classify_tool_danger": "tool_classifier.classify_tool_danger",
+      "compact_tool_schemas": "schemas.compact_tool_schemas",
+      "create_quota_job": "command_runtime.create_quota_job",
+      "extract_partial_path": "tool_arg_lines.extract_partial_path",
+      "get_gateway": "local_mcp_gateway.get_gateway",
+      "is_command_failure": "tool_result_persister.is_command_failure",
+      "local_sentence_vectors": "capability_embeddings.local_sentence_vectors",
+      "make_summarize_from_preview": "tool_metadata.make_summarize_from_preview",
+      "member_ident_matches": "team_members.member_ident_matches",
+      "member_label": "team_members.member_label",
+      "needs_persist": "tool_result_persister.needs_persist",
+      "needs_shell": "command_safety.needs_shell",
+      "normalize_tool_name": "sdk_tool_registry.normalize_tool_name",
+      "prepare_windows_encoding": "command_runtime.prepare_windows_encoding",
+      "project_tools": "tool_loading.project_tools",
+      "run_safe": "command_safety.run_safe",
+      "run_with_shell": "command_safety.run_with_shell",
+      "should_emit_progress": "tool_arg_lines.should_emit_progress",
+      "smart_decode": "command_runtime.smart_decode",
+      "title_job": "capability_hint.title_job",
+      "tool_registry_api": "sdk_tool_registry.tool_registry_api"
+    },
+    "provides": {
+      "subagent.run": {
+        "level": "high",
+        "summary": "派生子代理（ui 面返 manager 实例，tool 面返工具侧 manager）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "subagent"
+        ]
+      },
+      "workdir.read": {
+        "level": "low",
+        "summary": "当前工作目录",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "get_workdir"
+        ]
+      },
+      "workdir.write": {
+        "level": "medium",
+        "summary": "切换工作目录（缓存 + executor + 团队广播 + 事件）",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "set_workdir",
+          "sync_working_directory"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "project.workdir": {
+        "level": "medium",
+        "summary": "写库式持久化项目工作目录（project_workdir 表，与 workdir.write 的会话内切换互补）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "branch.refresh": {
+        "level": "medium",
+        "summary": "失效分支检测缓存并刷新标题栏分支标签（git 分支名变更后调用）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "tool.read": {
+        "level": "low",
+        "summary": "工具注册表元数据查询",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "capability.manage": {
+        "level": "high",
+        "summary": "按用户授权管理常用工具、技能和钩子",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "tool.register": {
+        "level": "high",
+        "summary": "运行时注册插件工具（source 强制 plugin:<name>，插件卸载时按来源自动清理）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "tool.unregister": {
+        "level": "medium",
+        "summary": "注销本插件注册的工具（仅限 source 为自己的工具）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "tool.inject": {
+        "level": "high",
+        "summary": "为本插件注册工具 schema 过滤器（改变模型可见行为）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "factory"
+        ]
+      },
+      "tool.execute": {
+        "level": "high",
+        "summary": "执行任意工具",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "get_tool_executor"
+        ],
+        "style": "value"
+      },
+      "mcp.call": {
+        "level": "high",
+        "summary": "MCP 工具调用",
+        "surfaces": [
+          "tool"
+        ],
+        "legacy": [
+          "mcp"
+        ]
+      },
+      "mcp.register": {
+        "level": "medium",
+        "summary": "注册进程内 MCP server 工具处理器（工具调用在本机执行）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "lsp.query": {
+        "level": "medium",
+        "summary": "LSP 查询",
+        "surfaces": [
+          "tool"
+        ],
+        "legacy": [
+          "lsp"
+        ]
+      },
+      "team.read": {
+        "level": "low",
+        "summary": "团队成员/角色/运行状态",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "team.send": {
+        "level": "medium",
+        "summary": "向团队成员派发任务邮件（写对方邮箱）",
+        "surfaces": [
+          "tool"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "team.manage": {
+        "level": "high",
+        "summary": "管理团队：建队/退出/加人/踢人/群发",
+        "surfaces": [
+          "tool"
+        ],
+        "flags": [
+          "factory"
+        ]
+      },
+      "team.spawn": {
+        "level": "high",
+        "summary": "为团队拉起成员窗口（UI 副作用）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "style": "value"
+      },
+      "process.policy": {
+        "level": "medium",
+        "summary": "按宿主策略准备命令、沙箱和进程配额",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "style": "value"
+      },
+      "process.start": {
+        "level": "high",
+        "summary": "启动后台进程（argv 数组、无 shell；独立于宿主生命周期）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      }
+    },
+    "components": {
+      "mcp": 60,
+      "lsp": 70,
+      "tools": 100,
+      "team_templates": 120
+    },
+    "surfaces": {
+      "tool": {}
+    },
+    "manifest_fields": {
+      "ptc_parallel": "bool"
+    },
+    "stable": [
+      "DANGER_SAFE",
+      "LINE_ESTIMATE_STEP",
+      "RegistryProxy",
+      "TeamManager",
+      "TemplateManager",
+      "ToolResult",
+      "TurnSnapshots",
+      "build_progress_payload",
+      "check_restricted_write",
+      "classify_command",
+      "classify_tool_danger",
+      "extract_partial_path",
+      "get_gateway",
+      "make_summarize_from_preview",
+      "needs_shell",
+      "normalize_tool_name",
+      "run_safe",
+      "run_with_shell",
+      "should_emit_progress",
+      "tool_registry_api"
+    ]
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "execution": [
+      "services"
+    ],
+    "runtime": [
+      "services"
+    ],
+    "team": [
+      "services"
+    ],
+    "toolkit": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "loaders": [
+      "services"
+    ],
+    "sdk_tool_registry.py": [
+      "services"
+    ]
+  }
+}

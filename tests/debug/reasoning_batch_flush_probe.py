@@ -76,7 +76,7 @@ class DelayTailIter:
 def main():
     from PyQt5.QtCore import QThread
 
-    from app.core.workers import chat_worker as cw
+    from plugins.conversation_engine.core.workers import chat_worker as cw
 
     WorkerCls = cw.OpenAIChatWorker
     worker = WorkerCls.__new__(WorkerCls)

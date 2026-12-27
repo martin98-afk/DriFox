@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Optional
 
-from app.plugins.contracts.loop_policy import LoopDecision, LoopState
+from drifox_zero.sdk import LoopDecision, LoopState
 
 
 class DefaultLoopPolicy:

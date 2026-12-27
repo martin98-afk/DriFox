@@ -19,13 +19,13 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture(autouse=True)
 def reset_singleton():
     """每个测试前后重置 TabManagerWindow 单例和 TrayManager 引用"""
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -142,7 +142,7 @@ class TestWindowsResizeBlockingNotification:
         qtbot.addWidget(tm)
 
         # 让 _sip.isdeleted(win) 返回 False（默认会被 MagicMock 拦截返回 truthy）
-        import app.widgets.tab_manager_window as tm_module
+        import plugins.qt_frontend.widgets.tab_manager_window as tm_module
 
         monkeypatch.setattr(tm_module._sip, "isdeleted", lambda w: False)
 
@@ -170,7 +170,7 @@ class TestWindowsResizeBlockingNotification:
         qtbot.addWidget(tm)
 
         # 让 _sip.isdeleted(win) 返回 False（否则 MagicMock 返回 truthy → 跳过）
-        import app.widgets.tab_manager_window as tm_module
+        import plugins.qt_frontend.widgets.tab_manager_window as tm_module
 
         monkeypatch.setattr(tm_module._sip, "isdeleted", lambda w: False)
 
@@ -229,8 +229,8 @@ class TestExternalResizeBlocking:
         """_set_external_resize_blocking(True) 应 stop 两个防抖 timer"""
         # 直接构造 stub window 避免 OpenAIChatToolWindow 重依赖
         # 用 monkeypatch 复制函数体，避开 super() 的类型检查
-        from app.main_widget import OpenAIChatToolWindow
-        from app.utils.theme_refresh import ThemeRefreshCoordinator
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
         class _StubWindow(QWidget):
             def __init__(self):
@@ -281,7 +281,7 @@ class TestExternalResizeBlocking:
         """
         from PyQt5.QtCore import QSize
         from PyQt5.QtGui import QResizeEvent
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         # 直接复制 resizeEvent 函数体的早退分支（去掉 super 链路）
         def _stub_resize_event(self, event):

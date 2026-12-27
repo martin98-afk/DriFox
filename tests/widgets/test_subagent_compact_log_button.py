@@ -11,7 +11,7 @@ Bug（L2 状态层重构 89398da1 引入）：auto_hide/手动关闭紧凑卡后
 谓词闭包绑定桩的字段名（_batch_started/_task_rows），与生产侧谓词表达式一致。
 """
 
-from app.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
 
 class _FakeCompact:

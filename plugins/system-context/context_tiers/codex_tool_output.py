@@ -8,10 +8,20 @@ from __future__ import annotations
 import json
 import re
 
-from app.core.tools.tool_result_persister import ToolResultPersister
-from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
-from app.plugins.contracts.plugin_config import PluginConfigValues
-from app.plugins.sdk import caps_for, prune_skip_tools, resolve_context_limit, tool_registry_api
+from drifox_zero.sdk import (
+    CACHE_NONE,
+    STAGE_INGEST,
+    PluginConfigValues,
+    TierOutcome,
+    caps_for,
+    needs_tool_projection,
+    prune_skip_tools,
+    resolve_context_limit,
+    tool_registry_api,
+    use,
+)
+
+tool_result_persister = use("service.tool_runtime:tool_result_persister")
 
 
 _DEFAULT_TOOL_TOKENS = 10_000
@@ -102,7 +112,7 @@ def _make_persister(view):
     if not sid and root is None:
         return None
     try:
-        return ToolResultPersister(sid, app_data_root=root)
+        return tool_result_persister.ToolResultPersister(sid, app_data_root=root)
     except Exception:
         return None
 

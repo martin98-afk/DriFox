@@ -70,7 +70,7 @@ def test_preferred_sources_tarball_first(ui_modules, monkeypatch):
         },
         "source": {"type": "git-subdir", "url": "https://github.com/o/r", "path": "plugins/demo"},
     }
-    import app.plugins.deps_loader as dl
+    import drifox_zero.deps_loader as dl
 
     monkeypatch.setattr(dl, "current_platform_key", lambda: "win32", raising=False)
     srcs = inst._preferred_sources(meta)

@@ -7,9 +7,9 @@ from uuid import uuid4
 
 import pytest
 
-from app.core.services.capability_experience import records
-from app.plugins import sdk
-from app.plugins.session_events import TurnEvents
+from plugins.tool_runtime.runtime.capability_experience import records
+from drifox_zero import sdk
+from plugins.conversation_engine.session_events import TurnEvents
 from tests.core.test_capability_automatic import direct as direct
 from tests.core.test_capability_learning import lab as lab
 
@@ -215,8 +215,8 @@ def test_method_never_bypasses_boundaries(direct, restriction):
 
 def test_worker_uses_method_for_deferred_tool_without_history_in_session(direct, monkeypatch, qapp):
     from types import SimpleNamespace
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     from tests.core.test_capability_hint import _worker
 
     learn_switch(direct)
@@ -297,7 +297,7 @@ def test_followup_matches_second_file_by_path_and_keeps_separate_proofs(direct):
 
 
 def test_statistical_learning_respects_both_requested_field_and_source(direct):
-    from app.core.services import capability_learning as learning
+    from plugins.tool_runtime.runtime import capability_learning as learning
 
     direct.add("primary", "查询项目快照", lambda: sdk.ToolResult(True, content='{"version":"v3"}'))
     direct.add("secondary", "查询项目快照", lambda: sdk.ToolResult(True, content='{"status":"ready"}'))
@@ -334,7 +334,7 @@ def recall(direct, **args):
 
 
 def test_on_demand_recall_is_small_revocable_and_is_not_itself_reuse(direct, monkeypatch):
-    from app.core.services import capability_learning as learning
+    from plugins.tool_runtime.runtime import capability_learning as learning
 
     card = learn_switch(direct)
     monkeypatch.setattr(learning, "_prior_advice", lambda *_: "")
@@ -497,7 +497,7 @@ def test_lookup_does_not_replace_active_discovery_and_has_a_turn_budget(direct):
 
 def test_compact_hint_opens_one_detail_and_new_failure_revokes_it(direct, monkeypatch):
     import re
-    from app.core.services import capability_methods as methods
+    from plugins.tool_runtime.runtime import capability_methods as methods
 
     learn_switch(direct)
     advise = methods.advise

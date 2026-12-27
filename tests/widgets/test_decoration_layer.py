@@ -10,7 +10,7 @@ _apply_chat_backgrounds 即崩）。修复为 ref.mapTo(self._host, ...)。
 
 import pytest
 
-from app.widgets.decoration_layer import DecorationLayer
+from plugins.qt_frontend.widgets.decoration_layer import DecorationLayer
 
 
 @pytest.fixture()

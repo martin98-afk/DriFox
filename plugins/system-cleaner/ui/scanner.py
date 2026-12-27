@@ -2,7 +2,7 @@
 """数据层 — 缓存目录扫描 + 大小计算 + 异步 Workers
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 os/shutil/stdlib 完成
 """
 
@@ -24,7 +24,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 
 
 def _drifox_dir() -> Path:
-    """获取应用数据目录（与 app.utils.utils.get_app_data_dir 保持一致）
+    """获取应用数据目录（与 plugins.foundation.utils.utils.get_app_data_dir 保持一致）
 
     开发环境: 当前目录/.drifox
     PyInstaller打包: ~/.drifox（用户 home 目录，可写）
@@ -89,7 +89,7 @@ CACHE_DEFS: List[CleanerItem] = [
     CleanerItem("screenshots", "camera", "截图文件", "screenshots", False, True),
     CleanerItem("archived", "archive", "归档会话", "archived", False, False),
     CleanerItem("share_sessions", "upload", "分享会话文件", "share/sessions", False, False),
-    # 工具执行结果缓存:app/core/tool_result_persister.py 写入
+    # 工具执行结果缓存:plugins/tool_runtime/execution/tool_result_persister.py 写入
     # {app_data_dir}/projects/{session_id}/tool-results/,属于可重建的离线缓存。
     CleanerItem("projects", "wrench", "工具缓存结果", "projects", True, True),
 ]
@@ -287,7 +287,7 @@ def _release_memory_light():
     """
     # ── 1. DriFox 内部 LRU 缓存 ──
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         purge = caps_for("cache.purge")
         if purge is not None:

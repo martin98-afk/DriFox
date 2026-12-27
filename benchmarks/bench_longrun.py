@@ -37,8 +37,8 @@ def run(cards: int, switch_sessions: int, switches: int) -> dict:
 
 
 
-    from app.core.conversation.backend import ChatBackend
-    from app.widgets.message_card import MessageCard
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     backend = ChatBackend(window_id="bench-longrun")
     backend.initialize(get_model_config=lambda: {

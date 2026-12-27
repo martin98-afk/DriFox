@@ -28,7 +28,7 @@ import re
 
 import pytest
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     _extract_closed_segments,
     _has_unclosed_chart_fence,
     _last_para_break_outside_fence,
@@ -95,7 +95,7 @@ def test_partial_fence_tail_intercepted():
 
 def test_partial_tag_tail_intercepted():
     """chunk 把 <mood> 切成半截（尾部 "<mo"）时必须拦截。"""
-    from app.widgets.message_card import _has_unclosed_registered_tag
+    from plugins.qt_frontend.widgets.message_card import _has_unclosed_registered_tag
 
     assert _has_unclosed_registered_tag("正文<mood>a</mood>\n下一行<mo"), "半截标签应拦截"
     assert not _has_unclosed_registered_tag("正文<mood>a</mood>"), "完整闭合不受影响"
@@ -105,7 +105,7 @@ def test_first_unclosed_chart_fence_pos():
     """未闭合渲染型 fence 的位置计算：截断点在 fence 开标记处。"""
     # 2026-11 迁移跟进：函数本体已从 message_card.py 移至 card_render_core.py
     # （message_card 的 re-export 列表不再包含它），语义未变，import 路径跟进。
-    from app.widgets.card_render_core import _first_unclosed_chart_fence_pos
+    from plugins.qt_frontend.widgets.card_render_core import _first_unclosed_chart_fence_pos
 
     md = "正文一\n\n```echarts\n{\"a\":1"
     pos = _first_unclosed_chart_fence_pos(md)
@@ -116,7 +116,7 @@ def test_first_unclosed_chart_fence_pos():
 
 def test_tail_before_unclosed_block_cuts_at_fence():
     """差量 tail 截断：未闭合 fence 之前的正文保留，fence 起点之后静默。"""
-    from app.widgets.message_card import _tail_before_unclosed_block
+    from plugins.qt_frontend.widgets.message_card import _tail_before_unclosed_block
 
     tail = "正文一\n\n```echarts\n{\"a\":1"
     cut = _tail_before_unclosed_block(tail)
@@ -133,7 +133,7 @@ _CHART_FENCE = """```echarts
 ```"""
 
 def test_last_closed_fence_end_basic():
-    from app.widgets.card_render_core import _last_closed_fence_end
+    from plugins.qt_frontend.widgets.card_render_core import _last_closed_fence_end
 
     md = "前文\n\n" + _CHART_FENCE
     assert _last_closed_fence_end(md) == len(md), "闭合行结束即 md 末尾"
@@ -143,7 +143,7 @@ def test_last_closed_fence_end_basic():
     assert _last_closed_fence_end("正文没有 fence") == -1
 
 def test_stream_stable_len_crosses_closed_fence():
-    from app.widgets.card_render_core import _compute_stream_stable_len
+    from plugins.qt_frontend.widgets.card_render_core import _compute_stream_stable_len
 
     md = "前言一段。\n\n" + _CHART_FENCE
     assert _compute_stream_stable_len(md) == len(md), "已闭合 fence 属稳定区，基线必须越过"
@@ -152,7 +152,7 @@ def test_stream_stable_len_crosses_closed_fence():
 
 def test_stream_stable_no_duplicate_chart_after_full_render():
     """回归：全量渲染后基线越过闭合 fence，下一轮差量不得再产出该 fence。"""
-    from app.widgets.card_render_core import (
+    from plugins.qt_frontend.widgets.card_render_core import (
         _compute_stream_stable_len,
         _extract_closed_segments,
         _render_stable_segment,
@@ -168,7 +168,7 @@ def test_stream_stable_no_duplicate_chart_after_full_render():
     assert "echarts-container" not in extra, "已渲染的 fence 不得作为新差量段重复产出"
 
 def test_chart_ids_in_extracts_container_ids():
-    from app.widgets.card_render_core import _chart_ids_in
+    from plugins.qt_frontend.widgets.card_render_core import _chart_ids_in
 
     html = (
         '<p>正文</p><div id="echart-0123456789ab" class="echarts-container"></div>'
@@ -183,12 +183,12 @@ def test_chart_ids_in_extracts_container_ids():
 
 @pytest.mark.parametrize("inner_marker", ["```text", "````text", "    ````", "~~~"])
 def test_widget_source_stays_inside_its_fence_across_stream_chunks(inner_marker):
-    from app.widgets.card_render_core import (
+    from plugins.qt_frontend.widgets.card_render_core import (
         _compute_stream_stable_len,
         _render_inline_tail,
         _render_stable_segment,
     )
-    from app.widgets.stream_scan import StreamScan
+    from plugins.qt_frontend.widgets.stream_scan import StreamScan
 
     prefix = "交互预览。\n\n"
     opening = prefix + '````widget\n<div id="preview"></div>\n<script>\n/*\n'

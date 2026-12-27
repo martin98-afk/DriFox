@@ -9,8 +9,8 @@ from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QWheelEvent
 import pytest
 
-from app.widgets.plugin_webview import WebView
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 pytestmark = [pytest.mark.perf, pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")]

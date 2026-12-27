@@ -12,7 +12,7 @@
   （旧数据不再污染团队首问预览）
 """
 
-from app.core.conversation.message_content import normalize_message
+from plugins.conversation_engine.core.conversation.message_content import normalize_message
 
 
 def _team_mail_msg(content="📨 **来自 [build@win_01] 的任务邮件：**\n\n任务内容", role="user"):
@@ -80,12 +80,13 @@ class TestGetTeamFirstQuestionSkipsMigratedMail:
         """会话首条为旧 TeamMail（无标记，经 normalize 迁移后带标记）→ 首问取真实 user 问题"""
         from types import MethodType, SimpleNamespace
 
-        from app.main_widget import OpenAIChatToolWindow  # noqa: F401  （确保导入路径无副作用）
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: F401  （确保导入路径无副作用）
 
-        from app.utils.history_manager import HistoryManager
+        from plugins.session_storage.utils.history_manager import HistoryManager
 
         # 构造 HistoryManager 实例（跳过 __init__，仅测 get_team_first_question 过滤逻辑）
         hm = HistoryManager.__new__(HistoryManager)
+        hm._use_sqlite = False  # 旧记录没有首问索引，验证全量回读分支。
         # 消息列表：旧 TeamMail（无标记）+ 真实用户问题 + assistant 回复
         # 先经 normalize_message 迁移（模拟恢复/加载旧数据路径）
         sessions = [

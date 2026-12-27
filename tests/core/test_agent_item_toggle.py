@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.managers.plugin_manager import PluginManager
+from plugins.extension_host.managers.plugin_manager import PluginManager
 
 
 # ── 测试脚手架 ──────────────────────────────────
@@ -79,7 +79,7 @@ def pm_stub():
 @pytest.fixture(autouse=True)
 def _clear_agent_file_cache():
     """清理模块级 mtime 缓存，防跨用例污染"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     agent_mod._agent_file_cache.clear()
     yield
@@ -91,7 +91,7 @@ def _clear_agent_file_cache():
 
 def test_disabled_item_not_registered(pm_stub, tmp_path):
     """细项停用的智能体不注册：不进 _agents 也不进 _plugin_agents"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     _write_agent_md(tmp_path / "agents" / "alpha.md", "alpha", "kept")
     _write_agent_md(tmp_path / "agents" / "beta.md", "beta", "disabled")
@@ -108,7 +108,7 @@ def test_disabled_item_not_registered(pm_stub, tmp_path):
 
 def test_disabled_item_not_in_prompt(pm_stub, tmp_path):
     """细项停用后 list_subagents 不再包含该智能体（清单渲染由插件按此列举）"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     _write_agent_md(tmp_path / "agents" / "alpha.md", "alpha", "kept")
     _write_agent_md(tmp_path / "agents" / "beta.md", "beta", "disabled")
@@ -124,7 +124,7 @@ def test_disabled_item_not_in_prompt(pm_stub, tmp_path):
 
 def test_disabled_item_yaml_also_filtered(pm_stub, tmp_path):
     """yaml 格式智能体的细项停用同样生效"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     _write_agent_yaml(tmp_path / "agents" / "gamma.yaml", "gamma", "disabled yaml agent")
     pm_stub[1]["disabled"].add("demo:agents:gamma")
@@ -138,7 +138,7 @@ def test_disabled_item_yaml_also_filtered(pm_stub, tmp_path):
 
 def test_enabled_item_still_registered(pm_stub, tmp_path):
     """对照：无停用记录时全量注册（改动不破坏默认行为）"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     _write_agent_md(tmp_path / "agents" / "alpha.md", "alpha", "a")
     _write_agent_md(tmp_path / "agents" / "beta.md", "beta", "b")
@@ -154,7 +154,7 @@ def test_enabled_item_still_registered(pm_stub, tmp_path):
 
 def test_component_off_reload_unloads_existing(pm_stub, tmp_path):
     """「开→关」场景：组件级停用后 reload 卸载已有注册且不重新加载"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     agents_dir = tmp_path / "agents"
     _write_agent_md(agents_dir / "alpha.md", "alpha", "a")
@@ -177,7 +177,7 @@ def test_component_off_reload_unloads_existing(pm_stub, tmp_path):
 
 def test_component_off_skip_load_from_plugins(pm_stub, tmp_path, monkeypatch):
     """重启场景：_load_agents_from_plugins 跳过 agents 组件停用的插件"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     plugin_dir = tmp_path / "demo"
     _write_agent_md(plugin_dir / "agents" / "alpha.md", "alpha", "a")
@@ -196,7 +196,7 @@ def test_component_off_skip_load_from_plugins(pm_stub, tmp_path, monkeypatch):
 
 def test_component_on_after_off_reloads(pm_stub, tmp_path):
     """「关→开」场景：重新启用后 reload 恢复注册（含此前细项停用的）"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     agents_dir = tmp_path / "agents"
     _write_agent_md(agents_dir / "alpha.md", "alpha", "a")
@@ -220,7 +220,7 @@ def test_component_on_after_off_reloads(pm_stub, tmp_path):
 
 def test_set_item_disable_removes_from_registry_and_prompt(pm_stub, tmp_path):
     """set_agent_item_enabled(False)：注册与 prompt 注入同步摘除"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     agents_dir = tmp_path / "agents"
     _write_agent_md(agents_dir / "alpha.md", "alpha", "a")
@@ -239,7 +239,7 @@ def test_set_item_disable_removes_from_registry_and_prompt(pm_stub, tmp_path):
 
 def test_set_item_enable_restores_from_file_cache(pm_stub, tmp_path):
     """set_agent_item_enabled(True)：file_cache 命中路径零 parse 恢复注册"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     agents_dir = tmp_path / "agents"
     _write_agent_md(agents_dir / "alpha.md", "alpha", "a")
@@ -256,7 +256,7 @@ def test_set_item_enable_restores_from_file_cache(pm_stub, tmp_path):
 
 def test_set_item_enable_component_off_rejected(pm_stub, tmp_path):
     """无 file_cache（新进程场景）+ 组件级停用 → 回退 reload 被拦截，返回 False"""
-    import app.core.conversation.agent as agent_mod
+    import plugins.conversation_engine.core.conversation.agent as agent_mod
 
     pm_stub[1]["disabled"].add("demo:agents")
     pm_stub[1]["plugin"] = SimpleNamespace(name="demo", path=tmp_path)
@@ -272,8 +272,8 @@ def test_set_item_enable_component_off_rejected(pm_stub, tmp_path):
 @pytest.fixture
 def cmd_env(monkeypatch, tmp_path):
     """CommandManager 独立实例 + _get_agent_files 打桩到临时目录"""
-    from app.core.commands import builtin_commands as bc
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands import builtin_commands as bc
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     CommandManager.reset_instance()
     cmd_mgr = CommandManager.get_instance()
@@ -294,7 +294,7 @@ def _agent_entries(cmd_mgr, name: str) -> dict:
 
 def test_register_agent_commands_skips_disabled_item(pm_stub, cmd_env):
     """细项停用的智能体不注册 /命令（与 AgentManager 注册期过滤对齐）"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     bc, cmd_mgr = cmd_env
     pm_stub[1]["disabled"].add("demo:agents:beta")
@@ -308,7 +308,7 @@ def test_register_agent_commands_skips_disabled_item(pm_stub, cmd_env):
 
 def test_set_agent_command_enabled_toggle(pm_stub, cmd_env):
     """set_agent_command_enabled 双向：停用摘单条、启用恢复单条，不牵连兄弟"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     bc, cmd_mgr = cmd_env
     bc._register_builtin_agents_as_commands(cmd_mgr)
@@ -324,7 +324,7 @@ def test_set_agent_command_enabled_toggle(pm_stub, cmd_env):
 
 def test_set_agent_command_enabled_blocked_by_component_off(pm_stub, cmd_env):
     """组件级停用期间 set_agent_command_enabled(True) 拒绝注册"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     bc, cmd_mgr = cmd_env
     pm_stub[1]["disabled"].add("demo:agents")
@@ -335,7 +335,7 @@ def test_set_agent_command_enabled_blocked_by_component_off(pm_stub, cmd_env):
 
 def test_cached_agents_skip_disabled_item(pm_stub, cmd_env):
     """重启缓存命中路径：停用细项不因缓存复活（回归：缓存快照绕过禁用集）"""
-    from app.core.commands.command_manager import CommandType
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
 
     bc, cmd_mgr = cmd_env
     pm_stub[1]["disabled"].add("demo:agents:beta")

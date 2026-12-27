@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 _TEST_WID = "win_test"
 
@@ -36,7 +36,7 @@ def capture_singleshot(monkeypatch):
     def _fake(msec, callback):
         calls.append((msec, callback))
 
-    monkeypatch.setattr("app.main_widget.QTimer.singleShot", _fake)
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.QTimer.singleShot", _fake)
     return calls
 
 

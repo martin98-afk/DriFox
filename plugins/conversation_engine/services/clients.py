@@ -1,0 +1,331 @@
+"""嵌入式前端的本地会话连接。
+
+只接受已声明的命令、状态和事件。调用方保存不透明的连接 ID，不能取出引擎、
+执行器或 worker。需要跨进程传输时使用 session.command / state / events。
+"""
+
+from __future__ import annotations
+
+from functools import partial
+from uuid import uuid4
+
+from ..core.conversation.backend import ChatBackend, _put_hook_message
+from ..core.conversation.service import ConversationService
+from ..core.modelmeta.selection import ModelSelection
+
+_COMMANDS = {
+    "set_tool_permission_controller": ChatBackend.set_tool_permission_controller,
+    "ensure_deferred_components": ChatBackend.ensure_deferred_components,
+    "create_session": ChatBackend.create_session,
+    "create_detached_session": ChatBackend.create_detached_session,
+    "register_owned_session": ChatBackend.register_owned_session,
+    "trigger_session_start_hook": ChatBackend.trigger_session_start_hook,
+    "trigger_session_event": ChatBackend.trigger_session_event,
+    "forget_session": ChatBackend.forget_session,
+    "set_current_session": ChatBackend.set_current_session,
+    "switch_session": ChatBackend.switch_session,
+    "set_session_context": ChatBackend.set_session_context,
+    "reset_project_context_dedup": ChatBackend.reset_project_context_dedup,
+    "send_to_session": ChatBackend.send_to_session,
+    "send_message_to_engine": ChatBackend.send_message_to_engine,
+    "deliver_internal_message": ChatBackend.deliver_internal_message,
+    "save_messages_to_session": ChatBackend.save_messages_to_session,
+    "forget_internal_delivery": ChatBackend.forget_internal_delivery,
+    "switch_agent": ChatBackend.switch_agent,
+    "set_current_agent": ChatBackend.set_current_agent,
+    "stop_streaming": ChatBackend.stop_streaming,
+    "cancel_streaming": ChatBackend.cancel_streaming,
+    "cleanup_worker": ChatBackend.cleanup_worker,
+    "provide_question_answer": ChatBackend.provide_question_answer,
+    "approve_tool_permission": ChatBackend.approve_tool_permission,
+    "decide_tool_permission": ChatBackend.decide_tool_permission,
+    "deny_tool_permission": ChatBackend.deny_tool_permission,
+    "execute_skill": ChatBackend.execute_skill,
+    "withdraw_interject": ChatBackend.withdraw_interject,
+    "reclaim_pending_interjects": ChatBackend.reclaim_pending_interjects,
+    "take_recovered_interjects": ChatBackend.take_recovered_interjects,
+    "prepare_memory": ChatBackend._deferred_create_memory_manager,
+    "prepare_tools": ChatBackend._deferred_create_tool_executor,
+    "prepare_engines": ChatBackend._deferred_create_engines,
+    "warm_git": ChatBackend._deferred_warm_git_cache,
+    "warm_lsp": ChatBackend._prewarm_lsp_imports,
+}
+_READS = {
+    "owns_session": ChatBackend.owns_session,
+    "get_current_session": ChatBackend.get_current_session,
+    "get_primary_agents": ChatBackend.get_primary_agents,
+    "get_agent": ChatBackend.get_agent,
+    "session_snapshot": ChatBackend.session_snapshot,
+    "session_removal_busy": ChatBackend.session_removal_busy,
+    "get_session_project": ChatBackend.get_session_project,
+    "get_session_workdir": ChatBackend.get_session_workdir,
+    "get_context_usage_snapshot": ChatBackend.get_context_usage_snapshot,
+    "get_last_cache_stats": ChatBackend.get_last_cache_stats,
+    "resolve_session_for_runner": ChatBackend.resolve_session_for_runner,
+    "session_by_id": ChatBackend._session_by_id,
+    "is_session_pinned": ChatBackend._is_session_pinned,
+    "internal_delivery_is_busy": ChatBackend._internal_delivery_is_busy,
+    "build_session_context": ChatBackend._build_session_context,
+}
+_NOTICES = frozenset({
+    "ui_session_event",
+    "session_run_finished",
+    "background_session_created",
+    "service_question_event",
+    "session_created",
+    "session_changed",
+    "session_event",
+    "session_deleted",
+    "messages_updated",
+    "model_input_captured",
+    "stream_started",
+    "stream_chunk",
+    "stream_finished",
+    "reasoning_content",
+    "tool_call_started",
+    "tool_result_received",
+    "background_tool_result",
+    "permission_requested",
+    "error_occurred",
+    "conversation_error",
+    "context_updated",
+    "tool_executor_ready",
+    "hook_status_changed",
+})
+_clients = {}
+
+
+class Client:
+    """只为绑定的会话保留订阅。无活动接收者时，模型由已保存的选择解析。"""
+
+    def __init__(self, scope_id):
+        self.backend = ChatBackend(window_id=scope_id)
+        self._window_id = scope_id
+        self.listeners = {}
+        self.disconnect = []
+
+    @property
+    def session_manager(self):
+        return self.backend.session_manager
+
+    def initialize(self, workdir=None):
+        self.backend.initialize(
+            get_model_config=self._get_current_model_config,
+            get_session_model_config=self._get_session_model_config,
+            workdir=workdir,
+        )
+
+    def _get_current_model_config(self):
+        resolve = self.listeners.get("model")
+        return resolve() if resolve else ModelSelection()._get_current_model_config()
+
+    def _get_session_model_config(self, sid):
+        resolve = self.listeners.get("session_model")
+        return resolve(sid) if resolve else self._get_current_model_config()
+
+    def selection(self):
+        current = self._get_current_model_config() or {}
+        return ModelSelection({"config_id": current.get("config_id"), "model_name": current.get("模型名称")})
+
+    def _resolve_provider_config(self, provider, model):
+        return self.selection()._resolve_provider_config(provider, model)
+
+    def _resolve_model_config_by_query(self, query, **options):
+        return self.selection()._resolve_model_config_by_query(query, **options)
+
+    def _build_agent_tools_schema(self, agent_name=""):
+        from ..capabilities.tool_core import _model_schema
+
+        return _model_schema(self.backend.tool_executor)(agent_name)
+
+    def _save_messages_to_session(self, messages, task_prompt=""):
+        return self.backend.save_messages_to_session(messages, task_prompt)
+
+    def close(self):
+        for stop in reversed(self.disconnect):
+            stop()
+        self.listeners.clear()
+        self.disconnect.clear()
+        self.backend.cleanup()
+
+    def subscribe(self, event, callback):
+        backend = self.backend
+        if event in _NOTICES:
+            channel = getattr(backend, event)
+            sub = channel.connect(callback)
+            release = partial(channel.disconnect, sub)
+        elif event == "turn":
+            if not isinstance(callback, dict) or not all(callable(fn) for fn in callback.values()):
+                raise TypeError("需要回调表")
+            backend.set_all_callbacks(callback)
+            release = partial(backend.set_all_callbacks, {})
+        elif event in ("model", "session_model"):
+            self.listeners[event] = callback
+            release = partial(self.listeners.pop, event, None)
+        elif event == "terminal":
+            backend.set_session_terminal_hook(callback)
+            release = partial(backend.set_session_terminal_hook, None)
+        elif event == "persist":
+            backend.set_internal_delivery_persistor(callback)
+            release = partial(backend.set_internal_delivery_persistor, None)
+        else:
+            raise ValueError("未知会话事件")
+        self.disconnect.append(release)
+
+        def stop():
+            if release in self.disconnect:
+                self.disconnect.remove(release)
+                release()
+
+        return stop
+
+    def command(self, name, *args, **kwargs):
+        backend = self.backend
+        if name in _COMMANDS:
+            return _COMMANDS[name](backend, *args, **kwargs)
+        if name == "initialize":
+            return self.initialize(*args, **kwargs)
+        if name == "select":
+            return backend.bind_ui_session(*args, **kwargs) is not None
+        if name == "ensure_runner":
+            return backend.ensure_session_runner(*args, **kwargs) is not None
+        if name == "set_project":
+            backend._current_project = args[0]
+        elif name == "replace_sessions":
+            backend._session_manager = args[0]
+        elif name == "queue_hook":
+            return _put_hook_message(backend._hook_message_queue, args[0])
+        elif name == "reload_hooks":
+            return backend.hook_manager.reload_global_hooks(*args, **kwargs)
+        elif name == "trigger_hook":
+            return backend.hook_manager.trigger_event(*args, **kwargs)
+        elif name == "invalidate_prompt":
+            if backend.chat_engine:
+                backend.chat_engine._invalidate_session_system_prompt_cache()
+        elif name == "finalize_stop":
+            import threading
+            from loguru import logger
+
+            callback = args[0]
+            executor = backend.chat_engine.conversation_executor
+            worker = executor.take_stopped_worker()
+
+            def finish():
+                try:
+                    interrupted = executor.finalize_stopped_worker(worker, timeout_ms=None) or []
+                except Exception:
+                    logger.exception("停止会话时读取消息失败")
+                    interrupted = []
+                callback(interrupted)
+
+            threading.Thread(target=finish, daemon=True, name="session-finalize").start()
+        else:
+            raise ValueError("未知会话命令")
+
+    def state(self, name, *args, **kwargs):
+        backend = self.backend
+        if name in _READS:
+            return _READS[name](backend, *args, **kwargs)
+        if name == "selected":
+            return backend._ui_session_id
+        if name == "sessions":
+            return tuple(backend.session_manager.get_all_sessions())
+        if name == "owned":
+            return frozenset(backend._owned_session_ids) | backend._session_runners.keys()
+        if name == "project":
+            return backend.current_project
+        if name == "agent":
+            return backend._ui_agent
+        if name == "callbacks":
+            return tuple(backend._ui_callbacks_wrapped)
+        if name == "memory_ready":
+            return backend.memory_manager is not None
+        if name == "tools_ready":
+            return backend.tool_executor is not None
+        if name == "recorder_ready":
+            return backend.file_recorder is not None
+        if name == "hooks_ready":
+            return backend.hook_manager is not None
+        if name == "schema":
+            return self._build_agent_tools_schema(*args, **kwargs)
+        if name == "engine":
+            engine = backend.chat_engine
+            if engine is None:
+                return None
+            return {"is_streaming": bool(engine.is_streaming), "current_agent": getattr(engine, "current_agent", "")}
+        if name == "runner":
+            runner = backend.session_runner(*args)
+            if runner is None:
+                return None
+            return {"busy": bool(runner.busy), "started_at": getattr(runner, "_run_started_at", None)}
+        if name == "worker":
+            return _worker_state(backend, *args, **kwargs)
+        raise ValueError("未知会话状态")
+
+
+def _worker_state(backend, session_id="", *, details="round"):
+    engine = backend._engine_for_session(session_id)
+    get_worker = getattr(engine, "get_current_worker", None)
+    worker = get_worker() if callable(get_worker) else None
+    if worker is None:
+        return None
+    if details == "approval":
+        return getattr(worker, "_approval_context", None)
+    if details == "cache":
+        if session_id and getattr(worker, "session_id", "") not in (session_id, ""):
+            return None
+        stats = worker.get_cache_stats()
+        return dict(stats) if isinstance(stats, dict) else stats.to_dict() if stats else None
+    from ..core.conversation.projection import current_round
+
+    return {
+        "started_at": getattr(worker, "_run_started_at", None),
+        "messages": current_round(worker, backend.get_current_session(session_id or None)),
+    }
+
+
+def by_scope(scope_id):
+    return next((client for client in tuple(_clients.values()) if client._window_id == scope_id), None)
+
+
+def by_backend(backend):
+    return next((client for client in tuple(_clients.values()) if client.backend is backend), None)
+
+
+def context(host):
+    """会话能力按调用方绑定的作用域路由。未绑定时不借用其他客户端的会话。"""
+    scope_id = getattr(host, "_window_id", "")
+    return (by_scope(scope_id) if scope_id else None) or host
+
+
+def command(token, name, *args, **kwargs):
+    if name == "attach":
+        key = uuid4().hex
+        scope_id = kwargs.get("scope_id") or key
+        if token or by_scope(scope_id) is not None:
+            raise ValueError("会话客户端已经存在")
+        _clients[key] = Client(scope_id)
+        return key
+    if name == "detach":
+        client = _clients.pop(token, None)
+        if client:
+            client.close()
+        return None
+    return _clients[token].command(name, *args, **kwargs)
+
+
+def state(token, name, *args, **kwargs):
+    return _clients[token].state(name, *args, **kwargs)
+
+
+def subscribe(token, name, callback):
+    return _clients[token].subscribe(name, callback)
+
+
+def activity():
+    from drifox_zero.application import exports
+
+    return exports(
+        ConversationService.get_instance(), "add_activity_listener", "remove_activity_listener",
+        "list_active", "activity", "dismiss_error", "stop", "pending_count", "snapshot", "sweep",
+    )

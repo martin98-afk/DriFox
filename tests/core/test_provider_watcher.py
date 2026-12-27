@@ -23,11 +23,11 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.plugins.loaders.provider_loader import (
+from plugins.conversation_engine.loaders.provider_loader import (
     ProviderWatcher,
     load_providers,
 )
-from app.plugins.registries.provider_registry import ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
 
 _TEST_PLUGIN = "watcher-provider-test"
@@ -47,7 +47,7 @@ def _make_provider(root: Path, provider_name: str) -> Path:
     providers_dir.mkdir(parents=True, exist_ok=True)
     py = providers_dir / f"{provider_name}.py"
     py.write_text(
-        "from app.plugins.registries.provider_registry import ProviderDef\n"
+        "from plugins.conversation_engine.registries.provider_registry import ProviderDef\n"
         f"def register(registry):\n"
         f"    registry.register(ProviderDef(name={provider_name!r}, api_url='https://x/v1'))\n",
         encoding="utf-8",

@@ -4,10 +4,10 @@ import sys
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders import provider_loader as loader
-from app.plugins.registries.provider_registry import ProviderRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.conversation_engine.loaders import provider_loader as loader
+from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "entry-lifetime"
@@ -15,8 +15,8 @@ _NAME = "entry-lifetime"
 
 def _entry(name, version, fail=""):
     return f"""
-from app.plugins.sdk import pool_for
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import pool_for
+from plugins.conversation_engine.registries.provider_registry import ProviderDef
 
 def view():
     return pool_for(surface="tool")
@@ -54,8 +54,8 @@ def env(plugin_reload_host, monkeypatch):
     watcher = loader.ProviderWatcher(reg, roots=[root.parent])
     monkeypatch.setattr(loader, "ensure_provider_watcher", lambda: watcher)
     monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     events = []
 
     def record(action, n):

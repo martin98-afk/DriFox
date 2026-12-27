@@ -13,7 +13,7 @@ from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, QP
 from PyQt5.QtGui import QColor, QImage, QMouseEvent, QNativeGestureEvent, QTouchDevice, QTouchEvent, QWheelEvent
 import pytest
 
-from app.widgets.servo_view import (
+from plugins.qt_frontend.widgets.servo_view import (
     ServoView,
     _apply_servo_process_defaults,
     _canvas_options,
@@ -37,7 +37,7 @@ def test_local_canvas_transport(platform):
 
 @pytest.mark.parametrize("case", ("empty", "full", "busy", "retired", "partial", "flood"))
 def test_history_pipe_drain_is_bounded(case):
-    from app.widgets.servo_view import _ChatServoProcess
+    from plugins.qt_frontend.widgets.servo_view import _ChatServoProcess
 
     calls = []
     sizes = iter((0,) if case == "empty" else range(1000, -1, -1) if case == "flood" else (42, 17, 0))
@@ -143,7 +143,7 @@ def test_system_servo_view_ignores_multi_touch_pinch(qtbot, monkeypatch):
 
 
 def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):
-    from app.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
 
     page = WebView()
     qtbot.addWidget(page)
@@ -167,7 +167,7 @@ def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):
 
 
 def test_plugin_page_multi_touch_reaches_servo(qtbot, monkeypatch):
-    from app.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
 
     page = WebView()
     qtbot.addWidget(page)
@@ -249,7 +249,7 @@ def test_hover_uses_the_page_cursor(qtbot, qapp):
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 @pytest.mark.parametrize("from_file", [False, True])
 def test_local_page_loads_relative_assets(qtbot, tmp_path, from_file):
-    from app.widgets.plugin_webview import WebView
+    from plugins.qt_frontend.widgets.plugin_webview import WebView
     from tools.eol_guard import write_text_keep_eol
 
     directory = tmp_path / "中文 空格"
@@ -336,7 +336,7 @@ def test_application_teardown_reaps_live_host(tmp_path):
         from pathlib import Path
         from PyQt5 import sip
         from PyQt5.QtWidgets import QApplication
-        from app.widgets.servo_view import ServoView
+        from plugins.qt_frontend.widgets.servo_view import ServoView
 
         app = QApplication([])
         view = ServoView()
@@ -575,7 +575,7 @@ def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_welcome_glyph_repaints_in_theme_color(qtbot):
     from collections import Counter
-    from app.utils.theme_refresh import welcome_icon_css
+    from plugins.qt_frontend.utils.theme_refresh import welcome_icon_css
 
     view = ServoView()
     qtbot.addWidget(view)
@@ -608,7 +608,7 @@ def test_welcome_glyph_repaints_in_theme_color(qtbot):
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_shared_chat_host_routes_frames_and_isolates_navigation(qtbot, qapp, tmp_path):
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.servo_view import chat_servo_owner
+    from plugins.qt_frontend.widgets.servo_view import chat_servo_owner
 
     class ChatOwner(QWidget):
         _shares_chat_servo = True
@@ -827,7 +827,7 @@ def test_full_frame_copy_keeps_rgba_format_and_owns_pixels(qtbot, monkeypatch):
 def test_chat_servo_owner_is_shared_across_windows(qapp, monkeypatch):
     """全局消息共用同一个 Servo 宿主属主：跨窗口返回同一实例。"""
     from PyQt5.QtWidgets import QWidget
-    from app.widgets import servo_view
+    from plugins.qt_frontend.widgets import servo_view
 
     monkeypatch.delenv("DRIFOX_SHARED_SERVO", raising=False)
     monkeypatch.setattr(servo_view, "_global_chat_servo_owner", None)
@@ -848,7 +848,7 @@ def test_shared_remote_process_closes_last_view_before_idle_reuse(qapp, tmp_path
     import json
 
     from PyQt5.QtCore import QObject
-    from app.widgets.servo_view import _ChatServoProcess
+    from plugins.qt_frontend.widgets.servo_view import _ChatServoProcess
 
     profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
     process = _ChatServoProcess(profile, remote=True)
@@ -880,7 +880,7 @@ def test_parent_deletion_detaches_each_shared_view_once(qapp, tmp_path):
 
     from PyQt5 import sip
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.servo_view import _ChatServoProcess
+    from plugins.qt_frontend.widgets.servo_view import _ChatServoProcess
 
     parent = QWidget()
     profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
@@ -903,8 +903,8 @@ def test_parent_deletion_detaches_each_shared_view_once(qapp, tmp_path):
 def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
     """诊断轮询向 live view 发 debug_stats 并把摘要写入日志。"""
     from PyQt5.QtCore import QObject
-    from app.widgets import servo_view
-    from app.widgets.servo_view import _ChatServoProcess
+    from plugins.qt_frontend.widgets import servo_view
+    from plugins.qt_frontend.widgets.servo_view import _ChatServoProcess
 
     profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
     process = _ChatServoProcess(profile, remote=True)

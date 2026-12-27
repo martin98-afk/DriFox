@@ -2,8 +2,8 @@
 
 import pytest
 
-from app.plugins.loaders import _ast_guard as guard
-from app.plugins.loaders import tool_preflight
+from drifox_zero.loaders import _ast_guard as guard
+from plugins.extension_host.loaders import tool_preflight
 from tools.eol_guard import write_text_keep_eol as write
 
 

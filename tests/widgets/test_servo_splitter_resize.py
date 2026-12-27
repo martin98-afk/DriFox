@@ -5,8 +5,8 @@ from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtWidgets import QSplitter, QWidget
 import pytest
 
-from app.widgets.plugin_webview import WebView
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.plugin_webview import WebView
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
 
 @pytest.fixture
@@ -110,7 +110,7 @@ def test_discard_preview_before_view_reuse(pane, action):
 
 
 def test_release_submits_latest_size_before_returning_to_the_event_loop(pane, qtbot):
-    from app.widgets.splitter_corners import SplitterCornerController
+    from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
 
     splitter, view = pane
     controller = SplitterCornerController(splitter)

@@ -5,8 +5,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from app.plugins.loaders import plugin_tool_loader as loader
-from app.plugins.loaders import tool_preflight as prep
+from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+from plugins.extension_host.loaders import tool_preflight as prep
 from tools.eol_guard import write_text_keep_eol as write
 
 ENTRY = "def register(registry): pass\n" + "# padding\n" * 500
@@ -87,7 +87,7 @@ def test_failed_module_exec_restores_previous_object(entries):
 def test_large_entry_isolated_analysis_matches_host_and_checks_current_policy(entries, ui):
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import _ast_guard as guard
+    from drifox_zero.loaders import _ast_guard as guard
 
     path = entries[0]
     entry = "register_ui" if ui else "register"
@@ -147,7 +147,7 @@ def test_large_entry_falls_back_to_host_analysis_without_losing_checks(entries, 
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import _ast_guard as guard
+    from drifox_zero.loaders import _ast_guard as guard
 
     attempts = []
 

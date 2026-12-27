@@ -50,7 +50,7 @@ def _method_body(src: str, method_name: str) -> str:
 
 
 def test_team_members_use_detached_sessions():
-    src = (REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
     body = _method_body(src, "_create_team_member_session")
     assert "create_detached_session(" in body
     assert "OpenAIChatToolWindow(" not in body and "ToolPopupDialog(" not in body
@@ -59,7 +59,7 @@ def test_team_members_use_detached_sessions():
 
 def test_duplicate_window_routes_to_tab_manager():
     """_duplicate_window 同样必须加入 TabManagerWindow。"""
-    src = (REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
     body = _method_body(src, "_duplicate_window")
     assert "ToolPopupDialog(" not in body, (
         "幽灵窗口源未消除：_duplicate_window 仍会创建独立 ToolPopupDialog"
@@ -70,7 +70,7 @@ def test_duplicate_window_routes_to_tab_manager():
 
 def test_personal_account_row_tab_toggle_removed():
     """个人信息卡片中切换多窗口模式的回调应已移除（多窗口模式已下线）。"""
-    src = (REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "personal_account_row.py").read_text(
+    src = (REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "cards" / "settings" / "personal_account_row.py").read_text(
         encoding="utf-8"
     )
     assert "def _on_tab_toggled" not in src, "个人信息卡片仍存在 _on_tab_toggled，多窗口切换未被下线"
@@ -80,7 +80,7 @@ def test_personal_account_row_tab_toggle_removed():
 def test_llm_settings_card_tab_toggle_removed():
     """LLM 设置卡片中切换多窗口模式的回调应已移除。"""
     src = (
-        REPO_ROOT / "app" / "widgets" / "cards" / "settings" / "llm_settings_card.py"
+        REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "cards" / "settings" / "llm_settings_card.py"
     ).read_text(encoding="utf-8")
     assert "def _on_tab_manager_toggled" not in src, (
         "LLM 设置卡片仍存在 _on_tab_manager_toggled，多窗口切换未被下线"

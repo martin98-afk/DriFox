@@ -55,7 +55,7 @@ def _make_legacy_db(db_dir: str, rows) -> None:
 @pytest.fixture(autouse=True)
 def reset_legacy_flag():
     """迁移是进程内一次性的（类级标记），测试间必须重置否则互相污染"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     ProjectWorkdirRepository._legacy_synced = False
     yield
@@ -64,7 +64,7 @@ def reset_legacy_flag():
 
 @pytest.fixture
 def store(tmp_path):
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     SessionStore._instance = None
     s = SessionStore(str(tmp_path))
@@ -78,8 +78,8 @@ def store(tmp_path):
 
 def test_migrates_legacy_working_dirs(tmp_path):
     """老库 is_working_dir=1 的记录迁到 project_workdir"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.session_store import SessionStore
 
     db_dir = str(tmp_path / "db")
     os.makedirs(db_dir, exist_ok=True)
@@ -114,7 +114,7 @@ def test_migration_is_idempotent_and_respects_user_edits(store):
     import shutil
     import tempfile
 
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     # 直接用当前 store 的库造老表（store fixture 已初始化 sessions.db）
     store._db.execute_sql(
@@ -140,7 +140,7 @@ def test_migration_is_idempotent_and_respects_user_edits(store):
     assert repo.get("P1") == "D:/changed"
 
     # 再 ensure 一次（重置进程内标记，模拟下次启动）：同步重跑，但老值不得覆盖
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     ProjectWorkdirRepository._legacy_synced = False
     assert repo.ensure_table() is True
@@ -153,7 +153,7 @@ def test_late_legacy_rows_are_picked_up_on_next_start(store):
     这正是「打一次性标记」方案会漏掉的情况：老版本继续往 key_documents 写，
     新表却没有。增量同步（ON CONFLICT DO NOTHING）能补上且不覆盖已有值。
     """
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     store._db.execute_sql(
         """
@@ -188,7 +188,7 @@ def test_late_legacy_rows_are_picked_up_on_next_start(store):
 
 def test_legacy_table_without_is_working_dir_column(store):
     """极老的库 key_documents 没有 is_working_dir 列 → 静默跳过，不抛异常"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     store._db.execute_sql(
         """
@@ -208,7 +208,7 @@ def test_legacy_table_without_is_working_dir_column(store):
 
 def test_fresh_db_without_key_documents(store):
     """全新用户库里没有 key_documents 表：迁移静默跳过，不报错"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     repo = ProjectWorkdirRepository(store._db)
     assert repo.ensure_table() is True
@@ -220,7 +220,7 @@ def test_fresh_db_without_key_documents(store):
 
 def test_basic_crud(store):
     """set / get / clear / is_workdir 基本语义"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     repo = ProjectWorkdirRepository(store._db)
     assert repo.get("P") is None
@@ -234,7 +234,7 @@ def test_basic_crud(store):
 
 def test_set_clear_keyword(store):
     """path 传 "clear" 等价于清除（老调用点依赖这个约定）"""
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     repo = ProjectWorkdirRepository(store._db)
     repo.set("P", "D:/a")
@@ -244,7 +244,7 @@ def test_set_clear_keyword(store):
 
 
 def test_workspaces_upgrade_persist_and_cleanup(store):
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     db = store._db
     db.execute_sql("CREATE TABLE project_workdir (project TEXT PRIMARY KEY, path TEXT NOT NULL, updated_at TEXT)")
@@ -263,7 +263,7 @@ def test_workspaces_upgrade_persist_and_cleanup(store):
 
 
 def test_rename_and_rebind_are_atomic(store):
-    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
 
     repo = ProjectWorkdirRepository(store._db)
     assert repo.set_workspaces("demo", ["/a", "/b"])

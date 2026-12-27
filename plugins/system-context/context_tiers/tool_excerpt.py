@@ -2,9 +2,19 @@
 
 import re
 
-from app.core.tools.tool_result_persister import ToolResultPersister
-from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
-from app.plugins.sdk import cfg_int, offload_skip_tools, prune_skip_tools, tool_registry_api
+from drifox_zero.sdk import (
+    CACHE_NONE,
+    STAGE_INGEST,
+    TierOutcome,
+    cfg_int,
+    needs_tool_projection,
+    offload_skip_tools,
+    prune_skip_tools,
+    tool_registry_api,
+    use,
+)
+
+tool_result_persister = use("service.tool_runtime:tool_result_persister")
 
 _ERROR = re.compile(r"\b(?:error|exception|failed|fatal|traceback|panic|failure)\b|错误|失败|异常", re.I)
 _WARN = re.compile(r"\bwarn(?:ing)?\b|警告", re.I)
@@ -103,9 +113,9 @@ class ExcerptTier:
             if not snippet or len(snippet) >= len(text):
                 continue
             try:
-                path = ToolResultPersister(view.session_id, app_data_root=view.artifact_root).persist_original(
-                    msg, text
-                )
+                path = tool_result_persister.ToolResultPersister(
+                    view.session_id, app_data_root=view.artifact_root
+                ).persist_original(msg, text)
             except OSError:
                 failed += 1
                 continue

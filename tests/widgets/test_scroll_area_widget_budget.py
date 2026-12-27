@@ -4,7 +4,7 @@ from PyQt5.QtWidgets import QScrollArea, QWidget
 
 
 def test_scroll_area_has_native_widget_budget(qapp):
-    from app.ui import ScrollArea
+    from plugins.qt_frontend.qt import ScrollArea
 
     native = QScrollArea()
     native.setWidget(QWidget())
@@ -16,7 +16,7 @@ def test_scroll_area_has_native_widget_budget(qapp):
 
 
 def test_settings_pages_use_native_scroll_areas(qapp):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard()
     assert type(card._nav_scroll) is QScrollArea

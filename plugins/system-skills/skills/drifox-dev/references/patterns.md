@@ -6,7 +6,7 @@
 
 ## 一、注册表模式（插件化的地基）
 
-`app/plugins/registries/` 下 12 个注册表单例，主程序**只查注册表，不写类型 if**：
+`drifox-zero/drifox_zero/registries/` 下 12 个注册表单例，主程序**只查注册表，不写类型 if**：
 
 | 注册表 | 契约（contracts/） |
 |--------|-------------------|
@@ -46,7 +46,7 @@
 | 窗口级实例 | ChatBackend、ToolExecutor —— 每窗口独立 |
 | 全局单例 | Registry、Manager 类 —— 共享只读 |
 | 工作目录 | 每个 ToolExecutor 独立 workdir；团队场景按 run_id 存，不共用单槽 |
-| 窗口登记 | `app/core/window_registry.py` |
+| 窗口登记 | `plugins/qt_frontend/window_registry.py` |
 
 不要假设跨窗口共享状态。延迟刷新类任务要带序号，过期作废（P047）。
 
@@ -68,6 +68,6 @@ watchfiles 检测 ~/.drifox/plugins/ 变更
 
 ## 五、信号 / 槽
 
-- 后端 → 前端走 Qt Signal（继承 QObject）；横切事件走 `app/core/ui_event_bus.py`。
+- 后端 → 前端走 Qt Signal（继承 QObject）；横切事件走 `plugins/foundation/infra/ui_event_bus.py`。
 - 改后端信号必须确认前端有槽连接，否则事件丢失。
 - 跨线程共享状态加锁；UI 更新只在主线程。

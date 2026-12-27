@@ -42,7 +42,7 @@ def _mark(tag):
     _events.append((tag, (), sb.value(), sb.maximum(), total()))
 
 
-import app.main_widget as mw  # noqa: E402
+import plugins.qt_frontend.main_widget as mw  # noqa: E402
 
 _orig_delete_widgets = mw.delete_widgets_from_layout
 

@@ -17,11 +17,14 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
+from drifox_zero.sdk import use
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer
 
 from .manager_module import load_manager_module
 from .thread_store import AgentThreadStore
+
+ui_window_services = use("service.qt_frontend:window_services")
 
 SERVICE_KEY = "subagent"
 _PLUGIN_NAME = "system-subagent"
@@ -102,9 +105,9 @@ class SubAgentHost(QObject):
     # ── 生命周期 ──
 
     def start(self) -> None:
-        from app.plugins.registries.window_services import get_window_services
 
-        self._services = get_window_services()
+
+        self._services = ui_window_services.get_window_services()
         self._sync_windows()
         self._heartbeat.start()
 
@@ -145,11 +148,9 @@ class SubAgentHost(QObject):
             self._teardown(self._bindings.pop(window_id, None))
 
     def _build_pool(self, mw: Any) -> Any:
-        from app.plugins.capabilities.bootstrap import ensure_registered
-        from app.plugins.capabilities.registry import CapabilityRegistry
+        from drifox_zero.sdk import pool_for
 
-        ensure_registered("ui")
-        return CapabilityRegistry.get_instance().build_pool(surface="ui", host=mw, plugin=_PLUGIN_NAME)
+        return pool_for(surface="ui", host=mw, plugin=_PLUGIN_NAME)
 
     def _attach(self, window_id: str, mw: Any) -> None:
         backend = getattr(mw, "backend", None)
@@ -320,12 +321,17 @@ class SubAgentHost(QObject):
         summary = data.get("summary", {})
         summary["status"] = data.get("status", "unknown")
         summary.setdefault("agent_name", data.get("agent_name") or agent_name)
-        service = self._registry.get_service("subagent_session")
+        from drifox_zero.sdk import caps_for
+
+        service = caps_for("service.system-subagent:subagent_session", surface="ui")
         if service is None:
             logger.warning(f"[system-subagent] 会话服务不可用，跳过进入会话 (task={task_id[:8]})")
-            _notify(window_id, self._bindings, "会话卡不可用", "会话服务未注册，请检查 system-subagent 插件是否正常加载")
+            _notify(
+                window_id, self._bindings, "会话卡不可用", "会话服务未注册，请检查 system-subagent 插件是否正常加载"
+            )
             return
-        service.show(
+        service(
+            "show",
             task_id=task_id,
             agent_name=agent_name,
             logs=logs,
@@ -423,7 +429,7 @@ def _notify(window_id: str, bindings: Dict[str, _WindowBinding], title: str, con
     if binding is None:
         return
     try:
-        from app.plugins.sdk import InfoBar, InfoBarPosition
+        from drifox_zero.sdk import InfoBar, InfoBarPosition
 
         InfoBar.info(
             title=title,

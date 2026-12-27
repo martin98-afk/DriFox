@@ -5,16 +5,16 @@ from threading import current_thread, main_thread
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders import plugin_tool_loader as tools
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.tools.registry import ToolRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "generation-probe"
 _PROBE = """
-from app.plugins.sdk import caps_for, pool_for
+from drifox_zero.sdk import caps_for, pool_for
 
 def probe():
     pool = pool_for()
@@ -34,8 +34,8 @@ def bound(plugin_reload_host, monkeypatch):
         caps.register("session.read", lambda _, ctx: ctx.surface, surface=side)
         caps.register("process.start", lambda _: "sensitive", surface=side)
     monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     watcher = tools.PluginToolWatcher(ToolRegistry(), roots=[root.parent])
     monkeypatch.setattr(tools, "ensure_plugin_tool_watcher", lambda: watcher)
     ui = UIPluginRegistry()
@@ -201,7 +201,7 @@ def test_failed_alignment_keeps_other_tools_and_defers_setup_until_publication(b
     # 让正式发现机制解析清单，避免未授权时在 inject 前就失败。
     write(
         source,
-        "from app.plugins.sdk import pool_for\n"
+        "from drifox_zero.sdk import pool_for\n"
         "def register(registry):\n"
         "    pool_for().inject(['session.read'], lambda _: None)\n"
         "    registry.register('partial', {'description':'probe','parameters':"
@@ -226,7 +226,7 @@ def test_disappeared_ui_is_reported_once_and_its_injection_released(bound, event
     entry = root / "ui/__init__.py"
     write(
         entry,
-        "from app.plugins.sdk import pool_for\n"
+        "from drifox_zero.sdk import pool_for\n"
         "def register_ui(registry):\n"
         "    def start(values):\n"
         "        registry.lifecycle.append(values['session.read'])\n"
@@ -264,7 +264,7 @@ def test_ui_injection_runs_after_registration_and_skips_failed_candidates(bound)
 
     def source(label):
         return (
-            "from app.plugins.sdk import pool_for\n"
+            "from drifox_zero.sdk import pool_for\n"
             "def register_ui(registry):\n"
             "    def start(values):\n"
             f"        registry.events.append(('start-{label}', registry.ready('{_NAME}')))\n"
@@ -293,7 +293,7 @@ def test_no_ui_effect_after_both_candidate_and_restore_fail(bound):
     ui.broken = False
     write(
         entry,
-        "from app.plugins.sdk import pool_for\n"
+        "from drifox_zero.sdk import pool_for\n"
         "def register_ui(registry):\n"
         "    pool_for().inject(['session.read'], lambda _: registry.events.append('started'))\n"
         "    if registry.broken: raise RuntimeError('broken')\n",
@@ -308,8 +308,8 @@ def test_alignment_switches_root_even_when_plugin_and_tool_names_match(bound, mo
     root, _, _, watcher, reg = bound
     user = root.parent.parent / "data/plugins"
     selected = root.parent
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: user.parent)
-    monkeypatch.setattr(tools, "_is_selected_plugin_dir", lambda path: path.parent == selected)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: user.parent)
+    monkeypatch.setattr("plugins.extension_host.loaders._roots._is_selected_plugin_dir", lambda path: path.parent == selected)
     watcher._roots.append(user)
 
     for folder, value in [(root.parent, "system"), (user, "user")]:
@@ -346,7 +346,7 @@ def test_explicit_surface_keeps_original_module_lifetime(bound, origin, surface)
     reg.register("process.start", lambda _: lambda: "live", surface=surface)
     entry = root / origin / ("__init__.py" if origin == "ui" else "probe.py")
     entry.parent.mkdir()
-    source = f"from app.plugins.sdk import pool_for\ndef probe(): return pool_for(surface='{surface}')\n"
+    source = f"from drifox_zero.sdk import pool_for\ndef probe(): return pool_for(surface='{surface}')\n"
     if origin == "ui":
         source += "def register_ui(registry): registry.probe = probe\n"
     else:
@@ -380,7 +380,7 @@ def test_ui_requesting_tool_api_retires_with_ui_not_tools(bound):
     (root / "ui").mkdir()
     write(
         root / "ui/__init__.py",
-        "from app.plugins.sdk import pool_for\n"
+        "from drifox_zero.sdk import pool_for\n"
         "def register_ui(registry):\n"
         "    registry.cross = pool_for(surface='tool')\n",
     )
@@ -405,7 +405,7 @@ def test_tool_trial_requesting_ui_cannot_publish_early_or_leak(bound):
     entry = root / "tools/probe.py"
     entry.parent.mkdir()
     source = (
-        "from app.plugins.sdk import pool_for\n"
+        "from drifox_zero.sdk import pool_for\n"
         "def register(registry):\n"
         "    pool = pool_for(surface='ui')\n"
         "    pool.inject(['session.read'], lambda ready: ready['session.read'](VERSION))\n"

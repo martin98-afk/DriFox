@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.plugins.contracts.loop_policy import LoopDecision
+from plugins.conversation_engine.contracts.loop_policy import LoopDecision
 
 
 class _AlwaysContinuePolicy:
@@ -38,7 +38,7 @@ class _AlwaysContinuePolicy:
 
 
 def _make_worker():
-    worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
     w = worker_cls.__new__(worker_cls)
     QObject.__init__(w)
     backend = SimpleNamespace(

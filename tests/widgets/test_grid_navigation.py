@@ -7,10 +7,10 @@ from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QPushButton, QScrollArea, QToolButton, QWidget
 
-from app.utils.motion import Animations
-from app.utils.utils import get_icon
-from app.widgets.custom_title_bar import _PageGridMenu
-from app.widgets.tab_panel import _PluginGridMenu
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.utils.appearance import get_icon
+from plugins.qt_frontend.widgets.custom_title_bar import _PageGridMenu
+from plugins.qt_frontend.widgets.tab_panel import _PluginGridMenu
 
 
 @pytest.fixture
@@ -168,7 +168,7 @@ def test_scroll_rebind_loads_only_new_icons_and_cancels_pending_press(anchor, qt
 
 @pytest.mark.parametrize("kind", ["page", "plugin"])
 def test_scrolling_background_keeps_the_panel_theme(anchor, qtbot, monkeypatch, kind):
-    from app.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.design_tokens import Colors
 
     monkeypatch.setattr(Colors, "CARD_BG", "rgba(20, 20, 20, {alpha})")
     if kind == "page":

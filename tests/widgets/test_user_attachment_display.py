@@ -6,18 +6,18 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QTextCursor
 from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.conversation.message_content import normalize_message
-from app.main_widget import OpenAIChatToolWindow as Window
-from app.widgets.bottom_input_area import (
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as Window
+from plugins.qt_frontend.widgets.bottom_input_area import (
     _FILE_MENTION_PATH_PROP,
     _FILE_MENTION_TYPE,
     FileMentionObject,
 )
-from app.widgets.card_viewers import PlainTextViewer
-from app.widgets.message_card import MessageCard
-from app.widgets.modules.chat_area_module import ChatMessageLayout
-from app.widgets.ui_helpers import add_message_to_layout
+from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
+from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+from plugins.qt_frontend.widgets.ui_helpers import add_message_to_layout
 
 
 def _card(qtbot, raw, paths, content, images=None):
@@ -169,9 +169,9 @@ def test_interject_snapshot_reaches_worker_and_card():
 
 
 def test_sent_reflow(qtbot, tmp_path, monkeypatch):
-    from app.utils import input_context
+    from plugins.qt_frontend.utils import input_context
 
-    monkeypatch.setattr(input_context, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     area = QScrollArea()
     qtbot.addWidget(area)
     area.setWidgetResizable(True)

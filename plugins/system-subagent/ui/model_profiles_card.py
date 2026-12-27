@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     BodyLabel,
     CaptionLabel,
     StrongBodyLabel,
@@ -27,13 +27,13 @@ from app.plugins.sdk import (
     TransparentToolButton,
 )
 
-from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
-from app.plugins.sdk import bind_theme_qss, caps_for, font_size_css, get_icon, replay_theme_qss
-from app.utils.utils import get_font_family_css
-from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
+from drifox_zero.sdk import MODEL_TIERS, normalize_model_profiles
+from drifox_zero.sdk import bind_theme_qss, caps_for, font_size_css, get_icon, replay_theme_qss
+from drifox_zero.sdk import get_font_family_css
+from drifox_zero.sdk import ModelPickerRow, build_model_tree
 
 _PLUGIN_NAME = "system-subagent"
-# 与 app.plugins.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
+# 与 plugins.conversation_engine.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _FOLLOW_UNIFIED = "跟随统一模型"
 _MODEL_MIN_W = 320

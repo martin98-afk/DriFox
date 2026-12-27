@@ -9,9 +9,9 @@ import pytest
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets import file_undo_review, ui_helpers
-from app.widgets.diff_report_task import DiffReportQueue
-from app.widgets.diff_snapshot import SnapshotReport
+from plugins.qt_frontend.widgets import file_undo_review, ui_helpers
+from plugins.qt_frontend.widgets.diff_report_task import DiffReportQueue
+from plugins.qt_frontend.widgets.diff_snapshot import SnapshotReport
 from tools.eol_guard import write_text_keep_eol
 
 panel_module = import_module("plugins.system-file-changes.ui.changes_panel")
@@ -183,7 +183,7 @@ def test_open_diff_in_order_once_and_only_in_original_session(qtbot, monkeypatch
 
 
 def test_servo_undo_page_follows_selected_file(qtbot, owner, changes):
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")

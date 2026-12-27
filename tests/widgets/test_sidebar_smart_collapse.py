@@ -56,7 +56,7 @@ class _StubPanel:
     """最小 TabPanel 替身（宽度口径与真实 TabPanel 一致：content 宽）"""
 
     def __init__(self):
-        from app.widgets.tab_manager_window import (
+        from plugins.qt_frontend.widgets.tab_manager_window import (
             _COLLAPSED_PANEL_WIDTH,
             _EXPANDED_MIN_CONTENT_WIDTH,
         )
@@ -89,9 +89,9 @@ class _StubWorkbenchPanel:
 def panel_collapsible(qtbot):
     from unittest.mock import patch
 
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     qtbot.addWidget(p)
     return p
@@ -109,14 +109,14 @@ def test_auto_collapse_width_aligns_expanded_min(qapp):
     """
     from unittest.mock import patch
 
-    from app.widgets.tab_manager_window import (
+    from plugins.qt_frontend.widgets.tab_manager_window import (
         _EXPANDED_MIN_CONTENT_WIDTH,
         _FRAME_PADDING_X,
         _EXPANDED_MIN_FRAME_WIDTH,
     )
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert p._auto_collapse_width == _EXPANDED_MIN_CONTENT_WIDTH
     # 与 frame 域常量的换算关系必须成立
@@ -127,10 +127,10 @@ def test_auto_expand_width_is_hysteresis_offset(qapp):
     """展开线 = 折叠线 + 滞回区，且滞回区必须窄（防"拉宽了却仍折叠"）"""
     from unittest.mock import patch
 
-    from app.widgets.tab_manager_window import _EXPANDED_MIN_CONTENT_WIDTH, _HYSTERESIS_WIDTH
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_manager_window import _EXPANDED_MIN_CONTENT_WIDTH, _HYSTERESIS_WIDTH
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert p._auto_expand_width == _EXPANDED_MIN_CONTENT_WIDTH + _HYSTERESIS_WIDTH
     assert p._auto_expand_width > p._auto_collapse_width
@@ -143,10 +143,10 @@ def test_default_expanded_width_is_readable(qapp):
     """默认展开宽度必须 >= 折叠线：否则启动即落在"展开态却不该展开"的矛盾区"""
     from unittest.mock import patch
 
-    from app.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH, _EXPANDED_MIN_CONTENT_WIDTH
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH, _EXPANDED_MIN_CONTENT_WIDTH
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert _DEFAULT_PANEL_WIDTH >= p._auto_collapse_width
 
@@ -162,10 +162,10 @@ def test_width_constants_ordering_invariant(qapp):
     """
     from unittest.mock import patch
 
-    from app.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     assert p._collapsed_min_width < p._auto_collapse_width, "收起宽必须小于折叠线"
     assert p._auto_collapse_width < _DEFAULT_PANEL_WIDTH, "折叠线必须小于默认展开宽度"
@@ -184,7 +184,7 @@ def test_drag_to_expanded_width_expands_when_collapsed(panel_collapsible, qtbot)
     from PyQt5.QtCore import QSize
     from PyQt5.QtGui import QResizeEvent
 
-    from app.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH
+    from plugins.qt_frontend.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH
 
     panel_collapsible.add_tab("会话A")
     panel_collapsible.set_collapsed(True)
@@ -203,10 +203,10 @@ def test_drag_just_past_expand_line_expands(panel_collapsible, qtbot):
     from PyQt5.QtCore import QSize
     from PyQt5.QtGui import QResizeEvent
 
-    from app.widgets.tab_manager_window import _HYSTERESIS_WIDTH
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_manager_window import _HYSTERESIS_WIDTH
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         ref = TabPanel()
     expand_w = ref._auto_expand_width
     assert _HYSTERESIS_WIDTH <= 8  # 滞回区必须窄，保证"拉到就好"
@@ -224,7 +224,7 @@ def test_no_dead_zone_between_collapse_and_expanded_min(panel_collapsible, qtbot
     from PyQt5.QtCore import QSize
     from PyQt5.QtGui import QResizeEvent
 
-    from app.widgets.tab_manager_window import _EXPANDED_MIN_CONTENT_WIDTH
+    from plugins.qt_frontend.widgets.tab_manager_window import _EXPANDED_MIN_CONTENT_WIDTH
 
     panel_collapsible.add_tab("会话A")
     panel_collapsible.resize(300, 600)
@@ -243,10 +243,10 @@ def test_hysteresis_zone_holds_state(panel_collapsible, qtbot):
     from PyQt5.QtCore import QSize
     from PyQt5.QtGui import QResizeEvent
 
-    from app.widgets.tab_manager_window import _HYSTERESIS_WIDTH
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_manager_window import _HYSTERESIS_WIDTH
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         _p = TabPanel()
     collapse_w = _p._auto_collapse_width
     expand_w = _p._auto_expand_width
@@ -323,20 +323,20 @@ class _Win:
         return True
 
     def _workbench_fits(self):
-        from app.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
         return TabManagerWindow._workbench_fits(self)
 
     def _maybe_restore_workbench_after_squeeze(self, growth_required=True):
         # 委托真实现：恢复逻辑依赖 splitter/panel/frame，stub 已全部提供
-        from app.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
         TabManagerWindow._maybe_restore_workbench_after_squeeze(self, growth_required=growth_required)
 
 
 def test_coordinate_collapse_wb_first_when_full_layout_fits_without_wb(qapp):
     """total 放得下「面板+聊天」但放不下「面板+聊天+工作台」→ 只折工作台，左栏恢复展开宽"""
-    from app.widgets.tab_manager_window import (
+    from plugins.qt_frontend.widgets.tab_manager_window import (
         _EXPANDED_MIN_FRAME_WIDTH,
         _MIN_CHAT_WIDTH,
         TabManagerWindow,
@@ -354,7 +354,7 @@ def test_coordinate_collapse_wb_first_when_full_layout_fits_without_wb(qapp):
 
 def test_coordinate_collapse_both_when_total_too_small(qapp):
     """total 连「面板+聊天」都放不下 → 工作台与左栏都折"""
-    from app.widgets.tab_manager_window import (
+    from plugins.qt_frontend.widgets.tab_manager_window import (
         _EXPANDED_MIN_FRAME_WIDTH,
         _MIN_CHAT_WIDTH,
         TabManagerWindow,
@@ -373,7 +373,7 @@ def test_coordinate_collapse_both_when_total_too_small(qapp):
 
 def test_no_wb_behavior_unchanged(qapp):
     """无工作台窗格：行为与旧版完全一致（防回归）"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _Win(left=60, total=550)
     assert TabManagerWindow._evaluate_squeeze_collapse(win) is True
@@ -382,7 +382,7 @@ def test_no_wb_behavior_unchanged(qapp):
 
 def test_enough_space_restores_left_width(qapp):
     """total 充裕（含工作台也放得下）→ 不折叠任何面板，左栏恢复展开宽"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _Win(left=60, total=1200, wb_visible=True, wb_width=250)
     assert TabManagerWindow._evaluate_squeeze_collapse(win) is False
@@ -394,15 +394,15 @@ def test_enough_space_restores_left_width(qapp):
 
 
 def test_auto_expand_growth_lowered(qapp):
-    from app.widgets.tab_manager_window import _AUTO_EXPAND_GROWTH
+    from plugins.qt_frontend.widgets.tab_manager_window import _AUTO_EXPAND_GROWTH
 
     assert _AUTO_EXPAND_GROWTH == 80
 
 
 def test_maybe_expand_left_first_then_workbench(qapp):
     """左栏折叠 + 工作台挤压折叠：空间恢复 → 左栏优先；空间再富余 → 工作台恢复"""
-    from app.widgets.tab_manager_window import TabManagerWindow
-    from app.widgets.workbench_panel import PANEL_WIDTH_MIN
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.workbench_panel import PANEL_WIDTH_MIN
 
     wb_min = PANEL_WIDTH_MIN + 14  # 334
     # 空间够左栏展开（250+400=650）但不够再容工作台：左栏优先，工作台保持折叠
@@ -425,7 +425,7 @@ def test_maybe_expand_left_first_then_workbench(qapp):
 
 def test_manual_collapse_never_auto_expands(qapp):
     """手动折叠（squeeze 标记为 False）→ 永不自动展开"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _Win(left=60, total=1200)
     win._tab_panel._collapsed = True
@@ -437,7 +437,7 @@ def test_manual_collapse_never_auto_expands(qapp):
 
 def test_wb_manual_close_never_auto_reopens(qapp):
     """工作台手动关闭（无挤压标记）→ 空间恢复也不重开"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _Win(left=250, total=1200, wb_visible=True, wb_width=264)
     win._wb_collapsed_by_squeeze = False
@@ -448,7 +448,7 @@ def test_wb_manual_close_never_auto_reopens(qapp):
 
 def test_wb_squeezed_reopens_when_space_enough(qapp):
     """工作台挤压折叠 + 左栏已展开 + 空间够 → 自动重开"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _Win(left=250, total=1200, wb_visible=True, wb_width=0)
     win._wb_collapsed_by_squeeze = True
@@ -459,7 +459,7 @@ def test_wb_squeezed_reopens_when_space_enough(qapp):
 
 
 def test_delayed_workbench_restore_cannot_open_another_session(qapp):
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _Win(left=250, total=1200, wb_visible=True, wb_width=264)
     win._wb_scope_key = lambda: "original"
@@ -472,7 +472,7 @@ def test_delayed_workbench_restore_cannot_open_another_session(qapp):
 
 def test_wb_stays_collapsed_when_space_not_enough(qapp):
     """窗口只比折叠时宽 10（<80 增长门槛）→ 工作台保持折叠"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = _Win(left=250, total=1110, wb_visible=False, wb_width=0)
     # 已挤压折叠的工作台：frame 实例存在但隐藏（可见性判定只用于折叠方向）

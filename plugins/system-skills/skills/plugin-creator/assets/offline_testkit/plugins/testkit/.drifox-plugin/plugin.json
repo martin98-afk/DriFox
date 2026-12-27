@@ -1,0 +1,1052 @@
+{
+  "capabilities": [],
+  "name": "testkit",
+  "system_services": {
+    "provides": {
+      "action.queue": {
+        "level": "low",
+        "summary": "窗口动作队列只读（peek 待执行动作）",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "agent.read": {
+        "legacy": [
+          "get_agent_manager",
+          "get_agent_prompt"
+        ],
+        "level": "low",
+        "summary": "agent 列表/提示词/管理器",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "app.restart": {
+        "level": "high",
+        "summary": "重启宿主程序（拉起新进程并退出当前实例；销毁性，会丢弃未保存的界面状态）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "branch.refresh": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "失效分支检测缓存并刷新标题栏分支标签（git 分支名变更后调用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "cache.purge": {
+        "level": "low",
+        "summary": "清理主程序进程内 LRU 缓存（内存释放）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "capability.manage": {
+        "level": "high",
+        "summary": "按用户授权管理常用工具、技能和钩子",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "command.read": {
+        "level": "low",
+        "summary": "命令列表",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "command.reload": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "命令热重载",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "config.read": {
+        "legacy": [
+          "get_setting"
+        ],
+        "level": "medium",
+        "summary": "按 key 读主程序配置项（非敏感标量；不含密钥，密钥走 model.config）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "config.write": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "按 key 写主程序配置项（仅已声明项；密钥类字段一律拒绝）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "conversation.activity": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "style": "value",
+        "summary": "跨窗口对话活动通知栈（流开始/工具/提问/授权/完成/错误与会话切换）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "engine.session": {
+        "legacy": [
+          "create_engine_session"
+        ],
+        "level": "high",
+        "summary": "创建对话引擎会话（消耗 token）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "engine.session.resume": {
+        "level": "high",
+        "summary": "按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "engine.stack": {
+        "legacy": [
+          "conversation_stack"
+        ],
+        "level": "high",
+        "summary": "对话执行栈工厂",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "file.open": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "style": "value",
+        "summary": "打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "host.raw": {
+        "level": "high",
+        "summary": "裸 main_widget / backend 对象引用",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "input.read": {
+        "level": "medium",
+        "summary": "输入框文本与附件列表",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "input.subscribe": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "订阅输入框编辑和补全事件",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "input.write": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "写入输入框文本",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "lsp.query": {
+        "legacy": [
+          "lsp"
+        ],
+        "level": "medium",
+        "summary": "LSP 查询",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "mcp.call": {
+        "legacy": [
+          "mcp"
+        ],
+        "level": "high",
+        "summary": "MCP 工具调用",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "mcp.register": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "注册进程内 MCP server 工具处理器（工具调用在本机执行）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "model.complete": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "用当前/指定模型做一次性补全（不带工具与历史上下文，消耗 token），返回完整文本",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.config": {
+        "level": "high",
+        "summary": "完整模型配置（含已解密明文 API key）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.config_for": {
+        "level": "high",
+        "summary": "按 query（模型名 / 供应商 / 供应商:模型名）解析出可执行的完整模型配置（含明文 key）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.enumerate": {
+        "level": "low",
+        "summary": "指定供应商的可选模型列表（含视觉/思考能力标记）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.metadata": {
+        "level": "low",
+        "summary": "当前模型的 provider/名称/上下文长度/能力元数据",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.schema": {
+        "level": "low",
+        "summary": "指定 agent 视角的工具 schema",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.set": {
+        "level": "high",
+        "summary": "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "net.http": {
+        "level": "high",
+        "summary": "通用 HTTP(S) 请求（数据外发）：宿主统一超时/代理/证书/UA，仅 http(s) 协议，响应体限 10MB",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "permission.control": {
+        "level": "high",
+        "style": "value",
+        "summary": "读取并提交指定窗口当前工具授权决定",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "platform.control": {
+        "level": "high",
+        "summary": "启停 IM 网关服务或单个平台连接（含重连、启用状态切换）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "platform.read": {
+        "legacy": [
+          "list_platform_sessions",
+          "list_platforms"
+        ],
+        "level": "medium",
+        "summary": "平台与会话列表",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "platform.send": {
+        "legacy": [
+          "send_to_platform"
+        ],
+        "level": "high",
+        "summary": "向通讯平台发送消息（数据外发）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.config.read": {
+        "level": "low",
+        "summary": "读本插件自己的配置项，省略键名返回全部生效值",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "plugin.config.write": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "写本插件自己的配置项（仅 config_schema 字段或 config_keys 声明的自管键）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.control": {
+        "flags": [
+          "factory"
+        ],
+        "level": "high",
+        "summary": "重载/启停其他插件",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.deps": {
+        "level": "low",
+        "summary": "查询本插件依赖安装状态（缺失清单/环境问题；安装由插件市场流程负责）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "plugin.enable": {
+        "level": "high",
+        "summary": "启用/禁用其他插件（写配置 + 主线程全组件补载 + plugin_changed；拒绝对自身禁用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.entries": {
+        "level": "low",
+        "summary": "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 弹出独立窗口 + 固定标记读写",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.log": {
+        "flags": [
+          "open"
+        ],
+        "level": "none",
+        "summary": "带 plugin=<name> 前缀的 logger",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "plugin.read": {
+        "level": "low",
+        "summary": "已安装插件列表/元数据",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.reload_components": {
+        "level": "high",
+        "summary": "插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.trial": {
+        "level": "high",
+        "summary": "插件扩展专用的 UI 试制区和确认安装",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "process.policy": {
+        "level": "medium",
+        "style": "value",
+        "summary": "按宿主策略准备命令、沙箱和进程配额",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "process.start": {
+        "level": "high",
+        "summary": "启动后台进程（argv 数组、无 shell；独立于宿主生命周期）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "project.read": {
+        "level": "low",
+        "summary": "当前项目与项目清单/元数据（会话数、工作目录数、根目录，不含密钥）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "project.workdir": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "写库式持久化项目工作目录（project_workdir 表，与 workdir.write 的会话内切换互补）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "project.write": {
+        "level": "high",
+        "summary": "切换/新建/归档/导入导出项目与根目录绑定（破坏性，含团队广播）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "provider.list": {
+        "level": "low",
+        "summary": "已配置供应商清单（id/名称/模型数，不含密钥与 URL）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "question.control": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "style": "value",
+        "summary": "提问卡控制：订阅提问生命周期、读取当前题目/已答、驱动倒计时、代用户提交答案",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "secret.read": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "读本插件自己的凭据（系统密钥库，account 自动带 plugin:<name>: 前缀）；可传 fallback_config_key 兼容旧明文配置并懒迁移",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "secret.write": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "写本插件自己的凭据（系统密钥库；不可用时返回 False，不落明文磁盘）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "session.background": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "创建、恢复与驱动插件所属的后台会话（消耗 token）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.focus": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "激活指定聊天窗口并切换到指定会话",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.handoff": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "将当前工具会话的文档和继续指令一次性交给新会话",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "session.history": {
+        "level": "medium",
+        "summary": "持久化历史只读面（会话列表、按 session_id 定位、有限消息窗口与压缩状态；经 HistoryManager）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.history.write": {
+        "level": "high",
+        "summary": "改写持久化历史（置顶/移动项目/归档/恢复/删除/导入，破坏性）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.interrupt": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "停止当前流式输出（入队，本轮结束后执行）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "session.invalidate": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "失效所有窗口的会话 system_prompt 缓存（跨窗口副作用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.lifecycle": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "medium",
+        "summary": "按会话查询所属窗口与忙闲状态，订阅前后台会话事件和移除通知",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.list": {
+        "level": "medium",
+        "summary": "历史会话列表与元数据",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.manage": {
+        "level": "high",
+        "summary": "切换/新建当前会话（加载历史会话、清空开新会话；破坏性）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.new": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "新建会话（入队，停流后执行）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "session.persist": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "把会话快照落库（不依赖窗口，headless 会话用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.read": {
+        "level": "medium",
+        "summary": "当前 session_id 与消息列表（可按 window_id 定向到指定窗口）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "session.send": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "session.thread": {
+        "level": "high",
+        "style": "value",
+        "summary": "创建后台普通会话，读取本会话派发目标的状态与正文并订阅状态变化",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "session.title.commit": {
+        "level": "high",
+        "summary": "带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.write": {
+        "flags": [
+          "guard"
+        ],
+        "legacy": [
+          "save_messages_to_session"
+        ],
+        "level": "medium",
+        "summary": "消息写回当前会话（入库 + 刷 UI + 发事件；可按 window_id 定向）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "state.kv": {
+        "flags": [
+          "open"
+        ],
+        "legacy": [
+          "window_state"
+        ],
+        "level": "none",
+        "summary": "窗口级 KV 存储（无系统权限）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "storage.data_dir": {
+        "level": "low",
+        "summary": "插件持久化数据根目录（插件自拼 plugin_data/<name>/）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "storage.db": {
+        "level": "high",
+        "summary": "通用数据库执行权限（受限代理：表名须 plugin_<name>_ 前缀，禁 ATTACH/PRAGMA 等库级语句）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "stream.errors": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "订阅窗口对话报错事件（结构化：窗口/供应商/模型/错误类型）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "stream.subscribe": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "订阅对话流事件（工具/流/错误/上下文/会话切换）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "subagent.run": {
+        "legacy": [
+          "subagent"
+        ],
+        "level": "high",
+        "summary": "派生子代理（ui 面返 manager 实例，tool 面返工具侧 manager）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "sync.register": {
+        "level": "high",
+        "summary": "注册本地目录进入云同步监控（目录内容将打包备份到云端，数据外发）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "task.background": {
+        "flags": [
+          "guard",
+          "managed"
+        ],
+        "level": "medium",
+        "summary": "在宿主线程池跑插件后台任务（返回 handle：cancelled/progress；完成回调回主线程）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "task.compute": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "受信任的纯 Python 计算，收发字节串，源码版使用独立解释器，打包版使用线程",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "team.manage": {
+        "flags": [
+          "factory"
+        ],
+        "level": "high",
+        "summary": "管理团队：建队/退出/加人/踢人/群发",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "team.read": {
+        "level": "low",
+        "summary": "团队成员/角色/运行状态",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "team.send": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "medium",
+        "summary": "向团队成员派发任务邮件（写对方邮箱）",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "team.session": {
+        "level": "high",
+        "summary": "团队历史会话的恢复/归档/成员会话进入（跨窗口开标签页，破坏性）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "team.spawn": {
+        "level": "high",
+        "style": "value",
+        "summary": "为团队拉起成员窗口（UI 副作用）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "theme.read": {
+        "level": "low",
+        "summary": "主题 id/名称/配色/字体/字号",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "tool.execute": {
+        "legacy": [
+          "get_tool_executor"
+        ],
+        "level": "high",
+        "style": "value",
+        "summary": "执行任意工具",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "tool.inject": {
+        "flags": [
+          "factory"
+        ],
+        "level": "high",
+        "summary": "为本插件注册工具 schema 过滤器（改变模型可见行为）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "tool.read": {
+        "level": "low",
+        "summary": "工具注册表元数据查询",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "tool.register": {
+        "level": "high",
+        "summary": "运行时注册插件工具（source 强制 plugin:<name>，插件卸载时按来源自动清理）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "tool.unregister": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "注销本插件注册的工具（仅限 source 为自己的工具）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "ui.artifacts.show": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "向消息卡片成果栏推送成果条目（图片/视频/HTML/文本/文件，跨窗口副作用）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "ui.card.hide": {
+        "legacy": [
+          "hide_card"
+        ],
+        "level": "low",
+        "summary": "隐藏浮动卡",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.card.show": {
+        "flags": [
+          "guard"
+        ],
+        "level": "low",
+        "summary": "显示浮动卡",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.clipboard.write": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "写入系统剪贴板文本",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.dialog": {
+        "level": "low",
+        "summary": "文件/目录选择、确认框、单行输入（跟随主题）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.diff.review": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "在当前会话工作台复用差异审阅页（统一补丁）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.events": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "low",
+        "summary": "订阅/发布 UI 事件总线（主题切换/欢迎页刷新/全局对话报错 conversation_error 等）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.exclusive": {
+        "flags": [
+          "guard"
+        ],
+        "legacy": [
+          "enter_exclusive_ui_mode",
+          "exit_exclusive_ui_mode"
+        ],
+        "level": "medium",
+        "summary": "独占 UI 模式",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.icons": {
+        "level": "low",
+        "summary": "主题图标集（AppIcon 接口）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.notify": {
+        "legacy": [
+          "notify"
+        ],
+        "level": "low",
+        "summary": "弹 InfoBar 通知（kind=success/warning/error/info，duration 毫秒）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.settings.close": {
+        "flags": [
+          "guard"
+        ],
+        "level": "low",
+        "summary": "关闭当前显示本插件的设置页",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.settings.open": {
+        "flags": [
+          "guard"
+        ],
+        "level": "low",
+        "summary": "打开本插件的独立设置页或插件设置详情页签",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.url.open": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.widgets.edge_navigator": {
+        "level": "low",
+        "summary": "在插件视口创建带预览和书签的刻度导航控件",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.active": {
+        "level": "low",
+        "summary": "当前活跃聊天窗口",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.current": {
+        "level": "low",
+        "summary": "当前窗口的语义快照（backend/session/project/workdir）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.events": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "订阅 tab 切换等窗口级事件",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.focus_main": {
+        "level": "low",
+        "summary": "恢复主程序窗口并请求前台焦点",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.host": {
+        "level": "low",
+        "summary": "宿主顶层窗口（弹窗/InfoBar 的合适 parent）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.list": {
+        "level": "low",
+        "summary": "存活窗口 id 集合",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.workbench": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "style": "value",
+        "summary": "打开/刷新右侧工作台页、取页实例；open_tab/close_tab/update_tab 管理插件自己的动态工作台页签",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "workdir.read": {
+        "legacy": [
+          "get_workdir"
+        ],
+        "level": "low",
+        "summary": "当前工作目录",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "workdir.write": {
+        "flags": [
+          "guard"
+        ],
+        "legacy": [
+          "set_workdir",
+          "sync_working_directory"
+        ],
+        "level": "medium",
+        "summary": "切换工作目录（缓存 + executor + 团队广播 + 事件）",
+        "surfaces": [
+          "ui"
+        ]
+      }
+    },
+    "surfaces": {
+      "tool": {},
+      "ui": {
+        "main_thread": true,
+        "primary": true
+      }
+    }
+  }
+}

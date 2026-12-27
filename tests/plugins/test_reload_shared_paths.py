@@ -6,8 +6,8 @@ import threading
 
 import pytest
 
-from app.plugins.contracts.manifest_schema import validate_manifest
-from app.plugins.loaders import plugin_tool_loader
+from drifox_zero.contracts.manifest_schema import validate_manifest
+from plugins.tool_runtime.loaders import plugin_tool_loader
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -68,7 +68,7 @@ def test_preparation_does_not_execute_and_cannot_mask_new_content(plugin_reload_
     source = "def register(registry): pass\nVERSION = 1\n" + "# padding\n" * 1000
     write_text_keep_eol(path, source)
     stamp = path.stat()
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     tool_preflight.prepare_changes([(2, str(path))])
     assert tool_preflight.peek(path, tool_preflight.version_of(path.stat()))
@@ -89,7 +89,7 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
     import sys
     from types import ModuleType
 
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     root = _setup(plugin_reload_host)
     path = root / "tools/tool.py"
@@ -108,7 +108,7 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
 
 
 def test_shared_change_refreshes_a_registered_tool(plugin_reload_host, monkeypatch):
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     pm, svc = plugin_reload_host
     root = _setup(plugin_reload_host)

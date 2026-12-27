@@ -24,7 +24,7 @@ from PyQt5.QtCore import QObject, QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication
 
-from app.utils import scroll_tuning
+from plugins.qt_frontend.utils import scroll_tuning
 
 
 class _FakeBar:
@@ -296,7 +296,7 @@ class _FrameClock:
 
 @pytest.fixture
 def smooth(flt, monkeypatch):
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
@@ -348,7 +348,7 @@ def test_direct_input_preempts_transition(smooth, source):
 
 
 def test_reduced_motion_skips_wheel_timer(smooth, monkeypatch):
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
     assert smooth.handle_wheel(_wheel(angle=-120))

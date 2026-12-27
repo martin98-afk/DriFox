@@ -18,7 +18,7 @@ def section_mod(page_mod):
 
 
 def _repo_info(tmp_path):
-    from app.utils.git_worktree import GitRepoInfo, WorktreeInfo
+    from plugins.foundation.utils.git_worktree import GitRepoInfo, WorktreeInfo
 
     main = WorktreeInfo(path=str(tmp_path / "repo"), branch="main", is_main=True, is_current=True)
     wt = WorktreeInfo(path=str(tmp_path / "repo-wt"), branch="feat", is_main=False, is_current=False)

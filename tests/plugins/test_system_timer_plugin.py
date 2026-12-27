@@ -303,7 +303,7 @@ def test_unknown_action_rejected(monkeypatch):
 
 def test_manifest_validate_clean():
     """validate_manifest 宽容校验零告警（字段名/类型全部合规）"""
-    from app.plugins.contracts.manifest_schema import validate_manifest
+    from drifox_zero.contracts.manifest_schema import validate_manifest
 
     raw = json.loads(
         (_ROOT / "plugins" / "system-timer" / ".drifox-plugin" / "plugin.json").read_text(encoding="utf-8")
@@ -335,15 +335,16 @@ def test_cancel_missing_reports_error(monkeypatch):
     assert "ghost" in (res.error or "")
 
 
-def test_real_load_registers_timer_tool(plugin_enabled):
+def test_real_load_registers_timer_tool(plugin_enabled, monkeypatch):
     """真加载链：plugin_enabled 白名单 + load_plugin_tools 扫真实 plugins/ 根
 
     验证 manifest components/门禁/loader/register 全链路，"timer" 真实进注册表。
     """
-    from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
-    ToolRegistry.reset_instance()
+    # 隔离真实目录扫描，退出时还原上一份已经预热过的注册表。
+    monkeypatch.setattr(ToolRegistry, "_instance", None)
     restore = plugin_enabled("system-timer")
     try:
         reg = ToolRegistry.get_instance()
@@ -356,7 +357,6 @@ def test_real_load_registers_timer_tool(plugin_enabled):
         assert entry.cn_name == "定时任务"
     finally:
         restore()
-        ToolRegistry.reset_instance()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -480,7 +480,7 @@ def test_session_plugins_only_import_public_sdk():
                     continue
                 for module in modules:
                     if module.split(".")[0] == "app":
-                        assert module == "app.plugins.sdk", f"{path}:{node.lineno} 引用了内部模块 {module}"
+                        assert module == "drifox_zero.sdk", f"{path}:{node.lineno} 引用了内部模块 {module}"
 
 
 def test_timer_rejects_invalid_supplied_delay_even_with_valid_interval(monkeypatch):

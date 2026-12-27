@@ -11,12 +11,14 @@
 3. **动作回落**：行内「进入会话」「停止」交给窗口宿主（``SubAgentHost``）执行。
 """
 
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import time
-
+from drifox_zero.sdk import use
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer
+
+extensions_capabilities = use("service.extension_host:capabilities")
 
 try:  # 无包上下文（测试按单文件加载本模块）时钩子不可用，退回仅运行态投影
     from .run_panel import register_panel_created_hook, unregister_panel_created_hook
@@ -186,7 +188,7 @@ class SubAgentRunBridge(QObject):
                 if rec.get("finished"):
                     try:
                         panel.finish_task(self._row_key(task_id), bool(rec.get("success", True)))
-                    except (RuntimeError, AttributeError):
+                    except RuntimeError, AttributeError:
                         pass
                     self._tasks.pop(task_id, None)
 
@@ -229,7 +231,7 @@ class SubAgentRunBridge(QObject):
         for signal, slot in binding.connections:
             try:
                 signal.disconnect(slot)
-            except (RuntimeError, TypeError):
+            except RuntimeError, TypeError:
                 pass
         binding.connections.clear()
 
@@ -308,27 +310,23 @@ class SubAgentRunBridge(QObject):
                 executor.tool_call_started.connect(
                     lambda tid, name, args, _wid=window_id: self._on_tool_call(_wid, tid)
                 )
-            except (RuntimeError, TypeError):
+            except RuntimeError, TypeError:
                 pass
             try:
                 executor.token_usage_updated.connect(
                     lambda tid, pt, ct, tt, _wid=window_id: self._on_token_usage(_wid, tid, tt)
                 )
-            except (RuntimeError, TypeError):
+            except RuntimeError, TypeError:
                 pass
             try:
-                executor.retry_status.connect(
-                    lambda tid, msg, _wid=window_id: self._on_retry_status(_wid, tid, msg)
-                )
-            except (RuntimeError, TypeError):
+                executor.retry_status.connect(lambda tid, msg, _wid=window_id: self._on_retry_status(_wid, tid, msg))
+            except RuntimeError, TypeError:
                 pass
             try:
                 executor.activity_updated.connect(
-                    lambda tid, phase, detail, _wid=window_id: self._on_activity_updated(
-                        _wid, tid, phase, detail
-                    )
+                    lambda tid, phase, detail, _wid=window_id: self._on_activity_updated(_wid, tid, phase, detail)
                 )
-            except (RuntimeError, TypeError, AttributeError):
+            except RuntimeError, TypeError, AttributeError:
                 pass
 
         self._project(window_id, task_id)
@@ -342,7 +340,7 @@ class SubAgentRunBridge(QObject):
         if panel is not None:
             try:
                 panel.set_task_tool_count(self._row_key(task_id), rec["tool_count"])
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 pass
 
     def _on_token_usage(self, window_id: str, task_id: str, total_tokens: int) -> None:
@@ -355,7 +353,7 @@ class SubAgentRunBridge(QObject):
         if panel is not None:
             try:
                 panel.set_task_context(self._row_key(task_id), rec["context"])
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 pass
 
     def _on_retry_status(self, window_id: str, task_id: str, message: str) -> None:
@@ -371,7 +369,7 @@ class SubAgentRunBridge(QObject):
         if panel is not None:
             try:
                 panel.set_task_status(self._row_key(task_id), message)
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 pass
 
     def _on_activity_updated(self, window_id: str, task_id: str, phase: str, detail: str) -> None:
@@ -391,7 +389,7 @@ class SubAgentRunBridge(QObject):
         if panel is not None:
             try:
                 panel.set_task_status(self._row_key(task_id), text)
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 pass
 
     def _on_task_finished(self, window_id: str, task_id: str, result: str) -> None:
@@ -415,7 +413,7 @@ class SubAgentRunBridge(QObject):
         if panel is not None:
             try:
                 panel.finish_task(self._row_key(task_id), success)
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 pass
             # 完成后即出表：面板行保留展示，新批次不再迁移旧行（跟最新卡语义）
             self._tasks.pop(task_id, None)
@@ -430,7 +428,7 @@ class SubAgentRunBridge(QObject):
         if panel is not None:
             try:
                 panel.set_task_delivery_status(self._row_key(task_id), status)
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 pass
 
     # ── 投影 ──
@@ -468,7 +466,7 @@ class SubAgentRunBridge(QObject):
             if window_id:
                 try:
                     panel._drifox_bridge_window_id = window_id
-                except (RuntimeError, AttributeError):
+                except RuntimeError, AttributeError:
                     pass
             return
         try:
@@ -488,7 +486,7 @@ class SubAgentRunBridge(QObject):
             return wid
         try:
             node = panel.parent()
-        except (RuntimeError, AttributeError):
+        except RuntimeError, AttributeError:
             node = None
         for _ in range(64):
             if node is None:
@@ -498,7 +496,7 @@ class SubAgentRunBridge(QObject):
                 return str(wid)
             try:
                 node = node.parent()
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 node = None
         for wid, binding in list(self._bindings.items()):
             card = getattr(binding.main_widget, "_current_assistant_card", None)
@@ -508,12 +506,12 @@ class SubAgentRunBridge(QObject):
             try:
                 if getter(PANEL_ID) is panel:
                     return wid
-            except (RuntimeError, AttributeError):
+            except RuntimeError, AttributeError:
                 continue
         try:
-            from app.plugins.capabilities.resolve import active_main_widget
 
-            mw = active_main_widget()
+
+            mw = extensions_capabilities.active_main_widget()
             if mw is not None:
                 return str(getattr(mw, "_window_id", "") or "")
         except Exception:  # noqa: BLE001 - 无窗口解析能力按未知窗口
@@ -586,7 +584,7 @@ class SubAgentRunBridge(QObject):
         try:
             if not panel.has_task(row_key):
                 self._project(window_id, task_id, panel)
-        except (RuntimeError, AttributeError):
+        except RuntimeError, AttributeError:
             return None
         return panel
 

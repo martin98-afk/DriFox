@@ -13,9 +13,9 @@ m = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("test_assistant_schema_filter_mod", m)
 spec.loader.exec_module(m)
 
-# 直接 import：schema_filter.register() 内部就是从 app.tools.registry 拿单例，
+# 直接 import：schema_filter.register() 内部就是从 plugins.tool_runtime.toolkit.registry 拿单例，
 # 测试必须用同一份模块对象才能断言到注册结果
-from app.tools.registry import ToolRegistry as _RealRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry as _RealRegistry
 
 
 class _A:
@@ -84,7 +84,7 @@ def test_readonly_only_safe(monkeypatch):
     # 危险等级来自注册表，不能依赖先前测试是否触发过插件懒加载。
     registry = _RealRegistry()
     monkeypatch.setattr(_RealRegistry, "get_instance", lambda: registry)
-    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
     for schema in _schemas():
         name = schema["function"]["name"]
         danger = "dangerous" if name in {"write", "edit", "bash"} else "safe"
@@ -102,7 +102,7 @@ def test_no_manager_passthrough(monkeypatch):
 
 
 def test_register_wires_registry(monkeypatch):
-    """register() 把过滤器挂到 app.tools.registry 的 ToolRegistry 单例。"""
+    """register() 把过滤器挂到 plugins.tool_runtime.toolkit.registry 的 ToolRegistry 单例。"""
     reg = _RealRegistry()
     monkeypatch.setattr(_RealRegistry, "_instance", reg)
     m.register(None)  # 参数仅占位（真实入口传 proxy，这里直接用单例）

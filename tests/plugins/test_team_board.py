@@ -9,10 +9,10 @@ from types import SimpleNamespace
 
 from PyQt5.QtWidgets import QStackedWidget, QWidget
 
-from app.widgets.workspace_page_host import WorkspacePageHost
+from plugins.qt_frontend.widgets.workspace_page_host import WorkspacePageHost
 
-from app.core.team.team_manager import TeamManager
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.tool_runtime.team.team_manager import TeamManager
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
@@ -167,7 +167,7 @@ def test_shared_task_tool_and_incremental_mail(tmp_path, monkeypatch):
 
 
 def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch):
-    from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
 
     monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
     team = TeamManager()
@@ -213,7 +213,8 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
 
     def switch(index):
         active[0] = index
-        tm._on_tab_selected(index)
+        # 活动条使用会话 ID；这里模拟绑定完成后的窗口切换。
+        tm._apply_active_window_switch(tm._windows[index], index)
 
     switch(1)
     assert tid not in tm.titleBar._tabs and tm._content_area.currentWidget() is other
@@ -639,15 +640,15 @@ def test_reassignment_ledger_and_duplicate_completion(qtbot, tmp_path, monkeypat
 
 
 def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.tools.registry import ToolRegistry
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
     tm = TeamManager()
     tm.join_team("lead", "lead", run_id="one")
     api = import_module("plugins.system-team.tools.team_tools")
     reg = ToolRegistry()
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     api.register(_PluginRegistryProxy(reg, "system-team"))
     assert reg.has("team_task")

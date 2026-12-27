@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """子任务 #B2-2：main_widget._sync_team_member_runtime_status 映射逻辑单测
 
-覆盖（对应 app/main_widget.py L6868-6890，#B2 实现）：
+覆盖（对应 plugins/qt_frontend/main_widget.py L6868-6890，#B2 实现）：
 1. state ∈ {thinking, streaming, question} → set_member_runtime_status(wid, "busy")
 2. state == idle → "idle"
 3. state = error 等其他状态 → 不覆盖（set 不被调用，成员保持原值）
@@ -11,7 +11,7 @@
 
 设计说明：
 - **只写测试文件，绝不触碰 app/ 下任何文件**（build@win_1798 并行修改 main_widget.py）
-- 被测方法 `from app.core.team.team_manager import ...` 是**方法内运行时导入**，
+- 被测方法 `from plugins.tool_runtime.team.team_manager import ...` 是**方法内运行时导入**，
   因此 monkeypatch 模块属性即可生效（无需 import 级 mock）
 - stub 用 SimpleNamespace + MethodType 绑定真实方法：绕开 PyQt 构造函数，
   避免 review 发现的「stub 不调 super().__init__ 时 getattr 窗口属性抛
@@ -26,7 +26,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.team import team_manager as tm_mod
+from plugins.tool_runtime.team import team_manager as tm_mod
 
 
 @pytest.fixture
@@ -54,7 +54,7 @@ def _make_stub(window_id):
 
     不调用构造函数（无 PyQt C++ 对象），方法所需属性由 SimpleNamespace 提供。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     stub = SimpleNamespace(
         _window_id=window_id,

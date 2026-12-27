@@ -1,6 +1,6 @@
 """文件增量筛选保持全量评分顺序，不影响插件与会话的即时结果。"""
 
-from app.widgets.cards.floating.file_mention_card import FileMentionCard
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
 
 def _items(*names):

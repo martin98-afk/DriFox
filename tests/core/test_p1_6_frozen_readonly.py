@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.managers.plugin_manager import (
+from plugins.extension_host.managers.plugin_manager import (
     _assert_writable_plugin_target,
     _resolve_system_plugin_dir,
 )
@@ -36,7 +36,7 @@ def test_readonly_guard_blocks_internal_writes(fake_meipass):
     with pytest.raises(PermissionError):
         _assert_writable_plugin_target(fake_meipass / "plugins" / "system-mcp" / ".mcp.json")
     with pytest.raises(PermissionError):
-        _assert_writable_plugin_target(fake_meipass / "app" / "resources" / "x.svg")
+        _assert_writable_plugin_target(fake_meipass / "plugins" / "qt_frontend" / "resources" / "x" / "svg")
 
 
 def test_dev_mode_resolves_project_plugins(monkeypatch):

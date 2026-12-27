@@ -7,9 +7,9 @@ from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QPixmap, QRegion
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.cards import card_dock_handle as dock
-from app.widgets.tab_panel import UIPluginRow
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.cards import card_dock_handle as dock
+from plugins.qt_frontend.widgets.tab_panel import UIPluginRow
 
 
 def test_entry_drop_creates_plugin_only_at_the_destination(qtbot, monkeypatch):

@@ -44,8 +44,8 @@ from unittest.mock import MagicMock, patch
 
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.widgets.card_viewers import CodeWebViewer
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _ensure_qapp():
@@ -84,7 +84,7 @@ class _FakePooledViewer(QWidget):
 def test_pool_requires_matching_host():
     from types import SimpleNamespace
 
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     owner = SimpleNamespace(_chat_servo_process=object())
     shared = SimpleNamespace(_view_id=7, _process=owner._chat_servo_process)
@@ -94,7 +94,7 @@ def test_pool_requires_matching_host():
     assert not WebViewPool._matches_owner(SimpleNamespace(_view_id=0), owner)
 
 
-@patch("app.widgets.message_card.chat_servo_owner", return_value=None)
+@patch("plugins.qt_frontend.widgets.message_card.chat_servo_owner", return_value=None)
 def test_pooled_viewer_keeps_skeleton_and_clears_content(_standalone):
     """复用不得重建文档：骨架保留 + 内容清空 + 高度复位（内存回归的核心）。
 
@@ -105,7 +105,7 @@ def test_pooled_viewer_keeps_skeleton_and_clears_content(_standalone):
     """
     _ensure_qapp()
 
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     WebViewPool.set_enabled(True)
     pool = WebViewPool.get_instance()
@@ -129,7 +129,7 @@ def test_pooled_viewer_keeps_skeleton_and_clears_content(_standalone):
     card._pending_content = "你好"
 
     with (
-        patch("app.widgets.message_card._should_use_qt_renderer", return_value=False),
+        patch("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", return_value=False),
         patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
     ):
         card.ensure_rendered()
@@ -148,12 +148,12 @@ def test_pooled_viewer_keeps_skeleton_and_clears_content(_standalone):
         pool.clear()
 
 
-@patch("app.widgets.message_card.chat_servo_owner", return_value=None)
+@patch("plugins.qt_frontend.widgets.message_card.chat_servo_owner", return_value=None)
 def test_pooled_viewer_reloads_skeleton_when_missing(_standalone):
     """骨架缺失（_is_js_ready=False）时必须补一次重载，否则 runJavaScript 打在空页上"""
     _ensure_qapp()
 
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     WebViewPool.set_enabled(True)
     pool = WebViewPool.get_instance()
@@ -167,7 +167,7 @@ def test_pooled_viewer_reloads_skeleton_when_missing(_standalone):
     card._pending_content = "你好"
 
     with (
-        patch("app.widgets.message_card._should_use_qt_renderer", return_value=False),
+        patch("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", return_value=False),
         patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
     ):
         card.ensure_rendered()

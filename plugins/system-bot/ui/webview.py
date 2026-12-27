@@ -16,10 +16,10 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import EV_THEME_CHANGED, UIEventBus, WebView
-from app.utils.color_parse import parse_color
-from app.utils.config import DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME
-from app.utils.theme_manager import theme_manager
+from drifox_zero.sdk import EV_THEME_CHANGED, UIEventBus, WebView
+from drifox_zero.sdk import parse_color
+from drifox_zero.sdk import DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME
+from drifox_zero.sdk import theme_manager
 
 from . import controller
 from .api import live_rows, selection
@@ -286,7 +286,7 @@ class Pane(QWidget):
                 self.emit_web("navigate", payload)
             return
         if payload.get("button") in {"coding", "toggle-sidebar", "workspace"}:
-            from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
+            from drifox_zero.sdk import CHAT_TAB_ID, TabManagerWindow
 
             tm = TabManagerWindow.get_instance()
             if tm and payload["button"] == "toggle-sidebar":

@@ -48,8 +48,8 @@ def switch_tab(tm, index):
 def main():
     app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-    from app.tray_manager import TrayManager
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.tray_manager import TrayManager
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None

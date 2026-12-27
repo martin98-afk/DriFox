@@ -8,7 +8,7 @@ from contextlib import closing
 
 import pytest
 
-from app.core.services import delivery_guard as ledger
+from plugins.tool_runtime.runtime import delivery_guard as ledger
 
 
 def _cycle(i):
@@ -37,7 +37,7 @@ def _report(workers, rows):
 
 @pytest.mark.perf
 def test_delivery_ledger_under_contention(tmp_path, monkeypatch):
-    monkeypatch.setattr(ledger, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     for i in range(-10, 0):
         _cycle(i)
     _report(1, [_cycle(i) for i in range(500)])

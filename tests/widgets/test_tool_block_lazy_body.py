@@ -8,13 +8,13 @@
 
 import pytest
 
-from app.widgets.card_render_core import (
+from plugins.qt_frontend.widgets.card_render_core import (
     _inject_tool_blocks,
     _render_tool_block_content,
     find_tool_segment_by_call_id,
     _render_markdown_to_html_cached,
 )
-from app.widgets.render_helpers import render_tool_block
+from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
 _DIFF = "\n".join(
     ["--- a/x.py", "+++ b/x.py"]
@@ -122,7 +122,7 @@ class TestRenderToolBlockLazy:
 
     def test_no_collapse_is_also_lazy(self, monkeypatch):
         """无折叠态块（render_mode=expand）同样懒化：工具区折叠时也不可见。"""
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         monkeypatch.setattr(ToolRegistry.get_instance(), "get_render_mode", lambda _name: "expand")
         html = render_tool_block(
@@ -229,12 +229,12 @@ class TestWiringGuards:
     """
 
     def test_page_has_tool_body_signal(self):
-        from app.widgets.card_viewers import ConsoleMonitorPage
+        from plugins.qt_frontend.widgets.card_viewers import ConsoleMonitorPage
 
         assert hasattr(ConsoleMonitorPage, "toolBodyRequested")
 
     def test_viewer_has_serve_tool_body(self):
-        from app.widgets.card_viewers import CodeWebViewer
+        from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
         assert callable(getattr(CodeWebViewer, "_serve_tool_body", None))
 
@@ -261,8 +261,8 @@ class TestWiringGuards:
 class TestContentToMarkdownSlim:
     def test_inline_tool_payload_omitted(self):
         """inline 形态（read 类）的 result/diff/echarts 不进渲染源 markdown。"""
-        from app.core.conversation.message_content import content_to_markdown
-        from app.tools.registry import ToolRegistry
+        from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         reg = ToolRegistry.get_instance()
         try:
@@ -290,8 +290,8 @@ class TestContentToMarkdownSlim:
 
     def test_expand_tool_payload_kept(self):
         """非 inline 形态（有 body）的结果仍进渲染源。"""
-        from app.core.conversation.message_content import content_to_markdown
-        from app.tools.registry import ToolRegistry
+        from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         try:
             if ToolRegistry.get_instance().get_render_mode("bash") == "inline":

@@ -32,7 +32,7 @@ def _qapp():
 
 @pytest.fixture()
 def editor(qapp):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     w = ModelListEditorWidget(["cheap", "no-price", "pricey", "mid"])
     w.resize(800, 520)

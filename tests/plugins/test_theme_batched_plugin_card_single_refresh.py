@@ -25,11 +25,11 @@ qfluentwidgets setTheme 会再做一次框架级重刷，插件卡第一刷落�
 
 from unittest.mock import MagicMock
 
-from app.core.infra.ui_event_bus import EV_THEME_CHANGED, UIEventBus
-from app.core.infra import window_registry
-from app.main_widget import OpenAIChatToolWindow
-from app.utils.design_tokens import Colors
-from app.utils import theme_manager as tm_module
+from plugins.foundation.infra.ui_event_bus import EV_THEME_CHANGED, UIEventBus
+from plugins.qt_frontend import window_registry
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.utils.design_tokens import Colors
+from plugins.qt_frontend.utils import theme_manager as tm_module
 
 
 def test_batched_publish_after_settheme(monkeypatch):
@@ -45,7 +45,7 @@ def test_batched_publish_after_settheme(monkeypatch):
     monkeypatch.setattr(Colors, "refresh", classmethod(lambda cls: calls.append("colors")))
     monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [])
 
-    import app.ui as desktop_ui
+    from plugins.qt_frontend.qt import config as desktop_ui
 
     monkeypatch.setattr(desktop_ui, "setTheme", lambda theme, **k: calls.append("settheme"))
 
@@ -66,7 +66,7 @@ def test_font_scope_plugin_card_single_refresh(monkeypatch):
     宿主 _refresh_floating_cards_font_style 不得再直调插件卡（5b 直调块
     已删）；唯一刷新入口是 EV_THEME_CHANGED → UIPluginRegistry 派发。
     """
-    from app.plugins.registries import ui_plugin_registry as uir_module
+    from plugins.qt_frontend import ui_plugin_registry as uir_module
 
     reg = uir_module.UIPluginRegistry.get_instance()
     original_instances = reg._card_widget_instances
@@ -98,7 +98,7 @@ def test_batched_scope_merge_mixed_types_becomes_full(monkeypatch, qapp):
     跳过字体块，折叠会吞掉字体/字号刷新。合并规则：同类型保持，异类型合并为
     None（全量）。
     """
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     OpenAIChatToolWindow._theme_batch_timer = None
     OpenAIChatToolWindow._theme_batch_scope = None
@@ -110,11 +110,11 @@ def test_batched_scope_merge_mixed_types_becomes_full(monkeypatch, qapp):
     monkeypatch.setattr(Colors, "refresh", classmethod(lambda cls: None))
     monkeypatch.setattr(tm_module.theme_manager, "is_light_theme", lambda theme_id=None: False)
     monkeypatch.setattr(tm_module.theme_manager, "on_theme_changed", lambda: None)
-    import app.ui as desktop_ui
+    from plugins.qt_frontend.qt import config as desktop_ui
 
     monkeypatch.setattr(desktop_ui, "setTheme", lambda theme, **k: None)
     monkeypatch.setattr(
-        "app.widgets.tab_manager_window.TabManagerWindow.get_instance", staticmethod(lambda: None)
+        "plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow.get_instance", staticmethod(lambda: None)
     )
 
     # __new__ 桩：type(实例)=真类（合并状态挂类级），实例 dict 覆盖重载方法
@@ -137,7 +137,7 @@ def test_batched_scope_merge_mixed_types_becomes_full(monkeypatch, qapp):
 
 def test_batched_scope_merge_same_type_stays(monkeypatch, qapp):
     """同类型同批保持精确 scope：手动切字号连发两次 font_size → 不升格全量"""
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     OpenAIChatToolWindow._theme_batch_timer = None
     OpenAIChatToolWindow._theme_batch_scope = None
@@ -155,7 +155,7 @@ def test_batched_scope_merge_same_type_stays(monkeypatch, qapp):
 def test_deferred_theme_survives_later_font_change():
     from types import SimpleNamespace
 
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
     window = SimpleNamespace(_theme_needs_refresh=True, _theme_needs_refresh_scope="theme")
     assert ThemeRefreshCoordinator.pending_window_scope(window, "theme") == "theme"

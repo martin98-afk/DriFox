@@ -46,7 +46,7 @@ class _Viewer:
 
 
 def _make_card():
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant")
     card.viewer = _Viewer()

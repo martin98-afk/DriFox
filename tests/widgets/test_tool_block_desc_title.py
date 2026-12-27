@@ -5,8 +5,8 @@
 """
 import re
 
-from app.widgets.render_helpers import render_tool_block, _get_tool_cn_name
-from app.utils.design_tokens import Colors
+from plugins.qt_frontend.widgets.render_helpers import render_tool_block, _get_tool_cn_name
+from plugins.qt_frontend.utils.design_tokens import Colors
 
 _TITLE_RE = re.compile(r'<span class="tool-result-title"[^>]*>([^<]*)</span>')
 

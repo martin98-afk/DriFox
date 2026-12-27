@@ -10,8 +10,8 @@ from time import perf_counter_ns
 
 import pytest
 
-from app.core.services import capability_methods as methods
-from app.plugins import sdk
+from plugins.tool_runtime.runtime import capability_methods as methods
+from drifox_zero import sdk
 from tests.core.test_capability_automatic import direct as direct
 from tests.core.test_capability_learning import lab as lab
 from tests.core.test_capability_methods import COMMAND, SHELL, TASK, correct, page, prepare, resume

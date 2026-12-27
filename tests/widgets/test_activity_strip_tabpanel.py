@@ -6,8 +6,8 @@ set_active_index；本文件确保这些调用在真实控件上生效（不只�
 """
 from __future__ import annotations
 
-from app.core.conversation.activity import ActivityRow, ActivityState
-from app.widgets.activity_strip import ActivityStrip
+from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
 
 
 def _row(sid: str, state: ActivityState, title: str = "会话") -> ActivityRow:
@@ -15,7 +15,7 @@ def _row(sid: str, state: ActivityState, title: str = "会话") -> ActivityRow:
 
 
 def test_strip_drives_real_tab_panel(qapp):
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     activated: list[str] = []
@@ -49,8 +49,8 @@ def test_hover_payload_project_follows_activity_row(qapp, monkeypatch):
     """
     from types import SimpleNamespace
 
-    from app.core.conversation import service as service_mod
-    from app.widgets.tab_panel import TabPanel
+    from plugins.conversation_engine.core.conversation import service as service_mod
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     strip = ActivityStrip(panel)
@@ -78,7 +78,7 @@ def test_hover_payload_project_follows_activity_row(qapp, monkeypatch):
 
 def test_real_panel_background_finish_keeps_unread_ring_until_read(qapp):
     """后台流式结束：行不消失、项目 icon 未读蓝环；切到该会话（已读）才移除。"""
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
     strip = ActivityStrip(panel)

@@ -55,8 +55,8 @@ def _make_scene(n0: int = 1):
 
     先以 n0 条展开到稳态（模拟「队列已有 1 条」的现场）。
     """
-    from app.widgets.cards.card_container import BottomCardContainer
-    from app.widgets.cards.floating.queue_message_card import QueueMessageCard
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
 
     win = QWidget()
     win.resize(900, 800)
@@ -123,8 +123,8 @@ def test_container_follows_after_entries_change_without_resize_events(qapp):
 
 def test_container_follows_when_entries_change_during_expand_animation(qapp):
     """展开动画进行中追加条目：其后容器仍跟随（不因 Resize 被守卫吞掉而锁死）"""
-    from app.widgets.cards.card_container import BottomCardContainer
-    from app.widgets.cards.floating.queue_message_card import QueueMessageCard
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
 
     win = QWidget()
     win.resize(900, 800)

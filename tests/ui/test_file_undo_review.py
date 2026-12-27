@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtCore import Qt
 
-from app.utils.file_operation_recorder import FileOperationRecorder
+from plugins.foundation.utils.file_operation_recorder import FileOperationRecorder
 
 
 @pytest.mark.ui

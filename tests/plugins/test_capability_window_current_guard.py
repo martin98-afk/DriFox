@@ -6,7 +6,7 @@
    dict），但 9 个调用点做方法调用 → `AttributeError: 'dict' object has no
    attribute '_on_history_session_selected'`，历史会话切换失效。
 2. 2026-10-29：能力池全量收敛。插件原先
-   - 直连 `app.utils.history_manager.HistoryManager` 单例取历史数据
+   - 直连 `plugins.session_storage.utils.history_manager.HistoryManager` 单例取历史数据
    - 用 `_call_window("_on_xxx", ...)` 反射宿主窗口 17 个私有方法
    - 用 `getattr(win, "_current_project"/"_current_session_id"/"_window_id")`
      读宿主私有字段
@@ -83,7 +83,7 @@ def test_caps_uses_sdk_caps_for():
         idx = src.find("def _caps")
         assert idx > 0, f"{name} 缺少 _caps"
         body = src[idx : idx + 800]
-        assert "from app.plugins.sdk import caps_for" in body, f"{name}._caps 未走 sdk.caps_for"
+        assert "from drifox_zero.sdk import caps_for" in body, f"{name}._caps 未走 sdk.caps_for"
         assert "return caps_for(cap_id)" in body, f"{name}._caps 未直接返回 caps_for"
 
 
@@ -122,8 +122,8 @@ def test_new_history_capabilities_registered(cap_id):
     """新增的六条能力必须在 catalog 登记并在 ui surface 注册、可构造。"""
     from unittest.mock import MagicMock
 
-    from app.plugins.capabilities import bootstrap, catalog
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap, catalog
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()

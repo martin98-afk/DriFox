@@ -2,9 +2,9 @@
 
 import pytest
 
-from app.widgets import card_viewers
-from app.widgets.card_render_core import _render_inline_tail_uncached
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets import card_viewers
+from plugins.qt_frontend.widgets.card_render_core import _render_inline_tail_uncached
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tests.perf.test_servo_stream_cadence import stream_card  # noqa: F401
 from tests.widgets.test_v2_stream_reveal_slice import _make_viewer
 

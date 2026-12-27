@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
 from html import escape
 from hashlib import md5
 
-from app.plugins.sdk import scale_font_size
+from drifox_zero.sdk import scale_font_size
 
 from .flow import FlowModel, clock_text
 

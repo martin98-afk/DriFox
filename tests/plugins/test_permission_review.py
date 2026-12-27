@@ -1,4 +1,4 @@
-from app.plugins.capabilities.permission_review import review_manifest_permissions
+from plugins.extension_host.capabilities.permission_review import review_manifest_permissions
 
 
 def test_review_expands_group_and_marks_high_risk():

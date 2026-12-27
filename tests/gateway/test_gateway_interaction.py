@@ -2,14 +2,14 @@
 """IM 内交互提问：文本协议与 GatewayService 状态机单测。
 
 覆盖：
-- ``system_im_core.interaction``：问题渲染、答案解析（序号/label/多选/自定义）
+- ``im_services.core.interaction``：问题渲染、答案解析（序号/label/多选/自定义）
 - ``GatewayService`` 待答状态：多题推进、超时跳过、命令打断、答案回填 worker
 """
 import asyncio
 
 import pytest
 
-from system_im_core.interaction import (
+from im_services.core.interaction import (
     build_answer_payload,
     format_question,
     parse_answer,
@@ -106,15 +106,9 @@ class _FakeWorker:
 @pytest.fixture
 def service(qapp_stub=None, monkeypatch=None):
     """构造最小 GatewayService 桩：只留待答状态相关方法所需字段。"""
-    import system_im_service as mod
+    import im_services.gateway as mod
 
     svc = mod.GatewayService.__new__(mod.GatewayService)
-    from PyQt5.QtCore import QObject
-
-    QObject.__init__(svc)
-    svc.gateway_input_received = mod.GatewayService.gateway_input_received
-    svc.question_asked_received = mod.GatewayService.question_asked_received
-    svc.question_state_cleared = mod.GatewayService.question_state_cleared
     svc._manager = None  # 消息发送在测试里被拦截
     svc._pending_questions = {}
     # 拦截平台发送：只记录文本（原生卡优先逻辑由 _present_question 负责）
@@ -236,7 +230,7 @@ def test_stale_timer_ignored(service):
 
 def test_gateway_tools_keep_question_block_others():
     """Gateway 必须把 question 工具留给模型，同时挡住子智能体/待办工具。"""
-    from app.core.conversation.config import INTERACTIVE_ONLY_TOOLS
+    from plugins.conversation_engine.core.conversation.config import INTERACTIVE_ONLY_TOOLS
 
     blocked = INTERACTIVE_ONLY_TOOLS - {"question"}
     names = ["question", "subagent_para", "subagent_status", "todowrite", "read", "bash"]
@@ -263,25 +257,22 @@ class _CardAdapter:
         self.texts = []
 
     async def send_question(self, chat_id, question, index, total):
-        from app.gateway.base import SendResult
+        from plugins.integrations.gateway.base import SendResult
 
         self.calls.append((chat_id, question, index, total))
         return SendResult(success=self.ok, error=None if self.ok else "not supported")
 
     async def send(self, chat_id, content, **kwargs):
-        from app.gateway.base import SendResult
+        from plugins.integrations.gateway.base import SendResult
 
         self.texts.append(content)
         return SendResult(success=True)
 
 
 def _service_with_manager(adapter):
-    import system_im_service as mod
+    import im_services.gateway as mod
 
     svc = mod.GatewayService.__new__(mod.GatewayService)
-    from PyQt5.QtCore import QObject
-
-    QObject.__init__(svc)
     svc._pending_questions = {}
 
     class _Mgr:
@@ -333,7 +324,7 @@ def test_present_question_falls_back_when_adapter_raises():
 
 def test_base_adapter_default_send_question_is_unsupported():
     """基类默认返回失败，保证没实现的平台自动退文本。"""
-    from app.gateway.base import BasePlatformAdapter
+    from plugins.integrations.gateway.base import BasePlatformAdapter
 
     class _Minimal(BasePlatformAdapter):
         async def connect(self):
@@ -343,7 +334,7 @@ def test_base_adapter_default_send_question_is_unsupported():
             pass
 
         async def send(self, chat_id, content, **kwargs):
-            from app.gateway.base import SendResult
+            from plugins.integrations.gateway.base import SendResult
 
             return SendResult(success=True)
 

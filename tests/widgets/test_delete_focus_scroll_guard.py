@@ -30,7 +30,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-from app.widgets.ui_helpers import _detach_focus_from_widgets, delete_widgets_from_layout
+from plugins.qt_frontend.widgets.ui_helpers import _detach_focus_from_widgets, delete_widgets_from_layout
 
 CARD_H = 300
 VIEWPORT_H = 400
@@ -178,13 +178,13 @@ def test_source_wiring_all_delete_paths():
     单点修复容易漏路径（回收 / 清空会话 / 切会话缓存 / viewer 池化 detach
     是四个不同入口），用源码断言锁全部接线，避免未来某条路径回归。
     """
-    with open("app/widgets/ui_helpers.py", encoding="utf-8") as f:
+    with open("plugins/qt_frontend/widgets/ui_helpers.py", encoding="utf-8") as f:
         helper_src = f.read()
     assert "_detach_focus_from_widgets(widgets_to_remove)" in helper_src, (
         "delete_widgets_from_layout 必须调用 _detach_focus_from_widgets"
     )
 
-    with open("app/main_widget.py", encoding="utf-8") as f:
+    with open("plugins/qt_frontend/main_widget.py", encoding="utf-8") as f:
         main_src = f.read()
     assert "_detach_focus_from_widgets(widgets)" in main_src, (
         "_clear_chat_area 必须调用 _detach_focus_from_widgets"
@@ -193,7 +193,7 @@ def test_source_wiring_all_delete_paths():
         "_take_chat_widgets 必须调用 _detach_focus_from_widgets"
     )
 
-    with open("app/widgets/message_card.py", encoding="utf-8") as f:
+    with open("plugins/qt_frontend/widgets/message_card.py", encoding="utf-8") as f:
         card_src = f.read()
     start = card_src.index("def detach_viewer(")
     body = card_src[start : card_src.index("def ensure_rendered", start)]

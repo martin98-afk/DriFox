@@ -35,8 +35,8 @@ def test_build_css_var_js_covers_skeleton_derived_vars():
     运行时注入通道若不覆盖，已存在卡片切换主题后这些颜色停留旧主题。
     """
     _ensure_qapp()
-    from app.utils.design_tokens import current_theme
-    from app.utils.theme_refresh import ThemeRefreshCoordinator, _build_css_var_js
+    from plugins.qt_frontend.utils.design_tokens import current_theme
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator, _build_css_var_js
 
     ThemeRefreshCoordinator._current_theme_id = None  # 使 get_or_build_js 缓存重建
     ThemeRefreshCoordinator.on_theme_changed("test-light")  # 推进版本，缓存随版本分桶
@@ -62,8 +62,8 @@ def test_build_css_var_js_covers_skeleton_derived_vars():
 def test_build_css_var_js_dark_branch():
     """深色分支：--row-* 用白色叠加，--accent-glow 用 rgba 派生"""
     _ensure_qapp()
-    from app.utils.design_tokens import current_theme
-    from app.utils.theme_refresh import ThemeRefreshCoordinator, _build_css_var_js
+    from plugins.qt_frontend.utils.design_tokens import current_theme
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator, _build_css_var_js
 
     ThemeRefreshCoordinator._current_theme_id = None
     ThemeRefreshCoordinator.on_theme_changed("test-dark")
@@ -79,7 +79,7 @@ def _make_viewer_stub():
     """
     from types import MethodType
 
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     v = CodeWebViewer.__new__(CodeWebViewer)
     v._last_theme_version = -1
@@ -110,7 +110,7 @@ def test_pooled_reuse_injects_theme_after_version_bump():
     复用旧值——同样断言，防取用侧改成无条件注入后浪费 IPC。
     """
     _ensure_qapp()
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
     ThemeRefreshCoordinator.on_theme_changed("test-a")  # 真实主题切换路径：推进版本
     v = _make_viewer_stub()
@@ -140,7 +140,7 @@ def test_pooled_acquire_path_calls_refresh_theme():
     """
     import inspect
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     src = inspect.getsource(MessageCard.ensure_rendered)
     pooled_block = src[src.index("pooled = WebViewPool.get_instance().acquire") :]

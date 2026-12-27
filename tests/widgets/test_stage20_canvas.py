@@ -9,9 +9,9 @@ from PyQt5.QtGui import QImage, QPainter, QRegion, QWheelEvent
 from PyQt5.QtWidgets import QWidget
 import pytest
 
-from app.widgets.history_frame import FrameStore
-from app.widgets.history_scene import RasterScene, RowEncoder, codec
-from app.widgets.session_scene import StaticCard
+from plugins.qt_frontend.widgets.history_frame import FrameStore
+from plugins.qt_frontend.widgets.history_scene import RasterScene, RowEncoder, codec
+from plugins.qt_frontend.widgets.session_scene import StaticCard
 from tests.widgets.test_history_first_paint import _Host, _make_gate, _state, clock  # noqa: F401
 from tests.widgets.test_session_scene import scene_data  # noqa: F401
 
@@ -118,7 +118,7 @@ def test_exterior_matches_original_pixels(scene_data, monkeypatch):
 
 @pytest.mark.parametrize("text", ["短问题", "换行与中文标点。\n第二行", "长气泡" * 500, "https://example.org/" * 16])
 def test_first_measurement_matches_original_bubble(qtbot, text):
-    from app.widgets.card_viewers import PlainTextViewer
+    from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
 
     regular = PlainTextViewer()
     early = PlainTextViewer(initial_cap=397)
@@ -139,7 +139,7 @@ def test_first_measurement_matches_original_bubble(qtbot, text):
     (7, 2, None, False), (7, 5, None, True), (8, 2, None, True), (7, 2, "1", True), (8, 6, "0", False),
 ])
 def test_stream_admission_preserves_overrides(scene_data, monkeypatch, population, active, force, separate):
-    from app.widgets.session_scene import SessionScene
+    from plugins.qt_frontend.widgets.session_scene import SessionScene
 
     data = scene_data
     monkeypatch.setenv("DRIFOX_STAGE17", "1")
@@ -167,7 +167,7 @@ def test_stream_admission_preserves_overrides(scene_data, monkeypatch, populatio
 
 @pytest.mark.parametrize("pixels", [False, True])
 def test_repeat_replay_isolates_only_the_next_reply(scene_data, monkeypatch, pixels):
-    from app.widgets.session_scene import SessionScene
+    from plugins.qt_frontend.widgets.session_scene import SessionScene
 
     data = scene_data
     monkeypatch.setenv("DRIFOX_STAGE17", "1")
@@ -205,7 +205,7 @@ def test_repeat_replay_isolates_only_the_next_reply(scene_data, monkeypatch, pix
 
 
 def test_only_verified_offscreen_slot_can_skip_idle_creation(scene_data):
-    from app.widgets.session_scene import SessionScene
+    from plugins.qt_frontend.widgets.session_scene import SessionScene
 
     data = scene_data
     scene = SessionScene(data.chat)

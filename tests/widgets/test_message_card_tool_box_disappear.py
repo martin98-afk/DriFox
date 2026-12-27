@@ -66,7 +66,7 @@ class _StubViewer:
     def __init__(self):
         from types import MethodType
 
-        from app.widgets.message_card import CodeWebViewer
+        from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
         self._clear_tool_dom_dirty_guarded = MethodType(CodeWebViewer._clear_tool_dom_dirty_guarded, self)
         self._has_active_tool_dom = MethodType(CodeWebViewer._has_active_tool_dom, self)
@@ -87,7 +87,7 @@ class _StubViewer:
 
 
 def _make_card():
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     _ensure_qapp()
     card = MessageCard(role="assistant")
@@ -212,7 +212,7 @@ def test_inject_tool_streaming_sets_dirty_before_schedule_render():
 def test_save_restore_js_restores_unfinished_blocks():
     """save/restore 模板：未完成（结果未 append_tool_result）的块必须恢复，
     即使 data-streaming="false"（finish_tool_streaming 完成态预览块）。"""
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     _ensure_qapp()
     v = _StubViewer()
@@ -233,7 +233,7 @@ def test_save_restore_js_restores_finished_block_when_html_missing_it():
     的 HTML 缺块（在途旧快照、懒回调未刷新…），完成框会被 save 移除且无人恢复，
     永久消失。新判据只看 DOM 存在性，这里锁死判据不再引用 _isFinished。
     """
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     _ensure_qapp()
     v = _StubViewer()

@@ -77,7 +77,7 @@ def main() -> None:
 
 
 
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     viewer = CodeWebViewer(light=True)
     viewer.show()

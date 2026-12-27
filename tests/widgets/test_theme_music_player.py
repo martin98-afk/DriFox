@@ -9,7 +9,7 @@ import pytest
 
 @pytest.fixture()
 def player(qapp, monkeypatch):
-    from app.widgets import theme_music_player as mod
+    from plugins.qt_frontend.widgets import theme_music_player as mod
 
     # 隔离单例，避免测试间串状态
     monkeypatch.setattr(mod.ThemeMusicPlayer, "_instance", None, raising=False)
@@ -225,7 +225,7 @@ def test_all_disabled_invalid_media_keeps_identity_and_no_recursive_stop(
     assert calls["clear"] == 1
 
 def test_silent_theme_defers_media_backend(qapp, tmp_path):
-    from app.widgets.theme_music_player import ThemeMusicPlayer
+    from plugins.qt_frontend.widgets.theme_music_player import ThemeMusicPlayer
 
     p = ThemeMusicPlayer()
     tracks = _mk(tmp_path, ["silent.mp3"])

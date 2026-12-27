@@ -4,9 +4,9 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLabel
 
-from app.ui import ExpandSettingCard, Pivot, SegmentedWidget
-from app.utils.design_tokens import Animations
-from app.widgets.cards.settings.expand_height_mixin import DynamicHeightExpandCardMixin
+from plugins.qt_frontend.qt import ExpandSettingCard, Pivot, SegmentedWidget
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.cards.settings.expand_height_mixin import DynamicHeightExpandCardMixin
 
 
 class _Dynamic(DynamicHeightExpandCardMixin, ExpandSettingCard):

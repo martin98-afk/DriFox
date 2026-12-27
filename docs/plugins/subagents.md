@@ -65,7 +65,7 @@ executor:
 
 也可以在助手中心创建预设时选择已启用的执行器，按插件定义填写 JSON 参数。外部代理使用插件支持的模型 ID，鉴权和模型选择由适配器处理。内置模型分级只作用于使用内置执行器的任务。
 
-插件可从 `app.plugins.sdk` 导入 `ExternalSubAgentExecutor`（provisional），实现 `execute_turn(self, messages, model) -> str`，并注册执行器类。该方法运行在工作线程中，收到本回合的消息历史及模型标识，通过 `self.executor_spec` 读取插件参数，返回最终文本或抛出协议错误。宿主负责 DriFox 子线程、收件箱、历史检查点及终态记录。
+插件可从 `drifox_zero.sdk` 导入 `ExternalSubAgentExecutor`（provisional），实现 `execute_turn(self, messages, model) -> str`，并注册执行器类。该方法运行在工作线程中，收到本回合的消息历史及模型标识，通过 `self.executor_spec` 读取插件参数，返回最终文本或抛出协议错误。宿主负责 DriFox 子线程、收件箱、历史检查点及终态记录。
 
 ACP 适配器负责协议版本协商、外部会话的创建或恢复、凭据、权限请求和流式事件处理。长时间等待外部响应时，应处理 `self.cancelled`，将取消送达外部会话，并在超时、异常及退出时回收子进程。适配器需要将外部工具的授权请求映射到自己的权限处理流程。每次重建外部会话的适配器还需根据传入历史恢复上下文。
 

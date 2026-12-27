@@ -15,7 +15,7 @@ class HistoryService:
 
     宿主侧用法（``MainWidget``）::
 
-        svc = UIPluginRegistry.get_instance().get_service("history")
+        svc = UIPluginRegistry.get_instance().get_service("service.history-manager:history")
         svc.page   # HistoryPage（工作台页）
         svc.card   # HistoryPage（兼容旧卡片接口）
     """
@@ -155,7 +155,18 @@ def register_ui(registry) -> None:
         logger.warning(f"[history-manager] 注册浮动卡失败（历史列表将缺失）: {e}")
 
     try:
-        registry.register_service(HistoryService.SERVICE_NAME, service, plugin_name=_PLUGIN_NAME)
+        from drifox_zero.sdk import pool_for
+
+        registry.publish_service(
+            "service.history-manager:history",
+            pool_for(surface="ui"),
+            service,
+            methods=(
+                "create_page", "pages", "visible_page", "refresh", "set_opacity",
+                "open_project_selector", "collapse_project_selector", "refresh_project_selector_data",
+            ),
+            properties=("page", "card"),
+        )
         logger.info("[history-manager] 已注册 HistoryService")
     except Exception as e:
         logger.warning(f"[history-manager] 注册 HistoryService 失败: {e}")

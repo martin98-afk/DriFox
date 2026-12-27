@@ -2,7 +2,7 @@
 """文件树控件 — QTreeView + FileTreeModel + RenameDelegate + FilterProxy
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 
 架构：
   FileTreeModel (QAbstractItemModel) — 懒加载数据模型
@@ -48,8 +48,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import AppIcon
+from drifox_zero.sdk import caps_for
 
 icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 

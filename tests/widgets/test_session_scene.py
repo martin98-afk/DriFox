@@ -7,9 +7,9 @@ from PyQt5.QtGui import QImage, QPainter, QWheelEvent
 from PyQt5.QtWidgets import QScrollArea, QWidget
 import pytest
 
-from app.widgets.history_frame import HistoryFrame
-from app.widgets.history_span import HistorySpan
-from app.widgets.session_scene import SceneStore, SessionScene, StaticCard
+from plugins.qt_frontend.widgets.history_frame import HistoryFrame
+from plugins.qt_frontend.widgets.history_span import HistorySpan
+from plugins.qt_frontend.widgets.session_scene import SceneStore, SessionScene, StaticCard
 
 
 @pytest.fixture
@@ -135,7 +135,7 @@ def test_body_reuses_original_rows_and_partial_pixels(scene_data):
 
 @pytest.mark.parametrize("adaptive", [False, True])
 def test_exact_border_and_transient_row_cache(scene_data, monkeypatch, adaptive):
-    from app.widgets.history_scene import RowCache
+    from plugins.qt_frontend.widgets.history_scene import RowCache
 
     monkeypatch.setenv("DRIFOX_STAGE17", "1")
     data = scene_data
@@ -184,7 +184,7 @@ def test_borrowed_image_never_pinned_by_decoding(scene_data):
     from collections import Counter
     from weakref import ref
 
-    from app.widgets.history_scene import RowCache
+    from plugins.qt_frontend.widgets.history_scene import RowCache
 
     data = scene_data
     image = data.frame.data.decode(data.frame.size, share_rows=True)
@@ -221,12 +221,12 @@ def test_retain_decoded_rows_only_if_image_is_identical(scene_data):
 
 
 def test_initial_run_respects_quota_and_complex_cards(scene_data, monkeypatch):
-    from app.widgets.history_prefetch import initial_run
+    from plugins.qt_frontend.widgets.history_prefetch import initial_run
 
     monkeypatch.setenv("DRIFOX_SERVO_SHARED_CANVAS", "1")
     monkeypatch.setenv("DRIFOX_SESSION_SCENE", "1")
     monkeypatch.delenv("DRIFOX_FIRST_PAINT_BATCHES", raising=False)
-    monkeypatch.setattr("app.widgets.card_render_core._qt_renderer_enabled", lambda: False)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.card_render_core._qt_renderer_enabled", lambda: False)
     chat = scene_data.chat
     chat._initial_visible_batch_count = 12
     chat._is_lazy_render_page_active = lambda: True
@@ -274,7 +274,7 @@ def test_angle_wheel_and_invalidation(scene_data, monkeypatch):
     data.body.resize(400, 600)
     assert not item.matches(data.slot, data.message)
     data.body.resize(390, 600)
-    monkeypatch.setattr("app.widgets.session_scene._style", lambda: ("新主题",))
+    monkeypatch.setattr("plugins.qt_frontend.widgets.session_scene._style", lambda: ("新主题",))
     assert not item.matches(data.slot, data.message)
     scene.eventFilter(data.body, QEvent(QEvent.Hide))
     scene.restore()

@@ -37,7 +37,7 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.card_render_core import _SKELETON_CACHE_VERSION
+from plugins.qt_frontend.widgets.card_render_core import _SKELETON_CACHE_VERSION
 
 
 def _ensure_qapp():
@@ -57,7 +57,7 @@ class _StubPage:
 class _StubViewer(QObject):
     """CodeWebViewer 桩：cleanup / tool-body 路径所需最小接口（无 WebEngine）"""
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     toolBodyDone = pyqtSignal(str, object, object)
     _find_tool_body_segment = CodeWebViewer._find_tool_body_segment
@@ -103,13 +103,13 @@ class _StubViewer(QObject):
 
     def _serve_tool_body(self, tool_call_id):
         # 绑定真实实现：验证懒回调兜底逻辑本身
-        from app.widgets.card_viewers import CodeWebViewer
+        from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
         CodeWebViewer._serve_tool_body(self, tool_call_id)
 
 
 def _make_card_with_stub():
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     _ensure_qapp()
     card = MessageCard(role="assistant")
@@ -129,7 +129,7 @@ def test_cleanup_restores_lazy_cb_when_consumed():
     旧行为：cleanup 清 _markdown_text 且懒回调保持 None → defer 终渲染拿
     空 md → 渲染空 HTML 清掉正文（强停正文丢失根因）。
     """
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     card = _make_card_with_stub()
     v = card.viewer
@@ -149,7 +149,7 @@ def test_cleanup_restores_lazy_cb_when_consumed():
 
 def test_restored_cb_regenerates_full_content():
     """重建的懒回调生成的 md 必须含停止前全部正文。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     card = _make_card_with_stub()
     v = card.viewer
@@ -164,7 +164,7 @@ def test_restored_cb_regenerates_full_content():
 
 def test_cleanup_keeps_existing_cb():
     """懒回调仍存在时 cleanup 不得覆盖（保持原引用，行为不变）。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     card = _make_card_with_stub()
     v = card.viewer
@@ -186,7 +186,7 @@ def test_serve_tool_body_falls_back_to_lazy_cb(qtbot):
     旧行为：双源全空 → 回空 html → JS _fillToolBody 不展开且 2s 兜底失效
     → 完成框永远展不开。
     """
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     card = _make_card_with_stub()
     v = card.viewer
@@ -227,7 +227,7 @@ def test_serve_tool_body_falls_back_to_lazy_cb(qtbot):
 
 def test_serve_tool_body_recovers_markdown_text():
     """懒回调兜底恢复的 md 应回写 _markdown_text（后续请求/终渲染复用）。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     card = _make_card_with_stub()
     v = card.viewer
@@ -257,7 +257,7 @@ def test_serve_tool_body_recovers_markdown_text():
 
 def test_fill_tool_body_empty_clears_lazy_body_marker():
     """空 html 时必须清 lazyBody 标记：留着会无限重试空请求且 2s 兜底已失效。"""
-    from app.widgets import card_viewers
+    from plugins.qt_frontend.widgets import card_viewers
 
     src = Path(card_viewers.__file__).read_text(encoding="utf-8")
     m = re.search(

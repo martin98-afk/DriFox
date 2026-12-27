@@ -7,7 +7,7 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.project_tray import ProjectTray, _ProjectMenu
+from plugins.qt_frontend.widgets.project_tray import ProjectTray, _ProjectMenu
 from tests.widgets.test_workbench_tab_drag import _make_panel
 
 pytestmark = pytest.mark.perf
@@ -74,7 +74,7 @@ def test_project_search(qapp, qtbot):
 
 
 def test_command_navigation(qapp, qtbot):
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     host = QWidget()
     qtbot.addWidget(host)

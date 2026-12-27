@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import QApplication
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
 
 class FakeHost:

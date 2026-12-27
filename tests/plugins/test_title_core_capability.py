@@ -3,13 +3,13 @@
 
 
 def test_title_event_constant():
-    from app.core.infra.ui_event_bus import EV_TITLE_REQUEST
+    from plugins.foundation.infra.ui_event_bus import EV_TITLE_REQUEST
 
     assert EV_TITLE_REQUEST == "title.request"
 
 
 def test_only_one_title_capability_registered():
-    from app.plugins.capabilities.catalog import CATALOG
+    from drifox_zero.capabilities.catalog import CATALOG
 
     assert "session.title.commit" in CATALOG
     assert CATALOG["session.title.commit"].group == "session"
@@ -92,7 +92,7 @@ class _CommitHost:
 
 
 def _commit(host, title="新标题", monkeypatch=None):
-    from app.plugins.capabilities.providers import title_core
+    from plugins.qt_frontend.capabilities import title_core
 
     if monkeypatch is not None:
         monkeypatch.setattr(title_core, "_resolve_window_by_id", lambda wid: host)
@@ -160,7 +160,7 @@ class _RecordingStore:
 
 def test_commit_targets_origin_session_after_user_switched(monkeypatch):
     """旧会话标题必须写到发起会话 s-1，不能写到用户新开的当前会话 s-2。"""
-    from app.plugins.capabilities.providers import title_core
+    from plugins.qt_frontend.capabilities import title_core
 
     host = _CommitHost(session_id="s-2")
     host.backend = _SwitchBackend()
@@ -177,7 +177,7 @@ def test_commit_targets_origin_session_after_user_switched(monkeypatch):
 
 
 def test_commit_dead_window_returns_false(monkeypatch):
-    from app.plugins.capabilities.providers import title_core
+    from plugins.qt_frontend.capabilities import title_core
 
     monkeypatch.setattr(title_core, "_resolve_window_by_id", lambda wid: None)
     assert title_core._session_title_commit(_CommitHost())("gone", "新标题") is False

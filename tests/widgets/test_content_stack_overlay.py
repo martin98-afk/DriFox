@@ -10,7 +10,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLabel
 
-from app.widgets.tab_manager_window import _ContentStack
+from plugins.qt_frontend.widgets.tab_manager_window import _ContentStack
 
 
 @pytest.fixture

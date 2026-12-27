@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 from PyQt5.QtWidgets import QLabel
 
-from app.widgets.message_card import MessageCard, _stream_boundary_tail
+from plugins.qt_frontend.widgets.message_card import MessageCard, _stream_boundary_tail
 
 
 @pytest.fixture
@@ -75,7 +75,7 @@ def test_options_and_resize_placeholder_follow_body_after_retry(qtbot, card):
 
 
 def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", registry)

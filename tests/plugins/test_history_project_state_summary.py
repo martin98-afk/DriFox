@@ -22,7 +22,7 @@ def test_team_state_delta_counts_once_and_falls_back_to_leader(qtbot, monkeypatc
     from importlib import import_module
 
     import pytest
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
     from tests.plugins.test_history_web_switcher import _reader
 
     if servo_host_path() is None:

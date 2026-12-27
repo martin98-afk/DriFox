@@ -13,13 +13,13 @@ from PyQt5.QtCore import QPoint, Qt, QTimer
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture(autouse=True)
 def reset_singleton():
     """每个测试前后重置单例"""
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -162,7 +162,7 @@ def test_window_stays_on_top_without(qtbot):
     )
     # 简易布局
     layout = QHBoxLayout(tm)
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
     panel = TabPanel(tm)
     layout.addWidget(panel)
 

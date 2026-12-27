@@ -21,7 +21,8 @@
     "plugin.config.read",
     "provider.list",
     "model.enumerate",
-    "model.config_for"
+    "model.config_for",
+    "service.tool_runtime:tool_result_persister"
   ],
   "components": {
     "context_tiers": true,
@@ -63,7 +64,12 @@
         "min": 1,
         "max": 100,
         "description": "为输出和协议开销预留空间。",
-        "pipeline": {"group": "上下文窗口", "role": "capacity", "scale": "percent", "of": "window"}
+        "pipeline": {
+          "group": "上下文窗口",
+          "role": "capacity",
+          "scale": "percent",
+          "of": "window"
+        }
       },
       {
         "key": "codex_compact_unit",
@@ -71,9 +77,16 @@
         "label": "压缩线单位",
         "type": "select",
         "default": "auto",
-        "options": {"auto": "自动（1–100 为百分比）", "percent": "原始窗口 %", "tokens": "Token"},
+        "options": {
+          "auto": "自动（1–100 为百分比）",
+          "percent": "原始窗口 %",
+          "tokens": "Token"
+        },
         "description": "自动模式下大于 100 按 Token 计。小额绝对值请明确选择 Token。",
-        "pipeline": {"group": "上下文窗口", "role": "plain"}
+        "pipeline": {
+          "group": "上下文窗口",
+          "role": "plain"
+        }
       },
       {
         "key": "codex_auto_compact_limit",
@@ -84,7 +97,14 @@
         "min": 0,
         "max": 10000000,
         "description": "默认原始窗口的 60%；填 0 也按 60%。受有效窗口与 90% 上限约束。",
-        "pipeline": {"group": "上下文窗口", "role": "line", "style": "compact", "scale": "auto", "of": "window", "unit_field": "codex_compact_unit"}
+        "pipeline": {
+          "group": "上下文窗口",
+          "role": "line",
+          "style": "compact",
+          "scale": "auto",
+          "of": "window",
+          "unit_field": "codex_compact_unit"
+        }
       },
       {
         "key": "codex_tool_history_tokens",

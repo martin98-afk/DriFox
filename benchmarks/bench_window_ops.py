@@ -138,7 +138,7 @@ def main() -> int:
     os.environ["DRIFOX_DATA_DIR"] = str(tmp / ".drifox")
     os.environ["DRIFOX_PAINT_PROFILE"] = "0"
 
-    from app.utils.render_env import apply_render_env, default_config_path
+    from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     render_settings = apply_render_env(default_config_path())
     from PyQt5.QtCore import Qt
@@ -151,14 +151,14 @@ def main() -> int:
     app = QApplication.instance() or QApplication(["window-ops"])
 
     if not args.no_patch:
-        from app.core.infra.qframelesswindow_compat import patch_qframelesswindow_mac
+        from plugins.foundation.infra.qframelesswindow_compat import patch_qframelesswindow_mac
 
         patch_qframelesswindow_mac()
 
-    from app.ui import Theme, setFontFamilies, setTheme
+    from plugins.qt_frontend.qt import Theme, setFontFamilies, setTheme
 
-    from app.utils.config import Settings
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     settings = Settings.get_instance()
     try:
@@ -203,7 +203,7 @@ def main() -> int:
     tm.complete_construction()
     # 装真实对话窗口：空窗口的重绘成本远低于真实场景（无卡片、无滚动区），
     # 只有带内容的窗口才能量出 paintEvent 里的真实开销。
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win = OpenAIChatToolWindow(_FakePage())
     tm.add_window(win)

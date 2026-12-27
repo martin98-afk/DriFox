@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """能力池视图：裁剪 / CapabilityDenied / 惰性求值 / 首次触达审计 / 分组。"""
 import pytest
-from loguru import logger
+import logging
 
 
 def _pool(providers, declared=None, ungated=()):
-    from app.plugins.capabilities.pool import CapabilityPool
+    from drifox_zero.capabilities.pool import CapabilityPool
 
     return CapabilityPool(
         plugin="demo",
@@ -25,7 +25,7 @@ def test_contains_filters_by_providers():
 
 
 def test_getitem_denied_with_fix_hint():
-    from app.plugins.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.pool import CapabilityDenied
 
     p = _pool({"session.read": lambda host: 1}, declared={"session.read"})
     with pytest.raises(CapabilityDenied) as ei:
@@ -52,7 +52,7 @@ def test_lazy_single_evaluation():
 
 
 def test_two_arg_provider_receives_context():
-    from app.plugins.capabilities.pool import CapabilityPool
+    from drifox_zero.capabilities.pool import CapabilityPool
 
     seen = {}
 
@@ -73,12 +73,10 @@ def test_two_arg_provider_receives_context():
     assert seen == {"plugin": "demo", "surface": "tool"}
 
 
-def test_audit_once_and_levels():
-    # log_capture fixture 只捕 WARNING+；medium/low 是 INFO，需自定义 sink
-    records = []
-    sink_id = logger.add(lambda m: records.append(str(m)), level="DEBUG")
-    try:
-        from app.plugins.capabilities.pool import CapabilityPool
+def test_audit_once_and_levels(caplog):
+    # log_capture fixture 只捕 WARNING+；medium/low 是 INFO，显式捕获标准库日志
+    with caplog.at_level(logging.DEBUG, logger="drifox_zero"):
+        from drifox_zero.capabilities.pool import CapabilityPool
 
         p = CapabilityPool(
             plugin="demo",
@@ -90,8 +88,7 @@ def test_audit_once_and_levels():
         )
         p["session.read"], p["session.read"]
         p["model.config"]
-    finally:
-        logger.remove(sink_id)
+    records = caplog.messages
     audits = [r for r in records if "[CapabilityAudit]" in r]
     assert len(audits) == 2
     assert any("cap=model.config" in r and "level=high" in r for r in audits)

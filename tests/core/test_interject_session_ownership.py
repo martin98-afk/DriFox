@@ -7,8 +7,8 @@ from unittest.mock import Mock
 
 from PyQt5.QtCore import QObject
 
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.main_widget import OpenAIChatToolWindow
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_widget(target_sid="session-A"):

@@ -180,10 +180,10 @@ def run_task(model, case, seed, root):
     from loguru import logger
     from PyQt5.QtWidgets import QApplication
 
-    from app.cli import _init_headless_backend
-    from app.cli_oneshot import run_oneshot
-    from app.plugins.registries.transport_registry import TransportRegistry
-    from app.tools.result import ToolResult
+    from plugins.cli.entry import _init_headless_backend
+    from plugins.cli.cli_oneshot import run_oneshot
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+    from plugins.tool_runtime.toolkit.result import ToolResult
 
     logger.remove()
     app = QApplication([])

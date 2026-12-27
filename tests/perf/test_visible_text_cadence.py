@@ -15,7 +15,7 @@ def test_visible_text_cadence(qapp, qtbot, batch, compact_output_plugin):
     if os.environ.get("DRIFOX_VISIBLE_CADENCE") != "1" or qapp.platformName() == "offscreen":
         pytest.skip("需显式开启真窗可见文字回放")
     from PyQt5.QtCore import Qt, QTimer
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
     area = QScrollArea()

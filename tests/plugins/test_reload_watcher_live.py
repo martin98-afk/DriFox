@@ -5,8 +5,8 @@ import time
 
 import watchfiles
 
-from app.plugins.loaders import plugin_tool_loader
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders import plugin_tool_loader
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -80,7 +80,7 @@ def test_slice_preserves_reentrant_requests_and_isolates_failures(plugin_reload_
     outstanding, emitted = [], []
     monkeypatch.setattr(svc, "_RELOAD_BUDGET_MS", 0)
     monkeypatch.setattr(
-        "app.core.services.plugin_host_service.QTimer.singleShot", lambda delay, task: outstanding.append(task)
+        "plugins.extension_host.host.QTimer.singleShot", lambda delay, task: outstanding.append(task)
     )
 
     def reload(plugin, component):
@@ -105,7 +105,7 @@ def test_retired_timer_cannot_consume_reopened_window_batch(plugin_reload_host, 
     _, svc = plugin_reload_host
     timers, calls = [], []
     monkeypatch.setattr(
-        "app.core.services.plugin_host_service.QTimer.singleShot", lambda delay, task: timers.append(task)
+        "plugins.extension_host.host.QTimer.singleShot", lambda delay, task: timers.append(task)
     )
     monkeypatch.setattr(svc, "_do_single_reload", lambda name, part: calls.append((name, part)) or {})
     monkeypatch.setattr(svc, "emit_plugin_changed", lambda *args: None)
@@ -127,7 +127,7 @@ def test_root_check_uses_original_event_spelling(plugin_reload_host, monkeypatch
 
 
 def test_large_batch_skips_revision_cache_without_losing_reload(monkeypatch):
-    from app.plugins import reload_events
+    from plugins.extension_host import reload_events
 
     def unexpected(path):
         raise AssertionError(path)
@@ -140,8 +140,8 @@ def test_large_batch_skips_revision_cache_without_losing_reload(monkeypatch):
 
 
 def test_watcher_switches_sources_only_if_override_is_allowed(plugin_reload_host, monkeypatch):
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.kernel import get_reloader_registry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from drifox_zero.kernel import get_reloader_registry
 
     pm, svc = plugin_reload_host
     name = "switch-probe"
@@ -181,7 +181,7 @@ def test_watcher_switches_sources_only_if_override_is_allowed(plugin_reload_host
 
 
 def test_watcher_binds_tool_and_pool_to_manifest_name(plugin_reload_host, monkeypatch):
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     pm, svc = plugin_reload_host
     svc._agent_manager = None
@@ -194,7 +194,7 @@ def test_watcher_binds_tool_and_pool_to_manifest_name(plugin_reload_host, monkey
         root / "tools" / "entry.py",
         (
             "def probe():\n"
-            "    from app.plugins.sdk import caps_for\n"
+            "    from drifox_zero.sdk import caps_for\n"
             "    return caps_for('session.read')\n"
             "def register(registry):\n"
             "    registry.register('alias_probe', {'description':'probe','parameters': {'type':'object', 'properties':{}}}, "
@@ -204,7 +204,7 @@ def test_watcher_binds_tool_and_pool_to_manifest_name(plugin_reload_host, monkey
     caps = CapabilityRegistry()
     caps.register("session.read", lambda _: "matched", surface="tool")
     monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
     watcher = plugin_tool_loader.PluginToolWatcher(ToolRegistry(), roots=[root.parent])
     monkeypatch.setattr(plugin_tool_loader, "ensure_plugin_tool_watcher", lambda: watcher)
     seen = []
@@ -226,8 +226,8 @@ def test_watcher_binds_tool_and_pool_to_manifest_name(plugin_reload_host, monkey
 
 def test_required_dependency_and_disposers_follow_two_lifetimes(plugin_reload_host, monkeypatch, qtbot):
     """以 Cordis 3.18.1 的依赖移除、恢复、重复释放顺序为行为参照。"""
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.kernel import get_reloader_registry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from drifox_zero.kernel import get_reloader_registry
 
     pm, svc = plugin_reload_host
     caps = CapabilityRegistry()

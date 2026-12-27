@@ -6,8 +6,8 @@ pytestmark = pytest.mark.ui
 
 
 def test_settings_pages_and_model_selector_on_first_use(ui_app, qtbot):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
-    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
     picker = ModelSelectorCardContent()
     qtbot.addWidget(picker)
@@ -41,7 +41,7 @@ def test_settings_pages_and_model_selector_on_first_use(ui_app, qtbot):
 def test_first_hover_prepares_hidden_settings_and_model_popup(ui_app, qtbot):
     from PyQt5.QtCore import QEvent
 
-    from app.widgets.cards.global_card_controller import get_global_card_controller
+    from plugins.qt_frontend.widgets.cards.global_card_controller import get_global_card_controller
 
     tm, win, app = ui_app["tm"], ui_app["chat_window"], ui_app["app"]
     qtbot.waitUntil(lambda: not win._initialization_in_progress, timeout=30000)
@@ -149,7 +149,7 @@ def test_settings_reveal_paints_exposed_scroll_surfaces(ui_app, qtbot, monkeypat
     from PyQt5.QtGui import QImage
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, app = ui_app["tm"], ui_app["app"]

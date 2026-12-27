@@ -45,7 +45,7 @@ from pathlib import Path
 
 import pytest
 
-_SRC = Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_render_core.py"
+_SRC = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_render_core.py"
 _ASSET_NAME = "_TYPEWRITER_JS"
 
 # node 侧驱动脚本：加载被测 JS 资产，跑三组场景并输出 JSON

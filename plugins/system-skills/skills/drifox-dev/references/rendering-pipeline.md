@@ -25,10 +25,10 @@
 
 | 位置 | 说明 |
 |------|------|
-| `app/widgets/webview_pool.py` | `WebViewPool`（进程级单例）：`acquire() / release() / clear() / pids() / set_enabled()` |
+| `plugins/qt_frontend/widgets/webview_pool.py` | `WebViewPool`（进程级单例）：`acquire() / release() / clear() / pids() / set_enabled()` |
 | `MAX_IDLE_PER_BUCKET = 4` | 每桶（light/full）保留空闲 viewer 上限 |
 | `MAX_CONSECUTIVE_FAILURES = 3` | 连续失败达阈值整池停用（自动降级为新建实例） |
-| `app/widgets/message_card.py` → `CodeWebViewer` | `MAX_WIDTH=1800` / `MAX_HEIGHT=10000` |
+| `plugins/qt_frontend/widgets/message_card.py` → `CodeWebViewer` | `MAX_WIDTH=1800` / `MAX_HEIGHT=10000` |
 | `CodeWebViewer.reset_for_reuse()` | 复用前复位；失败时整池停用 |
 | `MessageCard.detach_viewer()` / `ensure_rendered()` | 归还 / 取用 viewer |
 | `main_widget._try_detach_card_viewer()` | 回收前先尝试 detach |
@@ -38,7 +38,7 @@
 1. 复用 viewer 必须 `reset_for_reuse()`：清内容但**保留骨架**（`_RESET_CONTENT_FOR_REUSE_JS`）。
 2. **任何骨架 JS / DOM 结构改动都要递增 `_SKELETON_CACHE_VERSION`**（当前 27）。不递增 → 拿到旧缓存 HTML → 空白卡 / JS 未就绪。
 3. 池化实例被外部 kill 后再复用会白屏；强回收前必须问 `pids()`。
-4. 不要为每张卡片建 transient profile；共享 profile 见 `app/core/webengine_profile.py`。
+4. 不要为每张卡片建 transient profile；共享 profile 见 `plugins/qt_frontend/widgets/servo_view.py`。
 
 ## 三、流式渲染的三条分支
 
@@ -57,9 +57,9 @@
 
 | 组件 | 位置 | 要点 |
 |------|------|------|
-| `HeightCommitBatch` | `app/widgets/height_commit_batch.py` | `begin/submit/flush/end`；`_IDLE_CLOSE_MS=150`；同卡多次上报取最后一次；锚点 + 相对视口偏移（与到达顺序无关）；期间关闭 per-card 增量补偿（`card._last_height_delta = 0`）；flush 用 `setUpdatesEnabled(False/True)` 包裹批量 `setFixedHeight` |
-| `ResizeOrchestrator` | `app/widgets/resize_orchestrator.py` | resize 期统一协调，避免抖动与重复布局 |
-| 滚动常量 | `app/main_widget.py` | `AT_BOTTOM_TOLERANCE = 24`；`SCROLL_JUMP_SHOW_THRESHOLD = 120` |
+| `HeightCommitBatch` | `plugins/qt_frontend/widgets/height_commit_batch.py` | `begin/submit/flush/end`；`_IDLE_CLOSE_MS=150`；同卡多次上报取最后一次；锚点 + 相对视口偏移（与到达顺序无关）；期间关闭 per-card 增量补偿（`card._last_height_delta = 0`）；flush 用 `setUpdatesEnabled(False/True)` 包裹批量 `setFixedHeight` |
+| `ResizeOrchestrator` | `plugins/qt_frontend/widgets/resize_orchestrator.py` | resize 期统一协调，避免抖动与重复布局 |
+| 滚动常量 | `plugins/qt_frontend/main_widget.py` | `AT_BOTTOM_TOLERANCE = 24`；`SCROLL_JUMP_SHOW_THRESHOLD = 120` |
 | 贴底跟随 | `main_widget` | `_bottom_anchor_deadline` + `_maintain_bottom_anchor()`；`_user_intentionally_away_from_bottom` 与 `_should_follow_bottom()` 单点裁决 |
 | 兜底 | `_ensure_at_bottom(retries=8)` | 8×300ms ≈ 2.4s，覆盖 WebEngine 异步高度 |
 | 高度补偿 | `_on_message_card_height_changed()` | 仅当卡片底 `<= value` 或 `_should_follow_bottom()` 才 `value += delta` |

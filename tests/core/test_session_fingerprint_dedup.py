@@ -18,7 +18,7 @@
 
 import copy
 
-from app.core.store.session_repository import _light_msg_fingerprint
+from plugins.session_storage.store.session_repository import _light_msg_fingerprint
 
 
 class TestDeepcopyStillDedups:
@@ -191,7 +191,7 @@ class TestTruncatedFingerprintSensitivity:
 
     def test_same_length_tail_differs_is_distinguished(self):
         """≤3KB 走整串哈希：尾部差异必然区分（分支覆盖：短值路径）。"""
-        from app.core.store.session_repository import _fp_hash_value
+        from plugins.session_storage.store.session_repository import _fp_hash_value
 
         a = _fp_hash_value(self._deep("a" * 2000 + "x"), 0, [10 ** 9])
         b = _fp_hash_value(self._deep("a" * 2000 + "y"), 0, [10 ** 9])
@@ -202,7 +202,7 @@ class TestTruncatedFingerprintSensitivity:
 
         5000 字节 > 3×1024，强制进入三窗采样分支（短值整串哈希覆盖不到）。
         """
-        from app.core.store.session_repository import _fp_hash_value
+        from plugins.session_storage.store.session_repository import _fp_hash_value
 
         head_a = _fp_hash_value(self._deep("x" + "a" * 4999), 0, [10 ** 9])
         head_b = _fp_hash_value(self._deep("y" + "a" * 4999), 0, [10 ** 9])
@@ -220,14 +220,14 @@ class TestTruncatedFingerprintSensitivity:
         这是**已知且接受**的碰撞面（非 bug）：碰撞只会让一次 save 被跳过，
         后续内容变化会整篇补写。改动采样策略（如加窗）必须同步更新本用例。
         """
-        from app.core.store.session_repository import _fp_hash_value
+        from plugins.session_storage.store.session_repository import _fp_hash_value
 
         gap_a = _fp_hash_value(self._deep("a" * 1100 + "x" * 50 + "a" * 3850), 0, [10 ** 9])
         gap_b = _fp_hash_value(self._deep("a" * 1100 + "y" * 50 + "a" * 3850), 0, [10 ** 9])
         assert gap_a == gap_b, "窗间间隙内的差异按设计仍碰撞（已知边界）"
 
     def test_truncated_fingerprint_stable(self):
-        from app.core.store.session_repository import _fp_hash_value
+        from plugins.session_storage.store.session_repository import _fp_hash_value
 
         val = self._deep("a" * 4999 + "x")
         prints = {_fp_hash_value(val, 0, [10 ** 9]) for _ in range(5)}

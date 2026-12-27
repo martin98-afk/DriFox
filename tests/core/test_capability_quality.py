@@ -6,11 +6,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.services import capability_quality as quality
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.plugins.session_events import TurnEvents
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.tool_runtime.runtime import capability_quality as quality
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.conversation_engine.session_events import TurnEvents
 from tests.core.test_capability_learning import lab as lab
 
 QUERIES = ("查询销售额", "生成周报")
@@ -221,7 +221,7 @@ def test_capability_manager_does_not_register_feedback_actions(qapp):
 def test_worker_repairs_and_delivers_without_persisting_steering(lab, monkeypatch, tmp_path, qapp):
     """仅替换模型请求，走真实 worker 循环、注册表、调用、会话和交付。"""
     import json
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     lab.ex._workdir = str(tmp_path)
     lab.add("incomplete", QUERIES[0], lambda: sdk.ToolResult(True, content="missing"))
@@ -275,7 +275,7 @@ def test_worker_repairs_and_delivers_without_persisting_steering(lab, monkeypatc
 
 
 def test_review_waits_for_verified_recovery(lab):
-    from app.core.services.capability_management import _review
+    from plugins.tool_runtime.runtime.capability_management import _review
 
     _setup(lab)
     cfg = SimpleNamespace(pinned_tools=SimpleNamespace(value=[]), llm_enabled_skills=SimpleNamespace(value=[]))

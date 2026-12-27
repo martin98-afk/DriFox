@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from threading import Event
 from time import monotonic
 
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 _WAIT_TIMEOUT_SECONDS = 120
 

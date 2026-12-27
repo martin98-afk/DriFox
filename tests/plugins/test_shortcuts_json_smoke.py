@@ -10,7 +10,7 @@ import pytest
 @pytest.fixture()
 def isolated_app_data(monkeypatch):
     tmp = Path(tempfile.mkdtemp())
-    import app.utils.utils as U
+    import plugins.foundation.utils.app_paths as U
 
     monkeypatch.setattr(U, "get_app_data_dir", lambda: tmp)
     yield tmp
@@ -18,7 +18,7 @@ def isolated_app_data(monkeypatch):
 
 @pytest.fixture()
 def clean_cmd_manager():
-    from app.core.commands.command_manager import CommandManager
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
 
     mgr = CommandManager.get_instance()
     saved = dict(mgr._commands)
@@ -27,7 +27,7 @@ def clean_cmd_manager():
 
 
 def test_shortcuts_json_write_and_clear(isolated_app_data):
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     R._shortcuts_cache = None
     R.save_ui_command_shortcut("quick-screenshot:quick-screenshot", "Ctrl+Shift+S")
@@ -41,8 +41,8 @@ def test_shortcuts_json_write_and_clear(isolated_app_data):
 
 def test_apply_ui_command_overrides_stale_shortcut(isolated_app_data, clean_cmd_manager):
     """旧兜底 md 先注册带过期 shortcut → UI 命令注册时以 JSON 为准覆盖"""
-    from app.core.commands.command_manager import CommandType
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     R._shortcuts_cache = None
     R.save_ui_command_shortcut("qs:cmd", "Ctrl+Shift+S")
@@ -60,8 +60,8 @@ def test_apply_ui_command_overrides_stale_shortcut(isolated_app_data, clean_cmd_
 
 def test_apply_ui_command_preserves_external_when_no_mapping(isolated_app_data, clean_cmd_manager):
     """JSON 无映射 + 同名外部命令 → 不抢占（让位语义不受影响）"""
-    from app.core.commands.command_manager import CommandType
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     R._shortcuts_cache = None
     clean_cmd_manager.register(name="ext:cmd", command_type=CommandType.FUNCTION, description="外部", shortcut="F10")
@@ -76,7 +76,7 @@ def test_apply_ui_command_preserves_external_when_no_mapping(isolated_app_data, 
 
 def test_fresh_ui_command_registers_with_shortcut(isolated_app_data, clean_cmd_manager):
     """新命令 + JSON 映射 → 直接带 shortcut 注册；注销后映射保留（重装恢复）"""
-    from app.plugins.registries import ui_plugin_registry as R
+    from plugins.qt_frontend import ui_plugin_registry as R
 
     R._shortcuts_cache = None
     R.save_ui_command_shortcut("fresh:cmd", "Ctrl+Alt+K")

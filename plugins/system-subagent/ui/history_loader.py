@@ -18,27 +18,46 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
+from drifox_zero.sdk import use
 from loguru import logger
+
+extensions_capabilities = use("service.extension_host:capabilities")
+tools_registry = use("service.tool_runtime:registry")
+ui_window_services = use("service.qt_frontend:window_services")
 
 # subagent_para 结果里的任务 id 形态：uuid4（含历史 f"agent_xxxxxxxx" 形式）
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
 _AGENT_ID_RE = re.compile(r"\bagent_[0-9a-f]{8,}\b", re.IGNORECASE)
 
-_SUBAGENT_TOOL_NAMES = frozenset({"subagent", "subagent_reply", "subagent_para", "subagent_thread", "task", "taskbatch", "batch", "subagents-para", "subagent-para"})
+_SUBAGENT_TOOL_NAMES = frozenset(
+    {
+        "subagent",
+        "subagent_reply",
+        "subagent_para",
+        "subagent_thread",
+        "task",
+        "taskbatch",
+        "batch",
+        "subagents-para",
+        "subagent-para",
+    }
+)
+
 
 def _is_subagent_tool(msg: Dict[str, Any]) -> bool:
     """该 tool 消息是否由子智能体派发工具产生（含历史别名）。"""
     try:
-        from app.tools.registry import ToolRegistry
-        from app.tools.tool_name_mapper import ToolNameMapper
+
+        from drifox_zero.sdk import ToolNameMapper
 
         native = ToolNameMapper.to_native(str(msg.get("name") or ""))
-        reg = ToolRegistry.get_instance().get(native)
+        reg = tools_registry().get(native)
         if reg is not None and reg.metadata and reg.metadata.get("subagent_task"):
             return True
     except Exception:  # noqa: BLE001 - 注册表不可用时回退名字白名单
         pass
     return str(msg.get("name") or "").lower() in _SUBAGENT_TOOL_NAMES
+
 
 def _extract_task_ids(msg: Dict[str, Any]) -> List[str]:
     """从该轮 tool 结果里取 task_ids（JSON/repr 优先，退化到全文 id 扫描）。
@@ -57,12 +76,12 @@ def _extract_task_ids(msg: Dict[str, Any]) -> List[str]:
         data = None
         try:
             data = json.loads(text)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             try:
                 import ast
 
                 data = ast.literal_eval(text)
-            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            except ValueError, TypeError, SyntaxError, MemoryError, RecursionError:
                 data = None
         if data is None:
             if msg.get("name") == "subagent_thread":
@@ -81,6 +100,7 @@ def _extract_task_ids(msg: Dict[str, Any]) -> List[str]:
         ids.extend(str(x) for x in data if isinstance(x, str) and x)
     return list(dict.fromkeys(ids))
 
+
 def _manager_for(host: Any) -> Optional[Any]:
     """取该窗口管理器（插件宿主未就绪返回 None）。
 
@@ -90,22 +110,23 @@ def _manager_for(host: Any) -> Optional[Any]:
     window_id = str(getattr(host, "_window_id", "") or "") if host is not None else ""
     if not window_id:
         try:
-            from app.plugins.capabilities.resolve import active_main_widget
 
-            mw = active_main_widget()
+
+            mw = extensions_capabilities.active_main_widget()
             window_id = str(getattr(mw, "_window_id", "") or "") if mw is not None else ""
         except Exception:  # noqa: BLE001 - 窗口解析不可用按无宿主
             window_id = ""
     if not window_id:
         return None
     try:
-        from app.plugins.registries.window_services import get_window_services
 
-        facade = get_window_services().get("subagent", window_id)
+
+        facade = ui_window_services.get_window_services().get("subagent", window_id)
     except Exception as e:  # noqa: BLE001 - 服务表不可用按无数据
         logger.debug(f"[system-subagent] 历史回填取服务失败: {e}")
         return None
     return getattr(facade, "manager", None) if facade is not None else None
+
 
 def _task_item(manager: Any, task_id: str) -> Optional[Dict[str, Any]]:
     """单个任务 → 面板行数据；查不到返回 None。"""
@@ -132,6 +153,7 @@ def _task_item(manager: Any, task_id: str) -> Optional[Dict[str, Any]]:
         "context_usage": str(summary.get("context_usage") or ""),
         "success": not error,
     }
+
 
 def _thread_id_for(manager: Any, task_id: str) -> str:
     """task_id → 所属子线程 thread_id（追问/重试/恢复沿用同一 thread）。

@@ -5,13 +5,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel, TreeNodeSpec
-from app.widgets.workspace_tree import KIND_WORKTREE, KIND_PROJECT
+from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel, TreeNodeSpec
+from plugins.qt_frontend.widgets.workspace_tree import KIND_WORKTREE, KIND_PROJECT
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode(PANEL_MODE_LIST, persist=False)
     qtbot.addWidget(p)
@@ -52,10 +52,10 @@ def test_switch_back_to_list_does_not_rebuild_tree(panel):
 
 def test_persist_writes_settings_on_mode_change(panel):
     """切模式应写入 Settings（下次启动恢复）"""
-    with patch("app.widgets.tab_panel.Settings") as settings_cls:
+    with patch("plugins.qt_frontend.widgets.tab_panel.base_settings") as settings_cls:
         instance = MagicMock()
         instance.tab_panel_mode = MagicMock()
-        settings_cls.get_instance.return_value = instance
+        settings_cls.return_value = instance
         panel.set_mode(PANEL_MODE_TREE, persist=True)
         # 存量失效断言对齐修复：现实现走 cfg.set(cfg.tab_panel_mode, mode, save=True)，
         # cfg 即 instance，故断言 instance.set 的调用参数（原断言 value 赋值对 MagicMock 永假）

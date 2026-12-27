@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import app.main_widget as mw
-from app.main_widget import OpenAIChatToolWindow
+import plugins.qt_frontend.main_widget as mw
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _FakeCard:
@@ -156,7 +156,7 @@ class TestViewportFirstLazyOrder:
 def test_restored_bulk_tool_copies_preserve_plugin_types_and_aliases():
     from types import SimpleNamespace
 
-    from app.widgets.ui_helpers import prepare_history_display
+    from plugins.qt_frontend.widgets.ui_helpers import prepare_history_display
 
     data = [{"n": 2**90, "path": str(i)} for i in range(300)]
     message = {"role": "tool", "tool_call_id": "bulk", "content": "ok", "arguments": {"rows": data}}

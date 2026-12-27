@@ -31,9 +31,9 @@ from pathlib import Path
 import pytest
 
 _SOURCES = [
-    Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_render_core.py",
-    Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py",
-    Path(__file__).resolve().parents[2] / "app" / "widgets" / "message_card.py",
+    Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_render_core.py",
+    Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py",
+    Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "message_card.py",
 ]
 
 
@@ -338,7 +338,7 @@ class TestHeightTickAlignment:
         import re
         from pathlib import Path
 
-        widgets_dir = Path(__file__).resolve().parents[2] / "app" / "widgets"
+        widgets_dir = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets"
         core_text = (widgets_dir / "card_render_core.py").read_text(encoding="utf-8")
         card_text = (widgets_dir / "message_card.py").read_text(encoding="utf-8")
         s = core_text.find("STREAM_HEIGHT_TICK_MS = ")
@@ -364,7 +364,7 @@ class TestHeightTickAlignment:
 
         实测流式期高度变化幅度 p50=4px；阈值 8px 时它们全被 snap 成硬跳。
         """
-        from app.widgets import card_render_core as core
+        from plugins.qt_frontend.widgets import card_render_core as core
 
         assert core.STREAM_HEIGHT_ANIM_MIN_DELTA <= core.STREAM_HEIGHT_TRACK_EPSILON + 1, (
             f"MIN_DELTA({core.STREAM_HEIGHT_ANIM_MIN_DELTA}) 高于 "

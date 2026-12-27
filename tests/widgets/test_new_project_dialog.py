@@ -18,7 +18,7 @@ def _host():
 
 
 def _dialog(existing=(), **kwargs):
-    from app.widgets.new_project_dialog import NewProjectDialog
+    from plugins.qt_frontend.widgets.new_project_dialog import NewProjectDialog
 
     dlg = NewProjectDialog(parent=_host(), existing_projects=existing, **kwargs)
     dlg.show()
@@ -111,7 +111,7 @@ class TestNewProjectDialog:
         dlg = _dialog()
         try:
             with patch(
-                "app.widgets.new_project_dialog.QFileDialog.getExistingDirectory", return_value=picked
+                "plugins.qt_frontend.widgets.new_project_dialog.QFileDialog.getExistingDirectory", return_value=picked
             ) as picker:
                 dlg._choose_folder()
             picker.assert_called_once()
@@ -127,7 +127,7 @@ class TestNewProjectDialog:
             content = dlg._picked_state.widget()
             assert content is not None
             assert content.width() <= dlg._picked_state.viewport().width()
-            from app.widgets.new_project_dialog import _ElidedLabel
+            from plugins.qt_frontend.widgets.new_project_dialog import _ElidedLabel
 
             labels = [label for label in content.findChildren(_ElidedLabel) if label.text()]
             assert labels
@@ -149,11 +149,11 @@ class TestNewProjectDialog:
 class TestNewProjectEntry:
     def test_entry_opens_dialog_instead_of_file_dialog(self):
         """「新建项目」入口必须打开弹窗，不再直接弹文件夹选择器。"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
         host.history_manager.get_projects.return_value = ["DriFox"]
-        with patch("app.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
+        with patch("plugins.qt_frontend.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
             dialog = dialog_cls.return_value
             OpenAIChatToolWindow._on_project_open_folder_btn(host)
 
@@ -162,7 +162,7 @@ class TestNewProjectEntry:
         dialog.exec_.assert_called_once()
 
     def test_created_without_source_dir_uses_default_project_dir(self):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
         OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", [])
@@ -170,24 +170,24 @@ class TestNewProjectEntry:
         host.backend.memory_manager.set_project_workspaces.assert_not_called()
 
     def test_created_with_workspaces_binds_before_switching(self):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
         paths = ["/tmp/demo", "/tmp/api"]
-        with patch("app.main_widget.InfoBar"):
+        with patch("plugins.qt_frontend.main_widget.InfoBar"):
             OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", paths)
         host.backend.memory_manager.set_project_workspaces.assert_called_once_with("demo", paths)
         host._on_new_project_created.assert_called_once_with("demo", root_dir=paths[0])
         host.backend.tool_executor.set_workdir.assert_not_called()
 
     def test_edit_workspace_only_and_cancel(self):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
         memory = host.backend.memory_manager
         memory.get_project_workspaces.return_value = ["/tmp/original"]
         host.history_manager.get_projects.return_value = ["demo"]
-        with patch("app.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
+        with patch("plugins.qt_frontend.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
             dialog = dialog_cls.return_value
             dialog.project_name = "demo"
             dialog.workspaces = ["/tmp/new", "/tmp/api"]
@@ -205,12 +205,12 @@ class TestNewProjectEntry:
             host._on_new_project_created.assert_not_called()
 
     def test_rename_and_rebind_from_same_dialog(self):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
         memory = host.backend.memory_manager
         memory.get_project_workspaces.return_value = ["/tmp/old"]
-        with patch("app.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
+        with patch("plugins.qt_frontend.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
             dialog = dialog_cls.return_value
             dialog.exec_.return_value = 1
             dialog.project_name = "renamed"
@@ -221,13 +221,13 @@ class TestNewProjectEntry:
             host._on_project_renamed.assert_called_once_with("demo", "renamed", "/tmp/new")
 
     def test_remove_all_reverts_to_default_directory(self, tmp_path):
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
         host._default_workspaces_dir.return_value = tmp_path
         memory = host.backend.memory_manager
         memory.get_project_workspaces.return_value = ["/tmp/one", "/tmp/two"]
-        with patch("app.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
+        with patch("plugins.qt_frontend.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
             dialog = dialog_cls.return_value
             dialog.exec_.return_value = 1
             dialog.project_name = "demo"

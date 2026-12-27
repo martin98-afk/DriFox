@@ -1,9 +1,9 @@
 import pytest
 from PyQt5.QtWidgets import QLabel
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.message_card import MessageCard
-from app.widgets.ui_helpers import render_batch_to_assistant_card
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
 
 class Recorder(QLabel):

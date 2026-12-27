@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import QApplication
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 _APP = QApplication.instance() or QApplication(sys.argv)
 
-from app.widgets.cards.global_card_controller import GlobalCardController  # noqa: E402
+from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController  # noqa: E402
 
 
 class _DeadCard:

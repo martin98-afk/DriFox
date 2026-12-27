@@ -613,7 +613,7 @@ def render_welcome_panel(ctx: Optional[dict] = None) -> str:
     color = sel.color or "#7C3AED"
 
     try:
-        from app.plugins.sdk import scale_font_size, scale_icon_size
+        from drifox_zero.sdk import scale_font_size, scale_icon_size
 
         # 欢迎卡片是入口卡片，字号比正文小一档仍要可读：fs=主标题、fss=次级、
         # fsn=辅助。助手条卡片名在 CSS 里用 calc(var(--ah-fs)+1px) 再抬一档。

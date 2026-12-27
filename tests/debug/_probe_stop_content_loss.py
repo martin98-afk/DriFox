@@ -13,12 +13,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from app.widgets.render.block_render import (
+from plugins.qt_frontend.widgets.render.block_render import (
     RenderCtx,
     block_key,
     render_blocks,
 )
-from app.widgets.render.message_render import HOME_CONTENT, HOME_TOOL, render_message, visible_text
+from plugins.qt_frontend.widgets.render.message_render import HOME_CONTENT, HOME_TOOL, render_message, visible_text
 
 CASES = {
     "正常闭合正文（对照）": "这是第一段正文。\n\n这是第二段正文，包含结果说明。",

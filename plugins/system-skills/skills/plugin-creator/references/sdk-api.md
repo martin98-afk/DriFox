@@ -4,7 +4,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 
 # SDK 稳定符号 API 参考
 
-`from app.plugins.sdk import <符号名>`。本表为稳定接口快照。原生 UI、WebView 等另查 [临时 SDK 清单](sdk-provisional.md)。
+`from drifox_zero.sdk import <符号名>`。本表为稳定接口快照。原生 UI、WebView 等另查 [临时 SDK 清单](sdk-provisional.md)。
 
 需要运行时状态时查 `manifest.md` 能力目录。禁止用内部导入绕过能力池。
 
@@ -27,6 +27,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 
 | 符号 | 签名 | 用途 |
 |---|---|---|
+| `GatewayPlatformDef` | `(platform_id: 'str', display_name: 'str', adapter_factory: 'Callable[[], Any]', …` | 一个平台适配器的完整声明。 |
 | `BasePlatformAdapter` | `() -> 'None'` | 平台适配器抽象基类 |
 | `MessageEvent` | `(text: 'str' = '', message_type: 'MessageType' = <MessageType.TEXT: 'text'>, mes…` | 标准化的消息事件 |
 | `MessageType` | `(*values)` | 消息类型 |
@@ -35,9 +36,8 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | `MessageHandler` | `(*args, **kwargs)` | 消息处理回调类型别名：``Callable[[MessageEvent], Any]``。网关适配器收到消息后调用它。 |
 | `get_gateway_data_dir` | `() -> 'Path'` | 网关数据目录（``<app_data>/gateway``）。 |
 | `get_cache_dir` | `(name: 'str') -> 'Path'` | 获取缓存目录 |
-| `GatewayPlatformDef` | `(platform_id, display_name, adapter_factory, ...)` | 平台适配器声明，交给 IM 注册服务。 |
-| `get_platform_manager` | `()` | 兼容旧版登录页，仅转发 IM 提供的启停和状态接口。 |
-| `get_group_history_store` | `() -> 'GroupHistoryStore'` | 旧平台兼容入口，转发到 IM 群消息存档服务。 |
+| `get_platform_manager` | `()` | 兼容旧版平台登录页，只返回 IM 提供的启停和状态接口。 |
+| `get_group_history_store` | `()` | 旧平台兼容入口，转发到 IM 群消息存档服务。 |
 
 ## token 与模型能力
 
@@ -79,7 +79,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | 符号 | 签名 | 用途 |
 |---|---|---|
 | `caps_for` | `(cap_id: 'str', plugin: 'str' = '', surface: 'str' = '') -> 'Any'` | 取某个能力的可调用对象（按调用方 manifest 声明裁剪）。 |
-| `pool_for` | `(plugin: 'str' = '', surface: 'str' = '', host: 'Any' = None) -> 'Optional[Any]'` | 取整个能力池视图（需要多个能力 / 要判 ``in`` 时用这个）。 |
+| `pool_for` | `(plugin: 'str' = '', surface: 'str' = '', host: 'Any' = None, *, active: 'bool' …` | 取整个能力池视图（需要多个能力 / 要判 ``in`` 时用这个）。 |
 | `declared_for` | `(plugin: 'str' = '') -> 'Optional[FrozenSet[str]]'` | 该插件的已解析能力清单（None = 兼容期全量放行）。排查用。 |
 
 ## 设计 token 与样式
@@ -95,8 +95,8 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | `scale_font_size` | `(size: int) -> int` | 按用户字号设置缩放字体尺寸（最小 8px）。 |
 | `scale_icon_size` | `(size: int) -> int` | 图标大小随系统字体缩放 |
 | `get_ui_font_size` | `() -> int` | 获取当前配置的基础字体大小（未缩放） |
-| `refresh_field_styles` | `(root)` | 换主题后刷新容器下的输入框、文本框、数值框和下拉框样式，包括同为深色或浅色的主题互切 |
 | `apply_font_size_to_widget` | `(widget, base_size: int = 14)` | 递归设置 widget 及其所有子控件的字体像素大小 |
+| `refresh_field_styles` | `(root)` | 同为深色或浅色的主题互切时，Qt 的 themeChanged 不会发射。 |
 | `global_font_family` | `() -> str` | 当前界面字体族名（用户设置优先，缺省用系统字体）。 |
 | `Animations` | `()` | 动画时间与缓动 Token — 克制使用，仅关键处动效 |
 | `Shadows` | `()` | 阴影 Token — 通过 QGraphicsDropShadowEffect 实现 |
@@ -117,10 +117,9 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | `theme_manager` | — | ThemeManager 常量/单例。主题管理器 - 单例，纯文件驱动 |
 | `TabManagerWindow` | `(parent=None)` | Tab 管理器宿主窗口（单例） |
 | `alive_window_instances` | `() -> "List['OpenAIChatToolWindow']"` | 返回当前存活窗口实例列表（剔除并压实已回收的弱引用）。 |
-| `UIEventBus` | `()` | UI 事件总线（单例）。**publish 同步直调**：订阅回调在调用线程执行，只能在 GUI 线程 publish；worker 线程经 queued signal 回主线程再发 |
+| `UIEventBus` | `()` | UI 事件总线（单例） |
 | `EV_WELCOME_TAB_REFRESHED` | — | str 常量/单例。str(object='') -> str |
 | `EV_PROJECT_CHANGED` | — | str 常量/单例。str(object='') -> str |
-| `EV_PLUGIN_ENTRIES_CHANGED` | — | 插件入口变更事件。 |
 | `EV_THEME_CHANGED` | — | str 常量/单例。str(object='') -> str |
 
 ## 渲染与文本
@@ -131,7 +130,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 |---|---|---|
 | `html_escape` | `(s, quote=True)` | Replace special characters "&", "<" and ">" to HTML-safe sequences. |
 | `unescape_newlines` | `(result: str) -> str` | 将 \\n 字面量还原为真实换行符（逆向 _render_tool_block_content 的转义） |
-| `summarize_diff` | `(diff_text: str) -> dict` | Return lightweight stats for inline diff badges and headers. |
+| `summarize_diff` | `(diff_text: str) -> dict` | 按行首计数，仅为文件头分配字符串。兼容 splitlines 支持的其它行分隔符。 |
 | `render_diff_preview` | `(diff_text: str) -> str` | 将 unified diff 渲染为带语法高亮、段落级差异的 HTML。 |
 | `get_message_preview` | `(messages: List[Dict], max_len: int = 50) -> str` | 从消息列表中提取预览文本（取最后一条真实 user 消息） |
 | `append_text_block` | `(content: Any, text: Any) -> List[Dict[str, Any]]` | 向 content 追加一段文本块，返回新的 block 列表。 |
@@ -223,17 +222,18 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 
 | 符号 | 签名 | 用途 |
 |---|---|---|
-| `create_agent_manager` | `(agents_dir: str | None = None) -> app.core.conversation.agent.AgentManager` | 创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。 |
+| `EV_PLUGIN_ENTRIES_CHANGED` | — | str 常量/单例。str(object='') -> str |
+| `create_agent_manager` | `(agents_dir: str | None = None) -> plugins.conversation_engine.core.conversation…` | 创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。 |
 
 ---
 
-目标版本可用 `sdk_stability(name)` 确认接口分级。
+共 107 个稳定符号（`_STABLE` 全部成员）。
 
 ## 怎么选
 
 1. **要传数据/返结果** → 数据契约组（`ToolResult` 等）
 2. **要跟随主题配色字号** → 设计 token 组（`Colors` / `scale_font_size`）
-3. **要读写内存状态** → 走能力池（`ctx["capabilities"]`），不是 SDK
+3. **要读写内存状态** → 走能力池（`ctx["capabilities"]`）
 4. **要跨线程碰 UI** → `post_to_main`
 5. **要接 IM 平台** → IM 网关组（继承 `BasePlatformAdapter`）
 6. **上面都没有** → 核对当前版本公开接口，无法确认时说明缺口，禁止越界导入

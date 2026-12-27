@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol
 
 NAME = "transaction-view"
@@ -65,7 +65,7 @@ def test_nested_same_size_edit_and_rollback(loaded):
 
 
 def test_checked_source_is_the_executed_source(loaded, monkeypatch):
-    from app.plugins.loaders import _ast_guard
+    from drifox_zero.loaders import _ast_guard
 
     registry, root = loaded
     guard = _ast_guard.guard_plugin_module
@@ -81,7 +81,7 @@ def test_checked_source_is_the_executed_source(loaded, monkeypatch):
 
 
 def test_unchanged_sources_reuse_compilation_but_not_module_state(loaded, monkeypatch):
-    from app.plugins.loaders.webview_imports import _PluginSourceLoader
+    from plugins.qt_frontend.loaders.webview_imports import _PluginSourceLoader
 
     registry, root = loaded
     key = MODULE + ".nested.value"
@@ -154,7 +154,7 @@ def test_ui_watcher_prepares_code_without_running_plugin_or_changing_annotations
     import ast
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     registry, root = loaded
     entry = root / "ui/__init__.py"
@@ -180,7 +180,7 @@ def test_ui_watcher_prepares_code_without_running_plugin_or_changing_annotations
 
 
 def test_prepared_ui_checks_live_permissions_and_discards_racing_edits(loaded):
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     registry, root = loaded
     entry = root / "ui/__init__.py"
@@ -200,7 +200,7 @@ def test_prepared_ui_checks_live_permissions_and_discards_racing_edits(loaded):
 
 
 def test_watcher_child_syntax_failure_keeps_old_ui_and_handles_repair(loaded, monkeypatch):
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     monkeypatch.setattr(tool_preflight, "_pending", {})
     registry, root = loaded
@@ -220,8 +220,8 @@ def test_watcher_child_syntax_failure_keeps_old_ui_and_handles_repair(loaded, mo
 def test_watcher_child_compiles_exact_bytes_once_without_execution(loaded, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight
-    from app.plugins.loaders.webview_imports import _PluginSourceLoader
+    from plugins.extension_host.loaders import tool_preflight
+    from plugins.qt_frontend.loaders.webview_imports import _PluginSourceLoader
 
     monkeypatch.setattr(tool_preflight, "_pending", {})
     registry, root = loaded
@@ -251,7 +251,7 @@ def test_watcher_child_compiles_exact_bytes_once_without_execution(loaded, monke
 
 
 def test_child_preparation_cannot_leave_ui_root(loaded, monkeypatch):
-    from app.plugins.loaders import tool_preflight
+    from plugins.extension_host.loaders import tool_preflight
 
     monkeypatch.setattr(tool_preflight, "_pending", {})
     _, root = loaded
@@ -273,7 +273,7 @@ def test_large_child_reuses_isolated_compiler_then_releases_it(loaded, monkeypat
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     registry, root = loaded
     path = root / "ui/nested/value.py"
@@ -311,7 +311,7 @@ def test_failed_compiler_setup_falls_back_without_repeated_attempts(loaded, monk
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     calls = []
 
@@ -332,7 +332,7 @@ def test_failed_compiler_setup_falls_back_without_repeated_attempts(loaded, monk
 
 
 def test_prepared_syntax_error_keeps_diagnostics(loaded, monkeypatch):
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     _, root = loaded
     path = root / "ui/nested/value.py"
@@ -350,7 +350,7 @@ def test_frozen_child_skips_interpreter_and_oversized_source(loaded, monkeypatch
     from concurrent import interpreters
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.plugins.loaders import tool_preflight as prep
+    from plugins.extension_host.loaders import tool_preflight as prep
 
     registry, root = loaded
     path = root / "ui/nested/value.py"

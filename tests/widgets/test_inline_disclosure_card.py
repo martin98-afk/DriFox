@@ -12,8 +12,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _todos(n):

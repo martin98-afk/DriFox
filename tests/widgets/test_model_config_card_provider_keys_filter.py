@@ -17,7 +17,7 @@
 
 import pytest
 
-from app.constants import PROVIDER_MANAGED_KEYS
+from plugins.foundation.constants import PROVIDER_MANAGED_KEYS
 
 
 @pytest.fixture()
@@ -28,7 +28,7 @@ def card(qapp):
     QApplication，连带带走 qfluentwidgets 的全局 QConfig 单例，导致同进程
     后续测试文件 `qconfig.themeChanged` 抛 "C/C++ object has been deleted"。
     """
-    from app.widgets.cards.settings.model_config_card import ModelConfigCard
+    from plugins.qt_frontend.widgets.cards.settings.model_config_card import ModelConfigCard
 
     return ModelConfigCard()
 

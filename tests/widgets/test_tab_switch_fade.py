@@ -6,9 +6,9 @@ import time
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import QLabel, QWidget
 
-import app.utils.motion as motion
-from app.utils.design_tokens import Animations
-from app.widgets.deferred_paint_stack import DeferredPaintStack
+import plugins.qt_frontend.utils.motion as motion
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.deferred_paint_stack import DeferredPaintStack
 
 
 def _spy_fade(monkeypatch):

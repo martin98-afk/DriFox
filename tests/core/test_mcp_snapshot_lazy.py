@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.tools import BuiltinTools, ToolRegistry, _session_schemas
-from app.tools.mcp_tools import MCPClientManager
+from plugins.tool_runtime.toolkit import BuiltinTools, ToolRegistry, _session_schemas
+from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
 
 @pytest.fixture
@@ -15,10 +15,10 @@ def owner(monkeypatch):
     reg.apply_schema_filters.side_effect = lambda schemas, _: schemas
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: reg)
     cfg = SimpleNamespace(mcp_enabled=SimpleNamespace(value=True))
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
     pm = Mock()
     pm.get_mcp_servers.return_value = [{"name": "clock", "enabled": False, "onDemand": True}]
-    monkeypatch.setattr("app.plugins.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
+    monkeypatch.setattr("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
     instance = BuiltinTools.__new__(BuiltinTools)
     instance._mcp_manager = None
     return instance, cfg

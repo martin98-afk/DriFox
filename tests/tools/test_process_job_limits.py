@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from app.tools import process_job as pj
+from plugins.tool_runtime.toolkit import process_job as pj
 
 
 def _expected_flags(memory_mb, active, cpu_ms):

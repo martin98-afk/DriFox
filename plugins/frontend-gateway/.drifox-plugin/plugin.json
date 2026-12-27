@@ -1,0 +1,15 @@
+{
+  "name": "frontend-gateway",
+  "display_name": {"zh": "前端会话网关"},
+  "description": "给本机进程和移动端提供版本化的会话命令、状态和事件。仅在显式启动时监听。",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {"services": true},
+  "capabilities": [
+    "service.frontend-gateway:serve",
+    "session.command",
+    "session.state",
+    "session.events"
+  ]
+}

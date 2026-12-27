@@ -9,7 +9,7 @@
 
 import pytest
 
-from app.core.hooks.hook_manager import HookMatchRule, HookManager
+from plugins.conversation_engine.core.hooks.hook_manager import HookManager, HookMatchRule
 
 
 def _rule(matcher: str) -> HookMatchRule:
@@ -44,8 +44,13 @@ class TestPluginChangedMatcher:
         """工具级子动作（sub_actions）匹配：matcher 可精确到工具增删改"""
         rule = _rule("tools_added|tools_removed|tools_updated")
         # action 未命中但 sub_actions 命中 → 触发
-        assert rule.matches({"event_name": "PluginChanged", "action": "enabled", "sub_actions": ["tools_added"]}) is True
-        assert rule.matches({"event_name": "PluginChanged", "action": "installed", "sub_actions": ["tools_updated"]}) is True
+        assert (
+            rule.matches({"event_name": "PluginChanged", "action": "enabled", "sub_actions": ["tools_added"]}) is True
+        )
+        assert (
+            rule.matches({"event_name": "PluginChanged", "action": "installed", "sub_actions": ["tools_updated"]})
+            is True
+        )
         # 仅 MCP 变化（子动作不在 matcher）→ 不触发
         assert rule.matches({"event_name": "PluginChanged", "action": "enabled", "sub_actions": ["mcp_added"]}) is False
         # action 与 matcher 都不相关 → 不触发
@@ -55,7 +60,9 @@ class TestPluginChangedMatcher:
         """插件级 action 与子动作混合 matcher"""
         rule = _rule("installed|tools_removed")
         assert rule.matches({"event_name": "PluginChanged", "action": "installed"}) is True
-        assert rule.matches({"event_name": "PluginChanged", "action": "updated", "sub_actions": ["tools_removed"]}) is True
+        assert (
+            rule.matches({"event_name": "PluginChanged", "action": "updated", "sub_actions": ["tools_removed"]}) is True
+        )
         assert rule.matches({"event_name": "PluginChanged", "action": "updated", "sub_actions": []}) is False
 
 
@@ -64,8 +71,8 @@ class TestTriggerPluginChangedHook:
 
     def test_no_backend_silent(self, monkeypatch):
         """无活跃 backend 时不抛异常（快照基线仍刷新）"""
-        from app.core.hooks import hook_manager as hm
-        from app.core.conversation.backend import ChatBackend
+        from plugins.conversation_engine.core.conversation.backend import ChatBackend
+        from plugins.conversation_engine.core.hooks import hook_manager as hm
 
         monkeypatch.setattr(ChatBackend, "_active_instances", [])
         hm.trigger_plugin_changed_hook({"action": "mcp_added", "server_name": "x"})
@@ -74,12 +81,14 @@ class TestTriggerPluginChangedHook:
 
     def test_no_registered_hook_skips_trigger(self, monkeypatch):
         """PluginChanged 无注册 hook 时不投递线程池（基线仍刷新）"""
-        from app.core.hooks import hook_manager as hm
-        from app.core.conversation.backend import ChatBackend
+        from plugins.conversation_engine.core.conversation.backend import ChatBackend
+        from plugins.conversation_engine.core.hooks import hook_manager as hm
 
         submitted: list = []
         monkeypatch.setattr(
-            hm, "_get_parallel_executor", lambda: type("E", (), {"submit": staticmethod(lambda f, *a: submitted.append(a))})()
+            hm,
+            "_get_parallel_executor",
+            lambda: type("E", (), {"submit": staticmethod(lambda f, *a: submitted.append(a))})(),
         )
         fake_hm = type("FakeHookManager", (), {"_hooks": {}})()
         fake_backend = type("B", (), {"_hook_manager": fake_hm})()
@@ -87,28 +96,77 @@ class TestTriggerPluginChangedHook:
         hm.trigger_plugin_changed_hook({"action": "enabled"})
         assert submitted == []
 
+    def test_reload_broadcasts_through_service_before_ui(self, monkeypatch):
+        """真实调用插件服务，确保热更同步广播、只计算一次差异，并隔离已关闭的窗口。"""
+        from types import SimpleNamespace
+
+        from plugins.conversation_engine.core.conversation.backend import ChatBackend
+        from plugins.conversation_engine.core.hooks import hook_manager as hm
+        from plugins.extension_host.host import PluginHostService
+
+        events = []
+
+        def instance(name, active=True):
+            def notify(event, data):
+                assert event == "PluginChanged"
+                events.append((name, data))
+                if name == "closing":
+                    raise RuntimeError("window closed")
+
+            hooks = SimpleNamespace(_hooks={"PluginChanged": []}, trigger_event=notify)
+            return SimpleNamespace(_ui_valid=active, _hook_manager=hooks)
+
+        monkeypatch.setattr(
+            ChatBackend,
+            "_active_instances",
+            [
+                instance("closed", False),
+                instance("a"),
+                instance("closing"),
+                instance("b"),
+            ],
+        )
+        diffs = [{"tools_updated": ["example"]}]
+        monkeypatch.setattr(hm, "_compute_plugin_snapshot_diff", lambda: diffs.pop())
+        service = PluginHostService.__new__(PluginHostService)
+        service._trigger_plugin_changed_hook({"services": True, "_event_seq": 42}, "qt_frontend", "updated")
+        assert [name for name, _ in events] == ["a", "closing", "b"]
+        assert not diffs
+        assert events[0][1] is not events[-1][1]
+        assert all(
+            data
+            == {
+                "action": "updated",
+                "plugin_name": "qt_frontend",
+                "components": {"services": True},
+                "diff": {"tools_updated": ["example"]},
+                "sub_actions": ["tools_updated"],
+            }
+            for _, data in events
+        )
+
 
 class TestInferAction:
     """PluginHostService._infer_plugin_changed_action 推断"""
 
     def test_sentinel_is_installed(self):
-        from app.core.services.plugin_host_service import PluginHostService
+        from plugins.extension_host.host import PluginHostService
 
         svc = PluginHostService.__new__(PluginHostService)
         assert svc._infer_plugin_changed_action(PluginHostService._NEW_PLUGIN_SENTINEL) == "installed"
 
     def test_empty_name_is_updated(self):
-        from app.core.services.plugin_host_service import PluginHostService
+        from plugins.extension_host.host import PluginHostService
 
         svc = PluginHostService.__new__(PluginHostService)
         assert svc._infer_plugin_changed_action("") == "updated"
 
     def test_missing_plugin_is_uninstalled(self, monkeypatch):
-        from app.core.services.plugin_host_service import PluginHostService
+        from plugins.extension_host.host import PluginHostService
 
         svc = PluginHostService.__new__(PluginHostService)
         monkeypatch.setattr(
-            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
             staticmethod(lambda: type("PM", (), {"has_plugin": staticmethod(lambda n: False)})()),
         )
         assert svc._infer_plugin_changed_action("gone") == "uninstalled"
@@ -139,7 +197,7 @@ class TestFormatToolChangesSchema:
         from pathlib import Path
         from types import SimpleNamespace
 
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         root = Path(__file__).resolve().parents[2] / "plugins" / "system-hooks"
         manifest = json.loads((root / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
@@ -153,7 +211,7 @@ class TestFormatToolChangesSchema:
         self, monkeypatch, hook_module, real_manifest_plugin_manager
     ):
         """manifest 声明了 tool.read 时，新增本地工具必须带完整 schema 注入"""
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         tr = ToolRegistry.get_instance()
         probe = "___test_probe_local_tool"

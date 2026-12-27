@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.tools.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview
-from app.tools.registry import ToolRegistry
-from app.tools.tool_loading import discovery_rule, fit_tool_budget
+from plugins.tool_runtime.toolkit.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.tool_loading import discovery_rule, fit_tool_budget
 from tests.core.test_schema_role_prune import _agent_manager, _register, fresh_state as fresh_state
 from tests.core.test_tool_loading import _config, _schemas
 from tests.core.test_tools_schema_snapshot import _engine, _FakeAgentMgr
@@ -22,8 +22,8 @@ def test_profile_uses_authorized_catalog_only(monkeypatch, mode):
     from plugins.assistant_hub.tools import schema_filter
 
     cfg = _config("auto" if mode == "full" else "full")
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
-    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
     monkeypatch.setattr(schema_filter, "_get_manager", lambda: SimpleNamespace(tool_access_for=lambda sid: mode))
     reg = ToolRegistry.get_instance()
     reg.register_schema_filter("test", schema_filter.filter_tools_schema)
@@ -59,7 +59,7 @@ def test_overview_bounded_deterministic_and_does_not_inject_metadata():
 
 def test_snapshot_frozen_across_hot_reload_and_mode_change(monkeypatch):
     cfg = _config()
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
     mgr = _FakeAgentMgr(_schemas("tool_search", "tool_execute", "probe"))
     mgr.tools[-1]["function"]["description"] = "光谱校准"
     engine = _engine(mgr)
@@ -85,7 +85,7 @@ def test_missing_protocol_disables_guidance(names):
 
 
 def test_overview_survives_deferral_when_room_remains():
-    from app.core.infra.token_estimator import count_tools_tokens
+    from plugins.foundation.infra.token_estimator import count_tools_tokens
 
     tools = _schemas("tool_search", "tool_execute", "bash")
     tools[0]["function"]["description"] += "\n" + OVERVIEW_PREFIX + "（快照）：潮位预测"
@@ -97,9 +97,9 @@ def test_overview_survives_deferral_when_room_remains():
 
 
 def test_ui_and_send_count_guidance_once_without_mutating_prompt():
-    from app.core.context.builder import ContextBudgetAllocator
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.infra.token_estimator import per_message_tokens
+    from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.foundation.infra.token_estimator import per_message_tokens
     from tests.core.test_engine_snapshot_optimization import _make_engine_with_session
 
     session = ChatSession()
@@ -120,7 +120,7 @@ def test_ui_and_send_count_guidance_once_without_mutating_prompt():
 
 
 def test_dynamic_mcp_denial_does_not_depend_on_registered_servers():
-    from app.core.conversation.agent import resolve_denied_tools
+    from plugins.conversation_engine.core.conversation.agent import resolve_denied_tools
 
     manager = _agent_manager({"build": SimpleNamespace(permission={}, tools={})})
     name = "mcp__test__only"
@@ -131,7 +131,7 @@ def test_dynamic_mcp_denial_does_not_depend_on_registered_servers():
 
 
 def test_private_index_terms_and_stale_mcp_are_not_advertised():
-    from app.tools.tool_loading import conversation_tools
+    from plugins.tool_runtime.toolkit.tool_loading import conversation_tools
 
     _register("probe")
     reg = ToolRegistry.get_instance()

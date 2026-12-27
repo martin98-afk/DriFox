@@ -27,7 +27,7 @@ from loguru import logger
 
 
 def _drifox_dir() -> Path:
-    """获取应用数据目录（与 app.utils.utils.get_app_data_dir 保持一致，开发环境解析为绝对路径）
+    """获取应用数据目录（与 plugins.foundation.utils.utils.get_app_data_dir 保持一致，开发环境解析为绝对路径）
 
     开发环境: 仓库根/.drifox（基于 __file__ 定位，脱离可变 cwd）
     PyInstaller打包: ~/.drifox（用户 home 目录，可写）

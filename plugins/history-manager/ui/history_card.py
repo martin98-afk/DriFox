@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """历史会话卡片 - 当前会话列表 + 归档会话列表
 
-归属 ``history-manager`` 插件（原 ``app/widgets/cards/settings/history_card.py``）。
+归属 ``history-manager`` 插件（原 ``plugins/qt_frontend/widgets/cards/settings/history_card.py``）。
 通用辅助 ``format_relative_time`` / ``get_message_preview`` 已上移到
-``app.utils.session_preview``（消息卡片等非历史模块也复用），此处仅转引，
+``plugins.session_storage.utils.session_preview``（消息卡片等非历史模块也复用），此处仅转引，
 保持 ``from .history_card import get_message_preview`` 的旧导入路径可用。
 """
 
@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
     QFrame,
 )
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     BodyLabel,
     CaptionLabel,
     MaskDialogBase,
@@ -31,10 +31,10 @@ from app.plugins.sdk import (
     SimpleCardWidget,
     TransparentToolButton,
 )
-from app.plugins.sdk import AppIcon, IconWidget
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import AppIcon, IconWidget
+from drifox_zero.sdk import caps_for
 
-from app.plugins.sdk import ElidedLabel as _ElidedLabel
+from drifox_zero.sdk import ElidedLabel as _ElidedLabel
 
 icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or AppIcon
 
@@ -51,7 +51,7 @@ def _caps(cap_id):
     原实现自建 ``host=None`` 池并自报 ``declared={cap_id, ...}``：等于插件给
     自己发权限，manifest 声明永不生效，`window.*` 这类吃 host 的能力还恒为空。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -72,9 +72,9 @@ def split_pinned_entries(entries: List[tuple], exclude_index: Optional[int] = No
     return pinned, rest
 
 
-from app.plugins.sdk import apply_font_size_to_widget, bind_theme_qss, font_size_css
-from app.plugins.sdk import Colors, format_relative_time, get_font_family_css, get_icon, get_message_preview
-from app.plugins.sdk import get_ui_font_size, scale_font_size
+from drifox_zero.sdk import apply_font_size_to_widget, bind_theme_qss, font_size_css
+from drifox_zero.sdk import Colors, format_relative_time, get_font_family_css, get_icon, get_message_preview
+from drifox_zero.sdk import get_ui_font_size, scale_font_size
 
 
 class _UrlImportThread(QThread):
@@ -1173,7 +1173,7 @@ class HistoryCard(QWidget):
         if not branch and not head_readable:
             # HEAD 读不到/异常路径：退回 git 子进程兜底
             try:
-                from app.plugins.sdk import GitWorktreeDetector
+                from drifox_zero.sdk import GitWorktreeDetector
 
                 branch = GitWorktreeDetector.get_current_branch(worktree_path)
             except Exception:
@@ -2374,7 +2374,7 @@ class HistoryCard(QWidget):
 
     def _on_import_from_url(self):
         """从URL导入会话JSON"""
-        from app.plugins.sdk import SingleInputDialog
+        from drifox_zero.sdk import SingleInputDialog
 
         dialog = SingleInputDialog(
             title="🔗 从URL导入会话",
@@ -2408,7 +2408,7 @@ class HistoryCard(QWidget):
     def _on_url_import_result(self, content: str, error: str):
         """后台导入线程完成后的回调（主线程执行）"""
         if error:
-            from app.plugins.sdk import InfoBar, InfoBarPosition
+            from drifox_zero.sdk import InfoBar, InfoBarPosition
             # 挂到宿主顶层窗口（未就绪时兜底卡片所在窗口）
             _host = _caps("window.host")
             bar_parent = (_host() if _host else None) or self.window()

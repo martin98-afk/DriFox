@@ -16,7 +16,7 @@ PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent / "plugins"
 
 
 def _catalog():
-    from app.plugins.capabilities.catalog import CATALOG
+    from drifox_zero.capabilities.catalog import CATALOG
 
     return CATALOG
 
@@ -142,7 +142,7 @@ def test_ast_checker_catches_planted_value_call(tmp_path, monkeypatch):
     planted = tmp_path / "tools_planted"
     (planted).mkdir()
     (planted / "planted_tools.py").write_text(
-        "from app.plugins.sdk import caps_for\n"
+        "from drifox_zero.sdk import caps_for\n"
         "spawn = caps_for('team.spawn')\n"
         "def go():\n"
         "    return spawn('x')  # value 能力被调用 → 必须被抓\n",
@@ -160,7 +160,7 @@ def test_ast_checker_catches_planted_value_call(tmp_path, monkeypatch):
 def test_ast_checker_scopes_same_name_vars(tmp_path):
     """同名变量跨作用域不污染（#23：cap.get 误报回归锁）。"""
     src = (
-        "from app.plugins.sdk import caps_for\n"
+        "from drifox_zero.sdk import caps_for\n"
         "def a():\n"
         "    cap = caps_for('action.queue')\n"
         "    return cap()\n"
@@ -168,6 +168,6 @@ def test_ast_checker_scopes_same_name_vars(tmp_path):
         "    return cap.get('k')  # 参数同名但非 caps_for 赋值 → 不得报\n"
     )
     tree = ast.parse(src)
-    catalog = __import__("app.plugins.capabilities.catalog", fromlist=["CATALOG"]).CATALOG
+    catalog = __import__("drifox_zero.capabilities.catalog", fromlist=["CATALOG"]).CATALOG
     var_caps = _collect_caps_for_assignments(tree)
     assert not _violations(tree, var_caps, catalog)

@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 
 def worker():
@@ -33,7 +33,7 @@ def test_deadline_is_opt_in():
 
 
 def test_stall_requires_same_result_for_each_call():
-    from app.core.workers.tool_progress import ToolProgress
+    from plugins.conversation_engine.core.workers.tool_progress import ToolProgress
 
     tracker = ToolProgress()
 
@@ -56,7 +56,7 @@ def test_stall_requires_same_result_for_each_call():
 def test_default_policy_stall_limit(monkeypatch):
     from importlib import import_module
 
-    from app.plugins.contracts.loop_policy import LoopDecision, LoopState
+    from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopState
 
     policy = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
     state = LoopState(repetitive_loop_detected=True, unchanged_tool_rounds=8)
@@ -91,7 +91,7 @@ def test_post_tool_hook_uses_current_request_not_stale_ui():
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    from app.core.tools.tool_executor import ToolExecutor
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
 
     captured = []
     hooks = SimpleNamespace(trigger_event=lambda event, **kw: captured.append(kw["context"]))

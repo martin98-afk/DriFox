@@ -8,7 +8,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QEventLoop, QPointF, Qt, QTimer
 from PyQt5.QtGui import QKeyEvent, QMouseEvent
 
-from app.widgets.servo_view import ServoView
+from drifox_zero.sdk import ServoView
 
 _SCRIPT = Path(__file__).with_name("automation.js").read_text(encoding="utf-8")
 _KEYS = {

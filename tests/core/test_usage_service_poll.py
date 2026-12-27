@@ -17,7 +17,7 @@ import time
 import pytest
 from PyQt5.QtCore import QTimer
 
-from app.core.infra.usage_service import UsageService
+from plugins.foundation.infra.usage_service import UsageService
 
 PROVIDER = "test-provider"
 CONFIG_ID = "cfg-1"
@@ -137,7 +137,7 @@ def test_plan_not_blocked_by_balance_in_flight(monkeypatch):
         def has_balance_support(name):
             return True
 
-    from app.plugins.registries.provider_registry import ProviderRegistry
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
     monkeypatch.setattr(UsageService, "_resolve_fetcher", staticmethod(lambda name: slow_plan))
     monkeypatch.setattr(UsageService, "_fetch_balance_sync", slow_balance)

@@ -8,9 +8,10 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins.loaders import plugin_tool_loader, provider_loader
-from app.plugins.registries.provider_registry import ProviderRegistry
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders import plugin_tool_loader
+from plugins.conversation_engine.loaders import provider_loader
+from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -38,7 +39,7 @@ def test_hot_dispatch(plugin_reload_host, monkeypatch, component):
         watcher = provider_loader.ProviderWatcher(reg, roots=[root.parent])
         monkeypatch.setattr(provider_loader, "ensure_provider_watcher", lambda: watcher)
         code = (
-            "from app.plugins.registries.provider_registry import ProviderDef\n"
+            "from plugins.conversation_engine.registries.provider_registry import ProviderDef\n"
             "def register(registry):\n"
             "    registry.register(ProviderDef(name='hot', default_model=str(VERSION)))\n"
         )
@@ -91,7 +92,15 @@ def test_builtin_provider_edit(plugin_reload_host, monkeypatch):
     import shutil
     from pathlib import Path
 
+    from drifox_zero import distribution
+    from drifox_zero.capabilities.bootstrap import ensure_runtime
+
     pm, svc = plugin_reload_host
+    # 运行时服务照常装配，磁盘编辑在隔离的分发根下完成。用户目录中的同名副本不能调用 use。
+    ensure_runtime()
+    dist = pm._SYSTEM_PLUGIN_DIR
+    pm._SYSTEM_PLUGIN_DIR = dist / "plugins"
+    monkeypatch.setattr(distribution, "_root", dist.resolve())
     name = "system-providers"
     original = Path(__file__).resolve().parents[2] / "plugins" / name
     root = pm._SYSTEM_PLUGIN_DIR / name

@@ -9,11 +9,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.services import capability_quality as quality
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.plugins.session_events import TurnEvents
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.tool_runtime.runtime import capability_quality as quality
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.conversation_engine.session_events import TurnEvents
 from tests.core.test_capability_learning import lab as lab
 
 
@@ -232,7 +232,7 @@ def test_test_command_after_setup_empty_and_spoofed_summary(direct, tmp_path):
 
 
 def test_worker_repairs_pinned_plugin_without_search_or_checks(direct, monkeypatch, qapp):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     replies = iter(["{}", '{"total":42}'])
     direct.add("totals", "查询销售总额", lambda: sdk.ToolResult(True, content=next(replies)))
@@ -277,7 +277,7 @@ def test_worker_repairs_pinned_plugin_without_search_or_checks(direct, monkeypat
 
 
 def test_history_exclusion_restores_full_recipe_without_changing_samples(direct):
-    from app.core.services.capability_experience import records
+    from plugins.tool_runtime.runtime.capability_experience import records
 
     assert records("{}")["total"] == 0 and not direct.path.exists()
     steps = ["新建 demo.txt 内容为“hello”", "读取 demo.txt"]
@@ -304,7 +304,7 @@ def test_history_exclusion_restores_full_recipe_without_changing_samples(direct)
 
 
 def test_history_exclusions_affect_reflection_and_review(direct):
-    from app.core.services.capability_experience import records
+    from plugins.tool_runtime.runtime.capability_experience import records
 
     direct.add("totals", "查询销售总额", lambda: sdk.ToolResult(True, content='{"total":42}'))
     task = "返回 JSON 字段 total 的原值"
@@ -347,7 +347,7 @@ def test_real_failing_suite_has_specific_reason_and_no_success(direct, tmp_path)
 
 
 def test_wrong_test_file_does_not_certify_requested_suite():
-    from app.core.services.capability_acceptance import goal, infer
+    from plugins.tool_runtime.runtime.capability_acceptance import goal, infer
 
     target = goal("运行 pytest tests/test_a.py")
     for command in ["pytest tests/test_b.py", "pytest tests/test_a.py || true", "echo pytest 1 passed"]:

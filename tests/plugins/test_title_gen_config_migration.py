@@ -4,7 +4,7 @@ import types
 
 import orjson as json
 
-from app.utils.config import _migrate_title_gen_default_model
+from plugins.foundation.utils.config import _migrate_title_gen_default_model
 
 
 def _instance(tmp_path, legacy):
@@ -18,7 +18,7 @@ def _instance(tmp_path, legacy):
 
 
 def test_no_legacy_value_skips(tmp_path, monkeypatch):
-    from app.plugins.managers import plugin_config_store
+    from plugins.extension_host.managers import plugin_config_store
 
     called = []
     monkeypatch.setattr(
@@ -32,7 +32,7 @@ def test_no_legacy_value_skips(tmp_path, monkeypatch):
 
 
 def test_migrates_legacy_value(tmp_path, monkeypatch):
-    from app.plugins.managers import plugin_config_store
+    from plugins.extension_host.managers import plugin_config_store
 
     written = []
     monkeypatch.setattr(
@@ -54,7 +54,7 @@ def test_migrates_legacy_value(tmp_path, monkeypatch):
 
 
 def test_existing_plugin_value_wins(tmp_path, monkeypatch):
-    from app.plugins.managers import plugin_config_store
+    from plugins.extension_host.managers import plugin_config_store
 
     called = []
     monkeypatch.setattr(

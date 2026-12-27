@@ -90,8 +90,8 @@ def test_executor_finished_injects_background_session_result():
 
 
 def _make_backend():
-    from app.core.conversation.backend import ChatBackend
-    from app.core.conversation.chat_session import SessionManager
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.chat_session import SessionManager
 
     b = ChatBackend(window_id="w-conc")
     sm = SessionManager()
@@ -153,7 +153,7 @@ def test_deliver_internal_message_background_busy_uses_its_own_runner():
 
 
 def test_live_session_resolves_background_session(monkeypatch):
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     bg = SimpleNamespace(session_id="sid-bg")
     cur = SimpleNamespace(session_id="sid-cur")

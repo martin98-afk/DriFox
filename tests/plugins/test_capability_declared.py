@@ -6,7 +6,7 @@ import pytest
 
 
 def _fake_pm(monkeypatch, plugin_name, manifest, path=""):
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest=manifest, path=path)
     fake = SimpleNamespace(get_plugin=lambda name: info if name == plugin_name else None)
@@ -15,7 +15,7 @@ def _fake_pm(monkeypatch, plugin_name, manifest, path=""):
 
 @pytest.fixture()
 def reg():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     r = CapabilityRegistry()
     yield r
@@ -73,7 +73,7 @@ def test_empty_plugin_name_is_compat(reg):
 
 def test_cache_hits_avoid_reparse(reg, monkeypatch, tmp_path):
     """缓存命中：manifest 未变时复用已解析结果；查询失败时沿用缓存（不 fail-open）。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest={"capabilities": ["session.read"]}, path=str(tmp_path))
     fake = SimpleNamespace(get_plugin=lambda n: info)
@@ -94,7 +94,7 @@ def test_cache_hits_avoid_reparse(reg, monkeypatch, tmp_path):
 
 def test_query_failure_without_cache_is_strict(reg, monkeypatch):
     """无缓存的查询失败按空清单处理（最严口径，绝不放大权限）。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     monkeypatch.setattr(
         PluginManager,
@@ -114,7 +114,7 @@ def test_manifest_content_change_auto_invalidates_without_stat(reg, monkeypatch,
     """
     import os
 
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest={"capabilities": ["session.read"]}, path=str(tmp_path))
     monkeypatch.setattr(
@@ -154,7 +154,7 @@ def test_persisted_file_edit_without_pm_awareness_stays_cached(reg, monkeypatch,
     repr(raw)），从不读磁盘——磁盘直改 plugin.json 而宿主未 rescan 时，声明
     缓存必须仍命中旧值（与零 stat 契约同源：不会偷偷 stat 磁盘对账）。
     """
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     manifest_file = tmp_path / "plugin.json"
     manifest_file.write_text('{"capabilities": ["session.read"]}', encoding="utf-8")
@@ -176,7 +176,7 @@ def test_persisted_file_edit_without_pm_awareness_stays_cached(reg, monkeypatch,
 
 def test_invalidate_declared_plugin_clears_only_that_plugin(reg, monkeypatch):
     """M1-D1：精细失效只清目标插件，不碰其他插件缓存条目。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     calls: list[str] = []
     infos = {
@@ -209,7 +209,7 @@ def test_invalidate_declared_plugin_clears_only_that_plugin(reg, monkeypatch):
 
 def test_invalidate_declared_empty_clears_all_and_bumps_version(reg, monkeypatch):
     """M1-D2：空插件名全量失效——声明缓存/池规格清空且版本戳恰 +1。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     infos = {
         name: SimpleNamespace(manifest={"capabilities": ["session.read"]}, path="")
@@ -241,7 +241,7 @@ def test_manifest_change_rebuilds_without_stat(reg, monkeypatch, tmp_path):
     """
     import os
 
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest={"capabilities": ["session.read"]}, path=str(tmp_path))
     monkeypatch.setattr(

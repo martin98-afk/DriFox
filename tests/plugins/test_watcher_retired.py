@@ -8,18 +8,30 @@ ProviderWatcher 均无线程/轮询语义；ensure_plugin_tool_watcher 为
 进程级惰性单例。scan_now() 语义不变，外部调用方无需改。
 """
 
-from app.plugins.loaders.plugin_tool_loader import (
+import pytest
+
+from plugins.tool_runtime.loaders.plugin_tool_loader import (
     PluginToolWatcher,
     ensure_plugin_tool_watcher,
 )
-from app.plugins.loaders.provider_loader import ProviderWatcher
+from plugins.conversation_engine.loaders.provider_loader import ProviderWatcher
+
+
+@pytest.fixture(autouse=True)
+def isolated_registries(monkeypatch):
+    """空目录扫描必须发生在独立注册表，不能卸载其他测试预热好的 provider 和工具。"""
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+
+    monkeypatch.setattr(ProviderRegistry, "_instance", None)
+    monkeypatch.setattr(ToolRegistry, "_instance", None)
 
 
 def test_tool_watcher_singleton_and_no_thread(tmp_path, monkeypatch):
     """ensure_plugin_tool_watcher 单例：两次调用同实例；watcher 无线程属性。"""
-    monkeypatch.setattr("app.plugins.loaders.plugin_tool_loader._PLUGIN_ROOTS", [tmp_path])
+    monkeypatch.setattr("plugins.tool_runtime.loaders.plugin_tool_loader._PLUGIN_ROOTS", [tmp_path])
     # 重置进程级单例，保证本测试构造的是干净实例
-    import app.plugins.loaders.plugin_tool_loader as mod
+    import plugins.tool_runtime.loaders.plugin_tool_loader as mod
 
     old = mod._plugin_watcher
     mod._plugin_watcher = None

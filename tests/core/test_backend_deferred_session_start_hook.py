@@ -13,12 +13,13 @@
 
 from unittest.mock import MagicMock, patch
 
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation import backend as backend_mod
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation import backend as backend_mod
 
 def _bare_backend(hook_manager=None):
     """Mock 宿主：以 MagicMock 为 self 调用真方法（逻辑真实执行，协作属性 mock）"""
     b = MagicMock()
+    b._ui_session_id = "sid-1"
     b._session_manager = MagicMock()
     b._hook_manager = hook_manager
     b._build_session_context = MagicMock(return_value={"startup": True})
@@ -82,6 +83,14 @@ def test_trigger_session_start_hook_success_injects_and_emits():
     assert spy_inject.call_args.args[1] == "SessionStart"
     assert spy_inject.call_args.args[2] == "injected-context"
     b._hook_messages_updated.emit.assert_called_once()
+
+def test_background_session_start_does_not_refresh_foreground_messages():
+    b = _bare_backend(_hook_manager())
+    b._ui_session_id = "another-session"
+    ChatBackend.trigger_session_start_hook(b, _session())
+    b._hook_manager.trigger_event.assert_called_once()
+    b._hook_messages_updated.emit.assert_not_called()
+
 
 def test_trigger_session_start_hook_without_hook_manager_is_noop():
     """hook_manager 缺失：静默返回不抛（兜底路径，调用线程 finally 正常放行）"""

@@ -37,7 +37,7 @@ def scores(query, rows, auto):
     if not path or not rows:
         return {}
     try:
-        from app.plugins.sdk import local_sentence_vectors
+        from drifox_zero.sdk import local_sentence_vectors
 
         vector = None
         result = {}

@@ -3,8 +3,8 @@
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets.project_tray import ProjectTray, _ProjectMenu
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.project_tray import ProjectTray, _ProjectMenu
 from tests.widgets.test_workbench_tab_drag import _make_panel
 
 
@@ -87,7 +87,7 @@ def test_projects_filter_restores_current_and_confirms_immediately(qtbot):
 
 
 def test_jump_to_section_paints_correct_row_and_survives_recycling(qtbot, qapp):
-    from app.widgets.cards.floating.command_card import CommandCard, CommandItemWidget
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, CommandItemWidget
 
     host = QWidget()
     qtbot.addWidget(host)
@@ -116,7 +116,7 @@ def test_jump_to_section_paints_correct_row_and_survives_recycling(qtbot, qapp):
 
 
 def test_command_group_moves_once_and_pin_updates_divider(qtbot, monkeypatch):
-    from app.widgets.cards.floating import command_card
+    from plugins.qt_frontend.widgets.cards.floating import command_card
 
     pins = set()
     monkeypatch.setattr(command_card, "get_pinned_keys", lambda: pins.copy())
@@ -141,7 +141,7 @@ def test_command_group_moves_once_and_pin_updates_divider(qtbot, monkeypatch):
 
 
 def test_choice_mark_interrupt_and_live_rows(qtbot, monkeypatch):
-    from app.plugins.sdk import ChoiceList
+    from drifox_zero.sdk import ChoiceList
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     rows = ChoiceList(None)
@@ -171,7 +171,7 @@ def test_choice_mark_interrupt_and_live_rows(qtbot, monkeypatch):
 
 
 def test_large_project_menu_does_not_read_back_each_native_row(qtbot, monkeypatch):
-    from app.widgets.choice_list import ChoiceList
+    from plugins.qt_frontend.widgets.choice_list import ChoiceList
 
     reads = []
     item = ChoiceList.item

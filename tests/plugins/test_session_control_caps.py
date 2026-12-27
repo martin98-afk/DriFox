@@ -5,8 +5,8 @@ from unittest.mock import MagicMock
 
 import queue as _queue
 
-from app.core.conversation.action_queue import get_action_queue
-from app.plugins.capabilities.providers.ui_core import _session_control
+from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+from plugins.conversation_engine.capabilities.ui_core import _session_control
 
 
 def _ui_window(wid: str):

@@ -8,13 +8,13 @@ ui.control 能力已摘除（providers/ui_bridge.py 留档，见其模块 docstr
 
 import pytest
 
-from app.plugins.capabilities import bootstrap
-from app.plugins.capabilities.catalog import CATALOG
+from drifox_zero.capabilities import bootstrap
+from drifox_zero.capabilities.catalog import CATALOG
 
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -24,8 +24,8 @@ def _fresh():
 
 
 def _pool(surface, declared):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered(surface)
     return CapabilityRegistry.get_instance().build_pool(surface=surface, host=object(), plugin="demo", declared=declared)
@@ -35,10 +35,10 @@ def _pool(surface, declared):
 
 
 def test_badge_region_declared():
-    from app.plugins.contracts.ui_slots import BADGE, VALID_REGION_KINDS
+    from plugins.qt_frontend.contracts.ui_slots import BADGE, VALID_REGION_KINDS
 
     assert BADGE in VALID_REGION_KINDS
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     region = registry._regions.get("workbench:tab")
@@ -46,7 +46,7 @@ def test_badge_region_declared():
 
 
 def test_badge_slot_entry_mount_and_priority():
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     registry.register_slot_entry(
@@ -64,8 +64,8 @@ def test_badge_slot_entry_mount_and_priority():
 
 def test_badge_mount_publishes_bus_event():
     """挂载徽标条目 → 发布 workbench.badges_changed（WorkbenchPanel 消费）"""
-    from app.core.infra.ui_event_bus import EV_WORKBENCH_BADGES_CHANGED, UIEventBus
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.foundation.infra.ui_event_bus import EV_WORKBENCH_BADGES_CHANGED, UIEventBus
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     seen = []
 

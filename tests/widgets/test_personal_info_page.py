@@ -7,10 +7,10 @@ from PyQt5.QtWidgets import QLabel
 
 
 def test_personal_page_and_guide(qtbot, monkeypatch):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
-    from app.widgets.first_run_guide import FirstRunGuide
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.first_run_guide import FirstRunGuide
 
-    monkeypatch.setattr("app.widgets.cards.settings.personal_info_page.login_available", lambda _: True)
+    monkeypatch.setattr("plugins.integrations.sync.repository.login_available", lambda _: True)
     settings = LLMSettingsCard()
     qtbot.addWidget(settings)
     settings.resize(960, 690)
@@ -19,13 +19,13 @@ def test_personal_page_and_guide(qtbot, monkeypatch):
     assert settings._current_tab == "personal"
     assert settings._page_title.text() == "个人信息"
     page = settings.personalInfoPage
-    from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
     assert isinstance(page, SettingsWebPage)
     assert settings.isAncestorOf(page)
     doc = page.document()
     assert "使用 Gitee 登录" in doc and "使用 GitHub 登录" in doc
     assert "registerPage('personal'" in doc and "pi-cover" in doc
-    from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
+    from plugins.qt_frontend.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 
     assert "立即同步" in doc and "API Key 保护方式" not in doc
     assert not {"pick", "reset", "password", "keyring", "none", "changePassword"}.intersection(page._actions)
@@ -71,15 +71,15 @@ def test_personal_page_and_guide(qtbot, monkeypatch):
 def test_login_and_avatar(qtbot, monkeypatch):
     from types import SimpleNamespace
     from PyQt5.QtGui import QPixmap
-    from app.core.sync import repository as repo
-    from app.core.sync.config_sync import ConfigSyncService
-    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+    from plugins.integrations.sync import repository as repo
+    from plugins.integrations.sync.config_sync import ConfigSyncService
+    from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
 
     monkeypatch.setattr(ConfigSyncService, "_instance", None)
-    monkeypatch.setattr("app.widgets.cards.settings.personal_info_page.login_available", lambda _: True)
+    monkeypatch.setattr("plugins.integrations.sync.repository.login_available", lambda _: True)
     page = PersonalInfoPage()
     qtbot.addWidget(page)
-    monkeypatch.setattr("app.utils.secret_store.SecretStore", lambda: SimpleNamespace(available=True))
+    monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore", lambda: SimpleNamespace(available=True))
     monkeypatch.setattr(repo, "authorize", lambda provider, *_: repo.Account(provider, "user", "fake"))
     events = []
     monkeypatch.setattr(page.service, "connect_account", lambda account: events.append(account.provider) or True)
@@ -109,11 +109,11 @@ def test_login_and_avatar(qtbot, monkeypatch):
 
 def test_no_oauth_never_prompts_for_token(qtbot, monkeypatch):
     from unittest.mock import Mock
-    from app.widgets.cards.settings import personal_info_page as module
-    from app.core.sync import repository
+    from plugins.qt_frontend.widgets.cards.settings import personal_info_page as module
+    from plugins.integrations.sync import repository
     from PyQt5.QtWidgets import QDialog
 
-    monkeypatch.setattr(module, "login_available", lambda _: False)
+    monkeypatch.setattr("plugins.integrations.sync.repository.login_available", lambda _: False)
     dialog = Mock(return_value=0)
     monkeypatch.setattr(QDialog, "exec_", dialog)
     auth = Mock()
@@ -131,8 +131,8 @@ def test_no_oauth_never_prompts_for_token(qtbot, monkeypatch):
 @pytest.mark.parametrize("mode,requested,expected", [("keyring", "false", False), ("none", "true", True)])
 def test_personal_secret_toggle_bridge(qtbot, monkeypatch, mode, requested, expected):
     from unittest.mock import Mock
-    from app.utils.config import Settings
-    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
 
     cfg = Settings.get_instance()
     monkeypatch.setattr(cfg.secret_mode, "value", mode)
@@ -158,8 +158,8 @@ def test_personal_secret_toggle_bridge(qtbot, monkeypatch, mode, requested, expe
 
 
 def test_locked_secret_status_is_visible_during_mode_migration(qtbot, monkeypatch):
-    from app.utils.config import Settings
-    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
 
     cfg = Settings.get_instance()
     monkeypatch.setattr(cfg.secret_mode, "value", "keyring")

@@ -16,8 +16,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
-from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
+from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
 
 @pytest.fixture(autouse=True)
@@ -44,7 +44,7 @@ def _patch_reg_and_cm(monkeypatch, *, cards=None, visible=None):
     reg = MagicMock()
     reg.get_floating_cards.return_value = cards or {}
     monkeypatch.setattr(
-        "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+        "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance",
         lambda: reg,
     )
     if visible is None:
@@ -52,7 +52,7 @@ def _patch_reg_and_cm(monkeypatch, *, cards=None, visible=None):
     cm = MagicMock()
     cm.is_card_visible.side_effect = lambda cid, wid: cid in visible
     monkeypatch.setattr(
-        "app.widgets.cards.card_manager.CardManager.get_instance",
+        "plugins.qt_frontend.widgets.cards.card_manager.CardManager.get_instance",
         lambda: cm,
     )
     return reg, cm, visible
@@ -501,7 +501,7 @@ class TestTitlebarTabSlot:
     """UIPluginRegistry 标题栏常驻 tab 槽位（非常驻 full 卡之外的注册入口）"""
 
     def test_register_and_get(self):
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         reg = UIPluginRegistry.get_instance()
         hits = []
@@ -519,7 +519,7 @@ class TestTitlebarTabSlot:
         assert all(i.tab_id not in ("tab_x", "tab_y") for i in reg.get_titlebar_tabs())
 
     def test_priority_override_and_unregister_scope(self):
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         reg = UIPluginRegistry.get_instance()
         reg.register_titlebar_tab("pa", "tab_z", "低优先", priority=0)
@@ -535,7 +535,7 @@ class TestTitlebarTabSlot:
 
     def test_window_sync_mounts_and_unmounts(self, qtbot, monkeypatch):
         """_sync_plugin_titlebar_tabs：注册后挂载（不可关闭），注销后移除"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
         reg = UIPluginRegistry.get_instance()
@@ -554,7 +554,7 @@ class TestTitlebarTabSlot:
     def test_list_tab_opens_bound_card_and_chat_restores_navigation(self, qtbot):
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QLabel
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
         tm.show()
@@ -594,7 +594,7 @@ class TestTitlebarTabSlot:
 
     def test_list_factory_failure_and_legacy_factory_after_reload(self, qtbot):
         from PyQt5.QtWidgets import QLabel
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
         reg = UIPluginRegistry.get_instance()
@@ -623,8 +623,8 @@ class TestTitlebarTabSlot:
 
     def test_list_only_command_and_default_compact_button(self, qtbot):
         from PyQt5.QtWidgets import QLabel
-        from app.core.commands.builtin_commands import FunctionCommandHandlers
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.conversation_engine.core.commands.builtin_commands import FunctionCommandHandlers
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
         tm.show()
@@ -651,14 +651,14 @@ class TestTitlebarTabSlot:
     def test_shared_card_command_dispatches_list_callback_once(self, qtbot, monkeypatch):
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QLabel
-        from app.core.commands.builtin_commands import FunctionCommandHandlers
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.conversation_engine.core.commands.builtin_commands import FunctionCommandHandlers
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
         tm.show()
         reg = UIPluginRegistry.get_instance()
-        from app.main_widget import OpenAIChatToolWindow
-        from app.plugins.registries import ui_plugin_registry
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend import ui_plugin_registry
 
         tid = "shared-list"
         calls = []
@@ -699,8 +699,8 @@ class TestTitlebarTabSlot:
     def test_sidebar_pages_keep_active_page_visible_and_overflow_reachable(self, qtbot, monkeypatch):
         from PyQt5.QtCore import Qt, QTimer
         from PyQt5.QtWidgets import QApplication, QMenu
-        from app.utils import icons_rc  # noqa: F401
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.utils import icons_rc  # noqa: F401
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
         bar = tm.titleBar

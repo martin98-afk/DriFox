@@ -88,7 +88,7 @@ class AgentThreadStore:
             return True
         if started <= 0:
             return True  # 记录时未取到启动时刻，只能验到进程存在
-        # 容忍度与 app/main_widget.py 的 pid 复用判据一致（2s）：宁可比对偏松
+        # 容忍度与 plugins/qt_frontend/main_widget.py 的 pid 复用判据一致（2s）：宁可比对偏松
         # 放过一个遗留轮次，也不要把活着的进程判死。
         return abs(live_started - started) <= 2.0
 

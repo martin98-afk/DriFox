@@ -108,8 +108,8 @@ def test_protection_flag_survives_singleton_reinstancing():
 @pytest.fixture()
 def real_settings(qapp, tmp_path, monkeypatch):
     """隔离的真实 Settings 实例"""
-    from app.utils import secret_store as ss
-    from app.utils.config import Settings
+    from plugins.foundation.utils import secret_store as ss
+    from plugins.foundation.utils.config import Settings
 
     try:
         _ = Settings.secret_mode.value

@@ -7,8 +7,8 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -42,9 +42,9 @@ def _fake_host():
 
 
 def _project(declared):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.catalog import CATALOG, LEGACY_MAP
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.catalog import CATALOG, LEGACY_MAP
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("ui")
     host = _fake_host()
@@ -59,7 +59,7 @@ def _project(declared):
 
 
 def test_full_projection_covers_engine_host_keys():
-    from app.plugins.contracts.engine_host import EngineHost
+    from plugins.conversation_engine.contracts.engine_host import EngineHost
 
     # 已退役键：自家插件已全部迁移到命名空间能力，LEGACY_MAP 不再提供投影
     retired = {"get_model_config", "get_provider_config", "get_tools_schema"}
@@ -88,7 +88,7 @@ def test_build_ui_services_is_projection_not_implementation():
     """_build_ui_services 必须是投影（不得再手写服务实现，源码级守卫）。"""
     import inspect
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     src = inspect.getsource(mw.OpenAIChatToolWindow._build_ui_services)
     assert "LEGACY_MAP" in src
@@ -99,8 +99,8 @@ def test_build_ui_services_is_projection_not_implementation():
 
 def test_workdir_write_is_semantic_action():
     """workdir.write 必须封装多步内部细节（不是把 set_workdir 搬家）。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     calls = []
     host = SimpleNamespace(

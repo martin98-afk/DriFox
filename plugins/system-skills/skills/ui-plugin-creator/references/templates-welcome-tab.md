@@ -304,7 +304,7 @@ def _run_deliver(window_id: str) -> None:
 
 def _deliver(window_id: str) -> None:
     """GUI 线程：优先直投卡片，旧宿主回退事件总线。"""
-    from app.plugins.sdk import alive_window_instances
+    from drifox_zero.sdk import alive_window_instances
 
     saw_card = False
     for win in alive_window_instances():
@@ -327,7 +327,7 @@ def _deliver(window_id: str) -> None:
     if saw_card:
         return  # 卡片存在但不在本 tab，无需广播
     # 旧宿主 / 卡片尚未创建：保留事件通道，旧回调仍然有效
-    from app.plugins.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
+    from drifox_zero.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
     UIEventBus.get_instance().publish(
         EV_WELCOME_TAB_REFRESHED, mode_key=_MODE_KEY, window_id=window_id
     )

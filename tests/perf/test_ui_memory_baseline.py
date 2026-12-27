@@ -117,7 +117,7 @@ def _settle(ms: int = QT_SETTLE_MS) -> None:
 # ── 场景 1：未渲染卡片实例成本 ────────────────────────────────────────
 def test_perf_ui_raw_card_cost(qapp):
     """构造 N 个 MessageCard（不渲染），测每实例的 RSS 与 Python 堆成本。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     gc.collect()
     rss0 = _rss_mb()
@@ -145,7 +145,7 @@ def test_perf_ui_raw_card_cost(qapp):
 # ── 场景 2：已渲染卡片成本 + 线性度 ───────────────────────────────────
 def test_perf_ui_rendered_card_cost(qapp):
     """构造并渲染 N 个卡片，每 RENDERED_SAMPLE_EVERY 张采样一次，检线性度。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     gc.collect()
     rss0 = _rss_mb()
@@ -198,7 +198,7 @@ def test_perf_ui_session_linearity(qapp):
     「容器内 + 配额回收后稳态」对照见
     ``test_perf_ui_session_linearity_recycled_steady_state``（本文件下方）。
     """
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     gc.collect()
     rss0 = _rss_mb()
@@ -258,14 +258,14 @@ def _build_window(qapp):
         return _CACHED_WIN
     from PyQt5.QtWidgets import QWidget
 
-    from app.ui import Theme, setTheme
+    from plugins.qt_frontend.qt import Theme, setTheme
 
     setTheme(Theme.DARK)
 
     class _FakePage(QWidget):
         def __init__(self):
             super().__init__()
-            self.cfg = __import__("app.utils.config", fromlist=["Settings"]).Settings.get_instance()
+            self.cfg = __import__("plugins.foundation.utils.config", fromlist=["Settings"]).Settings.get_instance()
 
         def isActiveWindow(self):
             return True
@@ -274,14 +274,14 @@ def _build_window(qapp):
         def workflow_name(self):
             return "memory_baseline"
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     try:
         TabManagerWindow(_FakePage())
     except RuntimeError:
         pass
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win = OpenAIChatToolWindow(_FakePage())
     win.resize(1200, 900)
@@ -299,7 +299,7 @@ def _feed_cards_steady(win, n: int, start_index: int) -> None:
     而非整批重建——重建会把已卸载批次的占位 widget 误作活卡批次，破坏回收链
     记账（实测记账 12→32 漂移的根因）。
     """
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     new_batches = []
     for i in range(n):
@@ -400,7 +400,7 @@ def test_perf_ui_pixmap_instance_count(qapp):
     gc.collect()
     pix0, icon0 = _count(QPixmap), _count(QIcon)
     cards = []
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     for _ in range(30):
         card = MessageCard("assistant")

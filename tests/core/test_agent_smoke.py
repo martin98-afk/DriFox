@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Smoke tests for app/core/agent.py
+Smoke tests for plugins/conversation_engine/core/agent.py
 Covers: Agent, PermissionResolver, AgentManager
 Run: pytest tests/core/test_agent_smoke.py -v
 """
@@ -20,7 +20,7 @@ class TestAgent:
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("app.core.conversation.agent")
+        return pytest.importorskip("plugins.conversation_engine.core.conversation.agent")
 
     # ── Defaults ──────────────────────────────────────────────────────
 
@@ -247,7 +247,7 @@ class TestPermissionResolver:
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("app.core.conversation.agent")
+        return pytest.importorskip("plugins.conversation_engine.core.conversation.agent")
 
     # ── DEFAULT_PERMISSIONS ───────────────────────────────────────────
 
@@ -429,7 +429,7 @@ class TestAgentManager:
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("app.core.conversation.agent")
+        return pytest.importorskip("plugins.conversation_engine.core.conversation.agent")
 
     @pytest.fixture(autouse=True)
     def _reset_singleton(self, mod):
@@ -536,11 +536,11 @@ class TestAgentManager:
 
 
 class TestModuleFunctions:
-    """Tests for module-level functions in app.core.conversation.agent."""
+    """Tests for module-level functions in plugins.conversation_engine.core.conversation.agent."""
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("app.core.conversation.agent")
+        return pytest.importorskip("plugins.conversation_engine.core.conversation.agent")
 
     def test_create_agent_manager_returns_instance(self, mod):
         """create_agent_manager returns an AgentManager instance."""
@@ -568,7 +568,7 @@ class TestAgentPermissionIntegration:
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("app.core.conversation.agent")
+        return pytest.importorskip("plugins.conversation_engine.core.conversation.agent")
 
     @pytest.fixture(autouse=True)
     def _reset_singleton(self, mod):
@@ -634,7 +634,7 @@ class TestAgentManagerWithAgents:
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("app.core.conversation.agent")
+        return pytest.importorskip("plugins.conversation_engine.core.conversation.agent")
 
     @pytest.fixture(autouse=True)
     def _reset_singleton(self, mod):
@@ -727,7 +727,7 @@ class TestAgentManagerWithAgents:
 
 
 def test_mcp_permission_checks_exact_name_then_group():
-    from app.core.conversation.agent import PermissionResolver
+    from plugins.conversation_engine.core.conversation.agent import PermissionResolver
 
     rules = PermissionResolver({"*": "deny", "mcp": "ask", "mcp__demo__remove": "deny"})
     assert rules.resolve("mcp__demo__query") == "ask"

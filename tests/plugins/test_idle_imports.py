@@ -18,12 +18,12 @@ import os
 import sys
 from pathlib import Path
 
-from app.utils.design_tokens import invalidate_font_cache
-from app.plugins.deps_loader import ensure_deps_on_path
+from plugins.qt_frontend.utils.design_tokens import invalidate_font_cache
+from drifox_zero.deps_loader import ensure_deps_on_path
 
 invalidate_font_cache()
-assert "app.widgets.markdown_block_viewer" not in sys.modules
-assert "app.widgets.card_render_core" not in sys.modules
+assert "plugins.qt_frontend.widgets.markdown_block_viewer" not in sys.modules
+assert "plugins.qt_frontend.widgets.card_render_core" not in sys.modules
 root = Path(os.environ["DRIFOX_DATA_DIR"])
 assert ensure_deps_on_path(root) == []
 (root / "deps" / sys.platform).mkdir(parents=True)
@@ -37,8 +37,8 @@ assert ensure_deps_on_path(plugin)
 assert "httpx" in sys.modules
 assert not Path(sys.modules["httpx"].__file__).is_relative_to(plugin)
 assert "openai" not in sys.modules
-from app.tools.mcp_tools import discover_and_merge
-import app.tools.mcp_tools as tools
+from plugins.tool_runtime.toolkit.mcp_tools import discover_and_merge
+import plugins.tool_runtime.toolkit.mcp_tools as tools
 
 assert callable(discover_and_merge)
 assert not hasattr(tools, "__path__")
@@ -47,7 +47,7 @@ assert "mcp" not in sys.modules
 from importlib.util import find_spec
 
 if find_spec("mcp") is not None:
-    from app.tools.mcp_tools import ClientSession
+    from plugins.tool_runtime.toolkit.mcp_tools import ClientSession
     from mcp.client.session import ClientSession as Session
 
     assert ClientSession is Session
@@ -61,12 +61,12 @@ if find_spec("mcp") is not None:
 
 
 def test_plugin_imports_warm_mcp_only_for_loadable_external_plugins(monkeypatch, tmp_path):
-    from app.plugins.managers import plugin_manager as pm
+    from plugins.extension_host.managers import plugin_manager as pm
 
     ready, start = MagicMock(), MagicMock()
-    monkeypatch.setattr(pm, "_mark_mcp_deps_ready", ready)
-    monkeypatch.setattr(pm, "mcp_sdk_available", lambda: True)
-    monkeypatch.setattr(pm, "_start_mcp_warmup", start)
+    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.mark_deps_ready", ready)
+    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.mcp_sdk_available", lambda: True)
+    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.start_warmup", start)
     manager = pm.PluginManager()
     manager._plugins = {
         "builtin": pm.PluginInfo("builtin", {}, tmp_path, plugin_type="system"),
@@ -96,10 +96,10 @@ import sys
 from importlib import import_module
 from unittest.mock import Mock, patch
 
-from app.tray_manager import TrayManager
-from app.widgets.cards.settings.model_selector_card import _format_cost_number
+from plugins.qt_frontend.tray_manager import TrayManager
+from plugins.qt_frontend.widgets.cards.settings.model_selector_card import _format_cost_number
 
-with patch("app.tray_manager.platform.system", return_value="Darwin"):
+with patch("plugins.qt_frontend.tray_manager.platform.system", return_value="Darwin"):
     TrayManager._kbd_register_hotkey(Mock(_hotkey_mode=None, _darwin_hotkey_warned=False), "alt+z")
 assert "keyboard" not in sys.modules
 assert _format_cost_number(3.0) == "3"
@@ -107,10 +107,10 @@ registry = Mock()
 import_module("plugins.capability-manager.ui").register_ui(registry)
 registry.register_floating_card.assert_called_once()
 for name in ("web_pages", "provider_edit_web_card", "plugin_settings_page", "context_pipeline_page", "secret_mode_card"):
-    assert "app.widgets.cards.settings." + name not in sys.modules, name
-from app.widgets.cards.settings.web_pages import build_document_parts, model_selector
+    assert "plugins.qt_frontend.widgets.cards.settings." + name not in sys.modules, name
+from plugins.qt_frontend.widgets.cards.settings.web_pages import build_document_parts, model_selector
 
-prefix = "app.widgets.cards.settings.web_pages."
+prefix = "plugins.qt_frontend.widgets.cards.settings.web_pages."
 assert prefix + "base" not in sys.modules
 build_document_parts({"sections": [{"rows": [{"type": "providers"}]}]})
 for name in ("base", "providers", "models"):

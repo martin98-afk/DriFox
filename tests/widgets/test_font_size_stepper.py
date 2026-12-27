@@ -11,8 +11,8 @@
 
 from types import SimpleNamespace
 
-from app.utils import design_tokens
-from app.utils.config import Settings
+from plugins.qt_frontend.utils import design_tokens
+from plugins.foundation.utils.config import Settings
 
 
 def test_font_size_options_delta_mapping():
@@ -34,7 +34,7 @@ def test_scale_font_size_follows_delta(monkeypatch):
     """scale_font_size 按当前档位 delta 缩放（superlarge → +4）"""
     monkeypatch.setattr(design_tokens, "_cached_font_size_key", None)
     fake = SimpleNamespace(ui_font_size=SimpleNamespace(value="superlarge"))
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: fake)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: fake)
     assert design_tokens.scale_font_size(14) == 18  # superlarge → delta +4
     assert design_tokens.get_ui_font_size_key() == "4"
     # 缓存清理，避免影响其他用例
@@ -46,7 +46,7 @@ def test_nav_btn_style_follows_font_delta(monkeypatch):
 
     （回归保护：旧 QSS 压制 setFont，字号切换须重建按钮样式才生效）
     """
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     def _style_at(delta_key):
         monkeypatch.setattr(design_tokens, "_cached_font_size_key", None)
@@ -54,7 +54,7 @@ def test_nav_btn_style_follows_font_delta(monkeypatch):
             ui_font_size=SimpleNamespace(value=delta_key),
             ui_font_family=SimpleNamespace(value=""),
         )
-        monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: fake)
+        monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: fake)
         return LLMSettingsCard._nav_btn_style(True)
 
     assert "font-size: 13px;" in _style_at("0")  # 导航基准 13 + delta 0
@@ -71,7 +71,7 @@ def test_config_changed_rebuilds_nav_style_on_font_size(qapp, monkeypatch):
     """
     from PyQt5.QtWidgets import QLabel
 
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card.cfg = Settings.get_instance()
@@ -113,7 +113,7 @@ def test_config_changed_rebuilds_nav_style_even_if_listener_clears_flag(qapp, mo
     """
     from PyQt5.QtWidgets import QLabel
 
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card.cfg = Settings.get_instance()
@@ -151,8 +151,8 @@ def test_config_changed_rebuilds_nav_style_even_if_listener_clears_flag(qapp, mo
 
 
 def test_chat_font_is_independent_of_ui_font(qapp, monkeypatch):
-    from app.utils.config import Settings
-    from app.utils.design_tokens import _get_global_font, chat_font_family, invalidate_font_cache, system_font_family
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.utils.design_tokens import _get_global_font, chat_font_family, invalidate_font_cache, system_font_family
 
     cfg = Settings.get_instance()
     with monkeypatch.context() as patch:

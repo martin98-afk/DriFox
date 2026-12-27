@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
-from app.plugins.sdk import ToolResult, make_summarize_from_preview
+from drifox_zero.sdk import ToolResult, make_summarize_from_preview
 
 _PLUGIN_NAME = "plugin-marketplace"
 _UI_DIR = Path(__file__).resolve().parent.parent / "ui"
@@ -90,7 +90,7 @@ def _installer():
 
 def _display_name(meta: dict) -> str:
     """展示名：转调主程序公共契约层（与设置页、市场卡片同口径）。"""
-    from app.plugins.contracts.plugin_display import plugin_display_name
+    from drifox_zero.sdk import plugin_display_name
 
     return plugin_display_name(meta)
 
@@ -231,7 +231,7 @@ def _compat_notes(meta: dict) -> List[str]:
     """
     notes: List[str] = []
     try:
-        from app.plugins.deps_loader import check_host_compat, check_platform
+        from drifox_zero.deps_loader import check_host_compat, check_platform
 
         ok, reason = check_platform(meta)
         if not ok and reason:
@@ -708,7 +708,7 @@ def _detail_impl(tool_ctx, **kwargs):
         dep_bits: List[str] = []
         if isinstance(pip, dict):
             try:
-                from app.plugins.deps_loader import current_platform_key
+                from drifox_zero.deps_loader import current_platform_key
 
                 key = current_platform_key()
             except Exception:
@@ -721,7 +721,7 @@ def _detail_impl(tool_ctx, **kwargs):
 
     # 前置插件：市场详情必须显式列出，否则用户装完不加载会找不到原因
     try:
-        from app.plugins.plugin_deps import normalize_declared, satisfies
+        from drifox_zero.plugin_deps import normalize_declared, satisfies
 
         declared = normalize_declared(info, name)
         if declared:

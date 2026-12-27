@@ -178,11 +178,11 @@ def test_top_k_clamped(monkeypatch):
 
 def test_forwarding_preserves_wire_call_and_uses_native_target(monkeypatch):
     import json
-    from app.tools.registry import ToolRegistry
-    from app.tools.tool_name_mapper import ToolNameMapper
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
     reg = ToolRegistry()
     monkeypatch.setattr(ToolNameMapper, "to_native", staticmethod(lambda n: {"lookup": "docs"}.get(n, n)))
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
     m.register(_PluginRegistryProxy(reg, "assistant_hub"))
     reg.register("docs", _schema("docs"), source="plugin:docs", danger="safe")
     for name, native in [("lookup", "docs"), ("mcp__docs__search", "mcp__docs__search")]:
@@ -197,10 +197,10 @@ def test_forwarding_preserves_wire_call_and_uses_native_target(monkeypatch):
 
 
 def test_forwarding_fails_closed_without_host_or_valid_target():
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     reg = ToolRegistry()
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
     m.register(_PluginRegistryProxy(reg, "assistant_hub"))
     for payload in ({"tool_name": "tool_execute"}, {"tool_name": "absent"}, {"arguments": 5}, "invalid"):
         call = {"id": "123", "function": {"name": "tool_execute", "arguments": payload}}

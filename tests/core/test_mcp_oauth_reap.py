@@ -20,8 +20,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.mcp_oauth.manager import McpOAuthManager
-from app.core.mcp_oauth.provider import McpOAuthProviderFactory, OAuthSession
+from plugins.integrations.mcp_oauth.manager import McpOAuthManager
+from plugins.integrations.mcp_oauth.provider import McpOAuthProviderFactory, OAuthSession
 
 SERVER_URL = "https://reap.example/mcp"
 
@@ -49,7 +49,7 @@ def _make_fake_client():
 @pytest.fixture
 def isolated_data_dir(tmp_path, monkeypatch):
     """把 app_data_dir 指到临时目录，隔离 token 落盘（对齐既有手法）。"""
-    import app.utils.utils as utils_mod
+    import plugins.foundation.utils.app_paths as utils_mod
 
     monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: tmp_path)
     yield tmp_path
@@ -63,7 +63,7 @@ def _reset_manager_singleton():
 
 
 def _make_store(plugin: str, server: str, data_dir):
-    from app.core.mcp_oauth.token_store import PluginMcpTokenStore
+    from plugins.integrations.mcp_oauth.token_store import PluginMcpTokenStore
 
     store = PluginMcpTokenStore(plugin, server)
     store._store._path = lambda name: data_dir / "plugin_data" / name / "config.json"  # type: ignore[method-assign]
@@ -83,7 +83,7 @@ def _patch_wait_cancelled(monkeypatch):
     不 patch provider.context handler：authorize 内部的 _run_authorization 会
     把它们替换成产品 handler，测试侧预先赋值会被覆盖（已实测踩坑）。
     """
-    import app.core.mcp_oauth.callback_server as cb_mod
+    import plugins.integrations.mcp_oauth.callback_server as cb_mod
 
     def _cancelled_wait(self, timeout):
         return cb_mod.CallbackResult(cancelled=True)
@@ -93,7 +93,7 @@ def _patch_wait_cancelled(monkeypatch):
 
 def _patch_browser_noop(monkeypatch):
     """webbrowser.open 置 no-op，防真开浏览器副作用。"""
-    import app.core.mcp_oauth.provider as prov
+    import plugins.integrations.mcp_oauth.provider as prov
 
     monkeypatch.setattr(prov.webbrowser, "open", lambda url, *a, **k: True)
 
@@ -144,7 +144,7 @@ def _patch_browser_to_callback(monkeypatch, holder):
     """顶替 webbrowser.open：向真实 CallbackServer 发授权回调（模拟浏览器跳回）。"""
     import urllib.request
 
-    import app.core.mcp_oauth.provider as prov
+    import plugins.integrations.mcp_oauth.provider as prov
 
     def _fake_browser_open(url, *a, **k):
         uri = holder.get("uri")
@@ -161,7 +161,7 @@ def _patch_browser_to_callback(monkeypatch, holder):
 
 def _patch_callback_start(monkeypatch, holder):
     """记录 authorize 内部创建的回调 server 地址（对齐既有手法）。"""
-    import app.core.mcp_oauth.callback_server as cb_mod
+    import plugins.integrations.mcp_oauth.callback_server as cb_mod
 
     orig_start = cb_mod.CallbackServer.start
 
@@ -185,7 +185,7 @@ def test_error_session_reaped_after_authorize(isolated_data_dir, monkeypatch):
     """
     from mcp.client.auth.exceptions import OAuthTokenError
 
-    provider_mod = __import__("app.core.mcp_oauth.provider", fromlist=["provider"])
+    provider_mod = __import__("plugins.integrations.mcp_oauth.provider", fromlist=["provider"])
 
     fake = _make_flow_provider(token_exchange_error=OAuthTokenError("Token exchange failed (401): invalid_client"))
     monkeypatch.setattr(provider_mod.McpOAuthProviderFactory, "get_provider", lambda self, *a, **k: fake)
@@ -216,7 +216,7 @@ def test_pending_session_stays_alive(isolated_data_dir):
 
     修复「收尾即清」时不得误清 pending 态（语义保全）。
     """
-    from app.core.mcp_oauth.callback_server import CallbackServer
+    from plugins.integrations.mcp_oauth.callback_server import CallbackServer
 
     f = McpOAuthProviderFactory()
     session = OAuthSession(key=f.make_key("p", "s"))
@@ -246,7 +246,7 @@ def test_cancelled_session_reaped_after_authorize(isolated_data_dir, monkeypatch
 
     修复前：cancelled 会话残留 dict → 红。
     """
-    provider_mod = __import__("app.core.mcp_oauth.provider", fromlist=["provider"])
+    provider_mod = __import__("plugins.integrations.mcp_oauth.provider", fromlist=["provider"])
     f = McpOAuthProviderFactory(auth_timeout=5.0)
 
     # 真实取消路径：产品 callback_handler 从 callback.wait 拿到 cancelled=True

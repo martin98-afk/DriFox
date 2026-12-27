@@ -8,7 +8,7 @@ from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 from tests.widgets.test_workbench_tab_drag import _make_panel
 
 pytestmark = pytest.mark.perf
@@ -72,7 +72,7 @@ def test_workbench_tab_changes(qapp, qtbot):
 
 def test_composer_glow_during_resize(qapp, qtbot):
     """连续改宽时测整层绘制，包含 Qt 抓图开销。可用 QT_SCALE_FACTOR=2 复测高分屏。"""
-    from app.widgets.bottom_input_area import InputGlowUnderlay
+    from plugins.qt_frontend.widgets.bottom_input_area import InputGlowUnderlay
 
     glow = InputGlowUnderlay()
     qtbot.addWidget(glow)
@@ -105,7 +105,7 @@ def test_large_draft_with_listener(qapp, qtbot):
 
 
 def test_preview_scrub(qapp, qtbot):
-    from app.widgets.edge_navigator import EdgeNavigator
+    from plugins.qt_frontend.widgets.edge_navigator import EdgeNavigator
 
     viewport = QWidget()
     qtbot.addWidget(viewport)
@@ -122,7 +122,7 @@ def test_preview_scrub(qapp, qtbot):
 
 
 def test_model_editor_batches(qtbot):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     models = [f"model-{i}" for i in range(240)]
     editor = ModelListEditorWidget(models)
@@ -141,7 +141,7 @@ def test_model_editor_batches(qtbot):
 
 
 def test_combo_bulk_add(qapp, qtbot):
-    from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+    from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
     combo = SearchableEditableComboBox()
     qtbot.addWidget(combo)

@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _host(visible, unloaded, protected=()):
@@ -33,9 +33,9 @@ def test_visible_window_keeps_batches():
 
 
 def test_release_idle_pool_keeps_cache_while_any_window_visible(monkeypatch):
-    from app.core.infra import window_registry
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend import window_registry
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     cleared = []
     monkeypatch.setattr(WebViewPool, "clear", lambda self: cleared.append(True))

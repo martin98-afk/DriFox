@@ -1,14 +1,14 @@
-"""临时诊断：remote 页面点击链接导航 + Ctrl+wheel 缩放。"""
+"""在离屏工作台验证本地 HTTP 页面链接导航和 Ctrl 加滚轮缩放。"""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import threading
 import pytest
 from PyQt5.QtCore import QPoint, Qt
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.servo_view import servo_host_path
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 PAGES = {
-    "/": b"""<!doctype html><style>body{margin:0}a{display:block;width:200px;height:100px;background:#ccc}</style>
+    "/": b"""<!doctype html><title>local link probe</title><style>body{margin:0}a{display:block;width:200px;height:100px;background:#ccc}</style>
 <a id=go href="/next">go</a>""",
     "/next": b"""<!doctype html><title>next</title><h1 id=n>next page</h1>""",
 }
@@ -38,16 +38,14 @@ def test_link_click_and_ctrl_wheel(ui_app, qtbot):
         from ui_plugin_system_browser.browser_window import _get_current_card
         card = _get_current_card()
         assert card is not None
-        view = card._current_view()
         card.handle_browser_command(f"http://127.0.0.1:{port}/")
-        qtbot.wait(2000)
+        current = _get_current_card()
+        assert current is not None and current is not card
+        view = current._current_view()
         servo = view.focusProxy() or view
-        print("start url:", view.url().toString())
+        qtbot.waitUntil(lambda: servo.isVisible() and view.title() == "local link probe", timeout=15000)
         qtbot.mouseClick(servo, Qt.LeftButton, pos=QPoint(50, 50))
-        qtbot.wait(2000)
-        print("after click url:", view.url().toString())
-        print("title:", view.title())
-        print("stderr:", servo._stderr[-800:])
+        qtbot.waitUntil(lambda: view.title() == "next", timeout=15000)
         # Ctrl+wheel 缩放
         before = view.zoomFactor()
         from PyQt5.QtGui import QWheelEvent
@@ -58,8 +56,10 @@ def test_link_click_and_ctrl_wheel(ui_app, qtbot):
         )
         from PyQt5.QtWidgets import QApplication
         QApplication.sendEvent(servo, ev)
-        qtbot.wait(500)
-        print("zoom before/after ctrl+wheel:", before, view.zoomFactor())
+        qtbot.waitUntil(lambda: view.zoomFactor() > before, timeout=5000)
         assert "/next" in view.url().toString()
+        current._close_card()
+        card._close_card()
     finally:
         server.shutdown()
+        server.server_close()

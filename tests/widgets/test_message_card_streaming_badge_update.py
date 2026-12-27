@@ -25,8 +25,8 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 # 无 QApplication 时创建会拿到无效 C++ 对象，后续构造 QWidget 直接 RuntimeError）
 _APP = QApplication.instance() or QApplication(sys.argv)
 
-from app.widgets import message_card as mc  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets import message_card as mc  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 TOOL_ID = "call_write_badge"
 

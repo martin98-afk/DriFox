@@ -25,7 +25,7 @@ def _ensure_qapp():
 
 def _make_edit_card(hook_data):
     """构造一个 HookEditCard 实例（无需保存按钮信号）"""
-    from app.widgets.cards.settings.hook_setting_card import HookEditCard
+    from plugins.qt_frontend.widgets.cards.settings.hook_setting_card import HookEditCard
     return HookEditCard(hook_data=hook_data)
 
 

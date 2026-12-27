@@ -29,8 +29,8 @@ from PyQt5.QtCore import QRect, Qt
 from PyQt5.QtGui import QColor, QImage
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.anim_background import AnimationSource, _scale_frame_for
-from app.widgets.scene_layer import _AnimRenderMixin
+from plugins.qt_frontend.widgets.anim_background import AnimationSource, _scale_frame_for
+from plugins.qt_frontend.widgets.scene_layer import _AnimRenderMixin
 
 @pytest.fixture(scope="module")
 def qapp():

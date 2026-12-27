@@ -4,7 +4,7 @@
 背景（2026-10 实机定位）：打包环境（PyInstaller）下 ssl 默认 CA 路径可能失效，
 导致进程内所有 HTTPS/wss 校验失败 —— 实证飞书 WS 长连接在 TLS 阶段即挂、
 urllib 报 CERTIFICATE_VERIFY_FAILED: self-signed certificate in certificate chain。
-app/utils/ca_bundle.py 在进程最早期兜底：默认 bundle 不可用时把 certifi 的
+plugins/foundation/utils/ca_bundle.py 在进程最早期兜底：默认 bundle 不可用时把 certifi 的
 cacert.pem 写进 SSL_CERT_FILE，令 OpenSSL 全局生效。
 
 测试口径：三分支行为 + 幂等 + 不越权（不覆盖显式配置）。
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from app.utils import ca_bundle
+from plugins.foundation.utils import ca_bundle
 
 
 @pytest.fixture(autouse=True)

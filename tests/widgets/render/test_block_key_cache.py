@@ -8,16 +8,16 @@
 
 from __future__ import annotations
 
-import app.widgets.render.block_render as br
-from app.widgets.render.blocks import BlockRender, PatchOps, RenderCtx
-from app.widgets.render.block_render import block_key
+import plugins.qt_frontend.widgets.render.block_render as br
+from plugins.qt_frontend.widgets.render.blocks import BlockRender, PatchOps, RenderCtx
+from plugins.qt_frontend.widgets.render.block_render import block_key
 
 CTX = RenderCtx()
 
 
 def _spy_fingerprint(monkeypatch):
     """把 block_render.fingerprint 换成计数桩，返回调用记录列表。"""
-    import app.widgets.render.blocks as blocks_mod
+    import plugins.qt_frontend.widgets.render.blocks as blocks_mod
 
     calls = []
     real = blocks_mod.fingerprint

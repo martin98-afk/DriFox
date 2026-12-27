@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import QApplication
 @pytest.mark.ui
 @pytest.mark.parametrize("action", ["open", "close", "drag"])
 def test_workbench_keeps_painted_text(ui_app, qtbot, action):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     tm, mw = ui_app['tm'], ui_app['chat_window']

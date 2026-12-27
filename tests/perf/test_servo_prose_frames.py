@@ -11,9 +11,9 @@ from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 import pytest
 
-from app.widgets.message_card import MessageCard
-from app.widgets.modules.chat_area_module import install_chat_scrolling
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.modules.chat_area_module import install_chat_scrolling
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tools.eol_guard import write_text_keep_eol
 
 pytestmark = [pytest.mark.perf, pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")]

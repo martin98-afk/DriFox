@@ -11,7 +11,7 @@
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import (
+from plugins.qt_frontend.ui_plugin_registry import (
     FileOpenerInfo,
     UI_SLOT_DECLS,
     UIPluginRegistry,
@@ -174,7 +174,7 @@ class TestOpenWorkbenchPageReconcile:
                 events.append(("open", page_id))
                 return True
 
-        monkeypatch.setattr("app.widgets.tab_manager_window.TabManagerWindow.get_instance", classmethod(lambda cls: _TM()))
+        monkeypatch.setattr("plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow.get_instance", classmethod(lambda cls: _TM()))
         assert fresh_registry.open_workbench_page("file-tree") is page
         # reconcile 必须发生在展开之前（展开会走动画，页在收尾才建）
         assert [e[0] for e in events] == ["sync", "open", "get"]
@@ -205,7 +205,7 @@ class TestOpenWorkbenchPageReconcile:
                 events.append("open")
                 return True
 
-        monkeypatch.setattr("app.widgets.tab_manager_window.TabManagerWindow.get_instance", classmethod(lambda cls: _TM()))
+        monkeypatch.setattr("plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow.get_instance", classmethod(lambda cls: _TM()))
         assert fresh_registry.open_workbench_page("file-tree") is fresh
         assert events == ["sync", "open"]  # 自愈（reconcile）先于展开与投递
 

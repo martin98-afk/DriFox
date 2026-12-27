@@ -13,7 +13,7 @@ description: Gateways（消息网关平台适配器）开发指南——文件�
 在 `.drifox-plugin/plugin.json` 声明 `components.ui` 和 `service.system-im:register_platform`。在 `ui/__init__.py` 的 `register_ui` 中使用 `pool.inject` 等待 IM。直接复制 [config-schema-plugin](../../examples/config-schema-plugin/ui/__init__.py) 可获得配置读写和注册的完整示例。
 
 ```python
-from app.plugins.sdk import GatewayPlatformDef, pool_for
+from drifox_zero.sdk import GatewayPlatformDef, pool_for
 from .adapter import MyAdapter
 
 

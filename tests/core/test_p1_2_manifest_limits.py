@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from app.plugins.contracts.plugin_config import parse_config_schema
-from app.plugins.managers.plugin_manager import (
+from plugins.extension_host.contracts.plugin_config import parse_config_schema
+from plugins.extension_host.managers.plugin_manager import (
     PluginManager,
     _enforce_manifest_limits,
     _load_manifest_file,

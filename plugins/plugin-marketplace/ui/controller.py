@@ -7,11 +7,11 @@ Web 页面（page.py）只负责把 ``snapshot()`` 推给前端，并把前端 R
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import mimetypes
 import os
-import ast
 import random
 import re
 import subprocess
@@ -20,18 +20,16 @@ import threading
 import time
 import traceback
 import webbrowser
-from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
+from drifox_zero.deps_loader import check_host_compat, check_platform, host_version_string
+from drifox_zero.sdk import plugin_display_name, use
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
-
-from app.plugins.contracts.plugin_display import plugin_display_name
-from app.plugins.deps_loader import check_host_compat, check_platform, host_version_string
-from app.plugins.capabilities.permission_review import review_manifest_permissions
 
 from . import cancel as _cancel
 from ._squircle_avatar import extract_initials, name_color, resolve_remote_icon_urls
@@ -42,6 +40,9 @@ from .installer import _drifox_dir, get_installer
 from .marketplace_manager import get_marketplace_manager
 from .proxy import detect_system_proxy, get_proxy_config
 from .records import get_records
+
+extensions_manager = use("service.extension_host:manager")
+permission_review = use("service.extension_host:permission_review")
 
 # 取消标记：worker 把 InstallCancelled 走 error 通道时加此前缀，上层据此
 # 区分「用户取消」与「真失败」（不回滚提示、不写失败记录）
@@ -189,7 +190,7 @@ def _ast_calls(py_file: Path) -> list:
 
     try:
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
-    except (SyntaxError, ValueError, OSError):
+    except SyntaxError, ValueError, OSError:
         return []
     return [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
 
@@ -288,7 +289,7 @@ def _display_name(meta: dict) -> str:
 
 def _is_dark() -> bool:
     try:
-        from app.plugins.sdk import theme_manager
+        from drifox_zero.sdk import theme_manager
 
         return not theme_manager.is_light_theme()
     except Exception:
@@ -1432,7 +1433,7 @@ class MarketplaceController(QObject):
         self._review_targets[name] = self._review_key(meta)
         review_manifest = self._review_manifest_for(name, meta, manifest)
         if review_manifest is not None:
-            review = review_manifest_permissions(review_manifest, raw_manifest=True)
+            review = permission_review.review_manifest_permissions(review_manifest, raw_manifest=True)
             self._permission_reviews[name] = deepcopy(review)
             return {"ok": True, "review_required": True, "review": review}
         # 索引缺 capabilities（旧索引 / 其他市场源）：后台拉远端插件清单，完成后用 install_review 事件回填审查
@@ -1486,7 +1487,7 @@ class MarketplaceController(QObject):
             return
         if isinstance(manifest, dict):
             self._review_manifest_cache[key] = manifest
-            review = review_manifest_permissions(manifest, raw_manifest=True)
+            review = permission_review.review_manifest_permissions(manifest, raw_manifest=True)
         else:
             self._review_manifest_failed.add(key)
             review = _unknown_permission_review()
@@ -1515,7 +1516,7 @@ class MarketplaceController(QObject):
             def verify(manifest):
                 if not isinstance(manifest, dict) or str(manifest.get("name") or name).strip() != name:
                     raise ValueError(f"{name} 的下载清单缺失或名称不符")
-                actual = review_manifest_permissions(manifest, raw_manifest=True)
+                actual = permission_review.review_manifest_permissions(manifest, raw_manifest=True)
                 approved = {item["id"] for item in review["required"]}
                 if review["compatibility_mode"]:
                     # 旧版兼容只放行宿主内建能力。插件间服务也要逐项明确确认。
@@ -1593,7 +1594,7 @@ class MarketplaceController(QObject):
         try:
             if ui_registry is not None:
                 ui_registry.hide_floating_card_globally("plugin-marketplace")
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             writer = caps_for("input.write")
             if writer is None:
@@ -1684,9 +1685,9 @@ class MarketplaceController(QObject):
 
     def _reload_plugin_ui_on_gui(self, name: str) -> None:
         try:
-            from app.plugins.managers.plugin_manager import PluginManager
 
-            pm = PluginManager.get_instance()
+
+            pm = extensions_manager()
             pm.rescan_plugin(name)
             plugin = pm.get_plugin(name)
             if plugin is not None and plugin.has_component("ui") and ui_registry is not None:
@@ -1696,7 +1697,7 @@ class MarketplaceController(QObject):
 
     def _reload_plugin_components_on_gui(self, name: str, enabled: bool) -> None:
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             reload_components = caps_for("plugin.reload_components")
             if reload_components is None:
@@ -1929,7 +1930,7 @@ class MarketplaceController(QObject):
         records = get_records().get(limit=50)
         try:
             rec = records[int(index)]
-        except (IndexError, ValueError, TypeError):
+        except IndexError, ValueError, TypeError:
             return {"ok": False, "message": "记录不存在"}
         meta = rec.get("meta")
         if not meta:
@@ -2152,7 +2153,7 @@ class MarketplaceController(QObject):
                 inst = get_installer()
                 manifest = inst._read_manifest_at(path)
                 if manifest:
-                    from app.plugins.deps_loader import missing_pip_deps
+                    from drifox_zero.deps_loader import missing_pip_deps
 
                     deps_missing = len(missing_pip_deps(path, manifest) or [])
             except Exception:
@@ -2260,7 +2261,9 @@ class MarketplaceController(QObject):
             local_path = self._local_path(name)
             if local_path is not None and _resolve_local_icon(local_path, p, dark) is not None:
                 continue
-            if any(avatar_mod._cache_hit(name, t) is not None for t in (("dark", "light") if dark else ("light", "dark"))):
+            if any(
+                avatar_mod._cache_hit(name, t) is not None for t in (("dark", "light") if dark else ("light", "dark"))
+            ):
                 continue
             urls = resolve_remote_icon_urls(p)
             if not urls:
@@ -2447,7 +2450,7 @@ class MarketplaceController(QObject):
             payloads = [self._plugin_payload(by_name[n]) for n in wanted]
             has_more = False
         else:
-            page = matched[:max(_PAGE_SIZE, self._page_limit)]
+            page = matched[: max(_PAGE_SIZE, self._page_limit)]
             payloads = [self._plugin_payload(p) for p in page]
             has_more = len(matched) > len(payloads)
         self._kickoff_icons(view_plugins if featured else page)

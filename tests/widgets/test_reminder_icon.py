@@ -2,10 +2,10 @@
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QImage
-from app.ui import InfoBarIcon
-from app.ui import info_bar
+from plugins.qt_frontend.qt import InfoBarIcon
+from plugins.qt_frontend.qt import info_bar
 
-from app.widgets.cards import reminder_icon
+from plugins.qt_frontend.widgets.cards import reminder_icon
 
 
 def test_reminder_icon_pixels_and_svg_reuse(qapp, monkeypatch):

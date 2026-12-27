@@ -43,17 +43,17 @@ _EXPECTED_DEFAULT_SIZE = (1100, 800)
 
 
 def _settings_source() -> str:
-    """读 Settings 的定义源码（app/utils/config.py）。
+    """读 Settings 的定义源码（plugins/foundation/utils/config.py）。
 
     优先走包内导入定位真实文件；失败则按仓库相对路径取。
     """
     try:
-        import app.utils.config as cfg_mod
+        import plugins.foundation.utils.config as cfg_mod
 
         return Path(cfg_mod.__file__).read_text(encoding="utf-8-sig")
     except Exception:
         root = Path(__file__).resolve().parent.parent.parent
-        return (root / "app" / "utils" / "config.py").read_text(encoding="utf-8-sig")
+        return (root / "plugins" / "foundation" / "utils" / "config.py").read_text(encoding="utf-8-sig")
 
 
 class TestNoGeometryPersistenceInSettings:
@@ -66,7 +66,7 @@ class TestNoGeometryPersistenceInSettings:
         这是「删除旧测试」的核心依据之一：旧测试的 autouse fixture 直接读
         `settings.tab_manager_geometry.value`，该项不存在 → 3 个用例全 ERROR。
         """
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         settings = Settings.get_instance()
         assert not hasattr(settings, key), (
@@ -105,9 +105,7 @@ class TestDoSaveGeometryIsNoop:
     def _method_node(name: str):
         path = (
             Path(__file__).resolve().parent.parent.parent
-            / "app"
-            / "widgets"
-            / "tab_manager_window.py"
+            / "plugins" / "qt_frontend" / "widgets" / "tab_manager_window.py"
         )
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
         for node in ast.walk(tree):
@@ -159,7 +157,7 @@ class TestConfigFileHasNoGeometryKeys:
 
     def test_no_geometry_keys_after_settings_roundtrip(self, tmp_path):
         """触发一次配置读写，断言落盘 JSON 里没有几何相关键。"""
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         settings = Settings.get_instance()
         # 触发一次 save（写当前配置到磁盘）
@@ -194,9 +192,7 @@ class TestDefaultGeometryValues:
         """
         path = (
             Path(__file__).resolve().parent.parent.parent
-            / "app"
-            / "widgets"
-            / "tab_manager_window.py"
+            / "plugins" / "qt_frontend" / "widgets" / "tab_manager_window.py"
         )
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
         for node in ast.walk(tree):

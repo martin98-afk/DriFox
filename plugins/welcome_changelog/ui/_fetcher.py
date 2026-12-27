@@ -44,7 +44,7 @@ def _caps(cap_id):
     原实现自建 ``host=None`` 池并自报 ``declared={cap_id, ...}``：等于插件给
     自己发权限，manifest 声明永不生效。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 

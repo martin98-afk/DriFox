@@ -25,7 +25,7 @@ HTMLS = [
 def labels(qapp):
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.markdown_block_viewer import RichTextLabel
+    from plugins.qt_frontend.widgets.markdown_block_viewer import RichTextLabel
 
     host = QWidget()
     lay = QVBoxLayout(host)

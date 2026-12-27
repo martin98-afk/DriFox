@@ -6,9 +6,9 @@ from PyQt5.QtGui import QColor, QImage, QTextCursor
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QWidget
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.bottom_input_area import AttachmentChip, SendableTextEdit
-from app.widgets.image_lightbox import ImageLightbox
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip, SendableTextEdit
+from plugins.qt_frontend.widgets.image_lightbox import ImageLightbox
 
 
 class _DraftHost(QWidget):
@@ -73,7 +73,7 @@ def test_apply_or_cancel_annotation_in_draft(qapp, qtbot, monkeypatch, tmp_path,
     host.input_area.insertFromMimeData(mime)
     host.input_area.insertPlainText(" 标出这里")
     before = host.input_area.toPlainText()
-    monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
 
     opened = []
 
@@ -144,7 +144,7 @@ def test_apply_or_cancel_annotation_in_draft(qapp, qtbot, monkeypatch, tmp_path,
 def test_preview_does_not_open_in_other_draft(qtbot, monkeypatch, tmp_path):
     from threading import Event
 
-    from app.widgets import image_gallery
+    from plugins.qt_frontend.widgets import image_gallery
 
     host = _DraftHost()
     qtbot.addWidget(host)

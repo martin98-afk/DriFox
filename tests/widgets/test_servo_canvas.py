@@ -4,12 +4,12 @@ from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QScrollArea, QWidget
 import pytest
 
-from app.widgets import servo_canvas
+from plugins.qt_frontend.widgets import servo_canvas
 
 
 def test_history_batch_keeps_script_boundaries_and_flushes_before_callback():
     """复用交接只聚合无返回值的脚本，同步查询前必须先发出此前的写入。"""
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     view = ServoView.__new__(ServoView)
     view._frame_budget = True

@@ -1,12 +1,13 @@
-import pytest
+from drifox_zero.capabilities.catalog import service_owner
+from drifox_zero.sdk import _SYMBOLS
 
-from app.plugins.sdk import _SYMBOLS
-from build import hidden_imports
+from build import bundle_data, runtime_packages
 
 
-def test_pyinstaller_includes_sdk_lazy_host_modules(monkeypatch):
-    hooks = pytest.importorskip("PyInstaller.utils.hooks")
-
-    monkeypatch.setattr(hooks, "collect_submodules", lambda _: [])
-    modules = {module for module, _ in _SYMBOLS.values() if module.startswith("app.")}
-    assert modules <= set(hidden_imports())
+def test_pyinstaller_analyzes_every_lazy_sdk_provider_and_ships_editable_sources():
+    owners = {service_owner(cid) for cid, _ in _SYMBOLS.values()}
+    assert owners and None not in owners
+    packages = set(runtime_packages())
+    assert "drifox_zero" in packages
+    assert {f"plugins.{owner}" for owner in owners} <= packages
+    assert ("plugins", "plugins") in bundle_data

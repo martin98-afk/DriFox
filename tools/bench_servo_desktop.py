@@ -159,8 +159,8 @@ def measure(area, card, stream_card, runs):
 
 
 def measure_diff(runs):
-    from app.utils.diff_html import DiffHtmlGenerator
-    from app.widgets.diff_review_tab import DiffReviewView
+    from plugins.qt_frontend.utils.diff_html import DiffHtmlGenerator
+    from plugins.qt_frontend.widgets.diff_review_tab import DiffReviewView
 
     patch = ["--- a/module.py", "+++ b/module.py", "@@ -1,2000 +1,2000 @@"]
     for i in range(2000):
@@ -207,7 +207,7 @@ def measure_diff(runs):
 
 
 def measure_chart(count):
-    from app.widgets.cards.settings.chart_viewer_card import ChartViewerCard
+    from plugins.qt_frontend.widgets.cards.settings.chart_viewer_card import ChartViewerCard
 
     rng = random.Random(9)
     points = [[round(rng.random() * 100, 3), round(rng.random() * 100, 3)] for _ in range(count)]
@@ -301,7 +301,7 @@ def main():
             result = measure_chart(args.points) if args.scatter else measure_diff(args.runs)
             print(json.dumps(result, ensure_ascii=False))
             return
-        from app.widgets.message_card import MessageCard
+        from plugins.qt_frontend.widgets.message_card import MessageCard
 
         area = QScrollArea()
         area.setAttribute(Qt.WA_ShowWithoutActivating)

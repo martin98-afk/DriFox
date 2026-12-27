@@ -49,7 +49,7 @@ description: 无源码环境怎么做到 vibecoding——用 AI 工具链 + 热�
 """
 from __future__ import annotations
 
-from app.plugins.sdk import ToolResult, caps_for
+from drifox_zero.sdk import ToolResult, caps_for
 
 
 def _cap(name):
@@ -96,9 +96,9 @@ def run(**kwargs):
 
     # ④ 组件注册数（按需扩展：卡片数、侧栏项数、命令数）
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-        reg = UIPluginRegistry.get_instance()
-        cards = [c for c in reg.get_floating_cards() if c.startswith("my-")]
+        # 清单额外声明 service.qt_frontend:inspect，在主线程执行该查询
+        inspect_ui = caps_for("service.qt_frontend:inspect")
+        cards = [c for c in inspect_ui("get_floating_cards") if c.startswith("my-")]
         lines.append(f"我的浮动卡: {cards}")
     except Exception as e:
         lines.append(f"UI 注册表查询失败: {e}")

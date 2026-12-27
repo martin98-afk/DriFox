@@ -32,7 +32,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 ## 1. 原生界面与迁移规则
 
 - **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接、延迟或动态导入，禁止通过依赖、内嵌包、兼容层或回退引入。维护旧插件时移除旧依赖、私有控件补丁和残留资源，保留功能、布局、快捷键及交互。
-- 使用 PyQt5 和 `app.plugins.sdk`。原生控件、表单、菜单、设置卡和迁移验收见 references/native-controls.md。数据和操作走声明能力，不导入 `app.ui`、`app.widgets`、`app.utils` 或 `app.core`。
+- 使用 PyQt5 和 `drifox_zero.sdk`。原生控件、表单、菜单、设置卡和迁移验收见 references/native-controls.md。数据和操作走声明能力，不导入 `app.ui`、`app.widgets`、`app.utils` 或 `app.core`。
 - 需求明确时直接实现。仅在载体、关键交互或权限范围无法确定时澄清。复杂设计可按需用 brainstorming 或 frontend-design。修改已有插件读 `references/modifying.md`。
 - 会话相关组件先读 `plugin-creator/references/session-lifecycle.md`，工具结果优先查 `plugin-creator/references/components/tools.md` 的 `result_view`。启动动画由 plugin-creator 处理。
 

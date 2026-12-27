@@ -29,7 +29,7 @@ class _FakeWorker:
 
 
 def test_footer_elapsed_restored_after_switch_back(flow):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     mw, backend, engines, qtbot = (flow["mw"], flow["backend"], flow["engines"], flow["qtbot"])
     sa = mw.session_manager.get_current_session()

@@ -34,7 +34,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QRect  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QWidget  # noqa: E402
 
-from app.main_widget import (  # noqa: E402
+from plugins.qt_frontend.main_widget import (  # noqa: E402
     OpenAIChatToolWindow,
     _RESTORE_BATCH_INIT,
     _RESTORE_BATCH_MAX,
@@ -86,7 +86,7 @@ def _orchestrator_current(monkeypatch):
     """让 ResizeOrchestrator 恒定判定「当前页」，避免跨测试污染。"""
     orch = MagicMock()
     orch.is_current.return_value = True
-    monkeypatch.setattr("app.main_widget.ResizeOrchestrator.get_instance", lambda: orch)
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.ResizeOrchestrator.get_instance", lambda: orch)
     return orch
 
 
@@ -103,7 +103,7 @@ def test_visible_cards_go_through_queue_not_restored_at_once(qapp, monkeypatch):
     win = _make_window(cards)
     scheduled = []
     # 链路用 isinstance(item.widget(), MessageCard) 过滤，桩卡片替换该判据
-    monkeypatch.setattr("app.main_widget.MessageCard", _StubCard)
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.MessageCard", _StubCard)
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda msec, cb: scheduled.append((msec, cb))))
 
     win._begin_restore_chain(0)
@@ -128,7 +128,7 @@ def test_batch_size_shrinks_when_slow(qapp, monkeypatch):
     win = _make_window(cards)
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda msec, cb: None))
     monkeypatch.setattr(
-        "app.main_widget.QElapsedTimer",
+        "plugins.qt_frontend.main_widget.QElapsedTimer",
         lambda: _FakeTimer(_RESTORE_BATCH_SLOW_MS + 10),
     )
 
@@ -147,7 +147,7 @@ def test_batch_size_grows_when_fast(qapp, monkeypatch):
     cards = [_StubCard(i * 150) for i in range(12)]
     win = _make_window(cards)
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda msec, cb: None))
-    monkeypatch.setattr("app.main_widget.QElapsedTimer", lambda: _FakeTimer(1))
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.QElapsedTimer", lambda: _FakeTimer(1))
 
     win._restore_queue = cards
     win._restore_batch_idx = 0

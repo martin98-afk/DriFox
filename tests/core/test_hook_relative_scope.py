@@ -2,7 +2,7 @@
 """EU-G18：hook 相对路径导入的范围限制（含链接逃逸防护）
 
 ## 背景
-相对路径是插件自带 hook 的**唯一可用方式**（插件模块不可能位于 `app.hooks`/`app.utils`），
+插件自带 hook 从本插件目录内加载，
 故**不能**套用 `SAFE_PYTHON_MODULES` 白名单（那会废掉所有插件的 python 型 hook）。
 但不加限制则可越界导入任意模块。
 
@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from app.core.hooks.hook_manager import Hook, HookWorker
+from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookWorker
 
 _IS_WIN = sys.platform == "win32"
 

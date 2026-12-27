@@ -7,8 +7,8 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -39,9 +39,9 @@ def _fake_host():
 
 
 def test_callback_context_has_capabilities(monkeypatch):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.registries.ui_plugin_registry import callback_context
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.ui_plugin_registry import callback_context
 
     ensure_registered("ui")
     info = SimpleNamespace(manifest={"capabilities": ["ui.notify"]}, path="")
@@ -62,7 +62,7 @@ def test_callback_context_has_capabilities(monkeypatch):
 
 
 def test_callback_context_falls_back_without_host():
-    from app.plugins.registries.ui_plugin_registry import callback_context
+    from plugins.qt_frontend.ui_plugin_registry import callback_context
 
     ctx = callback_context("demo", None, {"item_id": "x"})
     assert ctx == {"item_id": "x", "plugin_name": "demo"}
@@ -72,7 +72,7 @@ def test_invoke_input_button_uses_callback_context():
     """两个回调入口必须走 callback_context（源码级守卫，避免退回手拼 dict）。"""
     import inspect
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     for name in ("invoke_input_button", "invoke_sidebar_item"):
         src = inspect.getsource(getattr(UIPluginRegistry, name))

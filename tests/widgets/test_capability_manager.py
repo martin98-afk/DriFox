@@ -56,8 +56,8 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
         patch.object(page.CapabilityPage, "_create_view"),
         patch.object(page.CapabilityPage, "load"),
         patch.object(page.CapabilityPage, "_plugin_manager", return_value=pm),
-        patch("app.core.services.plugin_host_service.PluginHostService.get_instance"),
-        patch("app.tools._ensure_plugin_tools_loaded"),
+        patch("plugins.extension_host.host.PluginHostService.get_instance"),
+        patch("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded"),
     ):
         panel = page.CapabilityPage()
         panel._view = None
@@ -87,13 +87,13 @@ def test_close_and_reload(qtbot, monkeypatch, tmp_path):
     host = Host()
     monkeypatch.setattr(page.CapabilityPage, "_create_view", lambda self: setattr(self, "_view", None))
     monkeypatch.setattr(page.CapabilityPage, "load", lambda self: None)
-    with patch("app.core.services.plugin_host_service.PluginHostService.get_instance", return_value=host):
+    with patch("plugins.extension_host.host.PluginHostService.get_instance", return_value=host):
         panel = page.CapabilityPage()
     qtbot.addWidget(panel)
-    from app.core.services import capability_learning
-    from app.widgets.cards.settings.web_settings_page import SettingsPageBridge
+    from plugins.tool_runtime.runtime import capability_learning
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsPageBridge
 
-    monkeypatch.setattr(capability_learning, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     bridge = SettingsPageBridge(panel)
     assert '"total": 0' in bridge.detail("learning", "{}")
     assert not capability_learning._db_path().exists()
@@ -115,7 +115,7 @@ def test_close_and_reload(qtbot, monkeypatch, tmp_path):
 
 def test_hook_editor_routes_to_inline_form_without_qt_hook_edit_card(monkeypatch):
     """回归：HookEditCard 类已被删除，编辑/添加不得再 import 它抛 ImportError"""
-    from app.widgets.cards.global_card_controller import GlobalCardController
+    from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
     class FakeOwner:
         def __init__(self):
@@ -166,7 +166,7 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
-    from app.core.hooks.hook_manager import HookManager
+    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
 
     hm = HookManager()
     hm.reload_global_hooks(str(hm_file))
@@ -179,9 +179,9 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
     with (
         patch.object(page.CapabilityPage, "_create_view"),
         patch.object(page.CapabilityPage, "load"),
-        patch("app.core.services.plugin_host_service.PluginHostService.get_instance"),
+        patch("plugins.extension_host.host.PluginHostService.get_instance"),
         patch.object(page.CapabilityPage, "refresh"),
-        patch.object(pm, "get_global_card_controller", return_value=fake_ctrl),
+        patch("plugins.qt_frontend.widgets.cards.global_card_controller.get_global_card_controller", return_value=fake_ctrl),
     ):
         panel = page.CapabilityPage()
         bridge = pm._HookListBridge(panel, hm)
@@ -235,8 +235,8 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
 
 def test_hook_matcher_tools_use_claude_style_and_skip_mcp(monkeypatch):
     """匹配条件多选候选：Claude 风格工具名（与 hook 上下文 tool_name 一致），MCP 工具不进候选"""
-    from app.tools.registry import ToolRegistry
-    from app.tools.tool_name_mapper import ToolNameMapper
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
     fake_regs = [SimpleNamespace(name=n) for n in ("bash", "multi_edit", "mcp__fs__read")]
     fake_registry = SimpleNamespace(list=lambda: fake_regs)
@@ -276,7 +276,7 @@ def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
     )
     panel = SimpleNamespace(cfg=cfg, _reload=MagicMock(), _plugin_manager=MagicMock())
     registry = SimpleNamespace(has=lambda name: name == "wiki")
-    monkeypatch.setattr("app.tools.registry.ToolRegistry.get_instance", lambda: registry)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance", lambda: registry)
     update = page.CapabilityPage.write_value
     update(panel, "tool_loading", "false")
     assert cfg.tool_loading.value == "full"
@@ -307,9 +307,11 @@ def test_hide_runtime_plugins_without_tools(tmp_path, monkeypatch):
         for name in ("python-runtime", "node-runtime", "real")
     ]
     pm.disabled_items.side_effect = lambda name, tab: ["docs"] if name == "real" else []
-    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
-    monkeypatch.setattr("app.tools.registry.ToolRegistry.get_instance", MagicMock())
-    panel = SimpleNamespace(cfg=page.Settings.get_instance(), _plugin_manager=lambda: pm, catalog=page.ToolCatalog(tmp_path))
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance", MagicMock())
+    from plugins.foundation.utils.config import Settings
+
+    panel = SimpleNamespace(cfg=Settings.get_instance(), _plugin_manager=lambda: pm, catalog=page.ToolCatalog(tmp_path))
     result = page.CapabilityPage._components(panel, "tools")
     assert [g["id"] for g in result["groups"]] == ["real"]
     assert result["groups"][0]["items"][0]["checked"] is False

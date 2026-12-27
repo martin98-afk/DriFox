@@ -42,8 +42,8 @@ class Replay:
     def __init__(self, root, model):
         self.root = root.resolve()
         self._check_environment()
-        from app.plugins.loaders.plugin_tool_loader import _run_register
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
         from plugins.assistant_hub.hooks import inject_assistant as hooks
         from plugins.assistant_hub.tools import memory_tools
 

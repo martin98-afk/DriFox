@@ -10,7 +10,7 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets import servo_view as sv
+from plugins.qt_frontend.widgets import servo_view as sv
 
 
 def _age(path: Path, seconds: float) -> None:

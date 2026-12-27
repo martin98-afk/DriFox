@@ -27,8 +27,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from PyQt5.QtWidgets import QLabel
 
-from app.widgets.cards.card_container import CardContainer
-from app.widgets.cards.floating.queue_message_card import QueueMessageCard
+from plugins.qt_frontend.widgets.cards.card_container import CardContainer
+from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
 
 
 def _entries(n: int):
@@ -85,7 +85,7 @@ def test_reopen_editor_uses_latest_text_after_edit_save(qapp):
     # 模拟编辑保存后的刷新路径：同 id 复用行，只更新文本
     card.set_entries([{"id": "q1", "text": "编辑后的新内容"}])
     row = card._rows()[0]
-    from app.ui import TransparentToolButton
+    from plugins.qt_frontend.qt import TransparentToolButton
 
     edit_btn = next(b for b in row.findChildren(TransparentToolButton) if b.toolTip() == "编辑消息")
     edit_btn.click()
@@ -144,7 +144,7 @@ def test_empty_queue_allocates_no_children_and_releases_last_editor(qtbot):
     from PyQt5 import sip
     from PyQt5.QtWidgets import QWidget
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     card = QueueMessageCard()
     qtbot.addWidget(card)

@@ -7,8 +7,8 @@ from PyQt5.QtCore import QEvent, QObject, QPoint
 @pytest.mark.ui
 @pytest.mark.parametrize("lines", [3, 60], ids=["short", "scrollable"])
 def test_todo_collapse_keeps_reply_and_footer_in_sync(ui_app, qtbot, monkeypatch, lines):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
     from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_history
     from tests.widgets.test_inline_disclosure_card import _load_todo_panel_cls
 

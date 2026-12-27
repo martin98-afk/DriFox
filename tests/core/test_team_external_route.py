@@ -17,13 +17,13 @@ import pytest
 @pytest.fixture()
 def route_env(monkeypatch):
     tmp = Path(tempfile.mkdtemp(prefix="drifox_route_test_"))
-    from app.core.team import team_manager as tmm
+    from plugins.tool_runtime.team import team_manager as tmm
 
     monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp))
     tmm.TeamManager.reset_instance()
 
-    from app.plugins.capabilities.facets import build_facet
-    import app.plugins.sdk as sdk
+    from plugins.tool_runtime.capabilities.facets import build_facet
+    import drifox_zero.sdk as sdk
 
     def fake_caps_for(cap_id, plugin="", surface=""):
         if cap_id in ("team.read", "team.send", "team.manage"):
@@ -206,7 +206,7 @@ def test_member_list_reads_each_mailbox_once(route_env, monkeypatch):
 def test_restored_chat_retains_team_for_routing(route_env):
     """会话化：恢复团队会话按 session_id 登记成员身份，可正常路由到队友。"""
     from types import SimpleNamespace
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     tm = route_env["tm"]
     tm.join_team("restored-sess-review", "review", run_id="restored-run")

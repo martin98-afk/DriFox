@@ -59,7 +59,7 @@ def _drain(q: queue.Queue) -> list:
 
 def test_format_hook_output_subagent_finished():
     """验证 _format_hook_output 正确生成 SubAgentFinished 标签"""
-    from app.core.conversation.backend import _format_hook_output
+    from plugins.conversation_engine.core.conversation.backend import _format_hook_output
 
     content = "子智能体任务完成: ✅ [TestAgent] 写代码 (id: abc123)"
     result = _format_hook_output("SubAgentFinished", content)

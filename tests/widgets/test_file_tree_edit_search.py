@@ -562,7 +562,7 @@ class TestTreeSearch:
 
     def test_tree_uses_unified_scrollbar(self, tmp_path, monkeypatch):
         from PyQt5.QtWidgets import QAbstractItemView
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         root = tmp_path / "root"
         root.mkdir()

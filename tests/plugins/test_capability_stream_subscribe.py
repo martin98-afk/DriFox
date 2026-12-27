@@ -17,8 +17,8 @@ class _Host:
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -28,8 +28,8 @@ def _fresh():
 
 
 def _pool(backend, plugin="agent_trace"):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("ui")
     return CapabilityRegistry.get_instance().build_pool(
@@ -72,7 +72,7 @@ def test_unknown_signal_skipped(qapp, log_capture):
 
 
 def test_release_plugin_disconnects(qapp):
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     be = _Backend()
     pool = _pool(be, plugin="agent_trace")

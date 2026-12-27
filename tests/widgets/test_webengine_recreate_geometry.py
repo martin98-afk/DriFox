@@ -17,8 +17,8 @@ if str(_ROOT) not in sys.path:
 from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
@@ -46,7 +46,7 @@ def test_recreate_removes_old_layout_item_and_pins_height():
     """重建后 layout 只有新 viewer（无 +1 残留），卡片高度不塌陷。"""
     card, old = _make_card()
     try:
-        from app.widgets.history_span import HistoryCardCover
+        from plugins.qt_frontend.widgets.history_span import HistoryCardCover
 
         cover = HistoryCardCover(card)
         cover.attach_viewer(old)

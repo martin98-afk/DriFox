@@ -7,13 +7,13 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QImage
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Colors
-from app.widgets import tab_panel
+from plugins.qt_frontend.utils.design_tokens import Colors
+from plugins.qt_frontend.widgets import tab_panel
 
 
 @pytest.fixture
 def panel(qtbot, monkeypatch):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         panel = tab_panel.TabPanel()
     qtbot.addWidget(panel)
     panel.set_mode("list", persist=False)

@@ -5,8 +5,8 @@ from time import perf_counter
 
 import pytest
 
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.managers.plugin_manager import PluginInfo
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.managers.plugin_manager import PluginInfo
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -66,8 +66,8 @@ def test_rescan_among_many_plugins(plugin_reload_host):
 
 @pytest.mark.perf
 def test_directory_signature_and_schema_replay(plugin_reload_host, monkeypatch):
-    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     pm, _ = plugin_reload_host
     ui = UIPluginRegistry()

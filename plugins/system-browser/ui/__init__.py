@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 from .browser_window import BrowserWindowCard
 from .data import load_recent_web_pages

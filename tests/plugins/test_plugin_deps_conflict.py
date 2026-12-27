@@ -15,9 +15,9 @@
 import sys
 from pathlib import Path
 
-from app.plugins import deps_loader
-from app.plugins.deps_loader import ensure_deps_on_path
-from app.plugins.managers.plugin_manager import PluginInfo, PluginManager, _pick_deps_winner
+from drifox_zero import deps_loader
+from drifox_zero.deps_loader import ensure_deps_on_path
+from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager, _pick_deps_winner
 
 
 def _info(tmp_path: Path, name: str, specs, plugin_type: str = "user") -> PluginInfo:
@@ -131,7 +131,7 @@ class TestDiagnosticsIntegration:
         漏了这段，插件因冲突或平台门禁被拦时，报告会显示「一切正常」，
         与用户看到的现象完全相反。
         """
-        from app.plugins.managers.plugin_manager import PluginManager
+        from plugins.extension_host.managers.plugin_manager import PluginManager
 
         a = _info(tmp_path, "aaa", ["httpx>=0.28"], "system")
         b = _info(tmp_path, "bbb", ["httpx<0.24"], "user")

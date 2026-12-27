@@ -7,7 +7,7 @@ GitHub 规则定界 + CJK 内容收紧 + fence/inline code 保护 + 流式半截
 import base64
 import re
 
-from app.widgets.message_card import _extract_formulas
+from plugins.qt_frontend.widgets.message_card import _extract_formulas
 
 
 def _src(html: str) -> str:
@@ -85,7 +85,7 @@ def test_adjacent_dollars():
 
 
 def test_pipeline_cached_impl():
-    from app.widgets.message_card import _render_markdown_to_html_cached_impl
+    from plugins.qt_frontend.widgets.message_card import _render_markdown_to_html_cached_impl
 
     html = _render_markdown_to_html_cached_impl("质能 $E=mc^2$ 方程", False)
     assert "data-katex-src" in html
@@ -96,7 +96,7 @@ def test_katex_vendor_files_exist():
     from pathlib import Path
 
     root = Path(__file__).parents[2]
-    vdir = root / "app/resources/web/vendor/katex"
+    vdir = root / "plugins/qt_frontend/resources/web/vendor/katex"
     assert (vdir / "katex.min.js").is_file()
     assert (vdir / "katex.min.css").is_file()
     assert (vdir / "fonts" / "KaTeX_Main-Regular.woff2").is_file()
@@ -108,9 +108,9 @@ def test_get_katex_urls_local_first(tmp_path, monkeypatch):
 
     from PyQt5.QtCore import QUrl
 
-    from app.widgets import card_render_core
+    from plugins.qt_frontend.widgets import card_render_core
 
-    vendor = tmp_path / "_internal/app/resources/web/vendor/katex"
+    vendor = tmp_path / "_internal/plugins/qt_frontend/resources/web/vendor/katex"
     vendor.mkdir(parents=True)
     css, js = vendor / "katex.min.css", vendor / "katex.min.js"
     css.touch()

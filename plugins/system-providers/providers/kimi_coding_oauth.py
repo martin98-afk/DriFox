@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098"
 OAUTH_HOST = "https://auth.kimi.com"

@@ -9,8 +9,8 @@ import pytest
 from PyQt5 import sip
 from PyQt5.QtCore import QPoint, Qt, QTimer
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tools.eol_guard import write_text_keep_eol
 
 pytestmark = [pytest.mark.ui, pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")]
@@ -221,7 +221,7 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
 
 
 def test_context_overflow_remove_and_restore(ui_app, qtbot, tmp_path):
-    from app.plugins.capabilities.providers.ui_core import _input_write
+    from plugins.qt_frontend.capabilities.ui_core import _input_write
 
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
@@ -267,9 +267,9 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.tools import get_builtin_tools_schema
-    from app.tools.mcp_tools import MCPClientManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.tool_runtime.toolkit import get_builtin_tools_schema
+    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
     card, _ = browser
     root = Path(__file__).resolve().parents[2] / "plugins/system-browser"

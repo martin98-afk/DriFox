@@ -15,7 +15,7 @@ import pytest
 
 def _import_manager():
     """导入引擎模块（隔离单例，避免测试间相互污染）。"""
-    import app.core.system.lock_screen_remote as mod
+    import plugins.integrations.system.lock_screen_remote as mod
 
     # 重置模块级单例，保证每个测试独立
     mod._manager_instance = None

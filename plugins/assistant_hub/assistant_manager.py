@@ -47,7 +47,7 @@ from loguru import logger
 # 复用项目里 yaml 加载的兼容写法：safe_load + 失败兜底 {}
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -116,7 +116,7 @@ class Assistant:
     memory_tone_ratio: int = 30
     # 对用户的称呼（{{userName}} 模板变量覆盖）：空 = 跟随系统用户名
     user_addressing: str = ""
-    # ── 子代理实体字段（与 app.core.conversation.agent.Agent 同名同义）──
+    # ── 子代理实体字段（与 plugins.conversation_engine.core.conversation.agent.Agent 同名同义）──
     # 角色：primary（只能做主助手）/ subagent（只能被派发）/ all（两者皆可）
     mode: str = "primary"
     # 工具权限：与 Agent.permission 同结构（{"write": "deny", "*": "allow"}）
@@ -407,14 +407,14 @@ class AssistantManager:
         """
         app_data = ""
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             app_data = str(caps_for("storage.data_dir") or "")
         except Exception:
             app_data = ""
         if not app_data:
             try:
-                from app.plugins.sdk import get_app_data_dir
+                from drifox_zero.sdk import get_app_data_dir
 
                 app_data = str(get_app_data_dir() or "")
             except Exception:
@@ -915,7 +915,7 @@ class AssistantManager:
         解析成本极低，整表清空即可。
         """
         try:
-            from app.plugins.sdk import clear_cache
+            from drifox_zero.sdk import clear_cache
 
             clear_cache()
         except Exception as e:

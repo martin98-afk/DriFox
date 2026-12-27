@@ -7,9 +7,9 @@
 
 import pytest
 
-from app.core.context.pipeline import ContextPipeline
-from app.core.context.view import ContextView
-from app.plugins.contracts.context_policy import (
+from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+from plugins.conversation_engine.core.context.view import ContextView
+from plugins.conversation_engine.contracts.context_policy import (
     CACHE_NONE,
     STAGE_INGEST,
     STAGE_SEND,
@@ -17,7 +17,7 @@ from app.plugins.contracts.context_policy import (
     BudgetResult,
     TierOutcome,
 )
-from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
 
 class _FakeTier:
@@ -207,7 +207,7 @@ def test_offload_precedes_prune_in_ingest():
     落盘可回读全文（信息保留），截断中间段永久丢失（有损）。若截断在前，
     内容已被截到 ≤24K，offload 的 single 阈值(50K)永不触发，本层退化成死层。
     """
-    from app.plugins.loaders.runtime_component_loader import _make_context_tier_loader
+    from plugins.extension_host.loaders.runtime_component_loader import _make_context_tier_loader
 
     _make_context_tier_loader().scan_roots()
     reg = ContextPolicyRegistry.get_instance()
@@ -226,8 +226,8 @@ def test_system_plugin_tiers_are_prefix_safe():
     注：断言范围是 system-context 的 source，不是 registry 全量 ——
     用户插件提供的破坏性层（cache_impact=invalidate）是设计允许的。
     """
-    from app.plugins.loaders.runtime_component_loader import _make_context_tier_loader
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.extension_host.loaders.runtime_component_loader import _make_context_tier_loader
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
     _make_context_tier_loader().scan_roots()
     reg = ContextPolicyRegistry.get_instance()
@@ -283,7 +283,7 @@ def test_short_tool_output_kept_in_full(monkeypatch, success):
 
 def test_empty_stage_chain_with_loaded_plugin_is_silent(registry, monkeypatch):
     """插件已加载、只是该 stage 无适用 tier（P0-1 后 send/ui 常态）→ 不得告警"""
-    import app.core.context.pipeline as pipeline_mod
+    import plugins.conversation_engine.core.context.pipeline as pipeline_mod
 
     registry.register_tier(_FakeTier("ingest_only", 10, stages={STAGE_INGEST}), "test")
     warnings: list = []
@@ -293,7 +293,7 @@ def test_empty_stage_chain_with_loaded_plugin_is_silent(registry, monkeypatch):
 
 def test_empty_chain_without_tiers_warns_once(monkeypatch):
     """不注入 registry 且 tiers 为空（真·未加载插件）→ 告警且只一次"""
-    import app.core.context.pipeline as pipeline_mod
+    import plugins.conversation_engine.core.context.pipeline as pipeline_mod
 
     empty = ContextPolicyRegistry()
     monkeypatch.setattr(pipeline_mod, "_resolve_registry", lambda: empty)

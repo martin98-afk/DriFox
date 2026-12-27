@@ -2,9 +2,9 @@
 
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.ui.dialogs import MaskDialogBase
-from app.ui.info_bar import InfoBar, InfoBarManager, InfoBarPosition
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.qt.dialogs import MaskDialogBase
+from plugins.qt_frontend.qt.info_bar import InfoBar, InfoBarManager, InfoBarPosition
+from plugins.qt_frontend.utils.design_tokens import Animations
 
 
 def _host(qtbot):
@@ -16,8 +16,8 @@ def _host(qtbot):
 
 
 def test_native_welcome_present_on_first_show(qtbot, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.message_card import _EmptyWelcomeViewer, create_welcome_card
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.message_card import _EmptyWelcomeViewer, create_welcome_card
 
     registry = UIPluginRegistry.get_instance()
     monkeypatch.setattr(registry, "_welcome_tabs", {})
@@ -39,8 +39,8 @@ def test_native_welcome_present_on_first_show(qtbot, monkeypatch):
 
 
 def test_plugin_welcome_preserves_deferred_web_load(qtbot, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.message_card import create_welcome_card
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.message_card import create_welcome_card
 
     registry = UIPluginRegistry.get_instance()
     monkeypatch.setattr(registry, "_welcome_tabs", {})
@@ -125,7 +125,7 @@ def test_notification_reduced_motion_and_manual_placement(qtbot, monkeypatch):
 
 
 def test_toolbar_skips_empty_tooltips_but_late_text_works(qtbot):
-    from app.widgets.simple_hover_tooltip import batch_install_hover_tooltips, get_hover_filter
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import batch_install_hover_tooltips, get_hover_filter
 
     host = _host(qtbot)
     empty = QWidget(host)
@@ -141,7 +141,7 @@ def test_toolbar_skips_empty_tooltips_but_late_text_works(qtbot):
 def test_dialog_content_spacing_and_rapid_confirm(qtbot, monkeypatch):
     from PyQt5.QtWidgets import QLabel, QPushButton
 
-    from app.widgets.common_dialogs import ConfirmDialog
+    from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     host = _host(qtbot)
@@ -194,7 +194,7 @@ def test_hover_uses_latest_text_and_one_active_guard(qtbot, monkeypatch):
     from PyQt5.QtCore import QEvent, QTimer
     from PyQt5.QtGui import QCursor
 
-    from app.widgets.simple_hover_tooltip import get_hover_filter
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
 
     host = _host(qtbot)
     host.setToolTip("启动")
@@ -218,7 +218,7 @@ def test_hover_uses_latest_text_and_one_active_guard(qtbot, monkeypatch):
 def test_hover_recreates_evicted_tooltip(qtbot):
     from PyQt5 import sip
 
-    from app.widgets.simple_hover_tooltip import get_hover_filter
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
 
     host = _host(qtbot)
     host.setToolTip("查看")

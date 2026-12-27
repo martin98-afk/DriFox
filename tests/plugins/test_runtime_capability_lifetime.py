@@ -4,14 +4,14 @@ import json
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
-from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 ENTRY = """
-from app.plugins.sdk import pool_for, caps_for, tool_registry_api
+from drifox_zero.sdk import pool_for, caps_for, tool_registry_api
 class Policy:
     id = 'custom'
     def read(self):
@@ -48,8 +48,8 @@ def test_runtime_entry_scope_retires_only_on_success_and_observes_revoke(plugin_
     assert pm.rescan_plugin(plugin)
     reg = CapabilityRegistry()
     monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     policies = LoopPolicyRegistry()
     loader = RuntimeComponentLoader("loop_policies", policies)
     events = []

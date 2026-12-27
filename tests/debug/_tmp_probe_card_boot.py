@@ -15,7 +15,7 @@ app = QApplication([*sys.argv, "-platform", "offscreen"])
 
 print("profile ok", flush=True)
 
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 print("import ok", flush=True)
 

@@ -35,7 +35,7 @@ class ModelAdapter(Protocol):
 
 ### `ProtocolFlags` 全字段
 
-契约（`app.plugins.contracts.model_adapter`，可 import）：
+契约（按下方签名实现）
 
 | 字段 | 类型 | 默认 | 作用 |
 |---|---|---|---|
@@ -91,7 +91,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from drifox_zero.sdk import ProtocolFlags
 
 
 class MyProviderAdapter:
@@ -165,7 +165,6 @@ det = import_module("plugins.my_plugin.model_adapters._detectors")
 
 **以下路径仅源码仓库可见**，装机环境里没有 `.py` 文件。
 
-- 契约：`app/plugins/contracts/model_adapter.py`（可 import，`ProtocolFlags` 字段表已抄进本文）
-- 注册表：`app/plugins/registries/model_adapter_registry.py`（可 import）
+- 在 `register(registry)` 中使用传入的注册表。数据类型以 [SDK 清单](../sdk-api.md) 为准。
 - 系统案例：`plugins/system-model-adapters/model_adapters/`（**装机环境可见**，含 `openai_family.py` / `gemini_family.py` / `deepseek_family.py` / `_detectors.py`）
 - 相邻组件：`serializers.md`（消息形态）、`protocol-layer.md`（传输与流）

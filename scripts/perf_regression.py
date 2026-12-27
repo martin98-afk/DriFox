@@ -89,12 +89,12 @@ def _counting_fetch(provider_name, config, callback):
     callback(None)
 
 
-import app.plugins.registries.coding_plan_fetcher as cpf  # noqa: E402
+import plugins.conversation_engine.registries.coding_plan_fetcher as cpf  # noqa: E402
 
 cpf.fetch_async = _counting_fetch  # 运行时替换
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
 from scripts.mem_track import MemoryTracker  # noqa: E402
 
 RESULT: dict = {}
@@ -365,7 +365,7 @@ def _run_single_shot(args: argparse.Namespace) -> int:
     N_TABS = args.tabs
     _QUICK_MODE = args.quick
     app = QApplication(sys.argv)
-    from app.utils import icons_light_rc, icons_rc  # noqa: F401
+    from plugins.qt_frontend.utils import icons_light_rc, icons_rc  # noqa: F401
 
     app.setStyle("Fusion")
     app.setApplicationName("Drifox")
@@ -374,7 +374,7 @@ def _run_single_shot(args: argparse.Namespace) -> int:
 
     if not args.keep_heapcompact:
         # 规避 HeapCompact access violation（T1 实测在测试环境偶发崩溃）
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         mw._compact_process_heap_after_cleanup = lambda: None
 

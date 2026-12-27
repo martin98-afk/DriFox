@@ -8,12 +8,12 @@ from pathlib import Path
 import orjson
 import pytest
 
-from app.core.context.pipeline import ContextPipeline
-from app.core.context.request import RequestContext
-from app.core.infra.token_estimator import count_messages_tokens
-from app.plugins.contracts.message_serializer import SerializeContext
-from app.plugins.contracts.model_adapter import ProtocolFlags
-from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+from plugins.conversation_engine.core.context.request import RequestContext
+from plugins.foundation.infra.token_estimator import count_messages_tokens
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
 CONFIG = {"context_limit": 8192, "模型名称": "gpt-4"}
 SYSTEM = {"role": "system", "content": "rules"}
@@ -48,11 +48,11 @@ def settings(monkeypatch):
 
 
 def _isolated_codex_config(root, tmp_path, monkeypatch, sdk):
-    from app.plugins.capabilities.providers import tool_core
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.contracts.plugin_config import parse_config_schema
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.foundation.capabilities import tool_core
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.extension_host.contracts.plugin_config import parse_config_schema
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
     manifest = orjson.loads((root / "system-context/.drifox-plugin/plugin.json").read_bytes())
     schema = parse_config_schema(manifest["name"], manifest["config_schema"])
@@ -77,8 +77,8 @@ def _isolated_codex_config(root, tmp_path, monkeypatch, sdk):
 
 @pytest.mark.parametrize("first", ["context_tiers", "budget_resolvers"])
 def test_runtime_combines_enabled_plugins_and_restores_builtin(monkeypatch, tmp_path, first):
-    from app.plugins import sdk
-    from app.plugins.loaders import runtime_component_loader as runtime
+    from drifox_zero import sdk
+    from plugins.extension_host.loaders import runtime_component_loader as runtime
 
     root = Path(__file__).resolve().parents[2] / "plugins"
     plugins = ["system-context"]
@@ -356,7 +356,7 @@ def test_params_once_and_in_order(responses):
 
 @pytest.mark.parametrize("with_history", [False,True])
 def test_session_reload_with_clips_and_branch(with_history):
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     history=[user("old"), reply(" foo"*8000)] if with_history else []
     session=ChatSession(messages=[*history,user("task"),*group(0, 9400)])
@@ -419,7 +419,7 @@ def test_new_large_group_alone_never_rewrites_short_cached_prefix(responses):
 
 
 def test_builtin_retry_never_sends_system_only():
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     worker=OpenAIChatWorker.__new__(OpenAIChatWorker)
     worker.llm_config=CONFIG
     worker.tools=None
@@ -448,7 +448,7 @@ def test_clipped_group_remains_stable_after_compaction_and_reload():
 def test_capability_pool_no_prune_tools_are_exempt(monkeypatch):
     compact=import_module("plugins.system-context.context_tiers.codex_compact")
     monkeypatch.setattr(compact,"tool_registry_api",lambda *a,**k:{"is_no_prune":lambda name:name=="secure"})
-    from app.core.context.config import prune_skip_tools
+    from plugins.conversation_engine.core.context.config import prune_skip_tools
     monkeypatch.setattr(compact,"prune_skip_tools",lambda:prune_skip_tools())
     messages=[user("task"),{"role":"assistant","tool_calls":[
         {"id":"a","function":{"name":"secure"}},{"id":"b","function":{"name":"bash"}}
@@ -467,8 +467,8 @@ def test_capability_pool_no_prune_tools_are_exempt(monkeypatch):
 
 
 def test_measured_checkpoint_survives_new_worker_until_trigger(settings):
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.store.serde import deserialize, serialize
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_storage.store.serde import deserialize, serialize
 
     settings.update(codex_effective_percent=61, codex_auto_compact_limit=36, codex_compact_unit="percent")
     session = ChatSession(messages=[user("old"), reply(" foo" * 3600), user("task"), *group(0, 3000)])
@@ -503,8 +503,8 @@ def test_measured_checkpoint_survives_new_worker_until_trigger(settings):
 
 
 def test_session_replays_after_normalizer_adds_missing_tool_result(settings):
-    from app.core.conversation.chat_session import ChatSession
-    from app.plugins.registries.context_policy_registry import PipelineLayout
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.registries.context_policy_registry import PipelineLayout
 
     registry = ContextPolicyRegistry.get_instance()
     registry._layout = PipelineLayout(order=("codex_normalize", "codex_compact"))
@@ -547,9 +547,9 @@ def test_live_ring_does_not_predict_next_compaction(settings):
 def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
     from types import SimpleNamespace
 
-    from app.core.context.builder import ContextBudgetAllocator
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     settings.update(codex_effective_percent=61, codex_auto_compact_limit=36)
     session = ChatSession(messages=[user("old"), reply(" foo" * 3600), user("task"), *group(0, 3000)])
@@ -608,9 +608,9 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
 
 @pytest.mark.parametrize("responses", [False, True])
 def test_measured_replay_from_sqlite_and_trigger_boundary(settings, tmp_path, monkeypatch, responses):
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     settings.update(codex_effective_percent=61, codex_auto_compact_limit=36)
     monkeypatch.setattr(SessionStore, "_instance", None)
@@ -697,8 +697,8 @@ def test_disabling_model_forgets_model_checkpoint(settings):
 def test_summary_requires_complete_stream(reason):
     from types import SimpleNamespace
 
-    from app.core.context.request import collect_summary
-    from app.plugins.contracts.context_policy import SummaryRequest
+    from plugins.conversation_engine.core.context.request import collect_summary
+    from plugins.conversation_engine.contracts.context_policy import SummaryRequest
 
     closed = []
 
@@ -716,8 +716,8 @@ def test_summary_requires_complete_stream(reason):
 
 @pytest.mark.parametrize("blocks", [True, False])
 def test_physical_compaction_requires_readable_copy(monkeypatch, tmp_path, blocks):
-    from app.core.context.view import ContextView
-    from app.plugins.contracts.context_policy import STAGE_INGEST
+    from plugins.conversation_engine.core.context.view import ContextView
+    from plugins.conversation_engine.contracts.context_policy import STAGE_INGEST
 
     tier = import_module("plugins.system-context.context_tiers.codex_tool_output")
     text = "日志" * 5000
@@ -729,7 +729,7 @@ def test_physical_compaction_requires_readable_copy(monkeypatch, tmp_path, block
     with monkeypatch.context() as m:
         def fail(*args):
             raise OSError("disk full")
-        m.setattr(tier.ToolResultPersister, "persist_original", fail)
+        m.setattr(tier.tool_result_persister.ToolResultPersister, "persist_original", fail)
         assert not limiter.apply(view).applied and msg["content"] == content
     clipped = limiter.apply(view).messages[0]["content"]
     path, = tmp_path.rglob("*.txt")
@@ -780,7 +780,7 @@ def test_context_activity_failed_segment_and_disabled_model(settings, monkeypatc
     worker._serialize_for_api = lambda msgs: SimpleNamespace(messages=wire(msgs)[1])
     worker._chat_transport.create_stream = lambda *a, **kw: iter([])
     parts = iter(["PRIVATE PARTIAL", ""])
-    monkeypatch.setattr("app.core.context.request.collect_summary", lambda *a, **kw: next(parts))
+    monkeypatch.setattr("plugins.conversation_engine.core.context.request.collect_summary", lambda *a, **kw: next(parts))
     raw = [SYSTEM, user("old"), reply(" foo" * 9000), user("current")]
     worker._make_api_call(raw)
     worker._make_api_call(raw)
@@ -794,9 +794,9 @@ def test_context_activity_failed_segment_and_disabled_model(settings, monkeypatc
 def test_handoff_activity_requires_injected_document(monkeypatch):
     from unittest.mock import Mock
 
-    from app.core.conversation.backend import ChatBackend
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.hooks.hook_manager import HookExecutionResult
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.hooks.hook_manager import HookExecutionResult
 
     plugin = import_module("plugins.system-handoff.hooks.inject_handoff")
     monkeypatch.setattr(plugin, "_clear_active", lambda _: None)
@@ -818,8 +818,8 @@ def test_handoff_activity_requires_injected_document(monkeypatch):
 
 
 def test_context_activity_shows_handoff_and_model_summary_content():
-    from app.core.context.activity import checkpoint_activity, clean_activity
-    from app.widgets.render.context_activity import render_activity
+    from plugins.conversation_engine.core.context.activity import checkpoint_activity, clean_activity
+    from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
     handoff = {"kind": "handoff", "content": "## 任务目标\n<核对 BUILD-839>"}
     assert clean_activity(handoff) == handoff
@@ -852,8 +852,8 @@ def test_context_activity_shows_handoff_and_model_summary_content():
     assert "模型摘要正文" in rendered and "原文证据" not in rendered
     assert "dfx-activity-doc" in rendered
 
-    from app.core.context.activity import handoff_content_from_message
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.context.activity import handoff_content_from_message
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     legacy_body = "## 任务目标\n旧会话交接"
     legacy_msg = {
@@ -882,9 +882,9 @@ def test_context_activity_shows_handoff_and_model_summary_content():
 
 
 def test_summary_picker_roundtrip(qapp, tmp_path, monkeypatch):
-    from app.plugins import sdk
-    from app.widgets.cards.settings.model_picker import FOLLOW_LABEL, ModelPickerRow
-    from app.widgets.cards.settings.plugin_config_form import PluginConfigForm
+    from drifox_zero import sdk
+    from plugins.qt_frontend.widgets.cards.settings.model_picker import FOLLOW_LABEL, ModelPickerRow
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
 
     root = Path(__file__).resolve().parents[2] / "plugins"
     store = _isolated_codex_config(root, tmp_path, monkeypatch, sdk)
@@ -898,7 +898,18 @@ def test_summary_picker_roundtrip(qapp, tmp_path, monkeypatch):
             "model.enumerate": lambda cid: [{"name": "chat"}, {"name": "small:7b"}],
         }[key]
 
-    monkeypatch.setattr("app.plugins.capabilities.resolve.caps_for", picker_caps)
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    registry = CapabilityRegistry.get_instance()
+    build = registry.build_pool
+
+    def build_pool(*args, **kwargs):
+        if kwargs.get("plugin") == "system-context" and kwargs.get("surface") == "ui":
+            return {key: picker_caps(key, plugin=kwargs["plugin"], surface=kwargs["surface"])
+                    for key in ("provider.list", "model.enumerate")}
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "build_pool", build_pool)
     form = PluginConfigForm("system-context")
     picker = form._rows["codex_summary_model"]
     backup = form._rows["codex_summary_backup_model"]
@@ -918,8 +929,8 @@ def test_summary_picker_roundtrip(qapp, tmp_path, monkeypatch):
 
 @pytest.fixture
 def summary_route(monkeypatch, settings):
-    from app.core.tools.execution_context import get_active_tool_context
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from plugins.tool_runtime.execution.execution_context import get_active_tool_context
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
     settings.update(codex_summary_model="独立:small:7b", codex_summary_parts=5)
     compact = import_module("plugins.system-context.context_tiers.codex_compact")
@@ -956,9 +967,9 @@ def test_summary_model_uses_own_responses_client_budget_and_checkpoint(monkeypat
     import httpx
     from openai import OpenAI
 
-    from app.core.context.activity import checkpoint_activity
-    from app.core.tools.execution_context import get_active_tool_context
-    from app.widgets.render.context_activity import render_activity
+    from plugins.conversation_engine.core.context.activity import checkpoint_activity
+    from plugins.tool_runtime.execution.execution_context import get_active_tool_context
+    from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
     ctx, raw, models, resolved = summary_route
     chat = {**CONFIG, "API_KEY": "chat-test-key", "API_URL": "https://main.invalid/v1"}
@@ -982,7 +993,7 @@ def test_summary_model_uses_own_responses_client_budget_and_checkpoint(monkeypat
         clients.append(client)
         return client
 
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", build)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", build)
     pipeline = ContextPipeline()
     assert not pipeline.project_for_ui(raw[1:], chat).summary_request
     assert pipeline.project_for_send(raw[1:], chat).summary_request
@@ -1015,7 +1026,7 @@ def test_summary_model_uses_own_responses_client_budget_and_checkpoint(monkeypat
 
 @pytest.mark.parametrize("reason", ["missing", "renamed", "provider", "disabled"])
 def test_summary_unavailable_never_uses_unselected_model(summary_route, settings, reason, monkeypatch):
-    from app.core.context.activity import checkpoint_activity
+    from plugins.conversation_engine.core.context.activity import checkpoint_activity
 
     ctx, raw, models, resolved = summary_route
     target = models["独立:small:7b"]
@@ -1027,7 +1038,7 @@ def test_summary_unavailable_never_uses_unselected_model(summary_route, settings
         target["display_name"] = "独立 #2"
     else:
         settings["codex_model_summary"] = False
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: pytest.fail("不能建立连接"))
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: pytest.fail("不能建立连接"))
     ctx.project(raw, CONFIG, [], lambda _: pytest.fail("不能回到聊天模型"))
     assert bool(resolved) == (reason != "disabled")
     event = checkpoint_activity({}, ctx.cache, False)
@@ -1050,9 +1061,9 @@ def test_summary_backup_restarts_all_segments_and_respects_cancel(summary_route,
             return "PARTIAL"
         return "" if len(calls) == 2 else "FULL"
 
-    monkeypatch.setattr("app.core.context.request.collect_summary", collect)
+    monkeypatch.setattr("plugins.conversation_engine.core.context.request.collect_summary", collect)
     monkeypatch.setattr(
-        "app.utils.http_client.build_openai_client", lambda **kw: SimpleNamespace(close=lambda: closed.append(1))
+        "plugins.foundation.utils.http_client.build_openai_client", lambda **kw: SimpleNamespace(close=lambda: closed.append(1))
     )
     projected = ctx.project(
         raw, CONFIG, [], lambda _: pytest.fail("不能回到聊天模型"), cancelled=lambda: cancel and len(calls) == 2
@@ -1071,10 +1082,10 @@ def test_summary_uses_worker_window_and_keeps_chat_connection(monkeypatch, summa
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    from app.plugins.capabilities import resolve
-    from app.plugins.capabilities.providers import tool_core
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from plugins.extension_host.capabilities import resolve
+    from plugins.conversation_engine.capabilities import tool_core
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
     from tests.core.test_retry_interject_abort import _make_worker, _SignalStub
     from tests.core.test_subagent_api_cache import _build_executor
 
@@ -1117,7 +1128,7 @@ def test_summary_uses_worker_window_and_keeps_chat_connection(monkeypatch, summa
         {"type": "response.output_text.delta", "delta": "independent summary"},
         {"type": "response.completed"},
     ])
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: client)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: client)
     if subagent:
         worker = _build_executor()
         configure(worker)
@@ -1157,8 +1168,8 @@ def test_summary_follow_only_resolves_backup_after_failure(summary_route, settin
     ctx, raw, models, resolved = summary_route
     settings.update(codex_summary_model="", codex_summary_backup_model="独立:small:7b")
     models["独立:small:7b"].update(display_name="", provider_name="独立")
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr("app.core.context.request.collect_summary", lambda *a, **kw: "backup result")
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("plugins.conversation_engine.core.context.request.collect_summary", lambda *a, **kw: "backup result")
     starts = []
     projected = ctx.project(raw, CONFIG, [], lambda _: "chat result" if succeed else "", on_summary=starts.append)
     if succeed:

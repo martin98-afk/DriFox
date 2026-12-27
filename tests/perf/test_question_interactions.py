@@ -6,7 +6,7 @@ from time import perf_counter_ns
 import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 
-from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
 pytestmark = pytest.mark.perf
 

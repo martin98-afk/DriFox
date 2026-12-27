@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication(["probe", "-platform", "offscreen"])
 
-from app.utils.utils import get_app_data_dir  # noqa: E402
+from plugins.foundation.utils.utils import get_app_data_dir  # noqa: E402
 
 
 def bench(label, fn, *args, **kwargs):
@@ -29,7 +29,7 @@ def bench(label, fn, *args, **kwargs):
     return out
 
 
-from app.plugins.managers.plugin_manager import PluginManager  # noqa: E402
+from plugins.extension_host.managers.plugin_manager import PluginManager  # noqa: E402
 
 pm = PluginManager.get_instance()
 bench("PluginManager.initialize", pm.initialize, get_app_data_dir())
@@ -39,8 +39,8 @@ print(f"{'已启用插件':<40} {len(enabled):>8}")
 comps = sum(len([c for c, v in p.components.items() if v]) for p in enabled)
 print(f"{'组件总数（插件×组件）':<38} {comps:>8}")
 
-from app.widgets.cards.settings import plugin_components_card as m  # noqa: E402
-from app.widgets.cards.settings.plugin_components_card import (  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings import plugin_components_card as m  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import (  # noqa: E402
     ComponentRow,
     PluginComponentsCard,
     PluginSectionWidget,
@@ -62,7 +62,7 @@ if first:
 
 # 整个设置面板（用户感知的"初次打开卡"是这里）
 try:
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     bench("LLMSettingsCard（整个设置面板）", LLMSettingsCard)
 except Exception as e:

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import time
 
-from app.widgets.render import BlockCache, RenderCtx, render_message, visible_text
+from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, render_message, visible_text
 
 PARA = (
     "这是一段模拟大语言模型输出的中文正文，句子以句号分隔，段落之间留有空行以触发自然边界全量渲染。"

@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Animations,
     BorderRadius,
     Colors,
@@ -145,7 +145,7 @@ def font_css() -> str:
     """
     import json
 
-    from app.plugins.sdk import global_font_family
+    from drifox_zero.sdk import global_font_family
 
     preferred = json.dumps(global_font_family(), ensure_ascii=False)
     families = (

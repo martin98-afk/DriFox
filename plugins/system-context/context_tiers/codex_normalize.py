@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from app.plugins.contracts.context_policy import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
-from app.plugins.sdk import resolve_model_capabilities
+from drifox_zero.sdk import CACHE_PRESERVE, STAGE_SEND, STAGE_UI, TierOutcome
+from drifox_zero.sdk import resolve_model_capabilities
 
 
 def _supports_audio(config: dict) -> bool:

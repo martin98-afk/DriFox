@@ -39,7 +39,7 @@ description: MCP（服务器配置）开发指南——文件位置、两种接�
 2. UI 侧经 `caps_for` 取注册函数，登记 handler：
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 register_mcp = caps_for("mcp.register", surface="ui")
 register_mcp("browser", my_handler, tools=MCP_TOOLS)

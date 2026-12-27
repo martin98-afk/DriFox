@@ -13,9 +13,9 @@ from contextlib import closing
 import httpx
 import pytest
 
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from tools.eol_guard import write_text_keep_eol as write
 from tests.core.test_capability_learning import lab as lab
 from tests.core.test_codex_context import settings as context_settings
@@ -80,7 +80,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
     template = rng.randrange(len(_TASKS))
     task = _TASKS[template].format(what=what, refs=", ".join(refs))
     if os.getenv("DRIFOX_REPHRASE") == "1" and not queued_handoff and case not in {"handoff", "lookup"}:
-        from app.core.services.tool_selection import _bounded_call
+        from plugins.tool_runtime.runtime.tool_selection import _bounded_call
 
         prompt = (
             "你负责为软件测试改写一句话，只输出改写结果。必须原样保留业务名称和编号，"
@@ -213,7 +213,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
                         and not disconnects
                         and event.type in ("content_delta", "tool_call_begin", "tool_call_done")
                     ):
-                        from app.plugins.contracts.request_control import current_request
+                        from plugins.conversation_engine.contracts.request_control import current_request
 
                         control = current_request()
                         assert control

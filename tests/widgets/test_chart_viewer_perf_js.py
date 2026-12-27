@@ -21,7 +21,7 @@ def _echarts_html() -> str:
 
     if str(_ROOT) not in sys.path:
         sys.path.insert(0, str(_ROOT))
-    from app.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html
+    from plugins.qt_frontend.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html
 
     option = '{"xAxis":{"type":"category","data":["a","b"]},"yAxis":{},"series":[{"type":"line","data":[1,2]}]}'
     return build_chart_viewer_html("echarts", base64.b64encode(option.encode()).decode())
@@ -68,7 +68,7 @@ def test_other_chart_modes_unaffected():
 
     if str(_ROOT) not in sys.path:
         sys.path.insert(0, str(_ROOT))
-    from app.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html
+    from plugins.qt_frontend.widgets.cards.settings.chart_viewer_card import build_chart_viewer_html
 
     payload = base64.b64encode(b"<svg/>").decode()
     for ctype in ("mermaid", "svg", "html"):

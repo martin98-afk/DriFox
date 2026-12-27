@@ -23,8 +23,8 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # n
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 BATCH = 40
 CARD_H = 300

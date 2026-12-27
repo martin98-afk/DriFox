@@ -1,0 +1,54 @@
+{
+  "name": "cli",
+  "display_name": {
+    "zh": "命令行"
+  },
+  "description": "提供 DriFox 命令行入口和无窗口会话",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.conversation_engine:chat_session",
+    "service.conversation_engine:provider_registry",
+    "service.conversation_engine:session_command",
+    "service.conversation_engine:session_state",
+    "service.conversation_engine:session_subscribe",
+    "service.extension_host:components",
+    "service.extension_host:host_service",
+    "service.extension_host:manager",
+    "service.foundation:dispatch",
+    "service.foundation:paths",
+    "service.foundation:settings",
+    "service.frontend-gateway:serve",
+    "service.session_storage:active",
+    "service.session_storage:storage",
+    "service.tool_runtime:registry",
+    "service.tool_runtime:turn_snapshot",
+    "service.tool_runtime:workspace"
+  ],
+  "system_services": {
+    "entries": {
+      "cli": "launch"
+    }
+  },
+  "reload_paths": {
+    "cli_oneshot.py": [
+      "services"
+    ],
+    "entry.py": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "serve.py": [
+      "services"
+    ],
+    "session_client.py": [
+      "services"
+    ]
+  }
+}

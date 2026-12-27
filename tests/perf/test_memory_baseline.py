@@ -8,7 +8,7 @@
   - **数据层优先**：全程不创建 QApplication、不实例化任何 QWidget。
     ChatSession 是纯数据对象、SessionManager 是 QObject 子类但构造不需要
     QApplication（已实测），故场景 1-4 全部可无头运行。
-  - **不修改任何业务代码**：只读调用 app/ 的公开路径，不 patch、不 monkeypatch。
+  - **不修改任何业务代码**：只读调用插件的公开路径，不 patch、不 monkeypatch。
   - **不新增三方依赖**：RSS 用已有的 psutil 依赖，Python 侧峰值用标准库
     tracemalloc。
   - **不断言性能阈值**：机器不同绝对值会漂移，只断言「链路可用 + 数字采集到」，
@@ -56,13 +56,15 @@
 
 import gc
 import statistics
+import subprocess
+import sys
 import time
 import tracemalloc
 
 import psutil
 import pytest
 
-# 模块级：早于任何 app.* 导入，把测试数据目录隔离到仓库内 .drifox-test/
+# 模块级：早于任何插件导入，把测试数据目录隔离到仓库内 .drifox-test/
 # （tests/conftest.py 已 setdefault，这里再兜一次，单跑本文件时也生效）
 import os
 from pathlib import Path
@@ -103,7 +105,7 @@ def _pct(vals: list[float], q: float) -> float:
 
 def _make_tool_block(round_idx: int) -> dict:
     """构造一条大工具结果消息（走真实 make_tool_result_block 链路）。"""
-    from app.core.conversation.message_content import make_tool_result_block
+    from plugins.conversation_engine.core.conversation.message_content import make_tool_result_block
 
     return {
         "role": "tool",
@@ -130,14 +132,14 @@ def _fill_session(session, rounds: int) -> int:
 def _ensure_context_chain() -> bool:
     """扫描加载 system-context 的 tier 链（幂等）。返回链是否非空。"""
     try:
-        from app.plugins.loaders.runtime_component_loader import (
+        from plugins.extension_host.loaders.runtime_component_loader import (
             _make_budget_resolver_loader,
             _make_context_tier_loader,
         )
 
         _make_context_tier_loader().scan_roots()
         _make_budget_resolver_loader().scan_roots()
-        from app.core.context.pipeline import ContextPipeline
+        from plugins.conversation_engine.core.context.pipeline import ContextPipeline
 
         return len(ContextPipeline()._chain("send")) > 0
     except Exception as e:  # pragma: no cover - 环境缺插件时的防御分支
@@ -145,10 +147,30 @@ def _ensure_context_chain() -> bool:
         return False
 
 
+def _isolated_rss(probe):
+    """单独的解释器让 Qt、历史用例和其他场景的延迟回收不影响 RSS 差值。"""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]]()",
+            str(Path(__file__).resolve()),
+            probe.__name__,
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=60,
+    )
+
+
 # ── 场景 1：单会话稳态 RSS ────────────────────────────────────────────
 def test_perf_single_session_steady_rss():
     """单会话灌满后的稳态内存占用（RSS 增量 + tracemalloc 峰值）。"""
-    from app.core.conversation.chat_session import ChatSession
+    _isolated_rss(_measure_single_session_steady_rss)
+
+
+def _measure_single_session_steady_rss():
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     gc.collect()
     rss0 = _rss_mb()
@@ -174,7 +196,11 @@ def test_perf_single_session_steady_rss():
 # ── 场景 2：多会话线性度（判「1GB/会话」的关键指标）───────────────────
 def test_perf_multi_session_linearity():
     """逐个创建 K 个会话并灌满，输出每会话平均 RSS 增量与线性度。"""
-    from app.core.conversation.chat_session import ChatSession
+    _isolated_rss(_measure_multi_session_linearity)
+
+
+def _measure_multi_session_linearity():
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     gc.collect()
     rss0 = _rss_mb()
@@ -209,7 +235,11 @@ def test_perf_multi_session_linearity():
 # ── 场景 3：对话轮次增量（泄漏式线性增长检测）────────────────────────
 def test_perf_turn_incremental_rss():
     """同一会话内逐步追加，输出每步 RSS 增量（稳态段均值 + 首步冷启动）。"""
-    from app.core.conversation.chat_session import ChatSession
+    _isolated_rss(_measure_turn_incremental_rss)
+
+
+def _measure_turn_incremental_rss():
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     gc.collect()
     rss0 = _rss_mb()
@@ -243,12 +273,12 @@ def test_perf_context_projection_cost():
     if not _ensure_context_chain():
         pytest.skip("system-context tier 链为空，跳过上下文投影耗时采集（需先加载插件）")
 
-    from app.core.context.pipeline import ContextPipeline
+    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
 
     pipe = ContextPipeline()
     llm_config = {"model": "gpt-4o"}
     # 构造一份会触发 tier 的负载：长文本 + 大工具结果
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     session = ChatSession(name="bench-ctx")
     _fill_session(session, 60)

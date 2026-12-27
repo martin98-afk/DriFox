@@ -18,7 +18,7 @@ from PyQt5.QtCore import QTimer
 from PyQt5.QtGui import QColor, QImage, QPainter, QPixmap, QResizeEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.widgets.scene_layer import (
+from plugins.qt_frontend.widgets.scene_layer import (
     _AnimView,
     _premultiply_opacity,
     _scale_qss_color_alpha,
@@ -74,7 +74,7 @@ class _FakeClock:
 
 @pytest.fixture()
 def harness(qapp, monkeypatch):
-    from app.widgets import scene_layer as sl
+    from plugins.qt_frontend.widgets import scene_layer as sl
 
     source = _FakeSource()
     clock = _FakeClock()
@@ -201,7 +201,7 @@ class TestPremultiplyHelper:
         assert _scale_qss_color_alpha("not-a-color", 0.5) == "not-a-color"
 
     def test_parse_css_color_variants(self):
-        from app.widgets.scene_layer import _parse_css_color
+        from plugins.qt_frontend.widgets.scene_layer import _parse_css_color
 
         # Qt rgba 风格（0-255 alpha）
         assert _parse_css_color("rgba(240, 246, 247, 40)").alpha() == 40

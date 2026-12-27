@@ -35,7 +35,7 @@ _FRAME_CACHE: dict[tuple, list] = {}
 def _motion_enabled() -> bool:
     """与 Qt 侧动画同一开关：系统「减少动态效果」时不播放只留静态帧。"""
     try:
-        from app.plugins.sdk import Animations
+        from drifox_zero.sdk import Animations
 
         return bool(Animations.motion_enabled())
     except Exception:  # noqa: BLE001 - 取不到设置时按允许动画处理
@@ -64,7 +64,7 @@ def _ring_colors() -> tuple[QColor, QColor]:
     """running 环的 (亮弧色, 底环色)：与 CSS 的 (--accent, --border) 同源，随主题变化。"""
     accent, track = _RUNNING_FALLBACK_ACCENT, _RUNNING_FALLBACK_TRACK
     try:
-        from app.plugins.sdk import theme_manager
+        from drifox_zero.sdk import theme_manager
 
         colors = theme_manager.get_current_colors() or {}
         accent = colors.get("accent") or accent

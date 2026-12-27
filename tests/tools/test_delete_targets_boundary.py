@@ -14,7 +14,7 @@ WinError 267。三次恢复三次被移走。
 
 import pytest
 
-from app.tools.sandbox import (
+from plugins.tool_runtime.toolkit.sandbox import (
     _delete_arg_tokens,
     _find_delete_command_spans,
     _is_workdir_or_ancestor,
@@ -267,7 +267,7 @@ def test_is_workdir_or_ancestor(tmp_path, target_rel, expected):
 
 def test_is_workdir_or_ancestor_no_workdir(monkeypatch):
     """取不到 workdir 时不拦（fail-open，避免误阻断正常删除）"""
-    from app.tools import sandbox as sb
+    from plugins.tool_runtime.toolkit import sandbox as sb
 
     monkeypatch.setattr(sb, "_current_workdir", lambda: None)
     assert _is_workdir_or_ancestor(__import__("pathlib").Path("."), None) is False

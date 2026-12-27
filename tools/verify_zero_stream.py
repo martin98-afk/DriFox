@@ -1,0 +1,212 @@
+"""仅供 verify_zero_reload.py 调用的本地流式对话验收场景。"""
+
+import json
+import shutil
+import threading
+import time
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
+
+from tools.eol_guard import write_text_keep_eol as write
+from tools.fake_llm import _MODEL, _build_text, _Handler, _split_chunks
+
+_CHUNKS = 40
+
+
+@contextmanager
+def loopback(project, root):
+    """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
+    requests = []
+
+    class LocalModel(_Handler):
+        chunks = _CHUNKS
+        interval = 0.1
+
+        def do_POST(self):
+            requests.append(self.path)
+            return super().do_POST()
+
+    for name in ("fake_llm.py", "verify_zero_stream.py"):
+        shutil.copy2(project / "tools" / name, root / "tools" / name)
+    plugin = root / "data/plugins/zero-loopback"
+    (plugin / ".drifox-plugin").mkdir(parents=True)
+    (plugin / "services").mkdir()
+    manifest = dict(
+        name="zero-loopback",
+        version="1.0.0",
+        api_version=2,
+        components=dict(services=True),
+        capabilities=["service.system-im:register_platform", "service.system-im:sessions"],
+    )
+    write(plugin / ".drifox-plugin/plugin.json", json.dumps(manifest))
+    shutil.copy2(project / "tests/ui/fixtures/zero_loopback.py", plugin / "services/__init__.py")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as server:
+        config = {
+            "General": {"UseSystemKeyring": False, "SecretMode": "none"},
+            "LLM": {
+                "SelectedModel": "fake",
+                "SavedProviders": {
+                    "fake": {
+                        "provider": "openai",
+                        "provider_name": "openai",
+                        "模型名称": _MODEL,
+                        "API_URL": f"http://127.0.0.1:{server.server_port}/v1",
+                        "API_KEY": "smoke-local",
+                        "认证方式": "bearer",
+                    }
+                },
+            },
+        }
+        write(root / "data/app.config", json.dumps(config))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    assert requests == ["/v1/chat/completions"] * 2, requests
+
+
+def drive_stream(app, root):
+    """实际点击发送，等原消息卡收到第一段时再保存 Qt 源码。"""
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from drifox_zero.loaders.live_source import _sources
+
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    def trace(*args):
+        print("STREAM", *args, flush=True)
+
+    target = root / "plugins/qt_frontend/widgets/bottom_input_area.py"
+    source = target.read_text(encoding="utf-8")
+    registry = CapabilityRegistry.get_instance()
+    expected = "".join(_split_chunks(_build_text(_CHUNKS), _CHUNKS))
+    data = root / "data"
+
+    def wait(fn, tag, duration=12):
+        start = time.monotonic()
+        while not fn():
+            if time.monotonic() - start > duration:
+                raise TimeoutError(tag)
+            yield 25
+        trace(tag, round(time.monotonic() - start, 2))
+
+    while True:
+        windows = {type(w).__name__: w for w in app.allWidgets() if w.isVisible()}
+        tm, chat = windows.get("TabManagerWindow"), windows.get("OpenAIChatToolWindow")
+        im = registry._service_scopes.get("system-im")
+        if (
+            tm
+            and chat
+            and getattr(chat, "backend", None)
+            and im
+            and not im.closed
+            and target in _sources
+            and PluginHostService.get_instance()._plugin_watcher_started
+            and not PluginHostService.get_instance()._watcher_suppressed()
+        ):
+            break
+        yield 150
+    manager = PluginManager.get_instance()
+    blocked = [p.name for p in manager.list_plugins() if getattr(p, "load_blocked", False)]
+    adapter = registry._service_scopes["zero-loopback"]
+    assert not blocked, blocked
+    yield from wait(lambda: (data / "connected").exists(), "adapter connected")
+    box, backend = chat.input_area, chat.backend
+    yield from wait(lambda: chat._current_model_name == "fake-llm", "model ready")
+    box.insertPlainText("请回复本地验收消息")
+    assert box.send_btn.isEnabled()
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    QTest.mouseClick(box.send_btn, Qt.LeftButton)
+    yield from wait(
+        lambda: (
+            chat._is_streaming and chat._current_assistant_card and chat._current_assistant_card._stream_text_snapshot()
+        ),
+        "first piece",
+    )
+    card = chat._current_assistant_card
+    model, config_id = chat._round_model_snapshot()
+    assert model == _MODEL and config_id
+    session = backend.selected_session_id
+    before = card._stream_text_snapshot()
+    assert before and expected.startswith(before) and len(before) < len(expected)
+    assert not box.toPlainText()
+    box.insertPlainText("第二条草稿，尚未发送")
+    tm.grab().save(str(root / "stage-stream.png"))
+    write(data / "inbox", "yes")
+    updated = (
+        source.replace("发送（Enter）", "运行中热更")
+        .replace("new_height = max(44, min(300, content_height))", "new_height = max(77, min(300, content_height))")
+        .replace("self._agent_combo.setFixedSize(75, 28)", "self._agent_combo.setFixedSize(125, 32)")
+    )
+    write(target, updated)
+    yield from wait(lambda: box._agent_combo.width() == 125, "live edit")
+    partial = card._stream_text_snapshot()
+    assert partial.startswith(before) and chat._is_streaming and len(partial) < len(expected)
+    assert box.height() == 77 and chat._current_assistant_card is card
+    yield from wait(lambda: len(card._stream_text_snapshot()) > len(partial), "next piece")
+    trace("progress", len(partial), len(card._stream_text_snapshot()), box.height())
+    tm.grab().save(str(root / "stage-stream-live.png"))
+    yield from wait(lambda: not chat._is_streaming, "finish", 18)
+    assert card.get_plain_text().strip() == expected
+    yield from wait(lambda: (data / "delivered").exists(), "IM complete", 18)
+    response = (data / "outbox").read_text()
+    assert response.strip() == expected
+    storage = backend.session_store
+    im_session = (data / "delivered").read_text()
+    assert im_session and im_session != session
+
+    def stored(sid):
+        messages = storage.get_full_messages(sid)
+        return any(m["role"] == "assistant" and m["content"] == expected for m in messages)
+
+    yield from wait(lambda: stored(session) and stored(im_session), "persisted")
+
+    def check_turn(sid, prompt):
+        messages = [
+            m
+            for m in storage.get_full_messages(sid)
+            if m.get("role") in ("user", "assistant") and not m.get("_hook_event")
+        ]
+        assert [m["role"] for m in messages] == ["user", "assistant"]
+        question, answer = messages
+        assert question["content"] == prompt and question["_turn_id"]
+        assert answer["content"] == expected and answer["model_name"] == _MODEL
+        assert answer["config_id"] == config_id and answer["elapsed_ms"] > 0
+        return question["_turn_id"]
+
+    desktop_turn = check_turn(session, "请回复本地验收消息")
+    im_turn = check_turn(im_session, "测试后台独立会话")
+    assert desktop_turn != im_turn
+    assert registry._service_scopes.get("zero-loopback") is adapter and not adapter.closed
+    assert box is chat.input_area and chat.backend is backend and backend.selected_session_id == session
+    assert registry._service_scopes.get("system-im") is im and not im.closed
+    assert box.toPlainText() == "第二条草稿，尚未发送"
+    assert box.send_btn.toolTip() == "运行中热更"
+    yield 150
+    tm.grab().save(str(root / "stage-stream-finished.png"))
+    write(target, source)
+    yield from wait(lambda: box.height() == 44 and box._agent_combo.width() == 75, "restore")
+    write(
+        root / "result.json",
+        json.dumps(
+            dict(
+                before=len(before),
+                at_reload=len(partial),
+                delivered=len(expected),
+                stored=stored(session),
+                im=len(response),
+                im_stored=stored(im_session),
+                distinct_sessions=True,
+                distinct_turns=True,
+                reply_metadata_preserved=True,
+                draft_preserved=True,
+            ),
+            indent=2,
+        ),
+    )

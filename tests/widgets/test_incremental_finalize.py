@@ -22,9 +22,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import app.widgets.card_viewers as viewers
-from app.widgets.card_render_core import _inject_think_cards
-from app.widgets.message_card import (  # noqa: E402
+import plugins.qt_frontend.widgets.card_viewers as viewers
+from plugins.qt_frontend.widgets.card_render_core import _inject_think_cards
+from plugins.qt_frontend.widgets.message_card import (  # noqa: E402
     CodeWebViewer,
     _iter_think_segments,
 )

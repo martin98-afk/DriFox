@@ -21,16 +21,14 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
 
-from app.tools.registry import DANGER_DANGEROUS, DANGER_SAFE, ToolRegistry
-from app.plugins.loaders.plugin_tool_loader import load_plugin_tools, unload_plugin_tools
+from plugins.tool_runtime.toolkit.registry import DANGER_DANGEROUS, DANGER_SAFE, ToolRegistry
+from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools, unload_plugin_tools
 
 
 @pytest.fixture(autouse=True)
-def fresh_registry():
-    """每个测试前重置 registry（测试用）"""
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+def fresh_registry(monkeypatch):
+    """隔离每个测试的注册/撤销，恢复整个应用已经预热的工具。"""
+    monkeypatch.setattr(ToolRegistry, "_instance", None)
 
 
 @pytest.fixture(scope="module")
@@ -218,7 +216,7 @@ class TestHotPlug:
         加载过滤以 Settings.enabled_plugins 为准；测试环境不隔离 Settings，
         须将临时插件名临时注入启用列表，否则会被「已禁用插件」过滤跳过。
         """
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         try:
@@ -242,7 +240,7 @@ class TestHotPlug:
             tmp_path,
             "hello_plug",
             """
-from app.tools.result import ToolResult
+from plugins.tool_runtime.toolkit.result import ToolResult
 
 def _impl(**kwargs):
     return ToolResult(True, content="hotplug ok")
@@ -297,7 +295,7 @@ class TestUserOverrideSystem:
     @pytest.fixture(autouse=True)
     def _enable_override_plugin(self):
         """启用临时 user override 插件"""
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         saved = list(cfg.enabled_plugins.value or [])
@@ -341,7 +339,7 @@ def register(registry):
         注意：_PLUGIN_ROOTS 是模块级缓存，测试必须显式传 plugin_roots 参数，
         否则 monkeypatch 改 get_app_data_dir 不会影响已缓存的 _PLUGIN_ROOTS。
         """
-        monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         user_root = tmp_path / "plugins"
         self._make_user_override_plugin(user_root)
         system_root = Path(__file__).parent.parent.parent / "plugins"
@@ -349,7 +347,7 @@ def register(registry):
 
     def test_root_kind_priority_constants(self):
         """_ROOT_KIND_PRIORITY 必须为 system < user"""
-        from app.plugins.loaders.plugin_tool_loader import (
+        from plugins.extension_host.loaders._roots import (
             _ROOT_KIND_PRIORITY,
             _ROOT_KIND_SYSTEM,
             _ROOT_KIND_USER,
@@ -359,9 +357,9 @@ def register(registry):
 
     def test_root_kind_recognizes_user_root(self, tmp_path, monkeypatch):
         """_root_kind 必须把 <app_data>/plugins 识别为 user（前置条件）"""
-        from app.plugins.loaders.plugin_tool_loader import _root_kind, _ROOT_KIND_USER
+        from plugins.extension_host.loaders._roots import _root_kind, _ROOT_KIND_USER
 
-        monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         assert _root_kind(tmp_path / "plugins") == _ROOT_KIND_USER
 
     def test_user_plugin_overrides_system(self, tmp_path, monkeypatch):
@@ -406,7 +404,7 @@ def register(registry):
         system_root, user_root = self._setup_user_root(tmp_path, monkeypatch)
         reg = ToolRegistry.get_instance()
 
-        from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         watcher = PluginToolWatcher(registry=reg, roots=[system_root, user_root])
         watcher.scan_now()  # 触发首次扫描 + user 覆盖
@@ -419,7 +417,7 @@ def register(registry):
 
     def test_user_vs_user_first_wins(self, tmp_path, monkeypatch):
         """场景 4：两个用户插件同名 → 同根内先注册者优先（避免互相覆盖打架）"""
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         old = list(cfg.enabled_plugins.value or [])
@@ -483,7 +481,7 @@ def register(registry):
         + unload 时清理 root_tracker 残留。
         """
         system_root, user_root = self._setup_user_root(tmp_path, monkeypatch)
-        from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         reg = ToolRegistry.get_instance()
         watcher = PluginToolWatcher(registry=reg, roots=[system_root, user_root])
@@ -516,7 +514,7 @@ def register(registry):
         import shutil
 
         system_root, user_root = self._setup_user_root(tmp_path, monkeypatch)
-        from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         reg = ToolRegistry.get_instance()
         watcher = PluginToolWatcher(registry=reg, roots=[system_root, user_root])
@@ -560,7 +558,7 @@ def register(registry):
         恢复被覆盖的 system 同名工具 → 重注册目标插件当前模块。
         """
         system_root, user_root = self._setup_user_root(tmp_path, monkeypatch)
-        from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         reg = ToolRegistry.get_instance()
         watcher = PluginToolWatcher(registry=reg, roots=[system_root, user_root])
@@ -631,10 +629,10 @@ def register(registry):
 
         与删除等价：enabled_plugins 移除插件名后，watcher 重扫跳过其工具。
         """
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         system_root, user_root = self._setup_user_root(tmp_path, monkeypatch)
-        from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         cfg = Settings.get_instance()
         old = list(cfg.enabled_plugins.value or [])
@@ -673,7 +671,7 @@ class TestRootOfPluginRank:
 
     @pytest.fixture(autouse=True)
     def _enable(self):
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         saved = list(cfg.enabled_plugins.value or [])
@@ -730,14 +728,11 @@ def register(registry):
 
     def test_root_of_plugin_reports_user_rank_for_partial_override(self, tmp_path, monkeypatch):
         """_root_of_plugin 对「部分覆盖」的 user 同名插件必须返回 user 根（rank 1）"""
-        monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         system_root, user_root = self._write_plugins(tmp_path)
 
-        from app.plugins.loaders.plugin_tool_loader import (
-            _ROOT_KIND_PRIORITY,
-            _root_kind,
-            PluginToolWatcher,
-        )
+        from plugins.extension_host.loaders._roots import _ROOT_KIND_PRIORITY, _root_kind
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         reg = ToolRegistry.get_instance()
         watcher = PluginToolWatcher(registry=reg, roots=[system_root, user_root])
@@ -758,10 +753,10 @@ def register(registry):
         """卸载 user 版本后，system 版本的全部工具必须恢复（#16 验收标准）"""
         import shutil
 
-        monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         system_root, user_root = self._write_plugins(tmp_path)
 
-        from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         reg = ToolRegistry.get_instance()
         watcher = PluginToolWatcher(registry=reg, roots=[system_root, user_root])
@@ -780,15 +775,12 @@ def register(registry):
 
     def test_root_of_plugin_fallback_picks_highest_rank(self, tmp_path, monkeypatch):
         """回落路径（pm 不可用）也必须取 rank 最高的根，而不是首个命中"""
-        monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         system_root, user_root = self._write_plugins(tmp_path)
 
-        import app.plugins.managers.plugin_manager as pmod
-        from app.plugins.loaders.plugin_tool_loader import (
-            _ROOT_KIND_PRIORITY,
-            _root_kind,
-            PluginToolWatcher,
-        )
+        import plugins.extension_host.managers.plugin_manager as pmod
+        from plugins.extension_host.loaders._roots import _ROOT_KIND_PRIORITY, _root_kind
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
 
         reg = ToolRegistry.get_instance()
         watcher = PluginToolWatcher(registry=reg, roots=[system_root, user_root])
@@ -812,28 +804,28 @@ class TestSourceLabelRender:
     """工具权限卡片来源标签渲染（参考 hook 配置卡片的 sourceLabel 色块风格）"""
 
     def test_format_source_label_builtin(self):
-        from app.widgets.cards.settings.tool_control_card import _format_source_label
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import _format_source_label
 
         color, text = _format_source_label("builtin", "")
         assert color == "#888"
         assert text == "内置"
 
     def test_format_source_label_system_plugin(self):
-        from app.widgets.cards.settings.tool_control_card import _format_source_label
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import _format_source_label
 
         color, text = _format_source_label("plugin:system", "system")
         assert color == "#e74c3c"
         assert text == "system"  # 直接显示插件名，无前缀
 
     def test_format_source_label_user_plugin(self):
-        from app.widgets.cards.settings.tool_control_card import _format_source_label
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import _format_source_label
 
         color, text = _format_source_label("plugin:my-plug", "user")
         assert color == "#2ecc71"
         assert text == "my-plug"  # 直接显示插件名，无前缀
 
     def test_format_source_label_long_plugin_truncated(self):
-        from app.widgets.cards.settings.tool_control_card import _format_source_label
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import _format_source_label
 
         # 长插件名截断（> 8 字符加 …）
         # 长插件名截断（> 8 字符加 …）
@@ -846,9 +838,9 @@ class TestSourceLabelRender:
     def test_card_row_has_source_label(self, qt_app):
         """工具行构建后存在来源 QLabel（与 hook 卡片 sourceLabel 同位置/风格）"""
         from PyQt5.QtWidgets import QLabel
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.widgets.cards.settings.tool_control_card import ToolControlCardContent
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
 
         # 显式只加载 system_root，隔离用户插件（hashline-edit 覆盖 read）干扰
         system_root = Path(__file__).parent.parent.parent / "plugins"
@@ -877,8 +869,8 @@ class TestRenderLinkage:
     """渲染联动：图标 / 中文名从 registry 读"""
 
     def test_render_helpers(self):
-        from app.tools.registry import ToolRegistry
-        from app.widgets.render_helpers import _get_tool_cn_name, _get_tool_icon_name
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.render_helpers import _get_tool_cn_name, _get_tool_icon_name
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -894,8 +886,8 @@ class TestRenderLinkage:
         assert _get_tool_cn_name("mcp__server__fetch") == "fetch"
 
     def test_tool_classifier(self):
-        from app.tools.registry import ToolRegistry
-        from app.tools.tool_classifier import classify_tool_danger
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.tool_classifier import classify_tool_danger
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -905,8 +897,8 @@ class TestRenderLinkage:
         assert classify_tool_danger("read") == "safe"
 
     def test_tool_name_mapper(self):
-        from app.tools.registry import ToolRegistry
-        from app.tools.tool_name_mapper import ToolNameMapper
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -925,9 +917,9 @@ class TestRenderLinkage:
 
 
     def test_mapper_refreshes_after_registry_replacement(self, monkeypatch):
-        from app.tools.tool_name_mapper import ToolNameMapper
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
-        monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+        monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
         for name in ("before", "after"):
             ToolRegistry.reset_instance()
             reg = ToolRegistry.get_instance()
@@ -946,8 +938,8 @@ class TestPermissionLinkage:
     """权限联动：权限控制器 / 卡片从 registry 驱动"""
 
     def test_permission_controller(self, qt_app):
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -958,7 +950,7 @@ class TestPermissionLinkage:
         # 语义：控制器应为「当前注册的全部工具」各产出一个开关，并清理已删除工具的残留。
         # 工具总数随装了哪些插件而变（workbuddy / codegraph-tools / workflow / win-powershell
         # 等都会各自贡献工具），硬编码数字必然过期——直接对齐注册表判定。
-        from app.tools.tool_classifier import get_all_tools
+        from plugins.tool_runtime.toolkit.tool_classifier import get_all_tools
 
         registered = set(get_all_tools())
         assert len(toggles) >= 30  # 下界：系统插件工具基线
@@ -971,9 +963,9 @@ class TestPermissionLinkage:
         qt_app.processEvents()
 
     def test_control_card_groups(self, qt_app):
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.widgets.cards.settings.tool_control_card import ToolControlCardContent
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -993,9 +985,9 @@ class TestPermissionLinkage:
     def test_registry_burst_change_debounced(self, qt_app):
         """回归：watcher 重扫会逐个注销+重注册全部工具（几十次 change 事件），
         卡片必须合并为一次全量重建，不能逐个排队（曾导致 ~180ms/次 × 35 次刷屏 6s）"""
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.widgets.cards.settings.tool_control_card import ToolControlCardContent
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1043,9 +1035,9 @@ class TestPermissionLinkage:
         """
         import threading
 
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.widgets.cards.settings.tool_control_card import ToolControlCardContent
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1110,7 +1102,7 @@ class TestPerToolPolicy:
 
     @staticmethod
     def _snapshot_settings():
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         s = Settings.get_instance()
         snap = (s.tool_toggles.value, s.tool_off_behavior.value, s.tool_permission_policy.value)
@@ -1125,15 +1117,15 @@ class TestPerToolPolicy:
 
     @staticmethod
     def _restore_settings(snap):
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         s = Settings.get_instance()
         s.tool_toggles.value, s.tool_off_behavior.value, s.tool_permission_policy.value = snap
         s.save()
 
     def test_tool_policy_set_persist_fallback(self, qt_app):
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1148,7 +1140,7 @@ class TestPerToolPolicy:
             pc.set_user_tool_policy("read", "ask")
             assert pc.get_tool_policy("read") == "ask"
             # 持久化到 Settings
-            from app.utils.config import Settings
+            from plugins.foundation.utils.config import Settings
 
             assert Settings.get_instance().tool_permission_policy.value.get("read") == "ask"
             # 其他工具不受影响(仍回退全局)
@@ -1162,8 +1154,8 @@ class TestPerToolPolicy:
             self._restore_settings(snap)
 
     def test_apply_agent_generates_policies_and_copy(self, qt_app):
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1200,9 +1192,9 @@ class TestPerToolPolicy:
             self._restore_settings(snap)
 
     def test_tool_policy_combo_visibility(self, qt_app):
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.widgets.cards.settings.tool_control_card import ToolControlCardContent
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1236,9 +1228,9 @@ class TestPerToolPolicy:
             self._restore_settings(snap)
 
     def test_behavior_combo_mixed_and_force(self, qt_app):
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.widgets.cards.settings.tool_control_card import (
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import (
             MIXED_OPTION,
             ToolControlCardFrame,
         )
@@ -1250,7 +1242,7 @@ class TestPerToolPolicy:
         snap = self._snapshot_settings()
         try:
             # 环境隔离：清空残留 per-tool 策略，保证初始状态一致（回退全局 deny）
-            from app.utils.config import Settings
+            from plugins.foundation.utils.config import Settings
 
             s = Settings.get_instance()
             s.tool_permission_policy.value = {}
@@ -1277,8 +1269,8 @@ class TestPerToolPolicy:
 
     def test_engine_off_policy_resolution(self, qt_app):
         """engine/subagent_worker 共用 resolve_tool_off_policy:关闭分支查 per-tool 策略"""
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import (
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import (
             ToolPermissionController,
             resolve_tool_off_policy,
         )
@@ -1306,8 +1298,8 @@ class TestPerToolPolicy:
 
     def test_policy_change_does_not_bypass_template_deny(self, qt_app):
         """MAJOR-1 锚点:改策略不污染 _user_modified → 不绕过 agent 模板 deny"""
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import (
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import (
             ToolPermissionController,
             resolve_tool_off_policy,
         )
@@ -1342,8 +1334,8 @@ class TestPerToolPolicy:
 
     def test_set_policy_agent_mode_active_only(self, qt_app):
         """MINOR-2①:agent 激活时 set_user_tool_policy 只改 active,user 偏好不变"""
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1375,9 +1367,9 @@ class TestPerToolPolicy:
 
     def test_settings_external_policy_change(self, qt_app):
         """MINOR-2②:Settings 外部变更(ConfigSync 场景)自动刷新 + 回环防护"""
-        from app.tools.registry import ToolRegistry
-        from app.utils.config import Settings
-        from app.core.tools.tool_permission_controller import ToolPermissionController
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.foundation.utils.config import Settings
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1390,7 +1382,7 @@ class TestPerToolPolicy:
             # 模拟外部变更(ConfigSync 下载新配置):写 Settings 后由
             # ConfigSyncService.settingsRestored 驱动刷新。控制器不再监听
             # Settings.valueChanged,避免兄弟 tab 本地编辑互相广播刷新。
-            from app.core.sync.config_sync import ConfigSyncService
+            from plugins.integrations.sync.config_sync import ConfigSyncService
 
             s.tool_permission_policy.value = {"read": "ask", "stale_tool": "ask"}
             ConfigSyncService.get_instance().settingsRestored.emit()
@@ -1414,9 +1406,9 @@ class TestPerToolPolicy:
     def test_subagent_worker_ui_permission_policy(self, qt_app):
         """MINOR-2③:subagent_worker._check_ui_tool_permission 关闭分支查 per-tool 策略"""
         from unittest.mock import MagicMock
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.core.workers.subagent_worker import SubAgentExecutor
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1461,9 +1453,9 @@ class TestPerToolPolicy:
         """
         from unittest.mock import MagicMock
 
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.core.engines.ui.engine import UIEngine
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1513,9 +1505,9 @@ class TestPerToolPolicy:
         非激活态，不破坏 agent 权限注入语义）。"""
         from unittest.mock import MagicMock
 
-        from app.tools.registry import ToolRegistry
-        from app.core.tools.tool_permission_controller import ToolPermissionController
-        from app.core.engines.ui.engine import UIEngine
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
+        from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1591,9 +1583,9 @@ class TestWebToolsEnvKey:
         # 注册名必须是 _api_key 内查询的 "system-web"（曾误写 "system" 导致
         # schema 不生效、env 优先级分支死路）；同时隔离本机 plugin_data 残留
         # config.json（存储值优先级高于 default，不清会污染回退断言）。
-        from app.plugins.contracts.plugin_config import parse_config_schema
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
-        from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+        from plugins.extension_host.contracts.plugin_config import parse_config_schema
+        from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+        from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
         monkeypatch.setattr(PluginConfigStore, "_read_raw", lambda self, name: {})
         reg = PluginConfigRegistry.get_instance()
@@ -1774,9 +1766,9 @@ class TestSelfContained:
         import glob
 
         forbidden = [
-            "from app.tools.file_tools import",
-            "from app.tools.web_tools import",
-            "from app.tools.automation import",
+            "from plugins.tool_runtime.toolkit.file_tools import",
+            "from plugins.tool_runtime.toolkit.web_tools import",
+            "from plugins.tool_runtime.toolkit.automation import",
             'tool_ctx["builtin_tools"]',
             'tool_ctx.get("builtin_tools")',
         ]
@@ -1790,8 +1782,8 @@ class TestSelfContained:
 
     def test_file_impl_executes_without_bt(self):
         """自包含 impl 执行：只注入 workdir 也能跑（不依赖 BuiltinTools 实例）"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         load_plugin_tools()
@@ -1814,9 +1806,9 @@ class TestSelfContained:
 
     def test_icon_dir_injected(self):
         """插件自带图标目录注入 + data URI 渲染"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
-        from app.widgets.render_helpers import _get_tool_icon_html, _get_tool_icon_name
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.render_helpers import _get_tool_icon_html, _get_tool_icon_name
 
         ToolRegistry.reset_instance()
         # 显式只加载 system_root，隔离用户插件覆盖（hashline-edit 无 read.svg 图标）
@@ -1834,10 +1826,10 @@ class TestSelfContained:
         import base64
         from unittest.mock import patch
 
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
-        from app.utils.theme_manager import theme_manager
-        from app.widgets.render_helpers import _get_tool_icon_html, _get_tool_icon_name
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.utils.theme_manager import theme_manager
+        from plugins.qt_frontend.widgets.render_helpers import _get_tool_icon_html, _get_tool_icon_name
 
         ToolRegistry.reset_instance()
         # 显式只加载 system_root，隔离用户插件覆盖
@@ -1860,9 +1852,9 @@ class TestSelfContained:
 
     def test_render_closure(self):
         """工具完成框渲染闭包：插件注册 render → 渲染层优先调用；无注册回退默认"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
-        from app.widgets.render_helpers import _render_text_output
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.render_helpers import _render_text_output
 
         ToolRegistry.reset_instance()
         load_plugin_tools()
@@ -1879,9 +1871,9 @@ class TestSelfContained:
 
     def test_render_mode_and_closures(self):
         """render_mode（inline/none）+ 渲染闭包（edit diff/bash/question）"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
-        from app.widgets.render_helpers import render_tool_block
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
         ToolRegistry.reset_instance()
         load_plugin_tools()
@@ -1939,8 +1931,8 @@ class TestSelfContained:
 
     def test_team_tools_danger(self):
         """团队工具/标记文件为安全操作（非危险）"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         load_plugin_tools()
@@ -1955,8 +1947,8 @@ class TestSelfContained:
 
     def test_services_injected(self):
         """平台服务工具：services 缺失优雅降级；todo 自包含（不依赖 services）"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         load_plugin_tools()
@@ -1983,7 +1975,7 @@ class TestRenderModeNone:
     """render_mode="none"：不渲染工具完成框"""
 
     def test_none_mode_returns_empty_html(self):
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -1995,15 +1987,15 @@ class TestRenderModeNone:
             source="plugin:t",
             render_mode="none",
         )
-        from app.widgets.render_helpers import render_tool_block
+        from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
         html = render_tool_block("none_tool", {}, result="内容", success=True)
         assert html == "", f"render_mode=none 应不渲染完成框，实际: {html[:80]}"
 
     def test_unregistered_tool_default_render(self):
         """未注册工具回退默认折叠卡（render_mode 默认空）"""
-        from app.tools.registry import ToolRegistry
-        from app.widgets.render_helpers import render_tool_block
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
         ToolRegistry.reset_instance()
         html = render_tool_block("unknown_tool", {}, result="内容", success=True)
@@ -2016,8 +2008,8 @@ class TestDiffRenderDegradation:
 
     def test_diff_without_render_closure_no_fallback(self):
         """带 diff 但工具无 render 闭包 → 无 diff 渲染（主程序无兜底）"""
-        from app.tools.registry import ToolRegistry
-        from app.widgets.render_helpers import render_tool_block
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -2035,8 +2027,8 @@ class TestDiffRenderDegradation:
 
     def test_render_closure_exception_falls_back_to_text(self):
         """render 闭包抛异常 → 回退通用文本渲染（不崩溃）"""
-        from app.tools.registry import ToolRegistry
-        from app.widgets.render_helpers import render_tool_block
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -2062,7 +2054,7 @@ class TestRegistryMetadata:
 
     @staticmethod
     def _reg_with_meta():
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -2096,7 +2088,7 @@ class TestRegistryMetadata:
         assert reg.permission_resolve_args("mt_plain", {"path": "/tmp/x"}) == ("plain", "")
 
     def test_make_summarize_from_preview(self):
-        from app.tools.registry import make_summarize_from_preview
+        from plugins.tool_runtime.toolkit.registry import make_summarize_from_preview
 
         fn = make_summarize_from_preview(lambda args: f"预览 {args.get('n', '')}")
         assert fn("tool", {"n": 5}, "content") == "[tool] 预览 5 (7 chars)"
@@ -2113,8 +2105,8 @@ class TestRegistryMetadata:
 
     def test_subagent_task_keep_in_content(self):
         """keep_in_content=True 显式声明的工具常驻正文（keep_in_content_tools 纯参数派生）"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         load_plugin_tools()
@@ -2128,7 +2120,7 @@ class TestRegistryMetadata:
 
     def test_keep_in_content_param_only(self):
         """keep_in_content 纯参数派生：group/语义 metadata 不再隐式生效"""
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -2147,8 +2139,8 @@ class TestPluginLoadFaultTolerance:
     """插件 register 抛异常 → load_plugin_tools 跳过该插件继续加载其他插件"""
 
     def test_broken_plugin_skipped_others_loaded(self, tmp_path):
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import DANGER_SAFE, ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import DANGER_SAFE, ToolRegistry
 
         ToolRegistry.reset_instance()
         # 坏插件：register 抛异常
@@ -2167,7 +2159,7 @@ class TestPluginLoadFaultTolerance:
             encoding="utf-8",
         )
         # 两插件名加入 enabled_plugins 避免 P0-1 过滤
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         saved = list(cfg.enabled_plugins.value or [])
@@ -2184,8 +2176,8 @@ class TestPluginLoadFaultTolerance:
 
     def test_partial_register_rolls_back(self, tmp_path):
         """插件 register 注册 2 个后第 3 个抛异常 → 前 2 个回滚（无半套工具残留）"""
-        from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher, load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher, load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         plugin_dir = tmp_path / "partial-plugin" / "tools"
@@ -2199,7 +2191,7 @@ class TestPluginLoadFaultTolerance:
             "    raise RuntimeError('third step boom')\n",
             encoding="utf-8",
         )
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         saved = list(cfg.enabled_plugins.value or [])
@@ -2225,8 +2217,8 @@ class TestToolCardRebuildAndListener:
 
     def test_show_content_absorbs_queued_change_rebuilds(self, qt_app):
         """P1-1：隐藏期间 registry 变更排队 → 立即显示必须重建（新工具不丢失）"""
-        from app.tools.registry import ToolRegistry
-        from app.widgets.cards.settings.tool_control_card import ToolControlCardContent
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
 
         reg = ToolRegistry.get_instance()
         card = ToolControlCardContent()
@@ -2275,7 +2267,7 @@ class TestToolCardRebuildAndListener:
         import gc
         import weakref
 
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         reg = ToolRegistry.get_instance()
         assert len(reg._listeners) == 0  # fresh_registry 重置后无残留

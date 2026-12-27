@@ -28,8 +28,8 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import QLabel, QWidget
 
-from app.plugins.sdk import Animations, Colors, Shadows
-from app.plugins.sdk import retarget
+from drifox_zero.sdk import Animations, Colors, Shadows
+from drifox_zero.sdk import retarget
 
 from .assistant_avatar import RoundAvatar, qcolor_from
 

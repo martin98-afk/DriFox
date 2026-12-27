@@ -7,7 +7,7 @@ models.dev 映射 / family 能力。
 预置端点来自 codefox 命名端点预设（vendorKey=xiaomi-token-plan-cn）。
 """
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 _USAGE = None
 

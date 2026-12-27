@@ -7,7 +7,7 @@
 import io
 import sys
 
-from system_im_service import GatewayService, _gw_str_platform
+from im_services.gateway import GatewayService, _gw_str_platform
 
 
 def test_gw_str_platform():

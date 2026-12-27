@@ -1,4 +1,4 @@
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 from .compact import CSS, grouped_runs
 from .focus import execution_groups, execution_label

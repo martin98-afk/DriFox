@@ -60,7 +60,7 @@ def test_splitter_drag_expand_direction_keeps_visible(ui_app, qtbot):
     # 向外拖到展开线以上 → 展开动画
     expand_pos = panel._auto_expand_width + getattr(tm, "_FRAME_PADDING_X", 14) + 60
     if not hasattr(tm, "_FRAME_PADDING_X"):
-        from app.widgets.tab_manager_window import _FRAME_PADDING_X
+        from plugins.qt_frontend.widgets.tab_manager_window import _FRAME_PADDING_X
         expand_pos = panel._auto_expand_width + _FRAME_PADDING_X + 60
     sizes = tm._splitter.sizes()
     tm._splitter.setSizes([expand_pos, max(0, sum(sizes) - expand_pos)])

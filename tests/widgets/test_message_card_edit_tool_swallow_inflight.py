@@ -36,8 +36,8 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 _APP = QApplication.instance() or QApplication(sys.argv)
 
 
-from app.widgets import message_card as mc  # noqa: E402
-from app.widgets.message_card import CodeWebViewer, MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets import message_card as mc  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer, MessageCard  # noqa: E402
 
 TOOL_ID = "call_edit_inflight"
 
@@ -302,7 +302,7 @@ def test_restore_judgement_is_dom_presence(monkeypatch):
     懒回调未刷新、注入失败…）都会让工具块被 save 移除后无人恢复，永久消失。
     """
     _make_card(monkeypatch)  # 触发 QApplication + message_card 导入
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     viewer = _viewer_cls()()
     js = CodeWebViewer._build_save_and_restore_js(viewer, "<p>html</p>", finished_ids={"done_x"})

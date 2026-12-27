@@ -7,8 +7,8 @@ GatewayPlatformDef frozen，因此 registry 内部若需重打 source 必须用 
 
 import pytest
 
-from app.plugins.contracts.gateway_platform import GatewayPlatformDef
-from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
+from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
 
 def _fake_adapter(cfg):

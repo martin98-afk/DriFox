@@ -7,7 +7,7 @@
 `auth_type`（百度千帆是 `bce`）覆盖掉 → 百度千帆走错签名分支，**当前版本无法
 通过 UI 正确配置**。插件声明 `baidu.py:19 auth_type="bce"` 一直被丢弃。
 
-修法（读取统一走 app/utils/provider_ui_meta.get_auth_type）：
+修法（读取统一走 plugins/qt_frontend/utils/provider_ui_meta/get_auth_type）：
 - 写点一 `_on_fetch_models` 的 hook_config
 - 写点二 `_on_save` 的 payload
 - 读点治愈 main_widget._load_model_configs 的合并循环（老配置里存的 bearer 被声明值覆盖）
@@ -26,7 +26,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
@@ -53,7 +53,7 @@ def registry(monkeypatch):
 
 @pytest.fixture()
 def card(registry, qapp):
-    from app.widgets.cards.settings import provider_edit_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card as mod
 
     def _make(provider_name: str, provider_info: dict, is_new: bool = False):
         return mod.ProviderEditCard(provider_name=provider_name, provider_info=dict(provider_info), is_new=is_new)
@@ -147,7 +147,7 @@ def test_load_model_configs_source_heals_auth_type():
     """读点治愈：源码含 `or default_key == "认证方式"` 例外分支"""
     import inspect
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     src = inspect.getsource(OpenAIChatToolWindow._load_model_configs)
     assert 'default_key == "认证方式"' in src, "读点治愈缺失：认证方式不会被声明值覆盖"
@@ -156,7 +156,7 @@ def test_load_model_configs_source_heals_auth_type():
 
 def test_healing_logic_semantics(registry):
     """复刻治愈逻辑：老配置存 bearer + 插件声明 bce → 合并后为 bce；磁盘不动"""
-    from app.constants import provider_default_config
+    from plugins.foundation.constants import provider_default_config
 
     declared = provider_default_config("百度千帆") or {}
     assert declared.get("认证方式") == "bce", "前置：插件应声明 bce"
@@ -171,7 +171,7 @@ def test_healing_logic_semantics(registry):
 
 def test_healing_keeps_unregistered_provider_auth(registry):
     """治愈只对「有插件声明」的服务商生效；自定义服务商的 none 不受影响"""
-    from app.constants import provider_default_config
+    from plugins.foundation.constants import provider_default_config
 
     declared = provider_default_config("我的自建服务") or {}  # 无插件 → 空
     config = {"provider_name": "我的自建服务", "认证方式": "none"}

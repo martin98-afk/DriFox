@@ -27,8 +27,8 @@ tools = load_module("tools/subagent_tools.py")
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    from app.plugins.capabilities.providers.db_guard import PluginDBProxy
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.capabilities.db_guard import PluginDBProxy
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     db = DatabaseManager()
@@ -50,7 +50,7 @@ def test_recovery_isolation_and_concurrent_turns(store, tmp_path):
         start(store, "overlap", "first")
     other_window = AgentThreadStore(store.db, store.owner)
     assert other_window.lookup("session", "first")["status"] == "running"
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     db = DatabaseManager()
     db.close()
@@ -312,8 +312,8 @@ def test_parent_chat_branch_follows_only_inherited_dispatch(manager, store, monk
 
 
 def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monkeypatch):
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     history = SessionStore(str(tmp_path)).session_repo
@@ -354,7 +354,7 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
 
 
 def _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="error", event_age=None, messages=None):
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     history = SessionStore(str(tmp_path)).session_repo
@@ -559,8 +559,8 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
 
 def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     from queue import Queue
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.capabilities import ui_core
 
     backend = SimpleNamespace(chat_engine=SimpleNamespace(is_streaming=True), _hook_message_queue=Queue())
     host = SimpleNamespace(_window_id="w", backend=backend)
@@ -605,7 +605,7 @@ def test_lost_queue_replayed_after_restart(store, manager):
 
 def test_subagent_delivery_id_is_not_a_user_turn(manager):
     """父会话投递 ID 只负责回执幂等，不占用户轮次或撤销定位。"""
-    from app.core.conversation.message_content import (
+    from plugins.conversation_engine.core.conversation.message_content import (
         consolidate_messages, counts_as_session_input, find_turn_index, group_messages_for_display,
     )
 
@@ -623,14 +623,14 @@ def test_subagent_delivery_id_is_not_a_user_turn(manager):
 
 
 def test_parent_tool_registration_and_worker_only_context(monkeypatch):
-    from app.core.tools.tool_executor import ToolExecutor
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     tools.register(_PluginRegistryProxy(registry, "system-subagent"))
-    from app.tools import compact_tool_schemas
+    from plugins.tool_runtime.toolkit import compact_tool_schemas
 
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
     full = registry.schemas()
@@ -639,17 +639,17 @@ def test_parent_tool_registration_and_worker_only_context(monkeypatch):
     assert {s["function"]["name"] for s in full} == visible | {"send_parent"}
     for removed in ("subagent_reply", "subagent_message", "subagent_close"):
         assert registry.get(removed) is None
-    from app.widgets.cards.settings.plugin_components_card import _estimate_tools_tokens
+    from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import _estimate_tools_tokens
 
-    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
     _, registered_count, visible_count = _estimate_tools_tokens("system-subagent")
     assert (registered_count, visible_count) == (5, 4)
-    from app.core.conversation.agent import Agent, AgentManager
+    from plugins.conversation_engine.core.conversation.agent import Agent, AgentManager
 
     agent_manager = AgentManager()
     agent = Agent.from_dict({"name": "test", "mode": "all"})
     monkeypatch.setattr(agent_manager, "get_agent", lambda name: agent)
-    monkeypatch.setattr("app.core.conversation.agent.get_builtin_tools_schema", lambda *args, **kwargs: full)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.get_builtin_tools_schema", lambda *args, **kwargs: full)
     for child, expected in [(False, visible), (True, {"send_parent"})]:
         schemas = agent_manager.get_agent_tools_schema("test", is_subagent_call=child)
         assert {tool["function"]["name"] for tool in schemas} == expected
@@ -825,8 +825,8 @@ def test_public_lifecycle_uses_current_turn_and_session(store, manager, monkeypa
 
 
 def test_external_executor_dispatch_without_local_model(store, manager, monkeypatch):
-    from app.core.conversation.agent import Agent
-    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.conversation_engine.core.conversation.agent import Agent
+    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     agent = Agent.from_dict({"name": "remote", "executor": {"kind": "acp", "provider": "fixture"}})
     manager._agent_manager.get_agent = lambda name: agent
@@ -851,16 +851,16 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
 
 
 def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch):
-    from app.core.conversation.agent import Agent
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.conversation_engine.core.conversation.agent import Agent
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     plugins = UIPluginRegistry()
     registry = SubAgentExecutorRegistry()
     monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
     source = tmp_path / "ui" / "__init__.py"
     source.parent.mkdir()
-    code = """from app.plugins.sdk import ExternalSubAgentExecutor
+    code = """from drifox_zero.sdk import ExternalSubAgentExecutor
 
 class Remote(ExternalSubAgentExecutor):
     def execute_turn(self, messages, model):
@@ -895,8 +895,8 @@ def register_ui(registry):
 
 def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
     pytest.importorskip("acp", reason="通过 uv run --with agent-client-protocol 安装可选协议测试依赖")
-    from app.core.conversation.agent import AgentManager
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     demo = Path(__file__).parent / "e2e" / "acp-echo"
     registry = UIPluginRegistry()
@@ -921,7 +921,7 @@ def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("tier", ["top", "high", "medium", "basic"])
 def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier):
-    from app.core.conversation.agent import Agent
+    from plugins.conversation_engine.core.conversation.agent import Agent
 
     settings = {"tiered_models": True, "subagent_model": "Common:shared", f"model_{tier}": f"Provider:{tier}"}
     pool = {
@@ -959,7 +959,7 @@ def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier)
 
 
 def test_preset_discovery_searches_full_catalog_before_paging(manager):
-    from app.core.conversation.agent import Agent
+    from plugins.conversation_engine.core.conversation.agent import Agent
 
     agents = [
         Agent.from_dict({"name": f"role-{i:03}", "description": "常规分析" * 80, "mode": "subagent"})
@@ -992,8 +992,8 @@ def test_preset_discovery_searches_full_catalog_before_paging(manager):
     assert not tools._list_impl(ctx, limit="6").success
 
     from importlib import import_module
-    from app.core.context.pipeline import ContextPipeline
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
     tiers = ContextPolicyRegistry()
     for name in ("tool_normalize", "tool_offload", "tool_shape", "codex_tool_output"):
@@ -1033,7 +1033,7 @@ def test_dispatch_name_snapshot_and_legacy_history(manager, monkeypatch):
 
 
 def test_checkpoint_only_appends_changed_interval_and_cursor(store):
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     start(store)
     conn = DatabaseManager()._conn
@@ -1094,7 +1094,7 @@ def test_legacy_checkpoint_and_retry_after_failed_insert(store, monkeypatch):
 def test_stream_chunks_commit_before_the_deferred_write_window(store, tmp_path, monkeypatch):
     import sqlite3
 
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(DatabaseManager, "COMMIT_DELAY_SECONDS", 30)
     start(store)
@@ -1160,7 +1160,7 @@ def test_stream_recovery_after_disconnect_keeps_retries_separate(store, manager,
 
 
 def test_task_snapshot_dedup_and_event_log_projection(store, manager):
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     start(store)
     task = manager._task_store

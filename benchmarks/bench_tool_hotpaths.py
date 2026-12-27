@@ -28,7 +28,7 @@ def load(path):
 
 def main():
     from loguru import logger
-    from app.core.tools.tool_executor import _brief_args
+    from plugins.tool_runtime.execution.tool_executor import _brief_args
     from tools.eol_guard import write_text_keep_eol as save
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -51,7 +51,7 @@ def main():
         sym = Path(td) / "sample.py"
         sym.write_bytes("".join(f"def f{i}():\n    return {i}\n\n" for i in range(2500)).encode())
         src = Path(td) / "widget.py"
-        src.write_bytes(source(baseline, Path("app/main_widget.py")))
+        src.write_bytes(source(baseline, Path("plugins/qt_frontend/main_widget.py")))
         print("sample.py", sym.stat().st_size, "widget.py", src.stat().st_size, flush=True)
         files = Path(td) / "files"
         files.mkdir()
@@ -109,7 +109,7 @@ def main():
         assert target.read_bytes() == before.replace(b"original", b"changed")
         log_args = {"edits": [{"oldString": "A" * 1000, "newString": "B" * 1000} for _ in range(500)]}
         oldexec = old / "oldexec.py"
-        save(oldexec, source(baseline, Path("app/core/tools/tool_executor.py")).decode())
+        save(oldexec, source(baseline, Path("plugins/tool_runtime/execution/tool_executor.py")).decode())
         a = load(oldexec)._brief_args
         b = _brief_args
         bench("batch_log_preview_500", lambda f: f(log_args), 101)

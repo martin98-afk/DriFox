@@ -27,9 +27,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.utils import secret_store as ss  # noqa: E402
-from app.utils.config import Settings  # noqa: E402
-from app.utils.secret_store import (  # noqa: E402
+from plugins.foundation.utils import secret_store as ss  # noqa: E402
+from plugins.foundation.utils.config import Settings  # noqa: E402
+from plugins.foundation.utils.secret_store import (  # noqa: E402
     MASTER_PASSWORD_ACCOUNT,
     MODE_KEYRING,
     MODE_PASSWORD,
@@ -86,7 +86,7 @@ def cfg(qapp, tmp_path, monkeypatch):
 
 def _make_card(cfg, monkeypatch):
     """构造设置卡并屏蔽会阻塞的 UI 交互（弹窗 / 通知 / 高度重算）"""
-    from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
+    from plugins.qt_frontend.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 
     card = SecretModeSettingCard(None)
     monkeypatch.setattr(card, "_prompt_setup_password", lambda require_old: ("", _PWD))

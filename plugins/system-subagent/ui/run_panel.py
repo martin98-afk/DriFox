@@ -15,10 +15,10 @@ from loguru import logger
 from PyQt5.QtCore import QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
-from app.utils.motion import LoopTimer
-from app.utils.scroll_tuning import install_fast_wheel
-from app.plugins.sdk import Colors, InlinePanelHeader, get_unified_scrollbar_style
-from app.widgets.inline_disclosure import DisclosureMotion
+from drifox_zero.sdk import LoopTimer
+from drifox_zero.sdk import install_fast_wheel
+from drifox_zero.sdk import Colors, InlinePanelHeader, get_unified_scrollbar_style
+from drifox_zero.sdk import DisclosureMotion
 
 from .agent_row import AgentTaskRow, type_size
 
@@ -670,7 +670,7 @@ class SubAgentRunPanel(QWidget):
         if not model_name:
             return ""
         try:
-            from app.core.modelmeta.model_capabilities import get_model_capabilities
+            from drifox_zero.sdk import get_model_capabilities
 
             caps = get_model_capabilities(model_name)
             ctx_limit = caps.get("context_limit", 0) or caps.get("max_context_tokens", 0) or 0

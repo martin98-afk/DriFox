@@ -9,7 +9,7 @@ from PyQt5.QtCore import QObject
 
 
 def _worker():
-    worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
     worker = worker_cls.__new__(worker_cls)
     QObject.__init__(worker)
     backend = SimpleNamespace(_hook_message_queue=queue.Queue(), _pre_tool_message_queue=queue.Queue(), _window_id=None)
@@ -45,8 +45,8 @@ def test_pre_written_interject_is_not_appended_twice_and_pending_is_cleared():
 
 @pytest.mark.parametrize("event", ["PreToolUse", "PostToolUse"])
 def test_worker_merge_keeps_stamped_hook_in_place_after_switch(event):
-    from app.core.conversation.message_content import normalize_message
-    from app.core.conversation.message_merge import merge_worker_messages
+    from plugins.conversation_engine.core.conversation.message_content import normalize_message
+    from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
 
     hook = {"role": "user", "_hook_event": event, "content": "本轮改动"}
     reply = {"role": "assistant", "content": "已完成"}
@@ -60,7 +60,7 @@ def test_worker_merge_keeps_stamped_hook_in_place_after_switch(event):
 
 
 def test_worker_merge_retains_separate_identical_hook_occurrences():
-    from app.core.conversation.message_merge import merge_worker_messages
+    from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
 
     hook = {"role": "user", "_hook_event": "PostToolUse", "content": "相同输出", "ts_ms": 100}
     first = dict(hook, _identity={"name": "用户"})
@@ -71,7 +71,7 @@ def test_worker_merge_retains_separate_identical_hook_occurrences():
 
 
 def test_two_identical_legacy_user_messages_survive_worker_merge():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     first = {"role": "user", "content": "重复输入"}
     second = {"role": "user", "content": "重复输入"}
@@ -84,7 +84,7 @@ def test_two_identical_legacy_user_messages_survive_worker_merge():
 
 
 def test_late_user_message_without_id_is_kept_during_worker_merge():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     merged = OpenAIChatToolWindow._merge_worker_messages(
         [{"role": "user", "content": "旧问题"}, {"role": "assistant", "content": "回复"}],
@@ -99,7 +99,7 @@ def test_late_user_message_without_id_is_kept_during_worker_merge():
 
 
 def test_reliable_delivery_skips_user_hooks():
-    from app.core.engines.ui.engine import _PreSendWorker
+    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
 
     hook_manager = MagicMock()
     session = MagicMock()
@@ -126,7 +126,7 @@ def test_reliable_delivery_skips_user_hooks():
         hook_injected=True,
     )
 
-    with patch("app.tools.get_builtin_tools_schema", return_value=[]):
+    with patch("plugins.tool_runtime.toolkit.get_builtin_tools_schema", return_value=[]):
         worker._do_hooks_and_build()
 
     hook_manager.trigger_event.assert_not_called()

@@ -3,9 +3,9 @@
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QScrollArea, QToolButton, QVBoxLayout, QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets.message_card import MessageCard
-from app.widgets.ui_helpers import delete_widgets_from_layout
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.ui_helpers import delete_widgets_from_layout
 
 
 def test_small_removal_does_not_read_every_slot(qtbot):
@@ -37,8 +37,8 @@ def test_small_removal_does_not_read_every_slot(qtbot):
 
 
 def test_layout_snapshot_tracks_replacements_and_uses_live_geometry(qtbot, qapp):
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.modules.chat_area_module import ChatMessageLayout
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
 
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     area = win.chat_scroll_area = QScrollArea()
@@ -81,7 +81,7 @@ def test_layout_snapshot_tracks_replacements_and_uses_live_geometry(qtbot, qapp)
 
 
 def test_idle_cleanup_yields_and_rechecks_after_scroll(qtbot, monkeypatch):
-    from app import main_widget
+    from plugins.qt_frontend import main_widget
     from tests.widgets.test_recycle_rendered_guard import _make_restore_win
 
     win = _make_restore_win((4, 5))
@@ -119,7 +119,7 @@ def test_idle_cleanup_yields_and_rechecks_after_scroll(qtbot, monkeypatch):
 
 
 def test_idle_render_prioritizes_reading_position_and_yields_after_a_slow_card(qapp, monkeypatch):
-    from app import main_widget
+    from plugins.qt_frontend import main_widget
     from tests.widgets.test_render_quota_enforcement import _make_window
 
     clock = [0.0]
@@ -169,7 +169,7 @@ def test_reuse_cancels_pending_markdown_and_drops_stamp(qapp):
 
     from PyQt5.QtCore import QTimer
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     viewer = MagicMock()
     viewer._render_seq = viewer._final_render_seq = viewer._live_probe_gen = 0

@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import QWidget
 
 @pytest.mark.ui
 def test_branch_opens_left_and_share_history_opens_right(ui_app, qtbot):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     tm, win = ui_app["tm"], ui_app["chat_window"]
     qtbot.waitUntil(lambda: not win._initialization_in_progress, timeout=15000)
@@ -23,8 +23,15 @@ def test_branch_opens_left_and_share_history_opens_right(ui_app, qtbot):
     tm._tab_panel.set_collapsed(True)
     tm._on_sidebar_toggled(True, animate=False)
     try:
-        # ui_app 构造时可能尚未注册插件，用标题栏同一工厂装配。
-        chip = win._branch_widget or registry.get_titlebar_widget("branch").widget_factory(win)
+        # 标题栏已装配的控件必须跟随直接卸载与重装，不依赖文件监视器再次广播。
+        old_chip = win._branch_widget
+        assert old_chip is not None
+        registry.unload_plugin("worktree-manager")
+        assert win._branch_widget is None and old_chip.isHidden()
+        assert registry.ensure_plugin_loaded("worktree-manager", plugins / "worktree-manager")
+        chip = win._branch_widget
+        assert chip is not None and chip is not old_chip
+        assert win._branch_widget_info is registry.get_titlebar_widget("branch")
         qtbot.mouseClick(chip, Qt.LeftButton)
         menu = next(
             (m for m in chip.findChildren(QWidget) if m.objectName() == "branchMenuPopup" and m.isVisible()),

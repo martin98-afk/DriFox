@@ -6,7 +6,7 @@ from datetime import date, datetime
 
 import pytest
 
-from app.utils import token_usage_stats
+from plugins.session_storage.utils import token_usage_stats
 
 
 @pytest.fixture(autouse=True)

@@ -21,6 +21,7 @@ User-Agent）经 capabilities["extra_headers"] 注入每个 LLM 请求，主程�
 
 风险提示：非官方客户端协议实现，存在违反服务条款与封号风险，自行评估。
 """
+
 import hashlib
 import json
 import os
@@ -29,8 +30,11 @@ import threading
 import time
 from pathlib import Path
 
-from app.plugins.registries.provider_registry import ProviderDef
-from app.plugins.sdk import get_app_data_dir
+from drifox_zero.sdk import ProviderDef, get_app_data_dir, use
+
+base_configuration = use("service.foundation:configuration")
+base_settings = use("service.foundation:settings")
+plugin_config_store = use("service.extension_host:plugin_config_store")
 
 _ENDPOINT = "https://copilot.tencent.com"
 _CACHE_DIR = get_app_data_dir() / "codebuddy" / "cache"
@@ -71,7 +75,7 @@ def _load_active() -> dict:
         raw = json.loads(_ACTIVE_FILE.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             data = {str(k): float(v) for k, v in raw.items()}
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+    except OSError, json.JSONDecodeError, TypeError, ValueError:
         data = {}
     _ACTIVE = data
     _ACTIVE_LOADED = True
@@ -111,10 +115,10 @@ def _config_refresh_tokens() -> list:
     接口变更）返回空表，由活跃号注册表兜底。
     """
     try:
-        from app.utils.config import Settings
 
-        getter = getattr(Settings, "get_instance", None)
-        settings = getter() if callable(getter) else Settings()
+
+        getter = getattr(base_configuration.Settings, "get_instance", None)
+        settings = getter() if callable(getter) else base_configuration.Settings()
         saved = settings.llm_saved_providers.value or {}
     except Exception:
         return []
@@ -202,7 +206,7 @@ def _cache_get(refresh_token: str) -> dict:
             return _CACHE[refresh_token]
     try:
         entry = json.loads(_cache_path(refresh_token).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         entry = {}
     entry.setdefault("refresh_token", refresh_token)
     with _CACHE_LOCK:
@@ -217,7 +221,7 @@ def _cache_put(refresh_token: str, access_token: str, uid: str = "", nickname: s
     if not entry:
         try:
             entry = json.loads(_cache_path(refresh_token).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             entry = {}
     entry.update(
         {
@@ -366,9 +370,7 @@ def _fetch_models(config):
         raise RuntimeError("尚未登录：请先点击「自动登录」")
     _mark_active(refresh_token)
     token = _exchange_access_token(refresh_token)
-    req = urllib.request.Request(
-        f"{_ENDPOINT}/v3/config", headers=_load_auth_module().build_headers(token)
-    )
+    req = urllib.request.Request(f"{_ENDPOINT}/v3/config", headers=_load_auth_module().build_headers(token))
     with urllib.request.urlopen(req, timeout=30, context=_system_ssl_context()) as resp:
         cfg = json.loads(resp.read().decode())
     models = (cfg.get("data") or {}).get("models") or []
@@ -386,10 +388,9 @@ def _fetch_balance(config):
     except Exception:
         return {"hide": True, "tooltip": "登录凭据失效，请重新自动登录"}
     ba = _load_auth_module()
-    left = sum(
-        float(r.get("CycleCapacityRemainPrecise") or 0) for r in ba.user_resources(token)
-    )
+    left = sum(float(r.get("CycleCapacityRemainPrecise") or 0) for r in ba.user_resources(token))
     return {"balance": round(left, 1), "currency": ""}
+
 
 def _health_probe(config) -> str:
     """健康探测钩子：按本配置的号换短效 access_token 后对聊天端点发真请求。
@@ -469,6 +470,7 @@ _REFRESH_RECENT_LIMIT = 5
 _PLUGIN_NAME = "system-providers"
 _AUTO_TASK_KEY = "auto_daily_tasks"
 
+
 def _auto_task_disabled() -> bool:
     """每日成长任务是否停用。
 
@@ -477,14 +479,15 @@ def _auto_task_disabled() -> bool:
     PluginManager 扫描）时按停用处理：拿不到开关就当没开。
     """
     try:
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
 
-        val = PluginConfigStore().get(_PLUGIN_NAME, _AUTO_TASK_KEY)
+
+        val = plugin_config_store.PluginConfigStore().get(_PLUGIN_NAME, _AUTO_TASK_KEY)
         if val is not None:
             return not bool(val)
     except Exception:
         pass
     return True
+
 
 _THEME_KEY = "theme-tkmw7j"  # 和平精英激战金秋：Hp_Appearance 判据主题
 _BUDDY_APP = ("cb_y5Dy46tPQGGWtueMxXbe", "企鹅教师助手")
@@ -507,7 +510,6 @@ _CLAIM_SETTLE_SEC = 3.0  # 行为事件后等上游异步计分落定的时间�
 _CHAT_PROMPT = "1+1等于几？直接回答。"
 # 真实对话用免费额度模型（fast-model 计费）；glm-5.2 的两处是任务判据要求，勿改
 _CHAT_MODEL = "hy3"
-
 
 
 def _save_entry(entry: dict) -> None:
@@ -535,7 +537,7 @@ def _task_progress(task: dict) -> tuple:
     try:
         cur = int(prog.get("current") or 0)
         tgt = int(prog.get("target") or 0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         cur, tgt = 0, 0
     return cur, (tgt if tgt > 0 else 1)
 
@@ -587,9 +589,9 @@ def _run_desktop_chain(ba, at: str, uid: str, nickname: str, tasks: dict, done: 
         conv, req = f"drifox-rm-{ms}", f"drifox-rm-req-{ms}"
         fire("RichMeow_Chat", ba.desktop_chat_sequence(conv, req, f"req-{ms}-user"))
 
-    if (
-        _needs_action(tasks.get("Buddy_App")) or _needs_action(tasks.get("Buddy_App_QQ"))
-    ) and not done.get("Buddy_App"):
+    if (_needs_action(tasks.get("Buddy_App")) or _needs_action(tasks.get("Buddy_App_QQ"))) and not done.get(
+        "Buddy_App"
+    ):
         fire("Buddy_App", ba.desktop_buddy_app_sequence(*_BUDDY_APP))
 
     if _needs_action(tasks.get("automation_1")) and not done.get("automation_1"):
@@ -738,8 +740,13 @@ def _run_chat_tasks(ba, at: str, uid: str, nickname: str, tasks: dict, done: dic
     acted: list = []
     ms = int(time.time() * 1000)
 
-    def chat_and_report(expert_id: str = "", model_id: str = _CHAT_MODEL, mode: str = "craft",
-                        expert: dict | None = None, lighthouse: bool = False) -> bool:
+    def chat_and_report(
+        expert_id: str = "",
+        model_id: str = _CHAT_MODEL,
+        mode: str = "craft",
+        expert: dict | None = None,
+        lighthouse: bool = False,
+    ) -> bool:
         """真实对话 → 事件链 → 使用事件；返回是否全部上报成功。"""
         res = ba.chat_once(at, uid, _CHAT_PROMPT, model_id=model_id, expert_id=expert_id)
         if not res.get("ok"):
@@ -1198,9 +1205,7 @@ def _refresh_loop():
             # 在用号排最前：历史缓存号上百个，配置号不能排在它们后面干等
             ordered = [p for p in paths if p in active] + [p for p in paths if p not in active]
             if paths:
-                logger.info(
-                    f"[CodeBuddy] 开始维护 {len(paths)} 个号（每日任务 {len(active)} 个在用号优先）"
-                )
+                logger.info(f"[CodeBuddy] 开始维护 {len(paths)} 个号（每日任务 {len(active)} 个在用号优先）")
             for path in ordered:
                 try:
                     entry = json.loads(path.read_text(encoding="utf-8"))
@@ -1225,10 +1230,7 @@ def _refresh_loop():
                         if (
                             isinstance(status, dict)
                             and status.get("active")
-                            and not (
-                                status.get("today_checked_in")
-                                or status.get("todayCheckedIn")
-                            )
+                            and not (status.get("today_checked_in") or status.get("todayCheckedIn"))
                         ):
                             ba.checkin_claim(at)
                         if path in active:
@@ -1310,23 +1312,18 @@ def _bootstrap():
     # 主线程预热配置号（守护线程不能碰 QConfig）；配置变化时在主线程刷新缓存
     _warm_config_tokens()
     try:
-        from app.utils.config import Settings
 
-        settings = Settings.get_instance()
+
+        settings = base_settings()
         settings.llm_saved_providers.valueChanged.connect(lambda *_: _warm_config_tokens())
     except Exception:
         pass
     worker = threading.Thread(target=_refresh_loop, daemon=True)
     setattr(sys, _STATE_SYS_ATTR, (worker, _STOP_EVENT))
     worker.start()
-    try:
-        from PyQt5.QtCore import QCoreApplication
+    import atexit
 
-        app = QCoreApplication.instance()
-        if app is not None:
-            app.aboutToQuit.connect(_STOP_EVENT.set)
-    except Exception:
-        pass
+    atexit.register(_STOP_EVENT.set)
 
 
 def register(registry):

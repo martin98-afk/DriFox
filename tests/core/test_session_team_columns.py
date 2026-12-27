@@ -15,7 +15,7 @@ TEAM_COLS = ("team_run_id", "team_name", "agent_name")
 
 def _fresh_store(tmp_path):
     """用临时目录构造全新 SessionStore（重置单例，避免污染真实数据库）。"""
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     SessionStore._instance = None
     store = SessionStore(str(tmp_path))
@@ -32,10 +32,10 @@ def store(tmp_path):
     except Exception:
         pass
     # 清理单例，避免影响其他测试
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     SessionStore._instance = None
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None
@@ -59,7 +59,7 @@ def test_migration_adds_team_columns_to_old_db(tmp_path):
     """老库（无团队列）启动时应自动 ALTER 补齐 3 列，且不丢已有数据。"""
     import sqlite3
 
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     # 模拟老库：手动建不含团队列的 sessions 表 + 插入一条历史数据
     db_file = tmp_path / "sessions.db"
@@ -110,7 +110,7 @@ def test_migration_adds_team_columns_to_old_db(tmp_path):
     finally:
         store.close()
         SessionStore._instance = None
-        from app.utils.db_manager import DatabaseManager
+        from plugins.session_storage.utils.db_manager import DatabaseManager
 
         DatabaseManager._instance = None
 
@@ -227,7 +227,7 @@ def test_get_by_team_run_id_empty_for_unknown(store):
 
 def test_history_manager_save_session_passes_team_fields(store):
     """HistoryManager.save_session 的 team 参数透传到 session_record。"""
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     hm = HistoryManager()
     try:
@@ -263,7 +263,7 @@ def test_update_session_preserves_team_fields_when_not_passed(store):
     团队会话的元数据覆盖成空串——否则团队会话与 run 的关联会随每次
     普通编辑而丢失。
     """
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     hm = HistoryManager()
     try:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _stub(skip_focused: bool):
@@ -31,6 +31,6 @@ def test_skip_focused_on_suppresses_when_foreground():
 
 
 def test_config_item_default_enabled():
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     assert Settings.get_instance().llm_notify_skip_focused.value is True

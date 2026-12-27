@@ -27,7 +27,7 @@ _APP = None
 
 def _setup():
     global _APP
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget  # noqa: F401
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget  # noqa: F401
 
     _APP = QApplication.instance() or QApplication(sys.argv)
     return _APP
@@ -53,7 +53,7 @@ def _question():
 
 
 def _make(questions=None, before_show=None):
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     w = QuestionFloatingWidget()
     if before_show is not None:
@@ -225,7 +225,7 @@ def test_option_click_with_outside_ancestor_keeps_user_focus():
     _setup()
     from PyQt5.QtTest import QTest
 
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     host = QWidget()
     host.resize(520, 700)

@@ -3,10 +3,10 @@
 from PyQt5.QtCore import QAbstractAnimation, QPoint, QRect
 from PyQt5.QtGui import QColor
 
-from app.utils.motion import Animations
-from app.widgets.coding_plan_ring import CodingPlanRing
-from app.widgets.context_usage_ring import ContextUsageRing
-from app.widgets.usage_feedback import UsageBar
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.coding_plan_ring import CodingPlanRing
+from plugins.qt_frontend.widgets.context_usage_ring import ContextUsageRing
+from plugins.qt_frontend.widgets.usage_feedback import UsageBar
 
 
 def test_usage_bar_reverses_at_visible_boundary_and_stops(qtbot, monkeypatch):

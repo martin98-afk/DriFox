@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.contracts.message_serializer import SerializeContext
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent / "plugins"
 
@@ -106,7 +106,7 @@ def test_deepseek_adapter_enables_replay():
 
 def test_transport_resolves_adapter_flags():
     """transport 从 adapter registry 取 flag：DeepSeek 配置命中回传开关"""
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     registry = ModelAdapterRegistry.get_instance()
     registry.register(DEEPSEEK_ADAPTER, source="test")
@@ -131,7 +131,7 @@ def test_transport_end_to_end_serialization():
                 cls.captured = kwargs
                 return iter(())
 
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     registry = ModelAdapterRegistry.get_instance()
     registry.register(DEEPSEEK_ADAPTER, source="test-e2e")

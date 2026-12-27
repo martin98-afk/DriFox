@@ -17,7 +17,7 @@ import pytest
 
 
 def _fresh_store(tmp_path):
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     SessionStore._instance = None
     store = SessionStore(str(tmp_path))
@@ -33,8 +33,8 @@ def store(tmp_path):
         s.close()
     except Exception:
         pass
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -51,7 +51,7 @@ def engine(store, tmp_path):
 
 def _make_hm(monkeypatch, tmp_path, engine, lightweight_sids):
     """构造挂真库引擎的 HistoryManager（内存列表为轻量形态，模拟启动加载后）"""
-    monkeypatch.setattr(history_module, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     hm = HistoryManager()
     hm._use_sqlite = True
@@ -60,8 +60,8 @@ def _make_hm(monkeypatch, tmp_path, engine, lightweight_sids):
     return hm
 
 
-from app.utils import history_manager as history_module  # noqa: E402
-from app.utils.history_manager import HistoryManager  # noqa: E402
+from plugins.session_storage.utils import history_manager as history_module  # noqa: E402
+from plugins.session_storage.utils.history_manager import HistoryManager  # noqa: E402
 
 
 def _msg(role, content, **extra):
@@ -163,7 +163,7 @@ def test_direct_call_still_reads_engine_once(monkeypatch, tmp_path, store, engin
 
 def test_bulk_matches_per_session_full_messages(monkeypatch, tmp_path, store, engine):
     """点位②：批量取回结果与逐会话 get_full_messages 等价，缺失 sid 不出现。"""
-    from app.plugins.contracts.storage import SessionBulkGetCapability
+    from plugins.session_storage.contracts.storage import SessionBulkGetCapability
 
     _seed_sessions(store)
     hm = _make_hm(monkeypatch, tmp_path, engine, lightweight_sids=[])
@@ -198,7 +198,7 @@ def test_bulk_falls_back_without_capability(monkeypatch, tmp_path, store, engine
     wrapped = _NoBulkEngine(engine)
     # runtime_checkable Protocol 的 isinstance 只查方法存在性；__getattr__ 动态
     # 委托会让 hasattr 恒真，这里直接验证 isinstance 判定与回退行为：
-    from app.plugins.contracts.storage import SessionBulkGetCapability
+    from plugins.session_storage.contracts.storage import SessionBulkGetCapability
 
     hm._session_store = wrapped
 

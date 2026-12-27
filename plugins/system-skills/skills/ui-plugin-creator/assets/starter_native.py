@@ -3,7 +3,7 @@
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
-from app.plugins.sdk import theme_manager
+from drifox_zero.sdk import theme_manager
 
 
 class PluginPage(QWidget):

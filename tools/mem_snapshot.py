@@ -61,13 +61,13 @@ except ImportError as exc:  # pragma: no cover
 
 
 # ── 追踪目标（导入路径经 grep 校准于 D:/work/DriFox）──
-# OpenAIChatToolWindow -> app/main_widget.py:1008   class OpenAIChatToolWindow(ToolWindow)
-# AttachmentChip       -> app/widgets/bottom_input_area.py:1927   class AttachmentChip(QFrame)
-# ServoView       -> app.widgets.servo_view（Qt 内置，非业务类，用于观察 WebView 实例堆积）
+# OpenAIChatToolWindow -> plugins/qt_frontend/main_widget.py:1008   class OpenAIChatToolWindow(ToolWindow)
+# AttachmentChip       -> plugins/qt_frontend/widgets/bottom_input_area.py:1927   class AttachmentChip(QFrame)
+# ServoView       -> plugins.qt_frontend.widgets.servo_view（Qt 内置，非业务类，用于观察 WebView 实例堆积）
 TRACK_CLASSES: List[Tuple[str, str]] = [
-    ("app.main_widget", "OpenAIChatToolWindow"),
-    ("app.widgets.bottom_input_area", "AttachmentChip"),
-    ("app.widgets.servo_view", "ServoView"),
+    ("plugins.qt_frontend.main_widget", "OpenAIChatToolWindow"),
+    ("plugins.qt_frontend.widgets.bottom_input_area", "AttachmentChip"),
+    ("plugins.qt_frontend.widgets.servo_view", "ServoView"),
 ]
 
 _TRACE_FRAMES = 25   # tracemalloc 栈帧保留深度

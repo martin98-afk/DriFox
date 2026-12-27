@@ -54,7 +54,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Animations, BorderRadius, BoundedLRUCache, Colors, ElidedLabel, InlinePanelHeader, InlinePanelStyle as Style,
     font_size_css, get_font_family_css, get_unified_font, is_light_theme,
     opaque_surface_color, parse_color, scale_font_size,
@@ -1499,7 +1499,7 @@ class InlineArtifactPanel(QWidget):
         能力不可用（未声明 / 未注册）时才用本机兜底，保证点得动。
         """
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             api = caps_for("file.open", plugin="artifacts-manager", surface="ui")
             if api is not None:

@@ -8,6 +8,18 @@ import re
 from pathlib import Path
 from typing import Callable, Optional
 
+from drifox_zero.sdk import (
+    AppIcon,
+    IconWidget,
+    ScrollArea,
+    StrongBodyLabel,
+    TextLabel,
+    TransparentToolButton,
+    caps_for,
+    isDarkTheme,
+    use,
+)
+from loguru import logger
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QKeySequence
 from PyQt5.QtWidgets import (
@@ -18,17 +30,8 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import (
-    TextLabel,
-    IconWidget,
-    ScrollArea,
-    StrongBodyLabel,
-    TransparentToolButton,
-    isDarkTheme,
-)
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import caps_for
-from loguru import logger
+
+extensions_manager = use("service.extension_host:manager")
 
 icons = caps_for("ui.icons", plugin="shortcut-manager", surface="ui") or AppIcon
 
@@ -44,7 +47,7 @@ def _caps(cap_id):
     原实现自建 host=None 池并自报 declared={cap_id, ...}：等于插件给
     自己发权限，manifest 声明永不生效。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -55,7 +58,7 @@ def _safe_filename(cmd_name: str) -> str:
 
 
 def _get_user_custom_cmd_dir() -> Path:
-    from app.plugins.sdk import get_app_data_dir
+    from drifox_zero.sdk import get_app_data_dir
 
     return get_app_data_dir() / _USER_CUSTOM_CMD_REL
 
@@ -72,8 +75,7 @@ def _ensure_user_custom_plugin():
     """
     import json
 
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.sdk import get_app_data_dir
+    from drifox_zero.sdk import get_app_data_dir
 
     custom_dir = get_app_data_dir() / "plugins" / "user-custom"
     manifest_dir = custom_dir / ".drifox-plugin"
@@ -92,7 +94,7 @@ def _ensure_user_custom_plugin():
         }
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        pm = PluginManager.get_instance()
+        pm = extensions_manager()
         if pm.is_initialized() and not pm.has_plugin("user-custom"):
             pm._discover_user_plugins(get_app_data_dir())
             try:
@@ -109,9 +111,9 @@ def _find_original_cmd_file(cmd_name: str) -> Optional[Path]:
 
     Windows 兼容：同时尝试原始命令名和安全文件名（: → __）进行匹配。
     """
-    from app.plugins.managers.plugin_manager import PluginManager
 
-    pm = PluginManager.get_instance()
+
+    pm = extensions_manager()
     if not pm.is_initialized():
         return None
 
@@ -267,7 +269,7 @@ def _collect_conflict_names(all_commands: list) -> set:
 
 
 # 全局热键命令（进程外也生效，走 Win32 RegisterHotKey）。
-# 与 app/tray_manager.py 的 TrayManager._setup_global_hotkey（唯一读取 toggle-window）
+# 与 plugins/qt_frontend/tray_manager.py 的 TrayManager._setup_global_hotkey（唯一读取 toggle-window）
 # 保持一致；将来若支持更多全局热键命令，两边同步扩这张表。
 _GLOBAL_SCOPE_COMMANDS = frozenset({"toggle-window"})
 
@@ -649,7 +651,7 @@ class ShortcutManagerCard(QWidget):
         if self._context_provider is None:
             # 设置页内嵌时无宿主上下文：字号跟随全局 UI 字号
             try:
-                from app.utils.design_tokens import get_ui_font_size, scale_font_size
+                from drifox_zero.sdk import get_ui_font_size, scale_font_size
 
                 font_size = scale_font_size(get_ui_font_size())
             except Exception:
@@ -786,7 +788,7 @@ class ShortcutManagerCard(QWidget):
             close_btn.clicked.connect(self._on_close)
             hly.addWidget(close_btn)
 
-            from app.widgets.title_drag import install_title_drag
+            from drifox_zero.sdk import install_title_drag
 
             install_title_drag(header, excluded=(self._search, close_btn))
         root.addWidget(header)
@@ -821,7 +823,7 @@ class ShortcutManagerCard(QWidget):
             self._scroll.setWidget(self._content)
             # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步
             # 全视口重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-            from app.plugins.sdk import make_card_content_opaque
+            from drifox_zero.sdk import make_card_content_opaque
 
             make_card_content_opaque(self._content, 246)
             root.addWidget(self._scroll, 1)
@@ -1012,7 +1014,7 @@ class ShortcutManagerCard(QWidget):
         # 被 QLineEdit 的 ShortcutOverride 吃掉，但在消息区/卡片/侧栏按一下就会
         # 直接触发命令（截图遮罩、打开面板等），很容易被当成误触。
         if _is_single_key(key_str):
-            from app.plugins.sdk import ConfirmDialog
+            from drifox_zero.sdk import ConfirmDialog
 
             dlg = ConfirmDialog(
                 title="单键快捷键",
@@ -1041,7 +1043,7 @@ class ShortcutManagerCard(QWidget):
         conflicts = _find_conflicts(key_str, self._all_commands, exclude_cmd=cmd_name)
         if conflicts:
             conflict_names = "\n".join(f"  • /{c['name']}" for c in conflicts)
-            from app.plugins.sdk import ConfirmDialog
+            from drifox_zero.sdk import ConfirmDialog
 
             dialog = ConfirmDialog(
                 title="快捷键冲突",

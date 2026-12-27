@@ -30,11 +30,11 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # n
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 
 try:
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     Settings.get_instance().ui_compact_tool_area.value = True
 except Exception:  # noqa: BLE001

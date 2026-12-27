@@ -22,7 +22,7 @@ description: Providers（服务商插件化）开发指南——文件位置、�
 
 ```python
 # providers/deepseek.py
-from app.plugins.registries.provider_registry import (
+from drifox_zero.sdk import (
     ProviderDef,
     make_bearer_balance_fetcher,
 )
@@ -94,6 +94,6 @@ def register(registry):
 ### 参考
 
 - 完整开发指南：`plugins/system-providers/providers/README.md`
-- 注册表：`app.plugins.registries.provider_registry`（可 import）
+- 通过 `drifox_zero.sdk.ProviderDef` 构造定义，在 `register(registry)` 里注册。
 
 ---

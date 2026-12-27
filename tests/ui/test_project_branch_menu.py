@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from PyQt5.QtCore import QPoint, Qt
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 @pytest.mark.ui

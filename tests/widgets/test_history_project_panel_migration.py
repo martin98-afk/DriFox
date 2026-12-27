@@ -17,8 +17,8 @@ _ROOT = Path(__file__).resolve().parents[2]
 _PAGE = _ROOT / "plugins" / "history-manager" / "ui" / "history_page.py"
 _PLUGIN_INIT = _ROOT / "plugins" / "history-manager" / "ui" / "__init__.py"
 _CARD = _ROOT / "plugins" / "history-manager" / "ui" / "project_selector_card.py"
-_MAIN = _ROOT / "app" / "main_widget.py"
-_CARDS_MODULE = _ROOT / "app" / "widgets" / "modules" / "system_cards_module.py"
+_MAIN = _ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+_CARDS_MODULE = _ROOT / "plugins" / "qt_frontend" / "widgets" / "modules" / "system_cards_module.py"
 
 
 def _read(path: Path) -> str:

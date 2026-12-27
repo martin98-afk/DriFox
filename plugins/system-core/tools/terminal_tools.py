@@ -2,15 +2,15 @@
 """
 系统工具插件 — 前台命令执行（bash）
 
-从主程序 app/tools/terminal_tools.py 整体迁移（工具插件化）：
+从主程序 plugins/tool_runtime/toolkit/terminal_tools.py 整体迁移（工具插件化）：
 - TerminalTools 类（命令执行）
 - 命令安全拦截（command_safety）、进程树（process_job）为主程序共享基础设施
 - 输出压缩走同目录 _shell_compressor.py
 - 单例模式保留（跨窗口共享），workdir 由 tool_ctx 注入
 
-依赖（主程序共享基础设施，保留在 app/tools/）：
-  app.tools.command_safety — 命令安全分类/执行
-  app.tools.process_job    — Windows Job Object 进程树
+依赖（主程序共享基础设施，保留在 plugins/tool_runtime/toolkit/）：
+  plugins.tool_runtime.toolkit.command_safety — 命令安全分类/执行
+  plugins.tool_runtime.toolkit.process_job    — Windows Job Object 进程树
 """
 
 import os
@@ -24,13 +24,9 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from app.plugins.sdk import classify_command, needs_shell, run_safe, run_with_shell
-from app.tools.command_runtime import (
-    _prepare_windows_encoding,
-    _smart_decode,
-    create_quota_job,
-)
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import classify_command, needs_shell, run_safe, run_with_shell
+from drifox_zero.sdk import prepare_windows_encoding as _prepare_windows_encoding, smart_decode as _smart_decode, create_quota_job
+from drifox_zero.sdk import ToolResult
 
 # ============================================================
 # bash 输出压缩模块（同目录 _shell_compressor.py，下划线前缀 → loader 跳过）
@@ -626,7 +622,7 @@ _BASH_SCHEMA = {
 
 def _render_bash_body(result, tool_name, tool_args, success):
     """bash 完成框渲染闭包：终端风格（命令头 + 输出体，从主程序 render_helpers 迁出）"""
-    from app.plugins.sdk import global_font_family, html_escape, scale_font_size
+    from drifox_zero.sdk import global_font_family, html_escape, scale_font_size
 
     _gf = global_font_family()
     raw = getattr(result, "content", "") or ""

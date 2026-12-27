@@ -7,7 +7,7 @@ import pytest
 def test_long_reply_final_patch_after_cleanup(ui_app, qtbot, monkeypatch):
     from threading import current_thread, main_thread
 
-    from app.widgets import card_viewers
+    from plugins.qt_frontend.widgets import card_viewers
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     background = []

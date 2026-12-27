@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """ContributionRegistry：键幂等覆盖、按插件注销、查询稳定排序"""
 
-from app.plugins.registries.contribution_registry import ContributionRegistry
+from plugins.extension_host.registries.contribution_registry import ContributionRegistry
 
 
 def _fresh():

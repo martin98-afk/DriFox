@@ -20,8 +20,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.utils import config as config_mod
-from app.utils.config import Settings
+from plugins.foundation.utils import config as config_mod
+from plugins.foundation.utils.config import Settings
 
 
 class _FakeConfigItem:
@@ -44,7 +44,7 @@ class _FakeInstance:
 
 def _migration_ready_providers():
     """已迁移形态：key 与 value.config_id 一致（走 apply_provider_save 应无变化）"""
-    from app.core.modelmeta.provider_profile import compute_provider_config_id
+    from plugins.conversation_engine.core.modelmeta.provider_profile import compute_provider_config_id
 
     info = {
         "provider_name": "DeepSeek",

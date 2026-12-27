@@ -10,7 +10,7 @@
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 @pytest.fixture()
@@ -60,7 +60,7 @@ class TestTagRendererRegistry:
 class TestInjectTagCards:
     def test_completed_block_replaced(self, clean_tag_registry):
         clean_tag_registry.register_tag_renderer("p1", "mood", lambda c, ctx: f"CARD[{c}]")
-        from app.widgets.message_card import _inject_tag_cards
+        from plugins.qt_frontend.widgets.message_card import _inject_tag_cards
 
         out = _inject_tag_cards("<mood>\n感受：开心\n</mood>\n\n正文内容", True)
         assert "CARD[\n感受：开心\n]" in out
@@ -69,7 +69,7 @@ class TestInjectTagCards:
 
     def test_streaming_unclosed(self, clean_tag_registry):
         clean_tag_registry.register_tag_renderer("p1", "mood", lambda c, ctx: f"CARD[{c}|{ctx['completed']}]")
-        from app.widgets.message_card import _inject_tag_cards
+        from plugins.qt_frontend.widgets.message_card import _inject_tag_cards
 
         assert "CARD[感受：开心|False]" in _inject_tag_cards("<mood>感受：开心", False)
         assert "CARD[感受：开心|True]" in _inject_tag_cards("<mood>感受：开心</mood>", True)
@@ -77,7 +77,7 @@ class TestInjectTagCards:
     def test_orphan_close_cleaned(self, clean_tag_registry):
         """无 open 的孤立 close（流式半截产物）应被清理（对齐 _inject_think_cards 行为）。"""
         clean_tag_registry.register_tag_renderer("p1", "mood", lambda c, ctx: "X")
-        from app.widgets.message_card import _inject_tag_cards
+        from plugins.qt_frontend.widgets.message_card import _inject_tag_cards
 
         out = _inject_tag_cards("abc</mood>def", True)
         assert "</mood>" not in out
@@ -85,14 +85,14 @@ class TestInjectTagCards:
 
     def test_no_registration_passthrough(self, clean_tag_registry):
         """无注册标签 → 原样直通（零开销，标签保留由默认渲染处理）。"""
-        from app.widgets.message_card import _inject_tag_cards
+        from plugins.qt_frontend.widgets.message_card import _inject_tag_cards
 
         md = "<mood>感受：x</mood> 正文"
         assert _inject_tag_cards(md, True) == md
 
     def test_empty_content_dropped(self, clean_tag_registry):
         clean_tag_registry.register_tag_renderer("p1", "mood", lambda c, ctx: "X")
-        from app.widgets.message_card import _inject_tag_cards
+        from plugins.qt_frontend.widgets.message_card import _inject_tag_cards
 
         assert _inject_tag_cards("<mood>   </mood>", True) == ""
 
@@ -103,7 +103,7 @@ class TestInjectTagCards:
 class TestParseBlocksTag:
     def test_tag_block_split(self, clean_tag_registry):
         clean_tag_registry.register_tag_renderer("p1", "mood", lambda c, ctx: f"<b>{c}</b>")
-        from app.widgets.markdown_block_viewer import parse_blocks
+        from plugins.qt_frontend.widgets.markdown_block_viewer import parse_blocks
 
         blocks = parse_blocks("<mood>感受：a</mood>\n\n```python\nprint(1)\n```\n尾段")
         types = [b["type"] for b in blocks]
@@ -116,7 +116,7 @@ class TestParseBlocksTag:
 
     def test_streaming_unclosed(self, clean_tag_registry):
         clean_tag_registry.register_tag_renderer("p1", "mood", lambda c, ctx: "X")
-        from app.widgets.markdown_block_viewer import parse_blocks
+        from plugins.qt_frontend.widgets.markdown_block_viewer import parse_blocks
 
         blocks = parse_blocks("<mood>感受：a")
         assert blocks[0]["type"] == "tag"
@@ -146,7 +146,7 @@ class TestPersonaTagCards:
         """字号必须经 scale_font_size 派生（跟随系统 UI 字号），禁止写死 px。"""
         import re
 
-        from app.utils.design_tokens import scale_font_size
+        from plugins.qt_frontend.utils.design_tokens import scale_font_size
         from plugins.assistant_hub.ui import _make_tag_renderer
 
         html = _make_tag_renderer("mood")("感受：x", {"tag": "mood", "completed": True})
@@ -243,8 +243,8 @@ class TestPersonaTagCards:
 
 
 def test_persona_text_arrives_inside_card_before_closing_tag(qtbot, clean_tag_registry):
-    from app.widgets.message_card import MessageCard
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
     from plugins.assistant_hub.ui import _make_tag_renderer
 
     if servo_host_path() is None:

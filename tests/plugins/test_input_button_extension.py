@@ -11,13 +11,13 @@
 import pytest
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 @pytest.fixture()
 def widget(qtbot):
     """轻量窗口骨架：仅工具栏胶囊，避免构造完整 OpenAIChatToolWindow"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     w = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     w._window_id = "test-window"
@@ -50,8 +50,8 @@ def test_resolve_icon_theme_aware(qtbot, widget, fresh_registry, monkeypatch):
     import os
     import tempfile
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.plugins.registries.ui_plugin_registry import InputButtonInfo
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.ui_plugin_registry import InputButtonInfo
     from PyQt5.QtGui import QIcon
 
     tmp = tempfile.mkdtemp()
@@ -64,7 +64,7 @@ def test_resolve_icon_theme_aware(qtbot, widget, fresh_registry, monkeypatch):
 
     info = InputButtonInfo(plugin_name="demo", button_id="b", icon_path=dark, icon_light_path=light)
 
-    import app.utils.theme_manager as tm_mod
+    import plugins.qt_frontend.utils.theme_manager as tm_mod
 
     # 深色主题 → icon_path
     monkeypatch.setattr(tm_mod.theme_manager, "is_light_theme", lambda: False)
@@ -121,7 +121,7 @@ def test_build_buttons_renders(qtbot, widget, fresh_registry, monkeypatch):
 
     from PyQt5.QtCore import QPoint
 
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     right_clicks = []
     widget._current_session_id = "current"

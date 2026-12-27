@@ -9,14 +9,14 @@
 一个工具 ``ui_probe`` 覆盖四层验证：L1 插件状态 → L2 注册项 → L3 控件树
 → L4 截图。参数控制做到哪一层。
 """
+
 from __future__ import annotations
 
 import time
 from typing import Any, Dict, List, Optional
 
+from drifox_zero.sdk import ToolResult, caps_for, post_to_main
 from loguru import logger
-
-from app.plugins.sdk import ToolResult, caps_for, post_to_main
 
 # ── 主线程执行工具（Qt 操作必须在主线程） ──────────────────────
 
@@ -85,52 +85,30 @@ def _plugin_status(name: str) -> List[str]:
 def _registered(name: str) -> List[str]:
     lines: List[str] = []
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
+        inspect_ui = caps_for("service.qt_frontend:inspect")
 
         cards = [
-            cid
-            for cid, info in reg.get_floating_cards().items()
-            if getattr(info, "plugin_name", "") == name
+            cid for cid, info in inspect_ui("get_floating_cards").items() if getattr(info, "plugin_name", "") == name
         ]
         lines.append(f"[L2] 浮动卡: {cards or '无'}")
 
-        side = [
-            i.item_id
-            for i in reg.get_sidebar_items()
-            if getattr(i, "plugin_name", "") == name
-        ]
+        side = [i.item_id for i in inspect_ui("get_sidebar_items") if getattr(i, "plugin_name", "") == name]
         if side:
             lines.append(f"[L2] 侧栏项: {side}")
 
-        btns = [
-            b.button_id
-            for b in reg.get_input_buttons()
-            if getattr(b, "plugin_name", "") == name
-        ]
+        btns = [b.button_id for b in inspect_ui("get_input_buttons") if getattr(b, "plugin_name", "") == name]
         if btns:
             lines.append(f"[L2] 输入按钮: {btns}")
 
-        wb = [
-            w.page_id
-            for w in reg.get_workbench_tabs()
-            if getattr(w, "plugin_name", "") == name
-        ]
+        wb = [w.page_id for w in inspect_ui("get_workbench_tabs") if getattr(w, "plugin_name", "") == name]
         if wb:
             lines.append(f"[L2] 工作台页: {wb}")
 
-        wins = [
-            w.window_id
-            for w in reg.get_window_infos()
-            if getattr(w, "plugin_name", "") == name
-        ]
+        wins = [w.window_id for w in inspect_ui("get_window_infos") if getattr(w, "plugin_name", "") == name]
         if wins:
             lines.append(f"[L2] 独立弹窗: {wins}")
 
-        cmds = [
-            c for c in reg.get_ui_command_names() if c
-        ]
+        cmds = [c for c in inspect_ui("get_ui_command_names") if c]
         mine = [c for c in cmds if name.replace("-", "_") in c or name in c]
         if mine:
             lines.append(f"[L2] UI 命令(疑似): {mine[:8]}")
@@ -141,11 +119,7 @@ def _registered(name: str) -> List[str]:
         tread = caps_for("tool.read")
         if tread:
             tapi = tread()
-            tools = [
-                n
-                for n in tapi["names"]
-                if n.startswith(name) or f"_{name}_" in n
-            ]
+            tools = [n for n in tapi["names"] if n.startswith(name) or f"_{name}_" in n]
             lines.append(f"[L2] 工具(前缀匹配): {tools or '无'}")
     except Exception as e:  # noqa: BLE001
         lines.append(f"[L2] 工具注册表查询失败: {e}")
@@ -160,21 +134,13 @@ def _inspect_widget(card_id: str, limits: int = 15) -> Dict[str, Any]:
     def _do() -> Dict[str, Any]:
         from PyQt5.QtWidgets import QLabel, QPushButton, QWidget
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
-        w = reg.get_floating_card_widget(card_id)
+        inspect_ui = caps_for("service.qt_frontend:inspect")
+        w = inspect_ui("get_floating_card_widget", card_id)
         if w is None:
-            return {
-                "error": f"卡片 {card_id} 未创建（先调 ui_probe 带 open_card=true）"
-            }
+            return {"error": f"卡片 {card_id} 未创建（先调 ui_probe 带 open_card=true）"}
 
         children = w.findChildren(QWidget)
-        zero = [
-            type(c).__name__
-            for c in children
-            if c.isVisible() and (c.width() <= 1 or c.height() <= 1)
-        ]
+        zero = [type(c).__name__ for c in children if c.isVisible() and (c.width() <= 1 or c.height() <= 1)]
         labels = [lb.text()[:40] for lb in w.findChildren(QLabel) if lb.text().strip()]
         buttons = [b.text()[:30] for b in w.findChildren(QPushButton)]
 
@@ -199,10 +165,8 @@ def _grab(card_id: str) -> Dict[str, Any]:
     def _do() -> Dict[str, Any]:
         from PyQt5.QtCore import QBuffer, QByteArray, QIODevice
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
-        w = reg.get_floating_card_widget(card_id)
+        inspect_ui = caps_for("service.qt_frontend:inspect")
+        w = inspect_ui("get_floating_card_widget", card_id)
         if w is None:
             return {"error": f"卡片 {card_id} 未创建"}
         if not w.isVisible():
@@ -230,10 +194,8 @@ def _click(card_id: str, button_text: str) -> Dict[str, Any]:
     def _do() -> Dict[str, Any]:
         from PyQt5.QtWidgets import QPushButton
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
-        w = reg.get_floating_card_widget(card_id)
+        inspect_ui = caps_for("service.qt_frontend:inspect")
+        w = inspect_ui("get_floating_card_widget", card_id)
         if w is None:
             return {"error": f"卡片 {card_id} 未创建"}
         all_btns = w.findChildren(QPushButton)
@@ -285,12 +247,10 @@ def ui_probe(
     cid = card_id
     if not cid and plugin_name:
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-            reg = UIPluginRegistry.get_instance()
+            inspect_ui = caps_for("service.qt_frontend:inspect")
             cards = [
                 k
-                for k, info in reg.get_floating_cards().items()
+                for k, info in inspect_ui("get_floating_cards").items()
                 if getattr(info, "plugin_name", "") == plugin_name
             ]
             if cards:
@@ -336,9 +296,7 @@ def ui_probe(
             if info["buttons"]:
                 lines.append(f"[L3] 按钮: {info['buttons']}")
             if info["zero_size_visible"]:
-                lines.append(
-                    f"[L3] ⚠ 零尺寸可见控件 {info['zero_size_visible']}（布局没生效？）"
-                )
+                lines.append(f"[L3] ⚠ 零尺寸可见控件 {info['zero_size_visible']}（布局没生效？）")
                 ok = False
 
     # 点击

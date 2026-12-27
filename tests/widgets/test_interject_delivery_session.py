@@ -12,8 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +24,7 @@ def _fresh_service():
 
 
 def test_interject_entry_tags_current_session_delivery_id(qapp):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     w = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     w._window_id = "win-interject"

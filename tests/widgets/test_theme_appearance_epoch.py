@@ -25,9 +25,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.utils import theme_manager as tm_module
-from app.utils.theme_refresh import ThemeRefreshCoordinator
-from app.utils.theme_style import ensure_theme_fresh, mark_theme_dirty, stamp_theme_epoch
+from plugins.qt_frontend.utils import theme_manager as tm_module
+from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+from plugins.qt_frontend.utils.theme_style import ensure_theme_fresh, mark_theme_dirty, stamp_theme_epoch
 
 
 class _FakePage:
@@ -95,7 +95,7 @@ def test_font_change_also_advances_epoch():
 
 def test_registry_skips_hidden_card_but_marks_dirty(monkeypatch):
     """UIPluginRegistry 派发：可见卡刷、隐藏卡只置脏不刷"""
-    from app.plugins.registries import ui_plugin_registry as uir_module
+    from plugins.qt_frontend import ui_plugin_registry as uir_module
 
     reg = uir_module.UIPluginRegistry.get_instance()
     original = reg._card_widget_instances

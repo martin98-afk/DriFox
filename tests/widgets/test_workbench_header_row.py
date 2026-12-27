@@ -17,8 +17,8 @@ from PyQt5.QtWidgets import QWidget
 
 @pytest.fixture(autouse=True)
 def _reset_tab_manager_singleton():
-    from app.tray_manager import TrayManager
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.tray_manager import TrayManager
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -29,7 +29,7 @@ def _reset_tab_manager_singleton():
 
 @pytest.fixture
 def tm_window(qtbot):
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     w = TabManagerWindow.create_instance()
     w.complete_construction()
@@ -136,8 +136,8 @@ def test_brand_tracks_last_resize_without_waiting_for_hover_sync(tm_window, qtbo
 
 def test_restoring_workbench_keeps_user_sidebar_width(tm_window, qtbot):
     """延迟复检时，能容下最小工作台但容不下记忆宽度，左栏不能再次被收起。"""
-    from app.widgets.tab_manager_window import _MIN_CHAT_WIDTH
-    from app.widgets.workbench_panel import PANEL_WIDTH_MIN
+    from plugins.qt_frontend.widgets.tab_manager_window import _MIN_CHAT_WIDTH
+    from plugins.qt_frontend.widgets.workbench_panel import PANEL_WIDTH_MIN
 
     w = tm_window
     w._collapse_workbench_by_squeeze()

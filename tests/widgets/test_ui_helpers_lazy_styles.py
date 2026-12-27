@@ -18,8 +18,8 @@ _PROBE = """
 import sys
 calls = {"load": 0, "unwrap": 0}
 
-import app.utils.config as config_mod
-from app.utils.config import Settings
+import plugins.foundation.utils.config as config_mod
+from plugins.foundation.utils.config import Settings
 
 _orig_load = Settings.load
 def _spy_load(self, *a, **k):
@@ -29,7 +29,7 @@ Settings.load = _spy_load
 
 # unwrap_secrets 是 secret_store 模块级函数，_apply_secret_mode 内延迟
 # from-import（每次调用现查 secret_store 模块）→ spy 替换模块属性即可拦到
-import app.utils.secret_store as secret_mod
+import plugins.foundation.utils.secret_store as secret_mod
 
 _orig_unwrap = secret_mod.unwrap_secrets
 def _spy_unwrap(*a, **k):
@@ -37,7 +37,7 @@ def _spy_unwrap(*a, **k):
     return _orig_unwrap(*a, **k)
 secret_mod.unwrap_secrets = _spy_unwrap
 
-import app.widgets.ui_helpers as uh
+import plugins.qt_frontend.widgets.ui_helpers as uh
 
 print("AFTER_IMPORT", calls["load"], calls["unwrap"], sep="|")
 vals = (uh.TITLE_STYLE, uh.MODEL_BTN_STYLE, uh.MODEL_BTN_TEXT_STYLE)
@@ -87,7 +87,7 @@ def test_cached_after_first_access():
 def test_unknown_attr_raises_attribute_error():
     """未知名仍抛 AttributeError（PEP 562 语义完整）"""
     r = subprocess.run(
-        [sys.executable, "-c", "import app.widgets.ui_helpers as uh; uh.NO_SUCH_THING"],
+        [sys.executable, "-c", "import plugins.qt_frontend.widgets.ui_helpers as uh; uh.NO_SUCH_THING"],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         cwd=str(REPO), timeout=120,
     )

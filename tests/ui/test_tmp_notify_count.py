@@ -146,8 +146,8 @@ def notification_sessions(ui_app, qtbot, monkeypatch):
 
 
 def test_notification_counts(notification_sessions, qtbot, monkeypatch):
-    from app.core.conversation import events as ev
-    from app.core.conversation.service import ConversationService
+    from plugins.conversation_engine.core.conversation import events as ev
+    from plugins.conversation_engine.core.conversation.service import ConversationService
 
     mw, sa, sb, engines = notification_sessions
     backend = mw.backend

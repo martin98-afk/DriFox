@@ -19,10 +19,17 @@ import json
 import re
 from typing import Any, Callable, Dict, List
 
-from app.core.context import TextTransformMemo
-from app.core.tools.tool_result_persister import ToolResultPersister
-from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
-from app.plugins.sdk import cfg_int
+from drifox_zero.sdk import (
+    CACHE_NONE,
+    STAGE_INGEST,
+    TextTransformMemo,
+    TierOutcome,
+    cfg_int,
+    needs_tool_projection,
+    use,
+)
+
+tool_result_persister = use("service.tool_runtime:tool_result_persister")
 
 # JSON 内部字符串超过此长度时才触发本层。
 # 容器总长度不参与触发，包含大量短字段的 JSON 交给后续工具结果层处理。
@@ -256,7 +263,7 @@ class ToolResultShapeTier:
         return False
 
     @staticmethod
-    def _save_segment(persister: ToolResultPersister, msg: Dict[str, Any], counter: List[int]):
+    def _save_segment(persister: tool_result_persister.ToolResultPersister, msg: Dict[str, Any], counter: List[int]):
         def save(payload: str) -> str:
             index = counter[0]
             counter[0] += 1
@@ -271,7 +278,7 @@ class ToolResultShapeTier:
         can_persist = (
             bool(str(getattr(view, "session_id", "") or "")) or getattr(view, "artifact_root", None) is not None
         )
-        persister: ToolResultPersister | None = None
+        persister: tool_result_persister.ToolResultPersister | None = None
         result: List[Dict[str, Any]] = []
         changed = 0
         for m in view.messages:
@@ -285,7 +292,7 @@ class ToolResultShapeTier:
                 if can_persist:
                     if persister is None:
                         try:
-                            persister = ToolResultPersister(
+                            persister = tool_result_persister.ToolResultPersister(
                                 str(getattr(view, "session_id", "") or "context"),
                                 app_data_root=getattr(view, "artifact_root", None),
                             )

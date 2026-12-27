@@ -3,9 +3,9 @@
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.cards.card_container import CardContainer
-from app.widgets.cards.card_manager import CardManager, ContainerType
-from app.widgets.cards.card_stack_container import CardStackContainer
+from plugins.qt_frontend.widgets.cards.card_container import CardContainer
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_stack_container import CardStackContainer
 
 
 class _Page(QWidget):

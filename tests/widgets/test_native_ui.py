@@ -7,7 +7,7 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDialog, QGraphicsDropShadowEffect, QWidget
 
-from app.ui import InfoBarIcon, MaskDialogBase, Theme
+from plugins.qt_frontend.qt import InfoBarIcon, MaskDialogBase, Theme
 
 
 def test_cleaner_exec_uses_host_local_coordinates(qtbot):
@@ -66,7 +66,7 @@ def test_mask_shadow_drag_and_close(qtbot):
 def test_sdk_exposes_native_controls_and_resolvable_icons(qapp):
     from PyQt5.QtCore import QFile
 
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     assert sdk.MaskDialogBase is MaskDialogBase
     assert InfoBarIcon.WARNING is not InfoBarIcon.INFORMATION
@@ -78,7 +78,7 @@ def test_sdk_exposes_native_controls_and_resolvable_icons(qapp):
 def test_settings_load_preserves_existing_theme_fields(tmp_path):
     import json
 
-    from app.ui.config import THEME_GROUP, QConfig
+    from plugins.qt_frontend.qt.config import THEME_GROUP, QConfig
 
     config = QConfig()
     original = config.toDict()[THEME_GROUP]
@@ -95,8 +95,8 @@ def test_settings_load_preserves_existing_theme_fields(tmp_path):
 
 
 def test_native_combo_and_search_preserve_data(qtbot):
-    from app.ui import ComboBox
-    from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+    from plugins.qt_frontend.qt import ComboBox
+    from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
     combo = ComboBox()
     qtbot.addWidget(combo)
@@ -115,7 +115,7 @@ def test_native_combo_and_search_preserve_data(qtbot):
 
 
 def test_plugin_form_and_menu(qtbot):
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     host = QWidget()
     qtbot.addWidget(host)
@@ -138,7 +138,7 @@ def test_plugin_form_and_menu(qtbot):
 
 
 def test_plugin_settings_card_refresh_and_blocked_switch(qtbot):
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     card = sdk.ExpandSettingCard(sdk.AppIcon.SETTING, "设置")
     qtbot.addWidget(card)
@@ -162,8 +162,8 @@ def test_plugin_settings_card_refresh_and_blocked_switch(qtbot):
 
 
 def test_combo_popup_uses_theme_and_keeps_keyboard_selection(qtbot, monkeypatch):
-    from app.ui import ComboBox
-    from app.utils.design_tokens import Colors
+    from plugins.qt_frontend.qt import ComboBox
+    from plugins.qt_frontend.utils.design_tokens import Colors
 
     monkeypatch.setattr(Colors, "CONTENT_BG", "#202933")
     combo = ComboBox()
@@ -192,7 +192,7 @@ def test_combo_popup_uses_theme_and_keeps_keyboard_selection(qtbot, monkeypatch)
 
 
 def test_spin_buttons_keep_native_hit_areas(qtbot):
-    from app.ui import SpinBox
+    from plugins.qt_frontend.qt import SpinBox
 
     spin = SpinBox()
     qtbot.addWidget(spin)

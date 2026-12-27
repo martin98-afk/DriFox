@@ -26,9 +26,9 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.card_viewers import _BODY_GEOM_READ_JS, CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import _BODY_GEOM_READ_JS, CodeWebViewer
 
-_SRC = Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
+_SRC = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
 
 def test_geom_read_js_includes_content_placeholder():
     """轮询/校准直读表达式必须把坞态正文容器算进内层可滚判据。"""

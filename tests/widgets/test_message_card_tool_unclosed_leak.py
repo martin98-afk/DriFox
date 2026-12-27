@@ -34,7 +34,7 @@
 
 import re
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     _extract_closed_segments,
     _extract_fenced_code,
     _inject_tool_blocks,
@@ -84,7 +84,7 @@ def test_unclosed_tool_block_no_leak_streaming():
 
 # ── 未闭合块：指纹命中已完成工具 → 占位被抑制（防照抄重复）──
 def test_unclosed_block_suppressed_by_fingerprint():
-    from app.widgets.card_render_core import _tool_fingerprint
+    from plugins.qt_frontend.widgets.card_render_core import _tool_fingerprint
 
     suppress = frozenset({_tool_fingerprint("bash", {"description": "查类定义", "command": "findstr /n \"class X\" w.py"})})
     out = _inject_tool_blocks("正文。\n\n" + TOOL_MD_TRUNC, False, compact=True, suppress=suppress)

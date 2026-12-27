@@ -5,8 +5,8 @@ from time import perf_counter
 
 import pytest
 
-from app.plugins.managers.plugin_manager import PluginInfo
-from app.widgets.cards.settings.plugin_settings_page import PluginEntry, PluginSettingsPage
+from plugins.extension_host.managers.plugin_manager import PluginInfo
+from plugins.qt_frontend.widgets.cards.settings.plugin_settings_page import PluginEntry, PluginSettingsPage
 
 pytestmark = pytest.mark.perf
 

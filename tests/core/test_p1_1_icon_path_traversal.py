@@ -7,7 +7,7 @@
 import pytest
 from loguru import logger
 
-from app.plugins.managers.plugin_manager import PluginInfo
+from plugins.extension_host.managers.plugin_manager import PluginInfo
 
 
 

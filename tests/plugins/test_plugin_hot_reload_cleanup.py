@@ -23,8 +23,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.services.plugin_host_service import PluginHostService
-from app.plugins.kernel import KNOWN_COMPONENTS
+from plugins.extension_host.host import PluginHostService
+from drifox_zero.kernel import KNOWN_COMPONENTS
 
 # ── 1/2. 去重键时间语义 ──────────────────────────────────────────
 
@@ -40,7 +40,7 @@ class TestWatcherDedupStamp:
         svc = self._service()
         pm = SimpleNamespace(get_plugin=lambda name: object())
         monkeypatch.setattr(
-            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
             classmethod(lambda cls: pm),
         )
         before = time.time()
@@ -54,7 +54,7 @@ class TestWatcherDedupStamp:
         svc = self._service()
         pm = SimpleNamespace(is_initialized=lambda: True, get_plugin=lambda name: None)
         monkeypatch.setattr(
-            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
             classmethod(lambda cls: pm),
         )
         svc._stamp_watcher_dedup_for("demo_plugin", {"ui": True})
@@ -77,7 +77,7 @@ class TestRemovedPluginCleanup:
         svc = PluginHostService.__new__(PluginHostService)
         calls: list = []
         monkeypatch.setattr(
-            "app.plugins.kernel.get_reloader_registry", lambda: self._fake_registry(calls)
+            "drifox_zero.kernel.get_reloader_registry", lambda: self._fake_registry(calls)
         )
         monkeypatch.setattr(svc, "_release_plugin_host_resources", lambda name: None)
         svc._cleanup_removed_plugin_components(
@@ -89,7 +89,7 @@ class TestRemovedPluginCleanup:
         """删除路径只清显式声明的前缀，不能用裸插件名匹配标准库模块。"""
         svc = PluginHostService.__new__(PluginHostService)
         monkeypatch.setattr(
-            "app.plugins.kernel.get_reloader_registry", lambda: self._fake_registry([])
+            "drifox_zero.kernel.get_reloader_registry", lambda: self._fake_registry([])
         )
         monkeypatch.setattr(svc, "_release_plugin_host_resources", lambda name: None)
 
@@ -103,7 +103,7 @@ class TestRemovedPluginCleanup:
 
     def test_release_host_resources_clears_window_services(self):
         """窗口级服务槽必须由宿主兜底摘除（此前只有插件自己清）。"""
-        from app.plugins.registries.window_services import get_window_services
+        from plugins.qt_frontend.window_services import get_window_services
 
         reg = get_window_services()
         reg.register("demo.service", object(), plugin_name="demo_plugin", window_id="w-test")
@@ -114,7 +114,7 @@ class TestRemovedPluginCleanup:
 
 class TestUILoadWithoutUIDir:
     def test_missing_ui_init_triggers_unload(self, monkeypatch, tmp_path):
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         registry = UIPluginRegistry.get_instance()
         called: list = []

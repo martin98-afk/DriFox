@@ -66,7 +66,7 @@ def bench(label, install_fn, rounds=5):
     for _ in range(rounds):
         host, btns = make_hosts(N)
         # 清掉 setToolTip 自动安装的 filter，保证从零开始
-        from app.widgets.simple_hover_tooltip import _filters
+        from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters
 
         _filters.clear()
         t0 = time.perf_counter()
@@ -79,7 +79,7 @@ def bench(label, install_fn, rounds=5):
 
 
 def main():
-    from app.widgets.simple_hover_tooltip import _filters, _HoverTooltipFilter
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters, _HoverTooltipFilter
 
     def install_legacy(btns):
         for b in btns:

@@ -20,7 +20,7 @@ from loguru import logger
 
 from PyQt5.QtCore import QTimer
 
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 _PLUGIN = "system-timer"
 _TICK_MS = 1000

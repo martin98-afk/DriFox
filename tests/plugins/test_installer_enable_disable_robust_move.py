@@ -170,7 +170,7 @@ def test_disable_uses_targeted_reload_not_full(monkeypatch, tmp_path):
 
     注：reload 目标已迁移到 PluginHostService（应用级单例），不再走 ChatBackend._active_instances。
     """
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
 
     installer = _make_installer(tmp_path)
     _build_fake_plugin(installer._plugins_dir, "gateway-feishu")
@@ -193,7 +193,7 @@ def test_disable_uses_targeted_reload_not_full(monkeypatch, tmp_path):
     )
     # 测试无事件循环：主线程投递改为立即执行
     monkeypatch.setattr(
-        "app.core.services.plugin_host_service.run_on_main_thread",
+        "plugins.extension_host.host.run_on_main_thread",
         lambda fn, **kw: (fn(), True)[1],
     )
 
@@ -208,7 +208,7 @@ def test_enable_uses_targeted_reload_not_full(monkeypatch, tmp_path):
 
     注：reload 目标已迁移到 PluginHostService（应用级单例），不再走 ChatBackend._active_instances。
     """
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
 
     installer = _make_installer(tmp_path)
     _build_fake_plugin(installer._disabled_dir, "gateway-feishu")
@@ -230,7 +230,7 @@ def test_enable_uses_targeted_reload_not_full(monkeypatch, tmp_path):
         PluginHostService, "get_instance", classmethod(lambda cls: _FakeInst())
     )
     monkeypatch.setattr(
-        "app.core.services.plugin_host_service.run_on_main_thread",
+        "plugins.extension_host.host.run_on_main_thread",
         lambda fn, **kw: (fn(), True)[1],
     )
 

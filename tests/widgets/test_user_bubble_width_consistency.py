@@ -29,10 +29,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.widgets.message_card import user_bubble_target_width  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import user_bubble_target_width  # noqa: E402
 
-_SRC_MAIN = PROJECT_ROOT / "app" / "main_widget.py"
-_SRC_CARD = PROJECT_ROOT / "app" / "widgets" / "message_card.py"
+_SRC_MAIN = PROJECT_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+_SRC_CARD = PROJECT_ROOT / "plugins" / "qt_frontend" / "widgets" / "message_card.py"
 
 
 # ---------------------------------------------------------------- 纯函数口径
@@ -141,8 +141,8 @@ def test_debounced_and_full_sync_produce_same_width(qapp):
     """
     from unittest.mock import MagicMock, patch
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     viewport_w = 1000
     win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -176,7 +176,7 @@ def test_debounced_and_full_sync_produce_same_width(qapp):
     orchestrator.is_current.return_value = True
 
     # ① 拖拽防抖路径
-    with patch("app.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator):
+    with patch("plugins.qt_frontend.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator):
         win._do_debounced_resize()
     assert card.sync_width.call_count == 1
     drag_target = card.sync_width.call_args.kwargs.get("target_width")
@@ -184,8 +184,8 @@ def test_debounced_and_full_sync_produce_same_width(qapp):
     # ② 松手全量同步路径（首帧即全部处理完）
     card.sync_width.reset_mock()
     with (
-        patch("app.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator),
-        patch("app.main_widget.QTimer.singleShot", staticmethod(lambda ms, cb: None)),
+        patch("plugins.qt_frontend.main_widget.ResizeOrchestrator.get_instance", return_value=orchestrator),
+        patch("plugins.qt_frontend.main_widget.QTimer.singleShot", staticmethod(lambda ms, cb: None)),
     ):
         win._sync_all_cards_width()
     assert card.sync_width.call_count >= 1

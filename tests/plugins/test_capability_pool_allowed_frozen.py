@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 
-from app.plugins.capabilities.pool import CapabilityPool
+from drifox_zero.capabilities.pool import CapabilityPool
 
 # 改前基线（2026-11-15，HEAD 21b77723e 之前）：sorted(_allowed()) 的 sha256
 ALLOWED_SHA_BEFORE = "44f77731bbce0f3b3210a51bae9adb15eff432431aa993aadd35233738b9f08d"
@@ -48,7 +48,7 @@ def test_pool_protocol_outputs_unchanged():
     assert sorted(p.group("").keys()) == []  # catalog 无这些测试 ID，组过滤为空
     assert p.legacy("old", "a.one") == 9
     # CapabilityDenied 类型与消息不动：未授权访问仍抛
-    from app.plugins.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.pool import CapabilityDenied
 
     try:
         p["nope"]
@@ -69,7 +69,7 @@ def test_allowed_no_new_set_allocation():
 
 def test_frozen_allowed_survives_spec_reuse():
     """S4×S3 交互：同一 spec 复用出的两个池，frozenset 内容一致且互不混写。"""
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     reg = CapabilityRegistry()
     try:

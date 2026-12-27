@@ -34,7 +34,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import app.main_widget as mw
+import plugins.qt_frontend.main_widget as mw
 
 
 # ============ 源码契约测试（无 Qt 依赖） ============
@@ -68,7 +68,7 @@ def test_m3_undo_fallback_before_warning():
 
 def test_committed_interject_card_is_registered_to_its_message_batch(qapp):
     """插话落入会话后，现有临时卡必须接管正式批次，避免虚拟滚动重复建卡。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     container = QWidget()
     layout = QVBoxLayout(container)

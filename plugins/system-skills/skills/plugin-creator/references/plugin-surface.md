@@ -10,39 +10,15 @@ description: 插件可用面权威清单——装机环境下能 import 什么�
 
 仅在测试进程使用随技能分发的能力目录、注册表和能力池源码。如何为公开能力传入替身、校验声明与调用形态，见 [脱离宿主测试](testing.md#脱离宿主)。
 
-### 为什么必须读这篇
-
-开发时你在源码仓库里，任何模块都打得开、跳得过去。但你交付的用户装的是 `Drifox.exe` + `_internal/`：
-
-```
-DriFox/
-├── Drifox.exe
-└── _internal/
-    ├── app/
-    │   └── resources/          ← 只有 web 资源，没有任何 .py
-    ├── plugins/                ← 41 个插件，含全部技能文档
-    └── *.pyd                   ← 编译后的主程序
-```
-
-实测：`_internal/app/` 下只有 `resources/` 一个子目录，**零 `.py` 文件**。主程序全部编译进 `.pyd`。
-
-所以在技能文档里写主程序内部路径做参考，等于给用户一串查不到的路径。这不是「文档不够详细」，是**指路指到不存在的门**。
-
----
-
 ## 一、插件边界
 
-新插件优先导入 `app.plugins.sdk` 和 `app.plugins.contracts`。组件注册使用宿主传入的 registry，宿主的运行状态与动作使用声明的能力。配置走 `plugin.config.read` 和 `plugin.config.write`。源码仓库的 `tools/plugin_import_guard.py` 负责检查模块边界，通过静态检查也不意味着可以绕过能力池。
+运行时由 `drifox-zero` 引擎加载。配置、存储、会话、工具、IM 和 Qt 都有各自的发布者。开发者通过 `drifox_zero.sdk` 导入公开契约，通过宿主传入的注册入口声明组件，通过能力池调用其他插件的操作。即使在源码分发版能看到其他插件的 Python 文件，也不能跨插件导入这些实现。
 
-系统插件可能依赖内部实现，不能把这些导入照搬给用户插件。不要修改插件类型来绕过检查。控件见 [临时 SDK 清单](sdk-provisional.md)。
+插件可以用相对导入组织自己的代码。系统插件和用户插件都要遵循服务边界。配置读写对应 `plugin.config.read`、`plugin.config.write`。可调用的入口、发布服务的写法与依赖释放流程见 [服务组件](components/services.md)。
 
----
+## 二、SDK 类型和函数
 
-## 二、稳定 SDK 符号（`app.plugins.sdk`）
-
-这是**唯一保证跨版本不破的面**。sdk 的 docstring 写得很明确：
-
-> 收录符号默认**稳定**：主程序保证它存在于本模块、签名与语义不变；要改就得先改这里并在 CHANGELOG 记破坏性变更。
+[稳定 SDK 清单](sdk-api.md) 列出长期支持的名称。下列分组包含可用的辅助接口，使用时用 `sdk_stability(name)` 核对目标版本的稳定状态。
 
 ### 数据契约（跨进程/跨插件序列化依赖）
 
@@ -122,15 +98,15 @@ DriFox/
 ### 怎么用
 
 ```python
-from app.plugins.sdk import estimate_tokens, Colors, caps_for, ToolResult
+from drifox_zero.sdk import estimate_tokens, Colors, caps_for, ToolResult
 ```
 
-**按需加载**：sdk 用 PEP 562 模块级 `__getattr__` 延迟取符号。只用到纯函数的插件不会被迫拉起 Qt 栈（实测 `import app.plugins.sdk` 只 +1 个模块）。
+**按需加载**：sdk 用 PEP 562 模块级 `__getattr__` 延迟取符号。只用到纯函数的插件不会被迫拉起 Qt 栈（实测 `import drifox_zero.sdk` 只 +1 个模块）。
 
 **查稳定性**：
 
 ```python
-from app.plugins.sdk import sdk_stability
+from drifox_zero.sdk import sdk_stability
 print(sdk_stability("ToolResult"))   # 'stable'
 ```
 
@@ -147,12 +123,12 @@ print(sdk_stability("ToolResult"))   # 'stable'
 | 场景 | 入口 |
 |---|---|
 | 有 `ctx`（浮动卡 / 工作台页 / 输入按钮回调 / 工作区页面） | `ctx["capabilities"][cap_id]` |
-| 无 ctx（独立弹窗 / 后台线程 / 模块级） | `from app.plugins.sdk import caps_for; caps_for(cap_id)` |
+| 无 ctx（独立弹窗 / 后台线程 / 模块级） | `from drifox_zero.sdk import caps_for; caps_for(cap_id)` |
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
-notify = caps_for("ui.notify", plugin="my-plugin", surface="ui")
+notify = caps_for("ui.notify", surface="ui")
 if notify:
     notify("插件已加载")
 ```
@@ -161,27 +137,13 @@ if notify:
 
 ---
 
-## 四、`ctx["services"]` 的 19 个服务（补充面）
+## 四、服务与依赖
 
-有 ctx 时还能拿到 `services`，这是更贴近内部实现的通道：
+动态服务 ID 采用 `service.<插件名>:<操作名>`。发布者和消费者分别在自己的清单里列出准确 ID。`*` 不会授予动态服务。原来的 `ctx["services"]` 只用于已存在的兼容映射，新增操作请用 `ctx["capabilities"]`、`pool.inject` 或 `apply(ctx)`。
 
-`get_model_config` `get_provider_config` `get_tool_executor` `get_agent_manager` `get_agent_prompt` `get_tools_schema` `set_workdir` `get_workdir` `sync_working_directory` `conversation_stack` `create_engine_session` `save_messages_to_session` `enter_exclusive_ui_mode` `exit_exclusive_ui_mode` `hide_card` `notify` `send_to_platform` `list_platform_sessions` `list_platforms`
+## 五、契约与注册表
 
-完整说明见 `components/ui-modules.md` 的 EngineHost 一节。
-
-**优先用 capabilities，不够再用 services**。后者不裁剪、不进审计，更贴内部实现。
-
----
-
-## 五、那契约文件呢？能不能读
-
-**能**。`app/plugins/contracts/` 是合法的，`from app.plugins.contracts.storage import SessionStorageEngine` 在装机环境里正常工作——因为 `.pyd` 里包含了这些模块，Python 的 `import` 走的是编译后的模块加载器，不是文件系统路径。
-
-**但你不能「读」它的源码**。装机环境里没有 `.py` 文件，只有编译后的模块。所以「字段定义在某个 .py 里」这种写法对用户是死引用，字段必须抄进正文。
-
-**正确做法**：文档把契约内容**抄进正文**（字段表、方法签名、语义），路径只作为「主程序内部有对应实现」的注记，不作为「你去打开它」的指引。
-
----
+`drifox_zero.sdk` 由已发布的契约组成。例如序列化器可以导入 `SerializeContext` 和 `SerializeResult`。注册组件时使用加载器传给 `register(registry)` 的对象。缺少公开入口时，先查目标版本的能力声明。不能导入私有实现、绕过授权或依赖进程内全局对象。
 
 ## 六、自查你的插件
 
@@ -205,13 +167,6 @@ python tools/plugin_import_guard.py --strict
 
 ---
 
-## 八、已经在文档里的死引用怎么办
+## 八、旧插件迁移
 
-本技能包的文档里仍有指向 `app/core/...` 的路径。区分两种用法：
-
-| 用法 | 该不该保留 |
-|---|---|
-| 「字段定义在 `xxx.py:83`」——让读者去打开 | ❌ 对装机环境无意义，应改为把内容抄进正文 |
-| 「主程序侧对应实现在 `xxx.py`」——说明对应关系 | 🟡 可保留，但要标清「仅源码仓库可见」 |
-
-看到这类路径时，按上表判断。**你需要的所有信息都应该在文档正文里，不该依赖打开源码**。
+已安装扩展可在自身的加载作用域内使用部分旧 SDK 符号。迁移时逐项换成上文的公开契约和能力 ID，并在停用、重新加载、服务恢复三个阶段检查资源交接。旧模块路径仅用于识别待迁移代码。

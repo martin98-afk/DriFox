@@ -6,12 +6,12 @@ import pytest
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture(autouse=True)
 def _reset_tab_manager_singleton():
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -31,7 +31,7 @@ def tm_window(qtbot):
 
 @pytest.fixture
 def add_chat(tm_window, monkeypatch):
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     class Chat(QWidget):
         ai_state_changed = pyqtSignal(str)

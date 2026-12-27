@@ -12,7 +12,7 @@ import pytest
 
 def test_build_ui_capabilities_uses_cache():
     """_build_ui_capabilities 必须有缓存分支（源码级守卫）。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     src = inspect.getsource(mw.OpenAIChatToolWindow._build_ui_capabilities)
     assert "_cap_pool_cache" in src
@@ -24,7 +24,7 @@ def test_window_pool_is_stable_across_calls():
     用哑对象承载 unbound 方法：OpenAIChatToolWindow 不能 __new__ 后直接取属性
     （Qt 运行时检查会抛 RuntimeError）。
     """
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     class _Win:
         _build_ui_capabilities = mw.OpenAIChatToolWindow._build_ui_capabilities
@@ -40,9 +40,9 @@ def test_window_pool_is_stable_across_calls():
 
 def test_project_services_accepts_cached_pool():
     """project_services 对同一池重复投影结果一致（可重入）。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.registries.ui_plugin_registry import project_services
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import project_services
 
     ensure_registered("ui")
     host_fns = {

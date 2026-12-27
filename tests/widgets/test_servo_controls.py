@@ -3,7 +3,7 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QListWidget, QPushButton
 
-from app.widgets.servo_controls import page_dialog
+from plugins.qt_frontend.widgets.servo_controls import page_dialog
 
 
 def _select_event(options, *, multiple=False, selected=None):

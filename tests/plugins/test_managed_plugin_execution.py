@@ -8,13 +8,13 @@ from contextlib import ExitStack
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 
-from app.plugins.capabilities import execution
-from app.plugins.capabilities.injection import defer_ui_injections
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.contracts.capabilities import ManagedCapabilityPoolView
-from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext
+from plugins.foundation.capabilities import execution
+from drifox_zero.capabilities.injection import defer_injections
+from drifox_zero.capabilities.pool import CapabilityDenied
+from plugins.foundation.capabilities import ui_core
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from drifox_zero.contracts.capabilities import ManagedCapabilityPoolView
+from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext
 
 CPU = "task.compute"
 BG = "task.background"
@@ -129,7 +129,7 @@ def test_candidate_tasks_and_lifetime_are_staged_together(reg, commit):
     log = []
     old = caps(reg)
     old.on_dispose(lambda: log.append("old"))
-    with ExitStack() as stack, reg.stage_tool_reload("demo", stack) as publish:
+    with ExitStack() as stack, reg.stage_reload("demo", stack, surface="tool") as publish:
         branch = caps(reg).branch(BG)
         branch.activate(lambda: log.append("start") or (lambda: log.append("end")))
         task = branch[BG](lambda _: log.append("job"))
@@ -149,7 +149,7 @@ def test_candidate_tasks_and_lifetime_are_staged_together(reg, commit):
 
 def test_ui_failure_does_not_start_queued_tasks(reg):
     events = []
-    with defer_ui_injections():
+    with defer_injections():
         child = caps(reg, side="ui").branch(BG)
         child.activate(lambda: events.append(0))
         job = child[BG](lambda _: events.append(1))
@@ -159,7 +159,7 @@ def test_ui_failure_does_not_start_queued_tasks(reg):
 
 @pytest.mark.parametrize("side", ["tool", "ui"])
 def test_real_compute_runs_outside_primary_interpreter_and_returns_to_main(reg, qtbot, side):
-    from app.utils.info_bar_guard import install_guard
+    from plugins.foundation.utils.info_bar_guard import install_guard
 
     install_guard()
 
@@ -283,10 +283,10 @@ def test_component_errors_and_timing_are_attributed(reg):
 def test_real_sdk_schedules_only_published_versions(plugin_reload_host, monkeypatch, component, qtbot):
     import json
 
-    from app.plugins.loaders import plugin_tool_loader as tools
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.tools.registry import ToolRegistry
-    from app.utils.info_bar_guard import install_guard
+    from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.foundation.utils.info_bar_guard import install_guard
     from tools.eol_guard import write_text_keep_eol as write
 
     install_guard()
@@ -299,8 +299,8 @@ def test_real_sdk_schedules_only_published_versions(plugin_reload_host, monkeypa
     monkeypatch.setattr(tools, "ensure_plugin_tool_watcher", lambda: watcher)
     monkeypatch.setattr(UIPluginRegistry, "_instance", ui)
     monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
     calls = []
     surface = "ui" if component == "ui" else "tool"
     reg.register(CPU, ui_core._task_compute, surface=surface)
@@ -314,7 +314,7 @@ def test_real_sdk_schedules_only_published_versions(plugin_reload_host, monkeypa
 
     def load(n, broken=False):
         method = "register_ui" if component == "ui" else "register"
-        code = f"""from app.plugins.sdk import pool_for
+        code = f"""from drifox_zero.sdk import pool_for
 def calculate(data):
     return data.upper()
 def {method}(registry):
@@ -397,7 +397,7 @@ def test_dispatch_failure_malformed_exception_and_retirement(reg, monkeypatch):
     task = run(lambda _: 4, on_done=lambda x: None)
     task._future.result(2)
     assert task.snapshot()["status"] == "error" and not reg._effects
-    with ExitStack() as stack, reg.stage_tool_reload("demo", stack):
+    with ExitStack() as stack, reg.stage_reload("demo", stack, surface="tool"):
         trial = caps(reg)
         for _ in range(10):
             trial[BG](lambda _: None).cancel()
@@ -406,8 +406,8 @@ def test_dispatch_failure_malformed_exception_and_retirement(reg, monkeypatch):
 
 def test_manifest_can_lower_but_not_raise_host_budgets(reg, monkeypatch):
     from types import SimpleNamespace
-    from app.plugins.contracts.manifest_schema import validate_manifest
-    from app.plugins.managers.plugin_manager import PluginManager
+    from drifox_zero.contracts.manifest_schema import validate_manifest
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     limits = {"max_concurrency": 1, "max_outstanding": 2, "max_compute_bytes": 2, "timeout_ms": 1000}
     bad = {"max_concurrency": False, "max_outstanding": -1, "timeout_ms": 10**8, "threads": 1000}

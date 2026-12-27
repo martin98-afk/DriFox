@@ -21,7 +21,7 @@ from .model_profiles_card import ModelProfilesCard
 from .run_bridge import PANEL_ID, SubAgentRunBridge
 from .run_panel import SubAgentRunPanel
 from .session_card import SubAgentSessionCard
-from .session_service import CARD_ID, SERVICE_NAME, SubAgentSessionService
+from .session_service import CARD_ID, SubAgentSessionService
 
 _PLUGIN_NAME = "system-subagent"
 
@@ -61,7 +61,14 @@ def register_ui(registry) -> None:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 会话卡注册失败: {e}")
     try:
-        registry.register_service(SERVICE_NAME, SubAgentSessionService(registry), plugin_name=_PLUGIN_NAME)
+        from drifox_zero.sdk import pool_for
+
+        registry.publish_service(
+            "service.system-subagent:subagent_session",
+            pool_for(surface="ui"),
+            SubAgentSessionService(registry),
+            methods=("show", "hide"),
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 会话服务注册失败: {e}")
     try:

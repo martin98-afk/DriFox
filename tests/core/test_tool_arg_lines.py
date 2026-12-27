@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""编辑类工具流式行数估算测试（app/core/tool_arg_lines.py）"""
+"""编辑类工具流式行数估算测试（plugins/conversation_engine/core/tool_arg_lines.py）"""
 
-from app.core.tools.tool_arg_lines import (
+from plugins.tool_runtime.execution.tool_arg_lines import (
     build_progress_payload,
     count_escaped_newlines,
     estimate_streaming_lines,
@@ -109,7 +109,7 @@ def test_partial_line_number_does_not_inflate_range():
 def test_line_count_matches_splitlines_at_every_chunk_boundary():
     import json
 
-    from app.core.tools.tool_arg_lines import StreamingLineCounter, estimate_parsed_lines
+    from plugins.tool_runtime.execution.tool_arg_lines import StreamingLineCounter, estimate_parsed_lines
 
     for name, args, expected in [
         ("write", {"content": "a\r\nb\r\r\nc\n\n"}, (5, 0)),

@@ -3,7 +3,7 @@
 
 
 def test_contract_importable():
-    from app.plugins.contracts.conversation_stack import ConversationStackFactory
+    from plugins.conversation_engine.contracts.conversation_stack import ConversationStackFactory
 
     assert ConversationStackFactory is not None
 
@@ -12,8 +12,8 @@ def test_real_conversation_core_satisfies_factory_signature():
     """真实 ConversationCore.create 的参数集 ⊆ 契约声明（签名漂移守卫）"""
     import inspect
 
-    from app.core.conversation.core import ConversationCore
-    from app.plugins.contracts.conversation_stack import ConversationStackFactory
+    from plugins.conversation_engine.core.conversation.core import ConversationCore
+    from plugins.conversation_engine.contracts.conversation_stack import ConversationStackFactory
 
     real_params = set(inspect.signature(ConversationCore.create).parameters)
     contract_params = set(inspect.signature(ConversationStackFactory.create_core).parameters)

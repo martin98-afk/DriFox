@@ -13,7 +13,7 @@ from tests.core.test_chat_worker_network_interrupt import (
 
 @pytest.mark.parametrize("failure", [ConnectionResetError, httpx.ConnectError])
 def test_pre_response_disconnect_retries_without_previous_tool_call(monkeypatch, failure):
-    from app.core.workers.error_handler import retry_helper
+    from plugins.conversation_engine.core.workers.error_handler import retry_helper
 
     worker = _make_worker()
     client = FakeClient()
@@ -37,7 +37,7 @@ def test_pre_response_disconnect_retries_without_previous_tool_call(monkeypatch,
 
 
 def test_late_reset_after_response_does_not_restart_the_model():
-    from app.plugins.contracts.request_control import current_request
+    from plugins.conversation_engine.contracts.request_control import current_request
 
     worker = _make_worker()
     client = FakeClient()

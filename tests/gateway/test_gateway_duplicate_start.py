@@ -9,7 +9,7 @@ _running 仍为 False）→ 两个轮询任务并存 → 同一条消息被消�
 
 import asyncio
 
-from app.gateway.base import BasePlatformAdapter, ChatInfo, SendResult
+from plugins.integrations.gateway.base import BasePlatformAdapter, ChatInfo, SendResult
 
 
 class _SlowConnectAdapter(BasePlatformAdapter):

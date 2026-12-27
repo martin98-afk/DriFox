@@ -21,6 +21,10 @@ if __name__ == "__main__":
         for stream in (sys.stdin, sys.stdout, sys.stderr):
             if stream is not None and not stream.isatty():
                 stream.reconfigure(encoding="utf-8")
-    from app.cli import main
+    from pathlib import Path
+    from drifox_zero import configure
 
-    main()
+    configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
+    from drifox_zero.application import launch
+
+    launch("cli")

@@ -13,13 +13,12 @@ gateways/model_adapters/loop_policies/storages/serializers 全覆盖。
 from unittest.mock import MagicMock
 
 import pytest
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 from PyQt5.QtCore import QObject
 
 
 def _make_host():
     svc = PluginHostService.__new__(PluginHostService)
-    QObject.__init__(svc)
     svc._agent_manager = None
     return svc
 
@@ -37,7 +36,7 @@ class _FakePlugin:
 
 def _build_backend():
     """最小 ChatBackend 实例（不跑 __init__ 全链）"""
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     backend = _make_host()
     backend._agent_manager = None
@@ -49,7 +48,7 @@ def _install_pm(monkeypatch, components: dict, plugin_name: str):
     pm.is_initialized.return_value = True
     pm.get_plugin.return_value = _FakePlugin(components)
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         lambda: pm,
         raising=True,
     )
@@ -65,7 +64,7 @@ def gateway_reload_spies(monkeypatch, bind_im_manager):
 
     watcher = MagicMock()
     monkeypatch.setattr(
-        "app.plugins.loaders.runtime_component_loader.ensure_gateway_watcher",
+        "plugins.extension_host.loaders.runtime_component_loader.ensure_gateway_watcher",
         lambda: watcher,
     )
     return mgr, watcher
@@ -88,7 +87,7 @@ def test_reload_new_plugin_dispatches_gateways(monkeypatch, gateway_reload_spies
 
 def test_reload_new_plugin_dispatches_storages_and_serializers(monkeypatch):
     """同构缺陷连带验证：storages/serializers 也在 __NEW__ 分派集合内"""
-    from app.plugins.loaders import runtime_component_loader as rcl
+    from plugins.extension_host.loaders import runtime_component_loader as rcl
 
     storage_watcher = MagicMock()
     serializer_watcher = MagicMock()

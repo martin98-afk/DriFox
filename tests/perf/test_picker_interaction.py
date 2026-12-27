@@ -5,8 +5,8 @@ from time import perf_counter
 
 import pytest
 
-from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = pytest.mark.perf
 

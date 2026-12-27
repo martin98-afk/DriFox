@@ -25,9 +25,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome
-from app.plugins.sdk import cfg_int, offload_skip_tools, tool_registry_api
+from drifox_zero.sdk import CACHE_NONE, STAGE_INGEST, TierOutcome, cfg_int, offload_skip_tools, tool_registry_api, use
 from loguru import logger
+
+tool_result_persister = use("service.tool_runtime:tool_result_persister")
 
 _CHARS_PER_TOKEN = 4  # 节省字符 → token 的粗算口径（仅用于 stats 统计）
 
@@ -35,6 +36,7 @@ _CHARS_PER_TOKEN = 4  # 节省字符 → token 的粗算口径（仅用于 stats
 def _tool_api(kind: str = "read"):
     """工具注册表只读面 / 注入面（实现见 sdk.tool_registry_api）。"""
     return tool_registry_api(kind, module_globals=globals())
+
 
 class ToolOffloadTier:
     id = "tool_offload"
@@ -56,11 +58,8 @@ class ToolOffloadTier:
         # 能力面在循环外取一次：_tool_api 每次都要经能力池 + 调用方插件名
         # 推断，按条调用时长会话累积成主线程数百 ms 阻塞。
         api = _tool_api("read")
-        from app.core.tools.tool_result_persister import (
-            _HARD_PERSIST_LIMIT,
-            is_command_failure,
-            needs_persist,
-        )
+        from drifox_zero.sdk import HARD_PERSIST_LIMIT as _HARD_PERSIST_LIMIT
+        from drifox_zero.sdk import is_command_failure, needs_persist
 
         error_threshold = cfg_int("command_error_threshold", 4000)
         acc = 0
@@ -90,23 +89,27 @@ class ToolOffloadTier:
         single = cfg_int("single_result_threshold", 50_000)
         total = cfg_int("message_total_threshold", 200_000)
         # 阈值打通：插件配置直达 persister 判定（process 不再用模块常量兜底）
-        from app.core.tools.tool_result_persister import ToolResultPersister
+
 
         skip = offload_skip_tools()
         api = _tool_api("read")
         results = list(view.messages)
         indices = [
-            i for i, msg in enumerate(results)
+            i
+            for i, msg in enumerate(results)
             if not msg.get("_context_ingested") and not self._skip(msg.get("name", ""), skip, api)
         ]
         batch = [dict(results[i]) for i in indices]
         artifact_root = getattr(view, "artifact_root", None)
         persister = (
-            ToolResultPersister(view.session_id, app_data_root=artifact_root)
-            if artifact_root is not None else ToolResultPersister(view.session_id)
+            tool_result_persister.ToolResultPersister(view.session_id, app_data_root=artifact_root)
+            if artifact_root is not None
+            else tool_result_persister.ToolResultPersister(view.session_id)
         )
         processed, stats = persister.process(
-            batch, single_threshold=single, total_threshold=total,
+            batch,
+            single_threshold=single,
+            total_threshold=total,
             command_error_threshold=cfg_int("command_error_threshold", 4000),
         )
         for i, msg in zip(indices, processed):

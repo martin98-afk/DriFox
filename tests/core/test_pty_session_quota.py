@@ -18,7 +18,7 @@ import pytest
 
 def _read_pty_source() -> str:
     root = Path(__file__).resolve().parent.parent.parent
-    return (root / "app" / "tools" / "pty_session.py").read_text(encoding="utf-8")
+    return (root / "plugins" / "tool_runtime" / "toolkit" / "pty_session.py").read_text(encoding="utf-8")
 
 
 def test_pty_uses_create_quota_job():
@@ -41,10 +41,10 @@ def test_pty_no_longer_bare_constructs_process_job():
 def test_pty_import_is_lazy():
     """延迟 import：避免 pty_session 加载时拖入 command_runtime 的重依赖"""
     src = _read_pty_source()
-    # 顶层不得有 from app.tools.command_runtime import ...
-    top_lines = [line for line in src.splitlines() if line.startswith("from app.tools.command_runtime")]
+    # 顶层不得有 from plugins.tool_runtime.toolkit.command_runtime import ...
+    top_lines = [line for line in src.splitlines() if line.startswith(("from .command_runtime", "from plugins.tool_runtime.toolkit.command_runtime"))]
     assert not top_lines, f"create_quota_job 必须函数内延迟 import，实际顶层: {top_lines}"
-    assert "from app.tools.command_runtime import create_quota_job" in src
+    assert "from .command_runtime import create_quota_job" in src
 
 
 def test_pty_job_none_is_tolerated():
@@ -56,9 +56,9 @@ def test_pty_job_none_is_tolerated():
 @pytest.mark.skipif(sys.platform != "win32", reason="ProcessJob 仅 Windows 支持")
 def test_create_quota_job_reads_job_limits(monkeypatch):
     """端到端：create_quota_job 从 SandboxConfig 读三限额"""
-    from app.tools import command_runtime
-    from app.tools.process_job import ProcessJob
-    from app.tools.sandbox import SandboxConfig
+    from plugins.tool_runtime.toolkit import command_runtime
+    from plugins.tool_runtime.toolkit.process_job import ProcessJob
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
 
     if not ProcessJob.is_supported():
         pytest.skip("本机 ProcessJob 不可用")
@@ -81,14 +81,14 @@ def test_create_quota_job_reads_job_limits(monkeypatch):
 
 def test_create_quota_job_falls_back_on_bad_config(monkeypatch):
     """配额读取失败 → 不抛异常（回退无限额 Job 或 None，均属可接受降级）"""
-    from app.tools import command_runtime
-    from app.tools.process_job import ProcessJob
+    from plugins.tool_runtime.toolkit import command_runtime
+    from plugins.tool_runtime.toolkit.process_job import ProcessJob
 
     class _Boom:
         def get(self, key):
             raise RuntimeError("boom")
 
-    import app.tools.sandbox as sandbox_mod
+    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod.SandboxConfig, "get_instance", staticmethod(lambda: _Boom()))
     result = command_runtime.create_quota_job()
@@ -104,7 +104,7 @@ def test_create_quota_job_falls_back_on_bad_config(monkeypatch):
 
 def test_spawn_session_signature_unchanged():
     """回归：_spawn_session 签名未被改动（内部实现可换）"""
-    from app.tools.pty_session import PtyShellSession
+    from plugins.tool_runtime.toolkit.pty_session import PtyShellSession
 
     sig = inspect.signature(PtyShellSession._spawn_session)
     assert list(sig.parameters) == ["self"]

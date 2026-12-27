@@ -30,7 +30,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.message_card import MessageCard, PlainTextViewer
+from plugins.qt_frontend.widgets.message_card import MessageCard, PlainTextViewer
 
 _LONG_TEXT = (
     "这是一条比较长的用户消息，用来测试气泡在宽度变化时高度是否能自动跟随。"

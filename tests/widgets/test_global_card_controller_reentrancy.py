@@ -30,8 +30,8 @@ def _ensure_qapp():
 @pytest.fixture(autouse=True)
 def _reset_singletons():
     """重置 CardManager 与 controller 单例，避免测试间污染"""
-    from app.widgets.cards.card_manager import CardManager
-    from app.widgets.cards import global_card_controller as gcc
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.widgets.cards import global_card_controller as gcc
 
     CardManager.reset_instance()
     gcc._controller = None
@@ -52,14 +52,14 @@ class _FakeContainer:
 
 def _make_controller(monkeypatch, fake_llm_cls):
     """构造一个 GlobalCardController，并把 LLMSettingsCard / HookManager 替换为 fake"""
-    from app.widgets.cards import global_card_controller as gcc
-    from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
+    from plugins.qt_frontend.widgets.cards import global_card_controller as gcc
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
 
     fake_tab = object()  # LLMSettingsCard 的 parent，仅透传
     container = _FakeContainer()
 
-    monkeypatch.setattr("app.widgets.cards.settings.llm_settings_card.LLMSettingsCard", fake_llm_cls)
-    monkeypatch.setattr("app.core.hooks.hook_manager.HookManager", object)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.cards.settings.llm_settings_card.LLMSettingsCard", fake_llm_cls)
+    monkeypatch.setattr("plugins.conversation_engine.core.hooks.hook_manager.HookManager", object)
 
     ctrl = gcc.GlobalCardController(fake_tab, container)
     mgr = CardManager.get_instance()
@@ -69,8 +69,8 @@ def _make_controller(monkeypatch, fake_llm_cls):
 def test_ensure_settings_popup_no_duplicate_on_reentry(qtbot, monkeypatch):
     """重入（构造期间再次调用 ensure_settings_popup）只构建一张卡"""
     _ensure_qapp()
-    from app.widgets.cards import global_card_controller as gcc
-    from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+    from plugins.qt_frontend.widgets.cards import global_card_controller as gcc
+    from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
     instances = []
 
@@ -134,7 +134,7 @@ def test_ensure_settings_popup_no_duplicate_on_reentry(qtbot, monkeypatch):
     # CardManager 注册的是同一实例
     win_data = mgr._window_data[GLOBAL_WINDOW_ID]
     assert (
-        win_data["cards"][__import__("app.widgets.cards.card_manager", fromlist=["ContainerType"]).ContainerType.TOP][
+        win_data["cards"][__import__("plugins.qt_frontend.widgets.cards.card_manager", fromlist=["ContainerType"]).ContainerType.TOP][
             "settings"
         ]
         is instances[0]
@@ -144,7 +144,7 @@ def test_ensure_settings_popup_no_duplicate_on_reentry(qtbot, monkeypatch):
 def test_ensure_settings_popup_reentry_after_build_is_noop(qtbot, monkeypatch):
     """构建完成后再次调用 ensure_settings_popup 不重建（守卫仍生效）"""
     _ensure_qapp()
-    from app.widgets.cards import global_card_controller as gcc
+    from plugins.qt_frontend.widgets.cards import global_card_controller as gcc
 
     instances = []
 

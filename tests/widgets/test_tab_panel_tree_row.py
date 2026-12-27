@@ -14,14 +14,14 @@ from unittest.mock import patch
 import pytest
 from PyQt5.QtCore import QEvent
 
-from app.utils.design_tokens import scale_font_size
-from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel, TreeNodeSpec
-from app.widgets.workspace_tree import _SCROLLBAR_RESERVE, KIND_PROJECT, KIND_WIDGET, tree_content_left
+from plugins.qt_frontend.utils.design_tokens import scale_font_size
+from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel, TreeNodeSpec
+from plugins.qt_frontend.widgets.workspace_tree import _SCROLLBAR_RESERVE, KIND_PROJECT, KIND_WIDGET, tree_content_left
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定列表模式：TabPanel 会恢复上次持久化模式（本地存了 tree 会误判）
     p.set_mode(PANEL_MODE_LIST, persist=False)
@@ -102,7 +102,7 @@ def test_tree_row_selected_paints_tint(panel, monkeypatch):
     from PyQt5.QtGui import QColor
 
     accent = QColor(16, 136, 204)
-    monkeypatch.setattr("app.widgets.tab_panel._ACCENT_TINT", accent)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.tab_panel._ACCENT_TINT", accent)
     item = _add_tab(panel)
     item.set_tree_row(True)
     item.set_selected(True)

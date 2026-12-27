@@ -118,6 +118,8 @@ uv run python main.py
 <details>
 <summary><strong>命令行、离屏自测与开发文档</strong></summary>
 
+插件引擎 [drifox-zero](drifox-zero/README.md) 可以独立运行。桌面界面位于 `plugins/qt_frontend/`，对话和会话由 `plugins/conversation_engine/` 提供。参见[插件架构与 Qt 热重载](docs/plugins/drifox-zero.md)。
+
 配置好模型后，可以从终端对当前目录提问。加上 `--jsonl` 会逐行输出工具调用和回复等事件。
 
 ```bash
@@ -128,6 +130,7 @@ uv run python cli.py chat -w . -z "项目的测试入口在哪里？" --jsonl
 
 ```bash
 uv run python -m tools.ui_selftest --case history
+uv run python tools/verify_zero_reload.py --artifacts /tmp/drifox-reload
 uv run pytest tests/ -x
 uv run pytest tests/ui -m ui
 ```

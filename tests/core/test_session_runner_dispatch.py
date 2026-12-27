@@ -7,10 +7,10 @@ stop()/forget_session() 优先走 ``runner.stop(request_id)``；无 runner 时�
 """
 from __future__ import annotations
 
-from app.core.conversation import events as ev
-from app.core.conversation.activity import ActivityState
-from app.core.conversation.runtime import RuntimePolicy
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation import events as ev
+from plugins.conversation_engine.core.conversation.activity import ActivityState
+from plugins.conversation_engine.core.conversation.runtime import RuntimePolicy
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 class _Clock:

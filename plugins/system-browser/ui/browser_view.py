@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import Qt, QUrl, pyqtSignal
 
-from app.plugins.sdk import WebView
+from drifox_zero.sdk import WebView
 
 from .paths import profile_dir
 
@@ -13,7 +13,7 @@ _PAGE_COMPAT_SCRIPT = Path(__file__).with_name("page_compat.js").read_text(encod
 
 def _browser_owner(remote):
     """远程页挂系统浏览器专用持久宿主（登录态跨会话保留），本地页沿用插件宿主。"""
-    from app.widgets.servo_view import browser_servo_owner, plugin_servo_owner
+    from drifox_zero.sdk import browser_servo_owner, plugin_servo_owner
 
     if not remote:
         return plugin_servo_owner(remote=False)

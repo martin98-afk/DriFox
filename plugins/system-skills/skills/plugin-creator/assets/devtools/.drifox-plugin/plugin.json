@@ -13,6 +13,7 @@
   "api_version": 2,
   "capabilities": [
     "plugin.read",
+    "service.qt_frontend:inspect",
     "plugin.log",
     "tool.read",
     "command.read",

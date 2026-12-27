@@ -12,7 +12,7 @@
 ## 修法（本测试的断言基准）
 **不剥 focusPolicy**：macOS 实测只有 ``StrongFocus(11)`` / ``WheelFocus(15)``
 能被 Tab 命中，剥掉 ClickFocus 后 policy=1/3/9/13 的按钮全部退出 Tab 链。
-改为 ``FocusIn`` 时按 reason 释放焦点（见 ``app/utils/click_focus_guard.py``）。
+改为 ``FocusIn`` 时按 reason 释放焦点（见 ``plugins/qt_frontend/utils/click_focus_guard.py``）。
 
 ## 为什么用 window fixture
 Qt 里 ``setFocus()`` 只在所属窗口是活动窗口时生效；裸 ``QWidget()`` 永远
@@ -39,8 +39,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.utils import click_focus_guard
-from app.utils.click_focus_guard import _COMMAND_BUTTONS, _DROP_REASONS
+from plugins.qt_frontend.utils import click_focus_guard
+from plugins.qt_frontend.utils.click_focus_guard import _COMMAND_BUTTONS, _DROP_REASONS
 
 
 @pytest.fixture()

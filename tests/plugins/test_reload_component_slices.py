@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from app.plugins.kernel import get_reloader_registry
+from drifox_zero.kernel import get_reloader_registry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "split-demo"

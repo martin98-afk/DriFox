@@ -31,7 +31,7 @@ from itertools import islice, takewhile
 from pathlib import Path
 from typing import Dict, Optional
 
-from app.plugins.sdk import ToolResult, check_restricted_write
+from drifox_zero.sdk import ToolResult, check_restricted_write
 
 def _normalize_edits(raw):
     """兼容宿主 JSON 文本，但禁止丢弃坏项后部分提交。"""
@@ -1595,7 +1595,7 @@ def _render_edit_diff_body(result, tool_name, tool_args, success):
     import os
 
 
-    from app.plugins.sdk import (
+    from drifox_zero.sdk import (
         global_font_family,
         get_font_family_css,
         html_escape,

@@ -19,14 +19,11 @@ from PyQt5.QtWidgets import (
     QStyledItemDelegate,
 )
 
-from app.core.team.team_manager import TeamManager
-from app.plugins.sdk import AppIcon
-from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
-from app.utils.color_parse import parse_color
-from app.utils.utils import get_unified_font
-from app.utils.design_tokens import scale_font_size
-from app.widgets.tab_panel import _stable_text_hue
-from app.widgets.team_member_tray import Member, TeamMemberTray
+from drifox_zero.sdk import AppIcon, Colors, TeamManager, font_size_css, get_unified_scrollbar_style, parse_color
+from drifox_zero.sdk import get_unified_font
+from drifox_zero.sdk import scale_font_size
+from drifox_zero.sdk import stable_text_hue as _stable_text_hue
+from drifox_zero.sdk import Member, TeamMemberTray
 
 
 def session_id(window):
@@ -367,15 +364,11 @@ class TeamDrawers:
             if st != "idle":
                 return st
         try:
-            from app.core.conversation.service import ConversationService
+            from drifox_zero.sdk import caps_for
 
-            row = ConversationService.get_instance().activity(sid)
-            if row is not None:
-                return {
-                    "running": "streaming",
-                    "waiting_answer": "question",
-                    "error": "error",
-                }.get(str(getattr(row, "state", "") or ""), "idle")
+            activity = caps_for("conversation.activity", surface="ui")
+            if activity:
+                return activity["states"]().get(sid, "idle")
         except Exception:
             pass
         return "idle"

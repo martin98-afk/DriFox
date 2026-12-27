@@ -10,7 +10,7 @@ import pytest
 
 
 def _fresh_store(tmp_path):
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     SessionStore._instance = None
     store = SessionStore(str(tmp_path))
@@ -26,8 +26,8 @@ def store(tmp_path):
         s.close()
     except Exception:
         pass
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None

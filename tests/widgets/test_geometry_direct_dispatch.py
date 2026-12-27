@@ -29,7 +29,7 @@ def qapp():
 
 @pytest.fixture()
 def viewer(qapp):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     v = CodeWebViewer()
     yield v

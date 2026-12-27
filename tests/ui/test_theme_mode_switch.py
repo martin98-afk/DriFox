@@ -6,14 +6,14 @@ from pathlib import Path
 import pytest
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QLineEdit
-from app.ui import isDarkTheme
+from plugins.qt_frontend.qt import isDarkTheme
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, WindowInfo, WorkbenchTabInfo
-from app.utils import theme_mode
-from app.utils.design_tokens import Colors, card_container_surface_color, make_card_content_opaque, opaque_surface_color
-from app.utils.theme_manager import theme_manager
-from app.utils.theme_refresh import ThemeRefreshCoordinator
-from app.widgets.plugin_window import PluginWindow
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry, WindowInfo, WorkbenchTabInfo
+from plugins.qt_frontend.utils import theme_mode
+from plugins.qt_frontend.utils.design_tokens import Colors, card_container_surface_color, make_card_content_opaque, opaque_surface_color
+from plugins.qt_frontend.utils.theme_manager import theme_manager
+from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
+from plugins.qt_frontend.widgets.plugin_window import PluginWindow
 from tools.ui_driver import place_offscreen
 
 pytestmark = pytest.mark.ui

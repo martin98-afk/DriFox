@@ -55,7 +55,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import SearchLineEdit
+from drifox_zero.sdk import SearchLineEdit
 
 from .detail_panel import DetailPanel
 from .request_inspector import RequestInspector
@@ -72,7 +72,7 @@ from .trace_models import (
 )
 from .turn_list_widget import TurnListWidget
 
-from app.plugins.sdk import tool_registry_api
+from drifox_zero.sdk import tool_registry_api
 
 TOP_BAR_H = 54
 BOTTOM_BAR_H = 30
@@ -87,7 +87,7 @@ _PLUGIN_NAME = "agent_trace"
 
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -427,7 +427,7 @@ class TraceCardWidget(QWidget):
         # 对测试 FakeMainWidget 或极简宿主，兜底订阅 UIEventBus 并保存句柄以便 close/销毁清理。
         if not subscribed_roles:
             try:
-                from app.plugins.sdk import UIEventBus
+                from drifox_zero.sdk import UIEventBus
 
                 bus = UIEventBus.get_instance()
                 bus.subscribe("tab_switched", _on_tab_switched)

@@ -26,8 +26,11 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from drifox_zero.sdk import use
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+
+ui_registry = use("service.qt_frontend:registry")
 
 _TICK_MS = 1000
 _CONFIG_PLUGIN = "system-question"
@@ -98,9 +101,9 @@ class QuestionTimeoutController(QObject):
 
     def _windows(self) -> Dict[str, Any]:
         try:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-            registry = UIPluginRegistry.get_instance()
+
+            registry = ui_registry()
             if registry is None:
                 return {}
             return dict(getattr(registry, "_window_main_widgets", {}) or {})
@@ -168,7 +171,7 @@ class QuestionTimeoutController(QObject):
     @staticmethod
     def _build_pool(widget: Any) -> Any:
         try:
-            from app.plugins.sdk import pool_for
+            from drifox_zero.sdk import pool_for
 
             return pool_for(_CONFIG_PLUGIN, surface="ui", host=widget)
         except Exception as e:  # noqa: BLE001
@@ -192,7 +195,7 @@ class QuestionTimeoutController(QObject):
             action = str(read("question_timeout_action", "none") or "none").strip()
             try:
                 sec = int(float(read("question_timeout_sec", 120)))
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 sec = 120
             model = str(read("question_timeout_model", "") or "").strip()
         except Exception as e:  # noqa: BLE001 - 配置读取失败按不超时处理
@@ -265,7 +268,7 @@ class QuestionTimeoutController(QObject):
             raw_index = payload.get("index")
             try:
                 page_index = int(raw_index) if raw_index is not None else None
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 page_index = None
             if page_index is not None and page_index == session.page_index:
                 return
@@ -429,8 +432,7 @@ class QuestionTimeoutController(QObject):
                     return c
                 if isinstance(c, list):
                     return " ".join(
-                        str(b.get("text") or b.get("content") or "")
-                        for b in c if isinstance(b, dict)
+                        str(b.get("text") or b.get("content") or "") for b in c if isinstance(b, dict)
                     ).strip()
                 return ""
 
@@ -489,9 +491,11 @@ class QuestionTimeoutController(QObject):
         prompt = (
             "你是桌面 AI 助手的代理。主 AI 向用户提了问题，用户超时未回答，请代用户给出最合理的回答。\n\n"
             + self._build_context_block(pool, session_id)
-            + "待回答问题（index 为题目序号）：\n" + "\n".join(lines) + "\n\n"
+            + "待回答问题（index 为题目序号）：\n"
+            + "\n".join(lines)
+            + "\n\n"
             "输出格式（程序解析，必须严格遵守）：\n"
-            '你的回复第一个字符必须是 {，最后一个字符必须是 }。\n'
+            "你的回复第一个字符必须是 {，最后一个字符必须是 }。\n"
             '格式：{"answers": [{"index": 0, "answer": "回答内容"}]}\n'
             "有选项时优先输出选项 label；answer 不超过 100 字；任何解释性文字都会导致解析失败。"
         )
@@ -510,13 +514,13 @@ class QuestionTimeoutController(QObject):
         answers = snap.get("answers") or {}
         ai_answers: Dict[int, str] = {}
         try:
-            data = json.loads(raw.strip()[raw.strip().find("{"): raw.strip().rfind("}") + 1])
+            data = json.loads(raw.strip()[raw.strip().find("{") : raw.strip().rfind("}") + 1])
             for item in data.get("answers") or []:
                 if not isinstance(item, dict):
                     continue
                 try:
                     index = int(item.get("index"))
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     continue
                 answer = str(item.get("answer") or "").strip()
                 if answer:

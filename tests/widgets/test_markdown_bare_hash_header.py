@@ -21,7 +21,7 @@ _sanitize_incomplete_markdown 入口处调用 _escape_bare_hash_headers：把
 （全量 / 差量段 / 尾部行内 / worker / viewer / block）的共同入口，一处补齐全线生效。
 """
 
-from app.widgets.card_render_core import (
+from plugins.qt_frontend.widgets.card_render_core import (
     _escape_bare_hash_headers,
     _render_markdown_to_html_cached_impl,
     _sanitize_incomplete_markdown,

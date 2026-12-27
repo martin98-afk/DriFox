@@ -21,7 +21,7 @@ setStyleSheet）。改为 `obj.children()` 直接子级 + isinstance(QWidget) �
 from PyQt5.QtCore import QObject
 from PyQt5.QtWidgets import QLabel, QWidget
 
-from app.utils.theme_style import bind_theme_qss, replay_theme_qss
+from plugins.qt_frontend.utils.theme_style import bind_theme_qss, replay_theme_qss
 
 _PLACEHOLDER_QSS = "QWidget { background: transparent; }"  # 非空串：空串会被 apply 跳过
 

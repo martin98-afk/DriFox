@@ -2,8 +2,8 @@
 
 import pytest
 
-from app.widgets.card_viewers import CodeWebViewer
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.message_card import (
     _PHYSICAL_TEXTURE_LIMIT,
     _logical_height_cap,
     _logical_height_cap_for_area,
@@ -74,8 +74,8 @@ def test_full_reply_scrolls_with_chat_and_hits_visible_content(qtbot):
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要构建 drifox-servo-host")
@@ -175,8 +175,8 @@ def test_streaming_card_reflows_during_window_resize(qtbot):
     import pytest
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要构建 drifox-servo-host")
@@ -217,8 +217,8 @@ def test_streaming_card_reflows_during_window_resize(qtbot):
 def test_card_shrinks_on_overflowing_details_toggle(qtbot, streaming):
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要构建 drifox-servo-host")
@@ -273,8 +273,8 @@ def test_card_shrinks_on_overflowing_details_toggle(qtbot, streaming):
 
 
 def test_consecutive_folds_settle_both_bodies(qtbot):
-    from app.widgets.message_card import MessageCard
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要构建 drifox-servo-host")

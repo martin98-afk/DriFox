@@ -228,7 +228,7 @@ def test_import_payload_and_apply_roundtrip(qtbot, monkeypatch):
     monkeypatch.setattr(page.CapabilityPage, "_create_view", lambda self: setattr(self, "_view", None))
     monkeypatch.setattr(page.CapabilityPage, "load", lambda self: None)
     host = MagicMock()
-    with patch("app.core.services.plugin_host_service.PluginHostService.get_instance", return_value=host):
+    with patch("plugins.extension_host.host.PluginHostService.get_instance", return_value=host):
         panel = page.CapabilityPage()
     qtbot.addWidget(panel)
     pm = MagicMock()

@@ -17,17 +17,17 @@
 
 import pytest
 
-from app.gateway.base import BasePlatformAdapter, SendResult
-from app.plugins.contracts.gateway_platform import GatewayPlatformDef
-from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
-import system_im_core.manager as mgr_mod
+from plugins.integrations.gateway.base import BasePlatformAdapter, SendResult
+from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
+from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
+import im_services.core.manager as mgr_mod
 
 
 @pytest.fixture
 def isolated_singletons(monkeypatch):
     """重置 manager 与 registry 的全局单例，避免测试间相互污染。"""
     monkeypatch.setattr(mgr_mod, "_manager_instance", None)
-    import app.plugins.registries.gateway_platform_registry as reg_mod
+    import plugins.integrations.registries.gateway_platform_registry as reg_mod
 
     monkeypatch.setattr(reg_mod, "_instance", None)
     yield
@@ -62,7 +62,7 @@ class _FakeAdapter(BasePlatformAdapter):
         return SendResult(success=True)
 
     async def get_chat_info(self, chat_id: str):
-        from app.gateway.base import ChatInfo
+        from plugins.integrations.gateway.base import ChatInfo
 
         return ChatInfo()
 

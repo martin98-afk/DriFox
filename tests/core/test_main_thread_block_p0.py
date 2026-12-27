@@ -30,8 +30,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 def test_compact_process_heap_uses_throttled_governor(monkeypatch):
     """cleanup 路径必须调 memory_governor 的节流版，不得裸调 gc.collect(2)。"""
-    import app.core.infra.memory_governor as mg
-    from app.core.workers import chat_worker as cw
+    import plugins.foundation.infra.memory_governor as mg
+    from plugins.conversation_engine.core.workers import chat_worker as cw
 
     calls = []
     monkeypatch.setattr(mg, "_compact_process_heap_after_cleanup", lambda *a, **k: calls.append(1))
@@ -46,8 +46,8 @@ def test_compact_process_heap_uses_throttled_governor(monkeypatch):
 
 def test_compact_process_heap_skips_under_pytest(monkeypatch):
     """pytest 环境仍跳过（守卫语义不变，避免拖慢测试套件）。"""
-    import app.core.infra.memory_governor as mg
-    from app.core.workers import chat_worker as cw
+    import plugins.foundation.infra.memory_governor as mg
+    from plugins.conversation_engine.core.workers import chat_worker as cw
 
     calls = []
     monkeypatch.setattr(mg, "_compact_process_heap_after_cleanup", lambda *a, **k: calls.append(1))
@@ -71,7 +71,7 @@ class _FakeClient:
 
 
 def _bare_worker():
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker.__new__(OpenAIChatWorker)
     w._stream_lock = threading.RLock()
@@ -128,7 +128,7 @@ class _FakeStore:
 
 
 def _bare_history_manager():
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     m = HistoryManager.__new__(HistoryManager)
     m._use_sqlite = True
@@ -194,7 +194,7 @@ class _SlowThread:
 
 
 def _bare_plugin_host():
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
 
     svc = PluginHostService.__new__(PluginHostService)
     svc._plugin_watcher_refcount = 1

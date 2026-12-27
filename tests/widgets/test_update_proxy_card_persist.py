@@ -16,15 +16,15 @@ from pathlib import Path
 
 import pytest
 
-from app.ui import InfoBar
-from app.utils import update_proxy
-from app.utils.config import Settings
+from plugins.qt_frontend.qt import InfoBar
+from plugins.foundation.utils import update_proxy
+from plugins.foundation.utils.config import Settings
 
 
 @pytest.fixture
 def proxy_writer(qapp, monkeypatch):
     """绑定生产 LLMSettingsCard 的代理 writer 到轻量 host（不构造重型设置弹窗）。"""
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     cfg = Settings.get_instance()
     cfg.set(cfg.update_proxy_mode, update_proxy.MODE_DIRECT, save=True)

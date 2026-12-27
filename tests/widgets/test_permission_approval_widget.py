@@ -40,7 +40,7 @@ def _make_card(
     preview_payload 用 sentinel 区分「未传参（默认给一个载荷）」与
     「显式传 None（无载荷，预览按钮应隐藏）」。
     """
-    from app.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
+    from plugins.qt_frontend.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
 
     card = PermissionApprovalWidget()
     card.show_request(
@@ -122,7 +122,7 @@ def test_deny_with_reason_carries_text(qapp, monkeypatch):
     got = _collect(card)
 
     monkeypatch.setattr(
-        "app.widgets.cards.floating.permission_approval_widget.QInputDialog.getText",
+        "plugins.qt_frontend.widgets.cards.floating.permission_approval_widget.QInputDialog.getText",
         staticmethod(lambda *a, **k: ("别删这个目录", True)),
     )
     card._on_deny_with_reason(None)
@@ -134,7 +134,7 @@ def test_deny_with_reason_cancelled_no_emit(qapp, monkeypatch):
     card = _make_card()
     got = _collect(card)
     monkeypatch.setattr(
-        "app.widgets.cards.floating.permission_approval_widget.QInputDialog.getText",
+        "plugins.qt_frontend.widgets.cards.floating.permission_approval_widget.QInputDialog.getText",
         staticmethod(lambda *a, **k: ("", False)),
     )
     card._on_deny_with_reason(None)
@@ -407,7 +407,7 @@ def test_digit_shortcuts_removed(qapp):
 def test_remember_menu_is_round_menu(qapp):
     """记住菜单必须跟随 qfluentwidgets 主题，不得回归原生 QMenu（已由
     test_remember_menu_is_checkable_menu 覆盖类型与时序，此处保留主题继承断言）"""
-    from app.widgets.rounded_menu import RoundedMenu as RoundMenu
+    from plugins.qt_frontend.widgets.rounded_menu import RoundedMenu as RoundMenu
 
     card = _make_card()
     menu = card._build_remember_menu()
@@ -421,7 +421,7 @@ def test_remember_menu_is_checkable_menu(qapp):
     原生 QMenu 不跟随主题（深色下白底割裂）；RoundMenu 跟随主题但其
     delegate 无勾选指示器，setChecked 渲染零像素差异（选中态不可见）。
     """
-    from app.ui.menus import CheckableMenu
+    from plugins.qt_frontend.qt.menus import CheckableMenu
 
     card = _make_card()
     menu = card._build_remember_menu()
@@ -562,7 +562,7 @@ def test_remember_menu_items_present(qapp):
 
 def test_remember_menu_danger_shows_hint(qapp):
     """danger 档位：说明行随禁用的会话项一起出现（解释它为何不能选）"""
-    from app.widgets.cards.floating.permission_approval_widget import _DANGER_SESSION_HINT
+    from plugins.qt_frontend.widgets.cards.floating.permission_approval_widget import _DANGER_SESSION_HINT
 
     card = _make_card(risk="danger")
     menu = card._build_remember_menu()
@@ -608,7 +608,7 @@ def _extract_font_size(qss: str):
 
 def test_hint_text_no_digit_shortcut(qapp):
     """提示行文案不再列数字键（已移除该功能）"""
-    from app.widgets.cards.floating.permission_approval_widget import _HINT_TEXT
+    from plugins.qt_frontend.widgets.cards.floating.permission_approval_widget import _HINT_TEXT
 
     assert "直选" not in _HINT_TEXT
     assert "1/2/3/4" not in _HINT_TEXT
@@ -683,7 +683,7 @@ def test_workdir_shown_in_meta(qapp):
 
 def test_body_labels_use_system_font(qapp):
     """正文/提示/按钮样式必须应用系统字体族（原先大部分 label 缺 font-family）"""
-    from app.utils.utils import get_font_family_css
+    from plugins.qt_frontend.utils.appearance import get_font_family_css
 
     card = _make_card()
     for widget_name in (
@@ -719,7 +719,7 @@ def test_styled_background_attribute_set(qapp):
 
 def test_container_props_set(qapp):
     """容器协作两属性：高度跟随内容 + 跳过展开动画"""
-    from app.widgets.cards.card_container import CardContainer
+    from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 
     card = _make_card()
     assert card.property(CardContainer.FOLLOW_CONTENT_PROP) is True
@@ -796,7 +796,7 @@ def test_tool_cn_name_from_registry_fallback(qapp):
 
 def test_height_changed_emitted_on_show_request(qapp):
     """show_request 触发 heightChanged（容器据此重算高度）"""
-    from app.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
+    from plugins.qt_frontend.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
 
     card = PermissionApprovalWidget()
     got = []

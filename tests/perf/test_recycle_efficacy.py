@@ -133,8 +133,8 @@ def bench_window(qapp):
     from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.config import Settings
-    from app.ui import Theme, setTheme
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.qt import Theme, setTheme
 
     setTheme(Theme.DARK)
     class _FakePage(QWidget):
@@ -149,9 +149,9 @@ def bench_window(qapp):
         def workflow_name(self):
             return "recycle_bench"
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     home = _FakePage()
     manager = TabManagerWindow.create_instance()
@@ -183,8 +183,8 @@ def _feed_cards(win, registry: weakref.WeakSet, n: int, start_index: int = 0) ->
 
     每批登记可用于重建的消息，并模拟 300px 的落定高度。
     """
-    from app.widgets.message_card import MessageCard
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     made = 0
     for i in range(n):

@@ -13,7 +13,7 @@ import pytest
 from PyQt5 import sip
 from PyQt5.QtCore import QUrl
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 

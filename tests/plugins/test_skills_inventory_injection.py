@@ -33,7 +33,7 @@ def patch_sdk(monkeypatch):
     """替换 hook 依赖的 SDK 符号：技能来源、启用名单、会话快照。"""
 
     def _install(skills, enabled=(), messages=None):
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir=None: skills)
 
@@ -99,7 +99,7 @@ def test_large_skill_inventory_and_changes_have_bounded_previews(skills_hook, pa
 def test_skill_and_mcp_paging(patch_sdk, monkeypatch, tmp_path):
     from importlib import import_module
 
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     interaction = import_module("plugins.system-interact.tools.interaction_tools")
     entries = _skills(*[(f"skill{i}", "d" * 400, True) for i in range(50)])
@@ -115,7 +115,7 @@ def test_skill_and_mcp_paging(patch_sdk, monkeypatch, tmp_path):
 
 
 def test_short_inventory_preserves_full_skill_description(skills_hook, patch_sdk, tmp_path):
-    from app.utils.utils import _parse_skill_dir
+    from plugins.foundation.utils.utils import _parse_skill_dir
     from tools.eol_guard import write_text_keep_eol
 
     file = tmp_path / "SKILL.md"

@@ -32,7 +32,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.utils import design_tokens  # noqa: E402
+from plugins.qt_frontend.utils import design_tokens  # noqa: E402
 
 # 与真实主题 YAML 同结构的最小主题，颜色值刻意取原主题里不会出现的值
 _NEW_THEME = {
@@ -57,13 +57,13 @@ def _switched_theme(monkeypatch):
 @pytest.fixture()
 def card(qapp, tmp_path, monkeypatch):
     """构造加密卡（隔离落盘目录，避免污染真实 app.config）"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     inst = Settings.get_instance()
     monkeypatch.setattr(inst, "file", tmp_path / "app.config")
     monkeypatch.setattr(inst, "save", lambda *a, **k: None)
 
-    from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
+    from plugins.qt_frontend.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 
     return SecretModeSettingCard(None)
 
@@ -105,7 +105,7 @@ def test_refresh_style_is_idempotent(card, _switched_theme):
 
 def test_reachable_from_settings_popup(qapp, tmp_path, monkeypatch):
     """默认页中实际构建的加密卡要能收到主题刷新。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     inst = Settings.get_instance()
     monkeypatch.setattr(inst, "file", tmp_path / "app.config")
@@ -113,7 +113,7 @@ def test_reachable_from_settings_popup(qapp, tmp_path, monkeypatch):
 
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     parent = QWidget()
     popup = LLMSettingsCard(parent)

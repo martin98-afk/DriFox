@@ -4,8 +4,8 @@
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets.tab_manager_window import _ContentStack
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.tab_manager_window import _ContentStack
 
 
 @pytest.fixture(autouse=True)
@@ -259,7 +259,7 @@ def test_swap_callback_can_go_back_to_chat(stack):
 def test_title_indicator_redirects_without_teleporting(qtbot):
     from PyQt5.QtCore import QRect
 
-    from app.widgets.custom_title_bar import TabIndicatorController
+    from plugins.qt_frontend.widgets.custom_title_bar import TabIndicatorController
 
     host = QWidget()
     qtbot.addWidget(host)

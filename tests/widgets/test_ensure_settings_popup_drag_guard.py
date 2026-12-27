@@ -31,8 +31,8 @@ def _ensure_qapp():
 @pytest.fixture(autouse=True)
 def _reset_singletons():
     """重置 CardManager 与 controller 单例，避免测试间污染"""
-    from app.widgets.cards.card_manager import CardManager
-    from app.widgets.cards import global_card_controller as gcc
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.widgets.cards import global_card_controller as gcc
 
     CardManager.reset_instance()
     gcc._controller = None
@@ -62,7 +62,7 @@ class _SignalStub:
 
 def _make_controller(monkeypatch, instances):
     """controller + 记录实例化的 FakeLLMSettingsCard"""
-    from app.widgets.cards import global_card_controller as gcc
+    from plugins.qt_frontend.widgets.cards import global_card_controller as gcc
 
     class FakeLLMSettingsCard:
         def __init__(self, parent=None):
@@ -85,8 +85,8 @@ def _make_controller(monkeypatch, instances):
         def setVisible(self, v):
             pass
 
-    monkeypatch.setattr("app.widgets.cards.settings.llm_settings_card.LLMSettingsCard", FakeLLMSettingsCard)
-    monkeypatch.setattr("app.core.hooks.hook_manager.HookManager", object)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.cards.settings.llm_settings_card.LLMSettingsCard", FakeLLMSettingsCard)
+    monkeypatch.setattr("plugins.conversation_engine.core.hooks.hook_manager.HookManager", object)
 
     container = type("C", (), {"added": [], "add_card": lambda self, cid, w: self.added.append((cid, w))})()
     ctrl = gcc.GlobalCardController(object(), container)
@@ -96,8 +96,8 @@ def _make_controller(monkeypatch, instances):
 def test_dragging_blocks_sync_build_and_retries_later(qtbot, monkeypatch):
     """拖动中调用：不同步构建 + 拖动结束后延迟重试构建成功"""
     _ensure_qapp()
-    from app.utils import window_drag_state as wds
-    from app.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.utils import window_drag_state as wds
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
 
     CardManager.get_instance()  # 提前初始化，保证单例状态干净
 
@@ -125,7 +125,7 @@ def test_dragging_blocks_sync_build_and_retries_later(qtbot, monkeypatch):
 def test_not_dragging_builds_immediately(qtbot, monkeypatch):
     """非拖动态调用：行为与修复前一致（立即构建）"""
     _ensure_qapp()
-    from app.utils import window_drag_state as wds
+    from plugins.qt_frontend.utils import window_drag_state as wds
 
     assert wds.any_window_dragging is False
 

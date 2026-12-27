@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
-import app.utils.history_manager as history_module
-from app.utils.history_manager import HistoryManager
+import plugins.session_storage.utils.history_manager as history_module
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 class _FakeSessionStore:
@@ -51,7 +51,7 @@ class _FakeSessionStore:
 
 
 def _make_manager(monkeypatch, tmp_path: Path) -> HistoryManager:
-    monkeypatch.setattr(history_module, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     return HistoryManager()
 
@@ -825,7 +825,7 @@ def test_update_session_by_id_survives_index_drift(monkeypatch, tmp_path):
 
 def test_save_or_archive_session_uses_session_id_over_stale_cache(monkeypatch, tmp_path):
     """⚠️ 回归：会话本体 id 与调用方缓存 id 不一致时，以会话本体为准落库。"""
-    from app.widgets.ui_helpers import save_or_archive_session
+    from plugins.qt_frontend.widgets.ui_helpers import save_or_archive_session
 
     manager = _make_manager(monkeypatch, tmp_path)
     manager._use_sqlite = False

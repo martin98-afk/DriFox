@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """历史会话页（workbench_tab：``page_id="history-manager"``）
 
-原为 ``app/widgets/workbench_panel.HistoryPage``（宿主内置页），现随
+原为 ``plugins/qt_frontend/widgets/workbench_panel.HistoryPage``（宿主内置页），现随
 ``history-manager`` 插件迁出：历史会话 / 归档 子页签 + 项目切换器 + 搜索框 +
 右端导入按钮，**自带** ``HistoryCard``（会话列表本体）。
 
@@ -52,21 +52,21 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import ScrollArea, TransparentToolButton
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import ScrollArea, TransparentToolButton
+from drifox_zero.sdk import AppIcon
+from drifox_zero.sdk import caps_for
 
 from loguru import logger
 
-from app.plugins.sdk import Animations, Colors, font_size_css, get_unified_scrollbar_style
-from app.plugins.sdk import alpha_tint as _alpha_tint, get_project_color
-from app.plugins.sdk import bind_theme_qss
-from app.plugins.sdk import card_container_surface_color
-from app.plugins.sdk import replay_theme_qss
-from app.plugins.sdk import get_font_family_css, get_icon
-from app.plugins.sdk import EmptyHint as _EmptyHint
-from app.plugins.sdk import CustomTabButton
-from app.plugins.sdk import SquareAvatar as _SquareAvatar
+from drifox_zero.sdk import Animations, Colors, font_size_css, get_unified_scrollbar_style
+from drifox_zero.sdk import alpha_tint as _alpha_tint, get_project_color
+from drifox_zero.sdk import bind_theme_qss
+from drifox_zero.sdk import card_container_surface_color
+from drifox_zero.sdk import replay_theme_qss
+from drifox_zero.sdk import get_font_family_css, get_icon
+from drifox_zero.sdk import EmptyHint as _EmptyHint
+from drifox_zero.sdk import CustomTabButton
+from drifox_zero.sdk import SquareAvatar as _SquareAvatar
 
 from .project_selector_card import ProjectItem, ProjectSelectorCardContent
 
@@ -103,7 +103,7 @@ def _caps(cap_id):
     原实现自建 ``host=None`` 池并自报 ``declared={cap_id, ...}``：等于插件给
     自己发权限，manifest 声明永不生效，`window.*` 这类吃 host 的能力还恒为空。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -357,7 +357,7 @@ class _ProjectSelectorHeader(QFrame):
 def _history_api():
     """历史会话只读面（``session.history`` 能力）；未授权/未就绪时返回 None。
 
-    原实现直连 ``app.utils.history_manager.HistoryManager`` 单例，绕过了能力
+    原实现直连 ``plugins.session_storage.utils.history_manager.HistoryManager`` 单例，绕过了能力
     声明与审计：插件能拿到多少历史数据，审核侧完全看不见。
     """
     return _caps("session.history")
@@ -515,7 +515,7 @@ class HistoryPage(QWidget):
         self._scroll_area.setWidget(self._content_widget)
         # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步
         # 全视口重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-        from app.plugins.sdk import make_card_content_opaque
+        from drifox_zero.sdk import make_card_content_opaque
 
         make_card_content_opaque(self._content_widget, 246)
         self._scroll_area.hide()  # attach 前隐藏（空滚动区会闪白底）
@@ -1190,7 +1190,7 @@ class HistoryPage(QWidget):
         import json as _json
         import os as _os
 
-        from app.plugins.sdk import get_message_preview
+        from drifox_zero.sdk import get_message_preview
 
         hist = _history_api()
         if hist is None:

@@ -11,8 +11,8 @@ import sys
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from app.tools.mcp_tools import MCPState
-from app.widgets.cards.settings import mcp_setting_card as mod
+from plugins.tool_runtime.toolkit.mcp_tools import MCPState
+from plugins.qt_frontend.widgets.cards.settings import mcp_setting_card as mod
 
 
 def _ensure_qapp():
@@ -56,7 +56,7 @@ def test_refresh_dots_keeps_auth_expired_for_disabled_server():
     """配置里 enabled=false 也不能把「授权失效」盖成「已关闭」（能力管理逻辑桥口径）。"""
     from types import SimpleNamespace
 
-    from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
     class _Mgr:
         @staticmethod

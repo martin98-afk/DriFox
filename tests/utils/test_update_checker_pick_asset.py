@@ -6,7 +6,7 @@
 在前，PyQt5 版更新装成 PySide6 包（_internal 里 Qt5/Qt6 动态库混杂，启动
 即崩）。_pick_asset 按 build_variant 过滤，与 assets 顺序无关。
 """
-import app.update_checker as uc
+import plugins.qt_frontend.update_checker as uc
 
 
 def _checker(build_variant: str) -> uc.UpdateChecker:

@@ -59,7 +59,7 @@ class _FakeClock:
 
 @pytest.fixture()
 def harness(qapp, monkeypatch):
-    from app.widgets import scene_layer as sl
+    from plugins.qt_frontend.widgets import scene_layer as sl
 
     source = _FakeSource()
     clock = _FakeClock()
@@ -132,7 +132,7 @@ class TestAnimationMount:
 
     def test_failed_source_degrades(self, qapp, monkeypatch):
         """素材解码失败时不建层，保留静态图/底色（降级链）"""
-        from app.widgets import scene_layer as sl
+        from plugins.qt_frontend.widgets import scene_layer as sl
 
         bad = _FakeSource(failed=True)
         monkeypatch.setattr(sl.AnimationRegistry, "instance", classmethod(lambda cls: _FakeRegistry(bad)))
@@ -177,7 +177,7 @@ class TestResizeSync:
 class TestAnimViewFit:
     def test_cover_center_crop(self, qapp):
         """cover：源 640x360 画到 800x600，只取中间 480x360"""
-        from app.widgets.scene_layer import _AnimView
+        from plugins.qt_frontend.widgets.scene_layer import _AnimView
 
         view = _AnimView()
         view.configure("cover", "center")
@@ -186,7 +186,7 @@ class TestAnimViewFit:
 
     def test_cover_position_aligns_vertically(self, qapp):
         """竖图在横窗里：top/bottom 决定取哪一段"""
-        from app.widgets.scene_layer import _AnimView
+        from plugins.qt_frontend.widgets.scene_layer import _AnimView
 
         view = _AnimView()
         expected = {"top": 0, "center": 250, "bottom": 500}
@@ -197,7 +197,7 @@ class TestAnimViewFit:
             assert rect.height() == 500
 
     def test_zero_size_is_safe(self, qapp):
-        from app.widgets.scene_layer import _AnimView
+        from plugins.qt_frontend.widgets.scene_layer import _AnimView
 
         view = _AnimView()
         rect = view.source_rect((0, 0), (800, 600))
@@ -206,7 +206,7 @@ class TestAnimViewFit:
     def test_contain_and_tile_do_not_crash(self, qapp):
         from PyQt5.QtGui import QImage as _QImage, QPainter
 
-        from app.widgets.scene_layer import _AnimView
+        from plugins.qt_frontend.widgets.scene_layer import _AnimView
 
         for fit in ("contain", "tile"):
             view = _AnimView()
@@ -229,8 +229,8 @@ class TestAnimViewFit:
     ],
 )
 def test_partial_webp_repaint_matches_full_frame(qapp, tmp_path, monkeypatch, fit, position, width, height, dpr):
-    from app.widgets.anim_background import AnimationRegistry, BackgroundClock
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.qt_frontend.widgets.anim_background import AnimationRegistry, BackgroundClock
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     # 100 × 70 的透明 WebP，五个移动的半透明色块。前四帧指定显示后清除，
     # 因此只更新新色块的位置会留下旧色块。固定编码避免依赖测试机的 WebP 编码器。

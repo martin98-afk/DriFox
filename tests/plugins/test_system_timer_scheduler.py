@@ -306,8 +306,8 @@ def _mount_window(reg, wid: str, session_id: str):
 class TestWindowResolve:
     @pytest.fixture(autouse=True)
     def _isolated_registry(self):
-        from app.plugins.capabilities.bootstrap import reset_bootstrap
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from drifox_zero.capabilities.bootstrap import reset_bootstrap
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         # reset() 会置空单例（_instance=None）→ 必须重解析后再 mount，
         # 否则 _find_window 里 get_instance() 拿到的是另一个空实例
@@ -399,7 +399,7 @@ class TestBusyWindowGate:
 
     @pytest.fixture(autouse=True)
     def _isolated_registry(self):
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         UIPluginRegistry.get_instance().reset()
         self._reg = UIPluginRegistry.get_instance()
@@ -502,8 +502,8 @@ class TestUnifiedSessionBackground:
 
     @pytest.fixture(autouse=True)
     def _isolated_registry(self):
-        from app.plugins.capabilities.bootstrap import reset_bootstrap
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from drifox_zero.capabilities.bootstrap import reset_bootstrap
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         UIPluginRegistry.get_instance().reset()
         self._reg = UIPluginRegistry.get_instance()
@@ -587,7 +587,7 @@ class TestQTimerShell:
 
     def test_unload_ui_stops_and_register_revives(self, timer_mod, qapp):
         """unload_ui：QTimer 停 + 表空 + 单例置 None；重新 register_ui 可复活"""
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         sched = _scheduler_mod(timer_mod)
         UIPluginRegistry.get_instance().reset()
@@ -657,8 +657,8 @@ class TestProviderRealChain:
 
     def test_session_send_provider_enqueues(self):
         """B2 形状锁：session.send provider 返回裸可调用（非 dict），直调即入队"""
-        from app.core.conversation.action_queue import get_action_queue
-        from app.plugins.capabilities.providers import tool_core
+        from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+        from plugins.conversation_engine.capabilities import tool_core
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -682,8 +682,8 @@ class TestProviderRealChain:
         测试环境 PluginManager 无 system-timer 注册 → 声明按兼容期全量放行，
         session.send 可用（宿主环境则由 manifest capabilities=["session.send"] 授权）。
         """
-        from app.core.conversation.action_queue import get_action_queue
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -733,10 +733,10 @@ class TestDrainSignalBridge:
     @pytest.fixture()
     def wired(self, qapp):
         """真 queue + 真 provider + 桥接信号 + mock win（unbound 槽入口）"""
-        from app.core.conversation.action_queue import add_enqueue_observer, get_action_queue
-        from app.core.conversation.action_queue import remove_enqueue_observer
-        from app.main_widget import OpenAIChatToolWindow
-        from app.plugins.capabilities.providers import tool_core
+        from plugins.conversation_engine.core.conversation.action_queue import add_enqueue_observer, get_action_queue
+        from plugins.conversation_engine.core.conversation.action_queue import remove_enqueue_observer
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.conversation_engine.capabilities import tool_core
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -799,8 +799,8 @@ class TestDrainSignalBridge:
         须先摘观察者再入队：否则 enqueue 自身经观察者→信号→槽立即 drain
         （这正是产品行为，会消费掉断言用的队列条目）。
         """
-        from app.core.conversation.action_queue import add_enqueue_observer, remove_enqueue_observer
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.conversation_engine.core.conversation.action_queue import add_enqueue_observer, remove_enqueue_observer
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         remove_enqueue_observer(wired.observer)
         try:
@@ -813,7 +813,7 @@ class TestDrainSignalBridge:
 
     def test_observer_lifecycle_and_dedup(self):
         """观察者注册去重 / 反注册后不再收到 / 未注册回调反注册幂等"""
-        from app.core.conversation.action_queue import (
+        from plugins.conversation_engine.core.conversation.action_queue import (
             add_enqueue_observer,
             get_action_queue,
             remove_enqueue_observer,
@@ -835,7 +835,7 @@ class TestDrainSignalBridge:
 
     def test_observer_exception_does_not_break_enqueue(self):
         """单个观察者异常被吞：enqueue 仍返回 True（入队主链路不受污染）"""
-        from app.core.conversation.action_queue import (
+        from plugins.conversation_engine.core.conversation.action_queue import (
             add_enqueue_observer,
             get_action_queue,
             remove_enqueue_observer,
@@ -865,7 +865,7 @@ class TestDrainSignalBridge:
         """
         import inspect
 
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         source = inspect.getsource(OpenAIChatToolWindow.__init__)
         assert "self._action_enqueued.connect(self._on_action_enqueued, Qt.ConnectionType.QueuedConnection)" in source, (
@@ -1049,7 +1049,7 @@ class TestEventBridgeWiring:
         widget = _FakeWidget("s1", backend)
         reg = type("R", (), {"_window_main_widgets": {"w1": widget}})()
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
         s.add_event_task(
@@ -1079,7 +1079,7 @@ class TestEventBridgeWiring:
         s = sched_mod.TimerScheduler()
         reg = type("R", (), {"_window_main_widgets": {"w-dead": object()}})()
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
         s._ensure_subscriptions()
@@ -1102,7 +1102,7 @@ def test_session_event_signal_drives_background_member_task(timer_mod, qapp, mon
     backend = _BackendSE()
     widget = _FakeWidget("s-current", backend)
     reg = type("R", (), {"_window_main_widgets": {"w-se": widget}})()
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
     s.add_event_task(
@@ -1120,7 +1120,7 @@ def test_session_event_signal_drives_background_member_task(timer_mod, qapp, mon
     s.stop()
 
 def test_session_removal_cancels_only_its_tasks(fresh_scheduler, qapp):
-    from app.core.infra.ui_event_bus import UIEventBus
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
 
     scheduler = fresh_scheduler
     scheduler.start()
@@ -1131,7 +1131,7 @@ def test_session_removal_cancels_only_its_tasks(fresh_scheduler, qapp):
         assert [task["session_id"] for task in scheduler.list_tasks()] == ["b"]
         UIEventBus.get_instance().publish("session_removed", session_id="", window_id="w")
         assert len(scheduler.list_tasks()) == 1
-        from app.plugins.capabilities.registry import CapabilityRegistry
+        from drifox_zero.capabilities.registry import CapabilityRegistry
 
         CapabilityRegistry.get_instance().release_plugin("system-timer")
         UIEventBus.get_instance().publish("session_removed", session_id="b", window_id="w")

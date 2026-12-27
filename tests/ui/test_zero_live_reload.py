@@ -1,0 +1,48 @@
+"""从隔离的源码副本运行完整桌面，通过真实文件事件修改正在使用的输入框。"""
+
+import pytest
+
+from tools.verify_zero_reload import verify
+
+
+@pytest.mark.ui
+def test_desktop_live_reload():
+    result = verify()
+    assert result["startup_edit"]["applied"]
+    assert result["state_preserved"]
+    assert result["consumer"] == {
+        "published": [1, 44, 1, 0],
+        "rejected": [1, 44, 1, 0],
+        "updated": [2, 44, 2, 1],
+        "rebound": [3, 44, 3, 2],
+        "withdrawn": True,
+    }
+    assert result["button_clicks"] == 2
+    assert [s["text"] for s in result["sidebar"]] == ["新建对话", "发起新聊天", "发起新聊天", "新建对话"]
+    assert [s["clicks"] for s in result["sidebar"]] == [0, 1, 2, 2]
+    assert [s["name"] for s in result["settings"]] == ["original", "live", "error", "restored"]
+    assert [s["styled"] for s in result["settings"]] == [False, True, True, False]
+    assert [s["button"] for s in result["settings"]] == ["返回对话", "继续聊天", "继续聊天", "返回对话"]
+    colors = [stage["send_color"] for stage in result["stages"]]
+    assert colors[-5:] == ["#f26c34", "#f26c34", "#6a45de", "#6a45de", colors[0]]
+    assert [stage["name"] for stage in result["stages"]] == [
+        "original",
+        "modules",
+        "label",
+        "row-error",
+        "first",
+        "syntax-error",
+        "second",
+        "callback-error",
+        "restored",
+    ]
+
+
+@pytest.mark.ui
+def test_desktop_and_im_continue_while_editing_qt():
+    result = verify(stream=True)
+    assert 0 < result["before"] <= result["at_reload"] < result["delivered"]
+    assert result["im"] == result["delivered"]
+    assert result["stored"] and result["im_stored"] and result["distinct_sessions"]
+    assert result["distinct_turns"] and result["reply_metadata_preserved"]
+    assert result["draft_preserved"]

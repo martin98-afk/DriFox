@@ -31,7 +31,7 @@ def _tool(name: str, desc: str = "d") -> dict:
 
 
 def _engine(mgr):
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._agent_manager = mgr
@@ -111,8 +111,8 @@ def test_plugin_tool_changes_never_rotate_snapshot(monkeypatch):
     新工具由 PluginChanged hook 注入 schema + tool_execute 中转调用；
     移除工具调用时由 ToolExecutor 返 Unknown tool。
     """
-    from app.core.conversation.backend import ChatBackend
-    from app.core.hooks import hook_manager
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.hooks import hook_manager
 
     mgr = _FakeAgentMgr([_tool("bash")])
     engine = _engine(mgr)
@@ -137,7 +137,7 @@ def test_presend_worker_uses_tools_provider():
     """发送路径：_PreSendWorker 优先走注入的快照提供方，跳过自身聚合"""
     from unittest.mock import MagicMock
 
-    from app.core.engines.ui.engine import _PreSendWorker
+    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
 
     session = MagicMock(session_id="s1")
     calls = []
@@ -157,7 +157,7 @@ def test_presend_worker_uses_tools_provider():
 def test_restart_restores_order_but_never_restores_a_stale_tool():
     import json
     from types import SimpleNamespace
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     def request(session, tools, agent="build"):
         engine = _engine(_FakeAgentMgr(tools))

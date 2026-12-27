@@ -9,12 +9,13 @@
 
 **两者测出来的结论可能完全相反**，所以必须走事件。
 """
+
 from __future__ import annotations
 
 import time
 from typing import Any, Dict, List, Optional
 
-from app.plugins.sdk import ToolResult, post_to_main
+from drifox_zero.sdk import ToolResult, caps_for, post_to_main
 
 # ── 控件定位 ───────────────────────────────────────────────
 
@@ -95,9 +96,7 @@ def _list_controls(root, limit: int = 40) -> List[str]:
 
     out = []
     for w in root.findChildren(QWidget):
-        if isinstance(
-            w, (QPushButton, QLineEdit, QTextEdit, QComboBox, QCheckBox, QRadioButton, QSlider)
-        ):
+        if isinstance(w, (QPushButton, QLineEdit, QTextEdit, QComboBox, QCheckBox, QRadioButton, QSlider)):
             out.append(_describe(w))
             if len(out) >= limit:
                 break
@@ -142,7 +141,7 @@ def _do_action(root, act: Dict[str, Any]) -> Dict[str, Any]:
             if not w.isEnabled():
                 return {"error": f"{desc} 是禁用状态", "desc": desc}
             if isinstance(w, QPushButton):
-                QTest.mouseClick(w, Qt.LeftButton)   # 真实鼠标事件
+                QTest.mouseClick(w, Qt.LeftButton)  # 真实鼠标事件
             else:
                 w.click() if hasattr(w, "click") else None
             return {"done": "click", "target": desc}
@@ -196,7 +195,7 @@ def _do_action(root, act: Dict[str, Any]) -> Dict[str, Any]:
                 return {"error": f"{desc} 不是复选框", "desc": desc}
             want = value if isinstance(value, bool) else str(value).lower() in ("1", "true", "yes")
             if w.isChecked() != want:
-                w.click()       # 走点击而非 setChecked，让关联逻辑跑起来
+                w.click()  # 走点击而非 setChecked，让关联逻辑跑起来
             return {"done": "check", "target": desc, "checked": w.isChecked()}
 
         if kind == "slide":
@@ -237,9 +236,7 @@ def _do_action(root, act: Dict[str, Any]) -> Dict[str, Any]:
             prev = w.contextMenuPolicy()
             if prev != Qt.CustomContextMenu:
                 w.setContextMenuPolicy(Qt.CustomContextMenu)
-            ev = QContextMenuEvent(
-                QContextMenuEvent.Mouse, QPoint(10, 10), w.mapToGlobal(QPoint(10, 10))
-            )
+            ev = QContextMenuEvent(QContextMenuEvent.Mouse, QPoint(10, 10), w.mapToGlobal(QPoint(10, 10)))
             QApplication.sendEvent(w, ev)
             return {
                 "done": "context_menu",
@@ -270,15 +267,14 @@ def _pump_main(ms: int) -> None:
     QTimer.singleShot(ms, loop.quit)
     loop.exec_()
 
+
 def _run_actions(card_id: str, actions: List[Dict[str, Any]], interval_ms: int) -> List[Dict[str, Any]]:
     """在主线程依次执行动作序列。"""
     results: List[Dict[str, Any]] = []
 
     def _do():
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        reg = UIPluginRegistry.get_instance()
-        root = reg.get_floating_card_widget(card_id)
+        inspect_ui = caps_for("service.qt_frontend:inspect")
+        root = inspect_ui("get_floating_card_widget", card_id)
         if root is None:
             results.append({"error": f"卡片 {card_id} 未创建"})
             return
@@ -392,7 +388,7 @@ def register(registry):
             "required": ["card_id", "actions"],
         },
         handler=ui_act,
-        danger="dangerous",       # 会真实触发业务逻辑（可能删除/发送），需用户确认
+        danger="dangerous",  # 会真实触发业务逻辑（可能删除/发送），需用户确认
         metadata={"ui_managed": True, "no_prune": True, "no_offload": True},
     )
 

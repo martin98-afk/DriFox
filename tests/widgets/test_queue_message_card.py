@@ -1,6 +1,6 @@
 """QueueMessageCard 纯函数逻辑测试（Qt 控件实例化依赖 QApplication，按项目惯例只测模块级纯函数）"""
 
-from app.widgets.cards.floating.queue_message_card import summarize_entry_text
+from plugins.qt_frontend.widgets.cards.floating.queue_message_card import summarize_entry_text
 
 
 def test_summarize_collapses_whitespace():

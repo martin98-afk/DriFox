@@ -26,7 +26,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 
-import app.utils.design_tokens as design_tokens
+import plugins.qt_frontend.utils.design_tokens as design_tokens
 from PyQt5.QtWidgets import QApplication
 
 
@@ -45,9 +45,9 @@ def _set_font(monkeypatch, family="微软雅黑", delta=0):
 
 
 def _make_menu():
-    from app.ui import AppIcon
+    from plugins.qt_frontend.qt import AppIcon
 
-    from app.widgets.modules.tray_menu import TrayContextMenu
+    from plugins.qt_frontend.widgets.modules.tray_menu import TrayContextMenu
 
     menu = TrayContextMenu()
     menu.add_hint_action(AppIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
@@ -118,7 +118,7 @@ def test_no_change_skips_recompute(monkeypatch, qapp):
 
 def test_theme_switch_keeps_working(monkeypatch, qapp):
     """主题切换冒烟：菜单 QSS 深浅切换仍由框架补刷链保证（不回归）"""
-    from app.ui import Theme, setTheme
+    from plugins.qt_frontend.qt import Theme, setTheme
 
     _set_font(monkeypatch, family="微软雅黑")
     menu = _make_menu()

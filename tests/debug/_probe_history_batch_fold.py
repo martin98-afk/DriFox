@@ -28,7 +28,7 @@ from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
@@ -46,8 +46,8 @@ def spin(seconds: float) -> None:
 
 
 def pick_batches():
-    from app.core.conversation.message_content import group_messages_for_display
-    from app.core.store.serde import deserialize
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.session_storage.store.serde import deserialize
 
     con = sqlite3.connect(f"{DB.as_uri()}?mode=ro", uri=True)
     cur = con.cursor()
@@ -116,8 +116,8 @@ def probe_one(idx: int, sid: str, batch) -> None:
     print("=" * 78)
     roles = [m.get("role") for m in batch]
     print(f"[{idx}] session={sid[:12]} batch={roles}")
-    from app.widgets import ui_helpers
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets import ui_helpers
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant", timestamp=batch[0].get("timestamp"))
     card.resize(720, 420)
@@ -146,7 +146,7 @@ def probe_one(idx: int, sid: str, batch) -> None:
 
     # ── 池化复用路径对照：归还 → 建第二张同内容历史卡（复刻虚拟滚动回收重建）──
     try:
-        from app.widgets.webview_pool import WebViewPool
+        from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
         pool = WebViewPool.get_instance()
         released = pool.release(viewer, light=False)

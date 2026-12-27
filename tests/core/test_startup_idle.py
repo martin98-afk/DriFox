@@ -7,7 +7,7 @@ import pytest
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QLineEdit, QWidget
 
-from app.core.infra.startup_idle import StartupFreezeTimer
+from plugins.foundation.infra.startup_idle import StartupFreezeTimer
 
 
 @pytest.fixture
@@ -87,7 +87,7 @@ def test_destroyed_window_cancels_pending_collection(startup, qtbot):
 
 @pytest.fixture
 def startup_gc(qtbot, monkeypatch):
-    from app.core.infra import startup_idle
+    from plugins.foundation.infra import startup_idle
 
     state = [(2000, 10, 10)]
     collector = SimpleNamespace(

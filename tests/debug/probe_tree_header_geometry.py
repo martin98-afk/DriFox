@@ -14,8 +14,8 @@ from PyQt5.QtWidgets import QApplication
 
 app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.tab_panel import _project_icon_data  # noqa: E402
-from app.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, TreeNodeSpec, WorkspaceTree  # noqa: E402
+from plugins.qt_frontend.widgets.tab_panel import _project_icon_data  # noqa: E402
+from plugins.qt_frontend.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, TreeNodeSpec, WorkspaceTree  # noqa: E402
 
 initials, color = _project_icon_data("DriFox")
 tree = WorkspaceTree()

@@ -7,7 +7,7 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.cards.floating.queue_message_card import QueueMessageCard
+from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
 
 pytestmark = pytest.mark.perf
 

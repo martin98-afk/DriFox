@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 
 def test_history_window_reads_recent_messages_and_tracks_cursor():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     widget = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     widget._history_window_limit = 2

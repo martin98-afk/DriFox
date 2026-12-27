@@ -16,7 +16,7 @@
 
 import pytest
 
-from app.core.workers.cache_tracker import CacheHitRateTracker
+from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
 
 
 def _openai_usage(prompt: int, cached: int) -> dict:

@@ -35,8 +35,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # markdown_block_viewer.py 里存在同名副本但那是纯 Qt 渲染器路径，不是本用例
 # 要守的对象。两个源文件分工：card_viewers.py 守 viewer 侧，message_card.py
 # 守 MessageCard 侧（_apply_viewer_height / preview 退出 / cleanup）。
-SRC = REPO_ROOT / "app" / "widgets" / "message_card.py"
-SRC_VIEWER = REPO_ROOT / "app" / "widgets" / "card_viewers.py"
+SRC = REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "message_card.py"
+SRC_VIEWER = REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
 
 
 @pytest.fixture(scope="module")
@@ -105,7 +105,7 @@ def test_perf_preview_exit_applies_pending_height(qtbot):
 
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant")
     qtbot.addWidget(card)
@@ -153,7 +153,7 @@ def test_perf_pending_viewer_height_initialized(src_text: str):
 
 def test_perf_cleanup_resets_pending_height(qtbot):
     """退出或回收时必须作废预览期间的高度与未完成的动画。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant")
     qtbot.addWidget(card)

@@ -18,7 +18,7 @@
 
 from types import SimpleNamespace
 
-from app.widgets.card_viewers import CodeWebViewer, _seg_has_protocol_block
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer, _seg_has_protocol_block
 
 
 def _viewer(**kwargs) -> SimpleNamespace:

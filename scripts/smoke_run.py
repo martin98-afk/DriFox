@@ -278,10 +278,10 @@ def main(argv=None) -> int:
     # [SERDE-FIX] 清 __pycache__：防 pyc 与源码行号错位（曾实测 +1 错位误导崩溃归因）
     import shutil as _sh
 
-    for pkg_dir in (ROOT / "app", ROOT / "tools"):
+    for pkg_dir in (ROOT / "drifox-zero/drifox_zero", ROOT / "plugins", ROOT / "tools"):
         for cache in pkg_dir.rglob("__pycache__"):
             _sh.rmtree(cache, ignore_errors=True)
-    _log("已清理 app/ tools/ __pycache__")
+    _log("已清理引擎、插件与工具目录的 __pycache__")
 
     app_env = dict(os.environ, **APP_ENV)
     runner_env = dict(os.environ, **APP_ENV)

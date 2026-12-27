@@ -5,7 +5,7 @@ import pytest
 
 @pytest.mark.ui
 def test_input_startup_height(ui_app, qtbot, monkeypatch):
-    from app.widgets import bottom_input_area
+    from plugins.qt_frontend.widgets import bottom_input_area
 
     window = ui_app["chat_window"]
     editor = window.input_area
@@ -39,8 +39,8 @@ def test_input_startup_height(ui_app, qtbot, monkeypatch):
 @pytest.mark.parametrize("size", [22, 23])
 def test_first_show_during_window_restore(qtbot, monkeypatch, size):
     """启动定位窗口时，拖动节流不能使空输入框一直停在默认高度。"""
-    from app.utils import window_drag_state
-    from app.widgets import bottom_input_area
+    from plugins.qt_frontend.utils import window_drag_state
+    from plugins.qt_frontend.widgets import bottom_input_area
 
     monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
     monkeypatch.setattr(bottom_input_area, "get_font_family_css", lambda: "font-family: '楷体';")

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """check_path：workdir 内外 × 读写 × 白/黑名单 × 环境变量展开"""
-from app.tools.sandbox import SandboxConfig, check_path
+from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, check_path
 
 
 def _cfg(tmp_path, whitelist=None, blacklist=None, enabled=True):

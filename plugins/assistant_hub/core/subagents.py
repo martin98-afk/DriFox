@@ -6,7 +6,7 @@
 
 与 Agent 的关系
 ===============
-``app.core.conversation.agent.Agent`` 仍是执行期的权威描述（谁跑、什么工具、
+``plugins.conversation_engine.core.conversation.agent.Agent`` 仍是执行期的权威描述（谁跑、什么工具、
 什么权限）。本模块负责**实体持久化**，构造时产出 Agent 兼容字段，供
 ``AgentManager`` 消费。字段同名同义，不做第二套语义。
 
@@ -30,17 +30,31 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
+from drifox_zero.sdk import MODEL_TIERS, use
 from loguru import logger
 
-from app.plugins.contracts.subagent import MODEL_TIERS
+contribution_registry = use("service.extension_host:contribution_registry")
 
 _ID_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
 _AVATAR_EXTS = ("png", "jpg", "jpeg", "webp", "svg")
 
 _PALETTE = [
-    "#7C3AED", "#DB2777", "#DC2626", "#EA580C", "#D97706", "#CA8A04",
-    "#65A30D", "#16A34A", "#059669", "#0891B2", "#0284C7", "#2563EB",
-    "#4F46E5", "#6D28D9", "#9333EA", "#475569",
+    "#7C3AED",
+    "#DB2777",
+    "#DC2626",
+    "#EA580C",
+    "#D97706",
+    "#CA8A04",
+    "#65A30D",
+    "#16A34A",
+    "#059669",
+    "#0891B2",
+    "#0284C7",
+    "#2563EB",
+    "#4F46E5",
+    "#6D28D9",
+    "#9333EA",
+    "#475569",
 ]
 
 
@@ -84,12 +98,12 @@ class SubAgent:
 
     id: str
     name: str = ""
-    description: str = ""          # 对外描述：模型据此选择用哪个子代理
-    yuan: str = "none"             # 人格（personas/<id>）；none = 无人格
+    description: str = ""  # 对外描述：模型据此选择用哪个子代理
+    yuan: str = "none"  # 人格（personas/<id>）；none = 无人格
     color: str = "#7C3AED"
-    avatar_path: str = ""          # 相对 avatars/，空表示色块
-    model: str = ""                # 空表示跟随「子代理默认模型」（system-subagent 插件设置）
-    thinking_level: str = ""       # 空表示模型默认
+    avatar_path: str = ""  # 相对 avatars/，空表示色块
+    model: str = ""  # 空表示跟随「子代理默认模型」（system-subagent 插件设置）
+    thinking_level: str = ""  # 空表示模型默认
     steps: Optional[int] = None
     permission: Dict[str, Any] = field(default_factory=dict)
     executor: Optional[Dict[str, Any]] = None
@@ -308,9 +322,9 @@ class SubAgentStore:
         return definition
 
     def publish(self, sa):
-        from app.plugins.registries.contribution_registry import ContributionRegistry
 
-        ContributionRegistry.get_instance().register_agent("assistant_hub", self._definition(sa))
+
+        contribution_registry.ContributionRegistry.get_instance().register_agent("assistant_hub", self._definition(sa))
 
     def get(self, sid: str) -> Optional[SubAgent]:
         with self._io_lock:
@@ -330,7 +344,7 @@ class SubAgentStore:
             return deepcopy(sorted(self._items.values(), key=lambda s: (s.created_at, s.id)))
 
     def save(self, sa: SubAgent, *, avatar: Optional[tuple[bytes, str]] = None) -> SubAgent:
-        from app.plugins.registries.contribution_registry import ContributionRegistry
+
 
         with self._io_lock:
             self._ensure_loaded()
@@ -368,7 +382,7 @@ class SubAgentStore:
                     staged.unlink(missing_ok=True)
                 raise
             self._items[sa.id] = deepcopy(sa)
-            ContributionRegistry.get_instance().register_agent("assistant_hub", definition)
+            contribution_registry.ContributionRegistry.get_instance().register_agent("assistant_hub", definition)
             if previous and previous.avatar_path and previous.avatar_path != sa.avatar_path:
                 try:
                     (avatar_dir / Path(previous.avatar_path).name).unlink(missing_ok=True)
@@ -398,13 +412,13 @@ class SubAgentStore:
             self._ensure_loaded()
             if sid not in self._items:
                 return False
-            from app.plugins.registries.contribution_registry import ContributionRegistry
+
 
             d = self._dir(sid)
             if d.exists():
                 shutil.rmtree(d)
             self._items.pop(sid)
-            ContributionRegistry.get_instance().unregister_agent("assistant_hub", sid)
+            contribution_registry.ContributionRegistry.get_instance().unregister_agent("assistant_hub", sid)
             return True
 
     # ── 头像 ──

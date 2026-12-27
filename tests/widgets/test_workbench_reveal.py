@@ -5,8 +5,8 @@ from PyQt5.QtCore import QPoint
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.motion import Animations
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 class _Page(QWidget):

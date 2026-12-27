@@ -2,7 +2,7 @@
 
 from PyQt5.QtTest import QSignalSpy
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def test_waiting_for_first_chunk_has_no_paint_timer(qtbot):

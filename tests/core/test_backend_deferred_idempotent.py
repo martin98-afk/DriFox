@@ -11,7 +11,7 @@
 
 from unittest.mock import MagicMock
 
-from app.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
 
 def _make_backend(window_id: str) -> ChatBackend:
@@ -35,7 +35,7 @@ def test_deferred_create_engines_idempotent(monkeypatch):
         return engine
 
     monkeypatch.setattr(
-        "app.plugins.registries.engine_registry.create_engine_for_slot",
+        "plugins.conversation_engine.registries.engine_registry.create_engine_for_slot",
         fake_create_engine_for_slot,
     )
     # flush 依赖真实引擎方法，桩掉仅记录调用

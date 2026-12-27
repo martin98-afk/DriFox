@@ -11,7 +11,7 @@ import re
 
 def _main_widget_source() -> str:
     root = Path(__file__).resolve().parent.parent.parent
-    return (root / "app" / "main_widget.py").read_text(encoding="utf-8")
+    return (root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
 
 
 def test_ai_review_signal_bridged():
@@ -45,8 +45,8 @@ def test_auto_decision_guards_pending_id():
 def test_review_call_bounded():
     """审核调用必须有界：显式 SDK 超时 + 收紧重试（审批不能等 15×600s）"""
     src = _main_widget_source()
-    assert "timeout=APPROVAL_REVIEW_TIMEOUT_SEC" in src
-    task_src = (Path(__file__).resolve().parent.parent.parent / "app" / "core" / "workers" / "approval_review.py").read_text(
+    assert "timeout=approval_review.APPROVAL_REVIEW_TIMEOUT_SEC" in src
+    task_src = (Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "workers" / "approval_review.py").read_text(
         encoding="utf-8"
     )
     assert "APPROVAL_REVIEW_TIMEOUT_SEC" in task_src

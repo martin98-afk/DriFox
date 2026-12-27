@@ -26,7 +26,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import app.widgets.message_card as mc  # noqa: E402
+import plugins.qt_frontend.widgets.message_card as mc  # noqa: E402
 
 
 def _make_streamed_card(qapp, monkeypatch, chunks: int = 5, size: int = 200):

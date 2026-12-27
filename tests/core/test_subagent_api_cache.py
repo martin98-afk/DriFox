@@ -15,7 +15,7 @@ cache 内容与 vision 标志严格同步，拿不准回退拷贝，绝不把 im
 import copy
 from unittest.mock import MagicMock
 
-from app.core.workers.subagent_worker import SubAgentExecutor
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 
 def _build_executor() -> SubAgentExecutor:
@@ -42,7 +42,7 @@ def _long_history(n: int) -> list:
 
 def _ensure_plugins_loaded():
     """确保系统插件（serializer/adapter）已注册（幂等，与 materialize 测试同口径）"""
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()
 
@@ -173,7 +173,7 @@ def test_make_api_call_hits_cache_without_full_serialize(monkeypatch):
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: client)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: client)
 
     ex._make_api_call([{"role": "user", "content": "这一段不应触发全量 serialize"}], llm_config=dict(ex.llm_config))
     assert calls["serialize"] == 0, "cache 命中时不得再走全量 serialize"
@@ -191,7 +191,7 @@ def test_projected_summary_bypasses_original_cache(monkeypatch):
     ex._request_context.project.return_value = projected
     client = MagicMock()
     client.chat.completions.create.return_value = iter([])
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: client)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: client)
 
     ex._make_api_call(original, llm_config=dict(ex.llm_config))
     assert client.chat.completions.create.call_args.kwargs["messages"] == projected

@@ -15,7 +15,7 @@ _DOC_END = "<!-- dfx-handoff-end -->"
 
 def _data_dir():
     """插件数据根目录；storage.data_dir 不可用时返回 None"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     getter = caps_for("storage.data_dir")
     if getter is None:

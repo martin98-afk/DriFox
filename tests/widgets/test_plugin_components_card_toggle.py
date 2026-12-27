@@ -34,8 +34,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.plugins.component_items import ComponentItem  # noqa: E402
-from app.widgets.cards.settings.plugin_components_card import (  # noqa: E402
+from plugins.extension_host.component_items import ComponentItem  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import (  # noqa: E402
     _SIDE_EFFECT_ONLY_TEXT,
     _SIDE_EFFECT_ONLY_TIP,
     ComponentRow,
@@ -76,7 +76,7 @@ def env(monkeypatch, qapp):
     fake_pm.get_enabled_plugins.return_value = []
     fake_pm.disabled_items.return_value = []
     fake_pm.is_item_enabled.side_effect = lambda p, c, i: True
-    monkeypatch.setattr("app.plugins.managers.plugin_manager.PluginManager.get_instance", staticmethod(lambda: fake_pm))
+    monkeypatch.setattr("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", staticmethod(lambda: fake_pm))
 
     fake_host = MagicMock()
 
@@ -93,10 +93,10 @@ def env(monkeypatch, qapp):
         return {comp: True}  # 热重载「成功」语义：至少一项为真
 
     fake_host.on_plugin_component_toggled.side_effect = _fake_hot_reload
-    monkeypatch.setattr("app.core.services.plugin_host_service.PluginHostService.get_instance", staticmethod(lambda: fake_host))
+    monkeypatch.setattr("plugins.extension_host.host.PluginHostService.get_instance", staticmethod(lambda: fake_host))
 
     monkeypatch.setattr(
-        "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (10, 2, 2)
+        "plugins.qt_frontend.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (10, 2, 2)
     )
 
     card = PluginComponentsCard(components=("tools",))
@@ -284,7 +284,7 @@ class TestSideEffectOnlyRow:
     def test_apply_state_marks_zero_tool_plugin(self, env, monkeypatch, qapp):
         card, _state, pm = env
         monkeypatch.setattr(
-            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
+            "plugins.qt_frontend.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
         )
         section = card._pool[_PLUGIN]
         card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)
@@ -297,7 +297,7 @@ class TestSideEffectOnlyRow:
         card, state, pm = env
         state["component_enabled"] = False
         monkeypatch.setattr(
-            "app.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
+            "plugins.qt_frontend.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
         )
         section = card._pool[_PLUGIN]
         card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)

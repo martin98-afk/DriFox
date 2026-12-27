@@ -24,6 +24,19 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from drifox_zero.sdk import (
+    MODEL_TIERS,
+    BodyLabel,
+    Colors,
+    ComboBox,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    MaskDialogBase,
+    font_size_css,
+    get_font_family_css,
+    use,
+)
 from loguru import logger
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPixmap
@@ -37,14 +50,12 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
-
-from app.plugins.contracts.subagent import MODEL_TIERS
-from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
-from app.plugins.sdk import Colors, font_size_css, get_font_family_css
 
 from .overlays import _dialog_btn
-from .sections import _btn_style, _host_window as _dialog_parent
+from .sections import _btn_style
+from .sections import _host_window as _dialog_parent
+
+subagent_executor_registry = use("service.conversation_engine:subagent_executor_registry")
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 
@@ -74,7 +85,7 @@ def _store():
 
 def _model_profile_choices() -> List[tuple[str, str]]:
     """服务不可用时保留内置档位，已保存的自定义 ID 由编辑器单独保留。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     choices = caps_for("service.system-subagent:profile_choices", surface="ui")
     if callable(choices):
@@ -319,7 +330,7 @@ class _Editor(MaskDialogBase):
         kind = str(spec.get("kind") or "builtin").strip().lower() or "builtin"
         self.cb_executor = ComboBox(self.widget)
         self.cb_executor.addItem("内置模型", userData="builtin")
-        for registered in SubAgentExecutorRegistry.get_instance().kinds():
+        for registered in subagent_executor_registry.SubAgentExecutorRegistry.get_instance().kinds():
             self.cb_executor.addItem(registered, userData=registered)
         if self.cb_executor.findData(kind) < 0:
             self.cb_executor.addItem(f"{kind}（插件未启用）", userData=kind)
@@ -413,8 +424,7 @@ class _Editor(MaskDialogBase):
         self._err.setWordWrap(True)
         self._err.setVisible(False)
         self._err.setStyleSheet(
-            f"color: {Colors.ERROR}; background: transparent; border: none;"
-            f"{get_font_family_css()} {font_size_css(11)};"
+            f"color: {Colors.ERROR}; background: transparent; border: none;{get_font_family_css()} {font_size_css(11)};"
         )
         v.addWidget(self._err)
 
@@ -438,9 +448,7 @@ class _Editor(MaskDialogBase):
         self._hBoxLayout.addWidget(self.widget, 0, Qt.AlignCenter)
 
     def _pick_avatar(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择头像", "", "图片 (*.png *.jpg *.jpeg *.webp *.svg)"
-        )
+        path, _ = QFileDialog.getOpenFileName(self, "选择头像", "", "图片 (*.png *.jpg *.jpeg *.webp *.svg)")
         if not path:
             return
         try:
@@ -532,9 +540,7 @@ class SubAgentPage(QWidget):
         v.setSpacing(10)
 
         head = QHBoxLayout()
-        self.hint = QLabel(
-            "可重复派发任务、继续对话或关闭子代理。"
-        )
+        self.hint = QLabel("可重复派发任务、继续对话或关闭子代理。")
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
@@ -647,7 +653,7 @@ class SubAgentPage(QWidget):
 
     def _confirm(self, text: str) -> bool:
         """删除确认走宿主 ConfirmDialog（Mask 风格），不再用 QMessageBox 原生窗。"""
-        from app.plugins.sdk import ConfirmDialog
+        from drifox_zero.sdk import ConfirmDialog
 
         ok = False
 

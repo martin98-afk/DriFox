@@ -11,14 +11,14 @@ import types
 import pytest
 from loguru import logger
 
-from app.core.infra import ui_callback_watchdog as wd
+from plugins.foundation.infra import ui_callback_watchdog as wd
 
 
 @pytest.fixture(autouse=True)
 def _no_infobar(monkeypatch):
-    """app.ui.InfoBar 在无 QApplication 时不挂起：仅 InfoBar 挂假（触发降级日志），
+    """plugins.qt_frontend.qt.InfoBar 在无 QApplication 时不挂起：仅 InfoBar 挂假（触发降级日志），
     其余符号透传真模块（config.py 的 ConfigItem/BoolValidator 等不受影响）。"""
-    import app.ui as _real
+    import plugins.qt_frontend.qt as _real
 
     class _FakeUI(types.ModuleType):
         def __getattr__(self, name):
@@ -29,7 +29,7 @@ def _no_infobar(monkeypatch):
                 return _boom
             return getattr(_real, name)
 
-    monkeypatch.setitem(sys.modules, "app.ui", _FakeUI("app.ui"))
+    monkeypatch.setitem(sys.modules, "plugins.qt_frontend.qt", _FakeUI("plugins.qt_frontend.qt"))
 
 
 class _FakeClock:
@@ -88,7 +88,7 @@ def test_sliding_window_accumulation_marks_degraded(fake_clock, log_capture):
 
 def test_consecutive_three_disables_and_skips(fake_clock, log_capture):
     """连续 3 次 degrade → 自动写入停用矩阵 + 后续调用跳过（fn 不再执行）。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.disabled_plugin_components.value or [])
@@ -118,7 +118,7 @@ def test_consecutive_three_disables_and_skips(fake_clock, log_capture):
 
 def test_recovery_resets_counter(fake_clock):
     """修复恢复：正常回调清零连续计数（清零后需重新累计才停用）。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.disabled_plugin_components.value or [])

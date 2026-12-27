@@ -10,7 +10,7 @@
 2. `window.*` 这类吃 host 的能力恒为空（`host=None` 建池拿不到窗口），
    插件于是再各自写 `ctx["main_widget"]` 之类的兜底，绕过声明。
 
-现约定：插件一律 `from app.plugins.sdk import caps_for`（host 由宿主按插件名
+现约定：插件一律 `from drifox_zero.sdk import caps_for`（host 由宿主按插件名
 解析）；service 类需要「绑定到调用方传入的那个窗口」时用 `sdk.pool_for`
 显式传 host。
 
@@ -105,6 +105,9 @@ def test_no_direct_history_manager_singleton(plugin_dir, manifest):
     """不得直连持久化历史单例（数据面必须走 session.history 能力）。"""
     bad = []
     for path, src in _plugin_sources(plugin_dir):
+        # 存储服务的实现文件拥有唯一实例。其余任何入口（包括该插件的其他组件）都受约束。
+        if path.relative_to(plugin_dir.parent).as_posix() == "session_storage/utils/history_manager.py":
+            continue
         if "HistoryManager.get_instance" in src or "history_manager import HistoryManager" in src:
             bad.append(path.relative_to(plugin_dir).as_posix())
     assert not bad, f"{plugin_dir.name} 仍直连 HistoryManager: {bad}"
@@ -122,7 +125,7 @@ def test_declared_capabilities_cover_usage(plugin_dir, manifest):
 @pytest.mark.parametrize("plugin_dir,manifest", _all_plugins(), ids=lambda v: getattr(v, "name", ""))
 def test_declared_capabilities_exist_in_catalog(plugin_dir, manifest):
     """声明里的每个 ID 都必须是 catalog 真有的（typo 在 CI 阶段就炸）。"""
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
     declared = manifest.get("capabilities")
     if declared is None:
@@ -139,8 +142,8 @@ def test_new_capabilities_registered(cap_id):
     """本次新增的能力都必须在 catalog 登记、ui surface 注册且 provider 可构造。"""
     from unittest.mock import MagicMock
 
-    from app.plugins.capabilities import bootstrap, catalog
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap, catalog
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -164,8 +167,8 @@ def test_project_workdir_persists_single_value():
     """
     from unittest.mock import MagicMock
 
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()

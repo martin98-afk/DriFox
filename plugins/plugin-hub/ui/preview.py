@@ -11,7 +11,7 @@ from PyQt5.QtCore import QFileSystemWatcher, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from app.plugins.sdk import theme_manager
+from drifox_zero.sdk import theme_manager
 
 from .feedback import FeedbackBar
 from .studio import PLACEMENTS

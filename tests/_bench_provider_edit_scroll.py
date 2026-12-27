@@ -55,8 +55,8 @@ class ProbeApp(QApplication):
 
 
 def build_card(app):
-    from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-    from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+    from plugins.qt_frontend.widgets.cards.settings.base_settings_card import BaseSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
     card = BaseSettingsCard("服务商配置", icon_svg="大模型")
     card.resize(760, 640)
@@ -153,7 +153,7 @@ def variant_current(card, app):
 
 def variant_drop_qss(card, app):
     """清掉内容层 QSS 透明声明，重新刷 palette 实底。"""
-    from app.utils.design_tokens import Colors, make_scroll_content_opaque
+    from plugins.qt_frontend.utils.design_tokens import Colors, make_scroll_content_opaque
 
     cw = card.content_widget
     cw.setStyleSheet("")

@@ -21,10 +21,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import app.main_widget as mw
-from app.core.context.builder import ContextBudgetAllocator
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.core.conversation.message_content import consolidate_messages
+import plugins.qt_frontend.main_widget as mw
+from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.conversation_engine.core.conversation.message_content import consolidate_messages
 
 
 def _make_widget(initial_messages: list, *, is_streaming: bool = True, is_temp: bool = False):

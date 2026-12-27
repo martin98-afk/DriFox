@@ -2,14 +2,14 @@
 """InputCardModule：输入卡模块——属性契约 + compose 端到端
 
 契约集提取命令（搬运基线 main_widget.setup_ui 1-indexed L3274-3415）：
-    python -X utf8 -c "import re; lines=open('app/main_widget.py',encoding='utf-8').read().split(chr(10)); pat=re.compile(r'self\\.([\\w]+)\\s*[:=]'); attrs=[m.group(1) for l in lines[3273:3415] if (m:=pat.match(l.strip()))]; print(chr(10).join(attrs))"
+    python -X utf8 -c "import re; lines=open('plugins/qt_frontend/main_widget.py',encoding='utf-8').read().split(chr(10)); pat=re.compile(r'self\\.([\\w]+)\\s*[:=]'); attrs=[m.group(1) for l in lines[3273:3415] if (m:=pat.match(l.strip()))]; print(chr(10).join(attrs))"
 """
 
 import pytest
 from unittest.mock import MagicMock
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.ui_composition import compose
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.ui_composition import compose
 
 
 # 源段 self.X = 赋值全集（含类型注解）：host 上契约属性
@@ -38,7 +38,7 @@ _LAZY_CARD_ATTRS = ("_command_card", "_file_mention_card")
 
 
 def test_module_id():
-    from app.widgets.modules.input_card_module import InputCardModule
+    from plugins.qt_frontend.widgets.modules.input_card_module import InputCardModule
 
     assert InputCardModule.module_id == "input_card"
 
@@ -46,8 +46,8 @@ def test_module_id():
 def test_compose_builds_input_card(fresh_registry, qapp):
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.cards.card_container import CompletionCardContainer
-    from app.widgets.modules.input_card_module import InputCardModule
+    from plugins.qt_frontend.widgets.cards.card_container import CompletionCardContainer
+    from plugins.qt_frontend.widgets.modules.input_card_module import InputCardModule
 
     fresh_registry.register_ui_module("input_card", InputCardModule, plugin_name="system")
 
@@ -116,8 +116,8 @@ def test_compose_builds_input_card(fresh_registry, qapp):
     host._install_lazy_cards()
     for attr in _LAZY_CARD_ATTRS:
         assert hasattr(host, attr), f"missing lazy card attribute after install: {attr}"
-    from app.widgets.cards.floating.command_card import CommandCard
-    from app.widgets.cards.floating.file_mention_card import FileMentionCard
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
     assert isinstance(host._command_card, CommandCard)
     assert isinstance(host._file_mention_card, FileMentionCard)
@@ -125,7 +125,7 @@ def test_compose_builds_input_card(fresh_registry, qapp):
     # ── L1 拆层契约：补全卡（command / file_mention）进 COMPLETION 容器，
     #    BOTTOM 容器只留会话状态卡。同容器会让两者争抢同一段高度预算，
     #    实测排队卡会被压在命令卡参数行上（见 test_card_layers 的多卡高度用例）。
-    from app.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
     assert host._completion_container.container_type is ContainerType.COMPLETION
     assert set(host._completion_container._cards) == {"command", "file_mention"}
@@ -138,9 +138,9 @@ def test_lazy_cards_registered_after_install(fresh_registry, qapp):
     """P1-1 懒实例化：装配后两卡进 L1 补全容器，构造段不注册"""
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets.cards.card_container import CompletionCardContainer
-    from app.widgets.cards.card_manager import ContainerType
-    from app.widgets.modules.input_card_module import InputCardModule
+    from plugins.qt_frontend.widgets.cards.card_container import CompletionCardContainer
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.widgets.modules.input_card_module import InputCardModule
 
     fresh_registry.register_ui_module("input_card", InputCardModule, plugin_name="system")
 

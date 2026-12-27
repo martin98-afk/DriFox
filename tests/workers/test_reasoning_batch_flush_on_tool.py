@@ -4,7 +4,7 @@ from importlib import import_module
 
 import pytest
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 
 @pytest.mark.parametrize("boundary", ["tool_call_begin", "tool_args_delta", "tool_call_done", "content_delta"])

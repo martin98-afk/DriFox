@@ -15,7 +15,7 @@
 3. >2000 字符：触发 fast-path 返回纯语法高亮，无词级 span
 """
 
-from app.widgets.render_helpers import _render_diff_preview
+from plugins.qt_frontend.widgets.render_helpers import _render_diff_preview
 
 
 def _extract_seg_col(html: str) -> str:

@@ -12,8 +12,8 @@ import json
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.message_card import (
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.message_card import (
     _fence_assets_for_skeleton,
     _get_plugin_fence_renderer,
     _plugin_fence_placeholder,

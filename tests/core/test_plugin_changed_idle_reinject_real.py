@@ -53,7 +53,7 @@ def fake_plugins(monkeypatch):
 def test_real_worker_injects_idle_plugin_changed(fake_plugins):
     """空闲入队的 PluginChanged 消息 → 真实 worker run() 第一轮注入 API 请求。"""
     client, captured = fake_plugins
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     hook_q = queue.Queue()
     hook_q.put(

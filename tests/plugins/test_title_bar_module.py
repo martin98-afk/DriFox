@@ -13,7 +13,7 @@ _proj_avatar 是文件夹 icon 按钮、_project_label 可见（项目名），�
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 pytest.importorskip("PyQt5.QtWidgets")
 
@@ -29,7 +29,7 @@ _CONTRACT_ATTRS = (
 
 
 def test_module_id():
-    from app.widgets.modules.title_bar_module import TitleBarModule
+    from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
 
     assert TitleBarModule.module_id == "title_bar"
 
@@ -37,8 +37,8 @@ def test_module_id():
 def test_compose_builds_title_bar(fresh_registry, qapp):
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.modules.title_bar_module import TitleBarModule
-    from app.widgets.ui_composition import compose
+    from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
+    from plugins.qt_frontend.widgets.ui_composition import compose
 
     fresh_registry.register_ui_module("title_bar", TitleBarModule, plugin_name="system")
 
@@ -69,7 +69,7 @@ def test_current_chat_menu_dispatch(qapp, monkeypatch):
 
     from PyQt5.QtWidgets import QMenu, QVBoxLayout, QWidget
 
-    from app.widgets.modules.title_bar_module import TitleBarModule
+    from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
 
     host = QWidget()
     QVBoxLayout(host)

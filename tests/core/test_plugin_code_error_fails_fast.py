@@ -13,7 +13,7 @@
 import httpx
 import pytest
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 from tests.core.protocol_test_helpers import FakeChatTransport, FakeStreamSink
 
 
@@ -80,7 +80,7 @@ def _make_worker(fake_client, monkeypatch):
         lambda transport=None: FakeStreamSink(result=(True, True)),
     )
     # 加速：任何退避等待不真睡
-    monkeypatch.setattr("app.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
     return worker, fake_transport
 
 

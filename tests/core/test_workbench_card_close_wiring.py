@@ -8,8 +8,8 @@
 
 from PyQt5.QtWidgets import QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.workbench_panel import WorkbenchPanel
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.workbench_panel import WorkbenchPanel
 
 
 class _RealHost(QWidget):
@@ -75,7 +75,7 @@ def test_close_signal_wired_per_panel(qapp):
 
 def test_close_workbench_card_tab_missing_panel_logs_warning():
     """拿不到工作台面板时必须 warning 留痕（不得静默 return 掩盖「点了没反应」）。"""
-    from app.plugins.registries import ui_plugin_registry as mod
+    from plugins.qt_frontend import ui_plugin_registry as mod
 
     reg = UIPluginRegistry.get_instance()
     reg.reset()

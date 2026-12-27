@@ -10,8 +10,8 @@ ToolResult 携带 todos 字段回传 UI（UI 从工具结果/窗口容器投影�
 import json
 from typing import Dict, List
 
-from app.plugins.sdk import ToolResult
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 # 无窗口上下文（测试等）回退的模块级待办
 _module_todo_list: List[Dict] = []

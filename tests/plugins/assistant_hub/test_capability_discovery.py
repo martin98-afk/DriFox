@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.plugins import sdk
-from app.tools.registry import ToolRegistry
+from drifox_zero import sdk
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from plugins.assistant_hub.tools import tool_search_tools as search
 
 
@@ -205,12 +205,12 @@ def test_discovery_to_forwarded_execution(monkeypatch, catalog):
     import json
     import re
 
-    import app.tools
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    import plugins.tool_runtime.toolkit
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
     from tests.core.test_tool_executor_plugin_dispatch import _new_executor
 
     monkeypatch.setattr(ToolRegistry, "_instance", catalog.reg)
-    monkeypatch.setattr(app.tools, "_plugin_tools_loaded", True)
+    monkeypatch.setattr(plugins.tool_runtime.toolkit, "_plugin_tools_loaded", True)
     search.register(_PluginRegistryProxy(catalog.reg, "assistant_hub"))
     calls = []
 

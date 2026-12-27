@@ -11,7 +11,7 @@ WebEngine 表面持有浮在滚动视口上，验证手段是抓桌面合成像�
 
 import pytest
 
-from app.widgets.modules.title_bar_module import SessionBar
+from plugins.qt_frontend.widgets.modules.title_bar_module import SessionBar
 
 
 @pytest.mark.ui

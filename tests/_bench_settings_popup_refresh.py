@@ -25,7 +25,7 @@ app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscree
 
 def bump_theme(i):
     """模拟切主题：改 CARD_BG/BORDER 并让 Colors 的幂等缓存失效"""
-    from app.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.design_tokens import Colors
 
     Colors.CARD_BG = f"rgba({10 + i}, {20 + i}, {30 + i}, {{alpha}})"
     Colors.BORDER = f"rgba({40 + i}, {50 + i}, {60 + i}, 1)"
@@ -52,7 +52,7 @@ def timed(label, fn):
 
 
 def main():
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     host = QWidget()
     host.resize(1000, 800)
@@ -96,7 +96,7 @@ def main():
 
     print("换色刷新-逐段（第 4 次换色）：")
     bump_theme(10)
-    timed("Colors.refresh", lambda: __import__("app.utils.design_tokens", fromlist=["Colors"]).Colors.refresh())
+    timed("Colors.refresh", lambda: __import__("plugins.qt_frontend.utils.design_tokens", fromlist=["Colors"]).Colors.refresh())
     timed("_apply_base_style", popup._apply_base_style)
     timed("_apply_content_surface", popup._apply_content_surface)
     timed("_update_tab_styles", lambda: popup._update_tab_styles() if hasattr(popup, "_tab_buttons") else None)
@@ -119,7 +119,7 @@ def main():
         print(f"  {tab_id}: {n} 控件, {(time.perf_counter() - t0) * 1000:.1f}ms")
 
     # 统计
-    from app.widgets.cards.settings.system_card_frame import SystemCardFrame
+    from plugins.qt_frontend.widgets.cards.settings.system_card_frame import SystemCardFrame
 
     frames = popup.findChildren(SystemCardFrame)
     print(f"弹窗内 SystemCardFrame 子卡数: {len(frames)}")

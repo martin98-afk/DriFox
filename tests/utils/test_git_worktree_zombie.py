@@ -14,7 +14,7 @@ import os
 
 import pytest
 
-from app.utils.git_worktree import GitWorktreeDetector
+from plugins.foundation.utils.git_worktree import GitWorktreeDetector
 
 
 def _make_worktree(tmp_path, name, main_root):
@@ -102,7 +102,7 @@ class TestResolveWorktreeZombie:
 
     @staticmethod
     def _resolve():
-        from app.widgets.tab_panel import TabPanel
+        from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
         return TabPanel._resolve_worktree
 
@@ -128,7 +128,7 @@ class TestResolveWorktreeZombie:
 
 
 def _registered_norm(paths):
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     return TabPanel._norm_registered(paths)
 
@@ -137,7 +137,7 @@ class TestMainRepoFromWorktreePath:
 
     @staticmethod
     def _f():
-        from app.utils.git_worktree import GitWorktreeDetector
+        from plugins.foundation.utils.git_worktree import GitWorktreeDetector
 
         return GitWorktreeDetector.main_repo_from_worktree_path
 
@@ -169,7 +169,7 @@ class TestResolveWorkdirOrMain:
 
     @staticmethod
     def _f():
-        from app.utils.git_worktree import GitWorktreeDetector
+        from plugins.foundation.utils.git_worktree import GitWorktreeDetector
 
         return GitWorktreeDetector.resolve_workdir_or_main
 

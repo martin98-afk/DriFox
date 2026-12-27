@@ -8,8 +8,8 @@ tool_title 键，全部落在类默认值上。
 
 import pytest
 
-from app.utils import design_tokens
-from app.utils.theme_manager import theme_manager
+from plugins.qt_frontend.utils import design_tokens
+from plugins.qt_frontend.utils.theme_manager import theme_manager
 
 
 class _FreshColors(design_tokens.Colors):
@@ -114,7 +114,7 @@ def test_resolve_tool_title_colors_honors_theme_override():
 
 def test_build_css_var_js_emits_tool_title_vars():
     """主题刷新注入的 JS 必须带上工具标题三色，否则已渲染卡片切主题不跟随。"""
-    from app.utils.theme_refresh import _build_css_var_js
+    from plugins.qt_frontend.utils.theme_refresh import _build_css_var_js
 
     light_js = _build_css_var_js({"accent": "#2563eb"}, True)
     assert "setProperty('--dfx-tool-title','#9A3412')" in light_js

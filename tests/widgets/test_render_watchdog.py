@@ -12,7 +12,7 @@
 """
 import pytest
 
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 
 class TestRenderWatchdog:

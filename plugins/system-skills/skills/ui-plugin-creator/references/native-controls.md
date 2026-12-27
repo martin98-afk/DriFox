@@ -23,7 +23,7 @@
 ```python
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import QDialog
-from app.plugins.sdk import AppIcon, BodyLabel, ExpandSettingCard, FormDialog, LineEdit, PushButton
+from drifox_zero.sdk import AppIcon, BodyLabel, ExpandSettingCard, FormDialog, LineEdit, PushButton
 
 
 class AliasCard(ExpandSettingCard):

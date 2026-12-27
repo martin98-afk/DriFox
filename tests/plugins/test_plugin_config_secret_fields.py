@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.managers.plugin_config_store import PluginConfigStore
+from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
 class _Field:
     def __init__(self, key, type="text", default="", env=""):
@@ -27,7 +27,7 @@ class _Schema:
 
 @pytest.fixture()
 def store(tmp_path, monkeypatch, isolated_secret_store):
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     schema = _Schema([_Field("name"), _Field("api_key", type="password")])
     monkeypatch.setattr(PluginConfigStore, "_schema", lambda self, name: schema)
     return PluginConfigStore(), tmp_path, isolated_secret_store

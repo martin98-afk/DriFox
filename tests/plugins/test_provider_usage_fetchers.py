@@ -261,8 +261,8 @@ def test_minimax_coding_plan_parses_general(uf, monkeypatch):
 
 
 def test_new_providers_expose_expected_fetchers():
-    from app.plugins.loaders.provider_loader import load_providers
-    from app.plugins.registries.provider_registry import ProviderRegistry
+    from plugins.conversation_engine.loaders.provider_loader import load_providers
+    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
     reg = ProviderRegistry()
     load_providers(registry=reg)

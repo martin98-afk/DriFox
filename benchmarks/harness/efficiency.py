@@ -154,8 +154,8 @@ def run(base, case, model, client):
     from loguru import logger
     from PyQt5.QtWidgets import QApplication
 
-    from app.cli import _init_headless_backend
-    from app.cli_oneshot import run_oneshot
+    from plugins.cli.entry import _init_headless_backend
+    from plugins.cli.cli_oneshot import run_oneshot
 
     logger.remove()
     app = QApplication([])
@@ -251,7 +251,7 @@ if __name__ == "__main__":
                 result = run(base, args.case, args.model, client)
             finally:
                 # 插件字节码会延迟写盘。等待正在进行的写入，避免临时目录在清理时被重新创建。
-                from app.plugins.loaders import _code_cache
+                from plugins.extension_host.loaders import _code_cache
 
                 _code_cache.flush()
                 if client is not None:

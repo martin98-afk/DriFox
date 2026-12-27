@@ -11,13 +11,13 @@
 """
 
 import pytest
-from loguru import logger
+import logging
 
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -27,8 +27,8 @@ def _fresh():
 
 
 def test_hostless_pool_is_cached():
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     reg = CapabilityRegistry.get_instance()
@@ -38,8 +38,8 @@ def test_hostless_pool_is_cached():
 
 
 def test_hostless_pool_differs_by_plugin():
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     reg = CapabilityRegistry.get_instance()
@@ -50,8 +50,8 @@ def test_hostless_pool_differs_by_plugin():
 
 def test_pool_with_host_is_never_cached():
     """有 host 的池必须每次新建（host 是窗口引用，缓存会串窗口）。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("tool")
     reg = CapabilityRegistry.get_instance()
@@ -60,37 +60,31 @@ def test_pool_with_host_is_never_cached():
     assert a is not b
 
 
-def test_audit_logged_once_across_pools():
+def test_audit_logged_once_across_pools(caplog):
     """同一 (plugin, surface, cap) 跨多个池实例只记一行。"""
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
-    records = []
-    sink = logger.add(lambda m: records.append(str(m)), level="DEBUG")
-    try:
+    with caplog.at_level(logging.DEBUG, logger="drifox_zero"):
         ensure_registered("tool")
         reg = CapabilityRegistry.get_instance()
         for _ in range(5):
             pool = reg.build_pool(surface="tool", host=None, plugin="demo", declared={"tool.read"})
             pool["tool.read"]
-    finally:
-        logger.remove(sink)
+    records = caplog.messages
     audits = [r for r in records if "[CapabilityAudit]" in r and "cap=tool.read" in r]
     assert len(audits) == 1, f"预期 1 行，实际 {len(audits)}"
 
 
-def test_tool_registry_api_repeated_call_is_quiet():
+def test_tool_registry_api_repeated_call_is_quiet(caplog):
     """tool_registry_api 反复调用不刷屏（回归守卫）。"""
-    from app.plugins.sdk_tool_registry import tool_registry_api
+    from plugins.tool_runtime.sdk_tool_registry import tool_registry_api
 
-    records = []
-    sink = logger.add(lambda m: records.append(str(m)), level="DEBUG")
-    try:
+    with caplog.at_level(logging.DEBUG, logger="drifox_zero"):
         for _ in range(10):
             api = tool_registry_api("read")
             assert api is not None
-    finally:
-        logger.remove(sink)
+    records = caplog.messages
     audits = [r for r in records if "[CapabilityAudit]" in r and "cap=tool.read" in r]
     assert len(audits) <= 1, f"反复调用刷屏: {len(audits)} 行"
 
@@ -103,7 +97,7 @@ def test_audit_attribution_uses_real_plugin_name():
     fake = {
         "__file__": str(Path(".").resolve() / "plugins" / "demo_plug" / "tools" / "x.py")
     }
-    from app.plugins.sdk_tool_registry import _caller_plugin
+    from plugins.tool_runtime.sdk_tool_registry import _caller_plugin
 
     assert _caller_plugin(fake) == "demo_plug"
     assert _caller_plugin(None) == ""

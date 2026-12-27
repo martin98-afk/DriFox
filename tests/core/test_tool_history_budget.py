@@ -4,8 +4,8 @@ from copy import deepcopy
 
 import pytest
 
-from app.core.context.pipeline import ContextPipeline
-from app.core.context.request import RequestContext
+from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+from plugins.conversation_engine.core.context.request import RequestContext
 from tests.core.test_codex_context import SYSTEM, group, settings as settings, user, wire
 
 CONFIG = {"context_limit": 1_000_000, "模型名称": "gpt-4"}

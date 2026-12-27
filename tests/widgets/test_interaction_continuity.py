@@ -2,8 +2,8 @@
 
 import pytest
 
-from app.widgets.message_search import search_highlight_script
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.message_search import search_highlight_script
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tests.widgets.test_message_search import search_page  # noqa: F401
 from tests.widgets.test_picker_window import page  # noqa: F401
 from tests.widgets.test_provider_model_interactions import model_list  # noqa: F401
@@ -108,8 +108,8 @@ def test_model_editor_keeps_header_and_unaffected_rows_connected(model_list):  #
 def test_open_tab_hover_does_not_move_labels(qapp, qtbot, tree, monkeypatch):
     from PyQt5.QtCore import QEvent, QPoint
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.tab_panel import TabItem
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.tab_panel import TabItem
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     item = TabItem("一段很长的标题" * 8, project_initials="DF", project_color="#3283ab")
@@ -156,7 +156,7 @@ def test_hover_leaving_never_restyles_an_idle_close_button(qapp, qtbot):
 
     from PyQt5.QtCore import QEvent
 
-    from app.widgets.tab_panel import TabItem
+    from plugins.qt_frontend.widgets.tab_panel import TabItem
 
     item = TabItem("常规会话")
     qtbot.addWidget(item)
@@ -180,8 +180,8 @@ def test_hover_leaving_never_restyles_an_idle_close_button(qapp, qtbot):
 def test_quick_hover_reversal_only_animates_remaining_distance(qtbot, monkeypatch, kind):
     from PyQt5.QtCore import QEvent
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.tab_panel import TabItem, UIPluginRow
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.tab_panel import TabItem, UIPluginRow
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     row = TabItem("工作区") if kind == "tab" else UIPluginRow("插件扩展")
@@ -207,7 +207,7 @@ def test_quick_hover_reversal_only_animates_remaining_distance(qtbot, monkeypatc
 
 
 def test_delayed_scroll_check_cannot_restart_a_stopped_follow(monkeypatch):
-    from app.widgets.conversation import scroll_follow_mixin as follow
+    from plugins.qt_frontend.widgets.conversation import scroll_follow_mixin as follow
     from tests.widgets.test_main_widget_scroll_anchor import _make_sticky_window
 
     win = _make_sticky_window()

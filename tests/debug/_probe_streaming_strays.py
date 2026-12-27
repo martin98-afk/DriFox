@@ -24,7 +24,7 @@ from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 
@@ -73,7 +73,7 @@ TEXT_V3 = "前文段落。中段新增。<think>思考B的内容</think>"
 
 
 def main() -> None:
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
     card.resize(700, 400)
@@ -88,7 +88,7 @@ def main() -> None:
         print("viewer 未就绪")
         return
     viewer._dock_sync_requested = True  # 跳过坞态分支（probe 环境无坞态链）
-    from app.core.conversation.message_content import content_to_markdown
+    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
 
     viewer._streaming = True
 

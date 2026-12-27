@@ -22,7 +22,7 @@ if str(_ROOT) not in sys.path:
 
 from loguru import logger  # noqa: E402
 
-import app.widgets.card_render_core as crc  # noqa: E402
+import plugins.qt_frontend.widgets.card_render_core as crc  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

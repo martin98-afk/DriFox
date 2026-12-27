@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SUBAGENT_SRC = _REPO_ROOT / "app" / "core" / "workers" / "subagent_worker.py"
+_SUBAGENT_SRC = _REPO_ROOT / "plugins" / "conversation_engine" / "core" / "workers" / "subagent_worker.py"
 
 
 def _src() -> str:
@@ -47,7 +47,7 @@ def test_subagent_blocks_on_confirm_and_deny():
 def test_subagent_passes_explicit_workdir(monkeypatch):
     """必须显式传 workdir（消除 _current_workdir() 的全局串味）"""
     from types import SimpleNamespace
-    from app.tools.sandbox import SandboxConfig, executor_sandbox_verdict
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, executor_sandbox_verdict
 
     cfg = SandboxConfig(":memory:")
     executor = SimpleNamespace(get_workdir=lambda: None)
@@ -73,7 +73,7 @@ def test_subagent_blocked_result_guides_to_primary_chat():
 def test_sandbox_check_runs_before_ui_permission():
     """沙箱判定必须在 UI 权限检查之前（先安全后策略）"""
     src = _src()
-    sandbox_idx = src.find("from app.tools.sandbox import executor_sandbox_verdict")
+    sandbox_idx = src.find("sandbox.executor_sandbox_verdict(")
     ui_idx = src.find("_ui_permission = self._check_ui_tool_permission")
     assert sandbox_idx > 0 and ui_idx > 0
     assert sandbox_idx < ui_idx, "沙箱判定应先于 UI 权限检查"
@@ -84,8 +84,8 @@ def test_sandbox_check_runs_before_ui_permission():
 
 def test_sandbox_check_tool_workdir_parameter_effective(tmp_path, monkeypatch):
     """显式 workdir 生效（G1 依赖此参数消除串味）"""
-    from app.tools import sandbox
-    from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_runtime.toolkit import sandbox
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     monkeypatch.setattr(
         sandbox,
@@ -111,7 +111,7 @@ def test_sandbox_check_tool_workdir_parameter_effective(tmp_path, monkeypatch):
 
 def test_sandbox_disabled_returns_allow_so_subagent_unaffected():
     """沙箱关闭（默认）→ ALLOW → 子智能体零行为变化"""
-    from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     cfg = SandboxConfig(config_path=":memory:")
     cfg.set("sandbox_enabled", False)

@@ -5,8 +5,8 @@ from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QListWidget
 
-from app.plugins.capabilities.bootstrap import ensure_registered
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.bootstrap import ensure_registered
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 def test_plugin_edge_navigation(qapp):

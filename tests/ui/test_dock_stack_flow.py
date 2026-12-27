@@ -6,8 +6,8 @@ from PyQt5.QtWidgets import QLabel
 
 @pytest.mark.ui
 def test_sidebar_pages_follow_active_session_and_unload(ui_app, qtbot):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
     class Panel(QLabel):
         def __init__(self, parent=None):

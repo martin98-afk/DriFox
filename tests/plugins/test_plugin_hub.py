@@ -10,9 +10,9 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QPushButton, QWidget
 import pytest
 
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.registries import sidebar_entries
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.capabilities import ui_core
+from plugins.qt_frontend import sidebar_entries
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
@@ -120,7 +120,7 @@ def test_servo_hub_long_press_drags_unopened_card_to_bottom(hub, qtbot, monkeypa
 
 
 def test_installed_entries_and_theme_refresh_via_ui_event_bus(hub, monkeypatch):
-    from app.core.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, UIEventBus
+    from plugins.foundation.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, UIEventBus
 
     bus = UIEventBus()
     entries, theme = Mock(), Mock()
@@ -374,7 +374,7 @@ def test_focus_transfer_dismisses_menu_and_pin_does_not_open(hub, qtbot):
 
 
 def test_pin_and_unpin_in_place_including_after_reopening(hub, qtbot, monkeypatch):
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     pinned = set()
     monkeypatch.setattr(sidebar_entries, "get_pinned_plugins", lambda: pinned)
@@ -460,8 +460,8 @@ def test_search_shortcut_and_enter_skip_composition(hub, qtbot):
 @pytest.fixture
 def studio(hub, monkeypatch, tmp_path, qtbot):
     page_module = import_module("plugins.plugin-hub.ui.page")
-    from app.plugins import ui_trial as preview
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend import ui_trial as preview
+    from plugins.extension_host.managers.plugin_manager import PluginManager
     from tools.eol_guard import write_text_keep_eol
 
     root = tmp_path / "plugins/test-card"
@@ -1080,7 +1080,7 @@ def test_draft_drawer_rename_trash_undo_and_erase(studio, qtbot):
 def test_draft_inline_prompt_fill_writes_input_area_without_sending_or_leaving(studio, qtbot):
     from PyQt5.QtWidgets import QPlainTextEdit, QVBoxLayout, QWidget
 
-    from app.utils.input_context import create_context
+    from plugins.qt_frontend.utils.input_context import create_context
 
     class FakeHost(QWidget):
         pass
@@ -1120,7 +1120,7 @@ def test_draft_inline_prompt_fill_writes_input_area_without_sending_or_leaving(s
 
 
 def test_installed_plugin_annotate_copy_and_continue_after_install(studio, qtbot, tmp_path, monkeypatch):
-    from app.plugins.ui_trial import UITrial
+    from plugins.qt_frontend.ui_trial import UITrial
     from tools.eol_guard import write_text_keep_eol as write
 
     page = studio.page

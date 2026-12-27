@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.providers.ui_core import _stream_errors, _stream_subscribe
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from plugins.qt_frontend.capabilities.ui_core import _stream_errors, _stream_subscribe
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 class _Backend(QObject):

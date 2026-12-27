@@ -38,8 +38,8 @@ except ImportError:
 
 from loguru import logger
 
-from app.plugins.contracts.stream_sink import SinkContext, StreamEvent, StreamInterruptedError
-from app.plugins.sdk import (
+from drifox_zero.sdk import SinkContext, StreamEvent, StreamInterruptedError
+from drifox_zero.sdk import (
     StreamingLineCounter,
     append_text_block,
     build_progress_payload,
@@ -74,7 +74,7 @@ class OpenAIChatStreamSink:
         """消费 StreamEvent 序列，行为等价于原 chat_worker._process_response。
 
         返回 (tool_calls_found, tool_args_pending)：给 worker 决定后续工具执行流。
-        ctx 满足 app.plugins.contracts.stream_sink.SinkContext 协议。
+        ctx 满足 plugins.conversation_engine.contracts.stream_sink.SinkContext 协议。
         """
         # 🛡️ 保存响应引用，供 cancel() 安全中断流式等待。
         # 锁内写入：与 _abort_current_stream 的锁内读取配对，避免 cancel 抢在

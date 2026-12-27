@@ -21,7 +21,7 @@ from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QWheelEvent
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 app = QApplication(["probe", "-platform", "offscreen"])
 _KEEPALIVE = []

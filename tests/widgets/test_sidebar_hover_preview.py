@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.sidebar_hover_preview import HoverPreviewOverlay, HoverPreviewController
+from plugins.qt_frontend.widgets.sidebar_hover_preview import HoverPreviewOverlay, HoverPreviewController
 
 
 @pytest.fixture

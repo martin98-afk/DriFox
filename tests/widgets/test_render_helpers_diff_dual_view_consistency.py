@@ -19,7 +19,7 @@ _render_diff_preview 在单列分支（.diff-seg-col）先构建 paired_htmls �
 
 import re
 
-from app.widgets.render_helpers import _render_diff_preview
+from plugins.qt_frontend.widgets.render_helpers import _render_diff_preview
 
 # 单行 cell 的正则（code 内容为 span 内联，非贪婪匹配到首个 </span></div> 安全闭合）
 _CELL_DEL_RE = re.compile(r'<div class="diff-line diff-del">.*?<span class="line-code">(.*?)</span></div>', re.S)

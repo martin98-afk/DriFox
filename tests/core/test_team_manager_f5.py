@@ -16,7 +16,7 @@ import threading
 
 import pytest
 
-from app.core.team import team_manager as tm_mod
+from plugins.tool_runtime.team import team_manager as tm_mod
 
 
 

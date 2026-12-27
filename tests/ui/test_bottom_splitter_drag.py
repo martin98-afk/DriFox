@@ -5,8 +5,8 @@ from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, pyqtSignal
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.utils.design_tokens import Animations
 
 
 class _Panel(QWidget):

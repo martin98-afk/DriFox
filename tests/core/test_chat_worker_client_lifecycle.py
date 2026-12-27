@@ -22,7 +22,7 @@ def qapp():
 
 
 def _make_worker(qapp, api_key):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     return OpenAIChatWorker(
         messages=[{"role": "user", "content": "hi"}],

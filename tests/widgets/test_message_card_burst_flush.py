@@ -37,7 +37,7 @@ def test_viewer_finish_streaming_defaults_to_immediate(qapp):
     """CodeWebViewer.finish_streaming 默认 immediate=True（交互路径行为不变）。"""
     import inspect
 
-    from app.widgets.message_card import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
     sig = inspect.signature(CodeWebViewer.finish_streaming)
     assert sig.parameters["immediate"].default is True
@@ -47,7 +47,7 @@ def test_message_card_finish_streaming_defaults_to_immediate(qapp):
     """MessageCard.finish_streaming 默认 immediate=True 且透传 viewer。"""
     import inspect
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     sig = inspect.signature(MessageCard.finish_streaming)
     assert sig.parameters["immediate"].default is True
@@ -57,7 +57,7 @@ def test_ui_helpers_render_batch_defaults_to_immediate(qapp):
     """render_batch_to_assistant_card 默认 immediate_render=True（绑定默认值）。"""
     import inspect
 
-    from app.widgets.ui_helpers import render_batch_to_assistant_card
+    from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
     sig = inspect.signature(render_batch_to_assistant_card)
     assert sig.parameters["immediate_render"].default is True
@@ -68,7 +68,7 @@ def test_ui_helpers_render_batch_defaults_to_immediate(qapp):
 
 def test_append_text_skips_immediate_when_disabled(qapp):
     """append_text(immediate_render=False)：自然边界处不派 immediate 全量渲染。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
     viewer = MagicMock()
@@ -95,7 +95,7 @@ def test_append_text_skips_immediate_when_disabled(qapp):
 
 def test_append_text_immediate_by_default(qapp):
     """append_text 默认仍在自然边界处派发 immediate 全量渲染（行为不变）。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard(role="assistant")
     viewer = MagicMock()
@@ -139,7 +139,7 @@ def _flush_window(host, cards, extra_ms=900):
     """驱动 flush（未绑定调用真实方法）并推进事件循环。"""
     from PyQt5.QtWidgets import QApplication
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     OpenAIChatToolWindow._flush_batch_immediate_renders(host, cards)
     deadline = time.monotonic() + extra_ms / 1000.0
@@ -153,7 +153,7 @@ def _flush_window(host, cards, extra_ms=900):
 
 def test_flush_spreads_19_cards_over_time(qapp):
     """19 卡不得同帧全量重渲：首末派发时刻必须散开（错峰核心断言）。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host._is_widget_alive = lambda card: True
@@ -176,7 +176,7 @@ def test_flush_spreads_19_cards_over_time(qapp):
 
 def test_flush_interval_is_consistent(qapp):
     """相邻卡片派发间隔应贴近 80ms 基线（允许调度抖动）。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host._is_widget_alive = lambda card: True
@@ -195,7 +195,7 @@ def test_flush_interval_is_consistent(qapp):
 
 def test_flush_skips_dead_cards(qapp):
     """已销毁卡（_is_widget_alive False）跳过，不影响其余卡片补派。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     dead = _FakeCard()
@@ -211,7 +211,7 @@ def test_flush_skips_dead_cards(qapp):
 
 def test_flush_empty_list_is_noop(qapp):
     """空列表 / None 不抛异常（加载路径可能无待补卡片）。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host._is_widget_alive = lambda card: True
@@ -223,7 +223,7 @@ def test_flush_empty_list_is_noop(qapp):
 
 def test_flush_survives_sip_deleted_viewer(qapp):
     """viewer 已销毁（sip 删除 → RuntimeError）时单卡失败不中断整批。"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host._is_widget_alive = lambda card: True
@@ -240,7 +240,7 @@ def test_flush_survives_sip_deleted_viewer(qapp):
 
 def test_history_load_path_passes_immediate_false():
     """历史加载调用点必须传 immediate_render=False（源码锚点断言）。"""
-    src = (PROJECT_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+    src = (PROJECT_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
     assert re.search(
         r"render_batch_to_assistant_card\(\s*assistant_card,\s*batch,\s*immediate_render=False\s*\)",
         src,

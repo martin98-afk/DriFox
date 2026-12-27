@@ -6,7 +6,7 @@ from time import perf_counter
 
 import pytest
 
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 @pytest.mark.perf

@@ -15,7 +15,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 os.environ["DRIFOX_DATA_DIR"] = tempfile.mkdtemp(prefix="drifox_repro_close_")
 
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 
@@ -30,9 +30,9 @@ app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"
 
 
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.utils.config import Settings  # noqa: E402
-from app.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.foundation.utils.config import Settings  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow  # noqa: E402
 
 settings = Settings.get_instance()
 

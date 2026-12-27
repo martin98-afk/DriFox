@@ -7,7 +7,7 @@ from importlib import import_module
 
 import pytest
 
-from app.utils.model_http import build_model_http_client
+from plugins.foundation.utils.model_http import build_model_http_client
 
 transport = import_module("plugins.system-transports.transports.anthropic_messages").AnthropicMessagesTransport()
 

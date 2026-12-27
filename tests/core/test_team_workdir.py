@@ -19,7 +19,7 @@
 
 风格对齐 tests/core/test_team_project.py：
 - fresh_tm fixture（tmp_path + monkeypatch 隔离 TeamManager）
-- 窗口行为用例用 object.__new__ 轻量实例 + mock _instances，避免完整 UI 初始化
+- 窗口行为用例用 object.__new__ 轻量实例 + mock 窗口注册表，避免完整 UI 初始化
 - 注入点静态校验读 main_widget.py 源码文本
 """
 
@@ -30,7 +30,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 
-_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
 # 工作树插件化后 _switch_to_worktree / _restore_main_repo 的实现在 WorktreeService（门面转发）
 _WORKTREE_SERVICE = (
     Path(__file__).resolve().parent.parent.parent / "plugins" / "worktree-manager" / "ui" / "service.py"
@@ -139,7 +139,7 @@ class TestTeamWorkdirBroadcast:
     @staticmethod
     def _make_win(agent_name="", run_id="", team_name="", window_id="", project="P0"):
         """object.__new__ 轻量窗口替身（绕过 __init__，仅设广播所需属性）。"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         win._window_id = window_id
@@ -153,8 +153,6 @@ class TestTeamWorkdirBroadcast:
 
     def test_broadcast_only_to_same_team_members(self, fresh_tm, tmp_path):
         """B4+B5: 广播仅发给同团队（同 run_id）成员；非成员/他团队不受影响。"""
-        from app.main_widget import OpenAIChatToolWindow
-
         wd = str(tmp_path / "w")
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01")
         member1 = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02")
@@ -167,11 +165,13 @@ class TestTeamWorkdirBroadcast:
         for w in (sender, member1, member2, other_team):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch.object(OpenAIChatToolWindow, "_instances", [sender, member1, member2, other_team, nonmember]):
+        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member1, member2, other_team, nonmember]):
             sender._broadcast_team_workdir(wd)
 
-        # 团队级 workdir 已写入
-        assert fresh_tm.get_team_workdir() == wd
+        # 同一团队内也按本轮运行隔离，其他轮次和旧版默认槽不应被修改。
+        assert fresh_tm.get_team_workdir(run_id="run_1") == wd
+        assert fresh_tm.get_team_workdir(run_id="run_2") == ""
+        assert fresh_tm.get_team_workdir() == ""
         # 同团队成员收到广播
         member1._apply_team_workdir.assert_called_once_with(wd)
         member2._apply_team_workdir.assert_called_once_with(wd)
@@ -184,14 +184,12 @@ class TestTeamWorkdirBroadcast:
 
     def test_broadcast_skips_when_sender_not_in_team(self, fresh_tm, tmp_path):
         """B4: 发送方非团队 -> 不写团队级 workdir、不广播。"""
-        from app.main_widget import OpenAIChatToolWindow
-
         wd = str(tmp_path / "wd")
         sender = self._make_win(agent_name="", run_id="", window_id="win_01")
         member1 = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02")
         fresh_tm.join_team(member1._window_id, "plan")
 
-        with patch.object(OpenAIChatToolWindow, "_instances", [sender, member1]):
+        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member1]):
             sender._broadcast_team_workdir(wd)
 
         assert fresh_tm.get_team_workdir() == "", "非团队发送方不应写团队级 workdir"
@@ -199,9 +197,7 @@ class TestTeamWorkdirBroadcast:
 
     def test_broadcast_does_not_forward(self, fresh_tm, tmp_path):
         """B4: 广播仅发送方触发一次，接收方不转发（无递归调用）。"""
-        from app.core.team.team_manager import TeamManager
-        from app.main_widget import OpenAIChatToolWindow
-
+        from plugins.tool_runtime.team.team_manager import TeamManager
         wd = str(tmp_path / "wd")
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01")
         member1 = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02")
@@ -210,7 +206,7 @@ class TestTeamWorkdirBroadcast:
 
         # 发送方真正的工作目录（走完整方法），接收方替身只记录调用
         sender._current_workdir = {"P0": str(tmp_path / "old")}
-        with patch.object(OpenAIChatToolWindow, "_instances", [sender, member1]):
+        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member1]):
             # 直接调用真实方法（sender 有 _team_agent_name，会广播）
             with patch.object(TeamManager, "get_instance", return_value=fresh_tm):
                 sender._broadcast_team_workdir(wd)
@@ -226,7 +222,7 @@ class TestTeamWorkdirApply:
     @staticmethod
     def _make_target(project="P0"):
         """构造可调用 _apply_team_workdir 的轻量窗口替身。"""
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
         win._is_destroyed = False
@@ -295,7 +291,7 @@ class TestTeamWorkdirInjectPoints:
 
         工作树插件化后：_on_working_dir_changed 仍在 main_widget；
         _switch_to_worktree / _restore_main_repo 是门面（实现体在 WorktreeService），
-        广播调用随实现迁移，静态校验跟随源码位置。
+        工作树通过 workdir.write 请求切换，能力提供者按作用域决定是否广播。
         """
         text = _MAIN_WIDGET.read_text(encoding="utf-8")
         body = _method_body(text, "_on_working_dir_changed")
@@ -304,7 +300,20 @@ class TestTeamWorkdirInjectPoints:
         svc_text = _WORKTREE_SERVICE.read_text(encoding="utf-8")
         for method in ("switch_to_worktree", "restore_main_repo"):
             svc_body = _method_body(svc_text, method)
-            assert "_broadcast_team_workdir" in svc_body, f"WorktreeService.{method} 未广播团队 workdir"
+            assert '_cap("workdir.write", mw)' in svc_body, f"WorktreeService.{method} 未使用工作目录写能力"
+
+        from plugins.tool_runtime.capabilities.ui_core import _workdir_write
+
+        host = SimpleNamespace(
+            _current_project="P", _current_workdir={}, backend=SimpleNamespace(tool_executor=Mock()),
+            _broadcast_team_workdir=Mock(), _sync_working_directory=Mock(),
+        )
+        switch = _workdir_write(host)
+        switch("/team")
+        switch("/session", broadcast=False)
+        host._broadcast_team_workdir.assert_called_once_with("/team")
+        assert host._current_workdir["P"] == "/session"
+        host.backend.tool_executor.set_workdir.assert_called_with("/session")
 
     def test_team_join_applies_team_workdir(self):
         """B7: 团队成员加入/创建路径应读取并应用团队级 workdir（会话化）。

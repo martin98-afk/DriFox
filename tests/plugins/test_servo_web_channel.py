@@ -13,10 +13,10 @@ from PyQt5.QtWebChannel import QWebChannel, QWebChannelAbstractTransport
 import pytest
 import requests
 
-from app.utils.diff_html import DiffHtmlGenerator
-from app.utils.diff_review_html import review_document
-from app.utils.input_context import read_context
-from app.widgets.diff_review_bridge import ReviewBridge
+from plugins.qt_frontend.utils.diff_html import DiffHtmlGenerator
+from plugins.qt_frontend.utils.diff_review_html import review_document
+from plugins.qt_frontend.utils.input_context import read_context
+from plugins.qt_frontend.widgets.diff_review_bridge import ReviewBridge
 from plugins.terminal.ui.document import terminal_document_url
 from plugins.terminal.ui.page import TaskBridge
 

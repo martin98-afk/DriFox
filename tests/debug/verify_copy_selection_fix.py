@@ -18,9 +18,9 @@ from unittest.mock import patch
 from PyQt5.QtCore import QObject
 from PyQt5.QtWidgets import QAction, QApplication
 
-from app.widgets.message_card import CodeWebViewer
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer
 
-_SRC = "app/widgets/message_card.py"
+_SRC = "plugins/qt_frontend/widgets/message_card.py"
 
 
 def _make_viewer(selected: str, full_text: str) -> CodeWebViewer:

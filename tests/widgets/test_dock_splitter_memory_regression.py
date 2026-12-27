@@ -26,7 +26,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-# ⚠ 必须先建 QApplication 再 import app.widgets.*：tab_manager_window →
+# ⚠ 必须先建 QApplication 再 import plugins.qt_frontend.widgets.*：tab_manager_window →
 # theme_manager/design_tokens 在 import 时执行字体/样式测量，Windows
 # offscreen 下无 QApplication 会 0xC0000409 直接崩溃（无任何输出）
 from PyQt5.QtCore import QCoreApplication, QEventLoop, QSize, Qt, QTimer
@@ -37,9 +37,9 @@ QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 # 后续字体/样式操作直接 0xC0000409 崩溃
 app = QApplication(["test"])
 
-from app.widgets.cards.card_container import CardContainer
-from app.widgets.cards.card_manager import CardManager, ContainerType
-from app.widgets.tab_manager_window import _DockSideWrapper
+from plugins.qt_frontend.widgets.cards.card_container import CardContainer
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.tab_manager_window import _DockSideWrapper
 
 _HOST = None  # 模块级持有，防 GC 后 Qt C++ 对象悬垂
 

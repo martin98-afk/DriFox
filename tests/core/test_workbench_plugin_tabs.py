@@ -2,8 +2,8 @@
 """插件动态工作台页签（window.workbench.open_tab / close_tab / update_tab）回归测试。"""
 from PyQt5.QtWidgets import QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.workbench_panel import WorkbenchPanel
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.workbench_panel import WorkbenchPanel
 
 
 class _Host(QWidget):

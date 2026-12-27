@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.bottom_input_area import SendableTextEdit  # noqa: E402
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit  # noqa: E402
 
 box = SendableTextEdit()
 box.resize(600, 300)

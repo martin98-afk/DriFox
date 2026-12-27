@@ -19,10 +19,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import app.main_widget as mw
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.core.conversation.message_content import group_messages_for_display
-from app.widgets.cards.floating.undo_delete_store import (
+import plugins.qt_frontend.main_widget as mw
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+from plugins.qt_frontend.widgets.cards.floating.undo_delete_store import (
     KIND_DELETE_ROUND,
     KIND_UNDO_TO_ROUND,
     UndoDeleteStore,
@@ -99,7 +99,7 @@ def test_entry_tail_restore_flag():
 
 
 def test_card_ttl_default_is_60s(qapp):
-    from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+    from plugins.qt_frontend.widgets.cards.floating.undo_delete_card import UndoDeleteCard
 
     card = UndoDeleteCard()
     try:
@@ -113,7 +113,7 @@ def test_card_ttl_default_is_60s(qapp):
 
 def test_card_hide_does_not_close_undo_window(qapp):
     """被 CardManager 遮挡只发 dismissed，不得发 dismissRequested（否则误清条目）"""
-    from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+    from plugins.qt_frontend.widgets.cards.floating.undo_delete_card import UndoDeleteCard
 
     card = UndoDeleteCard()
     dismissed, dismiss_requested = [], []
@@ -128,7 +128,7 @@ def test_card_hide_does_not_close_undo_window(qapp):
 
 
 def test_card_ttl_timeout_requests_dismiss(qapp):
-    from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+    from plugins.qt_frontend.widgets.cards.floating.undo_delete_card import UndoDeleteCard
 
     card = UndoDeleteCard()
     fired = []
@@ -143,7 +143,7 @@ def test_card_ttl_timeout_requests_dismiss(qapp):
 
 
 def test_card_buttons_emit_expected_signals(qapp):
-    from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+    from plugins.qt_frontend.widgets.cards.floating.undo_delete_card import UndoDeleteCard
 
     card = UndoDeleteCard()
     restored, dismissed = [], []
@@ -159,7 +159,7 @@ def test_card_buttons_emit_expected_signals(qapp):
 
 
 def test_card_depth_label_only_for_multi_step(qapp):
-    from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+    from plugins.qt_frontend.widgets.cards.floating.undo_delete_card import UndoDeleteCard
 
     card = UndoDeleteCard()
     try:

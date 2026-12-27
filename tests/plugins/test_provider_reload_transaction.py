@@ -4,14 +4,14 @@ import sys
 
 import pytest
 
-from app.plugins.loaders import provider_loader as loader
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.loaders import provider_loader as loader
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
 def _source(name, version):
     return (
-        "from app.plugins.registries.provider_registry import ProviderDef\n"
+        "from plugins.conversation_engine.registries.provider_registry import ProviderDef\n"
         f"def register(registry):\n    registry.register(ProviderDef(name={name!r}, default_model={version!r}))\n"
     )
 
@@ -66,7 +66,7 @@ def test_failed_registration_never_replaces_any_live_definition(providers, broke
 
 def test_reload_never_scans_siblings_and_enforces_owner(providers, monkeypatch):
     svc, root, reg, _ = providers
-    monkeypatch.setattr(loader, "_ordered_plugin_dirs", lambda *args: pytest.fail("不应扫描同级目录"))
+    monkeypatch.setattr("plugins.extension_host.loaders._roots._ordered_plugin_dirs", lambda *args: pytest.fail("不应扫描同级目录"))
     code = _source("alpha", "v2").replace("))", "), source='builtin')")
     write_text_keep_eol(root / "providers/alpha.py", code)
     assert svc._do_single_reload("probe", "providers")["providers"]
@@ -154,7 +154,7 @@ def test_cross_root_override_changes_only_one_name(plugin_reload_host, monkeypat
     reg._warmup_done = True
     watcher = loader.ProviderWatcher(reg, roots=roots)
     monkeypatch.setattr(loader, "ensure_provider_watcher", lambda: watcher)
-    monkeypatch.setattr(loader, "_root_kind", lambda root: "user" if root == roots[1] else "system")
+    monkeypatch.setattr("plugins.extension_host.loaders._roots._root_kind", lambda root: "user" if root == roots[1] else "system")
     for root, name in zip(roots, ["lower", "upper"]):
         manifest = root / name / ".drifox-plugin/plugin.json"
         manifest.parent.mkdir(parents=True)

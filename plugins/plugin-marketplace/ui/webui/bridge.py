@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """JS ↔ Python 桥接：Promise RPC + 事件推送 + 帧内合并。
 
-只依赖 PyQt5 与 `app.plugins.sdk`，不碰主程序内部模块。
+只依赖 PyQt5 与 `drifox_zero.sdk`，不碰主程序内部模块。
 
 三件事：
 

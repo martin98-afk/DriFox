@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """引用到输入框 —— 文件胶囊 / 选区引用
 
-两条通路（都走能力池，不 import app.core / app.widgets）：
+两条通路（都走能力池，不 import plugins.conversation_engine.core / plugins.qt_frontend.widgets）：
 
 1. ``window.host`` → 宿主窗口 → ``input_area.insert_file_mention()``：
    插原生 @ 文件胶囊（与用户手打 @ 的呈现完全一致）
@@ -25,7 +25,7 @@ _SEPARATOR = "\n"
 def _cap(cap_id: str):
     """取能力池里的可调用对象；未声明 / 未注册 / 异常一律 None"""
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         return caps_for(cap_id, plugin=PLUGIN, surface="ui")
     except Exception as e:  # noqa: BLE001 - 能力面缺失不应打断右键动作

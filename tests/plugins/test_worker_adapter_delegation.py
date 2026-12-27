@@ -5,10 +5,10 @@ import pytest
 
 
 def test_plugin_adapter_overrides_worker_detection(monkeypatch):
-    worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
-    from app.plugins.contracts.model_adapter import ModelAdapter, ProtocolFlags
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
+    from plugins.conversation_engine.contracts.model_adapter import ModelAdapter, ProtocolFlags
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     warmup_runtime_components()
 
@@ -35,8 +35,8 @@ def test_plugin_adapter_overrides_worker_detection(monkeypatch):
 
 def test_worker_defaults_to_builtin(monkeypatch):
     """无插件覆盖时走系统插件 openai adapter，判定与旧逻辑一致"""
-    worker_cls = pytest.importorskip("app.core.workers.chat_worker").OpenAIChatWorker
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()
     w = worker_cls.__new__(worker_cls)
@@ -48,8 +48,8 @@ def test_worker_defaults_to_builtin(monkeypatch):
 
 def test_subagent_worker_delegates():
     """subagent_worker 版的检测方法不依赖 self.llm_config，传参走 adapter registry"""
-    executor_cls = pytest.importorskip("app.core.workers.subagent_worker").SubAgentExecutor
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+    executor_cls = pytest.importorskip("plugins.conversation_engine.core.workers.subagent_worker").SubAgentExecutor
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()
     e = executor_cls.__new__(executor_cls)

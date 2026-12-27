@@ -6,8 +6,8 @@ import statistics
 
 import pytest
 
-from app.widgets.message_card import MessageCard
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = [pytest.mark.perf, pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")]
 

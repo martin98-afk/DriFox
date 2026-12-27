@@ -23,40 +23,25 @@ your-plugin/
 
 ```python
 ENGINE_SLOT_UI = "ui"            # 主窗口对话引擎
-ENGINE_SLOT_GATEWAY = "gateway"  # 消息平台引擎（全局单例语义）
 
 class EngineFactory(Protocol):
     id: str                       # 目标槽位名
     def create(self, **kwargs) -> Any:
-        """创建引擎实例（kwargs 与内置 UIEngine.__init__ 完全一致）"""
+        """创建引擎实例（kwargs 与内置 ChatEngine.__init__ 完全一致）"""
 ```
 
-### 内置引擎的历史继承形式（仅供宿主维护者识别，用户插件禁止复制内部导入）
+### 选择基类
 
-```python
-from app.core.engines.ui import UIEngine
-
-class MyEngine(UIEngine):
-    ...
-```
-
-`create_engine_for_slot`（`engine_registry.py:64`）有三条路径：
-
-1. **无工厂** → 直接 `fallback_cls(**kwargs)`，零插件时零行为变化
-2. **工厂 `create` 抛异常** → 记 error + 回退内置
-3. **产出实例不是 `fallback_cls` 子类** → 记 error + 回退内置
-
-**鸭子类型不够**。main_widget 对引擎有大量属性访问与信号接线，`isinstance` 是硬约束。不继承的结果是你的引擎被静默丢弃，跑的还是内置引擎，日志里只有一行 error。
+通过 `drifox_zero.sdk.ChatEngine` 获取当前对话引擎插件公开的 UI 引擎基类。工厂创建的实例必须通过基类检查。没有注册、创建抛出异常或实例类型不兼容时，宿主使用内置实现。IM 插件直接消费会话服务。
 
 ### 最简模板：用 `ClassEngineFactory`
 
 ```python
 # engines/my_engine.py
-from app.core.engines.ui import UIEngine
-from app.plugins.contracts.dialogue_engine import ENGINE_SLOT_UI, ClassEngineFactory
+from drifox_zero.sdk import ENGINE_SLOT_UI, ChatEngine, ClassEngineFactory
 
 
-class MyEngine(UIEngine):
+class MyEngine(ChatEngine):
     """记录每轮发送的消息数，其余行为完全沿用内置。"""
 
     def send_message(self, *args, **kwargs):
@@ -78,11 +63,10 @@ def register(registry):
 # engines/my_engine.py
 from typing import Any
 
-from app.core.engines.ui import UIEngine
-from app.plugins.contracts.dialogue_engine import ENGINE_SLOT_UI
+from drifox_zero.sdk import ENGINE_SLOT_UI, ChatEngine
 
 
-class MyEngine(UIEngine):
+class MyEngine(ChatEngine):
     def __init__(self, *args, tracer=None, **kwargs):
         super().__init__(*args, **kwargs)   # args/kwargs 必须原样透传
         self._tracer = tracer
@@ -112,11 +96,11 @@ def register(registry):
     registry.register(MyEngineFactory())
 ```
 
-**关键点**：`create(**kwargs)` 收到的 kwargs 与 `UIEngine.__init__` 完全一致，你必须原样透传给 `super().__init__`。吞掉或改名会导致后续所有接线失败。
+**关键点**：`create(**kwargs)` 收到的 kwargs 与 `ChatEngine.__init__` 完全一致，你必须原样透传给 `super().__init__`。吞掉或改名会导致后续所有接线失败。
 
-### 可覆写的核心方法（UIEngine 实测约 40 个方法，下列是最常改的）
+### 可覆写的核心方法（ChatEngine 实测约 40 个方法，下列是最常改的）
 
-UIEngine 共 1313 行、约 40 个方法。想改行为就覆写这些，**别覆写 `_` 开头的方法**——那些是内部接线，改了对不上。
+ChatEngine 共 1313 行、约 40 个方法。想改行为就覆写这些，**别覆写 `_` 开头的方法**——那些是内部接线，改了对不上。
 
 | 方法 | 作用 |
 |---|---|
@@ -176,9 +160,9 @@ class ConversationStackFactory(Protocol):
 
 | 症状 | 原因 |
 |---|---|
-| 插件加载了但引擎没换 | 引擎类没继承内置 `UIEngine`，`isinstance` 检查失败被回退 |
+| 插件加载了但引擎没换 | 引擎类没继承内置 `ChatEngine`，`isinstance` 检查失败被回退 |
 | 日志有 `工厂创建失败，回退内置` | `create()` 抛异常，通常是 kwargs 没原样透传 |
-| 日志有 `不是 UIEngine 子类，回退内置` | 上面那条 |
+| 日志有 `不是 ChatEngine 子类，回退内置` | 上面那条 |
 | 两个插件都声称改了引擎 | 后注册覆盖先注册，看 `get_source(slot)` 确认当前是谁 |
 | 热重载后引擎没更新 | 注册表按槽位覆盖，理论上立即生效；确认插件重新走了 `register(registry)` |
 | 界面部分功能失灵 | 你的引擎覆盖的方法破坏了 main_widget 的接线，检查 `super()` 调用链 |
@@ -188,7 +172,7 @@ class ConversationStackFactory(Protocol):
 
 **以下路径仅源码仓库可见**，装机环境里没有 `.py` 文件。
 
-- 契约：`app/plugins/contracts/dialogue_engine.py`（可 import，不可读源码）
-- 注册表：`app/plugins/registries/engine_registry.py`（可 import）
-- 栈契约：`app/plugins/contracts/conversation_stack.py`（仅声明，无激活机制）
+- 契约经 `drifox_zero.sdk` 导出，包含 `EngineFactory`、`ClassEngineFactory`、`ChatEngine` 和 `ENGINE_SLOT_UI`。
+- 在 `register(registry)` 中调用 `registry.register(factory)`。
+- 对话栈未提供自定义工厂激活入口。
 - 相邻组件：`loop-policies.md`（循环控制）、`hook-policies.md`（事件拦截）

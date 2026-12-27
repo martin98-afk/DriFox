@@ -14,22 +14,34 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+from drifox_zero.sdk import caps_for, format_relative_time, get_message_preview, pool_for, use
 from loguru import logger
 from PyQt5.QtCore import QPoint, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
-from app.plugins.sdk import caps_for, format_relative_time, get_message_preview, pool_for
-
 from .run_state_overlay import RunStateOverlay, _motion_enabled
 from .webui import WebUIPage
+
+plugin_config_store = use("service.extension_host:plugin_config_store")
 
 
 _FILTER_ALL = "__all__"
 _PLUGIN_NAME = "history-manager"
 _PREF_KEY = "preferences"
 _PREF_KEYS = {
-    "pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed", "pinSort", "pinOrder",
-    "sections", "sectionOrder", "orders",
+    "pinned",
+    "folded",
+    "hidden",
+    "aliases",
+    "sort",
+    "layout",
+    "order",
+    "collapsed",
+    "pinSort",
+    "pinOrder",
+    "sections",
+    "sectionOrder",
+    "orders",
 }
 # 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
 _STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
@@ -51,8 +63,9 @@ def _known_session_ids(page) -> set[str]:
     return page.__dict__.get("_known_ids", set())
 
 
-def _apply_unread_transitions(page, states: dict[str, str], known: set[str] | None = None,
-                              current_id: str | None = None) -> bool:
+def _apply_unread_transitions(
+    page, states: dict[str, str], known: set[str] | None = None, current_id: str | None = None
+) -> bool:
     """把运行态 → 结束态的会话标成未读；返回未读集合是否有可见变化。"""
     box = page.__dict__
     unread = box.setdefault("_unread", set())
@@ -172,9 +185,13 @@ def _text_edits(page, records: list[dict]) -> dict[int, dict] | None:
             continue
         sid = after.get("session_id")
         if (
-            not sid or sid != before.get("session_id") or sid not in page._row_index
-            or before.get("team_run_id") or after.get("team_run_id")
-            or before.get("members") or after.get("members")
+            not sid
+            or sid != before.get("session_id")
+            or sid not in page._row_index
+            or before.get("team_run_id")
+            or after.get("team_run_id")
+            or before.get("members")
+            or after.get("members")
             or before.get("project") != after.get("project")
             or before.get("pinned") != after.get("pinned")
             or before.get("worktree_path") != after.get("worktree_path")
@@ -189,7 +206,13 @@ def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedd
     """结构版本只在需要整表同步时改变。切换窗口和选中行共用轻量补丁。"""
     box = page.__dict__
     meta_key = (
-        page._tab, page._filter, tuple(projects), finder, embedded, motion, box.get("_rows_version", 0),
+        page._tab,
+        page._filter,
+        tuple(projects),
+        finder,
+        embedded,
+        motion,
+        box.get("_rows_version", 0),
         json.dumps(page._preferences, sort_keys=True, ensure_ascii=False, default=str),
     )
     selection = (window_id, box.get("_selected_row", ""))
@@ -246,8 +269,14 @@ class HistoryPage(WebUIPage):
         self._tab = "history"
         self._filter = _FILTER_ALL
         self._preferences: dict[str, Any] = {
-            "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent", "layout": "group",
-            "order": [], "collapsed": [],
+            "pinned": [],
+            "folded": [],
+            "hidden": [],
+            "aliases": {},
+            "sort": "recent",
+            "layout": "group",
+            "order": [],
+            "collapsed": [],
         }
         self._preferences.update(self._load_preferences())
         self._prefs_saved = copy.deepcopy(self._preferences)
@@ -358,7 +387,7 @@ class HistoryPage(WebUIPage):
         # 回调可能来自 worker 线程（post_to_main 降级路径）：统一回主线程——跨线程
         # 操作 QTimer 会失败被吞，这次事件就丢了。
         if threading.current_thread() is not threading.main_thread():
-            from app.utils.info_bar_guard import post_to_main
+            from drifox_zero.sdk import post_to_main
 
             if post_to_main(lambda p=payload: self._on_activity(p)):
                 return
@@ -544,7 +573,7 @@ class HistoryPage(WebUIPage):
     def set_opacity(self, opacity: float) -> None:
         try:
             self.setWindowOpacity(max(0.0, min(1.0, float(opacity))))
-        except (RuntimeError, TypeError, ValueError):
+        except RuntimeError, TypeError, ValueError:
             pass
 
     def open_search(self) -> None:
@@ -726,22 +755,24 @@ class HistoryPage(WebUIPage):
             member_sids.append([])
             times.append(last_time)
             row_index[sid] = len(rows)
-            rows.append({
-                "id": sid,
-                "session_id": sid,
-                "title": str(item.get("title") or "临时会话"),
-                "desc": str(item.get("preview") or ""),
-                "project": "",
-                "branch": "",
-                "team": "",
-                "members": [],
-                "selected": sid == current_id,
-                "pinned": False,
-                "state": states.get(sid, ""),
-                "unread": False,
-                "meta": self._relative_time(last_time),
-                "temp": True,
-            })
+            rows.append(
+                {
+                    "id": sid,
+                    "session_id": sid,
+                    "title": str(item.get("title") or "临时会话"),
+                    "desc": str(item.get("preview") or ""),
+                    "project": "",
+                    "branch": "",
+                    "team": "",
+                    "members": [],
+                    "selected": sid == current_id,
+                    "pinned": False,
+                    "state": states.get(sid, ""),
+                    "unread": False,
+                    "meta": self._relative_time(last_time),
+                    "temp": True,
+                }
+            )
         for record in records:
             project = str(record.get("project") or "默认项目")
             run_id = str(record.get("team_run_id") or "")
@@ -752,9 +783,7 @@ class HistoryPage(WebUIPage):
             for member in record.get("members") or []:
                 sid = str(member.get("session_id") or "")
                 name = str(member.get("agent_name") or member.get("title") or "团队成员")
-                key = sid or "team-member:" + ":".join(
-                    (run_id, str(member.get("window_id") or ""), name)
-                )
+                key = sid or "team-member:" + ":".join((run_id, str(member.get("window_id") or ""), name))
                 entry = dict(member)
                 entry["team_run_id"] = run_id
                 self._member_lookup[key] = entry
@@ -763,8 +792,16 @@ class HistoryPage(WebUIPage):
                 sids.append(sid)
                 if sid:
                     row_index[sid] = len(rows)
-                members.append({"id": key, "session_id": sid, "name": name, "title": str(member.get("title") or ""),
-                                "state": state, "unread": False})
+                members.append(
+                    {
+                        "id": key,
+                        "session_id": sid,
+                        "name": name,
+                        "title": str(member.get("title") or ""),
+                        "state": state,
+                        "unread": False,
+                    }
+                )
                 selected = selected or bool(sid and sid == current_id)
             row_state = states.get(str(record.get("session_id") or ""), "")
             if run_id:
@@ -776,21 +813,23 @@ class HistoryPage(WebUIPage):
             member_sids.append(sids)
             last_time = str(record.get("last_time") or "")
             times.append(last_time)
-            rows.append({
-                "id": f"{run_id}:{project}" if run_id else row_sid,
-                "session_id": row_sid,
-                "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
-                "desc": str(record.get("preview") or ""),
-                "project": project,
-                "branch": self._branch(str(record.get("worktree_path") or "")),
-                "team": run_id,
-                "members": members,
-                "selected": selected,
-                "pinned": bool(record.get("pinned", False)),
-                "state": row_state,
-                "unread": False,
-                "meta": self._relative_time(last_time),
-            })
+            rows.append(
+                {
+                    "id": f"{run_id}:{project}" if run_id else row_sid,
+                    "session_id": row_sid,
+                    "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
+                    "desc": str(record.get("preview") or ""),
+                    "project": project,
+                    "branch": self._branch(str(record.get("worktree_path") or "")),
+                    "team": run_id,
+                    "members": members,
+                    "selected": selected,
+                    "pinned": bool(record.get("pinned", False)),
+                    "state": row_state,
+                    "unread": False,
+                    "meta": self._relative_time(last_time),
+                }
+            )
         self._row_index = row_index
         self._known_ids = set(row_index)
         self._selected_row = rows[row_index[current_id]]["id"] if current_id in row_index else ""
@@ -836,7 +875,7 @@ class HistoryPage(WebUIPage):
                 "last_time": str(data.get("last_time") or data.get("saved_at") or ""),
                 "preview": str(get_message_preview(messages) or "") if messages else "",
             }
-        except (OSError, ValueError, TypeError):
+        except OSError, ValueError, TypeError:
             meta = {}
         if len(_ARCHIVE_META_CACHE) >= 512:
             _ARCHIVE_META_CACHE.pop(next(iter(_ARCHIVE_META_CACHE)), None)
@@ -864,20 +903,22 @@ class HistoryPage(WebUIPage):
                     title = str(meta.get("title") or title)
                     last_time = str(meta.get("last_time") or last_time)
                     preview = str(meta.get("preview") or "")
-            rows.append({
-                "id": path or str(record.get("session_id") or title),
-                "path": path,
-                "title": title,
-                "desc": preview,
-                "project": str(record.get("project") or ""),
-                "branch": "",
-                "team": "",
-                "members": [],
-                "selected": False,
-                "pinned": False,
-                "state": "",
-                "meta": self._relative_time(last_time),
-            })
+            rows.append(
+                {
+                    "id": path or str(record.get("session_id") or title),
+                    "path": path,
+                    "title": title,
+                    "desc": preview,
+                    "project": str(record.get("project") or ""),
+                    "branch": "",
+                    "team": "",
+                    "members": [],
+                    "selected": False,
+                    "pinned": False,
+                    "state": "",
+                    "meta": self._relative_time(last_time),
+                }
+            )
         return rows
 
     def _data(self) -> dict:
@@ -990,9 +1031,9 @@ class HistoryPage(WebUIPage):
         旧实现只存内存 self._preferences，重启后全部回默认（项目置顶丢失）。
         """
         try:
-            from app.plugins.managers.plugin_config_store import PluginConfigStore
 
-            stored = PluginConfigStore().get(_PLUGIN_NAME, _PREF_KEY, None)
+
+            stored = plugin_config_store.PluginConfigStore().get(_PLUGIN_NAME, _PREF_KEY, None)
             if isinstance(stored, dict):
                 return {key: value for key, value in stored.items() if key in _PREF_KEYS}
         except Exception as e:
@@ -1005,9 +1046,9 @@ class HistoryPage(WebUIPage):
         if snapshot == self._prefs_saved:
             return True
         try:
-            from app.plugins.managers.plugin_config_store import PluginConfigStore
 
-            ok = bool(PluginConfigStore().set_values(_PLUGIN_NAME, {_PREF_KEY: snapshot}))
+
+            ok = bool(plugin_config_store.PluginConfigStore().set_values(_PLUGIN_NAME, {_PREF_KEY: snapshot}))
             if ok:
                 self._prefs_saved = snapshot
             return ok
@@ -1050,11 +1091,13 @@ class HistoryPage(WebUIPage):
         return self._result(bool(callable(clear) and clear(session_id)))
 
     def rpc_section_name(self, name: str = "") -> dict:
-        from app.plugins.sdk import SingleInputDialog
+        from drifox_zero.sdk import SingleInputDialog
 
         dialog = SingleInputDialog(
-            title="编辑分区" if name else "新建分区", default_text=name,
-            confirm_text="保存" if name else "创建", parent=self.window(),
+            title="编辑分区" if name else "新建分区",
+            default_text=name,
+            confirm_text="保存" if name else "创建",
+            parent=self.window(),
         )
         names = []
         dialog.confirmed.connect(names.append)
@@ -1253,9 +1296,7 @@ class HistoryPage(WebUIPage):
             if session_id:
                 session_ids.append(session_id)
             session_ids.extend(
-                str(member.get("session_id") or "")
-                for member in row.get("members") or []
-                if member.get("session_id")
+                str(member.get("session_id") or "") for member in row.get("members") or [] if member.get("session_id")
             )
         token = uuid.uuid4().hex
 
@@ -1308,7 +1349,7 @@ class HistoryPage(WebUIPage):
         return self._result(True)
 
     def rpc_rename(self, session_id: str = "") -> dict:
-        from app.plugins.sdk import SingleInputDialog
+        from drifox_zero.sdk import SingleInputDialog
 
         row = next((r for r in self._history_rows() if r["id"] == session_id), None)
         if not row or row.get("team") or row.get("temp"):
@@ -1370,10 +1411,12 @@ class HistoryPage(WebUIPage):
             QMessageBox.information(self, "归档聊天", "当前分区没有可归档的普通会话。")
             return self._result(True)
         answer = QMessageBox.question(
-            self, "归档聊天",
+            self,
+            "归档聊天",
             f"归档“{target['name']}”中当前筛选范围内的 {len(ids)} 条普通会话？包含分区内项目的会话，"
             "跳过运行中、等待回答和团队会话。可在已归档中恢复。",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return self._result(True)
@@ -1405,9 +1448,7 @@ class HistoryPage(WebUIPage):
         api = _api("session.history.write")
         if not api:
             return self._result(False)
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "导入会话", "", "会话 JSON (*.json);;所有文件 (*)"
-        )
+        paths, _ = QFileDialog.getOpenFileNames(self, "导入会话", "", "会话 JSON (*.json);;所有文件 (*)")
         return self._result(all(bool(api["import"](path)) for path in paths) if paths else True)
 
     def _update_project_placement(self, project: str, new_name: str = "") -> None:
@@ -1481,7 +1522,7 @@ class HistoryPage(WebUIPage):
         """删除项目：确认后删除项目及其会话，并清理侧栏偏好。"""
         if not project:
             return self._result(False)
-        from app.plugins.sdk import ConfirmDialog
+        from drifox_zero.sdk import ConfirmDialog
 
         history = _api("session.history")
         rows = []
@@ -1535,9 +1576,11 @@ class HistoryPage(WebUIPage):
         if not rows:
             return self._result(True)
         answer = QMessageBox.question(
-            self, "归档项目会话",
+            self,
+            "归档项目会话",
             f"将归档“{project}”中的 {len(rows)} 条会话，是否继续？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return self._result(True)

@@ -46,7 +46,7 @@ def test_tool_complete_interleave(qapp, qtbot):
         pytest.skip("需显式开启真窗回放")
     from PyQt5.QtCore import Qt, QTimer
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     card = MessageCard("assistant")
     qtbot.addWidget(card)

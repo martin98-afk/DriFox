@@ -30,8 +30,8 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QPoint, Qt
 
-from app.widgets.sidebar_hover_preview import HoverPreviewOverlay
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.sidebar_hover_preview import HoverPreviewOverlay
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 # slide_out 动画 150ms，测试等待留余量
 _SLIDE_MS = 280
@@ -39,7 +39,7 @@ _SLIDE_MS = 280
 
 @pytest.fixture(autouse=True)
 def _reset_tab_manager_singleton():
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -293,7 +293,7 @@ def add_chat(tm_window, monkeypatch):
     from PyQt5.QtCore import pyqtSignal
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     class Chat(QWidget):
         ai_state_changed = pyqtSignal(str)
@@ -334,7 +334,7 @@ def _switch_session(tm_window, chat, current, sid):
 
 def test_conversation_defaults_and_independent_choices(tm_window, add_chat, qtbot):
     """会话间独立（对齐 codefox）：新会话默认收起，各会话记住自己的显隐。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     chat, current = _session_view(tm_window, "A")
     _switch_session(tm_window, chat, current, "A")
@@ -499,7 +499,7 @@ class TestPreviewOpenTabDoesNotExpand:
     def test_plugin_tab_open_keeps_preview(self, tm_window, monkeypatch):
         from PyQt5.QtWidgets import QWidget
 
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         self._enter_preview(tm_window)
         calls = []
@@ -520,7 +520,7 @@ class TestPreviewOpenTabDoesNotExpand:
 
 
 def test_reversing_width_uses_current_geometry(tm_window, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     widths = []

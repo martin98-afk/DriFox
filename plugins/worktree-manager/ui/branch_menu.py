@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """WorktreeMenu — 点击分支标签弹出的分支与工作树菜单。
 
-外观对齐输入框上沿的项目选择器（``app/widgets/project_tray.py`` 的
+外观对齐输入框上沿的项目选择器（``plugins/qt_frontend/widgets/project_tray.py`` 的
 ``_ProjectMenu``）：独立 Qt.Tool 浮层（Qt.Popup 在 macOS 拿不到 IME 的
 key window，搜索框组词会失效）、搜索框 + 列表，底部并排显示
 「新建子工作树」「管理工作树」两个入口。
@@ -29,7 +29,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     ChoiceList,
     ChoiceSearch,
     Colors,
@@ -168,7 +168,7 @@ def _switch_local_branch(host, repo_root: str, branch: str) -> None:
 
 def _prompt_new_worktree(host, repo_root: str, main_branch: str = "", *, additional: str = "") -> None:
     """输入分支名 → 后台新建子工作树 → 成功后切到新工作树。"""
-    from app.plugins.sdk import SingleInputDialog
+    from drifox_zero.sdk import SingleInputDialog
 
     if not repo_root or not os.path.isdir(repo_root):
         return

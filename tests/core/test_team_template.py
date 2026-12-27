@@ -28,8 +28,8 @@ from pathlib import Path
 
 import pytest
 
-from app.core.team.template_manager import TemplateManager
-from app.core.team.template_schema import (
+from plugins.tool_runtime.team.template_manager import TemplateManager
+from plugins.tool_runtime.team.template_schema import (
     SUPPORTED_SCHEMA_VERSIONS,
     Template,
     TemplateAgent,
@@ -408,7 +408,7 @@ class TestUserTemplatesWithoutPluginRegistration:
         修复前依赖 PluginManager.get_plugin("user-custom")，未注册时返回 None；
         修复后直接基于应用数据目录解析，与插件注册状态、初始化时机无关。
         """
-        import app.utils.utils as utils_mod
+        import plugins.foundation.utils.app_paths as utils_mod
 
         # 重定向应用数据目录到 tmp_path
         monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: tmp_path)
@@ -422,7 +422,7 @@ class TestUserTemplatesWithoutPluginRegistration:
 
     def test_list_includes_user_templates_without_registration(self, tmp_path, monkeypatch):
         """插件未注册时，list_templates 应包含 user-custom 目录中的模板。"""
-        import app.utils.utils as utils_mod
+        import plugins.foundation.utils.app_paths as utils_mod
 
         monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: tmp_path)
 
@@ -567,7 +567,7 @@ class TestBundledDefaultTemplate:
 
     def test_default_team_template_loads(self):
         """默认模板必须可加载，且 schema_version 在支持列表中。"""
-        from app.core.team.template_manager import TemplateManager as RealTM
+        from plugins.tool_runtime.team.template_manager import TemplateManager as RealTM
 
         # 用真实单例（指向项目内目录）
         RealTM._instance = None
@@ -603,7 +603,7 @@ class TestJoinTeamPreservesMailbox:
         set_active_window_ids() 同步活跃集合，已 join 窗口不会被误判为 stale。
         """
         # 重定向 TeamManager 的数据目录到 tmp_path（不污染真实 ~/.drifox/）
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
         tm_mod.TeamManager._instance = None
@@ -643,7 +643,7 @@ class TestStaleCleanupSafety:
 
     @staticmethod
     def _fresh_tm(tmp_path, monkeypatch):
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
         tm_mod.TeamManager._instance = None
@@ -742,7 +742,7 @@ class TestDescriptionActiveCount:
         """源码静态检查：_handle_team_save 不能再用 len(_instances) 写 description。"""
         import ast
 
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         tree = ast.parse(src.read_text(encoding="utf-8"))
 
         target_func = None
@@ -778,7 +778,7 @@ class TestLoadConfirmationDialog:
         import ast
         import textwrap
 
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         tree = ast.parse(src.read_text(encoding="utf-8"))
 
         target_func = None
@@ -790,7 +790,7 @@ class TestLoadConfirmationDialog:
 
         func_src = textwrap.dedent(ast.unparse(target_func))
         # 必须从 common_dialogs 导入 ConfirmDialog
-        assert "from app.widgets.common_dialogs import ConfirmDialog" in func_src, (
+        assert "from .widgets.common_dialogs import ConfirmDialog" in func_src, (
             "_handle_team_load 应从 common_dialogs 导入 ConfirmDialog"
         )
         # 必须使用 _confirmed list 回调模式
@@ -815,7 +815,7 @@ class TestTemplateJoinDelayConstant:
         """OpenAIChatToolWindow 类必须有 _TEMPLATE_JOIN_DELAY_MS 类属性。"""
         import ast
 
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         tree = ast.parse(src.read_text(encoding="utf-8"))
 
         found = False
@@ -841,7 +841,7 @@ class TestTemplateJoinDelayConstant:
         import re
         import textwrap
 
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         tree = ast.parse(src.read_text(encoding="utf-8"))
 
         target_func = None
@@ -887,7 +887,7 @@ class TestInjectTeamContext:
         assert hook("SessionStart", {"is_team_member": False}) == ""
 
     def test_no_template_returns_empty(self, tmp_path, monkeypatch):
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -902,7 +902,7 @@ class TestInjectTeamContext:
 
     def test_meaningless_description_not_injected(self, tmp_path, monkeypatch):
         """用户自建模板的自动生成描述（由 N 个活跃窗口保存...）不注入。"""
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -911,7 +911,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return []
 
-        import app.core.team.team_manager as tm_module
+        import plugins.tool_runtime.team.team_manager as tm_module
 
         # 必须用 monkeypatch：直接赋值会永久污染 TeamManager，导致同一 pytest
         # 会话中后续用例（如 main_widget smoke）拿到 _FakeTM 而报 AttributeError。
@@ -921,7 +921,7 @@ class TestInjectTeamContext:
 
     def test_injects_template_desc_only_for_member_without_role_desc(self, tmp_path, monkeypatch):
         """成员无角色描述（旧模板）时只注入模板描述，不追加角色段落。"""
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -934,7 +934,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import app.core.team.team_manager as tm_module
+        import plugins.tool_runtime.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -945,7 +945,7 @@ class TestInjectTeamContext:
 
     def test_injects_template_desc_plus_own_role_desc(self, tmp_path, monkeypatch):
         """成员应收到模板描述 + 自己角色的描述（按成员各自注入）。"""
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -964,7 +964,7 @@ class TestInjectTeamContext:
                     {"window_id": "win_02", "agent_name": "build"},
                 ]
 
-        import app.core.team.team_manager as tm_module
+        import plugins.tool_runtime.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -983,7 +983,7 @@ class TestInjectTeamContext:
 
     def test_member_not_found_returns_empty(self, tmp_path, monkeypatch):
         """window_id 在成员列表中找不到时（不应发生）返回空，不崩溃。"""
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -992,7 +992,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import app.core.team.team_manager as tm_module
+        import plugins.tool_runtime.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -1003,7 +1003,7 @@ class TestInjectTeamContext:
 
     def test_legacy_string_agents_supported(self, tmp_path):
         """旧模板 agents 为纯字符串列表时兼容：不崩溃、角色描述为空。"""
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -1016,7 +1016,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import app.core.team.team_manager as tm_module
+        import plugins.tool_runtime.team.team_manager as tm_module
 
         tm_module.TeamManager.get_instance = staticmethod(lambda: _FakeTM())
         hook = self._load_hook()
@@ -1038,7 +1038,7 @@ class TestTeamListMembersRoleDesc:
         return {"team_window_id": window_id, "team_agent_name": agent_name}
 
     def _make_tm(self, template=None, members=None):
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def __init__(self, template, members):
@@ -1139,7 +1139,7 @@ class TestLoadMissingDegradation:
 
     @staticmethod
     def _main_widget_src() -> tuple[Path, str]:
-        src_path = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         return src_path, src_path.read_text(encoding="utf-8")
 
     @staticmethod
@@ -1189,10 +1189,10 @@ class TestLoadMissingDegradation:
         assert "加载中止" not in func_src, "_handle_team_load 不应再出现「加载中止」报错文案（已降级到 prompt 补全）"
 
     def test_command_need_degrade_exception_exists(self):
-        """`app/core/commands/command_manager.py` 必须定义 `CommandNeedDegrade` 异常类。"""
+        """`plugins/conversation_engine/core/commands/command_manager.py` 必须定义 `CommandNeedDegrade` 异常类。"""
         import ast as _ast
 
-        src_path = Path(__file__).resolve().parent.parent.parent / "app" / "core" / "commands" / "command_manager.py"
+        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "commands" / "command_manager.py"
         _tree = _ast.parse(src_path.read_text(encoding="utf-8"))
 
         found = False
@@ -1227,7 +1227,7 @@ class TestLoadMissingDegradation:
 
         func_src = _tw.dedent(_ast.unparse(target))
 
-        assert "from app.widgets.common_dialogs import ConfirmDialog" in func_src, (
+        assert "from .widgets.common_dialogs import ConfirmDialog" in func_src, (
             "应保留 ConfirmDialog import（正常加载路径不受影响）"
         )
         assert "_confirmed" in func_src, "应保留 _confirmed 回调变量"
@@ -1303,7 +1303,7 @@ class TestLoadMissingDegradation:
         func_src = _tw.dedent(_ast.unparse(target))
 
         # 1) 必须捕获 CommandNeedDegrade 异常
-        assert _re.search(r"except\s+CommandNeedDegrade", func_src), (
+        assert _re.search(r"except\s+command_parser\.CommandNeedDegrade", func_src), (
             "_execute_command 必须捕获 CommandNeedDegrade 异常（except 子句）"
         )
         assert "CommandNeedDegrade" in func_src, "_execute_command 必须引用 CommandNeedDegrade"
@@ -1430,8 +1430,8 @@ class TestLoadMissingDegradation:
         )
 
         # 🆕 select_prompt 过滤后公共规范始终保留（与命令报错回退兜底联动）
-        from app.core.commands.builtin_commands import _load_command_file
-        from app.core.commands.command_manager import CommandManager, CommandType
+        from plugins.conversation_engine.core.commands.builtin_commands import _load_command_file
+        from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
 
         _loaded = _load_command_file(team_md_path)
         _cm = CommandManager.get_instance()
@@ -1474,7 +1474,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
 
     @staticmethod
     def _main_widget_src() -> tuple[Path, str]:
-        src_path = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         return src_path, src_path.read_text(encoding="utf-8")
 
     @staticmethod
@@ -1530,7 +1530,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
         """构造轻量窗口实例（__new__ 绕过 __init__），仅提供 _sync_team_markers_from_record 依赖。"""
         from unittest.mock import MagicMock
 
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         inst = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
         inst._is_streaming = False
@@ -1558,7 +1558,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
         """隔离 TeamManager 数据目录 + Settings 单例依赖。"""
         from types import SimpleNamespace
 
-        from app.core.team import team_manager as tm_mod
+        from plugins.tool_runtime.team import team_manager as tm_mod
 
         def _real_get_instance(cls):
             if cls._instance is None:
@@ -1571,15 +1571,11 @@ class TestHistorySessionRestoreRegistersTeamMember:
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
         tm_mod.TeamManager._instance = None
 
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         monkeypatch.setattr(mw, "_cleanup_global_lru_caches", lambda: None)
         monkeypatch.setattr(
-            mw,
-            "Settings",
-            SimpleNamespace(
-                get_instance=lambda: SimpleNamespace(llm_primary_agent=SimpleNamespace(value="build"))
-            ),
+            mw, "base_settings", lambda: SimpleNamespace(llm_primary_agent=SimpleNamespace(value="build")),
         )
         return mw, tm_mod
 
@@ -1711,7 +1707,7 @@ class TestTeamMailSenderRoleGuard:
     """
 
     def _read_main_widget_src(self) -> str:
-        src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
         return src.read_text(encoding="utf-8")
 
     def test_join_poll_waits_chat_engine(self):
@@ -1719,7 +1715,7 @@ class TestTeamMailSenderRoleGuard:
         import ast
 
         backend_src = (
-            Path(__file__).resolve().parent.parent.parent / "app" / "core" / "conversation" / "backend.py"
+            Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "conversation" / "backend.py"
         ).read_text(encoding="utf-8")
         tree = ast.parse(backend_src)
         target = None

@@ -9,7 +9,7 @@ remove_parameter_text 后重折叠。
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 
-from app.widgets.bottom_input_area import (
+from plugins.qt_frontend.widgets.bottom_input_area import (
     _ASSISTANT_MENTION_NAME_PROP,
     _ASSISTANT_MENTION_TYPE,
     _COMMAND_MENTION_TYPE,
@@ -27,8 +27,8 @@ def editor(qapp, monkeypatch):
     CommandManager.has_command / get_skill_by_name，patch 类级方法后
     两条判定路径同时被固定，无需单独 mock。
     """
-    from app.core.commands.command_manager import CommandManager
-    import app.utils.utils as utils_mod
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    import plugins.foundation.utils.utils as utils_mod
 
     ed = SendableTextEdit()
     monkeypatch.setattr(CommandManager, "has_command", lambda self, name: name in KNOWN)
@@ -38,7 +38,7 @@ def editor(qapp, monkeypatch):
 
 def _doc_text(editor) -> str:
     """原始文档文本（胶囊 = U+FFFC，不经展开）"""
-    from app.ui import TextEdit
+    from plugins.qt_frontend.qt import TextEdit
 
     return TextEdit.toPlainText(editor)
 
@@ -188,7 +188,7 @@ def test_long_command_name_not_elided(editor):
     """长命令名胶囊不限宽：intrinsicSize 按全名宽度，不截断省略"""
     from PyQt5.QtCore import QSizeF
 
-    from app.widgets.bottom_input_area import CommandMentionObject
+    from plugins.qt_frontend.widgets.bottom_input_area import CommandMentionObject
 
     long_name = "super-long-command-name-with-many-words"
     pill = CommandMentionObject()
@@ -208,7 +208,7 @@ def test_all_mention_objects_draw_without_error(editor):
     from PyQt5.QtCore import QBuffer, QIODevice
     from PyQt5.QtGui import QImage, QPainter
 
-    from app.widgets.bottom_input_area import (
+    from plugins.qt_frontend.widgets.bottom_input_area import (
         AssistantMentionObject,
         CommandMentionObject,
         FileMentionObject,

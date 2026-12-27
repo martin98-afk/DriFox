@@ -479,7 +479,7 @@ def test_thread_card_sends_to_current_thread_and_rejects_session_switch(card, mo
 
 def test_card_theme_controls_and_targeted_reply(card, monkeypatch):
     from types import SimpleNamespace
-    from app.ui import ComboBox, LineEdit, PrimaryPushButton, Theme, setTheme, qconfig
+    from plugins.qt_frontend.qt import ComboBox, LineEdit, PrimaryPushButton, Theme, setTheme, qconfig
 
     previous = qconfig.theme
     try:

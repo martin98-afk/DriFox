@@ -11,8 +11,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.utils import secret_store as ss
-from app.utils.config import Settings
+from plugins.foundation.utils import secret_store as ss
+from plugins.foundation.utils.config import Settings
 
 
 class _FakeStore:

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.cards.global_card_controller import GlobalCardController
+from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
 
 class _CardShell(QWidget):
@@ -36,7 +36,7 @@ def _controller(form, shell):
 
 def test_close_releases_transient_provider_form(qapp):
     """关闭不是保留草稿：下一次本就重建，不能继续持有整棵模型表单。"""
-    from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+    from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
     import sip
 
     shell = _CardShell()
@@ -61,7 +61,7 @@ def test_dispose_cancels_login_and_drops_late_model_results(qapp):
     """关闭时协作取消登录，后台取模型晚返回也不发信号、不重建行。"""
     import threading
 
-    from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+    from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
     form = ProviderEditCard()
     cancel = threading.Event()

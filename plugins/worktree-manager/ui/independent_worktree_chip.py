@@ -14,7 +14,7 @@ from loguru import logger
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QCheckBox
 
-from app.plugins.sdk import Colors, font_size_css, get_font_family_css
+from drifox_zero.sdk import Colors, font_size_css, get_font_family_css
 
 from .independent_worktree import is_enabled, set_enabled
 
@@ -78,7 +78,7 @@ class IndependentWorktreeChip(QCheckBox):
         if not workdir:
             return False
         try:
-            from app.plugins.sdk import GitWorktreeDetector
+            from drifox_zero.sdk import GitWorktreeDetector
 
             return bool(GitWorktreeDetector.detect_git(workdir))
         except Exception:

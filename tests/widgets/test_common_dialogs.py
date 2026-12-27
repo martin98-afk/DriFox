@@ -60,7 +60,7 @@ class TestConfirmDialogFit:
     def test_long_content_not_clipped(self):
         """长文本（wordWrap + 宽度被 maximumSize 截短）：内容 label 不被裁切"""
         _ensure_qapp()
-        from app.widgets.common_dialogs import ConfirmDialog
+        from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
         dlg = ConfirmDialog(title="加载团队模板", content=LONG_CONTENT, parent=_host())
         dlg.show()
@@ -77,7 +77,7 @@ class TestConfirmDialogFit:
     def test_long_content_height_grows_beyond_default(self):
         """长文本时 widget 高度按 heightForWidth 撑开，超过 DEFAULT_HEIGHT"""
         _ensure_qapp()
-        from app.widgets.common_dialogs import ConfirmDialog
+        from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
         dlg = ConfirmDialog(title="加载团队模板", content=LONG_CONTENT, parent=_host())
         dlg.show()
@@ -91,7 +91,7 @@ class TestConfirmDialogFit:
     def test_short_content_keeps_min_height(self):
         """短文本：高度按 DEFAULT_HEIGHT 保底，不因 helper 改动而膨胀"""
         _ensure_qapp()
-        from app.widgets.common_dialogs import ConfirmDialog
+        from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
         dlg = ConfirmDialog(title="确认", content="确定吗？", parent=_host())
         dlg.show()
@@ -103,7 +103,7 @@ class TestConfirmDialogFit:
     def test_info_dialog_long_content_not_clipped(self):
         """InfoDialog 长文本同样不裁切（共用 _fit_dialog_widget）"""
         _ensure_qapp()
-        from app.widgets.common_dialogs import InfoDialog
+        from plugins.qt_frontend.widgets.common_dialogs import InfoDialog
 
         dlg = InfoDialog(title="提示", content=LONG_CONTENT, parent=_host())
         dlg.show()

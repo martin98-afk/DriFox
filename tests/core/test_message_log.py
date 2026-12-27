@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from app.core.store import message_log
-from app.core.store.serde import serialize
-from app.core.store.session_store import SessionStore
-from app.utils.db_manager import DatabaseManager
-from app.utils.history_manager import HistoryManager
+from plugins.session_storage.store import message_log
+from plugins.session_storage.store.serde import serialize
+from plugins.session_storage.store.session_store import SessionStore
+from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 @pytest.fixture
@@ -27,9 +27,9 @@ def store(tmp_path, monkeypatch):
 
 
 def history(store, monkeypatch, tmp_path):
-    from app.utils import history_manager
+    from plugins.session_storage.utils import history_manager
 
-    monkeypatch.setattr(history_manager, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setenv("LLM_SESSION_SQLITE", "0")
     hm = HistoryManager()
     hm._session_store = store
@@ -84,7 +84,7 @@ def test_message_window_reads_only_requested_log_bodies(store, monkeypatch):
     assert repo.save({"session_id": "windowed", "messages": messages})
 
     decoded = []
-    original_deserialize = __import__("app.core.store.message_log", fromlist=["deserialize"]).deserialize
+    original_deserialize = __import__("plugins.session_storage.store.message_log", fromlist=["deserialize"]).deserialize
 
     def recording_deserialize(raw):
         decoded.append(raw)
@@ -210,7 +210,7 @@ def test_history_content_search_stops_when_cancelled(store, monkeypatch, tmp_pat
 
 
 def test_busy_hook_display_marker_survives_message_log_reload(store):
-    from app.core.conversation.message_content import group_messages_for_display
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
 
     messages = [
         {"role": "user", "content": "问题", "_turn_id": "turn-1"},
@@ -255,7 +255,7 @@ def test_process_exit_without_close_or_flush(tmp_path):
     # 跳过 Python 清理、Qt 关窗和定时器，另一进程直接从 WAL 恢复。
     code = """
 import os, sys
-from app.core.store.session_store import SessionStore
+from plugins.session_storage.store.session_store import SessionStore
 store = SessionStore(sys.argv[1])
 assert store.save_session({"session_id":"s","messages":[{"role":"user","content":"q"}]})
 assert store.append_stream_part("s","reasoning_content","think","m","c")
@@ -322,8 +322,8 @@ def test_retry_isolated_by_session_and_delete_cancels_retry(store, monkeypatch, 
 
 
 def test_ui_updates_commit_before_close_and_do_not_duplicate_partial(store, monkeypatch, tmp_path):
-    from app.core.conversation.chat_session import ChatSession, SessionManager
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     window.session_manager = SessionManager()
@@ -415,7 +415,7 @@ def test_new_version_prunes_superseded_stream_parts(store):
 
 
 def test_lazy_light_assistant_message_survives_consolidate_and_save(store):
-    from app.core.conversation.message_content import consolidate_messages, normalize_message
+    from plugins.conversation_engine.core.conversation.message_content import consolidate_messages, normalize_message
 
     repo = store.session_repo
     msgs = [{"role": "user", "content": "q0"}]
@@ -542,7 +542,7 @@ def test_fts_index_updates_on_save_and_delete(store):
 
 
 def test_fts_backfill_covers_legacy_blob_sessions(store, monkeypatch, tmp_path):
-    from app.core.store.serde import serialize
+    from plugins.session_storage.store.serde import serialize
 
     hm = history(store, monkeypatch, tmp_path)
     conn = store._db._conn
@@ -629,7 +629,7 @@ def test_missing_light_ref_aborts_after_compaction_even_when_cached(store):
 
 
 def test_digest_snapshot_limits_do_not_hide_edits(store, monkeypatch):
-    from app.core.store import session_repository
+    from plugins.session_storage.store import session_repository
 
     monkeypatch.setattr(session_repository, "_DIGEST_SNAPSHOT_BYTES", 160)
     monkeypatch.setattr(session_repository, "_DIGEST_SNAPSHOT_ITEM_BYTES", 90)

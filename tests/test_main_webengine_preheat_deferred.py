@@ -18,7 +18,7 @@ class Guard:
 sys.meta_path.insert(0, Guard())
 import main
 from PyQt5.QtWidgets import QApplication
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 app = QApplication([])
 card = CodeWebViewer()
 card.deleteLater()

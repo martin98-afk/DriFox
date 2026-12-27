@@ -5,7 +5,7 @@ import sys
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.custom_title_bar import CustomTabButton, CustomTitleBar
+from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton, CustomTitleBar
 
 # 内置常驻「聊天」tab id（与 tab_manager_window.CHAT_TAB_ID 一致）
 CHAT = "chat"
@@ -46,7 +46,7 @@ def test_sidebar_button_transparent_style(qtbot, container):
 @pytest.mark.skipif(sys.platform == "darwin", reason="macOS 使用系统交通灯")
 def test_window_buttons_keep_edge_clicks_and_restore_icon(qtbot, container):
     from PyQt5.QtCore import QPoint, Qt
-    from app.utils.utils import get_icon
+    from plugins.qt_frontend.utils.appearance import get_icon
 
     bar = CustomTitleBar(container)
     container.show()
@@ -219,7 +219,7 @@ def test_sync_tab_hover_picks_the_tab_under_cursor(qtbot, container, monkeypatch
     """
     from PyQt5.QtCore import QPoint
 
-    from app.widgets import custom_title_bar
+    from plugins.qt_frontend.widgets import custom_title_bar
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -266,7 +266,7 @@ def test_theme_refresh_color_survives_parent_qss_repolish(qtbot, container, monk
     刷新链路必做）会用 QSS 缓存的 palette 重写 widget palette，切主题后
     tab 文字保持旧色，直到 hover 触发下一次 setPalette 才恢复。
     """
-    from app.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.design_tokens import Colors
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -297,7 +297,7 @@ def test_font_scale_change_reapplies_label_font(qtbot, container, monkeypatch):
     回归：旧缓存 key 只看未缩放的 _font_size，改 ui_font_size 后 key 不变，
     tab 字号永远停在旧值。
     """
-    from app.widgets import custom_title_bar as ctb
+    from plugins.qt_frontend.widgets import custom_title_bar as ctb
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -375,7 +375,7 @@ def test_reduce_motion_hover_and_active_land_final_value(qtbot, container, monke
     QVariantAnimation 没有的 ``setValue``（正确 API 是 setStartValue /
     setEndValue + setCurrentTime），hover 一进就 AttributeError。
     """
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: False))
 
@@ -418,7 +418,7 @@ def test_mouse_move_noop_while_system_move_active(qtbot, container, monkeypatch)
     mouseMoveEvent → _start_system_move，守卫每条 warning → 拖拽热路径上
     数百条同步日志 IO → 窗口跟随卡顿（日志 3ms 内 9 条实证）。
     """
-    from app.widgets import custom_title_bar as ctb
+    from plugins.qt_frontend.widgets import custom_title_bar as ctb
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -432,7 +432,7 @@ def test_mouse_move_noop_while_system_move_active(qtbot, container, monkeypatch)
 
 def test_mouse_move_starts_system_move_when_idle(qtbot, container, monkeypatch):
     """非拖拽中的按住左键 move 正常发起系统移动"""
-    from app.widgets import custom_title_bar as ctb
+    from plugins.qt_frontend.widgets import custom_title_bar as ctb
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -454,7 +454,7 @@ def test_top_row_drag_filter_covers_sidebar_project_and_branch_buttons(qapp):
     from PyQt5.QtGui import QMouseEvent
     from PyQt5.QtWidgets import QApplication, QHBoxLayout, QPushButton
 
-    from app.widgets.custom_title_bar import _TopRowDragFilter
+    from plugins.qt_frontend.widgets.custom_title_bar import _TopRowDragFilter
 
     host = QWidget()
     bar = QWidget(host)
@@ -559,8 +559,8 @@ def test_titlebar_scrim_default_follows_theme_mode(qtbot, container, monkeypatch
     标题栏透明叠在壁纸上，浅色主题撞上深色壁纸时文字对比度会跌到 1:1；
     这层雾的中段 alpha 必须 ≥0.55，否则黑壁纸下仍不可读。
     """
-    from app.utils.design_tokens import Colors
-    from app.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -577,7 +577,7 @@ def test_titlebar_scrim_default_follows_theme_mode(qtbot, container, monkeypatch
 
 def test_titlebar_scrim_token_override(qtbot, container, monkeypatch):
     """主题 yaml 的 titlebar_scrim 覆盖生效（含 rgba 整数 alpha）"""
-    from app.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.design_tokens import Colors
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -589,8 +589,8 @@ def test_titlebar_scrim_token_override(qtbot, container, monkeypatch):
 
 def test_titlebar_scrim_ignores_invalid_token(qtbot, container, monkeypatch):
     """写坏的主题值回退到明暗默认色，不能把整条顶栏刷成默认深灰"""
-    from app.utils.design_tokens import Colors
-    from app.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     tb = CustomTitleBar(container)
     qtbot.addWidget(tb)
@@ -609,7 +609,7 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
     ``_sync_window_controls_geometry`` 收成右上角按钮窄条（30+36×3），里面
     没有任何文字，整条不画。
     """
-    import app.widgets.custom_title_bar as ctb_mod
+    import plugins.qt_frontend.widgets.custom_title_bar as ctb_mod
 
     fills = []
 
@@ -674,8 +674,8 @@ def test_hover_color_written_to_qss(qtbot, monkeypatch):
     颜色与字体同走 QSS：label 由 QSS 管辖时，QPalette 会被父级/全局
     repolish 用 QSS 缓存 palette 重写（主题切换后颜色回退到旧值的根因）。
     """
-    from app.utils.design_tokens import Colors
-    from app.widgets.custom_title_bar import CustomTabButton
+    from plugins.qt_frontend.utils.design_tokens import Colors
+    from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton
 
     # 固定一对不同颜色，避免测试主题下两个 token 恰好同色导致取色相等
     monkeypatch.setattr(Colors, "TEXT_SECONDARY", "#111111")

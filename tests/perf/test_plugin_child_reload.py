@@ -6,8 +6,8 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 

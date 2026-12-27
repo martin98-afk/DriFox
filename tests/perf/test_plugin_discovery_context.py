@@ -9,18 +9,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.engines.ui.engine import UIEngine
-from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy, load_plugin_tools
-from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
-from app.plugins.registries.serializer_registry import SerializerRegistry
-from app.plugins.registries.stream_sink_registry import StreamSinkRegistry
-from app.plugins.registries.transport_registry import TransportRegistry
-from app.tools import compact_tool_schemas
-from app.tools.tool_loading import discovery_rule
-from app.utils.config import Settings
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+from plugins.foundation.infra.token_estimator import count_messages_tokens, count_tools_tokens
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy, load_plugin_tools
+from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
+from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+from plugins.tool_runtime.toolkit import compact_tool_schemas
+from plugins.tool_runtime.toolkit.tool_loading import discovery_rule
+from plugins.foundation.utils.config import Settings
 from tests.core.test_capability_learning import lab as lab
 from tests.core.test_codex_context import settings as context_settings
 from tools.eol_guard import write_text_keep_eol as write
@@ -82,7 +82,7 @@ def project(lab, context_settings, tmp_path, monkeypatch, qapp):
 def _system_catalog(project, monkeypatch):
     # 加载仓库现有的系统工具。仅提供元数据作为候选，实际执行始终限定在临时数据集。
     lab = project.lab
-    from app.plugins import sdk
+    from drifox_zero import sdk
 
     monkeypatch.setattr(sdk, "get_local_skills", lambda *a, **kw: [])
     resolve = lab.reg.get("read").impl.__globals__["_resolve"]
@@ -433,7 +433,7 @@ def test_goal_live(project, monkeypatch):
 @pytest.mark.parametrize("forwarded", [True, False])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_read_back_never_writes_again(project, forwarded, mixed):
-    from app.plugins.session_events import TurnEvents
+    from plugins.conversation_engine.session_events import TurnEvents
 
     session, lab = project.session, project.lab
     session.add_user_message("重新读取当前待办，按实际内容只回复其回执原值。")
@@ -464,7 +464,7 @@ def test_read_back_never_writes_again(project, forwarded, mixed):
 
 
 def test_plugin_discovery_has_no_unrelated_service_dependency(project, monkeypatch):
-    from app.plugins.capabilities.pool import CapabilityPool
+    from drifox_zero.capabilities.pool import CapabilityPool
 
     original = CapabilityPool._materialize
     services = []
@@ -496,7 +496,7 @@ def test_system_catalog_real_tools_isolated(project, monkeypatch):
 
 
 def test_followup_with_explicit_edits_replaces_readback(project):
-    from app.plugins.session_events import TurnEvents
+    from plugins.conversation_engine.session_events import TurnEvents
 
     session, lab = project.session, project.lab
     session.add_user_message("请查看待办列表。")

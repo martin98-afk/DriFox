@@ -24,9 +24,9 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from drifox_zero.plugin_deps import normalize_declared, satisfies, topo_order
+from drifox_zero.sdk import use
 from loguru import logger
-
-from app.plugins.plugin_deps import normalize_declared, satisfies, topo_order
 
 from . import cancel
 from .archive_downloader import (
@@ -40,13 +40,17 @@ from .data import compare_versions
 from .deps_installer import DepsInstaller
 from .proxy import get_proxy_config
 
+extensions_manager = use("service.extension_host:manager")
+extensions_plugin_management = use("service.extension_host:plugin_management")
+tools_process_registry = use("service.tool_runtime:process_registry")
+
 
 # 仅审核当前安装目标，备用下载源沿用同一授权。并行任务和前置插件互不借用确认。
 _verify_download: ContextVar[Callable[[dict | None], None] | None] = ContextVar("verify_download", default=None)
 
 
 def plugin_control():
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     control = caps_for("plugin.control", plugin="plugin-marketplace", surface="ui")
     if control is None:
@@ -73,6 +77,7 @@ class GitNotFoundError(RuntimeError):
     时转抛，供 UI 层识别「环境缺 git」并给出针对性引导（而非网络/源错误）。
     消息即最终展示文案。
     """
+
 
 # git 传输停滞自断：连续 30s 平均速度 < 1KB/s 视为连接已死（代理失效/半开），
 # git 自行断开报错。覆盖绝大多数网络挂死场景，避免走到总超时强杀。
@@ -107,6 +112,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         except OSError:
             pass
 
+
 # git 进度行（实测 2026-11，git 2.4x）：
 #   remote: Counting objects:   5% (15/290)
 #   Receiving objects:  45% (4521/10048), 3.42 MiB | 1.20 MiB/s
@@ -136,6 +142,7 @@ _GIT_STAGE_SPAN = {
     "Checking out files": (0.95, 1.00),
 }
 
+
 def _report_git_progress(line: str) -> None:
     """解析 git 的一行进度输出并上报（非进度行静默忽略）"""
     m = _GIT_PCT_RE.match(line)
@@ -150,7 +157,6 @@ def _report_git_progress(line: str) -> None:
     fraction = lo + (hi - lo) * (pct / 100.0)
     label = _GIT_LABEL.get(stage, "下载中")
     cancel.report(min(fraction, 1.0), f"{label} {pct}%")
-
 
 
 def report_plugin_install(plugin_name: str):
@@ -302,7 +308,7 @@ def _rmtree_relocate(installer: "PluginInstaller", path: Path, failures_out: Opt
 
 
 def _drifox_dir() -> Path:
-    """获取应用数据目录（与 app.utils.utils.get_app_data_dir 保持一致）
+    """获取应用数据目录（与 plugins.foundation.utils.utils.get_app_data_dir 保持一致）
 
     开发环境: 当前目录/.drifox
     PyInstaller打包: ~/.drifox（用户 home 目录，可写）
@@ -529,9 +535,9 @@ class PluginInstaller:
         getattr 兼底：兼容测试用 __new__ 手赋属性的构造（import 失败等）。
         """
         try:
-            from app.plugins.managers.plugin_manager import PluginManager
 
-            return set(PluginManager._NON_DISABLEABLE)
+
+            return set(extensions_plugin_management.PluginManager._NON_DISABLEABLE)
         except Exception:
             return {"system", "plugin-marketplace"}
 
@@ -564,7 +570,7 @@ class PluginInstaller:
     def _load_disabled_names() -> set:
         """读配置项 disabled_plugins（内置插件禁用判定）"""
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             read = caps_for("config.read")
             if read is None:
@@ -587,9 +593,9 @@ class PluginInstaller:
         不触碰 Qt 控件。
         """
         try:
-            from app.plugins.managers.plugin_manager import PluginManager
 
-            pm = PluginManager.get_instance()
+
+            pm = extensions_manager()
             if pm.get_plugin(name) is None:
                 logger.warning(f"[Installer] PluginManager 中不存在插件，无法{'启用' if enabled else '禁用'}: {name}")
                 return False
@@ -817,8 +823,7 @@ class PluginInstaller:
         plan, missing = self.resolve_plugin_deps(plugin_meta, find_meta=find_meta)
         if missing:
             self.last_error = (
-                f"{name} 缺少前置插件：{', '.join(missing)}（当前市场源里找不到，"
-                "请先添加包含它们的市场源）"
+                f"{name} 缺少前置插件：{', '.join(missing)}（当前市场源里找不到，请先添加包含它们的市场源）"
             )
             logger.warning(f"[Installer] {self.last_error}")
             return False
@@ -835,9 +840,7 @@ class PluginInstaller:
             )
             ok = self.update(dep_meta) if local_ver is not None else self.install(dep_meta)
             if not ok:
-                self.last_error = (
-                    f"{name} 的前置插件 {dep_name} {action}失败：{self.last_error or '未知错误'}"
-                )
+                self.last_error = f"{name} 的前置插件 {dep_name} {action}失败：{self.last_error or '未知错误'}"
                 logger.warning(f"[Installer] {self.last_error}")
                 return False
             # 前置装完仍处于禁用态时，依赖门禁会继续拦截目标插件，此处提前说清
@@ -963,17 +966,20 @@ class PluginInstaller:
             manifest = self._read_manifest_at(target)
             if not manifest:
                 return
-            from app.plugins.deps_loader import resolve_pip_deps
+            from drifox_zero.deps_loader import resolve_pip_deps
 
             if not resolve_pip_deps(manifest):
                 return  # 无 pip 依赖声明，零开销
             logger.info(f"[Installer] 自动安装插件依赖: {name}")
             result = DepsInstaller().install(target, manifest)
-            self.last_deps_result = {"plugin": name, "success": result.success, "missing": result.missing, "log": result.log}
+            self.last_deps_result = {
+                "plugin": name,
+                "success": result.success,
+                "missing": result.missing,
+                "log": result.log,
+            }
             if not result.success:
-                logger.warning(
-                    f"[Installer] {name} 依赖安装不完整（不阻断安装）: {result.missing}"
-                )
+                logger.warning(f"[Installer] {name} 依赖安装不完整（不阻断安装）: {result.missing}")
         except Exception as e:
             logger.warning(f"[Installer] {name} 依赖自动安装异常（不阻断安装）: {e}")
 
@@ -989,7 +995,7 @@ class PluginInstaller:
         tb = plugin_meta.get("tarball")
         if isinstance(tb, dict):
             try:
-                from app.plugins.deps_loader import current_platform_key
+                from drifox_zero.deps_loader import current_platform_key
 
                 plat = current_platform_key()
             except Exception:
@@ -1105,9 +1111,7 @@ class PluginInstaller:
         sha256 = str(source.get("sha256") or "").strip()
         mirrors = source.get("mirrors")
         mirrors = [str(m) for m in mirrors if m] if isinstance(mirrors, list) else []
-        return self._download_and_move(
-            name, url, ".", "", target, expected_sha256=sha256, mirrors=mirrors
-        )
+        return self._download_and_move(name, url, ".", "", target, expected_sha256=sha256, mirrors=mirrors)
 
     def _install_relative(self, name: str, relative_path: str, target: Path, marketplace_source: dict = None) -> bool:
         """从相对路径安装插件（从市场仓库中提取子目录）
@@ -1246,8 +1250,7 @@ class PluginInstaller:
         sha = download_tarball(direct_urls, archive_path, proxy=proxy)
         if expected_sha256 and sha.lower() != expected_sha256.lower():
             raise ArchiveFetchError(
-                f"tarball sha256 不匹配: 期望 {expected_sha256[:12]}… 实际 {sha[:12]}…"
-                "（可能被篡改或传输损坏）"
+                f"tarball sha256 不匹配: 期望 {expected_sha256[:12]}… 实际 {sha[:12]}…（可能被篡改或传输损坏）"
             )
         extracted = cache_tmp / "_extracted"
         shutil.rmtree(extracted, ignore_errors=True)
@@ -1400,7 +1403,9 @@ class PluginInstaller:
                 if self._read_manifest_at(target) is None:
                     _rmtree_readonly(target)
                     shutil.rmtree(cache_tmp, ignore_errors=True)
-                    self.last_error = f"{name}: 下载内容缺少 .drifox-plugin/plugin.json（市场索引 path 配置错误或上游结构变化）"
+                    self.last_error = (
+                        f"{name}: 下载内容缺少 .drifox-plugin/plugin.json（市场索引 path 配置错误或上游结构变化）"
+                    )
                     logger.error(f"[Installer] {self.last_error}")
                     return False
 
@@ -1476,9 +1481,7 @@ class PluginInstaller:
 
         def _run(cmd):
             try:
-                proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs
-                )
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
             except FileNotFoundError:
                 # git 可执行文件不存在（未安装或不在 PATH）：转抛专门异常，
                 # 让 UI 层能识别并引导用户安装，而非显示误导性的网络/源错误。
@@ -1549,8 +1552,10 @@ class PluginInstaller:
                     124,
                     cmd,
                     output=out,
-                    stderr=(f"git 命令超过 {cmd_timeout:.0f}s 未完成，已强制终止"
-                            f"（网络停滞或仓库过大）" + ("; ".join(tail) if tail else "")),
+                    stderr=(
+                        f"git 命令超过 {cmd_timeout:.0f}s 未完成，已强制终止"
+                        f"（网络停滞或仓库过大）" + ("; ".join(tail) if tail else "")
+                    ),
                 ) from None
             if proc.returncode != 0:
                 raise subprocess.CalledProcessError(
@@ -1563,13 +1568,38 @@ class PluginInstaller:
         if subpath in (".", ""):
             # 整个仓库：直接浅克隆（--progress 强制输出进度：stderr 是管道时
             # git 默认静默，解析不到百分比）
-            _run(["git", *extra, "clone", "--progress", "--depth=1", "--single-branch",
-                  "--branch", ref, url, str(cache_dir)])
+            _run(
+                [
+                    "git",
+                    *extra,
+                    "clone",
+                    "--progress",
+                    "--depth=1",
+                    "--single-branch",
+                    "--branch",
+                    ref,
+                    url,
+                    str(cache_dir),
+                ]
+            )
         else:
             # 子目录：稀疏克隆（--branch 必须显式指定，否则只会拉默认分支，
             # 导致 ref=pyside6 的清单装出 main 的源码）
-            _run(["git", *extra, "clone", "--progress", "--depth=1", "--filter=blob:none", "--sparse",
-                  "--branch", ref, url, str(cache_dir)])
+            _run(
+                [
+                    "git",
+                    *extra,
+                    "clone",
+                    "--progress",
+                    "--depth=1",
+                    "--filter=blob:none",
+                    "--sparse",
+                    "--branch",
+                    ref,
+                    url,
+                    str(cache_dir),
+                ]
+            )
             _run(["git", *extra, "-C", str(cache_dir), "sparse-checkout", "set", subpath])
 
     @staticmethod
@@ -1634,7 +1664,7 @@ class PluginInstaller:
     def _suppress_backend_watcher(self, duration: float = 180.0) -> None:
         """安装期间抑制 backend 插件热重载 watcher，避免半安装插件被提前 import 报错。
 
-        委托模块级引用计数 API（app.core.services.plugin_host_service.suppress_plugin_watcher）：
+        委托模块级引用计数 API（plugins.extension_host.host.suppress_plugin_watcher）：
         - 多个 worker（安装/卸载/启停并发，市场并发上限 >1）各自 suppress 时，
           引用计数叠加，**先结束的 worker 不会解除后结束 worker 的抑制**；
           最后一个 resume 才真正放开 watcher（并发批量装卸时杜绝事件风暴 + 半成品
@@ -1679,9 +1709,7 @@ class PluginInstaller:
             return
         try:
             if not plugin_control()["reload"](plugin_name, action=action, wait=False):
-                logger.warning(
-                    f"[Installer] 主线程投递重载失败({plugin_name})，插件 UI 需重启或重新启停后恢复"
-                )
+                logger.warning(f"[Installer] 主线程投递重载失败({plugin_name})，插件 UI 需重启或重新启停后恢复")
         except Exception as e:
             logger.warning(f"[Installer] 触发插件重载失败（不影响安装）: {e}")
 
@@ -1739,7 +1767,7 @@ class PluginInstaller:
         卸载消失。三个根都扫：用户插件、禁用区、内置插件目录。
         """
         try:
-            from app.plugins.deps_loader import remove_deps_from_path
+            from drifox_zero.deps_loader import remove_deps_from_path
         except Exception as e:
             logger.debug(f"[Installer] 导入 deps_loader 失败（跳过摘除）: {e}")
             return
@@ -1760,14 +1788,14 @@ class PluginInstaller:
             非空 = 冲突说明（调用方据此拒绝启用）；空 = 无冲突或无法判定。
         """
         try:
-            from app.plugins.deps_loader import find_deps_conflicts, resolve_pip_deps
-            from app.plugins.managers.plugin_manager import PluginManager
+            from drifox_zero.deps_loader import find_deps_conflicts, resolve_pip_deps
+
 
             specs = resolve_pip_deps(manifest)
             if not specs:
                 return ""
             decl = {name: specs}
-            for other in PluginManager.get_instance().get_enabled_plugins():
+            for other in extensions_manager().get_enabled_plugins():
                 if other.name == name or other.load_blocked:
                     continue
                 other_specs = resolve_pip_deps(other.manifest)
@@ -1978,9 +2006,7 @@ class PluginInstaller:
             # 卸载成功后精准重载目标插件（走 __manifest__ 删除路径，仅清理该插件
             # 组件并广播 plugin_changed action=uninstalled）；未真正删除（残留/目录
             # 不存在）时不重载。
-            self._resume_backend_watcher(
-                reload=removed, plugin_name=name, action="uninstalled" if removed else None
-            )
+            self._resume_backend_watcher(reload=removed, plugin_name=name, action="uninstalled" if removed else None)
 
     @staticmethod
     def _stop_gateway_platforms(name: str, wait: bool = False) -> None:
@@ -2018,9 +2044,9 @@ class PluginInstaller:
     def _kill_plugin_processes(name: str) -> None:
         """回收插件名下的 process.start 后台进程（幂等，失败不阻断卸载/禁用）。"""
         try:
-            from app.plugins.capabilities.process_registry import ProcessRegistry
 
-            ProcessRegistry.get_instance().kill_plugin(name)
+
+            tools_process_registry.ProcessRegistry.get_instance().kill_plugin(name)
         except Exception as e:
             logger.warning(f"[Installer] 回收插件后台进程({name})失败: {e}")
 

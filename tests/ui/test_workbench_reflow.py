@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QPoint, QRect
 from PyQt5.QtGui import QImage
 
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.utils.design_tokens import Animations
 from tests.ui.test_history_first_paint import _reset_to_empty_session
 
 

@@ -3,8 +3,8 @@
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QScrollArea, QWidget
 
-from app.widgets.custom_title_bar import _TopRowDragFilter
-from app.widgets.modules.chat_area_module import ChatMessageLayout
+from plugins.qt_frontend.widgets.custom_title_bar import _TopRowDragFilter
+from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
 
 
 def test_drag_filter_skips_both_existing_and_late_message_children(qtbot):

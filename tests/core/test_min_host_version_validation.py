@@ -6,8 +6,8 @@
 """
 import pytest
 
-from app.plugins import version_gate
-from app.plugins.version_gate import check_host_version
+from drifox_zero import version_gate
+from drifox_zero.version_gate import check_host_version
 
 
 @pytest.fixture()
@@ -51,3 +51,18 @@ def test_absent_declaration_passes(host_ver):
     assert ok is True and reason == ""
     ok2, _ = check_host_version({"min_host_version": ""}, "plug-d")
     assert ok2 is True
+
+
+@pytest.mark.parametrize("release", ["0.8.0a1", "0.8.0b4", "v0.8.0rc2", "0.8.0-beta.4"])
+def test_prerelease_still_checks_minimum_version(host_ver, release):
+    """预发布宿主也要执行门禁，继续按数值三元组比较。"""
+    host_ver(release)
+    assert check_host_version({"min_host_version": "0.8.0"}) == (True, "")
+    ok, reason = check_host_version({"min_host_version": "0.8.1"})
+    assert not ok and "当前 v0.8.0" in reason
+
+
+def test_prerelease_must_be_well_formed(host_ver):
+    host_ver("0.8.0b4")
+    ok, reason = check_host_version({"min_host_version": "0.8.0beta;bad"})
+    assert not ok and "格式非法" in reason

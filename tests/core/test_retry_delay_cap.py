@@ -13,7 +13,7 @@ import httpx
 import pytest
 from openai import InternalServerError
 
-from app.core.workers.error_handler.retry_helper import (
+from plugins.conversation_engine.core.workers.error_handler.retry_helper import (
     MAX_RETRY_DELAY_SECONDS,
     create_api_call_with_retry,
     get_retry_delay,
@@ -35,10 +35,10 @@ class TestRetryDelayCap:
         assert sum(delays) < 300
 
     def test_billing_still_returns_inf(self):
-        from app.core.workers.error_handler.error_classifier import FailoverReason
+        from plugins.conversation_engine.core.workers.error_handler.error_classifier import FailoverReason
 
         err = _server_error()
-        with patch("app.core.workers.error_handler.retry_helper.classify_error") as classify:
+        with patch("plugins.conversation_engine.core.workers.error_handler.retry_helper.classify_error") as classify:
             classify.return_value = type("C", (), {"reason": FailoverReason.billing})()
             assert get_retry_delay(err, 0, 5.0) == float("inf")
 
@@ -52,7 +52,7 @@ class TestOnRetryCallback:
             raise err
 
         with patch(
-            "app.core.workers.error_handler.retry_helper.get_retry_delay", return_value=0.01
+            "plugins.conversation_engine.core.workers.error_handler.retry_helper.get_retry_delay", return_value=0.01
         ):
             with pytest.raises(InternalServerError):
                 create_api_call_with_retry(
@@ -80,7 +80,7 @@ class TestOnRetryCallback:
             raise RuntimeError("callback failed")
 
         with patch(
-            "app.core.workers.error_handler.retry_helper.get_retry_delay", return_value=0.01
+            "plugins.conversation_engine.core.workers.error_handler.retry_helper.get_retry_delay", return_value=0.01
         ):
             result = create_api_call_with_retry(
                 client=None,

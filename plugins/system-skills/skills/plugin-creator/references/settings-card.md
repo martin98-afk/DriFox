@@ -81,7 +81,7 @@ self.viewLayout.addWidget(row)
 
 ## 6. 折叠高度与表单
 
-使用 `from app.plugins.sdk import AppIcon, ExpandSettingCard`。通过 `super().__init__(AppIcon.SETTING, "连接", parent=parent)` 创建卡片。标题右侧用 `addWidget`，展开内容放在 `self.viewLayout`，子控件的父对象为 `self.view`。
+使用 `from drifox_zero.sdk import AppIcon, ExpandSettingCard`。通过 `super().__init__(AppIcon.SETTING, "连接", parent=parent)` 创建卡片。标题右侧用 `addWidget`，展开内容放在 `self.viewLayout`，子控件的父对象为 `self.view`。
 保留原生 `setExpand`、展开动画和高度管理。移除旧版占位控件及手写定高补丁。新增行或调整换行后验证展开、收起、窄宽度和大字号。完整例子见 `ui-plugin-creator/references/native-controls.md`。
 
 ## 7. 列表型卡
@@ -166,7 +166,7 @@ worker 必须存到 `self._probe`，否则被 GC 掉线程直接死。
 5. 重置按钮右对齐不撑满；底部动作行左测试 / 右重置
 6. 展开无空白、折叠能收回去，增删行后高度同步
 7. 填第三方凭据的卡有「测试连接」，结果就地展示
-8. 深浅主题都正常：优先用 app.plugins.sdk 控件自带配色，必须自定义时用 `rgba()`
+8. 深浅主题都正常：优先用 drifox_zero.sdk 控件自带配色，必须自定义时用 `rgba()`
 9. 文案中文、标点统一，不出现「请点击下方按钮进行…」式冗余
 
 ## 10. 常见坑

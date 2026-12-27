@@ -8,7 +8,7 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QLabel
 
-from app.widgets.tab_manager_window import TabManagerWindow, EmptyStateWidget
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow, EmptyStateWidget
 
 
 # 本文件每个用例各建一个 TabManagerWindow（含全量子 widget），统一登记到此处，
@@ -38,7 +38,7 @@ def _destroy_created_windows():
     _CREATED_WINDOWS.clear()
     TabManagerWindow._instance = None
     try:
-        from app.tray_manager import TrayManager
+        from plugins.qt_frontend.tray_manager import TrayManager
 
         TrayManager.get_instance()._tab_manager_window = None
     except Exception:
@@ -46,7 +46,7 @@ def _destroy_created_windows():
     # GlobalCardController 是模块级单例，持有 _tab_manager 强引用：不清它，
     # 被删 window 的 wrapper 仍从单例可达，gc 收不掉（实测残留 1~2 个）
     try:
-        from app.widgets.cards import global_card_controller as _gcc
+        from plugins.qt_frontend.widgets.cards import global_card_controller as _gcc
 
         _gcc._controller = None
     except Exception:
@@ -64,7 +64,7 @@ def reset_singleton():
     回收 wrapper（放在后 setup 的 fixture 里会因 qtbot 仍持有而收不掉，
     实测 alive 停在 1~3 不归零）。
     """
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -153,7 +153,7 @@ class TestReplaceTabCloseFromCardInside:
         """向 open 集合灌入卡片并同步标题栏 tab（模拟 settings + 编辑卡互斥共存）"""
         from collections import OrderedDict
 
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+        from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
         tm._replace_open[GLOBAL_WINDOW_ID] = OrderedDict((cid, cid) for cid in card_ids)
         tm._replace_active[GLOBAL_WINDOW_ID] = card_ids[-1]
@@ -161,7 +161,7 @@ class TestReplaceTabCloseFromCardInside:
 
     def test_card_inside_close_removes_tab_though_settings_visible(self, qtbot):
         """卡片内关闭编辑卡：即使 settings 仍可见，hook_edit tab 也应移除"""
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+        from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
         tm = TabManagerWindow.create_instance()
         qtbot.addWidget(tm)
@@ -180,7 +180,7 @@ class TestReplaceTabCloseFromCardInside:
 
     def test_tab_close_click_uses_same_public_entry(self, qtbot):
         """tab × 关闭走同一公共方法（行为一致）"""
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+        from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
         tm = TabManagerWindow.create_instance()
         qtbot.addWidget(tm)

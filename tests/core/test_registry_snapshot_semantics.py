@@ -21,14 +21,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
-@pytest.fixture(autouse=True)
-def fresh_registry():
-    ToolRegistry.reset_instance()
-    yield
-    ToolRegistry.reset_instance()
+pytestmark = pytest.mark.usefixtures("isolated_tools")
 
 
 def _schema(name):

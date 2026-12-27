@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
 
 def _cfg(blacklist=None, enabled=True):
@@ -33,7 +33,7 @@ def _cfg(blacklist=None, enabled=True):
 @pytest.fixture
 def write_tools(monkeypatch):
     """注册表不可用的测试环境里直接声明 write/read 分组成员"""
-    from app.tools import sandbox
+    from plugins.tool_runtime.toolkit import sandbox
 
     def fake_tools_in(group_name):
         if group_name == sandbox.GROUP_WRITE_NAME:

@@ -18,8 +18,8 @@ main_widget 的主题刷新链里有两处手工维护的「宿主自有浮动�
 import inspect
 from unittest.mock import MagicMock
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.cards.floating.queue_message_card import QueueMessageCard
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
 
 
 def test_queue_card_present_in_both_refresh_lists():

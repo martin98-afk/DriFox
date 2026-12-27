@@ -17,7 +17,7 @@
 
 import pytest
 
-from app.widgets.modules.title_bar_module import SessionBar
+from plugins.qt_frontend.widgets.modules.title_bar_module import SessionBar
 
 _TOLERANCE = 2
 

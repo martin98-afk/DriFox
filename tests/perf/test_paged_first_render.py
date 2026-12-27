@@ -52,7 +52,7 @@ def _render_in_host(viewer, md, qapp, wait=400):
 
 
 def test_warmup_is_idempotent(qapp):
-    from app.widgets import markdown_block_viewer as mbv
+    from plugins.qt_frontend.widgets import markdown_block_viewer as mbv
 
     mbv.warmup_qt_renderer()
     assert mbv._WARMUP_DONE
@@ -60,7 +60,7 @@ def test_warmup_is_idempotent(qapp):
 
 
 def test_paged_first_render_matches_sync(qapp):
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     md = UNIT * 160
 

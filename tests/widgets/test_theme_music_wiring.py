@@ -6,7 +6,7 @@ import pytest
 
 def test_music_config_reaches_player(qapp, monkeypatch):
     """_apply_bg_from_theme 必须把 bgs['music'] 交给 ThemeMusicPlayer"""
-    from app.widgets import theme_music_player as tmod
+    from plugins.qt_frontend.widgets import theme_music_player as tmod
 
     seen = {}
 
@@ -25,7 +25,7 @@ def test_music_config_reaches_player(qapp, monkeypatch):
 
     monkeypatch.setattr(tmod, "ThemeMusicPlayer", FakePlayer)
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     host = type("H", (), {})()
     host._resolve_theme_image = staticmethod(TabManagerWindow._resolve_theme_image)
@@ -38,7 +38,7 @@ def test_music_config_reaches_player(qapp, monkeypatch):
 
 
 def test_no_music_config_stops_player(qapp, monkeypatch):
-    from app.widgets import theme_music_player as tmod
+    from plugins.qt_frontend.widgets import theme_music_player as tmod
 
     seen = {}
 
@@ -51,7 +51,7 @@ def test_no_music_config_stops_player(qapp, monkeypatch):
             seen["cfg"] = cfg
 
     monkeypatch.setattr(tmod, "ThemeMusicPlayer", FakePlayer)
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     host = type("H", (), {})()
     host._resolve_theme_image = staticmethod(TabManagerWindow._resolve_theme_image)
@@ -64,7 +64,7 @@ def test_focus_change_forwards_to_player(qapp, monkeypatch):
     """applicationStateChanged 转发：ApplicationActive → True，Inactive → False"""
     from PyQt5.QtCore import Qt
 
-    from app.widgets import theme_music_player as tmod
+    from plugins.qt_frontend.widgets import theme_music_player as tmod
 
     seen = []
 
@@ -77,7 +77,7 @@ def test_focus_change_forwards_to_player(qapp, monkeypatch):
             seen.append(active)
 
     monkeypatch.setattr(tmod, "ThemeMusicPlayer", FakePlayer)
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     host = type("H", (), {})()
     host._on_application_focus_changed = TabManagerWindow._on_application_focus_changed.__get__(host)
@@ -87,7 +87,7 @@ def test_focus_change_forwards_to_player(qapp, monkeypatch):
 
 
 def test_music_volume_config_item_exists(qapp):
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     assert hasattr(cfg, "ui_music_volume")
@@ -95,7 +95,7 @@ def test_music_volume_config_item_exists(qapp):
 
 
 def test_music_volume_change_updates_player(qapp, monkeypatch):
-    from app.widgets import theme_music_player as tmod
+    from plugins.qt_frontend.widgets import theme_music_player as tmod
 
     seen = []
 
@@ -109,7 +109,7 @@ def test_music_volume_change_updates_player(qapp, monkeypatch):
 
     monkeypatch.setattr(tmod, "ThemeMusicPlayer", FakePlayer)
 
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     host = type("H", (), {})()
     host._on_music_volume_changed = LLMSettingsCard._on_music_volume_changed.__get__(host)
@@ -124,7 +124,7 @@ def test_silent_startup_does_not_load_multimedia(tmp_path):
 
     script = """
 import sys
-from app.widgets.theme_music_player import ThemeMusicPlayer
+from plugins.qt_frontend.widgets.theme_music_player import ThemeMusicPlayer
 
 player = ThemeMusicPlayer.instance()
 player.set_volume(0.7)

@@ -16,9 +16,9 @@ from unittest import mock
 
 import pytest
 
-import app.main_widget as mw
-import app.widgets.history_first_paint as hfp
-from app.widgets.history_first_paint import HistoryFirstPaintGate
+import plugins.qt_frontend.main_widget as mw
+import plugins.qt_frontend.widgets.history_first_paint as hfp
+from plugins.qt_frontend.widgets.history_first_paint import HistoryFirstPaintGate
 
 
 # ── 假时钟 ────────────────────────────────────────────────
@@ -645,7 +645,7 @@ def test_history_placeholder_leaves_background_visible(qtbot, offset):
     from PyQt5.QtGui import QImage, QRegion
     from PyQt5.QtWidgets import QScrollArea, QWidget
 
-    from app.widgets.history_span import HistorySpan
+    from plugins.qt_frontend.widgets.history_span import HistorySpan
 
     area = QScrollArea()
     qtbot.addWidget(area)
@@ -684,7 +684,7 @@ def test_settled_bottom_reveal_requires_two_matching_complete_samples(qtbot, clo
 def test_growing_history_lays_out_tail_against_the_new_container_height(qtbot):
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-    from app.widgets.modules.chat_area_module import ChatMessageLayout
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
 
     area = QScrollArea()
     qtbot.addWidget(area)

@@ -40,7 +40,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _ENTRY = _ROOT / "main.py"
 _PY = sys.executable
 
-# 与 app/utils/_startup_probe.py 的直写行格式一致（loguru 行带前缀，不匹配）
+# 与 plugins/foundation/utils/_startup_probe.py 的直写行格式一致（loguru 行带前缀，不匹配）
 _MARK_RE = re.compile(r"^\[StartupMark\] (\S+) 耗时 (\d+)ms")
 
 # 阈值（按平台分档，来源=本仓库实测）：

@@ -5,7 +5,7 @@ from importlib import import_module
 
 import pytest
 
-from app.plugins.managers.plugin_config_store import PluginConfigStore
+from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
 
 @pytest.fixture

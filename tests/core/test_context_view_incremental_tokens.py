@@ -10,8 +10,8 @@
 
 import pytest
 
-from app.core.context.view import ContextView, _msg_fingerprint
-from app.core.infra.token_estimator import count_messages_tokens
+from plugins.conversation_engine.core.context.view import ContextView, _msg_fingerprint
+from plugins.foundation.infra.token_estimator import count_messages_tokens
 
 def _base_messages(n=20):
     """混合形态消息：tool_calls / tool 回包 / 多模态 content / reasoning / 纯文本"""
@@ -41,8 +41,8 @@ def _make_view(n=20):
 @pytest.fixture
 def token_spy(monkeypatch):
     """计数 view 模块内 per_message_tokens 调用次数（= 增量重算的条数）"""
-    import app.core.context.view as view_mod
-    from app.core.infra.token_estimator import per_message_tokens as real
+    import plugins.foundation.infra.token_estimator as estimator
+    from plugins.foundation.infra.token_estimator import per_message_tokens as real
 
     calls = {"n": 0}
 
@@ -50,7 +50,7 @@ def token_spy(monkeypatch):
         calls["n"] += 1
         return real(msg)
 
-    monkeypatch.setattr(view_mod, "per_message_tokens", spy)
+    monkeypatch.setattr(estimator, "per_message_tokens", spy)
     return calls
 
 def test_initial_build_matches_full_count(token_spy):
@@ -132,7 +132,7 @@ def test_replace_heals_after_external_mutation(token_spy):
 
 def test_estimator_failure_falls_back_to_full_count(token_spy, monkeypatch):
     """增量路径异常 → 回退 count_messages_tokens 全量，语义不变"""
-    import app.core.context.view as view_mod
+    import plugins.foundation.infra.token_estimator as estimator
 
     v = _make_view()
     v.used_tokens
@@ -142,7 +142,7 @@ def test_estimator_failure_falls_back_to_full_count(token_spy, monkeypatch):
     def boom(msg):
         raise RuntimeError("estimator down")
 
-    monkeypatch.setattr(view_mod, "per_message_tokens", boom)
+    monkeypatch.setattr(estimator, "per_message_tokens", boom)
     v.replace_messages(msgs)  # 中间段重算抛错 → 兜底全量
     assert v.used_tokens == count_messages_tokens(v.messages)
 

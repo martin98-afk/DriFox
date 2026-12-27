@@ -4,41 +4,41 @@
 路由规则在进程内验证；异常日志落盘在独立进程中验证。
 """
 
-from app.core.infra.logging_setup import LOG_ROUTES, _match_prefix, make_module_filter
+from plugins.foundation.infra.logging_setup import LOG_ROUTES, _match_prefix, make_module_filter
 
 
 def test_match_prefix_exact():
     """前缀本身精确命中。"""
-    assert _match_prefix("app.gateway", ("app.gateway",))
+    assert _match_prefix("plugins.integrations.gateway", ("plugins.integrations.gateway",))
 
 
 def test_match_prefix_submodule():
     """子模块按路径段命中；尾下划线字面前缀（插件网关模块名）同样生效。"""
-    assert _match_prefix("app.gateway.manager", ("app.gateway",))
+    assert _match_prefix("plugins.integrations.gateway.manager", ("plugins.integrations.gateway",))
     assert _match_prefix("system_im_core.manager", ("system_im_",))
 
 
 def test_match_prefix_no_substring_false_positive():
     """子串不误命中：gateway_service 不是 gateway 子模块。"""
-    assert not _match_prefix("system_im_service", ("app.core.gateway",))
+    assert not _match_prefix("system_im_service", ("plugins.conversation_engine.core.gateway",))
 
 
 def test_match_prefix_multiple_prefixes():
     """任一前缀命中即通过。"""
-    assert _match_prefix("app.core.lsp.client", ("app.core.team", "app.core.lsp"))
+    assert _match_prefix("plugins.tool_runtime.lsp.client", ("plugins.tool_runtime.team", "plugins.tool_runtime.lsp"))
 
 
 def test_route_filter_include_exclude():
-    """tools.log 命中 app.tools 但排除 app.tools.mcp_tools。"""
-    f = make_module_filter(("app.tools",), ("app.tools.mcp_tools",))
-    assert f({"name": "app.tools.registry"})
-    assert not f({"name": "app.tools.mcp_tools"})
+    """tools.log 命中 plugins.tool_runtime.toolkit 但排除 plugins.tool_runtime.toolkit.mcp_tools。"""
+    f = make_module_filter(("plugins.tool_runtime.toolkit",), ("plugins.tool_runtime.toolkit.mcp_tools",))
+    assert f({"name": "plugins.tool_runtime.toolkit.registry"})
+    assert not f({"name": "plugins.tool_runtime.toolkit.mcp_tools"})
 
 
 def test_route_filter_exclude_wins_over_include():
     """排除优先于包含：排除前缀同时出现在包含列表时仍被拒绝。"""
-    f = make_module_filter(("app.tools", "app.tools.mcp_tools"), ("app.tools.mcp_tools",))
-    assert not f({"name": "app.tools.mcp_tools"})
+    f = make_module_filter(("plugins.tool_runtime.toolkit", "plugins.tool_runtime.toolkit.mcp_tools"), ("plugins.tool_runtime.toolkit.mcp_tools",))
+    assert not f({"name": "plugins.tool_runtime.toolkit.mcp_tools"})
 
 
 def test_mcp_prefix_excluded_from_tools():
@@ -66,15 +66,15 @@ def test_routes_structure_valid():
 def test_key_modules_routed():
     """关键子系统模块均应命中对应分文件。"""
     expectations = {
-        "app.core.conversation.backend": "llm.log",
+        "plugins.conversation_engine.core.conversation.backend": "llm.log",
         "system_im_core.manager": "gateway.log",
-        "app.tools.mcp_tools": "mcp.log",
-        "app.core.lsp.lsp_client": "lsp.log",
-        "app.core.tools.tool_executor": "tools.log",
+        "plugins.tool_runtime.toolkit.mcp_tools": "mcp.log",
+        "plugins.tool_runtime.lsp.lsp_client": "lsp.log",
+        "plugins.tool_runtime.execution.tool_executor": "tools.log",
         "plugins.system-core.tools.terminal_tools": "plugins.log",
-        "app.main_widget": "ui.log",
-        "app.core.team.team_manager": "team.log",
-        "app.core.store.session_store": "store.log",
+        "plugins.qt_frontend.main_widget": "ui.log",
+        "plugins.tool_runtime.team.team_manager": "team.log",
+        "plugins.session_storage.store.session_store": "store.log",
     }
     for module_name, expected_file in expectations.items():
         routed = [
@@ -91,7 +91,7 @@ def test_match_prefix_underscore_literal():
         "drifox_rt_gateways_gateway-feishu_feishu", ("drifox_rt_gateways_",)
     )
     # 不带尾下划线的普通前缀仍按点号分段，不误吞同前缀兄弟模块
-    assert not _match_prefix("app.gateway_manager", ("app.gateway",))
+    assert not _match_prefix("app.gateway_manager", ("plugins.integrations.gateway",))
 
 
 def test_plugin_gateway_modules_routed_to_gateway_log():
@@ -125,7 +125,7 @@ def test_exception_files_omit_frame_locals(tmp_path):
 import runpy, sys
 from pathlib import Path
 from loguru import logger
-from app.core.infra.logging_setup import setup_logging
+from plugins.foundation.infra.logging_setup import setup_logging
 logger.remove()
 setup_logging(Path(sys.argv[1]))
 runpy.run_path(sys.argv[2])["_log_error_with_private_config"]({"model": "test", "private": sys.argv[3]})

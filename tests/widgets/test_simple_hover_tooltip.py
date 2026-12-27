@@ -21,7 +21,7 @@ def _make_label_with_filter(qtbot):
     QWidget.setToolTip monkey-patch；若先 setToolTip（原生版本）则不会
     自动安装 filter。
     """
-    from app.widgets.simple_hover_tooltip import _filters
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters
 
     label = QLabel("target")
     qtbot.addWidget(label)
@@ -52,7 +52,7 @@ def test_on_timeout_skips_when_cursor_outside(qtbot):
     # 鼠标取远离 label 的屏幕坐标（用 label 全局几何外推）
     outside_global = label.mapToGlobal(QPoint(label.width() + 500, label.height() + 500))
     with (
-        patch("app.widgets.simple_hover_tooltip.QCursor.pos", return_value=outside_global),
+        patch("plugins.qt_frontend.widgets.simple_hover_tooltip.QCursor.pos", return_value=outside_global),
         patch.object(f, "_timer") as m_timer,
         patch.object(f, "_get_tooltip") as m_get,
     ):
@@ -68,7 +68,7 @@ def test_on_timeout_shows_when_cursor_inside(qtbot):
     label.resize(100, 40)
     inside_global = label.mapToGlobal(QPoint(10, 10))
     with (
-        patch("app.widgets.simple_hover_tooltip.QCursor.pos", return_value=inside_global),
+        patch("plugins.qt_frontend.widgets.simple_hover_tooltip.QCursor.pos", return_value=inside_global),
         patch.object(f, "_get_tooltip") as m_get,
     ):
         f._on_timeout()
@@ -81,7 +81,7 @@ def test_event_filter_enter_starts_timer(qtbot):
     from PyQt5.QtGui import QEnterEvent
     from PyQt5.QtWidgets import QApplication, QPushButton
 
-    from app.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
 
     btn = QPushButton("btn")
     qtbot.addWidget(btn)
@@ -107,7 +107,7 @@ def test_event_filter_hide_to_parent_hides_tooltip(qtbot):
     from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
 
-    from app.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
 
     # 真实场景：按钮放入父容器（有 parent 时隐藏才发 HideToParent）
     container = QWidget()
@@ -145,7 +145,7 @@ def test_event_filter_mouse_press_hides_tooltip(qtbot):
     from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QApplication, QPushButton
 
-    from app.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
 
     btn = QPushButton("btn")
     qtbot.addWidget(btn)
@@ -181,7 +181,7 @@ def test_guard_hides_when_cursor_leaves_after_show(qtbot):
     from PyQt5.QtCore import QPoint
     from PyQt5.QtWidgets import QApplication, QLabel
 
-    from app.widgets.simple_hover_tooltip import _filters
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters
 
     # 用一个真实窗口顶替 activeWindow，避免无头环境下 activeWindow() 为 None
     # 导致看护提前收起、干扰“光标移出”这一断言语义。
@@ -196,7 +196,7 @@ def test_guard_hides_when_cursor_leaves_after_show(qtbot):
     inside = label.mapToGlobal(QPoint(10, 10))
     outside = label.mapToGlobal(QPoint(label.width() + 500, label.height() + 500))
     with (
-        _patch("app.widgets.simple_hover_tooltip.QCursor.pos", return_value=inside),
+        _patch("plugins.qt_frontend.widgets.simple_hover_tooltip.QCursor.pos", return_value=inside),
         _patch.object(QApplication, "activeWindow", return_value=label),
     ):
         f._on_timeout()
@@ -204,7 +204,7 @@ def test_guard_hides_when_cursor_leaves_after_show(qtbot):
 
     # 光标移到目标外部（模拟滚动/漏发 Leave），看护应强制收起
     with (
-        _patch("app.widgets.simple_hover_tooltip.QCursor.pos", return_value=outside),
+        _patch("plugins.qt_frontend.widgets.simple_hover_tooltip.QCursor.pos", return_value=outside),
         _patch.object(QApplication, "activeWindow", return_value=label),
     ):
         qtbot.wait(300)
@@ -221,7 +221,7 @@ def test_guard_hides_on_app_deactivate(qtbot):
     from PyQt5.QtCore import QPoint
     from PyQt5.QtWidgets import QApplication, QLabel
 
-    from app.widgets.simple_hover_tooltip import _filters
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters
 
     label = QLabel("target")
     qtbot.addWidget(label)
@@ -233,7 +233,7 @@ def test_guard_hides_on_app_deactivate(qtbot):
 
     inside = label.mapToGlobal(QPoint(10, 10))
     with (
-        _patch("app.widgets.simple_hover_tooltip.QCursor.pos", return_value=inside),
+        _patch("plugins.qt_frontend.widgets.simple_hover_tooltip.QCursor.pos", return_value=inside),
         _patch.object(QApplication, "activeWindow", return_value=label),
     ):
         f._on_timeout()
@@ -255,7 +255,7 @@ def test_event_filter_mouse_press_does_not_block_click(qtbot):
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QPushButton
 
-    from app.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import _filters, install_hover_tooltip
 
     btn = QPushButton("btn")
     qtbot.addWidget(btn)
@@ -274,7 +274,7 @@ def test_event_filter_mouse_press_does_not_block_click(qtbot):
 
 def _make_shown_tooltip(qtbot):
     """直接实例化 tooltip 窗口（模拟插件绕过 filter 的典型用法）"""
-    from app.widgets.simple_hover_tooltip import SimpleHoverTooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import SimpleHoverTooltip
 
     tt = SimpleHoverTooltip()
     qtbot.addWidget(tt)
@@ -290,7 +290,7 @@ def test_selfguard_hides_on_anchor_destroy(qtbot):
     """R3：锚点销毁 → 自看护收起（此前直接实例化零兜底，永久残留）"""
     from PyQt5.QtWidgets import QLabel
 
-    from app.widgets.simple_hover_tooltip import SimpleHoverTooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import SimpleHoverTooltip
 
     anchor = QLabel("anchor")
     qtbot.addWidget(anchor)
@@ -312,7 +312,7 @@ def test_selfguard_hides_when_cursor_leaves_anchor(qtbot):
     """R3：光标离开锚点 → 自看护收起"""
     from PyQt5.QtWidgets import QLabel
 
-    from app.widgets.simple_hover_tooltip import SimpleHoverTooltip
+    from plugins.qt_frontend.widgets.simple_hover_tooltip import SimpleHoverTooltip
 
     anchor = QLabel("anchor")
     qtbot.addWidget(anchor)
@@ -326,7 +326,7 @@ def test_selfguard_hides_when_cursor_leaves_anchor(qtbot):
     assert tt.isVisible()
 
     outside = anchor.mapToGlobal(QPoint(anchor.width() + 500, anchor.height() + 500))
-    with patch("app.widgets.simple_hover_tooltip.QCursor.pos", return_value=outside):
+    with patch("plugins.qt_frontend.widgets.simple_hover_tooltip.QCursor.pos", return_value=outside):
         qtbot.wait(300)
     assert not tt.isVisible(), "光标离开锚点后 tooltip 应被自看护收起"
 

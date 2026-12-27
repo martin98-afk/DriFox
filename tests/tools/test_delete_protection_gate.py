@@ -14,7 +14,7 @@
 
 import pytest
 
-from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
 SECRET = "D:/secrets"
 
@@ -141,7 +141,7 @@ _DOTNET_DIR_CMD = (
 
 def test_dotnet_delete_command_detected():
     """.NET IO Delete 调用形态必须被识别为删除命令"""
-    from app.tools.sandbox import is_delete_command
+    from plugins.tool_runtime.toolkit.sandbox import is_delete_command
 
     assert is_delete_command(_DOTNET_DIR_CMD) is True
     assert is_delete_command('[IO.File]::Delete("D:/x.txt")') is True
@@ -157,7 +157,7 @@ def test_dotnet_delete_gated_by_protection():
 
 def test_dotnet_delete_target_extracted(tmp_path):
     """$var='path' 赋值形态的目标路径可被解析（供快照与豁免判定）"""
-    from app.tools.sandbox import delete_targets
+    from plugins.tool_runtime.toolkit.sandbox import delete_targets
 
     target = tmp_path / "doomed"
     target.mkdir()

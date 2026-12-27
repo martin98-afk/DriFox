@@ -24,8 +24,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture(scope="session")

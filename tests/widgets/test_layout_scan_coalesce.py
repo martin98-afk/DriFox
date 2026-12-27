@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """[#viewport-scan] 滚动视口遍历收口回归测试。
 
-改动点（app/main_widget.py）：
+改动点（plugins/qt_frontend/main_widget.py）：
 
 1. 新增 `_scan_chat_layout_once()`：单次遍历 chat_layout 同时产出卡口径
    （±200px 缓冲的 visible_ids / near_cards / preview_cards）与批口径
@@ -24,7 +24,7 @@ from unittest.mock import MagicMock
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_scan_window(scroll_value=0, viewport_h=200):
@@ -83,7 +83,7 @@ def test_batch_range_matches_scan_result(qapp):
     布局：假卡(idx=0) + 占位 spacer(idx=2) + 假卡(idx=5)，视口落在中间段，
     占位经 `_batch_placeholders` 映射进入批口径（等价真实回收场景）。
     """
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     win, layout, container = _make_scan_window()
     card0 = _add_card(layout, container, message_index=0)
@@ -141,7 +141,7 @@ def test_snapshot_reused_within_tick_falls_back_outside(qapp):
 
 def test_scroll_tick_runs_and_clears_snapshot(qapp):
     """滚动拍调用不报错；拍结束快照必须清空；可视集与扫描口径一致。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     win, layout, container = _make_scan_window(viewport_h=200)
     cards = []
@@ -171,7 +171,7 @@ def test_scroll_tick_runs_and_clears_snapshot(qapp):
 
 def test_scroll_tick_syncs_only_new_entries(qapp):
     """[T23 语义保持] 上一拍已可见的卡不再重复 sync_width，滚出再滚入才重同步。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     win, layout, container = _make_scan_window(viewport_h=200)
     card = MessageCard(role="assistant", parent=container)
@@ -260,7 +260,7 @@ def test_degenerate_layout_dispatches_nothing(qapp):
 
 
 def test_live_tail_does_not_restore_the_entire_loaded_history(qapp):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     win, layout, container = _make_scan_window()
     win._visible_batch_start, win._visible_batch_end = 0, 120

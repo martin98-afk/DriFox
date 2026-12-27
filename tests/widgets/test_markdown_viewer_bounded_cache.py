@@ -8,8 +8,8 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.widgets._bounded_caches import _MAX_TOOL_MD_ENTRIES, _BoundedToolMdCache
-from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+from plugins.qt_frontend.widgets._bounded_caches import _MAX_TOOL_MD_ENTRIES, _BoundedToolMdCache
+from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
 
 def test_bounded_cache_cap_and_fifo():
@@ -41,7 +41,7 @@ def test_markdown_block_viewer_uses_bounded_cache(qapp):
 
 def test_bounded_lru_cap_and_touch():
     """[A3-2] 缩略图 LRU：超上限有界、最老淘汰、命中刷新热序"""
-    from app.widgets._bounded_caches import _BoundedLRUCache
+    from plugins.qt_frontend.widgets._bounded_caches import _BoundedLRUCache
 
     c = _BoundedLRUCache(3)
     c["a"] = object(); c["b"] = object(); c["c"] = object()

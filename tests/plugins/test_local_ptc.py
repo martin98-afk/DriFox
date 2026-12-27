@@ -8,17 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from app.core.tools.tool_executor import ToolExecutor
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins.loaders.plugin_tool_loader import _run_register
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture
 def worker(tmp_path, monkeypatch):
     # 本夹具只装两组真实工具，不让别名查询启动全局 watcher 并污染后续测试。
-    monkeypatch.setattr("app.tools._plugin_tools_loaded", True)
-    from app.tools.tool_name_mapper import ToolNameMapper
+    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
+    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
     for attr in ("_alias_map_cache", "_alias_map_version", "_reverse_map", "_reverse_version"):
         monkeypatch.setattr(ToolNameMapper, attr, getattr(ToolNameMapper, attr))
@@ -177,7 +177,7 @@ def test_post_hook_replaces_structured_data(worker, monkeypatch):
 def test_hook_block_is_recoverable(worker, monkeypatch):
     from types import SimpleNamespace
 
-    from app.core.hooks.hook_manager import HookDecision
+    from plugins.conversation_engine.core.hooks.hook_manager import HookDecision
 
     def block(event, context, **kwargs):
         if event == "PreToolUse" and context["tool_name_native"] == "read":
@@ -250,7 +250,7 @@ def test_dynamic_write_edit_read(worker, tmp_path):
 
 
 def test_forwarded_plugin(worker):
-    from app.tools.result import ToolResult
+    from plugins.tool_runtime.toolkit.result import ToolResult
 
     load_tools("assistant_hub", "tool_search_tools")
     expose(worker, "tool_execute")
@@ -320,7 +320,7 @@ def test_mcp_nested(worker, monkeypatch, mode):
     import threading
     from types import SimpleNamespace
     from concurrent.futures import Future
-    from app.tools.mcp_tools import MCPClientManager
+    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
     calls = []
 
@@ -932,7 +932,7 @@ def test_script_rejects_oversize_before_decoding(worker, tmp_path):
 
 
 def test_nested_team_check_uses_calling_session(worker, monkeypatch):
-    from app.core.tools.nested_calls import NestedCalls
+    from plugins.tool_runtime.execution.nested_calls import NestedCalls
 
     registry = ToolRegistry.get_instance()
     parent = registry.get("programmatic")
@@ -1039,7 +1039,7 @@ def test_script_failure_after_dispatch_never_replays(local_runner):
 
 
 def test_local_script_projects_only_requested_services(worker, monkeypatch):
-    from app.plugins.capabilities.pool import CapabilityPool
+    from drifox_zero.capabilities.pool import CapabilityPool
 
     keys = []
     original = CapabilityPool.legacy

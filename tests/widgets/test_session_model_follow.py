@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
+_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _tree() -> ast.Module:
@@ -37,7 +37,7 @@ def _make_stub(valid_configs=None):
     `_resolve_history_model_target` 会调用 `_resolve_service_provider`，
     直接绑同类的真实实现（纯 _valid_configs 查表，无 Qt 依赖）。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     inst._valid_configs = dict(valid_configs or {})

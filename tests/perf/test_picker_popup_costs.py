@@ -4,8 +4,8 @@ from itertools import cycle
 
 import pytest
 
-from app.ui import ComboBox
-from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+from plugins.qt_frontend.qt import ComboBox
+from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 from tests.perf.test_ui_interactions import _sample
 
 pytestmark = pytest.mark.perf

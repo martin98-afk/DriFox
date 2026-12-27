@@ -22,8 +22,8 @@ classifiers = [
 
 # 核心运行时依赖
 dependencies = [
-    "PyQt5>=5.15.0,<5.15.16",
-    "PyQt5-Frameless-Window>=0.8.1",
+    "drifox-zero",
+    "Pillow>=11",
     "loguru>=0.7.0",
     "openai>=1.0.0",
     "httpx>=0.25.0",
@@ -37,7 +37,7 @@ dependencies = [
     "markdown",
     "pygments",
     "requests",
-    # TLS 信任系统证书链（企业网/代理自签 CA 场景，见 app/utils/tls_trust.py）
+    # TLS 信任系统证书链（企业网/代理自签 CA 场景，见 plugins/foundation/utils/tls_trust.py）
     "truststore>=0.9.0",
     "orjson>=3.8.0",
     "msgspec>=0.23.0",
@@ -53,8 +53,6 @@ dependencies = [
     # LSP 集成 (Language Server Protocol)
     "pygls>=2.0.0",
     "lsprotocol",
-    # Windows 平台上 pyqt5-qt5 仅 5.15.2 提供 win_amd64 wheel
-    "pyqt5-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
     "pywinpty>=3.0.5 ; sys_platform == 'win32'",
     "keyring>=25.0.0",
     # keyring 的 Windows 凭证库后端（WinVaultKeyring）需要 win32cred。keyring 会优先
@@ -66,7 +64,15 @@ dependencies = [
 
 # 依赖组（供 uv sync --group / --all-groups 使用）
 # 注意：CI 中 Windows：uv sync --all-groups，macOS：uv sync --group build --group mac-build，Linux：uv sync --group linux-build
+[project.optional-dependencies]
+desktop = [
+    "PyQt5>=5.15.0,<5.15.16",
+    "PyQt5-Frameless-Window>=0.8.1",
+    "pyqt5-qt5>=5.15.2,<5.15.3; sys_platform == 'win32'",
+]
+
 [dependency-groups]
+desktop = ["drifox[desktop]"]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
@@ -128,6 +134,7 @@ quote-style = "double"
 
 # pytest 配置
 [tool.pytest.ini_options]
+pythonpath = ["drifox-zero", "."]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
@@ -167,11 +174,23 @@ build-backend = "setuptools.build_meta"
 # 打包配置
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["app*"]
+include = ["plugins*"]
+exclude = ["plugins.*.deps*", "plugins.*.node_modules*"]
+
+[tool.setuptools.package-data]
+"*" = [
+    ".drifox-plugin/*.json", ".claude-plugin/*.json", ".mcp.json", ".lsp.json",
+    "VERSION", "*.css", "*.cjs", "*.html", "*.js", "*.json", "*.md", "*.png",
+    "*.sh", "*.svg", "*.ttf", "*.txt", "*.wav", "*.woff", "*.woff2", "*.yaml", "*.yml",
+]
+
+[tool.uv.sources]
+drifox-zero = { path = "drifox-zero", editable = true }
 
 # uv 多平台依赖解析配置
 # 声明项目需要支持的目标平台，确保 uv lock 生成的锁文件兼容所有平台
 [tool.uv]
+default-groups = ["dev", "desktop"]
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'darwin' and platform_machine == 'x86_64'",

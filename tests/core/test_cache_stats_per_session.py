@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
 
 def _stats(hit_rate: float, requests: int = 1, read_tokens: int = 1000) -> dict:
@@ -83,7 +83,7 @@ class _CacheBackend:
 
 
 def _make_window(ring, backend, holder):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     window.context_usage_ring = ring
@@ -135,7 +135,7 @@ def test_refresh_cache_stats_ignores_worker_of_other_session():
 
 
 def _make_display_window(session, ring, backend):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     window.context_usage_ring = ring
@@ -183,7 +183,7 @@ def test_display_current_session_refreshes_cache_stats_after_bind():
 
 
 def test_display_without_session_resets_cache_stats():
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     ring = MagicMock()
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -203,8 +203,8 @@ def test_display_without_session_resets_cache_stats():
 
 @pytest.mark.parametrize("from_api", [False, True])
 def test_context_updated_refreshes_cache_stats_immediately(from_api, monkeypatch):
-    from app.core.conversation.chat_session import ChatSession
-    from app.main_widget import OpenAIChatToolWindow, QTimer
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     session = ChatSession()
     window = MagicMock(
@@ -259,7 +259,7 @@ class _EngineBackend:
 
 
 def _make_engine(worker, backend, session_id="sess-a"):
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._conversation_executor = _FakeExecutor(worker)
@@ -314,7 +314,7 @@ def test_ui_engine_cancel_or_stop_saves_cache_stats_before_worker_detached(actio
 
 
 def test_cache_tooltip_distinguishes_zero_unknown_and_partial(qapp):
-    from app.widgets.context_usage_tooltip import ContextBreakdownTooltip
+    from plugins.qt_frontend.widgets.context_usage_tooltip import ContextBreakdownTooltip
 
     tip = ContextBreakdownTooltip()
     tip._rebuild_stats({"requests": 1, "cache_unknown": 1}, 0)

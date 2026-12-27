@@ -23,14 +23,14 @@ import pytest
 @pytest.fixture()
 def crc(monkeypatch):
     """导入 card_render_core，并在用例结束后还原图标前缀缓存。"""
-    from app.widgets import card_render_core as _crc
+    from plugins.qt_frontend.widgets import card_render_core as _crc
 
     monkeypatch.setattr(_crc, "_ICON_PREFIX_CACHE", _crc._ICON_PREFIX_CACHE)
     return _crc
 
 
 def _render_code_block(md: str = "```python\nprint(1)\n```\n") -> str:
-    from app.widgets import card_render_core as _crc
+    from plugins.qt_frontend.widgets import card_render_core as _crc
 
     # 绕开 LRU（跨用例复用会带入上一轮的产物）
     return _crc._render_markdown_to_html_cached_impl.__wrapped__(md)
@@ -74,7 +74,7 @@ def test_pygments_css_tracks_style(crc):
 
 def test_render_snapshot_uses_live_prefix(crc, monkeypatch):
     """渲染快照仍携带 icon_prefix 键（线程池 API 兼容，虽已不写进 HTML）。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     monkeypatch.setattr(crc, "get_tool_qrc_prefix", lambda: "qrc:/icons_light")
     stub = types.SimpleNamespace(
@@ -89,7 +89,7 @@ def test_render_snapshot_uses_live_prefix(crc, monkeypatch):
 
 def test_render_snapshot_refreshes_stale_cache(crc, monkeypatch):
     """浅色冷启动：缓存还是深色默认值时，取快照这一拍必须自我纠正。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     monkeypatch.setattr(crc, "_ICON_PREFIX_CACHE", "qrc:/icons")
     monkeypatch.setattr(crc, "get_tool_qrc_prefix", lambda: "qrc:/icons_light")
@@ -105,7 +105,7 @@ def test_render_snapshot_refreshes_stale_cache(crc, monkeypatch):
 
 def test_no_value_import_of_icon_prefix():
     """静态守卫：禁止再按值导入 `_ICON_PREFIX_CACHE`（会永久陈旧）。"""
-    from app.widgets import card_viewers
+    from plugins.qt_frontend.widgets import card_viewers
 
     assert not hasattr(card_viewers, "_ICON_PREFIX_CACHE"), (
         "card_viewers 不得持有 _ICON_PREFIX_CACHE 的按值导入；请用 current_icon_prefix()"
@@ -117,7 +117,7 @@ def test_no_value_import_of_icon_prefix():
 
 def _hl_counter(monkeypatch):
     """给 markdown_block_viewer.highlight 套计数桩，返回调用计数列表。"""
-    from app.widgets import markdown_block_viewer as mbv
+    from plugins.qt_frontend.widgets import markdown_block_viewer as mbv
 
     calls = []
     real = mbv.highlight
@@ -132,7 +132,7 @@ def _hl_counter(monkeypatch):
 
 def test_highlight_memo_same_key_single_compute(monkeypatch):
     """同 (code, lang, style, 字号) 二次调用命中缓存：highlight 只跑一次且输出一致。"""
-    from app.widgets import markdown_block_viewer as mbv
+    from plugins.qt_frontend.widgets import markdown_block_viewer as mbv
 
     calls = _hl_counter(monkeypatch)
     monkeypatch.setattr(mbv, "_is_light_theme", lambda: True)
@@ -148,7 +148,7 @@ def test_highlight_memo_same_key_single_compute(monkeypatch):
 
 def test_highlight_memo_invalidates_on_style_switch(monkeypatch):
     """style 变化（深↔浅主题切换）key 失效：必须重算，不得脏命中旧 style 条目。"""
-    from app.widgets import markdown_block_viewer as mbv
+    from plugins.qt_frontend.widgets import markdown_block_viewer as mbv
 
     calls = _hl_counter(monkeypatch)
     mbv._CODE_HIGHLIGHT_CACHE.clear()
@@ -172,7 +172,7 @@ def test_highlight_memo_skips_oversized(monkeypatch):
     维度，专测「缓存单条上限守卫」：现算返回 + 超限不写缓存。
     降级行为本身由 test_code_widget_highlight_fallback.py::test_oversize_code_falls_back_to_none 单独覆盖。
     """
-    from app.widgets import markdown_block_viewer as mbv
+    from plugins.qt_frontend.widgets import markdown_block_viewer as mbv
 
     calls = _hl_counter(monkeypatch)
     monkeypatch.setattr(mbv, "_is_light_theme", lambda: True)

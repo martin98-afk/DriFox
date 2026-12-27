@@ -11,7 +11,7 @@
 3. _refresh_welcome_cards 原 except: pass 完全静默，无法追踪
 
 修复：
-A. setup_ui 中 system_cards_module.build 失败回退 SystemCardsModule 默认 build
+A. setup_ui 中系统卡片挂载 失败回退 SystemCardsModule 默认 build
 B. _notify_history_data_changed 用 getattr 防御 _history_card 缺失
 C. _refresh_welcome_cards 按窗口 catch + log，DEBUG 暴露调度数
 
@@ -48,7 +48,7 @@ class TestSourceGuards:
 
     def test_refresh_welcome_cards_has_per_window_try(self):
         """_refresh_welcome_cards 必须按窗口 try/except（而非全函数 except: pass）"""
-        src = _read_source("app/plugins/registries/ui_plugin_registry.py")
+        src = _read_source("plugins/qt_frontend/ui_plugin_registry.py")
         tree = ast.parse(src)
         method = _find_method(tree, "UIPluginRegistry", "_refresh_welcome_cards")
         assert method is not None, "_refresh_welcome_cards 方法缺失"
@@ -63,7 +63,7 @@ class TestSourceGuards:
 
     def test_refresh_welcome_cards_has_debug_log(self):
         """_refresh_welcome_cards 必须有 DEBUG 日志输出决策统计"""
-        src = _read_source("app/plugins/registries/ui_plugin_registry.py")
+        src = _read_source("plugins/qt_frontend/ui_plugin_registry.py")
         tree = ast.parse(src)
         method = _find_method(tree, "UIPluginRegistry", "_refresh_welcome_cards")
         assert method is not None
@@ -75,7 +75,7 @@ class TestSourceGuards:
 
     def test_notify_history_data_changed_uses_getattr_for_history_card(self):
         """_notify_history_data_changed 必须用 getattr 防御 _history_card 缺失"""
-        src = _read_source("app/main_widget.py")
+        src = _read_source("plugins/qt_frontend/main_widget.py")
         tree = ast.parse(src)
         method = _find_method(tree, "OpenAIChatToolWindow", "_notify_history_data_changed")
         assert method is not None
@@ -92,7 +92,7 @@ class TestSourceGuards:
 
     def test_notify_history_data_changed_no_direct_self_history_card(self):
         """refresh_history_card_if_visible 不能直接传 self._history_card"""
-        src = _read_source("app/main_widget.py")
+        src = _read_source("plugins/qt_frontend/main_widget.py")
         tree = ast.parse(src)
         method = _find_method(tree, "OpenAIChatToolWindow", "_notify_history_data_changed")
         assert method is not None
@@ -101,21 +101,27 @@ class TestSourceGuards:
         assert not problematic, "refresh_history_card_if_visible 必须传 getattr 后的局部变量 history_card"
 
     def test_setup_ui_system_cards_build_has_fallback(self):
-        """setup_ui 中 system_cards_module.build 必须包 try/except + SystemCardsModule 兜底"""
-        src = _read_source("app/main_widget.py")
+        """setup_ui 中系统卡片挂载 必须包 try/except + SystemCardsModule 兜底"""
+        src = _read_source("plugins/qt_frontend/main_widget.py")
         tree = ast.parse(src)
         method = _find_method(tree, "OpenAIChatToolWindow", "setup_ui")
         assert method is not None
-        method_src = ast.unparse(method)
-        assert "system_cards_module.build(self)" in method_src
-        # 兜底必须直接实例化 SystemCardsModule
-        assert "SystemCardsModule()" in method_src, "setup_ui 必须有 SystemCardsModule() 兜底调用"
-        # 必须有两次 build(self) 调用（主路径 + 兜底）
-        assert method_src.count("build(self)") >= 2, "必须有主路径 + 兜底两次 build 调用"
+        # 同一 try 中挂载已注册模块，失败后才允许挂载本地兜底实现。
+        guards = [
+            node
+            for node in ast.walk(method)
+            if isinstance(node, ast.Try)
+            and any(ast.unparse(stmt) == "mount(self, system_cards_module)" for stmt in node.body)
+        ]
+        assert len(guards) == 1
+        assert any("mount(self, SystemCardsModule())" in ast.unparse(handler) for handler in guards[0].handlers)
+        composition = ast.parse(_read_source("plugins/qt_frontend/widgets/ui_composition.py"))
+        mount = next(node for node in composition.body if isinstance(node, ast.FunctionDef) and node.name == "mount")
+        assert "module.build(host)" in ast.unparse(mount)
 
     def test_show_initial_welcome_has_exception_guard(self):
         """_show_initial_welcome 必须包 try/except + DEBUG 日志（防 QWebEngineView 异常）"""
-        src = _read_source("app/main_widget.py")
+        src = _read_source("plugins/qt_frontend/main_widget.py")
         tree = ast.parse(src)
         method = _find_method(tree, "OpenAIChatToolWindow", "_show_initial_welcome")
         assert method is not None, "_show_initial_welcome 方法缺失"
@@ -129,7 +135,7 @@ class TestSourceGuards:
 
     def test_schedule_initial_welcome_has_debug_log(self):
         """_schedule_initial_welcome 必须有 DEBUG 日志输出 slot/delay"""
-        src = _read_source("app/main_widget.py")
+        src = _read_source("plugins/qt_frontend/main_widget.py")
         tree = ast.parse(src)
         method = _find_method(tree, "OpenAIChatToolWindow", "_schedule_initial_welcome")
         assert method is not None
@@ -140,7 +146,7 @@ class TestSourceGuards:
 
     def test_on_welcome_render_slot_has_debug_log(self):
         """_on_welcome_render_slot 必须有 DEBUG 日志（确认槽位回调真触发）"""
-        src = _read_source("app/main_widget.py")
+        src = _read_source("plugins/qt_frontend/main_widget.py")
         tree = ast.parse(src)
         method = _find_method(tree, "OpenAIChatToolWindow", "_on_welcome_render_slot")
         assert method is not None

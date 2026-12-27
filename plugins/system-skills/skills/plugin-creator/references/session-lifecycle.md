@@ -1,6 +1,6 @@
 # 会话归属、订阅与交接
 
-先在清单中只声明需要的 ID。UI 入口用对应的 UI 能力，工具优先使用 `tool_ctx["capabilities"]`。无上下文时从 `app.plugins.sdk` 导入 `caps_for`，显式传插件名和 surface。能力缺失要降级或说明，禁止直接访问后端、团队管理器、信号或全局宿主。
+先在清单中只声明需要的 ID。UI 入口用对应的 UI 能力，工具优先使用 `tool_ctx["capabilities"]`。无上下文时从 `drifox_zero.sdk` 导入 `caps_for`，显式传插件名和 surface。能力缺失要降级或说明，禁止直接访问后端、团队管理器、信号或全局宿主。
 
 ## 定时任务与后台进度
 
@@ -9,7 +9,7 @@
 - UI 声明 `session.lifecycle` 后可按下面的方式绑定。回调接收事件名、窗口 ID、会话 ID、事件数据。窗口变化时调用句柄的 `refresh`，停止时调用 `close`。
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 
 def start_monitor(plugin_name, callback):

@@ -27,7 +27,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_win(n_batches: int = 5):

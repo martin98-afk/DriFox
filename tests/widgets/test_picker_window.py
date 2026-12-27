@@ -5,16 +5,19 @@ from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication
 
-from app.utils.motion import Animations
-from app.widgets.cards.settings import model_selector_card as picker
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.cards.settings import model_selector_card as picker
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 
 
 @pytest.fixture
 def page(qtbot, monkeypatch):
-    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda *args: {"supports_vision": True})
+    monkeypatch.setattr(
+        "plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model",
+        lambda *args: {"supports_vision": True},
+    )
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     card = picker.ModelSelectorCardContent()
     qtbot.addWidget(card)

@@ -7,7 +7,7 @@ from time import perf_counter
 
 import pytest
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tests.plugins.test_history_web_switcher import _reader
 
 pytestmark = [pytest.mark.perf, pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")]

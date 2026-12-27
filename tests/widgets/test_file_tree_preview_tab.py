@@ -90,7 +90,7 @@ def test_double_click_preview_opens_standalone_tab(monkeypatch, tmp_path):
 
 
 def test_preview_tab_passes_unified_scrollbar_qss(monkeypatch, tmp_path):
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     cards = _load_ui()
     monkeypatch.setattr(

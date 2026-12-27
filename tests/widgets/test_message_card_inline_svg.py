@@ -20,7 +20,7 @@ SVG 包进块级 <div>（前后补空行），Python-Markdown 对块级容器内
 _wrap_code_blocks_with_copy_button_web 的透传分支处理）。
 """
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     _protect_inline_svg_blocks,
     _render_markdown_to_html_cached_impl,
     _render_stable_segment,
@@ -120,7 +120,7 @@ def test_multiple_svg_blocks():
 
 
 def test_stream_prefix_waits_for_balanced_svg_and_respects_code_examples():
-    from app.widgets.card_render_core import _svg_stream_prefix
+    from plugins.qt_frontend.widgets.card_render_core import _svg_stream_prefix
 
     prefix = "前文\n\n"
     figure = '<svg viewBox="0 0 80 40"><!-- </svg> --><svg><text>图</text></svg>\n\n</svg>'
@@ -137,7 +137,7 @@ def test_stream_prefix_waits_for_balanced_svg_and_respects_code_examples():
 
 
 def test_svg_cut_points_keep_nested_graphs_and_code_examples_together():
-    from app.widgets.card_render_core import _svg_stream_prefix
+    from plugins.qt_frontend.widgets.card_render_core import _svg_stream_prefix
 
     first = '示例\n```html\n<svg/>\n```\n\n<svg>\n<svg/>\n</svg>'
     second = first + '\n\n~~~svg\n<svg/>\n~~~'
@@ -147,7 +147,7 @@ def test_svg_cut_points_keep_nested_graphs_and_code_examples_together():
 
 
 def test_chart_prefix_reuses_only_verified_boundaries(monkeypatch):
-    from app.widgets import card_render_core as core
+    from plugins.qt_frontend.widgets import card_render_core as core
 
     first = "结构图\n<svg><svg/></svg>"
     second = "\n\n```svg\n<svg/>\n```"
@@ -170,7 +170,7 @@ def test_chart_prefix_reuses_only_verified_boundaries(monkeypatch):
 
 
 def test_svg_stream_prefix_skips_scanner_for_ordinary_code(monkeypatch):
-    from app.widgets import card_render_core as core
+    from plugins.qt_frontend.widgets import card_render_core as core
 
     class NoScan:
         def search(self, *_args):
@@ -182,7 +182,7 @@ def test_svg_stream_prefix_skips_scanner_for_ordinary_code(monkeypatch):
 
 
 def test_svg_stream_prefix_keeps_partial_fence_checks():
-    from app.widgets.card_render_core import _svg_stream_prefix
+    from plugins.qt_frontend.widgets.card_render_core import _svg_stream_prefix
 
     prefix = "正文\n\n" + "```python\npass\n```\n\n"
     for marker in ("```", "~~~~"):

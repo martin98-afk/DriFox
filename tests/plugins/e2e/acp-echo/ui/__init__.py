@@ -8,7 +8,7 @@ from typing import cast
 from acp import PROTOCOL_VERSION, Client, spawn_agent_process
 from acp.schema import AgentMessageChunk, TextContentBlock
 
-from app.plugins.sdk import ExternalSubAgentExecutor
+from drifox_zero.sdk import ExternalSubAgentExecutor
 
 
 class EchoClient:

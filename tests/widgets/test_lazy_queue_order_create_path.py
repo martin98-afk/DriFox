@@ -22,8 +22,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import app.main_widget as mw
-from app.main_widget import OpenAIChatToolWindow
+import plugins.qt_frontend.main_widget as mw
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _FakeCard:

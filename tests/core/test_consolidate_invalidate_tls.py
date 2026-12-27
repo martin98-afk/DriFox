@@ -10,7 +10,7 @@ messages.setter 释放/替换消息体后，worker 线程 TLS 里的旧列表投
 import gc
 import tracemalloc
 
-from app.core.conversation.message_content import (
+from plugins.conversation_engine.core.conversation.message_content import (
     _get_consolidate_cache,
     _pending_invalidate,
     consolidate_messages,
@@ -64,7 +64,7 @@ class TestInvalidateReleaseFreesTlsProjection:
 
     def test_pending_registry_capacity_capped(self):
         """登记表容量封顶，工作线程错过窗口时会主动清理。"""
-        from app.core.conversation.message_content import _PENDING_INVALIDATE_MAX
+        from plugins.conversation_engine.core.conversation.message_content import _PENDING_INVALIDATE_MAX
 
         _pending_invalidate.clear()
         lists = [[{"role": "user", "content": str(i)}] for i in range(_PENDING_INVALIDATE_MAX + 10)]
@@ -92,8 +92,8 @@ def test_each_thread_consumes_an_invalidation_once():
 
 
 def test_release_only_drops_matching_message_and_token_caches():
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.infra import token_estimator as te
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.foundation.infra import token_estimator as te
 
     kept = ChatSession(messages=_big_messages(4))
     removed = ChatSession(messages=_big_messages(6))
@@ -112,7 +112,7 @@ def test_release_only_drops_matching_message_and_token_caches():
 
 
 def test_missed_invalidation_window_drops_stale_projection():
-    from app.core.conversation.message_content import _PENDING_INVALIDATE_MAX
+    from plugins.conversation_engine.core.conversation.message_content import _PENDING_INVALIDATE_MAX
 
     messages = _big_messages(40)
     first = consolidate_messages(messages)
@@ -129,8 +129,8 @@ def test_missed_invalidation_window_drops_stale_projection():
 
 
 def test_evicted_projection_does_not_pin_token_cache():
-    from app.core.conversation.message_content import _MAX_CONSOLIDATE_ENTRIES
-    from app.core.infra import token_estimator as te
+    from plugins.conversation_engine.core.conversation.message_content import _MAX_CONSOLIDATE_ENTRIES
+    from plugins.foundation.infra import token_estimator as te
 
     lists = [_big_messages(i + 3) for i in range(_MAX_CONSOLIDATE_ENTRIES + 1)]
     first = consolidate_messages(lists[0])

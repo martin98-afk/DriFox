@@ -29,9 +29,9 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import app.widgets.message_card as mc  # noqa: E402
-import app.widgets.render.block_render as br  # noqa: E402
-from app.widgets.card_render_core import (  # noqa: E402
+import plugins.qt_frontend.widgets.message_card as mc  # noqa: E402
+import plugins.qt_frontend.widgets.render.block_render as br  # noqa: E402
+from plugins.qt_frontend.widgets.card_render_core import (  # noqa: E402
     _has_unclosed_chart_fence,
     _has_unclosed_registered_tag,
     _has_unclosed_think,
@@ -303,7 +303,7 @@ def test_proto_state_reset_between_streams(qapp):
 
 def test_bk_sig_reasoning_active_has_no_content_body(qapp):
     """活动块 sig 去内容本体：同长度不同内容的 reasoning 块 sig 相等。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     ctx = RenderCtx(streaming=True)
     active_a = {"type": "reasoning", "content": "AAAA", "_pend": ["X"]}
@@ -318,7 +318,7 @@ def test_bk_sig_reasoning_active_has_no_content_body(qapp):
 
 def test_block_key_active_reasoning_skips_full_sha1(qapp, monkeypatch):
     """活动块 fingerprint 入参锁定：无全文本体（零 sha1），定型后切回全文指纹。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     calls = []
     real_fp = br.fingerprint
@@ -342,7 +342,7 @@ def test_block_key_active_reasoning_skips_full_sha1(qapp, monkeypatch):
 
 def test_block_key_active_length_only_no_sha1_growth(qapp):
     """同长度不同内容的活动块 key 相等（指纹不含内容 → 每批零 sha1 重算）。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     ctx = RenderCtx(streaming=True)
     a = {"type": "reasoning", "content": "x" * 100, "_pend": ["a"]}
@@ -372,7 +372,7 @@ def test_append_reasoning_solidify_equivalence(qapp):
 
 def test_reasoning_active_key_switches_after_solidify(qapp):
     """端到端：流式活动块 key 随 len 推进，固化后 key 换全文指纹（diff 替换落地）。"""
-    from app.widgets.render.blocks import RenderCtx
+    from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
     ctx = RenderCtx(streaming=True)
     card = _make_card()

@@ -5,8 +5,8 @@ import sys
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QSignalSpy, QTest
 
-from app.ui import ComboBox, SwitchButton
-from app.utils.motion import Animations
+from plugins.qt_frontend.qt import ComboBox, SwitchButton
+from plugins.qt_frontend.utils.motion import Animations
 
 
 def test_combo_arrow_follows_popup_and_interrupts(qtbot, qapp, monkeypatch):
@@ -57,8 +57,8 @@ def test_switch_space_press_changes_ink_only_until_release(qapp, qtbot):
 
 
 def test_avatar_uses_installed_platform_font(qapp):
-    from app.utils.design_tokens import system_font_family
-    from app.widgets.cards.settings.personal_account_row import _avatar_metrics
+    from plugins.qt_frontend.utils.design_tokens import system_font_family
+    from plugins.qt_frontend.widgets.cards.settings.personal_account_row import _avatar_metrics
 
     font, metrics = _avatar_metrics(32)
     assert font.family() == ("Segoe UI" if sys.platform == "win32" else system_font_family())

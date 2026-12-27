@@ -33,7 +33,7 @@ def _viewer_stub(page_calls):
 
 
 def _apply(viewer):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     CodeWebViewer._apply_history_collapsed(viewer)
 
@@ -72,7 +72,7 @@ def test_not_collapsed_before_js_ready():
 
 def test_reset_for_reuse_clears_flag():
     """池化归还后标记必须复位：复用方可能是历史卡，也可能是本轮对话。"""
-    src = (ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    src = (ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
     body = src[src.index("def reset_for_reuse"):]
     body = body[: body.index("def ", 10)]
     assert "_history_collapse_applied = False" in body
@@ -80,7 +80,7 @@ def test_reset_for_reuse_clears_flag():
 
 def test_skeleton_reload_clears_flag():
     """骨架重建（崩溃自愈 / 池化补载）后 data-collapsed 回到初始值，标记必须失效。"""
-    src = (ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    src = (ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
     body = src[src.index("def _load_skeleton"):]
     body = body[: body.index("def ", 10)]
     assert "_history_collapse_applied = False" in body
@@ -88,7 +88,7 @@ def test_skeleton_reload_clears_flag():
 
 def test_on_js_ready_uses_shared_method():
     """折叠实现必须单点：_on_js_ready 不得内联自己的 JS 副本（否则两条路径又分叉）。"""
-    src = (ROOT / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+    src = (ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
     body = src[src.index("def _on_js_ready"):]
     body = body[: body.index("def ", 10)]
     assert "_apply_history_collapsed()" in body
@@ -97,7 +97,7 @@ def test_on_js_ready_uses_shared_method():
 
 def test_message_card_applies_after_viewer_bind():
     """卡片绑定 viewer 后必须按历史态补一次折叠（池化路径唯一触发点）。"""
-    src = (ROOT / "app/widgets/message_card.py").read_text(encoding="utf-8")
+    src = (ROOT / "plugins/qt_frontend/widgets/message_card.py").read_text(encoding="utf-8")
     # 定位 WebEngine 分支（_is_history 赋值处）之后的绑定段
     idx = src.index("self.viewer._restore_finished_ids = self._finished_streaming_ids")
     tail = src[idx : idx + 800]

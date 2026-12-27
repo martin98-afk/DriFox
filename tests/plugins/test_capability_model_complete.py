@@ -7,7 +7,7 @@ x-opencode-session 直接 400 MissingSessionID（system-question 代答实测）
 """
 import pytest
 
-from app.plugins.capabilities.providers import ui_core
+from plugins.conversation_engine.capabilities import ui_core
 
 
 class _Session:
@@ -55,8 +55,8 @@ def calls(monkeypatch):
         }
         return '{"answers": []}'
 
-    monkeypatch.setattr("app.utils.http_client.build_openai_client", fake_build)
-    monkeypatch.setattr("app.utils.http_client.chat_completion_text", fake_text)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", fake_build)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.chat_completion_text", fake_text)
     return recorded
 
 
@@ -68,7 +68,7 @@ def test_complete_follows_current_model_and_injects_session_header(calls, monkey
         seen["session_id"] = session_id
         return {"x-opencode-session": session_id or "none"}
 
-    monkeypatch.setattr("app.core.modelmeta.provider_profile.resolve_extra_headers", fake_headers)
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", fake_headers)
     host = _Host(cfg={"模型名称": "deepseek-v4.1-flash", "API_URL": "https://opencode.ai/x", "API_KEY": "k"})
 
     out = ui_core._model_complete(host)("hi", system="SYS")
@@ -84,7 +84,7 @@ def test_complete_follows_current_model_and_injects_session_header(calls, monkey
 
 
 def test_complete_with_model_query_uses_resolver(calls, monkeypatch):
-    monkeypatch.setattr("app.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
     host = _Host(
         cfg={"模型名称": "cur-model", "API_URL": "https://a"},
         resolved={"模型名称": "glm-5", "API_URL": "https://b"},
@@ -103,18 +103,18 @@ def test_complete_returns_empty_without_complete_config(calls):
 
 
 def test_complete_returns_empty_without_host(calls, monkeypatch):
-    monkeypatch.setattr("app.plugins.capabilities.resolve.active_main_widget", lambda: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve.active_main_widget", lambda: None)
     assert ui_core._model_complete(None)("q") == ""
     assert "client" not in calls
 
 
 def test_complete_swallows_call_error(calls, monkeypatch):
-    monkeypatch.setattr("app.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
 
     def text_boom(*args, **kwargs):
         raise RuntimeError("400 MissingSessionID")
 
-    monkeypatch.setattr("app.utils.http_client.chat_completion_text", text_boom)
+    monkeypatch.setattr("plugins.foundation.utils.http_client.chat_completion_text", text_boom)
     host = _Host(cfg={"模型名称": "m", "API_URL": "https://x"})
 
     assert ui_core._model_complete(host)("q") == ""
@@ -122,7 +122,7 @@ def test_complete_swallows_call_error(calls, monkeypatch):
 
 def test_complete_passes_content_blocks_through(calls, monkeypatch):
     """多模态：content blocks 列表原样透传，不被 str() 拍平成字面量。"""
-    monkeypatch.setattr("app.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
     host = _Host(cfg={"模型名称": "vision-model", "API_URL": "https://x"})
     blocks = [
         {"type": "text", "text": "这张图里是什么"},

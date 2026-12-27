@@ -23,11 +23,11 @@ from loguru import logger
 
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
-from app.plugins.sdk import BodyLabel, AppIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
+from drifox_zero.sdk import BodyLabel, AppIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
-from app.plugins.sdk import Colors, WorkspaceSelector, font_size_css
-from app.plugins.sdk import GitWorktreeDetector
-from app.plugins.sdk import get_font_family_css, get_icon
+from drifox_zero.sdk import Colors, WorkspaceSelector, font_size_css
+from drifox_zero.sdk import GitWorktreeDetector
+from drifox_zero.sdk import get_font_family_css, get_icon
 from .worktree_section import (
     WorktreeSectionWidget,
     _DELETE_DONE,
@@ -38,7 +38,7 @@ from .worktree_section import (
 
 def _caps(cap_id):
     """取某能力（无 ctx 场景统一走 sdk 的 caps_for，host 由宿主解析）。"""
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -400,7 +400,7 @@ class SystemWorktreePage(QWidget):
         self._close_btn.setAccessibleName("关闭工作树")
         self._close_btn.clicked.connect(self.closed.emit)
         header.addWidget(self._close_btn)
-        from app.widgets.title_drag import install_title_drag
+        from drifox_zero.sdk import install_title_drag
 
         install_title_drag(self, excluded=(self._back, self._close_btn), region=header)
         root.addLayout(header)

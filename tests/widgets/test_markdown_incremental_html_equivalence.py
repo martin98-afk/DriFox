@@ -20,7 +20,7 @@ import itertools
 
 import pytest
 
-from app.widgets.markdown_block_viewer import (
+from plugins.qt_frontend.widgets.markdown_block_viewer import (
     _HTML_PREFIX_CACHE,
     _TEXT_BLOCK_CACHE,
     _md_to_html,
@@ -213,7 +213,7 @@ def test_cache_key_includes_config_fingerprint():
     根因：`_md_to_html` 产出的 inline style 内嵌主题色与字号，而缓存只按文本
     寻址时不感知配置 → 切主题/改字号后命中旧配置的 HTML（实测 stale 复现）。
     """
-    import app.widgets.markdown_block_viewer as mbv
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
 
     orig = mbv._config_fingerprint
     text = "第一段。\n\n第二段还在写"
@@ -239,7 +239,7 @@ def test_invalidate_font_cache_clears_render_caches():
     必须连带清掉内联了字号的 HTML 结果缓存（`_refresh_viewer_font` 是 no-op，
     「QSS 统一管理」对 inline style 不成立）。
     """
-    from app.utils.design_tokens import invalidate_font_cache
+    from plugins.qt_frontend.utils.design_tokens import invalidate_font_cache
 
     text = "字号相关段落。\n\n尾部还在写"
     _md_to_html_incremental(text)
@@ -261,9 +261,9 @@ def test_config_fingerprint_tracks_font_size():
 
     所以这里必须调真实函数，并走真实的配置写入 + 缓存失效链路。
     """
-    import app.widgets.markdown_block_viewer as mbv
-    from app.utils.config import Settings
-    from app.utils.design_tokens import invalidate_font_cache
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.utils.design_tokens import invalidate_font_cache
 
     cfg = Settings.get_instance()
     orig_key = cfg.ui_font_size.value
@@ -287,9 +287,9 @@ def test_config_fingerprint_distinguishes_all_font_size_keys():
 
     这是 review 的复现方法：若某维度空转，去重数会小于档位数。
     """
-    import app.widgets.markdown_block_viewer as mbv
-    from app.utils.config import Settings
-    from app.utils.design_tokens import FONT_SIZE_OPTIONS, invalidate_font_cache
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.utils.design_tokens import FONT_SIZE_OPTIONS, invalidate_font_cache
 
     cfg = Settings.get_instance()
     orig_key = cfg.ui_font_size.value
@@ -314,7 +314,7 @@ def test_text_block_cache_lru_not_clear_all():
     整体 clear 会让所有稳定文本段同时失效 → 下一拍全部重算，表现为周期性
     卡顿（真实回复段数可达上百，旧上限 24 时必然频繁触顶）。
     """
-    import app.widgets.markdown_block_viewer as mbv
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
 
     limit = mbv._TEXT_BLOCK_CACHE_MAX
     assert limit >= 512, f"上限过小（{limit}）会在真实段数下频繁触顶"
@@ -332,7 +332,7 @@ def test_refresh_theme_clears_prefix_cache():
     """`MarkdownBlockViewer.refresh_theme` 必须清两层缓存。"""
     from PyQt5.QtWidgets import QApplication
 
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     _ = QApplication.instance() or QApplication([])
     viewer = MarkdownBlockViewer()

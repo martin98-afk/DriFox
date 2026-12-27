@@ -13,7 +13,7 @@ pytestmark = pytest.mark.ui
 
 @pytest.fixture
 def drawer_plugins(ui_app, qtbot):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
     plugins = Path(__file__).resolve().parents[2] / "plugins"
@@ -116,7 +116,7 @@ def test_first_use_completion_and_model_panels(ui_app, qtbot, monkeypatch, tmp_p
 
 @pytest.fixture
 def team_manager(ui_app, tmp_path, monkeypatch):
-    from app.core.team.team_manager import TeamManager
+    from plugins.tool_runtime.team.team_manager import TeamManager
 
     # 主窗口已分配过 ID，隔离团队数据时沿用同一个编号器，避免覆盖发起会话的卡片。
     allocate = TeamManager.get_instance().generate_window_id

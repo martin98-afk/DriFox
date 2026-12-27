@@ -20,8 +20,8 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.component_items import ComponentItem, list_component_items, supports_items
-from app.plugins.managers.plugin_manager import PluginInfo, PluginManager
+from plugins.extension_host.component_items import ComponentItem, list_component_items, supports_items
+from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
 
 # 细项枚举在单测里不依赖 PluginManager 初始化——显式给出插件根目录，
 # 既避开单例状态，也让用例意图更清晰
@@ -191,7 +191,7 @@ def test_budget_resolver_builtin_has_label_and_description():
 
 def test_template_sources_honor_component_switch(pm_memory, monkeypatch, tmp_path):
     """回归：system / user 源此前绕过 PluginManager，关掉 team_templates 仍会列出"""
-    from app.core.team.template_manager import TemplateManager
+    from plugins.tool_runtime.team.template_manager import TemplateManager
 
     pm, _store = pm_memory
     # 让真实的目录枚举、组件开关与归属判断都参与测试，不依赖用户的启用配置。
@@ -219,7 +219,7 @@ def test_template_sources_honor_component_switch(pm_memory, monkeypatch, tmp_pat
 
 def test_template_source_carries_plugin_name(pm_memory):
     """细项过滤靠 plugin_name 拼 key，三路来源都必须带上归属插件名"""
-    from app.core.team.template_manager import TemplateManager
+    from plugins.tool_runtime.team.template_manager import TemplateManager
 
     tm = TemplateManager.get_instance()
     for _d, src, plugin in tm._template_sources():
@@ -231,7 +231,7 @@ def test_template_source_carries_plugin_name(pm_memory):
 
 def test_component_row_signal_carries_component_then_enabled(qapp):
     """回归：ComponentRow.toggled 的 lambda 形参曾写成 (enabled, component)"""
-    from app.widgets.cards.settings.plugin_components_card import ComponentRow
+    from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import ComponentRow
 
     row = ComponentRow("tools", True)
     got = []
@@ -242,7 +242,7 @@ def test_component_row_signal_carries_component_then_enabled(qapp):
 
 def test_component_row_shows_token_cost(qapp):
     """组件行右侧展示 token 占用（细项开关已改为成本展示）"""
-    from app.widgets.cards.settings.plugin_components_card import ComponentRow
+    from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import ComponentRow
 
     row = ComponentRow("tools", True)
     assert row._token_label.text() == "", "无成本时应留空"
@@ -257,7 +257,7 @@ def test_component_row_shows_token_cost(qapp):
 
 def test_section_forwards_plugin_name(qapp):
     """回归：PluginSectionWidget 转发时同样要带对插件名与组件名"""
-    from app.widgets.cards.settings.plugin_components_card import PluginSectionWidget
+    from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import PluginSectionWidget
 
     section = PluginSectionWidget("demo", "", True, ["tools"])
     got = []

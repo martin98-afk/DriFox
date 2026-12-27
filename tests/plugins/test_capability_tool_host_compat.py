@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """tool 侧 provider 的 host 兼容：工具 impl 传 ToolExecutor，hook 传 MainWidget"""
 
-from app.core.conversation.action_queue import get_action_queue
-from app.plugins.capabilities.providers import tool_core
+from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+from plugins.conversation_engine.capabilities import tool_core
+from plugins.foundation.capabilities import tool_core as state
 
 
 class _Registry:
@@ -47,6 +48,7 @@ class _MainWidget:
 def _providers():
     reg = _Registry()
     tool_core.register(reg)
+    state.register(reg)
     return reg.providers
 
 

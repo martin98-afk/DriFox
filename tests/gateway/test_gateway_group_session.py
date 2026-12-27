@@ -10,9 +10,9 @@
 import asyncio
 from types import SimpleNamespace
 
-from app.gateway.base import MessageEvent, SendResult
-from system_im_core.message_handler import MessageHandler
-from system_im_core.session_manager import GatewaySessionManager
+from plugins.integrations.gateway.base import MessageEvent, SendResult
+from im_services.core.message_handler import MessageHandler
+from im_services.core.session_manager import GatewaySessionManager
 
 
 def _event(user_id, chat_id, chat_type="dm", platform="wecom", text="hi"):
@@ -111,7 +111,7 @@ class _FakeSignal:
 
 def test_process_message_emits_group_chat_type():
     """worker 线程 emit 的 dict 必须带 chat_type，否则主线程重建事件时降级为 dm。"""
-    from system_im_service import GatewayService
+    from im_services.gateway import GatewayService
 
     sent = []
 
@@ -122,7 +122,7 @@ def test_process_message_emits_group_chat_type():
     svc = SimpleNamespace(
         _manager=_FakeManager(),
         _send_message=_send_message,
-        gateway_input_received=_FakeSignal(),
+        _on_gateway_input=_FakeSignal().emit,
     )
     out = asyncio.run(
         GatewayService._process_message(
@@ -130,7 +130,7 @@ def test_process_message_emits_group_chat_type():
         )
     )
 
-    payload = svc.gateway_input_received.payloads[0]
+    payload = svc._on_gateway_input.__self__.payloads[0]
     assert payload["chat_type"] == "group"
     assert payload["chat_id"] == "group_1"
     assert out == ""

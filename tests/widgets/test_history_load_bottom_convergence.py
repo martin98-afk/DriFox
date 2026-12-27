@@ -34,8 +34,8 @@ from unittest import mock
 
 import pytest
 
-import app.main_widget as mw
-from app.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow
+import plugins.qt_frontend.main_widget as mw
+from plugins.qt_frontend.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow
 
 VIEWPORT_H = 200
 _CLOCK = [None]
@@ -331,7 +331,7 @@ def test_event_driven_switch_off_keeps_legacy_behaviour():
     win, bar = _make_window()
     with (
         mock.patch.object(mw, "time", types.SimpleNamespace(monotonic=clock.monotonic)),
-        mock.patch("app.widgets.conversation.scroll_follow_mixin.STREAM_BOTTOM_EVENT_DRIVEN", False),
+        mock.patch("plugins.qt_frontend.widgets.conversation.scroll_follow_mixin.STREAM_BOTTOM_EVENT_DRIVEN", False),
     ):
         win._ensure_ab_active = True
         win._ensure_ab_active_until = clock.monotonic() + 2.4

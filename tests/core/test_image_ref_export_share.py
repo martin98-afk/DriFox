@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.core.conversation.message_content import (
+from plugins.conversation_engine.core.conversation.message_content import (
     _extract_content_for_api,
     _strip_image_blocks,
     ensure_content_blocks,
@@ -48,7 +48,7 @@ def test_ensure_content_blocks_keeps_image_ref():
 
 def test_export_markdown_contains_placeholder():
     """导出 md：含 image_ref 的 user 消息输出含 [图片]，不静默丢图。"""
-    from app.widgets.ui_helpers import export_messages_to_markdown
+    from plugins.qt_frontend.widgets.ui_helpers import export_messages_to_markdown
 
     md = export_messages_to_markdown([_user_msg_with_image_ref()])
     assert "[图片]" in md
@@ -58,7 +58,7 @@ def test_export_markdown_contains_placeholder():
 def test_share_card_plain_contains_placeholder():
     """分享卡纯文本：image_ref 输出 [图片] 占位。"""
     pytest.importorskip("PySide6")
-    from app.widgets.cards.floating.share_card import _content_to_plain
+    from plugins.qt_frontend.widgets.cards.floating.share_card import _content_to_plain
 
     plain = _content_to_plain(_user_msg_with_image_ref()["content"])
     assert "[图片]" in plain

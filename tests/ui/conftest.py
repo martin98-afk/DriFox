@@ -31,7 +31,7 @@ if backend := os.environ.get("DRIFOX_UI_RENDER_BACKEND"):
     write_text_keep_eol(_UI_DATA_DIR / "app.config", json.dumps({"Render": {"RenderBackend": backend}}))
 
 # 与生产入口使用相同的 Qt 渲染设置。
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 _RENDER_SETTINGS = apply_render_env(default_config_path())
 
@@ -92,14 +92,14 @@ def ui_app(request):
         app.processEvents()
     assert app is not None
 
-    from app.utils.config import Settings
-    from app.ui import setFontFamilies, setTheme, Theme
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.qt import setFontFamilies, setTheme, Theme
 
     settings = Settings.get_instance()
     try:
         # 与 main.py 相同，先解析自动外观，再决定 Fluent 图标的明暗。
-        from app.utils.theme_manager import theme_manager
-        from app.utils.theme_mode import reconcile_on_startup
+        from plugins.qt_frontend.utils.theme_manager import theme_manager
+        from plugins.qt_frontend.utils.theme_mode import reconcile_on_startup
 
         reconcile_on_startup()
         setTheme(Theme.LIGHT if theme_manager.is_light_theme() else Theme.DARK)
@@ -142,8 +142,8 @@ def ui_app(request):
         def hide_splitter(self):
             pass
 
-    from app.widgets.tab_manager_window import TabManagerWindow
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     page = _FakePage()
     tm = TabManagerWindow.create_instance()
@@ -164,7 +164,7 @@ def ui_app(request):
         tm.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     pool = WebViewPool.get_instance()
     assert pool.size() == pool.size(light=True) == 0, "窗口退出后仍持有池化 WebView"

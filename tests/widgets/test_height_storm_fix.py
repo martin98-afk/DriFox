@@ -9,7 +9,7 @@
 """
 import pytest
 
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 
 class TestEmptyReportBlackout:
@@ -101,7 +101,7 @@ class TestBatchRoutingStreamingCard:
     """批路由放宽（修复 1b）：batch.active 时流式卡也走 submit。"""
 
     def test_streaming_card_goes_through_batch(self, qapp):
-        from app.widgets.message_card import MessageCard
+        from plugins.qt_frontend.widgets.message_card import MessageCard
 
         card = MessageCard.__new__(MessageCard)
         card._streaming = True
@@ -126,7 +126,7 @@ class TestBatchRoutingStreamingCard:
 
     def test_inactive_batch_falls_back_to_direct(self, qapp):
         """batch 未激活时保持直接路径（流式跟底零延迟语义）。"""
-        from app.widgets.message_card import MessageCard
+        from plugins.qt_frontend.widgets.message_card import MessageCard
 
         card = MessageCard.__new__(MessageCard)
         card._streaming = True

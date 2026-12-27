@@ -46,7 +46,7 @@ my-engine/
 
 ## 2. `EngineFactory` 契约
 
-`app/plugins/contracts/dialogue_engine.py` 定义：
+`plugins/conversation_engine/contracts/dialogue_engine.py` 定义：
 
 ```python
 @runtime_checkable
@@ -57,7 +57,7 @@ class EngineFactory(Protocol):
 
 | 槽位常量 | 值 | 说明 |
 |---|---|---|
-| `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（app/core/engines/ui/engine.py） |
+| `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（plugins/conversation_engine/core/engines/ui/engine.py） |
 | `ENGINE_SLOT_GATEWAY` | `"gateway"` | 仅保留旧常量。IM 通过 `session.background` 复用宿主会话 |
 
 UI 引擎处理用户发送时，将 `send_message` 收到的 `_turn_id` 透传给 `ChatSession.add_user_message`。该字段随用户消息保存，供历史刻度、撤销和文件更改统计定位提问。没有传入标识时，会话会为新提问分配 UUID。旧消息和书签继续使用原有定位方式。
@@ -91,8 +91,7 @@ UI 引擎处理用户发送时，将 `send_message` 收到的 `_turn_id` 透传�
 # -*- coding: utf-8 -*-
 """自定义对话引擎示例（继承内置 ChatEngine，叠加日志/统计）。"""
 
-from app.core.engines.ui import ChatEngine
-from app.plugins.contracts.dialogue_engine import ENGINE_SLOT_UI, ClassEngineFactory
+from drifox_zero.sdk import ChatEngine, ClassEngineFactory, ENGINE_SLOT_UI
 
 
 class MyEngine(ChatEngine):
@@ -119,7 +118,7 @@ def register(registry):
 
 引擎 / 长任务插件拿到 `ctx["services"]` 后，可以（且推荐）经
 `services["conversation_stack"]()` 拿到对话执行栈工厂，按契约产 `ConversationCore`
-/ `ConversationExecutor`，不再 `from app.core.conversation import ...` 做模块级
+/ `ConversationExecutor`，不再 `from plugins.conversation_engine.core.conversation import ...` 做模块级
 deep import：
 
 ```python
@@ -129,12 +128,12 @@ core = stack.create_core(policy=..., tools=..., config=...)
 executor = stack.create_executor(core=core, permission=...)
 ```
 
-契约声明见 `app/plugins/contracts/conversation_stack.py`（`ConversationStackFactory`
+契约声明见 `plugins/conversation_engine/contracts/conversation_stack.py`（`ConversationStackFactory`
 Protocol，`create_core` / `create_executor` 签名），`tests/plugins/test_conversation_stack_contract.py`
-防签名漂移。`EngineHost` Protocol（`app/plugins/contracts/engine_host.py`）的
+防签名漂移。`EngineHost` Protocol（`plugins/conversation_engine/contracts/engine_host.py`）的
 `conversation_stack()` 方法已声明，插件作者以 Protocol 为准做静态类型检查。
 
-**为什么走 services**：避免插件 `import app.core.conversation.*` 把主程序内部
+**为什么走 services**：避免插件 `import plugins.conversation_engine.core.conversation.*` 把主程序内部
 模块绑死——主程序对话栈重构 / 内部类迁移时插件不必跟改；同时便于主程序统一
 注入（如未来按窗口 / SessionLease 限定栈实例）。
 
@@ -187,8 +186,7 @@ client = build_openai_client(api_key=cfg["API_KEY"], base_url=cfg["API_URL"])
 不继承内置类时（**注意**：会被 §3 安全网回退，需同时继承 `ChatEngine`）：
 
 ```python
-from app.plugins.contracts.dialogue_engine import ENGINE_SLOT_UI
-from app.core.engines.ui.engine import ChatEngine
+from drifox_zero.sdk import ChatEngine, ENGINE_SLOT_UI
 
 
 class MyFactory:
@@ -210,7 +208,7 @@ def register(registry):
 
 | 槽位 | 创建入口 | fallback 内置类 |
 |---|---|---|
-| `ui` | `ChatBackend._deferred_create_engines` / `IsolatedContext.create_chat_engine` | `app.core.engines.ui.ChatEngine` |
+| `ui` | `ChatBackend._deferred_create_engines` / `IsolatedContext.create_chat_engine` | `plugins.conversation_engine.core.engines.ui.ChatEngine` |
 未来新增槽位（如独立流式引擎）会在 `dialogue_engine.py` 加新常量 +
 `engine_registry.create_engine_for_slot` 多分支，插件按需切换 `factory.id`。
 
@@ -376,18 +374,18 @@ SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, fiel
 
 | 文件 | 职责 |
 |---|---|
-| `app/plugins/contracts/dialogue_engine.py` | `EngineFactory` Protocol + `ClassEngineFactory` + `ENGINE_SLOT_UI` |
-| `app/plugins/registries/engine_registry.py` | `EngineRegistry` + `create_engine_for_slot`（含 isinstance 安全网） |
-| `app/plugins/loaders/runtime_component_loader.py` | `_make_engine_loader` + `ensure_engine_watcher`（五类运行时组件统一入口） |
-| `app/plugins/builtin_reloaders.py` | `_reload_engines`（删除/更新路径） |
-| `app/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
-| `app/core/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
-| `app/core/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
-| `app/utils/config.py` | 引擎槽位相关 `ConfigItem` 预留（当前无选择 UI，见 §7） |
-| `app/plugins/kernel.py` | `KNOWN_COMPONENTS` / `COMPONENT_ORDER` 含 `engines` 登记 |
-| `app/plugins/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |
-| `app/plugins/contracts/conversation_stack.py` | `ConversationStackFactory` Protocol（`create_core` / `create_executor`） |
-| `app/main_widget.py` | `_build_ui_services()` 注入 services dict（含 `conversation_stack` 入口） |
+| `plugins/conversation_engine/contracts/dialogue_engine.py` | `EngineFactory` Protocol + `ClassEngineFactory` + `ENGINE_SLOT_UI` |
+| `plugins/conversation_engine/registries/engine_registry.py` | `EngineRegistry` + `create_engine_for_slot`（含 isinstance 安全网） |
+| `plugins/extension_host/loaders/runtime_component_loader.py` | `_make_engine_loader` + `ensure_engine_watcher`（五类运行时组件统一入口） |
+| `plugins/extension_host/builtin_reloaders.py` | `_reload_engines`（删除/更新路径） |
+| `plugins/conversation_engine/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
+| `plugins/conversation_engine/core/conversation/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
+| `plugins/integrations/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
+| `plugins/foundation/utils/config.py` | 引擎槽位相关 `ConfigItem` 预留（当前无选择 UI，见 §7） |
+| `drifox-zero/drifox_zero/kernel.py` | `KNOWN_COMPONENTS` / `COMPONENT_ORDER` 含 `engines` 登记 |
+| `plugins/conversation_engine/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |
+| `plugins/conversation_engine/contracts/conversation_stack.py` | `ConversationStackFactory` Protocol（`create_core` / `create_executor`） |
+| `plugins/qt_frontend/main_widget.py` | `_build_ui_services()` 注入 services dict（含 `conversation_stack` 入口） |
 | `tests/plugins/test_e2e_engine_plugin.py` | 端到端测试（扫描/替换/安全网/卸载） |
 | `tests/plugins/test_engine_registry.py` | 注册表单测（register/unregister/create_engine_for_slot） |
 | `tests/plugins/test_engine_host_contract.py` | `EngineHost` 契约守卫（含 `conversation_stack` 服务满足 `ConversationStackFactory`） |

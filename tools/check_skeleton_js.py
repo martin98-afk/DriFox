@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TARGET = os.path.join(ROOT, "app", "widgets", "card_viewers.py")
+TARGET = os.path.join(ROOT, "plugins", "qt_frontend", "widgets", "card_viewers.py")
 NODE = r"C:\Users\black\.workbuddy\binaries\node\versions\22.22.2-3\node.exe"
 
 
@@ -85,7 +85,7 @@ def main() -> int:
 
     # 注入的 JS 资产单独校验（骨架里被替换成空串，需补测）
     sys.path.insert(0, ROOT)
-    import app.widgets.card_render_core as crc  # noqa: E402
+    import plugins.qt_frontend.widgets.card_render_core as crc  # noqa: E402
 
     for name in (
         "_STREAMING_DOCK_JS",

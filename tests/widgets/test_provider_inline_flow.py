@@ -47,8 +47,8 @@ class _DummyBridge:
 
 
 def _provider_card(monkeypatch, provider_info=None):
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.widgets.cards.settings import provider_edit_web_card as mod
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
     reg.register(
@@ -72,7 +72,7 @@ def _provider_card(monkeypatch, provider_info=None):
             self.saved += 1
 
     fake_settings = _FakeSettings()
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: fake_settings))
     monkeypatch.setattr(mod, "SettingsWebPage", _FakeSettingsWebPage)
@@ -154,7 +154,7 @@ def test_provider_model_unified_list_schema_and_actions(qapp, monkeypatch):
 
 
 def test_settings_side_nav_background_transparent():
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card.__dict__["_fullwindow_mode"] = True
@@ -166,9 +166,9 @@ def test_settings_side_nav_background_transparent():
 
 def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     """页内编辑表单复用统一 Web 页，不创建独立 SettingsWebPage / Qt 页。"""
-    from app.utils.config import Settings
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.widgets.cards.settings import provider_edit_web_card as mod
+    from plugins.foundation.utils.config import Settings
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
     reg.register(
@@ -216,7 +216,7 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
 
 
 def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
-    import app.ui as desktop_ui
+    import plugins.qt_frontend.qt as desktop_ui
 
     class _Bar:
         @staticmethod
@@ -255,7 +255,7 @@ class _FakeWeb:
 
 
 def _bind_card_methods(obj):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     for name in (
         "_call_provider_view",
@@ -340,8 +340,8 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
 
 
 def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     reg = ProviderRegistry()
     reg.register(
@@ -378,8 +378,8 @@ def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
 
 
 def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
-    from app.core.modelmeta import models_dev_sync as mds
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.conversation_engine.core.modelmeta import models_dev_sync as mds
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     class _Host(QObject):
         modelCatalogRefreshDone = pyqtSignal(object)
@@ -453,7 +453,7 @@ def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
 
 
 def test_provider_page_frontend_contracts():
-    from app.widgets.cards.settings.web_pages import models, providers
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import models, providers
 
     pjs = providers.SCRIPT
     for token in (
@@ -665,7 +665,7 @@ def test_provider_model_selection_is_not_mutually_exclusive(tmp_path):
     node = shutil.which("node") or shutil.which("node.exe")
     if not node:
         pytest.skip("node 不可用")
-    from app.widgets.cards.settings.web_pages import models
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import models
 
     f = tmp_path / "model_selection_harness.js"
     f.write_text(
@@ -681,8 +681,8 @@ def test_provider_model_selection_is_not_mutually_exclusive(tmp_path):
 
 
 def test_system_web_drag_sort_shared_by_start_page_and_models():
-    from app.widgets import web_drag_sort, workbench_start_page
-    from app.widgets.cards.settings.web_pages import build_document_parts, models
+    from plugins.qt_frontend.widgets import web_drag_sort, workbench_start_page
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import build_document_parts, models
 
     assert "window.WebDragSort" in web_drag_sort.SCRIPT
     assert "wds-dragging" in web_drag_sort.STYLE
@@ -692,7 +692,7 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     assert "gripHtml" in web_drag_sort.SCRIPT
     assert "gripSvg" not in web_drag_sort.SCRIPT
     assert "gripSvg" not in workbench_start_page._START_JS
-    from app.widgets.cards.settings.web_pages import providers as providers_mod
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import providers as providers_mod
 
     assert "gripHtml" in providers_mod.SCRIPT
     assert "gripSvg" not in providers_mod.SCRIPT
@@ -712,7 +712,7 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     assert "var(--drag-bg" in web_drag_sort.STYLE
     assert "opacity: 1 !important" in web_drag_sort.STYLE
 
-    from app.widgets.cards.settings import context_pipeline_page as ctx_mod
+    from plugins.qt_frontend.widgets.cards.settings import context_pipeline_page as ctx_mod
 
     assert "WebDragSort.attach" in ctx_mod._SCRIPT
     assert "gripHtml" in ctx_mod._SCRIPT
@@ -724,11 +724,11 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
 
 
 def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
-    import app.ui as desktop_ui
+    from plugins.qt_frontend.qt import config as desktop_ui
     from PyQt5.QtCore import QObject
 
-    from app.utils.config import Settings
-    from app.widgets.cards.settings.llm_settings_card import _ProviderListBridge
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _ProviderListBridge
 
     providers = {
         "a": {"provider_name": "DeepSeek"},
@@ -854,8 +854,8 @@ class _FakeEditForm(QObject):
 
 
 def _controller(monkeypatch):
-    from app.widgets.cards import global_card_controller as cmod
-    from app.widgets.cards.settings import provider_edit_web_card as edit_mod
+    from plugins.qt_frontend.widgets.cards import global_card_controller as cmod
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as edit_mod
 
     monkeypatch.setattr(edit_mod, "ProviderEditWebCard", _FakeEditForm)
     ctl = cmod.GlobalCardController.__new__(cmod.GlobalCardController)
@@ -945,7 +945,7 @@ def test_controller_open_provider_workspace_from_model_selector(monkeypatch, qap
 
 
 def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
-    from app import main_widget as mw_mod
+    from plugins.qt_frontend import main_widget as mw_mod
 
     calls = []
 
@@ -955,7 +955,7 @@ def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
 
     fake_cc = _CC()
     monkeypatch.setattr(
-        "app.widgets.cards.global_card_controller.get_global_card_controller",
+        "plugins.qt_frontend.widgets.cards.global_card_controller.get_global_card_controller",
         lambda: fake_cc,
     )
 
@@ -994,9 +994,9 @@ def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
 
 def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
     """添加预置供应商：API URL 不再锁死，多端点走下拉切换，单端点仍是普通输入框。"""
-    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
-    from app.utils.config import Settings
-    from app.widgets.cards.settings import provider_edit_web_card as mod
+    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
     reg.register(

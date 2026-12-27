@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 _USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
 _REQUEST_HEADERS = {

@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"])
 
-from app.ui import SingleDirectionScrollArea  # noqa: E402
+from plugins.qt_frontend.qt import SingleDirectionScrollArea  # noqa: E402
 
 VIEWPORT_H = 400
 N = 30

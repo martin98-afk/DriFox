@@ -17,8 +17,8 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, Qt
 from PyQt5.QtWidgets import QApplication
 
-import app.core.modelmeta.model_capabilities as mc
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _PROVIDER = "PerModel Test Provider"
 
@@ -59,7 +59,7 @@ def provider_registry(monkeypatch):
 
 
 def _make_editor(qapp, provider_name=""):
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     return ModelListEditorWidget(["gw-opus"], provider_name=provider_name)
 
@@ -99,7 +99,7 @@ def test_set_provider_name_invalidates_cache(provider_registry, qapp):
 
 def test_declared_caps_override_auto_chain(provider_registry, qapp, monkeypatch):
     """用户声明（ModelOverrides 六键）优先于插件 per-model 声明"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(
         Settings.llm_model_overrides,
@@ -128,7 +128,7 @@ def test_row_has_caps_edit_button(provider_registry, qapp):
 
 def test_row_caps_refresh_after_declaration(provider_registry, qapp, monkeypatch):
     """编辑声明后行内灰字/徽章随 resolve 结果刷新"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(Settings.llm_model_overrides, "value", {}, raising=False)
     editor = _make_editor(qapp, provider_name=_PROVIDER)
@@ -155,7 +155,7 @@ def test_edit_dialog_save_writes_overrides(provider_registry, qapp, monkeypatch)
     把 ConfigItem 当 self 抛 AttributeError，再加兜底 except 吞异常 → 界面「保存
     没反应」。mock 掉 set 会让这类错永远测不出来。
     """
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(Settings.llm_model_overrides, "value", {}, raising=False)
     monkeypatch.setattr(Settings, "save", lambda self: None)  # 真实 set 路径，只跳过写盘
@@ -171,7 +171,7 @@ def test_edit_dialog_save_writes_overrides(provider_registry, qapp, monkeypatch)
         def exec_(self):
             return 1
 
-    import app.widgets.model_capability_edit_dialog as dialog_mod
+    import plugins.qt_frontend.widgets.model_capability_edit_dialog as dialog_mod
 
     monkeypatch.setattr(dialog_mod, "ModelCapabilityEditDialog", _FakeDialog)
 

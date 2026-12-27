@@ -4,11 +4,11 @@ import json
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.loaders import plugin_tool_loader as tools
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.tools.registry import ToolRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 SERVICE = "service.data-store:read"
@@ -29,10 +29,10 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
     def record(n):
         calls.append((n, ui._load_lock._is_owned(), watcher._scan_lock.locked()))
 
-    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     surface = "ui" if component == "ui" else "tool"
     reg.register("session.read", lambda _: record, surface=surface)
-    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("drifox_zero.capabilities.bootstrap.ensure_registered", lambda _: None)
 
     def load(name, code):
         path = root / name
@@ -42,7 +42,7 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
         entry = path / component / ("__init__.py" if component == "ui" else "entry.py")
         entry.parent.mkdir(exist_ok=True)
         registration = "def register_ui(registry):" if component == "ui" else "def register(registry):"
-        source = f"from app.plugins.sdk import pool_for\n{registration}\n    pool = pool_for()\n"
+        source = f"from drifox_zero.sdk import pool_for\n{registration}\n    pool = pool_for()\n"
         source += f"    cid = {SERVICE!r}\n"
         if component == "tools":
             source += (

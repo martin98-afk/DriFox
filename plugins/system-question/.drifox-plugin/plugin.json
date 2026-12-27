@@ -5,7 +5,7 @@
   },
   "name": "system-question",
   "display_name": {
-      "zh": "内置提问工具"
+    "zh": "内置提问工具"
   },
   "description": "DriFox 内置提问工具：向用户提问（选项/多选/自定义），支持超时跳过与超时 AI 代答",
   "version": "1.0.0",
@@ -23,7 +23,8 @@
     "plugin.config.read",
     "provider.list",
     "model.enumerate",
-    "session.read"
+    "session.read",
+    "service.qt_frontend:registry"
   ],
   "components": {
     "tools": true,

@@ -8,18 +8,18 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QPushButton
 
-from app.core.conversation.message_content import content_to_markdown, ensure_content_blocks, make_tool_result_block
-from app.plugins.contracts.message_layout import layout_items
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.tools.registry import ToolRegistry
-from app.widgets.render.block_render import render_block
-from app.widgets.render.blocks import RenderCtx
-from app.plugins.contracts.tool_result_view import prepare_result_view
+from plugins.conversation_engine.core.conversation.message_content import content_to_markdown, ensure_content_blocks, make_tool_result_block
+from plugins.qt_frontend.contracts.message_layout import layout_items
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.qt_frontend.widgets.render.block_render import render_block
+from plugins.qt_frontend.widgets.render.blocks import RenderCtx
+from plugins.qt_frontend.contracts.tool_result_view import prepare_result_view
 
 
 @pytest.fixture
 def image_result(tmp_path, qapp, monkeypatch):
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
     import json
 
     manifest = Path(__file__).parents[2] / "plugins/system-core/.drifox-plugin/plugin.json"
@@ -81,14 +81,14 @@ def test_non_images_stay_inline(image_result, case):
 
 
 def test_qt_preview_original(image_result, qtbot, monkeypatch):
-    from app.widgets import card_viewers
-    from app.widgets.markdown_block_viewer import ToolResultWidget, _view_block, parse_blocks
+    from plugins.qt_frontend.widgets import card_viewers
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolResultWidget, _view_block, parse_blocks
 
     block, host, _ = image_result
     prepare_result_view(block, host)
     parsed = parse_blocks(content_to_markdown([block]))[0]
     assert parsed["tool_call_id"] == "call_img"
-    from app.widgets.markdown_block_viewer import ToolSectionWidget
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolSectionWidget
     projected = _view_block(parsed, block["_result_view"])
     assert projected["type"] == "tool"
     widget = ToolSectionWidget._build(projected)
@@ -110,8 +110,8 @@ def test_qt_preview_original(image_result, qtbot, monkeypatch):
 @pytest.mark.parametrize("grouped", [False, True])
 def test_servo_image_card(image_result, qtbot, grouped, request):
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要 drifox-servo-host")
@@ -121,7 +121,7 @@ def test_servo_image_card(image_result, qtbot, grouped, request):
     qtbot.addWidget(owner)
     owner._content_data = [block]
     if grouped:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         registry = UIPluginRegistry()
         plugin = "system-message-output"
@@ -169,9 +169,9 @@ def test_read_preview_below_fold_and_rewritten_path(image_result, qtbot):
     """离屏长回复和同一路径覆盖后，读取新一代图片并保留原图入口。"""
     import json
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.render_helpers import _result_items_html
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.render_helpers import _result_items_html
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要 drifox-servo-host")
@@ -219,8 +219,8 @@ def test_read_preview_below_fold_and_rewritten_path(image_result, qtbot):
 
 
 def test_focus_result_and_history(image_result, qtbot):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     block, host, _ = image_result
     registry = UIPluginRegistry()
@@ -241,7 +241,7 @@ def test_focus_result_and_history(image_result, qtbot):
             blocks = [*card._content_data, {"type": "text", "text": "总结", "_output_phase": "final"}]
             items = layout_items(("body", "body"), blocks)
             assert focus.layout(tuple(x.kind for x in items), items=items, streaming=False) == ((0, 1, False),)
-            from app.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolResultWidget
+            from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer, ToolResultWidget
 
             viewer = MarkdownBlockViewer()
             qtbot.addWidget(viewer)
@@ -261,8 +261,8 @@ def test_focus_result_and_history(image_result, qtbot):
 
 def test_plugin_change_only_reprojects_affected_tool(qtbot, monkeypatch):
     from PyQt5.QtCore import QObject, pyqtSignal
-    from app.widgets.message_card import MessageCard
-    from app.widgets.markdown_block_viewer import ToolResultWidget, _view_block, parse_blocks
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.markdown_block_viewer import ToolResultWidget, _view_block, parse_blocks
     from PyQt5.QtWidgets import QLabel
 
     class Host(QObject):
@@ -309,7 +309,7 @@ def test_plugin_change_only_reprojects_affected_tool(qtbot, monkeypatch):
 
 
 def test_invalid_view_and_missing_capability_fall_back(image_result, monkeypatch):
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     block, host, _ = image_result
     prepare_result_view(block, host)

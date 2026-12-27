@@ -3,10 +3,10 @@
 项目选择卡片内容（history-manager 插件自包含组件）
 
 卡片形式展示所有项目，支持选择、新建、归档。2026-10 自宿主
-``app/widgets/cards/settings/project_selector_card.py`` 迁入插件：
+``plugins/qt_frontend/widgets/cards/settings/project_selector_card.py`` 迁入插件：
 UI 本体（ProjectItem / ProjectSelectorCardContent）随插件自包含；
 纯函数（缩写/配色/淡染）与方形头像保留在宿主公共层
-（``app/utils/project_meta.py`` / ``app/widgets/square_avatar.py``），
+（``plugins/foundation/utils/project_meta.py`` / ``plugins/qt_frontend/widgets/square_avatar.py``），
 供主窗、标签页、标题栏与本插件共同使用。
 """
 
@@ -22,17 +22,17 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import ScrollArea, TransparentToolButton
+from drifox_zero.sdk import ScrollArea, TransparentToolButton
 
-from app.plugins.sdk import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size
-from app.plugins.sdk import alpha_tint as _alpha_tint, get_project_color
-from app.plugins.sdk import extract_project_initials
-from app.plugins.sdk import get_font_family_css, get_icon
-from app.plugins.sdk import SquareAvatar as _SquareAvatar
-# [PERF] 直接从源头导入 _ElidedLabel（mcp_setting_card 同样转引自 app.widgets.elided_label），
+from drifox_zero.sdk import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size
+from drifox_zero.sdk import alpha_tint as _alpha_tint, get_project_color
+from drifox_zero.sdk import extract_project_initials
+from drifox_zero.sdk import get_font_family_css, get_icon
+from drifox_zero.sdk import SquareAvatar as _SquareAvatar
+# [PERF] 直接从源头导入 _ElidedLabel（mcp_setting_card 同样转引自 plugins.qt_frontend.widgets.elided_label），
 # 避免为这一个类拉起 mcp_setting_card → mcp SDK（~715ms）整条重链
-from app.plugins.sdk import ElidedLabel as _ElidedLabel
-from app.plugins.sdk import style_if_changed
+from drifox_zero.sdk import ElidedLabel as _ElidedLabel
+from drifox_zero.sdk import style_if_changed
 
 
 class ProjectItem(QWidget):
@@ -459,7 +459,7 @@ class ProjectSelectorCardContent(QWidget):
         self._scroll_area.setWidget(self._content_widget)
         # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步
         # 全视口重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-        from app.plugins.sdk import make_card_content_opaque
+        from drifox_zero.sdk import make_card_content_opaque
 
         make_card_content_opaque(self._content_widget, 246)
         self._scroll_area.setMinimumHeight(40)
@@ -685,7 +685,7 @@ class ProjectSelectorCardContent(QWidget):
 
     def _on_archive_clicked(self, project_name: str):
         """归档被点击（行内菜单 / 右键菜单入口）"""
-        from app.plugins.sdk import ConfirmDialog
+        from drifox_zero.sdk import ConfirmDialog
 
         _confirmed: list[bool] = [False]
 

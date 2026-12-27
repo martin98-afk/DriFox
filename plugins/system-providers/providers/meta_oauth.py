@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from app.plugins.registries.provider_registry import ProviderDef
+from drifox_zero.sdk import ProviderDef
 
 # Muse Code CLI client id（pi-ai 同款）
 CLIENT_ID = "1031625952748946"

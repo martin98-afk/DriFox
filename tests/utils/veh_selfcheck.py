@@ -9,7 +9,7 @@ os.environ["DRIFOX_CRASH_DIR"] = tmpdir
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from app.utils.veh_minidump import install
+from plugins.foundation.utils.veh_minidump import install
 
 ok = install()
 print("install:", ok)

@@ -11,7 +11,7 @@ pytestmark = pytest.mark.ui
 
 
 def test_settings_navigation(ui_app, qtbot, ui_capture):
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard()
     qtbot.addWidget(card)
@@ -49,7 +49,7 @@ def _history_titles_visible(panel):
 
 
 def test_history_search(ui_app, qtbot, ui_capture):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from tests.ui.test_history_first_paint import _seed_history
 
     window, tm = ui_app["chat_window"], ui_app["tm"]

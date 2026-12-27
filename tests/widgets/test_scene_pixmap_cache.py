@@ -21,7 +21,7 @@ from PyQt5.QtCore import Qt
 
 import pytest
 
-from app.core.infra.scene_pixmap_cache import baked_cap, scene_pixmap_cache
+from plugins.foundation.infra.scene_pixmap_cache import baked_cap, scene_pixmap_cache
 
 
 @pytest.fixture
@@ -139,7 +139,7 @@ def test_two_scene_layers_share_premult(cache, wallpaper, qapp):
     用 monkeypatch 假 resolver（路径直返），offscreen 构建 SceneLayer 并
     apply_config 壁纸配置（无 blur，fg 关闭，anim 关闭）。
     """
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     resolver = lambda p: p  # noqa: E731 解析后直返
     cfg = {
@@ -234,7 +234,7 @@ def test_scenelayer_destroyed_triggers_release(cache, wallpaper, qapp):
     驱动 C++ 析构 → destroyed→release → 归零立即 clear。
     """
     from PyQt5.QtCore import QCoreApplication, QEvent
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     a, b = SceneLayer(), SceneLayer()
     assert cache._users == 2, "SceneLayer 构造未 acquire（接线断）"
@@ -373,7 +373,7 @@ def _cached_kinds(cache):
 def test_premult_cached_only_without_blur(cache, qapp, tmp_path):
     """M3 两分支：blur>0 → premult 不入缓存（只剩 source+baked，apply_config
     末尾同步烘 baked 顶替）；blur==0 → premult 是最终显示副本，仍走共享缓存"""
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     bg = _write_bg(tmp_path)
     base = {
@@ -406,7 +406,7 @@ def test_premult_cached_only_without_blur(cache, qapp, tmp_path):
 def test_blur_scene_zero_geometry_waits_for_resize(cache, qapp, tmp_path):
     """M3+ 早返回锚定：几何 0 → apply_config 不崩、label 无 pixmap、baked
     未生成；把 source 直接挂 label 时早返回也不动它；resize 后重走烘焙恢复"""
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     bg = _write_bg(tmp_path)
     layer = SceneLayer()  # 无父：_sync_geometry 直接返回，几何由 resize 控制
@@ -478,7 +478,7 @@ def test_opacity_edits_evict_cold_variants_across_layers(cache, wallpaper):
 
 @pytest.mark.parametrize("kind", ["baked", "area_premult"])
 def test_mixed_size_cache_budget(cache, wallpaper, monkeypatch, kind):
-    from app.core.infra import scene_pixmap_cache as module
+    from plugins.foundation.infra import scene_pixmap_cache as module
 
     monkeypatch.setattr(module, "_VARIANT_BUDGET_BYTES", 6000)
 
@@ -503,7 +503,7 @@ def test_nested_source_load_keeps_original(cache, wallpaper):
 
 
 def test_reused_blur_skips_source_scale(cache, wallpaper, qapp, monkeypatch):
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     layer = SceneLayer()
     try:

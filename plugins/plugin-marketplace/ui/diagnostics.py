@@ -18,7 +18,10 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from drifox_zero.sdk import use
 from loguru import logger
+
+extensions_plugin_management = use("service.extension_host:plugin_management")
 
 _MAX_DIRECTORY_ITEMS = 80  # 已安装清单最多列多少个插件
 _MAX_LOG_ERRORS = 40  # 日志错误最多取多少条
@@ -40,7 +43,7 @@ _LEVEL_RE = re.compile(r"\b(ERROR|CRITICAL|WARNING|SUCCESS)\b")
 def _log_dir() -> Path:
     """日志目录（与 main.py 传给 setup_logging 的路径一致）"""
     try:
-        from app.plugins.sdk import get_app_data_dir
+        from drifox_zero.sdk import get_app_data_dir
 
         return get_app_data_dir() / "logs"
     except Exception:
@@ -50,7 +53,7 @@ def _log_dir() -> Path:
 def _host_info() -> Tuple[str, str]:
     """(宿主版本, 平台) —— 读不到时给兜底文案"""
     try:
-        from app.plugins.deps_loader import host_version_string
+        from drifox_zero.deps_loader import host_version_string
 
         version = host_version_string()
     except Exception:
@@ -69,10 +72,9 @@ def _plugin_dir_map(inst) -> Dict[str, Path]:
             for entry in Path(base).iterdir():
                 if not entry.is_dir():
                     continue
-                if (
-                    (entry / ".drifox-plugin" / "plugin.json").is_file()
-                    or (entry / ".claude-plugin" / "plugin.json").is_file()
-                ):
+                if (entry / ".drifox-plugin" / "plugin.json").is_file() or (
+                    entry / ".claude-plugin" / "plugin.json"
+                ).is_file():
                     result.setdefault(entry.name, entry)
         except OSError:
             continue
@@ -87,7 +89,7 @@ def _dep_issues(plugin_dir: Path, manifest: dict) -> List[str]:
     的包由 PEP 503 归一处理。
     """
     try:
-        from app.plugins.deps_loader import describe_dep_issues
+        from drifox_zero.deps_loader import describe_dep_issues
 
         return list(describe_dep_issues(plugin_dir, manifest) or [])
     except Exception:
@@ -103,9 +105,9 @@ def _gate_issues() -> List[str]:
     """
     out: List[str] = []
     try:
-        from app.plugins.managers.plugin_manager import PluginManager
 
-        pm = PluginManager._instance
+
+        pm = extensions_plugin_management.PluginManager._instance
         if pm is None:
             return out
         for p in pm.list_plugins():
@@ -132,7 +134,7 @@ def _compat_reasons(manifest: dict) -> List[str]:
     """平台 / 宿主版本不满足的原因（空列表 = 兼容）"""
     reasons: List[str] = []
     try:
-        from app.plugins.deps_loader import check_host_compat, check_platform
+        from drifox_zero.deps_loader import check_host_compat, check_platform
 
         for check in (check_platform, check_host_compat):
             ok, reason = check(manifest)
@@ -190,9 +192,7 @@ def collect_diagnostics() -> str:
     lines: List[str] = []
     host_ver, platform = _host_info()
     lines.append("# DriFox 插件运行诊断报告")
-    lines.append(
-        f"生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')} | 宿主: v{host_ver} | 平台: {platform}"
-    )
+    lines.append(f"生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')} | 宿主: v{host_ver} | 平台: {platform}")
 
     try:
         from .installer import get_installer
@@ -240,7 +240,7 @@ def collect_diagnostics() -> str:
             continue
         reasons = []
         try:
-            from app.plugins.deps_loader import check_host_compat, check_platform
+            from drifox_zero.deps_loader import check_host_compat, check_platform
 
             for check in (check_platform, check_host_compat):
                 ok, reason = check(meta)
@@ -253,7 +253,7 @@ def collect_diagnostics() -> str:
 
     lines.append(f"\n## 二、异常项（{len(anomalies)} 个）")
     if anomalies:
-        lines.extend(anomalies[: _MAX_DIRECTORY_ITEMS])
+        lines.extend(anomalies[:_MAX_DIRECTORY_ITEMS])
         if len(anomalies) > _MAX_DIRECTORY_ITEMS:
             lines.append(f"... 还有 {len(anomalies) - _MAX_DIRECTORY_ITEMS} 项未列出")
     else:

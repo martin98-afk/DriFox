@@ -18,13 +18,13 @@ _TEST_DIR = Path(__file__).resolve().parent
 def team_env(monkeypatch):
     """隔离 TeamManager 存储 + 按能力 ID 装配 caps_for。"""
     tmp = Path(tempfile.mkdtemp(prefix="drifox_tm_test_"))
-    from app.core.team import team_manager as tmm
+    from plugins.tool_runtime.team import team_manager as tmm
 
     monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp))
     tmm.TeamManager.reset_instance()
 
-    from app.plugins.capabilities.facets import build_facet
-    import app.plugins.sdk as sdk
+    from plugins.tool_runtime.capabilities.facets import build_facet
+    import drifox_zero.sdk as sdk
 
     enabled = {"team.read", "team.send", "team.manage"}
 
@@ -54,23 +54,15 @@ def _member_ctx(wid="win_90", agent="leader"):
 
 # ── 用例 1：可见性（team_manage 全员可见；team_send_message 团队专用）──
 
-def test_team_manage_visible_to_non_member(team_env, monkeypatch):
-    from app.tools.registry import ToolRegistry
-
+def test_team_manage_visible_to_non_member(team_env, isolated_tools):
     tt = team_env["tt"]
-    reg = ToolRegistry.get_instance()
-    reg.clear()
-    try:
-        tt.register(_Proxy(reg))  # 走插件代理语义（source=plugin:*）
-        tools = reg.team_only_tools()
-        # team_manage 与非成员可用的 team_send_message 都不再是 team_only
-        assert "team_manage" not in tools
-        assert "team_send_message" not in tools
-        # 工具确实注册成功
-        assert reg.get("team_manage") is not None
-        assert reg.get("team_send_message") is not None
-    finally:
-        reg.clear()
+    reg = isolated_tools
+    tt.register(_Proxy(reg))
+    tools = reg.team_only_tools()
+    assert "team_manage" not in tools
+    assert "team_send_message" not in tools
+    assert reg.get("team_manage") is not None
+    assert reg.get("team_send_message") is not None
 
 
 class _Proxy:
@@ -185,7 +177,7 @@ def test_single_send_reaches_mailbox(team_env):
 
 
 def build_send(tm):
-    from app.plugins.capabilities.facets import build_facet
+    from plugins.tool_runtime.capabilities.facets import build_facet
 
     return build_facet("team.send")()
 
@@ -252,7 +244,7 @@ def test_broadcast_no_sender_window_all_skipped(team_env):
 
 
 def _facade(cap_id):
-    from app.plugins.capabilities.facets import build_facet
+    from plugins.tool_runtime.capabilities.facets import build_facet
 
     return build_facet(cap_id)()
 
@@ -335,7 +327,7 @@ def test_non_member_send_task_routed_via_leader(team_env):
 
 def test_team_leave_triggers_immediate_ui_sync(team_env):
     tt, tm = team_env["tt"], team_env["tm"]
-    from app.core.conversation.action_queue import (
+    from plugins.conversation_engine.core.conversation.action_queue import (
         register_immediate_handler,
         unregister_immediate_handler,
     )
@@ -373,7 +365,7 @@ def test_team_leave_without_ui_channel_reports_residual_group(team_env):
 def test_team_remove_triggers_immediate_ui_sync(team_env):
     """leader 移除成员时，被移除窗口同步 UI 退出（清胶囊/团队分组）。"""
     tt, tm = team_env["tt"], team_env["tm"]
-    from app.core.conversation.action_queue import (
+    from plugins.conversation_engine.core.conversation.action_queue import (
         register_immediate_handler,
         unregister_immediate_handler,
     )
@@ -428,7 +420,7 @@ def test_add_non_member_without_team_name_rejected(team_env):
 
 def test_add_non_member_with_team_name_targets_that_team(team_env, monkeypatch):
     """非成员写 team_name → 开窗请求提交到指定团队的 run。"""
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     tt, tm = team_env["tt"], team_env["tm"]
     rid_g1, rid_g2 = _create_two_teams(tt, tm)
@@ -442,7 +434,7 @@ def test_add_non_member_with_team_name_targets_that_team(team_env, monkeypatch):
         if cap_id == "team.spawn":
             return {"spawn_members": _fake_spawn}
         if cap_id in {"team.read", "team.send", "team.manage"}:
-            from app.plugins.capabilities.facets import build_facet
+            from plugins.tool_runtime.capabilities.facets import build_facet
 
             return build_facet(cap_id)
         return None

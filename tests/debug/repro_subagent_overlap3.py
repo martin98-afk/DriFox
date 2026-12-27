@@ -102,8 +102,8 @@ def main() -> None:
 
 
 
-    import app.widgets.message_card as mc
-    from app.widgets.message_card import CodeWebViewer, MessageCard
+    import plugins.qt_frontend.widgets.message_card as mc
+    from plugins.qt_frontend.widgets.message_card import CodeWebViewer, MessageCard
 
     card = MessageCard(role="assistant")
     card.resize(1400, 400)

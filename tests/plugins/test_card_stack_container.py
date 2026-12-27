@@ -3,7 +3,7 @@
 
 import pytest
 
-from app.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
 pytest.importorskip("PyQt5.QtWidgets")
 
@@ -25,7 +25,7 @@ class TestCardStackContainer:
         _mk_cm_window(cm)
         from PyQt5.QtWidgets import QWidget
 
-        from app.widgets.cards.card_stack_container import CardStackContainer
+        from plugins.qt_frontend.widgets.cards.card_stack_container import CardStackContainer
 
         stack = CardStackContainer()
         stack.set_container_context("w", ContainerType.LEFT)
@@ -44,7 +44,7 @@ class TestCardStackContainer:
         _mk_cm_window(cm)
         from PyQt5.QtWidgets import QWidget
 
-        from app.widgets.cards.card_stack_container import CardStackContainer
+        from plugins.qt_frontend.widgets.cards.card_stack_container import CardStackContainer
 
         stack = CardStackContainer()
         stack.set_container_context("w", ContainerType.LEFT)
@@ -62,7 +62,7 @@ class TestCardStackContainer:
 
     def test_empty_hides(self, qapp, cm):
         _mk_cm_window(cm)
-        from app.widgets.cards.card_stack_container import CardStackContainer
+        from plugins.qt_frontend.widgets.cards.card_stack_container import CardStackContainer
 
         stack = CardStackContainer()
         stack.set_container_context("w", ContainerType.LEFT)
@@ -73,7 +73,7 @@ class TestCardStackContainer:
         _mk_cm_window(cm)
         from PyQt5.QtWidgets import QWidget
 
-        from app.widgets.cards.card_stack_container import CardStackContainer
+        from plugins.qt_frontend.widgets.cards.card_stack_container import CardStackContainer
 
         stack = CardStackContainer()
         stack.set_container_context("w", ContainerType.LEFT)

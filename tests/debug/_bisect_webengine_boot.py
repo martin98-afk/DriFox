@@ -22,14 +22,14 @@ print("step2: qt ready", flush=True)
 print("step3: profile init", flush=True)
 
 try:
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     Settings.get_instance()
     print("step3.5: settings ok", flush=True)
 except Exception as e:  # noqa: BLE001
     print(f"step3.5 skip: {e}", flush=True)
 
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 print("step4: import MessageCard", flush=True)
 card = MessageCard("assistant")

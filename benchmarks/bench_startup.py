@@ -6,7 +6,7 @@ TabManagerWindow.show），在隔离临时目录运行，QTimer 自动退出。
 
 分阶段计时：
 - t_interp      : 解释器启动到本脚本入口（main() 之前）
-- t_import      : app.main_widget 导入耗时
+- t_import      : plugins.qt_frontend.main_widget 导入耗时
 - t_qapp        : QApplication 创建耗时
 - t_window      : OpenAIChatToolWindow 构造耗时（含 ChatBackend.initialize 同步段）
 - t_tm_show     : TabManagerWindow 构造+show 耗时（≈首帧可见）
@@ -78,23 +78,23 @@ def run_inner() -> dict:
     app = QApplication(sys.argv)
     t_qapp = time.perf_counter() - t_q0
 
-    from app.utils import icons_rc, icons_light_rc  # noqa: F401
+    from plugins.qt_frontend.utils import icons_rc, icons_light_rc  # noqa: F401
 
     app.setStyle("Fusion")
     app.setApplicationName("Drifox")
 
     # 主题
     try:
-        from app.ui import Theme, setTheme
+        from plugins.qt_frontend.qt import Theme, setTheme
 
         setTheme(Theme.DARK)
     except Exception:
         pass
 
     # 主窗口构造（≈ ChatBackend.initialize 同步段）
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     class FakePage(QWidget):
         def __init__(self):
@@ -135,7 +135,7 @@ def run_inner() -> dict:
     # 补建 TabPanel/容器树/signals/workbench → 首窗构造 → add_window。
     # 顺序不可换：add_window 消费 complete_construction 才建出的 _content_area。
     t_s0 = time.perf_counter()
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = TabManagerWindow.create_instance()
     tm.show()

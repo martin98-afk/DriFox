@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """[DEBUG-hvsc] 欢迎卡片底部 tab hover 残留修复验证脚本
 
-对应修复：TabHoverSyncHost（app/widgets/custom_title_bar.py）+
-         _build_welcome_mode_tabs 宿主替换（app/widgets/message_card.py）
+对应修复：TabHoverSyncHost（plugins/qt_frontend/widgets/custom_title_bar.py）+
+         _build_welcome_mode_tabs 宿主替换（plugins/qt_frontend/widgets/message_card.py）
 （本环境 pytest 跑 widgets Qt 用例不稳定，用本脚本做等价断言）
 
 验证点：
@@ -37,7 +37,7 @@ def get_app():
 
 def build_host_with_buttons(n=3):
     """构造 TabHoverSyncHost + n 个 CustomTabButton（非 indicator_managed）"""
-    from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost
+    from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost
 
     holder = QWidget()  # 持引用防 GC（项目坑：QWidget 无主析构崩溃）
     host = TabHoverSyncHost(holder)
@@ -116,7 +116,7 @@ def main():
     check("5b 一拍后只重算一次", len(calls2) == 1)
 
     # ── 6. 指示器胶囊不是 CustomTabButton，不会被误当按钮 ──
-    from app.widgets.custom_title_bar import _TabIndicator
+    from plugins.qt_frontend.widgets.custom_title_bar import _TabIndicator
 
     ind = _TabIndicator(holder2)
     check("6 _TabIndicator 类型不被 findChildren(CustomTabButton) 命中", len(host2._tab_buttons()) == len(btns2))

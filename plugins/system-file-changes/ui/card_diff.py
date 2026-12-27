@@ -3,11 +3,11 @@
 from typing import List
 
 from loguru import logger
-from app.plugins.sdk import InfoBar, InfoBarPosition
+from drifox_zero.sdk import InfoBar, InfoBarPosition
 
-from app.core.conversation.message_content import consolidate_messages, find_turn_index, get_user_round_ranges
-from app.plugins.sdk import TabManagerWindow
-from app.widgets.ui_helpers import (
+from drifox_zero.sdk import consolidate_messages, find_turn_index, get_user_round_ranges
+from drifox_zero.sdk import TabManagerWindow
+from drifox_zero.sdk import (
     collect_operations_for_round,
     collect_tool_call_ids,
     generate_multi_file_diff_html,
@@ -96,7 +96,7 @@ def _show_diff_from_messages_in_round(host, session, round_index: int, call_ids:
     Returns:
         True 找到并展示了内嵌 diff；False 无内嵌 diff
     """
-    from app.utils.diff_html import DiffHtmlGenerator
+    from drifox_zero.sdk import DiffHtmlGenerator
 
     start_idx, end_idx = get_round_message_indices(session, round_index)
     if start_idx is None:

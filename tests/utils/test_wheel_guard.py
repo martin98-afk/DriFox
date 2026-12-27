@@ -11,7 +11,7 @@ from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QScrollArea, QWidget
 
-from app.utils import wheel_guard
+from plugins.qt_frontend.utils import wheel_guard
 
 
 def _wheel(widget, delta=-120):
@@ -32,7 +32,7 @@ def _wheel(widget, delta=-120):
 
 
 def test_spinbox_ignores_wheel(qapp):
-    from app.ui import SpinBox
+    from plugins.qt_frontend.qt import SpinBox
 
     wheel_guard.install_guard(qapp)
     spin = SpinBox()
@@ -58,7 +58,7 @@ def test_spinbox_ignores_wheel(qapp):
 
 
 def test_wheel_forwards_to_scroll_area(qapp):
-    from app.ui import SpinBox
+    from plugins.qt_frontend.qt import SpinBox
 
     wheel_guard.install_guard(qapp)
     area = QScrollArea()

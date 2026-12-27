@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 _PLUGIN_CODE = '''
 # -*- coding: utf-8 -*-

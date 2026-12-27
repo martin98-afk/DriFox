@@ -39,10 +39,9 @@ def _make_host(monkeypatch):
     """裸 QObject 宿主：绕过单例/AgentManager 初始化，只验证广播前回放接线"""
     from PyQt5.QtCore import QObject
 
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
 
     svc = PluginHostService.__new__(PluginHostService)
-    QObject.__init__(svc)
     svc._hot_reload_seq = 0
     monkeypatch.setattr(svc, "_trigger_plugin_changed_hook", lambda *a, **k: None)
     return svc
@@ -50,7 +49,7 @@ def _make_host(monkeypatch):
 
 @pytest.fixture()
 def pm(monkeypatch):
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     manager = PluginManager()
     manager._initialized = True
@@ -60,9 +59,9 @@ def pm(monkeypatch):
 
 
 def test_broadcast_replays_config_card_after_rescan(pm, tmp_path, monkeypatch, qapp):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     ui = UIPluginRegistry.get_instance()
     plug_dir = tmp_path / PLUGIN_NAME
 

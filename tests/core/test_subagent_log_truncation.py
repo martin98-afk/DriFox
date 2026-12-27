@@ -8,7 +8,7 @@
   （截断只发生在 _add_log 入口，不触碰工具消息流）
 """
 
-from app.core.workers.subagent_worker import (
+from plugins.conversation_engine.core.workers.subagent_worker import (
     _LOG_ARGS_PREVIEW_CHARS,
     _LOG_RESULT_PREVIEW_CHARS,
     SubAgentExecutor,
@@ -124,7 +124,7 @@ def test_tool_call_args_total_cap_for_many_items():
 def test_cap_args_tree_does_not_mutate_caller_input():
     """[T25] 锁死：_cap_args_tree 必须新建容器，不得原地修改调用方入参——
     否则会污染真实执行参数（raw_result 用的同一 dict）。"""
-    from app.core.workers.subagent_worker import _cap_args_tree
+    from plugins.conversation_engine.core.workers.subagent_worker import _cap_args_tree
 
     args = {"path": "f.py", "content": "z" * 10_000, "items": ["w" * 5_000, "ok"]}
     snapshot = orjson.dumps(args).decode() if False else repr(args)

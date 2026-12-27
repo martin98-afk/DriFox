@@ -45,7 +45,7 @@ def test_env_flag_forced_off_when_packaged(tmp_path, frozen_setup):
     """打包版 env_flag 恒 False：CPU/GC/HANDLE/GOVERNOR/RENDER 等全被收口。"""
     code = (
         f"import sys\n{frozen_setup}\n"
-        "from app.core.infra.telemetry import perf_jsonl as m\n"
+        "from plugins.foundation.infra.telemetry import perf_jsonl as m\n"
         "print(m.env_flag('DRIFOX_TEST_FLAG'))"
     )
     proc = _run(code, tmp_path, DRIFOX_TEST_FLAG="1")
@@ -56,7 +56,7 @@ def test_env_flag_forced_off_when_packaged(tmp_path, frozen_setup):
 def test_env_flag_still_works_in_source(tmp_path):
     """对照组：源码运行态不被误关。"""
     code = (
-        "from app.core.infra.telemetry import perf_jsonl as m\n"
+        "from plugins.foundation.infra.telemetry import perf_jsonl as m\n"
         "print(m.env_flag('DRIFOX_TEST_FLAG'))"
     )
     proc = _run(code, tmp_path, DRIFOX_TEST_FLAG="1")
@@ -73,7 +73,7 @@ def test_startup_traces_not_mounted_when_packaged(tmp_path, frozen_setup):
     code = (
         "import sys, gc, threading\n"
         f"{frozen_setup}\n"
-        "from app.core.infra.telemetry.startup import start_thread_dumper, start_gc_tracer\n"
+        "from plugins.foundation.infra.telemetry.startup import start_thread_dumper, start_gc_tracer\n"
         "t0, g0 = threading.active_count(), len(gc.callbacks)\n"
         "t = start_thread_dumper(interval_s=999)\n"
         "cb = start_gc_tracer()\n"
@@ -96,7 +96,7 @@ def test_startup_probe_disabled_when_packaged(tmp_path, frozen_setup):
     code = (
         "import sys, io, contextlib\n"
         f"{frozen_setup}\n"
-        "from app.utils import _startup_probe as s\n"
+        "from plugins.foundation.utils import _startup_probe as s\n"
         "s.mark('x'); s.mark_mem('y')\n"
         "buf = io.StringIO()\n"
         "with contextlib.redirect_stdout(buf):\n"
@@ -115,7 +115,7 @@ def test_startup_probe_disabled_when_packaged(tmp_path, frozen_setup):
 def test_startup_probe_still_enabled_in_source(tmp_path):
     """对照组：源码运行态 STARTUP_PROBE=1 仍能开。"""
     code = (
-        "from app.utils import _startup_probe as s\n"
+        "from plugins.foundation.utils import _startup_probe as s\n"
         "print(s._ENABLED, s.trace_enabled())"
     )
     proc = _run(code, tmp_path, DRIFOX_STARTUP_PROBE="1")

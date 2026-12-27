@@ -23,9 +23,9 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.core.conversation.message_content import content_to_markdown, ensure_content_blocks  # noqa: E402
-from app.core.store.serde import deserialize  # noqa: E402
-from app.widgets.card_render_core import _render_markdown_to_html_cached_impl  # noqa: E402
+from plugins.conversation_engine.core.conversation.message_content import content_to_markdown, ensure_content_blocks  # noqa: E402
+from plugins.session_storage.store.serde import deserialize  # noqa: E402
+from plugins.qt_frontend.widgets.card_render_core import _render_markdown_to_html_cached_impl  # noqa: E402
 
 _raw = _render_markdown_to_html_cached_impl.__wrapped__
 DB = _ROOT / ".drifox" / "sessions.db"

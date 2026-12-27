@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from app.widgets.file_undo_review import FileUndoReview, _file_state
+from drifox_zero.sdk import FileUndoReview, diff_file_state as _file_state
 
 
 class ChangesUndoReview(FileUndoReview):

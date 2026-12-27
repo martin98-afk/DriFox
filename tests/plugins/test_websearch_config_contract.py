@@ -8,13 +8,13 @@ import json
 
 import pytest
 
-from app.plugins.contracts.plugin_config import parse_config_schema
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.extension_host.contracts.plugin_config import parse_config_schema
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("TINYFISH_API_KEY", raising=False)
     # 注册 schema（模拟 PluginManager 扫描 system-web 插件 manifest；default 用假值隔离）
@@ -70,7 +70,7 @@ class TestLegacyPriorityEquivalence:
         assert m._api_key(None, "TAVILY_API_KEY") == "env-key"
 
     def test_stored_wins_over_default(self, env):
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
+        from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
         PluginConfigStore().set_values("system-web", {"tavily_api_key": "user-key"})
         m = _websearch_module()
@@ -86,7 +86,7 @@ class TestLegacyMigration:
         m = _websearch_module()
         m._ensure_migrated()
 
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
+        from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
         assert PluginConfigStore().get("system-web", "tavily_api_key") == "old-key"
         assert not legacy.exists()  # 已改名 .bak
@@ -112,4 +112,4 @@ class TestSelfContained:
     def test_no_settings_dependency(self):
         """插件配置不依赖主程序 Settings（沿用自包含决策）"""
         src = open("plugins/system-web/tools/web_tools.py", encoding="utf-8").read()
-        assert "from app.utils.config import Settings" not in src
+        assert "from plugins.foundation.utils.config import Settings" not in src

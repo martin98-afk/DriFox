@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.contracts.stream_sink import StreamEvent
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.servo_view import servo_host_path
+from plugins.conversation_engine.contracts.stream_sink import StreamEvent
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 ROOT = Path(__file__).resolve().parents[2] / "plugins" / "system-bot"
 
@@ -30,15 +30,15 @@ def bot(qtbot, tmp_path, monkeypatch):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_web_tab(bot, qtbot, monkeypatch):
-    from app.plugins.contracts.manifest_schema import validate_manifest
-    from app.plugins.managers.plugin_manager import PluginInfo, PluginManager
+    from drifox_zero.contracts.manifest_schema import validate_manifest
+    from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
 
     manifest, warnings = validate_manifest(json.loads((ROOT / ".drifox-plugin/plugin.json").read_bytes()))
     assert not warnings
     plugin = PluginInfo("system-bot", manifest, ROOT, "system")
     assert set(plugin.icon_config or {}) == {"light", "dark"}
     monkeypatch.setitem(PluginManager.get_instance()._plugins, plugin.name, plugin)
-    from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
 
     TabManagerWindow._instance = None
     tm = TabManagerWindow.create_instance()
@@ -347,8 +347,8 @@ def test_schedule_and_template(bot, qtbot, monkeypatch):
 
 
 def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
-    from app.plugins.registries.serializer_registry import SerializerRegistry
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
     requests = []
     release = threading.Event()
@@ -963,7 +963,7 @@ def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
         tool_permission_policy=SimpleNamespace(value={}),
         tool_off_behavior=SimpleNamespace(value="deny"),
     )
-    monkeypatch.setattr(bot.api.hosttools, "Settings", SimpleNamespace(get_instance=lambda: settings))
+    monkeypatch.setattr(bot.api.hosttools, "base_settings", lambda: settings)
     history = []
 
     def stream(config, messages, *rest):
@@ -1203,8 +1203,8 @@ def test_fetch_local_preview(bot, qtbot, monkeypatch, fmt):
 
 @pytest.fixture
 def skill_library(bot, monkeypatch, tmp_path):
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.utils.utils import invalidate_skills_cache
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.foundation.utils.utils import invalidate_skills_cache
 
     # 先初始化工具，以免替换技能目录影响宿主启动。
     bot.api.hosttools.available("preview")
@@ -1276,7 +1276,7 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
 
 
 def test_registered_skill_pack_and_project(bot, qtbot, monkeypatch, tmp_path, skill_library):
-    from app.plugins.registries.contribution_registry import ContributionRegistry
+    from plugins.extension_host.registries.contribution_registry import ContributionRegistry
     from tools.eol_guard import write_text_keep_eol
 
     c = bot.controller()
@@ -1554,7 +1554,7 @@ def test_bot_theme_migration(bot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_web_host_palette_live(bot, qtbot, monkeypatch):
-    from app.utils.theme_manager import ThemeManager
+    from plugins.qt_frontend.utils.theme_manager import ThemeManager
 
     # 重载测试会切换插件根目录。用独立的管理器读取真实系统主题，避免复用临时目录的主题索引。
     monkeypatch.setattr(ThemeManager, "_instance", None)
@@ -1784,7 +1784,7 @@ def test_read_grant_bounds(bot, tmp_path, monkeypatch):
 
     ht = bot.api.hosttools
     settings = SimpleNamespace(tool_toggles=SimpleNamespace(value={}))
-    monkeypatch.setattr(ht, "Settings", SimpleNamespace(get_instance=lambda: settings))
+    monkeypatch.setattr(ht, "base_settings", lambda: settings)
     work = tmp_path / "work"
     work.mkdir()
     (work / "doc").write_bytes(b"test")

@@ -56,7 +56,7 @@ class _DummyCard:
 
 @pytest.fixture
 def mgr():
-    from app.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
 
     CardManager.reset_instance()
     manager = CardManager.get_instance()
@@ -67,7 +67,7 @@ def mgr():
 
 def _register_question_and_status(manager, status_visible=lambda: True):
     """按主程序真实配置注册：question 普通卡 + sub_agent_compact 状态卡，同在 BOTTOM"""
-    from app.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
     question = _DummyCard()
     status = _DummyCard()
@@ -108,7 +108,7 @@ def test_close_question_after_status_layer_refresh(mgr):
 
 def test_repeated_close_attempts_take_effect(mgr):
     """用户反复点「忽略」：任一次调用都必须真正让卡片消失，不能因记账漂移空转"""
-    from app.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
     active = {"v": True}
     question, _status = _register_question_and_status(mgr, lambda: active["v"])
@@ -127,7 +127,7 @@ def test_repeated_close_attempts_take_effect(mgr):
 
 def test_question_keeps_stack_top_during_status_refresh(mgr):
     """优先级不被侵蚀：提问卡占位期间，状态层重算不得抢走栈顶记账"""
-    from app.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
     _question, _status = _register_question_and_status(mgr)
 
@@ -140,7 +140,7 @@ def test_question_keeps_stack_top_during_status_refresh(mgr):
 
 def test_status_layer_still_works_without_question(mgr):
     """反向保护：没有提问卡时，状态层照常接管栈顶记账"""
-    from app.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
     _question, status = _register_question_and_status(mgr)
 

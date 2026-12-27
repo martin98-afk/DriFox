@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.widgets.diff_review_tab import DiffReviewTab
+from plugins.qt_frontend.capabilities import ui_core
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.qt_frontend.widgets.diff_review_tab import DiffReviewTab
 
 
 def test_diff_review_pool(qapp, monkeypatch):

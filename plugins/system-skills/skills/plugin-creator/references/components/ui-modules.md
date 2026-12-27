@@ -8,7 +8,7 @@ description: UI 模块级替换（register_ui_module）——三层扩展模型�
 
 ### 三层扩展模型
 
-来源 `app/plugins/contracts/ui_module.py`：
+界面模块类型由 `drifox_zero.sdk.UIModule` 导出。
 
 | 层级 | 机制 | 你做什么 | 风险 |
 |---|---|---|---|
@@ -41,7 +41,7 @@ class UIModule:
 ### 注册与解析
 
 ```python
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from drifox_zero.sdk import UIModule
 
 class MyChatArea(UIModule):
     module_id = "chat_area"
@@ -81,55 +81,11 @@ def register_ui(registry):
 
 完整槽位清单以 `UIPluginRegistry` 运行时为准：`list_ui_module_ids()` 可查当前已占用槽位。
 
-### ⚠️ 三个未公开文档的契约，为什么
+### 窗口依赖
 
-`app/plugins/contracts/` 下有 23 个契约文件，其中 3 个在本技能包文档里**只提到名字不展开**：
+界面模块由前端装配。插件只在 `register_ui(registry)` 中注册工厂，数据与动作通过清单授权的服务取得。控件要保留宿主规定的名称和功能，例如输入区、滚动区、消息布局。上面的结构示意只描述注册流程，完整替换还要满足该区域的全部调用方。
 
-| 契约 | 现实状况 |
-|---|---|
-| `UIModule` | 就本文这个。它要求改宿主属性名，等于和主程序内部实现强耦合，主程序一重构就断 |
-| `EngineHost` | 对话引擎可用的宿主服务面，`ctx["services"]` 的全部 19 键。**这是你要用的，不是要绕的**，见下节 |
-| `ConversationStackFactory` | 文件头自己写着「本版：声明 + 签名漂移守卫」，**没有注册表和激活机制**，插件不可通过内部导入绕过 |
-
-#### EngineHost 的 19 个服务（`ctx["services"]`）
-
-这 19 个键是 UI 插件与引擎类拿宿主能力的正规入口。文件头写得很清楚：运行时仍注入 dict，不强制包对象；这个 Protocol 是**语义锚点**——插件作者照它写代码拿 IDE 补全，主程序靠 tests 守卫键集不漂移。
-
-| 分类 | 服务 | 说明 |
-|---|---|---|
-| **对话栈** | `get_model_config()` | 当前模型配置（provider/api_key/base_url/model） |
-| | `get_provider_config(provider="", model="")` | **取模型配置的唯一正确入口**，返回含明文 API_KEY 的完整配置。自己 `json.load` 磁盘 app.config 会拿到密文或空串，表现为 401 Missing API key |
-| | `get_tool_executor()` | 全局工具执行器（能力面最宽，慎用） |
-| | `get_agent_manager()` | Agent 管理器 |
-| | `get_agent_prompt(name)` | 指定 agent 的系统提示词 |
-| | `get_tools_schema(agent_name)` | 指定 agent 视角的工具 schema |
-| | `conversation_stack()` | 对话执行栈 |
-| | `create_engine_session(...)` | 创建引擎会话 |
-| | `save_messages_to_session(...)` | 消息落库 |
-| **工作目录** | `set_workdir(...)` / `get_workdir()` / `sync_working_directory(...)` | 工作目录读写与同步 |
-| **UI 控制** | `enter_exclusive_ui_mode(...)` / `exit_exclusive_ui_mode(...)` | 独占 UI 模式 |
-| | `hide_card(...)` | 隐藏卡片 |
-| | `notify(...)` | 弹 InfoBar |
-| **平台** | `send_to_platform(...)` | 向 IM 平台发消息 |
-| | `list_platform_sessions(...)` / `list_platforms()` | 平台会话与平台清单 |
-
-**用法**（有 ctx 的场景）：
-
-```python
-def my_card_context(ctx):
-    cfg = ctx["services"]["get_model_config"]()      # 或 ctx["capabilities"]["model.metadata"]
-    provider_cfg = ctx["services"]["get_provider_config"]("my-provider")
-```
-
-**注意分工**：这 19 个是「服务函数」，与 ability 池（`ctx["capabilities"]` 的声明能力）是两套东西。能力池按 manifest 声明裁剪、可审计；services 恒注入、不裁剪。**优先用 capabilities**，禁止用 services 绕过声明或权限。
-
-**统一原则**：这三层要动主程序内部结构，主程序重构时没有兼容承诺。文档不展开它们，是因为照着写出来的插件在主程序升级后大概率碎掉，而且碎得静默。
-
-如果你确实需要这三层能力：
-
-1. 先把主程序版本钉死：`plugin.json` 里写 `min_host_version` 和 `drifox.max_version`
-2. 在 README 明确写「本插件依赖宿主内部实现，不保证跨版本兼容」
-3. 用 `tests/` 里的真实用例做回归，别靠文档
+在有上下文的回调中读 `ctx["capabilities"]`。需要跨组件复用时，用 `services/__init__.py` 的 `apply(ctx)` 发布明确的操作，生命周期跟随服务作用域。使用方应声明准确的服务 ID 并在依赖就绪后绑定，见 [服务组件](services.md)。
 
 ### 覆盖系统实现的风险清单
 
@@ -168,8 +124,8 @@ registry.register_ui_module("message_output_selection", current_provider, plugin
 
 ### 参考
 
-- 契约：`app.plugins.contracts.ui_module`（可 import）
-- 契约：`app.plugins.contracts.ui_slots`（区域/槽位声明，可 import）
-- 注册表：`app.plugins.registries.ui_plugin_registry`（`register_ui_module` / `get_ui_module`）
+- 界面契约通过 `drifox_zero.sdk.UIModule` 导出。
+- 用当前前端公开的模块标识定位插槽。
+- `register_ui(registry)` 传入的注册表提供 `register_ui_module` 和 `get_ui_module`。
 - 全量扩展点：`ui.md` 的「UI 扩展点总表」
 - metadata 键：`metadata-keys.md`

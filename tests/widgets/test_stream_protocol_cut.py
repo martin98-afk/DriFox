@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.widgets import card_render_core as core
+from plugins.qt_frontend.widgets import card_render_core as core
 
 
 def test_cut_long_prefix_skips_plain_text(monkeypatch):

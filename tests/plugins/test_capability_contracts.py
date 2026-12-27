@@ -4,7 +4,7 @@ import pytest
 
 
 def test_level_values():
-    from app.plugins.contracts.capabilities import CapabilityLevel
+    from drifox_zero.contracts.capabilities import CapabilityLevel
 
     assert CapabilityLevel.HIGH.value == "high"
     assert CapabilityLevel.NONE.value == "none"
@@ -12,7 +12,7 @@ def test_level_values():
 
 
 def test_spec_is_frozen_and_defaults():
-    from app.plugins.contracts.capabilities import CapabilityLevel, CapabilitySpec
+    from drifox_zero.contracts.capabilities import CapabilityLevel, CapabilitySpec
 
     spec = CapabilitySpec(id="session.read", group="session", level=CapabilityLevel.MEDIUM, summary="读会话")
     assert spec.surfaces == frozenset({"ui"})
@@ -22,14 +22,14 @@ def test_spec_is_frozen_and_defaults():
 
 
 def test_pool_context_fields():
-    from app.plugins.contracts.capabilities import PoolContext
+    from drifox_zero.contracts.capabilities import PoolContext
 
     ctx = PoolContext(plugin="p1", surface="tool", registry=object())
     assert ctx.plugin == "p1" and ctx.surface == "tool"
 
 
 def test_pool_view_protocol_runtime_checkable():
-    from app.plugins.contracts.capabilities import CapabilityPoolView
+    from drifox_zero.contracts.capabilities import CapabilityPoolView
 
     class _Pool:
         def __contains__(self, k):

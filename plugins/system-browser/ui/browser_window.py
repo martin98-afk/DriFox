@@ -11,7 +11,7 @@ from PyQt5.QtCore import QBuffer, QIODevice, QStandardPaths, Qt, QTimer, QUrl, p
 from PyQt5.QtGui import QIcon, QImage, QPixmap
 from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 
-from app.plugins.sdk import caps_for, theme_manager
+from drifox_zero.sdk import caps_for, theme_manager
 
 from . import data
 from .browser_view import BrowserView

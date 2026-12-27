@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import QApplication
 
 app = QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.utils.design_tokens import Colors  # noqa: E402
+from plugins.qt_frontend.utils.design_tokens import Colors  # noqa: E402
 
 # 探针环境没有加载主题文件，Colors 停在深色 fallback（白字），白底上看不见文字。
 # 显式注入浅色（lumia）主题色值，让 grab 出的图反映真实浅色主题观感。
@@ -24,8 +24,8 @@ Colors.HOVER_BG = "rgba(37, 99, 235, 0.08)"
 Colors.INFO = "#2563eb"
 Colors.DIVIDER_COLOR = "rgba(0, 0, 0, 0.08)"
 
-from app.widgets.tab_panel import _project_icon_data  # noqa: E402
-from app.widgets.workspace_tree import (  # noqa: E402
+from plugins.qt_frontend.widgets.tab_panel import _project_icon_data  # noqa: E402
+from plugins.qt_frontend.widgets.workspace_tree import (  # noqa: E402
     KIND_PROJECT,
     KIND_SESSION,
     TreeNodeSpec,

@@ -7,10 +7,10 @@ from PyQt5.QtCore import QEvent, QObject, QPointF, Qt
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import QToolButton, QWidget
 
-from app.utils.motion import Animations
-from app.widgets import image_gallery
-from app.widgets.image_gallery import PreviewImage
-from app.widgets.image_lightbox import ImageLightbox
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets import image_gallery
+from plugins.qt_frontend.widgets.image_gallery import PreviewImage
+from plugins.qt_frontend.widgets.image_lightbox import ImageLightbox
 
 
 @pytest.fixture
@@ -163,7 +163,7 @@ def test_pending_decode_can_be_cancelled(view, qtbot, monkeypatch, cancel):
 
 
 def test_escape_during_save_discards_unclaimed_file(view, qtbot, tmp_path, monkeypatch):
-    from app.widgets import image_annotations
+    from plugins.qt_frontend.widgets import image_annotations
 
     entered, resume, ended = Event(), Event(), Event()
     threads = []
@@ -197,7 +197,7 @@ def test_escape_during_save_discards_unclaimed_file(view, qtbot, tmp_path, monke
 
 
 def test_save_failure_keeps_marks_and_allows_retry(view, qtbot, tmp_path, monkeypatch):
-    from app.widgets import image_annotations
+    from plugins.qt_frontend.widgets import image_annotations
 
     notices = []
     monkeypatch.setattr(image_annotations.QMessageBox, "warning", lambda *args: notices.append(args))

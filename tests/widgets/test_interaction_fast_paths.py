@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import QScrollArea, QWidget
 
 
 def test_history_split_publishes_only_complete_layout(qapp, qtbot):
-    from app.widgets.modules.chat_area_module import ChatMessageLayout
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
     from tests.widgets.test_history_jump_chunked_load import _make_win
 
     sizes = []
@@ -41,8 +41,8 @@ def test_history_split_publishes_only_complete_layout(qapp, qtbot):
 
 @pytest.mark.parametrize("line", ["~~~sVG", "```svg", "``` python", "```sql", "~~~svx"])
 def test_stream_chart_scan_matches_full_parser_after_every_chunk(line):
-    from app.widgets.card_render_core import _svg_stream_prefix
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_render_core import _svg_stream_prefix
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     viewer = SimpleNamespace(
         _streaming=True,
@@ -76,7 +76,7 @@ def test_stream_chart_scan_matches_full_parser_after_every_chunk(line):
 
 
 def test_model_refresh_skips_unchanged_rows_but_recolors_badges(qtbot, monkeypatch):
-    from app.widgets import capability_badges, model_list_edit_dialog
+    from plugins.qt_frontend.widgets import capability_badges, model_list_edit_dialog
 
     editor = model_list_edit_dialog.ModelListEditorWidget(["sample"])
     qtbot.addWidget(editor)

@@ -20,9 +20,9 @@ pytest.importorskip("PyQt5.QtWidgets")
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
-_CORE = _REPO_ROOT / "app" / "widgets" / "card_render_core.py"
-_VIEWERS = _REPO_ROOT / "app" / "widgets" / "card_viewers.py"
-_CARD = _REPO_ROOT / "app" / "widgets" / "message_card.py"
+_CORE = _REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "card_render_core.py"
+_VIEWERS = _REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
+_CARD = _REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "message_card.py"
 
 
 def _read(p: Path) -> str:
@@ -80,7 +80,7 @@ def test_reuse_resets_resizing_state():
 
 def test_set_doc_resizing_is_idempotent(monkeypatch):
     """状态未变时短路：重复 True 不重复下发（JS 幂等语义的 Python 侧守卫）。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     v = CodeWebViewer.__new__(CodeWebViewer)
     v._doc_resizing_state = False
@@ -98,7 +98,7 @@ def test_set_doc_resizing_is_idempotent(monkeypatch):
 
 def test_push_doc_resizing_silent_without_page(monkeypatch):
     """JS 未就绪 / page 为 None：静默跳过不抛（渲染尚未建页是合法时序）。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     v = CodeWebViewer.__new__(CodeWebViewer)
     monkeypatch.setattr(CodeWebViewer, "page", lambda self: None, raising=False)

@@ -6,10 +6,10 @@ from unittest.mock import Mock
 
 from PyQt5.QtCore import QObject
 
-from app.core.tools.tool_executor import ToolExecutor
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.core.workers.subagent_worker import SubAgentExecutor
-from app.tools import ToolResult
+from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.tool_runtime.toolkit import ToolResult
 
 
 def test_child_finishes_tool_before_parent_consumes_interjection(monkeypatch):

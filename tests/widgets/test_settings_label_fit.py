@@ -2,8 +2,8 @@
 
 import pytest
 
-from app.widgets.cards.settings.web_settings_page import SettingsWebPage
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 

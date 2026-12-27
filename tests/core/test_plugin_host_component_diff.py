@@ -13,8 +13,8 @@ reload_plugin_subsystems，而首拍组件的 rescan_plugin 已消费插件级 c
 
 import pytest
 
-from app.core.services.plugin_host_service import PluginHostService
-from app.plugins.managers.plugin_manager import PluginInfo
+from plugins.extension_host.host import PluginHostService
+from plugins.extension_host.managers.plugin_manager import PluginInfo
 
 
 def _make_host() -> PluginHostService:
@@ -102,7 +102,7 @@ class _FakeToolWatcher:
 
 class TestComponentRegistered:
     def test_tools_registered_via_loaded_memory(self, monkeypatch):
-        import app.plugins.loaders.plugin_tool_loader as ptl
+        import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
 
         monkeypatch.setattr(
             ptl, "ensure_plugin_tool_watcher", lambda: _FakeToolWatcher({"p1": {"t1"}}, [])
@@ -112,7 +112,7 @@ class TestComponentRegistered:
 
     def test_tools_unregistered_falls_back_to_registry(self, monkeypatch):
         """_loaded 记忆失真（空）时以注册表实际内容兜底"""
-        import app.plugins.loaders.plugin_tool_loader as ptl
+        import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
 
         entries = [_FakeToolRegistryEntry("plugin:p1"), _FakeToolRegistryEntry("builtin:x")]
         monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: _FakeToolWatcher({}, entries))
@@ -121,7 +121,7 @@ class TestComponentRegistered:
         assert host._component_registered("p2", "tools") is False
 
     def test_providers_via_registry_sources(self, monkeypatch):
-        import app.plugins.loaders.provider_loader as pl
+        import plugins.conversation_engine.loaders.provider_loader as pl
 
         class _FakeProviderWatcher:
             class _registry:
@@ -133,7 +133,7 @@ class TestComponentRegistered:
         assert host._component_registered("p8", "providers") is False
 
     def test_ui_via_is_loaded(self, monkeypatch):
-        import app.plugins.registries.ui_plugin_registry as uir
+        import plugins.qt_frontend.ui_plugin_registry as uir
 
         class _FakeUIReg:
             is_loaded = staticmethod(lambda name: name == "loaded-ui")
@@ -148,7 +148,7 @@ class TestComponentRegistered:
         assert host._component_registered("any", "storages") is None
 
     def test_watcher_missing_returns_none(self, monkeypatch):
-        import app.plugins.loaders.plugin_tool_loader as ptl
+        import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
 
         monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: None)
         host = _make_host()

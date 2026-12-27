@@ -42,13 +42,13 @@ import re
 import textwrap
 from pathlib import Path
 
-from app.widgets.message_card import (
+from plugins.qt_frontend.widgets.message_card import (
     _inject_tool_blocks,
     _render_tool_streaming_block,
     render_tool_block,
 )
 
-_VIEWER_SRC = (Path(__file__).resolve().parents[2] / "app/widgets/card_viewers.py").read_text(encoding="utf-8")
+_VIEWER_SRC = (Path(__file__).resolve().parents[2] / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
 _RENDER_SRC = inspect.getsource(_render_tool_streaming_block)
 
 # 未闭合 <tool>（无 </tool>），无 tool_call_id 字段
@@ -111,7 +111,7 @@ class TestStreamingBlockHasIdentity:
 
     def test_unclosed_injection_suppressed_by_fingerprint(self):
         """suppress 命中（同名同参工具已完成）→ 占位不产出（防照抄重复）。"""
-        from app.widgets.card_render_core import _tool_fingerprint
+        from plugins.qt_frontend.widgets.card_render_core import _tool_fingerprint
 
         suppress = frozenset({_tool_fingerprint("read_file", {"path": "app/main.py"})})
         out = _inject_tool_blocks(_UNCLOSED_NO_ID, completed=False, compact=True, suppress=suppress)

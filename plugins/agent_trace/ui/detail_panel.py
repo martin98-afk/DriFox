@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import QTimer, QRect, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen
-from app.plugins.sdk import install_fast_wheel
+from drifox_zero.sdk import install_fast_wheel
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,

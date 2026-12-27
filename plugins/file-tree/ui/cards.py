@@ -11,7 +11,7 @@
 - 主题色跟随主程序
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 import hashlib
@@ -56,7 +56,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     BodyLabel,
     MaskDialogBase,
     ScrollArea,
@@ -64,8 +64,8 @@ from app.plugins.sdk import (
     TransparentToolButton,
     isDarkTheme,
 )
-from app.plugins.sdk import AppIcon, ThemeIcon
-from app.plugins.sdk import WorkspaceSelector, caps_for, pool_for
+from drifox_zero.sdk import AppIcon, ThemeIcon
+from drifox_zero.sdk import WorkspaceSelector, caps_for, pool_for
 
 from .global_preview import GlobalPreviewDialog
 from .openwith import (
@@ -154,7 +154,7 @@ def _on_solid(bg: str) -> str:
     真黑类主题（true-black / amoled-black 等）把 accent 定为纯白，
     按钮再写死白字就是白底白字。由主程序 token 统一判定，插件不自己拍阈值。
     """
-    from app.plugins.sdk import readable_text_on
+    from drifox_zero.sdk import readable_text_on
 
     return readable_text_on(bg, "#ffffff")
 
@@ -505,7 +505,7 @@ class PreviewTabPage(QWidget):
             self._colors = _make_colors_from_context(ctx)
         # 滚动条用主程序统一视觉语言（与树卡片内预览同口径）
         try:
-            from app.plugins.sdk import get_unified_scrollbar_style
+            from drifox_zero.sdk import get_unified_scrollbar_style
 
             scrollbar_qss = get_unified_scrollbar_style()
         except Exception:
@@ -1297,7 +1297,7 @@ class FileTreeCard(QWidget):
         tc_hex = self._colors["text"].name()
         # 滚动条用主程序统一视觉语言（细圆角半透明条），树 / 预览文本视图共用
         try:
-            from app.plugins.sdk import get_unified_scrollbar_style
+            from drifox_zero.sdk import get_unified_scrollbar_style
 
             scrollbar_style = get_unified_scrollbar_style()
         except Exception:
@@ -2590,7 +2590,7 @@ class FileTreeCard(QWidget):
         """推进「待定位路径」：逐层展开未加载的祖先目录，就绪后定位选中
 
         首次打开工作台时页面刚构建、根扫描尚未落地，树里连目标节点都还没有；
-        深层文件（``app/core/store/x.py``）更要逐层扫描才能建出节点。所以定位
+        深层文件（``plugins/session_storage/store/x.py``）更要逐层扫描才能建出节点。所以定位
         是异步的：这里只推进一层（请求扫描最深未加载的祖先目录），由扫描回调
         ``_on_lazy_scan_done`` 再次推进，直到 ``_reveal_in_tree`` 命中。
 
@@ -2864,7 +2864,7 @@ class FileTreeCard(QWidget):
     def _notify(self, message: str, kind: str = "warning") -> None:
         """轻提示（ui.notify 不可用时只记日志，不弹原生框打断）"""
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             notify = caps_for("ui.notify", plugin="file-tree", surface="ui")
             if notify is not None:
@@ -2982,7 +2982,7 @@ class FileTreeCard(QWidget):
     def _in_horizontal_dock(self) -> bool:
         """是否停靠在左/右横向停靠区（容器沿宽度轴折叠）"""
         try:
-            from app.plugins.sdk import ContainerType
+            from drifox_zero.sdk import ContainerType
 
             ct = getattr(self.parent(), "container_type", None)
             return ct in (ContainerType.LEFT, ContainerType.RIGHT)

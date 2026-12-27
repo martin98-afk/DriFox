@@ -8,7 +8,7 @@
 
 import pytest
 
-from app.widgets.bottom_input_area import SendableTextEdit
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
 
 @pytest.fixture()

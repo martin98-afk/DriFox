@@ -6,13 +6,12 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.core.services.plugin_host_service import PluginHostService
+from plugins.extension_host.host import PluginHostService
 
 
 def _make_host():
     """构造脱离单例/生命周期约束的 PluginHostService 实例（纯插件分派测试用）"""
     svc = PluginHostService.__new__(PluginHostService)
-    QObject.__init__(svc)
     svc._agent_manager = None
     return svc
 
@@ -21,12 +20,13 @@ def _make_host():
 def kernel_env(monkeypatch, tmp_path):
     """隔离环境：空 PluginManager + 独立 reloader 注册表
 
-    注入方式：monkeypatch `app.plugins.kernel._registry` 为本次 fixture 的独立 reg，
+    注入方式：monkeypatch `drifox_zero.kernel._registry` 为本次 fixture 的独立 reg，
     并在该 reg 上注册内置 reloader（builtin_reloaders 可能在 import 时已注册到旧表，
     这里直接绑到 fixture 的 reg，确保 registry.reload() 命中）。
     """
-    from app.plugins import builtin_reloaders, kernel as kernel_mod
-    from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext
+    from plugins.extension_host import builtin_reloaders
+    from drifox_zero import kernel as kernel_mod
+    from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext
 
     reg = ComponentReloaderRegistry()
     monkeypatch.setattr(kernel_mod, "_registry", reg)
@@ -49,14 +49,14 @@ def kernel_env(monkeypatch, tmp_path):
 def test_dispatch_via_registry(kernel_env, monkeypatch):
     """经注册表分派：themes 组件 → 自定义 reloader 被调用"""
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     calls = []
     reg.register("themes", lambda ctx: calls.append(ctx.component) or True)
 
     backend = _make_host()  # 跳过 __init__（不做真实初始化）
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -86,7 +86,7 @@ def test_dispatch_deleted_plugin_triggers_cleanup_path(kernel_env, monkeypatch):
     # 被外层 except 吞掉，删除清理段永远走不到（54e8a4cf 引入的测试回归）。
     fake_pm.get_plugin.side_effect = [fake_plugin, None, None]
 
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     seen = []
     reg.register("themes", lambda ctx: seen.append(("themes", ctx.plugin is None)) or True)
@@ -98,7 +98,7 @@ def test_dispatch_deleted_plugin_triggers_cleanup_path(kernel_env, monkeypatch):
     backend._watcher_dedup_cache = {}
     backend._agent_manager = MagicMock()  # builtin_reloaders._RUNTIME 注入前占位（实际不被命中）
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -113,7 +113,7 @@ def test_dispatch_deleted_plugin_triggers_cleanup_path(kernel_env, monkeypatch):
 def test_unknown_component_skipped(kernel_env, monkeypatch):
     """未知组件：注册的 bogus reloader 完全不被调用（plugin=None 删除路径也不命中）"""
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     # 故意注册一个 bogus 名字的 reloader — 验证注册表 dispatch 不会误派给它
     calls = []
@@ -121,7 +121,7 @@ def test_unknown_component_skipped(kernel_env, monkeypatch):
 
     backend = _make_host()
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -143,14 +143,14 @@ def test_agents_dispatch_marks_hooks_and_commands(kernel_env, monkeypatch):
     fake_plugin.components = {"agents": True, "hooks": True, "commands": True}
     fake_plugin.has_component = lambda c: fake_plugin.components.get(c, False)
 
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     calls = []
     reg.register("agents", lambda ctx: calls.append(ctx.component) or 3)
 
     backend = _make_host()
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -168,8 +168,8 @@ def test_delete_path_iterates_by_component_order(kernel_env, monkeypatch):
     会让 commands reloader 误跑在 cleanup 之后导致状态漂移）。本测试断言删除段遍历序与
     kernel.COMPONENT_ORDER 一致，且所有声明组件都收到 ctx.plugin is None 的清理调用。
     """
-    from app.plugins import builtin_reloaders
-    from app.plugins import kernel as kernel_mod
+    from plugins.extension_host import builtin_reloaders
+    from drifox_zero import kernel as kernel_mod
 
     reg, fake_pm = kernel_env
     # 关键：禁用 builtin 内置 reloader（避免 agents→commands 等副作用污染 seen 列表）
@@ -191,12 +191,12 @@ def test_delete_path_iterates_by_component_order(kernel_env, monkeypatch):
     for comp in kernel_mod.COMPONENT_ORDER:
         reg.register(comp, lambda ctx, _c=comp: seen.append(_c) or True)
 
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     backend = _make_host()
     backend._watcher_dedup_cache = {}
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -215,7 +215,7 @@ def test_reload_plugin_targeted_dispatches_manifest(kernel_env, monkeypatch):
     会重载全部插件的 hooks/agents/commands；targeted 门面必须走精准路径。
     """
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     backend = _make_host()
     calls: list = []
@@ -227,7 +227,7 @@ def test_reload_plugin_targeted_dispatches_manifest(kernel_env, monkeypatch):
 def test_reload_plugin_targeted_empty_falls_back_to_full(kernel_env, monkeypatch):
     """reload_plugin_targeted(空名) → 回退全量 reload_plugin_subsystems（防御）"""
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     backend = _make_host()
     calls: list = []
@@ -244,7 +244,7 @@ def test_reload_plugin_targeted_emits_plugin_changed(kernel_env, monkeypatch):
     watcher 抑制解除后的 fallback 事件组件归类常为 root（ui=False）顶替不了。
     """
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     fake_plugin = fake_pm.get_plugin.return_value
     fake_plugin.components = {"ui": True}
@@ -259,11 +259,11 @@ def test_reload_plugin_targeted_emits_plugin_changed(kernel_env, monkeypatch):
     )
     monkeypatch.setattr(ChatBackend, "_active_instances", [])
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
     # 隔离 UI 注册表单例：ui reloader 的 reload_plugin 不做真实加载
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: MagicMock()))
 
@@ -283,7 +283,7 @@ def test_reload_plugin_subsystems_diff_precise(kernel_env, monkeypatch):
     卸载一个插件会波及全部插件；现改为逐插件精准处理。
     """
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     class _FakeDiffPlugin:
         def __init__(self, name, components):
@@ -301,7 +301,7 @@ def test_reload_plugin_subsystems_diff_precise(kernel_env, monkeypatch):
     seen: list = []
     cleanup_calls: list = []
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -331,11 +331,11 @@ def test_reload_plugin_subsystems_diff_precise(kernel_env, monkeypatch):
 def test_reload_plugin_subsystems_no_diff_skips(kernel_env, monkeypatch):
     """reload_plugin_subsystems 无变更时不重载任何子系统（零浪费）"""
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     fake_pm.rescan.return_value = {"added": [], "removed": [], "changed": []}
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 
@@ -358,11 +358,11 @@ def test_reload_plugin_subsystems_no_diff_skips(kernel_env, monkeypatch):
 def test_reload_plugin_subsystems_force_full(kernel_env, monkeypatch):
     """reload_plugin_subsystems(force_full=True) 保留全量语义（设置按钮显式操作）"""
     reg, fake_pm = kernel_env
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     fake_pm.rescan.return_value = {"added": [], "removed": [], "changed": []}
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         staticmethod(lambda: fake_pm),
     )
 

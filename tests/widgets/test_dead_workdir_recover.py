@@ -24,7 +24,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_window(current_workdir=None, memory_manager=None):
@@ -81,7 +81,7 @@ class TestRecoverDeadWorkdir:
         root = tmp_path / "workspaces"
         root.mkdir()
         dead = root / "codegraph"
-        monkeypatch.setattr("app.main_widget.get_default_workspaces_dir", lambda *a: root)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_default_workspaces_dir", lambda *a: root)
 
         win = _make_window()
         assert win._recover_dead_workdir("codegraph", str(dead)) == str(dead)
@@ -98,7 +98,7 @@ class TestRecoverDeadWorkdir:
         custom_root.mkdir()
         dead = builtin_root / "old-project"
         monkeypatch.setattr(
-            "app.main_widget.get_default_workspaces_dir",
+            "plugins.foundation.utils.app_paths.get_default_workspaces_dir",
             lambda override="": custom_root if override else builtin_root,
         )
 

@@ -52,7 +52,7 @@ def _sample(window, stage):
 @pytest.mark.perf
 @pytest.mark.skipif(os.environ.get("DRIFOX_HISTORY_IDLE_CPU") != "1", reason="按需运行离屏静置 CPU 基准")
 def test_long_history_idle_cpu(ui_app, qtbot):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     chat = ui_app["chat_window"]
     window = ui_app["tm"]

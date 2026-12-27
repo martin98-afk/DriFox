@@ -40,7 +40,7 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 @pytest.fixture()
 def viewer(qtbot):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     try:
         v = CodeWebViewer()
@@ -225,12 +225,12 @@ def test_skeleton_assets_wired():
     import os
 
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    src = io.open(os.path.join(root, "app", "widgets", "card_viewers.py"), encoding="utf-8").read()
+    src = io.open(os.path.join(root, "plugins", "qt_frontend", "widgets", "card_viewers.py"), encoding="utf-8").read()
     assert "max-height: var(--dfx-body-max-h," in src, "body max-height 必须走 CSS 变量"
     assert "{_BODY_HEIGHT_CAP_JS}" in src, "骨架必须注入 _dfxSetBodyMaxH"
 
-    core = io.open(os.path.join(root, "app", "widgets", "card_render_core.py"), encoding="utf-8").read()
+    core = io.open(os.path.join(root, "plugins", "qt_frontend", "widgets", "card_render_core.py"), encoding="utf-8").read()
     assert "window._dfxSetBodyMaxH = function" in core
-    from app.widgets.card_render_core import _SKELETON_CACHE_VERSION
+    from plugins.qt_frontend.widgets.card_render_core import _SKELETON_CACHE_VERSION
 
     assert _SKELETON_CACHE_VERSION >= 46, "骨架 CSS/JS 资产变更后必须 +1 版本号"

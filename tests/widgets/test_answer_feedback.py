@@ -4,9 +4,9 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QSignalSpy, QTest
 from PyQt5.QtWidgets import QLabel
 
-from app.utils.motion import Animations
-from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
-from app.widgets.cards.floating.queue_message_card import QueueMessageCard
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
 
 
 def _show_panel(qtbot, questions):

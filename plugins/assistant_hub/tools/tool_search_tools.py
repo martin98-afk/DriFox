@@ -20,7 +20,7 @@ from typing import Any
 
 from loguru import logger
 
-from app.plugins.sdk import CapabilityIndex, ToolResult, normalize_tool_name, tool_registry_api
+from drifox_zero.sdk import CapabilityIndex, ToolResult, normalize_tool_name, tool_registry_api
 
 GROUP_TOOL_SEARCH = "工具搜索"
 
@@ -185,7 +185,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
 
     if allowed("skill"):
         try:
-            from app.plugins.sdk import get_local_skills
+            from drifox_zero.sdk import get_local_skills
 
             for skill in get_local_skills(project_dir=ctx.get("workdir") or None) or ():
                 name = skill.get("qualified_name") or skill.get("name")

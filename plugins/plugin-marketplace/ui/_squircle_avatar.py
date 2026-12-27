@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """SquircleAvatar — 椭方块形插件头像
 
-仿照 app/widgets/square_avatar.py 的 _SquareAvatar 实现：纯色圆角矩形 +
+仿照 plugins/qt_frontend/widgets/square_avatar.py 的 _SquareAvatar 实现：纯色圆角矩形 +
 自适应字色加粗缩写。用于插件列表行，每个插件得到唯一的视觉标识（颜色由
 名称 CRC32 哈希而来，缩写由智能规则提取）。
 
@@ -9,11 +9,11 @@
 （最低 20px）。字号变化时调用 set_font_size() 实时更新。
 
 闭包约束（来自 plugin-manager 注释）：
-- 不导入 app.core 或 app.widgets
-- 不导入 app.utils.utils（避免与 Settings 单例耦合）
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets
+- 不导入 plugins.foundation.utils.utils（避免与 Settings 单例耦合）
 - 仅依赖 PyQt5 + stdlib
 
-配色与宿主同源：色彩算法与 ``app.utils.project_meta.get_project_color`` 保持
+配色与宿主同源：色彩算法与 ``plugins.foundation.utils.project_meta.get_project_color`` 保持
 一致（含主题感知明度）。为避免模块级耦合，走**函数内延迟导入 + 本地回退**：
 宿主可用时直接复用其实现（消除双份算法漂移），不可用时回退本模块内联实现。
 """
@@ -30,7 +30,7 @@ from PyQt5.QtGui import QColor, QImage, QImageReader, QPainter, QPixmap
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PyQt5.QtSvg import QSvgRenderer, QSvgWidget
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
-from app.plugins.sdk import isDarkTheme
+from drifox_zero.sdk import isDarkTheme
 
 
 # ── 尺寸自适应常量 ──────────────────────────────────
@@ -212,7 +212,7 @@ def extract_initials(name: str) -> str:
 def name_color(name: str, alpha: int = 255) -> str:
     """根据插件名计算固定 RGBA 颜色（HSL 全空间哈希 + 主题感知明度）
 
-    与宿主 ``app.utils.project_meta.get_project_color`` 完全同源：优先委托
+    与宿主 ``plugins.foundation.utils.project_meta.get_project_color`` 完全同源：优先委托
     宿主实现（含主题感知明度求解），宿主不可用时回退本地等价实现。
     历史上本函数是宿主算法的逐字副本（注释「算法完全一致」），双份实现
     在配色规则演进时会漂移；改为委托后单点维护。
@@ -222,7 +222,7 @@ def name_color(name: str, alpha: int = 255) -> str:
     随机化影响）。
     """
     try:
-        from app.plugins.sdk import get_project_color
+        from drifox_zero.sdk import get_project_color
 
         return get_project_color(name, alpha=alpha)
     except Exception:
@@ -240,7 +240,7 @@ def name_color(name: str, alpha: int = 255) -> str:
 def _avatar_text_color(color: str) -> QColor:
     """缩写字色恒白（用户决策 2026-10-12，与宿主 _SquareAvatar 同规）
 
-    宿主 ``app.utils.project_meta.contrast_text_color`` 已随恒白决策删除：
+    宿主 ``plugins.foundation.utils.project_meta.contrast_text_color`` 已随恒白决策删除：
     项目色被 get_project_color 双向 clamp 压进白字可读带（浅档白字≥5.1 /
     深档≥3.5），恒白即可读；自适应黑白曾致深色档头像出黑字。
     """

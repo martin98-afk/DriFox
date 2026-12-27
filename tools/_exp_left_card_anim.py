@@ -24,10 +24,10 @@ from PyQt5.QtWidgets import QApplication, QWidget
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication(["exp"])
 
-from app.widgets.custom_title_bar import TabIndicatorController  # noqa: E402
-from app.widgets.tab_manager_window import TabManagerWindow, _ContentStack  # noqa: E402
-from app.widgets.cards.card_container import CardContainer  # noqa: E402
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry  # noqa: E402
+from plugins.qt_frontend.widgets.custom_title_bar import TabIndicatorController  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow, _ContentStack  # noqa: E402
+from plugins.qt_frontend.widgets.cards.card_container import CardContainer  # noqa: E402
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry  # noqa: E402
 
 TRACE = False
 

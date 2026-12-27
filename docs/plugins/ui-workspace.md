@@ -144,7 +144,7 @@ def register_ui(registry):
 
 ### Pivot 交互
 
-`CardStackContainer`（`app/widgets/cards/card_stack_container.py`）使用 app.ui.Pivot + QStackedWidget 渲染多卡：
+`CardStackContainer`（`plugins/qt_frontend/widgets/cards/card_stack_container.py`）使用 plugins.qt_frontend.qt.Pivot + QStackedWidget 渲染多卡：
 
 - 默认 order = 注册顺序
 - 点击 Pivot 切换激活卡，触发 `set_active_card`（仅状态切换，无 show/hide 回调风暴）
@@ -166,7 +166,7 @@ def register_ui(registry):
 ### 注册
 
 ```python
-from app.plugins.contracts.ui_page import WorkspacePageInfo
+from drifox_zero.sdk import WorkspacePageInfo
 
 def register_ui(registry):
     registry.register_workspace_page(
@@ -425,7 +425,7 @@ Servo 0.8 的插件视图支持中文输入法、触控笔与多点触摸、网�
 
 Windows 上，插件 WebView 页面里 .app-head 自动作为可拖动标题区；自定义标题行可添加 data-drifox-titlebar。按钮、输入框、链接、页签和可编辑区域仍按页面原有方式交互。标题区按住拖动可移动主窗口，双击可在最大化与还原间切换。
 
-新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
+新插件可通过 `from drifox_zero.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
 
 插件可在调用 `setHtml` 前通过 `view.page().setWebChannel(channel)` 注册 Qt WebChannel。宿主为生成的文档提供 `qt.webChannelTransport` 和 Qt 自带的 qwebchannel.js 客户端，重新导航会断开旧文档。HTTP(S) 网页与直接打开的文件均在通道之外。大文档可直接传入 `setHtml`，相对资源可通过本地目录基址解析。
 

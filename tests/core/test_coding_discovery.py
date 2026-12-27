@@ -9,16 +9,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.context.budget import resolve_context_budget
-from app.core.conversation.chat_session import ChatSession
-from app.core.infra.token_estimator import count_tools_tokens
-from app.core.tools.tool_executor import ToolExecutor
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-from app.plugins.session_events import TurnEvents
-from app.tools import compact_tool_schemas
-from app.tools.tool_loading import project_tools, fit_tool_budget
+from plugins.conversation_engine.core.context.budget import resolve_context_budget
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.foundation.infra.token_estimator import count_tools_tokens
+from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+from plugins.conversation_engine.session_events import TurnEvents
+from plugins.tool_runtime.toolkit import compact_tool_schemas
+from plugins.tool_runtime.toolkit.tool_loading import project_tools, fit_tool_budget
 from plugins.assistant_hub.tools import schema_filter
 from tests.core.test_capability_learning import lab as lab
 
@@ -195,7 +195,7 @@ for _tool, _queries in {
 
 @pytest.fixture
 def coding(lab, monkeypatch, tmp_path):
-    from app.tools.tool_name_mapper import ToolNameMapper
+    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
 
     for attr in ("_alias_map_cache", "_alias_map_version", "_reverse_map", "_reverse_version"):
         monkeypatch.setattr(ToolNameMapper, attr, getattr(ToolNameMapper, attr))
@@ -453,9 +453,9 @@ def test_real_or_invalid_checks_are_not_discarded(coding, checks):
 
 def test_forwarded_local_png_reaches_visual_context(coding, tmp_path, monkeypatch):
     import base64
-    from app.core.store.session_repository import revive_vision_image_refs
+    from plugins.session_storage.store.session_repository import revive_vision_image_refs
 
-    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     source = Path(__file__).resolve().parents[2] / "images" / "drifoxlogo.png"
     (tmp_path / "demo.png").write_bytes(source.read_bytes())
     worker = OpenAIChatWorker(
@@ -480,14 +480,14 @@ def test_forwarded_local_png_reaches_visual_context(coding, tmp_path, monkeypatc
 
 
 def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatch, qapp):
-    from app.core.engines.ui.engine import UIEngine
-    from app.utils.config import Settings
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.foundation.utils.config import Settings
 
     config = {"模型名称": "gpt-4o", "声明_支持图像": True, "context_limit": 4096}
     coding.cfg.mcp_enabled = SimpleNamespace(value=False)
     coding.cfg.ai_capability_management = coding.setting
     monkeypatch.setattr(Settings, "get_instance", lambda: coding.cfg)
-    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     source = Path(__file__).resolve().parents[2] / "images" / "drifoxlogo.png"
     (tmp_path / "demo.png").write_bytes(source.read_bytes())
     session = ChatSession()

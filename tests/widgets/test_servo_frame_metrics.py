@@ -2,7 +2,7 @@
 
 import json
 
-from app.widgets.servo_view import ServoView
+from plugins.qt_frontend.widgets.servo_view import ServoView
 
 
 def test_qimage_stage_metrics_are_bounded_and_reported(qtbot, monkeypatch):
@@ -61,7 +61,7 @@ def test_structured_console_batches_are_forwarded(qtbot):
 def test_inspector_console_stream_redacts_sensitive_values(qtbot):
     import pytest
 
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     host = servo_host_path()
     if host is None:
@@ -87,7 +87,7 @@ def test_inspector_console_stream_redacts_sensitive_values(qtbot):
 def test_live_frame_metrics_cover_servo_and_transport(qtbot, monkeypatch):
     import pytest
 
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     host = servo_host_path()
     if host is None:

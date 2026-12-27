@@ -3,8 +3,8 @@ from pathlib import Path
 from PyQt5.QtCore import QUrl
 from PyQt5.QtGui import QImage, QPixmap
 
-from app.plugins.contracts.tool_result_view import Image, ResultView
-from app.widgets.image_gallery import build_session_gallery, collect_session_preview_images
+from plugins.qt_frontend.contracts.tool_result_view import Image, ResultView
+from plugins.qt_frontend.widgets.image_gallery import build_session_gallery, collect_session_preview_images
 
 
 def _png(path, color, size=(20, 14)):
@@ -141,8 +141,8 @@ def test_collect_read_image_from_unrendered_tool_message(tmp_path):
 def test_show_image_preview_passes_session_gallery(tmp_path, qapp, monkeypatch):
     from PyQt5.QtWidgets import QWidget
 
-    from app.widgets import card_viewers
-    from app.widgets import image_lightbox
+    from plugins.qt_frontend.widgets import card_viewers
+    from plugins.qt_frontend.widgets import image_lightbox
 
     a = _png(tmp_path / "a.png", 0xFF0000)
     b = _png(tmp_path / "b.png", 0x00FF00)

@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """thread_guard 看门狗骨架测试（#2.8 清单 3）"""
 
-from app.utils.thread_guard import (
+from plugins.qt_frontend.utils.thread_guard import (
     _STUCK_TIMEOUT_S,
     _WATCHDOG_INTERVAL_S,
     _scan_stuck_threads,
-    _watchdog_thread,
     install_guard,
     start_watchdog,
 )
@@ -22,6 +21,8 @@ def test_watchdog_starts_idempotently():
     install_guard()
     start_watchdog()
     start_watchdog()  # 第二次幂等
+    from plugins.qt_frontend.utils.thread_guard import _watchdog_thread
+
     assert _watchdog_thread is not None
     assert _watchdog_thread.is_alive()
     assert _watchdog_thread.daemon is True
@@ -40,7 +41,7 @@ def test_watchdog_tolerates_deleted_cpp_thread(qapp):
     from PyQt5.QtCore import QThread as _QThread
     from PyQt5.QtWidgets import QApplication
 
-    from app.utils import thread_guard as tg
+    from plugins.qt_frontend.utils import thread_guard as tg
 
     tg.install_guard()
     t = _QThread()
@@ -82,7 +83,7 @@ def _make_fake_running_thread():
 
 def test_atexit_cleanup_requests_interruption_quit_wait(qapp, monkeypatch):
     """atexit 清理：存活线程按序收到 requestInterruption/quit/wait(500)。"""
-    from app.utils import thread_guard as tg
+    from plugins.qt_frontend.utils import thread_guard as tg
 
     tg.install_guard()
     t = _make_fake_running_thread()
@@ -101,7 +102,7 @@ def test_atexit_cleanup_requests_interruption_quit_wait(qapp, monkeypatch):
 
 def test_atexit_cleanup_order_interrupt_first(qapp, monkeypatch):
     """清理顺序必须 interrupt → quit → wait：先给业务层中断检查点机会。"""
-    from app.utils import thread_guard as tg
+    from plugins.qt_frontend.utils import thread_guard as tg
 
     t = _make_fake_running_thread()
     monkeypatch.setattr(tg, "_cpp_alive", lambda obj: True)
@@ -119,7 +120,7 @@ def test_atexit_cleanup_order_interrupt_first(qapp, monkeypatch):
 
 def test_atexit_cleanup_skips_dead_cpp_thread(qapp, monkeypatch):
     """C++ 侧已析构的条目被跳过：不得触碰线程方法（触了就 RuntimeError）。"""
-    from app.utils import thread_guard as tg
+    from plugins.qt_frontend.utils import thread_guard as tg
 
     t = _make_fake_running_thread()
     monkeypatch.setattr(tg, "_cpp_alive", lambda obj: False)
@@ -135,7 +136,7 @@ def test_atexit_cleanup_skips_dead_cpp_thread(qapp, monkeypatch):
 
 def test_atexit_cleanup_never_terminates_deletes(qapp, monkeypatch):
     """清理绝不 terminate/deleteLater/setParent：这些是退出期另一条 qFatal 链。"""
-    from app.utils import thread_guard as tg
+    from plugins.qt_frontend.utils import thread_guard as tg
 
     t = _make_fake_running_thread()
     monkeypatch.setattr(tg, "_cpp_alive", lambda obj: True)
@@ -178,7 +179,7 @@ def test_run_overridden_thread_interruptible(qapp):
         assert w.wait(1000), "中断后线程应在 1s 内自然退出（M6 检查点生效）"
         assert w.steps > 0
     finally:
-        from app.utils import thread_guard as _tg
+        from plugins.qt_frontend.utils import thread_guard as _tg
 
         # 兜底：断言失败路径也不能留活线程（否则解释器退出 qFatal，恰为本任务要根除的链）
         w.requestInterruption()
@@ -188,7 +189,7 @@ def test_run_overridden_thread_interruptible(qapp):
 
 def test_atexit_cleanup_budget_warning(caplog, monkeypatch):
     """总时长超预算（默认 1s）时输出 WARNING（监控口径）。"""
-    from app.utils import thread_guard as tg
+    from plugins.qt_frontend.utils import thread_guard as tg
 
     t = _make_fake_running_thread()
     monkeypatch.setattr(tg, "_cpp_alive", lambda obj: True)
@@ -217,7 +218,7 @@ def test_cross_thread_qthread_creation_no_self_recursion(qapp, caplog):
     """
     import threading as _th
 
-    from app.utils import thread_guard as tg
+    from plugins.qt_frontend.utils import thread_guard as tg
 
     tg.install_guard()
     result = {}

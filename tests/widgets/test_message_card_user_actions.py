@@ -8,8 +8,8 @@ role=assistant 仅渲染在助手页脚按钮组；both 双端渲染。
 from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QToolButton
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _fresh_reg() -> UIPluginRegistry:

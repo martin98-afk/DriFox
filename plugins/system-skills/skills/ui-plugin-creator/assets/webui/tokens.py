@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Animations,
     BorderRadius,
     Colors,
@@ -143,7 +143,7 @@ def font_css() -> str:
     `get_font_family_css()` 必须一起给：只写 font-size 的话页面用的是
     Servo 默认字体，用户在外观里换字体完全不生效。
     """
-    from app.plugins.sdk import get_font_family_css
+    from drifox_zero.sdk import get_font_family_css
 
     return f"body {{ {get_font_family_css()} font-size: {scale_font_size(13)}px; }}"
 

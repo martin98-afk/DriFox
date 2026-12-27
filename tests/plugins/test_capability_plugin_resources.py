@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.plugins.capabilities.providers import ui_core
+from plugins.tool_runtime.capabilities import ui_core as tool_providers
+from plugins.foundation.capabilities import ui_core
 
 CTX = SimpleNamespace(plugin="demo")
 
@@ -40,7 +41,7 @@ class _FakeStore:
 @pytest.fixture()
 def store(monkeypatch):
     fake = _FakeStore()
-    monkeypatch.setattr("app.plugins.managers.plugin_config_store.PluginConfigStore", lambda: fake)
+    monkeypatch.setattr("plugins.extension_host.managers.plugin_config_store.PluginConfigStore", lambda: fake)
     return fake
 
 
@@ -60,7 +61,7 @@ def test_plugin_config_write_rejects_undeclared(store):
 
 
 def test_config_keys_are_scoped_and_batch_is_atomic(monkeypatch, store):
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     info = SimpleNamespace(manifest={"config_keys": ["provider", "state"]})
     monkeypatch.setattr(PluginManager, "get_plugin", lambda self, name: info if name == "demo" else None)
@@ -108,7 +109,7 @@ class _FakeSecret:
 @pytest.fixture()
 def keyring(monkeypatch):
     fake = _FakeSecret()
-    monkeypatch.setattr("app.utils.secret_store.SecretStore", lambda: fake)
+    monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore", lambda: fake)
     return fake
 
 
@@ -208,7 +209,7 @@ def inline_post(monkeypatch):
         fn()
         return True
 
-    monkeypatch.setattr("app.plugins.capabilities.providers.ui_core.post_to_main", _post)
+    monkeypatch.setattr("plugins.foundation.capabilities.ui_core.post_to_main", _post)
     return calls
 
 
@@ -272,7 +273,7 @@ _SCHEMA = {"type": "function", "function": {"name": "demo_tool", "description": 
 
 @pytest.fixture()
 def tool_registry(monkeypatch):
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", registry)
@@ -280,14 +281,14 @@ def tool_registry(monkeypatch):
 
 
 def test_tool_register_forces_plugin_source(tool_registry):
-    register = ui_core._tool_register(None, CTX)
+    register = tool_providers._tool_register(None, CTX)
 
     assert register("demo_tool", _SCHEMA, impl=lambda: "ok", danger="safe") is True
     assert tool_registry.get("demo_tool").source == "plugin:demo"
 
 
 def test_tool_register_requires_danger(tool_registry):
-    register = ui_core._tool_register(None, CTX)
+    register = tool_providers._tool_register(None, CTX)
 
     # registry 强制插件工具显式声明 danger；能力层默认 safe 是显式传的，
     # 这里只验非法值被拒
@@ -295,15 +296,15 @@ def test_tool_register_requires_danger(tool_registry):
 
 
 def test_tool_unregister_only_own_tools(tool_registry):
-    ui_core._tool_register(None, CTX)("demo_tool", _SCHEMA, impl=lambda: "ok")
+    tool_providers._tool_register(None, CTX)("demo_tool", _SCHEMA, impl=lambda: "ok")
 
-    assert ui_core._tool_unregister(None, SimpleNamespace(plugin="other"))("demo_tool") is False
-    assert ui_core._tool_unregister(None, CTX)("demo_tool") is True
+    assert tool_providers._tool_unregister(None, SimpleNamespace(plugin="other"))("demo_tool") is False
+    assert tool_providers._tool_unregister(None, CTX)("demo_tool") is True
     assert tool_registry.get("demo_tool") is None
 
 
 def test_unregister_by_source_clears_all_owned(tool_registry):
-    register = ui_core._tool_register(None, CTX)
+    register = tool_providers._tool_register(None, CTX)
     register("demo_tool", _SCHEMA, impl=lambda: "ok")
     register("demo_tool2", {**_SCHEMA, "function": {**_SCHEMA["function"], "name": "demo_tool2"}}, impl=lambda: "ok")
 
@@ -317,7 +318,7 @@ def test_plugin_deps_reports_missing_plugin(monkeypatch):
             return None
 
     monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+        "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
         classmethod(lambda cls: _PM()),
     )
     out = ui_core._plugin_deps(None, CTX)()
@@ -366,7 +367,7 @@ def test_secret_read_does_not_migrate_when_keyring_unavailable(monkeypatch, stor
         available = False
 
     fake = _Unavailable()
-    monkeypatch.setattr("app.utils.secret_store.SecretStore", lambda: fake)
+    monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore", lambda: fake)
     store.values = {"api_key": "legacy-key"}
     store.writes.clear()
     read = ui_core._secret_read(None, CTX)

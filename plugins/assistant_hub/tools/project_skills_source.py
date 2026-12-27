@@ -33,7 +33,7 @@ def _load_project_skills():
 
 def register(registry) -> None:
     try:
-        from app.plugins.sdk import contribution_registry
+        from drifox_zero.sdk import contribution_registry
 
         mod = _load_project_skills()
         if mod is None:

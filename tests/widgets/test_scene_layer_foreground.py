@@ -21,7 +21,7 @@ def _write_png(path, w, h, color):
 
 @pytest.fixture()
 def layer(qapp, tmp_path):
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     host = QWidget()
     host.resize(800, 600)
@@ -109,7 +109,7 @@ class TestForegroundLifecycle:
 class TestThemeManagerNormalization:
     def test_foreground_survives_normalization(self, monkeypatch):
         """theme_manager 归一化不能把嵌套的 foreground 拍平丢掉"""
-        from app.utils import theme_manager as tm
+        from plugins.qt_frontend.utils import theme_manager as tm
 
         monkeypatch.setitem(
             tm.theme_manager._themes,

@@ -5,8 +5,8 @@ import sys
 
 import pytest
 
-from app.plugins.loaders import runtime_component_loader as runtime
-from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.extension_host.loaders import runtime_component_loader as runtime
+from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -54,8 +54,8 @@ def test_same_id_reload_keeps_explicit_selection_and_deletion_falls_back(isolate
 
 @pytest.mark.parametrize("component", ["storages", "hook_policies"])
 def test_non_default_implementation_remains_active(plugin_reload_host, component):
-    from app.plugins.registries.hook_policy_registry import HookPolicyRegistry
-    from app.plugins.registries.storage_registry import StorageRegistry
+    from plugins.conversation_engine.registries.hook_policy_registry import HookPolicyRegistry
+    from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     pm, _ = plugin_reload_host
     root = pm._SYSTEM_PLUGIN_DIR
@@ -244,7 +244,7 @@ def test_failed_trial_never_overwrites_a_concurrent_module(isolated, monkeypatch
 
 
 def test_adapter_warmup_recovers_external_override_without_reimport(plugin_reload_host, monkeypatch):
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     pm, _ = plugin_reload_host
     root = pm._SYSTEM_PLUGIN_DIR

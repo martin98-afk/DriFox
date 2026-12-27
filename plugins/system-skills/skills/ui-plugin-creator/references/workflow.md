@@ -95,7 +95,7 @@
 ## 实现交互
 
 1. 保留宿主生成的清单和入口，在 ui/page.py 实现用户想要的动作。Web 作品保留 webui 桥，修改 ui/view.js 和 ui/view.css。
-2. 原生界面用 PyQt5 和 app.plugins.sdk。主题优先读取上下文的 colors，缺失时用 theme_manager.get_current_colors() 和 theme_manager.is_light_theme()。
+2. 原生界面用 PyQt5 和 drifox_zero.sdk。主题优先读取上下文的 colors，缺失时用 theme_manager.get_current_colors() 和 theme_manager.is_light_theme()。
 3. 需要宿主数据就声明相应的公开能力。预览期没有正式能力，用明确标注的示例数据保证核心操作可用。
 4. 实时试用时保存会自动刷新。必要时实现 export_studio_state 和 restore_studio_state 让用户接着玩。
 

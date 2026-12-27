@@ -16,15 +16,15 @@ import pytest
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QLabel
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
 def card(monkeypatch, qapp):
     """构造带 4 条服务商配置的列表卡（注册表 + qconfig 隔离）"""
-    from app.ui import ConfigItem
+    from plugins.qt_frontend.qt import ConfigItem
 
-    from app.widgets.cards.settings import provider_setting_card as mod
+    from plugins.qt_frontend.widgets.cards.settings import provider_setting_card as mod
 
     providers = {
         "cid_ds": {"provider_name": "DeepSeek", "name": "我的深度求索", "模型名称": "deepseek-chat"},
@@ -73,7 +73,7 @@ def _visible_names(card) -> list[str]:
     ⚠️ 用 not isHidden() 而非 isVisible()：测试不 show 顶层窗口，
     isVisible() 在整个父链未显示时恒为 False，区分不出「被过滤掉」与「窗体未显示」。
     """
-    from app.widgets.cards.settings.provider_setting_card import ProviderItem
+    from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderItem
 
     names = []
     for i in range(card.viewLayout.count()):

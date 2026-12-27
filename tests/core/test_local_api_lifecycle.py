@@ -5,7 +5,7 @@ import json
 import socket
 import time
 
-from app.core.local_service import api_server
+from plugins.integrations.local_service import api_server
 
 
 def test_stop_and_immediate_restart_releases_listener(unused_tcp_port):

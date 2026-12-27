@@ -53,7 +53,7 @@ class _StubPage:
 def _build_skeleton_html() -> str:
     """用桩 page 构建真实骨架 HTML（不拉 WebEngine）。"""
     _ensure_qapp()
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     page = _StubPage()
     captured = {}
@@ -108,8 +108,8 @@ def test_v2_live_split_keeps_reasoning_class():
 # ── 4. Python 切片路径：reasoning 归属容器与 reasoning 标志正确 ──────
 def _make_slice_viewer(monkeypatch, compact: bool):
     _ensure_qapp()
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.render import BlockCache, RenderCtx
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx
 
     page = _StubPage()
     v = CodeWebViewer.__new__(CodeWebViewer)
@@ -158,7 +158,7 @@ def test_slice_reasoning_goes_to_tool_container_with_flag(monkeypatch):
     """
     v = _make_slice_viewer(monkeypatch, compact=True)
     blocks = [{"type": "reasoning", "content": "第一段思考。\n\n第二段思考。"}]
-    from app.widgets.render import render_message
+    from plugins.qt_frontend.widgets.render import render_message
 
     v._v2_last = render_message(blocks, v._v2_render_ctx(), live_index=0)
     ok = v._emit_v2_live_slice(blocks, v._v2_render_ctx(), 0, "live:0", blocks[0]["content"], 8, True)
@@ -171,7 +171,7 @@ def test_slice_reasoning_goes_to_tool_container_with_flag(monkeypatch):
 
 # ── 5. v2 尾态 HTML 形态：思考带 think-compact，正文不带 ─────────────
 def test_v2_live_html_reasoning_class():
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     assert "think-compact" in CodeWebViewer._v2_live_html("思考", reasoning=True)
     assert "think-compact" not in CodeWebViewer._v2_live_html("正文", reasoning=False)
@@ -181,7 +181,7 @@ def test_v2_live_html_reasoning_class():
 def test_reasoning_live_never_slices():
     import inspect
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     src = inspect.getsource(CodeWebViewer._perform_update_v2)
     assert "and not live_reasoning" in src, (

@@ -33,7 +33,7 @@ from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer  # noqa: E402
 QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 
@@ -146,9 +146,9 @@ EXPAND = """
 
 
 def main() -> None:
-    from app.core.conversation.message_content import content_to_markdown
-    from app.widgets.card_viewers import CodeWebViewer
-    from app.widgets.message_card import MessageCard
+    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     CodeWebViewer._tool_compact_mode = property(lambda self: True)
 

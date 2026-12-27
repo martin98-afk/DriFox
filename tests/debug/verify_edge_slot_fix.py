@@ -37,8 +37,8 @@ def log(m):
 
 
 def build(app, items):
-    from app.widgets.cards.card_container import BottomCardContainer
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     parent = QWidget()
     parent.setLayout(QVBoxLayout())
@@ -85,7 +85,7 @@ def visible_item_slots(card, item_cls):
 
 def main():
     app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
-    from app.widgets.cards.floating.command_card import ITEM_HEIGHT, CommandItemWidget
+    from plugins.qt_frontend.widgets.cards.floating.command_card import ITEM_HEIGHT, CommandItemWidget
 
     ok = True
 

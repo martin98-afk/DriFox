@@ -9,7 +9,7 @@ from types import ModuleType
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins import kernel
+from drifox_zero import kernel
 from tools.eol_guard import write_text_keep_eol
 
 

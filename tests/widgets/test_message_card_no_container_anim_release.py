@@ -42,7 +42,7 @@ if str(_ROOT) not in sys.path:
 from PyQt5.QtCore import QTimer  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-import app.widgets.message_card as mc  # noqa: E402
+import plugins.qt_frontend.widgets.message_card as mc  # noqa: E402
 
 _SRC = Path(mc.__file__)
 

@@ -32,7 +32,7 @@ from collections import Counter
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 
 @pytest.fixture(scope="module")

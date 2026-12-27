@@ -33,9 +33,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import app.main_widget as mw
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.widgets.message_card import MessageCard
+import plugins.qt_frontend.main_widget as mw
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 BATCH_H = 200
 
@@ -125,7 +125,7 @@ class _LongWin:
         w._append_user_message = fake_append_user
         w._append_assistant_message = fake_append_assistant
 
-        from app.core.conversation.message_content import group_messages_for_display
+        from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
 
         w._message_batch = group_messages_for_display(session.messages)
         n = len(w._message_batch)

@@ -1,0 +1,52 @@
+"""设置类卡片模块 - History、Memory、ModelConfig 等配置类卡片
+
+[PERF] PEP 562 懒加载：原顶层全家桶导致任何 settings 卡 import 都拉全部兄弟
+（mcp_setting_card → mcp ~750ms、llm_settings_card → gateway
+→ engines+provider 扫描）。改为 __getattr__ 按需导入，行为等价。
+"""
+
+import typing as _typing
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "BaseSettingsCard": (".base_settings_card", "BaseSettingsCard"),
+    "HookEditCard": (".hook_setting_card", "HookEditCard"),
+    "SkillListSettingCard": (".list_setting_card", "SkillListSettingCard"),
+    "LLMSettingsCard": (".llm_settings_card", "LLMSettingsCard"),
+    "MCPEditCard": (".mcp_setting_card", "MCPEditCard"),
+    "MemoryCardContent": (".memory_card", "MemoryCardContent"),
+    "TAB_PROJECT_NOTES": (".memory_card", "TAB_PROJECT_NOTES"),
+    "ModelConfigCard": (".model_config_card", "ModelConfigCard"),
+    "ProviderEditCard": (".provider_edit_card", "ProviderEditCard"),
+    "ProviderListSettingCard": (".provider_setting_card", "ProviderListSettingCard"),
+    "SystemCardFrame": (".system_card_frame", "SystemCardFrame"),
+}
+
+
+def __getattr__(name: str) -> _typing.Any:
+    if name not in _LAZY_IMPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_path, attr = _LAZY_IMPORTS[name]
+    import importlib as _importlib
+
+    value = getattr(_importlib.import_module(module_path, __name__), attr)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(list(globals()) + list(_LAZY_IMPORTS)))
+
+
+__all__ = [
+    "BaseSettingsCard",
+    "MemoryCardContent",
+    "TAB_PROJECT_NOTES",
+    "ModelConfigCard",
+    "LLMSettingsCard",
+    "MCPEditCard",
+    "HookEditCard",
+    "SkillListSettingCard",
+    "ProviderListSettingCard",
+    "ProviderEditCard",
+    "SystemCardFrame",
+]

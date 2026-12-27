@@ -22,8 +22,8 @@ def _make_theme_dir(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def resolve(tmp_path, monkeypatch, qapp):
-    import app.widgets.tab_manager_window as tmw
-    from app.widgets.tab_manager_window import TabManagerWindow
+    import plugins.qt_frontend.widgets.tab_manager_window as tmw
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     theme_dir = _make_theme_dir(tmp_path)
     monkeypatch.setattr(tmw.theme_manager, "get_theme_dir",

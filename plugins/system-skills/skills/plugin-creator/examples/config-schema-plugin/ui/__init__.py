@@ -1,6 +1,6 @@
 """配置与 IM 服务注入示例。示例不连接外部平台。"""
 
-from app.plugins.sdk import BasePlatformAdapter, ChatInfo, GatewayPlatformDef, SendResult, pool_for
+from drifox_zero.sdk import BasePlatformAdapter, ChatInfo, GatewayPlatformDef, SendResult, pool_for
 
 PLUGIN_NAME = "config-schema-example"  # [改名] 与清单一致
 REGISTER = "service.system-im:register_platform"

@@ -9,8 +9,8 @@
 
 import pytest
 
-from app.core.conversation import message_content as mc
-from app.plugins.contracts.message_serializer import SerializeContext, SerializeResult
+from plugins.conversation_engine.core.conversation import message_content as mc
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext, SerializeResult
 
 
 class _UpperSerializer:
@@ -34,7 +34,7 @@ class _UpperSerializer:
 
 @pytest.fixture()
 def fresh_serializer_registry(monkeypatch):
-    from app.plugins.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry()
     monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -44,7 +44,7 @@ def fresh_serializer_registry(monkeypatch):
 @pytest.fixture()
 def fresh_storage_registry(monkeypatch):
     """隔离 StorageRegistry（warmup 冷启动链路不串扰）"""
-    from app.plugins.registries.storage_registry import StorageRegistry
+    from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     reg = StorageRegistry()
     monkeypatch.setattr(StorageRegistry, "get_instance", staticmethod(lambda: reg))
@@ -53,7 +53,7 @@ def fresh_storage_registry(monkeypatch):
 
 def test_plugin_overrides_default_serializer(fresh_serializer_registry, fresh_storage_registry):
     """user 根自定义 serializer 覆盖 system 默认 → messages_to_api 走自定义实现"""
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()  # 系统默认 openai 注册
     # system 默认先生效
@@ -72,11 +72,11 @@ def test_plugin_overrides_default_serializer(fresh_serializer_registry, fresh_st
 
 def test_serializer_watcher_scans_system_plugin(fresh_serializer_registry, fresh_storage_registry):
     """ensure_serializer_watcher → 扫描 plugins/system-serializers/serializers/ → 注册默认 openai"""
-    from app.plugins.loaders.runtime_component_loader import ensure_serializer_watcher
+    from plugins.extension_host.loaders.runtime_component_loader import ensure_serializer_watcher
 
     watcher = ensure_serializer_watcher()
     assert watcher is not None
-    from app.plugins.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry.get_instance()
     assert "openai" in reg.serializers()
@@ -86,15 +86,15 @@ def test_serializer_watcher_scans_system_plugin(fresh_serializer_registry, fresh
 
 def test_builtin_reloaders_cover_serializers():
     """内置 reloader 注册表包含 serializers（热重载分派链）"""
-    from app.plugins.builtin_reloaders import _reload_serializers  # noqa: F401
-    from app.plugins.builtin_reloaders import RELOADED_COMPONENTS
+    from plugins.extension_host.builtin_reloaders import _reload_serializers  # noqa: F401
+    from plugins.extension_host.builtin_reloaders import RELOADED_COMPONENTS
 
     assert "serializers" in RELOADED_COMPONENTS
 
 
 def test_reloader_dispatch_serializers(plugin_reload_host):
     """通过正式宿主、临时插件目录和真实清单探测检查 serializers 分派。"""
-    from app.plugins.kernel import get_reloader_registry
+    from drifox_zero.kernel import get_reloader_registry
     from tools.eol_guard import write_text_keep_eol
 
     pm, host = plugin_reload_host
@@ -113,8 +113,8 @@ def test_reloader_dispatch_serializers(plugin_reload_host):
 
 def test_kernel_known_components_contains_serializers():
     """serializers 进入 kernel 组件体系（KNOWN_COMPONENTS + plugin_manager 探测）"""
-    from app.plugins.kernel import KNOWN_COMPONENTS
-    from app.plugins.managers.plugin_manager import _detect_components
+    from drifox_zero.kernel import KNOWN_COMPONENTS
+    from plugins.extension_host.managers.plugin_manager import _detect_components
 
     assert "serializers" in KNOWN_COMPONENTS
     (tmp_path := __import__("tempfile").mkdtemp())

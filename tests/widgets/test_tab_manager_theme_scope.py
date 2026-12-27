@@ -18,8 +18,8 @@ from types import SimpleNamespace  # noqa: E402
 
 import pytest  # noqa: E402
 
-from app.utils.design_tokens import Colors  # noqa: E402
-from app.widgets.tab_manager_window import TabManagerWindow, _ThemedPanel, _WorkbenchFrame  # noqa: E402
+from plugins.qt_frontend.utils.design_tokens import Colors  # noqa: E402
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow, _ThemedPanel, _WorkbenchFrame  # noqa: E402
 
 _SRC = None
 
@@ -30,7 +30,7 @@ def _src() -> str:
         from pathlib import Path
 
         # 行尾归一（文件混合行尾，锚匹配统一 LF 口径）
-        _SRC = (Path(__file__).resolve().parents[2] / "app" / "widgets" / "tab_manager_window.py").read_text(
+        _SRC = (Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "tab_manager_window.py").read_text(
             encoding="utf-8"
         ).replace("\r\n", "\n")
     return _SRC
@@ -229,7 +229,7 @@ def test_panel_partial_paints_match_full_rounded_path(qtbot, monkeypatch, dpr, b
     from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QRegion
     from PyQt5.QtWidgets import QWidget
 
-    from app.utils.design_tokens import qcolor_from_token
+    from plugins.qt_frontend.utils.design_tokens import qcolor_from_token
 
     monkeypatch.setattr(Colors, "CARD_BG", background)
 

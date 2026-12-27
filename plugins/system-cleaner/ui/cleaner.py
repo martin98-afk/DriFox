@@ -2,7 +2,7 @@
 """UI 组件 — 缓存行 + 风格化弹窗
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 from typing import Optional
@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import BodyLabel, MaskDialogBase, TransparentPushButton, isDarkTheme
+from drifox_zero.sdk import BodyLabel, MaskDialogBase, TransparentPushButton, isDarkTheme
 
 from .icons import svg_pixmap
 from .scanner import _format_size

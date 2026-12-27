@@ -17,7 +17,7 @@ import time
 
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.cards.floating.file_mention_card import (
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import (
     INITIAL_RENDER_COUNT,
     _scan_tree,
     FileMentionCard,
@@ -137,8 +137,8 @@ class TestIgnoreRulesEquivalence:
         """_is_ignored 委托路径（增量扫描使用）同样与旧实现一致"""
         patterns = ["*.log", "out/x.txt", "!keep.log"]
         samples = [
-            ("app/main_widget.py", False),
-            ("app/widgets/cards", True),
+            ("plugins/qt_frontend/main_widget.py", False),
+            ("plugins/qt_frontend/widgets/cards", True),
             ("out/x.txt", False),
             ("sub/out/x.txt", False),
             ("sub/app.log", False),
@@ -516,7 +516,7 @@ class TestScrollAndFlashRegression:
             def get_all(self, limit=100):
                 return []
 
-        import app.core.conversation.backend as backend_mod
+        import plugins.conversation_engine.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 
@@ -592,7 +592,7 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import app.core.conversation.backend as backend_mod
+        import plugins.conversation_engine.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 
@@ -629,7 +629,7 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import app.core.conversation.backend as backend_mod
+        import plugins.conversation_engine.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 

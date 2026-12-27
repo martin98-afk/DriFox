@@ -10,7 +10,7 @@
 import json
 import time
 
-from system_im_core.group_history import (
+from im_services.core.group_history import (
     GroupHistoryStore,
     format_group_context,
 )

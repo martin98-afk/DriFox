@@ -1,0 +1,477 @@
+{
+  "name": "conversation_engine",
+  "display_name": {
+    "zh": "对话引擎"
+  },
+  "description": "负责会话、后台运行、对话引擎、上下文、模型与智能体服务",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.extension_host:bind_imports",
+    "service.extension_host:capabilities",
+    "service.extension_host:components",
+    "service.extension_host:contribution_registry",
+    "service.extension_host:manager",
+    "service.extension_host:plugin_config_store",
+    "service.extension_host:roots",
+    "service.foundation:configuration",
+    "service.foundation:constants",
+    "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.foundation:events",
+    "service.foundation:git_worktree",
+    "service.foundation:http_client",
+    "service.foundation:memory_governor",
+    "service.foundation:model_http",
+    "service.foundation:paths",
+    "service.foundation:perf_jsonl",
+    "service.foundation:resources",
+    "service.foundation:safe_mode",
+    "service.foundation:settings",
+    "service.foundation:startup_probe",
+    "service.foundation:tokens",
+    "service.session_storage:active",
+    "service.session_storage:history",
+    "service.session_storage:image_utils",
+    "service.session_storage:repositories",
+    "service.session_storage:session_files",
+    "service.session_storage:session_preview",
+    "service.session_storage:storage",
+    "service.session_storage:store",
+    "service.tool_runtime:capability_delivery",
+    "service.tool_runtime:capability_hint",
+    "service.tool_runtime:capability_learning",
+    "service.tool_runtime:capability_quality",
+    "service.tool_runtime:delivery_evidence",
+    "service.tool_runtime:executors",
+    "service.tool_runtime:explicit_reads",
+    "service.tool_runtime:facets",
+    "service.tool_runtime:invocations",
+    "service.tool_runtime:lsp_manager",
+    "service.tool_runtime:nested_calls",
+    "service.tool_runtime:registry",
+    "service.tool_runtime:results",
+    "service.tool_runtime:sandbox",
+    "service.tool_runtime:sandbox_config",
+    "service.tool_runtime:schemas",
+    "service.tool_runtime:team_members",
+    "service.tool_runtime:teams",
+    "service.tool_runtime:tool_call_parser",
+    "service.tool_runtime:tool_loading",
+    "service.tool_runtime:tool_names",
+    "service.tool_runtime:tool_permission_controller",
+    "service.tool_runtime:tool_result_persister",
+    "service.tool_runtime:tool_selection",
+    "service.tool_runtime:turn_snapshot",
+    "service.tool_runtime:usage_hint"
+  ],
+  "system_services": {
+    "sdk": {
+      "BudgetResult": "context_policy.BudgetResult",
+      "BuildSystemPromptEvent": "hook_policy.BuildSystemPromptEvent",
+      "CACHE_INVALIDATE": "context_policy.CACHE_INVALIDATE",
+      "CACHE_NONE": "context_policy.CACHE_NONE",
+      "CACHE_PRESERVE": "context_policy.CACHE_PRESERVE",
+      "ChatEngine": "chat_engine.ChatEngine",
+      "ClassEngineFactory": "dialogue_engine.ClassEngineFactory",
+      "CommandNeedDegrade": "command_parser.CommandNeedDegrade",
+      "ENGINE_SLOT_UI": "dialogue_engine.ENGINE_SLOT_UI",
+      "EngineFactory": "dialogue_engine.EngineFactory",
+      "ExternalSubAgentExecutor": "subagent_worker.ExternalSubAgentExecutor",
+      "FunctionCommandHandlers": "builtin_commands.FunctionCommandHandlers",
+      "HookDecision": "hook_policy.HookDecision",
+      "HookEvent": "hook_policy.HookEvent",
+      "LoopDecision": "loop_policy.LoopDecision",
+      "LoopState": "loop_policy.LoopState",
+      "MODEL_TIERS": "subagent.MODEL_TIERS",
+      "PluginChangedEvent": "hook_policy.PluginChangedEvent",
+      "PostAssistantMessageEvent": "hook_policy.PostAssistantMessageEvent",
+      "PostToolUseEvent": "hook_policy.PostToolUseEvent",
+      "PostUserMessageEvent": "hook_policy.PostUserMessageEvent",
+      "PreAssistantMessageEvent": "hook_policy.PreAssistantMessageEvent",
+      "PreToolUseEvent": "hook_policy.PreToolUseEvent",
+      "PreUserMessageEvent": "hook_policy.PreUserMessageEvent",
+      "ProtocolFlags": "model_adapter.ProtocolFlags",
+      "ProviderDef": "provider_registry.ProviderDef",
+      "QuotaField": "provider_registry.QuotaField",
+      "ResponseTimeout": "request_control.ResponseTimeout",
+      "STAGE_INGEST": "context_policy.STAGE_INGEST",
+      "STAGE_SEND": "context_policy.STAGE_SEND",
+      "STAGE_UI": "context_policy.STAGE_UI",
+      "SerializeContext": "message_serializer.SerializeContext",
+      "SerializeResult": "message_serializer.SerializeResult",
+      "SessionStartEvent": "hook_policy.SessionStartEvent",
+      "SinkContext": "stream_sink.SinkContext",
+      "StopEvent": "hook_policy.StopEvent",
+      "StreamEvent": "stream_sink.StreamEvent",
+      "StreamInterruptedError": "stream_sink.StreamInterruptedError",
+      "SummaryCandidates": "context_policy.SummaryCandidates",
+      "SummaryRequest": "context_policy.SummaryRequest",
+      "TeamMailEvent": "hook_policy.TeamMailEvent",
+      "TextTransformMemo": "context.TextTransformMemo",
+      "TierOutcome": "context_policy.TierOutcome",
+      "TransportHTTPError": "request_control.TransportHTTPError",
+      "UploadTimeout": "request_control.UploadTimeout",
+      "append_text_block": "messages.append_text_block",
+      "build_referenced_context": "session_reference.build_referenced_context",
+      "cache_read_tokens": "cache_usage.cache_read_tokens",
+      "cfg_int": "context_settings.cfg_int",
+      "cfg_ratio": "context_settings.cfg_ratio",
+      "checkpoint_matches": "context_policy.checkpoint_matches",
+      "consolidate_messages": "messages.consolidate_messages",
+      "create_agent_manager": "agent_policy.create_agent_manager",
+      "current_request": "request_control.current_request",
+      "detect_provider_family": "provider_profiles.detect_provider_family",
+      "extract_reasoning_delta": "messages.extract_reasoning_delta",
+      "find_turn_index": "messages.find_turn_index",
+      "get_model_capabilities": "model_metadata.get_model_capabilities",
+      "get_provider_profile": "provider_profiles.get_provider_profile",
+      "get_user_round_ranges": "messages.get_user_round_ranges",
+      "make_bearer_balance_fetcher": "provider_registry.make_bearer_balance_fetcher",
+      "messages_to_responses_input": "messages.messages_to_responses_input",
+      "model_profile_parameter": "subagent.model_profile_parameter",
+      "model_tier_parameter": "subagent.model_tier_parameter",
+      "needs_tool_projection": "context_policy.needs_tool_projection",
+      "normalize_artifact_items": "messages.normalize_artifact_items",
+      "normalize_message": "messages.normalize_message",
+      "normalize_model_profiles": "subagent.normalize_model_profiles",
+      "normalize_reasoning_effort": "model_metadata.normalize_reasoning_effort",
+      "offload_skip_tools": "context_settings.offload_skip_tools",
+      "prefix_digest": "context_policy.prefix_digest",
+      "prune_skip_tools": "context_settings.prune_skip_tools",
+      "prune_tool_result": "tool_prune.prune_tool_result",
+      "require_stream_finish": "stream_validation.require_stream_finish",
+      "resolve_context_limit": "model_metadata.resolve_context_limit",
+      "resolve_extra_headers": "provider_profiles.resolve_extra_headers",
+      "resolve_max_output_tokens": "model_metadata.resolve_max_output_tokens",
+      "resolve_model_capabilities": "model_metadata.resolve_model_capabilities",
+      "resolve_tool_result_max_len": "tool_prune.resolve_tool_result_max_len",
+      "resolve_transport_target": "protocol_dispatch.resolve_transport_target",
+      "tools_to_responses": "messages.tools_to_responses",
+      "usage_field_value": "cache_usage.field_value",
+      "user_text": "context_policy.user_text"
+    },
+    "provides": {
+      "model.metadata": {
+        "level": "low",
+        "summary": "当前模型的 provider/名称/上下文长度/能力元数据",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.schema": {
+        "level": "low",
+        "summary": "指定 agent 视角的工具 schema",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.config": {
+        "level": "high",
+        "summary": "完整模型配置（含已解密明文 API key）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.config_for": {
+        "level": "high",
+        "summary": "按 query（模型名 / 供应商 / 供应商:模型名）解析出可执行的完整模型配置（含明文 key）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "provider.list": {
+        "level": "low",
+        "summary": "已配置供应商清单（id/名称/模型数，不含密钥与 URL）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.enumerate": {
+        "level": "low",
+        "summary": "指定供应商的可选模型列表（含视觉/思考能力标记）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.complete": {
+        "level": "medium",
+        "summary": "用当前/指定模型做一次性补全（不带工具与历史上下文，消耗 token），返回完整文本",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.read": {
+        "level": "medium",
+        "summary": "当前 session_id 与消息列表（可按 window_id 定向到指定窗口）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "session.write": {
+        "level": "medium",
+        "summary": "消息写回当前会话（入库 + 刷 UI + 发事件；可按 window_id 定向）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "save_messages_to_session"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.list": {
+        "level": "medium",
+        "summary": "历史会话列表与元数据",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.invalidate": {
+        "level": "medium",
+        "summary": "失效所有窗口的会话 system_prompt 缓存（跨窗口副作用）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.interrupt": {
+        "level": "medium",
+        "summary": "停止当前流式输出（入队，本轮结束后执行）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.background": {
+        "level": "high",
+        "summary": "创建、恢复与驱动插件所属的后台会话（消耗 token）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.handoff": {
+        "level": "medium",
+        "summary": "将当前工具会话的文档和继续指令一次性交给新会话",
+        "surfaces": [
+          "tool"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.new": {
+        "level": "medium",
+        "summary": "新建会话（入队，停流后执行）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.thread": {
+        "level": "high",
+        "summary": "创建后台普通会话，读取本会话派发目标的状态与正文并订阅状态变化",
+        "surfaces": [
+          "tool"
+        ],
+        "style": "value"
+      },
+      "session.send": {
+        "level": "medium",
+        "summary": "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.persist": {
+        "level": "medium",
+        "summary": "把会话快照落库（不依赖窗口，headless 会话用）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "agent.read": {
+        "level": "low",
+        "summary": "agent 列表/提示词/管理器",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "get_agent_manager",
+          "get_agent_prompt"
+        ]
+      },
+      "engine.session": {
+        "level": "high",
+        "summary": "创建对话引擎会话（消耗 token）",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "create_engine_session"
+        ]
+      },
+      "engine.session.resume": {
+        "level": "high",
+        "summary": "按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "engine.stack": {
+        "level": "high",
+        "summary": "对话执行栈工厂",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "conversation_stack"
+        ]
+      },
+      "action.queue": {
+        "level": "low",
+        "summary": "窗口动作队列只读（peek 待执行动作）",
+        "surfaces": [
+          "tool"
+        ]
+      },
+      "session.command": {
+        "level": "high",
+        "summary": "按会话 ID 提交消息、取消、回答提问和处理审批",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.state": {
+        "level": "high",
+        "summary": "获取前端协议、模型选项、会话列表及当前快照",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.events": {
+        "level": "high",
+        "summary": "订阅当前客户端已打开会话的有序数据事件",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      }
+    },
+    "extensions": {
+      "pool.session_reader": "session_reader"
+    },
+    "components": {
+      "agents": 10,
+      "hooks": 20,
+      "commands": 30,
+      "providers": 110,
+      "model_adapters": 130,
+      "loop_policies": 140,
+      "hook_policies": 150,
+      "serializers": 170,
+      "transports": 190,
+      "stream_sinks": 200,
+      "engines": 210,
+      "context_tiers": 220,
+      "budget_resolvers": 230
+    },
+    "manifest_fields": {
+      "independent_providers": "bool"
+    },
+    "stable": [
+      "FunctionCommandHandlers",
+      "append_text_block",
+      "cfg_int",
+      "cfg_ratio",
+      "create_agent_manager",
+      "detect_provider_family",
+      "extract_reasoning_delta",
+      "get_model_capabilities",
+      "get_provider_profile",
+      "messages_to_responses_input",
+      "normalize_artifact_items",
+      "normalize_reasoning_effort",
+      "offload_skip_tools",
+      "prune_skip_tools",
+      "prune_tool_result",
+      "resolve_context_limit",
+      "resolve_extra_headers",
+      "resolve_max_output_tokens",
+      "resolve_model_capabilities",
+      "resolve_tool_result_max_len",
+      "tools_to_responses"
+    ]
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "core": [
+      "services"
+    ],
+    "session_events.py": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "contracts": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ],
+    "loaders": [
+      "services"
+    ]
+  }
+}

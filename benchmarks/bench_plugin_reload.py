@@ -13,9 +13,9 @@ from types import ModuleType
 from loguru import logger
 from PyQt5.QtCore import QObject
 
-from app.core.services.plugin_host_service import PluginHostService
-from app.plugins import kernel
-from app.plugins.managers.plugin_manager import PluginManager
+from plugins.extension_host.host import PluginHostService
+from drifox_zero import kernel
+from plugins.extension_host.managers.plugin_manager import PluginManager
 from tools.eol_guard import write_text_keep_eol
 
 

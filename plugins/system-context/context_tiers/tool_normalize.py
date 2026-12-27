@@ -17,8 +17,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List
 
-from app.core.context import TextTransformMemo
-from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
+from drifox_zero.sdk import TextTransformMemo
+from drifox_zero.sdk import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
 
 # 只处理长内容：短结果清洗收益低，复制开销反而显眼
 _MIN_LEN = 1024

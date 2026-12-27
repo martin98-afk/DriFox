@@ -34,8 +34,8 @@ class _Tm:
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -45,9 +45,9 @@ def _fresh(monkeypatch):
 
 
 def _build(monkeypatch, declared, tm):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    import app.plugins.capabilities.providers.ui_core as ui_core
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    import plugins.qt_frontend.capabilities.ui_core as ui_core
 
     ensure_registered("ui")
     host = SimpleNamespace(backend=None, _window_id="w1", window=lambda: "W")
@@ -64,7 +64,7 @@ def test_window_active_and_list(monkeypatch):
 
 
 def test_window_events_tracked_and_released(monkeypatch):
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     tm = _Tm()
     pool, _ = _build(monkeypatch, {"window.events"}, tm)
@@ -84,7 +84,7 @@ def test_host_raw_only_when_declared(monkeypatch):
 
 
 def test_theme_icons_require_declaration(monkeypatch):
-    from app.utils.app_icon import AppIcon
+    from plugins.qt_frontend.utils.app_icon import AppIcon
 
     allowed, _ = _build(monkeypatch, {"ui.icons"}, _Tm())
     denied, _ = _build(monkeypatch, set(), _Tm())
@@ -102,7 +102,7 @@ def test_ui_context_injects_capabilities():
     """_build_ui_context 的返回值必须带 capabilities 键（源码级守卫，避免重型窗口构造）。"""
     import inspect
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     src = inspect.getsource(mw.OpenAIChatToolWindow._build_ui_context)
     assert '"capabilities"' in src
@@ -110,7 +110,7 @@ def test_ui_context_injects_capabilities():
 
 def test_unload_releases_capability_subs(monkeypatch):
     """从真实 UI 卸载入口检查物理断连和旧池失效。"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry()
     registry.register_input_button("demo", "probe")

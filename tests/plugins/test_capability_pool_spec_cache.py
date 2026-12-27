@@ -14,7 +14,7 @@ import pytest
 
 @pytest.fixture()
 def reg():
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     r = CapabilityRegistry()
     yield r
@@ -53,7 +53,7 @@ def test_spec_reused_but_pool_rebound_per_host(reg, monkeypatch):
 
 def test_spec_key_discriminates_declared_tri_state(reg, monkeypatch):
     """M3-D2：declared 缺省（走解析）/ None / 显式集合三态缓存键互相独立。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     # 缺省态插件不在索引 → 兼容期 None（与显式 None 同值，但 plugin 名不同 → 键不同）
     monkeypatch.setattr(
@@ -96,7 +96,7 @@ def test_invalidate_declared_rebuilds_only_affected_plugin_pool(reg, monkeypatch
     断言只看行为（授权随新 manifest 正确 / B names 一致），不钉「精细 vs 全清」
     的容器细节，避免把实现钉死成重构障碍。
     """
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     infos = {"A": SimpleNamespace(manifest={"capabilities": ["session.read"]}, path="")}
     monkeypatch.setattr(

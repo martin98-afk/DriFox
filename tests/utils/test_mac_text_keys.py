@@ -19,7 +19,7 @@ from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtGui import QKeyEvent
 from PyQt5.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
 
-from app.utils.mac_text_keys import MacTextKeysGuard, install_guard
+from plugins.qt_frontend.utils.mac_text_keys import MacTextKeysGuard, install_guard
 
 
 @pytest.fixture()

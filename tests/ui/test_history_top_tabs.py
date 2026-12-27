@@ -5,8 +5,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QPushButton
 
-from app.widgets.cards.global_card_controller import get_global_card_controller
-from app.widgets.common_dialogs import ConfirmDialog
+from plugins.qt_frontend.widgets.cards.global_card_controller import get_global_card_controller
+from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
 
 @pytest.mark.ui

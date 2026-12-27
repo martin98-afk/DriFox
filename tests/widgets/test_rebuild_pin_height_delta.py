@@ -25,8 +25,8 @@ import pytest
 from PyQt5.QtCore import QObject
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 H = 800  # 卸载时的实高（占位高度）
 VIEW_START = 5000  # 视口顶部（内容坐标）：卡片整体在其上方 → 走锚定补偿分支

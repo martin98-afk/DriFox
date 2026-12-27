@@ -2,7 +2,7 @@
 """目录变更监听器 — 封装 QFileSystemWatcher 带防抖
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 import os

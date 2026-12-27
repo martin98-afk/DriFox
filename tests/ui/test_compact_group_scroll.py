@@ -9,10 +9,10 @@ from tests.perf.conftest import compact_output_plugin  # noqa: F401
 def test_upper_group_keeps_reading_position(ui_app, qtbot):
     from PyQt5 import sip
 
-    from app.widgets.ui_helpers import delete_widgets_from_layout
+    from plugins.qt_frontend.widgets.ui_helpers import delete_widgets_from_layout
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     prev_identity = bool(cfg.ui_message_identity.value)
@@ -279,7 +279,7 @@ def test_tool_group_collapse_while_reading_near_bottom(ui_app, qtbot, compact_ou
 
 @pytest.mark.ui
 def test_stream_shrinks_while_servo_repeats_the_same_measurement(ui_app, qtbot, monkeypatch):
-    from app.plugins.contracts import message_layout
+    from plugins.qt_frontend.contracts import message_layout
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     monkeypatch.setattr(message_layout, "selected_mode", lambda: message_layout.ORIGINAL)

@@ -280,9 +280,9 @@ def test_relay_keeps_string_system_with_tools(transport, monkeypatch):
 def test_steering_removal_reuses_the_user_prefix(transport, monkeypatch):
     from importlib import import_module
 
-    from app.plugins.contracts.message_serializer import SerializeContext
-    from app.plugins.contracts.model_adapter import ProtocolFlags
-    from app.plugins.session_events import context_messages
+    from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+    from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+    from plugins.conversation_engine.session_events import context_messages
 
     serializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer()
     ctx = SerializeContext(flags=ProtocolFlags())
@@ -437,7 +437,7 @@ def test_write_timeout_retry_budget_survives_cache_fallback(transport, monkeypat
 
 
 def test_worker_reports_write_timeout_without_outer_replays(transport, monkeypatch, qapp):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     calls = _capture_post(monkeypatch, [_write_timeout(), _write_timeout()])
     cfg = {**_CACHE_CFG, "协议入口": "transport:anthropic_messages", "API_URL": "https://example.invalid"}
@@ -471,9 +471,9 @@ def test_header_timeout_never_replays_delivered_request(transport, monkeypatch):
     ],
 )
 def test_normalized_anthropic_writes_are_not_double_counted(mod, extra, expected):
-    from app.core.workers.cache_tracker import CacheHitRateTracker
-    from app.core.workers.chat_worker import _build_token_usage
-    from app.utils.token_usage_stats import _cache_totals
+    from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
+    from plugins.conversation_engine.core.workers.chat_worker import _build_token_usage
+    from plugins.session_storage.utils.token_usage_stats import _cache_totals
 
     raw = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 8000, **extra}
     normalized = mod._usage_from_anthropic(raw)
@@ -502,7 +502,7 @@ def test_null_delta_preserves_initial_usage(transport, monkeypatch):
 
 
 def test_anthropic_missing_cache_read_is_not_reported_zero(mod):
-    from app.core.workers.cache_tracker import CacheHitRateTracker
+    from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
 
     tracker = CacheHitRateTracker()
     missing = tracker.record_usage_dict(mod._usage_from_anthropic({"input_tokens": 99}))

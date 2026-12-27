@@ -31,7 +31,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QCoreApplication, Qt
 from PyQt5.QtWidgets import QApplication, QLabel, QScrollArea, QVBoxLayout, QWidget
 
-# [sync] 与 app/main_widget.py:206 同源
+# [sync] 与 plugins/qt_frontend/main_widget.py:206 同源
 SCROLL_MAX_CACHE_TTL = 0.12
 
 

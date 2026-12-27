@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 from PyQt5.QtCore import Qt
 
-from app.core.conversation.memory_manager import MemoryManagerCore
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.workspace_selector import WorkspaceSelector
+from plugins.conversation_engine.core.conversation.memory_manager import MemoryManagerCore
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.workspace_selector import WorkspaceSelector
 
 
 def _project(tmp_path):
@@ -145,7 +145,7 @@ def test_menu_switch_in_nested_additional_repo(qtbot, tmp_path, monkeypatch):
 def test_workspace_menu_shows_worktree_branch(qtbot, tmp_path, monkeypatch):
     """工作区菜单条目除名称/路径外还显示该工作树当前检出的分支。"""
     paths, host, _ = _project(tmp_path)
-    wmod = import_module("app.widgets.workspace_selector")
+    wmod = import_module("plugins.qt_frontend.widgets.workspace_selector")
     monkeypatch.setattr(wmod, "_workspace_branch", lambda path: "feat/x" if path == paths[1] else "main")
     picker = WorkspaceSelector()
     qtbot.addWidget(picker)

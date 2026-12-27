@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 GOOD_V1 = (
     "def register(registry):\n"
@@ -29,7 +29,7 @@ BAD = "raise RuntimeError('broken reload')\n" + GOOD_V1
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     """临时插件 + watcher + Settings 启用（finally 还原）。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     tools = tmp_path / "lg-plug" / "tools"
     tools.mkdir(parents=True)
@@ -125,7 +125,7 @@ def test_tool_reload_transaction(env, bad):
 def test_reload_and_dispose_once(env, monkeypatch):
     import sys
     from types import ModuleType
-    from app.plugins.loaders import plugin_tool_loader as loader
+    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
     from tools.eol_guard import write_text_keep_eol
 
     root, watcher, reg = env
@@ -136,7 +136,7 @@ def test_reload_and_dispose_once(env, monkeypatch):
     other = ModuleType("_plugin_tool_lg-plug_more_example")
     other.__drifox_tool_owner__ = "lg-plug_more"
     monkeypatch.setitem(sys.modules, other.__name__, other)
-    monkeypatch.setattr(loader, "_ordered_plugin_dirs", lambda *_: pytest.fail("不应遍历其他插件"))
+    monkeypatch.setattr("plugins.extension_host.loaders._roots._ordered_plugin_dirs", lambda *_: pytest.fail("不应遍历其他插件"))
     write_text_keep_eol(root / "lg-plug/tools/t.py", GOOD_V2)
     watcher.reload_plugin("lg-plug")
     assert calls == ["old"] and reg.get("lg_tool").impl() == "v2"
@@ -153,10 +153,10 @@ def test_reload_and_dispose_once(env, monkeypatch):
 
 
 def test_rescan_disposes_detached_resources(env, monkeypatch):
-    from app.plugins.loaders import plugin_tool_loader as loader
+    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
 
     root, watcher, reg = env
-    monkeypatch.setattr(loader, "_is_selected_plugin_dir", lambda path: path.name == "lg-plug")
+    monkeypatch.setattr("plugins.extension_host.loaders._roots._is_selected_plugin_dir", lambda path: path.name == "lg-plug")
     watcher.scan_now()
     calls = []
     reg.get("lg_tool").metadata["on_plugin_unload"] = lambda: calls.append(1)
@@ -171,7 +171,7 @@ def test_shared_resource_and_filter_rollback(env):
     root, watcher, reg = env
     path = root / "lg-plug/tools/t.py"
     code = GOOD_V1 + (
-        "    from app.tools.registry import ToolRegistry\n"
+        "    from plugins.tool_runtime.toolkit.registry import ToolRegistry\n"
         "    ToolRegistry.get_instance().register_schema_filter('lg-plug', lambda schemas, ctx: ['v1'])\n"
     )
     write_text_keep_eol(path, code)
@@ -186,7 +186,7 @@ def test_shared_resource_and_filter_rollback(env):
 
 def test_shared_cleanup_and_exception_isolation():
     from types import SimpleNamespace
-    from app.plugins.loaders.plugin_tool_loader import _dispose
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _dispose
 
     calls = []
 
@@ -209,8 +209,8 @@ def test_shared_cleanup_and_exception_isolation():
 
 def test_failed_reload_does_not_broadcast_success(env, monkeypatch):
     from types import SimpleNamespace
-    from app.plugins.builtin_reloaders import _reload_tools
-    from app.plugins.loaders import plugin_tool_loader
+    from plugins.extension_host.builtin_reloaders import _reload_tools
+    from plugins.tool_runtime.loaders import plugin_tool_loader
     from tools.eol_guard import write_text_keep_eol
 
     root, watcher, reg = env

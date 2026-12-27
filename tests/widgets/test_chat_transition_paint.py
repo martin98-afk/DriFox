@@ -4,10 +4,10 @@ from PyQt5.QtCore import QAbstractAnimation, Qt
 from PyQt5.QtGui import QColor, QPixmap
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.motion import Animations
-from app.widgets.history_first_paint import HistoryFirstPaintGate, capture_chat_frame
-from app.widgets.message_card import _WaitingIndicator
-from app.widgets.message_footer import FooterActions
+from plugins.qt_frontend.utils.motion import Animations
+from plugins.qt_frontend.widgets.history_first_paint import HistoryFirstPaintGate, capture_chat_frame
+from plugins.qt_frontend.widgets.message_card import _WaitingIndicator
+from plugins.qt_frontend.widgets.message_footer import FooterActions
 
 
 def test_fade_preserves_composite_before_revealing_new_chat(qtbot, monkeypatch):

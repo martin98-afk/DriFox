@@ -2,12 +2,12 @@
 r"""BottomToolbarModule：工具栏条/模型按钮/capsule/光晕——属性契约 + compose 端到端
 
 契约集提取命令（段内 self.x = 赋值全集）：
-python -X utf8 -c "import re; lines=open('app/main_widget.py',encoding='utf-8').read().split(chr(10)); pat=re.compile(r'self\.([\w]+)\s*(?::[\w\[\], ]+)?\s*='); attrs=[pat.match(l.strip()).group(1) for l in lines[3416:3450] if pat.match(l.strip())]; print(chr(10).join(sorted(set(attrs))))"
+python -X utf8 -c "import re; lines=open('plugins/qt_frontend/main_widget.py',encoding='utf-8').read().split(chr(10)); pat=re.compile(r'self\.([\w]+)\s*(?::[\w\[\], ]+)?\s*='); attrs=[pat.match(l.strip()).group(1) for l in lines[3416:3450] if pat.match(l.strip())]; print(chr(10).join(sorted(set(attrs))))"
 """
 
 
 def test_bottom_toolbar_module_id():
-    from app.widgets.modules.bottom_toolbar_module import BottomToolbarModule
+    from plugins.qt_frontend.widgets.modules.bottom_toolbar_module import BottomToolbarModule
 
     assert BottomToolbarModule.module_id == "bottom_toolbar"
 
@@ -15,8 +15,8 @@ def test_bottom_toolbar_module_id():
 def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
     from PyQt5.QtWidgets import QToolButton, QVBoxLayout, QWidget
 
-    from app.widgets.modules.bottom_toolbar_module import BottomToolbarModule
-    from app.widgets.ui_composition import compose
+    from plugins.qt_frontend.widgets.modules.bottom_toolbar_module import BottomToolbarModule
+    from plugins.qt_frontend.widgets.ui_composition import compose
 
     fresh_registry.register_ui_module("bottom_toolbar", BottomToolbarModule, plugin_name="system")
 
@@ -92,8 +92,8 @@ def test_composer_hover_reverses_and_respects_reduced_motion(qtbot, monkeypatch)
     from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QApplication
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.composer_buttons import ComposerButton
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.composer_buttons import ComposerButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     button = ComposerButton(None)

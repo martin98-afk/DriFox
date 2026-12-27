@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.widgets.message_card import _render_tool_block_content
+from plugins.qt_frontend.widgets.message_card import _render_tool_block_content
 
 
 class TestResultContainsFieldKeywords:

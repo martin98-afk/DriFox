@@ -11,12 +11,12 @@
 
 from unittest.mock import MagicMock
 
-from app.core.store import serde
+from plugins.session_storage.store import serde
 
 
 def _make_repo():
     """构造最小 SessionRepository（同 test_session_repository_cache_lock 模式）。"""
-    from app.core.store.session_repository import SessionRepository
+    from plugins.session_storage.store.session_repository import SessionRepository
 
     db = MagicMock()
     db.is_connected = True
@@ -148,7 +148,7 @@ class _BulkStorage(_FakeStorage):
 
 
 def _patch_storage(monkeypatch, storage):
-    from app.core.conversation import backend as backend_mod
+    from plugins.conversation_engine.core.conversation import backend as backend_mod
 
     monkeypatch.setattr(backend_mod, "get_session_storage", lambda: storage)
 
@@ -167,7 +167,7 @@ def test_bulk_hit_replaces_n_serial_gets(monkeypatch):
     storage = _BulkStorage(sessions, bulk_by_ids=sessions)
     _patch_storage(monkeypatch, storage)
 
-    from app.core.context.session_reference import build_referenced_context
+    from plugins.conversation_engine.core.context.session_reference import build_referenced_context
 
     out = build_referenced_context(["a", "b"])
     assert storage.bulk_calls == [["a", "b"]]
@@ -186,7 +186,7 @@ def test_bulk_miss_falls_back_to_single_get(monkeypatch):
     storage = _BulkStorage(sessions, bulk_by_ids={"a": sessions["a"]})  # 批量只回了 a
     _patch_storage(monkeypatch, storage)
 
-    from app.core.context.session_reference import build_referenced_context
+    from plugins.conversation_engine.core.context.session_reference import build_referenced_context
 
     out = build_referenced_context(["a", "b"])
     assert storage.get_calls == ["b"], "仅批量 miss 的 id 单查兜底"
@@ -201,7 +201,7 @@ def test_no_bulk_capability_falls_back_to_legacy_loop(monkeypatch):
     storage = _FakeStorage(sessions)
     _patch_storage(monkeypatch, storage)
 
-    from app.core.context.session_reference import build_referenced_context
+    from plugins.conversation_engine.core.context.session_reference import build_referenced_context
 
     out = build_referenced_context(["x"])
     assert storage.get_calls == ["x"]
@@ -216,7 +216,7 @@ def test_bulk_exception_falls_back_to_legacy_loop(monkeypatch):
     storage = _BulkStorage(sessions, raise_in_bulk=True)
     _patch_storage(monkeypatch, storage)
 
-    from app.core.context.session_reference import build_referenced_context
+    from plugins.conversation_engine.core.context.session_reference import build_referenced_context
 
     out = build_referenced_context(["y"])
     assert storage.bulk_calls == [["y"]]

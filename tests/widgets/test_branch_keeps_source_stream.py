@@ -22,7 +22,7 @@ def _ensure_qapp():
 
 
 def _make_win(*, running: bool, streaming: bool):
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win = MagicMock()
     win._is_destroyed = False
@@ -53,7 +53,7 @@ def _make_win(*, running: bool, streaming: bool):
 
 def test_branched_session_keeps_source_stream_running():
     _ensure_qapp()
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win, new_session = _make_win(running=True, streaming=True)
     src = [{"role": "user", "content": "hi"}]
@@ -81,7 +81,7 @@ def test_branched_session_keeps_source_stream_running():
 
 def test_branched_session_idle_source_still_cleans_worker():
     _ensure_qapp()
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     win, _ = _make_win(running=False, streaming=False)
 

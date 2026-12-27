@@ -11,8 +11,8 @@ worker 仍在跑 —— 正文被 `_on_content_received` 丢弃（无当前卡�
 加固：写 session 之前复核 worker 真实状态，忙则摘卡后按繁忙策略重投。
 """
 
-import app.utils.config as cfg_mod
-from app.main_widget import OpenAIChatToolWindow
+import plugins.foundation.utils.config as cfg_mod
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _FakeCard:
@@ -44,6 +44,7 @@ def _make_widget(monkeypatch):
     w._current_assistant_card = object()
     w._toggle_send_stop = lambda flag: setattr(w, "_stop_flag", flag)
     w.backend = type("B", (), {"chat_engine": type("E", (), {"is_streaming": True})()})()
+    w._get_session_model_config = lambda _sid: {}
     w._scheduled = []
     w._schedule_busy_send = lambda text, paths, behavior, preserve, hook_event=None: w._scheduled.append(
         (text, paths, behavior, preserve, hook_event)

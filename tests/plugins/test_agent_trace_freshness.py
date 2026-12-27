@@ -99,8 +99,9 @@ class _FakeMainWidget:
 
 def _make_caps(backend):
     from types import SimpleNamespace
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.capabilities.providers.ui_core import _stream_subscribe, _ui_events
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.capabilities.ui_core import _stream_subscribe
+    from plugins.foundation.capabilities.ui_core import _ui_events
 
     reg = CapabilityRegistry()
     reg.register("stream.subscribe", _stream_subscribe)
@@ -265,7 +266,7 @@ def test_offloaded_tool_arguments_read_from_extras():
 
 def test_session_bound_event_refreshes_open_card_without_signals(qapp):
     """只发 ui.events 的 session_bound（无 backend.session_changed / _hook_messages_updated）时卡片即时切会话。"""
-    from app.core.infra.ui_event_bus import UIEventBus
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
 
     session_a = _Session("sid-A", [{"role": "user", "content": "会话A内容", "timestamp": "2026-12-27 02:00:00", "ts_ms": 1}])
     session_b = _Session("sid-B", [{"role": "user", "content": "会话B内容", "timestamp": "2026-12-27 02:00:00", "ts_ms": 1}])

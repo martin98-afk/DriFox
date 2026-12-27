@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Animations,
     Colors,
     ElidedLabel,
@@ -31,7 +31,7 @@ from app.plugins.sdk import (
     qcolor_from_token,
     retarget,
 )
-from app.widgets.diff_report_task import DiffReportQueue
+from drifox_zero.sdk import DiffReportQueue
 
 from .snapshots import compute_review_task
 from .undo import ChangesUndoReview

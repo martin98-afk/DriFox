@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """团队邮件正文限长，并为截断内容提供成员可用的分页读取入口。"""
 
-import app.main_widget as mw
+import plugins.qt_frontend.main_widget as mw
 
 MAIL = {"id": "mail_42", "team_name": "default"}
 

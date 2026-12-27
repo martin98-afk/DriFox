@@ -34,7 +34,7 @@ def test_git_timeout_marks_not_ok(branch_mod):
     sig = branch_mod.BranchDetectSignals()
     captured = []
     sig.finished.connect(lambda *a: captured.append(a))
-    with patch("app.utils.git_worktree.GitWorktreeDetector.detect_git", return_value="D:/fake"):
+    with patch("plugins.foundation.utils.git_worktree.GitWorktreeDetector.detect_git", return_value="D:/fake"):
         with patch("branch_chip.subprocess.run", side_effect=TimeoutError()):
             task = branch_mod.BranchDetectTask("D:/fake", 1, sig)
             task.run()
@@ -193,7 +193,7 @@ def test_prompt_new_worktree_creates_and_switches(branch_mod, qapp, monkeypatch,
 
     monkeypatch.setattr(menu_mod, "_notify_worktree_changed", lambda summary: calls.append(("changed", summary)))
 
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     class _Dialog:
         def __init__(self, **kwargs):

@@ -24,22 +24,20 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import app.tools as tools_mod
-from app.tools.registry import ToolRegistry
+import plugins.tool_runtime.toolkit as tools_mod
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture(autouse=True)
-def fresh_state():
-    from app.core.conversation.agent import _DENIED_CACHE
+def fresh_state(isolated_tools):
+    from plugins.conversation_engine.core.conversation.agent import _DENIED_CACHE
 
-    ToolRegistry.reset_instance()
     tools_mod._CACHE_RESULT = None
     tools_mod._CACHE_VERSION = -1
     tools_mod._CACHE_TIMESTAMP = 0.0
     tools_mod._CACHE_AGENT_REF = None
     _DENIED_CACHE.clear()
     yield
-    ToolRegistry.reset_instance()
     tools_mod._CACHE_RESULT = None
     tools_mod._CACHE_AGENT_REF = None
     _DENIED_CACHE.clear()
@@ -67,7 +65,7 @@ def _names(schemas):
 
 
 def _agent_manager(agents=None, builtin_tools=None):
-    from app.core.conversation.agent import AgentManager
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
 
     am = AgentManager.__new__(AgentManager)
     am._agents = dict(agents or {})
@@ -126,7 +124,7 @@ def test_team_only_tool_not_pruned_by_whitelist(monkeypatch):
             return True
 
     monkeypatch.setattr(
-        "app.core.team.team_manager.TeamManager.get_instance", staticmethod(lambda: _TM())
+        "plugins.tool_runtime.team.team_manager.TeamManager.get_instance", staticmethod(lambda: _TM())
     )
 
     names = _names(am.get_agent_tools_schema("a", builtin_tools=bt))

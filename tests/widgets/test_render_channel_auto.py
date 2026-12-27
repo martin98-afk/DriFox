@@ -25,7 +25,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import app.widgets.card_render_core as crc  # noqa: E402
+import plugins.qt_frontend.widgets.card_render_core as crc  # noqa: E402
 
 
 # ── R2-A：判定函数 ────────────────────────────────────────────────────

@@ -24,7 +24,7 @@ from PyQt5.QtCore import QRectF, Qt  # noqa: E402
 from PyQt5.QtGui import QColor, QImage, QPixmap  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from app.widgets.cards.settings.personal_account_row import _AvatarCircleWidget  # noqa: E402
+from plugins.qt_frontend.widgets.cards.settings.personal_account_row import _AvatarCircleWidget  # noqa: E402
 
 _QCOLORS = {
     "TL": QColor(255, 0, 0),
@@ -185,7 +185,7 @@ def test_scaled_cache_keyed_by_dpr(qtbot):
 
 
 def _clear_avatar_text_caches():
-    from app.widgets.cards.settings import personal_account_row as par
+    from plugins.qt_frontend.widgets.cards.settings import personal_account_row as par
 
     par._avatar_font.cache_clear()
     par._avatar_metrics.cache_clear()
@@ -194,7 +194,7 @@ def _clear_avatar_text_caches():
 
 def test_avatar_font_and_metrics_cached():
     """同尺寸重复取字体/度量应命中缓存，返回同一对象（避免逐帧构造）"""
-    from app.widgets.cards.settings import personal_account_row as par
+    from plugins.qt_frontend.widgets.cards.settings import personal_account_row as par
 
     _clear_avatar_text_caches()
     font1, metrics1 = par._avatar_metrics(32)
@@ -206,8 +206,8 @@ def test_avatar_font_and_metrics_cached():
 
 def test_warmup_avatar_text_fills_cache():
     """warmup_avatar_text 预填字体/度量/居中偏移缓存，供首帧无 miss 命中"""
-    from app.utils.design_tokens import scale_font_size
-    from app.widgets.cards.settings import personal_account_row as par
+    from plugins.qt_frontend.utils.design_tokens import scale_font_size
+    from plugins.qt_frontend.widgets.cards.settings import personal_account_row as par
 
     _clear_avatar_text_caches()
     par.warmup_avatar_text()
@@ -228,7 +228,7 @@ def test_warmup_avatar_text_fills_cache():
 
 def test_warmup_avatar_text_covers_collapsed_36():
     """非 macOS 折叠态默认 36 档（rail-4-6）必须在预热后首查命中"""
-    from app.widgets.cards.settings import personal_account_row as par
+    from plugins.qt_frontend.widgets.cards.settings import personal_account_row as par
 
     _clear_avatar_text_caches()
     par.warmup_avatar_text()
@@ -239,7 +239,7 @@ def test_warmup_avatar_text_covers_collapsed_36():
 
 def test_letter_avatar_paints_after_warmup(qtbot):
     """走缓存路径的字母渐变球分支可正常绘制"""
-    from app.widgets.cards.settings.personal_account_row import (
+    from plugins.qt_frontend.widgets.cards.settings.personal_account_row import (
         _AvatarCircleWidget,
         warmup_avatar_text,
     )

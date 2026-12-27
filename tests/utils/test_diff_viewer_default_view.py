@@ -3,7 +3,7 @@
 from html import unescape
 import re
 
-from app.utils.diff_html import DiffHtmlGenerator
+from plugins.qt_frontend.utils.diff_html import DiffHtmlGenerator
 
 _DIFF = """diff --git a/a.py b/a.py
 --- a/a.py
@@ -115,7 +115,7 @@ def _unified_lines(html):
 
 
 def test_round_review_compares_first_and_last_snapshot(tmp_path):
-    from app.widgets.ui_helpers import generate_multi_file_diff_html
+    from plugins.qt_frontend.widgets.ui_helpers import generate_multi_file_diff_html
     from tools.eol_guard import write_text_keep_eol
 
     ops = []
@@ -131,7 +131,7 @@ def test_round_review_compares_first_and_last_snapshot(tmp_path):
 
 
 def test_session_review_uses_live_file_and_exact_backup(tmp_path):
-    from app.widgets.ui_helpers import generate_multi_file_diff_html
+    from plugins.qt_frontend.widgets.ui_helpers import generate_multi_file_diff_html
     from tools.eol_guard import write_text_keep_eol
 
     operations = []

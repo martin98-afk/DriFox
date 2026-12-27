@@ -28,19 +28,16 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.tools.registry import ToolRegistry
-from app.widgets.render_helpers import render_tool_block
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
 
 @pytest.fixture(autouse=True)
-def fresh_registry_with_plugins():
+def fresh_registry_with_plugins(isolated_tools):
     """重置 registry 并加载系统插件（edit/write 的 render 闭包来自插件）"""
-    ToolRegistry.reset_instance()
-    from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
 
     load_plugin_tools()
-    yield
-    ToolRegistry.reset_instance()
 
 
 _DIFF = (
@@ -173,7 +170,7 @@ class TestReconstructDiffFromOperations:
     """D9：edit 工具 operations 参数重建伪 diff（历史消息 diff 缺失 fallback）"""
 
     def _render_tool_block_content(self, content: str) -> str:
-        from app.widgets.message_card import _render_tool_block_content
+        from plugins.qt_frontend.widgets.message_card import _render_tool_block_content
 
         return _render_tool_block_content(content)
 

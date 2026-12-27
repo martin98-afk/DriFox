@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.core.sync import fingerprint as fp
+from plugins.integrations.sync import fingerprint as fp
 
 
 # =============================================================================
@@ -107,9 +107,9 @@ def _resp(status=200, json_data=None):
 @pytest.fixture
 def svc(tmp_path, monkeypatch):
     """隔离到 tmp_path 的服务实例（真实文件系统，不用 MagicMock 路径）"""
-    from app.core.sync import config_sync as cs
+    from plugins.integrations.sync import config_sync as cs
 
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     service = cs.ConfigSyncService.get_instance()
     service._state = "idle"
     service._drive = MagicMock()
@@ -136,7 +136,7 @@ def svc(tmp_path, monkeypatch):
     # QTimer 在测试进程内不触发），残留会让后续用例的 cfg.save() 静默不落盘
     service._meta_recorder = None
     try:
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         Settings.get_instance()._suppress_save_reason = None
     except Exception:
@@ -311,7 +311,7 @@ class TestUploadUnit:
 
     def test_provider_not_pushed_with_config_change(self, svc):
         """app.config 变脏不再搭车推送 provider（1.6MB 空转的根因）"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         provider_dir = svc._user_custom_path.parent / "assistant_hub"
         provider_dir.mkdir(parents=True, exist_ok=True)
@@ -492,7 +492,7 @@ class TestDirMergeThreeWay:
 
     def test_adopts_remote_change_when_local_untouched_even_if_local_t_higher(self, svc, tmp_path):
         """本地没改（内容==base）+ 远端改了（t 更低）→ 必须采纳远端"""
-        from app.core.sync.lww import dir_meta_payload
+        from plugins.integrations.sync.lww import dir_meta_payload
 
         f = svc._user_custom_path / "MEMORY.md"
         f.write_text("old-5590", encoding="utf-8")
@@ -517,7 +517,7 @@ class TestDirMergeThreeWay:
 
     def test_local_edit_wins_and_remote_archived_when_both_changed(self, svc, tmp_path):
         """本地改了 + 远端也改了（真冲突）→ 本地优先 + 远端留档"""
-        from app.core.sync.lww import dir_meta_payload
+        from plugins.integrations.sync.lww import dir_meta_payload
 
         f = svc._user_custom_path / "doc.md"
         f.write_text("base", encoding="utf-8")
@@ -545,7 +545,7 @@ class TestDirMergeThreeWay:
 
     def test_follows_remote_delete_when_local_untouched(self, svc, tmp_path):
         """本地没改 + 远端墓碑 → 跟随删除（不看 t）"""
-        from app.core.sync.lww import dir_meta_payload
+        from plugins.integrations.sync.lww import dir_meta_payload
 
         f = svc._user_custom_path / "gone.md"
         f.write_text("same", encoding="utf-8")
@@ -563,7 +563,7 @@ class TestDirMergeThreeWay:
 
     def test_remote_edit_wins_over_local_delete_only_if_remote_changed(self, svc, tmp_path):
         """本地删了 + 远端改了 → 冲突：保删除 + 远端留档（不静默二选一丢数据）"""
-        from app.core.sync.lww import dir_meta_payload
+        from plugins.integrations.sync.lww import dir_meta_payload
 
         h_base = "b" * 64
         # 本地：文件已删，条目表墓碑 t 高
@@ -622,7 +622,7 @@ class TestDownloadMerge:
 
     def test_dir_remote_tombstone_deletes_local_file(self, svc, tmp_path):
         """远端墓碑 t 更大 → 本地文件被删（换机后删除也能传播）"""
-        from app.core.sync.lww import dir_meta_payload
+        from plugins.integrations.sync.lww import dir_meta_payload
 
         local_a = svc._user_custom_path / "a.txt"
         local_b = svc._user_custom_path / "b.txt"
@@ -663,7 +663,7 @@ class TestDownloadMerge:
 
     def test_dir_local_delete_not_resurrected(self, svc, tmp_path):
         """本地删了文件并写墓碑，远端仍是旧版 → 不复活"""
-        from app.core.sync.lww import dir_meta_payload
+        from plugins.integrations.sync.lww import dir_meta_payload
 
         h_a = "0" * 64
         svc._save_dir_meta(
@@ -689,7 +689,7 @@ class TestDownloadMerge:
         墓碑在 LWW 中必输，对端删除永远不传播（2026-10-31 user-custom
         commands 删除未同步）。本地独有且远端无记录的文件必须保留。
         """
-        from app.core.sync.lww import dir_meta_payload
+        from plugins.integrations.sync.lww import dir_meta_payload
 
         cmd_dir = svc._user_custom_path / "commands"
         cmd_dir.mkdir()
@@ -896,7 +896,7 @@ class TestOutOfBandEdit:
         svc._meta_recorder = None  # 无 recorder 时安全返回
         svc._flush_sync_meta()  # 不抛异常即可
 
-        from app.core.sync.meta_recorder import SyncMetaRecorder
+        from plugins.integrations.sync.meta_recorder import SyncMetaRecorder
 
         rec = SyncMetaRecorder(svc._device_tag)
         local = self._cfg("light", "h", 5)
@@ -934,7 +934,7 @@ class TestOutOfBandEdit:
 
 @pytest.fixture
 def devices(tmp_path, monkeypatch):
-    from app.core.sync import config_sync as cs
+    from plugins.integrations.sync import config_sync as cs
 
     cloud = {}
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
@@ -942,7 +942,7 @@ def devices(tmp_path, monkeypatch):
     def open_device(name):
         root = tmp_path / name
         root.mkdir(exist_ok=True)
-        monkeypatch.setattr(cs, "get_app_data_dir", lambda: root)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: root)
         service = cs.ConfigSyncService()
         service._drive = MagicMock()
         service._get_remote_file_sha = lambda path, client=None: fp.git_blob_sha(cloud[path]) if path in cloud else None
@@ -961,7 +961,7 @@ def devices(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("unit", ["user-custom", "ext:assistant_hub"])
 def test_concurrent_directory_upload_preserves_both_edits(devices, unit):
-    from app.core.sync import config_sync as cs
+    from plugins.integrations.sync import config_sync as cs
 
     open_device, cloud = devices
     a, b = open_device("a"), open_device("b")
@@ -1038,7 +1038,7 @@ def test_bad_share_payload_does_not_advance_cache(svc, share_file_provider):
 
 
 def test_offline_change_is_scheduled_after_restart(devices, share_file_provider):
-    from app.core.sync import config_sync as cs
+    from plugins.integrations.sync import config_sync as cs
 
     open_device, cloud = devices
     service = open_device("b")
@@ -1064,7 +1064,7 @@ def test_offline_change_is_scheduled_after_restart(devices, share_file_provider)
 
 
 def test_failed_assistant_download_marks_round_incomplete(svc):
-    from app.core.sync import config_sync as cs
+    from plugins.integrations.sync import config_sync as cs
 
     provider = cs.SyncContentProvider("assistant_hub", "助手", str(svc._user_custom_path), "assistant.zip")
     svc._config_remote_sha = "unchanged"
@@ -1131,7 +1131,7 @@ def test_share_records_migrates_existing_sync_state(svc, share_file_provider):
 
 
 def test_disabled_plugin_keeps_legacy_state_until_registered(svc, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     fresh_registry = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", fresh_registry)

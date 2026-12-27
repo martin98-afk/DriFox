@@ -5,10 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.tools.explicit_reads import queue_reads, requested_paths
-from app.plugins.session_events import TurnEvents
-from app.tools.registry import ToolRegistry
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.tool_runtime.execution.explicit_reads import queue_reads, requested_paths
+from plugins.conversation_engine.session_events import TurnEvents
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tests.plugins.test_local_ptc import worker as worker
 
 
@@ -212,7 +212,7 @@ def test_symbol_read_checks_visible_span_before_editing(ready, tmp_path, reason)
     assert "# outside" not in str(row)
     if reason == "ok":
         assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": [method]})]
-        from app.core.services.capability_delivery import tool_feedback
+        from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
 
         assert row["success"] and "return 731" in row["content"] and "[ref=" in row["content"]
         assert "限定名" in tool_feedback(rows, ready._read_batch)
@@ -308,7 +308,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
     elif reason == "sandbox":
         monkeypatch.setattr(w, "_sandbox_verdict", lambda *a: "deny")
     elif reason == "hook":
-        from app.core.hooks.hook_manager import HookDecision
+        from plugins.conversation_engine.core.hooks.hook_manager import HookDecision
 
         def block(event, context, **kwargs):
             if event == "PreToolUse":
@@ -378,7 +378,7 @@ def test_single_file_literal_search_dispatches_only_matching_lines(ready, text):
     ],
 )
 def test_single_file_literal_search_falls_back_on_ambiguity(text):
-    from app.core.tools.explicit_reads import requested_search
+    from plugins.tool_runtime.execution.explicit_reads import requested_search
 
     assert not requested_search(text)
 
@@ -408,7 +408,7 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
 
 
 def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
-    from app.core.services.capability_delivery import tool_feedback
+    from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
 
     (tmp_path / "build.ini").write_bytes(b"mode=release workers=6\nmode=debug workers=1\n")
     child = tmp_path / "child"
@@ -527,7 +527,7 @@ def test_bad_optional_prefetch_data_falls_back_to_model(ready, monkeypatch, erro
     def invalid(*_args):
         raise error
 
-    monkeypatch.setattr("app.core.tools.explicit_reads.prepare_reads", invalid)
+    monkeypatch.setattr("plugins.tool_runtime.execution.explicit_reads.prepare_reads", invalid)
     assert queue_reads(ready, ready.messages) is None
     assert not ready._current_tool_calls and not ready._response_content_blocks
 

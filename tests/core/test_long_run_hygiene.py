@@ -6,7 +6,7 @@
    （对齐分系统日志；目录总量判定线 ≤50MB，dev 基线 13.7MB）
 2. provider_setting_card._remove_provider 删除配置后调 UsageService.invalidate
    （_active_plan_keys/_active_balance_keys 残留轮询退出）
-3. main_widget 两处热重载刷卡的 hasattr → getattr(None) 懒态守卫
+3. 能力管理热重载不访问未构造的 Hooks 和 MCP 控件
 """
 import ast
 import sys
@@ -23,7 +23,7 @@ def _read(rel: str) -> str:
 
 def test_log_retention_on_all_and_mem_diag():
     """条 1：两路 sink 配置 retention=7 days（AST 精确取 _add_sink 调用 kwargs）"""
-    tree = ast.parse(_read("app/core/infra/logging_setup.py"))
+    tree = ast.parse(_read("plugins/foundation/infra/logging_setup.py"))
     found = {}
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_add_sink"):
@@ -41,13 +41,13 @@ def test_log_retention_on_all_and_mem_diag():
 
 def test_log_retention_judgement_line_comment():
     """条 1：判定线注释在案（≤50MB / dev 13.7MB）"""
-    src = _read("app/core/infra/logging_setup.py")
+    src = _read("plugins/foundation/infra/logging_setup.py")
     assert "≤50MB" in src and "13.7MB" in src, "目录总量判定线与 dev 基线注释缺失"
 
 
 def test_remove_provider_invalidates_usage_service():
     """条 2：删除路径 _remove_provider 必须调 invalidate（AST + 行为两路）"""
-    src = _read("app/widgets/cards/settings/provider_setting_card.py")
+    src = _read("plugins/qt_frontend/widgets/cards/settings/provider_setting_card.py")
     tree = ast.parse(src)
     method = None
     for node in ast.walk(tree):
@@ -56,7 +56,7 @@ def test_remove_provider_invalidates_usage_service():
             break
     assert method is not None, "_remove_provider 未找到"
     text = ast.unparse(method)
-    assert "UsageService.get_instance().invalidate" in text, (
+    assert "base_usage().invalidate" in text, (
         "删除配置后必须失效 UsageService 活跃轮询 key（残留轮询）"
     )
 
@@ -64,7 +64,7 @@ def test_remove_provider_invalidates_usage_service():
 def test_usage_invalidate_clears_active_keys():
     """条 2 行为：invalidate(config_id) 清 _active_plan_keys/_active_balance_keys"""
     pytest.importorskip("PyQt5.QtCore")
-    from app.core.infra.usage_service import UsageService
+    from plugins.foundation.infra.usage_service import UsageService
 
     svc = UsageService.__new__(UsageService)
     svc._plan_cache = {("p", "cfg-1"): (0.0, None)}
@@ -78,20 +78,34 @@ def test_usage_invalidate_clears_active_keys():
     assert "cfg-1" not in svc._configs
 
 
-def test_hot_reload_lazy_guards_use_getattr_none():
-    """条 3：main_widget 两处热重载刷卡改 getattr(None) + None 守卫，不再靠
-    except AttributeError 吞掉懒态缺失。"""
-    src = _read("app/main_widget.py")
-    assert src.count('card = getattr(win._settings_popup, "hookListCard", None)') == 1
-    assert src.count('mcp_card = getattr(win._settings_popup, "mcpListCard", None)') == 1
-    assert src.count("if card is None:") >= 1 and src.count("if mcp_card is None:") >= 1, (
-        "两处懒态 None 守卫必须存在"
+@pytest.mark.parametrize("visible", [False, True])
+def test_hot_reload_respects_lazy_capability_pages(visible):
+    """Hooks / MCP 属于能力管理插件。后台变更不提前构建列表，只调度当前可见页。"""
+    from importlib import import_module
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    page = import_module("plugins.capability-manager.ui.page").CapabilityPage
+    host = SimpleNamespace(
+        _suppress_plugin_changed=False,
+        _skills_cache=object(),
+        isVisible=lambda: visible,
+        _reload=Mock(),
+        call_js=Mock(),
     )
-    # hooks 分支不再用 except AttributeError 兜底吞错
-    hooks_block = src[src.find("# Hooks 变更：刷新 hook 设置卡片") : src.find("# 主题变更：刷新主题下拉列表")]
-    assert "except RuntimeError:" in hooks_block and "except (RuntimeError, AttributeError):" not in hooks_block, (
-        "hooks 热重载分支不得再靠 AttributeError 兜底吞懒态错误"
-    )
+    # 不给替身添列表控件，热更新如果意外提前访问它们，用例必须失败。
+    for event in ("hooks", "mcp"):
+        host._reload.reset_mock()
+        host._skills_cache = object()
+        page.changed(host, {event: "enabled"})
+        assert host._skills_cache is None
+        if visible:
+            host._reload.start.assert_called_once_with()
+        else:
+            host._reload.start.assert_not_called()
+    page.refresh(host)
+    host.call_js.assert_called_once_with("refreshCapabilities")
+    assert not hasattr(host, "hookListCard") and not hasattr(host, "mcpListCard")
 
 
 if __name__ == "__main__":

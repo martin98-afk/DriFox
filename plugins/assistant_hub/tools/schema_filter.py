@@ -20,7 +20,7 @@ import sys
 from typing import Any, Dict, List
 
 from loguru import logger
-from app.plugins.sdk import tool_registry_api
+from drifox_zero.sdk import tool_registry_api
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 _CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash", "programmatic"})
@@ -109,7 +109,7 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
     if mode == "none":
         return []
     # readonly：仅安全类工具（registry danger 驱动；mcp__ 工具按启发式兜底）
-    from app.plugins.sdk import DANGER_SAFE, classify_tool_danger
+    from drifox_zero.sdk import DANGER_SAFE, classify_tool_danger
 
     kept = []
     for s in schemas:

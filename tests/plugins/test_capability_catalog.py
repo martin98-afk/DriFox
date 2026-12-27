@@ -6,9 +6,9 @@ import pytest
 
 
 def test_catalog_size_and_ids():
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 113
+    assert len(catalog.CATALOG) == 116
     for name in ("ui.settings.open", "ui.settings.close", "input.subscribe", "ui.clipboard.write", "ui.url.open"):
         assert catalog.CATALOG[name].surfaces == {"ui"}
         assert catalog.CATALOG[name].value_style == "factory"
@@ -24,7 +24,7 @@ def test_catalog_size_and_ids():
 
 
 def test_every_surface_valid():
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
     for cid, spec in catalog.CATALOG.items():
         assert spec.surfaces, cid
@@ -33,8 +33,8 @@ def test_every_surface_valid():
 
 def test_high_level_set_is_stable():
     """高危能力的集合变更必须显式改测试（防止悄悄降级）。"""
-    from app.plugins.capabilities import catalog
-    from app.plugins.contracts.capabilities import CapabilityLevel
+    from drifox_zero.capabilities import catalog
+    from drifox_zero.contracts.capabilities import CapabilityLevel
 
     high = {cid for cid, s in catalog.CATALOG.items() if s.level is CapabilityLevel.HIGH}
     assert high == {
@@ -49,6 +49,9 @@ def test_high_level_set_is_stable():
         "engine.session",
         "engine.session.resume",
         "session.background",
+        "session.command",
+        "session.state",
+        "session.events",
         "session.thread",
         # 既有漏登（HIGH 但先前未进守护集合），随本次能力补件一并登记
         "session.title.commit",
@@ -84,7 +87,7 @@ def test_high_level_set_is_stable():
 
 
 def test_legacy_map_targets_exist():
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
     for old, cap in catalog.LEGACY_MAP.items():
         assert cap in catalog.CATALOG, f"{old} → {cap} 不在 catalog"
@@ -96,7 +99,7 @@ def test_legacy_map_covers_engine_host_keys():
     get_model_config / get_provider_config / get_tools_schema 已退役：自家插件
     已全部迁移到命名空间能力（model.config / model.schema），投影不再提供。
     """
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
     expected = {
         "get_tool_executor",
@@ -120,7 +123,7 @@ def test_legacy_map_covers_engine_host_keys():
 
 
 def test_expand_wildcards_and_aliases():
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
     assert catalog.expand(["tool.*"]) == {
         "tool.read",
@@ -137,7 +140,7 @@ def test_expand_wildcards_and_aliases():
 
 
 def test_get_unknown_returns_none():
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
     assert catalog.get("nope.nope") is None
     assert catalog.get("session.read").group == "session"
@@ -145,7 +148,7 @@ def test_get_unknown_returns_none():
 
 def test_unknown_declared_flags_typos_and_stale_ids():
     """加载期语义校验：typo / 已删除能力 / 不存在的组通配被挑出。"""
-    from app.plugins.capabilities import catalog
+    from drifox_zero.capabilities import catalog
 
     # 正常 ID + 通配 + 组通配全部放行（A3 扁平名别名已退役，lsp 不再放行）
     assert catalog.unknown_declared(["model.config", "*", "ui.*"]) == []

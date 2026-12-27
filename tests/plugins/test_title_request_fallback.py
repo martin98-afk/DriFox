@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow, _TITLE_FALLBACK_MAX_CHARS
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, _TITLE_FALLBACK_MAX_CHARS
 
 
 def _user(content, **extra):
@@ -49,7 +49,7 @@ def _capture(monkeypatch, host, long_input=True):
     events = []
     commits = []
 
-    from app.core.infra import ui_event_bus
+    from plugins.foundation.infra import ui_event_bus
 
     monkeypatch.setattr(
         ui_event_bus.UIEventBus,
@@ -60,7 +60,7 @@ def _capture(monkeypatch, host, long_input=True):
     def fake_pool_for(plugin, surface="", host=None):
         return {"session.title.commit": lambda wid, title: commits.append((wid, title))}
 
-    import app.plugins.capabilities.resolve as resolve
+    import plugins.extension_host.capabilities.resolve as resolve
 
     monkeypatch.setattr(resolve, "pool_for", fake_pool_for)
     OpenAIChatToolWindow._publish_title_request(host)
@@ -216,7 +216,7 @@ def test_placeholder_title_still_publishes(monkeypatch):
     旧守卫用「topic_summary 非空」判已有标题 → 每个新会话都直接 return，
     title.request 永不发布，标题永远不刷新。
     """
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     session = ChatSession()
     session.messages.append(
@@ -230,14 +230,14 @@ def test_placeholder_title_still_publishes(monkeypatch):
 
 @pytest.mark.parametrize("title", ["", "对话 11-12 22:30"])
 def test_is_default_title_true(title):
-    from app.core.conversation.chat_session import is_default_title
+    from plugins.conversation_engine.core.conversation.chat_session import is_default_title
 
     assert is_default_title(title) is True
 
 
 @pytest.mark.parametrize("title", ["排查登录接口 500", "对话历史整理方案", "对话"])
 def test_is_default_title_false(title):
-    from app.core.conversation.chat_session import is_default_title
+    from plugins.conversation_engine.core.conversation.chat_session import is_default_title
 
     assert is_default_title(title) is False
 

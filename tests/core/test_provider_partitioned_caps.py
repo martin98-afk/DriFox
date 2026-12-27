@@ -23,8 +23,8 @@ from pathlib import Path
 
 import pytest
 
-from app.core.modelmeta import model_capabilities as mc
-from app.core.modelmeta import models_dev_sync as sync
+from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
 
 
 @pytest.fixture()

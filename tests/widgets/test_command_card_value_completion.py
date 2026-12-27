@@ -3,12 +3,12 @@
 
 from unittest.mock import patch
 
-from app.core.commands.command_manager import CommandParameter
+from plugins.conversation_engine.core.commands.command_manager import CommandParameter
 
 
 def test_manual_value_parameter_detection_is_not_blocked_by_hidden_params(qapp):
     """参数列表被过滤为空时，手输完整 value 参数仍应触发枚举列表。"""
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     card = CommandCard()
     card._detail_mode = True

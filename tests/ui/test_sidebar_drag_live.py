@@ -2,13 +2,13 @@
 import pytest
 from PyQt5.QtCore import QPoint, Qt
 
-from app.widgets.modules.title_bar_module import SessionBar
+from plugins.qt_frontend.widgets.modules.title_bar_module import SessionBar
 
 
 @pytest.mark.ui
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     tm, mw = ui_app["tm"], ui_app["chat_window"]
     tm.resize(1400 if side == "right" else 1100, 720)
@@ -99,7 +99,7 @@ def _assert_title_edges(tm, mw):
 @pytest.mark.ui
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, mw = ui_app["tm"], ui_app["chat_window"]
@@ -112,7 +112,7 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side
     def expanded():
         return not tm._tab_panel._collapsed if side == "left" else tm.is_workbench_visible()
 
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     original = expanded()
     pref = Settings.get_instance().ui_workbench_visible
@@ -142,8 +142,8 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side
 
 @pytest.mark.ui
 def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
-    from app.widgets.tab_manager_window import _FRAME_PADDING_X
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.tab_manager_window import _FRAME_PADDING_X
 
     tm = ui_app["tm"]
     bar = tm.titleBar

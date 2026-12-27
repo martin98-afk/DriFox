@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import Colors, install_fast_wheel
+from drifox_zero.sdk import Colors, install_fast_wheel
 
 from .overlays import OverlayBase
 from .snapshot_dialog import _panel_qss

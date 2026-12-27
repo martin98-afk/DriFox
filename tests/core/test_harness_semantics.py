@@ -5,7 +5,7 @@ from importlib import import_module
 
 import pytest
 
-from app.core.context.request import RequestContext
+from plugins.conversation_engine.core.context.request import RequestContext
 from benchmarks.harness.semantics import CASES, SETTINGS, fixture, ingest, policies, score, transfer, user
 
 
@@ -123,7 +123,7 @@ def test_transfer_uses_only_target_document(tmp_path):
 
 
 def test_generation_budget_is_independent_from_retained_evidence(tmp_path):
-    from app.core.infra.token_estimator import count_messages_tokens
+    from plugins.foundation.infra.token_estimator import count_messages_tokens
 
     calls = []
 

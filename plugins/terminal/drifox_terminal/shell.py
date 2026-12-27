@@ -166,7 +166,7 @@ class ShellSession:
     """有界输出队列对高速输出实施背压，关闭及输入不依赖 WebEngine 消费速度。"""
 
     def __init__(self, cwd, shell, cols, rows, notify):
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         self.policy = caps_for("process.policy", plugin="terminal", surface="ui")
         self.output: queue.Queue[tuple[str, bool]] = queue.Queue(maxsize=32)

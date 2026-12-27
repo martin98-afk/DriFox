@@ -23,11 +23,11 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtCore import QObject
 
-# 注意：不得在此插入 "app" 到 sys.path——app/plugins（regular package）会
+# 注意：不得在此插入 "app" 到 sys.path——drifox-zero/drifox_zero（regular package）会
 # 劫持顶层 `plugins.*` 命名空间解析，令 tests/plugins 下 import plugins.* 的
 # 测试在混合收集时全部 ModuleNotFoundError。仓库根已由 pytest rootdir 提供。
 
-from app.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow  # noqa: E402
 
 
 def _make_window(**overrides):
@@ -95,7 +95,7 @@ def _make_card(lazy_rendered: bool = False):
 @pytest.fixture(autouse=True)
 def _reset_global_pages():
     """隔离模块级 _global_rendered_pages 计数器（所有权在 memory_governor）"""
-    from app.core.infra import memory_governor
+    from plugins.foundation.infra import memory_governor
 
     old = memory_governor._global_rendered_pages
     memory_governor._global_rendered_pages = 0
@@ -163,7 +163,7 @@ def test_deferred_lazy_card_stays_queued_until_it_can_render(monkeypatch):
 
     scheduled = []
     monkeypatch.setattr(
-        "app.main_widget.QTimer.singleShot",
+        "plugins.qt_frontend.main_widget.QTimer.singleShot",
         staticmethod(lambda delay, callback: scheduled.append((delay, callback))),
     )
 
@@ -186,7 +186,7 @@ def test_deferred_lazy_card_resumes_when_window_becomes_active(monkeypatch):
     win._is_tab_active = lambda: True
     scheduled = []
     monkeypatch.setattr(
-        "app.main_widget.QTimer.singleShot",
+        "plugins.qt_frontend.main_widget.QTimer.singleShot",
         staticmethod(lambda delay, callback: scheduled.append((delay, callback))),
     )
 
@@ -269,7 +269,7 @@ def test_history_lookahead_counts_input_distance_only_for_same_direction():
 @pytest.mark.parametrize("cancel", ["none", "reverse", "session", "hidden"])
 def test_history_drain_rechecks_gesture_and_container(qtbot, cancel):
     from PyQt5.QtWidgets import QWidget
-    from app.widgets.history_prefetch import continue_input
+    from plugins.qt_frontend.widgets.history_prefetch import continue_input
 
     chat = QWidget()
     qtbot.addWidget(chat)
@@ -497,10 +497,10 @@ def test_theme_changed_event_refreshes_button(qapp):
     → 注册进 `_refresh_targets` 的 widget 一个都收不到 refresh_theme()。
     （main_widget.py 的批量刷新注释里也点明了这一点。）
     """
-    from app.core.infra.ui_event_bus import EV_THEME_CHANGED, UIEventBus
-    from app.utils.design_tokens import Colors
-    from app.utils.theme_manager import theme_manager
-    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+    from plugins.foundation.infra.ui_event_bus import EV_THEME_CHANGED, UIEventBus
+    from plugins.qt_frontend.utils.design_tokens import Colors
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.widgets.scroll_to_bottom_button import ScrollToBottomButton
 
     _win, container, _layout = _make_placeholder_window()
     btn = ScrollToBottomButton(container, anchor=None, on_click=None)
@@ -525,7 +525,7 @@ def test_theme_changed_event_refreshes_button(qapp):
 
 def test_apply_style_skips_when_signature_unchanged(qapp):
     """签名未变时不重复渲染 SVG（按钮每次浮出都会调 _apply_style）"""
-    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+    from plugins.qt_frontend.widgets.scroll_to_bottom_button import ScrollToBottomButton
 
     _win, container, _layout = _make_placeholder_window()
     btn = ScrollToBottomButton(container, anchor=None, on_click=None)
@@ -595,7 +595,7 @@ def _make_anchor_window(card_top, card_height, value, maximum=5000, streaming=Fa
     from PyQt5.QtCore import QObject, QRect
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     container = QWidget()
     layout = QVBoxLayout(container)
@@ -735,7 +735,7 @@ def test_card_below_viewport_top_not_compensated_when_user_away(qapp):
 
 
 class _FakeClock:
-    """可控单调时钟，patch 进 app.main_widget.time"""
+    """可控单调时钟，patch 进 plugins.qt_frontend.main_widget.time"""
 
     def __init__(self):
         self.t = 1000.0
@@ -809,7 +809,7 @@ def _drive_sticky_lifecycle(win, clock):
 @pytest.mark.parametrize("sticky_ms", [0, 900])
 def test_bottom_follows_landed_height_before_retry(qapp, monkeypatch, sticky_ms):
     """150ms 兜底回调尚未执行时，首屏屏外回复增长也不能顶走可见消息。"""
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     clock = _FakeClock()
     win = _make_sticky_window()
@@ -850,7 +850,7 @@ def test_sticky_anchor_expiry_relays_bottom_guard(qapp):
     import types
     from unittest import mock
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     clock = _FakeClock()
     singles = []
@@ -870,7 +870,7 @@ def test_sticky_anchor_expiry_relays_bottom_guard(qapp):
 
 
 def test_old_bottom_recheck_cannot_move_a_new_session(qapp, monkeypatch):
-    from app.widgets.conversation import scroll_follow_mixin as follow
+    from plugins.qt_frontend.widgets.conversation import scroll_follow_mixin as follow
 
     win = _make_sticky_window()
     calls = []
@@ -894,7 +894,7 @@ def test_sticky_anchor_expiry_relay_respects_away(qapp):
     import types
     from unittest import mock
 
-    import app.main_widget as mw
+    import plugins.qt_frontend.main_widget as mw
 
     clock = _FakeClock()
     singles = []
@@ -1158,7 +1158,7 @@ def _make_batch_harness(qapp, follow_bottom: bool, ctx=None):
     """
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-    from app.widgets.height_commit_batch import HeightCommitBatch
+    from plugins.qt_frontend.widgets.height_commit_batch import HeightCommitBatch
 
     scroll_area = QScrollArea()
     scroll_area.setWidgetResizable(True)
@@ -1234,8 +1234,8 @@ def test_flush_without_programmatic_ctx_still_works(qapp):
 
 def test_scroll_button_fade_is_continuous_and_ends_hidden(qtbot, monkeypatch):
     from PyQt5.QtWidgets import QScrollArea, QWidget
-    from app.utils.design_tokens import Animations
-    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.scroll_to_bottom_button import ScrollToBottomButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     host = QWidget()
@@ -1309,7 +1309,7 @@ def test_wheel_requests_visible_cards_while_scrolling(qtbot):
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QApplication, QScrollArea
 
-    from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
 
     win, container, layout = _make_placeholder_window()
     area = QScrollArea()
@@ -1355,7 +1355,7 @@ def test_small_wheel_up_survives_delayed_layout_at_bottom(qtbot):
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
 
-    from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
 
     win = _make_window(_loading_session=True)
     area = win.chat_scroll_area = QScrollArea()
@@ -1423,8 +1423,8 @@ def test_reading_offset_stays_in_reply_after_estimated_height_shrinks(qtbot):
 def test_scroll_button_hover_keeps_solid_surface_and_reverses(qtbot, monkeypatch):
     from PyQt5.QtCore import QEvent
     from PyQt5.QtWidgets import QApplication, QWidget
-    from app.utils.design_tokens import Animations
-    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.scroll_to_bottom_button import ScrollToBottomButton
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     host = QWidget()
@@ -1470,7 +1470,7 @@ def test_wheel_brings_forward_pending_layout_but_preserves_earlier_deadline(qtbo
 def test_scroll_button_ignores_transient_gap_but_responds_to_user(qtbot):
     from PyQt5.QtWidgets import QScrollArea, QWidget
 
-    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+    from plugins.qt_frontend.widgets.scroll_to_bottom_button import ScrollToBottomButton
 
     host = QWidget()
     qtbot.addWidget(host)

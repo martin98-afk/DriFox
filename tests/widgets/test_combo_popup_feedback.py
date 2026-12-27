@@ -2,8 +2,8 @@
 
 from PyQt5.QtCore import QSize, Qt
 
-from app.ui import ComboBox
-from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+from plugins.qt_frontend.qt import ComboBox
+from plugins.qt_frontend.widgets.searchable_editable_combobox import SearchableEditableComboBox
 
 
 def test_long_popup_reaches_last_and_keeps_completion(qtbot):
@@ -44,7 +44,7 @@ def test_popup_variable_rows_preserve_size_hints(qtbot):
 
 
 def test_popup_reversal_and_reduced_motion(qtbot, monkeypatch):
-    from app.utils.motion import Animations
+    from plugins.qt_frontend.utils.motion import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     combo = ComboBox()

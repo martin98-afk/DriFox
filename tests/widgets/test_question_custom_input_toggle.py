@@ -48,7 +48,7 @@ def _setup():
     # 对象，后续构造 widget 直接 access violation（0xC0000005，表现为无输出崩溃）。
     global _APP
     # 时序要求：先 import app 模块链，再创建 QApplication。
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget  # noqa: F401
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget  # noqa: F401
 
     _APP = QApplication.instance() or QApplication(sys.argv)
     return _APP
@@ -78,7 +78,7 @@ def _click_viewport(card):
 
 
 def _make(multiple: bool):
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     w = QuestionFloatingWidget()
     w.show_question(

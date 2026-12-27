@@ -7,7 +7,7 @@
 仍在大规模写/删 plugins 目录 → watchfiles 事件风暴 + 半成品插件被 import +
 主线程重载风暴 → UI 卡死。
 
-修复：suppress/resume 改为引用计数（app.core.services.plugin_host_service 模块级函数），
+修复：suppress/resume 改为引用计数（plugins.extension_host.host 模块级函数），
 最后一个 resume 才真正放开 watcher；截止时间戳仅作旧调用方（config_sync 直接写）
 的兼容叠加。
 
@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.services.plugin_host_service import (  # noqa: E402
+from plugins.extension_host.host import (  # noqa: E402
     PluginHostService,
     resume_plugin_watcher,
     suppress_plugin_watcher,
@@ -134,7 +134,6 @@ class TestDedupStamp:
         from PyQt5.QtCore import QObject
 
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)
         cache: dict = {}
         svc._watcher_dedup_cache = cache
 
@@ -152,7 +151,6 @@ class TestDedupStamp:
         from PyQt5.QtCore import QObject
 
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)
         svc._watcher_dedup_cache = {}
         # 空插件名 / sentinel / 非 dict / 空缓存对象 全部静默 no-op
         svc._stamp_watcher_dedup_for("", {"ui": True})
@@ -163,7 +161,6 @@ class TestDedupStamp:
         assert list(svc._watcher_dedup_cache.keys()) == [("plug-a", "ui")]
         # 实例完全无缓存属性（真实 __init__ 前）→ getattr 默认 None → no-op 不抛
         svc2 = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc2)
         svc2._stamp_watcher_dedup_for("plug-a", {"ui": True})
 
 
@@ -186,7 +183,7 @@ class TestInstallerRemoveSuppression:
         monkeypatch.setattr(PluginHostService, "get_instance", classmethod(lambda cls: _FakeSvc()))
         # 测试无事件循环：主线程投递改为立即执行
         monkeypatch.setattr(
-            "app.core.services.plugin_host_service.run_on_main_thread",
+            "plugins.extension_host.host.run_on_main_thread",
             lambda fn, **kw: (fn(), True)[1],
         )
 
@@ -212,7 +209,7 @@ class TestInstallerRemoveSuppression:
 
         monkeypatch.setattr(PluginHostService, "get_instance", classmethod(lambda cls: _FakeSvc()))
         monkeypatch.setattr(
-            "app.core.services.plugin_host_service.run_on_main_thread",
+            "plugins.extension_host.host.run_on_main_thread",
             lambda fn, **kw: (fn(), True)[1],
         )
 
@@ -230,7 +227,6 @@ class TestCrossPluginBatchEmit:
         from PyQt5.QtCore import QObject
 
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)
         svc._watcher_pending_reload = True
         svc._watcher_pending_changes = [(1, "C:/plugins/plug-a/ui/card.py")]
         svc._watcher_pending_lock = threading.Lock()
@@ -284,7 +280,7 @@ class TestCrossPluginBatchEmit:
                 return [_FakePlugin("plug-a", plug_a), _FakePlugin("plug-b", plug_b)]
 
         monkeypatch.setattr(
-            "app.plugins.managers.plugin_manager.PluginManager.get_instance",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.get_instance",
             staticmethod(lambda: _FakePM()),
         )
 
@@ -309,7 +305,6 @@ class TestCrossPluginBatchEmit:
         monkeypatch.setattr(_wf, "watch", _fake_watch)
 
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)
         # 拦截真实重载槽：只收集 emit，不触发 rescan/子系统重载
         received: list = []
         monkeypatch.setattr(svc, "_on_hot_reload_requested", lambda p, c: received.append((p, c)))

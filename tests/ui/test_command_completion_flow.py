@@ -9,8 +9,8 @@ from PyQt5.QtCore import Qt
 @pytest.mark.ui
 @pytest.mark.parametrize("immediate", [True, False])
 def test_command_parameter_confirmation_uses_latest_filter(ui_app, qtbot, monkeypatch, immediate):
-    from app.core.commands.command_manager import CommandManager, CommandParameter, CommandType
-    from app.widgets.cards.floating.command_card import VIRTUAL_POOL_SIZE
+    from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandParameter, CommandType
+    from plugins.qt_frontend.widgets.cards.floating.command_card import VIRTUAL_POOL_SIZE
 
     host = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=30000)

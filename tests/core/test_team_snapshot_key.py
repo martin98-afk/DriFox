@@ -7,26 +7,16 @@ TeamManager.is_team_member(builtin_tools._team_window_id)。本文件在
 （create 不再入队，外部窗口需直接派任务），key 仍按 in_team 区分。
 """
 
-import tempfile
 from pathlib import Path
 
 import pytest
 
 
 @pytest.fixture()
-def registry_env(monkeypatch):
-    tmp = Path(tempfile.mkdtemp(prefix="drifox_snap_test_"))
-    from app.core.team import team_manager as tmm
-
-    monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp))
-    tmm.TeamManager.reset_instance()
-
-    from app.tools.registry import ToolRegistry
-
-    reg = ToolRegistry.get_instance()
-    reg.clear()
-
+def registry_env(fresh_tm, isolated_tools):
     import importlib.util
+
+    reg = isolated_tools
 
     spec = importlib.util.spec_from_file_location(
         "team_tools_snap",
@@ -41,12 +31,10 @@ def registry_env(monkeypatch):
             return reg.register(name, schema, **kwargs)
 
     tt.register(_Proxy())
-    yield {"reg": reg, "tm": tmm.TeamManager.get_instance(), "tt": tt}
-    reg.clear()
-    tmm.TeamManager.reset_instance()
+    return {"reg": reg, "tm": fresh_tm, "tt": tt}
 
 
-def _visible_tools(reg: "ToolRegistry", in_team: bool) -> set:
+def _visible_tools(reg, in_team: bool) -> set:
     """复刻 agent.py 的 team_only schema 过滤语义（不 import agent.py）。"""
     team_only = reg.team_only_tools()
     return {name for name in reg.names() if in_team or name not in team_only}

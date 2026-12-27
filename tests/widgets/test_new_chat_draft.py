@@ -7,7 +7,7 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 class _DummyWindow(QWidget):
@@ -38,7 +38,7 @@ class _DummyWindow(QWidget):
 
 @pytest.fixture
 def tm(qapp):
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -56,7 +56,7 @@ def tm(qapp):
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
     try:
-        from app.widgets.cards import global_card_controller as _gcc
+        from plugins.qt_frontend.widgets.cards import global_card_controller as _gcc
 
         _gcc._controller = None
     except Exception:
@@ -64,7 +64,7 @@ def tm(qapp):
 
 
 def _patch_window_class(monkeypatch):
-    import app.main_widget as mw_mod
+    import plugins.qt_frontend.main_widget as mw_mod
 
     created = []
 
@@ -213,8 +213,8 @@ def _inverse_host(session_messages):
 
 def test_inverse_send_on_blank_draft_defers_new_chat(monkeypatch):
     """草稿页 Ctrl+Enter：发送启动前不新建会话（否则 deferred 发送被作废），只登记待新建标记。"""
-    import app.main_widget as mw_mod
-    from app.main_widget import OpenAIChatToolWindow
+    import plugins.qt_frontend.main_widget as mw_mod
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host, card = _inverse_host([])
     tm = MagicMock()
@@ -237,8 +237,8 @@ def test_inverse_send_on_blank_draft_defers_new_chat(monkeypatch):
 
 def test_inverse_send_on_non_empty_session_does_not_open_draft(monkeypatch):
     """非空会话 Ctrl+Enter 不新建草稿页（只在空会话首条消息时续开）。"""
-    import app.main_widget as mw_mod
-    from app.main_widget import OpenAIChatToolWindow
+    import plugins.qt_frontend.main_widget as mw_mod
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host, card = _inverse_host([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])
     tm = MagicMock()
@@ -262,7 +262,7 @@ def test_finish_deferred_send_opens_fresh_draft_after_success():
     """发送真正启动后（_finish_deferred_send 成功路径）才新建草稿页承接下一个任务。"""
     from types import SimpleNamespace
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     session = SimpleNamespace(session_id="s1", messages=[])
     assistant_card = MagicMock()
@@ -304,8 +304,8 @@ def test_finish_deferred_send_opens_fresh_draft_after_success():
 
 def test_open_fresh_draft_after_send_enters_new_chat(monkeypatch):
     """发送启动后的续开动作：进入唯一新建页草稿并保留临时态。"""
-    import app.main_widget as mw_mod
-    from app.main_widget import OpenAIChatToolWindow
+    import plugins.qt_frontend.main_widget as mw_mod
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
     host._is_temp_scope = True

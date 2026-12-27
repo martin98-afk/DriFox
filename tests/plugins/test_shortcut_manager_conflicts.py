@@ -69,6 +69,6 @@ def test_is_single_key():
 def test_global_scope_commands_matches_tray_hotkey():
     """全局热键命令表必须与 tray_manager 实际读取的命令名一致"""
     cards = _load_cards()
-    tray_src = (Path(__file__).resolve().parents[2] / "app" / "tray_manager.py").read_text(encoding="utf-8")
+    tray_src = (Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "tray_manager.py").read_text(encoding="utf-8")
     for name in cards._GLOBAL_SCOPE_COMMANDS:
         assert f'get_command("{name}")' in tray_src, f"tray_manager 未读取 {name} 的快捷键"

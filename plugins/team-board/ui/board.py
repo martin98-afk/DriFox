@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import AppIcon, Colors, caps_for, font_size_css, global_font_family, scale_font_size
+from drifox_zero.sdk import AppIcon, Colors, caps_for, font_size_css, global_font_family, scale_font_size
 
 from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView, ThinScrollBar
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
@@ -594,7 +594,7 @@ class TeamBoard(QWidget):
         self._show_detail()
 
     def _show_detail(self):
-        from app.core.team.team_manager import member_label as _member_label
+        from drifox_zero.sdk import member_label as _member_label
 
         heading = meta = body = result = ""
         if self.tabs.currentIndex() == 0:

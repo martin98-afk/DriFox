@@ -3,8 +3,8 @@
 from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QWidget
 
-from app.utils.design_tokens import Animations
-from app.widgets.edge_navigator import EdgeNavigator
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.edge_navigator import EdgeNavigator
 
 
 def test_bookmark_retargets_and_resets_before_preview_reuse(qtbot, qapp, monkeypatch):

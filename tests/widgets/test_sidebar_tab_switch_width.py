@@ -13,7 +13,7 @@ Bug 2（卡片挤成竖条）：窗口空间不足时打开 left 卡片，_left_
 
 import pytest
 
-from app.widgets.tab_manager_window import (
+from plugins.qt_frontend.widgets.tab_manager_window import (
     _CHAT_ABSOLUTE_MIN_WIDTH,
     _COLLAPSED_PANEL_WIDTH,
     _EXPANDED_MIN_CONTENT_WIDTH,
@@ -322,7 +322,7 @@ def test_card_slot_chrome_extra_constant(qapp):
     取值 = sidebarSplitter handle 宽（4）。QSS margin-left 已含在
     _FRAME_PADDING_X 内，不再重复计入（2026-11-18 左栏改贴边后为 4）。
     """
-    from app.widgets.tab_manager_window import _CARD_SLOT_CHROME_EXTRA
+    from plugins.qt_frontend.widgets.tab_manager_window import _CARD_SLOT_CHROME_EXTRA
 
     assert _CARD_SLOT_CHROME_EXTRA == 4
 
@@ -421,7 +421,7 @@ def test_restore_replay_reads_live_cfg(qapp, monkeypatch):
         def get_instance():
             return _Cfg
 
-    monkeypatch.setattr("app.utils.config.Settings", _Settings)
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings", _Settings)
     win = _StubWindow([201, 999, 0])
     win._tab_panel._collapsed = True  # 用户启动后已手动折叠
     win._left_card_area_active = lambda: False

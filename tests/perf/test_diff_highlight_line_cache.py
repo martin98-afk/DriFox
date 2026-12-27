@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""行级 diff 高亮缓存（app/utils/diff_highlight.py）回归与微基准。
+"""行级 diff 高亮缓存（plugins/qt_frontend/utils/diff_highlight.py）回归与微基准。
 
 被测改动：``_highlight_code_line`` 走 ``_highlight_code_line_cached``
 （LRU 4096，key = 文本 + lexer + 当前风格）。
@@ -20,8 +20,8 @@ import time
 
 import pytest
 
-from app.utils import diff_highlight as dh
-from app.widgets.render_helpers import _render_diff_preview
+from plugins.qt_frontend.utils import diff_highlight as dh
+from plugins.qt_frontend.widgets.render_helpers import _render_diff_preview
 
 
 def _make_diff(n: int) -> str:

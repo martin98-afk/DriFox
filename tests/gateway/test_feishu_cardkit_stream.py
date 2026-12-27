@@ -43,7 +43,7 @@ def load_adapter_cls():
     # 最小宿主依赖 stub（真类，供继承/实例化）
     import types
 
-    base_mod = types.ModuleType("app.gateway.base")
+    base_mod = types.ModuleType("plugins.integrations.gateway.base")
 
     class Platform(enum.Enum):
         FEISHU = "feishu"
@@ -89,11 +89,11 @@ def load_adapter_cls():
     for n in ("Platform", "MessageType", "MessageEvent", "SendResult", "PlatformConfig", "BasePlatformAdapter"):
         setattr(base_mod, n, locals()[n])
 
-    saved = {k: sys.modules.get(k) for k in ("app", "app.gateway", "app.gateway.base", "loguru")}
+    saved = {k: sys.modules.get(k) for k in ("app", "plugins.integrations.gateway", "plugins.integrations.gateway.base", "loguru")}
     try:
         sys.modules.setdefault("app", types.ModuleType("app"))
-        sys.modules.setdefault("app.gateway", types.ModuleType("app.gateway"))
-        sys.modules["app.gateway.base"] = base_mod
+        sys.modules.setdefault("plugins.integrations.gateway", types.ModuleType("plugins.integrations.gateway"))
+        sys.modules["plugins.integrations.gateway.base"] = base_mod
         # loguru 用真实库（存在），不 stub——避免污染其它测试
 
         spec = importlib.util.spec_from_file_location("feishu_mod", PLUGIN_DIR / "feishu.py")

@@ -5,7 +5,7 @@
 回答，旧逻辑把带 tool_calls 的消息整条剔除，引用后只剩用户第一条问题。
 """
 
-from app.core.context.session_reference import condense_history_session
+from plugins.conversation_engine.core.context.session_reference import condense_history_session
 
 
 def _call(name: str, arguments):

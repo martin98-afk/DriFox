@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """复现测试：Tab 模式共享顶层窗口时命令快捷键归属权缺陷。
 
-机制推演（app/main_widget.py）：
+机制推演（plugins/qt_frontend/main_widget.py）：
 - _register_command_shortcuts 以类级 _window_shortcut_cache 按 win_id 去重：
   同窗口只有第一个注册的 tab 实例持有真实 QShortcut，其余 tab 全部跳过。
 - closeEvent 关闭持有者 tab：_disconnect_command_shortcut_cleanup 先行
@@ -26,8 +26,8 @@ from PyQt5 import sip
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.core.infra import window_registry as window_registry_mod
-from app.core.commands.command_manager import CommandManager, CommandType
+from plugins.qt_frontend import window_registry as window_registry_mod
+from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
 
 
 TEST_CMD = "shortcut_probe_cmd"
@@ -37,7 +37,7 @@ TEST_SEQ = "Ctrl+Alt+9"
 @pytest.fixture()
 def isolated_env(qapp):
     """隔离 CommandManager 单例 + window_registry + 窗口级快捷键缓存"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     CommandManager.reset_instance()
     mgr = CommandManager.get_instance()
@@ -67,7 +67,7 @@ def _make_stub_tab(shared_parent: QWidget):
     _register_command_shortcuts / _disconnect_command_shortcut_cleanup 均为
     MethodType 绑定的真实生产方法；handler 依赖注入 spy 替身。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     class _StubTab(OpenAIChatToolWindow):
         def __init__(self):
@@ -91,7 +91,7 @@ def _make_stub_tab(shared_parent: QWidget):
 
 def _register(inst) -> int:
     """调用真实注册方法（ensure 幂等），返回执行前窗口缓存的增量数"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     before = len(OpenAIChatToolWindow._window_shortcut_cache.get(id(inst.window() or inst), []))
     OpenAIChatToolWindow._register_command_shortcuts(inst)
@@ -100,7 +100,7 @@ def _register(inst) -> int:
 
 
 def _window_cache(win: QWidget) -> list:
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     return OpenAIChatToolWindow._window_shortcut_cache.get(id(win), [])
 
@@ -134,7 +134,7 @@ def _live_seq_shortcuts(win: QWidget, seq: str) -> int:
 
 def _close_tab(inst):
     """模拟关 tab 的真实顺序：清理钩子 → 从注册表注销 → 尾部 cache 清理"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     OpenAIChatToolWindow._disconnect_command_shortcut_cleanup(inst)
     window_registry_mod.unregister_window(inst)

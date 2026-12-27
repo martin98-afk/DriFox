@@ -11,8 +11,8 @@ from types import SimpleNamespace
 import pytest
 from loguru import logger
 
-from app.core.tools.tool_executor import ToolExecutor
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
 
 
@@ -35,7 +35,7 @@ _WINDOW_ID = "win-a3"
 def _clean_window_services():
     """模块结束后摘掉子智能体窗口服务（避免污染其他测试）。"""
     yield
-    from app.plugins.registries.window_services import get_window_services
+    from plugins.qt_frontend.window_services import get_window_services
 
     get_window_services().drop_window(_WINDOW_ID)
 
@@ -48,7 +48,7 @@ def _make_executor(tmp_path) -> ToolExecutor:
     executor._call_id = "call-1"
     # 子智能体管理器归插件：经窗口服务表按 window_id 提供
     executor._backend = SimpleNamespace(_window_id=_WINDOW_ID)
-    from app.plugins.registries.window_services import get_window_services
+    from plugins.qt_frontend.window_services import get_window_services
 
     get_window_services().register(
         "subagent", _FakeSubAgentManager(), plugin_name="system-subagent", window_id=_WINDOW_ID
@@ -78,7 +78,7 @@ def _run_tool(executor: ToolExecutor, source: str, captured: list):
 
 def _fake_pm(monkeypatch, manifest):
     """monkeypatch PluginManager.get_instance → get_plugin 返回带 manifest 的桩。"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     fake_pm = SimpleNamespace(get_plugin=lambda name: SimpleNamespace(manifest=manifest))
     monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: fake_pm))

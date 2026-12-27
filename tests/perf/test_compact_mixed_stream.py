@@ -12,8 +12,8 @@ def test_compact_mixed_stream(qapp, qtbot, long_intro, compact_output_plugin):
     if os.environ.get('DRIFOX_VISIBLE_CADENCE') != '1' or qapp.platformName() == 'offscreen':
         pytest.skip('需显式开启真窗 WebEngine 回放')
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
-    from app.utils.config import Settings
-    from app.widgets.message_card import MessageCard
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     cfg = Settings.get_instance()
     old = cfg.ui_compact_tool_area.value
@@ -123,11 +123,11 @@ def test_shared_script_keeps_links_and_streaming(qapp, qtbot, compact_output_plu
     if os.environ.get("DRIFOX_VISIBLE_CADENCE") != "1" or qapp.platformName() == "offscreen":
         pytest.skip("需要真实 WebEngine 窗口")
     from PyQt5.QtCore import QUrl
-    from app.widgets.card_viewers import CodeWebViewer, _PROJECT_ROOT
-    from app.widgets.message_card import MessageCard
-    from app.widgets.render.web_skeleton import WebSkeleton
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer, _PROJECT_ROOT
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.render.web_skeleton import WebSkeleton
 
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     # 覆盖首次导航；池中已有的页面会跳过加载。
     monkeypatch.setattr(WebViewPool.get_instance(), "acquire", lambda light=False: None)

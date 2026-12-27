@@ -13,11 +13,11 @@ import time
 
 import pytest
 
-from app.core.conversation import events as ev
-from app.core.conversation.activity import ActivityState
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation import events as ev
+from plugins.conversation_engine.core.conversation.activity import ActivityState
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 class _FakeEngine:
@@ -422,14 +422,14 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     from pathlib import Path
     from shutil import copyfile
 
-    from app.core.tools.tool_executor import ToolExecutor
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.tools.registry import ToolRegistry
-    from app.utils.history_manager import HistoryManager
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
-    monkeypatch.setattr("app.utils.history_manager.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     backend, service, source, other, engines = _make_backend()
     backend._history_manager = HistoryManager()
@@ -548,7 +548,7 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
 def test_independent_worktree_uses_source_head_and_leaves_source_changes(tmp_path):
     import subprocess
 
-    from app.core.conversation.delegated_threads import _create_worktree
+    from plugins.conversation_engine.core.conversation.delegated_threads import _create_worktree
 
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()

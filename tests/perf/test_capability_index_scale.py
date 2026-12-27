@@ -6,7 +6,7 @@ from time import perf_counter
 import os
 import pytest
 
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from plugins.assistant_hub.tools import tool_search_tools as search
 
 
@@ -58,7 +58,7 @@ def test_discovery_scale(monkeypatch, size):
 @pytest.mark.skipif(not os.environ.get("DRIFOX_CAPABILITY_ENCODER"), reason="需要本地多语言句向量模型")
 def test_multilingual_dense_retrieval():
     """需要本地 MiniLM 模型。仅凭默认词法和意图原型无法召回这些跨语言表达。"""
-    from app.tools.capability_index import CapabilityIndex
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
 
     rows = {
         "travel": "Find routes between two addresses and estimate travel time.",
@@ -86,7 +86,7 @@ def test_multilingual_dense_retrieval():
 def test_dense_build_in_background():
     from time import sleep
 
-    from app.tools.capability_index import CapabilityIndex
+    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
 
     corpus = CapabilityIndex(
         ("tool", f"test{i}", (), "", "Look up exchange rates and currency conversion." if i == 158 else "天气记录")

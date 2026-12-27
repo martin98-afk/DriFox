@@ -35,8 +35,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from PyQt5.QtCore import QObject  # noqa: E402
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget  # noqa: E402
 
-from app.main_widget import OpenAIChatToolWindow  # noqa: E402
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 BATCH = 40
 VIEWER_H = 600
@@ -187,7 +187,7 @@ def host(qapp):
     win.chat_container = container
     win.chat_layout = layout
 
-    import app.main_widget as _mw
+    import plugins.qt_frontend.main_widget as _mw
 
     _mw.render_batch_to_assistant_card = lambda *a, **kw: None
 

@@ -19,7 +19,7 @@ import uuid
 import zlib
 from typing import Any, Dict, Optional
 
-from app.plugins.registries.provider_registry import ProviderDef, QuotaField
+from drifox_zero.sdk import ProviderDef, QuotaField
 
 # ── 用量查询 endpoint（百炼控制台内部网关，非公开 OpenAPI） ──
 _BAILIAN_USAGE_API = (

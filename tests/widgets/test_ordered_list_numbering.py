@@ -1,6 +1,6 @@
 """有序列表编号注入（Servo 0.8 marker 不递增的应用层替代）。"""
 
-from app.widgets.card_render_core import number_ordered_lists
+from plugins.qt_frontend.widgets.card_render_core import number_ordered_lists
 
 
 def test_numbers_items_and_restarts_in_nested_list():

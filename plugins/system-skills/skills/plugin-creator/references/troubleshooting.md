@@ -100,7 +100,7 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 3. 改了 manifest 没重载插件（`plugin.json` 变更需重启宿主）
 
 **修法**：
-- 卡片里有 ctx 就从 ctx 池取；壳/桥/后台线程用 `from app.plugins.sdk import caps_for` 并显式传 `plugin=PLUGIN_NAME, surface="ui"`；跨线程在槽里先解析出 callable 再交给线程池
+- 卡片里有 ctx 就从 ctx 池取；壳/桥/后台线程用 `from drifox_zero.sdk import caps_for` 并显式传 `plugin=PLUGIN_NAME, surface="ui"`；跨线程在槽里先解析出 callable 再交给线程池
 - 先看日志 `[caps_for] plugin=<name> cap=<id> 不可用（declared=…, catalog=…）`：`declared` 不含该项 = 没声明；`catalog` 未登记 = 能力 ID 写错/宿主没有
 - 日志核对：`plugins.log` 搜 `[CapabilityAudit] plugin=<name>`，看是「全量注入」还是按清单裁剪
 - 兜底分支必须打日志（`logger.warning`），否则「退化」和「本来就没实现」分不清
@@ -145,15 +145,15 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 
 ### ❌ 网页视图报「使用了尚未适配 Servo 的接口 QWebEnginePage / QWebEngineSettings」
 
-**症状**：加载插件 UI 时日志 `[UnhandledException] ImportError: 插件 <name> 使用了尚未适配 Servo 的接口 QWebEnginePage。插件网页视图请使用 app.plugins.sdk.WebView。`；卡片停在占位或空白。
+**症状**：加载插件 UI 时日志 `[UnhandledException] ImportError: 插件 <name> 使用了尚未适配 Servo 的接口 QWebEnginePage。插件网页视图请使用 drifox_zero.sdk.WebView。`；卡片停在占位或空白。
 
-**原因**：插件 import 代理把 `PyQt5.QtWebEngineWidgets.QWebEngineView` 重定向到 SDK 的 Servo `WebView`，但 `QWebEnginePage` / `QWebEngineSettings` / `PyQt5.QtWebEngine*`（除 `QWebEngineView` 外）直接拒绝。`from app.plugins.sdk import WebView` 不受影响。
+**原因**：插件 import 代理把 `PyQt5.QtWebEngineWidgets.QWebEngineView` 重定向到 SDK 的 Servo `WebView`，但 `QWebEnginePage` / `QWebEngineSettings` / `PyQt5.QtWebEngine*`（除 `QWebEngineView` 外）直接拒绝。`from drifox_zero.sdk import WebView` 不受影响。
 
 **修法**：卡片壳改用 SDK WebView（`PyQt5.QtWebChannel` 仍可用）：
 
 ```python
 from PyQt5.QtWebChannel import QWebChannel
-from app.plugins.sdk import WebView
+from drifox_zero.sdk import WebView
 
 view = WebView(self)
 channel = QWebChannel(view)
@@ -205,7 +205,7 @@ view.setHtml(html)                    # CSS/JS 内联单文档；loadFinished �
 #    [PluginHost] Plugin [<name>] reloaded via kernel: ... ui=True ...
 Get-Content "$env:USERPROFILE\.drifox\logs\all.log" | Select-String "<name>" | Select-String "reloaded|Loaded UI"
 ```
-UI 逻辑离线实测（不依赖 DriFox 运行时）：`D:\work\DriFox\.venv\Scripts\python.exe` 带完整 PyQt5 + app.plugins.sdk，可写 QTimer 序列脚本验证 QSS/高度/动画等 widget 行为（base 环境的 PyQt5 缺 QtCore，不可用）。
+UI 逻辑离线实测（不依赖 DriFox 运行时）：`D:\work\DriFox\.venv\Scripts\python.exe` 带完整 PyQt5 + drifox_zero.sdk，可写 QTimer 序列脚本验证 QSS/高度/动画等 widget 行为（base 环境的 PyQt5 缺 QtCore，不可用）。
 
 ### ❌ 插件内修改被升级覆盖
 
@@ -294,11 +294,11 @@ git commit -m "chore: update marketplace.json"
 
 **修法**：各组件文档自带「排障」小节——见 [components/](components/) 目录对应文件。
 
-### ❌ app.plugins.sdk ComboBox 存了数据但 currentData() 恒为 None
+### ❌ drifox_zero.sdk ComboBox 存了数据但 currentData() 恒为 None
 
 **症状**：`combo.addItem(text, key)` 显示正常，保存时 `currentData()` 取到 None（如 cron-tasks 选了 gateway 会话仍报"无可用会话"）。
 
-**原因**：app.plugins.sdk `ComboBox.addItem` 签名是 `(text, icon=None, userData=None)`——第二位置参数是 icon，不是 userData。
+**原因**：drifox_zero.sdk `ComboBox.addItem` 签名是 `(text, icon=None, userData=None)`——第二位置参数是 icon，不是 userData。
 
 **修法**：
 ```python
@@ -363,15 +363,7 @@ def _build_opener():
 
 **原因**：按钮显隐判据是 `capabilities.models_hook`（见 `provider_edit_card._sync_login_btn`）——照抄 anthropic-oauth 模板时漏抄了 `"models_hook": _fetch_models` 这一项。登录按钮可见（login_hook 在）反而掩盖了问题：`has_models_hook or not has_login` 中后半为 False，判定完全取决于漏掉的那个键。
 
-**修法**：capabilities 补 `"models_hook": _fetch_models`。新写 providers 插件后用 headless 实测整张卡（不依赖 DriFox 运行时）：
-```python
-# QT_QPA_PLATFORM=offscreen + sys.path 指 DriFox 根，系统 python 可跑
-from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
-card = ProviderEditCard(provider_name="", provider_info={}, is_new=True, preset_provider="Grok OAuth")
-card.show(); app.processEvents()
-assert card.fetchBtn.isVisible()
-```
-headless 下 registry 需先手动注册 ProviderDef（模拟 loader 的 icon_dir 注入），ast_guard/app.plugins.sdk 在系统 python 环境均可用。
+在服务商的 `capabilities` 中补上 `"models_hook": _fetch_models`。用真实加载器注册后，在隔离的设置页打开该服务商，确认登录按钮与获取模型列表按钮同时可见。离线测试给 `models_hook` 提供本地模型清单并核对刷新后的选择器，不读取用户账户。
 
 ### ❌ WebUIPage 页面里 fetch 远端接口报 CORS / 动态 import 失败
 

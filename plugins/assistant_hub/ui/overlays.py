@@ -18,10 +18,10 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import MaskDialogBase, install_fast_wheel
+from drifox_zero.sdk import MaskDialogBase, install_fast_wheel
 
-from app.plugins.sdk import Colors, font_size_css, readable_text_on
-from app.plugins.sdk import get_font_family_css
+from drifox_zero.sdk import Colors, font_size_css, readable_text_on
+from drifox_zero.sdk import get_font_family_css
 
 
 

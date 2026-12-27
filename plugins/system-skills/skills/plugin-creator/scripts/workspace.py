@@ -2,10 +2,10 @@
 
 import ast
 import json
-from pathlib import Path
 import re
 import runpy
 import tempfile
+from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
 # 文件与注册入口在随包组件文档中定义。与宿主支持的组件集合做双向回归。
@@ -27,6 +27,7 @@ _REGISTER = {
 _PATHS = {
     **{key: f"{key}/*.py" for key in _REGISTER},
     "ui": "ui/__init__.py",
+    "services": "services/__init__.py",
     "startup_animation": "startup_animation/__init__.py",
     "hooks": "hooks/hooks.json",
     "agents": "agents/*.md",
@@ -112,14 +113,18 @@ def _check(dest: Path) -> list[str]:
         ]
         if not files:
             raise ValueError(f"缺少 {pattern}，请按 guide 实现 {key} 的实际功能")
-        if key in _REGISTER or key in ("ui", "startup_animation"):
-            method = {"ui": "register_ui", "startup_animation": "paint"}.get(key, "register")
+        if key in _REGISTER or key in ("ui", "startup_animation", "services"):
+            methods = {
+                "ui": ("register_ui",),
+                "startup_animation": ("paint",),
+                "services": ("apply", "register_services"),
+            }.get(key, ("register",))
             for path in files:
                 tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path.relative_to(dest)))
-                if any(isinstance(n, ast.FunctionDef) and n.name == method for n in tree.body):
+                if any(isinstance(n, ast.FunctionDef) and n.name in methods for n in tree.body):
                     break
             else:
-                raise ValueError(f"{pattern} 缺少 {method} 入口")
+                raise ValueError(f"{pattern} 缺少 {' 或 '.join(methods)} 入口")
         if key in ("mcp", "lsp", "hooks"):
             data = json.loads(files[0].read_bytes())
             if key == "mcp" and isinstance(data, dict):

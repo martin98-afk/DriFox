@@ -6,12 +6,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 @pytest.fixture(autouse=True)
 def _no_sip_delete(monkeypatch):
-    monkeypatch.setattr("app.main_widget._is_sip_deleted", lambda _obj: False)
+    monkeypatch.setattr("plugins.foundation.infra.memory_governor._is_sip_deleted", lambda _obj: False)
 
 
 def _make_stub(session_messages):
@@ -35,6 +35,13 @@ def _make_stub(session_messages):
     inst.backend = MagicMock()
     runner = MagicMock()
     runner.busy = True
+    from plugins.conversation_engine.core.conversation.projection import current_round
+
+    def snapshot(*_):
+        worker = runner.engine.get_current_worker()
+        return {"messages": current_round(worker, session)} if worker is not None else None
+
+    inst.backend.worker_state.side_effect = snapshot
     inst.backend.session_runner.return_value = runner
     return inst, runner
 
@@ -105,7 +112,7 @@ def test_restore_pending_interaction_shows_permission_card(monkeypatch):
     inst._show_permission_card = MagicMock()
     inst._start_permission_countdown = MagicMock()
     inst._current_permission_workdir = MagicMock(return_value="/tmp/wd")
-    monkeypatch.setattr("app.tools.sandbox.read_approval_policy", lambda: {"mode": "manual", "timeout_sec": 0})
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.sandbox.read_approval_policy", lambda: {"mode": "manual", "timeout_sec": 0})
 
     OpenAIChatToolWindow._restore_pending_interaction_ui(inst, "sess-1")
 
@@ -249,7 +256,7 @@ def test_resume_idle_session_without_error_activity_keeps_idle():
 
 def test_resume_idle_session_reuses_kept_placeholder_assistant_card():
     """保留卡片树已有占位助手卡（尾部仍是 user）：复用它而不是再建一张。"""
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     inst, runner = _make_stub([{"role": "user", "content": "hi"}])
     runner.busy = False
@@ -272,8 +279,8 @@ def test_ui_service_event_skips_restore_when_ui_callback_handles():
     """当前绑定会话的引擎回调会弹卡+通知：服务事件不得再 restore（否则通知发两遍）。"""
     inst, _runner = _make_stub([])
     inst._current_session_id = "sess-1"
-    inst.backend._ui_session_id = "sess-1"
-    inst.backend._ui_callbacks_wrapped = {
+    inst.backend.selected_session_id = "sess-1"
+    inst.backend.turn_callbacks = {
         "permission_approval_requested": lambda *a: None,
         "question_asked": lambda *a: None,
     }
@@ -289,8 +296,8 @@ def test_ui_service_event_restores_when_ui_callback_missing():
     """UI 回调未接管（未注册/非当前绑定）时仍走 restore 兜底。"""
     inst, _runner = _make_stub([])
     inst._current_session_id = "sess-1"
-    inst.backend._ui_session_id = "sess-1"
-    inst.backend._ui_callbacks_wrapped = {}
+    inst.backend.selected_session_id = "sess-1"
+    inst.backend.turn_callbacks = {}
     inst._restore_pending_interaction_ui = MagicMock()
 
     OpenAIChatToolWindow._on_ui_service_event(inst, "sess-1", {"type": "question_requested"})

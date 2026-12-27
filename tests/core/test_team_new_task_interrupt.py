@@ -15,8 +15,8 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
-from app.core.team import team_manager as tm_mod
-from app.main_widget import OpenAIChatToolWindow
+from plugins.tool_runtime.team import team_manager as tm_mod
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 
@@ -65,7 +65,7 @@ def test_new_task_interrupt_unblocks_team_mail(qapp, team_manager):
     sess = SimpleNamespace(messages=[{"role": "user", "content": "x"}])
     backend = SimpleNamespace(
         chat_engine=object(),
-        stop_streaming=lambda: True,
+        stop_streaming=lambda *, timeout_ms: True,
         create_session=lambda: SimpleNamespace(session_id="new"),
         set_session_context=lambda x: None,
         clear_todo_list=lambda: None,
@@ -73,7 +73,8 @@ def test_new_task_interrupt_unblocks_team_mail(qapp, team_manager):
     win = _Stub(
         _is_destroyed=False,
         _exclusive_ui_modes=set(),
-        _is_streaming=True,  # 触发打断分支
+        _is_streaming=True,
+        _session_is_running=lambda sid: False,  # 独占式 worker 被打断，可后台运行的会话不会进入此路径。
         _team_processing=True,  # 正在处理邮件（卡锁前置状态）
         _current_team_mail={"mail": running_mail},
         _window_id="win_B",
@@ -93,7 +94,7 @@ def test_new_task_interrupt_unblocks_team_mail(qapp, team_manager):
         OpenAIChatToolWindow._last_non_hook_assistant_text, win
     )
 
-    win._create_new_session()
+    win._create_new_session(force_in_place=True)
 
     assert win._team_processing is False, (
         "新建会话打断流式必须复位团队邮件处理锁，否则后续邮件永久被 _check_and_process_pending 拦截"

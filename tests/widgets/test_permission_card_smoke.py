@@ -32,7 +32,7 @@ def _qapp(_app_keepalive):
 
 
 def _make_card(risk: str, review_note: str = ""):
-    from app.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
+    from plugins.qt_frontend.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget
 
     card = PermissionApprovalWidget()
     card.show_request(

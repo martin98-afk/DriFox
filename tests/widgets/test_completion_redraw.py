@@ -1,7 +1,7 @@
 """快速输入、回删、切换目录和刷新数据时的补全交互。"""
 
-from app.widgets.cards.floating import command_card
-from app.widgets.cards.floating.file_mention_card import INITIAL_RENDER_COUNT, FileMentionCard
+from plugins.qt_frontend.widgets.cards.floating import command_card
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import INITIAL_RENDER_COUNT, FileMentionCard
 
 
 def test_command_query_reinterprets_type_tokens_and_refreshes_catalog(qtbot, monkeypatch):
@@ -67,7 +67,7 @@ def test_file_row_reuse_survives_empty_and_theme_refresh(qtbot, monkeypatch):
 def test_hover_does_not_move_shortcuts_or_reflow_description(qapp, qtbot, monkeypatch):
     from PyQt5.QtCore import QEvent
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     monkeypatch.setattr(command_card, "get_pinned_keys", set)
@@ -100,7 +100,7 @@ def test_hover_does_not_move_shortcuts_or_reflow_description(qapp, qtbot, monkey
 
 
 def test_file_refine_only_repaints_changed_content(qtbot, monkeypatch):
-    from app.widgets.cards.floating import file_mention_card
+    from plugins.qt_frontend.widgets.cards.floating import file_mention_card
 
     row = file_mention_card.FileMentionItemWidget(dict(type="file", name="demo.py", relative_path="src/demo.py"), "dem")
     qtbot.addWidget(row)

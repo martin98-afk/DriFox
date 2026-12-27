@@ -10,10 +10,10 @@ from typing import Any, cast
 
 import pytest
 
-from app.core.store.session_store import SessionStore
-from app.plugins.registries.storage_registry import StorageRegistry
-from app.utils.db_manager import DatabaseManager
-from app.utils.history_manager import HistoryManager
+from plugins.session_storage.store.session_store import SessionStore
+from plugins.session_storage.registries.storage_registry import StorageRegistry
+from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 @pytest.mark.perf
@@ -94,7 +94,7 @@ def test_legacy_database_startup(tmp_path, monkeypatch):
     """单独测量结构就绪及独立维护连接收尾耗时。"""
     from random import Random
 
-    from app.core.store.serde import serialize
+    from plugins.session_storage.store.serde import serialize
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(SessionStore, "_instance", None)

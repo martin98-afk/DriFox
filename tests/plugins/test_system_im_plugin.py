@@ -82,19 +82,16 @@ def test_manifest_declares_system_plugin():
     assert data["name"] == "system-im"
     assert data["type"] == "system"
     assert data["components"]["ui"] is True
-    prefixes = data["module_prefixes"]
-    for prefix in ("system_im_core", "system_im_service"):
-        assert prefix in prefixes
+    assert data["components"]["services"] is True
+    assert "module_prefixes" not in data
     caps = set(data["capabilities"])
     assert {"session.background", "model.enumerate", "provider.list", "agent.read", "project.read"} <= caps
     assert caps.isdisjoint({"engine.session", "engine.session.resume", "session.persist", "model.config", "host.raw"})
-    assert "system_im_engine" not in prefixes
 
 
-def test_core_loader_registers_core_package():
+def test_service_package_uses_local_core():
     """core 包按固定名注册，子模块可被正常 import（engine/service 依赖它）。"""
-    _load_ui_module().core_loader.load_core()
-    import system_im_core.manager as manager_mod
+    import im_services.core.manager as manager_mod
 
     assert hasattr(manager_mod, "create_platform_manager")
 
@@ -136,23 +133,24 @@ def test_platform_row_forwards_toggle_and_reconnect(monkeypatch):
     assert fake.calls == [("set_platform_enabled", "feishu", True), ("restart_platform", "feishu")]
 
 
-def test_register_ui_publishes_and_withdraws_platform_services(qapp, monkeypatch):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.sdk import GatewayPlatformDef
-    from system_im_core.platforms import platforms
-    from system_im_service import GatewayService
+def test_session_provider_controls_platform_services_independently_of_settings(qapp, monkeypatch):
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from drifox_zero.sdk import GatewayPlatformDef
+    from im_services.core.platforms import platforms
+    from im_services.gateway import GatewayService
 
     reg = CapabilityRegistry()
     monkeypatch.setattr(CapabilityRegistry, "get_instance", lambda: reg)
     ensure_registered("ui")
     ui = _load_ui_module()
     caps = reg.build_pool(plugin="system-im", host=None, surface="ui", declared=_manifest()["capabilities"])
-    monkeypatch.setattr(ui, "pool_for", lambda **kwargs: caps)
+    from im_services import register_services
+    from drifox_zero.capabilities.bootstrap import reload_system
     monkeypatch.setattr(GatewayService, "_instance", None)
     svc = GatewayService()
     calls = []
-    monkeypatch.setattr(ui, "_ensure_service", lambda: svc)
+    monkeypatch.setattr(GatewayService, "get_instance", lambda: svc)
     monkeypatch.setattr(svc, "start", lambda: calls.append("start"))
     monkeypatch.setattr(svc, "shutdown", lambda: calls.append("shutdown"))
     reg.register("plugin.config.read", lambda _: lambda k, default: default, surface="ui", owner="core:ui")
@@ -172,15 +170,17 @@ def test_register_ui_publishes_and_withdraws_platform_services(qapp, monkeypatch
     try:
         assert handle.snapshot()["status"] == "waiting"
         ui.register_ui(Registry())
+        assert calls == []
+        register_services(caps)
         assert calls == ["start"]
         assert platforms.get("sample").source == "plugin:test-adapter"
         assert handle.snapshot()["status"] == "active"
         old = consumer[cid]
         assert caps["service.system-im:control"]("status")["ok"]
-        from app.plugins.capabilities.providers.platform import im_action
+        from plugins.integrations.capabilities.platform import im_action
 
         assert im_action("control")("status")["ok"]
-        from app.plugins.sdk import get_platform_manager
+        from drifox_zero.sdk import get_platform_manager
         from unittest.mock import MagicMock
 
         assert get_platform_manager() is None
@@ -190,7 +190,9 @@ def test_register_ui_publishes_and_withdraws_platform_services(qapp, monkeypatch
         assert not hasattr(controls, "get_adapter")
         controls.rebuild_plugin_platforms("sample", restart_if_running=True)
         manager.rebuild_plugin_platforms.assert_called_once_with("sample", restart_if_running=True)
-        ui.unload_ui()
+        ui.register_ui(Registry())
+        assert calls == ["start"]
+        assert reload_system("conversation_engine", enabled=False)
         assert calls == ["start", "shutdown"]
         manager.remove_adapters.assert_called_once_with(["sample"], wait=True)
         assert get_platform_manager() is None
@@ -198,27 +200,30 @@ def test_register_ui_publishes_and_withdraws_platform_services(qapp, monkeypatch
         assert handle.snapshot()["status"] == "waiting"
         with pytest.raises(PermissionError):
             old("test-adapter", None)
-        ui.register_ui(Registry())
+        assert reload_system("conversation_engine")
         assert platforms.get("sample")
         manager.activate_platform.assert_called_once_with("sample")
         handle()
         assert platforms.get("sample") is None
     finally:
         handle()
-        ui.unload_ui()
+        reg.release_plugin("system-im")
 
 
 def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
     """卡片刷新：总开关随 running 同步，平台行数量与注册表一致。"""
     card_mod = _load_card_module()
-    from app.plugins.contracts.gateway_platform import GatewayPlatformDef
-    from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+    from plugins.integrations.contracts.gateway_platform import GatewayPlatformDef
+    from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
     reg = GatewayPlatformRegistry.get_instance()
     for pid, name in (("wecom", "企业微信"), ("feishu", "飞书")):
         reg.register(
             GatewayPlatformDef(platform_id=pid, display_name=name, adapter_factory=lambda cfg: None, source="test:im")
         )
+    monkeypatch.setattr(
+        card_mod, "caps_for", lambda cid, **kw: lambda: [(d.platform_id, d.display_name) for d in reg.list_platforms()]
+    )
     fake = _FakeService(
         {
             "running": True,

@@ -72,16 +72,16 @@ class TestCodeGraphContract:
         """测试后恢复系统插件注册（防顺序污染：reset 后不恢复会清空 registry，
         导致后续测试（如 test_agent_smoke 的 tools 解析）查 registry 失败——T22 实测）。"""
         yield
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         load_plugin_tools()
 
     def test_load_without_codegraph_plugin_no_error(self, tmp_path):
         """临时空插件根（无 codegraph）→ load_plugin_tools 不报错"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         empty_root = tmp_path / "empty-plugins"
@@ -93,8 +93,8 @@ class TestCodeGraphContract:
 
     def test_no_codegraph_tool_registered_when_missing(self, tmp_path):
         """缺 codegraph 插件 → registry 无 codegraph_explore（不误注册）"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         empty_root = tmp_path / "empty2"
@@ -107,8 +107,8 @@ class TestCodeGraphContract:
 
     def test_broken_plugin_dir_does_not_kill_loader(self, tmp_path):
         """损坏的插件目录（无 register 函数）→ 加载器容错跳过，不崩溃"""
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         ToolRegistry.reset_instance()
         root = tmp_path / "broken-root"
@@ -139,9 +139,9 @@ class TestCodeGraphModule:
         assert _cg_plugin._HAS_CODEGRAPH
 
     def test_tool_classifier(self):
-        from app.tools.registry import ToolRegistry
-        from app.tools.tool_classifier import get_safe_tools, classify_tool_danger
-        from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.tool_classifier import get_safe_tools, classify_tool_danger
+        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
 
         load_plugin_tools()
         assert "codegraph_explore" in get_safe_tools()
@@ -149,14 +149,14 @@ class TestCodeGraphModule:
         assert classify_tool_danger("codegraph_explore") == "safe"
 
     def test_tool_name_mapper(self):
-        from app.tools.tool_name_mapper import ToolNameMapper
+        from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
         assert ToolNameMapper.is_known("codegraph_explore")
         assert ToolNameMapper.to_native("CodeGraphExplore") == "codegraph_explore"
         assert ToolNameMapper.to_native("cg_explore") == "codegraph_explore"
 
     def test_tool_schema_in_tool_schemas(self):
         # 工具插件化后：schema 从 registry 读取（TOOL_SCHEMAS 静态表已删除）
-        from app.tools import get_builtin_tools_schema
+        from plugins.tool_runtime.toolkit import get_builtin_tools_schema
 
         schemas = get_builtin_tools_schema()
         cg_schemas = [s for s in schemas if s["function"]["name"].startswith("codegraph_")]
@@ -316,7 +316,7 @@ class TestCodeGraphFunctional:
 
     def test_files_with_directory_filter(self, cg_tools):
         """mode=files + directory: 按目录筛选"""
-        r = cg_tools.codegraph_explore(mode="files", directory="app/tools")
+        r = cg_tools.codegraph_explore(mode="files", directory="plugins/tool_runtime/toolkit")
         assert r.is_success()
 
     # ── 异常处理 ────────────────────────────────────────────────────────

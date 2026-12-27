@@ -15,7 +15,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 os.environ["DRIFOX_DATA_DIR"] = tempfile.mkdtemp(prefix="drifox_repro_boot_")
 
-from app.utils.render_env import apply_render_env, default_config_path  # noqa: E402
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path  # noqa: E402
 
 apply_render_env(default_config_path())
 
@@ -30,7 +30,7 @@ app = QApplication.instance() or QApplication(["probe", "-platform", "offscreen"
 
 
 
-from app.utils.config import Settings  # noqa: E402
+from plugins.foundation.utils.config import Settings  # noqa: E402
 
 # ── 异常捕获：no-tb 时 dump 主线程当前栈（与 main.py 插桩同构）──
 _caught = []
@@ -128,24 +128,24 @@ def pump(ms=200):
 
 def main():
     settings = Settings.get_instance()
-    tm_cls_mod = __import__("app.widgets.tab_manager_window", fromlist=["TabManagerWindow"])
+    tm_cls_mod = __import__("plugins.qt_frontend.widgets.tab_manager_window", fromlist=["TabManagerWindow"])
     tm = tm_cls_mod.TabManagerWindow.create_instance()
     tm.show()
     tm.show_boot_placeholder()
     pump(300)
 
-    from system_im_service import GatewayService
-    from app.core.services.plugin_host_service import PluginHostService
+    from im_services.gateway import GatewayService
+    from plugins.extension_host.host import PluginHostService
 
     GatewayService.get_instance().ensure_started()
     PluginHostService.get_instance().ensure_started()
 
-    from app.utils.preheat import preheat_process_level
+    from plugins.qt_frontend.utils.preheat import preheat_process_level
 
     preheat_process_level()
     pump(300)
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     chat_window = OpenAIChatToolWindow(FakePage())
     tm.add_window(chat_window)

@@ -4,9 +4,9 @@ import pytest
 from PyQt5 import sip
 from PyQt5.QtCore import Qt
 
-from app.utils.diff_html import DiffHtmlGenerator
-from app.utils.input_context import read_context
-from app.widgets.ui_helpers import show_diff_viewer
+from plugins.qt_frontend.utils.diff_html import DiffHtmlGenerator
+from plugins.qt_frontend.utils.input_context import read_context
+from plugins.qt_frontend.widgets.ui_helpers import show_diff_viewer
 
 
 @pytest.mark.ui

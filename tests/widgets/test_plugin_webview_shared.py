@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.widgets import plugin_webview as pw
-from app.widgets import servo_view as sv
+from plugins.qt_frontend.widgets import plugin_webview as pw
+from plugins.qt_frontend.widgets import servo_view as sv
 
 
 def _ensure_qapp():
@@ -89,7 +89,7 @@ class _FakePooledPluginView(QWidget):
 
 
 def test_pool_plugin_bucket_isolated_from_chat():
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     _ensure_qapp()
     pool = WebViewPool()

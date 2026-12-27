@@ -17,7 +17,7 @@ KEYS = {"tests/ui/" + spec: key for key, (_, spec) in CASES.items()}
 def _offline_window():
     from unittest.mock import patch
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     with patch.object(OpenAIChatToolWindow, "_start_models_dev_sync", lambda self: None):
         yield

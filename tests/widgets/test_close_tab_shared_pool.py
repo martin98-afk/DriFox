@@ -28,7 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 
 def _get_main_widget_src() -> str:
-    return (_REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+    return (_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
 
 
 def _get_class(name: str) -> ast.ClassDef:
@@ -81,7 +81,7 @@ class TestCloseEventNoSyncWait:
 class TestSharedPool:
     def test_get_gen_thread_pool_is_singleton(self):
         """_get_gen_thread_pool 两次调用返回同一实例（应用级单例）"""
-        from app.main_widget import _get_gen_thread_pool
+        from plugins.qt_frontend.main_widget import _get_gen_thread_pool
 
         p1 = _get_gen_thread_pool()
         p2 = _get_gen_thread_pool()
@@ -89,7 +89,7 @@ class TestSharedPool:
 
     def test_shared_pool_max_thread_count(self):
         """共享池 maxThreadCount=2（与原窗口私有池口径一致）"""
-        from app.main_widget import _get_gen_thread_pool
+        from plugins.qt_frontend.main_widget import _get_gen_thread_pool
 
         assert _get_gen_thread_pool().maxThreadCount() == 2
 
@@ -121,7 +121,7 @@ class TestSharedPool:
 class TestLateCallbackGuard:
     def test_commit_dead_window_returns_false(self):
         """关页后晚归标题提交 → window_id 解析失败即静默返回，不触达 UI。"""
-        from app.plugins.capabilities.providers import title_core
+        from plugins.qt_frontend.capabilities import title_core
 
         original = title_core._resolve_window_by_id
         title_core._resolve_window_by_id = lambda wid: None

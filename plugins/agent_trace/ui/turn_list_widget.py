@@ -22,7 +22,7 @@ from typing import List, Optional, Tuple
 
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from app.plugins.sdk import install_fast_wheel
+from drifox_zero.sdk import install_fast_wheel
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -1278,9 +1278,9 @@ def _fallback_scrollbar(pal: ThemePalette) -> str:
 
 
 def unified_scrollbar(width: int = 8) -> str:
-    """主程序统一滚动条样式（``app.utils.design_tokens``），失败回退内联。"""
+    """主程序统一滚动条样式（``plugins.qt_frontend.utils.design_tokens``），失败回退内联。"""
     try:
-        from app.plugins.sdk import get_unified_scrollbar_style
+        from drifox_zero.sdk import get_unified_scrollbar_style
 
         return get_unified_scrollbar_style(width)
     except Exception:

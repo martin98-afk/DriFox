@@ -15,15 +15,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.plugins.contracts.plugin_config import parse_config_schema  # noqa: E402
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry  # noqa: E402
+from plugins.extension_host.contracts.plugin_config import parse_config_schema  # noqa: E402
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry  # noqa: E402
 
 @pytest.fixture()
 def cfg_env(tmp_path, monkeypatch):
     """隔离 app_data_dir + 注册 system-context 测试 schema + 清模块缓存。"""
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
-    import app.core.context.config as cfg_mod
-    import app.plugins.managers.plugin_config_store as pcs
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
+    import plugins.conversation_engine.core.context.config as cfg_mod
+    import plugins.extension_host.managers.plugin_config_store as pcs
 
     pcs._read_cache.clear()
     cfg_mod._cfg_store = None  # 复位共享实例（防其它测试污染）
@@ -42,8 +42,8 @@ def cfg_env(tmp_path, monkeypatch):
 
 def test_cfg_uses_shared_store_instance(cfg_env):
     """cfg() 连续调用复用同一 store 实例（不再每次 new）。"""
-    import app.core.context.config as cfg_mod
-    from app.core.context.config import cfg
+    import plugins.conversation_engine.core.context.config as cfg_mod
+    from plugins.conversation_engine.core.context.config import cfg
 
     cfg("key0")
     s1 = cfg_mod._cfg_store
@@ -61,10 +61,10 @@ def test_cfg_read_count_before_after(tmp_path, monkeypatch):
     """
     import json as json_mod
 
-    import app.plugins.managers.plugin_config_store as pcs
-    from app.core.context.config import cfg
+    import plugins.extension_host.managers.plugin_config_store as pcs
+    from plugins.conversation_engine.core.context.config import cfg
 
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     reg = PluginConfigRegistry.get_instance()
     reg.register(
         parse_config_schema(

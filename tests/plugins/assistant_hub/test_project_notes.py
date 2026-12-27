@@ -164,7 +164,7 @@ def test_context_dedup_cleared_after_local_message_mutation(monkeypatch, tmp_pat
     with state.LOCK:
         state.FP.clear()
     try:
-        from app.core.conversation.backend import ChatBackend
+        from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
         ctx = {
             "current_role": "primary",

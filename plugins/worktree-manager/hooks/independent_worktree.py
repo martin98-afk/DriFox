@@ -65,7 +65,7 @@ def _worktree_state(workdir: str):
     if not workdir:
         return False, "", ""
     try:
-        from app.plugins.sdk import GitWorktreeDetector
+        from drifox_zero.sdk import GitWorktreeDetector
 
         git_root = str(GitWorktreeDetector.detect_git(workdir) or "")
         if not git_root:
@@ -84,7 +84,7 @@ def _main_repo(workdir: str) -> str:
     if not workdir:
         return ""
     try:
-        from app.plugins.sdk import GitWorktreeDetector
+        from drifox_zero.sdk import GitWorktreeDetector
 
         return str(GitWorktreeDetector.get_main_repo_path(workdir) or "")
     except Exception:

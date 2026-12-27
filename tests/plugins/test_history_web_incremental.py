@@ -130,8 +130,8 @@ def test_history_content_search_scopes_to_visible_session_and_team_member_ids(mo
 
     monkeypatch.setattr(web, "_api", api_for)
     page = _make_page(web)
-    from app.plugins.capabilities.providers.ui_core import _task_background
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from plugins.foundation.capabilities.ui_core import _task_background
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     reg = CapabilityRegistry()
     reg.register("task.background", _task_background, surface="ui")
@@ -546,10 +546,10 @@ def test_release_activity_subscriptions_calls_handles():
 
 
 def test_subscribe_returns_unsubscribe_handle():
-    from app.core.conversation import activity_feed
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.conversation_engine.core.conversation import activity_feed
+    from plugins.qt_frontend.capabilities import conversation as ui_core
 
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     received = []
     reg = CapabilityRegistry()

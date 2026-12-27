@@ -6,32 +6,32 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import system_im_service as im
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import SessionManager
-from app.core.conversation.service import ConversationService
-from app.gateway.base import MessageEvent
-from app.plugins.capabilities.bootstrap import ensure_registered
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.utils.history_manager import HistoryManager
-from system_im_core.commands import resolve
-from system_im_core.session_manager import GatewaySessionManager
+import im_services.gateway as im
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import SessionManager
+from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.integrations.gateway.base import MessageEvent
+from drifox_zero.capabilities.bootstrap import ensure_registered
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.session_storage.utils.history_manager import HistoryManager
+from im_services.core.commands import resolve
+from im_services.core.session_manager import GatewaySessionManager
 
 
 @pytest.fixture
 def env(qapp, tmp_path, monkeypatch):
-    from app.core.store.session_store import SessionStore
-    from app.utils.db_manager import DatabaseManager
-    from app.plugins.capabilities.providers import history_core
-    from app.plugins.capabilities.providers import session_lifecycle
-    from app.plugins.sdk import pool_for
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.session_storage.capabilities import history_core
+    from plugins.qt_frontend.capabilities import session_lifecycle
+    from drifox_zero.sdk import pool_for
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     store = SessionStore(str(tmp_path / "db"))
-    monkeypatch.setattr("app.core.conversation.backend.get_session_storage", lambda: store)
-    monkeypatch.setattr("app.utils.history_manager.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     history = HistoryManager()
     monkeypatch.setattr(history, "get_project_list", lambda: ["默认项目", "项目 A"])
     monkeypatch.setattr(history_core, "_history", lambda: history)
@@ -56,7 +56,7 @@ def env(qapp, tmp_path, monkeypatch):
     ensure_registered("ui")
     import json
     from pathlib import Path
-    caps = json.loads((Path(im.__file__).parent / ".drifox-plugin/plugin.json").read_text())["capabilities"]
+    caps = json.loads((Path(im.__file__).parents[1] / ".drifox-plugin/plugin.json").read_text())["capabilities"]
     monkeypatch.setattr(reg, "resolve_declared", lambda plugin: frozenset(caps))
     pool = pool_for(plugin="system-im", host=host, surface="ui")
     monkeypatch.setattr(im, "_pool", lambda: pool)
@@ -88,7 +88,7 @@ def env(qapp, tmp_path, monkeypatch):
 
 
 def test_startup_has_no_conversation_components(monkeypatch, qapp):
-    import system_im_core.manager as manager
+    import im_services.core.manager as manager
     monkeypatch.setattr(im.GatewayService, "_instance", None)
     fake = MagicMock()
     monkeypatch.setattr(manager, "create_platform_manager", lambda *_: fake)
@@ -224,8 +224,8 @@ def test_unstarted_and_cleared_sessions_survive_maintenance(env):
 async def test_platform_message_reaches_host_and_returns_once(env, streaming):
     import asyncio
     from unittest.mock import AsyncMock
-    from app.plugins.sdk import SendResult
-    from system_im_core.message_handler import MessageHandler
+    from drifox_zero.sdk import SendResult
+    from im_services.core.message_handler import MessageHandler
 
     e = env
     adapter = SimpleNamespace(
@@ -259,8 +259,8 @@ async def test_platform_message_reaches_host_and_returns_once(env, streaming):
 
 
 def test_real_ui_engine_applies_background_request_options(env, monkeypatch):
-    from app.core.conversation.adapters.ui import UIConversationAdapter
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.conversation.adapters.ui import UIConversationAdapter
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     e = env
     e.backend._session_engine_factory = None

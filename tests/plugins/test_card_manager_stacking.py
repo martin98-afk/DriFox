@@ -3,7 +3,7 @@
 
 import pytest
 
-from app.widgets.cards.card_manager import CardManager, ContainerType
+from plugins.qt_frontend.widgets.cards.card_manager import CardManager, ContainerType
 
 
 class _FakeWidget:

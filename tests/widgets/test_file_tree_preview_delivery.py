@@ -450,14 +450,14 @@ class TestPluginOpenHook:
 
     def test_open_file_degrades_when_page_missing(self, monkeypatch):
         ui_mod = sys.modules["file_tree_deliver_ui"]
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         monkeypatch.setitem(vars(sdk), "caps_for", lambda *a, **kw: {"page": lambda page_id: None})
         assert ui_mod._open_file("whatever.py") is False
 
     def test_open_file_degrades_on_exception(self, monkeypatch):
         ui_mod = sys.modules["file_tree_deliver_ui"]
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         def _boom(page_id):
             raise RuntimeError("宿主没就绪")
@@ -467,7 +467,7 @@ class TestPluginOpenHook:
 
     def test_open_file_calls_page_preview(self, monkeypatch):
         ui_mod = sys.modules["file_tree_deliver_ui"]
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
 
         seen = []
 

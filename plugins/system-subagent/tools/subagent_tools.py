@@ -6,9 +6,9 @@ import uuid
 import orjson
 from loguru import logger
 
-from app.plugins.contracts.subagent import model_tier_parameter
-from app.plugins.sdk import ToolResult
-from app.plugins.sdk import make_summarize_from_preview
+from drifox_zero.sdk import model_tier_parameter
+from drifox_zero.sdk import ToolResult
+from drifox_zero.sdk import make_summarize_from_preview
 
 GROUP_SUBAGENT = "子代理"
 

@@ -1,0 +1,147 @@
+# DriFox 如何接入 drifox-zero
+
+## 从哪里开始
+
+`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
+
+| 位置 | 负责的工作 |
+| --- | --- |
+| `drifox-zero/drifox_zero/` | 发现、依赖排序、能力池、作用域、事件、撤销、更新事务 |
+| `plugins/foundation/` | 配置、应用路径、日志、状态、单实例等基础服务 |
+| `plugins/extension_host/` | 应用插件目录、配置和授权、组件加载器、文件监听、主线程调度、已安装扩展兼容 |
+| `plugins/conversation_engine/` | 对话、会话、模型、上下文、生成任务和相关契约 |
+| `plugins/session_storage/` | 会话存储、历史查询、序列化落盘相关服务 |
+| `plugins/tool_runtime/` | 工具发现和执行、MCP、任务及协作 |
+| `plugins/integrations/` | 外部平台契约、认证、同步和集成 |
+| `plugins/qt_frontend/` | Qt 进程入口、窗口与控件、主题、页面、布局、前端服务和现场刷新 |
+| `plugins/cli/` | 命令行入口和单次执行 |
+| `plugins/system-im/` | 取用会话能力，管理网关实例，向具体平台插件提供服务 |
+
+### 谁可以调用什么
+
+- 普通插件把 `capabilities` 写进 `.drifox-plugin/plugin.json`。在回调中取 `ctx["capabilities"]`，或在 `services/__init__.py` 用 `apply(ctx)`、`register_services(pool)` 声明服务。服务身份绑定到本次加载的插件。
+- SDK 公开类型和静态函数由各发布者在 `system_services.sdk` 逐项列出，再通过 `drifox_zero.sdk` 惰性解析。内部运行时接口必须由发布者提供，调用方清单要声明准确的服务 ID。跨插件引用不得从对方的 Python 实现模块取类或全局单例。
+- 同一插件内部可以用相对导入拆分模块。运行时长期依赖由 `dependencies.py` 保存惰性服务引用，调用时按有效的作用域解析。旧实例卸载后，其能力池和旧回调失效。
+- 只有启动时指定的分发根下通过路径校验的插件能发布系统接口。第三方插件写入同名清单不会获得这项权限。已安装扩展的旧 SDK 映射由 `extension_host/loaders/legacy_sdk.py` 在该扩展的模块内提供，范围仅限支持的符号。全局解释器不安装旧包或旧路径别名。
+- `drifox_zero` 中不登记任何应用的具体业务名称。服务、组件类型、入口、能力目录以及各入口的主线程要求都由清单提供。能力池限制接口的使用范围，无法隔离具有进程内执行权限的恶意代码。
+
+### 会话如何到达 IM
+
+1. `conversation_engine/services/__init__.py` 发布 `session.background` 和 `session.lifecycle`。它也向声明过依赖的运行时调用方提供后端与会话服务。
+2. `system-im/services/__init__.py` 用 `pool.inject` 等待 `session.background`、`ui.events` 和 `plugin.config.read`，就绪后由网关管理平台连接。设置卡的重新挂载不需要重建连接。
+3. 平台插件声明所需的 `service.system-im:register_platform` 或 `service.system-im:send` 等具体操作。只有实际使用的操作才需要出现在清单里。
+4. 上游停用时，下游绑定先释放。依赖恢复后使用新一代服务。仅修改 Qt 外观时不重新发布会话和 IM 服务。
+
+例如，一个读取平台名称的普通插件可以提供自己的只读查询服务。清单须同时声明要调用和要发布的服务。下面的两个文件放在 `plugins/example-status/` 或用户插件目录的 `example-status/` 内。
+
+```json
+{
+  "name": "example-status",
+  "version": "1.0.0",
+  "api_version": 2,
+  "components": {"services": true},
+  "capabilities": ["service.system-im:platform_labels", "service.example-status:names"]
+}
+```
+
+```python
+# services/__init__.py
+inject = ["service.system-im:platform_labels"]
+
+
+def apply(ctx):
+    labels = ctx["system-im:platform_labels"]
+    ctx.provide("names", lambda: [label for _, label in labels()])
+```
+
+其他插件可以声明和取用 `service.example-status:names`。不要把一个不受限制的注册表对象转发给调用方。
+
+### 窗口组件如何发布服务
+
+窗口相关的操作随 `ui` 入口注册和撤销。历史面板发布 `service.history-manager:history`，工作树发布 `service.worktree-manager:worktree`，子代理发布 `service.system-subagent:subagent_session`。发布者和使用者都要在各自清单的 `capabilities` 里写出完整 ID。
+
+发布者在 `register_ui` 内调用 `registry.publish_service(cap_id, pool_for(surface="ui"), instance, methods=(...), properties=(...))`。`methods` 列出可调用的方法，`properties` 列出可查询的属性。调用方可用 `caps_for("service.history-manager:history", surface="ui")` 获取操作入口，先检查是否可用，再调用 `history("refresh")`。组件卸载后旧入口失效，长期使用时用 `pool.inject` 订阅或在操作前重新取值。旧版 `register_service` 仅用于兼容没有迁移的 UI 扩展。
+
+## 在原窗口里改 Qt
+
+1. 在项目根执行 `uv sync --locked`，按[源码启动说明](../../README.md#从源码运行)准备原生宿主，再运行 `uv run python main.py`。
+2. 打开一个会话，留下一段未发送的草稿。
+3. 在 `plugins/qt_frontend/widgets/bottom_input_area.py` 中将 `self.send_btn.setToolTip("发送（Enter）")` 的文字改为新提示，或在 `widgets/modules/bottom_toolbar_module.py` 改工具栏布局的 `setSpacing`。保存后回到同一个窗口查看变化。还原源码并保存会再次刷新。
+4. 首窗出现后即可保存。插件宿主提前在后台留存可刷新插件的源码，监听器接管后按内容补齐变化。启动阶段或同步期间会先合并文件通知。可在日志里查找 `qt_frontend / services`。开发时建议使用源码目录或可写的目录发行副本。不要直接改签名应用包里的文件，以免破坏代码签名。
+
+### 修改正在显示的发送按钮颜色
+
+输入草稿后，打开 `plugins/qt_frontend/widgets/stop_button.py`。在 `SendStopButton._get_bg_colors` 中把最后的 `return start, end` 临时改为 `return QColor("#6a45de"), QColor("#6a45de")`，保存后发送按钮变成紫色。恢复原行再保存，按钮会回到当前主题。这个控件由 `paintEvent` 自绘，直接改绘制方法就能看到结果。
+
+### 在运行中的工具栏加按钮
+
+编辑 `plugins/qt_frontend/widgets/modules/bottom_toolbar_module.py`，把 `BottomToolbarModule.compose_toolbar` 改成下面的实现。保存后，模型选择器和插件按钮之间会多一个按钮，点击后输入框获得焦点。改回原方法并保存，这个按钮会消失。
+
+```python
+def compose_toolbar(self, host, row) -> None:
+    from PyQt5.QtWidgets import QPushButton
+
+    row.addWidget(host._model_btn_container)
+    row.addStretch(1)
+    focus = QPushButton("写消息", row.parentWidget())
+    focus.setFixedSize(72, 26)
+    focus.clicked.connect(lambda: host.input_area.setFocus())
+    row.addWidget(focus)
+    row.addWidget(host._toolbar_capsule)
+```
+
+`mount_row` 使用原生 `QBoxLayout`。只调整排列函数直接使用的模块常量、同文件辅助方法或这些方法引用的常量时，相关行也会重新排列。在排列方法里保留本行原有的固定控件。新控件直接以本行容器为父对象，放入同一行，信号连接放在新控件上。不要抢占其他区域的控件或给复用控件重复连接信号。任一窗口排列失败时，整批恢复上版布局和旧控件。提交成功后才回收旧版动态控件。
+
+### 修改侧栏的“新建对话”
+
+编辑 `plugins/qt_frontend/widgets/tab_panel.py` 中 `TabPanel._setup_ui` 下的 `_ElidedLabel("新建对话", self._new_chat_row)` 及对应的 `install_hover_tooltip`，分别改变显示名称和悬停提示。既有侧栏、按钮和提示过滤器会继续使用。省略标签用未截断的原文校对，正在高亮搜索和已由业务逻辑改写的文字会被保留。构建方法内直接赋值一次的字符串和整数也可以用于可回放的展示属性。
+
+侧栏更多按钮已经连接到 `_show_new_chat_menu`。修改这个方法的函数体并保存，下一次点击就会走更新后的逻辑。控件仍然是原来的实例，信号也不需要重新连接。编辑时保持原有参数、闭包结构和装饰器。
+
+### 修改打开的设置页
+
+打开“设置 → 通用”，在顶部搜索框输入“通用”。编辑 `plugins/qt_frontend/widgets/cards/settings/llm_settings_card.py`，在 `_build_side_nav` 中修改“系统设置”标题或“返回对话”按钮文字，也可在 `_nav_search_style` 中调整搜索框的背景色。保存后，当前页面、搜索内容和聊天草稿都应保留。
+
+如果其他控件也把构建和样式拆为多个方法，可在类中声明下面两个元组。`live_ui_builders` 只用于定位可以安全回放的展示属性，不会重新调用这些方法。`live_ui_styles` 逐项指定当前控件持有的子控件属性和无参样式方法。方法应只返回 QSS 字符串。一个回调出错时，这一批已修改的子控件样式和展示属性一起还原。
+
+```python
+live_ui_builders = ("_setup_content", "_build_side_nav")
+live_ui_styles = (("_nav_search", "_nav_search_style"), ("_nav_frame", "_nav_frame_style"))
+```
+
+### 更新范围
+
+`qt_frontend/.drifox-plugin/plugin.json` 的 `reload_paths` 把变化映射到 `services` 组件。`extension_host` 在后台监听并将变更交给 Qt 主线程。引擎先编译整批文件，核对已导入模块、闭包和调用方式，再原地替换函数实现及可安全更新的常量。已保存的绑定方法和已连接的 Qt 槽保留函数身份。尚未导入的模块在下次使用时读新源码。
+
+`qt_frontend/live_ui.py` 处理现有窗口。它会回放可定位到原控件的展示属性变化，包括文字、提示、尺寸、间距、边距和直接赋值的样式。它只处理已挂载的实际布局模块，也会调用显式的刷新方法。不会重跑构造器、重复绑定信号、改写可编辑正文或替换会话。已连接的匿名函数、动态创建的子控件和改变布局结构的代码可能需要专门的刷新逻辑。
+
+更新复杂界面时，可给控件写 `refresh_live(self, *, undo)`，给布局模块写 `refresh_live(self, host, *, undo)`。把会修改的状态提前登记到 `undo`，让后续步骤失败时能还原。用 `undo.after_commit` 登记只能在整批成功之后执行的资源清理。例如，一个已有 `self.badge` 的控件可以使用下面的方法。
+
+```python
+def refresh_live(self, *, undo):
+    undo.callback(self.badge.setText, self.badge.text())
+    self.badge.setText(self.current_label())
+```
+
+同一批文件有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试同批变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。引入尚未加载的模块、替换已有导入、删除原有定义、改变类的基类、信号声明或不兼容的参数列表需要重新装载，涉及现有 Qt 对象时需要重启。已经执行的任意外部副作用无法撤销。
+
+## 验证
+
+```bash
+uv run python tools/plugin_import_guard.py --strict
+uv run pytest drifox-zero/tests tests/plugins/test_zero_boundaries.py tests/plugins/test_installed_sdk.py
+uv run python tools/verify_zero_reload.py --artifacts /tmp/drifox-reload
+uv run python tools/verify_zero_reload.py --stream --artifacts /tmp/drifox-stream
+uv run python tools/verify_zero_reload.py --stress --artifacts /tmp/drifox-stress
+uv run pytest tests/ui/test_zero_live_reload.py -m ui
+```
+
+验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
+
+脚本还会装入一个只声明两个服务 ID 的普通插件。启动时它等待 Qt 提供查询入口。测试临时修改 `qt_frontend/services/__init__.py`，让普通插件通过 `apply(ctx)` 消费当前输入框高度并转发给另一个调用方。分别验证发布、候选入口报错、升级、撤回和再次发布。旧回调在服务被替换后必须失效，失败的候选不能中断已有调用。
+
+加 `--stream` 时，脚本只在临时数据目录配置一个监听回环地址的测试模型和一个下游 IM 平台。脚本通过发送按钮开始对话，等收到第一段正文后，在回复期间修改输入区，并让 IM 同时收一条消息。它校验同一个消息卡继续接收内容、下一条草稿仍在、两个会话各自持久化提问、独立的轮次 ID、完整回复、所用模型和计时数据、下游平台未重建，最后还原临时副本。它不验证真实平台的凭据、外网连接或系统合成器。
+
+`--stress` 在原窗口连续提交 50 次有效工具栏修改，其中穿插 10 次会失败的布局修改。逐次检查当前草稿、会话、IM 作用域和按钮点击次数，每 10 次采样控件数、已撤销按钮的弱引用和主进程 RSS。耗时从写入开始到主线程观察到新按钮为止，含文件监听和轮询间隔。该测试与 `--stream` 分开运行。
+
+更详细的生命周期和普通组件重载规则见[插件热重载与资源回收](plugin-reload.md)。开发新插件时先查[能力池](capabilities.md)。

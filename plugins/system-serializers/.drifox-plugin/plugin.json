@@ -5,7 +5,7 @@
   },
   "name": "system-serializers",
   "display_name": {
-      "zh": "内置消息序列化器"
+    "zh": "内置消息序列化器"
   },
   "description": "DriFox 内置消息序列化器：OpenAI 消息格式",
   "version": "1.0.0",
@@ -17,5 +17,8 @@
   "type": "system",
   "components": {
     "serializers": true
-  }
+  },
+  "capabilities": [
+    "service.conversation_engine:messages"
+  ]
 }

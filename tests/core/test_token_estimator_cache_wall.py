@@ -17,7 +17,7 @@ pipeline 单次投影被放大到 500ms+。实测见 2026-11-18 任务 B 四档 
 import time
 import weakref
 
-from app.core.infra.token_estimator import _estimate_tokens_cached, count_messages_tokens
+from plugins.foundation.infra.token_estimator import _estimate_tokens_cached, count_messages_tokens
 
 def test_estimate_cache_maxsize_is_8192():
     """白盒：容量必须 ≥8192，调回 2048 及以下即容量墙回归。"""
@@ -47,7 +47,7 @@ def test_2100_messages_second_pass_hits_cache():
 
 
 def test_session_change_releases_message_references_and_keeps_text_estimates():
-    from app.core.infra import token_estimator as estimator
+    from plugins.foundation.infra import token_estimator as estimator
 
     class Messages(list):
         pass

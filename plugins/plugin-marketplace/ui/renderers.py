@@ -4,7 +4,7 @@
 from html import escape
 from typing import Any, Dict
 
-from app.plugins.contracts.plugin_display import plugin_display_name
+from drifox_zero.sdk import plugin_display_name
 
 
 def _plugin_card_html(plugin: Dict[str, Any], font_size: int = 14) -> str:

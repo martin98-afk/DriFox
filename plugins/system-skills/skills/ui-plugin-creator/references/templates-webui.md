@@ -6,7 +6,7 @@ description: Web 页面应用模式——把插件界面用 HTML/CSS/JS 写，�
 > 资源包：`assets/webui/`（6 个文件，约 60KB）。**复制到你插件的 `ui/webui/`**，
 > 之后它就是你的代码，随便改。
 >
-> 只依赖 PyQt5 和公开 `app.plugins.sdk`。`WebView` 属临时接口，发布前需在目标版本验证。
+> 只依赖 PyQt5 和公开 `drifox_zero.sdk`。`WebView` 属临时接口，发布前需在目标版本验证。
 
 长列表可直接生成 `web-list` 模板，普通页面保留 `web`。参见[混合插件性能指南](webview-performance.md)，覆盖首开、同轮更新、快滚与文档恢复。
 
@@ -317,7 +317,7 @@ Qt 菜单图标用 SDK 的 `get_icon(name)`，不要直接构造固定 `:/icons/
 
 资源包**不提供**业务能力，以下都要你在 `page.py` 里写：
 
-- 数据读写（走 `app.plugins.sdk` 的能力池，或插件自己的存储）
+- 数据读写（走 `drifox_zero.sdk` 的能力池，或插件自己的存储）
 - 主题变更时的额外刷新（变量已自动更新，只有自定义绘制需要）
 - 宿主接口兼容：如果替换的是既有插件，**保留原服务门面的方法签名**，
   宿主调用方一行不用改（参考 `plugins/history-manager` 的 `HistoryService`）

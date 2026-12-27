@@ -11,14 +11,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 
 @pytest.fixture()
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
-        from app.widgets.tab_panel import TabPanel
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
+        from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
         p = TabPanel()
     qtbot.addWidget(p)
@@ -132,7 +132,7 @@ class TestSidebarSortPriority:
     def test_priority_beats_title_sort(self, fresh_registry):
         """sidebar 条目排序：priority 降序优先于标题字母序
         （regression：tab_panel 曾按 title.lower() 重排导致 priority 失效）"""
-        from app.plugins.registries.sidebar_entries import sort_plugin_entries
+        from plugins.qt_frontend.sidebar_entries import sort_plugin_entries
 
         # (kind, key, title, plugin_name, priority)；b 注册序在前但 priority 低
         entries = [
@@ -145,7 +145,7 @@ class TestSidebarSortPriority:
 
     def test_title_sort_is_stable_within_same_priority(self, fresh_registry):
         """同 priority 内部按 title 字母序兜底（稳定）"""
-        from app.plugins.registries.sidebar_entries import sort_plugin_entries
+        from plugins.qt_frontend.sidebar_entries import sort_plugin_entries
 
         entries = [
             ("sidebar", "x", "zzz", "demo", 5),

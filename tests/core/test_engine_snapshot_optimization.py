@@ -25,7 +25,7 @@ def _make_session(messages, system_prompt="你是一个有帮助的 AI 助手"):
 
 def _make_engine_with_session(messages, system_prompt=""):
     """构造最小可用的 UIEngine 以调用 get_context_usage_snapshot。"""
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     session = _make_session(messages, system_prompt)
 
@@ -80,7 +80,7 @@ def test_snapshot_no_is_cache_dependency():
 
     通过 monkey-patch count_messages_tokens 抛出异常来验证（如果 snapshot 仍调用它会失败）。
     """
-    from app.core.infra import token_estimator
+    from plugins.foundation.infra import token_estimator
 
     messages = [{"role": "user", "content": "x" * 100}] * 5
 
@@ -133,8 +133,8 @@ def test_snapshot_100_messages_under_50ms():
 
 def test_snapshot_with_summary_message():
     """compaction.active 路径：compacted_tokens = per_message_tokens(summary_msg)。"""
-    from app.core.context.pipeline import ContextPipeline
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
     messages = [
         {"role": "user", "content": "问题"},

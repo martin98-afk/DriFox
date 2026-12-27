@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """#I2 聊天区内容层实底化回归测试（纯色主题条件化）
 
-被测：app/widgets/modules/chat_area_module.apply_chat_surface_opaque
+被测：plugins/qt_frontend/widgets/modules/chat_area_module/apply_chat_surface_opaque
 
 纯色主题（scene/chat_area 无图、无 overlay）→ chat_container 刷 palette
 实底（autoFillBackground=True），启用滚动 blit；
@@ -12,7 +12,7 @@
 """
 import pytest
 
-from app.widgets.modules.chat_area_module import apply_chat_surface_opaque
+from plugins.qt_frontend.widgets.modules.chat_area_module import apply_chat_surface_opaque
 
 
 class _Host:
@@ -27,7 +27,7 @@ class _Host:
 
 def _mock_theme(monkeypatch, *, window=None, scene=None, chat_area=None, overlay=None):
     """替换 theme_manager 单例的主题背景查询（不加载真实主题库）"""
-    from app.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     bgs = {
         "window": window,
@@ -158,7 +158,7 @@ def test_appearance_refresh_reapplies_chat_surface():
     """
     import inspect
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     src_refresh_theme = inspect.getsource(OpenAIChatToolWindow.refresh_theme)
     src_runtime = inspect.getsource(OpenAIChatToolWindow._apply_runtime_ui_settings)
@@ -169,10 +169,10 @@ def test_appearance_refresh_reapplies_chat_surface():
 
 
 def test_chat_scrollbar_refreshes_on_flat_and_wallpaper_themes(qapp, monkeypatch):
-    from app.ui import SingleDirectionScrollArea
+    from plugins.qt_frontend.qt import SingleDirectionScrollArea
 
-    from app.utils import design_tokens
-    from app.utils.scroll_tuning import install_fast_wheel
+    from plugins.qt_frontend.utils import design_tokens
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
 
     host = _Host()
     host.chat_scroll_area = SingleDirectionScrollArea()

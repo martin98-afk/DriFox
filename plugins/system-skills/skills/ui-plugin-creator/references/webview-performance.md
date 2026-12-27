@@ -1,6 +1,6 @@
 # WebView 混合插件的交互性能
 
-适用于 PyQt5 外壳、SDK `WebView`（Servo）、随包 `webui` 和本地 HTML。只操作指定草稿，通过 `app.plugins.sdk` 和已声明能力接数据。先保留原来的交互、键盘操作和主题，再定位耗时。
+适用于 PyQt5 外壳、SDK `WebView`（Servo）、随包 `webui` 和本地 HTML。只操作指定草稿，通过 `drifox_zero.sdk` 和已声明能力接数据。先保留原来的交互、键盘操作和主题，再定位耗时。
 
 ## 从可运行的长列表开始
 

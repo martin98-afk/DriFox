@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.plugins.managers.plugin_config_store import PluginConfigStore
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 
 PLUGIN_SRC = Path.home() / ".drifox" / "plugins" / "prompt-enhancer"
 PLUGIN_NAME = "prompt-enhancer"
@@ -48,7 +48,7 @@ def test_ui_loads_input_button(fresh_ui_registry, copied_plugin):
 
 
 def test_config_schema_registers(copied_plugin):
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     pm = PluginManager()
     pm._scan_one_plugin_dir(copied_plugin, "user")
@@ -92,7 +92,7 @@ def test_on_enhance_clicked_injects(fresh_ui_registry, copied_plugin, monkeypatc
         def error(*a, **k):
             pass
 
-    monkeypatch.setattr("app.ui.InfoBar", _NoOpInfoBar)
+    monkeypatch.setattr("plugins.qt_frontend.qt.InfoBar", _NoOpInfoBar)
 
     captured = {}
 
@@ -124,7 +124,7 @@ def test_on_enhance_clicked_injects(fresh_ui_registry, copied_plugin, monkeypatc
         captured["base_url"] = base_url
         return FakeClient()
 
-    import app.utils.http_client as hc
+    import plugins.foundation.utils.http_client as hc
 
     monkeypatch.setattr(hc, "build_openai_client", fake_build)
 

@@ -23,7 +23,7 @@ description: Tools（工具插件化）开发指南——文件位置、最小�
 
 ```python
 # tools/my_tool.py
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 def _my_impl(tool_ctx, **kwargs):
     """impl 签名：impl(tool_ctx, **kwargs)
@@ -86,7 +86,7 @@ def register(registry):
 ```python
 def _render_body(result, tool_name, tool_args, success):
     """完成框 body 渲染：返回 HTML 字符串；None 回退默认渲染（文本/表格/diff/echarts）"""
-    from app.plugins.sdk import html_escape, scale_font_size, global_font_family
+    from drifox_zero.sdk import html_escape, scale_font_size, global_font_family
     raw = getattr(result, "content", "") or ""
     return f'<pre style="...">{html_escape(raw)}</pre>'
 
@@ -144,7 +144,7 @@ def _impl(tool_ctx, **kwargs):
 | 存第三方密钥 | `secret.read` / `secret.write`（系统密钥库） | 明文写 `plugin_data/*.json` |
 
 ```python
-from app.plugins.sdk import caps_for
+from drifox_zero.sdk import caps_for
 
 read_cfg = caps_for("plugin.config.read", plugin="my-plugin", surface="tool")
 api_key = read_cfg("api_key", "") if read_cfg else ""

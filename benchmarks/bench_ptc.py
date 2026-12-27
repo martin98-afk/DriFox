@@ -47,9 +47,9 @@ if HEAVY_MAIN:
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
     try:
-        from app.ui import setFontFamilies  # noqa: F401
+        from plugins.qt_frontend.qt import setFontFamilies  # noqa: F401
 
-        from app.core.workers.chat_worker import OpenAIChatWorker  # noqa: F401
+        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker  # noqa: F401
     except Exception as exc:  # 装不上 GUI 栈时降级为轻宿主，并在 meta 里标出来
         HEAVY_MAIN = f"failed: {type(exc).__name__}"
 
@@ -91,15 +91,15 @@ def build_worker():
     """真实插件注册 + ToolExecutor + 全放行审批回调的最小 Worker。"""
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
-    import app.tools as tools_pkg
+    import plugins.tool_runtime.toolkit as tools_pkg
 
     # 避免别名查询触发全局插件 watcher，污染后续测量
     tools_pkg._plugin_tools_loaded = True
 
-    from app.core.tools.tool_executor import ToolExecutor
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.plugins.loaders.plugin_tool_loader import _run_register
-    from app.tools.registry import ToolRegistry
+    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     try:
         from loguru import logger

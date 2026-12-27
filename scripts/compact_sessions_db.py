@@ -75,7 +75,7 @@ def main() -> int:
             shutil.copy2(db, backup)
             print(f"已备份: {backup} ({_size_mb(backup):.1f}MB)")
 
-        from app.core.store import message_log
+        from plugins.session_storage.store import message_log
 
         conn.execute("BEGIN IMMEDIATE")
         try:

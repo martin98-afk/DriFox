@@ -100,7 +100,7 @@ def _collect_ghost_shows(card_cls, kwargs, qapp) -> list[str]:
 class TestProviderEditCardNoGhostWindow:
     def test_edit_existing_provider(self, qapp):
         """编辑已有服务商：曾经闪 1 个 640x480 空窗"""
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         hits = _collect_ghost_shows(
             ProviderEditCard,
@@ -111,7 +111,7 @@ class TestProviderEditCardNoGhostWindow:
 
     def test_add_custom_provider(self, qapp):
         """卡片墙 →「自定义」：同样曾闪 1 个空窗"""
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         hits = _collect_ghost_shows(
             ProviderEditCard,
@@ -122,7 +122,7 @@ class TestProviderEditCardNoGhostWindow:
 
     def test_add_preset_provider(self, qapp):
         """卡片墙 → 预置服务商：能力类型行本就隐藏，此前无闪现（守回归）"""
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         hits = _collect_ghost_shows(
             ProviderEditCard,

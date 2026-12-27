@@ -3,7 +3,7 @@
 from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import QLabel, QListWidget, QPushButton, QVBoxLayout, QWidget
 
-from app.widgets.project_tray import position_tray_menu
+from plugins.qt_frontend.widgets.project_tray import position_tray_menu
 
 
 def _build_scene(qapp, qtbot, anchor_y):

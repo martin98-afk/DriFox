@@ -84,7 +84,7 @@ class TestInputAreaTallTextFastPath:
     """输入框：超长文本不再触发全量文档布局"""
 
     def test_set_plain_text_huge_not_blocking(self):
-        from app.widgets.bottom_input_area import SendableTextEdit
+        from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
         _qapp()
         box = SendableTextEdit()
@@ -104,7 +104,7 @@ class TestInputAreaTallTextFastPath:
 
     def test_height_pinned_to_max_for_tall_text(self):
         """高度仍须钉到上限（不能因为跳过布局就不撑高/不滚动）"""
-        from app.widgets.bottom_input_area import SendableTextEdit
+        from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
         _qapp()
         box = SendableTextEdit()
@@ -123,7 +123,7 @@ class TestInputAreaTallTextFastPath:
 
     def test_short_text_still_measured_exactly(self):
         """短文本必须走真实测量：高度随行数增长，不能一律钉 300"""
-        from app.widgets.bottom_input_area import SendableTextEdit
+        from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
         _qapp()
         box = SendableTextEdit()
@@ -142,7 +142,7 @@ class TestInputAreaTallTextFastPath:
 
     def test_threshold_not_triggered_by_medium_text(self):
         """阈值不能过低：20 行以内内容须按真实高度收缩，不许提前钉满 300"""
-        from app.widgets.bottom_input_area import SendableTextEdit
+        from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
         _qapp()
         box = SendableTextEdit()
@@ -161,7 +161,7 @@ class TestUserBubbleTallTextFastPath:
     """用户气泡：cap 未注入时也不许做全量测量"""
 
     def test_finish_streaming_huge_not_blocking(self):
-        from app.widgets.message_card import MessageCard
+        from plugins.qt_frontend.widgets.message_card import MessageCard
 
         _qapp()
         card = MessageCard(parent=None, role="user")
@@ -180,7 +180,7 @@ class TestUserBubbleTallTextFastPath:
 
     def test_bubble_height_capped(self):
         """超长内容仍须定型在 MAX_HEIGHT（内容靠内滚查看）"""
-        from app.widgets.card_viewers import PlainTextViewer
+        from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
 
         _qapp()
         v = PlainTextViewer()
@@ -196,7 +196,7 @@ class TestUserBubbleTallTextFastPath:
 
     def test_width_cap_applied_after_tall_path(self):
         """跳过测量后，宽度仍须由随后的 set_width_cap 正确注入"""
-        from app.widgets.card_viewers import PlainTextViewer
+        from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
 
         _qapp()
         v = PlainTextViewer()
@@ -214,7 +214,7 @@ class TestUserBubbleTallTextFastPath:
 
     def test_short_text_still_measured_exactly(self):
         """短文本不许被超长快速路径波及：仍按内容收缩"""
-        from app.widgets.card_viewers import PlainTextViewer
+        from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
 
         _qapp()
         v = PlainTextViewer()
@@ -235,7 +235,7 @@ if __name__ == "__main__":
 
 @pytest.mark.parametrize("constrained", [False, True], ids=["auto-height", "below-height-limit"])
 def test_input_scrollbar_visible_from_first_overflow(qtbot, monkeypatch, constrained):
-    from app.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
     box = SendableTextEdit()
     qtbot.addWidget(box)
@@ -244,7 +244,7 @@ def test_input_scrollbar_visible_from_first_overflow(qtbot, monkeypatch, constra
     qtbot.waitUntil(lambda: not box._initializing)
     if constrained:
         # 窗口拖动期间输入框暂停自动增高。
-        from app.utils import window_drag_state
+        from plugins.qt_frontend.utils import window_drag_state
 
         monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
         box.setFixedHeight(100)
@@ -266,7 +266,7 @@ def test_input_scrollbar_visible_from_first_overflow(qtbot, monkeypatch, constra
 
 
 def test_input_scrollbar_stays_hidden_when_single_line_fits(qtbot):
-    from app.widgets.bottom_input_area import SendableTextEdit
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 
     box = SendableTextEdit()
     qtbot.addWidget(box)

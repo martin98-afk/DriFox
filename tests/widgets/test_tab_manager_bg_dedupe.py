@@ -13,8 +13,8 @@ from PyQt5.QtWidgets import QWidget
 
 @pytest.fixture(autouse=True)
 def reset_singleton():
-    from app.tray_manager import TrayManager
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.tray_manager import TrayManager
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -25,7 +25,7 @@ def reset_singleton():
 
 @pytest.fixture()
 def tm(qtbot):
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     win = TabManagerWindow.create_instance()
     # 两阶段构造契约适配（T6b）：测试访问 _tab_frame 等阶段二产物，需补建
@@ -76,7 +76,7 @@ def _patch_resolver(monkeypatch, tm, mapping):
 class TestAnimationKey:
     def test_same_relative_path_different_file_rebuilds(self, tm, monkeypatch):
         """两个插件主题写同一个相对路径 → 解析到不同文件时必须重建图层"""
-        from app.widgets import scene_layer as sl
+        from plugins.qt_frontend.widgets import scene_layer as sl
 
         _FakeSceneLayer.created = []
         monkeypatch.setattr(sl, "SceneLayer", _FakeSceneLayer)
@@ -96,7 +96,7 @@ class TestAnimationKey:
 
     def test_same_resolved_file_keeps_layer(self, tm, monkeypatch):
         """解析到同一素材（同插件深浅主题共用）仍去重，不重建"""
-        from app.widgets import scene_layer as sl
+        from plugins.qt_frontend.widgets import scene_layer as sl
 
         _FakeSceneLayer.created = []
         monkeypatch.setattr(sl, "SceneLayer", _FakeSceneLayer)
@@ -171,7 +171,7 @@ class TestAreaBgPremult:
 
     def test_shared_cache_entry_across_reapply(self, tm, monkeypatch, tmp_path):
         """同图同 opacity 重复应用 → 命中同一缓存条目（游离解码消除）"""
-        from app.core.infra.scene_pixmap_cache import scene_pixmap_cache
+        from plugins.foundation.infra.scene_pixmap_cache import scene_pixmap_cache
 
         scene_pixmap_cache._users += 1  # 防其他用例计数归零 clear
         try:
@@ -192,7 +192,7 @@ class TestAreaBgPremult:
 
     def test_opaque_image_shares_scene_source(self, tm, monkeypatch, tmp_path):
         """opacity=1：区块层与 scene 层共用同一 source 条目（跨层共享收益）"""
-        from app.core.infra.scene_pixmap_cache import scene_pixmap_cache
+        from plugins.foundation.infra.scene_pixmap_cache import scene_pixmap_cache
 
         scene_pixmap_cache._users += 1
         try:
@@ -245,7 +245,7 @@ def test_disabling_live_animation_releases_source(tm, tmp_path, disable_region):
 
 
 def test_animation_fit_change_with_same_file(tm, monkeypatch):
-    from app.widgets import scene_layer
+    from plugins.qt_frontend.widgets import scene_layer
 
     monkeypatch.setattr(scene_layer, "SceneLayer", _FakeSceneLayer)
     for fit, pos in (("cover", "center"), ("contain", "bottom")):

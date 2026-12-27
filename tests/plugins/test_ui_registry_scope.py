@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import FloatingCardInfo, UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import FloatingCardInfo, UIPluginRegistry
 
 
 @pytest.fixture()
@@ -79,13 +79,13 @@ def test_unregister_window_accepts_scope(reg):
 
 
 def test_global_scope_alias_matches_global_window_id():
-    from app.widgets.cards.card_manager import GLOBAL_SCOPE, GLOBAL_WINDOW_ID
+    from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_SCOPE, GLOBAL_WINDOW_ID
 
     assert GLOBAL_SCOPE == GLOBAL_WINDOW_ID
 
 
 def test_resolve_tab_scope_prefers_active_session_id(reg, monkeypatch):
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     class _View:
         _window_id = "win-legacy"
@@ -104,7 +104,7 @@ def test_resolve_tab_scope_prefers_active_session_id(reg, monkeypatch):
 
 
 def test_resolve_tab_scope_falls_back_to_window_id(reg, monkeypatch):
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     class _View:
         _window_id = "win-legacy"

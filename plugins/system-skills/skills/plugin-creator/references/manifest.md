@@ -178,7 +178,7 @@ API Set 虚拟名须当系统库排除。
 
 ## 能力声明（capabilities + api_version）
 
-新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化 / 浮动卡壳 / 桥 / 后台线程等）统一走 `from app.plugins.sdk import caps_for`，并显式传 `plugin=PLUGIN_NAME, surface="ui"`（缺省按调用栈文件名推断，包装函数/线程入口会推断失败），不要直连主程序内部模块。
+新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化 / 浮动卡壳 / 桥 / 后台线程等）统一走 `from drifox_zero.sdk import caps_for`，并显式传 `plugin=PLUGIN_NAME, surface="ui"`（缺省按调用栈文件名推断，包装函数/线程入口会推断失败），不要直连主程序内部模块。
 
 ```json
 {
@@ -210,7 +210,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 
 双方须显式声明同一个 `service.<提供方清单名>:<操作名>`，例如 `service.data-store:read`。操作名以小写字母开头，只含小写字母、数字和下划线，最多 64 个字符。服务按高风险操作审核。`*`、`service.*` 及旧版兼容清单均不授予服务。UI 和工具入口各自独立。
 
-- 提供方通过 `app.plugins.sdk.pool_for()` 取得能力池，在自己的命名空间调用 `caps.provide(id, fn)` 发布函数。返回值可提前撤销服务，重复调用安全。只返回使用方所需的数据。
+- 提供方通过 `drifox_zero.sdk.pool_for()` 取得能力池，在自己的命名空间调用 `caps.provide(id, fn)` 发布函数。返回值可提前撤销服务，重复调用安全。只返回使用方所需的数据。
 - 使用方调用 `handle = caps.inject(id, setup)`。`setup(ready)` 中的 `ready[id]` 是当前函数。每轮资源用 `ready.on_dispose(close)` 登记。组合服务用 `ready.provide(id, fn)` 在初始化成功后一起发布。
 - `handle.snapshot()` 显示当前状态及缺少的必需项。`handle.retry()` 只重试失败的绑定，`handle()` 停止本次登记。服务撤销后请勿复用旧函数。
 - 离线测试可把服务函数放进 `make_context(..., values={id: fn})`，也可以从 `plugin_testkit` 导入 `CapabilityRegistry`，将同一个实例通过 `registry=` 传给两个插件的 `make_context`，验证晚加载、撤销和恢复。
@@ -318,7 +318,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | 场景 | 入口 |
 |---|---|
 | 有 `ctx`（浮动卡 / 工作台页 / 输入按钮回调） | `ctx["capabilities"][cap_id]`，或 `ctx["services"][legacy_key]` |
-| **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from app.plugins.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
+| **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from drifox_zero.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
 
 ⚠ **独立弹窗（`register_window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
 注入 `context_provider`，不注入 `services` / `capabilities`。弹窗内一律走
@@ -334,7 +334,7 @@ host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for
 失败（如 `theme.read` 报 `'NoneType' object has no attribute ...`）。取到
 `None` 要有兜底，不能假设一定可用。
 
-能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`app.plugins.sdk` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
+能力清单（含 `config.read`：按 key 读主程序非敏感配置，密钥类字段拒读回落 default）、SDK 稳定性分级契约（`drifox_zero.sdk` 是唯一稳定契约面，符号分 stable / provisional 两级；越界 import 自检 `python tools/check_sdk_imports.py`）、新增能力的四步流程见 [docs/plugins/capabilities.md](../../../../../docs/plugins/capabilities.md)。
 
 ---
 
@@ -443,20 +443,22 @@ host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for
 
 存储位置：`<app_data>/plugin_data/<plugin>/config.json`（`<plugin>` = plugin.json 的 `name`；旧版散存位置由主程序自动迁移，无需手工处理）。
 
-插件代码读取（tools/gateways 等任意组件通用）：
+插件在清单中声明 `plugin.config.read` 后，可以在本插件的回调中读配置。写入还需要 `plugin.config.write`，可写键必须在 `config_schema` 或 `config_keys` 里声明。
 
 ```python
-from app.plugins.managers.plugin_config_store import PluginConfigStore
+from drifox_zero.sdk import caps_for
 
-store = PluginConfigStore()
-endpoint = store.get("my-plugin", "endpoint") or "wss://example.com/ws"  # ③ 默认兜底
-secret = store.get("my-plugin", "api_secret") or ""
+read = caps_for("plugin.config.read")
+if read is not None:
+    endpoint = read("endpoint", "wss://example.com/ws")
+    secret = read("api_secret", "")
 ```
 
-设置卡保存回调（IM 注册服务完整链路见 `examples/config-schema-plugin/`）：
+在设置卡的保存回调里合并写入本插件的字段，并检查返回值。
 
 ```python
-PluginConfigStore().set_values("my-plugin", {"endpoint": endpoint, "api_secret": secret})
+write = caps_for("plugin.config.write", surface="ui")
+saved = write is not None and write({"endpoint": endpoint, "api_secret": secret})
 ```
 
 ### 什么时候不要用 E1 自动卡

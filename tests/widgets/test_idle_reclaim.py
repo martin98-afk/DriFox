@@ -1,5 +1,5 @@
 def test_pool_clear_disposes_idle_views_in_both_buckets(monkeypatch):
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     pool = WebViewPool.get_instance()
     pool.clear()

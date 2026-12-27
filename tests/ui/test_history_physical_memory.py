@@ -8,9 +8,9 @@ import psutil
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from app.utils._startup_probe import footprint_mb
-from app.widgets.servo_view import ServoView, servo_host_path
-from app.widgets.webview_pool import WebViewPool
+from plugins.foundation.utils._startup_probe import footprint_mb
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 from tests.ui.test_history_first_paint import _make_messages, _reset_to_empty_session, _seed_history
 
 pytestmark = [

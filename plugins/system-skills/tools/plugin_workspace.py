@@ -7,7 +7,7 @@ import runpy
 def _workspace(
     action: str, name: str = "", components=None, title: str = "", position: str = "right", ui: str = "native"
 ):
-    from app.plugins.sdk import ToolResult, get_app_data_dir
+    from drifox_zero.sdk import ToolResult, get_app_data_dir
 
     script = Path(__file__).resolve().parents[1] / "skills/plugin-creator/scripts/workspace.py"
     try:

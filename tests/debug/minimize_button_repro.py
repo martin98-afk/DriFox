@@ -28,7 +28,7 @@ def level_of(w):
     return int(msg(nswin, "level") or 0)
 
 
-from app.widgets import tab_manager_window as tmw
+from plugins.qt_frontend.widgets import tab_manager_window as tmw
 
 fake = type("Cfg", (), {"window_always_on_top": type("I", (), {"value": True})()})()
 
@@ -40,7 +40,7 @@ lv_before = level_of(w)
 print(f"残留 StaysOnTopHint 时 level={lv_before}（复现：非0 → 最小化被系统丢弃）")
 
 with (
-    patch("app.utils.config.Settings.get_instance", return_value=fake),
+    patch("plugins.foundation.utils.config.Settings.get_instance", return_value=fake),
     patch.object(tmw, "_IS_MAC", True),
 ):
     tmw._apply_window_topmost(w)  # 置顶开启也走软置顶分支

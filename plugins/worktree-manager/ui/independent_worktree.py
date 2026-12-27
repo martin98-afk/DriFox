@@ -35,7 +35,7 @@ _VALID_PHASES = (PHASE_PENDING, PHASE_ACTIVE)
 
 def state_path() -> Path:
     """状态文件路径（每用户一份，随 plugin_data 迁移/备份）"""
-    from app.plugins.sdk import get_app_data_dir
+    from drifox_zero.sdk import get_app_data_dir
 
     return Path(get_app_data_dir()) / "plugin_data" / "worktree-manager" / _FILE_NAME
 

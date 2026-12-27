@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from app.utils.tls_trust import system_ssl_context
+from plugins.foundation.utils.tls_trust import system_ssl_context
 
 _BUDDY_AUTH_FILE = Path("plugins/system-providers/providers/buddy_auth.py")
 
@@ -27,7 +27,7 @@ def _load_buddy_auth():
     return module
 
 
-# ── app.utils.tls_trust ─────────────────────────────────
+# ── plugins.foundation.utils.tls_trust ─────────────────────────────────
 
 
 def test_system_ssl_context_returns_context_or_none():

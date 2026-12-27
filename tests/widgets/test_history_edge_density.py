@@ -8,8 +8,8 @@ from PyQt5.QtGui import QMouseEvent, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QWidget
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.question_edge_navigator import (
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.question_edge_navigator import (
     QuestionBatchIndex,
     QuestionEdgeNavigator,
     QuestionPreview,

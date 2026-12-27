@@ -11,7 +11,7 @@ import ast
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-MAIN_WIDGET_PATH = REPO_ROOT / "app" / "main_widget.py"
+MAIN_WIDGET_PATH = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 
 def _get_method_src(method_name: str) -> ast.FunctionDef:

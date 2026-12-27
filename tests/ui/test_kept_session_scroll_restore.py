@@ -80,7 +80,7 @@ def test_reading_position_restored_after_background_stream_growth(flow):
     engine_a, worker = _start_running_session(flow, sa, sid_a)
     qtbot.wait(200)
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     last_card = None
     for i in range(mw.chat_layout.count()):
@@ -204,7 +204,7 @@ def test_bottom_follow_calibrated_after_kept_restore(flow, background_growth):
 
 def test_kept_restore_replaces_previous_session_cards(flow):
     """历史合并条目直连 _load_session_from_record 切回驻留会话：不得残留上一会话卡片。"""
-    from app.widgets.message_search import searchable_message_text
+    from plugins.qt_frontend.widgets.message_search import searchable_message_text
 
     mw, qtbot = flow["mw"], flow["qtbot"]
 

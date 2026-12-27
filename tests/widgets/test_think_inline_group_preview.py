@@ -14,8 +14,8 @@
 铺开），"最后收成短预览"的效果消失。本测试锁定完成态必须走 think-compact。
 """
 
-from app.widgets.render.block_render import render_block
-from app.widgets.render.blocks import RenderCtx
+from plugins.qt_frontend.widgets.render.block_render import render_block
+from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
 _LONG_THINK = (
     "用户想要的是把渲染回归修好。首先我需要确认新旧路径的差异，"
@@ -39,7 +39,7 @@ def test_completed_reasoning_inline_group_uses_think_compact():
 
 def test_completed_reasoning_inline_group_preview_is_sampled():
     """短预览应是采样截断文本，而非整段思考全文铺开。"""
-    from app.widgets.render.message_render import visible_text
+    from plugins.qt_frontend.widgets.render.message_render import visible_text
 
     ctx = RenderCtx(compact=True, inline_groups=True, streaming=False)
     item = render_block(_reasoning_block(), ctx, completed=True)
@@ -58,7 +58,7 @@ def test_completed_reasoning_non_inline_group_unchanged():
 
 def test_streaming_reasoning_live_keeps_think_compact_class():
     """流式活动块 live_html 应带 think-compact（浅色限高由骨架 CSS 提供）。"""
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     html = CodeWebViewer._v2_live_html("正在思考", reasoning=True)
     assert "think-compact" in html, f"流式思考尾态缺 think-compact: {html!r}"

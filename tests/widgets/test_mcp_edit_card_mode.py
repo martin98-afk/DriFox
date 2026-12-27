@@ -36,7 +36,7 @@ def _qapp():
 
 def test_edit_mode_defaults_to_json():
     """编辑已有服务器时默认 JSON 模式"""
-    from app.widgets.cards.settings.mcp_setting_card import MCPEditCard
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPEditCard
 
     card = MCPEditCard(server_data={"name": "mini", "type": "http", "url": "https://x/mcp"})
     assert card._json_mode is True
@@ -47,7 +47,7 @@ def test_edit_mode_defaults_to_json():
 
 def test_add_mode_defaults_to_form():
     """新增服务器时默认表单模式"""
-    from app.widgets.cards.settings.mcp_setting_card import MCPEditCard
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPEditCard
 
     card = MCPEditCard(server_data=None)
     assert card._json_mode is False
@@ -56,7 +56,7 @@ def test_add_mode_defaults_to_form():
 
 def test_http_headers_stretch():
     """http 类型：headers 行拉伸填满剩余空间"""
-    from app.widgets.cards.settings.mcp_setting_card import MCPEditCard
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPEditCard
 
     card = MCPEditCard(server_data={"name": "mini", "type": "http", "url": "https://x/mcp"})
     # 显式切到表单页验证字段显隐与拉伸（模拟用户点「表单」）
@@ -75,7 +75,7 @@ def test_http_headers_stretch():
 
 def test_stdio_headers_not_stretched():
     """stdio 类型：headers 行不拉伸、且隐藏"""
-    from app.widgets.cards.settings.mcp_setting_card import MCPEditCard
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPEditCard
 
     card = MCPEditCard(server_data={"name": "fs", "type": "stdio", "command": "npx", "args": []})
     card._json_mode = False
@@ -89,7 +89,7 @@ def test_stdio_headers_not_stretched():
 
 def test_toggle_back_to_form_resyncs_visibility():
     """从 JSON 切回表单必须重新同步字段显隐（修复显隐错乱 bug）"""
-    from app.widgets.cards.settings.mcp_setting_card import MCPEditCard
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPEditCard
 
     card = MCPEditCard(server_data={"name": "mini", "type": "http", "url": "https://x/mcp"})
     assert card._json_mode is True
@@ -113,7 +113,7 @@ def test_stdio_with_url_stays_stdio_in_form():
     _normalize_server_data 的旧规则 `elif 'url' in data: type='sse'` 会把带 url 的
     stdio 服务器误判成 sse。修复后优先级改为 command 存在即 stdio。
     """
-    from app.widgets.cards.settings.mcp_setting_card import MCPEditCard
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPEditCard
 
     card = MCPEditCard(
         server_data={

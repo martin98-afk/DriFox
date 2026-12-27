@@ -10,7 +10,7 @@
 
 import pytest
 
-from app.core.context.builder import (
+from plugins.conversation_engine.core.context.builder import (
     TOOL_RESULT_HEAD_KEEP,
     TOOL_RESULT_MAX_LEN,
     TOOL_RESULT_TAIL_KEEP,
@@ -19,7 +19,7 @@ from app.core.context.builder import (
     prune_tool_result,
     resolve_tool_result_max_len,
 )
-from app.core.infra.token_estimator import count_messages_tokens
+from plugins.foundation.infra.token_estimator import count_messages_tokens
 
 
 class TestPruneToolResultUnit:

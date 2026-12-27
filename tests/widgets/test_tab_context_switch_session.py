@@ -16,12 +16,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PyQt5.QtWidgets import QMenu
 
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode("list", persist=False)
     qtbot.addWidget(p)
@@ -82,7 +82,7 @@ def _trigger_context_menu(panel, pick: str):
 
             return QPoint(5, 5)
 
-    with patch("app.widgets.tab_panel.QMenu", return_value=fake), patch.object(
+    with patch("plugins.qt_frontend.widgets.tab_panel.QMenu", return_value=fake), patch.object(
         panel, "_active_list_container", return_value=panel._list_layout.parentWidget() or panel
     ), patch.object(panel, "childAt", return_value=None):
         panel.contextMenuEvent(_Ev())
@@ -129,7 +129,7 @@ def test_other_items_still_work(panel):
 
 def _make_manager_stub(visible: bool):
     """构造仅含处理器所需属性的 TabManagerWindow 替身（单窗口化：活动会话条 index → session_id）。"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = MagicMock(spec=TabManagerWindow)
     tm._activity_strip = MagicMock()
@@ -152,7 +152,7 @@ def test_handler_switches_tab_and_opens_card_when_hidden():
     registry.get_service.return_value = service
 
     with patch(
-        "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry
+        "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry
     ):
         tm._on_tab_switch_session_requested(1)
 
@@ -173,7 +173,7 @@ def test_handler_does_not_toggle_when_card_already_visible():
     registry.get_service.return_value = MagicMock()
 
     with patch(
-        "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry
+        "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry
     ):
         tm._on_tab_switch_session_requested(1)
 
@@ -187,7 +187,7 @@ def test_handler_ignores_out_of_range_index():
     tm = _make_manager_stub(visible=False)
     registry = MagicMock()
     with patch(
-        "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry
+        "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry
     ):
         tm._on_tab_switch_session_requested(99)
         tm._on_tab_switch_session_requested(-1)

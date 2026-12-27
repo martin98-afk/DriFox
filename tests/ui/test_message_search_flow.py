@@ -2,6 +2,7 @@
 
 import pytest
 from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication
 
 from tests.ui.test_history_first_paint import _make_messages, _reset_to_empty_session, _seed_history
 
@@ -31,6 +32,7 @@ def test_search_submit_and_switch_session(ui_app, qtbot, ui_capture):
         bar.input.setText("不应跨会话执行")
         chat._create_new_session()
         qtbot.waitUntil(bar.isHidden)
+        assert QApplication.activeWindow() is not bar
         assert not bar._search_debounce.isActive()
         assert bar._work is None
         assert not chat._message_search_hits

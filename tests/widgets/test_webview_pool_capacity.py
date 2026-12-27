@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets import webview_pool as wvp
+from plugins.qt_frontend.widgets import webview_pool as wvp
 
 
 class _FakeViewer(QWidget):

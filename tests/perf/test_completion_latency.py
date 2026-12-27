@@ -6,10 +6,10 @@ from time import perf_counter_ns
 import pytest
 from PyQt5.QtWidgets import QScrollArea, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.cards.floating.command_card import CommandCard
-from app.widgets.cards.floating.file_mention_card import FileMentionCard
-from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
+from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
+from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
 pytestmark = pytest.mark.perf
 
@@ -118,7 +118,7 @@ def test_model_list_refresh(qapp, qtbot):
 
 
 def test_history_span_split(qapp, qtbot):
-    from app.widgets.modules.chat_area_module import ChatMessageLayout
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
     from tests.widgets.test_history_jump_chunked_load import _make_win
 
     area = QScrollArea()
@@ -151,7 +151,7 @@ def test_stream_chart_scan(qapp):
     from types import SimpleNamespace
     from typing import cast
 
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
     from benchmarks.bench_scene_fluency import _long_md
 
     viewer = SimpleNamespace(_stream_scan_applicable=lambda _: None, _svg_progress=lambda _: None)
@@ -168,7 +168,7 @@ def test_stream_chart_scan(qapp):
 
 
 def test_command_value_filter(qapp, qtbot):
-    from app.core.commands.command_manager import CommandParameter
+    from plugins.conversation_engine.core.commands.command_manager import CommandParameter
 
     card = CommandCard()
     qtbot.addWidget(card)

@@ -59,7 +59,7 @@ DriFox 主程序的 MCP 客户端支持 OAuth 2.1 授权码流程（含 PKCE 与
 ## 三、代码结构
 
 ```
-app/core/mcp_oauth/
+plugins/integrations/mcp_oauth/
 ├── __init__.py         导出 McpOAuthManager
 ├── token_store.py      实现 mcp SDK 的 TokenStorage 协议（落盘）
 ├── callback_server.py  127.0.0.1 随机端口临时 HTTP server 收授权码
@@ -69,10 +69,10 @@ app/core/mcp_oauth/
 
 接线点只有两处：
 
-- `app/tools/mcp_tools.py`：新增 `_get_oauth_provider(config)`，在
+- `plugins/tool_runtime/toolkit/mcp_tools.py`：新增 `_get_oauth_provider(config)`，在
   `_lifespan_http` 里判断 `auth.type == "oauth"` 时把 provider 传给
   `streamablehttp_client(auth=...)`。非 OAuth 服务器走原 `headers` 路径，行为不变。
-- `app/plugins/managers/plugin_manager.py`：`_build_mcp_entry` 透传 `auth` 字段。
+- `plugins/extension_host/managers/plugin_manager.py`：`_build_mcp_entry` 透传 `auth` 字段。
 
 ### 为什么不自己实现 OAuth
 

@@ -21,7 +21,7 @@ def test_standalone_plugin_shares_records_and_lock(tmp_path, monkeypatch, share_
     assert share_records.insert_record("session", "main", "md")
     child = """
 import sys
-sys.modules["app"] = None
+sys.modules["drifox_zero"] = None
 sys.path.insert(0, "plugin")
 from ui import cards, db, sync
 assert sync.digest(b"[]")
@@ -59,8 +59,8 @@ assert db.delete_record(1)
 
 
 def test_share_event_and_sync_follow_plugin_lifecycle(tmp_path, monkeypatch, fresh_registry):
-    from app.core.infra.ui_event_bus import UIEventBus
-    from app.core.sync.config_sync import list_sync_content_providers
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
+    from plugins.integrations.sync.config_sync import list_sync_content_providers
 
     root = tmp_path / "data"
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(root))
@@ -99,7 +99,7 @@ def test_share_event_and_sync_follow_plugin_lifecycle(tmp_path, monkeypatch, fre
 def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_registry):
     from unittest.mock import Mock
 
-    from app.widgets.cards.floating import share_card
+    from plugins.qt_frontend.widgets.cards.floating import share_card
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     destination = tmp_path / "session.md"
@@ -127,8 +127,8 @@ def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_re
 def test_project_export_reports_local_path(tmp_path, monkeypatch, share_file_provider):
     from unittest.mock import Mock
 
-    from app import main_widget
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend import main_widget
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     window = Mock()
@@ -156,7 +156,7 @@ def test_async_export_keeps_original_session(
 ):
     from unittest.mock import Mock
 
-    from app.widgets.cards.floating import share_card
+    from plugins.qt_frontend.widgets.cards.floating import share_card
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     worker = Mock()
@@ -188,8 +188,8 @@ def test_local_export_delivers_event_on_gui_thread(tmp_path, monkeypatch, share_
 
     from PyQt5.QtCore import QThread
 
-    from app.core.infra.ui_event_bus import UIEventBus
-    from app.widgets.cards.floating.share_card import ShareCardContent
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
+    from plugins.qt_frontend.widgets.cards.floating.share_card import ShareCardContent
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     card = ShareCardContent()

@@ -16,10 +16,10 @@ import threading
 import pytest
 import sip
 from PyQt5.QtCore import Qt
-from app.ui import InfoBar, InfoBarIcon, InfoBarPosition
-from app.ui import InfoBarManager
+from plugins.qt_frontend.qt import InfoBar, InfoBarIcon, InfoBarPosition
+from plugins.qt_frontend.qt import InfoBarManager
 
-from app.utils import info_bar_guard
+from plugins.foundation.utils import info_bar_guard
 
 
 @pytest.fixture
@@ -101,9 +101,9 @@ def test_add_keeps_alive_siblings(qtbot, parent_widget):
 # ── 治本：notify 后台线程投递主线程 ──────────────────────
 
 
-def test_ui_notify_dispatches_to_main_thread(qtbot, monkeypatch):
+def test_ui_notify_dispatches_to_main_thread(qtbot, monkeypatch, parent_widget):
     """后台线程调 notify 时 InfoBar 必须在主线程创建"""
-    import app.plugins.capabilities.providers.ui_core as ui_core
+    import plugins.qt_frontend.capabilities.ui_core as ui_core
 
     monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: None, raising=False)
 
@@ -114,11 +114,7 @@ def test_ui_notify_dispatches_to_main_thread(qtbot, monkeypatch):
         classmethod(lambda cls, *a, **k: created_threads.append(threading.current_thread())),
     )
 
-    class _Host:
-        def window(self):
-            return None
-
-    notify = ui_core._ui_notify(_Host())
+    notify = ui_core._ui_notify(parent_widget)
 
     worker = threading.Thread(target=lambda: notify("t", "m"))
     worker.start()
@@ -129,6 +125,31 @@ def test_ui_notify_dispatches_to_main_thread(qtbot, monkeypatch):
 
     qtbot.waitUntil(lambda: len(created_threads) == 1, timeout=3000)
     assert created_threads[0] is threading.main_thread()
+
+
+def test_ui_notify_after_window_closed(qtbot, monkeypatch):
+    """窗口关闭或无 UI 宿主时，后台通知到达也不能抛异常或弹出无主窗口。"""
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.capabilities import ui_core
+
+    window = QWidget()
+    created = []
+    queued = []
+    monkeypatch.setattr(InfoBar, "success", lambda *a, **k: created.append(k))
+    monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: None)
+    monkeypatch.setattr(info_bar_guard, "post_to_main", lambda fn: queued.append(fn) or True)
+    notify = ui_core._ui_notify(window)
+    worker = threading.Thread(target=lambda: notify("t", "m"))
+    worker.start()
+    worker.join(timeout=5)
+    assert len(queued) == 1
+    sip.delete(window)
+    queued[0]()
+    ui_core._ui_notify(None)("t", "m")
+    monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: window)
+    ui_core._ui_notify(None)("t", "m")
+    assert not created
 
 
 def test_post_to_main_runs_in_main_thread(qtbot):

@@ -52,8 +52,8 @@ def run(directory, seconds, count, output):
     from PyQt5.QtCore import QCoreApplication, QEvent
     from PyQt5.QtWidgets import QApplication
 
-    from app.cli import _init_headless_backend
-    from app.cli_oneshot import run_oneshot
+    from plugins.cli.entry import _init_headless_backend
+    from plugins.cli.cli_oneshot import run_oneshot
 
     logger.remove()
     logger.add(sys.stderr, level="ERROR")
@@ -117,7 +117,7 @@ def run(directory, seconds, count, output):
 
 if __name__ == "__main__":
     if sys.argv[1] == "verify":
-        from app.core.store.session_store import SessionStore
+        from plugins.session_storage.store.session_store import SessionStore
 
         store = SessionStore(os.environ["DRIFOX_DATA_DIR"])
         try:

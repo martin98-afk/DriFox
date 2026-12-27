@@ -15,7 +15,7 @@
 发出无头请求；斜杠命令侧同时补传真实 session_id。
 """
 
-from app.core.workers.subagent_worker import _request_session_id
+from plugins.conversation_engine.core.workers.subagent_worker import _request_session_id
 
 
 class _Executor:
@@ -38,7 +38,7 @@ def test_falls_back_to_task_id_when_session_empty():
 
 def test_session_header_injected_with_fallback(monkeypatch):
     """兜底 ID 必须真的进入 provider 请求头，否则网关仍 400。"""
-    from app.core.modelmeta import provider_profile
+    from plugins.conversation_engine.core.modelmeta import provider_profile
 
     monkeypatch.setattr(
         provider_profile,

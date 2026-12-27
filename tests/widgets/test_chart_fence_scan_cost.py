@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from app.widgets import card_render_core as core
+from plugins.qt_frontend.widgets import card_render_core as core
 
 
 class _TrackedText(str):

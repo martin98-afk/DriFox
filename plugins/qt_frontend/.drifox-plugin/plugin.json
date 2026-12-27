@@ -1,0 +1,761 @@
+{
+  "name": "qt_frontend",
+  "display_name": {
+    "zh": "Qt 桌面前端"
+  },
+  "description": "负责桌面入口、窗口与界面模块、插件 UI 注册、主题、输入及交互服务",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "model.enumerate",
+    "provider.list",
+    "service.conversation_engine:action_queue",
+    "service.conversation_engine:activity",
+    "service.conversation_engine:activity_feed",
+    "service.conversation_engine:agents",
+    "service.conversation_engine:approval_review",
+    "service.conversation_engine:builtin_commands",
+    "service.conversation_engine:chat_session",
+    "service.conversation_engine:chat_worker",
+    "service.conversation_engine:command_parser",
+    "service.conversation_engine:commands",
+    "service.conversation_engine:context_activity",
+    "service.conversation_engine:context_policy_registry",
+    "service.conversation_engine:conversation_activity",
+    "service.conversation_engine:memory",
+    "service.conversation_engine:message_merge",
+    "service.conversation_engine:messages",
+    "service.conversation_engine:model_catalog",
+    "service.conversation_engine:model_declarations",
+    "service.conversation_engine:model_discovery",
+    "service.conversation_engine:model_meta",
+    "service.conversation_engine:model_metadata",
+    "service.conversation_engine:model_refresh",
+    "service.conversation_engine:model_selection",
+    "service.conversation_engine:pipeline",
+    "service.conversation_engine:protocol_dispatch",
+    "service.conversation_engine:provider_models",
+    "service.conversation_engine:provider_profiles",
+    "service.conversation_engine:provider_registry",
+    "service.conversation_engine:provider_save_plan",
+    "service.conversation_engine:run_events",
+    "service.conversation_engine:selector_data",
+    "service.conversation_engine:session_command",
+    "service.conversation_engine:session_events",
+    "service.conversation_engine:session_hooks",
+    "service.conversation_engine:session_state",
+    "service.conversation_engine:session_subscribe",
+    "service.conversation_engine:subagent_executor_registry",
+    "service.conversation_engine:transport_registry",
+    "service.extension_host:bind_imports",
+    "service.extension_host:builtin_reloaders",
+    "service.extension_host:capabilities",
+    "service.extension_host:component_items",
+    "service.extension_host:components",
+    "service.extension_host:host",
+    "service.extension_host:host_service",
+    "service.extension_host:manager",
+    "service.extension_host:plugin_config_registry",
+    "service.extension_host:plugin_config_store",
+    "service.extension_host:plugin_display",
+    "service.extension_host:plugin_management",
+    "service.extension_host:tool_preflight",
+    "service.foundation:ca_bundle",
+    "service.foundation:config_items",
+    "service.foundation:configuration",
+    "service.foundation:constants",
+    "service.foundation:crash_handler",
+    "service.foundation:deferred_task_queue",
+    "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.foundation:events",
+    "service.foundation:file_operation_recorder",
+    "service.foundation:git_worktree",
+    "service.foundation:identities",
+    "service.foundation:info_bar_guard",
+    "service.foundation:logging_setup",
+    "service.foundation:main_thread_watchdog",
+    "service.foundation:memory_governor",
+    "service.foundation:paths",
+    "service.foundation:perf_jsonl",
+    "service.foundation:perf_probe",
+    "service.foundation:project_changed",
+    "service.foundation:project_meta",
+    "service.foundation:qframelesswindow_compat",
+    "service.foundation:resources",
+    "service.foundation:restart",
+    "service.foundation:rss_sampler",
+    "service.foundation:safe_mode",
+    "service.foundation:scene_pixmap_cache",
+    "service.foundation:secret_store",
+    "service.foundation:settings",
+    "service.foundation:single_instance",
+    "service.foundation:startup",
+    "service.foundation:startup_idle",
+    "service.foundation:startup_manager",
+    "service.foundation:startup_probe",
+    "service.foundation:state",
+    "service.foundation:terminal_launcher",
+    "service.foundation:tokens",
+    "service.foundation:ui_callback_watchdog",
+    "service.foundation:update_proxy",
+    "service.foundation:usage",
+    "service.foundation:veh_minidump",
+    "service.history-manager:history",
+    "service.integrations:cloud_settings",
+    "service.integrations:deployer",
+    "service.integrations:local_service",
+    "service.integrations:lock_screen_remote",
+    "service.integrations:oauth",
+    "service.integrations:repository",
+    "service.integrations:session_handler",
+    "service.integrations:sync",
+    "service.qt_frontend:modules",
+    "service.session_storage:active",
+    "service.session_storage:history",
+    "service.session_storage:history_manager",
+    "service.session_storage:session_auto_archive",
+    "service.session_storage:session_files",
+    "service.session_storage:session_preview",
+    "service.session_storage:session_records",
+    "service.session_storage:store",
+    "service.session_storage:token_usage_stats",
+    "service.system-subagent:profile_model",
+    "service.system-subagent:subagent_session",
+    "service.tool_runtime:delivery_evidence",
+    "service.tool_runtime:local_mcp_gateway",
+    "service.tool_runtime:lsp_manager",
+    "service.tool_runtime:mcp",
+    "service.tool_runtime:mcp_clients",
+    "service.tool_runtime:mcp_lsp_safety",
+    "service.tool_runtime:mcp_recovery",
+    "service.tool_runtime:plugin_tool_loader",
+    "service.tool_runtime:registry",
+    "service.tool_runtime:results",
+    "service.tool_runtime:sandbox",
+    "service.tool_runtime:sandbox_config",
+    "service.tool_runtime:schemas",
+    "service.tool_runtime:team_members",
+    "service.tool_runtime:teams",
+    "service.tool_runtime:template_manager",
+    "service.tool_runtime:template_types",
+    "service.tool_runtime:templates",
+    "service.tool_runtime:tool_arg_lines",
+    "service.tool_runtime:tool_classifier",
+    "service.tool_runtime:tool_metadata",
+    "service.tool_runtime:tool_names",
+    "service.tool_runtime:tool_permission_controller",
+    "service.tool_runtime:workspace",
+    "service.worktree-manager:worktree",
+    "session.title.commit"
+  ],
+  "system_services": {
+    "entries": {
+      "desktop": "launch",
+      "ui-preview": "preview"
+    },
+    "sdk": {
+      "Action": "menus.Action",
+      "Animations": "design_tokens.Animations",
+      "AppIcon": "app_icons.AppIcon",
+      "BaseSettingsCard": "base_settings_card.BaseSettingsCard",
+      "BodyLabel": "controls.BodyLabel",
+      "BorderRadius": "design_tokens.BorderRadius",
+      "BoundedLRUCache": "bounded_caches.BoundedLRUCache",
+      "CHAT_TAB_ID": "tabs.CHAT_TAB_ID",
+      "CapabilityActions": "llm_settings_card.CapabilityActions",
+      "CaptionLabel": "controls.CaptionLabel",
+      "CardSeparator": "cards.CardSeparator",
+      "CardWidget": "cards.CardWidget",
+      "CheckBox": "controls.CheckBox",
+      "CheckableMenu": "menus.CheckableMenu",
+      "ChoiceList": "choice_list.ChoiceList",
+      "ChoiceSearch": "choice_list.ChoiceSearch",
+      "Colors": "design_tokens.Colors",
+      "ComboBox": "controls.ComboBox",
+      "ConfirmDialog": "common_dialogs.ConfirmDialog",
+      "ContainerType": "card_manager.ContainerType",
+      "ControlMetrics": "design_tokens.ControlMetrics",
+      "CustomTabButton": "custom_title_bar.CustomTabButton",
+      "DiffHtmlGenerator": "diff_html.DiffHtmlGenerator",
+      "DiffReportQueue": "diff_report_task.DiffReportQueue",
+      "DisclosureButton": "inline_disclosure.DisclosureButton",
+      "DisclosureMotion": "inline_disclosure.DisclosureMotion",
+      "EditableComboBox": "controls.EditableComboBox",
+      "ElidedLabel": "elided_label.ElidedLabel",
+      "EmptyHint": "workbench_helpers.EmptyHint",
+      "ExpandSettingCard": "cards.ExpandSettingCard",
+      "FileUndoReview": "file_undo_review.FileUndoReview",
+      "FlowLayout": "flow_layout.FlowLayout",
+      "FormDialog": "dialogs.FormDialog",
+      "HOOK_EVENT_DISPLAY_NAMES": "hook_setting_card.HOOK_EVENT_DISPLAY_NAMES",
+      "HOOK_EVENT_ORDER": "hook_setting_card.HOOK_EVENT_ORDER",
+      "HookListBridge": "llm_settings_card.HookListBridge",
+      "HoverMotion": "composer_buttons.HoverMotion",
+      "HyperlinkButton": "controls.HyperlinkButton",
+      "IconWidget": "icon.IconWidget",
+      "IndeterminateProgressBar": "controls.IndeterminateProgressBar",
+      "IndeterminateProgressRing": "controls.IndeterminateProgressRing",
+      "InfoBar": "info_bar.InfoBar",
+      "InfoBarIcon": "info_bar.InfoBarIcon",
+      "InfoBarPosition": "info_bar.InfoBarPosition",
+      "InlinePanelHeader": "inline_disclosure.InlinePanelHeader",
+      "InlinePanelStyle": "inline_panel_style.InlinePanelStyle",
+      "LineEdit": "controls.LineEdit",
+      "LocalDocumentTransport": "servo_channel.LocalDocumentTransport",
+      "LoopTimer": "motion.LoopTimer",
+      "MaskDialogBase": "dialogs.MaskDialogBase",
+      "McpListBridge": "llm_settings_card.McpListBridge",
+      "Member": "team_widgets.Member",
+      "MessageCard": "message_card.MessageCard",
+      "ModelPickerRow": "model_picker.ModelPickerRow",
+      "PasswordLineEdit": "controls.PasswordLineEdit",
+      "PrimaryPushButton": "controls.PrimaryPushButton",
+      "PushButton": "controls.PushButton",
+      "RadioButton": "controls.RadioButton",
+      "RenderCtx": "blocks.RenderCtx",
+      "RotatingIcon": "sub_agent_compact_widget.RotatingIcon",
+      "ScrollArea": "controls.ScrollArea",
+      "SearchLineEdit": "controls.SearchLineEdit",
+      "SectionHeader": "workbench_helpers.SectionHeader",
+      "SegmentedWidget": "controls.SegmentedWidget",
+      "ServoView": "servo_view.ServoView",
+      "SettingsWebPage": "web_settings_page.SettingsWebPage",
+      "Shadows": "design_tokens.Shadows",
+      "SimpleCardWidget": "cards.SimpleCardWidget",
+      "SingleDirectionScrollArea": "controls.SingleDirectionScrollArea",
+      "SingleInputDialog": "common_dialogs.SingleInputDialog",
+      "SpinBox": "controls.SpinBox",
+      "SquareAvatar": "square_avatar.SquareAvatar",
+      "StatusDot": "status_dot.StatusDot",
+      "StrongBodyLabel": "controls.StrongBodyLabel",
+      "SwitchButton": "controls.SwitchButton",
+      "TabManagerWindow": "tabs.TabManagerWindow",
+      "TeamMemberTray": "team_widgets.TeamMemberTray",
+      "TextEdit": "controls.TextEdit",
+      "TextLabel": "controls.TextLabel",
+      "ThemeIcon": "icon.ThemeIcon",
+      "ToolButton": "controls.ToolButton",
+      "TransparentPushButton": "controls.TransparentPushButton",
+      "TransparentToolButton": "controls.TransparentToolButton",
+      "UIModule": "ui_module.UIModule",
+      "WebView": "plugin_webview.WebView",
+      "WorkspacePageInfo": "ui_page.WorkspacePageInfo",
+      "WorkspaceSelector": "workspace_selector.WorkspaceSelector",
+      "add_tray_actions": "project_tray.add_tray_actions",
+      "alive_window_instances": "windows.alive_window_instances",
+      "apply_font_size_to_widget": "design_tokens.apply_font_size_to_widget",
+      "bind_theme_qss": "theme_style.bind_theme_qss",
+      "browser_servo_owner": "servo_view.browser_servo_owner",
+      "build_model_tree": "model_picker.build_model_tree",
+      "card_container_surface_color": "design_tokens.card_container_surface_color",
+      "chat_font_family": "design_tokens.chat_font_family",
+      "collect_operations_for_round": "ui_helpers.collect_operations_for_round",
+      "collect_tool_call_ids": "ui_helpers.collect_tool_call_ids",
+      "create_input_context": "input_context.create_context",
+      "diff_file_state": "file_undo_review.file_state",
+      "ensure_bubble_contrast": "message_bubble.ensure_bubble_contrast",
+      "font_size_css": "design_tokens.font_size_css",
+      "generate_multi_file_diff_html": "ui_helpers.generate_multi_file_diff_html",
+      "get_family": "provider_ui_meta.get_family",
+      "get_font_family_css": "appearance.get_font_family_css",
+      "get_icon": "appearance.get_icon",
+      "get_pygments_css": "card_render_core.get_pygments_css",
+      "get_round_message_indices": "ui_helpers.get_round_message_indices",
+      "get_ui_font_size": "design_tokens.get_ui_font_size",
+      "get_unified_font": "appearance.get_unified_font",
+      "get_unified_scrollbar_style": "design_tokens.get_unified_scrollbar_style",
+      "global_font_family": "design_tokens.get_global_font",
+      "hook_effective_command": "hook_setting_card.hook_effective_command",
+      "install_fast_wheel": "scroll_tuning.install_fast_wheel",
+      "install_title_drag": "title_drag.install_title_drag",
+      "isDarkTheme": "configuration.isDarkTheme",
+      "is_light_theme": "theme.is_light_theme",
+      "load_icon_resources": "appearance.load_icon_resources",
+      "make_card_content_opaque": "design_tokens.make_card_content_opaque",
+      "normalize_lines": "ui_helpers.normalize_lines",
+      "on_theme_changed": "configuration.on_theme_changed",
+      "opaque_surface_color": "design_tokens.opaque_surface_color",
+      "parse_color": "color_parse.parse_color",
+      "plugin_servo_owner": "servo_view.plugin_servo_owner",
+      "position_tray_menu": "project_tray.position_tray_menu",
+      "qcolor_from_token": "design_tokens.qcolor_from_token",
+      "qrc_icon_data_uri": "render_helpers.qrc_icon_data_uri",
+      "readable_text_on": "design_tokens.readable_text_on",
+      "refresh_field_styles": "controls.refresh_field_styles",
+      "render_diff_preview": "render_helpers.render_diff_preview",
+      "render_message": "message_render.render_message",
+      "replay_theme_qss": "theme_style.replay_theme_qss",
+      "retarget": "motion.retarget",
+      "rgba_to_qcolor": "design_tokens.rgba_to_qcolor",
+      "scale_font_size": "design_tokens.scale_font_size",
+      "scale_icon_size": "design_tokens.scale_icon_size",
+      "settings_document": "web_settings_page.document",
+      "show_diff_viewer": "ui_helpers.show_diff_viewer",
+      "stable_text_hue": "tab_panel.stable_text_hue",
+      "style_if_changed": "hover_style_guard.style_if_changed",
+      "summarize_diff": "render_helpers.summarize_diff",
+      "theme_manager": "theme.theme_manager",
+      "unescape_newlines": "render_helpers.unescape_newlines",
+      "web_channel_script": "web_channel_client.web_channel_script"
+    },
+    "provides": {
+      "input.read": {
+        "level": "medium",
+        "summary": "输入框文本与附件列表",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "input.subscribe": {
+        "level": "medium",
+        "summary": "订阅输入框编辑和补全事件",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "input.write": {
+        "level": "medium",
+        "summary": "写入输入框文本",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "file.open": {
+        "level": "medium",
+        "summary": "打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序",
+        "surfaces": [
+          "ui"
+        ],
+        "style": "value",
+        "flags": [
+          "guard"
+        ]
+      },
+      "theme.read": {
+        "level": "low",
+        "summary": "主题 id/名称/配色/字体/字号",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.icons": {
+        "level": "low",
+        "summary": "主题图标集（AppIcon 接口）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.notify": {
+        "level": "low",
+        "summary": "弹 InfoBar 通知（kind=success/warning/error/info，duration 毫秒）",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "notify"
+        ]
+      },
+      "ui.clipboard.write": {
+        "level": "medium",
+        "summary": "写入系统剪贴板文本",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.url.open": {
+        "level": "medium",
+        "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.settings.open": {
+        "level": "low",
+        "summary": "打开本插件的独立设置页或插件设置详情页签",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.settings.close": {
+        "level": "low",
+        "summary": "关闭当前显示本插件的设置页",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.card.show": {
+        "level": "low",
+        "summary": "显示浮动卡",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.card.hide": {
+        "level": "low",
+        "summary": "隐藏浮动卡",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "hide_card"
+        ]
+      },
+      "ui.exclusive": {
+        "level": "medium",
+        "summary": "独占 UI 模式",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "enter_exclusive_ui_mode",
+          "exit_exclusive_ui_mode"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.widgets.edge_navigator": {
+        "level": "low",
+        "summary": "在插件视口创建带预览和书签的刻度导航控件",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.diff.review": {
+        "level": "medium",
+        "summary": "在当前会话工作台复用差异审阅页（统一补丁）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.dialog": {
+        "level": "low",
+        "summary": "文件/目录选择、确认框、单行输入（跟随主题）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "permission.control": {
+        "level": "high",
+        "summary": "读取并提交指定窗口当前工具授权决定",
+        "surfaces": [
+          "ui"
+        ],
+        "style": "value"
+      },
+      "question.control": {
+        "level": "medium",
+        "summary": "提问卡控制：订阅提问生命周期、读取当前题目/已答、驱动倒计时、代用户提交答案",
+        "surfaces": [
+          "ui"
+        ],
+        "style": "value",
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.artifacts.show": {
+        "level": "medium",
+        "summary": "向消息卡片成果栏推送成果条目（图片/视频/HTML/文本/文件，跨窗口副作用）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "stream.subscribe": {
+        "level": "medium",
+        "summary": "订阅对话流事件（工具/流/错误/上下文/会话切换）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "stream.errors": {
+        "level": "medium",
+        "summary": "订阅窗口对话报错事件（结构化：窗口/供应商/模型/错误类型）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "window.focus_main": {
+        "level": "low",
+        "summary": "恢复主程序窗口并请求前台焦点",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.active": {
+        "level": "low",
+        "summary": "当前活跃聊天窗口",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.current": {
+        "level": "low",
+        "summary": "当前窗口的语义快照（backend/session/project/workdir）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.host": {
+        "level": "low",
+        "summary": "宿主顶层窗口（弹窗/InfoBar 的合适 parent）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.list": {
+        "level": "low",
+        "summary": "存活窗口 id 集合",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "window.events": {
+        "level": "medium",
+        "summary": "订阅 tab 切换等窗口级事件",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "window.workbench": {
+        "level": "medium",
+        "summary": "打开/刷新右侧工作台页、取页实例；open_tab/close_tab/update_tab 管理插件自己的动态工作台页签",
+        "surfaces": [
+          "ui"
+        ],
+        "style": "value",
+        "flags": [
+          "guard"
+        ]
+      },
+      "plugin.entries": {
+        "level": "low",
+        "summary": "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 弹出独立窗口 + 固定标记读写",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "plugin.trial": {
+        "level": "high",
+        "summary": "插件扩展专用的 UI 试制区和确认安装",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "host.raw": {
+        "level": "high",
+        "summary": "裸 main_widget / backend 对象引用",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.focus": {
+        "level": "medium",
+        "summary": "激活指定聊天窗口并切换到指定会话",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "conversation.activity": {
+        "level": "medium",
+        "summary": "跨窗口对话活动通知栈（流开始/工具/提问/授权/完成/错误与会话切换）",
+        "surfaces": [
+          "ui"
+        ],
+        "style": "value",
+        "flags": [
+          "guard"
+        ]
+      },
+      "model.set": {
+        "level": "high",
+        "summary": "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "command.read": {
+        "level": "low",
+        "summary": "命令列表",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "command.reload": {
+        "level": "medium",
+        "summary": "命令热重载",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.lifecycle": {
+        "level": "medium",
+        "summary": "按会话查询所属窗口与忙闲状态，订阅前后台会话事件和移除通知",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.title.commit": {
+        "level": "high",
+        "summary": "带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新）",
+        "surfaces": [
+          "ui"
+        ]
+      }
+    },
+    "extensions": {
+      "bind_owner": "bind_owner",
+      "pool.connect": "connect",
+      "pool.timer": "timer"
+    },
+    "components": {
+      "themes": 40,
+      "ui": 90,
+      "startup_animation": 240
+    },
+    "stable": [
+      "Animations",
+      "BorderRadius",
+      "Colors",
+      "ContainerType",
+      "Shadows",
+      "TabManagerWindow",
+      "alive_window_instances",
+      "apply_font_size_to_widget",
+      "bind_theme_qss",
+      "card_container_surface_color",
+      "font_size_css",
+      "get_family",
+      "get_ui_font_size",
+      "get_unified_scrollbar_style",
+      "global_font_family",
+      "make_card_content_opaque",
+      "qcolor_from_token",
+      "readable_text_on",
+      "refresh_field_styles",
+      "render_diff_preview",
+      "replay_theme_qss",
+      "retarget",
+      "scale_font_size",
+      "scale_icon_size",
+      "summarize_diff",
+      "theme_manager",
+      "unescape_newlines"
+    ],
+    "refresh": "refresh_views"
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "desktop.py": [
+      "services"
+    ],
+    "main_widget.py": [
+      "services"
+    ],
+    "qt": [
+      "services"
+    ],
+    "sidebar_entries.py": [
+      "services"
+    ],
+    "startup_animation.py": [
+      "services"
+    ],
+    "tray_manager.py": [
+      "services"
+    ],
+    "ui_host.py": [
+      "services"
+    ],
+    "ui_plugin_registry.py": [
+      "services"
+    ],
+    "ui_trial.py": [
+      "services"
+    ],
+    "update_checker.py": [
+      "services"
+    ],
+    "utils": [
+      "services"
+    ],
+    "widgets": [
+      "services"
+    ],
+    "window_services.py": [
+      "services"
+    ],
+    "window_registry.py": [
+      "services"
+    ],
+    "plugin_edit_draft.py": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "contracts": [
+      "services"
+    ],
+    "loaders": [
+      "services"
+    ],
+    "live_ui.py": [
+      "services"
+    ]
+  }
+}

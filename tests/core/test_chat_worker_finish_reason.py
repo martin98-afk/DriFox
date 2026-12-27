@@ -51,17 +51,17 @@ def _install_real_channel(w):
 
     client 仍为 w._http_client（FakeClient）；返回 restore 闭包，用例 finally 调用。
     """
-    from app.plugins.registries.transport_registry import TransportRegistry
+    from tests.core.protocol_test_helpers import TemporaryChannel
 
     transport_mod = _load_plugin_module("_t_openai_chat_finish_reason", _TRANSPORT_PATH)
     sink_mod = _load_plugin_module("_s_openai_chat_finish_reason", _SINK_PATH)
     transport = transport_mod.OpenAIChatTransport()
     transport.set_client_factory(lambda: w._http_client)
-    TransportRegistry.get_instance().register(transport, source="_test_fake")
+    channel = TemporaryChannel(transport)
     w._stream_sink_override = sink_mod.OpenAIChatStreamSink()
 
     def _restore():
-        TransportRegistry.get_instance().unregister_source("_test_fake")
+        channel.restore()
         w._stream_sink_override = None
 
     return _restore
@@ -107,7 +107,7 @@ class FakeClient:
 
 
 def _make_worker():
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     w = OpenAIChatWorker(
         messages=[],
@@ -143,7 +143,7 @@ def pytest_raises(exc):
 
 def test_length_truncation_raises(monkeypatch):
     """finish_reason='length'（max_tokens 截断）→ 必须抛 StreamInterruptedError"""
-    from app.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
 
     resp = FakeResp(
         [
@@ -166,7 +166,7 @@ def test_length_truncation_raises(monkeypatch):
 
 def test_content_filter_raises(monkeypatch):
     """finish_reason='content_filter' → 必须抛 StreamInterruptedError"""
-    from app.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
 
     resp = FakeResp(
         [
@@ -188,7 +188,7 @@ def test_content_filter_raises(monkeypatch):
 
 def test_empty_response_raises(monkeypatch):
     """空响应（stop 但无内容/reasoning/tool_calls）→ 必须抛 StreamInterruptedError"""
-    from app.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
 
     resp = FakeResp(
         [
@@ -270,7 +270,7 @@ def test_tool_calls_finish_ok(monkeypatch):
 
 def test_usage_only_response_raises(monkeypatch):
     """仅 usage chunk（choices 为空且无内容）→ 空响应，必须抛 StreamInterruptedError"""
-    from app.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
 
     resp = FakeResp(
         [

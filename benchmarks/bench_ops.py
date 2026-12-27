@@ -50,7 +50,7 @@ class FakePage(QWidget):
 
     def __init__(self):
         super().__init__()
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         self.cfg = Settings.get_instance()
 
@@ -107,9 +107,9 @@ def _timeit(fn, repeat: int, app) -> dict:
 
 def build_scene(app):
     """复刻生产启动链，返回 (app, tm, chat_window)。"""
-    from app.main_widget import OpenAIChatToolWindow
-    from app.utils.config import Settings
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_page = FakePage()
     tm = TabManagerWindow.create_instance()
@@ -189,7 +189,7 @@ def run_once(ops, repeat: int, mem_cycles: int) -> dict:
         created = []
 
         def _new():
-            from app.main_widget import OpenAIChatToolWindow
+            from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
             w = OpenAIChatToolWindow(FakePage())
             created.append(w)
@@ -207,7 +207,7 @@ def run_once(ops, repeat: int, mem_cycles: int) -> dict:
         _pump(app, 200)
 
     if "close_tab" in ops:
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         victims = []
         for _ in range(min(3, repeat)):

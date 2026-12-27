@@ -17,7 +17,7 @@
 ## 2. UIModule 契约
 
 ```python
-# app/plugins/contracts/ui_module.py
+# plugins/qt_frontend/contracts/ui_module.py
 class UIModule:
     module_id: str = ""  # 子类必填
 
@@ -44,17 +44,15 @@ class UIModule:
 
 ## 3. 五个系统模块
 
-系统模块源码在**主程序** `app/widgets/modules/`（不是插件目录），由
-`app/main_widget.py:_register_system_ui_modules()` 注册、`app/widgets/ui_composition.py`
-装配。产物属性清单（setattr 挂回 host 的真实集合）：
+五个默认模块由 `qt_frontend/services/__init__.py` 提供，源码位于 `plugins/qt_frontend/widgets/modules/`。`widgets/ui_composition.py` 装配模块并记录每个窗口实际使用的实例。在线编辑方式见 [Qt 热重载](drifox-zero.md#在原窗口里改-qt)。
 
 | module_id | 源码文件 | 职责 | 产物属性（完整 setattr 清单） |
 |---|---|---|---|
-| `title_bar` | `app/widgets/modules/title_bar_module.py` | 标题栏（项目文件夹 icon + 项目名 / 分支 / 会话标题下拉 / 余额 / 编码计划环 / 上下文用量） | `diff_btn`(兼容占位 None) `_project_branch_container` `_project_avatar`（folder icon 按钮）`_project_label`（可见项目名）`_branch_widget` `title_edit`（显示态即会话下拉按钮，`menuRequested` 弹菜单）`balance_display` `coding_plan_ring` `_coding_plan_hidden` `context_usage_ring` |
-| `chat_area` | `app/widgets/modules/chat_area_module.py` | 对话滚动区 + 消息容器 + 装饰层 | `chat_scroll_area` `chat_container` `chat_layout` `_decoration_layer` `_apply_decorations` `_scroll_to_bottom_button`（`_top_card_container`/`_bottom_card_container` 由 setup_ui 头部预创建，**非**本模块产物） |
-| `system_cards` | `app/widgets/modules/system_cards_module.py` | 六张系统卡懒创建 + 项目选择卡 | `_history_card` `_history_popup_card` `_share_card` `_share_card_content` `_memory_card` `_memory_card_popup` `_model_config_card` `_model_config_popup` `_model_selector_card` `_model_selector_card_content` `_tool_control_card` `_project_selector_card` `_project_selector_card_content` `_project_new_edit` `_project_new_btn` `_project_open_folder_btn` `_project_import_btn` `_question_floating_widget` |
-| `input_card` | `app/widgets/modules/input_card_module.py` | 输入卡/附件区/命令三卡 | `_bottom_input_container` `_bottom_input_layout` `_input_card` `_input_card_wrapper` `_attach_container` `_attach_layout` `input_area` `_command_card` `_file_mention_card` `_undo_delete_card` `_undo_delete_store` `_truncation_sentinel` `_pending_send_after_truncation` `_pending_send_user_text`（无 `_attachments`/`_history_working_attachments`——原文档有误） |
-| `bottom_toolbar` | `app/widgets/modules/bottom_toolbar_module.py` | 底部工具栏（模型选择/工具切换/记忆/历史/新会话等） | `_bottom_toolbar_strip` `_model_btn_container` `_model_sep_name` `_model_sep_usage` `current_model_btn` `_model_btn_icon` `_model_btn_text` `settings_btn` `_settings_btn_icon` `effort_btn` `_settings_effort_label` `_current_provider_name` `_current_model_name` `_user_manually_selected_model` `_tool_toggle_btn` `_tool_danger_label` `_tool_safe_label` `_tool_restore_btn` `_toolbar_capsule` `memory_btn`(None) `history_btn`(None) `new_session_btn` `_plugin_input_buttons` `_input_glow_underlay` `_input_card_primary_shadow` `_input_card_ambient_shadow` `_bottom_toolbar_shadow` `_input_card_focused` `_input_area_collapsed` |
+| `title_bar` | `plugins/qt_frontend/widgets/modules/title_bar_module.py` | 标题栏（项目文件夹 icon + 项目名 / 分支 / 会话标题下拉 / 余额 / 编码计划环 / 上下文用量） | `diff_btn`(兼容占位 None) `_project_branch_container` `_project_avatar`（folder icon 按钮）`_project_label`（可见项目名）`_branch_widget` `title_edit`（显示态即会话下拉按钮，`menuRequested` 弹菜单）`balance_display` `coding_plan_ring` `_coding_plan_hidden` `context_usage_ring` |
+| `chat_area` | `plugins/qt_frontend/widgets/modules/chat_area_module.py` | 对话滚动区 + 消息容器 + 装饰层 | `chat_scroll_area` `chat_container` `chat_layout` `_decoration_layer` `_apply_decorations` `_scroll_to_bottom_button`（`_top_card_container`/`_bottom_card_container` 由 setup_ui 头部预创建，**非**本模块产物） |
+| `system_cards` | `plugins/qt_frontend/widgets/modules/system_cards_module.py` | 六张系统卡懒创建 + 项目选择卡 | `_history_card` `_history_popup_card` `_share_card` `_share_card_content` `_memory_card` `_memory_card_popup` `_model_config_card` `_model_config_popup` `_model_selector_card` `_model_selector_card_content` `_tool_control_card` `_project_selector_card` `_project_selector_card_content` `_project_new_edit` `_project_new_btn` `_project_open_folder_btn` `_project_import_btn` `_question_floating_widget` |
+| `input_card` | `plugins/qt_frontend/widgets/modules/input_card_module.py` | 输入卡/附件区/命令三卡 | `_bottom_input_container` `_bottom_input_layout` `_input_card` `_input_card_wrapper` `_attach_container` `_attach_layout` `input_area` `_command_card` `_file_mention_card` `_undo_delete_card` `_undo_delete_store` `_truncation_sentinel` `_pending_send_after_truncation` `_pending_send_user_text`（无 `_attachments`/`_history_working_attachments`——原文档有误） |
+| `bottom_toolbar` | `plugins/qt_frontend/widgets/modules/bottom_toolbar_module.py` | 底部工具栏（模型选择/工具切换/记忆/历史/新会话等） | `_bottom_toolbar_strip` `_model_btn_container` `_model_sep_name` `_model_sep_usage` `current_model_btn` `_model_btn_icon` `_model_btn_text` `settings_btn` `_settings_btn_icon` `effort_btn` `_settings_effort_label` `_current_provider_name` `_current_model_name` `_user_manually_selected_model` `_tool_toggle_btn` `_tool_danger_label` `_tool_safe_label` `_tool_restore_btn` `_toolbar_capsule` `memory_btn`(None) `history_btn`(None) `new_session_btn` `_plugin_input_buttons` `_input_glow_underlay` `_input_card_primary_shadow` `_input_card_ambient_shadow` `_bottom_toolbar_shadow` `_input_card_focused` `_input_area_collapsed` |
 
 > ⚠️ 覆盖 `input_card` 插件时 `input_area` 必须保持 `SendableTextEdit` 兼容接口
 > （`sendMessageRequested`/`stopMessageRequested` 信号等），宿主其余代码依赖它。
@@ -64,7 +62,7 @@ class UIModule:
 ## 4. UIComposition.compose
 
 ```python
-# app/widgets/ui_composition.py
+# plugins/qt_frontend/widgets/ui_composition.py
 def compose(
     host: Any,
     module_ids: List[str],
@@ -113,7 +111,7 @@ def register_ui(registry):
 
 ```python
 # plugins/my-plugin/ui/__init__.py
-from app.plugins.contracts.ui_module import UIModule
+from drifox_zero.sdk import UIModule
 
 
 class MyCustomInputCardModule(UIModule):
@@ -153,7 +151,7 @@ registry.unload_plugin("my-plugin")
 
 ## 6. 编写自定义模块检查清单
 
-- [ ] 内置模块使用主程序的明暗图标和主题色。Qt 控件通过 `app.utils.design_tokens.ControlMetrics` 获取尺寸，嵌入页通过 `BorderRadius.CSS_VARS` 获取 `--r-control`、`--control-h`、`--switch-w` 和 `--switch-h`。外置插件继续使用 SDK 下发的主题变量。
+- [ ] 内置模块使用主程序的明暗图标和主题色。Qt 控件通过 `drifox_zero.sdk.ControlMetrics` 获取尺寸，嵌入页通过 `BorderRadius.CSS_VARS` 获取 `--r-control`、`--control-h`、`--switch-w` 和 `--switch-h`。外置插件继续使用 SDK 下发的主题变量。
 - [ ] 用宽窗、窄分屏和深色主题检查搜索输入、长路径与下拉菜单。保留常用按钮和键盘操作，菜单应贴近触发控件，且在可见区域内。
 - [ ] 频繁刷新的列表先移走旧控件，再延迟销毁。相同内容复用时要检查主题、字体和头像变更。隐藏页暂停纯显示计时器，后台任务继续接收输出。
 - [ ] Servo 页面暂停时视口会缩至 1 × 1，跳过此时的文字适配和高度回报。恢复后检查选择状态和滚动位置。参考 `tests/widgets/test_settings_visual_layout.py`。
@@ -163,13 +161,12 @@ registry.unload_plugin("my-plugin")
 
   ```python
   from PyQt5.QtWidgets import QVBoxLayout, QWidget
-  from app.widgets.ui_composition import compose
 
   def test_module_contract(qapp, fresh_registry):
       host = QWidget()
-      host.setLayout(QVBoxLayout(host))
+      QVBoxLayout(host)
       fresh_registry.register_ui_module("input_card", MyModule, plugin_name="test")
-      compose(host, ["input_card"])
+      fresh_registry.get_ui_module("input_card").build(host)
       for attr in ("_bottom_input_container", "input_area", ...):
           assert hasattr(host, attr)
   ```
@@ -189,13 +186,13 @@ registry.unload_plugin("my-plugin")
 ```
 setup_ui 入口
   ├─ 根 QVBoxLayout（主程序）
-  ├─ _register_system_ui_modules()   # 注册 5 个系统模块（app/main_widget.py）
+  ├─ _register_system_ui_modules()   # 注册 5 个系统模块（plugins/qt_frontend/main_widget.py）
   └─ compose(host=self, module_ids=_SYSTEM_MODULE_ORDER)
-       ├─ title_bar      → TitleBarModule.build（app/widgets/modules/title_bar_module.py）
-       ├─ chat_area      → ChatAreaModule.build（app/widgets/modules/chat_area_module.py）
-       ├─ system_cards   → SystemCardsModule.build（app/widgets/modules/system_cards_module.py）
-       ├─ input_card     → InputCardModule.build（app/widgets/modules/input_card_module.py）← 插件可 override
-       └─ bottom_toolbar → BottomToolbarModule.build（app/widgets/modules/bottom_toolbar_module.py）
+       ├─ title_bar      → TitleBarModule.build（plugins/qt_frontend/widgets/modules/title_bar_module.py）
+       ├─ chat_area      → ChatAreaModule.build（plugins/qt_frontend/widgets/modules/chat_area_module.py）
+       ├─ system_cards   → SystemCardsModule.build（plugins/qt_frontend/widgets/modules/system_cards_module.py）
+       ├─ input_card     → InputCardModule.build（plugins/qt_frontend/widgets/modules/input_card_module.py）← 插件可 override
+       └─ bottom_toolbar → BottomToolbarModule.build（plugins/qt_frontend/widgets/modules/bottom_toolbar_module.py）
 ```
 
 页面级（Phase G）独立于本路径：`WorkspacePageHost.attach_to(tab_window)` 在 `TabManagerWindow._setup_ui` 末尾挂载，挂到 `_content_area`（QStackedWidget）。

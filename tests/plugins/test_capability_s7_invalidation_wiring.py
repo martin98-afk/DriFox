@@ -40,7 +40,7 @@ class _FakePM:
 
 def _bare_host_service():
     """绕过 __init__ 取 PluginHostService 裸实例（只设 reload 链需要的属性）。"""
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
 
     svc = PluginHostService.__new__(PluginHostService)
     svc._agent_manager = None
@@ -49,12 +49,12 @@ def _bare_host_service():
 
 def _patch_reload_side_effects(monkeypatch):
     """把 reload 链里全部真重载/真系统副作用替换为 no-op（不碰盘面）。"""
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
 
     monkeypatch.setattr(PluginHostService, "_reload_single_plugin", lambda self, *a, **k: {})
     monkeypatch.setattr(PluginHostService, "_detect_unloaded_components", lambda self, pm: {})
 
-    import app.plugins.builtin_reloaders as br_mod
+    import plugins.extension_host.builtin_reloaders as br_mod
 
     monkeypatch.setattr(br_mod, "bind_runtime", lambda am: None)
     monkeypatch.setattr(br_mod, "register_builtin_reloaders", lambda registry: None)
@@ -62,7 +62,7 @@ def _patch_reload_side_effects(monkeypatch):
 
 def _patch_capability_registry(monkeypatch) -> list:
     """把 CapabilityRegistry 单例换成假对象，返回 invalidate_declared 调用记录。"""
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     seen: list = []
     fake = SimpleNamespace(invalidate_declared=lambda name: seen.append(name))
@@ -72,11 +72,11 @@ def _patch_capability_registry(monkeypatch) -> list:
 
 def _patch_subsystem_reloads(monkeypatch):
     """替换 _reload_all_subsystems 里 commands/themes/LSP/MCP 的真实副作用。"""
-    import app.core.commands.builtin_commands as bc_mod
-    import app.utils.theme_manager as tm_mod
-    import app.utils.config as cfg_mod
-    import app.core.lsp.lsp_manager as lsp_mod
-    import app.tools.mcp_tools as mcp_mod
+    import plugins.conversation_engine.core.commands.builtin_commands as bc_mod
+    import plugins.qt_frontend.utils.theme_manager as tm_mod
+    import plugins.foundation.utils.config as cfg_mod
+    import plugins.tool_runtime.lsp.lsp_manager as lsp_mod
+    import plugins.tool_runtime.toolkit.mcp_tools as mcp_mod
 
     monkeypatch.setattr(bc_mod, "reload_all_commands", lambda: None)
     monkeypatch.setattr(tm_mod.theme_manager, "reload", lambda: None)
@@ -100,8 +100,8 @@ def _patch_subsystem_reloads(monkeypatch):
 
 def test_reload_diff_invalidates_declared_per_plugin(monkeypatch):
     """M4-D1：diff 点逐插件精细失效——changed 只含 A 时恰收到 "A"，不波及 B。"""
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     a = SimpleNamespace(name="A", components={}, manifest={})
     b = SimpleNamespace(name="B", components={}, manifest={})
@@ -118,12 +118,12 @@ def test_reload_diff_invalidates_declared_per_plugin(monkeypatch):
     assert isinstance(result, dict)
 
 
-def test_force_full_reload_resets_bootstrap_forgets_hosts_clears_all(monkeypatch):
-    """M4-D2：全量重载 = invalidate("") + reset_bootstrap + 逐插件 forget_host。"""
-    import app.plugins.capabilities.bootstrap as bootstrap_mod
-    import app.plugins.capabilities.resolve as resolve_mod
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins.managers.plugin_manager import PluginManager
+def test_force_full_reload_replaces_services_forgets_hosts_clears_all(monkeypatch):
+    """M4-D2：全量重载 = invalidate("") + 重新发布服务 + 逐插件 forget_host。"""
+    from drifox_zero.loaders import service_loader
+    import plugins.extension_host.capabilities.resolve as resolve_mod
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     a = SimpleNamespace(name="A", components={}, manifest={})
     b = SimpleNamespace(name="B", components={}, manifest={})
@@ -135,45 +135,38 @@ def test_force_full_reload_resets_bootstrap_forgets_hosts_clears_all(monkeypatch
     _patch_subsystem_reloads(monkeypatch)
 
     rb_calls: list = []
-    real_reset = bootstrap_mod.reset_bootstrap
+    def _reload_services(manager, *, force=False):
+        rb_calls.append((manager.list_plugins(), force))
+        return True
 
-    def _spy_reset():
-        rb_calls.append(1)
-        real_reset()
-
-    monkeypatch.setattr(bootstrap_mod, "reset_bootstrap", _spy_reset)
+    monkeypatch.setattr(service_loader, "start_services", _reload_services)
     fh_calls: list = []
     monkeypatch.setattr(resolve_mod, "forget_host", lambda plugin, host=None: fh_calls.append(plugin))
 
-    # 预污染 bootstrap 就绪标记，验证 reset 真把它们拉回 False
-    bootstrap_mod._READY["ui"] = True
-    bootstrap_mod._READY["tool"] = True
-
     # result 须按真实调用方口径预填充（KNOWN_COMPONENTS 形状），实码末尾日志直取键
-    import app.plugins.kernel as kernel_mod
+    import drifox_zero.kernel as kernel_mod
 
     result = {k: (0 if k == "agents" else False) for k in kernel_mod.KNOWN_COMPONENTS}
     _bare_host_service()._reload_all_subsystems(_FakePM(plugins=[a, b]), result, tuple(kernel_mod.KNOWN_COMPONENTS))
 
     assert seen == [""]  # 全量语义：空插件名
-    assert rb_calls == [1]
-    assert bootstrap_mod._READY["ui"] is False
-    assert bootstrap_mod._READY["tool"] is False
+    assert rb_calls == [([a, b], True)]
+    assert result["services"] is True
     assert sorted(fh_calls) == ["A", "B"]
     assert isinstance(result, dict)
 
 
 def test_enable_disable_routes_through_pm_delegate(monkeypatch):
     """M4-D3：启停经 pm 委托 invalidate_capability_declared → registry.invalidate_declared。"""
-    from app.plugins.capabilities.process_registry import ProcessRegistry
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     # 真类裸实例 + 内存假配置态，避免构造真实 PluginManager
     pm = PluginManager.__new__(PluginManager)
     from pathlib import Path
 
-    from app.plugins.managers.plugin_manager import PluginInfo
+    from plugins.extension_host.managers.plugin_manager import PluginInfo
 
     pm._plugins = {"demo": PluginInfo("demo", {}, Path("demo"))}
     enabled: set = set()
@@ -221,9 +214,9 @@ def test_enable_disable_routes_through_pm_delegate(monkeypatch):
 
 def test_manifest_widening_lands_after_rescan_diff(monkeypatch, tmp_path):
     """M4-D4（端到端）：窄声明 → rescan diff 失效 → 宽授权落地（S1+S7 全链）。"""
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.host import PluginHostService
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     infos = {"A": SimpleNamespace(manifest={"capabilities": ["session.read"]}, path=str(tmp_path))}
     plugin_a = SimpleNamespace(name="A", components={}, manifest={})
@@ -278,11 +271,11 @@ class _ReloadFakePM(_FakePM):
 
 def test_release_plugin_resources_still_disconnects_subscriptions(monkeypatch):
     """M4-F1：直调卸载资源回收，订阅 disconnect 不得回归（现状无 invalidate，不钉它）。"""
-    import app.plugins.capabilities.process_registry as pr_mod
-    import app.plugins.capabilities.registry as cap_reg_mod
-    import app.plugins.registries.contribution_registry as contrib_mod
-    from app.core.infra.ui_event_bus import UIEventBus
-    from app.core.services.plugin_host_service import PluginHostService
+    import plugins.tool_runtime.capabilities.process_registry as pr_mod
+    import drifox_zero.capabilities.registry as cap_reg_mod
+    import plugins.extension_host.registries.contribution_registry as contrib_mod
+    from plugins.foundation.infra.ui_event_bus import UIEventBus
+    from plugins.extension_host.host import PluginHostService
 
     monkeypatch.setattr(
         pr_mod.ProcessRegistry, "get_instance",
@@ -316,8 +309,8 @@ def test_release_plugin_resources_still_disconnects_subscriptions(monkeypatch):
 
 def test_empty_diff_short_circuit_skips_invalidation(monkeypatch):
     """M4-F2：空 diff 短路——失效零调用，保住 spec 缓存命中收益。"""
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     monkeypatch.setattr(
         PluginManager, "get_instance",
@@ -334,8 +327,8 @@ def test_empty_diff_short_circuit_skips_invalidation(monkeypatch):
 
 def test_invalidation_failure_does_not_break_reload(monkeypatch):
     """M4-F3：失效挂了重载不能挂——实码 try/except 吞 + warning 的容错契约。"""
-    from app.core.services.plugin_host_service import PluginHostService
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     a = SimpleNamespace(name="A", components={}, manifest={})
     monkeypatch.setattr(
@@ -344,7 +337,7 @@ def test_invalidation_failure_does_not_break_reload(monkeypatch):
     )
     _patch_reload_side_effects(monkeypatch)
 
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     def _boom(name):
         raise RuntimeError("invalidate exploded")

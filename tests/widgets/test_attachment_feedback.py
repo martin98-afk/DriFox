@@ -6,10 +6,10 @@ import pytest
 from PyQt5.QtCore import QMimeData, Qt, QUrl
 from PyQt5.QtGui import QImage, QTextCursor
 
-from app.widgets import attachment_preview
-from app.widgets.bottom_input_area import AttachmentChip, SendableTextEdit
-from app.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
-from app.widgets.simple_hover_tooltip import get_hover_filter
+from plugins.qt_frontend.widgets import attachment_preview
+from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip, SendableTextEdit
+from plugins.qt_frontend.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
+from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
 
 
 class _Attachments(AttachmentInputMixin):

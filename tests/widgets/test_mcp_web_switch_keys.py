@@ -26,7 +26,7 @@ def _qapp():
 
 def _make_card():
     """绕过重量级 __init__，只保留被测方法用到的状态"""
-    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card.cfg = MagicMock()
@@ -38,7 +38,7 @@ def _make_card():
 
 
 def _make_item(card, name="srv1", enabled=True):
-    from app.widgets.cards.settings.mcp_setting_card import MCPServerRow
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPServerRow
 
     data = {"name": name, "type": "stdio", "command": "echo", "enabled": enabled}
     return card._mcp_item(data, True, {}, MCPServerRow)
@@ -82,8 +82,8 @@ def test_mode_routes_without_flipping_the_resident_switch():
 def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, monkeypatch):
     import json
 
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
     pm = PluginManager()
     path = tmp_path / ".mcp.json"

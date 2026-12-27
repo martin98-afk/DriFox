@@ -5,7 +5,7 @@ import sys
 import threading
 from types import ModuleType, SimpleNamespace
 
-from app.plugins import kernel
+from drifox_zero import kernel
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -116,7 +116,7 @@ def test_debounced_manifest_and_sentinel_collapse_by_real_name(plugin_reload_hos
 def test_process_retirement_only_terminates_the_previous_generation(monkeypatch):
     import threading
 
-    from app.plugins.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
 
     reg = ProcessRegistry()
     calls, jobs = [], []

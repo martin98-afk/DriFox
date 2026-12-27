@@ -8,7 +8,7 @@ os.environ["DRIFOX_DATA_DIR"] = tempfile.mkdtemp(prefix="drifox_min_probe_")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 print("step1: env ok", flush=True)
 
-from app.utils.render_env import apply_render_env, default_config_path
+from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
 _RS = apply_render_env(default_config_path())
 print(f"step2: render_env ok {_RS}", flush=True)
@@ -32,20 +32,20 @@ if not SKIP_WE:
 else:
     print("step4: SKIPPED (PROBE_SKIP_WEBENGINE=1)", flush=True)
 
-from app.utils.config import Settings
+from plugins.foundation.utils.config import Settings
 
 settings = Settings.get_instance()
 print(f"step5: Settings ok ui_theme_style={settings.ui_theme_style.value} ui_light_mode={settings.ui_light_mode.value}", flush=True)
 
-from app.utils.theme_manager import theme_manager
+from plugins.qt_frontend.utils.theme_manager import theme_manager
 
 print(f"step6: theme_manager is_light={theme_manager.is_light_theme()}", flush=True)
 
-from app.ui.config import isDarkTheme, qconfig
+from plugins.qt_frontend.qt.config import isDarkTheme, qconfig
 
 print(f"step7: UI isDark={isDarkTheme()} qconfig.theme={qconfig.theme}", flush=True)
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 print("step8: imports ok", flush=True)
 

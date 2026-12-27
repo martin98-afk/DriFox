@@ -23,7 +23,7 @@ def qapp():
 
 @pytest.fixture()
 def registry(monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
@@ -52,7 +52,7 @@ class _DemoPanel(QWidget):
 
 @pytest.fixture()
 def card(qapp):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     c = MessageCard(role="assistant", animate_entry=False)
     yield c
@@ -98,7 +98,7 @@ def test_open_reply_keeps_custom_panels_on_theme_refresh(card, registry):
 
 
 def test_open_reply_header_keeps_summary_beside_title(qtbot):
-    from app.widgets.inline_disclosure import InlinePanelHeader
+    from plugins.qt_frontend.widgets.inline_disclosure import InlinePanelHeader
 
     header = InlinePanelHeader("任务列表", "todo")
     qtbot.addWidget(header)
@@ -117,7 +117,7 @@ def test_header_click_on_rich_summary_toggles(qtbot):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
 
-    from app.widgets.inline_disclosure import InlinePanelSection
+    from plugins.qt_frontend.widgets.inline_disclosure import InlinePanelSection
 
     class _RichSummary(QWidget):
         heightChanged = pyqtSignal()
@@ -318,8 +318,8 @@ def test_registered_title_wraps_plain_qt_content(card, registry):
 def test_reply_panel_choice_survives_reload_and_late_artifacts(registry, qtbot, tmp_path, monkeypatch):
     from importlib import import_module
 
-    from app.utils import app_state
-    from app.widgets.message_card import MessageCard
+    from plugins.foundation.utils import app_state
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     monkeypatch.setattr(app_state, "_cache", None)
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "view.json")
@@ -387,8 +387,8 @@ def test_reply_panel_choice_survives_reload_and_late_artifacts(registry, qtbot, 
 def test_reply_motion_resumes_from_current_frame(card, registry, qtbot, monkeypatch, tmp_path):
     from PyQt5.QtWidgets import QWIDGETSIZE_MAX
 
-    from app.utils import app_state
-    from app.utils.design_tokens import Animations
+    from plugins.foundation.utils import app_state
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     monkeypatch.setattr(app_state, "_cache", {})

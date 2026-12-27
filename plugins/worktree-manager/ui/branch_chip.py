@@ -16,8 +16,8 @@ from loguru import logger
 from PyQt5.QtCore import QObject, QRunnable, Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QSizePolicy
 
-from app.plugins.sdk import GitWorktreeDetector
-from app.plugins.sdk import get_icon
+from drifox_zero.sdk import GitWorktreeDetector
+from drifox_zero.sdk import get_icon
 
 _CREATION_FLAGS = 0
 if sys.platform == "win32":
@@ -30,7 +30,7 @@ def _caps(cap_id):
     原实现自建 ``host=None`` 池并自报 ``declared={cap_id, ...}``：等于插件给
     自己发权限，manifest 声明永不生效，``window.*`` 这类吃 host 的能力还恒为空。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -161,8 +161,8 @@ class BranchChip(QFrame):
         self.adjustSize()
 
     def _apply_style(self) -> None:
-        from app.plugins.sdk import Colors, font_size_css
-        from app.plugins.sdk import get_font_family_css
+        from drifox_zero.sdk import Colors, font_size_css
+        from drifox_zero.sdk import get_font_family_css
 
         Colors.refresh()
         sheet = f"""

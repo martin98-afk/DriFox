@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import app.widgets.message_card as mc
+import plugins.qt_frontend.widgets.message_card as mc
 
 
 class _FakePage:

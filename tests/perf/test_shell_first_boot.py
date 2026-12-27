@@ -25,11 +25,11 @@ def _drain(ms):
 @pytest.fixture(scope="module")
 def shell_env(qapp):
     """壳先行环境：TabManagerWindow + 首窗（复刻 main.py 新序列）"""
-    from app.utils.preheat import preheat_process_level
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.utils.preheat import preheat_process_level
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     apply_render = None
-    from app.utils.render_env import apply_render_env, default_config_path
+    from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     apply_render = apply_render_env(default_config_path())
 
@@ -37,8 +37,8 @@ def shell_env(qapp):
     tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
 
     calls = {"repair": 0, "ast_guard": 0}
-    import app.plugins.loaders._ast_guard as _guard_mod
-    from app.core.store.session_store import SessionStore
+    import drifox_zero.loaders._ast_guard as _guard_mod
+    from plugins.session_storage.store.session_store import SessionStore
 
     orig_repair = SessionStore._check_and_repair_database
     orig_find = _guard_mod._scan_module_tree
@@ -62,8 +62,8 @@ def shell_env(qapp):
 
 def test_shell_to_ctor_start_under_budget(shell_env):
     """壳可见 → 首窗 ctor 开始 <500ms（总纲验证门）"""
-    from app.utils.preheat import preheat_process_level
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.utils.preheat import preheat_process_level
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = TabManagerWindow.get_instance()
     if not tm.isVisible():
@@ -72,13 +72,13 @@ def test_shell_to_ctor_start_under_budget(shell_env):
     preheat_process_level()
     t_preheat = time.perf_counter()
 
-    from app.widgets.ui_composition import compose  # noqa: F401  # 确保模块已热
+    from plugins.qt_frontend.widgets.ui_composition import compose  # noqa: F401  # 确保模块已热
 
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets.cards.floating.question_floating_widget import (  # noqa: F401
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import (  # noqa: F401
         QuestionFloatingWidget,
     )
-    from app.widgets.cards.settings.tool_control_card import (  # noqa: F401
+    from plugins.qt_frontend.widgets.cards.settings.tool_control_card import (  # noqa: F401
         ToolControlCardFrame,
     )
 
@@ -92,9 +92,9 @@ def test_shell_to_ctor_start_under_budget(shell_env):
 
 def test_first_ctor_stack_clean_after_preheat(shell_env):
     """preheat 后首窗构造栈不再命中 repair / AST 审计（预热未被绕过）"""
-    import app.plugins.loaders._ast_guard as _guard_mod
-    from app.core.store.session_store import SessionStore
-    from app.utils.preheat import preheat_process_level
+    import drifox_zero.loaders._ast_guard as _guard_mod
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.qt_frontend.utils.preheat import preheat_process_level
 
     calls = shell_env["calls"]
     preheat_process_level()  # 幂等：命中预热缓存；首次 repair 已在此前轮次计入
@@ -114,8 +114,8 @@ def test_new_tab_guard_queues_once(shell_env, monkeypatch):
     from PyQt5.QtCore import pyqtSignal
     from PyQt5.QtWidgets import QWidget
 
-    import app.main_widget as mw_mod
-    from app.widgets.tab_manager_window import TabManagerWindow
+    import plugins.qt_frontend.main_widget as mw_mod
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = TabManagerWindow.get_instance()
     assert tm is not None
@@ -166,7 +166,7 @@ def test_new_tab_guard_queues_once(shell_env, monkeypatch):
 
 def test_close_event_minimal_when_not_ready(shell_env, monkeypatch):
     """5c：壳期 closeEvent → 最小关闭（几何落盘 + accept），不触发依赖首窗的清理"""
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     tm = TabManagerWindow.get_instance()
     assert tm is not None

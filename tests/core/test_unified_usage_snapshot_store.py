@@ -15,9 +15,9 @@
 
 import pytest
 
-from app.core.context import usage as usage_mod
-from app.core.context.usage import snapshot_usage_for_hooks
-from app.core.engines.ui.engine import UIEngine
+from plugins.conversation_engine.core.context import usage as usage_mod
+from plugins.conversation_engine.core.context.usage import snapshot_usage_for_hooks
+from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
 
 class _FakeCore:
@@ -118,8 +118,8 @@ def test_dual_consumers_single_projection(clean_store):
     llm = {"model": "gpt-4o", "max_tokens": 8000}
     # 消费方 1（hooks 侧）：worker 线程口径
     used, budget = snapshot_usage_for_hooks(backend, session=session, llm_config=llm)
-    from app.core.context.budget import resolve_context_budget
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.conversation_engine.core.context.budget import resolve_context_budget
+    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
 
     expected = resolve_context_budget(llm) if ContextPolicyRegistry.get_instance().projects_requests() else 200000
     assert used > 0 and budget == expected

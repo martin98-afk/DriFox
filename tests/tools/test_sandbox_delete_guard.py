@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """删除审批：删除命令识别 + 垃圾箱 move 行为 + 相对路径 workdir 基准回归"""
-from app.tools.sandbox import is_delete_command, stash_delete_targets_to_trash
+from plugins.tool_runtime.toolkit.sandbox import is_delete_command, stash_delete_targets_to_trash
 
 
 def test_is_delete_command():
@@ -38,7 +38,7 @@ def test_stash_relative_target_resolves_against_workdir(tmp_path, monkeypatch):
 
 def test_stash_relative_target_without_workdir_falls_back(tmp_path, monkeypatch):
     """未传 workdir 回退 `_current_workdir()`（向后兼容，不崩）"""
-    from app.tools import sandbox as sb
+    from plugins.tool_runtime.toolkit import sandbox as sb
 
     sub = tmp_path / "subdir"
     sub.mkdir()

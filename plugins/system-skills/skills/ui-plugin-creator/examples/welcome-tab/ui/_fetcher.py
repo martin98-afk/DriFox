@@ -131,7 +131,7 @@ def _deliver(window_id: str) -> None:
     ``_welcome_card_cache`` / ``set_welcome_mode`` 是宿主半公开契约，
     全部 getattr 守卫；拿不到就走事件通道，旧宿主回调不失效。
     """
-    from app.plugins.sdk import alive_window_instances
+    from drifox_zero.sdk import alive_window_instances
 
     saw_card = False
     for win in alive_window_instances():
@@ -161,7 +161,7 @@ def _deliver(window_id: str) -> None:
 def _publish_refresh(window_id: str) -> None:
     """GUI 线程：旧宿主兼容通道（publish 同步直调，绝不能在 worker 线程调）。"""
     try:
-        from app.plugins.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
+        from drifox_zero.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
 
         UIEventBus.get_instance().publish(
             EV_WELCOME_TAB_REFRESHED,

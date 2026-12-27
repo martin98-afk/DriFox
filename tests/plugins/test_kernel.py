@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """kernel 组件常量与 reloader 注册表测试（不触碰真实插件目录）"""
 
-from app.plugins import kernel
-from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext, get_reloader_registry
+from drifox_zero import kernel
+from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext, get_reloader_registry
 
 
 def test_known_components_complete():
     """组件常量与 KNOWN_COMPONENTS 一致（缺一类 watchfiles 就识别不到）"""
     expected = {
+        "services",
         "agents",
         "hooks",
         "commands",
@@ -87,10 +88,10 @@ def test_plugin_manager_uses_kernel_constants():
     而非在 _scan_plugins/_scan_one_plugin_dir 内硬编码探测组件清单。
     """
     import inspect
-    from app.plugins.managers import plugin_manager as pm_mod
+    from plugins.extension_host.managers import plugin_manager as pm_mod
 
     src = inspect.getsource(pm_mod)
-    assert ("from app.plugins.kernel import" in src) or ("from app.plugins import kernel" in src), (
+    assert ("from drifox_zero.kernel import" in src) or ("from drifox_zero import kernel" in src), (
         "plugin_manager 必须显式 import kernel 常量以保持探测规则单一事实源"
     )
 
@@ -106,8 +107,9 @@ def test_component_order_explicit_tuple():
     assert set(kernel.COMPONENT_ORDER) == kernel.KNOWN_COMPONENTS
     # 不重复
     assert len(kernel.COMPONENT_ORDER) == len(set(kernel.COMPONENT_ORDER))
-    # 顺序：agents → hooks → commands → themes → skills → mcp → lsp → ui → tools → providers → team_templates → model_adapters → loop_policies → hook_policies → storages → serializers → gateways → transports → stream_sinks → engines → context_tiers → budget_resolvers → startup_animation
+    # 顺序：services → agents → hooks → commands → themes → skills → mcp → lsp → ui → tools → providers → team_templates → model_adapters → loop_policies → hook_policies → storages → serializers → gateways → transports → stream_sinks → engines → context_tiers → budget_resolvers → startup_animation
     assert kernel.COMPONENT_ORDER == (
+        "services",
         "agents",
         "hooks",
         "commands",

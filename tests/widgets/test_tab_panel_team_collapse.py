@@ -8,13 +8,13 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_panel import TabPanel
+from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
 
 @pytest.fixture
 def isolated_app_state(tmp_path, monkeypatch):
     """app_state 隔离到 tmp_path（不读写真实缓存文件）"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "app_state.json")
     monkeypatch.setattr(app_state, "_cache", None)
@@ -22,7 +22,7 @@ def isolated_app_state(tmp_path, monkeypatch):
 
 @pytest.fixture
 def panel(qtbot, isolated_app_state):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode("list", persist=False)
     qtbot.addWidget(p)
@@ -65,7 +65,7 @@ def test_single_entry_reactivates_member_after_index_changes(panel, qtbot):
 
 
 def test_drawer_state_per_run_persisted(panel, qtbot):
-    from app.utils import app_state as state
+    from plugins.foundation.utils import app_state as state
 
     _add_member(panel, "leader")
     _add_member(panel, "leader", "run_2")
@@ -78,7 +78,7 @@ def test_drawer_state_per_run_persisted(panel, qtbot):
 
 def test_drawer_toggles_without_sidebar_team_group(panel, qtbot):
     """单窗口化活动条模式：侧栏行由活动条投影，不建团队框，抽屉折叠仍须生效。"""
-    from app.utils import app_state as state
+    from plugins.foundation.utils import app_state as state
 
     panel.add_tab(title="对话")  # 与 ActivityStrip.apply 一致：不传 team_id
     assert "run_active" not in panel._team_groups

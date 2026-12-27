@@ -19,8 +19,8 @@ import json
 
 import pytest
 
-from app.core.team import team_manager as tm_mod
-from app.core.store.session_store import SessionStore
+from plugins.tool_runtime.team import team_manager as tm_mod
+from plugins.session_storage.store.session_store import SessionStore
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def store(tmp_path):
     except Exception:
         pass
     SessionStore._instance = None
-    from app.utils.db_manager import DatabaseManager
+    from plugins.session_storage.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None
@@ -203,7 +203,7 @@ class TestTeamMembersColumnRoundtrip:
     def test_column_migration_and_roundtrip(self, store):
         """新库含 team_members 列；save→load 往返一致。"""
         # 新库建表即含 team_members（见 session_store create_table）
-        from app.core.store.session_store import SessionStore as SS
+        from plugins.session_storage.store.session_store import SessionStore as SS
 
         columns = store._db.get_table_info(SS.TABLE_NAME)
         col_names = [c.get("name", "") for c in columns]
@@ -333,7 +333,7 @@ class TestTeamMembersColumnRoundtrip:
         s = SessionStore(str(old_dir))
         assert s.is_initialized
         try:
-            from app.core.store.session_store import SessionStore as SS
+            from plugins.session_storage.store.session_store import SessionStore as SS
 
             columns = s._db.get_table_info(SS.TABLE_NAME)
             col_names = [c.get("name", "") for c in columns]
@@ -351,7 +351,7 @@ class TestMergeTeamMembersSnapshot:
     """第 2 层收口：合并条目 agent_names 含快照成员"""
 
     def _hm(self, store):
-        from app.utils.history_manager import HistoryManager
+        from plugins.session_storage.utils.history_manager import HistoryManager
 
         m = HistoryManager()
         m._session_store = store
@@ -361,7 +361,7 @@ class TestMergeTeamMembersSnapshot:
     def test_merge_team_members_include_manual_member_from_snapshot(self, store):
         """会话 agent 只有 leader/build，team_members 快照含 perf-tester →
         合并条目 agent_names 含 perf-tester（手动成员在历史可见）。"""
-        from app.utils.history_manager import HistoryManager
+        from plugins.session_storage.utils.history_manager import HistoryManager
 
         hm = self._hm(store)
         snap = json.dumps(["leader", "build", "perf-tester"], ensure_ascii=False)
@@ -458,7 +458,7 @@ class TestMergeTeamMembersSnapshot:
         聚合条目只统计有记录的 agent → 漏成员。此测试验证聚合侧兜底：
         任一成员会话携带 team_members 快照（含全部成员）即可补全。
         """
-        from app.utils.history_manager import HistoryManager
+        from plugins.session_storage.utils.history_manager import HistoryManager
 
         hm = self._hm(store)
         # 快照 = 全部成员（恢复时 _get_team_members_snapshot_json 落库的值）
@@ -521,7 +521,7 @@ class TestRestoreMemberSetUnion:
         T3 升级：复刻段改用新解析（parse_team_members_snapshot）+ 窗口计数
         算法（老格式纯名字快照按 agent 计 1 次，语义与修复前一致）。
         """
-        from app.main_widget import OpenAIChatToolWindow
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         hm = self._hm(store)
         snap = json.dumps(["leader", "perf-tester"], ensure_ascii=False)
@@ -550,7 +550,7 @@ class TestRestoreMemberSetUnion:
 
         # 复刻 _on_team_restore_requested 第 4 步（T3/T18 升级）：
         # by_agent 构建 + 最新会话快照解析 + 窗口计划（无 wid 老格式按 agent 去重）
-        from app.utils.history_manager import parse_team_members_snapshot
+        from plugins.session_storage.utils.history_manager import parse_team_members_snapshot
 
         by_agent = {}
         for session in member_sessions:
@@ -620,7 +620,7 @@ class TestRestoreMemberSetUnion:
         assert len(member_sessions) == 1
 
         # 复刻 _on_team_restore_requested 第 4 步（T3/T18）：最新会话快照 → 窗口计划
-        from app.utils.history_manager import parse_team_members_snapshot
+        from plugins.session_storage.utils.history_manager import parse_team_members_snapshot
 
         by_agent = {}
         for session in member_sessions:
@@ -655,7 +655,7 @@ class TestRestoreMemberSetUnion:
         assert len(window_plan) == 3, f"窗口计划共 3 个，实际 {window_plan}"
 
     def _hm(self, store):
-        from app.utils.history_manager import HistoryManager
+        from plugins.session_storage.utils.history_manager import HistoryManager
 
         m = HistoryManager()
         m._session_store = store

@@ -41,8 +41,8 @@ import pytest
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.main_widget import JUMP_SETTLE_MAX_TRIES, OpenAIChatToolWindow
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.main_widget import JUMP_SETTLE_MAX_TRIES, OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _make_win():
@@ -294,7 +294,7 @@ def _estimate_harness(viewport_range):
 
 def test_estimated_placeholder_compensates_above_batch(monkeypatch):
     """估算占位抬高视口上方批次时，value 同步补偿（下方内容不下移）。"""
-    monkeypatch.setattr("app.main_widget.delete_widgets_from_layout", lambda *a, **k: 0)
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.delete_widgets_from_layout", lambda *a, **k: 0)
     win, bar = _estimate_harness((2, 3))  # 批次 0 在视口上方
 
     removed = win._unload_batch(0, force=True)
@@ -306,7 +306,7 @@ def test_estimated_placeholder_compensates_above_batch(monkeypatch):
 
 def test_estimated_placeholder_does_not_shift_below_batch(monkeypatch):
     """批次在视口内/下方时不补偿：留高不影响当前阅读。"""
-    monkeypatch.setattr("app.main_widget.delete_widgets_from_layout", lambda *a, **k: 0)
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.delete_widgets_from_layout", lambda *a, **k: 0)
     win, bar = _estimate_harness((0, 1))
 
     removed = win._unload_batch(0, force=True)

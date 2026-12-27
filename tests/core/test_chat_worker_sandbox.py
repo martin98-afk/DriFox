@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """worker 层接入：sandbox_check_tool 元数据路由 + deny/confirm 语义"""
 
-from app.tools import sandbox
-from app.tools.sandbox import SandboxConfig, sandbox_check_tool
+from plugins.tool_runtime.toolkit import sandbox
+from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
 
 def _cfg(enabled=True):
@@ -62,8 +62,8 @@ def test_command_tool_network_escalates():
 def test_worker_denies_on_registry_failure(monkeypatch):
     from types import SimpleNamespace
 
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.tools import registry as registry_mod
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.tool_runtime.toolkit import registry as registry_mod
 
     def _boom():
         raise RuntimeError("registry unavailable")
@@ -78,7 +78,7 @@ def test_worker_denies_on_registry_failure(monkeypatch):
 
 
 def _call_backup(tool_name, arguments):
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     return OpenAIChatWorker._backup_delete_targets(object(), arguments)
 
@@ -95,7 +95,7 @@ def _make_cfg(tmp_path, trash_enabled, sandbox=False, delete_approval=False):
 
 def test_backup_moves_target_when_trash_enabled(tmp_path, monkeypatch):
     """垃圾桶开启：删除目标 move 进垃圾箱（与沙箱/删除审批开关无关）"""
-    from app.utils import app_paths as utils_mod
+    from plugins.foundation.utils import app_paths as utils_mod
 
     victim = tmp_path / "gone.txt"
     victim.write_text("precious", encoding="utf-8")
@@ -115,7 +115,7 @@ def test_backup_moves_target_when_trash_enabled(tmp_path, monkeypatch):
 
 def test_backup_noop_when_trash_disabled(tmp_path, monkeypatch):
     """垃圾桶关闭：不保留，删除即真删（不产生垃圾箱目录）"""
-    from app.utils import app_paths as utils_mod
+    from plugins.foundation.utils import app_paths as utils_mod
 
     victim = tmp_path / "gone.txt"
     victim.write_text("precious", encoding="utf-8")
@@ -133,7 +133,7 @@ def test_backup_noop_when_trash_disabled(tmp_path, monkeypatch):
 
 def test_backup_ignores_exempt_paths(tmp_path, monkeypatch):
     """删除豁免路径内的目标不进垃圾箱（豁免 = 完全不干预）"""
-    from app.utils import app_paths as utils_mod
+    from plugins.foundation.utils import app_paths as utils_mod
 
     data_dir = tmp_path / "appdata"
     monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: data_dir)
@@ -151,7 +151,7 @@ def test_backup_ignores_exempt_paths(tmp_path, monkeypatch):
 
 
 def test_backup_ignores_non_command_tools(tmp_path, monkeypatch):
-    from app.utils import app_paths as utils_mod
+    from plugins.foundation.utils import app_paths as utils_mod
 
     data_dir = tmp_path / "appdata"
     monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: data_dir)

@@ -28,7 +28,7 @@ class Controller(QObject):
 
     def __init__(self, base=None):
         super().__init__()
-        from app.plugins.sdk import get_app_data_dir
+        from drifox_zero.sdk import get_app_data_dir
 
         self.active = {}
         self.sides = {}

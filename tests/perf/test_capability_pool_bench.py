@@ -26,8 +26,8 @@ def bench(label, fn, n=2000):
 
 
 def main():
-    from app.plugins.capabilities.bootstrap import ensure_registered, reset_bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered, reset_bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     reset_bootstrap()
     reg = CapabilityRegistry.get_instance()
@@ -56,14 +56,14 @@ def main():
     print()
     print("=== 单次 UI 卡片 context 的建池次数 ===")
     # 统计一次 _build_card_context 路径上会走几次 build_pool
-    import app.plugins.registries.ui_plugin_registry as uir
+    import plugins.qt_frontend.ui_plugin_registry as uir
 
-    src_all = Path('app/plugins/registries/ui_plugin_registry.py').read_text(encoding='utf-8')
+    src_all = Path('plugins/qt_frontend/ui_plugin_registry.py').read_text(encoding='utf-8')
     for name in ('_capabilities_for', 'callback_context'):
         i = src_all.find(f'def {name}')
         seg = src_all[i:i + 1200]
         print(f"  {name}: build_pool 调用 {seg.count('build_pool(')} 次")
-    mw = Path('app/main_widget.py').read_text(encoding='utf-8')
+    mw = Path('plugins/qt_frontend/main_widget.py').read_text(encoding='utf-8')
     i = mw.find('def _build_ui_capabilities')
     print(f"  _build_ui_capabilities: build_pool {mw[i:i+800].count('build_pool(')} 次")
     i = mw.find('def _build_ui_services')

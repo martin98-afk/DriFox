@@ -14,7 +14,7 @@ import time
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from app.widgets.markdown_block_viewer import DiffViewWidget
+from plugins.qt_frontend.widgets.markdown_block_viewer import DiffViewWidget
 
 
 @pytest.fixture(scope="module")

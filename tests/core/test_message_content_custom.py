@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """message_content custom 块测试"""
 
-from app.core.conversation.message_content import (
+from plugins.conversation_engine.core.conversation.message_content import (
     content_to_markdown,
     ensure_content_blocks,
     group_messages_for_display,
@@ -119,7 +119,7 @@ def test_content_to_markdown_renders_custom_via_registry():
     ``get_instance()``，否则后续注册会落到旧实例上，而 ``content_to_markdown``
     内部再次 ``get_instance()`` 时拿到的是全新空实例，导致无法命中注册器。
     """
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry.get_instance()
     reg.reset()
@@ -150,7 +150,7 @@ def test_content_to_markdown_fallback_for_unregistered_type():
 def test_large_tool_preview_preserves_complete_json_values_inside_first_field():
     import orjson
 
-    from app.core.conversation.message_content import _safe_truncate_json_array_or_object, content_to_markdown
+    from plugins.conversation_engine.core.conversation.message_content import _safe_truncate_json_array_or_object, content_to_markdown
 
     # 特殊字符都在字符串内，显示预算可能落在引号或转义符中间。
     data = {"rows": [{"label": '键",]}\\', "i": i} for i in range(5000)]}

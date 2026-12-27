@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """项目切换联动（EV_PROJECT_CHANGED 派发助手）测试"""
 
-from app.core.infra.project_changed import dispatch_project_changed, is_active_window
+from plugins.foundation.infra.project_changed import dispatch_project_changed, is_active_window
 
 
 class _Sensitive:
@@ -39,14 +39,14 @@ def test_dispatch_isolates_exception():
 
 
 def test_is_active_window_passes_through_without_tab_manager(monkeypatch):
-    import app.widgets.tab_manager_window as tmw
+    import plugins.qt_frontend.widgets.tab_manager_window as tmw
 
     monkeypatch.setattr(tmw.TabManagerWindow, "get_instance", staticmethod(lambda: None))
     assert is_active_window("win_x") is True
 
 
 def test_is_active_window_filters_background_window(monkeypatch):
-    import app.widgets.tab_manager_window as tmw
+    import plugins.qt_frontend.widgets.tab_manager_window as tmw
 
     class _Win:
         _window_id = "win_active"
@@ -64,8 +64,8 @@ def test_is_active_window_filters_background_window(monkeypatch):
 
 def test_publish_project_changed_dedupes(monkeypatch):
     """同 (project, workdir) 重复同步只发一次；变化即发"""
-    from app.core.infra import ui_event_bus as bus_mod
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.foundation.infra import ui_event_bus as bus_mod
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     published = []
 
@@ -91,7 +91,7 @@ def test_publish_project_changed_dedupes(monkeypatch):
 
 def test_workbench_panel_dispatches_current_page(monkeypatch):
     """面板只对当前页派发；非当前页由切页 refresh_data 补刷"""
-    import app.widgets.workbench_panel as wbp
+    import plugins.qt_frontend.widgets.workbench_panel as wbp
 
     panel = wbp.WorkbenchPanel.__new__(wbp.WorkbenchPanel)  # 不跑 __init__，避免真实控件
     calls = []
@@ -106,7 +106,7 @@ def test_workbench_panel_dispatches_current_page(monkeypatch):
             return _Page()
 
     panel._stack = _Stack()
-    monkeypatch.setattr(wbp, "is_active_window", lambda _wid: True)
+    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: True)
 
     wbp.WorkbenchPanel._on_project_changed_event(
         panel, {"project": "项目B", "workdir": "D:/b", "window_id": "w1"}
@@ -116,7 +116,7 @@ def test_workbench_panel_dispatches_current_page(monkeypatch):
 
 def test_workbench_panel_skips_background_window(monkeypatch):
     """非活跃窗口的变更不派发（切回该窗口时由显示路径补刷）"""
-    import app.widgets.workbench_panel as wbp
+    import plugins.qt_frontend.widgets.workbench_panel as wbp
 
     panel = wbp.WorkbenchPanel.__new__(wbp.WorkbenchPanel)
     calls = []
@@ -131,7 +131,7 @@ def test_workbench_panel_skips_background_window(monkeypatch):
             return _Page()
 
     panel._stack = _Stack()
-    monkeypatch.setattr(wbp, "is_active_window", lambda _wid: False)
+    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: False)
 
     wbp.WorkbenchPanel._on_project_changed_event(panel, {"project": "项目B", "window_id": "w2"})
     assert calls == []
@@ -139,7 +139,7 @@ def test_workbench_panel_skips_background_window(monkeypatch):
 
 def test_registry_dispatches_only_visible_cards(monkeypatch):
     """可见且实现协议的卡片被调；隐藏卡片跳过"""
-    import app.plugins.registries.ui_plugin_registry as reg_mod
+    import plugins.qt_frontend.ui_plugin_registry as reg_mod
 
     reg = reg_mod.UIPluginRegistry.__new__(reg_mod.UIPluginRegistry)
     calls = []
@@ -165,7 +165,7 @@ def test_registry_dispatches_only_visible_cards(monkeypatch):
             "hidden": _Widget("hidden", False),
         }
     }
-    monkeypatch.setattr(reg_mod, "is_active_window", lambda _wid: True)
+    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: True)
 
     reg_mod.UIPluginRegistry._on_project_changed_event(
         reg, {"project": "项目C", "workdir": "D:/c", "window_id": "win_a"}
@@ -175,7 +175,7 @@ def test_registry_dispatches_only_visible_cards(monkeypatch):
 
 def test_registry_skips_background_window(monkeypatch):
     """非活跃窗口不派发"""
-    import app.plugins.registries.ui_plugin_registry as reg_mod
+    import plugins.qt_frontend.ui_plugin_registry as reg_mod
 
     reg = reg_mod.UIPluginRegistry.__new__(reg_mod.UIPluginRegistry)
     calls = []
@@ -190,7 +190,7 @@ def test_registry_skips_background_window(monkeypatch):
             calls.append(project)
 
     reg._card_widget_instances = {"win_b": {"card": _Widget()}}
-    monkeypatch.setattr(reg_mod, "is_active_window", lambda _wid: False)
+    monkeypatch.setattr("plugins.foundation.infra.project_changed.is_active_window", lambda _wid: False)
 
     reg_mod.UIPluginRegistry._on_project_changed_event(reg, {"project": "项目D", "window_id": "win_b"})
     assert calls == []

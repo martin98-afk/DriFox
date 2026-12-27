@@ -23,7 +23,7 @@ import time
 
 import pytest
 
-from app.core.services.plugin_host_service import run_on_main_thread
+from plugins.extension_host.host import run_on_main_thread
 
 
 def _serve_main(app, done: threading.Event, seconds: float = 3.0):
@@ -43,7 +43,7 @@ def test_main_thread_calls_directly(qapp):
 
 def test_worker_thread_waits_and_gets_result(qapp):
     """工作线程 wait=True → 回调在主线程执行，调用线程被阻塞到完成"""
-    from app.utils.info_bar_guard import install_guard
+    from plugins.foundation.utils.info_bar_guard import install_guard
 
     install_guard()  # 预热投递桥（等价于 main.py 的启动序列）
     got = {}
@@ -70,7 +70,7 @@ def test_worker_thread_waits_and_gets_result(qapp):
 
 def test_callback_exception_does_not_kill_and_reraises(qapp):
     """回调抛异常：不炸主线程，异常回抛给调用线程"""
-    from app.utils.info_bar_guard import install_guard
+    from plugins.foundation.utils.info_bar_guard import install_guard
 
     install_guard()
     box = {}
@@ -97,7 +97,7 @@ def test_callback_exception_does_not_kill_and_reraises(qapp):
 
 def test_fire_and_forget_returns_immediately(qapp):
     """wait=False → 立即返回 True，回调随后在主线程执行"""
-    from app.utils.info_bar_guard import install_guard
+    from plugins.foundation.utils.info_bar_guard import install_guard
 
     install_guard()
     ran = []
@@ -110,7 +110,7 @@ def test_fire_and_forget_returns_immediately(qapp):
 
 def test_timeout_returns_false(qapp):
     """主线程不泵事件 → 等待超时返回 False（调用方降级），不无限挂住"""
-    from app.utils.info_bar_guard import install_guard
+    from plugins.foundation.utils.info_bar_guard import install_guard
 
     install_guard()
     box = {}

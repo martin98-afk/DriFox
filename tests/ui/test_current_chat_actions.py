@@ -7,7 +7,7 @@ from PyQt5.QtCore import QPoint, QRect, QTimer, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QMenu, QPushButton
 
-from app.widgets.common_dialogs import ConfirmDialog
+from plugins.qt_frontend.widgets.common_dialogs import ConfirmDialog
 
 
 @pytest.mark.ui
@@ -54,7 +54,7 @@ def test_remove_current_chat(ui_session, qtbot, action, confirm):
 
 @pytest.mark.ui
 def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbot, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     tm, chat = ui_app["tm"], ui_session
     reg = UIPluginRegistry.get_instance()

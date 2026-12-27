@@ -263,7 +263,7 @@ def _notify_welcome_refresh() -> None:
 
     def _emit() -> None:
         try:
-            from app.plugins.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
+            from drifox_zero.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
 
             UIEventBus.get_instance().publish(EV_WELCOME_TAB_REFRESHED, mode_key=_WELCOME_TAB_MODE)
         except Exception as e:
@@ -504,13 +504,13 @@ def _register_sync_provider() -> None:
     """注册 云同步内容：助手信息 + 记忆跨设备同步。
 
     经能力池 ``sync.register`` 能力注册（按 manifest 声明授权裁剪），
-    不再直接 import app.core.sync.config_sync：
+    不再直接 import plugins.integrations.sync.config_sync：
     - 本地目录 = AssistantManager.root（<app_data>/assistant_hub）
     - 远端路径 = drifox/ext/assistant_hub.zip
     - 开启云同步后自动上传/下载；目录变更 watch 到自动上传。
     """
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         from assistant_hub_manager import AssistantManager
 
@@ -626,7 +626,7 @@ def _render_kv_tag_card(content: str, ctx: dict, skin: dict) -> str:
     """
     import html as _html
 
-    from app.plugins.sdk import scale_font_size
+    from drifox_zero.sdk import scale_font_size
 
     accent = skin["accent"]
     title_esc = _html.escape(skin["title"])

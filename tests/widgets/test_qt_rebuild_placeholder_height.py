@@ -3,13 +3,13 @@
 import pytest
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 @pytest.mark.parametrize("report_before_pin", [False, True])
 def test_qt_rebuild_releases_placeholder_height(qapp, monkeypatch, report_before_pin):
     """覆盖先装占位再渲染，以及同步渲染完成后才归还占位的两种时序。"""
-    monkeypatch.setattr("app.widgets.message_card._should_use_qt_renderer", lambda *a, **kw: True)
+    monkeypatch.setattr("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", lambda *a, **kw: True)
     container = QWidget()
     layout = QVBoxLayout(container)
     card = MessageCard(role="assistant", parent=container)

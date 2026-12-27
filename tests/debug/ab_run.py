@@ -26,10 +26,10 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 DEFAULT_FILES = [
-    "app/widgets/card_render_core.py",
-    "app/widgets/card_viewers.py",
-    "app/widgets/message_card.py",
-    "app/main_widget.py",
+    "plugins/qt_frontend/widgets/card_render_core.py",
+    "plugins/qt_frontend/widgets/card_viewers.py",
+    "plugins/qt_frontend/widgets/message_card.py",
+    "plugins/qt_frontend/main_widget.py",
 ]
 
 ENV_EXTRA = {

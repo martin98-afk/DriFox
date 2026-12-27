@@ -47,7 +47,7 @@ def _make_mcp_card():
     使用 __new__ + 手动补属性，只保留被测方法用到的 Python 侧状态，
     不触碰 Qt C++ 层（因此不会因未初始化 QObject 而崩溃）。
     """
-    from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
     card = _McpListBridge.__new__(_McpListBridge)
     # 信号用 mock 遮蔽（避免未初始化 QObject 上访问 pyqtSignal）
@@ -157,7 +157,7 @@ class TestGlobalCardController:
     """GlobalCardController 侧：_on_mcp_servers_toggled 不再全量刷新"""
 
     def test_on_mcp_servers_toggled_does_not_refresh(self):
-        from app.widgets.cards.global_card_controller import GlobalCardController
+        from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 
         cc = GlobalCardController.__new__(GlobalCardController)
         mcp_card = MagicMock()
@@ -171,7 +171,7 @@ class TestGlobalCardController:
     def test_no_servers_changed_connection_in_source(self):
         """源码中不再存在 serversChanged → _on_mcp_servers_toggled 的连接"""
         repo_root = Path(__file__).resolve().parent.parent.parent
-        src = (repo_root / "app" / "widgets" / "cards" / "global_card_controller.py").read_text(
+        src = (repo_root / "plugins" / "qt_frontend" / "widgets" / "cards" / "global_card_controller.py").read_text(
             encoding="utf-8"
         )
         assert "serversChanged.connect" not in src
@@ -179,7 +179,7 @@ class TestGlobalCardController:
     def test_mcp_card_switch_paths_have_no_emit(self):
         """旧 MCP 列表卡已迁能力页（Servo 网页）：源码中不再存在 serversChanged 信号/emit"""
         repo_root = Path(__file__).resolve().parent.parent.parent
-        src = (repo_root / "app" / "widgets" / "cards" / "settings" / "llm_settings_card.py").read_text(
+        src = (repo_root / "plugins" / "qt_frontend" / "widgets" / "cards" / "settings" / "llm_settings_card.py").read_text(
             encoding="utf-8"
         )
         assert "serversChanged" not in src

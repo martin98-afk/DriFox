@@ -1,0 +1,90 @@
+"""分发目录中系统服务插件的轻量索引。"""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+
+_root: Path | None = None
+
+
+def configure(directory: str | Path) -> None:
+    """显式选择随包插件所在的分发根。未配置时独立运行，不探测工作目录。"""
+    global _root
+    path = Path(directory).resolve(strict=True)
+    if path == _root:
+        return
+    if _root is not None or bundled.cache_info().currsize:
+        raise RuntimeError("必须在首次装配插件之前选择分发根")
+    _root = path
+
+
+def root() -> Path:
+    if _root is None:
+        raise RuntimeError("没有配置分发根")
+    return _root
+
+
+def trusted_path(directory: Path) -> bool:
+    """只有分发根下的原始目录有资格发布宿主级接口，清单 type 或同名副本不能提权。"""
+    base = root() / "plugins"
+    try:
+        actual = directory.resolve(strict=True)
+        return (
+            directory.name.isidentifier()
+            and not directory.name.startswith("_")
+            and actual == base.resolve() / directory.name
+            and not directory.is_symlink()
+            and (directory / "services/__init__.py").resolve(strict=True) == actual / "services/__init__.py"
+            and (directory / ".drifox-plugin/plugin.json").resolve(strict=True) == actual / ".drifox-plugin/plugin.json"
+        )
+    except OSError, RuntimeError:
+        return False
+
+
+def read_system(directory: Path) -> dict:
+    if not trusted_path(directory):
+        raise PermissionError(f"系统服务插件路径不可信 {directory}")
+    path = directory / ".drifox-plugin/plugin.json"
+    if path.stat().st_size > 256 * 1024:
+        raise ValueError(f"服务清单太大 {path}")
+    manifest = json.loads(path.read_bytes())
+    if not isinstance(manifest, dict) or manifest.get("name") != directory.name:
+        raise ValueError(f"服务插件目录与清单名称不一致 {directory}")
+    if not isinstance(manifest.get("system_services"), dict):
+        raise ValueError(f"缺少系统服务声明 {path}")
+    return manifest
+
+
+@lru_cache(maxsize=1)
+def bundled() -> dict[str, dict]:
+    """只读带系统服务入口的随包插件。普通插件的发现与门禁仍由 PluginManager 负责。"""
+    result = {}
+    if _root is None:
+        return result
+    base = root() / "plugins"
+    for entry in sorted(base.glob("*/services/__init__.py")):
+        path = entry.parent.parent
+        if not trusted_path(path):
+            continue
+        try:
+            result[path.name] = read_system(path)
+        except ValueError, OSError:
+            continue
+    return result
+
+
+@lru_cache(maxsize=1)
+def surfaces() -> dict[str, dict]:
+    declared = {"default": {}, "runtime": {}}
+    for owner, info in bundled().items():
+        for key, options in info["system_services"].get("surfaces", {}).items():
+            if key in declared:
+                raise ValueError(f"{owner} 重复声明入口 {key}")
+            declared[key] = options
+    return declared
+
+
+def primary_surface() -> str:
+    return next((key for key, options in surfaces().items() if options.get("primary")), "default")

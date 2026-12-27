@@ -4,10 +4,10 @@
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout
-from app.plugins.sdk import BodyLabel, LineEdit, MaskDialogBase
+from drifox_zero.sdk import BodyLabel, LineEdit, MaskDialogBase
 
-from app.plugins.sdk import Colors, font_size_css, readable_text_on
-from app.plugins.sdk import get_font_family_css
+from drifox_zero.sdk import Colors, font_size_css, readable_text_on
+from drifox_zero.sdk import get_font_family_css
 
 
 class RenameDialog(MaskDialogBase):

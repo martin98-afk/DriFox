@@ -2,8 +2,8 @@
 
 import pytest
 
-from app.widgets.servo_view import servo_host_path
-from app.widgets.workbench_start_page import WorkbenchStartPage
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.workbench_start_page import WorkbenchStartPage
 
 pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 
@@ -77,7 +77,7 @@ def test_refresh_preserves_grid_and_ime_selection(start_page, qtbot):
 
 
 def test_theme_and_view_release_preserve_current_catalog(start_page, qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     page, _, js = start_page
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
@@ -96,8 +96,8 @@ def test_empty_search_recent_pages_and_plugins(start_page, qtbot, monkeypatch, t
     from importlib import import_module
     from types import SimpleNamespace
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets import workbench_start_page as start
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets import workbench_start_page as start
 
     page, entries, js = start_page
     data = import_module("plugins.system-browser.ui.data")
@@ -143,7 +143,7 @@ def test_empty_search_recent_pages_and_plugins(start_page, qtbot, monkeypatch, t
 
 
 def test_only_focused_empty_search_shows_recent_dropdown(start_page, qtbot, monkeypatch):
-    from app.widgets import workbench_start_page as start
+    from plugins.qt_frontend.widgets import workbench_start_page as start
 
     page, entries, js = start_page
     monkeypatch.setattr(start, "_recent_plugins", lambda: ["workbench:0"])
@@ -178,8 +178,8 @@ def test_only_focused_empty_search_shows_recent_dropdown(start_page, qtbot, monk
 def test_late_history_does_not_reopen_dismissed_dropdown(start_page, qtbot, monkeypatch, dismiss):
     from types import SimpleNamespace
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets import workbench_start_page as start
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets import workbench_start_page as start
 
     page, _, js = start_page
     pending = []

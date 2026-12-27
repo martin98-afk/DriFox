@@ -17,7 +17,7 @@ import sys
 
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 def _ensure_qapp():
@@ -39,7 +39,7 @@ def _make_items(count=200):
 
 def _make_card(items):
     """创建挂载到可见窗口中的 CommandCard 并渲染"""
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     parent = QWidget()
     parent.resize(800, 600)
@@ -66,7 +66,7 @@ class TestVirtualization:
     def test_pool_size_bounded(self):
         """大量 items 渲染后池 widget 数量有上限（不随内容总数增长）"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import VIRTUAL_POOL_SIZE
+        from plugins.qt_frontend.widgets.cards.floating.command_card import VIRTUAL_POOL_SIZE
 
         items = _make_items(300)
         card = _make_card(items)
@@ -80,7 +80,7 @@ class TestVirtualization:
     def test_virtual_layout_offsets(self):
         """虚拟布局槽 y 偏移 = items(36px) + 分隔线(1px) 正确累加"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import ITEM_HEIGHT
+        from plugins.qt_frontend.widgets.cards.floating.command_card import ITEM_HEIGHT
 
         items = _make_items(200)
         card = _make_card(items)
@@ -99,7 +99,7 @@ class TestVirtualization:
     def test_scroll_binds_visible_window(self):
         """滚动后绑定槽始终在可见窗口（含缓冲）范围内"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import VIRTUAL_BUFFER_SLOTS
+        from plugins.qt_frontend.widgets.cards.floating.command_card import VIRTUAL_BUFFER_SLOTS
 
         items = _make_items(200)
         card = _make_card(items)
@@ -155,7 +155,7 @@ class TestVirtualization:
     def test_filter_reduces_and_restores(self):
         """过滤为子集再恢复，池复用且绑定正确"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import VIRTUAL_POOL_SIZE
+        from plugins.qt_frontend.widgets.cards.floating.command_card import VIRTUAL_POOL_SIZE
 
         items = _make_items(200)
         card = _make_card(items)
@@ -204,7 +204,7 @@ class TestVirtualization:
         _ensure_qapp()
         from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout
 
-        from app.widgets.cards.floating.command_card import CommandCard, CommandItemWidget
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, CommandItemWidget
 
         parent = QWidget()
         parent.resize(800, 600)

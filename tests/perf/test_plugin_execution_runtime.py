@@ -14,9 +14,9 @@ from time import perf_counter, sleep
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer, Qt
 
-from app.plugins.capabilities.providers import ui_core
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.utils.info_bar_guard import install_guard
+from plugins.foundation.capabilities import ui_core
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.foundation.utils.info_bar_guard import install_guard
 from tests.perf.plugin_compute_probe import _checksum
 from tests.perf.test_memory_budget import footprint_mb
 
@@ -145,7 +145,7 @@ def test_compute_heartbeat(qtbot, kind):
         if worker is not None:
             worker.shutdown()
     if kind == CPU:
-        from app.plugins.capabilities import execution
+        from plugins.foundation.capabilities import execution
 
         qtbot.waitUntil(lambda: not execution.snapshot()[1]["workers"], timeout=5000)
     gc.collect()
@@ -259,7 +259,7 @@ def test_plugin_generation_soak(qapp):
     try:
         for i in range(cycles):
             start = perf_counter()
-            with ExitStack() as cleanup, reg.stage_tool_reload("bench", cleanup) as publish:
+            with ExitStack() as cleanup, reg.stage_reload("bench", cleanup, surface="tool") as publish:
                 pool = _view(reg, BG)
                 branch = pool.branch(BG)
                 retired.append(weakref.ref(branch._scope))

@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from app.core.store import message_log
-from app.core.store.serde import serialize
-from app.core.store.session_store import SessionStore
-from app.plugins.registries.storage_registry import StorageRegistry
-from app.utils.db_manager import DatabaseManager
-from app.utils.history_manager import HistoryManager
+from plugins.session_storage.store import message_log
+from plugins.session_storage.store.serde import serialize
+from plugins.session_storage.store.session_store import SessionStore
+from plugins.session_storage.registries.storage_registry import StorageRegistry
+from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 @pytest.fixture

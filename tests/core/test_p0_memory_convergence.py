@@ -21,13 +21,13 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-import app.utils.history_manager as history_module
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.utils.history_manager import HistoryManager
+import plugins.session_storage.utils.history_manager as history_module
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_storage.utils.history_manager import HistoryManager
 
 
 def _make_manager(monkeypatch, tmp_path: Path) -> HistoryManager:
-    monkeypatch.setattr(history_module, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     manager = HistoryManager()
     manager._history_loaded = True

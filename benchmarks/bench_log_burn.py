@@ -47,7 +47,7 @@ BLOCK_MAX_MS = 50.0
 
 LOG_LINE = (
     "2026-12-13 03:00:00 | DEBUG | [bench] 模拟真实日志 "
-    "app.main_widget:_on_scroll_range_changed:21415 - "
+    "plugins.qt_frontend.main_widget:_on_scroll_range_changed:21415 - "
     "[scroll-yank] 上界收缩 max 18015→14003 越界 4012px hold=False "
     "keep_gap=False gap=0px follow=True away=False depth=0"
 )
@@ -166,7 +166,7 @@ def main() -> int:
     drain.start()
 
     # 复现修复前的行为：默认 stderr sink 保留 + 所有 sink 都允许同步降级
-    from app.core.infra import logging_setup as ls
+    from plugins.foundation.infra import logging_setup as ls
 
     orig_setup = ls.setup_logging
 

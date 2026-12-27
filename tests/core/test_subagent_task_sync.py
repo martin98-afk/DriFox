@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.workers.subagent_worker import SubAgentExecutor
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 # SubAgentManager 已迁 system-subagent 插件：按文件路径加载（插件不在包内），
 # 与运行时加载方式一致，避免测试依赖 core 的旧导出。

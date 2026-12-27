@@ -3,7 +3,7 @@
 import pytest
 from markdown import Markdown
 
-from app.widgets.render.block_render import _thread_markdown
+from plugins.qt_frontend.widgets.render.block_render import _thread_markdown
 
 
 @pytest.mark.parametrize(

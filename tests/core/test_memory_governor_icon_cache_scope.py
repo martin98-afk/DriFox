@@ -2,9 +2,9 @@
 """[E2-R] 会话清理范围回归：图标缓存不再随 _cleanup_global_lru_caches 摘除。
 
 两处图标缓存的键空间与会话完全无关：
-- app/utils/utils.py _ICON_CACHE：键=图标名，QIcon 持 _ThemeIconEngine
+- plugins/foundation/utils/utils.py _ICON_CACHE：键=图标名，QIcon 持 _ThemeIconEngine
   （paint 时按当前主题解析），清理只会导致下轮图标重载，零收益。
-- app/utils/provider_icons.py _ICON_CACHE：键含 provider 名与主题位，
+- plugins/qt_frontend/utils/provider_icons.py _ICON_CACHE：键含 provider 名与主题位，
   主题切换自动 miss 重解析，同样与会话无关。
 其余四处（渲染/token 估算/工具块渲染/render_helpers）保持清理不动。
 """
@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-_GOVERNOR = PROJECT_ROOT / "app" / "core" / "infra" / "memory_governor.py"
+_GOVERNOR = PROJECT_ROOT / "plugins" / "foundation" / "infra" / "memory_governor.py"
 
 def _cleanup_source() -> str:
     tree = ast.parse(_GOVERNOR.read_text(encoding="utf-8"))
@@ -39,7 +39,7 @@ def test_other_four_caches_kept():
     src = _cleanup_source()
     assert "clear_global_render_cache" in src
     assert "clear_session_token_caches" in src
-    assert "_render_tool_block_content" in src
+    assert "message_card.render_tool_block_content.cache_clear" in src
     assert "invalidate_render_caches" in src
 
 def test_session_switch_keeps_icon_cache_populated():
@@ -51,9 +51,9 @@ def test_session_switch_keeps_icon_cache_populated():
     pytest.importorskip("sip")
     from importlib import import_module
 
-    governor = import_module("app.core.infra.memory_governor")
-    utils_mod = import_module("app.utils.utils")
-    provider_mod = import_module("app.utils.provider_icons")
+    governor = import_module("plugins.foundation.infra.memory_governor")
+    utils_mod = import_module("plugins.qt_frontend.utils.appearance")
+    provider_mod = import_module("plugins.qt_frontend.utils.provider_icons")
 
     icon = utils_mod.get_icon("copy")
     assert not icon.isNull()

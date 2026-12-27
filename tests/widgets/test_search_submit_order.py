@@ -6,8 +6,8 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.message_search import MessageSearchBar
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.message_search import MessageSearchBar
 
 
 @pytest.mark.parametrize("reverse", [False, True])

@@ -177,10 +177,10 @@ def _install_layout_probes(stack_for: str = "") -> dict:
     stack_for: 指定标签时额外采样其 Python 调用栈指纹（前 800 次），
         用于回答「同一渲染后为何会连锁多次重排」。
     """
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
-    from app.widgets.message_card import MessageCard
-    from app.widgets.modules.chat_area_module import ChatMessageLayout
-    from app.widgets.splitter_corners import SplitterCornerController
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+    from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
 
     stats: dict[str, dict] = {}
     stacks: dict[str, int] = {}
@@ -235,7 +235,7 @@ def _install_warmup() -> None:
     的首次冷启动成本从首帧挪到启动期（仅诊断用）。"""
     from PyQt5.QtWidgets import QApplication
 
-    from app.widgets.markdown_block_viewer import CodeBlockWidget, RichTextLabel
+    from plugins.qt_frontend.widgets.markdown_block_viewer import CodeBlockWidget, RichTextLabel
 
     t0 = time.perf_counter()
     warm_code = CodeBlockWidget("def warm(x):\n    return x + 1\n", "python")
@@ -247,7 +247,7 @@ def _install_warmup() -> None:
 
 def _install_page_toggle(enabled: bool) -> None:
     """实验：关掉首帧分片渲染，对比同步一次性建块（仅诊断用）。"""
-    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
     if not enabled:
         MarkdownBlockViewer._should_page_body = lambda self, items: False
@@ -257,7 +257,7 @@ def _install_height_throttle(interval_ms: int) -> None:
     """实验：把卡片高度上报改为按间隔提交（setFixedHeight），定位「同帧连锁重排」。"""
     from PyQt5.QtCore import QTimer
 
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     def _throttled(self, h):
         self._unpin_layout_height()
@@ -316,7 +316,7 @@ def _install_block_probes() -> dict:
     注意：插桩本身给每次回调加 ~0.5µs Python 开销，块多时累计可达百 µs 级；
     看占比可以，看绝对值要和无插桩基线对照。
     """
-    import app.widgets.markdown_block_viewer as mbv
+    import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
 
     def make_probe(base, methods):
         ns = {}
@@ -842,7 +842,7 @@ def scene_layout(ctx: dict) -> dict:
 
     widgets = list(getattr(viewer, "_widgets", []))
     # ── 消融：逐类摘除/缩短块控件，定位正文布局成本落在哪类控件 ──
-    import app.widgets.markdown_block_viewer as _mbv
+    import plugins.qt_frontend.widgets.markdown_block_viewer as _mbv
 
     def _measure_body(rounds: int = 8) -> float:
         times = []
@@ -1001,8 +1001,8 @@ def scene_startup_input(ctx: dict) -> dict:
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication
 
-    from app.core.infra.memory_governor import freeze_startup_objects
-    from app.core.infra.startup_idle import StartupFreezeTimer
+    from plugins.foundation.infra.memory_governor import freeze_startup_objects
+    from plugins.foundation.infra.startup_idle import StartupFreezeTimer
 
     if QApplication.platformName() != "offscreen":
         raise RuntimeError("启动输入探针仅在离屏平台运行")
@@ -1079,7 +1079,7 @@ def main() -> int:
     else:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-    from app.utils.render_env import apply_render_env, default_config_path
+    from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     render_settings = apply_render_env(default_config_path())
 
@@ -1097,10 +1097,10 @@ def main() -> int:
     if args.live and platform_name != native_platform:
         raise RuntimeError(f"--live 需要 {native_platform}，当前 platformName={platform_name!r}")
 
-    from app.ui import Theme, setFontFamilies, setTheme
-    from app.utils.config import Settings
-    from app.widgets.tab_manager_window import TabManagerWindow
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.qt import Theme, setFontFamilies, setTheme
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     settings = Settings.get_instance()
     try:
@@ -1163,8 +1163,8 @@ def main() -> int:
 
     # startup_input 场景自己记录回收时刻，避免重复安装。
     if args.startup_idle and "startup_input" not in {s.strip() for s in args.scenes.split(",")}:
-        from app.core.infra.memory_governor import freeze_startup_objects
-        from app.core.infra.startup_idle import StartupFreezeTimer
+        from plugins.foundation.infra.memory_governor import freeze_startup_objects
+        from plugins.foundation.infra.startup_idle import StartupFreezeTimer
 
         def collect_startup() -> None:
             freeze_startup_objects()
@@ -1180,7 +1180,7 @@ def main() -> int:
     if args.warmup:
         _install_warmup()
     if args.no_height_report:
-        from app.widgets.message_card import MessageCard as _MC
+        from plugins.qt_frontend.widgets.message_card import MessageCard as _MC
 
         def _skip_height(self, h):
             self._unpin_layout_height()
@@ -1189,7 +1189,7 @@ def main() -> int:
         _MC._on_qt_viewer_height = _skip_height
     elif args.throttle_height_ms > 0:
         _install_height_throttle(args.throttle_height_ms)
-        from app.widgets.message_card import MessageCard as _MC2
+        from plugins.qt_frontend.widgets.message_card import MessageCard as _MC2
 
         _orig_h = _MC2._on_qt_viewer_height
         print(f"[probe] height throttle = {args.throttle_height_ms}ms", flush=True)

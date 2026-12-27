@@ -5,9 +5,9 @@ Run: pytest tests/plugins/test_local_mcp_capability.py -v
 """
 from unittest.mock import MagicMock
 
-from app.plugins.capabilities import catalog
-from app.plugins.capabilities.providers import mcp_core
-from app.plugins.contracts.capabilities import PoolContext
+from drifox_zero.capabilities import catalog
+from plugins.tool_runtime.capabilities import mcp_core
+from drifox_zero.contracts.capabilities import PoolContext
 
 
 def test_catalog_has_mcp_register():

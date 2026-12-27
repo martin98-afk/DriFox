@@ -34,7 +34,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.message_card import MessageCard  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
 
 
 # 打标：给当前所有顶层段落节点打 expando
@@ -86,7 +86,7 @@ def _strip_md(md: str) -> str:
 
 def run_case(name: str, md: str, chunk: int = 24, incremental: bool = True):
     # 模块级已 `from ... import INCREMENTAL_FINALIZE_ENABLED`，必须打到引用方
-    from app.widgets import card_viewers as cv
+    from plugins.qt_frontend.widgets import card_viewers as cv
 
     cv.INCREMENTAL_FINALIZE_ENABLED = incremental
     card = MessageCard("assistant")

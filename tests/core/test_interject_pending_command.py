@@ -17,8 +17,8 @@ import inspect
 import queue
 from types import SimpleNamespace
 
-import app.main_widget as mw
-from app.core.workers.chat_worker import OpenAIChatWorker
+import plugins.qt_frontend.main_widget as mw
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 
 class _FakeHookManager:

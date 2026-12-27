@@ -34,9 +34,10 @@ def _qapp():
 
 def _make_edit_card():
     """构造最小可用的 ProviderEditCard（绕开重型 _init_ui）"""
-    from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+    from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
     card = ProviderEditCard.__new__(ProviderEditCard)
+    card._disposed = False
     card._login_generation = 0
     card._login_running = False
     card._login_cancel = None
@@ -47,7 +48,7 @@ def _make_edit_card():
 
 class TestProviderLoginCancel:
     def test_hook_accepts_cancel_detects_kwarg(self):
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         def hook(cancel_event=None):
             return {}
@@ -55,13 +56,13 @@ class TestProviderLoginCancel:
         assert ProviderEditCard._hook_accepts_cancel(hook) is True
 
     def test_hook_accepts_cancel_rejects_plain_callable(self):
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         assert ProviderEditCard._hook_accepts_cancel(lambda: {}) is False
 
     def test_hook_accepts_cancel_supports_kwargs(self):
         """**kwargs 形式的钩子同样能接收 cancel_event"""
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         def hook(**kwargs):
             return {}
@@ -117,7 +118,7 @@ class TestProviderLoginCancel:
         card._login_cancel = ev
         card._login_running = True
 
-        with patch("app.ui.InfoBar"):
+        with patch("plugins.qt_frontend.qt.info_bar.InfoBar"):
             card._abort_login()
 
         assert ev.is_set() is True
@@ -133,7 +134,7 @@ class TestProviderLoginCancel:
 class TestAuthorizationCodeFlowCancel:
     def test_cancel_returns_immediately(self):
         """置位后 0.5s 内返回「授权已中止」，不必等满 timeout"""
-        from app.core.auth.base import CANCEL_MESSAGE, OAuthAppConfig, run_authorization_code_flow
+        from plugins.integrations.auth.base import CANCEL_MESSAGE, OAuthAppConfig, run_authorization_code_flow
 
         app_cfg = OAuthAppConfig(
             client_id="cid",
@@ -145,7 +146,7 @@ class TestAuthorizationCodeFlowCancel:
         cancel = threading.Event()
         cancel.set()
 
-        with patch("app.core.auth.base.webbrowser.open"):
+        with patch("plugins.integrations.auth.base.webbrowser.open"):
             started = time.monotonic()
             token_data, err = run_authorization_code_flow(app_cfg, timeout=60, cancel_event=cancel)
             elapsed = time.monotonic() - started

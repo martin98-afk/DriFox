@@ -100,7 +100,7 @@ for _n in os.listdir(_sp) if os.path.isdir(_sp) else []:
         except Exception:
             pass
             
-# 让子进程也能找到仓库根（benchmarks 脚本 import app.*）
+# 让子进程也能找到仓库根下的插件包
 _root = {root!r}
 if _root and _root not in sys.path:
     sys.path.insert(0, _root)

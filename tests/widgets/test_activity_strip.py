@@ -10,8 +10,8 @@
 
 from __future__ import annotations
 
-from app.core.conversation.activity import ActivityRow, ActivityState
-from app.widgets.activity_strip import ActivityStrip
+from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
 
 
 class FakePanel:
@@ -71,7 +71,7 @@ def _strip():
 def test_row_with_project_sets_project_icon():
     strip, panel, _ = _strip()
     strip.apply("s1", _row("s1", ActivityState.RUNNING, "语音入口", project="DriFox"))
-    from app.utils.project_meta import extract_project_initials
+    from plugins.foundation.utils.project_meta import extract_project_initials
 
     icon = panel.tabs[0]["project_icon"]
     assert icon is not None, "活动行必须带项目 icon（折叠窄条只显示这个方块）"

@@ -34,8 +34,8 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets.card_viewers import CodeWebViewer  # noqa: E402
-from app.widgets.render import BlockCache, RenderCtx  # noqa: E402
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx  # noqa: E402
 
 CHUNK = 200
 
@@ -82,7 +82,7 @@ def make_viewer(blocks, page, ctx_getter):
     return v
 
 def run(compact: bool, use_live: bool):
-    import app.widgets.card_viewers as cv
+    import plugins.qt_frontend.widgets.card_viewers as cv
 
     text_a = "这是第一段回答。" * 120       # 正文块（长）
     text_b = "第二个问题的答案。" * 200

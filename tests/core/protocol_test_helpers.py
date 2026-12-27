@@ -17,7 +17,9 @@ mock worker 的 `_build_api_request_kwargs` / `_process_response` / `_get_http_c
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Any, Optional, Tuple
+from unittest.mock import patch
 
 
 class FakeChatTransport:
@@ -59,28 +61,29 @@ class FakeStreamSink:
         return self._result
 
 
-class _RegistryGuard:
+class TemporaryChannel:
     """注册假实现并在退出时还原（防止污染其他测试）"""
 
-    def __init__(self, transport_registry, sink_registry) -> None:
-        self._transport_registry = transport_registry
-        self._sink_registry = sink_registry
+    def __init__(self, transport, sink=None) -> None:
+        from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
+        from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+
+        # unregister_source 只能删除测试源，同 ID 被覆盖的系统通道不会自动回来。
+        with ExitStack() as temporary:
+            for registry, item in ((TransportRegistry.get_instance(), transport), (StreamSinkRegistry.get_instance(), sink)):
+                if item is not None:
+                    field, = registry.reload_fields
+                    temporary.enter_context(patch.dict(getattr(registry, field)))
+                    registry.register(item, source="_test_fake")
+            self._restore = temporary.pop_all()
 
     def restore(self) -> None:
-        self._transport_registry.unregister_source("_test_fake")
-        self._sink_registry.unregister_source("_test_fake")
+        self._restore.close()
 
 
-def install_fake_chat_plugins(fake_client: Any, response_result: Tuple[bool, bool] = (True, True)) -> _RegistryGuard:
+def install_fake_chat_plugins(fake_client: Any, response_result: Tuple[bool, bool] = (True, True)) -> TemporaryChannel:
     """向两个注册表注入以 _test_fake 为 source 的假 transport / sink。
 
     id 与实际插件同名（"openai_chat"）——后续注册覆盖先注册，测试注入即生效。
     """
-    from app.plugins.registries.stream_sink_registry import StreamSinkRegistry
-    from app.plugins.registries.transport_registry import TransportRegistry
-
-    transport_registry = TransportRegistry.get_instance()
-    sink_registry = StreamSinkRegistry.get_instance()
-    transport_registry.register(FakeChatTransport(fake_client), source="_test_fake")
-    sink_registry.register(FakeStreamSink(response_result), source="_test_fake")
-    return _RegistryGuard(transport_registry, sink_registry)
+    return TemporaryChannel(FakeChatTransport(fake_client), FakeStreamSink(response_result))

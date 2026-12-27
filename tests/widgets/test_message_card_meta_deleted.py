@@ -29,7 +29,7 @@ import sys
 
 from PyQt5.QtWidgets import QApplication, QLabel
 
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _ensure_qapp():
@@ -120,7 +120,7 @@ def test_context_usage_indicator_guards_sip_deleted():
     import re
     from pathlib import Path
 
-    src_path = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+    src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
 
     targets = {}
@@ -137,7 +137,7 @@ def test_context_usage_indicator_guards_sip_deleted():
     func_src = textwrap.dedent(ast.unparse(targets["_on_ctx_usage_ready"]))
 
     # set_meta_info 调用前必须检查 _is_sip_deleted
-    assert re.search(r"_is_sip_deleted\s*\(", func_src), (
+    assert re.search(r"\.is_sip_deleted\s*\(", func_src), (
         "_on_ctx_usage_ready 必须调用 _is_sip_deleted 守卫（B 层防线）"
     )
     assert "set_meta_info" in func_src, "_on_ctx_usage_ready 必须调用 set_meta_info"
@@ -152,7 +152,7 @@ def test_send_fail_rollback_clears_current_card():
     import re
     from pathlib import Path
 
-    src_path = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
+    src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
     src = src_path.read_text(encoding="utf-8")
 
     # 定位 send 失败回滚分支（deleteLater 后紧跟 return 的分支）

@@ -3,7 +3,7 @@
 import json
 import time
 
-from app.plugins import kernel
+from drifox_zero import kernel
 from tools.eol_guard import write_text_keep_eol as write
 
 
@@ -70,7 +70,7 @@ def test_one_scan_for_two_components_and_failed_plugin_yields(plugin_reload_host
     svc._do_debounced_reload()
     assert scans == ["demo"] and calls == ["commands", "skills"]
     assert len(sent) == 1 and sent[0][0] == "demo" and sent[0][1]["commands"] and sent[0][1]["skills"]
-    monkeypatch.setattr("app.core.services.plugin_host_service.QTimer.singleShot", lambda ms, fn: timers.append(fn))
+    monkeypatch.setattr("plugins.extension_host.host.QTimer.singleShot", lambda ms, fn: timers.append(fn))
 
     def load(name, comp):
         if name == "a":
@@ -112,14 +112,14 @@ def test_restoring_dependency_while_dependents_are_already_queued(plugin_reload_
     svc._RELOAD_BUDGET_MS = 1000
     svc._pending_reload_targets = {("base", "__manifest__"), ("leaf", "skills"), ("middle", "skills")}
     timers = []
-    monkeypatch.setattr("app.core.services.plugin_host_service.QTimer.singleShot", lambda ms, fn: timers.append(fn))
+    monkeypatch.setattr("plugins.extension_host.host.QTimer.singleShot", lambda ms, fn: timers.append(fn))
     svc._do_debounced_reload()
     assert actions[3:] == [("base", True), ("middle", True), ("leaf", True)]
     assert not svc._pending_reload_targets and not timers
 
 
 def test_ui_discovery_applies_gates_and_only_registers_once(plugin_reload_host, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     pm, svc = plugin_reload_host
     svc._agent_manager = None
@@ -164,7 +164,7 @@ def test_full_scan_does_not_remove_or_cache_a_half_written_manifest(plugin_reloa
 
 
 def test_component_only_edits_skip_graph_evaluation_but_recheck_external_disable(plugin_reload_host, monkeypatch):
-    from app.plugins import plugin_deps
+    from drifox_zero import plugin_deps
 
     pm, svc = plugin_reload_host
     disabled = set()

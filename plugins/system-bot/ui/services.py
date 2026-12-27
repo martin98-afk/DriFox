@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from drifox_zero.sdk import use
 from loguru import logger
 
 from . import skills as host_skills
@@ -23,6 +24,8 @@ from .memory import LIMIT
 from .store import next_due
 from .store import now as _now
 from .store import uid as _id
+
+mcp_clients = use("service.tool_runtime:mcp_clients")
 
 PLUGIN_NAME = "system-bot"
 
@@ -218,7 +221,7 @@ class Services:
             raise ValueError("附件文件已丢失。") from error
 
     def models(self) -> list[dict[str, Any]]:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         providers = caps_for("provider.list", plugin=PLUGIN_NAME, surface="ui")
         enumerate_models = caps_for("model.enumerate", plugin=PLUGIN_NAME, surface="ui")
@@ -265,7 +268,7 @@ class Services:
                 return {"phase": "ready"}
             if channel == "team.appearance":
                 try:
-                    from app.plugins.sdk import caps_for
+                    from drifox_zero.sdk import caps_for
 
                     reader = caps_for("theme.read", plugin=PLUGIN_NAME, surface="ui")
                     theme: Any = reader() if callable(reader) else {}
@@ -697,7 +700,7 @@ class Services:
         if not value:
             return 0
         try:
-            from app.plugins.sdk import estimate_tokens
+            from drifox_zero.sdk import estimate_tokens
 
             return max(1, int(estimate_tokens(value)))
         except Exception:  # noqa: BLE001
@@ -705,7 +708,7 @@ class Services:
 
     @staticmethod
     def _secret_tools():
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("secret.read", plugin=PLUGIN_NAME, surface="ui")
         write = caps_for("secret.write", plugin=PLUGIN_NAME, surface="ui")
@@ -909,9 +912,9 @@ class Services:
         return {str(bot.get("id") or "") for bot in self.data["bots"]}
 
     def _connectors_locked(self) -> dict[str, Any]:
-        from app.tools.mcp_tools import MCPClientManager
 
-        native = MCPClientManager.get_instance().get_tool_schemas_by_server()
+
+        native = mcp_clients().get_tool_schemas_by_server()
         servers = []
         for item in self.data.get("mcpServers") or []:
             if not isinstance(item, dict):
@@ -958,10 +961,10 @@ class Services:
             self._save_locked()
             return {"deleted": server_id}
         if channel == "team.mcp.tools":
-            from app.tools.mcp_tools import MCPClientManager
+
 
             name = next(s["name"] for s in self.data["mcpServers"] if s["id"] == payload["serverId"])
-            schemas = MCPClientManager.get_instance().get_tool_schemas_by_server().get(name, [])
+            schemas = mcp_clients().get_tool_schemas_by_server().get(name, [])
             granted = self._bot(payload["botId"]).get("mcp", [])
             return [{"name": s["function"]["name"], "granted": s["function"]["name"] in granted} for s in schemas]
         raise ValueError("请先在 DriFox 中完成 MCP 连接。")
@@ -1008,7 +1011,7 @@ class Services:
 
     def _github_verify(self, token: str) -> str:
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             request = caps_for("net.http", plugin=PLUGIN_NAME, surface="ui")
             if not callable(request):
@@ -1116,7 +1119,7 @@ class Services:
         current = ""
         projects: list[dict[str, Any]] = []
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             resolved = caps_for("project.read", plugin=PLUGIN_NAME, surface="ui")
             api = resolved() if callable(resolved) else resolved
@@ -1134,7 +1137,7 @@ class Services:
             logger.debug("[DriFox Bot] 读取项目列表失败：{}", error)
         if not current:
             try:
-                from app.plugins.sdk import caps_for
+                from drifox_zero.sdk import caps_for
 
                 getter = caps_for("workdir.read", plugin=PLUGIN_NAME, surface="ui")
                 current = str(getter() or "") if callable(getter) else ""
@@ -1147,7 +1150,7 @@ class Services:
     def _plugins_locked(self) -> dict[str, Any]:
         plugins: list[dict[str, Any]] = []
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             api = caps_for("plugin.read", plugin=PLUGIN_NAME, surface="ui")
             api = api() if callable(api) else {}
@@ -1721,7 +1724,7 @@ class Services:
         except OSError as error:
             raise ValueError("文件不存在或无法访问。") from error
         try:
-            from app.plugins.sdk import caps_for
+            from drifox_zero.sdk import caps_for
 
             api = caps_for("file.open", plugin=PLUGIN_NAME, surface="ui")
             opener = api.get("open") if isinstance(api, dict) else None

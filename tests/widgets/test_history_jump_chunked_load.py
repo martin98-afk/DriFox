@@ -24,8 +24,8 @@ import pytest
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _make_win(batch_count: int = 60, visible_start: int | None = None, step: int = 8):
@@ -189,11 +189,11 @@ def test_remove_placeholder_hides_before_reparent(qapp):
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_detach_viewer_is_hidden_before_pool_takes_ownership(qapp, monkeypatch, shared):
-    from app.widgets.servo_view import chat_servo_owner
+    from plugins.qt_frontend.widgets.servo_view import chat_servo_owner
 
     monkeypatch.setenv("DRIFOX_SHARED_SERVO", "1" if shared else "0")
-    from app.widgets import message_card
-    from app.widgets.webview_pool import WebViewPool
+    from plugins.qt_frontend.widgets import message_card
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     container = QWidget()
     layout = QVBoxLayout(container)
@@ -384,7 +384,7 @@ def test_initial_history_keeps_distant_batches_as_restorable_slots(monkeypatch):
 
 
 def test_estimated_height_ignores_embedded_image_bytes(qapp):
-    from app.widgets.card_viewers import PlainTextViewer
+    from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
 
     win = _make_win()
     viewport = QWidget()
@@ -406,7 +406,7 @@ def test_estimated_height_ignores_embedded_image_bytes(qapp):
 
 
 def test_short_exchange_placeholder_fits_without_transient_scrollbar(qapp, monkeypatch):
-    from app.utils import design_tokens
+    from plugins.qt_frontend.utils import design_tokens
 
     monkeypatch.setattr(design_tokens, "get_ui_font_size", lambda: 16)
     monkeypatch.setattr(design_tokens, "scale_font_size", lambda size: size)
@@ -427,7 +427,7 @@ def test_short_exchange_placeholder_fits_without_transient_scrollbar(qapp, monke
 
 
 def test_short_reply_reserves_paragraph_spacing_without_a_full_blank_line(qapp, monkeypatch):
-    from app.utils import design_tokens
+    from plugins.qt_frontend.utils import design_tokens
 
     monkeypatch.setattr(design_tokens, "get_ui_font_size", lambda: 16)
     monkeypatch.setattr(design_tokens, "scale_font_size", lambda size: size)
@@ -490,7 +490,7 @@ def test_estimate_does_not_count_tool_result_body(qapp):
 
 def test_huge_tool_batch_estimate_stays_collapsed_size(qapp):
     """子代理会话式巨型批次（数十次调用、十几万字符）占位不超过千 px 量级。"""
-    from app.main_widget import _MAX_ESTIMATED_CARD_H
+    from plugins.qt_frontend.main_widget import _MAX_ESTIMATED_CARD_H
 
     win = _make_win()
     viewport = QWidget()
@@ -506,7 +506,7 @@ def test_huge_tool_batch_estimate_stays_collapsed_size(qapp):
 
 
 def test_estimate_preserves_empty_and_wrapped_lines(qapp, monkeypatch):
-    from app.utils import design_tokens
+    from plugins.qt_frontend.utils import design_tokens
 
     monkeypatch.setattr(design_tokens, "get_ui_font_size", lambda: 10)
     monkeypatch.setattr(design_tokens, "scale_font_size", lambda size: size)
@@ -520,7 +520,7 @@ def test_estimate_preserves_empty_and_wrapped_lines(qapp, monkeypatch):
 
 def test_grouped_tool_results_not_counted_as_tall_body(qapp):
     """旧行为（工具结果与正文共用正文上限顶到 16k）已废弃：历史卡折叠工具区。"""
-    from app.main_widget import _MAX_ESTIMATED_CARD_H
+    from plugins.qt_frontend.main_widget import _MAX_ESTIMATED_CARD_H
 
     win = _make_win()
     viewport = QWidget()

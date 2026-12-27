@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-SRC_ROOT = Path(__file__).resolve().parent.parent.parent / "app"
+SRC_ROOT = Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine"
 
 
 def _read_src(rel: str) -> str:
@@ -76,30 +76,47 @@ def test_hook_manager_async_event_encodes_session_id():
     assert "session_id" in method_src, "异步事件名必须编码触发时的 session_id（F1/W1-R2）"
 
 
-def test_backend_on_hook_finished_parses_and_checks_session_id():
-    """backend on_hook_finished 必须解析异步 session_id 并在预对话注入前校验。
+def test_backend_on_hook_finished_parses_and_checks_session_id(monkeypatch, qapp):
+    """后台回调只能投递给触发时的会话，不能污染后来绑定的窗口。"""
+    from unittest.mock import Mock
 
-    会话切换（当前 session != 触发时 session）→ 丢弃输出不注入。
-    """
-    src = _read_src("core/conversation/backend.py")
-    # on_hook_finished 是 __init__ 内的闭包：直接检查 _PRE_DIALOG_EVENTS 定义段
-    idx = src.index("_PRE_DIALOG_EVENTS =")
-    # 从该定义向前回溯到 on_hook_finished 闭包起点，向后取足够文本覆盖校验逻辑
-    seg_start = max(0, idx - 400)
-    seg_end = min(len(src), idx + 2600)
-    seg = src[seg_start:seg_end]
-    assert "async_session_id" in seg, "必须解析异步事件名携带的 session_id"
-    assert "session.session_id == async_session_id" in seg, (
-        "预对话异步注入前必须校验当前会话 == 触发时会话（不一致丢弃）"
-    )
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+
+    class CallbackReady(Exception):
+        pass
+
+    # 取真实入口登记的闭包，在启动延迟任务前停止。测试不创建额外聊天引擎。
+    capture = Mock(side_effect=CallbackReady)
+    monkeypatch.setattr(HookManager, "set_on_finished_callback", capture)
+    backend = ChatBackend(window_id="hook-routing-test")
+    with pytest.raises(CallbackReady):
+        backend.initialize(lambda: {})
+    finish = capture.call_args.args[0]
+    source, current = _make_session("session-a"), _make_session("session-b")
+    backend._ui_session_id = current.session_id
+    persist = Mock()
+    monkeypatch.setattr(backend, "_persist_runner_session", persist)
+    monkeypatch.setattr(backend, "get_current_session", lambda: current)
+    # 模拟解析到错误会话，必须再次核对 id 并丢弃。
+    monkeypatch.setattr(backend, "_session_by_id", lambda sid: current)
+    finish("__async__:SessionStart:session-a", "stale", True)
+    assert source.messages == current.messages == []
+    persist.assert_not_called()
+    monkeypatch.setattr(backend, "_session_by_id", lambda sid: source if sid == "session-a" else None)
+    finish("__async__:SessionStart:session-a", "accepted", True)
+    assert len(source.messages) == 1 and source.messages[0]["_hook_event"] == "SessionStart"
+    assert current.messages == []
+    persist.assert_called_once_with(source, asynchronous=True)
+    backend.deleteLater()
 
 
 # ──────────────────────────────────────────────
 # 行为级：on_hook_finished 校验逻辑（独立模拟）
 # ──────────────────────────────────────────────
 
-from app.core.conversation.backend import _inject_hook_to_session  # noqa: E402
-from app.core.conversation.chat_session import ChatSession  # noqa: E402
+from plugins.conversation_engine.core.conversation.backend import _inject_hook_to_session  # noqa: E402
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession  # noqa: E402
 
 
 def _make_session(sid: str) -> ChatSession:

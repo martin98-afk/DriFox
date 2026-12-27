@@ -24,9 +24,9 @@ import sys
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.conversation.message_content import normalize_message
-from app.widgets.message_card import extract_image_data_uris, plan_image_attachment_sources
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.qt_frontend.widgets.message_card import extract_image_data_uris, plan_image_attachment_sources
 
 
 def _data_uri_png() -> str:
@@ -71,7 +71,7 @@ def test_write_to_render_roundtrip():
     钉死"历史加载"路径的取值点 _render_message_to_card 中
     batch[0].get("_image_attachments")。
     """
-    from app.core.conversation.message_content import group_messages_for_display
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
 
     s = ChatSession(name="t")
     s.add_user_message("看图", _image_attachments=["D:/a.png"])
@@ -141,7 +141,7 @@ def test_plan_without_attachment_paths_uses_persisted_image_ref(monkeypatch, tmp
     persisted.mkdir(parents=True)
     image_path = persisted / "image.png"
     image_path.write_bytes(b"fake")
-    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     content = [
         {
             "type": "image_ref",
@@ -152,7 +152,7 @@ def test_plan_without_attachment_paths_uses_persisted_image_ref(monkeypatch, tmp
 
 
 def test_plan_rejects_persisted_image_ref_path_escape(monkeypatch, tmp_path):
-    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     content = [
         {
             "type": "image_ref",
@@ -191,7 +191,7 @@ def test_deferred_send_passes_image_attachments_to_engine():
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parent.parent.parent
-    src = (repo_root / "app" / "main_widget.py").read_text(encoding="utf-8")
+    src = (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
     tree = ast.parse(src, filename="main_widget.py")
     class_node = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "OpenAIChatToolWindow")
     finish = _find_nested_func(class_node, "_finish_deferred_send")

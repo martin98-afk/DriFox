@@ -8,17 +8,17 @@ from typing import Any, Dict, Optional
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     BodyLabel,
     CaptionLabel,
     StrongBodyLabel,
     SwitchButton,
     TransparentToolButton,
 )
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import bind_theme_qss, caps_for
+from drifox_zero.sdk import AppIcon
+from drifox_zero.sdk import bind_theme_qss, caps_for
 
-from app.utils.design_tokens import Colors, font_size_css
+from drifox_zero.sdk import Colors, font_size_css
 
 icons = caps_for("ui.icons", plugin="system-im", surface="ui") or AppIcon
 
@@ -37,9 +37,18 @@ _STATE_TEXT = {
 
 
 def _resolve_service() -> Optional[Any]:
-    from . import _service
+    from types import SimpleNamespace
 
-    return _service
+    control = caps_for("service.system-im:control", surface="ui")
+    if control is None:
+        return None
+    return SimpleNamespace(
+        get_status=lambda: control("status"),
+        start=lambda: control("start"),
+        stop=lambda: control("stop"),
+        set_platform_enabled=lambda pid, enabled: control("set_platform_enabled", pid, enabled),
+        restart_platform=lambda pid: control("restart_platform", pid),
+    )
 
 
 def _persist_service_enabled(enabled: bool) -> None:
@@ -232,12 +241,10 @@ class ImGatewaySettingsCard(QWidget):
 
     def _platform_defs(self) -> list:
         try:
-            from .core_loader import load_core
+            from types import SimpleNamespace
 
-            load_core()
-            from system_im_core.platforms import platforms as catalog
-
-            return catalog.list_platforms()
+            definitions = caps_for("service.system-im:platform_labels", surface="ui")
+            return [SimpleNamespace(platform_id=pid, display_name=title) for pid, title in definitions()] if definitions else []
         except Exception as e:  # noqa: BLE001 - 注册表不可用按无平台展示
             logger.debug(f"[system-im] 平台注册表查询失败: {e}")
             return []
@@ -333,6 +340,6 @@ class ImGatewaySettingsCard(QWidget):
 
     def refresh_style(self) -> None:
         """插件详情页主题刷新入口：重放本子树登记的主题 QSS"""
-        from app.plugins.sdk import replay_theme_qss
+        from drifox_zero.sdk import replay_theme_qss
 
         replay_theme_qss(self)

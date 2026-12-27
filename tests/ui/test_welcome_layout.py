@@ -8,8 +8,8 @@ from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QToolButton, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.project_tray import _ProjectMenu
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.project_tray import _ProjectMenu
 
 
 def _visible_menu(tray):
@@ -421,7 +421,7 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
 
 @pytest.mark.ui
 def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, ui_capture):
-    from app.widgets.message_card import _EmptyWelcomeViewer
+    from plugins.qt_frontend.widgets.message_card import _EmptyWelcomeViewer
 
     window = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -505,7 +505,7 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
 @pytest.mark.ui
 def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
     """反向点击、减少动效与首次发送共用真实输入框，截断引擎调度。"""
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     window = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -576,7 +576,7 @@ def test_home_position_before_plugins_load(ui_app, qtbot, monkeypatch):
     before = composer.geometry()
     assert before.width() <= 702 and before.bottom() < window.height() - 70
     assert window.new_session_btn is None
-    from app.widgets.welcome_fox import WelcomeFox
+    from plugins.qt_frontend.widgets.welcome_fox import WelcomeFox
 
     positions = []
     paint = WelcomeFox.paintEvent
@@ -603,7 +603,7 @@ def test_home_completions_and_plugin_share_anchor(ui_app, qtbot, monkeypatch, tm
     from PyQt5.QtCore import pyqtSignal
     from PyQt5.QtWidgets import QPlainTextEdit
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     class Panel(QPlainTextEdit):
         closed = pyqtSignal()

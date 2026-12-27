@@ -16,9 +16,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-pytest.importorskip("app.core.auth.base")
+pytest.importorskip("plugins.integrations.auth.base")
 
-from app.core.auth.base import (  # noqa: E402
+from plugins.integrations.auth.base import (  # noqa: E402
     OAuthAppConfig,
     _CallbackHandler,
     parse_error,
@@ -132,14 +132,14 @@ class TestCallbackServer:
 
     def test_start_callback_server_port_busy(self):
         """端口被占用（OSError）时返回 None"""
-        with patch("app.core.auth.base._CallbackHTTPServer") as mock_cls:
+        with patch("plugins.integrations.auth.base._CallbackHTTPServer") as mock_cls:
             mock_cls.side_effect = OSError("Address already in use")
             server = start_callback_server(18999)
             assert server is None
 
     def test_start_callback_server_generic_error(self):
         """非 OSError 异常应向上传播"""
-        with patch("app.core.auth.base._CallbackHTTPServer") as mock_cls:
+        with patch("plugins.integrations.auth.base._CallbackHTTPServer") as mock_cls:
             mock_cls.side_effect = RuntimeError("unexpected error")
             with pytest.raises(RuntimeError):
                 start_callback_server(18999)
@@ -194,11 +194,11 @@ class TestRunAuthorizationCodeFlow:
         token_resp.status_code = 200
         token_resp.json.return_value = {"access_token": "tok_xyz", "token_type": "bearer"}
 
-        with patch("app.core.auth.base.start_callback_server", return_value=mock_server), \
-             patch("app.core.auth.base.webbrowser.open"), \
-             patch("app.core.auth.base.stop_callback_server") as mock_stop, \
-             patch("app.core.auth.base.threading.Event.wait", return_value=None), \
-             patch("app.core.auth.base.requests.post", return_value=token_resp):
+        with patch("plugins.integrations.auth.base.start_callback_server", return_value=mock_server), \
+             patch("plugins.integrations.auth.base.webbrowser.open"), \
+             patch("plugins.integrations.auth.base.stop_callback_server") as mock_stop, \
+             patch("plugins.integrations.auth.base.threading.Event.wait", return_value=None), \
+             patch("plugins.integrations.auth.base.requests.post", return_value=token_resp):
             token_data, err = run_authorization_code_flow(self._app())
             assert token_data is not None
             assert token_data["access_token"] == "tok_xyz"
@@ -211,10 +211,10 @@ class TestRunAuthorizationCodeFlow:
         mock_server.auth_code = None
         mock_server.auth_error = None
 
-        with patch("app.core.auth.base.start_callback_server", return_value=mock_server), \
-             patch("app.core.auth.base.webbrowser.open"), \
-             patch("app.core.auth.base.stop_callback_server"), \
-             patch("app.core.auth.base.threading.Event.wait", return_value=None):
+        with patch("plugins.integrations.auth.base.start_callback_server", return_value=mock_server), \
+             patch("plugins.integrations.auth.base.webbrowser.open"), \
+             patch("plugins.integrations.auth.base.stop_callback_server"), \
+             patch("plugins.integrations.auth.base.threading.Event.wait", return_value=None):
             token_data, err = run_authorization_code_flow(self._app(), timeout=1)
             assert token_data is None
             assert "超时" in err
@@ -225,10 +225,10 @@ class TestRunAuthorizationCodeFlow:
         mock_server.auth_code = None
         mock_server.auth_error = "user denied"
 
-        with patch("app.core.auth.base.start_callback_server", return_value=mock_server), \
-             patch("app.core.auth.base.webbrowser.open"), \
-             patch("app.core.auth.base.stop_callback_server"), \
-             patch("app.core.auth.base.threading.Event.wait", return_value=None):
+        with patch("plugins.integrations.auth.base.start_callback_server", return_value=mock_server), \
+             patch("plugins.integrations.auth.base.webbrowser.open"), \
+             patch("plugins.integrations.auth.base.stop_callback_server"), \
+             patch("plugins.integrations.auth.base.threading.Event.wait", return_value=None):
             token_data, err = run_authorization_code_flow(self._app())
             assert token_data is None
             assert "授权失败" in err

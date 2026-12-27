@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import httpx
 from openai import APIError
 
-from app.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
 
 class _SignalStub:
@@ -69,6 +69,7 @@ def _make_worker(fake_client, hook_queue, monkeypatch):
     worker._api_messages_cache = None
     worker._api_messages_built = False
     worker._current_response = None
+    worker._current_tool_calls = {}
     worker._partial_content_backup = None
     worker._response_content_blocks = []
     worker._response_chunks = []
@@ -87,7 +88,7 @@ def _make_worker(fake_client, hook_queue, monkeypatch):
     worker._chat_transport = FakeChatTransport(fake_client)
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试退避不真睡（真实逻辑每 0.5s 检查一次取消/插话标志）
-    monkeypatch.setattr("app.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
     return worker
 
 

@@ -10,15 +10,15 @@ import httpx
 import openai
 import pytest
 
-from app.core.context.request import collect_summary
-from app.core.services import tool_selection
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.core.workers.subagent_worker import SubAgentExecutor
-from app.plugins.contracts.context_policy import SummaryRequest
-from app.plugins.contracts.request_control import RequestControl, RequestDeadline, UploadTimeout
-from app.plugins.contracts.stream_sink import StreamInterruptedError
-from app.plugins.registries.stream_sink_registry import StreamSinkRegistry
-from app.plugins.registries.transport_registry import TransportRegistry
+from plugins.conversation_engine.core.context.request import collect_summary
+from plugins.tool_runtime.runtime import tool_selection
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.conversation_engine.contracts.context_policy import SummaryRequest
+from plugins.conversation_engine.contracts.request_control import RequestControl, RequestDeadline, UploadTimeout
+from plugins.conversation_engine.contracts.stream_sink import StreamInterruptedError
+from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
+from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
 PROTOCOLS = ("anthropic_messages", "openai_chat", "openai_responses")
 MESSAGES = [{"role": "user", "content": "问题"}]
@@ -368,7 +368,7 @@ def test_cache_fallback_is_kept_on_transport_retry(protocols, monkeypatch, failu
 
 @pytest.mark.parametrize("exc", [UploadTimeout("请求体 413.0 KiB"), httpx.WriteTimeout(""), httpx.ReadTimeout("")])
 def test_timeout_classification_ignores_request_size(exc):
-    from app.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
+    from plugins.conversation_engine.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
 
     result = get_error_classifier().classify(exc)
     assert result.reason == FailoverReason.timeout
@@ -377,9 +377,9 @@ def test_timeout_classification_ignores_request_size(exc):
 
 
 def test_truncated_error_body_retains_status_and_delay(protocols, monkeypatch):
-    from app.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
-    from app.core.workers.error_handler.retry_helper import get_retry_delay
-    from app.plugins.contracts.request_control import TransportHTTPError
+    from plugins.conversation_engine.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
+    from plugins.conversation_engine.core.workers.error_handler.retry_helper import get_retry_delay
+    from plugins.conversation_engine.contracts.request_control import TransportHTTPError
 
     class Truncated(httpx.SyncByteStream):
         def __iter__(self):
@@ -401,8 +401,8 @@ def test_truncated_error_body_retains_status_and_delay(protocols, monkeypatch):
 @pytest.mark.parametrize("caller", ["approval", "plugin"])
 def test_background_text_must_finish_before_return(monkeypatch, caller, finish):
     from types import SimpleNamespace
-    from app.core.workers.approval_review import ApprovalReviewTask
-    from app.plugins.capabilities.providers.ui_core import _model_complete
+    from plugins.conversation_engine.core.workers.approval_review import ApprovalReviewTask
+    from plugins.conversation_engine.capabilities.ui_core import _model_complete
 
     cfg = config("openai_chat")
     decision = {"decision": "allow", "reason": "ok"}
@@ -443,8 +443,8 @@ def test_transport_reload_with_previous_sdk_exports(monkeypatch):
     import runpy
     from pathlib import Path
 
-    from app.plugins import sdk
-    from app.plugins.contracts import stream_sink
+    from drifox_zero import sdk
+    from plugins.conversation_engine.contracts import stream_sink
 
     monkeypatch.delitem(vars(sdk), "build_model_http_client", raising=False)
     monkeypatch.delitem(sdk._SYMBOLS, "build_model_http_client", raising=False)

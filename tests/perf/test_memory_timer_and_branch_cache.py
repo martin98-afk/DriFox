@@ -9,7 +9,7 @@
     历史说明：本文件早期同时覆盖 `_memory_timer`（标题栏 RSS 内存标签），
     该标签已按需求下线，相关用例移除，仅保留 _branch_cache 部分。
 
-(b) 本测试未修改任何业务代码，仅静态分析：用 pathlib 读取 app/main_widget.py 源码文本
+(b) 本测试未修改任何业务代码，仅静态分析：用 pathlib 读取 plugins/qt_frontend/main_widget.py 源码文本
     + re 匹配，不 import PyQt5、不实例化任何 GUI 对象。
 
 (c) 环境要求：pytest>=7 / Python3 / 对 app/ 源码有读权限 / 无需显示器 /
@@ -22,9 +22,9 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# [T22] 扫描目标已从 main_widget.py 迁至 app/utils/git_worktree.py：
+# [T22] 扫描目标已从 main_widget.py 迁至 plugins/foundation/utils/git_worktree.py：
 # 分支缓存随工作树插件化迁出主窗口（见 5f2cfcec），现由 GitWorktreeDetector 持有。
-SRC = REPO_ROOT / "app" / "utils" / "git_worktree.py"
+SRC = REPO_ROOT / "plugins" / "foundation" / "utils" / "git_worktree.py"
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +44,7 @@ def test_perf_branch_cache_has_eviction_and_cap(src_text: str):
     - 0bb59798 在 main_widget.py 引入 `_MAX_BRANCH_CACHE = 64` 条目上限 +
       `pop` 淘汰，本测试即为此固化；
     - 5f2cfcec 随工作树插件化把分支缓存迁出主窗口，最终落到
-      app/utils/git_worktree.py（GitWorktreeDetector）；
+      plugins/foundation/utils/git_worktree.py（GitWorktreeDetector）；
     - 迁移后**条目上限被有意替换为 TTL 有界**（`_CACHE_TTL = 30.0`，
       `git_worktree.py:141-151` 的 `_cache_get` 按 monotonic 时间戳判过期，
       另有 :430 处同类清理）。当前唯一的有界保证是 TTL，不再有 `_MAX_BRANCH*`

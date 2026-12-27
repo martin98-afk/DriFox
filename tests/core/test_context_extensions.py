@@ -5,10 +5,10 @@ from importlib import import_module
 
 import pytest
 
-from app.core.context.pipeline import ContextPipeline
-from app.core.context.request import RequestContext
-from app.core.context.view import ContextView
-from app.plugins.registries.context_policy_registry import ContextPolicyRegistry, PipelineLayout
+from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+from plugins.conversation_engine.core.context.request import RequestContext
+from plugins.conversation_engine.core.context.view import ContextView
+from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry, PipelineLayout
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def test_references_only_visible_earlier_identical_results(registry):
 
 
 def test_excerpt_round_trip_and_failed_write(registry, tmp_path, monkeypatch):
-    from app.core.tools.tool_result_persister import ToolResultPersister
+    from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
 
     tier = registry.tiers()["tool_excerpt"]
     raw = tier.preview_sample("ingest")["messages"]
@@ -110,7 +110,7 @@ def test_summary_and_checkpoint_replay(registry, monkeypatch):
 
 @pytest.mark.parametrize("key", ["task_state", "tool_repeat", "sensitive_text", "tool_excerpt"])
 def test_samples_actually_trigger(key, registry, monkeypatch, tmp_path):
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     add_compression(registry, monkeypatch)
     page = ContextPipelinePage.__new__(ContextPipelinePage)
@@ -148,7 +148,7 @@ def test_real_grep_format(registry, tmp_path):
 
 
 def test_session_retains_masked_checkpoint_until_edit(registry, monkeypatch):
-    from app.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 
     add_compression(registry, monkeypatch)
     raw = registry.tiers()["task_state"].preview_sample("send")["messages"]
@@ -171,8 +171,8 @@ def test_session_retains_masked_checkpoint_until_edit(registry, monkeypatch):
 @pytest.mark.parametrize("responses", [True, False])
 def test_actual_wire_prefix_after_append(registry, responses):
     import orjson
-    from app.plugins.contracts.message_serializer import SerializeContext
-    from app.plugins.contracts.model_adapter import ProtocolFlags
+    from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+    from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
 
     raw = registry.tiers()["tool_repeat"].preview_sample("send")["messages"]
     raw.insert(0, {"role": "user", "content": "api_key=demo_sensitive_token"})
@@ -192,8 +192,8 @@ def test_actual_wire_prefix_after_append(registry, responses):
 
 def test_review_cancel_keeps_input(registry, monkeypatch):
     from unittest.mock import MagicMock
-    from app.main_widget import OpenAIChatToolWindow
-    from app.widgets import context_review
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets import context_review
 
     box = MagicMock()
     monkeypatch.setattr(context_review, "QMessageBox", box)
@@ -232,7 +232,7 @@ def test_worker_filters_latest_input_and_tool_continuation(registry, monkeypatch
 
 
 def test_custom_text_sample_and_error_isolation(registry, monkeypatch):
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     tier = registry.tiers()["sensitive_text"]
     monkeypatch.setattr(tier, "preview_sample", "password=example_123!")
@@ -258,7 +258,7 @@ def test_custom_text_sample_and_error_isolation(registry, monkeypatch):
 
 
 def test_draft_preview_follows_step_and_keeps_sample_for_comparison(registry, monkeypatch):
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     page = ContextPipelinePage.__new__(ContextPipelinePage)
     page.__dict__.update(
@@ -299,7 +299,7 @@ def test_draft_preview_follows_step_and_keeps_sample_for_comparison(registry, mo
 
 
 def test_existing_steps_have_working_samples(registry, monkeypatch, tmp_path):
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     add_compression(registry, monkeypatch)
     for name in ("tool_offload", "tool_shape"):
@@ -338,8 +338,8 @@ def test_task_state_respects_decision_author_and_checkboxes():
 def test_log_excerpt_can_move_after_join_and_persist_order(registry, monkeypatch, tmp_path):
     from unittest.mock import MagicMock
 
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     for name in ("tool_normalize", "tool_shape", "tool_offload"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
@@ -386,7 +386,7 @@ def test_log_excerpt_can_move_after_join_and_persist_order(registry, monkeypatch
 def test_explicit_order_overrides_plugin_phases_and_preserves_guards(registry, monkeypatch):
     from unittest.mock import MagicMock
 
-    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     add_compression(registry, monkeypatch)
     page = ContextPipelinePage.__new__(ContextPipelinePage)
@@ -435,7 +435,7 @@ def test_repeat_before_compression_does_not_reference_an_earlier_group(registry,
 def test_custom_plugin_phase_only_sets_initial_position():
     from types import SimpleNamespace
 
-    from app.plugins.registries.context_policy_registry import ordered_tiers
+    from plugins.conversation_engine.registries.context_policy_registry import ordered_tiers
 
     tiers = [SimpleNamespace(id=key, order=10, pipeline_phase=phase) for key, phase in (("a", 1), ("b", -1), ("c", 0))]
     assert [tier.id for tier in ordered_tiers(tiers, ())] == ["b", "c", "a"]

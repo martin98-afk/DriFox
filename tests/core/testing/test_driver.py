@@ -24,7 +24,7 @@ def _make_tree(qtbot):
     """构造 三层控件树：window → grid → label/button/lineEdit。"""
     from PyQt5.QtWidgets import QGridLayout, QLineEdit, QPushButton, QWidget
 
-    from app.widgets.elided_label import _ElidedLabel
+    from plugins.qt_frontend.widgets.elided_label import _ElidedLabel
 
     win = QWidget()
     grid = QGridLayout(win)

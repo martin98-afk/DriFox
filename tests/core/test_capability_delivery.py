@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.services.capability_delivery import DeliveryReview, action_request
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins import sdk
-from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-from app.plugins.session_events import TurnEvents
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.tool_runtime.runtime.capability_delivery import DeliveryReview, action_request
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from drifox_zero import sdk
+from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.conversation_engine.session_events import TurnEvents
 from tests.core.test_capability_hint import _ssh, _worker
 from tests.core.test_capability_learning import lab as lab
 
@@ -168,7 +168,7 @@ def test_filtered_alternative_cannot_override_successful_direct_tool(lab, run):
 
 
 def test_late_title_suggestion_does_not_invalidate_completed_work(lab):
-    from app.core.services.capability_hint import title_job
+    from plugins.tool_runtime.runtime.capability_hint import title_job
 
     lab.add("vendor_alpha", "查询星沙履历")
     worker, events = _worker(lab, "更新本地组件")
@@ -187,7 +187,7 @@ def test_late_title_suggestion_does_not_invalidate_completed_work(lab):
 @pytest.mark.parametrize("management", [True, False])
 @pytest.mark.parametrize("plan", [(), ("other",), ("other", "next"), ("read", "next"), ("read", "edit", "extra")])
 def test_successful_worker_output_is_independent_of_suggestions(lab, run, monkeypatch, management, plan):
-    from app.core.services import capability_hint
+    from plugins.tool_runtime.runtime import capability_hint
 
     def wrong_hint(worker, events):
         events.review.expected = plan
@@ -310,7 +310,7 @@ def test_no_cross_turn_or_restricted_review(lab):
 
 
 def test_feedback_uses_failed_permission_results_only():
-    from app.core.services.capability_delivery import tool_feedback
+    from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
 
     rejected = {"success": False, "content": "Error: Permission denied by user. User feedback: private"}
     note = tool_feedback([rejected], None)

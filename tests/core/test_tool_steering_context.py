@@ -5,10 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.context.request import RequestContext
-from app.core.conversation.chat_session import ChatSession
-from app.core.infra.token_estimator import count_messages_tokens
-from app.plugins.session_events import TurnEvents, context_messages
+from plugins.conversation_engine.core.context.request import RequestContext
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.foundation.infra.token_estimator import count_messages_tokens
+from plugins.conversation_engine.session_events import TurnEvents, context_messages
 from tests.core.test_codex_context import CONFIG, SYSTEM, group, reply, settings as settings, user, wire
 
 

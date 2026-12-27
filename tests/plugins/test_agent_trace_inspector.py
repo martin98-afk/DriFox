@@ -8,9 +8,9 @@ import httpx
 import pytest
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
-from app.core.conversation.backend import ChatBackend
-from app.core.workers.chat_worker import OpenAIChatWorker
-from app.plugins.registries.transport_registry import TransportRegistry
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 from plugins.agent_trace.ui.field_inspector import FieldInspector
 from plugins.agent_trace.ui.trace_card import TraceCardWidget
 from plugins.agent_trace.ui.trace_collector import TraceCollector

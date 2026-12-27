@@ -2,8 +2,8 @@
 
 
 def test_personal_page_token_usage_card(qtbot, monkeypatch):
-    import app.utils.token_usage_stats as stats
-    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+    import plugins.session_storage.utils.token_usage_stats as stats
+    from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
 
     payload = {
         "start": "2025-12-21",
@@ -11,7 +11,7 @@ def test_personal_page_token_usage_card(qtbot, monkeypatch):
         "days": {"2026-12-20": [1200, 300]},
         "models": [["claude-sonnet-4-5", 1500]],
     }
-    monkeypatch.setattr("app.widgets.cards.settings.personal_info_page.login_available", lambda _: True)
+    monkeypatch.setattr("plugins.integrations.sync.repository.login_available", lambda _: True)
     monkeypatch.setattr(stats, "load_daily_usage", lambda *a, **k: payload)
 
     page = PersonalInfoPage()
@@ -25,8 +25,8 @@ def test_personal_page_token_usage_card(qtbot, monkeypatch):
 
 
 def test_personal_token_heat_palette_uses_theme_scheme(monkeypatch):
-    from app.widgets.cards.settings import web_settings_page as wsp
-    from app.widgets.cards.settings.web_pages import base, personal
+    from plugins.qt_frontend.widgets.cards.settings import web_settings_page as wsp
+    from plugins.qt_frontend.widgets.cards.settings.web_pages import base, personal
 
     schema = {"sections": [{"rows": [{"type": "personal", "key": "profile"}]}]}
     monkeypatch.setattr(wsp, "_is_dark", lambda: False)
@@ -41,8 +41,8 @@ def test_personal_token_heat_palette_uses_theme_scheme(monkeypatch):
 def test_personal_usage_reopens_without_duplicate_load_and_preserves_last_good_result(qtbot, monkeypatch):
     from PyQt5.QtGui import QShowEvent
 
-    from app.utils import token_usage_stats
-    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+    from plugins.session_storage.utils import token_usage_stats
+    from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
 
     payload = {"days": {"2026-12-20": [1200, 300]}, "cache": {"unknown": 1200}}
     calls = []
@@ -54,7 +54,7 @@ def test_personal_usage_reopens_without_duplicate_load_and_preserves_last_good_r
         return payload
 
     monkeypatch.setattr(token_usage_stats, "load_daily_usage", load)
-    monkeypatch.setattr("app.widgets.cards.settings.personal_info_page.login_available", lambda _: True)
+    monkeypatch.setattr("plugins.integrations.sync.repository.login_available", lambda _: True)
     page = PersonalInfoPage()
     qtbot.addWidget(page)
     page.snapshot()

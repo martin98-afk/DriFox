@@ -8,7 +8,7 @@ def test_sqlite_engine_interface(tmp_path, monkeypatch):
     """SqliteStorageEngine 暴露契约全部方法（空库基本读写）"""
     from importlib import import_module
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     # 隔离全局单例：SessionStore 是 _instance 单例（非 _instances dict）；
     # 测试前清空类级 _instance + 清掉 _initialized 哨兵，确保 db_dir 生效。
@@ -26,9 +26,9 @@ def test_sqlite_engine_interface(tmp_path, monkeypatch):
 def test_registry_fallback_default(tmp_path, monkeypatch):
     """注册 sqlite 插件引擎（系统插件路径）→ get_active 回落 sqlite"""
     from importlib import import_module
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.plugins.registries.storage_registry import StorageRegistry
+    from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     # SessionStore 是单例：不重置则本用例的 db_dir 被前一个用例的实例静默忽略
     monkeypatch.setattr(SessionStore, "_instance", None, raising=False)
@@ -41,9 +41,9 @@ def test_registry_fallback_default(tmp_path, monkeypatch):
 
 def test_plugin_engine_override(tmp_path, monkeypatch):
     from importlib import import_module
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.plugins.registries.storage_registry import StorageRegistry
+    from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     # SessionStore 单例：不重置则复用前面用例的库，本用例的 db_dir 会被静默忽略
     monkeypatch.setattr(SessionStore, "_instance", None, raising=False)
@@ -86,8 +86,8 @@ def test_sqlite_engine_implements_capabilities(tmp_path, monkeypatch):
     """SQLite 引擎声明全部可选能力（标题/计数/输入历史）"""
     from importlib import import_module
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.core.store.session_store import SessionStore
-    from app.plugins.contracts.storage import (
+    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.session_storage.contracts.storage import (
         InputHistoryCapability,
         SessionCountsCapability,
         SessionTitleCapability,
@@ -104,7 +104,7 @@ def test_sqlite_capability_methods_delegate(tmp_path, monkeypatch):
     """能力方法实际委托 SessionStore 同名方法（标题更新 / 计数 / 输入历史读写）"""
     from importlib import import_module
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     monkeypatch.setattr(SessionStore, "_instance", None, raising=False)
     engine = SqliteStorageEngine(db_dir=str(tmp_path))
@@ -121,7 +121,7 @@ def test_engine_without_capability_safe_degrades(tmp_path, monkeypatch):
     """无能力引擎：isinstance 探测为 False，消费方走降级分支（不炸）"""
     from importlib import import_module
     SqliteStorageEngine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine
-    from app.plugins.contracts.storage import SessionTitleCapability
+    from plugins.session_storage.contracts.storage import SessionTitleCapability
 
     class _PlainEngine:
         id = "plain"
@@ -150,7 +150,7 @@ def test_engine_without_capability_safe_degrades(tmp_path, monkeypatch):
     title_updated = engine.update_session_title("s1", "x") if isinstance(engine, SessionTitleCapability) else False
     assert title_updated is False
     # 对照：sqlite 引擎探测为 True
-    from app.core.store.session_store import SessionStore
+    from plugins.session_storage.store.session_store import SessionStore
 
     monkeypatch.setattr(SessionStore, "_instance", None, raising=False)
     sqlite_engine = SqliteStorageEngine(db_dir=str(tmp_path))

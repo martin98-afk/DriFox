@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.managers.plugin_manager import PluginManager
+from plugins.extension_host.managers.plugin_manager import PluginManager
 
 
 def _make_plugin(root: Path, name: str, min_host_version: str = None) -> Path:
@@ -35,6 +35,7 @@ def _scan(pm: PluginManager, plugin_dir: Path):
 def test_blocked_plugin_deps_not_injected(tmp_path):
     """min_host_version 不满足 → 插件被门禁拦截，deps 不进 sys.path。"""
     pm = PluginManager.__new__(PluginManager)
+    pm._plugins = {}
     plugin_dir = _make_plugin(tmp_path, "g3-blocked", min_host_version="999.0.0")
     snapshot = list(sys.path)
     try:
@@ -51,6 +52,7 @@ def test_blocked_plugin_deps_not_injected(tmp_path):
 def test_compatible_plugin_deps_injected(tmp_path):
     """兼容插件 → deps 正常注入（门禁放行路径不回归）。"""
     pm = PluginManager.__new__(PluginManager)
+    pm._plugins = {}
     plugin_dir = _make_plugin(tmp_path, "g3-allowed")
     snapshot = list(sys.path)
     try:

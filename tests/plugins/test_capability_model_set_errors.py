@@ -38,8 +38,8 @@ class _HostNoResolver(_Host):
 
 @pytest.fixture(autouse=True)
 def _fresh():
-    from app.plugins.capabilities import bootstrap
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
     bootstrap.reset_bootstrap()
@@ -49,8 +49,8 @@ def _fresh():
 
 
 def _pool(host, plugin="auto-fallback", declared=None):
-    from app.plugins.capabilities.bootstrap import ensure_registered
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     ensure_registered("ui")
     if declared is None:
@@ -100,7 +100,7 @@ def test_stream_errors_subscribes_and_receives(qapp):
 
 
 def test_stream_errors_release_disconnects(qapp):
-    from app.plugins.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
     be = _Backend()
     host = _Host(backend=be)
@@ -144,7 +144,7 @@ class _Queue:
 
 def _two_windows(monkeypatch):
     """建两个窗口 stub（宿主 a + 目标 b），让 ui_core 的窗口解析命中它们。"""
-    import app.plugins.capabilities.providers.ui_core as ui_core
+    import plugins.qt_frontend.capabilities.ui_core as ui_core
 
     host_a = _Host(target=("cfg-a", "model-a"), window_id="w-a")
     win_b = _Host(target=("cfg-b", "model-b"), window_id="w-b")
@@ -173,7 +173,7 @@ def test_model_set_unknown_window(qapp, monkeypatch):
 
 
 def test_session_send_redirects_to_window_id(qapp, monkeypatch):
-    import app.core.conversation.action_queue as aq
+    import plugins.conversation_engine.core.conversation.action_queue as aq
 
     host_a, win_b = _two_windows(monkeypatch)
     q = _Queue()

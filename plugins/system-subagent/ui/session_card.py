@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """子智能体会话卡（插件侧实现，右侧工作台）
 
-原 ``app/widgets/cards/settings/sub_agent_session_card.py``：自系统的 TOP 覆盖层
+原 ``plugins/qt_frontend/widgets/cards/settings/sub_agent_session_card.py``：自系统的 TOP 覆盖层
 迁到插件浮动卡槽位（右侧工作台），展示单个子智能体
 的完整运行日志（运行中按 logs_provider 轮询刷新）。
 
@@ -14,6 +14,22 @@
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+from drifox_zero.sdk import (
+    BaseSettingsCard,
+    Colors,
+    ComboBox,
+    ElidedLabel,
+    HoverMotion,
+    LineEdit,
+    PrimaryPushButton,
+    WebView,
+    get_font_family_css,
+    get_icon,
+    is_light_theme,
+    qcolor_from_token,
+    scale_font_size,
+    use,
+)
 from loguru import logger
 from PyQt5.QtCore import QPointF, Qt, QTimer
 from PyQt5.QtGui import QPainter, QPen, QPolygonF
@@ -29,11 +45,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import ComboBox, ElidedLabel, LineEdit, PrimaryPushButton, WebView, is_light_theme, qcolor_from_token
-from app.utils.design_tokens import Colors, scale_font_size
-from app.utils.utils import get_font_family_css, get_icon
-from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-from app.widgets.composer_buttons import HoverMotion
+extensions_capabilities = use("service.extension_host:capabilities")
+ui_window_services = use("service.qt_frontend:window_services")
 
 try:
     from .session_render import (
@@ -43,10 +56,7 @@ try:
         render_log_block,
     )
 except ImportError:  # pragma: no cover - 测试按单文件加载本模块
-    from app.utils.theme_manager import theme_manager
-    from app.widgets.card_render_core import get_pygments_css
-    from app.widgets.render.blocks import RenderCtx
-    from app.widgets.render.message_render import render_message
+    from drifox_zero.sdk import RenderCtx, get_pygments_css, render_message, theme_manager
 
     def _log_to_block(log_type, content, log):
         if log_type == "ai_response":
@@ -56,7 +66,13 @@ except ImportError:  # pragma: no cover - 测试按单文件加载本模块
         if log_type in ("tool_call", "tool_result", "tool_error"):
             name = str(content or "工具")
             if log_type == "tool_call":
-                return {"type": "tool_result", "name": name, "arguments": log.get("args") or {}, "result": "", "success": True}
+                return {
+                    "type": "tool_result",
+                    "name": name,
+                    "arguments": log.get("args") or {},
+                    "result": "",
+                    "success": True,
+                }
             return {
                 "type": "tool_result",
                 "name": name,
@@ -126,7 +142,7 @@ def _get_subagent_icon_html(icon_name: str = "设置-subagent", size: int = 18) 
     QtWebEngine 也按 CORS 拦截，页面上只剩破图占位。读不到资源时返回空串。
     """
     try:
-        from app.widgets.render_helpers import qrc_icon_data_uri
+        from drifox_zero.sdk import qrc_icon_data_uri
 
         uri = qrc_icon_data_uri(icon_name)
     except Exception:
@@ -178,6 +194,7 @@ _LOG_EVENT_TYPES = frozenset(
     {"progress", "thinking", "ai_response", "tool_call", "tool_result", "tool_error", "finish"}
 )
 
+
 def _result_is_failure(result: Any, error: Any, status: str = "") -> bool:
     """结果区是否按失败渲染：error 非空 / 终态为失败 / 正文是历史错误字符串。"""
     if str(error or "").strip():
@@ -186,17 +203,17 @@ def _result_is_failure(result: Any, error: Any, status: str = "") -> bool:
         return True
     return str(result or "").lstrip().startswith(_FAILED_RESULT_PREFIXES)
 
+
 def _current_facade():
     """取当前活跃窗口的子智能体门面与当前会话 id（插件未加载返回 (None, "")）。"""
     try:
-        from app.plugins.capabilities.resolve import active_main_widget
-        from app.plugins.registries.window_services import get_window_services
 
-        mw = active_main_widget()
+
+        mw = extensions_capabilities.active_main_widget()
         if mw is None:
             return None, ""
         window_id = str(getattr(mw, "_window_id", "") or "")
-        facade = get_window_services().get("subagent", window_id)
+        facade = ui_window_services.get_window_services().get("subagent", window_id)
         backend = getattr(mw, "backend", None)
         try:
             session = backend.get_current_session() if backend is not None else None
@@ -403,9 +420,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     return
                 extra["question_id"] = questions[labels.index(selected)]["event_id"]
                 action = "send"
-            response = facade.control_thread(
-                session_id, action, self._thread_id, message=message, **extra
-            )
+            response = facade.control_thread(session_id, action, self._thread_id, message=message, **extra)
             if response.get("task_ids"):
                 facade.show_session(response["turn_id"], self._agent_name)
                 feedback = ""
@@ -426,7 +441,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         """懒创建正常会话消息卡片（幂等）：首次 load 时建，隐藏时释放。"""
         if self._message_card is not None:
             return
-        from app.widgets.message_card import MessageCard
+        from drifox_zero.sdk import MessageCard
 
         self._message_card = MessageCard(
             role="assistant",
@@ -583,7 +598,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         for _ in range(50):
             try:
                 events = history(session_id, thread_id, after, 200)
-            except (AttributeError, TypeError, ValueError, RuntimeError):
+            except AttributeError, TypeError, ValueError, RuntimeError:
                 break
             if not events:
                 break
@@ -950,9 +965,9 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _align_composer(self):
         # 主输入卡上下各 8px 内边距，底部工具栏 44px。只跟随单行高度，避免草稿撑高右侧。
-        from app.plugins.capabilities.resolve import active_main_widget
 
-        editor = getattr(active_main_widget(), "input_area", None)
+
+        editor = getattr(extensions_capabilities.active_main_widget(), "input_area", None)
         measure = getattr(editor, "single_line_height", None)
         self._thread_controls.setMinimumHeight((measure() if callable(measure) else 44) + 16 + 44)
 
@@ -1086,7 +1101,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             content_sections_html += self._build_result_section(title, body, color, log_count)
 
         # ── 主题色变量 ──
-        from app.widgets.modules.message_bubble import ensure_bubble_contrast
+        from drifox_zero.sdk import ensure_bubble_contrast
 
         bg_color = ensure_bubble_contrast(Colors.ASSISTANT_CARD_BG, Colors.CONTENT_BG, "assistant")
         border_color = Colors.REALTIME_BORDER
@@ -1095,7 +1110,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         text_muted = Colors.TEXT_MUTED
         accent_color = Colors.REALTIME_ACCENT
 
-        from app.utils.design_tokens import chat_font_family
+        from drifox_zero.sdk import chat_font_family
 
         _font_name = chat_font_family()
 
@@ -1579,7 +1594,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             <span>{label}</span>
             <span class="log-time">{time_str}</span>
         </div>
-        <div class="log-content{' log-block' if is_block else ''}">{content_html}</div>
+        <div class="log-content{" log-block" if is_block else ""}">{content_html}</div>
     </div>
 </div>"""
 
@@ -1638,7 +1653,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 限制超长内容的显示，防止 DOM 过大导致卡顿
         if log_type in ("thinking", "ai_response") and len(content) > 10000:
             escaped = self._escape_html(content[:10000])
-            return f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>', False
+            return (
+                f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>',
+                False,
+            )
 
         escaped = self._escape_html(content)
 

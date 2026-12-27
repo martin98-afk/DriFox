@@ -14,7 +14,7 @@ import sys
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 def _ensure_qapp():
@@ -42,7 +42,7 @@ _SUBSET_NO_DESC = _ITEMS_NO_DESC[:17]
 
 def _make_card(items=None):
     """创建 CommandCard 并用 _ITEMS 初始化缓存"""
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     card = CommandCard()
     src = items if items is not None else _ITEMS
@@ -67,8 +67,8 @@ def _widget_for_item(card, item_idx):
 def _card_with_tooltip():
     """创建 CommandCard，让 tooltip 可见（选中第一个有描述的 item）"""
     from PyQt5.QtWidgets import QWidget, QVBoxLayout
-    from app.widgets.cards.floating.command_card import CommandCard
-    from app.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
 
     parent = QWidget()
     parent.setLayout(QVBoxLayout())
@@ -113,7 +113,7 @@ class TestCommandCardDivider:
         描述多长都不会挤占列表剩余空间。
         """
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -131,7 +131,7 @@ class TestCommandCardDivider:
     def test_incremental_false_full_render(self):
         """incremental=False 全量渲染应有正确数量的 dividers"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -153,7 +153,7 @@ class TestCommandCardDivider:
     def test_incremental_true_fresh(self):
         """incremental=True 首次渲染（不经 False）应有正确 dividers"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -170,7 +170,7 @@ class TestCommandCardDivider:
     def test_incremental_true_same_items(self):
         """incremental=True + items 未变 → 走快速路径，dividers 不变"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -199,7 +199,7 @@ class TestCommandCardDivider:
     def test_filter_then_back_to_full(self):
         """过滤子集 → 恢复全集，dividers 数量先降后升"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -240,7 +240,7 @@ class TestCommandCardDivider:
         列表底部留白。修复后 visible = min(item_count, MAX_VISIBLE_ITEMS)。
         """
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -266,7 +266,7 @@ class TestCommandCardDivider:
         高度 5*36 + 2 = 182，底部 72px 空槽。修复后 visible = min(5, 8) = 5，card = 182。
         """
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -296,7 +296,7 @@ class TestCommandCardDivider:
     def test_apply_list_height_many_items(self):
         """总 items 数 > MAX_VISIBLE_ITEMS 时高度上限正确"""
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -317,7 +317,7 @@ class TestCommandCardDivider:
         回归：窗口很矮时，列表 + 气泡不应挤掉输入框/聊天区，且气泡不占列表空间。
         """
         _ensure_qapp()
-        from app.widgets.cards.floating.command_card import (
+        from plugins.qt_frontend.widgets.cards.floating.command_card import (
             MAX_VISIBLE_ITEMS,
             ITEM_HEIGHT,
         )
@@ -352,8 +352,8 @@ class TestCommandCardDivider:
         from PyQt5.QtGui import QColor, QPalette
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
 
-        from app.widgets.cards.floating.command_card import CommandCard, _qcolor_from_rgba
-        from app.utils.design_tokens import Colors
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard, _qcolor_from_rgba
+        from plugins.qt_frontend.utils.design_tokens import Colors
 
         Colors.refresh()
         parent = QWidget()
@@ -404,7 +404,7 @@ class TestCommandCardDivider:
         import html as html_mod
 
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from app.widgets.cards.floating.command_card import CommandCard
+        from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         parent = QWidget()
         parent.setLayout(QVBoxLayout())

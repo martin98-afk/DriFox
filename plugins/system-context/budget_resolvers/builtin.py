@@ -15,9 +15,9 @@ from collections import OrderedDict
 from hashlib import md5
 from typing import Any, Dict
 
-from app.plugins.sdk import cfg_ratio, count_messages_tokens
-from app.plugins.sdk import resolve_context_limit, resolve_max_output_tokens
-from app.plugins.contracts.context_policy import BudgetResult
+from drifox_zero.sdk import cfg_ratio, count_messages_tokens
+from drifox_zero.sdk import resolve_context_limit, resolve_max_output_tokens
+from drifox_zero.sdk import BudgetResult
 
 SYSTEM_PROMPT_RESERVE_RATIO = 0.15
 MIN_HISTORY_BUDGET_RATIO = 0.60

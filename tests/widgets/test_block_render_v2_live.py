@@ -28,8 +28,8 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
-from app.widgets.card_viewers import CodeWebViewer
-from app.widgets.render import BlockCache, RenderCtx, diff_message, live_key, render_message
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, diff_message, live_key, render_message
 
 
 def _ensure_qapp():
@@ -197,7 +197,7 @@ def test_reasoning_active_block_uses_live_tail(monkeypatch):
 
 
 def test_reasoning_live_active_detection(monkeypatch):
-    from app.widgets.card_viewers import CodeWebViewer as _V
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer as _V
 
     v = _make_viewer(monkeypatch, [])
 
@@ -487,7 +487,7 @@ def test_skeleton_scripts_compile(tmp_path):
         assert r.stdout.strip() == "OK", r.stdout
 
 def test_skeleton_stays_inline_when_script_cannot_be_cached(monkeypatch):
-    from app.widgets.render import web_skeleton
+    from plugins.qt_frontend.widgets.render import web_skeleton
 
     def unwritable_directory(*args, **kwargs):
         raise OSError("read-only")

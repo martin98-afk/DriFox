@@ -1,0 +1,384 @@
+"""在现有控件上应用安全的属性差异。跨窗口保留文档、信号、会话和输入法状态。"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from collections import Counter, defaultdict
+
+from PyQt5 import sip
+from PyQt5.QtCore import Qt, QThread
+from PyQt5.QtWidgets import QAbstractButton, QApplication, QLabel, QLayout, QWidget
+
+# 仅回放纯展示属性。绝不重跑构造函数、连接信号、清空输入、打开文件或触发点击。
+_READERS = {
+    "setText": "text",
+    "setToolTip": "toolTip",
+    "setPlaceholderText": "placeholderText",
+    "setWindowTitle": "windowTitle",
+    "setAccessibleName": "accessibleName",
+    "setAccessibleDescription": "accessibleDescription",
+    "setStatusTip": "statusTip",
+    "setStyleSheet": "styleSheet",
+    "setSpacing": "spacing",
+    "setVerticalSpacing": "verticalSpacing",
+    "setHorizontalSpacing": "horizontalSpacing",
+    "setContentsMargins": "contentsMargins",
+    "setMinimumSize": "minimumSize",
+    "setMaximumSize": "maximumSize",
+    "setMinimumWidth": "minimumWidth",
+    "setMaximumWidth": "maximumWidth",
+    "setMinimumHeight": "minimumHeight",
+    "setMaximumHeight": "maximumHeight",
+    "setFixedSize": "size",
+    "setFixedWidth": "width",
+    "setFixedHeight": "height",
+}
+_BUILDERS = {"__init__", "setup_ui", "setupUi", "init_ui", "initUI", "_init_ui", "_setup_ui", "build"}
+_REFRESH = {
+    "refresh_theme",
+    "_refresh_theme",
+    "_apply_theme",
+    "_apply_style",
+    "_apply_styles",
+    "_adjust_height_to_content",
+    "_apply_agent_combo_style",
+    "_apply_bottom_input_stack_style",
+    "_update_style",
+    "refresh_live",
+}
+
+
+def _target(node, aliases):
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id)
+    if isinstance(node, ast.Attribute):
+        base = _target(node.value, aliases)
+        if base is not None:
+            return base + (node.attr,)
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "layout" and not node.args and not node.keywords:
+            base = _target(node.func.value, aliases)
+        elif (
+            isinstance(node.func, ast.Name)
+            and node.func.id in {"QVBoxLayout", "QHBoxLayout", "QGridLayout", "QStackedLayout", "QFormLayout"}
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            base = _target(node.args[0], aliases)
+        else:
+            return None
+        if base is not None:
+            return base + ("layout()",)
+    return None
+
+
+def _value(node):
+    """支持字面值及只内插颜色常量的 QSS；不求值源码中的函数、属性描述符和表达式。"""
+    if isinstance(node, ast.Constant) and type(node.value) in (str, int):
+        return node.value
+    if not isinstance(node, ast.JoinedStr):
+        return None
+    from .utils.design_tokens import Colors
+
+    parts = []
+    for part in node.values:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            parts.append(part.value)
+            continue
+        if not isinstance(part, ast.FormattedValue) or part.conversion != -1 or part.format_spec is not None:
+            return None
+        ref = part.value
+        if not (
+            isinstance(ref, ast.Attribute)
+            and isinstance(ref.value, ast.Name)
+            and ref.value.id == "Colors"
+            and ref.attr.isupper()
+        ):
+            return None
+        color = vars(Colors).get(ref.attr)
+        if type(color) is not str:
+            return None
+        parts.append(color)
+    return "".join(parts)
+
+
+def _properties(method, receiver):
+    """只追踪能静态定位到原控件的展示属性，不求值表达式或重跑构造。"""
+    seen = defaultdict(int)
+    aliases = {receiver: ()}
+    parents = {}
+    if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return
+    # 只传播一次直接赋值的字面量。分支赋值、重复绑定和动态计算都交给控件自己的刷新方法。
+    writes = Counter(
+        n.id for n in ast.walk(method) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
+    )
+    literals = {}
+    for stmt in method.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+            if isinstance(call.func, ast.Name) and call.func.id == "install_hover_tooltip" and len(call.args) == 2:
+                # 复用已安装的悬停过滤器。它从控件的 toolTip() 读文本，不能重复安装。
+                path, setter, args = _target(call.args[0], aliases), "setToolTip", call.args[1:]
+            elif not isinstance(call.func, ast.Attribute) or call.keywords:
+                continue
+            elif call.func.attr == "setObjectName" and isinstance(call.func.value, ast.Name) and len(call.args) == 1:
+                # 局部变量不保存在 host 上。只允许在明确的父控件下按唯一名称重新定位。
+                local, name = call.func.value.id, _value(call.args[0])
+                if local in parents and isinstance(name, str) and name:
+                    aliases[local] = parents[local] + (("child", name),)
+                continue
+            elif call.func.attr in _READERS:
+                path, setter, args = _target(call.func.value, aliases), call.func.attr, call.args
+            else:
+                continue
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+            if isinstance(target, ast.Name):
+                if writes[target.id] == 1 and (literal := _value(stmt.value)) is not None:
+                    literals[target.id] = literal
+                # 局部变量 layout = QVBoxLayout(host.card) 指向已有布局。
+                binding = _target(stmt.value, aliases)
+                parents.pop(target.id, None)
+                if binding is None:
+                    aliases.pop(target.id, None)
+                    if isinstance(stmt.value, ast.Call) and stmt.value.args:
+                        parent = _target(stmt.value.args[-1], aliases)
+                        if parent is not None:
+                            parents[target.id] = parent
+                else:
+                    aliases[target.id] = binding
+                continue
+            if (
+                not isinstance(stmt.value, ast.Call)
+                or not isinstance(stmt.value.func, ast.Name)
+                or stmt.value.func.id not in {"QLabel", "QPushButton", "QCheckBox", "QRadioButton", "_ElidedLabel"}
+                or not stmt.value.args
+            ):
+                continue
+            path, setter, args = _target(target, aliases), "setText", stmt.value.args[:1]
+        else:
+            continue
+        values = tuple(literals.get(arg.id) if isinstance(arg, ast.Name) else _value(arg) for arg in args)
+        if path is None or not values or None in values:
+            continue
+        key = (path, setter)
+        seen[key] += 1
+        yield (*key, seen[key]), values
+
+
+def _delta(change, receiver="self"):
+    if receiver == "self" and change.name not in _BUILDERS:
+        # 不能把点击、发送、异常等分支中的状态当作控件初始属性。
+        if change.name not in vars(change.owner).get("live_ui_builders", ()):
+            return
+    before = dict(_properties(change.before, receiver))
+    after = dict(_properties(change.after, receiver))
+    for key in dict.fromkeys((*after, *before)):
+        if before.get(key) != after.get(key):
+            token = (change.owner, change.name, *key)
+            yield key[0], key[1], before.get(key), after.get(key), token
+
+
+def _restore_size(target, low, high, size):
+    if not sip.isdeleted(target):
+        target.setMinimumSize(low)
+        target.setMaximumSize(high)
+        target.resize(size)
+
+
+def _restore_property(target, setter, old):
+    if not sip.isdeleted(target):
+        getattr(target, setter)(old)
+
+
+def _text_label(widget):
+    return isinstance(widget, QAbstractButton) or (
+        isinstance(widget, QLabel) and widget.pixmap() is None and widget.movie() is None
+    )
+
+
+def _label_text(widget):
+    # 省略标签实际显示的只是原文片段，不能拿片段做更新判断或恢复内容。
+    from .widgets.elided_label import _ElidedLabel
+
+    return widget._full_text if isinstance(widget, _ElidedLabel) else widget.text()
+
+
+def _remember_presentation(widget, undo):
+    """自定义刷新可能中途抛错。保存当前显示状态，不写回任何可编辑的正文。"""
+    undo.callback(_restore_size, widget, widget.minimumSize(), widget.maximumSize(), widget.size())
+    for setter in (
+        "setStyleSheet",
+        "setToolTip",
+        "setWindowTitle",
+        "setAccessibleName",
+        "setAccessibleDescription",
+        "setStatusTip",
+        "setContentsMargins",
+    ):
+        undo.callback(_restore_property, widget, setter, getattr(widget, _READERS[setter])())
+    if _text_label(widget):
+        undo.callback(_restore_property, widget, "setText", _label_text(widget))
+    if hasattr(widget, "placeholderText") and hasattr(widget, "setPlaceholderText"):
+        undo.callback(_restore_property, widget, "setPlaceholderText", widget.placeholderText())
+
+
+def _apply(widget, path, setter, previous, args, token, undo):
+    target = widget
+    for part in path:
+        if isinstance(target, (QWidget, QLayout)) and sip.isdeleted(target):
+            return
+        if isinstance(part, tuple):
+            if not isinstance(target, QWidget):
+                return
+            matches = target.findChildren(QWidget, part[1], Qt.FindDirectChildrenOnly)
+            if len(matches) != 1:
+                return
+            target = matches[0]
+        elif part == "layout()" and isinstance(target, QWidget):
+            target = target.layout()
+        else:
+            target = getattr(target, part, None)
+        if target is None:
+            return
+    if not isinstance(target, (QWidget, QLayout)) or sip.isdeleted(target):
+        return
+    if setter == "setText" and (not _text_label(target) or vars(target).get("_hl_queries")):
+        return
+    read, write = getattr(target, _READERS[setter], None), getattr(target, setter, None)
+    if not callable(read) or not callable(write):
+        return
+    current = _label_text(target) if setter == "setText" else read()
+    # 标题、标签和按钮可能处于发送中或已展示了动态业务内容。
+    if setter == "setText" and previous is None and current:
+        return
+    if previous and setter in {"setWindowTitle", "setToolTip", "setText"} and current != previous[0]:
+        return
+    size = setter.startswith(("setFixed", "setMinimum", "setMaximum")) and isinstance(target, QWidget)
+    restore = _restore_size if size else _restore_property
+    old = (target.minimumSize(), target.maximumSize(), target.size()) if size else (setter, current)
+    # 还原在线新增又被撤销的语句。只存 Qt 值，不保存指向宿主或其他窗口的引用。
+    defaults = vars(target).setdefault("_live_ui_defaults", {})
+    if args is None and token not in defaults:
+        return
+    undo.callback(restore, target, *old)
+    if args is None:
+        original = defaults.pop(token)
+        undo.callback(defaults.__setitem__, token, original)
+        restore(target, *original)
+    else:
+        if previous is None and token not in defaults:
+            defaults[token] = old
+            undo.callback(defaults.pop, token, None)
+        write(*args)
+
+
+def _refresh_styles(widget, bindings, undo):
+    """只调用显式声明的无参样式方法。目标必须是当前实例已经持有的子控件。"""
+    for attr, method in bindings:
+        target = vars(widget).get(attr)
+        if not isinstance(target, QWidget) or sip.isdeleted(target) or not widget.isAncestorOf(target):
+            continue
+        style = getattr(widget, method)()
+        if not isinstance(style, str):
+            raise TypeError(f"{type(widget).__name__}.{method} 必须返回样式字符串")
+        previous = target.styleSheet()
+        if style != previous:
+            undo.callback(_restore_property, target, "setStyleSheet", previous)
+            target.setStyleSheet(style)
+
+
+def _refresh_modules(widget, affected, undo):
+    """按每个窗口实际装配的模块实例刷新，覆盖模块保持自己的实现。"""
+    for module in tuple(vars(widget).get("_mounted_ui_modules", {}).values()):
+        changes = affected.get(type(module), ())
+        globals_changed = affected.get(type(module).__module__, ())
+        if changes or globals_changed:
+            from .widgets.live_row import refresh_rows
+
+            refresh_rows(widget, module, (*changes, *globals_changed), undo)
+        if not changes:
+            continue
+        for change in changes:
+            if change.name == "build":
+                for delta in _delta(change, "host"):
+                    _apply(widget, *delta, undo)
+        refresh_live = getattr(module, "refresh_live", None)
+        if callable(refresh_live):
+            refresh_live(widget, undo=undo)
+        widget.updateGeometry()
+        widget.update()
+
+
+def refresh(changes, undo):
+    """源码更新后按实际类型刷新所有存活实例。控件可实现 refresh_live 处理结构性变化。"""
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
+    if QThread.currentThread() is not app.thread():
+        raise RuntimeError("界面更新必须在 Qt 主线程执行")
+    affected = defaultdict(list)
+    global_style = False
+    for item in changes:
+        if isinstance(item.owner, type):
+            affected[item.owner].append(item)
+        elif item.owner is item.module:
+            affected[item.module.__name__].append(item)
+        if item.module.__name__.endswith((".design_tokens", ".theme_style", ".theme_mode", ".appearance")):
+            global_style = True
+    widgets = tuple(app.allWidgets())
+    by_type = defaultdict(list)
+    for widget in widgets:
+        if not sip.isdeleted(widget):
+            _refresh_modules(widget, affected, undo)
+            by_type[type(widget)].append(widget)
+    for cls, instances in by_type.items():
+        relevant = [item for base in cls.__mro__ for item in affected.get(base, ())]
+        if not relevant and not (global_style and cls.__module__.startswith(__package__ + ".")):
+            continue
+        styles = tuple(
+            binding for base in cls.__mro__ if base in affected for binding in vars(base).get("live_ui_styles", ())
+        )
+        properties = [
+            delta
+            for item in relevant
+            if isinstance(item.after, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for delta in _delta(item)
+        ]
+        methods = {item.name for item in relevant} & _REFRESH
+        if hasattr(cls, "refresh_live"):
+            methods = {"refresh_live"}
+        if global_style and hasattr(cls, "refresh_theme"):
+            methods.add("refresh_theme")
+        for widget in instances:
+            if sip.isdeleted(widget):
+                continue
+            captured = False
+            for name in sorted(methods):
+                fn = getattr(widget, name, None)
+                if not callable(fn) or inspect.iscoroutinefunction(fn):
+                    continue
+                try:
+                    signature = inspect.signature(fn)
+                    kwargs = {"undo": undo} if name == "refresh_live" and "undo" in signature.parameters else {}
+                    signature.bind(**kwargs)
+                except TypeError, ValueError:
+                    continue
+                if not captured:
+                    _remember_presentation(widget, undo)
+                    captured = True
+                if name == "refresh_theme" and hasattr(widget, "_last_color_key"):
+                    undo.callback(setattr, widget, "_last_color_key", widget._last_color_key)
+                    widget._last_color_key = None
+                fn(**kwargs)
+                if sip.isdeleted(widget):
+                    break
+            if sip.isdeleted(widget):
+                continue
+            for delta in properties:
+                _apply(widget, *delta, undo)
+            _refresh_styles(widget, styles, undo)
+            widget.updateGeometry()
+            widget.update()

@@ -28,7 +28,7 @@ import subprocess
 
 import pytest
 
-from app.utils.git_worktree import GitWorktreeDetector
+from plugins.foundation.utils.git_worktree import GitWorktreeDetector
 
 
 def _git(cwd, *args):

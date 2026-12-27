@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from app.core.infra import token_estimator as te
+from plugins.foundation.infra import token_estimator as te
 
 
 @pytest.fixture(autouse=True)

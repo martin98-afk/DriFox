@@ -27,8 +27,8 @@ from PyQt5 import sip
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from app.main_widget import OpenAIChatToolWindow
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 def _make_win():
@@ -139,7 +139,7 @@ def test_unload_batch_still_unloads_rendered_batch(qapp):
 
 
 def test_memory_pressure_preserves_reply_between_tool_iterations(qapp):
-    from app.core.infra.memory_governor import _gate_soft_unload
+    from plugins.foundation.infra.memory_governor import _gate_soft_unload
 
     win = _make_win()
     container = QWidget()
@@ -242,7 +242,7 @@ def test_prefetch_restores_only_nearest_batch_in_scroll_direction(qapp):
 
 
 def test_restore_resumes_in_current_viewport(qapp, monkeypatch):
-    import app.main_widget as mw_mod
+    import plugins.qt_frontend.main_widget as mw_mod
 
     win = _make_restore_win((2, 3))
     win._has_recent_user_scroll_input = lambda: True
@@ -309,7 +309,7 @@ def test_scroll_sync_uses_sync_restore_for_in_view_placeholders():
     行为测覆盖不了 100ms 防抖时序，用源码锁定关键分派关系：
     相交 → `_restore_placeholders_in_viewport()`；仅邻域 → timer 提前启动。
     """
-    with open("app/main_widget.py", encoding="utf-8") as f:
+    with open("plugins/qt_frontend/main_widget.py", encoding="utf-8") as f:
         src = f.read()
     start = src.index("def _sync_visible_cards_on_scroll(")
     body = src[start : src.index("def _restore_card_now(", start)]
@@ -323,7 +323,7 @@ if __name__ == "__main__":
 
 @pytest.mark.parametrize("recent", [True, False])
 def test_slow_placeholder_yields_even_for_scene_replay(qapp, monkeypatch, recent):
-    import app.main_widget as mw_mod
+    import plugins.qt_frontend.main_widget as mw_mod
 
     win = _make_restore_win((1, 3))
     win._has_recent_user_scroll_input = lambda: recent
@@ -345,7 +345,7 @@ def test_slow_placeholder_yields_even_for_scene_replay(qapp, monkeypatch, recent
 
 
 def test_idle_restore_stops_after_slow_card_and_rechecks_range(qapp, monkeypatch):
-    import app.main_widget as mw_mod
+    import plugins.qt_frontend.main_widget as mw_mod
 
     win = _make_restore_win((1, 2))
     clock = [0.0]

@@ -8,7 +8,7 @@
 - 搜索筛选 / 单条删除 / 清空全部
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 stdlib 完成
 """
 
@@ -39,7 +39,7 @@ from loguru import logger
 
 # 记录同步可在独立进程导入，只有界面依赖宿主 SDK。
 try:
-    from app.plugins.sdk import (
+    from drifox_zero.sdk import (
         Animations,
         AppIcon,
         IconWidget,
@@ -51,8 +51,8 @@ try:
         qcolor_from_token,
         retarget,
     )
-except ModuleNotFoundError as exc:
-    if exc.name not in {"app", "app.plugins", "app.plugins.sdk"}:
+except ImportError as exc:
+    if exc.name not in {"drifox_zero", "drifox_zero.sdk"}:
         raise
     _TYPE_ICONS = {}
     _TYPE_ICON_FALLBACK = None

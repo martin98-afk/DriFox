@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Telegram 试点迁移收官后验证：manager/config 零平台分支 + 6 def 齐备（社区仓）。
 
-E2 Task 4：TelegramAdapter 迁出 app/gateway/adapters/telegram.py 至
+E2 Task 4：TelegramAdapter 迁出 plugins/integrations/gateway/adapters/telegram.py 至
 plugins/system/gateways/telegram.py（register 暴露 GatewayPlatformDef）。
 manager/config 仅对 Telegram 走 registry 优先；其余 5 平台保留旧内置段。
 
@@ -33,14 +33,14 @@ class TestNoHardcodedPlatformBranches:
 
     def test_manager_no_platform_if_chain(self):
         """manager.py 不再硬编码 'if/elif platform == Platform.<X>' 段"""
-        src = inspect.getsource(__import__("system_im_core.manager", fromlist=["x"]))
+        src = inspect.getsource(__import__("im_services.core.manager", fromlist=["x"]))
         assert "if platform == Platform." not in src, "manager.py 仍存在 'if platform == Platform.X' 硬编码分支"
         assert "elif platform == Platform." not in src, "manager.py 仍存在 'elif platform == Platform.X' 硬编码分支"
 
     def test_config_module_removed(self):
         """GatewayConfigHelper 已删（平台配置由插件自管，宿主无配置结构）"""
         with pytest.raises(ModuleNotFoundError):
-            __import__("system_im_core.config", fromlist=["x"])
+            __import__("im_services.core.config", fromlist=["x"])
 
 
 class TestAdaptersPackageDeleted:
@@ -49,7 +49,7 @@ class TestAdaptersPackageDeleted:
     def test_adapters_package_deleted(self):
         import os
 
-        assert not os.path.exists("app/gateway/adapters"), "app/gateway/adapters/ 仍存在——Task 5 须整目录删除"
+        assert not os.path.exists("plugins/integrations/gateway/adapters"), "plugins/integrations/gateway/adapters/ 仍存在——Task 5 须整目录删除"
 
 
 # 6 个内置平台 id（与 drifox-plugins2/plugins/gateway-*/ 一一对应）
@@ -58,7 +58,7 @@ BUILTIN_IDS = ["wecom", "dingtalk", "telegram", "discord", "feishu", "slack"]
 
 def _load_all_from_plugins2(plugins2_root: str):
     """从社区仓根加载 6 个 platform 模块并注册到 fresh registry"""
-    from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+    from plugins.integrations.registries.gateway_platform_registry import GatewayPlatformRegistry
 
     reg = GatewayPlatformRegistry()
     for pid in BUILTIN_IDS:

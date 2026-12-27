@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.core.services.capability_experience import records
+from plugins.tool_runtime.runtime.capability_experience import records
 from tests.core.test_capability_automatic import direct as direct
 from tests.core.test_capability_hint import _worker
 from tests.core.test_capability_learning import lab as lab
@@ -136,7 +136,7 @@ def test_probe_with_required_arguments_never_has_empty_call():
 
 
 def stub_server(mgr, monkeypatch, local, content, is_error=False):
-    monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: True)
+    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools._mcp_enabled", lambda: True)
     conn = SimpleNamespace(name="blender", enabled=False, config={}, tools=[_FakeTool(local, inputSchema=PARAMS)])
     conn.session = SimpleNamespace(
         call_tool=AsyncMock(return_value=SimpleNamespace(isError=is_error, content=[{"type": "text", "text": content}]))
@@ -217,10 +217,10 @@ def test_discovery_avoids_picking_only_well_used_tools_under_repeated_turns(lab)
 
 def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr, monkeypatch, qapp):
     import json
-    from app.core.conversation.chat_session import ChatSession
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
-    from app.tools.mcp_tools import MCPClientManager
+    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
     conn = stub_server(mgr, monkeypatch, "get_addon_status", ERROR)
     monkeypatch.setattr(MCPClientManager, "get_instance", lambda: mgr)
@@ -276,7 +276,7 @@ def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr,
 
 
 def test_target_offline_does_not_demote_status_tool_and_rechecks(direct, mgr, monkeypatch):
-    from app.core.services.capability_learning import _recommend
+    from plugins.tool_runtime.runtime.capability_learning import _recommend
 
     conn = stub_server(mgr, monkeypatch, "get_addon_status", '{"connected":false}')
     direct.ex._builtin_tools.mcp_manager = mgr

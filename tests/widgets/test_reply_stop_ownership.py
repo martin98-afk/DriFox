@@ -6,9 +6,9 @@ from unittest.mock import MagicMock
 
 from PyQt5.QtWidgets import QWidget
 
-from app.core.conversation.chat_session import ChatSession
-from app.core.conversation.executor import ConversationExecutor
-from app.main_widget import OpenAIChatToolWindow
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 def _make_widget_with_session(messages):
@@ -47,6 +47,21 @@ def test_stop_metadata_stays_in_current_turn():
     assert "elapsed" not in old and "config_id" not in old
     assert first["elapsed"] == last["elapsed"] == 2.0
     assert first["config_id"] == last["config_id"] == "current-config"
+
+
+def test_reply_target_respects_interjections_hidden_events_and_ephemeral_boundaries():
+    latest = OpenAIChatToolWindow._latest_reply_message
+    old = {"role": "assistant", "content": "first"}
+    second = {"role": "assistant", "content": "second"}
+    messages = [{"role": "user", "_turn_id": "old"}, old]
+    assert latest(messages, SimpleNamespace(_turn_id="next")) is None
+    assert latest(messages, SimpleNamespace(_turn_id="next", _ephemeral_message_start=2)) is None
+    assert latest([*messages, second], SimpleNamespace(_turn_id="next", _ephemeral_message_start=2)) is second
+    interjection = [*messages, {"role": "user", "content": "插话"}, second]
+    assert latest(interjection, SimpleNamespace()) is second
+    hidden = {"role": "user", "_hook_injected": True, "_turn_id": "event"}
+    assert latest([*messages, hidden, second], SimpleNamespace(_turn_id="event")) is second
+    assert latest([*messages, hidden, second], SimpleNamespace(_turn_id="next")) is None
 
 
 def test_two_stops_claim_their_own_worker_and_ignore_late_snapshot(qtbot):

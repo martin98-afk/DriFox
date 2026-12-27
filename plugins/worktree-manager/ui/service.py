@@ -2,16 +2,20 @@
 """WorktreeService — 工作树管理服务（插件内聚）
 
 迁移自 main_widget：worktree 检测/切换/恢复 + 分支标签检测/缓存。
-主程序经 UIPluginRegistry.get_service("worktree") 门面调用；
+前端经 service.worktree-manager:worktree 调用；
 服务缺失时主程序门面 no-op，会话功能不受影响（降级语义见设计文档）。
 """
+
 from __future__ import annotations
 
 import os
 import time
 from typing import Any, Dict, Optional
 
+from drifox_zero.sdk import use
 from loguru import logger
+
+ui_windows = use("service.qt_frontend:windows")
 
 
 def _caps(cap_id):
@@ -20,7 +24,7 @@ def _caps(cap_id):
     原实现自建 ``host=None`` 池并自报 ``declared={cap_id, ...}``：等于插件给
     自己发权限，manifest 声明永不生效，``window.*`` 这类吃 host 的能力还恒为空。
     """
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     return caps_for(cap_id)
 
@@ -33,7 +37,7 @@ def _cap(cap_id, host):
     可能不是同一个，写错窗口会出现「切了 A 窗口的工作目录，界面没反应」。
     """
     try:
-        from app.plugins.sdk import pool_for
+        from drifox_zero.sdk import pool_for
 
         pool = pool_for("worktree-manager", surface="ui", host=host)
         if pool is None or cap_id not in pool:
@@ -69,7 +73,7 @@ class WorktreeService:
         workdir = mw._current_workdir.get(mw._current_project)
         if not workdir or not os.path.isdir(str(workdir)):
             return ""
-        from app.plugins.sdk import GitWorktreeDetector
+        from drifox_zero.sdk import GitWorktreeDetector
 
         git_root = GitWorktreeDetector.detect_git(str(workdir))
         if not git_root:
@@ -194,7 +198,7 @@ class WorktreeService:
         # is_valid_worktree_link 对它必然 False。旧实现无差别拦截，导致
         # manage_worktree(switch) 切回主仓库时在这里静默 return，会话 cwd
         # 永久停在被删的 worktree 上。
-        from app.plugins.sdk import GitWorktreeDetector
+        from drifox_zero.sdk import GitWorktreeDetector
 
         if os.path.isfile(os.path.join(worktree_path, ".git")) and not GitWorktreeDetector.is_valid_worktree_link(
             worktree_path
@@ -286,10 +290,7 @@ class WorktreeService:
         except Exception:
             pass
 
-        logger.info(
-            f"[WorktreeService] 已自动切换到 worktree: {worktree_path}"
-            f"（项目: {project}，作用域: {scope}）"
-        )
+        logger.info(f"[WorktreeService] 已自动切换到 worktree: {worktree_path}（项目: {project}，作用域: {scope}）")
         # 团队广播已由 workdir.write 能力内部承担，此处不再重复调用
         return True
 
@@ -305,7 +306,7 @@ class WorktreeService:
             # 已不在 worktree 中，无需切换
             return
 
-        from app.plugins.sdk import GitWorktreeDetector
+        from drifox_zero.sdk import GitWorktreeDetector
 
         main_repo = GitWorktreeDetector.get_main_repo_path(current_wt)
         if not main_repo or not os.path.isdir(main_repo):
@@ -398,7 +399,7 @@ class WorktreeService:
         if bw is None:
             return
         workdir = mw._resolve_project_workdir()
-        from app.plugins.sdk import WorkspaceSelector
+        from drifox_zero.sdk import WorkspaceSelector
 
         roots = WorkspaceSelector.roots(mw._current_project, workdir, getattr(mw, "backend", None), mw)
         was_multiple = getattr(bw, "_multiple_workspaces", False)
@@ -524,6 +525,7 @@ class WorktreeService:
         except Exception:
             logger.exception("[WorktreeService] copy_branch_state 复制分支状态失败")
 
+
 # ── 工具侧切换请求的接收器 ─────────────────────────────
 # manage_worktree 工具面没有 workdir.write / project.workdir（catalog 标 _UI，
 # tool 面无 provider），工具请求的切换只能投递回主线程。信号携带发起会话
@@ -535,6 +537,7 @@ from PyQt5.QtCore import QObject, pyqtSlot  # noqa: E402
 
 _switch_receiver: Optional["_SwitchReceiver"] = None
 
+
 def _resolve_tab_manager():
     """延迟解析 TabManagerWindow 单例（测试可 monkeypatch 本函数）。"""
     try:
@@ -542,6 +545,7 @@ def _resolve_tab_manager():
         return resolve() if resolve else None
     except Exception:
         return None
+
 
 def _find_window_by_id(window_id: str):
     """按 window_id 定位窗口（首选）：窗口生命周期内稳定，跨重启也一致。
@@ -559,9 +563,9 @@ def _find_window_by_id(window_id: str):
                 return win
     # Tab 模式未开启 / 窗口不在 Tab 管理器里：扫全局窗口注册表
     try:
-        from app.core.infra import window_registry
 
-        for win in window_registry.alive_window_instances():
+
+        for win in ui_windows.alive_window_instances():
             if getattr(win, "_window_id", "") == window_id and not getattr(win, "_is_destroyed", False):
                 return win
     except Exception as e:  # noqa: BLE001 - 注册表不可用则按未找到处理
@@ -578,9 +582,9 @@ def _open_windows() -> list:
         windows.append(draft)
     if not windows:
         try:
-            from app.core.infra import window_registry
 
-            windows = list(window_registry.alive_window_instances())
+
+            windows = list(ui_windows.alive_window_instances())
         except Exception:
             return []
     return [win for win in windows if not getattr(win, "_is_destroyed", False)]
@@ -603,7 +607,7 @@ def _notify_switch_failed(path: str, reason: str) -> None:
     失败若只落日志，会话 cwd 会静默停在旧目录（后续工具全部报路径无效）。
     """
     try:
-        from app.plugins.sdk import InfoBar, InfoBarPosition
+        from drifox_zero.sdk import InfoBar, InfoBarPosition
 
         parent = _resolve_tab_manager()
         if parent is None:
@@ -686,6 +690,7 @@ class _SwitchReceiver(QObject):
                     logger.debug(f"[WorktreeService] 工具变更后刷新分支标签失败: {e}")
         except Exception as e:  # noqa: BLE001 - 刷新失败不能炸主线程
             logger.warning(f"[WorktreeService] 工具变更后刷新分支标签失败: {e}")
+
 
 def _install_switch_receiver(service: "WorktreeService") -> None:
     """连接 bridge 信号 → 主线程处理（幂等：重复调用不重复连）

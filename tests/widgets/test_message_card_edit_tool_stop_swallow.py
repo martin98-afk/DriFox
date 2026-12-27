@@ -69,8 +69,8 @@ class _StubViewer:
 
 
 def _make_card(monkeypatch):
-    import app.widgets.message_card as mc
-    from app.widgets.message_card import MessageCard
+    import plugins.qt_frontend.widgets.message_card as mc
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     # 固定编辑工具集合，避免依赖系统插件加载时序
     monkeypatch.setattr(mc, "_edit_tools", lambda: frozenset({"edit", "write", "multi_edit"}))
@@ -158,7 +158,7 @@ def test_edit_tool_lazy_md_renders_completed_block_html(monkeypatch):
     模拟停止时 _perform_update 非流式分支的关键路径：消费 cb → 渲染 →
     updateContent 重新生成完成框（替代被 save 移除且不 restore 的 DOM 块）。
     """
-    from app.widgets.message_card import _render_markdown_to_html_cached_impl
+    from plugins.qt_frontend.widgets.message_card import _render_markdown_to_html_cached_impl
 
     card = _make_card(monkeypatch)
     v = card.viewer

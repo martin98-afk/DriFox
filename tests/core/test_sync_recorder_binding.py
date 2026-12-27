@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.sync.meta_recorder import (
+from plugins.integrations.sync.meta_recorder import (
     SyncMetaRecorder,
     bind_settings,
     get_bound_recorder,
@@ -26,7 +26,7 @@ from app.core.sync.meta_recorder import (
 @pytest.fixture
 def clean_recorder(monkeypatch):
     """隔离全局单例，避免测试间串味"""
-    import app.core.sync.meta_recorder as mr
+    import plugins.integrations.sync.meta_recorder as mr
 
     monkeypatch.setattr(mr, "_recorder_singleton", None)
     yield mr
@@ -34,7 +34,7 @@ def clean_recorder(monkeypatch):
     # 直接调用 _apply_config_merge 的用例不会经过主线程重载信号，
     # 手动清理同步期间的保存保护，避免污染后续 Settings 单测。
     try:
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         instance = getattr(Settings, "_instance", None)
         if instance is not None:
@@ -52,7 +52,7 @@ class TestSettingsSaveUsesRecorderEntries:
         回归：切主题 → 记账器打 t=200 → 后续任意 save() 用内存里的旧条目表
         （t=100）落盘 → 条目表回滚 → 下次合并被云端旧 t 覆盖。
         """
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         # 内存里的旧快照：ThemeStyle 指向 lumia，t=100
@@ -79,7 +79,7 @@ class TestSettingsSaveUsesRecorderEntries:
 
     def test_save_without_recorder_keeps_memory_value(self, clean_recorder, tmp_path, monkeypatch):
         """未绑定记账器（单测/降级场景）→ 沿用内存值，不阻塞保存"""
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         raw = json.dumps({"version": 1, "clock": 5, "entries": {}})
@@ -97,7 +97,7 @@ class TestEarlyBinding:
 
     def test_bind_settings_is_idempotent(self, clean_recorder):
         """重复绑定返回同一实例：enable() 不能换掉早期已挂好信号的那个"""
-        from app.utils.config import Settings
+        from plugins.foundation.utils.config import Settings
 
         cfg = Settings.get_instance()
         first = bind_settings(cfg, device="dev-aaaa")
@@ -131,7 +131,7 @@ class TestChangeBeforeEnableSurvivesMerge:
 
     def test_local_edit_before_enable_wins_over_stale_remote(self, clean_recorder, tmp_path):
         """走真实合并路径：本次会话改过的条目必须压过云端更高 t、更低版本的旧值"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_file = tmp_path / "app.config"
         local_cfg = {
@@ -178,7 +178,7 @@ class TestChangeBeforeEnableSurvivesMerge:
 
     def test_untouched_items_still_defer_to_remote(self, clean_recorder, tmp_path):
         """本次会话没碰过的条目仍按正常 LWW：云端更高 t 的改动照常生效"""
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_file = tmp_path / "app.config"
         local_cfg = {
@@ -231,7 +231,7 @@ class TestChangeBeforeEnableSurvivesMerge:
 
         这条锁定「为什么必须早期绑定」——去掉绑定就退化成这个结果。
         """
-        from app.core.sync import config_sync as cs
+        from plugins.integrations.sync import config_sync as cs
 
         cfg_file = tmp_path / "app.config"
         local_cfg = {
@@ -271,7 +271,7 @@ class TestChangeBeforeEnableSurvivesMerge:
 
         这条锁定「为什么必须早期绑定」——若把上面的绑定去掉，就会变成这个结果。
         """
-        from app.core.sync.lww import merge_config_lww
+        from plugins.integrations.sync.lww import merge_config_lww
 
         # 本地刚改成 forest-sunset，但条目表还是上次的 lumia@1114
         local_cfg = {"UI": {"ThemeStyle": "forest-sunset"}}

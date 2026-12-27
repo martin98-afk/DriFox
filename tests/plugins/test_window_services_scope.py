@@ -2,7 +2,7 @@
 """WindowServiceRegistry 作用域迁移：window_id → session scope（兼容别名）。"""
 from __future__ import annotations
 
-from app.plugins.registries.window_services import WindowServiceRegistry
+from plugins.qt_frontend.window_services import WindowServiceRegistry
 
 
 def test_register_with_scope_is_gettable_by_scope():

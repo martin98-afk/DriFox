@@ -9,8 +9,8 @@ import time
 
 from PyQt5.QtWidgets import QLabel, QWidget
 
-import app.utils.motion as motion
-from app.main_widget import OpenAIChatToolWindow
+import plugins.qt_frontend.utils.motion as motion
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _Host(QWidget):
@@ -91,7 +91,7 @@ def test_overlay_fully_cleaned(qapp, monkeypatch):
     qapp.processEvents()
     h._snapshot()
     # 正常切换在截图后、动画结束前推进外观纪元。
-    from app.utils.theme_refresh import ThemeRefreshCoordinator
+    from plugins.qt_frontend.utils.theme_refresh import ThemeRefreshCoordinator
 
     ThemeRefreshCoordinator.bump_appearance_epoch()
     overlay = calls[0][0] if calls else None

@@ -4,7 +4,7 @@
 背景：用户实机「点击 context-tag 瞬间崩溃」——javaScriptConsoleMessage 运行
 在 Chromium 回调栈内，同步 emit 会立即进入 Qt 信号链；「取消长请求 + 429 +
 大批次回收」窗口内某跳 receiver 已析构但连接未断 → 悬空调用 AV。
-修复：动作类 emit 统一 ``QTimer.singleShot(0, ...)`` 延迟派发。
+动作类 emit 由绑定 sender 生命周期的零间隔 QTimer 延迟派发。
 """
 
 import base64
@@ -20,7 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QEventLoop, QObject, QTimer, pyqtSignal  # noqa: E402
+from PyQt5.QtCore import QObject, pyqtSignal  # noqa: E402
 
 
 class _StubViewer(QObject):
@@ -37,15 +37,16 @@ class _StubViewer(QObject):
         pass
 
 
-def _pump_once():
-    loop = QEventLoop()
-    QTimer.singleShot(0, loop.quit)
-    loop.exec_()
+def _pump_once(qapp):
+    # 单独投递的 singleShot(0) 可能抢在 sender 的 QTimer 之前退出事件循环。
+    # 驱动真正的事件分派，并让重复投递有机会暴露。
+    qapp.processEvents()
+    qapp.processEvents()
 
 
 def _run_console(viewer, message):
     """未绑定调用真实实现（self=替身；ConsoleMonitorPage 为回调入口类）。"""
-    from app.widgets.card_viewers import ConsoleMonitorPage
+    from plugins.qt_frontend.widgets.card_viewers import ConsoleMonitorPage
 
     ConsoleMonitorPage.javaScriptConsoleMessage(
         viewer,
@@ -67,7 +68,7 @@ def test_context_action_emit_is_deferred(qapp):
     # 关键断言：同步栈（Chromium 回调栈等价物）内尚未 emit
     assert viewer.calls == [], "emit 仍发生在回调栈内（未延迟）"
 
-    _pump_once()
+    _pump_once(qapp)
     assert viewer.calls == [("推荐问题A", "rec")], f"延迟派发参数错误: {viewer.calls}"
 
 
@@ -80,7 +81,7 @@ def test_fence_prompt_emit_is_deferred(qapp):
 
     assert viewer.calls == [], "同步栈内已 emit（未延迟）"
 
-    _pump_once()
+    _pump_once(qapp)
     assert viewer.calls == [("追问内容", "ask")], f"延迟派发参数错误: {viewer.calls}"
 
 
@@ -95,7 +96,7 @@ def test_deferred_emit_survives_sync_stage(qapp):
     viewer.calls.append(("noise", "noise"))
     viewer.calls.clear()
 
-    _pump_once()
+    _pump_once(qapp)
     assert viewer.calls == [("t", "rec")], f"延迟派发丢失或重复: {viewer.calls}"
 
 
@@ -117,7 +118,7 @@ def test_deferred_emit_dropped_when_sender_destroyed(qapp, capsys):
 
     _run_console(viewer, f"pywebview_action:context|||{tag}|||ask")
     sip.delete(viewer)  # 延迟窗口内销毁 sender
-    _pump_once()
+    _pump_once(qapp)
 
     err = capsys.readouterr().err
     assert "has been deleted" not in err, f"sender 已销毁但回调仍执行（崩溃窗口复现）: {err[:300]}"

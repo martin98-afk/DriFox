@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from app.core.modelmeta.provider_profile import detect_provider_family, get_provider_profile
-from app.plugins.registries.provider_registry import ProviderRegistry
+from plugins.conversation_engine.core.modelmeta.provider_profile import detect_provider_family, get_provider_profile
+from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
 
 _PROVIDER_FILE = Path("plugins/system-providers/providers/codebuddy.py")
 
@@ -102,7 +102,7 @@ def test_profile_aggregates_extra_headers(fresh_provider_registry):
 
 # ── worker 注入侧 ───────────────────────────────────────
 
-from app.core.workers.chat_worker import OpenAIChatWorker as ChatWorker  # noqa: E402
+from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker as ChatWorker  # noqa: E402
 
 
 def _headers_from_profile(profile: dict, session_id: str = "") -> dict:
@@ -133,7 +133,7 @@ def patched_profile(monkeypatch):
 
     def _install(profile):
         monkeypatch.setattr(
-            "app.core.workers.chat_worker.resolve_extra_headers",
+            "plugins.conversation_engine.core.workers.chat_worker.resolve_extra_headers",
             lambda cfg, session_id="": _headers_from_profile(profile, session_id),
         )
         return _StubWorker

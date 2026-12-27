@@ -21,7 +21,7 @@ _sanitize_incomplete_markdown 入口处调用 _normalize_table_blocks：给缺�
 viewer / block）的共同入口，一处补齐全线生效。
 """
 
-from app.widgets.card_render_core import (
+from plugins.qt_frontend.widgets.card_render_core import (
     _normalize_table_blocks,
     _render_markdown_to_html_cached_impl,
 )

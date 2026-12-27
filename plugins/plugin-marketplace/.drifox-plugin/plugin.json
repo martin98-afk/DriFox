@@ -24,7 +24,11 @@
         "config.read",
         "input.write",
         "plugin.control",
-        "plugin.reload_components"
+        "plugin.reload_components",
+        "service.extension_host:manager",
+        "service.extension_host:permission_review",
+        "service.extension_host:plugin_management",
+        "service.tool_runtime:process_registry"
     ],
     "components": {
         "ui": true,

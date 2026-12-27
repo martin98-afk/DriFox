@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import pytest
 
-from app.core.conversation import events as ev
-from app.core.conversation.activity import ActivityState
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation import events as ev
+from plugins.conversation_engine.core.conversation.activity import ActivityState
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 class _FakeEngine:
@@ -319,7 +319,7 @@ def test_default_session_engine_factory_does_not_reenter_ensure_deferred():
     """默认引擎工厂兜底只补组件：重入 ensure_deferred_components 会递归并多建孤儿引擎。"""
     import inspect
 
-    from app.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
 
     src = inspect.getsource(ChatBackend._default_session_engine_factory)
     assert "ensure_deferred_components()" not in src

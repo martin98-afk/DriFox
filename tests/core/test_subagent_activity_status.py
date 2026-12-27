@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import app.core.workers.subagent_worker as worker_module
-from app.core.workers.subagent_worker import SubAgentExecutor
+import plugins.conversation_engine.core.workers.subagent_worker as worker_module
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 
 def test_stream_activity_is_reported_once_per_phase_transition() -> None:

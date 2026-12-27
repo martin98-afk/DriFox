@@ -5,8 +5,8 @@ import os
 
 import pytest
 
-from app.utils import render_env
-from app.utils.render_env import apply_render_env, compute_settings, describe_applied
+from plugins.qt_frontend.utils import render_env
+from plugins.qt_frontend.utils.render_env import apply_render_env, compute_settings, describe_applied
 
 
 @pytest.fixture(autouse=True)
@@ -114,7 +114,7 @@ def test_share_gl_contexts_default_on_and_invalid_fallback():
 
 def test_apply_render_env_records_applied_settings(tmp_path, monkeypatch):
     """apply 后留档可被回显读到（这两个是 Qt 属性，无法从环境变量反查）"""
-    import app.utils.render_env as render_env
+    import plugins.qt_frontend.utils.render_env as render_env
 
     monkeypatch.setattr(render_env, "_APPLIED", {}, raising=False)
     apply_render_env(_write_config(tmp_path, {"RenderBackend": "software_gl", "ShareGLContexts": False}))
@@ -138,7 +138,7 @@ def test_external_servo_graphics_survives_settings_restart(tmp_path, monkeypatch
 
 @pytest.mark.parametrize(("backend", "expected"), [("software", "warp"), ("hardware", "accelerated"), ("auto", "")])
 def test_servo_process_receives_selected_backend(qtbot, tmp_path, monkeypatch, backend, expected):
-    from app.widgets.servo_view import ServoView
+    from plugins.qt_frontend.widgets.servo_view import ServoView
 
     cfg = _write_config(tmp_path, {"RenderBackend": backend})
     monkeypatch.setattr(render_env.sys, "platform", "win32")

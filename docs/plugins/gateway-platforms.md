@@ -50,7 +50,7 @@
 
 ## 2. `GatewayPlatformDef` 字段一览
 
-`app/plugins/contracts/gateway_platform.py` 定义的 frozen dataclass：
+`plugins/integrations/contracts/gateway_platform.py` 定义的 frozen dataclass：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -74,7 +74,7 @@
 以下入口假定同目录的 `adapter.py` 已实现 `TeamsAdapter`，构造时接收配置读取函数。也可直接复制[离线示例](../../plugins/system-skills/skills/plugin-creator/examples/config-schema-plugin/ui/__init__.py)。
 
 ```python
-from app.plugins.sdk import GatewayPlatformDef, pool_for
+from drifox_zero.sdk import GatewayPlatformDef, pool_for
 from .adapter import TeamsAdapter
 
 REGISTER = "service.system-im:register_platform"
@@ -99,7 +99,7 @@ def register_ui(registry):
     pool.inject([REGISTER, "plugin.config.read", "plugin.config.write"], attach)
 ```
 
-适配器继承 `app.plugins.sdk.BasePlatformAdapter`，实现 `connect`、`disconnect`、`send`、`get_chat_info`。入站数据转成 `MessageEvent` 后调用 `await self.handle_message(event)`。首次握手收到的消息也要交付，避免被游标更新吞掉。发送操作返回 `SendResult`。
+适配器继承 `drifox_zero.sdk.BasePlatformAdapter`，实现 `connect`、`disconnect`、`send`、`get_chat_info`。入站数据转成 `MessageEvent` 后调用 `await self.handle_message(event)`。首次握手收到的消息也要交付，避免被游标更新吞掉。发送操作返回 `SendResult`。
 
 `attach` 把注销函数交还给能力池。平台先加载时等待 IM，IM 重载时先断开旧实例再注册新定义。相同 ID 重复注册会失败。旧版 `gateways/<platform>.py` 和 `register(registry)` 仍由兼容路径读取，迁移时移除旧入口。
 
@@ -139,7 +139,7 @@ if _deps not in _sys.path:
 ### 4.3 SDK 本体延迟导入（历史教训：2026-06-16）
 
 **`gateways/<id>.py` 模块顶层绝不 `import teams_sdk`**。原因：
-- 主程序任意位置 `from app.gateway.base import MessageEvent` 触发 `app.gateway`
+- 主程序任意位置 `from plugins.integrations.gateway.base import MessageEvent` 触发 `plugins.integrations.gateway`
   包初始化，若包内某适配器顶层 import SDK，SDK 缺失即导致整个 gateway 包加载失败。
 - 第三方插件目录扫描在 `runtime_component_loader` 阶段逐文件 `exec_module`，
   顶层 import 异常即整个根扫描失败。

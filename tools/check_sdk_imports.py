@@ -1,4 +1,4 @@
-"""校验改动文件里 from app.plugins.sdk import 的符号都真实存在。
+"""校验改动文件里 from drifox_zero.sdk import 的符号都真实存在。
 
 背景：本轮批量把越界 import 改成 sdk，出现过「改了 import 行但漏改使用处」
 （_detectors.py 的 detect_provider_family）与「sdk 没收录就 import」两类错。
@@ -13,49 +13,29 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT / "drifox-zero"))
 
 
 def changed_py_files() -> list[str]:
-    out = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=ACMR"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.splitlines()
-    files = [f for f in out if f.endswith(".py")]
-    extra = [
-        "app/plugins/capabilities/resolve.py",
-        "tests/plugins/test_sdk_stability_contract.py",
-    ]
-    for e in extra:
-        if (ROOT / e).is_file() and e not in files:
-            files.append(e)
-    return files
+    files: set[str] = set()
+    for args in (
+        ["diff", "--diff-filter=ACMR", "--name-only", "HEAD"],
+        ["ls-files", "--others", "--exclude-standard"],
+    ):
+        output = subprocess.check_output(["git", *args, "-z"], cwd=ROOT, text=True)
+        files.update(path for path in output.split("\0") if path.endswith(".py"))
+    return sorted(files)
 
 
 def sdk_symbols() -> set[str]:
-    """从 sdk.py 的 _SYMBOLS 字面量里静态取出全部键（不 import，避免拉 Qt）。"""
-    src = (ROOT / "app/plugins/sdk.py").read_text(encoding="utf-8-sig")
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        value = None
-        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "_SYMBOLS":
-            value = node.value
-        elif isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "_SYMBOLS":
-                    value = node.value
-                    break
-        if value is None:
-            continue
-        keys = set()
-        for k in value.keys:
-            if isinstance(k, ast.Constant) and isinstance(k.value, str):
-                keys.add(k.value)
-        if keys:
-            return keys
-    return set()
+    """从分发清单读取公开名称，不导入 Qt 或实现模块。"""
+    from drifox_zero import configure
+
+    configure(ROOT)
+    from drifox_zero import sdk
+
+    return set(sdk.__all__) | {"sdk_stability", "use"}
 
 
 def main() -> int:
@@ -64,19 +44,22 @@ def main() -> int:
     for rel in changed_py_files():
         path = ROOT / rel
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig", errors="ignore"))
+            source = path.read_text(encoding="utf-8-sig")
+            if "drifox_zero" not in source:
+                continue
+            tree = ast.parse(source, filename=rel)
         except SyntaxError as e:
             problems.append(f"{rel}: 语法错误 {e}")
             continue
         for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom) or node.module != "app.plugins.sdk":
+            if not isinstance(node, ast.ImportFrom) or node.level or node.module != "drifox_zero.sdk":
                 continue
             for alias in node.names:
                 name = alias.name
-                if name == "*":
+                if name == "*" or (rel.startswith("tests/") and name in {"_SYMBOLS", "_STABLE"}):
                     continue
                 if name not in known:
-                    problems.append(f"{rel}:{node.lineno} from app.plugins.sdk import {name} 未收录")
+                    problems.append(f"{rel}:{node.lineno} from drifox_zero.sdk import {name} 未收录")
     if problems:
         print("[sdk-import-check] 发现问题：")
         for p in problems:

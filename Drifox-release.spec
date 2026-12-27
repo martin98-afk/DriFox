@@ -29,6 +29,9 @@ a = Analysis(
     hiddenimports=hidden_imports(),
     excludes=_exclude_modules,
 )
+# 仍让 Analysis 收齐依赖，但插件由文件系统提供唯一实现。避免 PYZ 中的旧副本
+# 抢先于 plugins/ 下的源码导入，导致重启后又看见打包时的界面。
+a.pure[:] = [item for item in a.pure if item[0].split(".", 1)[0] != "plugins"]
 pyz = PYZ(a.pure)
 
 icon = str(root / "icons" / "drifox.ico") if sys.platform in ("win32", "darwin") else None

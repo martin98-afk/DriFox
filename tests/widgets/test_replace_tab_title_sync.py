@@ -15,8 +15,8 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.custom_title_bar import CustomTitleBar
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.custom_title_bar import CustomTitleBar
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def container(qtbot):
 @pytest.fixture(autouse=True)
 def reset_singleton():
     """每个测试前后重置单例与 TrayManager 引用"""
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     TabManagerWindow._instance = None
     TrayManager.get_instance()._tab_manager_window = None
@@ -64,8 +64,8 @@ def test_set_tab_text_unknown_id_is_noop(qtbot, container):
 
 def test_sync_replace_tab_titles_updates_open_tab(qtbot, monkeypatch):
     """注册表 title 变化 → 已挂 tab 文字与 open 集合同步更新"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()
@@ -113,8 +113,8 @@ def test_update_shared_launcher_syncs_replace_tab_titles(qtbot, monkeypatch):
 
 def test_sync_replace_tab_titles_falls_back_to_global_title(qtbot, monkeypatch):
     """注册表无该卡（内置全局卡）→ 回落 GLOBAL_REPLACE_TITLES"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()

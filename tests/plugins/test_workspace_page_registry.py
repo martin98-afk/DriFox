@@ -3,7 +3,7 @@
 
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, WorkspacePageInfo
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry, WorkspacePageInfo
 
 
 

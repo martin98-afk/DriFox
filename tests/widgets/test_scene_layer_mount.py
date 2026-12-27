@@ -24,9 +24,9 @@ def tab_manager(qapp, monkeypatch):
 
     # 关闭 TabManagerWindow._setup_ui 中可能需要外部依赖的初始化副作用
     fake_tray = type("FakeTray", (), {"_tab_manager_window": None})()
-    monkeypatch.setattr("app.tray_manager.TrayManager.get_instance", lambda: fake_tray)
+    monkeypatch.setattr("plugins.qt_frontend.tray_manager.TrayManager.get_instance", lambda: fake_tray)
 
-    from app.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     # 拿单例
     if TabManagerWindow._instance is not None:
@@ -71,9 +71,9 @@ def test_scene_layer_fills_chat_frame_rect(tab_manager):
 def test_chat_area_module_no_longer_creates_scene_layer(qapp, monkeypatch):
     """ChatAreaModule 应不再创建 _scene_layer（由 TabManagerWindow 接管）"""
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.modules.chat_area_module import ChatAreaModule
-    from app.widgets.ui_composition import compose
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.modules.chat_area_module import ChatAreaModule
+    from plugins.qt_frontend.widgets.ui_composition import compose
 
     reg = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
@@ -102,8 +102,8 @@ def test_chat_area_module_no_longer_creates_scene_layer(qapp, monkeypatch):
 def test_apply_config_none_clears_shared_cache(qapp, tmp_path):
     """T15：apply_config(None)/纯色形态 → 进程级壁纸位图缓存组释放"""
     from PyQt5.QtGui import QImage
-    from app.core.infra.scene_pixmap_cache import scene_pixmap_cache
-    from app.widgets.scene_layer import SceneLayer
+    from plugins.foundation.infra.scene_pixmap_cache import scene_pixmap_cache
+    from plugins.qt_frontend.widgets.scene_layer import SceneLayer
 
     p = tmp_path / "w.png"
     img = QImage(8, 8, QImage.Format_ARGB32)

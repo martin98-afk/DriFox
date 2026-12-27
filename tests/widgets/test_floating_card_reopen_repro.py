@@ -14,10 +14,10 @@ from PyQt5.QtGui import QHoverEvent, QMouseEvent
 from PyQt5.QtTest import QSignalSpy
 from PyQt5.QtWidgets import QApplication, QLineEdit, QVBoxLayout, QWidget
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.cards.card_dock_handle import CardDockHandle
-from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID, CardManager
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.cards.card_dock_handle import CardDockHandle
+from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID, CardManager
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 class _ClosedStub(QWidget):
@@ -43,7 +43,7 @@ def _load_real_cleaner_card():
 
 @pytest.fixture(scope="module", autouse=True)
 def shell(qapp):
-    from app.tray_manager import TrayManager
+    from plugins.qt_frontend.tray_manager import TrayManager
 
     # 使用同一个完整外壳，避免每个用例都拆建一棵仍有动画在跑的控件树。
     with pytest.MonkeyPatch.context() as patch:
@@ -395,7 +395,7 @@ def test_grip_only_appears_near_top_and_above_late_web_content(qtbot):
 
 
 def test_grip_fade_reverses_without_holding_clicks(qtbot, monkeypatch):
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     _, reg = _make_env("left", "hover-motion")
@@ -431,7 +431,7 @@ def _drag_event(handle, kind, global_pos):
 def test_drag_thumbnail_follows_pointer_then_lands(qtbot, monkeypatch):
     from PyQt5 import sip
 
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, reg = _make_env("left", "thumbnail", _EditorCard)
@@ -848,7 +848,7 @@ def test_launcher_entry_creates_one_owned_tab_at_drop_and_preserves_other_pages(
 
 def test_unopened_window_entry_docks_without_showing_shell(qtbot, monkeypatch):
     """列表里的独立窗口入口从未打开时，直接拖入主窗，不能把对话 QWidget 当字典。"""
-    from app.widgets.plugin_window import PluginWindow
+    from plugins.qt_frontend.widgets.plugin_window import PluginWindow
 
     tm, reg = _make_env("left", "unused")
     chat = tm._windows[0]
@@ -924,7 +924,7 @@ def test_plugin_window_can_dock_and_return_to_original_shell(qtbot):
 
 @pytest.mark.parametrize("exit_way", ["tab", "window", "trash", "move"])
 def test_docked_window_leaves_no_stale_sidebar_selection(qtbot, exit_way):
-    from app.widgets.tab_manager_window import CHAT_TAB_ID
+    from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID
 
     tm, reg = _make_env("left", "unused")
     tm.set_workbench_visible(False)
@@ -986,8 +986,8 @@ def test_workspace_page_can_return_to_content_area(qtbot, monkeypatch):
 def test_drag_left_card_to_full_keeps_selection_aligned_during_sidebar_restore(qtbot, monkeypatch):
     from PyQt5.QtWidgets import QHBoxLayout
 
-    from app.utils.design_tokens import Animations
-    from app.widgets.tab_manager_window import CHAT_TAB_ID
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     tm, reg = _make_env("left", "restore-tabs", _EditorCard)
@@ -1043,7 +1043,7 @@ def test_drag_left_card_to_full_keeps_selection_aligned_during_sidebar_restore(q
 
 
 def test_sidebar_label_hold_moves_closed_plugin_in_main_window(qtbot, monkeypatch):
-    from app.widgets.cards import card_dock_handle as dock
+    from plugins.qt_frontend.widgets.cards import card_dock_handle as dock
 
     monkeypatch.setattr(dock, "PLUGIN_HOLD_MS", 35)
     cid = "hold-from-sidebar"
@@ -1065,7 +1065,7 @@ def test_sidebar_label_hold_moves_closed_plugin_in_main_window(qtbot, monkeypatc
 
 @pytest.mark.parametrize("kind", ["workbench", "card"])
 def test_start_page_hold_docks_unopened_plugin_without_replacing_start_tab(qtbot, kind):
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
@@ -1107,7 +1107,7 @@ def test_start_page_hold_docks_unopened_plugin_without_replacing_start_tab(qtbot
 
 
 def test_servo_move_preserves_document_query_and_scroll(qtbot, monkeypatch):
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")

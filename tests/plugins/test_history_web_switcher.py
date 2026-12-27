@@ -4,7 +4,7 @@ from importlib import import_module
 
 import pytest
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 def _reader(page, qtbot):

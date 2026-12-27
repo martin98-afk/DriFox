@@ -8,10 +8,10 @@ from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QScrollArea, QWidget
 import pytest
 
-from app.widgets.history_frame import HistoryFrame
-from app.widgets.servo_canvas import CanvasVisibility, _SNAPSHOTS
-from app.widgets.servo_features import history_frames_enabled
-from app.widgets.session_scene import SessionScene
+from plugins.qt_frontend.widgets.history_frame import HistoryFrame
+from plugins.qt_frontend.widgets.servo_canvas import CanvasVisibility, _SNAPSHOTS
+from plugins.qt_frontend.widgets.servo_features import history_frames_enabled
+from plugins.qt_frontend.widgets.session_scene import SessionScene
 
 
 @pytest.mark.parametrize("override,stage17,stage18,expected", [

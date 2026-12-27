@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """splitter 角点联动 + 延迟高亮：几何检测与双轴拖动
 
-覆盖 ``app/widgets/splitter_corners.py`` 的核心行为：
+覆盖 ``plugins/qt_frontend/widgets/splitter_corners.py`` 的核心行为：
 - 横/纵 splitter 的 handle 在几何上交叉时能双向识别出角点；
 - 角点拖动同时改变两个 splitter 的尺寸，且以拖动起点为基准（来回拖不漂移）；
 - 窗格最小尺寸约束不被突破；
@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QVBoxLayout, QW
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
 
-from app.widgets.splitter_corners import SplitterCornerController
+from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
 
 
 def _build_window():

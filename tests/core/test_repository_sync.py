@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from app.core.sync.repository import Account, Repository, SyncError, encode, transfer
+from plugins.integrations.sync.repository import Account, Repository, SyncError, encode, transfer
 
 
 @pytest.mark.parametrize("provider", ["Gitee", "GitHub"])
@@ -156,7 +156,7 @@ def test_two_devices_edit_different_toggles_and_converge(tmp_path):
 
 @pytest.mark.parametrize("mode", ["keyring", "none"])
 def test_non_password_modes_sync_every_provider_key(mode, tmp_path):
-    from app.core.sync.repository import preferences
+    from plugins.integrations.sync.repository import preferences
 
     key = "fictional-provider-key"
     source = {
@@ -182,7 +182,7 @@ def test_non_password_modes_sync_every_provider_key(mode, tmp_path):
 
 @pytest.mark.parametrize("delete_side", ["local", "cloud"])
 def test_provider_deletion_propagates_from_either_device(delete_side, tmp_path):
-    from app.core.sync.repository import preferences
+    from plugins.integrations.sync.repository import preferences
 
     provider = {
         "config_id": "provider-id",
@@ -216,13 +216,13 @@ def test_provider_deletion_propagates_from_either_device(delete_side, tmp_path):
 
 @pytest.mark.parametrize("delete_side", ["local", "cloud"])
 def test_provider_deletion_is_applied_to_settings(qtbot, monkeypatch, tmp_path, delete_side):
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import ProviderVault
-    from app.core.sync.repository import preferences
-    from app.utils.config import Settings
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import ProviderVault
+    from plugins.integrations.sync.repository import preferences
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(Settings, "_closing_down", False)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
@@ -274,7 +274,7 @@ def test_provider_deletion_is_applied_to_settings(qtbot, monkeypatch, tmp_path, 
 
 @pytest.mark.parametrize("delete_side", ["local", "cloud"])
 def test_concurrent_provider_delete_and_edit_converges_to_cloud(delete_side, tmp_path):
-    from app.core.sync.repository import preferences
+    from plugins.integrations.sync.repository import preferences
 
     provider = {
         "config_id": "provider-id",
@@ -317,7 +317,7 @@ def test_concurrent_provider_delete_and_edit_converges_to_cloud(delete_side, tmp
 
 
 def test_two_devices_merge_different_provider_fields(tmp_path):
-    from app.core.sync.repository import preferences
+    from plugins.integrations.sync.repository import preferences
 
     original = {
         "config_id": "provider-id",
@@ -480,11 +480,11 @@ def test_model_override_deletion_and_same_field_conflict(tmp_path):
 
 @pytest.mark.parametrize("local_mode,cloud_mode", [("none", "keyring"), ("keyring", "none")])
 def test_cloud_secret_mode_uses_secret_migration_path(qtbot, monkeypatch, tmp_path, local_mode, cloud_mode):
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import ProviderVault
-    from app.core.sync.repository import preferences
-    from app.utils import secret_store as ss
-    from app.utils.config import Settings
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import ProviderVault
+    from plugins.integrations.sync.repository import preferences
+    from plugins.foundation.utils import secret_store as ss
+    from plugins.foundation.utils.config import Settings
 
     class MemorySecretStore:
         available = True
@@ -502,7 +502,7 @@ def test_cloud_secret_mode_uses_secret_migration_path(qtbot, monkeypatch, tmp_pa
 
     monkeypatch.setattr(ss, "SecretStore", MemorySecretStore)
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(Settings, "_closing_down", False)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
@@ -551,13 +551,13 @@ def test_cloud_secret_mode_uses_secret_migration_path(qtbot, monkeypatch, tmp_pa
 
 
 def test_empty_cloud_password_mode_migrates_without_unlock_prompt(qtbot, monkeypatch, tmp_path):
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import ProviderVault
-    from app.core.sync.repository import preferences
-    from app.utils.config import Settings
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import ProviderVault
+    from plugins.integrations.sync.repository import preferences
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(Settings, "_closing_down", False)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
@@ -592,14 +592,14 @@ def test_empty_cloud_password_mode_migrates_without_unlock_prompt(qtbot, monkeyp
 
 
 def test_new_device_unlocks_password_vault_and_restores_provider_keys(qtbot, monkeypatch, tmp_path):
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import VAULT, ProviderVault
-    from app.core.sync.repository import preferences
-    from app.utils.config import Settings
-    from app.utils.secret_store import encrypt_secret, is_ciphertext
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import VAULT, ProviderVault
+    from plugins.integrations.sync.repository import preferences
+    from plugins.foundation.utils.config import Settings
+    from plugins.foundation.utils.secret_store import encrypt_secret, is_ciphertext
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(Settings, "_closing_down", False)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
@@ -662,14 +662,14 @@ def test_new_device_unlocks_password_vault_and_restores_provider_keys(qtbot, mon
 
 def test_keyring_machine_with_stale_ciphertext_defers_password_mode(qtbot, monkeypatch, tmp_path):
     """本机 keyring 模式残留跨设备密文时，云端 password 模式必须延迟迁移而不是同步失败。"""
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import VAULT, ProviderVault
-    from app.core.sync.repository import preferences
-    from app.utils.config import Settings
-    from app.utils.secret_store import encrypt_secret, is_ciphertext
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import VAULT, ProviderVault
+    from plugins.integrations.sync.repository import preferences
+    from plugins.foundation.utils.config import Settings
+    from plugins.foundation.utils.secret_store import encrypt_secret, is_ciphertext
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(Settings, "_closing_down", False)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
@@ -742,12 +742,12 @@ def test_keyring_machine_with_stale_ciphertext_defers_password_mode(qtbot, monke
 
 @pytest.mark.parametrize("cloud_mode", ["keyring", "none"])
 def test_locked_password_machine_adopts_cloud_plaintext_key_and_mode(qtbot, monkeypatch, tmp_path, cloud_mode):
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import ProviderVault
-    from app.core.sync.repository import preferences
-    from app.utils import secret_store as ss
-    from app.utils.config import Settings
-    from app.utils.secret_store import is_ciphertext
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import ProviderVault
+    from plugins.integrations.sync.repository import preferences
+    from plugins.foundation.utils import secret_store as ss
+    from plugins.foundation.utils.config import Settings
+    from plugins.foundation.utils.secret_store import is_ciphertext
 
     class MemorySecretStore:
         available = True
@@ -768,7 +768,7 @@ def test_locked_password_machine_adopts_cloud_plaintext_key_and_mode(qtbot, monk
     monkeypatch.setattr(Settings, "_closing_down", False)
     monkeypatch.setattr(Settings, "_migrate_saved_providers", staticmethod(lambda *a, **k: False))
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
     config_path = tmp_path / "app.config"
@@ -835,14 +835,14 @@ def test_locked_password_machine_adopts_cloud_plaintext_key_and_mode(qtbot, monk
         svc.disable()
 
 def test_password_sync_without_password_preserves_plaintext_key(qtbot, monkeypatch, tmp_path):
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import ProviderVault
-    from app.core.sync.repository import preferences
-    from app.utils.config import Settings
-    from app.utils.secret_store import is_ciphertext
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import ProviderVault
+    from plugins.integrations.sync.repository import preferences
+    from plugins.foundation.utils.config import Settings
+    from plugins.foundation.utils.secret_store import is_ciphertext
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(Settings, "_closing_down", False)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
@@ -902,12 +902,12 @@ def test_reject_public_and_oversized():
 
 
 def test_manual_preferences_roundtrip(qtbot, monkeypatch, tmp_path):
-    from app.core.sync import config_sync as cs
-    from app.utils.config import Settings
-    from app.core.sync.repository import preferences
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.foundation.utils.config import Settings
+    from plugins.integrations.sync.repository import preferences
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
     monkeypatch.setattr(cfg, "save", Mock())
@@ -936,7 +936,7 @@ def test_manual_preferences_roundtrip(qtbot, monkeypatch, tmp_path):
 
 
 def test_github_device_flow(monkeypatch):
-    from app.core.sync import repository as repo
+    from plugins.integrations.sync import repository as repo
 
     cancel = Mock()
     cancel.is_set.return_value = cancel.wait.return_value = False
@@ -955,7 +955,7 @@ def test_gitee_loopback_state(monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import parse_qs, urlsplit
-    from app.core.sync import repository as repo
+    from plugins.integrations.sync import repository as repo
 
     monkeypatch.setenv("DRIFOX_GITEE_EXCHANGE_URL", "https://example.org/exchange")
     monkeypatch.setattr(repo, "_exchange", lambda _, grant: grant)
@@ -975,8 +975,8 @@ def test_gitee_loopback_state(monkeypatch):
 
 
 def test_provider_move_and_relaunch(tmp_path):
-    from app.core.sync.repository import preferences, restore_providers
-    from app.utils.config import Settings
+    from plugins.integrations.sync.repository import preferences, restore_providers
+    from plugins.foundation.utils.config import Settings
     from types import SimpleNamespace
 
     info = {"provider_name": "demo", "name": "A", "API_URL": "https://api.example.org/v1",
@@ -1011,16 +1011,16 @@ def test_provider_move_and_relaunch(tmp_path):
 @pytest.mark.parametrize("url", ["http://localhost:1234", "https://192.168.1.3/v1", "https://foo.local/api",
                                  "https://example.org/v1?key=private", "https://u:p@example.org/api", "file:///D:/model"])
 def test_sync_all_provider_endpoints(url):
-    from app.core.sync.repository import sync_providers
+    from plugins.integrations.sync.repository import sync_providers
     assert sync_providers({"x": {"provider_name": "demo", "API_URL": url}})["x"]["API_URL"] == url
 
 
 def test_sync_new_provider_into_settings(qtbot, monkeypatch, tmp_path):
-    from app.core.sync import config_sync as cs
-    from app.utils.config import Settings
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
     monkeypatch.setattr(cfg, "save", Mock())
@@ -1042,13 +1042,13 @@ def test_sync_new_provider_into_settings(qtbot, monkeypatch, tmp_path):
 
 
 def test_password_sync_roundtrip(qtbot, monkeypatch, tmp_path):
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import VAULT
-    from app.utils.config import Settings
-    from app.utils.secret_store import is_ciphertext
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import VAULT
+    from plugins.foundation.utils.config import Settings
+    from plugins.foundation.utils.secret_store import is_ciphertext
 
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     svc = cs.ConfigSyncService.get_instance()
     cfg = Settings.get_instance()
     monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
@@ -1100,8 +1100,8 @@ def test_password_sync_roundtrip(qtbot, monkeypatch, tmp_path):
 @pytest.mark.parametrize("mode", ["none", "keyring"])
 def test_preserve_ciphertext_without_importing(mode, tmp_path):
     from types import SimpleNamespace
-    from app.core.sync.provider_vault import VAULT, ProviderVault
-    from app.utils.secret_store import encrypt_secret
+    from plugins.integrations.sync.provider_vault import VAULT, ProviderVault
+    from plugins.foundation.utils.secret_store import encrypt_secret
 
     cfg = SimpleNamespace(secret_mode=SimpleNamespace(value=mode))
     vault = ProviderVault(cfg)
@@ -1115,8 +1115,8 @@ def test_preserve_ciphertext_without_importing(mode, tmp_path):
 
 def test_conflicting_keys_include_login_provider_keys(tmp_path):
     from types import SimpleNamespace
-    from app.core.sync.provider_vault import ProviderVault
-    from app.core.sync.repository import preferences
+    from plugins.integrations.sync.provider_vault import ProviderVault
+    from plugins.integrations.sync.repository import preferences
 
     records = {
         "one": {"provider_name": "demo", "API_URL": "https://example.org", "API_KEY": "first"},
@@ -1147,7 +1147,7 @@ def test_conflicting_keys_include_login_provider_keys(tmp_path):
 
 def test_publisher_oauth_readiness(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from app.core.sync import repository as repo
+    from plugins.integrations.sync import repository as repo
 
     monkeypatch.setattr(repo, "__file__", str(tmp_path / "repository.py"))
     monkeypatch.setattr(repo, "sys", SimpleNamespace(frozen=True))
@@ -1179,7 +1179,7 @@ def test_publisher_oauth_readiness(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", ["Gitee", "GitHub"])
 def test_oauth_connection_uses_provider_grant(monkeypatch, name):
     import threading
-    from app.core.sync import repository as repo
+    from plugins.integrations.sync import repository as repo
 
     calls = []
     def respond(req):
@@ -1231,7 +1231,7 @@ def test_github_existing_repo_no_creation(private, owner, ok):
 
 def test_empty_base_hash_ignores_stale_snapshot_on_new_bind(tmp_path):
     """没有本机成功同步标记时，旧缓存不能被当成删除意图。"""
-    from app.core.sync.repository import preferences
+    from plugins.integrations.sync.repository import preferences
 
     base = {
         "General": {"SecretMode": "keyring"},
@@ -1266,12 +1266,12 @@ def test_empty_base_hash_ignores_stale_snapshot_on_new_bind(tmp_path):
 
 def test_restored_old_config_does_not_erase_cloud(qtbot, monkeypatch, tmp_path):
     """Gitee 回归：旧 app.config 与较新的 base.json 不能配对做删除或模式降级。"""
-    from app.core.sync import config_sync as cs
-    from app.core.sync.provider_vault import VAULT
-    from app.utils.config import Settings
-    from app.utils.secret_store import encrypt_secret
+    from plugins.integrations.sync import config_sync as cs
+    from plugins.integrations.sync.provider_vault import VAULT
+    from plugins.foundation.utils.config import Settings
+    from plugins.foundation.utils.secret_store import encrypt_secret
 
-    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
     cfg = Settings.get_instance()
     monkeypatch.setattr(cfg, "file", tmp_path / "app.config")

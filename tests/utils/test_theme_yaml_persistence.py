@@ -15,7 +15,7 @@ pytest.importorskip("yaml")
 
 import yaml  # noqa: E402
 
-from app.utils.theme_manager import ThemeManager  # noqa: E402
+from plugins.qt_frontend.utils.theme_manager import ThemeManager  # noqa: E402
 
 _YAML_BODY = """id: __cache_probe__
 name: 缓存探针
@@ -31,7 +31,7 @@ backgrounds:
 @pytest.fixture()
 def cache_env(monkeypatch, tmp_path):
     """app_data 指向 tmp，清进程内聚合态（每用例隔离）"""
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     with ThemeManager._yaml_agg_lock:
         ThemeManager._yaml_agg_cache = None
         ThemeManager._yaml_agg_loaded = False

@@ -10,11 +10,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.conversation import activity_feed, events as ev
-from app.core.conversation.activity import ActivityState
-from app.core.conversation.backend import ChatBackend
-from app.core.conversation.chat_session import ChatSession, SessionManager
-from app.core.conversation.service import ConversationService
+from plugins.conversation_engine.core.conversation import activity_feed, events as ev
+from plugins.conversation_engine.core.conversation.activity import ActivityState
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.conversation_engine.core.conversation.service import ConversationService
 
 
 @pytest.fixture(autouse=True)

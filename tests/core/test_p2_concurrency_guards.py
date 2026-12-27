@@ -12,8 +12,8 @@ from types import SimpleNamespace
 
 
 def _make_backend_with_session():
-    from app.core.conversation.backend import ChatBackend
-    from app.core.conversation.chat_session import SessionManager
+    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.conversation_engine.core.conversation.chat_session import SessionManager
 
     b = ChatBackend(window_id="p2-test")
     sm = SessionManager()
@@ -50,7 +50,7 @@ def test_ensure_session_runner_is_thread_safe_single_instance():
     assert b._session_runners[sid] is results[0]
     # 清理单例服务里的运行时
     try:
-        from app.core.conversation.service import ConversationService
+        from plugins.conversation_engine.core.conversation.service import ConversationService
 
         ConversationService.get_instance().forget_session(sid)
     except Exception:

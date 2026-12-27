@@ -9,8 +9,8 @@ from PyQt5.QtGui import QImage
 
 @pytest.mark.ui
 def test_bulk_paste_while_previews_pending(ui_app, qtbot, tmp_path, monkeypatch):
-    from app.widgets import attachment_preview
-    from app.widgets.bottom_input_area import AttachmentChip
+    from plugins.qt_frontend.widgets import attachment_preview
+    from plugins.qt_frontend.widgets.bottom_input_area import AttachmentChip
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     window = ui_app["chat_window"]

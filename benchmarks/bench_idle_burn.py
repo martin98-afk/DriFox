@@ -285,7 +285,7 @@ def main() -> int:
     # 关掉 PAINT-PROF 自身：本脚本自带计数器，避免两套 eventFilter 互相干扰
     os.environ["DRIFOX_PAINT_PROFILE"] = "0"
 
-    from app.utils.render_env import apply_render_env, default_config_path
+    from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     render_settings = apply_render_env(default_config_path())
     from PyQt5.QtCore import Qt
@@ -297,11 +297,11 @@ def main() -> int:
         QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(["idle-burn"])
 
-    from app.ui import Theme, setFontFamilies, setTheme
+    from plugins.qt_frontend.qt import Theme, setFontFamilies, setTheme
 
-    from app.utils.config import Settings
-    from app.widgets.tab_manager_window import TabManagerWindow
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     settings = Settings.get_instance()
     try:

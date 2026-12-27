@@ -12,7 +12,7 @@
         def build(self):
             self.emit("data", self.rpc_list(""))
 
-只依赖 PyQt5 与 `app.plugins.sdk`（`WebView` + 设计令牌），不 import 主程序内部
+只依赖 PyQt5 与 `drifox_zero.sdk`（`WebView` + 设计令牌），不 import 主程序内部
 模块，所以主程序重构不会波及。
 
 **生命周期与性能**
@@ -38,7 +38,7 @@ from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 from loguru import logger
 
-from app.plugins.sdk import WebView
+from drifox_zero.sdk import WebView
 
 from . import kit_css, kit_js, tokens
 from .bridge import CHANNEL_OBJECT, WebUIBridge

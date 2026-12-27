@@ -3,7 +3,7 @@
 
 from PyQt5.QtCore import Qt
 
-from app.utils import theme_mode
+from plugins.qt_frontend.utils import theme_mode
 
 
 class _Item:
@@ -26,7 +26,7 @@ class _StubConfig:
 
 def _patch_app_state(monkeypatch, store):
     """主题记忆在 app_state 缓存里（不是 app.config），测试用内存 dict 顶替"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     monkeypatch.setattr(app_state, "get", lambda key, default=None: store.get(key, default))
     monkeypatch.setattr(app_state, "set", lambda key, value, save=True: store.__setitem__(key, value))
@@ -34,7 +34,7 @@ def _patch_app_state(monkeypatch, store):
 
 def _patch_theme_manager(monkeypatch, light_theme_ids, themes=None):
     """把主题深浅判定与主题清单钉成固定集合，测试不依赖真实主题文件"""
-    from app.utils.theme_manager import theme_manager
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     monkeypatch.setattr(
         theme_manager,
@@ -181,7 +181,7 @@ class _StubSettings:
 
 
 def test_migrate_theme_mode_from_legacy_bool(tmp_path):
-    from app.utils import config as config_mod
+    from plugins.foundation.utils import config as config_mod
 
     path = tmp_path / "app.config"
     path.write_text('{"UI": {"LightMode": false}}', encoding="utf-8")
@@ -194,7 +194,7 @@ def test_migrate_theme_mode_from_legacy_bool(tmp_path):
 
 def test_migrate_theme_mode_skips_new_install(tmp_path):
     """全新安装没有 LightMode 键：保留默认 auto，开箱跟随系统"""
-    from app.utils import config as config_mod
+    from plugins.foundation.utils import config as config_mod
 
     path = tmp_path / "app.config"
     path.write_text('{"UI": {"FontSize": "2"}}', encoding="utf-8")
@@ -235,7 +235,7 @@ def test_apply_light_still_works_outside_sync(monkeypatch):
     _patch_theme_manager(monkeypatch, light_theme_ids={"lumia", "sledding-game"})
     monkeypatch.setattr(theme_mode, "_settings", lambda: _StubConfig(light=True, mode="light", style="the-last-of-us"))
     monkeypatch.setattr(
-        "app.utils.config.update_theme_options", lambda: None, raising=False
+        "plugins.foundation.utils.config.update_theme_options", lambda: None, raising=False
     )
 
     # 深色主题 + 浅色模式 → 切浅色记忆主题（本次 bug 中第二次重载的翻转路径）
@@ -249,7 +249,7 @@ def test_apply_light_still_works_outside_sync(monkeypatch):
 
 
 def test_migrate_theme_mode_skips_when_already_migrated(tmp_path):
-    from app.utils import config as config_mod
+    from plugins.foundation.utils import config as config_mod
 
     path = tmp_path / "app.config"
     path.write_text('{"UI": {"LightMode": false, "ThemeMode": "auto"}}', encoding="utf-8")
@@ -263,7 +263,7 @@ def test_migrate_theme_mode_skips_when_already_migrated(tmp_path):
 
 
 def test_selector_keyboard_switching(qtbot):
-    from app.widgets.cards.settings.theme_mode_card import ThemeModeSelector
+    from plugins.qt_frontend.widgets.cards.settings.theme_mode_card import ThemeModeSelector
 
     selector = ThemeModeSelector()
     qtbot.addWidget(selector)
@@ -295,7 +295,7 @@ def test_selector_renders_all_segments(qtbot):
     from PyQt5.QtCore import Qt
     from PyQt5.QtGui import QImage
 
-    from app.widgets.cards.settings.theme_mode_card import ThemeModeSelector
+    from plugins.qt_frontend.widgets.cards.settings.theme_mode_card import ThemeModeSelector
 
     selector = ThemeModeSelector(compact=True)
     qtbot.addWidget(selector)
@@ -319,7 +319,7 @@ def test_selector_renders_all_segments(qtbot):
 
 
 def test_selector_ignores_unknown_mode(qtbot):
-    from app.widgets.cards.settings.theme_mode_card import ThemeModeSelector
+    from plugins.qt_frontend.widgets.cards.settings.theme_mode_card import ThemeModeSelector
 
     selector = ThemeModeSelector()
     qtbot.addWidget(selector)

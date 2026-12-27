@@ -3,9 +3,9 @@
 import pytest
 from PyQt5.QtCore import QAbstractAnimation, Qt
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.utils.design_tokens import Animations
-from app.widgets.message_card import MessageCard
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.utils.design_tokens import Animations
+from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 @pytest.fixture
@@ -125,7 +125,7 @@ def test_footer_shortens_only_repeated_namespace(qtbot, registry):
 
 
 def test_footer_large_text_keeps_small_icons_and_full_hit_area(qtbot, registry, monkeypatch):
-    from app.utils import design_tokens
+    from plugins.qt_frontend.utils import design_tokens
 
     card = _card(qtbot)
     monkeypatch.setattr(design_tokens, "_cached_font_size_key", "7")

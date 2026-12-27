@@ -218,9 +218,9 @@ def test_official_plugin_branch_mapping(monkeypatch):
     """真实映射链路：caps_for("config.read")("build_variant") → 分支名；
     无该键 / read 不可用 / 抛异常一律兜底 main（与 _pick_asset 口径一致）。"""
     try:
-        import app.plugins.sdk as sdk
+        import drifox_zero.sdk as sdk
     except Exception as e:  # pragma: no cover - 环境缺 app 包时跳过
-        pytest.skip(f"app.plugins.sdk 不可导入: {e}")
+        pytest.skip(f"drifox_zero.sdk 不可导入: {e}")
 
     fake = {"build_variant": "pyside6"}
     monkeypatch.setattr(

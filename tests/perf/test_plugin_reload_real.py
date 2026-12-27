@@ -7,10 +7,10 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from app.plugins.loaders import plugin_tool_loader as tools
-from app.plugins.loaders import runtime_component_loader as runtime
-from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
-from app.tools.registry import ToolRegistry
+from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.extension_host.loaders import runtime_component_loader as runtime
+from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.tool_runtime.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 

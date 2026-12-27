@@ -38,7 +38,7 @@ if str(_REPO_ROOT) not in sys.path:
 from PyQt5.QtCore import QEventLoop, QPropertyAnimation, QTimer
 from PyQt5.QtWidgets import QApplication, QSplitter, QVBoxLayout, QWidget
 
-from app.widgets.cards.card_container import CardContainer
+from plugins.qt_frontend.widgets.cards.card_container import CardContainer
 
 # 描述区最大高度（生产代码 setMaximumHeight(280) 的固化常量）
 _QUESTION_SCROLL_MAX_H = 280
@@ -59,7 +59,7 @@ def _make_widget_with_question(
     app, desc: str = "这是一个较长的选项描述文本，用于撑起描述区高度。", show_custom_input=True
 ):
     """构造带问题与描述的提问卡片并渲染"""
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     widget = QuestionFloatingWidget()
     widget.show_question(
@@ -93,7 +93,7 @@ def test_no_animation_property_declared():
     声明后容器高度 snap 到目标值。属性名须与 card_container.py 定义一致。
     """
     _setup()
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     widget = QuestionFloatingWidget()
     assert widget.property(CardContainer.NO_ANIMATION_PROP) is True, (
@@ -172,8 +172,8 @@ def test_container_expand_snaps_without_animation():
     垂直 QSplitter + BottomCardContainer（dock 模式）+ 提问卡片。
     """
     _setup()
-    from app.widgets.cards.card_container import BottomCardContainer
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.card_container import BottomCardContainer
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     win = QWidget()
     win.resize(900, 800)

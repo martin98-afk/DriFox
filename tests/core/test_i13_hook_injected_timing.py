@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List
 import pytest
 from loguru import logger
 
-from app.core.hooks.hook_manager import Hook, HookManager
+from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookManager
 
 
 @dataclass

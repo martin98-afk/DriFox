@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -56,7 +56,7 @@ def registry(monkeypatch):
 class TestPickerRendering:
     def test_tiles_rendered_per_provider(self, _qapp, registry):
         """每个已声明服务商一张卡 + 固定「自定义」入口"""
-        from app.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         registry.register(ProviderDef(name="CodeBuddy", api_url="https://copilot.tencent.com"), source="plugin:test")
@@ -71,8 +71,8 @@ class TestPickerRendering:
         """带 login_hook 的 def 归 OAuth 组（复用 _group_of 判据，零硬编码）"""
         from PyQt5.QtWidgets import QLabel
 
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
-        from app.widgets.cards.settings.provider_setting_card import _group_of
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
         registry.register(
             ProviderDef(name="CodeBuddy", capabilities={"login_hook": lambda: None}),
@@ -86,7 +86,7 @@ class TestPickerRendering:
 
     def test_empty_registry_only_custom_entry(self, _qapp, monkeypatch):
         """空注册表不崩，只出「自定义」入口"""
-        from app.widgets.cards.settings import provider_picker_card as mod
+        from plugins.qt_frontend.widgets.cards.settings import provider_picker_card as mod
 
         # 注意：注册表 all() 会触发 ensure_loaded 扫描真实插件目录（12 家内置），
         # 要构造「真空」必须连 all() 一起打桩（仅换 _instance 不够）。
@@ -100,7 +100,7 @@ class TestPickerRendering:
 
     def test_registry_failure_does_not_crash(self, _qapp, monkeypatch):
         """注册表抛异常 → 卡片墙降级为空（只留自定义入口），不崩"""
-        from app.widgets.cards.settings import provider_picker_card as mod
+        from plugins.qt_frontend.widgets.cards.settings import provider_picker_card as mod
 
         monkeypatch.setattr(
             ProviderRegistry,
@@ -117,7 +117,7 @@ class TestTileFixedWidth:
 
     def test_tile_size_constant(self, _qapp, registry):
         """tile 固定 176×68，构造即定，无 width 参数"""
-        from app.widgets.cards.settings.provider_picker_card import _CARD_H, _CARD_W, ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import _CARD_H, _CARD_W, ProviderPickerCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         card = ProviderPickerCard()
@@ -127,7 +127,7 @@ class TestTileFixedWidth:
 
     def test_tile_width_invariant_under_container_resize(self, _qapp, registry):
         """红线：容器 resize（含 1920 宽）后 tile 宽度恒定不变"""
-        from app.widgets.cards.settings.provider_picker_card import _CARD_W, ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import _CARD_W, ProviderPickerCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         card = ProviderPickerCard()
@@ -149,7 +149,7 @@ class TestTileFixedWidth:
 class TestPickerSignals:
     def test_preset_tile_emits_provider_picked(self, _qapp, registry):
         """点预置卡 → providerPicked(name)，不发 customPicked"""
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         card = ProviderPickerCard()
@@ -166,7 +166,7 @@ class TestPickerSignals:
 
     def test_custom_tile_emits_custom_picked(self, _qapp, registry):
         """点自定义卡 → customPicked()，不发 providerPicked"""
-        from app.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
 
         card = ProviderPickerCard()
         picked, custom = [], []
@@ -188,7 +188,7 @@ class TestPickerSignals:
 class TestPresetSummary:
     def test_summary_from_declaration(self, _qapp, registry):
         """摘要取插件声明值：preset_urls 首位 / auth_type / default_model"""
-        from app.widgets.cards.settings.provider_picker_card import preset_provider_summary
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import preset_provider_summary
 
         registry.register(
             ProviderDef(
@@ -207,7 +207,7 @@ class TestPresetSummary:
         assert s["模型名称"] == "ernie-4.0"
 
     def test_summary_none_for_unknown(self, _qapp, registry):
-        from app.widgets.cards.settings.provider_picker_card import preset_provider_summary
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import preset_provider_summary
 
         assert preset_provider_summary("不存在") is None
 
@@ -222,7 +222,7 @@ class TestEditCardPreset:
         """预置态：服务商改静态展示（combo 隐藏）+ URL/模型预填 + URL 只读 + 仅 API_KEY 可编辑"""
         from PyQt5.QtWidgets import QLabel
 
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         registry.register(
             ProviderDef(
@@ -248,8 +248,8 @@ class TestEditCardPreset:
 
     def test_preset_static_row_has_icon(self, _qapp, registry):
         """静态行含服务商图标（用户反馈：禁用下拉无 icon）"""
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
-        from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderIconWidget
 
         registry.register(ProviderDef(name="百度千帆", api_url="https://q.example.com/v2"), source="plugin:test")
         card = ProviderEditCard(provider_name="", provider_info={}, is_new=True, preset_provider="百度千帆")
@@ -264,7 +264,7 @@ class TestEditCardPreset:
         配置名并重载预设 URL。若不加 blockSignals，预填的 URL / 模型会被洗成
         下拉首项的值（本项最大翻车点）。
         """
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         registry.register(
             ProviderDef(
@@ -281,7 +281,7 @@ class TestEditCardPreset:
 
     def test_no_preset_keeps_manual_flow(self, _qapp, registry):
         """无预置（自定义路径）：下拉可编辑，走原手工流程"""
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         card = ProviderEditCard(provider_name="", provider_info={}, is_new=True, preset_provider="")
@@ -292,7 +292,7 @@ class TestEditCardPreset:
 
     def test_edit_mode_unaffected_by_preset_param(self, _qapp, registry):
         """编辑既有配置：preset_provider 不生效（编辑路径不受影响）"""
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         info = {"provider_name": "DeepSeek", "API_URL": "https://api.deepseek.com", "API_KEY": "sk-old"}
@@ -310,7 +310,7 @@ class TestLocalGroup:
         """认证方式 none 的服务商（Ollama 类）应落「本地」组"""
         from PyQt5.QtWidgets import QLabel
 
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         reg = ProviderRegistry()
         reg.register(
@@ -329,7 +329,7 @@ class TestLocalGroup:
         """api_url 含 localhost（即使 auth_type 非 none）也应落「本地」组"""
         from PyQt5.QtWidgets import QLabel
 
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import ProviderPickerCard
 
         reg = ProviderRegistry()
         reg.register(
@@ -349,7 +349,7 @@ class TestPickerRebuild:
 
     def test_rebuild_picks_up_newly_installed_provider(self, _qapp, registry):
         """注册表新增服务商（插件安装）→ rebuild 后卡片墙出现新卡"""
-        from app.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         card = ProviderPickerCard()
@@ -363,7 +363,7 @@ class TestPickerRebuild:
 
     def test_rebuild_twice_no_duplicate(self, _qapp, registry):
         """连续 rebuild 不产生重复卡（清空彻底）"""
-        from app.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         card = ProviderPickerCard()
@@ -373,7 +373,7 @@ class TestPickerRebuild:
 
     def test_rebuild_drops_uninstalled_provider(self, _qapp, registry):
         """注册表移除服务商（插件卸载）→ rebuild 后卡片消失"""
-        from app.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
+        from plugins.qt_frontend.widgets.cards.settings.provider_picker_card import CUSTOM_ENTRY, ProviderPickerCard
 
         registry.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")
         card = ProviderPickerCard()

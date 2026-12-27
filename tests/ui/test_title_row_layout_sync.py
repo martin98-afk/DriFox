@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QPoint, QSize
 
-from app.widgets.tab_manager_window import TabManagerWindow
+from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.mark.ui

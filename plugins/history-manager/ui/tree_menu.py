@@ -4,7 +4,7 @@
 长列表（项目很多时的「项目纵览 / 筛选项目」等）不塞进 QMenu：QMenu 是
 Qt::Popup 顶层窗口，在 Windows / macOS 上都不会成为 key window，内嵌
 QLineEdit 拿不到输入法上下文，中文拼音无法组词（只剩原始按键直接上屏）。
-改独立 Qt.Tool 浮层（与输入框上沿项目选择器 app/widgets/project_tray.py 的
+改独立 Qt.Tool 浮层（与输入框上沿项目选择器 plugins/qt_frontend/widgets/project_tray.py 的
 _ProjectMenu 同一做法）后窗口能成 key window，IME 正常挂载。
 """
 
@@ -30,7 +30,7 @@ from PyQt5.QtWidgets import (
     QWidgetAction,
 )
 
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     Colors,
     font_size_css,
     get_font_family_css,
@@ -562,8 +562,9 @@ def build_menu(parent: QWidget, items: list):
         popup.pending_entries = None
         return popup
 
-    from app.utils import icons_rc as _icons_rc  # noqa: F401
-    from app.utils import icons_light_rc as _icons_light_rc  # noqa: F401
+    from drifox_zero.sdk import load_icon_resources
+
+    load_icon_resources()
 
     root = QMenu(parent)
     root.setProperty("tree_menu_root", True)

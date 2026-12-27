@@ -132,7 +132,7 @@ def test_feed_throttled_between_calls(env):
 
 def test_notify_goes_through_capability_pool(monkeypatch):
     """通知走能力池 ui.notify（不直接导入宿主模块）。"""
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     calls = []
 
@@ -152,7 +152,7 @@ def test_notify_goes_through_capability_pool(monkeypatch):
 
 
 def test_notify_degrades_when_capability_unavailable(monkeypatch):
-    import app.plugins.sdk as sdk
+    import drifox_zero.sdk as sdk
 
     monkeypatch.setattr(sdk, "caps_for", lambda *a, **k: None)
     mod = _load()

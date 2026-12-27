@@ -20,20 +20,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.tools import mcp_lsp_safety
-from app.core.tools.mcp_lsp_safety import (
+from plugins.tool_runtime.execution import mcp_lsp_safety
+from plugins.tool_runtime.execution.mcp_lsp_safety import (
     confirm_by_key,
     gate_server_launch,
     is_pending_confirm_by_key,
 )
-from app.tools.mcp_tools import _resolve_stdio_command
-from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+from plugins.tool_runtime.toolkit.mcp_tools import _resolve_stdio_command
+from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
 
 @pytest.fixture(autouse=True)
 def _no_settings_disk_write(monkeypatch):
     """确认白名单写入禁止落盘，只改内存态（防污染真实 app.config）。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(mcp_lsp_safety, "_PENDING_CONFIRM", set())
     monkeypatch.setattr(mcp_lsp_safety, "_SESSION_DENIED", set())
@@ -125,7 +125,7 @@ def test_no_fallback_guard_hits(tmp_path):
 
 def test_confirm_via_card_key_unblocks_gate(tmp_path):
     """确认闭环：用卡片 key 提交 allow 后，门禁按实际执行命令校验放行。"""
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     cfg = Settings.get_instance()
     saved = list(cfg.confirmed_plugin_servers.value or [])

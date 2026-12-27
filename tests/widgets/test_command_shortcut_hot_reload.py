@@ -21,8 +21,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QMainWindow, QShortcut
 from PyQt5.QtTest import QTest
 
-from app.core.infra import window_registry as window_registry_mod
-from app.core.commands.command_manager import CommandManager, CommandType
+from plugins.qt_frontend import window_registry as window_registry_mod
+from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
 
 TEST_CMD = "hot_reload_probe_cmd"
 TEST_SEQ = "Ctrl+Alt+7"
@@ -31,7 +31,7 @@ TEST_SEQ = "Ctrl+Alt+7"
 @pytest.fixture()
 def isolated_env(qapp):
     """隔离 CommandManager 单例 + window_registry + 窗口级快捷键缓存"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     CommandManager.reset_instance()
     mgr = CommandManager.get_instance()
@@ -57,7 +57,7 @@ def isolated_env(qapp):
 
 def _make_stub_tab(shared_parent):
     """绕开重型 __init__ 的最小 stub tab（生产方法 MethodType 绑定）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     class _StubTab(OpenAIChatToolWindow):
         def __init__(self):
@@ -83,7 +83,7 @@ def _make_stub_tab(shared_parent):
 
 def _live_marked_shortcuts(win) -> list:
     """统计窗口上「带命令标记且未被 C++ 删除」的 QShortcut（含缓存外孤儿）"""
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     app = QApplication.instance()
     assert app is not None
@@ -103,7 +103,7 @@ def _live_marked_shortcuts(win) -> list:
 
 def _rebind_like_hot_reload():
     """走真实热重载入口：builtin_commands._rebind_command_shortcuts()"""
-    from app.core.commands.builtin_commands import _rebind_command_shortcuts
+    from plugins.conversation_engine.core.commands.builtin_commands import _rebind_command_shortcuts
 
     _rebind_command_shortcuts()
 
@@ -118,7 +118,7 @@ def test_hot_reload_rebind_keeps_single_live_shortcut(isolated_env):
     tab = _make_stub_tab(win)
     window_registry_mod.register_window(tab)
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     OpenAIChatToolWindow._register_command_shortcuts(tab)
     assert len(_live_marked_shortcuts(win)) == 1, "首次注册应恰好 1 条"
@@ -145,7 +145,7 @@ def test_hot_reload_rebind_shortcut_still_fires(isolated_env):
     tab = _make_stub_tab(win)
     window_registry_mod.register_window(tab)
 
-    from app.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     OpenAIChatToolWindow._register_command_shortcuts(tab)
 

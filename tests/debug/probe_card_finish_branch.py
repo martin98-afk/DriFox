@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from app.widgets import card_viewers as cv  # noqa: E402
+from plugins.qt_frontend.widgets import card_viewers as cv  # noqa: E402
 
 STATS = {"calls": 0, "total_ms": 0.0, "fast": 0, "full": 0, "incr": 0}
 
@@ -77,7 +77,7 @@ def make_text(n_chars: int, line_len: int = 80) -> str:
 
 
 def probe(n_chars: int):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     print(f"\n===== {n_chars} 字符 =====", flush=True)
     STATS.update(calls=0, total_ms=0.0, fast=0, full=0, incr=0)

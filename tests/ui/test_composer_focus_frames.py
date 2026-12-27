@@ -3,7 +3,7 @@
 import pytest
 from PyQt5.QtCore import QEvent, QObject, QPoint
 
-from app.utils.design_tokens import Animations
+from plugins.qt_frontend.utils.design_tokens import Animations
 
 
 @pytest.mark.ui
@@ -122,8 +122,8 @@ def test_long_draft_focus_paint_cost(ui_app, qtbot, monkeypatch, qapp):
     from statistics import median
     from time import perf_counter_ns
 
-    from app.utils import theme_mode
-    from app.widgets import bottom_input_area, composer_surface
+    from plugins.qt_frontend.utils import theme_mode
+    from plugins.qt_frontend.widgets import bottom_input_area, composer_surface
 
     host = ui_app["chat_window"]
     editor = host.input_area

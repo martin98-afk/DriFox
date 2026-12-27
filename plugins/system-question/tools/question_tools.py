@@ -9,7 +9,7 @@
 import json
 import re
 
-from app.plugins.sdk import ToolResult
+from drifox_zero.sdk import ToolResult
 
 GROUP_INTERACTION = "交互与技能"
 
@@ -72,7 +72,7 @@ def _render_question_body(result, tool_name, tool_args, success):
     渲染逻辑从主程序 render_helpers._render_question_block 完整迁出，
     主程序不再包含 question 任何写死分支。
     """
-    from app.plugins.sdk import global_font_family, html_escape, scale_font_size, unescape_newlines
+    from drifox_zero.sdk import global_font_family, html_escape, scale_font_size, unescape_newlines
 
     tool_args = tool_args or {}
     result_str = getattr(result, "content", "") or ""
@@ -230,7 +230,7 @@ def _parse_question_result(result: str) -> dict:
     if not result:
         return {}
 
-    from app.plugins.sdk import unescape_newlines
+    from drifox_zero.sdk import unescape_newlines
 
     text = unescape_newlines(result)
     answers = {}

@@ -101,7 +101,7 @@ def _setup():
 def test_navigation_without_custom_input():
     """前进/返回切换题目（无自定义输入）→ heightChanged ≤ 1 次"""
     app = _setup()
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     widget = QuestionFloatingWidget()
     questions = [
@@ -147,7 +147,7 @@ def test_navigation_without_custom_input():
 def test_initial_show_without_custom_input():
     """首次显示问题卡片（show_question）→ heightChanged ≤ 1 次"""
     app = _setup()
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     widget = QuestionFloatingWidget()
 
@@ -176,7 +176,7 @@ def test_initial_show_without_custom_input():
 def test_mixed_type_navigation():
     """单选→多选切换（布局变化最大场景）→ heightChanged ≤ 1 次"""
     app = _setup()
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     widget = QuestionFloatingWidget()
     questions = [
@@ -206,7 +206,7 @@ def test_mixed_type_navigation():
 def test_back_with_saved_custom_input():
     """返回带自定义输入答案的题 → heightChanged ≤ 1 次"""
     app = _setup()
-    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+    from plugins.qt_frontend.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
 
     widget = QuestionFloatingWidget()
     questions = [

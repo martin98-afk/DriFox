@@ -26,7 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.widgets.bottom_input_area import SendableTextEdit  # noqa: E402
+from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit  # noqa: E402
 
 
 class _Counter:

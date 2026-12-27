@@ -12,8 +12,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
 _FILES = {
-    "viewers": _REPO_ROOT / "app" / "widgets" / "card_viewers.py",
-    "input": _REPO_ROOT / "app" / "widgets" / "bottom_input_area.py",
+    "viewers": _REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py",
+    "input": _REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "bottom_input_area.py",
 }
 
 
@@ -44,7 +44,7 @@ def test_fast_wheel_single_step_no_interpolation():
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
 
-    from app.utils.scroll_tuning import install_fast_wheel
+    from plugins.qt_frontend.utils.scroll_tuning import install_fast_wheel
 
     app = QApplication.instance() or QApplication(["i3-fast-wheel"])
     area = QScrollArea()

@@ -8,13 +8,13 @@
 
 import pytest
 
-from app.plugins.contracts.message_serializer import SerializeContext, SerializeResult
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.contracts.message_serializer import SerializeContext, SerializeResult
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
 
 
 @pytest.fixture()
 def fresh_adapter_registry(monkeypatch):
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     reg = ModelAdapterRegistry()
     monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: reg))
@@ -23,7 +23,7 @@ def fresh_adapter_registry(monkeypatch):
 
 @pytest.fixture()
 def fresh_serializer_registry(monkeypatch):
-    from app.plugins.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry()
     monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -33,7 +33,7 @@ def fresh_serializer_registry(monkeypatch):
 @pytest.fixture()
 def fresh_storage_registry(monkeypatch):
     """隔离 StorageRegistry（warmup 冷启动链路不串扰）"""
-    from app.plugins.registries.storage_registry import StorageRegistry
+    from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     reg = StorageRegistry()
     monkeypatch.setattr(StorageRegistry, "get_instance", staticmethod(lambda: reg))
@@ -45,8 +45,8 @@ def fresh_storage_registry(monkeypatch):
 
 def test_family_override_e2e(fresh_adapter_registry, fresh_serializer_registry, fresh_storage_registry):
     """user 根覆盖 deepseek-family → deepseek 配置走自定义家族；gemini/其他不受影响"""
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     warmup_runtime_components()
     reg = ModelAdapterRegistry.get_instance()
@@ -91,7 +91,7 @@ def test_family_override_e2e(fresh_adapter_registry, fresh_serializer_registry, 
 
 def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registry, fresh_storage_registry):
     """adapter 指定 serializer_id="demo" → worker 构建走自定义序列化器；卸载回退 openai"""
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()  # 系统默认（openai-family + openai serializer）
 
@@ -112,15 +112,15 @@ def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registr
         def protocol_flags(self, llm_config):
             return ProtocolFlags(serializer_id="demo")
 
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
-    from app.plugins.registries.serializer_registry import SerializerRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
 
     ad_reg = ModelAdapterRegistry.get_instance()
     ser_reg = SerializerRegistry.get_instance()
     ad_reg.register(_DemoAdapter(), source="plugin:demo")
     ser_reg.register(_DemoSerializer(), source="plugin:demo")
 
-    from app.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     worker = OpenAIChatWorker(
         messages=[{"role": "user", "content": "hi"}],
@@ -145,8 +145,8 @@ def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registr
 
 def test_cold_start_worker_e2e(fresh_adapter_registry, fresh_serializer_registry, fresh_storage_registry):
     """不跑 warmup 直接构造 worker：单入口 + 家族解析均不抛异常（幂等加载防御）"""
-    from app.core.workers.chat_worker import OpenAIChatWorker
-    from app.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
     # chat_worker：家族解析 + 单入口构建
     worker = OpenAIChatWorker(
@@ -168,7 +168,7 @@ def test_cold_start_worker_e2e(fresh_adapter_registry, fresh_serializer_registry
 
 def test_kernel_probes_phase_c_components():
     """kernel 组件探测：serializers 已登记；model_adapters 家族文件可被扫描"""
-    from app.plugins.kernel import KNOWN_COMPONENTS
+    from drifox_zero.kernel import KNOWN_COMPONENTS
 
     assert "serializers" in KNOWN_COMPONENTS
     assert "model_adapters" in KNOWN_COMPONENTS

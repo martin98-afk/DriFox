@@ -25,7 +25,7 @@ class _DockCard(QWidget):
 
 
 def _make_chat_card(tm, mw, qtbot):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     # 共享窗口可能还在跟随上一条长回复的底部，导致新插入顶部的取样卡整张处于屏外。
@@ -45,7 +45,7 @@ def _make_chat_card(tm, mw, qtbot):
 
 
 def _toggle_left_card(tm, card_id, open_it):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry.get_instance()
     if open_it:
@@ -60,7 +60,7 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
     tm, mw = ui_app["tm"], ui_app["chat_window"]
     card = _make_chat_card(tm, mw, qtbot)
     card_id = "t-left-toggle-open" if opening else "t-left-toggle-close"
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     request.addfinalizer(lambda: UIPluginRegistry.get_instance().unload_plugin("t-left-toggle"))
     if not opening:
@@ -83,7 +83,7 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
                 )
             )
     finally:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         UIPluginRegistry.get_instance().hide_floating_card_globally(card_id)
         qtbot.wait(400)
@@ -100,8 +100,8 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
 @pytest.mark.parametrize("collapsed", [False, True])
 def test_session_switch_during_left_card_exit_keeps_sidebar_width(ui_app, qtbot, monkeypatch, collapsed):
     """退场时切会话，250 ms 后不能把动画中的临时宽度写回侧栏。"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     tm, window = ui_app["tm"], ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -140,8 +140,8 @@ def test_session_switch_during_left_card_exit_keeps_sidebar_width(ui_app, qtbot,
 
 @pytest.mark.ui
 def test_reopen_left_card_before_exit_finishes(ui_app, qtbot, monkeypatch):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     tm, window = ui_app["tm"], ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -176,8 +176,8 @@ def test_reopen_left_card_before_exit_finishes(ui_app, qtbot, monkeypatch):
 
 @pytest.mark.ui
 def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.question_edge_navigator import QuestionPreview
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.question_edge_navigator import QuestionPreview
 
     tm, chat = ui_app["tm"], ui_app["chat_window"]
     rail = chat._question_edge
@@ -211,7 +211,7 @@ def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
 @pytest.mark.ui
 def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     """开合是逐帧过渡：中间帧宽必须严格落在起止之间，且 TabPanel 不被拉宽。"""
-    from app.utils.design_tokens import Animations
+    from plugins.qt_frontend.utils.design_tokens import Animations
 
     tm, mw = ui_app["tm"], ui_app["chat_window"]
     _make_chat_card(tm, mw, qtbot)
@@ -222,12 +222,12 @@ def test_left_card_width_animates(ui_app, qtbot, monkeypatch):
     tm._tab_panel._collapsed_by_squeeze = False
     tm._tab_panel.sync_collapsed_ui()
     # 从默认侧栏宽度开合，避免沿用前一用例拖宽后的尺寸，压缩可观测的动画行程。
-    from app.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH, _FRAME_PADDING_X
+    from plugins.qt_frontend.widgets.tab_manager_window import _DEFAULT_PANEL_WIDTH, _FRAME_PADDING_X
 
     tm._splitter.setSizes(tm._splitter_sizes_with_left(_DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X))
     tm._saved_panel_frame_width = tm._splitter.sizes()[0]
     start_w = tm._splitter.sizes()[0]
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     reg = UIPluginRegistry.get_instance()
     widths = []
@@ -344,7 +344,7 @@ def test_history_header_actions_receive_clicks(ui_app, qtbot, ui_capture):
 
     from PyQt5.QtCore import QPoint, Qt
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     tm, chat = ui_app["tm"], ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)

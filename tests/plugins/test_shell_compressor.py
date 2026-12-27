@@ -33,11 +33,11 @@ class TestGitStatusShortRegression:
     """git status --short 输出不再被压缩成 '?'"""
 
     REAL_OUTPUT = (
-        " M app/main_widget.py\n"
-        " M app/widgets/cards/settings/hook_setting_card.py\n"
-        " M app/widgets/cards/settings/list_setting_card.py\n"
-        " M app/widgets/cards/settings/llm_settings_card.py\n"
-        " M app/widgets/cards/settings/provider_setting_card.py\n"
+        " M plugins/qt_frontend/main_widget.py\n"
+        " M plugins/qt_frontend/widgets/cards/settings/hook_setting_card.py\n"
+        " M plugins/qt_frontend/widgets/cards/settings/list_setting_card.py\n"
+        " M plugins/qt_frontend/widgets/cards/settings/llm_settings_card.py\n"
+        " M plugins/qt_frontend/widgets/cards/settings/provider_setting_card.py\n"
         "?? scratch_search.py\n"
         "?? uv.lock\n"
     )
@@ -62,10 +62,10 @@ class TestGitStatusShortRegression:
         assert result is not None
         # 前 4 个完整显示
         for fname in (
-            "app/main_widget.py",
-            "app/widgets/cards/settings/hook_setting_card.py",
-            "app/widgets/cards/settings/list_setting_card.py",
-            "app/widgets/cards/settings/llm_settings_card.py",
+            "plugins/qt_frontend/main_widget.py",
+            "plugins/qt_frontend/widgets/cards/settings/hook_setting_card.py",
+            "plugins/qt_frontend/widgets/cards/settings/list_setting_card.py",
+            "plugins/qt_frontend/widgets/cards/settings/llm_settings_card.py",
         ):
             assert fname in result, f"缺失文件: {fname}\n实际输出: {result}"
         # 截断标记
@@ -165,12 +165,12 @@ class TestGitStatusLongFormatRegression:
         "\n"
         "Changes to be committed:\n"
         "  (use \"git restore --staged <file>...\" to unstage)\n"
-        "        modified:   app/main_widget.py\n"
+        "        modified:   plugins/qt_frontend/main_widget.py\n"
         "        new file:   app/new_feature.py\n"
         "\n"
         "Changes not staged for commit:\n"
         "  (use \"git add <file>...\" to update what will be committed)\n"
-        "        modified:   app/widgets/cards/settings/hook_setting_card.py\n"
+        "        modified:   plugins/qt_frontend/widgets/cards/settings/hook_setting_card.py\n"
         "\n"
         "Untracked files:\n"
         "  (use \"git add <file>...\" to include in what will be committed)\n"
@@ -188,7 +188,7 @@ class TestGitStatusLongFormatRegression:
         assert result is not None
         assert result != "?"
         assert "dev" in result  # 分支名
-        assert "app/main_widget.py" in result  # staged modified 文件名
+        assert "plugins/qt_frontend/main_widget.py" in result  # staged modified 文件名
         assert "+app/new_feature.py" in result  # staged added 文件名（带 + 前缀）
         assert "\nstaged:" in result
         assert "\nunstaged:" in result
@@ -269,16 +269,16 @@ class TestCompressOutputIntegration:
         把可读性差的状态码变成结构化分段。
         """
         output = (
-            " M app/main_widget.py\n"
-            " M app/widgets/cards/settings/hook_setting_card.py\n"
+            " M plugins/qt_frontend/main_widget.py\n"
+            " M plugins/qt_frontend/widgets/cards/settings/hook_setting_card.py\n"
             "?? scratch_search.py\n"
         )
         result = compress_output("git status --short", output)
         assert result is not None
         assert result != "?"
         # 关键信息保留
-        assert "app/main_widget.py" in result
-        assert "app/widgets/cards/settings/hook_setting_card.py" in result
+        assert "plugins/qt_frontend/main_widget.py" in result
+        assert "plugins/qt_frontend/widgets/cards/settings/hook_setting_card.py" in result
         assert "scratch_search.py" in result
         assert "\nunstaged:" in result
         assert "\nuntracked:" in result

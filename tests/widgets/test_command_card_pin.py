@@ -33,8 +33,8 @@ def _app_keepalive():
     """
     # qrc 编译资源「导入即注册」；正常应用由 main.py 注册，测试进程须显式导入，
     # 否则 get_icon 找不到 :/icons/*.svg 资源，全部回退 AppIcon.APPLICATION
-    from app.utils import icons_light_rc as _icons_light_rc  # noqa: F401
-    from app.utils import icons_rc as _icons_rc  # noqa: F401
+    from plugins.qt_frontend.utils import icons_light_rc as _icons_light_rc  # noqa: F401
+    from plugins.qt_frontend.utils import icons_rc as _icons_rc  # noqa: F401
 
     app = _ensure_qapp()
     yield app
@@ -48,7 +48,7 @@ def _qapp(_app_keepalive):
 @pytest.fixture(scope="module")
 def state(tmp_path_factory):
     """模块级 AppState 隔离：进程缓存置空 + 落盘指向 tmp，结束后还原"""
-    from app.utils import app_state
+    from plugins.foundation.utils import app_state
 
     old_file, old_cache = app_state._state_file, app_state._cache
     app_state._state_file = lambda: tmp_path_factory.mktemp("pin_state") / "app_state.json"
@@ -69,7 +69,7 @@ _ITEMS = (
 @pytest.fixture(scope="module")
 def card(state):
     """模块级唯一 CommandCard（规避二次实例化原生崩溃，见文件头说明）"""
-    from app.widgets.cards.floating.command_card import CommandCard
+    from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
     _ensure_qapp()
     c = CommandCard()
@@ -81,7 +81,7 @@ def card(state):
     # 对齐 UI 插件命令账本版本，防止 _refresh_data 比对版本后置脏重建，
     # 把注入的 _ITEMS 替换成当前机器的真实命令/技能数据
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+        from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         c._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
     except Exception:  # noqa: BLE001
@@ -89,7 +89,7 @@ def card(state):
     return c
 
 
-from app.utils import app_state as state_mod
+from plugins.foundation.utils import app_state as state_mod
 
 
 def _reload(card):
@@ -109,7 +109,7 @@ def _widget_for_item(card, item_idx):
 
 def test_pin_key_format(state):
     """置顶键为 type:name 复合，同名跨类型互不影响"""
-    from app.widgets.cards.floating.command_card import _pin_key
+    from plugins.qt_frontend.widgets.cards.floating.command_card import _pin_key
 
     assert _pin_key({"name": "tdd", "type": "command"}) == "command:tdd"
     assert _pin_key({"name": "tdd", "type": "skill"}) == "skill:tdd"
@@ -118,7 +118,7 @@ def test_pin_key_format(state):
 
 def test_pinned_items_sort_first(state, card):
     """置顶项（跨类型）排在列表最前，其余保持原相对顺序"""
-    from app.widgets.cards.floating.command_card import _pin_key
+    from plugins.qt_frontend.widgets.cards.floating.command_card import _pin_key
 
     _reload(card)
     # 基线：内置命令在前（cmd0..2, ui0..1, skill0..2, agent0..1）
@@ -156,7 +156,7 @@ def test_pinned_section_has_divider(state, card):
 
 def test_toggle_pin_persists_and_resorts(state, card):
     """点击置顶按钮：写入 AppState + 当前列表立即重排"""
-    from app.widgets.cards.floating.command_card import get_pinned_keys
+    from plugins.qt_frontend.widgets.cards.floating.command_card import get_pinned_keys
 
     _reload(card)
     assert card._filtered_items[0]["name"] == "cmd0"
@@ -173,7 +173,7 @@ def test_toggle_pin_persists_and_resorts(state, card):
 
 def test_toggle_unpin_restores_order(state, card):
     """再次点击取消置顶：恢复原排序且 AppState 清除该键"""
-    from app.widgets.cards.floating.command_card import get_pinned_keys
+    from plugins.qt_frontend.widgets.cards.floating.command_card import get_pinned_keys
 
     _reload(card)
     w = _widget_for_item(card, 1)  # cmd1
@@ -189,8 +189,8 @@ def test_toggle_unpin_restores_order(state, card):
 
 def test_widget_reuse_refreshes_pin_state(state, card):
     """widget 复用（reuse）后置顶按钮状态/图标/tooltip 按新数据刷新"""
-    from app.utils.utils import get_icon
-    from app.widgets.cards.floating.command_card import _pin_key
+    from plugins.qt_frontend.utils.appearance import get_icon
+    from plugins.qt_frontend.widgets.cards.floating.command_card import _pin_key
 
     _reload(card)
     state_mod.set("command_pins", ["command:cmd0"])
@@ -220,7 +220,7 @@ def test_widget_reuse_refreshes_pin_state(state, card):
 
 def test_unpin_icon_distinct_from_pin_icon(state):
     """「取消置顶」图标资源存在且与「置顶」位图不同（防资源丢失回退到同一张图）"""
-    from app.utils.utils import get_icon
+    from plugins.qt_frontend.utils.appearance import get_icon
 
     pm_unpin = get_icon("取消置顶").pixmap(32, 32)
     pm_pin = get_icon("置顶").pixmap(32, 32)
@@ -230,7 +230,7 @@ def test_unpin_icon_distinct_from_pin_icon(state):
 
 def test_get_pinned_keys_tolerates_dirty_state(state, card):
     """AppState 脏数据（非列表）时回退空集，不抛异常"""
-    from app.widgets.cards.floating.command_card import get_pinned_keys
+    from plugins.qt_frontend.widgets.cards.floating.command_card import get_pinned_keys
 
     state_mod.set("command_pins", "dirty")
     assert get_pinned_keys() == set()

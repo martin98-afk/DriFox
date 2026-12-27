@@ -12,7 +12,7 @@ import urllib.parse
 
 from PyQt5.QtCore import QEventLoop, QObject, QTimer, pyqtSignal
 
-from app.widgets.render_helpers import _linkify_path, render_tool_block
+from plugins.qt_frontend.widgets.render_helpers import _linkify_path, render_tool_block
 
 _LINK_RE = re.compile(r'<span class="tool-path-link" data-open-path="([^"]*)"')
 
@@ -67,7 +67,7 @@ class TestFoldableHeaderPath:
 class TestInlinePreviewPath:
     def test_inline_preview_path_clickable(self, monkeypatch):
         """inline 卡（read/grep/list/glob）的预览里，路径片段可点。"""
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         inst = ToolRegistry.get_instance()
         monkeypatch.setattr(inst, "get_render_mode", lambda _name: "inline")
@@ -98,7 +98,7 @@ class TestSkeletonWiring:
 
     @staticmethod
     def _skeleton_html() -> str:
-        from app.widgets.card_viewers import CodeWebViewer
+        from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
         v = CodeWebViewer.__new__(CodeWebViewer)
         v._light_skeleton = True
@@ -150,7 +150,7 @@ class TestOpenFileMessage:
 
     def test_open_file_decoded_and_deferred(self, qapp):
         """encodeURIComponent 后的路径（盘符冒号/空格/中文）还原完整，且不在回调栈内 emit。"""
-        from app.widgets.card_viewers import ConsoleMonitorPage
+        from plugins.qt_frontend.widgets.card_viewers import ConsoleMonitorPage
 
         stub = self._PageStub()
         raw = "C:/工作 目录/app/main.py"
@@ -162,7 +162,7 @@ class TestOpenFileMessage:
 
     def test_open_file_message_parsing(self):
         """★ 解析逻辑本身（纯函数，脱离事件循环派发也能验）"""
-        from app.widgets.card_viewers import _parse_open_file_message
+        from plugins.qt_frontend.widgets.card_viewers import _parse_open_file_message
 
         raw = "C:/工作 目录/app/main.py"
         msg = "pywebview_action:open_file:" + urllib.parse.quote(raw, safe="")
@@ -176,7 +176,7 @@ class TestOpenFileMessage:
 
     def test_open_file_carries_tool_call_id(self, qapp):
         """编辑类工具的路径链接带 tool_call_id：宿主据此反查 diff 交给接管方"""
-        from app.widgets.card_viewers import _parse_open_file_message
+        from plugins.qt_frontend.widgets.card_viewers import _parse_open_file_message
 
         raw = "C:/work/app/main.py"
         msg = "pywebview_action:open_file:" + urllib.parse.quote(raw, safe="") + ":" + urllib.parse.quote(
@@ -220,7 +220,7 @@ class TestLinkifyRelativizedPath:
 
     def test_render_inline_abs_path_clickable(self, monkeypatch):
         """inline 卡（read）+ 插件相对化预览：绝对路径参数也必须可点。"""
-        from app.tools.registry import ToolRegistry
+        from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
         inst = ToolRegistry.get_instance()
         monkeypatch.setattr(inst, "get_render_mode", lambda _name: "inline")

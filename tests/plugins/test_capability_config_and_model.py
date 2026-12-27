@@ -7,7 +7,8 @@ model.config_for：宿主解析器透传、缺失返回 None、异常吞成 None
 
 import pytest
 
-from app.plugins.capabilities.providers.ui_core import _config_write, _model_config_for
+from plugins.foundation.capabilities.ui_core import _config_write
+from plugins.conversation_engine.capabilities.ui_core import _model_config_for
 
 
 class _Item:
@@ -28,7 +29,7 @@ class _FakeSettings:
 @pytest.fixture()
 def settings(monkeypatch):
     fake = _FakeSettings()
-    monkeypatch.setattr("app.utils.config.Settings.get_instance", classmethod(lambda cls: fake))
+    monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", classmethod(lambda cls: fake))
     return fake
 
 

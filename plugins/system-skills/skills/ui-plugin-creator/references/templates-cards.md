@@ -35,7 +35,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import (
+from drifox_zero.sdk import (
     AppIcon,
     TextLabel,
     IconWidget,
@@ -281,7 +281,7 @@ class MyCardWidget(QWidget):
         for child in self.findChildren(QLabel):
             try:
                 # 第 3 层：TextLabel 内部有 self.setFont()，必须直接覆盖
-                from app.plugins.sdk import TextLabel
+                from drifox_zero.sdk import TextLabel
                 if isinstance(child, TextLabel) and ff:
                     child.setFont(QFont(ff, fs))
 
@@ -1061,7 +1061,7 @@ def _apply_latest_theme(self):
 
 ```python
 from PyQt5.QtGui import QColor
-from app.plugins.sdk import BodyLabel, MaskDialogBase
+from drifox_zero.sdk import BodyLabel, MaskDialogBase
 ```
 
 > `QPushButton`, `QVBoxLayout`, `QHBoxLayout` 在卡片模板中已默认导入。

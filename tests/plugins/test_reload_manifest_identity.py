@@ -5,10 +5,10 @@ import os
 
 import pytest
 
-from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.registry import CapabilityRegistry
-from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from drifox_zero.capabilities.pool import CapabilityDenied
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "manifest-probe"
@@ -113,7 +113,7 @@ def test_lost_schema_or_failed_card_replay_is_repaired(host, monkeypatch):
 
 @pytest.mark.parametrize("route", ["all", "target", "peer", "target-invalid", "all-invalid", "reinstall"])
 def test_settings_sync_without_source_edit_retires_and_restores_once(host, monkeypatch, qtbot, route):
-    from app.plugins.kernel import get_reloader_registry
+    from drifox_zero.kernel import get_reloader_registry
 
     pm, svc, path, _, _, caps = host
     disabled = set()
@@ -194,7 +194,7 @@ def test_full_scan_after_targeted_settings_change_does_not_skip_reversal(host, m
 
 
 def test_settings_read_failure_keeps_last_disabled_policy(host, monkeypatch):
-    from app.utils.config import Settings
+    from plugins.foundation.utils.config import Settings
 
     pm, _, path, _, _, caps = host
     write(path, _manifest())

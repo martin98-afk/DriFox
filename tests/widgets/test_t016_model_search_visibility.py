@@ -2,13 +2,13 @@
 
 import pytest
 
-from app.widgets.cards.settings import model_selector_card as picker
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.cards.settings import model_selector_card as picker
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 
 def test_snapshot(qtbot, monkeypatch):
     monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")
-    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda model, provider: {"note": provider})
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda model, provider: {"note": provider})
     card = picker.ModelSelectorCardContent()
     qtbot.addWidget(card)
     rows = [("A", ["m", " M ", "n"], False), ("B", ["m"], True)]
@@ -33,7 +33,7 @@ def popup(qtbot, monkeypatch):
     monkeypatch.setattr(popup, "raise_", lambda: None)
     monkeypatch.setattr(picker.Animations, "motion_enabled", lambda: True)
     monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")
-    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda *args: {})
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: {})
     popup.attach_content(picker.ModelSelectorCardContent())
     return popup
 
@@ -102,7 +102,7 @@ def page(qtbot, monkeypatch):
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
     monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")
-    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda *args: {})
+    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: {})
     card = picker.ModelSelectorCardContent()
     qtbot.addWidget(card)
     card.resize(940, 460)

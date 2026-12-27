@@ -27,7 +27,7 @@ def qapp():
 
 @pytest.fixture()
 def viewer(qapp):
-    from app.widgets.card_viewers import CodeWebViewer
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
     v = CodeWebViewer()
     yield v
@@ -36,7 +36,7 @@ def viewer(qapp):
 
 @pytest.fixture()
 def page(qapp):
-    from app.widgets.card_viewers import ConsoleMonitorPage
+    from plugins.qt_frontend.widgets.card_viewers import ConsoleMonitorPage
 
     p = ConsoleMonitorPage()
     yield p
@@ -47,27 +47,27 @@ class TestHeightPayloadParsing:
     """pywebview_height 载荷解析（纯函数）"""
 
     def test_full_five_fields(self):
-        from app.widgets.card_viewers import _parse_height_payload
+        from plugins.qt_frontend.widgets.card_viewers import _parse_height_payload
 
         assert _parse_height_payload("1200|0|800|0|4567") == (1200, 0, 800, False, 4567, None)
 
     def test_four_fields(self):
-        from app.widgets.card_viewers import _parse_height_payload
+        from plugins.qt_frontend.widgets.card_viewers import _parse_height_payload
 
         assert _parse_height_payload("1200|0|800|1") == (1200, 0, 800, True, None, None)
 
     def test_trailing_viewport_width_keeps_legacy_fields(self):
-        from app.widgets.card_viewers import _parse_height_payload
+        from plugins.qt_frontend.widgets.card_viewers import _parse_height_payload
 
         assert _parse_height_payload("1200|0|800|1|4567|1|900") == (1200, 0, 800, True, 4567, True)
 
     def test_legacy_height_only(self):
-        from app.widgets.card_viewers import _parse_height_payload
+        from plugins.qt_frontend.widgets.card_viewers import _parse_height_payload
 
         assert _parse_height_payload("1200") == (1200, 0, 0, None, None, None)
 
     def test_invalid(self):
-        from app.widgets.card_viewers import _parse_height_payload
+        from plugins.qt_frontend.widgets.card_viewers import _parse_height_payload
 
         assert _parse_height_payload("abc") is None
         assert _parse_height_payload("") is None
@@ -231,7 +231,7 @@ class TestBlankContentCollapse:
         from pathlib import Path
 
         return (
-            Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_render_core.py"
+            Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_render_core.py"
         ).read_text(encoding="utf-8")
 
     def test_css_collapses_blank_content_in_dock(self):
@@ -244,7 +244,7 @@ class TestBlankContentCollapse:
         from pathlib import Path
 
         t = (
-            Path(__file__).resolve().parents[2] / "app" / "widgets" / "card_viewers.py"
+            Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
         ).read_text(encoding="utf-8")
         assert "cp-blank" in t, "reportHeight 未维护 cp-blank"
         # 必须有实体内容白名单（图片/公式/表格/图表/代码块），否则只有图片的正文会被误折叠

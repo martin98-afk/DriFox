@@ -68,8 +68,8 @@ to_remove_windows = [
     "numpy",
     "PyQt5/Qt5/bin/Qt5XmlPatterns.dll",
     # KaTeX 样式优先加载 WOFF2，KaTeX 的每个字形系列均随包提供该格式。
-    "app/resources/web/vendor/katex/fonts/*.woff",
-    "app/resources/web/vendor/katex/fonts/*.ttf",
+    "plugins/qt_frontend/resources/web/vendor/katex/fonts/*.woff",
+    "plugins/qt_frontend/resources/web/vendor/katex/fonts/*.ttf",
     # 注意：libEGL.dll/libGLESv2.dll/d3dcompiler_47.dll 是 ANGLE 三件套，必须保留。
     # main.py 强制 AA_UseOpenGLES（ANGLE→D3D11），缺 libGLESv2 会导致启动即
     # "Failed to create OpenGL context" 崩溃（2026-09-08 v0.5.10b2 实测踩坑）。
@@ -156,17 +156,6 @@ else:
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
     "quickjs",  # 本地 PTC 独立进程动态加载
-    "app.gateway.base",
-    "app.gateway.group_history",
-    # system 插件工具（plugins/system/tools/*.py 运行时加载）引用的 app 内模块
-    "app.tools.process_job",
-    "app.tools.command_runtime",
-    # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，
-    # PyInstaller 分析不到，漏打会导致 system-transports/stream-sinks 加载失败
-    "app.plugins.sdk",
-    # system-team 插件 UI 抽屉（plugins/system-team/ui/drawer.py）引用，主代码零静态引用，
-    # 漏打会导致抽屉控制器加载失败（No module named）、输入框抽屉不显示团队成员
-    "app.widgets.team_member_tray",
     # 工作台终端插件动态加载 Qt 通道和平台 PTY。
     "PyQt5.QtWebChannel",
     *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
@@ -225,25 +214,27 @@ if platform.system() == "Windows":
     # pywin32 的 COM 浏览器会带入 PythonWin 及其 MFC 依赖。
     _exclude_modules.append("win32ui")
 
+def runtime_packages():
+    """收集所有声明了系统服务的包。业务组件仍以源文件随插件分发。"""
+    from drifox_zero.distribution import bundled, configure
+
+    configure(base_dir)
+    return ["drifox_zero", *(f"plugins.{name}" for name in bundled())]
+
+
 def hidden_imports():
-    # 收集由插件和核心懒加载的子模块。
+    # 组件通过服务惰性加载，静态分析无法发现未导入的实现及其第三方依赖。
     from PyInstaller.utils.hooks import collect_submodules
 
-    from app.plugins.sdk import _SYMBOLS
-
-    # 外置插件经 SDK 懒加载宿主模块，PyInstaller 无法静态发现这些依赖。
-    sdk_modules = sorted({module for module, _ in _SYMBOLS.values() if module.startswith("app.")})
-    return list(dict.fromkeys(
-        collect_submodules("app.core") + collect_submodules("app.plugins") + collect_submodules("app.ui")
-        + _hidden_imports + sdk_modules
-    ))
+    modules = [module for package in runtime_packages() for module in collect_submodules(package)]
+    return list(dict.fromkeys([*_hidden_imports, *modules]))
 
 
-vendor_dir = "app/resources/web/vendor"
+vendor_dir = "plugins/qt_frontend/resources/web/vendor"
 bundle_data = [
-    ("app/resources/sounds", "app/resources/sounds"),
-    ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
-    ("app/resources/web/servo-svg-motion.js", "app/resources/web"),
+    ("plugins/qt_frontend/resources/sounds", "plugins/qt_frontend/resources/sounds"),
+    ("plugins/qt_frontend/resources/web/servo-scrollbars.js", "plugins/qt_frontend/resources/web"),
+    ("plugins/qt_frontend/resources/web/servo-svg-motion.js", "plugins/qt_frontend/resources/web"),
     ("plugins", "plugins"),
     *((f"{vendor_dir}/{name}", vendor_dir) for name in (
         "canvg.min.js", "canvg-notices.txt", "mermaid-svg-metrics.js", "mermaid.min.js", "echarts.min.js", "echarts-wordcloud.min.js",
@@ -261,7 +252,7 @@ if any(_oauth_public.values()):
     _oauth_dir = tempfile.TemporaryDirectory(prefix="drifox-oauth-")
     _oauth_file = Path(_oauth_dir.name) / "sync_oauth.json"
     _oauth_file.write_bytes(json.dumps(_oauth_public).encode())
-    bundle_data.append((str(_oauth_file), "app/core/sync"))
+    bundle_data.append((str(_oauth_file), "plugins/integrations/sync"))
 
 
 

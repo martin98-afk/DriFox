@@ -21,8 +21,8 @@
 
 import pytest
 
-from app.tools.command_safety import classify_command_deep
-from app.tools.sandbox import SandboxConfig, check_command
+from plugins.tool_runtime.toolkit.command_safety import classify_command_deep
+from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, check_command
 
 G = "git "
 
@@ -179,7 +179,7 @@ def test_git_rm_interacts_with_delete_protection_gate():
     **文档提示**：此行为需在 CHANGELOG / UI 文案中说明（避免用户以为
     `git rm` 一定被拦）。
     """
-    from app.tools.sandbox import is_delete_command, sandbox_check_tool
+    from plugins.tool_runtime.toolkit.sandbox import is_delete_command, sandbox_check_tool
 
     assert is_delete_command("git rm -rf .") is True, "git rm 的 token 含 rm，会被识别为删除命令"
 
@@ -201,7 +201,7 @@ def test_git_destructive_non_delete_subcommands_unaffected_by_gate():
     `git branch -D` 的 token 里没有文件删除命令名 → **不受 delete_protection 门控**
     → 无论开关状态都拦截。这是 G25 真正稳定生效的部分。
     """
-    from app.tools.sandbox import sandbox_check_tool
+    from plugins.tool_runtime.toolkit.sandbox import sandbox_check_tool
 
     for cmd in ("git push --force", "git clean -fdx", "git reset" + " --hard", "git branch -D feat"):
         off = SandboxConfig(config_path=":memory:")
@@ -212,7 +212,7 @@ def test_git_destructive_non_delete_subcommands_unaffected_by_gate():
 
 def test_plain_rm_still_gated_by_delete_protection():
     """对照：普通 `rm` 受 delete_protection 门控（EU-G23 语义不变）"""
-    from app.tools.sandbox import sandbox_check_tool
+    from plugins.tool_runtime.toolkit.sandbox import sandbox_check_tool
 
     off = SandboxConfig(config_path=":memory:")
     off.set("sandbox_enabled", True)

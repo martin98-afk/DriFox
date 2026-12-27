@@ -3,14 +3,14 @@
 
 import pytest
 
-from app.core.modelmeta.provider_profile import (
+from plugins.conversation_engine.core.modelmeta.provider_profile import (
     ProviderConfigCollision,
     apply_provider_save,
     chat_fallback_candidate,
     compute_provider_config_id,
     resolve_capability_type,
 )
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 def test_provider_def_default_is_chat():
@@ -36,7 +36,7 @@ def test_resolve_capability_type_empty_info_defaults_chat():
 
 
 def test_resolve_capability_type_reads_registered_def(monkeypatch):
-    from app.plugins.registries import provider_registry as mod
+    from plugins.conversation_engine.registries import provider_registry as mod
 
     class _P:
         capability_type = "speech_generation"
@@ -106,7 +106,7 @@ def test_resolve_capability_type_blank_disk_key_falls_back_to_lookup(monkeypatch
     resolve_capability_type 对磁盘键 strip 后判空，空白视同未标注；
     provider_name 已注册声明时声明生效（空白不压死反查）。
     """
-    from app.plugins.registries import provider_registry as mod
+    from plugins.conversation_engine.registries import provider_registry as mod
 
     class _P:
         capability_type = "video_generation"
@@ -129,7 +129,7 @@ def test_resolve_capability_type_blank_disk_key_falls_back_to_lookup(monkeypatch
 
 def test_resolve_capability_type_declaration_wins_over_stale_disk_snapshot(monkeypatch):
     """已注册实例声明优先于磁盘快照：插件升级改声明后，旧落盘快照不得压死新声明。"""
-    from app.plugins.registries import provider_registry as mod
+    from plugins.conversation_engine.registries import provider_registry as mod
 
     class _P:
         capability_type = "video_generation"

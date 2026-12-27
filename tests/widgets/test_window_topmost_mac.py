@@ -24,11 +24,11 @@ class _FakeTopmostCfg:
 
 
 def _apply(window, enabled: bool, is_mac: bool):
-    from app.widgets import tab_manager_window as tmw
+    from plugins.qt_frontend.widgets import tab_manager_window as tmw
 
     fake = _FakeTopmostCfg(enabled)
     with (
-        patch("app.utils.config.Settings.get_instance", return_value=fake),
+        patch("plugins.foundation.utils.config.Settings.get_instance", return_value=fake),
         patch.object(tmw, "_IS_MAC", is_mac),
     ):
         tmw._apply_window_topmost(window)

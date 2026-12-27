@@ -3,7 +3,7 @@
 import threading
 from contextlib import ExitStack
 
-from app.plugins.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
 def test_trial_waits_until_commit_and_cleanup_releases_old_before_new():
@@ -16,9 +16,9 @@ def test_trial_waits_until_commit_and_cleanup_releases_old_before_new():
         return pool.inject(["session.read"], lambda _: calls.append(label) or (lambda: calls.append("-" + label)))
 
     init("old")
-    with ExitStack() as cleanup, reg.stage_tool_reload("a", cleanup):
+    with ExitStack() as cleanup, reg.stage_reload("a", cleanup, surface="tool"):
         init("failed")
-    with ExitStack() as cleanup, reg.stage_tool_reload("a", cleanup) as publish:
+    with ExitStack() as cleanup, reg.stage_reload("a", cleanup, surface="tool") as publish:
         init("new")
         init("cancelled")()
         with publish():
@@ -33,7 +33,7 @@ def test_revocation_during_trial_prevents_setup_even_if_regranted(monkeypatch):
     permissions = {"session.read"}
     monkeypatch.setattr(reg, "resolve_declared", lambda _: permissions)
     calls = []
-    with ExitStack() as cleanup, reg.stage_tool_reload("a", cleanup) as publish:
+    with ExitStack() as cleanup, reg.stage_reload("a", cleanup, surface="tool") as publish:
         pool = reg.build_pool(surface="tool", host=None, plugin="a")
         pool.inject(["session.read"], calls.append)
         reg.register("session.read", lambda _: 1, surface="tool")

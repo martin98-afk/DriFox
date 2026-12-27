@@ -8,7 +8,7 @@ from time import perf_counter, thread_time
 
 import pytest
 
-from app.core.modelmeta import models_dev_sync as sync
+from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
 
 
 @pytest.mark.perf

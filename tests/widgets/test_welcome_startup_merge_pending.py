@@ -24,7 +24,7 @@ import time
 
 import pytest
 
-from app.main_widget import OpenAIChatToolWindow
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 class _FakeSignal:
@@ -73,13 +73,13 @@ def fake_qtimer(monkeypatch):
 
 @pytest.fixture()
 def capture_singleshot(monkeypatch):
-    """patch app.main_widget.QTimer.singleShot（非去抖分支走它）"""
+    """patch plugins.qt_frontend.main_widget.QTimer.singleShot（非去抖分支走它）"""
     calls = []
 
     def fake(msec, callback):
         calls.append((msec, callback))
 
-    monkeypatch.setattr("app.main_widget.QTimer.singleShot", fake)
+    monkeypatch.setattr("plugins.qt_frontend.main_widget.QTimer.singleShot", fake)
     return calls
 
 

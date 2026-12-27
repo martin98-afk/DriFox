@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import QApplication, QLabel, QStackedWidget, QVBoxLayout, Q
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 QApplication.setAttribute(Qt.AA_UseOpenGLES, True)
 
-from app.widgets.message_card import CodeWebViewer  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import CodeWebViewer  # noqa: E402
 
 PROBE = """
 (function() {

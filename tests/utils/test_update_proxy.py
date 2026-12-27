@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""更新链路代理解析测试（app/utils/update_proxy.py）
+"""更新链路代理解析测试（plugins/foundation/utils/update_proxy.py）
 
 覆盖：四模式 URL 改写 / httpx 参数 / requests session 参数 /
 尾斜杠归一 / 空地址容错 / 地址校验 / 系统代理探测文案 / 内容判据。
@@ -14,11 +14,11 @@
 
 import pytest
 
-from app.utils import update_proxy
+from plugins.foundation.utils import update_proxy
 
 
 class _FakeItem:
-    """模拟 app.ui.ConfigItem 的 .value 读写"""
+    """模拟 plugins.qt_frontend.qt.ConfigItem 的 .value 读写"""
 
     def __init__(self, value):
         self.value = value

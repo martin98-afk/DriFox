@@ -19,8 +19,8 @@
 """
 import inspect
 
-from app.widgets import card_render_core as crc
-from app.widgets.card_viewers import CodeWebViewer
+from plugins.qt_frontend.widgets import card_render_core as crc
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
 
 def test_down_scroll_intent_released_follow():

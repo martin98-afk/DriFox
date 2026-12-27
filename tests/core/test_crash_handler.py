@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.infra.crash_handler import (
+from plugins.foundation.infra.crash_handler import (
     _ANOMALY_KEEP,
     _CLEAN_EXIT_MARK,
     EXCEPTION_MARK,
@@ -225,7 +225,7 @@ def test_install_sets_crash_dir_env_for_veh(tmp_path):
 
 def test_veh_writes_into_aligned_dir_when_cwd_differs(tmp_path, monkeypatch):
     """T24：cwd ≠ logs_dir 时，veh 的 _crash_dir 仍落在 crash_handler 目录。"""
-    from app.utils import veh_minidump
+    from plugins.foundation.utils import veh_minidump
 
     logs = tmp_path / "logs"
     install_crash_handler(logs)
@@ -244,7 +244,7 @@ def test_veh_fallback_dir_follows_app_data_dir(tmp_path, monkeypatch):
     兜底目录必须与 get_app_data_dir 同语义（打包版 ~/.drifox/logs/crash），
     否则首窗期原生崩溃的 dmp 仍会写进安装目录。
     """
-    from app.utils import veh_minidump
+    from plugins.foundation.utils import veh_minidump
 
     fake_home = tmp_path / "home"
     fake_home.mkdir()
@@ -331,8 +331,13 @@ def test_wer_configures_registry(tmp_path, monkeypatch):
     """打包环境：HKLM 注册表写入 DumpFolder/DumpType/DumpCount。"""
     import sys as _sys
 
+    from types import SimpleNamespace
+
     fake = _FakeWinReg()
-    monkeypatch.setattr(_sys, "frozen", True, raising=False)
+    monkeypatch.setattr(
+        "plugins.foundation.infra.crash_handler.sys",
+        SimpleNamespace(platform="win32", executable=_sys.executable, frozen=True),
+    )
     monkeypatch.setitem(__import__("sys").modules, "winreg", fake)
     crash_dir = tmp_path / "crash"
     result = _setup_wer_localdumps(crash_dir)
@@ -349,7 +354,7 @@ def test_wer_configures_registry(tmp_path, monkeypatch):
 
 def test_prune_dumps_keeps_latest_and_budget(tmp_path, monkeypatch):
     """dmp 按总大小截断：最新一份必留，超预算的旧现场删除。"""
-    monkeypatch.setattr("app.core.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1.5)
+    monkeypatch.setattr("plugins.foundation.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1.5)
     dumps = tmp_path / "crash" / "dumps"
     dumps.mkdir(parents=True)
     now = time.time()
@@ -367,7 +372,7 @@ def test_prune_dumps_keeps_latest_and_budget(tmp_path, monkeypatch):
 
 def test_prune_dumps_keeps_single_oversize_latest(tmp_path, monkeypatch):
     """单份超预算时仍保留最新一份（取证现场优先于体积）。"""
-    monkeypatch.setattr("app.core.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1)
+    monkeypatch.setattr("plugins.foundation.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1)
     dumps = tmp_path / "crash" / "dumps"
     dumps.mkdir(parents=True)
     latest = dumps / "Drifox.exe.9.dmp"
@@ -412,8 +417,14 @@ def test_nearby_wer_report(tmp_path, monkeypatch):
     import time as _time
 
     exe_name = Path(_sys.executable).stem
+    from types import SimpleNamespace
+
     wer_base = tmp_path / "WER"
-    monkeypatch.setattr("app.core.infra.crash_handler._WER_REPORT_BASE", wer_base)
+    monkeypatch.setattr("plugins.foundation.infra.crash_handler._WER_REPORT_BASE", wer_base)
+    monkeypatch.setattr(
+        "plugins.foundation.infra.crash_handler.sys",
+        SimpleNamespace(platform="win32", executable=_sys.executable),
+    )
 
     crash_dir = tmp_path / "crash"
     crash_dir.mkdir(parents=True)

@@ -31,7 +31,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import app.main_widget as mw
+import plugins.qt_frontend.main_widget as mw
 
 
 class _FakeCard:
@@ -204,7 +204,7 @@ def test_undo_prefers_session_lookup_over_batch_index():
 
 def test_find_user_round_index_uses_timestamp_when_text_repeats():
     """重复提问：时间戳精确定位，不得短路返回第一个命中"""
-    from app.widgets.ui_helpers import find_user_round_index
+    from plugins.qt_frontend.widgets.ui_helpers import find_user_round_index
 
     session = SimpleNamespace(
         messages=[
@@ -222,7 +222,7 @@ def test_find_user_round_index_uses_timestamp_when_text_repeats():
 
 def test_find_user_round_index_no_substring_short_circuit():
     """短句不得命中更早的长文本（旧实现 user_text in content 会返回 0）"""
-    from app.widgets.ui_helpers import find_user_round_index
+    from plugins.qt_frontend.widgets.ui_helpers import find_user_round_index
 
     session = SimpleNamespace(
         messages=[
@@ -235,7 +235,7 @@ def test_find_user_round_index_no_substring_short_circuit():
 
 def test_find_user_round_index_prefers_source_ts_ms():
     """同一分钟内重复提问：source_message.ts_ms 毫秒锚点精确定位"""
-    from app.widgets.ui_helpers import find_user_round_index
+    from plugins.qt_frontend.widgets.ui_helpers import find_user_round_index
 
     session = SimpleNamespace(
         messages=[
@@ -251,7 +251,7 @@ def test_find_user_round_index_prefers_source_ts_ms():
 
 
 def test_round_lookup_revalidates_replaced_timestamps():
-    from app.widgets.ui_helpers import find_user_round_index
+    from plugins.qt_frontend.widgets.ui_helpers import find_user_round_index
 
     session = SimpleNamespace(messages=[
         {"role": "user", "content": "继续", "ts_ms": 1001},

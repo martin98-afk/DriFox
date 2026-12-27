@@ -133,7 +133,7 @@ metadata={"sidebar_badge": {"dot": True, "bg": "#22c55e"}}       # 自定义颜�
 | 注册表 | 干什么 | 文档 |
 |---|---|---|
 | `ContributionRegistry` | 运行时注入斜杠命令 / 动态技能源 / 智能体定义 | `components/commands.md`、`components/skills.md`、`components/agents.md` |
-| `ContextPolicyRegistry` | 上下文 tier 与预算解析器（`register_tier` / `register_budget_resolver`） | 暂无专文，契约见 `app.plugins.contracts.context_policy`（可 import） |
+| `ContextPolicyRegistry` | 上下文 tier 与预算解析器（`register_tier` / `register_budget_resolver`） | 暂无专文，契约见 [上下文策略](protocol-layer.md)（可 import） |
 | `StreamSinkRegistry` | 归一化 StreamEvent 接收器，无该 id 回退 `openai_chat` | `components/model-adapters.md` |
 | `TransportRegistry` | 协议传输器，无该 id 回退 `openai_chat`，全无返回 None | `components/model-adapters.md` |
 | `SubagentExecutorRegistry` | 按 `executor.kind` 选子代理执行器（UI 侧同名方法见上表） | 暂无专文 |

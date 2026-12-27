@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from PyQt5.QtCore import QProcess
 
-from app.widgets import servo_view
+from plugins.qt_frontend.widgets import servo_view
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS 共享帧映射")
 

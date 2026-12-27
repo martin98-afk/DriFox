@@ -71,7 +71,7 @@ def _build_mock_backend():
     """
     import gc
 
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
     from PyQt5.QtWidgets import QApplication
 
     # 多路径找 QApplication
@@ -92,7 +92,7 @@ def _build_mock_backend():
         raise RuntimeError("QApplication 必须已建（scenario runner 负责）")
 
     # --- Monkeypatch PluginManager.get_instance ---
-    from app.plugins.managers import plugin_manager as pm_module
+    from plugins.extension_host.managers import plugin_manager as pm_module
 
     _orig_get_instance = pm_module.PluginManager.get_instance
     _mock_pm = _MockPluginManager()
@@ -102,7 +102,7 @@ def _build_mock_backend():
 
     pm_module.PluginManager.get_instance = staticmethod(_mock_get_instance)
 
-    from app.core.services.plugin_host_service import PluginHostService
+    from plugins.extension_host.host import PluginHostService
 
     svc = PluginHostService.get_instance()
     _orig_do_single_reload = PluginHostService._do_single_reload
@@ -113,7 +113,7 @@ def _build_mock_backend():
 
     def _mock_do_single_reload(self, plugin_name: str, component: str):
         _signal_count["reload_calls"] += 1
-        from app.plugins.kernel import KNOWN_COMPONENTS as _KC
+        from drifox_zero.kernel import KNOWN_COMPONENTS as _KC
 
         return {k: (0 if k == "agents" else False) for k in _KC}
 

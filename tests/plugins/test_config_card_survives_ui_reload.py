@@ -12,7 +12,7 @@ manifest 删除 schema 后历史注册被清。
 """
 import pytest
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 PLUGIN = "cfg-card-regress"
 
@@ -33,7 +33,7 @@ def reg():
     for region in r._regions.values():
         region["entries"] = {k: v for k, v in region["entries"].items() if v.plugin_name != PLUGIN}
     try:
-        from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+        from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
         PluginConfigRegistry.get_instance().unregister_plugin(PLUGIN)
     except Exception:
@@ -66,9 +66,9 @@ def test_unregister_auto_config_cards_explicit(reg):
 
 def test_register_schema_missing_clears_history(reg):
     """manifest 删除 config_schema 后，历史自动卡与 schema 注册一并被清。"""
-    from app.plugins.contracts.plugin_config import parse_config_schema
-    from app.plugins.managers.plugin_manager import PluginManager
-    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.extension_host.contracts.plugin_config import parse_config_schema
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
     pm = PluginManager.__new__(PluginManager)  # 不依赖实例状态（pending 用 getattr 兜底）
     manifest_with = {
@@ -94,7 +94,7 @@ def test_register_schema_missing_clears_history(reg):
 
 def _new_pm():
     """绕过 __init__ 的裸实例（_register_config_schema 状态全走 getattr 兜底）"""
-    from app.plugins.managers.plugin_manager import PluginManager
+    from plugins.extension_host.managers.plugin_manager import PluginManager
 
     return PluginManager.__new__(PluginManager)
 
@@ -112,7 +112,7 @@ def test_register_schema_defers_card_until_replay(reg):
     pm._register_config_schema(PLUGIN, _manifest_with_schema())
 
     # 登记了 schema（registry 立刻可用，配置读写不依赖 UI）
-    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
 
     assert PluginConfigRegistry.get_instance().get(PLUGIN) is not None
     # 但卡还没注册（扫描期零 UI import）

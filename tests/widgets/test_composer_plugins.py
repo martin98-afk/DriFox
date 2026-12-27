@@ -7,12 +7,12 @@ from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QCheckBox, QPushButton, QVBoxLayout, QWidget
 
-from app.core.infra.ui_event_bus import UIEventBus
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-from app.widgets.cards.floating.queue_message_card import QueueMessageCard
-from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
-from app.widgets.project_tray import ComposerTray, ProjectTray
-from app.widgets.team_member_tray import Member, TeamMemberTray
+from plugins.foundation.infra.ui_event_bus import UIEventBus
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.cards.floating.queue_message_card import QueueMessageCard
+from plugins.qt_frontend.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+from plugins.qt_frontend.widgets.project_tray import ComposerTray, ProjectTray
+from plugins.qt_frontend.widgets.team_member_tray import Member, TeamMemberTray
 
 
 @pytest.fixture

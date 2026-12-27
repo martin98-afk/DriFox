@@ -12,7 +12,7 @@ pytestmark = pytest.mark.perf
 
 
 def test_project_tree_updates(qapp, qtbot):
-    from app.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, TreeNodeSpec, WorkspaceTree
+    from plugins.qt_frontend.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, TreeNodeSpec, WorkspaceTree
 
     tree = WorkspaceTree()
     area = QScrollArea()
@@ -42,7 +42,7 @@ def test_project_tree_updates(qapp, qtbot):
 
 
 def test_file_completion_navigation(qapp, qtbot, monkeypatch):
-    from app.widgets.cards.floating.file_mention_card import FileMentionCard
+    from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 
     card = FileMentionCard()
     qtbot.addWidget(card)
@@ -72,7 +72,7 @@ def test_file_completion_navigation(qapp, qtbot, monkeypatch):
 
 def test_model_editor_visible_rows(qtbot):
     """模拟设置页的外层滚动，计入创建、Qt 布局、绘制和首屏建行定时器。"""
-    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+    from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget
 
     names = [f"model-{i:03d}" for i in range(240)]
     area = QScrollArea()

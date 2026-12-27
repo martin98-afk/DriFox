@@ -5,7 +5,7 @@ from importlib import import_module
 
 import pytest
 
-from app.widgets.servo_view import servo_host_path
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
 page = import_module("plugins.capability-manager.ui.page")
 
@@ -46,7 +46,7 @@ def test_learning_summary_expands_and_keeps_context(qtbot, monkeypatch):
             items.append({**items[0], "id": "pending", "stage": "待验证", "advice": "回读确认结果。"})
         return dict(rows=items, counts={"已验证": 0, "待验证": 1, "待修正": 3}, total=len(items), page=1, more=False)
 
-    monkeypatch.setattr(page, "records", records)
+    monkeypatch.setattr("plugins.tool_runtime.runtime.capability_experience.records", records)
     monkeypatch.setattr(
         page.CapabilityPage,
         "snapshot",

@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from app.widgets.cards.settings.web_settings_page import _document
-from app.widgets.servo_view import ServoView, servo_host_path
+from plugins.qt_frontend.widgets.cards.settings.web_settings_page import _document
+from plugins.qt_frontend.widgets.servo_view import ServoView, servo_host_path
 
 
 @pytest.fixture

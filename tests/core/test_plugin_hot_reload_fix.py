@@ -14,10 +14,10 @@ from unittest.mock import MagicMock
 import pytest
 from PyQt5.QtCore import QObject
 
-from app.core.services.plugin_host_service import PluginHostService
-from app.core.conversation.backend import ChatBackend
-from app.plugins.managers.plugin_manager import PluginManager
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from plugins.extension_host.host import PluginHostService
+from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.extension_host.managers.plugin_manager import PluginManager
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +140,6 @@ class TestHotReloadNewPluginFallback:
         pm._initialized = True
 
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)  # 手动初始化 Qt 基类，绕过单例拦截
         # __new__ 实例无 Qt 信号，mock 掉 emit（断言只关心重载分发路径）
         svc.plugin_changed = MagicMock()
         return svc, pm
@@ -216,7 +215,6 @@ class TestDedupCacheCleanupOnRemove:
 
     def _make_backend_with_dedup(self):
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)  # 手动初始化 Qt 基类，绕过单例拦截
         # 模拟 watcher 闭包挂载的去重缓存（_start_plugin_watcher 中设置）
         svc._watcher_dedup_cache = {
             ("victim", ""): 100.0,
@@ -255,7 +253,6 @@ class TestDedupCacheCleanupOnRemove:
         pm._plugins.clear()
 
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)  # 手动初始化 Qt 基类，绕过单例拦截
         svc._watcher_dedup_cache = {
             ("gone-a", ""): 100.0,
             ("gone-b", "ui"): 200.0,
@@ -267,7 +264,7 @@ class TestDedupCacheCleanupOnRemove:
             type("P", (), {"name": "gone-b", "components": {"ui": True}})(),
         ]
         monkeypatch.setattr(
-            "app.plugins.managers.plugin_manager.PluginManager.rescan",
+            "plugins.extension_host.managers.plugin_manager.PluginManager.rescan",
             lambda self, force=False, *, load_ui=True: {"added": [], "removed": fake_removed, "changed": []},
         )
         # reload_plugin_subsystems 前置条件：agent_manager 等为 None 时分支跳过
@@ -290,7 +287,6 @@ class TestPluginChangedBroadcast:
     def _make_service_with_spy(self):
         """构造服务实例并连接 plugin_changed 记录器"""
         svc = PluginHostService.__new__(PluginHostService)
-        QObject.__init__(svc)  # 手动初始化 Qt 基类，绕过单例拦截
         received = []
 
         class _FakeSignal:

@@ -3,8 +3,8 @@
 
 import pytest
 
-from app.plugins import builtin_reloaders
-from app.plugins.kernel import ComponentReloaderRegistry, ReloadContext
+from plugins.extension_host import builtin_reloaders
+from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext
 
 
 @pytest.fixture(autouse=True)
@@ -38,10 +38,10 @@ def test_themes_reloader_calls_theme_manager(monkeypatch):
         def reload(self):
             called["reload"] = True
 
-    import app.utils.theme_manager as tm_mod
+    import plugins.qt_frontend.utils.theme_manager as tm_mod
 
     monkeypatch.setattr(tm_mod, "theme_manager", _FakeThemeManager())
-    monkeypatch.setattr("app.utils.config.update_theme_options", lambda: called.update(options=True))
+    monkeypatch.setattr("plugins.foundation.utils.config.update_theme_options", lambda: called.update(options=True))
 
     reg = _make_reg()
     ok = reg.reload(ReloadContext("p", plugin=None, component="themes", is_new_plugin=False))
@@ -50,9 +50,9 @@ def test_themes_reloader_calls_theme_manager(monkeypatch):
 
 def test_skills_reloader_invalidates_cache(monkeypatch):
     called = []
-    import app.plugins.builtin_reloaders as br
+    import plugins.extension_host.builtin_reloaders as br
 
-    monkeypatch.setattr(br, "invalidate_skills_cache", lambda: called.append(1))
+    monkeypatch.setattr("plugins.foundation.utils.utils.invalidate_skills_cache", lambda: called.append(1))
 
     reg = _make_reg()
     ok = reg.reload(ReloadContext("p", plugin=None, component="skills", is_new_plugin=False))
@@ -110,10 +110,9 @@ def test_delete_agents_path_calls_cleanup_not_reload_agent_commands(monkeypatch)
     修复后：删除分支不调 reload_agent_commands（命令清理由 commands reloader 统一）。
     """
     agent_calls = []
-    # builtin_reloaders 模块顶部已 import reload_agent_commands — 直接 patch 模块属性
+    # 监视提供方，确认仅清理被删除插件的命令
     monkeypatch.setattr(
-        builtin_reloaders,
-        "reload_agent_commands",
+        "plugins.conversation_engine.core.commands.builtin_commands.reload_agent_commands",
         lambda: agent_calls.append(1),
     )
     am = _FakeAgentManager()
@@ -163,7 +162,7 @@ def test_delete_ui_path_unloads_plugin(monkeypatch):
     fake = _FakeUIRegistry()
     _FakeUIRegistry._instance = fake
     monkeypatch.setattr(
-        "app.plugins.registries.ui_plugin_registry.UIPluginRegistry",
+        "plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry",
         _FakeUIRegistry,
     )
 
@@ -183,7 +182,7 @@ def test_delete_lsp_path_removes_plugin_servers(monkeypatch):
             removed.append(plugin_name)
             return 2  # 假设该插件有 2 个 LSP 服务器
 
-    import app.core.lsp.lsp_manager as lsp_mod
+    import plugins.tool_runtime.lsp.lsp_manager as lsp_mod
 
     monkeypatch.setattr(lsp_mod, "get_lsp_manager", lambda: _FakeLSPManager())
 
@@ -203,8 +202,7 @@ def test_commands_reload_uses_precise_plugin_reload(monkeypatch):
     precise_calls: list[str] = []
 
     monkeypatch.setattr(
-        builtin_reloaders,
-        "reload_plugin_commands",
+        "plugins.conversation_engine.core.commands.builtin_commands.reload_plugin_commands",
         lambda name: precise_calls.append(name) or 0,
     )
     # 全量入口已从本模块 import 中移除（commands reloader 不再触碰全表重建）
@@ -259,7 +257,7 @@ def test_delete_gateways_path_stops_and_unregisters(monkeypatch, bind_im_manager
     watcher = _FakeGatewayWatcher()
     bind_im_manager(mgr)
     monkeypatch.setattr(
-        "app.plugins.loaders.runtime_component_loader.ensure_gateway_watcher",
+        "plugins.extension_host.loaders.runtime_component_loader.ensure_gateway_watcher",
         lambda: watcher,
     )
     # 注入待清理的 module 引用，验证 _purge_gateway_plugin_modules 生效
@@ -284,7 +282,7 @@ def test_update_gateways_path_stops_and_rebuilds(monkeypatch, bind_im_manager):
     watcher = _FakeGatewayWatcher()
     bind_im_manager(mgr)
     monkeypatch.setattr(
-        "app.plugins.loaders.runtime_component_loader.ensure_gateway_watcher",
+        "plugins.extension_host.loaders.runtime_component_loader.ensure_gateway_watcher",
         lambda: watcher,
     )
 
@@ -337,7 +335,7 @@ def test_delete_tools_path_calls_unload_not_scan_now(monkeypatch):
     """
     watcher = _FakeToolWatcher()
     monkeypatch.setattr(
-        "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
+        "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
         lambda: watcher,
     )
 
@@ -359,7 +357,7 @@ def test_update_tools_path_calls_reload_not_scan_now(monkeypatch):
     """
     watcher = _FakeToolWatcher()
     monkeypatch.setattr(
-        "app.plugins.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
+        "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
         lambda: watcher,
     )
 

@@ -14,7 +14,7 @@ import pytest
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QLabel
 
-from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -40,7 +40,7 @@ def registry(monkeypatch):
 
 
 def _make_item(info: dict, qapp=None):
-    from app.widgets.cards.settings.provider_setting_card import ProviderItem
+    from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import ProviderItem
 
     return ProviderItem("cid_1", dict(info), False)
 

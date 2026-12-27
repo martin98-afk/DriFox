@@ -16,7 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from app.core.infra.token_estimator import (
+from plugins.foundation.infra.token_estimator import (
     CALIBRATION_MAX,
     CALIBRATION_MIN,
     blend_calibration,
@@ -66,7 +66,7 @@ def test_resolve_calibration_model_mismatch_resets():
 
 def test_create_session_from_record_passes_api_usage():
     """历史会话加载：API 权威值与三态标记必须落到 ChatSession 上"""
-    from app.widgets.ui_helpers import create_session_from_record
+    from plugins.qt_frontend.widgets.ui_helpers import create_session_from_record
 
     record = {
         "session_id": "abc123",
@@ -94,7 +94,7 @@ def test_create_session_from_record_passes_api_usage():
 
 def test_create_session_from_record_legacy_keeps_unknown():
     """老记录无该列 → 三态为 None（未知，按"来自 API"处理），不能是 False"""
-    from app.widgets.ui_helpers import create_session_from_record
+    from plugins.qt_frontend.widgets.ui_helpers import create_session_from_record
 
     record = {
         "session_id": "legacy1",
@@ -110,7 +110,7 @@ def test_create_session_from_record_legacy_keeps_unknown():
 
 def test_history_manager_keeps_existing_api_usage_fields():
     """save/update 不带这些字段时必须沿用现值（旧实现默认 0 = 每存一次清零）"""
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     existing = {
         "last_api_prompt_tokens": 42123,
@@ -132,7 +132,7 @@ def test_history_manager_keeps_existing_api_usage_fields():
 
 def test_history_manager_unknown_flag_stays_none():
     """未知标记（None）不得被落成 False —— False 意味着"这是本地估算值" """
-    from app.utils.history_manager import HistoryManager
+    from plugins.session_storage.utils.history_manager import HistoryManager
 
     resolved = HistoryManager._resolve_api_usage_fields(
         None,
@@ -150,7 +150,7 @@ def test_history_manager_unknown_flag_stays_none():
 
 def test_sql_tri_state_mapping():
     """落库映射：True→1 / False→0 / None→NULL"""
-    from app.core.store.session_repository import _to_sql_bool_or_null
+    from plugins.session_storage.store.session_repository import _to_sql_bool_or_null
 
     assert _to_sql_bool_or_null(True) == 1
     assert _to_sql_bool_or_null(False) == 0
@@ -162,7 +162,7 @@ def test_sql_tri_state_mapping():
 
 def _make_engine(messages, system_prompt="你是助手", budget=200000):
     """构造最小可用 UIEngine（复用 test_engine_snapshot_optimization 的模式）"""
-    from app.core.engines.ui.engine import UIEngine
+    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 
     session = SimpleNamespace()
     session.messages = messages

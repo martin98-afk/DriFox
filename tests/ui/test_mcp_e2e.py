@@ -135,7 +135,16 @@ def test_mcp_e2e_full_chain(dev_instance, tmp_path):
     assert clicked.get("clicked") is True, clicked
 
     # 7) ui_screenshot：PNG 非空
-    shot = _call_tool("ui_screenshot", {"max_width": 960}, msg_id=7)
+    # 启动动画播放期间控件树和测试端口已经就绪，主窗在播放结束后才可见。
+    deadline = time.monotonic() + 15
+    msg_id = 7
+    while True:
+        shot = _call_tool("ui_screenshot", {"max_width": 960}, msg_id=msg_id)
+        if shot.get("error") != "grab 失败或无可截图窗口" or time.monotonic() >= deadline:
+            break
+        msg_id += 1
+        time.sleep(0.2)
+    assert "path" in shot, shot
     png = Path(shot["path"])
     assert png.exists() and png.stat().st_size > 100
     assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"

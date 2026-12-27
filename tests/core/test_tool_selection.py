@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.services import tool_selection as selection
-from app.utils.config import Settings
+from plugins.tool_runtime.runtime import tool_selection as selection
+from plugins.foundation.utils.config import Settings
 from tests.core.test_capability_hint import _worker
 from tests.core.test_capability_learning import lab as lab
 

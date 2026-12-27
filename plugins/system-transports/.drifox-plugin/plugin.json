@@ -17,5 +17,9 @@
     "type": "system",
     "components": {
         "transports": true
-    }
+    },
+    "capabilities": [
+        "service.conversation_engine:model_adapter_registry",
+        "service.foundation:model_http"
+    ]
 }

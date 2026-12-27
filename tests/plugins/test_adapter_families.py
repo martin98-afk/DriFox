@@ -7,7 +7,7 @@
 
 import pytest
 
-from app.plugins.contracts.model_adapter import ProtocolFlags
+from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
 from importlib import import_module
 det = import_module("plugins.system-model-adapters.model_adapters._detectors")
 
@@ -33,11 +33,11 @@ _CASES = [
 @pytest.fixture()
 def fresh_adapter_registry(monkeypatch):
     """每用例独立 registry + warmup 注册三家族（系统插件）"""
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 
     reg = ModelAdapterRegistry()
     monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: reg))
-    from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
+    from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()
     return reg
@@ -101,7 +101,7 @@ def test_no_legacy_openai_module():
 
 def test_serializer_id_default_openai():
     """家族 adapter 的 serializer_id 保持默认 openai（暂无专属序列化器）"""
-    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
     from importlib import import_module
     OpenAIFamilyAdapter = import_module("plugins.system-model-adapters.model_adapters.openai_family").OpenAIFamilyAdapter
 

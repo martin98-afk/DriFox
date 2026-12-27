@@ -14,7 +14,7 @@ import sys
 from PyQt5.QtCore import Qt, QTimer, QCoreApplication
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from app.widgets.tab_manager_window import _ContentStack
+from plugins.qt_frontend.widgets.tab_manager_window import _ContentStack
 
 app = QApplication(sys.argv + ["-platform", "offscreen"])
 

@@ -2,7 +2,7 @@
 """SystemCleanerCard 浮动卡片 — 一键清理 DriFox 缓存垃圾，释放磁盘空间与内存
 
 设计约束（闭包）：
-- 不导入 app.core 或 app.widgets 内部的任何模块
+- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 os/shutil/stdlib 完成
 - 内存读取通过 psutil 完成
 """
@@ -10,9 +10,21 @@
 from datetime import datetime
 from typing import Callable, Dict, Optional, Tuple
 
+from drifox_zero.sdk import (
+    AppIcon,
+    IconWidget,
+    StrongBodyLabel,
+    TransparentPushButton,
+    TransparentToolButton,
+    caps_for,
+    install_fast_wheel,
+    isDarkTheme,
+    use,
+)
+from loguru import logger
 from PyQt5.QtCore import (
-    QEvent,
     QEasingCurve,
+    QEvent,
     QRectF,
     QSize,
     Qt,
@@ -32,30 +44,21 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.plugins.sdk import (
-    IconWidget,
-    install_fast_wheel,
-    StrongBodyLabel,
-    TransparentPushButton,
-    TransparentToolButton,
-    isDarkTheme,
-)
-from app.plugins.sdk import AppIcon
-from app.plugins.sdk import caps_for
-from loguru import logger
 
 from .cleaner import _CacheItemRow, _ElidedLabel, _on_accent_text, _styled_cleaner_confirm, _styled_cleaner_info
 from .icons import svg_pixmap
 from .scanner import (
     CACHE_DEFS,
     _CleanWorker,
-    _ScanWorker,
     _drifox_dir,
     _format_size,
     _get_process_memory,
     _release_memory_deep_core,
     _release_memory_light,
+    _ScanWorker,
 )
+
+webviews = use("service.qt_frontend:webviews")
 
 icons = caps_for("ui.icons", plugin="system-cleaner", surface="ui") or AppIcon
 
@@ -237,13 +240,11 @@ class _Spinner(QWidget):
 
 
 # 水位环参考上限与警戒线：弧长 = 进程内存 / 上限，≥ 警戒线转 danger 色
-_MEM_GAUGE_CAP = 2 * 1024 ** 3
+_MEM_GAUGE_CAP = 2 * 1024**3
 _MEM_GAUGE_DANGER = 0.85
 
 # 内存大号数字统一样式（构建期与主题刷新共用，避免两处漂移）
-_MEM_VALUE_QSS = (
-    "color: {ink}; background: transparent; font-size: 23px; font-weight: 600; {font_qss}"
-)
+_MEM_VALUE_QSS = "color: {ink}; background: transparent; font-size: 23px; font-weight: 600; {font_qss}"
 
 
 # ══════════════════════════════════════════════════════════
@@ -379,7 +380,9 @@ class SystemCleanerCard(QWidget):
             pass
         try:
             if hasattr(self, "_mem_value"):
-                self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(ink=tc, font_qss=f"font-family: '{ff}';" if ff else ""))
+                self._mem_value.setStyleSheet(
+                    _MEM_VALUE_QSS.format(ink=tc, font_qss=f"font-family: '{ff}';" if ff else "")
+                )
         except RuntimeError:
             pass
         try:
@@ -588,7 +591,7 @@ class SystemCleanerCard(QWidget):
         close_btn.clicked.connect(self._on_close)
         hly.addWidget(close_btn)
 
-        from app.widgets.title_drag import install_title_drag
+        from drifox_zero.sdk import install_title_drag
 
         install_title_drag(header, excluded=(close_btn,))
         root.addWidget(header)
@@ -845,11 +848,11 @@ class SystemCleanerCard(QWidget):
 
         def _deep_core_on_main():
             from PyQt5 import sip
-            from app.widgets.webview_pool import WebViewPool
+
 
             if sip.isdeleted(self):
                 return
-            pool = WebViewPool.get_instance()
+            pool = webviews()
             pages = pool.size(light=True) + pool.size(light=False)
             pool.clear()
             try:

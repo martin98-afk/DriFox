@@ -7,14 +7,14 @@ from importlib import import_module
 
 import pytest
 
-from app.tools.result import ToolResult
+from plugins.tool_runtime.toolkit.result import ToolResult
 
 _panel_mod = import_module("plugins.artifacts-manager.ui.artifact_panel")
 InlineArtifactPanel = _panel_mod.InlineArtifactPanel
 
 
 
-from app.tools.result import ToolResult
+from plugins.tool_runtime.toolkit.result import ToolResult
 
 
 # ── ToolResult.artifacts 透传 ──
@@ -200,8 +200,8 @@ def test_panel_size_not_duplicated_on_repeat(panel):
 
 
 def test_catalog_has_artifacts_show():
-    from app.plugins.capabilities import catalog
-    from app.plugins.contracts.capabilities import CapabilityLevel
+    from drifox_zero.capabilities import catalog
+    from drifox_zero.contracts.capabilities import CapabilityLevel
 
     spec = catalog.get("ui.artifacts.show")
     assert spec is not None
@@ -211,7 +211,7 @@ def test_catalog_has_artifacts_show():
 
 def test_capability_registered_both_surfaces():
     """两 surface 都注册了 ui.artifacts.show（经捕获型 registry 验证）"""
-    from app.plugins.capabilities.providers import tool_core, ui_core
+    from plugins.qt_frontend.capabilities import tool_core, ui_core
 
     class CaptureRegistry:
         def __init__(self):
@@ -236,7 +236,7 @@ def test_tool_surface_show_without_window_returns_zero():
     ``_artifacts_show`` 是 ``tool_core.register`` 内的嵌套工厂（该模块惯例），
     经 register 捕获取用。
     """
-    from app.plugins.capabilities.providers import tool_core
+    from plugins.qt_frontend.capabilities import tool_core
 
     holder = {}
 
@@ -256,7 +256,7 @@ def test_tool_surface_show_without_window_returns_zero():
 
 
 def test_ui_provider_bad_items_zero(qapp, monkeypatch):
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     provider = ui_core._ui_artifacts_show(object())  # host 无卡片属性
     assert provider([]) == 0
@@ -265,7 +265,7 @@ def test_ui_provider_bad_items_zero(qapp, monkeypatch):
 
 def test_ui_provider_delivers_on_main_thread(qapp):
     """主线程调用直接落到 push_inline_items（用假卡片验证）"""
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     delivered = []
 
@@ -286,7 +286,7 @@ def test_ui_provider_delivers_on_main_thread(qapp):
 
 def test_ui_provider_call_id_targeting(qapp):
     """target="call" 经 _tool_card_map 定位原卡"""
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     delivered = []
 
@@ -309,7 +309,7 @@ def test_ui_provider_call_id_targeting(qapp):
 
 
 def test_ui_provider_missing_card_zero(qapp):
-    from app.plugins.capabilities.providers import ui_core
+    from plugins.qt_frontend.capabilities import ui_core
 
     host = type("H", (), {})()  # 无 _current_assistant_card / _find_latest_assistant_card
     provider = ui_core._ui_artifacts_show(host)
@@ -898,7 +898,7 @@ def test_panel_make_drag_missing_file_returns_none(panel, tmp_path):
 # ── 落库归一化与历史恢复 ──
 
 def test_normalize_message_keeps_artifacts():
-    from app.core.conversation.message_content import normalize_message
+    from plugins.conversation_engine.core.conversation.message_content import normalize_message
 
     out = normalize_message(
         {
@@ -931,14 +931,14 @@ def test_normalize_message_keeps_artifacts():
     assert "bad" not in art["meta"], "非标量 meta 丢弃"
 
 def test_normalize_artifacts_capped():
-    from app.core.conversation.message_content import normalize_artifact_items
+    from plugins.conversation_engine.core.conversation.message_content import normalize_artifact_items
 
     items = [{"path": f"/tmp/{i}.png"} for i in range(80)]
     assert len(normalize_artifact_items(items)) == 50
 
 
 def test_normalize_artifacts_description_truncated():
-    from app.core.conversation.message_content import normalize_artifact_items
+    from plugins.conversation_engine.core.conversation.message_content import normalize_artifact_items
 
     out = normalize_artifact_items([{"path": "/tmp/a.png", "description": "说" * 500}])
     assert len(out[0]["description"]) == 300
@@ -990,7 +990,7 @@ def test_derived_border_lifts_true_black(panel, monkeypatch):
     monkeypatch.setattr(_panel_mod.Colors, "CARD_BG", "rgba(18, 18, 18, {alpha})")
     monkeypatch.setattr(_panel_mod.Colors, "ASSISTANT_CARD_BG", "rgba(20, 20, 20, 150)")
     monkeypatch.setattr(_panel_mod.Colors, "CONTENT_BG", "#101010")
-    monkeypatch.setattr("app.utils.theme_manager.theme_manager.is_light_theme", lambda *a, **k: False)
+    monkeypatch.setattr("plugins.qt_frontend.utils.theme_manager.theme_manager.is_light_theme", lambda *a, **k: False)
 
     surface = _panel_mod._panel_card_surface()
     derived = _panel_mod._derived_card_border()
@@ -999,7 +999,7 @@ def test_derived_border_lifts_true_black(panel, monkeypatch):
 
 def test_plugin_registers_inline_panel(qapp):
     """插件把成果栏注册到卡片内嵌面板槽位"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     ui_mod = import_module("plugins.artifacts-manager.ui")
     ui_mod.register_ui(UIPluginRegistry.get_instance())
@@ -1010,8 +1010,8 @@ def test_plugin_registers_inline_panel(qapp):
 
 def test_card_push_inline_items_delivers_to_panel(qapp):
     """宿主通用投递：ensure_inline_panel + update_items 落到插件面板"""
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     ui_mod = import_module("plugins.artifacts-manager.ui")
     ui_mod.register_ui(UIPluginRegistry.get_instance())
@@ -1031,8 +1031,8 @@ def test_card_push_inline_items_delivers_to_panel(qapp):
 def test_card_gallery_height_handoff(qapp, monkeypatch):
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.message_card import MessageCard
 
     monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", staticmethod(lambda: True))
     import_module("plugins.artifacts-manager.ui").register_ui(UIPluginRegistry.get_instance())

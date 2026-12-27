@@ -13,13 +13,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
-from app.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, KIND_WORKTREE, tree_content_left
+from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
+from plugins.qt_frontend.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, KIND_WORKTREE, tree_content_left
 
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode(PANEL_MODE_LIST, persist=False)
     qtbot.addWidget(p)
@@ -160,9 +160,9 @@ def test_tree_specs_fallback_to_singleton_when_no_window(panel):
 
     with (
         patch.object(panel, "_resolve_tab_host", return_value=host),
-        patch("app.utils.history_manager.HistoryManager.get_instance", return_value=history),
+        patch("plugins.session_storage.utils.history_manager.HistoryManager.get_instance", return_value=history),
         patch(
-            "app.core.conversation.memory_manager.MemoryManagerCore.get_instance",
+            "plugins.conversation_engine.core.conversation.memory_manager.MemoryManagerCore.get_instance",
             return_value=MagicMock(),
         ),
     ):
@@ -185,7 +185,7 @@ def test_pin_toggle_falls_back_to_singleton_when_no_window(panel):
 
     with (
         patch.object(panel, "_resolve_tab_host", return_value=host),
-        patch("app.utils.history_manager.HistoryManager.get_instance", return_value=history),
+        patch("plugins.session_storage.utils.history_manager.HistoryManager.get_instance", return_value=history),
         patch.object(panel, "refresh_tree") as refresh_mock,
     ):
         panel._on_tree_pin_session({"session_id": "s2"}, True)

@@ -19,8 +19,8 @@ from unittest.mock import patch
 
 import pytest
 
-import app.plugins.managers.plugin_manager as pm_mod
-from app.plugins.managers.plugin_manager import PluginManager
+import plugins.extension_host.managers.plugin_manager as pm_mod
+from plugins.extension_host.managers.plugin_manager import PluginManager
 
 
 def _make_plugin(base: Path, name: str, manifest_extra: dict | None = None) -> Path:
@@ -62,11 +62,11 @@ def _make_pm(env: _Env, monkeypatch) -> PluginManager:
     # Settings 相关：不碰真实单例（allow_user_override 默认 True）
     fake_settings = SimpleNamespace(allow_user_override=SimpleNamespace(value=True))
     monkeypatch.setattr(
-        "app.utils.config.Settings.get_instance", classmethod(lambda cls: fake_settings)
+        "plugins.foundation.utils.config.Settings.get_instance", classmethod(lambda cls: fake_settings)
     )
     monkeypatch.setattr(pm_mod, "ensure_deps_on_path", lambda p: None)
     # 缓存落盘路径按方案口径 get_app_data_dir()/cache/——patch 指向隔离目录
-    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: env.data)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: env.data)
     # initialize/rescan 的 UI 与 Settings 副作用不在本测试面
     monkeypatch.setattr(pm, "_restore_enabled_from_settings", lambda: None)
     monkeypatch.setattr(pm, "_migrate_split_system_states", lambda: None)

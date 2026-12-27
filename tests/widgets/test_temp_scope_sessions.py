@@ -27,8 +27,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.core.conversation.chat_session import ChatSession
-from app.main_widget import OpenAIChatToolWindow
+from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -102,7 +102,7 @@ def _get_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
 class TestTempPageCleanup:
     def test_close_event_cleans_temp_dir_ast(self):
         """closeEvent 必须含 _is_temp_scope 条件下的 rmtree（防清理逻辑被误删）"""
-        src = (_REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+        src = (_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
@@ -120,7 +120,7 @@ class TestTempPageCleanup:
             d = base / wid
             d.mkdir(parents=True)
             (d / "workdir.txt").write_text("残留", encoding="utf-8")
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         OpenAIChatToolWindow._cleanup_orphan_temp_pages()
         assert not base.exists() or not any(base.iterdir())
 
@@ -141,7 +141,7 @@ class TestTempPageCleanup:
         (owners / "win_alive.json").write_text(
             json.dumps({"pid": os.getpid(), "create_time": create}), encoding="utf-8"
         )
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         OpenAIChatToolWindow._cleanup_orphan_temp_pages()
         assert (alive / "keep.txt").is_file()
 
@@ -154,13 +154,13 @@ class TestTempPageCleanup:
         owners = base / ".owners"
         owners.mkdir()
         (owners / "win_dead.json").write_text(json.dumps({"pid": 0, "create_time": 0.0}), encoding="utf-8")
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         OpenAIChatToolWindow._cleanup_orphan_temp_pages()
         assert not dead.exists()
 
     def test_cleanup_noop_when_missing(self, tmp_path, monkeypatch):
         """目录不存在时清扫静默跳过（不抛异常）"""
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         OpenAIChatToolWindow._cleanup_orphan_temp_pages()
 
     def test_cleanup_skips_ids_from_current_process(self, tmp_path, monkeypatch):
@@ -169,26 +169,26 @@ class TestTempPageCleanup:
         active = base / "win_active"
         active.mkdir(parents=True)
         (active / "keep.txt").write_text("活跃", encoding="utf-8")
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         OpenAIChatToolWindow._cleanup_orphan_temp_pages(skip_ids={"win_active"})
         assert (active / "keep.txt").is_file()
 
     def test_cleanup_skips_live_temp_window_ids(self, tmp_path, monkeypatch):
         """本进程已登记的临时页窗口（_live_temp_window_ids）自动并入跳过"""
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         base = tmp_path / "tmp-sessions"
         active = base / "win_live"
         active.mkdir(parents=True)
         (active / "keep.txt").write_text("刚建", encoding="utf-8")
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         monkeypatch.setattr(mw, "_live_temp_window_ids", {"win_live"})
         OpenAIChatToolWindow._cleanup_orphan_temp_pages()
         assert (active / "keep.txt").is_file()
 
     def test_startup_cleanup_dispatched_to_background_thread(self):
         """首窗启动清扫必须经后台线程执行，不得在 UI 线程同步调 psutil"""
-        src = (_REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+        src = (_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
@@ -206,9 +206,9 @@ class TestTempOwnerPsutilOffUiThread:
 
     @pytest.fixture
     def owner_state(self, tmp_path, monkeypatch):
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
-        monkeypatch.setattr(mw, "get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         monkeypatch.setattr(mw, "_self_create_time", None)
         monkeypatch.setattr(mw, "_temp_owner_pending_windows", set())
         monkeypatch.setattr(mw, "_temp_owner_warmup_thread", None)
@@ -288,9 +288,9 @@ class TestTempOwnerPsutilOffUiThread:
 
     def test_ensure_temp_page_workdir_registers_live_id(self, tmp_path, monkeypatch):
         """建临时页目录时登记 live id（供并发清扫跳过）"""
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         monkeypatch.setattr(mw, "_live_temp_window_ids", set())
         monkeypatch.setattr(mw, "_self_create_time", 123.0)
         win = _make_bare_window(_window_id="win_reg", backend=MagicMock())
@@ -329,7 +329,7 @@ class TestTempOwnerPsutilOffUiThread:
 class TestTempPageWorkdir:
     @pytest.fixture
     def temp_window(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         tool_executor = MagicMock()
         tool_executor.get_workdir.return_value = ""  # 前后一致 → 不触发欢迎卡重渲染
         backend = MagicMock()
@@ -419,7 +419,7 @@ class TestChatSessionIsTempRoundTrip:
 class TestHookCwdFallback:
     @pytest.fixture
     def hook_mgr(self):
-        from app.core.hooks.hook_manager import HookManager
+        from plugins.conversation_engine.core.hooks.hook_manager import HookManager
 
         hm = HookManager.__new__(HookManager)
         hm._cwd_resolve_cache = {}
@@ -428,7 +428,7 @@ class TestHookCwdFallback:
 
     def test_no_script_falls_back_to_project_root(self, hook_mgr):
         """无脚本 hook 命令：cwd 回退 context.project_root（temp 页即 tmp 目录）"""
-        from app.core.hooks.hook_manager import Hook
+        from plugins.conversation_engine.core.hooks.hook_manager import Hook
 
         hook = Hook(id="t", type="command", command="echo hi")
         cwd = hook_mgr._resolve_command_cwd(hook, {"project_root": "X:/tmp/tmp-sessions/win_77"})
@@ -436,14 +436,14 @@ class TestHookCwdFallback:
 
     def test_no_project_root_returns_none(self, hook_mgr):
         """context 无 project_root（异常路径）：维持旧行为返回 None（子进程继承进程 cwd）"""
-        from app.core.hooks.hook_manager import Hook
+        from plugins.conversation_engine.core.hooks.hook_manager import Hook
 
         hook = Hook(id="t", type="command", command="echo hi")
         assert hook_mgr._resolve_command_cwd(hook, {}) is None
 
     def test_explicit_cwd_still_wins(self, hook_mgr):
         """显式配置的 hook.cwd 优先级不变"""
-        from app.core.hooks.hook_manager import Hook
+        from plugins.conversation_engine.core.hooks.hook_manager import Hook
 
         hook = Hook(id="t", type="command", command="echo hi", cwd="X:/explicit")
         cwd = hook_mgr._resolve_command_cwd(hook, {"project_root": "X:/tmp"})
@@ -524,7 +524,7 @@ def _trigger_context_menu(panel, pick: str):
         def globalPos(self):
             return QPoint(5, 5)
 
-    with patch("app.widgets.tab_panel.QMenu", return_value=fake), patch.object(
+    with patch("plugins.qt_frontend.widgets.tab_panel.QMenu", return_value=fake), patch.object(
         panel, "_active_list_container", return_value=panel._list_layout.parentWidget() or panel
     ), patch.object(panel, "childAt", return_value=None):
         panel.contextMenuEvent(_Ev())
@@ -533,9 +533,9 @@ def _trigger_context_menu(panel, pick: str):
 
 @pytest.fixture
 def panel(qtbot):
-    from app.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
-    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
+    with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode("list", persist=False)
     qtbot.addWidget(p)
@@ -545,7 +545,7 @@ def panel(qtbot):
 class TestTempTabVisual:
     def test_tab_item_hides_icon_without_project_data(self, qtbot):
         """TabItem 无项目数据（temp 页）不显示色块图标"""
-        from app.widgets.tab_panel import TabItem
+        from plugins.qt_frontend.widgets.tab_panel import TabItem
 
         item = TabItem("临时 · 新对话")
         qtbot.addWidget(item)
@@ -607,7 +607,7 @@ class TestHoverTooltipChildTraversal:
 
     def test_row_installs_single_filter(self, panel):
         """行只挂一份 filter（三点按钮不重复安装，防同屏双 tooltip 叠加）"""
-        from app.widgets.simple_hover_tooltip import get_hover_filter
+        from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
 
         assert get_hover_filter(panel._new_chat_row) is not None
         assert get_hover_filter(panel._new_more_btn) is None
@@ -616,7 +616,7 @@ class TestHoverTooltipChildTraversal:
         """Leave 时光标仍在行几何内（= 移到子控件上）→ 不隐藏"""
         from PyQt5.QtCore import QPoint
         from PyQt5.QtGui import QCursor
-        from app.widgets.simple_hover_tooltip import get_hover_filter
+        from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
 
         panel.show()
         qtbot.waitExposed(panel)
@@ -638,7 +638,7 @@ class TestHoverTooltipChildTraversal:
         """Leave 时光标已离开行几何 → 正常隐藏（原有行为不回退）"""
         from PyQt5.QtCore import QPoint
         from PyQt5.QtGui import QCursor
-        from app.widgets.simple_hover_tooltip import get_hover_filter
+        from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
 
         row = panel._new_chat_row
         row.resize(200, 32)
@@ -678,7 +678,7 @@ class TestNewChatRow:
         """历史插件未加载时仍能从更多菜单新建临时对话。"""
         emitted = []
         panel.newTempTabRequested.connect(lambda: emitted.append("temp"))
-        with patch.object(panel, "_history_page", None), patch("app.widgets.tab_panel.RoundedMenu") as menu_cls:
+        with patch.object(panel, "_history_page", None), patch("plugins.qt_frontend.widgets.tab_panel.RoundedMenu") as menu_cls:
             menu = menu_cls.return_value
             menu.sizeHint.return_value.width.return_value = 168
             menu.exec_.return_value = menu.addAction.return_value
@@ -691,7 +691,7 @@ class TestNewChatRow:
     def test_more_menu_opens_history_search(self, panel):
         page = MagicMock()
         page.isVisible.return_value = True
-        with patch.object(panel, "_history_page", page), patch("app.widgets.tab_panel.RoundedMenu") as menu_cls:
+        with patch.object(panel, "_history_page", page), patch("plugins.qt_frontend.widgets.tab_panel.RoundedMenu") as menu_cls:
             menu = menu_cls.return_value
             menu.sizeHint.return_value.width.return_value = 168
             search = object()
@@ -725,7 +725,7 @@ class TestNewChatActionTempScopeInheritance:
 
     @staticmethod
     def _patch_tm(monkeypatch):
-        from app.widgets.tab_manager_window import TabManagerWindow
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
         fake_tm = MagicMock()
         monkeypatch.setattr(TabManagerWindow, "get_instance", staticmethod(lambda: fake_tm))
@@ -798,10 +798,10 @@ class TestTempScopeWorkdirShortCircuit:
 
     def test_temp_page_workdir_is_absolute(self, tmp_path, monkeypatch):
         """开发环境 get_app_data_dir() 返回相对 .drifox：workdir 必须是绝对路径"""
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: Path(".drifox"))
+        monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: Path(".drifox"))
         monkeypatch.setattr(mw, "_live_temp_window_ids", set())
         monkeypatch.setattr(mw, "_self_create_time", 123.0)
         tool_executor = MagicMock()
@@ -850,9 +850,9 @@ class TestProjectSwitchExitsTempScope:
         return win
 
     def test_on_project_selected_exits_temp_scope(self, monkeypatch):
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
-        monkeypatch.setattr(mw, "_state_set", lambda *a, **k: None)
+        monkeypatch.setattr("plugins.foundation.utils.app_state.set", lambda *a, **k: None)
         calls = []
         win = self._make_window(calls)
         win._on_project_selected("项目 P")
@@ -861,9 +861,9 @@ class TestProjectSwitchExitsTempScope:
         assert win._current_project == "项目 P"
 
     def test_on_new_project_created_exits_temp_scope(self, monkeypatch):
-        import app.main_widget as mw
+        import plugins.qt_frontend.main_widget as mw
 
-        monkeypatch.setattr(mw, "_state_set", lambda *a, **k: None)
+        monkeypatch.setattr("plugins.foundation.utils.app_state.set", lambda *a, **k: None)
         calls = []
         win = self._make_window(calls)
         win._current_workdir = {}

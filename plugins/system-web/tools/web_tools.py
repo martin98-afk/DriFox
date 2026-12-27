@@ -15,11 +15,10 @@ from collections import OrderedDict
 from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlsplit
 
+from drifox_zero.sdk import ToolResult, make_summarize_from_preview, use
 from loguru import logger
 
-from app.plugins.sdk import make_summarize_from_preview
-
-from app.plugins.sdk import ToolResult
+plugin_config_store = use("service.extension_host:plugin_config_store")
 
 GROUP_NETWORK = "网络"
 
@@ -56,6 +55,7 @@ _PLUGIN_NAME = "system-web"
 # 拆分前的宿主插件名：搜索 Key 曾存在 system-tools 的 config.json 里
 _LEGACY_PLUGIN_NAME = "system-tools"
 
+
 def _ensure_migrated() -> None:
     """旧存储一次性迁移到本插件（幂等）。
 
@@ -68,9 +68,9 @@ def _ensure_migrated() -> None:
     上溯两级），不走 sdk.get_app_data_dir —— 后者是 SDK 的缓存符号，测试里改名
     数据目录时不生效。
     """
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
 
-    store = PluginConfigStore()
+
+    store = plugin_config_store.PluginConfigStore()
     legacy_keys = {"tavily_api_key": "tavily_api_key", "tinyfish_api_key": "tinyfish_api_key"}
 
     try:
@@ -110,7 +110,7 @@ def _api_key(tool_ctx, name: str) -> str:
     取值链由宿主 PluginConfigStore 实现，插件不直连该模块。
     """
     _ensure_migrated()
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
 
     key = "tavily_api_key" if name == "TAVILY_API_KEY" else "tinyfish_api_key"
     try:
@@ -409,8 +409,8 @@ def _webfetch_open_preview(url: str) -> None:
     重定向开着时自动落到内置浏览器，关着时交系统默认浏览器。运行时取模块
     属性而非顶层 from-import，插件热重载后拿到的仍是当前代理。
     """
-    from PyQt5.QtCore import QUrl
     import PyQt5.QtGui as _qtgui
+    from PyQt5.QtCore import QUrl
 
     _qtgui.QDesktopServices.openUrl(QUrl(url))
 

@@ -7,8 +7,8 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
-from app.widgets.cards.floating.command_card import CommandCard
-from app.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
+from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
+from plugins.qt_frontend.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
 
 pytestmark = pytest.mark.perf
 
@@ -101,7 +101,7 @@ def test_model_editor_bulk_changes(qapp, qtbot):
 
 
 def test_command_filter(qapp, qtbot, monkeypatch):
-    from app.widgets.cards.floating import command_card
+    from plugins.qt_frontend.widgets.cards.floating import command_card
 
     monkeypatch.setattr(command_card, "get_pinned_keys", set)
     host = QWidget()

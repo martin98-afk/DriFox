@@ -21,17 +21,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.mcp_oauth.callback_server import CallbackServer
-from app.core.mcp_oauth.manager import McpOAuthManager
-from app.core.mcp_oauth.provider import McpOAuthProviderFactory
-from app.core.mcp_oauth.token_store import PluginMcpTokenStore, oauth_storage_key
+from plugins.integrations.mcp_oauth.callback_server import CallbackServer
+from plugins.integrations.mcp_oauth.manager import McpOAuthManager
+from plugins.integrations.mcp_oauth.provider import McpOAuthProviderFactory
+from plugins.integrations.mcp_oauth.token_store import PluginMcpTokenStore, oauth_storage_key
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 
 @pytest.fixture
 def isolated_data_dir(tmp_path, monkeypatch):
     """把 app_data_dir 指到临时目录，隔离 token 落盘。"""
-    import app.utils.utils as utils_mod
+    import plugins.foundation.utils.app_paths as utils_mod
 
     monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: tmp_path)
     yield tmp_path
@@ -402,7 +402,7 @@ class TestAuthorizationDrive:
     """
 
     def test_probe_request_is_post_initialize(self):
-        from app.core.mcp_oauth.provider import _build_probe_request
+        from plugins.integrations.mcp_oauth.provider import _build_probe_request
 
         req = _build_probe_request("https://mcp.figma.com/mcp")
 
@@ -415,14 +415,14 @@ class TestAuthorizationDrive:
         assert body["params"]["clientInfo"]["name"] == "DriFox"
 
     def test_reject_status_passes_401_and_403(self):
-        from app.core.mcp_oauth.provider import _reject_unexpected_status
+        from plugins.integrations.mcp_oauth.provider import _reject_unexpected_status
 
         assert _reject_unexpected_status(MagicMock(status_code=401)) is None
         assert _reject_unexpected_status(MagicMock(status_code=403)) is None
 
     def test_reject_status_reports_real_code(self):
         """405 是 figma 裸 GET 时的真实状态码，必须原样出现在原因里。"""
-        from app.core.mcp_oauth.provider import _reject_unexpected_status
+        from plugins.integrations.mcp_oauth.provider import _reject_unexpected_status
 
         reason = _reject_unexpected_status(MagicMock(status_code=405))
         assert reason and "405" in reason
@@ -432,7 +432,7 @@ class TestAuthorizationDrive:
 
     def test_authorize_reports_non_401_status(self, isolated_data_dir, monkeypatch):
         """端到端：服务端回 405 时 session.error 必须写明 405。"""
-        provider_mod = __import__("app.core.mcp_oauth.provider", fromlist=["provider"])
+        provider_mod = __import__("plugins.integrations.mcp_oauth.provider", fromlist=["provider"])
 
         class _FakeProvider:
             class _Ctx:
@@ -535,13 +535,13 @@ class TestAuthorizationDrive:
         """
         from mcp.client.auth.exceptions import OAuthTokenError
 
-        provider_mod = __import__("app.core.mcp_oauth.provider", fromlist=["provider"])
+        provider_mod = __import__("plugins.integrations.mcp_oauth.provider", fromlist=["provider"])
         fake = self._make_flow_provider(token_exchange_error=OAuthTokenError("Token exchange failed (401): invalid_client"))
 
         monkeypatch.setattr(provider_mod.McpOAuthProviderFactory, "get_provider", lambda self, *a, **k: fake)
 
         # 记录 authorize 内部创建的回调 server 地址
-        cb_mod = __import__("app.core.mcp_oauth.callback_server", fromlist=["callback_server"])
+        cb_mod = __import__("plugins.integrations.mcp_oauth.callback_server", fromlist=["callback_server"])
         holder: dict = {}
         orig_start = cb_mod.CallbackServer.start
 
@@ -555,7 +555,7 @@ class TestAuthorizationDrive:
         # 顶替 webbrowser.open：模拟浏览器完成授权后跳回回调 server
         import urllib.request
 
-        import app.core.mcp_oauth.provider as prov
+        import plugins.integrations.mcp_oauth.provider as prov
 
         def _fake_browser_open(url, *a, **k):
             callback_url = holder["uri"] + "?code=real-code&state=any"
@@ -595,7 +595,7 @@ class TestAuthorizationDrive:
         泄漏的 redirect/callback handler 会让连接流程的 SDK OAuth
         读到已关闭 CallbackServer 的残留回调，复现 apify state mismatch。
         """
-        provider_mod = __import__("app.core.mcp_oauth.provider", fromlist=["provider"])
+        provider_mod = __import__("plugins.integrations.mcp_oauth.provider", fromlist=["provider"])
         fake = self._make_flow_provider()
 
         async def _sentinel_redirect(url):
@@ -669,19 +669,19 @@ class TestManagerSingleton:
 
 class TestMcpToolsWiring:
     def test_plugin_name_from_source(self):
-        from app.tools.mcp_tools import _plugin_name_from_source
+        from plugins.tool_runtime.toolkit.mcp_tools import _plugin_name_from_source
 
         cfg = {"_source": r"D:\plugins\my-plugin\.mcp.json"}
         assert _plugin_name_from_source(cfg) == "my-plugin"
 
     def test_plugin_name_from_source_missing(self):
-        from app.tools.mcp_tools import _plugin_name_from_source
+        from plugins.tool_runtime.toolkit.mcp_tools import _plugin_name_from_source
 
         assert _plugin_name_from_source({}) == ""
         assert _plugin_name_from_source({"_source": "claude_desktop"}) == ""
 
     def test_get_oauth_provider_none_for_non_oauth(self):
-        from app.tools.mcp_tools import _get_oauth_provider
+        from plugins.tool_runtime.toolkit.mcp_tools import _get_oauth_provider
 
         assert _get_oauth_provider({}) is None
         assert _get_oauth_provider({"auth": {}}) is None
@@ -689,13 +689,13 @@ class TestMcpToolsWiring:
         assert _get_oauth_provider({"auth": "oauth"}) is None
 
     def test_get_oauth_provider_requires_plugin_source(self):
-        from app.tools.mcp_tools import _get_oauth_provider
+        from plugins.tool_runtime.toolkit.mcp_tools import _get_oauth_provider
 
         with pytest.raises(ValueError, match="必须来自插件"):
             _get_oauth_provider({"auth": {"type": "oauth"}, "url": "https://x/mcp"})
 
     def test_get_oauth_provider_builds_provider(self, isolated_data_dir):
-        from app.tools.mcp_tools import _get_oauth_provider
+        from plugins.tool_runtime.toolkit.mcp_tools import _get_oauth_provider
 
         cfg = {
             "name": "notion",

@@ -17,6 +17,7 @@
     "type": "system",
     "api_version": 2,
     "components": {
+        "services": true,
         "ui": true
     },
     "config_keys": ["service_enabled"],
@@ -24,6 +25,7 @@
         "service.system-im:register_platform",
         "service.system-im:send",
         "service.system-im:platforms",
+        "service.system-im:platform_labels",
         "service.system-im:sessions",
         "service.system-im:control",
         "service.system-im:legacy_controls",
@@ -37,13 +39,5 @@
         "agent.read",
         "provider.list",
         "model.enumerate"
-    ],
-    "reload_paths": {
-        "core": ["ui"],
-        "service.py": ["ui"]
-    },
-    "module_prefixes": [
-        "system_im_core",
-        "system_im_service"
     ]
 }

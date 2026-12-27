@@ -1,12 +1,37 @@
 {
     "name": "capability-manager",
-    "display_name": {"zh": "能力管理"},
+    "display_name": {
+        "zh": "能力管理"
+    },
     "description": "浏览和管理工具、技能、MCP、钩子、LSP 与智能体",
     "version": "0.1.0",
     "type": "system",
-    "author": {"name": "DriFox Contributors"},
-    "icon": {"light": "icon.svg", "dark": "icon_dark.svg"},
-    "components": {"ui": true, "tools": true},
+    "author": {
+        "name": "DriFox Contributors"
+    },
+    "icon": {
+        "light": "icon.svg",
+        "dark": "icon_dark.svg"
+    },
+    "components": {
+        "ui": true,
+        "tools": true
+    },
     "api_version": 2,
-    "capabilities": ["capability.manage", "config.read"]
+    "capabilities": [
+        "capability.manage",
+        "config.read",
+        "service.conversation_engine:hook_events",
+        "service.extension_host:component_items",
+        "service.extension_host:host_service",
+        "service.foundation:settings",
+        "service.qt_frontend:global_card_controller",
+        "service.qt_frontend:registry",
+        "service.tool_runtime:capability_experience",
+        "service.tool_runtime:capability_management",
+        "service.tool_runtime:registry",
+        "service.tool_runtime:schemas",
+        "service.tool_runtime:tool_loading",
+        "service.tool_runtime:tool_selection"
+    ]
 }

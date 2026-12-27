@@ -6,7 +6,7 @@ from PyQt5.QtCore import QPoint, Qt
 @pytest.mark.ui
 @pytest.mark.parametrize('text', ['短消息', '缩窄时这段文字也要完整显示。' * 20])
 def test_bubble_stays_in_view_during_shrink(ui_app, qtbot, text):
-    from app.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.message_card import MessageCard
     tm, mw = ui_app['tm'], ui_app['chat_window']
     tm.resize(1250, 770)
     tm.set_workbench_visible(True, animate=False)

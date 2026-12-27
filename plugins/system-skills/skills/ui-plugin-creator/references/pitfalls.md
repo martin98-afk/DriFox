@@ -142,10 +142,10 @@ QApplication.clipboard().setPixmap(pixmap)            # ❌ DriFox 内粘贴无�
 
 **原因**：主程序源码明确注释「绕开 QToolTip 样式问题」，DriFox 内 QToolTip 不可靠。
 
-**修法**：提示统一走 `app.plugins.sdk.InfoBar`：
+**修法**：提示统一走 `drifox_zero.sdk.InfoBar`：
 
 ```python
-from app.plugins.sdk import InfoBar, InfoBarPosition
+from drifox_zero.sdk import InfoBar, InfoBarPosition
 InfoBar.success("标题", "内容", parent=main_widget,
                 position=InfoBarPosition.BOTTOM, duration=2500)
 ```
@@ -588,7 +588,7 @@ def _host_data_dir() -> Optional[Path]:
     if env_dir:
         return Path(env_dir)
     try:
-        from app.plugins.sdk import get_app_data_dir
+        from drifox_zero.sdk import get_app_data_dir
 
         return Path(get_app_data_dir())
     except Exception:
@@ -732,7 +732,7 @@ def _cap(self, cap_id):
     pool = (self._ctx() or {}).get("capabilities")
     if pool is not None and cap_id in pool:
         return pool[cap_id]
-    from app.plugins.sdk import caps_for
+    from drifox_zero.sdk import caps_for
     return caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")   # 兜底，可能 None
 ```
 
@@ -796,12 +796,12 @@ def _on_result(self, task):
 
 **症状**：插件里的 `QScrollArea` / `QTextEdit` 滚动条和宿主其他地方长得不一样（宽度、圆角、hover 颜色都对不上），深色主题下尤其明显。
 
-**原因**：宿主统一滚动条样式来自 `app.utils.design_tokens.get_unified_scrollbar_style(width=6)`，插件可以直接用（`from app.plugins.sdk import get_unified_scrollbar_style`，属 sdk 契约面，不是越界 import）。自己临时拼一段 QSS 就会走形。
+**原因**：宿主统一滚动条样式来自 `drifox_zero.sdk.get_unified_scrollbar_style(width=6)`，插件可以直接用（`from drifox_zero.sdk import get_unified_scrollbar_style`，属 sdk 契约面，不是越界 import）。自己临时拼一段 QSS 就会走形。
 
 **修法**：默认直接用宿主函数：
 
 ```python
-from app.plugins.sdk import get_unified_scrollbar_style
+from drifox_zero.sdk import get_unified_scrollbar_style
 scroll.setStyleSheet(get_unified_scrollbar_style())
 ```
 
@@ -910,7 +910,7 @@ while block.isValid():
 
 **症状**：空闲态「跑一轮」切到运行态「值班中…（约 5-20 分钟）」时按钮变宽，右侧图标被挤走；字号档调大后文案又变成「值班…」。
 
-**原因**：app.plugins.sdk 按钮宽度跟 `sizeHint` 走，`setMinimumWidth(96)` 只保底、不封顶；文案长度随状态变化就会重新排版。
+**原因**：drifox_zero.sdk 按钮宽度跟 `sizeHint` 走，`setMinimumWidth(96)` 只保底、不封顶；文案长度随状态变化就会重新排版。
 
 **修法**：按**最长文案**用实际字体度量定宽（字号随宿主变化也能跟上），长说明挪到 hint 标签里，不要塞进按钮。
 
@@ -971,7 +971,7 @@ return provider, model
 
 **症状**：插件页在工作台里打开后，页面左右下三边看不出外框描边，内容和相邻的工作树 / 历史页比少一圈线，像是「顶到边框外面」。内嵌 `WebView` 的页最明显（左右两条竖线整段消失），纯 Qt 控件页在浅色底上仅表现为边缘少 1px 灰线，不易察觉。
 
-**原因**：工作台外框 `_WorkbenchFrame(_ThemedPanel)` 用 `paintEvent` 自绘圆角底 + **1px 边框**（`app/widgets/tab_manager_window.py` 的 `_ThemedPanel.paintEvent`，`QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)`），而外框布局是 `setContentsMargins(0, 0, 0, 0)`（用户要求内容无缝填充）。描边因此落在窗格最外那一列像素上；父 `paintEvent` 先执行、子控件后绘制，页面根布局留 0 边距就会把描边盖掉。`WebView` 走原生 / 独立合成层，不是「可能盖」，是必然盖。
+**原因**：工作台外框 `_WorkbenchFrame(_ThemedPanel)` 用 `paintEvent` 自绘圆角底 + **1px 边框**（`plugins/qt_frontend/widgets/tab_manager_window.py` 的 `_ThemedPanel.paintEvent`，`QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)`），而外框布局是 `setContentsMargins(0, 0, 0, 0)`（用户要求内容无缝填充）。描边因此落在窗格最外那一列像素上；父 `paintEvent` 先执行、子控件后绘制，页面根布局留 0 边距就会把描边盖掉。`WebView` 走原生 / 独立合成层，不是「可能盖」，是必然盖。
 
 **修法**：工作台页（含 `register_floating_card(container="right")` 被挂成工作台动态 tab 的卡片）根布局留 **左右下各 1px**，上边不用留（页签条在 stack 之外，macOS 另有 header spacer）。宿主内置终端页就是这个写法。
 
@@ -1066,7 +1066,7 @@ class MyPage(WebUIPage):
 
 **原因**：只迁移视觉和列表，遗漏 `register_ui` 外部契约和旧 QWidget 与主程序之间的服务接口。
 
-**修法**：迁移前列出注册项、服务属性与方法、信号、事件订阅、数据源、关闭行为和能力权限。操作经 `app.plugins.sdk.caps_for` 能力；保留原注册元数据、命令、sidebar entry 和 service 方法签名。卸载时释放事件订阅。高频终端流、逐帧绘制和复杂原生 Git 操作不因统一视觉而强行迁移。
+**修法**：迁移前列出注册项、服务属性与方法、信号、事件订阅、数据源、关闭行为和能力权限。操作经 `drifox_zero.sdk.caps_for` 能力；保留原注册元数据、命令、sidebar entry 和 service 方法签名。卸载时释放事件订阅。高频终端流、逐帧绘制和复杂原生 Git 操作不因统一视觉而强行迁移。
 
 ---
 

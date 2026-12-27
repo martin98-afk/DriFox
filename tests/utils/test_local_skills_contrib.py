@@ -14,8 +14,8 @@ import pytest
 @pytest.fixture()
 def contrib_env():
     """注册一个基于临时目录的技能源，返回 (root, registry)"""
-    from app.plugins.registries.contribution_registry import ContributionRegistry
-    from app.utils import utils as u
+    from plugins.extension_host.registries.contribution_registry import ContributionRegistry
+    from plugins.foundation.utils import utils as u
 
     tmp = Path(tempfile.mkdtemp(prefix="skills_contrib_"))
     skills_root = tmp / ".drifox" / "skills"
@@ -60,7 +60,7 @@ def contrib_env():
 
 
 def test_merge_contrib_skills(contrib_env):
-    from app.utils.utils import get_local_skills
+    from plugins.foundation.utils.utils import get_local_skills
 
     tmp, _ = contrib_env
     skills = get_local_skills(project_dir=str(tmp))
@@ -72,7 +72,7 @@ def test_merge_contrib_skills(contrib_env):
 
 
 def test_no_project_dir_no_contrib(contrib_env):
-    from app.utils.utils import get_local_skills
+    from plugins.foundation.utils.utils import get_local_skills
 
     tmp, _ = contrib_env
     skills = get_local_skills()  # 不传 project_dir → 不含动态条目
@@ -80,7 +80,7 @@ def test_no_project_dir_no_contrib(contrib_env):
 
 
 def test_other_project_dir_no_contrib(contrib_env):
-    from app.utils.utils import get_local_skills
+    from plugins.foundation.utils.utils import get_local_skills
 
     tmp, _ = contrib_env
     other = Path(tempfile.mkdtemp(prefix="skills_other_"))
@@ -89,7 +89,7 @@ def test_other_project_dir_no_contrib(contrib_env):
 
 
 def test_get_skill_by_name_and_load_skill(contrib_env):
-    from app.utils.utils import get_skill_by_name, load_skill
+    from plugins.foundation.utils.utils import get_skill_by_name, load_skill
 
     tmp, _ = contrib_env
     info = get_skill_by_name("demo-skill", project_dir=str(tmp))
@@ -103,7 +103,7 @@ def test_get_skill_by_name_and_load_skill(contrib_env):
 def test_skill_dir_content_change_invalidates(contrib_env):
     """watched dir 内新增 SKILL.md：TTL 窗口内不自动出现（[E7-I] 折衷），
     invalidate_skills_cache() 后立即可见（插件变更钩子同款路径）。"""
-    from app.utils.utils import get_local_skills, invalidate_skills_cache
+    from plugins.foundation.utils.utils import get_local_skills, invalidate_skills_cache
 
     tmp, _ = contrib_env
     s1 = get_local_skills(project_dir=str(tmp))
@@ -123,7 +123,7 @@ def test_contrib_key_ttl_cache_hit(contrib_env, monkeypatch):
     """[E7-I] 动态段 TTL 命中：同 project_dir 二次计算不再现算 iterdir+stat。"""
     import time as time_mod
 
-    from app.utils import utils as u
+    from plugins.foundation.utils import utils as u
 
     tmp, _ = contrib_env
     calls = {"n": 0}
@@ -146,7 +146,7 @@ def test_contrib_key_ttl_cache_hit(contrib_env, monkeypatch):
 
 def test_invalidate_clears_contrib_cache(contrib_env, monkeypatch):
     """[E7-I] invalidate_skills_cache 清动态段缓存：失效后强制现算。"""
-    from app.utils import utils as u
+    from plugins.foundation.utils import utils as u
 
     tmp, _ = contrib_env
     calls = {"n": 0}
@@ -167,7 +167,7 @@ def test_invalidate_clears_contrib_cache(contrib_env, monkeypatch):
 
 def test_contrib_cache_recomputes_for_other_project(contrib_env):
     """[E7-I] project_dir 变化 → 单槽键不匹配 → 重算（切项目不串味）。"""
-    from app.utils import utils as u
+    from plugins.foundation.utils import utils as u
 
     tmp, _ = contrib_env
     other = Path(tempfile.mkdtemp(prefix="skills_other2_"))

@@ -17,8 +17,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # noqa: E402
 
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry  # noqa: E402
-from app.widgets.message_card import create_welcome_card  # noqa: E402
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry  # noqa: E402
+from plugins.qt_frontend.widgets.message_card import create_welcome_card  # noqa: E402
 
 
 @pytest.fixture(scope="module")

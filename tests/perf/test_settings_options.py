@@ -48,8 +48,8 @@ def test_font_options(settings_dom):  # noqa: F811
 
 
 def test_palette_switch_with_long_names(qtbot):
-    from app.widgets.cards.settings.web_settings_page import SettingsWebPage
-    from app.widgets.servo_view import servo_host_path
+    from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
     from tests.perf.test_chat_settings_render_cost import _evaluate
 
     if servo_host_path() is None:

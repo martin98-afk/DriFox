@@ -43,7 +43,7 @@ class CorrectCard(QWidget):
 
 def _register_window_card(mgr, card_id, widget, window_id="w1"):
     """注册窗口数据与卡片到 TOP 容器（对齐 _show_floating_card 的注册序）"""
-    from app.widgets.cards.card_manager import ContainerType
+    from plugins.qt_frontend.widgets.cards.card_manager import ContainerType
 
     mgr.register_card(window_id, ContainerType.TOP, card_id, widget, system_card=True)
     return mgr
@@ -51,7 +51,7 @@ def _register_window_card(mgr, card_id, widget, window_id="w1"):
 
 def test_show_card_contract_fallback(qtbot):
     """漏实现自管可见性的卡：show_card 后宿主兜底补显（isHidden=False）"""
-    from app.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
 
     _ensure_qapp()
     mgr = CardManager.get_instance()
@@ -72,7 +72,7 @@ def test_show_card_contract_fallback(qtbot):
 
 def test_show_card_correct_impl_still_works(qtbot):
     """正确实现的卡：业务方法被调且可见性不被破坏（兜底幂等无害）"""
-    from app.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
 
     _ensure_qapp()
     mgr = CardManager.get_instance()
@@ -98,8 +98,8 @@ def test_tab_callback_deadlock_selfheal(qtbot):
     """
     from types import SimpleNamespace
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
 
     _ensure_qapp()
     UIPluginRegistry.get_instance().reset()
@@ -149,7 +149,7 @@ def test_dispatcher_preheat_main_thread_affinity(qtbot):
     from PyQt5.QtCore import QThread
     from PyQt5.QtWidgets import QApplication
 
-    from app.plugins.capabilities.providers import ui_bridge
+    from plugins.qt_frontend.capabilities import ui_bridge
 
     _ensure_qapp()
     ui_bridge._DISPATCHER = None  # 强制重建以验证首建亲和
@@ -166,8 +166,8 @@ def test_tab_callback_normal_ignore_kept(qtbot):
     """真可见时点击维持「再点不关闭」直觉（死锁自愈不改变正常语义）"""
     from types import SimpleNamespace
 
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-    from app.widgets.cards.card_manager import CardManager
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.cards.card_manager import CardManager
 
     _ensure_qapp()
     UIPluginRegistry.get_instance().reset()

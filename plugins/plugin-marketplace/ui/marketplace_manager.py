@@ -24,7 +24,7 @@ from .proxy import get_proxy_config
 
 
 def _drifox_dir() -> Path:
-    """获取应用数据目录（与 app.utils.utils.get_app_data_dir 保持一致）
+    """获取应用数据目录（与 plugins.foundation.utils.utils.get_app_data_dir 保持一致）
 
     开发环境: 仓库根/.drifox（解析为绝对路径，避免依赖可变 cwd）
     PyInstaller打包: ~/.drifox（用户 home 目录，可写）
@@ -72,7 +72,7 @@ def _official_plugin_branch() -> str:
     插件安装源即自动跟随。
     """
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("config.read")
         variant = str(read("build_variant") or "").strip().lower() if read else ""
@@ -127,7 +127,7 @@ def _marketplace_allowed_hosts() -> set:
     """
     hosts = set(_MARKETPLACE_ALLOWED_GIT_HOSTS)
     try:
-        from app.plugins.sdk import caps_for
+        from drifox_zero.sdk import caps_for
 
         read = caps_for("config.read")
         extra = read("marketplace_allowed_git_hosts") or [] if read is not None else []
