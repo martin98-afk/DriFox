@@ -91,7 +91,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def start(pool, *, port, stdio, output, stopped):
+def start(pool, *, port, stdio, output, stopped, token=""):
     with ExitStack() as stack:
         bridge = Bridge(pool)
         stack.callback(stopped.set)
@@ -101,7 +101,6 @@ def start(pool, *, port, stdio, output, stopped):
             thread = threading.Thread(target=_stdio, args=(bridge, output, stopped), daemon=True)
             thread.start()
         else:
-            token = os.environ.get("DRIFOX_FRONTEND_TOKEN", "")
             if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
                 raise ValueError("请通过 DRIFOX_FRONTEND_TOKEN 设置至少 32 位的随机令牌")
             server = _LocalServer(port, bridge, token.encode("ascii"))

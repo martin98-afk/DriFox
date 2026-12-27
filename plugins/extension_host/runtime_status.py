@@ -20,10 +20,22 @@ class PluginRuntime:
 
     def __init__(self):
         self._lock = Lock()
+        self._transition = ""
         self._pending: dict[str, object] = {}
         self._results: dict[str, str] = {}
         self._issues: dict[str, str] = {}
         self._cleanup: dict[str, str] = {}
+
+    def request(self, enabled: bool):
+        """写入开关不等于已装卸，主线程完成分派或报告失败后才结束等待。"""
+        with self._lock:
+            self._transition = "loading" if enabled else "stopping"
+
+    def observe(self, component: str):
+        """启动时收编已有注册；迟到的扫描结果不能抹掉精确重载的失败回执。"""
+        with self._lock:
+            if component not in self._pending:
+                self._results.setdefault(component, "active")
 
     def begin(self, component: str) -> object:
         with self._lock:
@@ -38,6 +50,7 @@ class PluginRuntime:
             self._pending.pop(component)
             if ok:
                 self._results[component] = "active"
+                self._cleanup.pop(component, None)
                 self._issues.pop(component, None)
             else:
                 self._results[component] = "retained" if retained else "failed"
@@ -45,6 +58,8 @@ class PluginRuntime:
 
     def issue(self, key: str, reason: str = ""):
         with self._lock:
+            if key == "dispatch" or (key == "manifest" and reason):
+                self._transition = ""
             if reason:
                 self._issues[key] = reason
             else:
@@ -52,6 +67,8 @@ class PluginRuntime:
 
     def retire(self, component: str, error: str = ""):
         with self._lock:
+            if component == "dispatch":
+                self._transition = ""
             self._pending.pop(component, None)
             self._results.pop(component, None)
             self._issues.pop(component, None)
@@ -62,6 +79,7 @@ class PluginRuntime:
 
     def reset(self, cleanup: dict[str, str] | None = None):
         with self._lock:
+            self._transition = ""
             self._pending.clear()
             self._issues.clear()
             self._results.clear()
@@ -74,22 +92,23 @@ class PluginRuntime:
         eligible = {c for c in wanted if f"{plugin.name}:{c}" not in disabled}
         with self._lock:
             components = {
-                c: ("loading" if c in self._pending else self._results.get(c, "unknown"))
-                for c in sorted(eligible)
+                c: ("loading" if c in self._pending else self._results.get(c, "unknown")) for c in sorted(eligible)
             }
             issues = {k: v for k, v in self._issues.items() if k in eligible or k in ("manifest", "dispatch")}
             cleanup = self._cleanup.copy()
+            transition = self._transition
         if not enabled or reason:
-            components = dict.fromkeys(components, "stopped" if not enabled else "blocked")
+            inactive = "stopping" if transition == "stopping" else "stopped"
+            components = dict.fromkeys(components, inactive if not enabled else "blocked")
             issues.clear()
         values = set(components.values())
         if cleanup:
             state = "cleanup_failed"
         elif not enabled:
-            state = "stopped"
+            state = "stopping" if transition == "stopping" else "stopped"
         elif reason:
             state = "blocked"
-        elif "loading" in values:
+        elif transition == "loading" or "loading" in values:
             state = "loading"
         elif issues:
             state = "degraded" if values & {"active", "retained"} else "failed"

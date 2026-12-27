@@ -238,7 +238,7 @@ def main() -> None:
         sys.path.insert(0, str(host.resolve() / "drifox-zero"))
         from drifox_zero import configure
 
-        configure(host)
+        configure(host, mode="ui-preview")
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         with tempfile.TemporaryDirectory(prefix="drifox-preview-") as data:
             os.environ["DRIFOX_DATA_DIR"] = data

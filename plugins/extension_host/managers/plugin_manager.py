@@ -901,6 +901,7 @@ class PluginManager:
 
     def _discovery_cache_key(self) -> list:
         """缓存键四元组：schema 版本 + 宿主版本 + 插件 API 契约版本 + 目录/清单签名。"""
+        from drifox_zero.distribution import inactive_services
         from drifox_zero.version_gate import HOST_PLUGIN_API_VERSION, host_version
 
         return [
@@ -908,6 +909,7 @@ class PluginManager:
             host_version(),
             HOST_PLUGIN_API_VERSION,
             self._discovery_signature(),
+            *sorted(inactive_services()),
         ]
 
     @staticmethod
@@ -1005,8 +1007,10 @@ class PluginManager:
                     if pi is None:
                         logger.info("[PluginManager] 发现缓存条目损坏，full scan")
                         return False
-                    from drifox_zero.distribution import bundled, trusted_path
+                    from drifox_zero.distribution import bundled, inactive_services, trusted_path
 
+                    if pi.name in inactive_services():
+                        return False
                     if pi.name in bundled() and (
                         gtype != "system" or pi.path.name != pi.name or not trusted_path(pi.path)
                     ):
@@ -1572,6 +1576,7 @@ class PluginManager:
         if plugin is None or plugin.path != path or not self.is_enabled(name):
             return False
         return self._load_plugin_ui(name)
+
     def enable_plugin(self, name: str, load_components: bool = True):
         """启用插件（配置持久化，调用方需触发各子系统 reload）
 
@@ -1596,6 +1601,8 @@ class PluginManager:
                 disabled.discard(name)
                 self._save_disabled_set(disabled)
             self._plugins[name].disabled_by_user = False
+            if isinstance(self._plugins[name], PluginInfo):
+                self._plugins[name].runtime.request(True)
             self.invalidate_mcp_cache()  # 启用插件可能带入新 MCP 配置
             # S7：启用后组件重载，该插件声明可见性变化，能力池声明缓存同步失效
             self.invalidate_capability_declared(name)
@@ -1657,6 +1664,8 @@ class PluginManager:
             disabled.add(name)
             self._save_disabled_set(disabled)
             p.disabled_by_user = True
+            if isinstance(p, PluginInfo):
+                p.runtime.request(False)
             self.invalidate_mcp_cache()  # 禁用插件需剔除其 MCP 配置
             # S7：禁用后组件卸载，该插件声明可见性变化，能力池声明缓存同步失效
             self.invalidate_capability_declared(name)
@@ -1685,7 +1694,14 @@ class PluginManager:
         self._prepare_mcp_imports(name)
         mcp_sdk_bootstrap.wait_warmup()
 
+        plugin = self.get_plugin(name)
+        if plugin is None:
+            return
+
         def _run() -> None:
+            current = self.get_plugin(name)
+            if current is None or current.runtime is not plugin.runtime or current.disabled_by_user:
+                return
             from ..host import PluginHostService
 
             PluginHostService.get_instance()._reload_single_plugin(name, "__manifest__")
@@ -1704,8 +1720,7 @@ class PluginManager:
         except Exception as e:
             logger.warning(f"[PluginManager] 启用插件组件加载失败 ({name}): {e}")
         # 投递失败时不能越过主线程执行 Qt 操作，更不能把半套注册当作已就绪。
-        plugin = self.get_plugin(name)
-        if plugin is not None:
+        if self.get_plugin(name) is plugin:
             plugin.runtime.issue("dispatch", "未能在主线程加载组件，请重试")
         logger.warning(f"[PluginManager] 未完成插件组件加载: {name}")
 
@@ -1716,6 +1731,8 @@ class PluginManager:
         「卸载」两条路径的清理面完全一致，不再各自维护一份子集。
         """
         plugin = self._plugins.get(name)
+        if plugin is None:
+            return
         raw_components = getattr(plugin, "components", None)
         components = dict(raw_components) if isinstance(raw_components, dict) else {}
         manifest = (
@@ -1725,6 +1742,11 @@ class PluginManager:
         )
 
         def _run() -> None:
+            current = self.get_plugin(name)
+            if current is None or current.runtime is not plugin.runtime:
+                return
+            if not current.disabled_by_user and self.is_enabled(name):
+                return
             from ..host import PluginHostService
             from drifox_zero.kernel import KNOWN_COMPONENTS
 
@@ -1752,7 +1774,7 @@ class PluginManager:
                 return
         except Exception as e:
             logger.warning(f"[PluginManager] 禁用插件时全组件卸载失败 ({name}): {e}")
-        if plugin is not None:
+        if self.get_plugin(name) is plugin:
             plugin.runtime.retire("dispatch", "未能在主线程卸载组件，请重试")
         logger.warning(f"[PluginManager] 未完成插件组件卸载: {name}")
 
@@ -2027,8 +2049,10 @@ class PluginManager:
             if plugin_name is None:
                 return None
 
-            from drifox_zero.distribution import bundled, trusted_path
+            from drifox_zero.distribution import bundled, inactive_services, trusted_path
 
+            if plugin_name in inactive_services():
+                return None
             if plugin_name in bundled() and (
                 plugin_type != "system" or plugin_dir.name != plugin_name or not trusted_path(plugin_dir)
             ):

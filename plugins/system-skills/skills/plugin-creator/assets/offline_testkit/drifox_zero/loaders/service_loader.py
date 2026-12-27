@@ -13,7 +13,7 @@ from pathlib import Path
 from drifox_zero.capabilities.bootstrap import ensure_registered, ensure_runtime, reload_system
 from drifox_zero.capabilities.registry import CapabilityRegistry
 from drifox_zero.capabilities.scope import PluginScope
-from drifox_zero.distribution import bundled, primary_surface, trusted_path
+from drifox_zero.distribution import bundled, inactive_services, primary_surface, trusted_path
 from drifox_zero.kernel import plugin_inactive
 from drifox_zero.loaders._ast_guard import contains_sys_modules_mutation
 from drifox_zero.loaders._entrypoint import call_entry, execute_entry
@@ -187,6 +187,8 @@ def reload_services(name: str, plugin, *, manager=None) -> bool:
     """组件停用、清单移除和插件删除走相同的撤销路径。"""
     from drifox_zero.manager import get_manager
 
+    if name in inactive_services():
+        return True
     manager = manager or get_manager()
     reg = CapabilityRegistry.get_instance()
     enabled = (
@@ -222,14 +224,26 @@ def start_services(manager, *, force=False) -> bool:
             _unload(reg, name)
     for name, plugin in plugins.items():
         enabled = not plugin_inactive(plugin) and manager.is_component_enabled(name, "services")
+        runtime = getattr(plugin, "runtime", None)
         if not force and enabled == is_loaded(name):
+            if enabled and runtime is not None:
+                runtime.observe("services")
             continue
+        token = runtime.begin("services") if runtime is not None and enabled else None
+        error = ""
         try:
-            if not reload_services(name, plugin, manager=manager):
-                success = False
-        except Exception:
-            success = False
+            ok = reload_services(name, plugin, manager=manager)
+        except (Exception, SystemExit) as exc:
+            ok = False
+            error = type(exc).__name__
             logger.exception("[Services] 加载 %s 失败，保留其上一代服务", name)
+        if not ok:
+            success = False
+        if runtime is not None:
+            if enabled:
+                runtime.finish("services", token, ok, error=error, retained=not ok and is_loaded(name))
+            else:
+                runtime.retire("services", "" if ok else error or "服务卸载失败")
     return success
 
 

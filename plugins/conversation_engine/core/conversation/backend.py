@@ -269,12 +269,12 @@ class ChatBackend:
     background_session_created = dispatch.Event()
     _background_session_start = dispatch.Event()
     # 任意会话（含后台）的提问生命周期事件：session_id, {"event": "asked"/"closed", ...}
-    # 跨线程 emit，Qt 自动排队投回主线程（提问超时控制器据此对后台会话计时）
+    # 跨线程 emit，主循环自动排队投回主线程（提问超时控制器据此对后台会话计时）
     service_question_event = dispatch.Event()
     session_created = dispatch.Event()  # session_id
     session_changed = dispatch.Event()  # session_id
     # 任意会话（含后台）的引擎生命周期事件：session_id, event_name, payload。
-    # 跨线程 emit 由 Qt 排队；system-timer 事件任务靠它按真实会话判定 watch。
+    # 跨线程 emit 由主循环排队；system-timer 事件任务靠它按真实会话判定 watch。
     session_event = dispatch.Event()
     session_deleted = dispatch.Event()  # index
 
@@ -303,7 +303,7 @@ class ChatBackend:
     # 旧签名 (id, name, result, success) 与 emit 源对不上，从来没有数据。
     tool_result_received = dispatch.Event()
     # 后台会话（非当前 UI 绑定）的工具结果：UI 回调不执行，靠这条通知更新该会话
-    # 驻留卡片上的订阅者（如更改栏）。跨线程 emit 由 Qt 排队投回主线程。
+    # 驻留卡片上的订阅者（如更改栏）。跨线程 emit 由主循环排队投回主线程。
     background_tool_result = dispatch.Event()  # session_id, tool_call_id, tool_name, result
 
     # 权限相关
@@ -320,7 +320,7 @@ class ChatBackend:
     context_updated = dispatch.Event()  # token_count, limit
 
     # ToolExecutor 延迟创建完成信号（_deferred_create_tool_executor 成功后发射；
-    # 供复制窗口的 workdir 同步事件驱动，替代原 showEvent 的 QTimer(500) 固定等待）
+    # 供复制窗口的 workdir 同步事件驱动，替代原 showEvent 的 500ms 固定等待）
     tool_executor_ready = dispatch.Event()
 
     # Hook 执行状态信号（event_name, status_message, is_start）
@@ -700,7 +700,7 @@ class ChatBackend:
           AgentManager 骨架 / HistoryManager），setup_ui 的 get_primary_agents
           等路径立即可用。
         - 延迟段：非首帧必需组件（MemoryManager / ToolExecutor / ChatEngine /
-          SubAgentManager + MCP + git 预热）用 QTimer
+          SubAgentManager + MCP + git 预热）用 主循环定时器
           0/200/400/600ms 错峰创建，失败仅记日志不影响 UI 主流程。
 
         Args:
@@ -839,7 +839,7 @@ class ChatBackend:
 
         self._hook_manager.set_on_finished_callback(on_hook_finished)
 
-        # Hook 执行状态回调 — 转发为 Qt 信号供 UI 使用
+        # Hook 执行状态回调 — 转发为 事件通道供 UI 使用
         def on_hook_status(event_name: str, status_message: str, is_start: bool):
             if not getattr(self, "_ui_valid", True):
                 return
@@ -933,7 +933,7 @@ class ChatBackend:
             self._on_deferred_runner_terminal, mode="queued"
         )
 
-        # 8. 非首帧必需组件：QTimer 错峰创建（Memory/ToolExecutor/Engine/SubAgent/MCP/git）
+        # 8. 非首帧必需组件：主循环定时器 错峰创建（Memory/ToolExecutor/Engine/SubAgent/MCP/git）
         # [PERF] 延迟段组件失败仅记日志，不阻塞 UI 主流程；发送消息路径通过
         # ensure_deferred_components() 同步补建兜底。
         self._defer_non_critical_components()
@@ -941,7 +941,7 @@ class ChatBackend:
         self._initialized = True
         logger.info("[ChatBackend] 初始化完成（同步段）")
 
-    # ========== 非首帧必需组件：QTimer 错峰创建 ==========
+    # ========== 非首帧必需组件：主循环定时器 错峰创建 ==========
 
     def _defer_non_critical_components(self):
         """[PERF] 非首帧必需组件错峰创建（批4：已迁移至窗口 DeferredTaskQueue）
@@ -1096,7 +1096,7 @@ class ChatBackend:
             logger.error(f"[ChatBackend] git 缓存预热失败: {e}")
 
     def ensure_deferred_components(self):
-        """发送消息等关键路径：同步补建延迟组件（QTimer 未触发时兜底）
+        """发送消息等关键路径：同步补建延迟组件（主循环定时器 未触发时兜底）
 
         用户可能在 600ms 延迟窗口内发起首条消息，此时 chat_engine 尚未创建，
         发送会静默失败。此方法按依赖顺序同步创建缺失组件，保证发送路径可用。
@@ -1158,7 +1158,7 @@ class ChatBackend:
         return svc
 
     def _on_service_question_event(self, session_id: str, event: str, data: dict) -> None:
-        """会话级提问生命周期（含后台会话）→ Qt 信号，由窗口转给 question.control 订阅者。"""
+        """会话级提问生命周期（含后台会话）→ 事件通道，由窗口转给 question.control 订阅者。"""
         try:
             sid = str(session_id or "")
             if not sid:
@@ -1756,7 +1756,7 @@ class ChatBackend:
                 session_id=session_id,
                 request_id=request_id,
             )
-        except Exception as exc:  # noqa: BLE001 - terminal publication must not escape Qt callback
+        except Exception as exc:  # noqa: BLE001 - terminal publication must not escape event callback
             logger.debug(f"[ChatBackend] 延迟发布终态失败 {str(session_id)[:8]}: {exc}")
 
     def _service_request_id(self, session_id: str) -> str:
@@ -1960,7 +1960,7 @@ class ChatBackend:
             ),
         }
 
-        # 多会话的流式和终态回调都落在 Qt 主线程。SQLite 完整保存会遍历并
+        # 多会话的流式和终态回调都落在 主线程。SQLite 完整保存会遍历并
         # 摘要整份消息历史，不能在回调中同步执行。后台队列按会话合并待写快照，
         # 避免慢盘时积累过时的中间版本。非消息日志存储保留原调度语义。
         if asynchronous and getattr(hm, "writes_message_log", False) is True:
@@ -2160,7 +2160,7 @@ class ChatBackend:
                 **extra,
             )
 
-    # 引擎回调 → 本对象同名 Qt 信号的转发表：{回调名: 透传给信号的参数个数}
+    # 引擎回调 → 本对象同名 事件通道的转发表：{回调名: 透传给信号的参数个数}
     #
     # 背景：上面这一组信号（tool_call_started / tool_result_received /
     # stream_started / stream_finished / context_updated）历史上**没有任何 emit
@@ -2168,7 +2168,7 @@ class ChatBackend:
     # emit → engines/ui/engine.py 转发 → backend.set_all_callbacks →
     # main_widget._setup_engine_callbacks），只有主程序那一份消费者。
     # 插件若再注册同名回调会把主程序的顶掉（工具卡片/流式渲染全废），所以这里
-    # 在注册时统一包一层：先跑原回调，再把事件原样 emit 到 Qt 信号供插件订阅。
+    # 在注册时统一包一层：先跑原回调，再把事件原样 emit 到 事件通道供插件订阅。
     _TRACE_SIGNAL_ARITY: Dict[str, int] = {
         "stream_started": 0,
         "content_received": 1,
@@ -2380,7 +2380,7 @@ class ChatBackend:
             logger.debug(f"[ChatBackend] 权限决策事件发布失败: {exc}")
 
     def _wrap_trace_callback(self, name: str, callback: Callable) -> Callable:
-        """把引擎回调包一层：原回调照跑，之后把事件 emit 到同名 Qt 信号。"""
+        """把引擎回调包一层：原回调照跑，之后把事件 emit 到同名 事件通道。"""
         arity = self._TRACE_SIGNAL_ARITY.get(name)
         if arity is None:
             return callback
@@ -2496,7 +2496,7 @@ class ChatBackend:
         return payload
 
     def set_callback(self, name: str, callback: Callable):
-        """设置回调（代理到 ChatEngine），并顺带把事件转发到同名 Qt 信号。"""
+        """设置回调（代理到 ChatEngine），并顺带把事件转发到同名 事件通道。"""
         callback = self._wrap_service_bridge(name, callback)
         callback = self._wrap_trace_callback(name, callback)
         if self._chat_engine:
@@ -2682,7 +2682,7 @@ class ChatBackend:
         """
         self._initialized = False
 
-        # 0. 取消待执行的去抖重载（修 #2 timer：已改为 QTimer.singleShot，无实例可 stop，
+        # 0. 取消待执行的去抖重载（修 #2 timer：已改为 主循环定时器.singleShot，无实例可 stop，
         #    置标志位由 _do_debounced_reload 自行跳过，避免 cleanup 后回调访问已清理对象）。
         self._reload_pending = False
 
@@ -3050,7 +3050,7 @@ class ChatBackend:
         ``_target_session_id``：调用方（UI）实际显示的会话。与 UI 绑定错位时先对齐
         绑定再发送，绝不把消息派到别的会话的引擎。
         """
-        # [PERF] 延迟组件兜底：若用户赶在 QTimer 错峰窗口内发送，
+        # [PERF] 延迟组件兜底：若用户赶在 主循环定时器 错峰窗口内发送，
         # 同步补建 ToolExecutor/ChatEngine，避免首条消息静默失败。
         self.ensure_deferred_components()
         target = str(_target_session_id or "")

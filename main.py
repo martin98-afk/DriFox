@@ -65,7 +65,7 @@ def main():
     from pathlib import Path
     from drifox_zero import configure
 
-    configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
+    configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode="desktop")
     from drifox_zero.application import launch
 
     return launch("desktop")

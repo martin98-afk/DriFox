@@ -54,8 +54,12 @@ class QtDispatcher(QObject):
             if ready():
                 loop.quit()
 
+        # 原生点击、外部线程和退出请求都能改变条件，未必另有主队列消息。
+        probe = QTimer(loop)
+        probe.timeout.connect(check)
         self.delivered.connect(check)
         try:
+            probe.start(30)
             if timeout_ms is not None:
                 timeout.start(max(0, int(timeout_ms)))
             if not ready():
@@ -63,6 +67,7 @@ class QtDispatcher(QObject):
             return ready()
         finally:
             timeout.stop()
+            probe.stop()
             self.delivered.disconnect(check)
 
 

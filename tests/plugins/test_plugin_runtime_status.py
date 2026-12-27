@@ -190,3 +190,229 @@ def test_background_fallback_never_touches_qt(plugin_reload_host, monkeypatch, o
     snap = pm.runtime_snapshot(NAME)
     assert "dispatch" in snap["issues"]
     assert snap["state"] == ("failed" if ok else "cleanup_failed")
+
+
+def test_retry_only_failed_components_and_never_reenable(plugin_reload_host, monkeypatch):
+    pm, host = plugin_reload_host
+    install(pm, "commands", "skills")
+    calls = []
+    reg = get_reloader_registry()
+    reg.register("commands", lambda ctx: calls.append(ctx.component) or False)
+    reg.register("skills", lambda ctx: calls.append(ctx.component) or True)
+    host._reload_single_plugin(NAME, "__manifest__")
+    monkeypatch.setattr(host, "emit_plugin_changed", lambda result, name, **kw: None)
+    reg.register("commands", lambda ctx: calls.append(ctx.component) or True)
+    host.retry_plugin(NAME)
+    assert calls == ["commands", "skills", "commands"]
+    assert pm.runtime_snapshot(NAME)["state"] == "active"
+    monkeypatch.setattr(pm, "is_enabled", lambda name: False)
+    host.retry_plugin(NAME)
+    assert len(calls) == 3
+
+
+def test_start_services_records_each_result_and_retained_generation(plugin_reload_host, monkeypatch):
+    from drifox_zero.loaders import service_loader
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    pm, _ = plugin_reload_host
+    root = install(pm, "services").parent.parent
+    entry = root / "services/__init__.py"
+    write(entry, "def register_services(pool): pass")
+    pm.rescan_plugin(NAME)
+    monkeypatch.setattr(CapabilityRegistry, "_instance", CapabilityRegistry())
+    monkeypatch.setattr(service_loader, "ensure_runtime", lambda: None)
+    monkeypatch.setattr(service_loader, "ensure_registered", lambda surface: None)
+    try:
+        assert service_loader.start_services(pm)
+        assert pm.runtime_snapshot(NAME)["state"] == "active"
+        write(entry, "def register_services(pool): raise ValueError('private')")
+        assert not service_loader.start_services(pm, force=True)
+        snap = pm.runtime_snapshot(NAME)
+        assert snap["components"] == {"services": "retained"}
+        assert snap["state"] == "degraded" and "private" not in repr(snap)
+        write(entry, "def register_services(pool): pass")
+        assert service_loader.start_services(pm, force=True)
+        assert pm.runtime_snapshot(NAME)["state"] == "active"
+    finally:
+        service_loader.stop_services()
+
+
+def test_hundred_reloads_retire_scopes_and_unload_clears_receipts(plugin_reload_host, monkeypatch):
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from drifox_zero.loaders import service_loader
+
+    pm, host = plugin_reload_host
+    root = install(pm, "services").parent.parent
+    write(root / "services/__init__.py", "def register_services(pool): pass")
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
+    monkeypatch.setattr(service_loader, "ensure_registered", lambda surface: None)
+    try:
+        resources = []
+        for _ in range(100):
+            assert host._reload_single_plugin(NAME, "services")["services"]
+            scopes = reg.runtime_snapshot(NAME)["scopes"]
+            assert len(scopes) == 1
+            resources.append(scopes[0]["resources"])
+        assert len(set(resources)) == 1
+        host._deactivate_instance(pm.get_plugin(NAME))
+        assert reg.runtime_snapshot(NAME)["scopes"] == []
+        assert pm.runtime_snapshot(NAME)["state"] == "discovered"
+    finally:
+        reg.clear()
+
+
+def test_previous_failure_does_not_survive_explicit_component_reenable(plugin_reload_host, monkeypatch):
+    pm, host = plugin_reload_host
+    install(pm, "skills")
+    monkeypatch.setattr(host, "emit_plugin_changed", lambda *a, **k: None)
+    get_reloader_registry().register("skills", lambda ctx: ctx.plugin is not None)
+    pm._disabled_components_cache = frozenset({f"{NAME}:skills"})
+    host.on_plugin_component_toggled(NAME, "skills", False)
+    assert pm.runtime_snapshot(NAME)["state"] == "cleanup_failed"
+    pm._disabled_components_cache = frozenset()
+    host.on_plugin_component_toggled(NAME, "skills", True)
+    assert pm.runtime_snapshot(NAME)["state"] == "active"
+
+
+def test_startup_observes_registrations_without_guessing_from_manifest(plugin_reload_host, monkeypatch):
+    from plugins.extension_host import dependencies
+    from plugins.extension_host.loaders import runtime_component_loader
+
+    pm, host = plugin_reload_host
+    root = install(pm, "skills").parent.parent
+    for folder in ("tools", "providers", "model_adapters"):
+        (root / folder).mkdir()
+        write(root / folder / "entry.py", "def register(registry): pass")
+    pm.rescan_plugin(NAME)
+    host._pm_for_deferred = pm
+    watcher = SimpleNamespace(scan_now=lambda **kw: None, _loaded={NAME: {"test"}})
+    providers = SimpleNamespace(ensure_loaded=lambda: None, provider_sources=lambda: [f"plugin:{NAME}"])
+    monkeypatch.setattr(dependencies, "plugin_tool_loader", SimpleNamespace(ensure_plugin_tool_watcher=lambda: watcher))
+    monkeypatch.setattr(dependencies, "provider_loader", SimpleNamespace(ensure_provider_watcher=lambda: watcher))
+    provider_type = SimpleNamespace(get_instance=lambda: providers)
+    monkeypatch.setattr(dependencies, "provider_registry", SimpleNamespace(ProviderRegistry=provider_type))
+    monkeypatch.setattr(runtime_component_loader, "warmup_runtime_components", lambda: {"model_adapters": {NAME}})
+    host._deferred_rescan_plugin_tools()
+    host._deferred_warmup_providers()
+    host._deferred_warmup_runtime_components()
+    snap = pm.runtime_snapshot(NAME)
+    assert snap["state"] == "partial"
+    assert snap["components"] == {
+        "tools": "active",
+        "providers": "active",
+        "model_adapters": "active",
+        "skills": "unknown",
+    }
+    get_reloader_registry().register("tools", lambda ctx: False)
+    monkeypatch.setattr(host, "_component_registered", lambda *a: False)
+    host._reload_single_plugin(NAME, "tools")
+    host._deferred_rescan_plugin_tools()
+    assert pm.runtime_snapshot(NAME)["components"]["tools"] == "failed"
+
+
+def test_retry_cleanup_disabled_does_not_start_components(plugin_reload_host, monkeypatch):
+    pm, host = plugin_reload_host
+    install(pm, "skills")
+    calls = []
+    pm.get_plugin(NAME).disabled_by_user = True
+    monkeypatch.setattr(pm, "is_enabled", lambda n: False)
+    monkeypatch.setattr(host, "emit_plugin_changed", lambda *a, **k: None)
+    reg = get_reloader_registry()
+    reg.register("skills", lambda ctx: calls.append(ctx.plugin) or False)
+    host._deactivate_instance(pm.get_plugin(NAME))
+    assert pm.runtime_snapshot(NAME)["state"] == "cleanup_failed"
+    reg.register("skills", lambda ctx: calls.append(ctx.plugin) or True)
+    host.retry_plugin(NAME)
+    assert calls == [None, None]
+    assert pm.runtime_snapshot(NAME)["state"] == "stopped"
+
+
+def test_late_unload_cannot_remove_reenabled_plugin(plugin_reload_host, monkeypatch):
+    import threading
+
+    from plugins.extension_host import host as host_mod
+
+    pm, host = plugin_reload_host
+    install(pm, "skills")
+    callbacks, calls = [], []
+    monkeypatch.setattr(host_mod.PluginHostService, "_instance", host)
+    monkeypatch.setattr(host_mod, "run_on_main_thread", lambda fn: callbacks.append(fn) or True)
+    get_reloader_registry().register("skills", lambda ctx: calls.append(ctx.plugin is not None) or True)
+    pm.get_plugin(NAME).disabled_by_user = True
+    worker = threading.Thread(target=pm._unload_plugin_components, args=(NAME,))
+    worker.start()
+    worker.join(5)
+    assert len(callbacks) == 1
+    pm.get_plugin(NAME).disabled_by_user = False
+    host._reload_single_plugin(NAME, "skills")
+    callbacks[0]()
+    assert calls == [True] and pm.runtime_snapshot(NAME)["state"] == "active"
+
+
+def test_reentrant_disable_stops_remaining_components(plugin_reload_host):
+    pm, host = plugin_reload_host
+    install(pm, "commands", "skills")
+    calls = []
+
+    def disable(ctx):
+        ctx.plugin.disabled_by_user = True
+        return True
+
+    reg = get_reloader_registry()
+    reg.register("commands", disable)
+    reg.register("skills", lambda ctx: calls.append(ctx.plugin) or True)
+    host._reload_single_plugin(NAME, "__manifest__")
+    assert not calls
+    assert pm.runtime_snapshot(NAME)["state"] == "stopped"
+
+
+def test_before_deferred_registration_first_manual_load_still_works(plugin_reload_host, monkeypatch):
+    from drifox_zero import kernel
+
+    pm, host = plugin_reload_host
+    install(pm, "skills")
+    host._agent_manager = None
+    registry = kernel.ComponentReloaderRegistry()
+    monkeypatch.setattr(kernel, "_registry", registry)
+    assert host._reload_single_plugin(NAME, "skills")["skills"]
+    assert pm.runtime_snapshot(NAME)["state"] == "active"
+
+
+def test_configuration_only_toggle_waits_for_real_completion(plugin_reload_host, monkeypatch):
+    pm, host = plugin_reload_host
+    install(pm, "skills")
+    enabled, disabled = {NAME}, set()
+    monkeypatch.setattr(pm, "_get_enabled_set", enabled.copy)
+    monkeypatch.setattr(pm, "_get_disabled_set", disabled.copy)
+    monkeypatch.setattr(pm, "_save_enabled_set", lambda names: enabled.clear() or enabled.update(names))
+    monkeypatch.setattr(pm, "_save_disabled_set", lambda names: disabled.clear() or disabled.update(names))
+    monkeypatch.setattr(pm, "is_enabled", enabled.__contains__)
+    get_reloader_registry().register("skills", lambda ctx: True)
+    host._reload_single_plugin(NAME, "skills")
+    pm.disable_plugin(NAME, load_components=False)
+    snap = pm.runtime_snapshot(NAME)
+    assert not snap["enabled"] and snap["state"] == "stopping"
+    host._deactivate_instance(pm.get_plugin(NAME))
+    assert pm.runtime_snapshot(NAME)["state"] == "stopped"
+    pm.enable_plugin(NAME, load_components=False)
+    snap = pm.runtime_snapshot(NAME)
+    assert snap["enabled"] and snap["state"] == "loading"
+    host._reload_single_plugin(NAME, "__manifest__")
+    assert pm.runtime_snapshot(NAME)["state"] == "active"
+
+
+def test_source_switch_does_not_inherit_previous_receipt(plugin_reload_host, monkeypatch):
+    pm, host = plugin_reload_host
+    install(pm, "skills")
+    get_reloader_registry().register("skills", lambda ctx: False)
+    host._reload_single_plugin(NAME, "skills")
+    assert pm.runtime_snapshot(NAME)["state"] == "failed"
+    root = pm._app_data_dir / "plugins" / NAME
+    (root / ".drifox-plugin").mkdir(parents=True)
+    write(root / ".drifox-plugin/plugin.json", json.dumps({"name": NAME}))
+    (root / "skills").mkdir()
+    monkeypatch.setattr(pm, "_allow_user_override", lambda: True)
+    assert pm.rescan_plugin(NAME)
+    assert pm.get_plugin(NAME).path == root
+    assert pm.runtime_snapshot(NAME)["state"] == "discovered"

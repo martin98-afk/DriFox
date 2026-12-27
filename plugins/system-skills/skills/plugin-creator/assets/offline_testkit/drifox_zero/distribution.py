@@ -7,17 +7,18 @@ from functools import lru_cache
 from pathlib import Path
 
 _root: Path | None = None
+_mode: str | None = None
 
 
-def configure(directory: str | Path) -> None:
-    """显式选择随包插件所在的分发根。未配置时独立运行，不探测工作目录。"""
-    global _root
+def configure(directory: str | Path, *, mode: str | None = None) -> None:
+    """在首次装配前选择分发根与入口。未选择入口时保留完整目录供开发工具读取。"""
+    global _root, _mode
     path = Path(directory).resolve(strict=True)
-    if path == _root:
+    if path == _root and (mode is None or mode == _mode):
         return
-    if _root is not None or bundled.cache_info().currsize:
-        raise RuntimeError("必须在首次装配插件之前选择分发根")
-    _root = path
+    if (_root is not None and _root != path) or _mode is not None or installed.cache_info().currsize:
+        raise RuntimeError("必须在首次装配插件之前选择分发根与入口")
+    _root, _mode = path, mode
 
 
 def root() -> Path:
@@ -54,11 +55,14 @@ def read_system(directory: Path) -> dict:
         raise ValueError(f"服务插件目录与清单名称不一致 {directory}")
     if not isinstance(manifest.get("system_services"), dict):
         raise ValueError(f"缺少系统服务声明 {path}")
+    modes = manifest["system_services"].get("modes")
+    if modes is not None and (not isinstance(modes, list) or not all(isinstance(m, str) and m for m in modes)):
+        raise ValueError(f"系统服务入口声明无效 {path}")
     return manifest
 
 
 @lru_cache(maxsize=1)
-def bundled() -> dict[str, dict]:
+def installed() -> dict[str, dict]:
     """只读带系统服务入口的随包插件。普通插件的发现与门禁仍由 PluginManager 负责。"""
     result = {}
     if _root is None:
@@ -73,6 +77,23 @@ def bundled() -> dict[str, dict]:
         except ValueError, OSError:
             continue
     return result
+
+
+@lru_cache(maxsize=1)
+def bundled() -> dict[str, dict]:
+    """按服务提供者声明的启动入口选装。未选中的服务不会执行入口或发布能力。"""
+    if _mode is None:
+        return installed()
+    return {
+        name: info
+        for name, info in installed().items()
+        if _mode in info["system_services"].get("modes", [_mode])
+    }
+
+
+@lru_cache(maxsize=1)
+def inactive_services() -> frozenset[str]:
+    return frozenset(installed().keys() - bundled().keys())
 
 
 def implementations(role: str):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import OrderedDict
 from uuid import uuid4
@@ -9,7 +10,7 @@ from uuid import uuid4
 from drifox_zero.capabilities.providers._subscriptions import listen
 
 from ..core.conversation import events as ev
-from ..core.conversation.owned_session import open_owned
+from ..core.conversation.owned_session import may_open, open_owned
 from ..core.modelmeta.selection import ModelSelection
 from ..dependencies import dispatch
 from . import model_meta
@@ -42,7 +43,7 @@ def public_data(value, depth=0):
 
 
 def _identifier(value, *, optional=False):
-    if not isinstance(value, str) or len(value) > 160 or not (optional or value.strip()):
+    if not isinstance(value, str) or len(value) > 160 or (not value.strip() and not (optional and value == "")):
         raise ValueError("无效的标识")
     return value
 
@@ -71,6 +72,7 @@ class Frontend:
         self.backend = backend
         self.service = backend.bind_service()
         self.owner = [plugin, "frontend"]
+        self.personal = False
         self.sessions = {}
         self.subscriptions = {}
         self.receipts = OrderedDict()
@@ -80,6 +82,11 @@ class Frontend:
             raise PermissionError("需要先打开该会话")
         return self.sessions[sid]
 
+    def _accessible(self, record):
+        if not record or record.get("team_run_id") or record.get("is_temp") or record.get("archived"):
+            return False
+        return may_open(record.get("metadata") or {}, self.owner, personal=self.personal)
+
     def _open(self, sid, title="", project="默认项目", agent="build", model=None):
         _identifier(sid, optional=True)
         if not sid or sid not in self.sessions:
@@ -88,16 +95,21 @@ class Frontend:
             _identifier(project)
             if not sid and not self.backend.agent_manager.get_agent(_identifier(agent)):
                 raise ValueError("Agent 不可用")
+            if sid:
+                history = self.backend.history_manager
+                record = history.peek_session_record(sid) or history.get_session_by_session_id(sid, cache_messages=False)
+                if not self._accessible(record):
+                    raise PermissionError("会话不可用")
             try:
                 owned = open_owned(
                     self.backend, self.owner, sid, title=title or "新对话",
-                    project=project, agent=agent, model=_choice(model),
+                    project=project, agent=agent, model=_choice(model), personal=self.personal,
                 )
             except (KeyError, PermissionError):
                 raise PermissionError("会话不可用") from None
             sid = owned.session.session_id
             self.sessions[sid] = owned
-        return {"session_id": sid}
+        return {"session_id": sid, "seq": self.service.snapshot(sid)["seq"]}
 
     def _send(self, sid, text, request_id="", features=()):
         if not isinstance(text, str) or not text.strip():
@@ -106,16 +118,24 @@ class Frontend:
             raise ValueError("未知的前端能力")
         request_id = _identifier(request_id, optional=True) or uuid4().hex
         key = sid, request_id
-        if key in self.receipts:
-            return dict(self.receipts[key])
-        owned = self.session(sid)
-        owned.submit(text, request_id, interactive="permission" in features,
-                     excluded_tools=() if "question" in features else ("question",))
         result = {"session_id": sid, "request_id": request_id}
-        self.receipts[key] = result
+        fingerprint = hashlib.sha256(text.encode("utf-8")).digest(), frozenset(features)
+        if key in self.receipts:
+            if self.receipts[key] != fingerprint:
+                raise ValueError("同一请求 ID 不能用于不同的消息")
+            return result
+        owned = self.session(sid)
+        # 预处理等待期间主队列可以重入。先占用请求 ID，避免重连重发。
+        self.receipts[key] = fingerprint
+        try:
+            owned.submit(text, request_id, interactive="permission" in features,
+                         excluded_tools=() if "question" in features else ("question",))
+        except BaseException:
+            self.receipts.pop(key, None)
+            raise
         if len(self.receipts) > 1024:
             self.receipts.popitem(last=False)
-        return dict(result)
+        return result
 
     def _respond(self, sid, action, request_id, call_id, answer="", decision="", reason=""):
         pending = self.service.snapshot(sid)
@@ -132,7 +152,7 @@ class Frontend:
             return bool(self.session(sid).answer(call_id, answer))
         if decision not in ("allow", "deny") or not isinstance(reason, str):
             raise ValueError("审批仅接受 allow 或 deny")
-        return self.backend.decide_tool_permission(call_id, decision, "tool", reason, session_id=sid)
+        return self.backend.decide_tool_permission(call_id, decision, reason=reason, session_id=sid)
 
     def command(self, action, session_id="", **params):
         if action == "open":
@@ -140,8 +160,15 @@ class Frontend:
         owned = self.session(session_id)
         if action == "send":
             return self._send(session_id, **params)
+        supported = {
+            "stop": {"request_id"}, "configure": {"model", "agent"}, "clear": set(), "close": set(),
+            "answer": {"request_id", "call_id", "answer"},
+            "permission": {"request_id", "call_id", "decision", "reason"},
+        }
+        if action not in supported or params.keys() - supported[action]:
+            raise ValueError("未知会话命令或参数")
         if action == "stop":
-            rid = params.get("request_id")
+            rid = _identifier(params.get("request_id", ""), optional=True)
             ok = self.service.cancel_request(session_id, _identifier(rid)) if rid else self.service.stop(session_id)
             return {"accepted": ok}
         if action in ("answer", "permission"):
@@ -180,7 +207,7 @@ class Frontend:
             for item in history.get_history_list():
                 sid = item["session_id"]
                 record = history.peek_session_record(sid) or {}
-                if (record.get("metadata") or {}).get("background_owner") == self.owner:
+                if self._accessible(record):
                     rows.append({k: item.get(k) for k in ("session_id", "title", "project", "saved_at", "message_count")})
             return public_data(rows)
         if query != "snapshot":
@@ -231,6 +258,17 @@ def _frontend(ctx, capability):
     if not hasattr(runtime, "frontend"):
         runtime.frontend = Frontend(runtime.backend, ctx.plugin)
     return runtime.frontend
+
+
+def session_library(host, ctx):
+    """当前插件明确请求用户会话库，授权撤销时一并关闭连接和订阅。"""
+    def attach():
+        frontend = _frontend(ctx, "session.library")
+        if frontend.sessions and not frontend.personal:
+            raise RuntimeError("请先关闭插件的独立会话，再连接用户会话库")
+        frontend.personal = True
+
+    return attach
 
 
 def session_command(host, ctx):

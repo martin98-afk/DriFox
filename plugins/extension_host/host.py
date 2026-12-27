@@ -378,7 +378,7 @@ class PluginHostService:
 
                 self._pm_for_deferred = pm
                 self._deferred_register_reloaders()
-                warmup_runtime_components()
+                self._observe_warmup(warmup_runtime_components())
                 self._start_plugin_watcher()
                 self.finish_watcher_baseline()
                 self._notify_runtime_ready()
@@ -514,6 +514,15 @@ class PluginHostService:
         except Exception as e:
             logger.error(f"[PluginHost] 内置 reloader 注册失败: {e}")
 
+    def _component_registry(self):
+        """首屏延迟任务前也允许手动装卸，不能把空注册表的 False 当作组件失败。"""
+        from drifox_zero.kernel import ComponentReloaderRegistry, get_reloader_registry
+
+        registry = get_reloader_registry()
+        if isinstance(registry, ComponentReloaderRegistry) and not registry.known_components():
+            self._deferred_register_reloaders()
+        return registry
+
     def _deferred_reload_agents(self):
         """[S1-B] 延迟执行 agents/hooks 全量重载（原 _init_plugin_system 同步段）。
 
@@ -543,6 +552,19 @@ class PluginHostService:
         except Exception as e:
             logger.error(f"[PluginHost] 延迟启动插件监听失败: {e}")
 
+    def _observe_warmup(self, loaded: dict[str, set[str]]) -> None:
+        """只收编已有注册，不为查询状态额外创建加载器或探测空注册。"""
+        pm = self._pm_for_deferred
+        if pm is None:
+            return
+        for component, names in loaded.items():
+            for name in names:
+                plugin = pm.get_plugin(name)
+                if plugin and not plugin_inactive(plugin) and plugin.has_component(component):
+                    if pm.is_component_enabled(name, component):
+                        plugin.runtime.observe(component)
+
+
     def _deferred_rescan_plugin_tools(self):
         """插件工具按启用状态对齐重扫：工具加载发生在 import 期（早于
         pm.initialize），彼时新插件尚未被 _restore_enabled_from_settings 补齐到
@@ -556,6 +578,7 @@ class PluginHostService:
                 # 启动对齐场景：注册集无差异时走快路径跳过（force=False），
                 # 避免与热更新 scan_now(force=True) 语义混用
                 watcher.scan_now(force=False)
+                self._observe_warmup({"tools": {name for name, items in watcher._loaded.items() if items}})
         except Exception as e:
             logger.error(f"[PluginHost] 插件工具启用状态对齐重扫失败: {e}")
 
@@ -566,10 +589,13 @@ class PluginHostService:
             from .dependencies import provider_loader
             from .dependencies import provider_registry
 
-            provider_registry.ProviderRegistry.get_instance().ensure_loaded()
+            providers = provider_registry.ProviderRegistry.get_instance()
+            providers.ensure_loaded()
             pwatcher = provider_loader.ensure_provider_watcher()
             if pwatcher is not None:
                 pwatcher.scan_now()
+            sources = {s.removeprefix("plugin:") for s in providers.provider_sources() if s.startswith("plugin:")}
+            self._observe_warmup({"providers": sources})
         except Exception as e:
             logger.error(f"[PluginHost] 服务商插件初始化失败: {e}")
 
@@ -583,7 +609,7 @@ class PluginHostService:
         try:
             from .loaders.runtime_component_loader import warmup_runtime_components
 
-            warmup_runtime_components()
+            self._observe_warmup(warmup_runtime_components())
         except Exception as e:
             logger.error(f"[PluginHost] 运行时组件 warmup 失败: {e}")
 
@@ -1944,7 +1970,7 @@ class PluginHostService:
             if stale_keys:
                 logger.debug(f"[PluginHost] 插件 [{plugin_name}] 移除，清空 {len(stale_keys)} 个 watcher 去重键")
 
-        from drifox_zero.kernel import COMPONENT_ORDER, ReloadContext, get_reloader_registry
+        from drifox_zero.kernel import COMPONENT_ORDER, ReloadContext
 
         # 快照缺失兜底：插件可能从未成功注册到 PluginManager（manifest 损坏、启动扫描
         # 遗漏），而 tools/providers/runtime 是独立扫目录注册的——此时 components 全空
@@ -1971,7 +1997,7 @@ class PluginHostService:
         # 表分派：遍历该插件原有组件 → registry.reload(plugin=None) 走清理语义
         # 遍历序按 COMPONENT_ORDER（tuple）— KNOWN_COMPONENTS 是 set 序不确定，
         # 漏遍历会跳过某组件的清理。agents 置首：先于 hooks/commands 处理以保留其联动标记语义。
-        registry = get_reloader_registry()
+        registry = self._component_registry()
         for comp in COMPONENT_ORDER:
             if not removed_components.get(comp):
                 continue
@@ -2010,7 +2036,7 @@ class PluginHostService:
         Returns:
             {component: 卸载/重载结果}；PluginManager 未初始化时返回 {}
         """
-        from drifox_zero.kernel import ReloadContext, get_reloader_registry
+        from drifox_zero.kernel import ReloadContext
         from .managers.plugin_manager import PluginManager
 
         pm = PluginManager.get_instance()
@@ -2025,7 +2051,7 @@ class PluginHostService:
             # 带上真实插件名，窗口侧才能精准刷新该插件的槽位而非全量重建。
             self.emit_plugin_changed(result, plugin_name, action="enabled")
             return result
-        registry = get_reloader_registry()
+        registry = self._component_registry()
         ctx = ReloadContext(plugin_name, None, component, False)
         reloaded = registry.reload(ctx)
         plugin = pm.get_plugin(plugin_name)
@@ -2113,13 +2139,16 @@ class PluginHostService:
         return True
 
     def _run_components(self, work: _ComponentWork, batch: _ReloadBatch | None) -> None:
-        from drifox_zero.kernel import ReloadContext, get_reloader_registry
+        from drifox_zero.kernel import ReloadContext
         from .managers.plugin_manager import PluginManager
 
-        registry = get_reloader_registry()
+        registry = self._component_registry()
         pm = PluginManager.get_instance()
         runtime = getattr(work.plugin, "runtime", None)
         while work.remaining:
+            # 组件回调可能在同一帧内同步停用或换掉当前插件，不能继续运行旧清单。
+            if plugin_inactive(work.plugin) or pm.get_plugin(work.name) is not work.plugin:
+                return
             comp = work.remaining.pop(0)
             enabled = work.plugin.has_component(comp) and pm.is_component_enabled(work.name, comp)
             target = work.plugin if enabled else None
@@ -2188,6 +2217,7 @@ class PluginHostService:
         _t_start = time.perf_counter()
         _t_rescan_done = _t_start
         _t_purge_done = _t_start
+        plugin_before = None
 
         try:
             from .managers.plugin_manager import PluginManager
@@ -2355,11 +2385,36 @@ class PluginHostService:
                     f"合计={(_t_end - _t_start) * 1000:.0f}ms"
                 )
         except Exception as e:
-            runtime = getattr(locals().get("plugin_before"), "runtime", None)
+            runtime = getattr(plugin_before, "runtime", None)
             if runtime is not None:
                 runtime.issue("dispatch", f"重载中断：{type(e).__name__}")
             logger.error(f"[PluginHost] Failed to reload plugin '{plugin_name}': {e}")
 
+        return result
+
+    def retry_plugin(self, name: str) -> dict:
+        """主线程仅处理当前仍失败的组件。过期按钮不重启正常插件，也不改写启停意愿。"""
+        from .managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        status = pm.runtime_snapshot(name)
+        if not status or status["state"] not in ("failed", "degraded", "cleanup_failed"):
+            return {}
+        plugin = pm.get_plugin(name)
+        if plugin is None:
+            return {}
+        if status["state"] == "cleanup_failed" and (not status["enabled"] or plugin_inactive(plugin)):
+            result = self._deactivate_instance(plugin)
+        elif not status["enabled"] or plugin_inactive(plugin):
+            return {}
+        else:
+            issues = status["issues"]
+            components = tuple(c for c in COMPONENT_ORDER if c in issues)
+            if not components or "manifest" in issues or "dispatch" in issues:
+                return self.reload_plugin_targeted(name)
+            result = self._reload_single_plugin(name, components)
+        self._emit_targeted_plugin_changed(result, name)
+        self._rebuild_watcher_prefixes()
         return result
 
     def reload_plugin_targeted(self, plugin_name: str, action: Optional[str] = None) -> dict:

@@ -56,7 +56,20 @@ from .plugin_components_card import _component_display_name
 
 _SEARCH_DEBOUNCE_MS = 180
 _LIST_WIDTH = 252
-_STATUS_FILTERS = {"configured": "有配置", "todo": "待配置", "model": "涉及模型", "none": "无配置", "all": "全部"}
+_STATUS_FILTERS = {
+    "configured": "有配置", "todo": "待配置", "runtime": "运行异常", "model": "涉及模型", "none": "无配置", "all": "全部",
+}
+_RUNTIME_TEXT = {
+    "discovered": "已发现，尚无加载回执", "loading": "加载中", "partial": "部分已确认",
+    "active": "已加载", "retained": "仍用旧版", "degraded": "降级运行", "failed": "加载失败",
+    "cleanup_failed": "清理未完成", "blocked": "已拦截", "stopped": "已停止",
+    "stopping": "正在停止", "disabled": "组件已停用", "unknown": "未确认",
+}
+_ISSUE_NAMES = {
+    "manifest": "插件清单", "dispatch": "宿主调度", "legacy_sdk": "旧版 SDK", "processes": "后台进程",
+    "contributions": "贡献项", "capabilities": "能力订阅", "events": "事件订阅", "windows": "窗口服务",
+    "executors": "执行器",
+}
 # 「涉及模型」判定：声明这些能力即视为运行期会取用大模型。
 # model.metadata / model.schema 只是读元数据与工具 schema，不消耗 token，不计入。
 _MODEL_USE_CAPS = frozenset(
@@ -83,6 +96,19 @@ class PluginEntry:
     custom_cards: List[Any] = field(default_factory=list)
     # 运行期是否取用大模型（按 manifest capabilities 推断，见 _MODEL_USE_CAPS）
     uses_model: bool = False
+    runtime: dict = field(default_factory=dict)
+
+    @property
+    def runtime_problem(self) -> bool:
+        return self.runtime.get("state") in ("failed", "degraded", "blocked", "cleanup_failed")
+
+    @property
+    def status_text(self) -> str:
+        intent = "已启用" if self.enabled else "已停用"
+        state = self.runtime.get("state")
+        if not state or (not self.enabled and state == "stopped"):
+            return intent
+        return f"{intent} · {_RUNTIME_TEXT[state]}"
 
     @property
     def has_config(self) -> bool:
@@ -178,9 +204,11 @@ class _PluginListRow(QWidget):
         self._entry.state = state
         self._entry.missing = missing
         self._dot.setStyleSheet(f"background: {_state_color(self._entry)}; border-radius: 4px;")
-        self._dot.setVisible(state in ("missing", "unconfigured") or not self._entry.enabled)
+        self._dot.setVisible(
+            state in ("missing", "unconfigured") or not self._entry.enabled or self._entry.runtime_problem
+        )
 
-        status = "已启用" if self._entry.enabled else "已停用"
+        status = self._entry.status_text
         if state in ("missing", "unconfigured"):
             status += " · 待配置"
         self.setAccessibleDescription(status)
@@ -216,6 +244,7 @@ class _KeyValueRow(QWidget):
         label.setFixedWidth(104)
         label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         val = BodyLabel(value or "-", self)
+        val.setTextFormat(Qt.PlainText)
         val.setObjectName("kvValue")
         val.setWordWrap(True)
         val.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -372,7 +401,7 @@ def _plugin_icon(info: Any, size: int) -> Optional[QPixmap]:
 
 
 def _state_color(entry: PluginEntry) -> str:
-    if entry.state in ("missing", "unconfigured"):
+    if entry.runtime_problem or entry.state in ("missing", "unconfigured"):
         return Colors.ERROR
     if not entry.enabled:
         return Colors.TEXT_MUTED
@@ -398,6 +427,7 @@ class _PluginDetailView(QWidget):
     """右侧详情：插件头部 + 配置 / 权限 / 关于 三页签。"""
 
     configChanged = pyqtSignal(object)  # PluginEntry：字段保存后状态变化
+    retryRequested = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -462,8 +492,10 @@ class _PluginDetailView(QWidget):
         self._entry = entry
         info = entry.info
         self._title.setText(plugin_display.plugin_display_name(info.manifest))
-        meta = f"v{info.version} · {'内置' if info.is_system else '用户'} · {'已启用' if entry.enabled else '已停用'}"
-        self._meta.setText(meta)
+        source = "内置" if info.is_system else "用户"
+        if getattr(info, "overridden_by", "") == "system":
+            source += "（覆盖内置版）"
+        self._meta.setText(f"v{info.version} · {source} · {entry.status_text}")
         _font_px(self._title, 3)
         _font_px(self._meta, -1)
         pix = _plugin_icon(info, 32)
@@ -675,6 +707,24 @@ class _PluginDetailView(QWidget):
             components = "、".join(_component_display_name(comp) for comp in entry.components)
             layout.addWidget(_KeyValueRow("组件", components, body))
 
+        if entry.runtime:
+            status = entry.runtime
+            if status.get("reason"):
+                layout.addWidget(_KeyValueRow("运行说明", status["reason"], body))
+            groups: dict[str, list[str]] = {}
+            for key, state in status["components"].items():
+                groups.setdefault(state, []).append(_component_display_name(key))
+            for state, names in groups.items():
+                layout.addWidget(_KeyValueRow(_RUNTIME_TEXT[state], "、".join(names), body))
+            for key, reason in status["issues"].items():
+                title = _ISSUE_NAMES.get(key) or _component_display_name(key)
+                layout.addWidget(_KeyValueRow("异常原因", f"{title}：{reason}", body))
+            if status["state"] in ("failed", "degraded", "cleanup_failed"):
+                cleanup = status["state"] == "cleanup_failed"
+                retry = PushButton("重试清理" if cleanup else "重试加载", body)
+                retry.clicked.connect(lambda: self.retryRequested.emit(info.name))
+                layout.addWidget(retry, 0, Qt.AlignLeft)
+
         if author_name or home:
             layout.addWidget(_SectionTitle("作者与来源", body))
             layout.addWidget(_h_line(body))
@@ -851,6 +901,7 @@ class PluginSettingsPage(QWidget):
         empty_layout.addStretch()
         self._detail = _PluginDetailView(self._detail_frame)
         self._detail.configChanged.connect(self.refresh_entry_state)
+        self._detail.retryRequested.connect(self._retry_plugin)
         self._detail.hide()
         detail_layout.addWidget(self._empty)
         detail_layout.addWidget(self._detail)
@@ -957,6 +1008,15 @@ class PluginSettingsPage(QWidget):
 
     # ── 数据与刷新 ────────────────────────────────────────
 
+    def _retry_plugin(self, name: str) -> None:
+        from ....dependencies import host_service
+
+        try:
+            host_service().retry_plugin(name)
+        except Exception as exc:
+            logger.warning(f"[PluginSettingsPage] 重试 {name} 失败: {exc}")
+        self.reload()
+
     def reload(self, force: bool = False) -> None:
         """重建条目与列表（插件装卸 / 热重载 / 设置页打开时调用）"""
         entries = self._collect_entries()
@@ -985,6 +1045,9 @@ class PluginSettingsPage(QWidget):
                 (
                     e.info.name,
                     e.enabled,
+                    e.runtime,
+                    str(e.info.path),
+                    getattr(e.info, "overridden_by", ""),
                     e.state,
                     tuple(e.components),
                     e.uses_model,
@@ -1026,16 +1089,19 @@ class PluginSettingsPage(QWidget):
             logger.warning(f"[PluginSettingsPage] 读取插件自定义设置卡失败: {e}")
 
         entries: List[PluginEntry] = []
+        snapshot = getattr(pm, "runtime_snapshot", None)
         for p in plugins:
             schema = plugin_config_registry.PluginConfigRegistry.get_instance().get(p.name)
             state, missing = evaluate_config_status(p.name) if schema is not None else ("none", [])
             comps = sorted(k for k, v in (p.components or {}).items() if v)
             # expand 展开通配（`model.*` / `*`），否则通配声明会被字符串比对漏掉
             caps = expand(p.manifest.get("capabilities") or [])
+            runtime = (snapshot(p.name) if snapshot else None) or {}
             entries.append(
                 PluginEntry(
                     info=p,
-                    enabled=pm.is_enabled(p.name),
+                    enabled=runtime["enabled"] if runtime else pm.is_enabled(p.name),
+                    runtime=runtime,
                     state=state,
                     missing=missing,
                     has_schema=schema is not None,
@@ -1144,6 +1210,8 @@ class PluginSettingsPage(QWidget):
             return not entry.has_config
         if self._filter == "todo":
             return entry.state in ("missing", "unconfigured")
+        if self._filter == "runtime":
+            return entry.runtime_problem
         if self._filter == "model":
             # 无配置项的插件（如只注册浮动卡的 cron-tasks）筛进来也没东西可看
             return entry.uses_model and entry.has_config
@@ -1160,6 +1228,7 @@ class PluginSettingsPage(QWidget):
         counts = {
             "configured": configured,
             "todo": todo,
+            "runtime": sum(1 for e in self._entries if e.runtime_problem),
             "model": sum(1 for e in self._entries if e.uses_model and e.has_config),
             "none": total - configured,
             "all": total,

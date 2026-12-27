@@ -170,32 +170,15 @@ class ConversationExecutor:
             if getattr(worker, "_executor_finalizing", False) is True:
                 # 停止线程拥有该 worker；必须先取中断快照，再清空消息。
                 return
-            # 旧 worker 的 finished 信号上线时已不在 _current_worker（新 worker 已创建或
-            # cancel_worker 已摘除）。线程已结束，仍需走统一收尾释放 QThread 对象
-            # （T6-A：旧 worker 若不 deleteLater 同样残留）。
+            # 已替换的任务仍需释放自己的资源，不得改写新一轮的状态。
             self._finalize_worker_cleanup(worker)
             return
         self._is_streaming = False
         self._current_worker = None
-        # 自然结束路径：worker 线程已结束，执行统一收尾（cleanup + deleteLater）
-        # T6-A：之前该路径从未释放 QThread C++ 对象（executor 全文 0 次 deleteLater），
-        # 每次对话完成残留一个 worker 对象 → 长对话/多标签页内存不回落。
         self._finalize_worker_cleanup(worker)
 
-    # ========== Worker 统一收尾（T6-A + B6） ==========
-
     def _finalize_worker_cleanup(self, worker):
-        """Worker 统一收尾：cleanup + deleteLater（线程已退出才安全执行）
-
-        T6-A: PyQt5 的 QThread 对象由 C++ 持有（"To be destroyed by: C/C++"），
-              必须 deleteLater() 排队销毁，否则 Python wrapper 残留。
-        B6: 所有清理路径（finalize_stop/cleanup/_on_worker_finished/延迟清理）
-              统一走此入口；_cleanup_lock 防止并发重复清理；线程仍在运行时
-              转入延迟清理队列，不阻塞调用方。
-
-        Args:
-            worker: 待清理的 worker 实例。
-        """
+        """线程退出后只清理一次。仍在运行的任务等待 finished 通知。"""
         if worker is None or getattr(worker, "_executor_cleaned", False) is True:
             return
         # 线程必须已退出才安全（避免与 worker 线程访问 _event_bus/消息等数据竞争）
@@ -205,17 +188,13 @@ class ConversationExecutor:
             return
 
         with self._cleanup_lock:
-            # 状态守卫：已清理过的 worker 跳过，防止重复 deleteLater
+            # 状态守卫：已清理过的 worker 跳过，防止重复释放
             if getattr(worker, "_executor_cleaned", False):
                 return
             try:
                 worker.cleanup()
             except Exception as e:
                 logger.warning(f"[ConversationExecutor] Failed to cleanup worker: {e}")
-            # 外部执行器可额外提供一个资源释放回调。
-            release = getattr(worker, "deleteLater", None)
-            if callable(release):
-                release()
             worker._executor_cleaned = True
 
     def _schedule_deferred_cleanup(self, worker):
@@ -244,7 +223,7 @@ class ConversationExecutor:
         self._start_cleanup_watchdog()
 
     def _on_deferred_worker_finished(self, worker):
-        """B6: worker 线程结束后执行延迟收尾（cleanup + deleteLater）"""
+        """B6: worker 线程结束后执行延迟收尾（cleanup）"""
         with self._pending_cleanup_lock:
             for i, (w, _) in enumerate(self._pending_cleanup_workers):
                 if w is worker:
@@ -280,19 +259,10 @@ class ConversationExecutor:
                     self._pending_cleanup_workers.remove((w, ts))
             except ValueError:
                 pass
-            # 卡死兜底：finished 信号未触发（线程卡死），仅再次中断+quit 提醒。
-            # ⚠️ 绝不 deleteLater 运行中的 QThread：QThread 析构时若 OS 线程
-            # 仍在运行会 qFatal（"QThread: Destroyed while thread is still
-            # running"）→ 0xC0000409 闪退（族①，2026-09-17/18 实机多例 +
-            # pytest 退出期批量复现）。worker 由 thread_guard 的全局 anchor
-            # 持有强引用与父子关系，不删除仅产生微量泄漏；进程退出期由
-            # thread_guard 的 atexit 收敛（requestInterruption + quit + wait
-            # + setParent 脱钩 + setdestroyonexit(False)）统一兜底。
-            # worker 留在队列中：线程自然退出后 finished 仍会触发正常收尾。
+            # 只请求协作式中断。结束通知仍负责回收，避免在任务使用资源时清理。
             if not getattr(w, "_executor_cleaned", False):
                 try:
                     w.requestInterruption()
-                    w.quit()
                 except Exception as e:
                     logger.debug(f"[ConversationExecutor] watchdog cleanup error: {e}")
         self._start_cleanup_watchdog()
@@ -455,14 +425,8 @@ class ConversationExecutor:
                 logger.warning(
                     f"[ConversationExecutor] Worker did not finish within {wait_ms}ms, requesting interruption"
                 )
-                worker.quit()
                 worker.requestInterruption()
                 if tail_ms and not worker.wait(tail_ms):
-                    # 🛡️ 安全停止：不调用 QThread.terminate()
-                    # terminate() 会强制杀死 OS 线程，如果 Worker 恰好持有 GIL 或分配内存，
-                    # 会导致 Python 解释器状态损坏 → 段错误闪退。
-                    # 改用 requestInterruption() 请求线程退出（线程内检查 isInterruptionRequested()），
-                    # 即使线程未及时退出，仅产生资源泄漏，远优于进程崩溃。
                     logger.warning("[ConversationExecutor] Worker still running after interruption request, proceeding with cleanup")
 
         # worker 已停止，状态已稳定，安全获取中断消息
@@ -471,7 +435,7 @@ class ConversationExecutor:
         except Exception as e:
             logger.warning(f"[ConversationExecutor] Failed to get interrupted messages: {e}")
 
-        # B6/T6-A: 统一收尾（cleanup + deleteLater）。若 worker 经 wait(3000)+wait(1000)
+        # B6/T6-A: 统一收尾（cleanup）。若 worker 经 wait(3000)+wait(1000)
         # 仍超时未退出，_finalize_worker_cleanup 自动转入延迟清理队列，不在此阻塞。
         self._finalize_worker_cleanup(worker)
 
@@ -535,7 +499,7 @@ class ConversationExecutor:
 
         如果需要在 UI 线程中快速响应，建议分别调用：
           executor.cancel_worker()        # 立即返回
-          QTimer.singleShot(0, lambda: ... executor.finalize_stop())
+          # 再在后台线程调用 executor.finalize_stop()
         """
         self.cancel_worker()
         return self.finalize_stop(timeout_ms=timeout_ms)
@@ -551,17 +515,10 @@ class ConversationExecutor:
             return
 
         try:
-            # ⚠️ 不断开 finished 信号（T6-A 实测结论 + AutoLoop 兼容）：
-            # 1. 实测：disconnect(finished) 后 deleteLater 的 QThread Python wrapper 无法回收
-            #    （PyQt 内部引用表残留空壳）；保留连接则完全回收。
-            # 2. AutoLoopWorker 的 QEventLoop 依赖 worker.finished → loop.quit 退出等待，
-            #    此处 disconnect 会误断该连接导致 wait 挂起（原代码隐患）。
-            # 3. 旧 worker 的 finished 触发 _on_worker_finished 有身份检查
-            #    （worker is not self._current_worker → 走统一收尾），不会干扰新 worker。
+            # 其他消费者可能仍在等待任务结束，保留 finished 订阅。
             worker.cancel()
             worker.requestInterruption()
             if worker.isRunning():
-                worker.quit()
                 # B6: 等待退出（2000→1500ms）。超时不再同步 cleanup（避免与仍在运行的
                 # worker 线程数据竞争），转入延迟清理队列，线程退出后由 finished 信号收尾。
                 if not worker.wait(1500):
@@ -571,7 +528,7 @@ class ConversationExecutor:
                     )
                     self._schedule_deferred_cleanup(worker)
                     return
-            # 线程已退出：统一收尾（cleanup + deleteLater，T6-A）
+            # 线程已退出：统一收尾（cleanup，T6-A）
             self._finalize_worker_cleanup(worker)
         except Exception as e:
             logger.warning(f"[ConversationExecutor] Cleanup error: {e}")

@@ -125,6 +125,44 @@ def test_search_by_plugin_name_and_field_label(env, qapp):
     assert visible == ["browser"]
 
 
+def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    browser = env._plugins[0]
+    status = {
+        "enabled": True,
+        "state": "degraded",
+        "components": {"ui": "retained", "mcp": "active"},
+        "issues": {"ui": "ValueError"},
+        "reason": "",
+    }
+    calls = []
+
+    def retry(name):
+        calls.append(name)
+        status.update(state="active", components={"ui": "active", "mcp": "active"}, issues={})
+
+    monkeypatch.setattr(env, "runtime_snapshot", lambda n: status.copy() if n == browser.name else None, raising=False)
+    monkeypatch.setattr("plugins.qt_frontend.dependencies.host_service", lambda: SimpleNamespace(retry_plugin=retry))
+    page = page_mod.PluginSettingsPage()
+    page.reload()
+    _pump(qapp)
+    combo = page._status_combo
+    combo.setCurrentIndex(combo.findData("runtime"))
+    assert combo.currentText() == "运行异常 1"
+    assert page.selected_plugin() == browser.name
+    assert "已启用" in page._detail._meta.text() and "降级" in page._detail._meta.text()
+    about = page._detail._pages["about"].widget()
+    text = " ".join(w.text() for w in about.findChildren(page_mod.QLabel))
+    assert "旧版" in text and "ValueError" in text
+    button = next(b for b in about.findChildren(page_mod.PushButton) if b.text() == "重试加载")
+    button.click()
+    _pump(qapp)
+    assert calls == [browser.name] and combo.currentText() == "运行异常 0"
+    page.select_plugin(browser.name)
+    _pump(qapp)
+    assert "已加载" in page._detail._meta.text() and "降级" not in page._detail._meta.text()
+
 def test_filter_pending(env, qapp):
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)

@@ -1,7 +1,8 @@
 """在临时分发目录中启动实际桌面入口，通过文件监听器验证原窗口的热更新。
 
-运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --stress | --history] [--artifacts 输出目录]。
+运行 .venv/bin/python tools/verify_zero_reload.py [--stream | --handoff | --stress | --history] [--artifacts 输出目录]。
 --stream 通过本机测试模型同时验证桌面与 IM 的实际消息投递。
+--handoff 在同一个临时用户目录里由 Qt、独立 JS 子进程、HTTP 客户端依次续聊，再由 Qt 恢复。
 --history 在真实的侧栏点选会话，检查文件变更和异常回滚后仍然能切换。
 --stress 连续执行 50 次有效布局更新和 10 次回滚。
 不会写入开发工作树、载入用户配置或操作系统桌面。
@@ -21,9 +22,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool = False, history: bool = False):
-    if sum((stream, stress, history)) > 1:
+def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool = False, history: bool = False, handoff: bool = False, backend_python: str = ""):
+    if sum((stream, stress, history, handoff)) > 1:
         raise ValueError("不同场景需要分别验证")
+    stream = stream or handoff
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="drifox-zero-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
@@ -49,7 +51,7 @@ def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool 
         elif stream:
             from tools.verify_zero_stream import loopback
 
-            stack.enter_context(loopback(project, root))
+            stack.enter_context(loopback(project, root, handoff=handoff))
         else:
             from tools.verify_zero_services import prepare_consumer
 
@@ -109,6 +111,15 @@ def verify(artifacts: Path | None = None, *, stream: bool = False, stress: bool 
             timeout=180 if stress else 85,
         )
         result = root / "result.json"
+        if handoff and result.exists() and not run.returncode:
+            from tools.verify_zero_stream import resume_in_js
+
+            resume_in_js(project, root, env, backend_python or sys.executable)
+            result.rename(root / "handoff.json")
+            run = subprocess.run(
+                [sys.executable, "main.py"], env=env, cwd=root, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace", timeout=85,
+            )
         if artifacts:
             artifacts.mkdir(parents=True, exist_ok=True)
             for log in root.rglob("all.log"):
@@ -763,5 +774,7 @@ if __name__ == "__main__":
     mode.add_argument("--stress", action="store_true", help="连续更新工具栏并检查旧控件回收和信号次数")
     mode.add_argument("--stream", action="store_true", help="发送消息，在收到回复期间修改输入区，同时验证本机 IM")
     mode.add_argument("--history", action="store_true", help="实际点击桌面历史会话侧栏")
+    mode.add_argument("--handoff", action="store_true", help="两次启动 Qt，中间用标准输入输出和 HTTP 客户端续聊")
+    parser.add_argument("--backend-python", help="独立会话服务的 Python 解释器")
     args = parser.parse_args()
-    print(json.dumps(verify(args.artifacts, stream=args.stream, stress=args.stress, history=args.history), ensure_ascii=False, indent=2))
+    print(json.dumps(verify(**vars(args)), ensure_ascii=False, indent=2))

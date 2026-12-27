@@ -105,7 +105,7 @@ def _dedup_duplicate_system(history: List[Dict[str, Any]]) -> List[Dict[str, Any
 class EngineSessionImpl:
     """EngineSession 契约实现（同步阻塞驱动原语）
 
-    插件应在其后台线程调用 turn()；UI 更新经 Qt 信号自行转发。
+    插件应在其后台线程调用 turn()；界面更新交给各自的前端适配器。
     """
 
     def __init__(
@@ -474,9 +474,7 @@ class EngineSessionImpl:
     def _reset_stale_streaming(self):
         """复位残留的流式状态（上轮 worker 线程已结束但 is_streaming 仍 True）
 
-        收编 autoloop 死锁解锁：竞态残留时 execute() 被 "Already streaming"
-        拒绝，之后每轮 turn() 都失败。判定依据是「worker 线程已结束」而不是
-        「C++ wrapper 是否被 deleteLater」。
+        完成通知尚未送达时，以执行线程是否退出为准。
         """
         if not self._executor.is_streaming:
             return
@@ -484,9 +482,6 @@ class EngineSessionImpl:
         if not self._alive_worker(stale):
             self._executor._is_streaming = False
             self._executor._current_worker = None
-            # 线程已退出：顺带回收 worker（cleanup + deleteLater），否则每轮 turn()
-            # 残留一个 QThread（daemon 线程无事件循环，deleteLater 不会被处理，
-            # 只能靠 cleanup() 释放业务资源）。
             try:
                 self._executor._finalize_worker_cleanup(stale)
             except Exception as e:
@@ -495,15 +490,7 @@ class EngineSessionImpl:
 
     @staticmethod
     def _alive_worker(w) -> bool:
-        """worker 线程是否仍在运行（C++ wrapper 已销毁 → False）
-
-        ⚠️ 必须返回 isRunning() 的**实际结果**，不能只看"访问是否抛异常"：
-        插件后台线程（daemon / 无 Qt 事件循环）里 worker 的 finished 信号会丢
-        （跨线程黑洞），线程早已退出但 C++ wrapper 还在 —— 此时 isRunning()
-        返回 False 却不抛异常，旧实现会误判为"存活" → _reset_stale_streaming()
-        永不复位 → 之后每次 execute() 都被
-        "Already streaming (current_worker=..., is_alive=False)" 拒绝。
-        """
+        """直接查询运行状态，兼容已释放的外部执行器。"""
         if w is None:
             return False
         try:

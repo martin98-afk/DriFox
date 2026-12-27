@@ -36,7 +36,16 @@ class OwnedSession:
     submit: Callable
 
 
-def open_owned(backend, owner, session_id="", *, title="", project="默认项目", agent="build", model=None, catalog=None):
+def may_open(metadata, owner, *, personal=False):
+    """后台路由需要精确匹配。普通会话必须显式获准访问用户历史。"""
+    if not isinstance(metadata, dict):
+        return False
+    if "background_owner" in metadata:
+        return metadata["background_owner"] == owner
+    return personal
+
+
+def open_owned(backend, owner, session_id="", *, title="", project="默认项目", agent="build", model=None, catalog=None, personal=False):
     history = backend.history_manager
     if history is None:
         raise RuntimeError("会话历史尚未就绪")
@@ -50,7 +59,7 @@ def open_owned(backend, owner, session_id="", *, title="", project="默认项目
             if not record:
                 raise KeyError(session_id)
             session = backend._session_from_history_record(session_id, record)
-        if session is None or session.session_id != session_id or session.metadata.get("background_owner") != owner:
+        if session is None or session.session_id != session_id or not may_open(session.metadata, owner, personal=personal):
             raise PermissionError("会话不属于当前通道")
         backend.register_owned_session(session)
     else:
@@ -59,7 +68,9 @@ def open_owned(backend, owner, session_id="", *, title="", project="默认项目
         session = backend.create_detached_session()
         session.set_topic_summary(title or owner[0])
         session.originating_project = project
-        session.metadata.update(background_owner=owner, agent=agent, model=_selection(model))
+        session.metadata.update(agent=agent, model=_selection(model))
+        if not personal:
+            session.metadata["background_owner"] = owner
         history.save_session(
             [],
             title=session.name,

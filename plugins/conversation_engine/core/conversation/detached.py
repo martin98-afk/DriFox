@@ -31,6 +31,13 @@ class DetachedRuntime:
 
     def close(self):
         backend = self.backend
+        frontend = getattr(self, "frontend", None)
+        if frontend is not None:
+            for subscriptions in tuple(frontend.subscriptions.values()):
+                for unsubscribe in tuple(subscriptions):
+                    unsubscribe()
+            frontend.sessions.clear()
+            frontend.subscriptions.clear()
         for sid in tuple(backend._owned_session_ids):
             backend.bind_service().stop(sid)
         backend.cleanup()

@@ -52,6 +52,7 @@ def test_high_level_set_is_stable():
         "session.command",
         "session.state",
         "session.events",
+        "session.library",
         "session.thread",
         # 既有漏登（HIGH 但先前未进守护集合），随本次能力补件一并登记
         "session.title.commit",

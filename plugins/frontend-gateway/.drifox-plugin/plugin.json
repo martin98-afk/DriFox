@@ -10,6 +10,7 @@
     "service.frontend-gateway:serve",
     "session.command",
     "session.state",
+    "session.library",
     "session.events"
   ]
 }

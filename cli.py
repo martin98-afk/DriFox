@@ -24,7 +24,7 @@ if __name__ == "__main__":
     from pathlib import Path
     from drifox_zero import configure
 
-    configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
+    configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode="cli")
     from drifox_zero.application import launch
 
     launch("cli")

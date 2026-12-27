@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partialmethod
 from types import SimpleNamespace
-from weakref import WeakMethod, ref
+from weakref import WeakMethod, proxy, ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal
@@ -35,7 +35,7 @@ class SessionList:
     """本地可编辑会话状态。集合变更仍由命令执行。"""
 
     def __init__(self, client):
-        self.client = client
+        self.client = proxy(client)
 
     def get_current_session(self):
         return self.client.get_current_session()
@@ -100,7 +100,20 @@ class SessionClient(QObject):
         self.session_manager = SessionList(self)
         self._bindings = {}
         key = self._key
-        self.destroyed.connect(lambda: session_command(key, "detach"))
+
+        def detach():
+            # 显式关闭与父控件销毁可能先后到达。不要重复查找已卸载的服务。
+            nonlocal key
+            if key:
+                token, key = key, ""
+                try:
+                    session_command(token, "detach")
+                except (LookupError, PermissionError):
+                    # 退出时服务作用域可能已经撤销。
+                    pass
+
+        self._detach = detach
+        self.destroyed.connect(detach)
         owner = ref(self)
 
         def relay(name):
@@ -141,9 +154,9 @@ class SessionClient(QObject):
 
     def cleanup(self):
         if self._key:
-            session_command(self._key, "detach")
             self._key = ""
             self._bindings.clear()
+            self._detach()
 
     def _send(self, action, *args, **kwargs):
         return session_command(self._key, action, *args, **kwargs)

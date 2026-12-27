@@ -12,4 +12,4 @@ def register_services(pool):
 
         ready.provide("service.frontend-gateway:serve", serve)
 
-    pool.inject(["session.command", "session.state", "session.events"], publish)
+    pool.inject(["session.command", "session.state", "session.events"], publish, optional=["session.library"])

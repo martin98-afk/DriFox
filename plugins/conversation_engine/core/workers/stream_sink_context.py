@@ -138,15 +138,7 @@ class StreamSinkContext:
         """替代 worker._emit_with_callback(name, signal, *args)：信号对象由本层补齐。"""
         worker = object.__getattribute__(self, "_worker")
         attr = _SIGNAL_ATTRS.get(signal_name, signal_name)
-        # __dict__ 直取：PyQt 信号是类属性，未初始化实例上 getattr 会抛
-        # RuntimeError: super-class __init__() was never called；类属性经 __dict__ 取不到
-        # 时回退 getattr（已初始化实例的正常路径）
-        signal = worker.__dict__.get(attr)
-        if signal is None:
-            try:
-                signal = getattr(worker, attr, None)
-            except RuntimeError:
-                signal = None
+        signal = getattr(worker, attr, None)
         worker._emit_with_callback(signal_name, signal, *args)
 
     def get_reasoning_content(self) -> str:

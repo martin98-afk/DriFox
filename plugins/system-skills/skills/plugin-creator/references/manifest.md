@@ -240,6 +240,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 与 `expected_session_id` 定向） | ui, tool |
 | `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
 | `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
+| `session.library` | 在首次打开前调用以接入当前用户普通对话，其他插件和 IM 的专属会话仍然隔离 | ui |
 | `session.command` | 按客户端和会话 ID 管理对话、控制生成、回答问题和审批 | ui |
 | `session.state` | 查询协议、可选配置、所属会话列表及当前快照 | ui |
 | `session.events` | 订阅所属会话的增量事件并在卸载时自动退订 | ui |

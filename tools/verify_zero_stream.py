@@ -1,6 +1,8 @@
 """仅供 verify_zero_reload.py 调用的本地流式对话验收场景。"""
 
 import json
+import os
+import subprocess
 import shutil
 import threading
 import time
@@ -14,7 +16,7 @@ _CHUNKS = 40
 
 
 @contextmanager
-def loopback(project, root):
+def loopback(project, root, *, handoff=False):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     requests = []
 
@@ -66,7 +68,25 @@ def loopback(project, root):
         finally:
             server.shutdown()
             thread.join(timeout=3)
-    assert requests == ["/v1/chat/completions"] * 2, requests
+    assert requests == ["/v1/chat/completions"] * (4 if handoff else 2), requests
+
+
+def resume_in_js(project, root, env, python):
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("验收独立前端需要 Node.js")
+    (root / "data/inbox").unlink(missing_ok=True)
+    shutil.copy2(project / "cli.py", root / "cli.py")
+    scripts = root / "tests/fixtures"
+    scripts.mkdir(parents=True)
+    shutil.copy2(project / "tests/fixtures/frontend_client.mjs", scripts)
+    run = subprocess.run(
+        [node, "tests/fixtures/frontend_client.mjs", "handoff"], cwd=root,
+        env={**env, "PYTHON": os.path.abspath(python), "PYTHONUTF8": "1"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=72,
+    )
+    assert run.returncode == 0, run.stderr.decode(errors="replace")[-3500:]
+    assert json.loads(run.stdout.splitlines()[-1]) == {"http": True, "turns": 3}
 
 
 def drive_stream(app, root):
@@ -117,6 +137,23 @@ def drive_stream(app, root):
     yield from wait(lambda: (data / "connected").exists(), "adapter connected")
     box, backend = chat.input_area, chat.backend
     yield from wait(lambda: chat._current_model_name == "fake-llm", "model ready")
+    if (root / "handoff.json").exists():
+        sid = (root / "sid").read_text().strip()
+        record = chat.history_manager.get_session_by_session_id(sid, cache_messages=False)
+        assert record, "未找到原桌面会话"
+        chat._load_session_from_record(record)
+        yield from wait(lambda: backend.selected_session_id == sid, "resume desktop")
+        messages = backend.get_current_session().messages
+        assert [m["content"] for m in messages if m["role"] == "user" and not m.get("_hook_event")] == [
+            "请回复本地验收消息", "跨进程继续", "移动端继续"
+        ]
+        assert [m["content"] for m in messages if m["role"] == "assistant"] == [expected] * 3
+        yield 500
+        tm.grab().save(str(root / "stage-handoff.png"))
+        report = json.loads((root / "handoff.json").read_bytes())
+        report.update(handoff=["qt", "stdio", "http", "qt"], turns=3)
+        write(root / "result.json", json.dumps(report))
+        return
     box.insertPlainText("请回复本地验收消息")
     assert box.send_btn.isEnabled()
     from PyQt5.QtCore import Qt
@@ -180,6 +217,8 @@ def drive_stream(app, root):
         assert answer["config_id"] == config_id and answer["elapsed_ms"] > 0
         return question["_turn_id"]
 
+    write(root / "sid", session)
+    write(root / "expected.txt", expected)
     desktop_turn = check_turn(session, "请回复本地验收消息")
     im_turn = check_turn(im_session, "测试后台独立会话")
     assert desktop_turn != im_turn

@@ -94,6 +94,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": {"message": f"not found: {path}"}})
 
+    def tool_request(self, request: dict) -> dict | None:
+        """测试场景可根据实际收到的消息返回一个流式工具调用。"""
+        return None
+
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0].rstrip("/")
         if path != "/v1/chat/completions":
@@ -148,10 +152,15 @@ class _Handler(BaseHTTPRequestHandler):
 
         try:
             _send({"role": "assistant"})
-            for piece in _split_chunks(text, self.chunks):
-                time.sleep(max(0.0, self.interval))
-                _send({"content": piece})
-            _send({}, "stop")
+            tool = self.tool_request(req)
+            if tool:
+                _send({"tool_calls": [tool]})
+                _send({}, "tool_calls")
+            else:
+                for piece in _split_chunks(text, self.chunks):
+                    time.sleep(max(0.0, self.interval))
+                    _send({"content": piece})
+                _send({}, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

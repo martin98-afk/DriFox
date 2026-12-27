@@ -83,8 +83,10 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component, event):
         assert saved() == 1
         assert not publish(2, broken=True)
         assert reader[SERVICE]() == 1
+        assert pm.runtime_snapshot("data-store")["components"][component] == "retained"
         assert publish(3)
         assert reader[SERVICE]() == 3
+        assert pm.runtime_snapshot("data-store")["state"] == "active"
         with pytest.raises(CapabilityDenied):
             saved()
         loader.unload_plugin("data-store")

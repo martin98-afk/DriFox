@@ -404,6 +404,17 @@
           "guard",
           "factory"
         ]
+      },
+      "session.library": {
+        "level": "high",
+        "summary": "连接当前用户的普通历史会话，排除其他插件及 IM 的专属会话",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
       }
     },
     "extensions": {

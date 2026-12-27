@@ -15,18 +15,26 @@ def encode(data):
 class Events:
     """按字节数和事件数限制重放队列。丢失增量时客户端读取同一序号下的完整快照。"""
 
-    def __init__(self):
+    def __init__(self, baseline=0):
         self.items = deque()
         self.size = 0
         self.condition = threading.Condition()
         self.closed = False
-        self.dropped = 0
+        self.dropped = self.latest = baseline
 
     def append(self, event):
         size = len(encode(event))
         with self.condition:
             if self.closed:
                 return
+            seq = event["seq"]
+            if seq <= self.latest:
+                return
+            if seq != self.latest + 1:
+                self.items.clear()
+                self.size = 0
+                self.dropped = seq - 1
+            self.latest = seq
             self.items.append((size, event))
             self.size += size
             while self.size > 2 * 1024 * 1024 or len(self.items) > 1024:
@@ -46,18 +54,22 @@ class Events:
             raise ValueError("无效的事件游标或等待时长")
         with self.condition:
             self.condition.wait_for(
-                lambda: self.closed or self.dropped > after or bool(self.items and self.items[-1][1]["seq"] > after),
+                lambda: self.closed or self.latest != after,
                 timeout=wait_ms / 1000,
             )
             if self.closed:
                 raise PermissionError
             events = [event for _, event in self.items if event["seq"] > after]
-            gap = self.dropped > after or any(e["seq"] != after + i + 1 for i, e in enumerate(events))
+            # 游标大于当前序号表示曾连接过其它进程或已释放的会话。
+            gap = not self.dropped <= after <= self.latest
             return {"events": [] if gap else events, "resync": gap}
 
 
 class Bridge:
     def __init__(self, pool):
+        attach = pool.get("session.library")
+        if attach:
+            attach()
         self.command = pool["session.command"]
         self.state = pool["session.state"]
         self.subscribe = pool["session.events"]
@@ -80,7 +92,7 @@ class Bridge:
             if action == "open":
                 sid = result["session_id"]
                 if sid not in self.feeds:
-                    feed = Events()
+                    feed = Events(result["seq"])
                     self.feeds[sid] = feed, self.subscribe(sid, feed.append)
             elif action == "close":
                 feed, unsubscribe = self.feeds.pop(params["session_id"])
@@ -90,6 +102,8 @@ class Bridge:
         if method == "session.state":
             return self.state(**params)
         if method == "session.events":
+            if params.keys() - {"session_id", "after", "wait_ms"}:
+                raise ValueError("未知事件参数")
             sid = params.get("session_id")
             if sid not in self.feeds:
                 raise PermissionError

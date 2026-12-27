@@ -2,6 +2,8 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
+import { createInterface } from "node:readline"
+import { randomBytes } from "node:crypto"
 import { readFile, writeFile } from "node:fs/promises"
 import { setTimeout as delay } from "node:timers/promises"
 import { httpSessionClient } from "../../plugins/frontend-gateway/client.mjs"
@@ -24,6 +26,9 @@ async function desktopProcess() {
     const resumed = await client.state(sid)
     assert.equal(resumed.messages.at(-1)?.content, expected)
     assert.equal(resumed.running, false)
+    const reset = await client.events(sid, 99999).next()
+    assert.equal(reset.value.type, "snapshot")
+    assert.equal(reset.value.seq, resumed.seq)
     const cursor = resumed.seq
     const { request_id } = await client.send(sid, "跨进程继续", "turn-2")
     for await (const event of client.events(sid, cursor)) {
@@ -71,6 +76,8 @@ async function mobile(url) {
   assert.equal(first.running, false)
   const receipt = await client.send(sid, "测试独立前端", "turn-1")
   assert.deepEqual(await client.send(sid, "测试独立前端", "turn-1"), receipt)
+  await assert.rejects(() => client.send(sid, "不能复用请求号", "turn-1"), { code: "invalid_request" })
+  await assert.rejects(() => client.command(sid, "stop", { request_id: false }), { code: "invalid_request" })
   let seq = first.seq, stream = ""
   for await (const event of client.events(sid, seq)) {
     assert.equal(event.session_id, sid)
@@ -130,10 +137,86 @@ async function mobile(url) {
   assert.notEqual(imSid, sid)
   await assert.rejects(() => second.open({ session_id: imSid }), { code: "session_unavailable" })
   assert.equal((await second.list()).some(row => row.session_id === imSid), false)
+  await interactive(second)
   await second.command(sid, "close")
   await assert.rejects(() => second.state(sid), { code: "session_unavailable" })
-  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true }))
+  console.log(JSON.stringify({ http: true, auth: true, seq, chars: stream.length, reconnected: true, cancelled, im: true, question: true, permissions: 2 }))
+}
+
+async function interactive(client) {
+  const {session_id: sid} = await client.open({title: "前端交互"})
+  const {request_id: rid} = await client.send(sid, "verify-frontend-interaction", "interactive")
+  const handled = []
+  for await (const event of client.events(sid)) {
+    if (event.type === "question_requested") {
+      const current = await client.state(sid)
+      assert.equal(current.pending.call_id, event.call_id)
+      assert.equal(current.pending.question, "选择颜色")
+      assert.equal((await client.answer(sid, "old", event.call_id, "stale")).accepted, false)
+      assert.equal((await client.answer(sid, rid, event.call_id, "蓝色")).accepted, true)
+      assert.equal((await client.answer(sid, rid, event.call_id, "late")).accepted, false)
+      handled.push("answered")
+    } else if (event.type === "permission_requested") {
+      assert.equal(event.name, "read")
+      const decision = handled.length === 1 ? "deny" : "allow"
+      assert.equal((await client.permission(sid, rid, "old", "allow")).accepted, false)
+      assert.equal((await client.permission(sid, rid, event.call_id, decision)).accepted, true)
+      assert.equal((await client.permission(sid, rid, event.call_id, "allow")).accepted, false)
+      handled.push(decision)
+    } else if (event.type === "run_finished") {
+      assert.equal(event.ok, true)
+      break
+    } else {
+      assert.notEqual(event.type, "error", JSON.stringify(event))
+    }
+  }
+  assert.deepEqual(handled, ["answered", "deny", "allow"])
+  const state = await client.state(sid)
+  assert.equal(state.pending, null)
+  assert.equal(state.messages.at(-1)?.content, expected)
+}
+
+async function resumeViaHttp() {
+  const token = randomBytes(32).toString("hex")
+  const server = spawn(process.env.PYTHON, ["cli.py", "serve", "--port", "0"], {
+    stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, DRIFOX_FRONTEND_TOKEN: token },
+  })
+  const exited = once(server, "exit")
+  try {
+    const lines = createInterface({ input: server.stdout, crlfDelay: Infinity })
+    const { value } = await lines[Symbol.asyncIterator]().next()
+    const { url } = JSON.parse(value)
+    const client = httpSessionClient(url, token, features)
+    await client.handshake()
+    const sid = await readFile("sid", "utf8")
+    const im = await readFile("data/delivered", "utf8")
+    const rows = await client.list()
+    assert.ok(rows.some(row => row.session_id === sid))
+    assert.ok(!rows.some(row => row.session_id === im))
+    await assert.rejects(() => client.open({session_id: im}), {code: "session_unavailable"})
+    const { seq } = await client.open({session_id: sid})
+    const state = await client.state(sid)
+    assert.equal(state.messages.filter(m => m.role === "assistant").length, 2)
+    const { request_id } = await client.send(sid, "移动端继续", "turn-3")
+    for await (const event of client.events(sid, seq)) {
+      if (event.type === "run_finished") {
+        assert.equal(event.request_id, request_id)
+        assert.equal(event.ok, true)
+        break
+      }
+    }
+    const replies = (await client.state(sid)).messages.filter(m => m.role === "assistant")
+    assert.deepEqual(replies.map(m => m.content), [expected, expected, expected])
+    console.log(JSON.stringify({http: true, turns: replies.length}))
+  } finally {
+    server.kill()
+    await exited
+  }
 }
 
 if (process.argv[2] === "stdio") await desktopProcess()
-else await mobile(process.argv[2])
+else if (process.argv[2] === "handoff") {
+  await desktopProcess()
+  await resumeViaHttp()
+} else await mobile(process.argv[2])

@@ -59,9 +59,10 @@ def register_system(services):
 
     if services.surface == "ui":
         from ..capabilities.background_session import background_session
-        from ..capabilities.session import session_command, session_events, session_state
+        from ..capabilities.session import session_command, session_events, session_library, session_state
         from ..capabilities.ui_core import register
 
+        services.register("session.library", session_library)
         services.register("session.command", session_command)
         services.register("session.state", session_state)
         services.register("session.events", session_events)

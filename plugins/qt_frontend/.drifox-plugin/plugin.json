@@ -147,6 +147,7 @@
     "session.title.commit"
   ],
   "system_services": {
+    "modes": ["desktop", "ui-preview"],
     "entries": {
       "desktop": "launch",
       "ui-preview": "preview"

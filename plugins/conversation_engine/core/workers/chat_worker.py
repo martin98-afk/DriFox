@@ -448,8 +448,7 @@ class OpenAIChatWorker(dispatch.Worker):
     _loop_policy_obj = None  # 懒解析缓存（激活策略）
     # 引擎级循环策略 id（ConversationConfig.loop_policy_id 透传）。
     # 类级默认值 None = 未声明 → 回落全局激活策略；声明为类属性（而非仅在
-    # __init__ 赋值）可让 __new__ 构造的测试桩安全读取（QObject 未初始化时
-    # 访问不存在的实例属性会抛 RuntimeError 而非 AttributeError）。
+    # __init__ 赋值）让延迟初始化的任务也能读取默认策略。
     _loop_policy_id = None
     # 流式响应跨线程安全状态（同样必须是类级默认值，理由同上：__new__ 构造的
     # 测试桩不走 __init__，访问缺失的实例属性会抛 RuntimeError）。
@@ -594,9 +593,6 @@ class OpenAIChatWorker(dispatch.Worker):
                 logger.debug(f"[CacheTracker] 注入服务商 usage 钩子失败（回退内置解析）: {e}")
 
         # ========== 性能优化：API 消息缓存 ==========
-        # 向后兼容：保留 PyQt Signal，但通过 EventBus 统一发射
-        # UI 层连接这些 signal，事件总线负责分发到所有订阅者
-
         # 直接回调模式（API 层使用，已迁移到事件总线）
         # 保留以兼容旧的直接回调接口
         self._legacy_direct_callbacks: Dict[str, Callable] = {}
@@ -999,8 +995,6 @@ class OpenAIChatWorker(dispatch.Worker):
         # 错误重试路径（_clear_pending_response_state）会把 cache 回退到 run 起点
         # 快照——视觉注入重建的列表（含新图）、自愈修复后的列表全丢，重试请求
         # 带着旧上下文发出。放在唯一写入口，避免各调用点各补一次又漏。
-        # 用 __dict__ 取 state：__new__ 测试桩未跑 QThread.__init__，直接属性访问
-        # 会触发 sip 的 __getattr__ 抛 RuntimeError（except AttributeError 接不住）。
         state = self.__dict__.get("_state")
         if state is not None:
             state.api_cache.cache = msgs
@@ -1713,8 +1707,6 @@ class OpenAIChatWorker(dispatch.Worker):
         try:
             worker_session_id = str(getattr(self, "session_id", "") or "")
         except RuntimeError:
-            # PyQt worker 由测试或恢复路径通过 __new__ 构造时，SIP 属性读取
-            # 可能抛出未初始化异常。此时交给 backend 的当前会话回退。
             worker_session_id = ""
         backend_for_team = getattr(self.tool_executor, "_backend", None)
 
@@ -2107,7 +2099,7 @@ class OpenAIChatWorker(dispatch.Worker):
 
         Args:
             signal_name: 信号名（用于查找直接回调）
-            signal: Qt 信号对象（保留用于向后兼容）
+            signal: 任务的事件通道
             *args: 传递给回调/信号的参数
         """
         try:
@@ -2133,14 +2125,12 @@ class OpenAIChatWorker(dispatch.Worker):
                 if event in (WorkerEvent.FINISHED_WITH_CONTENT, WorkerEvent.FINISHED_WITH_MESSAGES):
                     self._report_health(STATUS_OK)
 
-            # 向后兼容：仍然发射 PyQt Signal（UI 层依赖）
-            # 注意：从 ThreadPoolExecutor 线程访问 pyqtSignal 时，
-            # 某些 PyQt5 版本可能返回 None，所以需要保护性发射。
+            # 通知订阅这个任务的客户端。
             if signal is not None:
                 try:
                     signal.emit(*args)
                 except (AttributeError, RuntimeError, TypeError) as e:
-                    logger.debug(f"[Signal] PyQt信号发射失败 {signal_name}: {e}")
+                    logger.debug(f"[Signal] 任务事件发送失败 {signal_name}: {e}")
         except Exception as e:
             # 兜底：cleanup() 后子线程调用本方法可能命中各类 None 资源，
             # 这里吞掉而非向上抛，避免阻断并行工具结果的处理路径。
@@ -2186,7 +2176,7 @@ class OpenAIChatWorker(dispatch.Worker):
             self._state.permission.pending_permission = None
             self._permission_event.set()  # P5：取消时唤醒授权等待循环
 
-        # 🛡️ 请求 Qt 线程中断（替代 terminate() 的安全机制）
+        # 🛡️ 请求后台任务协作式中断
         # 设置 isInterruptionRequested() 标志供 run() 检查，
         # 线程在安全的检查点自行退出，避免 OS 级强杀。
         self.requestInterruption()
@@ -3130,9 +3120,6 @@ class OpenAIChatWorker(dispatch.Worker):
                 self.mark_active()
                 if self._is_cancelled:
                     return
-                # [T15/M6] 退出期 atexit 钩子会 requestInterruption() 收敛存活的
-                # QThread；主循环必须响应中断标志尽快返回，否则 wait(500) 超时后
-                # 线程仍活着 → "QThread: Destroyed while running" qFatal 闪退
                 if self.isInterruptionRequested():
                     return
 
@@ -5102,8 +5089,6 @@ class OpenAIChatWorker(dispatch.Worker):
                     return self._consume_stream_via_sink(
                         response,
                         transport=active_transport,
-                        # __dict__.get 而非 getattr：未初始化 PyQt 对象（测试 __new__ 构造）上
-                        # getattr 会抛 RuntimeError: super-class __init__() was never called
                         token_update_callback=self.__dict__.get("_token_update_callback"),
                     )
                 except (httpx.ReadError, httpcore.ReadError):

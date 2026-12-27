@@ -143,6 +143,10 @@ class TestDiagnosticsIntegration:
         )
         plugins = {p.name: p for p in (a, b, blocked)}
         pm = _pm(list(plugins.values()))
+        a.manifest["components"] = {"skills": True}
+        a.runtime.finish("skills", a.runtime.begin("skills"), False, error="ValueError")
+        pm._disabled_components_cache = frozenset()
+        monkeypatch.setattr(pm, "is_enabled", lambda n: True)
         pm._apply_deps_conflict_gate(plugins)
         monkeypatch.setattr(PluginManager, "_instance", pm, raising=False)
 
@@ -164,6 +168,7 @@ class TestDiagnosticsIntegration:
             text = "\n".join(diagnostics._gate_issues())
             assert "bbb" in text and "httpx" in text
             assert "ccc" in text and "平台不兼容" in text
+            assert "aaa" in text and "skills" in text and "ValueError" in text
         finally:
             _cleanup(a, b, blocked)
             if added:

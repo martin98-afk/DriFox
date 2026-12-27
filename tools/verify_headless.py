@@ -24,9 +24,9 @@ from tools.eol_guard import write_text_keep_eol as write
 from tools.fake_llm import _MODEL, _Handler, _build_text, _split_chunks
 
 
-def _prepare(root):
+def _prepare(root, *, desktop_source=False):
     project = Path(__file__).resolve().parents[1]
-    ignore = shutil.ignore_patterns("qt_frontend", "__pycache__", "*.pyc", ".git", "node_modules", ".pytest_cache")
+    ignore = shutil.ignore_patterns(*(() if desktop_source else ("qt_frontend",)), "__pycache__", "*.pyc", ".git", "node_modules", ".pytest_cache")
     shutil.copytree(project / "plugins", root / "plugins", ignore=ignore)
     shutil.copytree(project / "drifox-zero/drifox_zero", root / "drifox_zero", ignore=ignore)
     shutil.copy2(project / "cli.py", root / "cli.py")
@@ -64,9 +64,30 @@ Path(__file__).with_name("guard-active").touch()
 
 @contextmanager
 def _model(root, requests):
+    interactions = []
+    probe = root / "probe.txt"
+    write(probe, "read-only-frontend-check")
+
     class LocalModel(_Handler):
         chunks = 40
         interval = 0.035
+
+        def tool_request(self, request):
+            body = json.dumps(request.get("messages"), ensure_ascii=False)
+            if "verify-frontend-interaction" not in body:
+                return None
+            if len(interactions) == 0:
+                name, args = "question", {"questions": [{"question": "选择颜色", "options": [{"label": "蓝色"}]}]}
+            elif len(interactions) in (1, 2):
+                name, args = "read", {"path": str(probe)}
+            else:
+                interactions.append(("read-only-frontend-check" in body, "蓝色" in body))
+                return None
+            interactions.append(name)
+            return {
+                "index": 0, "id": f"probe_{len(interactions)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }
 
         def do_POST(self):
             requests.append(self.path)
@@ -75,6 +96,7 @@ def _model(root, requests):
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as server:
         config = {
             "General": {"UseSystemKeyring": False, "SecretMode": "none"},
+            "Tools": {"Toggles": {"read": False}, "PermissionPolicy": {"read": "ask"}},
             "LLM": {
                 "SelectedModel": "fake",
                 "SavedProviders": {
@@ -99,9 +121,10 @@ def _model(root, requests):
         finally:
             server.shutdown()
             thread.join(3)
+    assert interactions == ["question", "read", "read", (True, True)], interactions
 
 
-def verify(python=sys.executable):
+def verify(python=sys.executable, *, desktop_source=False):
     requests = []
     node = shutil.which("node")
     if not node:
@@ -109,7 +132,7 @@ def verify(python=sys.executable):
     python = os.path.abspath(python)
     with tempfile.TemporaryDirectory(prefix="drifox-headless-") as directory:
         root = Path(directory).resolve()
-        _prepare(root)
+        _prepare(root, desktop_source=desktop_source)
         env = {
             **{k: v for k, v in os.environ.items() if k.upper() in {
                 "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL", "LC_CTYPE",
@@ -167,11 +190,12 @@ def verify(python=sys.executable):
             raise AssertionError((root / "qt-import.log").read_text()[-1900:])
         runtime_log = (root / "runtime.log").read_text(errors="replace")
         assert "Traceback" not in runtime_log and "Failed to cleanup" not in runtime_log, runtime_log[-2400:]
-        assert requests == ["/v1/chat/completions"] * 5, requests
+        assert requests == ["/v1/chat/completions"] * 9, requests
         return dict(result, model_calls=len(requests), qt_imports=0, cli=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", default=sys.executable)
-    print(json.dumps(verify(parser.parse_args().python), indent=2))
+    parser.add_argument("--desktop-source", action="store_true", help="保留桌面插件源码，仍禁止导入桌面模块")
+    print(json.dumps(verify(**vars(parser.parse_args())), indent=2))

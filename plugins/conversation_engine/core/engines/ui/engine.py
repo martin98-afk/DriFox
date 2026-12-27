@@ -103,7 +103,7 @@ class UIEngine(BaseEngine):
         self._presend_workers: set[dispatch.Worker] = set()
         self._callback_token = None
 
-        # API 模式专用：直接回调（绕过 Qt 信号-槽，避免跨线程事件循环问题）
+        # API 模式专用：直接回调（使用同步事件，避免跨线程事件循环问题）
         self._worker_callbacks = worker_callbacks or {}
         self._api_mode = api_mode
 
@@ -130,7 +130,7 @@ class UIEngine(BaseEngine):
             agent_manager=agent_manager,
         )
 
-        # ===== UIConversationAdapter（Qt 信号转发）=====
+        # ===== UIConversationAdapter（会话事件转发）=====
         self._adapter = UIConversationAdapter(
             core=self._conversation_core,
             executor=self._conversation_executor,
@@ -640,7 +640,7 @@ class UIEngine(BaseEngine):
     def send_message(self, user_text: str, *args, **kwargs) -> bool:
         """发送用户消息（非阻塞：hooks + build_messages 在后台线程执行，主线程处理 UI 事件）
 
-        架构：主线程快速验证 → 启动 PreSendWorker(QThread) → QEventLoop 等待（处理 UI）
+        主线程快速验证后启动预处理任务，等待期间继续处理主队列
         → 主线程继续 executor.execute()。
         """
         if self.is_streaming:
@@ -1428,8 +1428,7 @@ class _PreSendWorker(dispatch.Worker):
     负责：hook 触发、session 注入、工具快照获取和请求消息构建。
     所有操作不涉及 GUI，可以在非主线程安全执行。
 
-    QEventLoop + QThread 模式：主线程通过 loop.exec() 等待，
-    期间可继续处理 UI 事件（绘制、鼠标、定时器）。
+    主线程等待期间继续处理回调和定时任务，非主线程直接等待完成通知。
     """
 
     user_added = dispatch.Event()
