@@ -227,8 +227,8 @@
         },
         {
             "name": "fox-runtime",
-            "description": "用 Fox AgentEngine 驱动主对话，复用会话、模型流、工具审批与历史。",
-            "version": "0.3.0",
+            "description": "用 Fox AgentEngine 驱动主对话、团队成员与原生子代理，向插件提供只读运行记录和 Hook 订阅。",
+            "version": "0.5.0",
             "author": "unknown",
             "license": "GPL-3.0-or-later",
             "categories": [],
@@ -239,7 +239,8 @@
                 "ref": "master"
             },
             "components": {
-                "agent_runtimes": true
+                "agent_runtimes": true,
+                "services": true
             },
             "display_name": {
                 "zh": "Fox Runtime"
