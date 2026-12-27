@@ -135,13 +135,24 @@ def test_market_workers(community_plugins, monkeypatch, qtbot):
     def model():
         return {"模型名称": "local-test"}
 
-    monkeypatch.setitem(vars(sdk), "pool_for", lambda **kw: {"model.config": model, "engine.stack": lambda: stack})
     schema = [{"type": "function", "function": {"name": n}} for n in ("read", "question")]
     worker = auto.AutoLoopWorker()
     worker.configure(auto.AutoLoopConfig(), model, None, schema, lambda n: "", conversation_stack=stack)
     assert worker._configure_tools_for_phase(schema) == [schema[0]]
     task = tasks.TaskWorker()
-    task.configure(SimpleNamespace(id="T"), tasks.COLUMNS[0], {})
+    from plugins.conversation_engine.core.conversation.agent import AgentManager
+
+    caps = {
+        "model.config": model,
+        "engine.stack": lambda: stack,
+        "agent.read": AgentManager.get_instance(),
+        "model.schema": lambda name: schema,
+        "tool.execute": lambda: None,
+    }
+    manifest = json.loads((community_plugins / "taskboard/.drifox-plugin/plugin.json").read_bytes())
+    assert caps.keys() <= set(manifest["capabilities"])
+    task.configure(SimpleNamespace(id="T"), tasks.COLUMNS[0], caps)
+    assert task._tools_schema == schema
     seen = []
 
     def reply(w, messages, use_cache):

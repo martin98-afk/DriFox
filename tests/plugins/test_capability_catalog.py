@@ -8,7 +8,14 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 120
+    assert len(catalog.CATALOG) == 128
+    assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
+    assert catalog.CATALOG["log.routes"].surfaces == {"tool"}
+    for cid in (
+        "plugin.config.reset", "plugin.tools.manage", "platform.status", "project.roots",
+        "ui.post", "ui.tray.notify", "ui.welcome.refresh",
+    ):
+        assert catalog.CATALOG[cid].surfaces == {"ui"}
     assert catalog.CATALOG["team.member.open"].surfaces == {"ui"}
     assert catalog.CATALOG["team.member.open"].level.value == "medium"
     assert catalog.CATALOG["ui.session_preview"].surfaces == {"ui"}
@@ -69,6 +76,7 @@ def test_high_level_set_is_stable():
         "plugin.control",
         "plugin.trial",
         "plugin.enable",
+        "plugin.tools.manage",
         "host.raw",
         "process.start",
         # 2026-10-29 历史/项目/团队会话面（一次性收敛 history-manager 的宿主耦合）
