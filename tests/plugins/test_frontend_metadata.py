@@ -45,3 +45,29 @@ def test_authoring_help_and_surface():
     for query, limit in [("  ", 2), ("a" * 161, 1), ("甲", 51), ("a", True)]:
         with pytest.raises(ValueError):
             pool.search(query, limit=limit)
+
+
+def test_frontend_opt_in_history_and_teams():
+    from types import SimpleNamespace
+    from plugins.qt_frontend.capabilities.frontend_binding import _Connection
+
+    enabled = []
+    ready = {
+        "session.library": lambda: enabled.append("history"),
+        "team.read": lambda: SimpleNamespace(
+            get_team_run_ids=lambda: ["a"], get_team_label_by_run=lambda rid: "team-" + rid
+        ),
+        "session.active": lambda action: {"session_id": "x"},
+        "session.state": lambda *a, **kw: [{"session_id": "x"}, {"session_id": "private"}],
+    }
+    default = _Connection(ready, None, False)
+    with pytest.raises(PermissionError):
+        default.state(query="teams")
+    assert not enabled
+    link = _Connection(ready, None, True, history=True, teams=True)
+    assert enabled == ["history"]
+    assert [r["session_id"] for r in link.state(query="sessions")] == ["x", "private"]
+    assert link.state(query="teams") == [{"run_id": "a", "label": "team-a"}]
+    link.retire()
+    with pytest.raises(RuntimeError):
+        link.state(query="teams")

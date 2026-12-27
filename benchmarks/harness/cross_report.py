@@ -22,6 +22,10 @@ def verify(row):
     label = f"{case}/{name}"
     require(name in CLIENTS and row["model"] == MODEL and row["digest"] == digest, label + " 题面或模型不符")
     require(row["endpoint"] == URL, label + " 渠道不符")
+    require(
+        all(r.get("model", MODEL) == MODEL and r.get("upstream_limit", 32768) == 32768 for r in row["records"]),
+        label + " 上游模型或输出上限",
+    )
     metering = summarize(row["records"])
     for k, v in {**score(task, row["source"]), **metering}.items():
         require(row[k] == v, label + " " + k)

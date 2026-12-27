@@ -1,6 +1,6 @@
 {
   "skill": "visualization",
-  "version": "3.3",
+  "version": "3.4",
   "note": "expect_visualization 指是否在消息中生成图、组件或渲染公式。channel_hint 表示交付形式；markdown-table、project 和 file 表示用户要求的其他交付。",
   "trigger_cases": [
     {
@@ -252,6 +252,60 @@
       "expect_visualization": false,
       "channel_hint": "markdown-table",
       "reason": "用户显式拒绝可视化，且信息量只够一行数字"
+    },
+    {
+      "id": "critical-path",
+      "type": "positive",
+      "input": "预处理 1 秒，两条并行分支用 4 和 2 秒，最后再汇总 1 秒，为什么要等 6 秒？",
+      "expect_visualization": true,
+      "reason": "主动按共同时间轴标明短分支等待，不能累加并行时间。",
+      "channel_hint": "svg"
+    },
+    {
+      "id": "mechanism",
+      "type": "positive",
+      "input": "曲柄和滑块是怎么连接的？为什么两头运动慢？",
+      "expect_visualization": true,
+      "reason": "联动运动与边界位置有助于理解原理，提供可停、可拖的剖面。",
+      "channel_hint": "widget"
+    },
+    {
+      "id": "critical-angle",
+      "type": "positive",
+      "input": "光从玻璃进入空气，调到什么角度会发生全反射？",
+      "expect_visualization": true,
+      "reason": "主动显示临界角两侧的不同光路，说明折射率假设。",
+      "channel_hint": "widget"
+    },
+    {
+      "id": "threshold-map",
+      "type": "positive",
+      "input": "两座山之间，水位升高会怎样影响通行？",
+      "expect_visualization": true,
+      "reason": "在标明假设的地形上比较水位，区分直线通行与全域连通。",
+      "channel_hint": "widget"
+    },
+    {
+      "id": "performance-cost",
+      "type": "positive",
+      "input": "P95 从120毫秒降到72毫秒，内存从320变成400 MiB，代价有多大？",
+      "expect_visualization": true,
+      "reason": "同指标同标尺，标出收益和回落，不能混用单位。",
+      "channel_hint": "widget"
+    },
+    {
+      "id": "raw-snippet",
+      "type": "negative",
+      "input": "只给我可以复制的 SVG 关键帧源码，不需要效果图。",
+      "expect_visualization": false,
+      "reason": "按要求只交付代码，不自动渲染。"
+    },
+    {
+      "id": "short-reply",
+      "type": "negative",
+      "input": "只写一句话解释吞吐量，不必画图。",
+      "expect_visualization": false,
+      "reason": "简答且明确不要图。"
     }
   ]
 }

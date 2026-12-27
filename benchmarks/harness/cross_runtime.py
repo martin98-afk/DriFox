@@ -175,7 +175,9 @@ def main():
                     write(archive, json.dumps(dict(row, excluded_reason="transport"), ensure_ascii=False) + "\n")
                     continue
                 write(path, json.dumps(row, ensure_ascii=False, indent=2) + "\n")
-                if any(r.get("http") in (401, 402, 403, 429) for r in row["records"]) or row["status"] == "child_error":
+                cut_off = bool(row["records"]) and row["records"][-1].get("finish") == "length"
+                rejected = any(r.get("http") in (401, 402, 403, 429) for r in row["records"])
+                if rejected or (row["status"] == "child_error" and not cut_off):
                     raise SystemExit("客户端或渠道异常，请核实回执")
                 break
 

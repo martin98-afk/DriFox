@@ -17,6 +17,7 @@ from pathlib import Path
 class _Server(ThreadingHTTPServer):
     case: dict
     received: bool
+    proof: Path
 
 
 class _Reply(BaseHTTPRequestHandler):
@@ -35,7 +36,11 @@ class _Reply(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         answer = case["expect"] if hit else "回环测试"
-        for text in (answer[:4], answer[4:], None):
+        marker = case.get("interrupt")
+        long_stream = marker and marker in json.dumps(data["messages"][-1], ensure_ascii=False)
+        if long_stream:
+            self.server.proof.joinpath("streaming").touch()
+        for text in ["段落 "] * 58 + [None] if long_stream else (answer[:4], answer[4:], None):
             chunk = dict(
                 id="preview",
                 object="chat.completion.chunk",
@@ -47,8 +52,13 @@ class _Reply(BaseHTTPRequestHandler):
                     )
                 ],
             )
-            self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode())
-            self.wfile.flush()
+            try:
+                self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode())
+                self.wfile.flush()
+            except ConnectionError:
+                if long_stream:
+                    self.server.proof.joinpath("disconnected").touch()
+                return
             time.sleep(0.095)
         self.wfile.write(b"data: [DONE]\n\n")
 
@@ -77,6 +87,7 @@ def prepare(base, draft, case, provider):
     )
     (probe / "ui").mkdir()
     shutil.copy2(Path(__file__).with_name("frontend_driver.py"), probe / "ui/__init__.py")
+    shutil.copy2(Path(__file__).with_name("frontend_metrics.py"), probe / "ui/metrics.py")
     _save(base / "case.json", dict(case, name=draft.name, attached=attached))
     _save(
         base / "app.config",
@@ -236,7 +247,7 @@ def _publish(draft, base, result, revision, expected):
     return folder
 
 
-def trial(draft, host, steps=None, *, report=None):
+def trial(draft, host, steps=None, *, report=None, challenge=None):
     if steps is None:
         steps = []
     if not isinstance(steps, list) or len(steps) > 12:
@@ -244,7 +255,7 @@ def trial(draft, host, steps=None, *, report=None):
     for step in steps:
         if (
             not isinstance(step, dict)
-            or step.get("action") not in ("click", "type", "enter", "contains")
+            or step.get("action") not in ("click", "drag", "type", "enter", "contains")
             or not isinstance(step.get("target"), str)
             or not step["target"].strip()
             or len(step["target"]) > 100
@@ -252,19 +263,30 @@ def trial(draft, host, steps=None, *, report=None):
             or len(step.get("text", "")) > 512
         ):
             raise ValueError("附加动作需要 action、target 和可选 text")
+        pts = step.get("points", [])
+        sizes = {"click": (0, 2), "drag": (4,)}.get(step["action"], (0,))
+        if (
+            not isinstance(pts, list)
+            or len(pts) not in sizes
+            or any(type(n) not in (int, float) or not 0 <= n <= 1 for n in pts)
+        ):
+            raise ValueError("points 使用 0 到 1 的相对坐标，click 可传 [x,y]，drag 必须传 [x,y,to_x,to_y]")
 
     expected = _fingerprint(draft)
     token = secrets.token_hex(3)
+    compare = bool(challenge)
+    challenge = challenge or token
     case = dict(
-        text="请接收我从独立前端发出的测试消息，核对这组随机数字和字母 " + token,
+        text="请接收我从独立前端发出的测试消息，核对这组随机数字和字母 " + challenge,
         expect=(
-            f"收到信号{token}。这是一段自动换行校验文字，请确认长消息气泡可以完整阅读。"
+            f"收到信号{challenge}。这是一段自动换行校验文字，请确认长消息气泡可以完整阅读。"
             "我们正在验证独立前端在不同窗口大小下的阅读体验。每次调整窗口后，正文都应该根据可用宽度重新分行，"
             "让最后一行也留在可读区域。接下来会切换到另一个会话，检查新会话和当前会话是否相互独立。"
             "完成检查后将退出临时界面，原窗口和后台任务保持原样。以上是本次测试的最后一句。"
         ),
         wait=6,
         steps=steps,
+        interrupt=f"停止测试 {challenge}" if compare else "",
     )
     with (
         tempfile.TemporaryDirectory(prefix="drifox-trial-") as tmp,
@@ -273,6 +295,7 @@ def trial(draft, host, steps=None, *, report=None):
         server.case = case
         server.received = False
         base = Path(tmp).resolve()
+        server.proof = base
         provider = dict(
             provider="openai",
             provider_name="openai",

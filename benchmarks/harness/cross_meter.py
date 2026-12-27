@@ -37,16 +37,18 @@ def collect(rec, chunk):
         rec["error"] = "upstream"
 
 
-def handler(records, gate, headers, limit):
+def handler(records, gate, headers, limit, max_output=32768, messages_api=False):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
         def do_POST(self):
-            if (
-                self.path not in ("/v1/chat/completions", "/v1/responses")
-                or self.headers.get("Authorization") != "Bearer " + gate
-            ):
+            path = self.path.partition("?")[0]
+            is_messages = messages_api and path == "/v1/messages"
+            authorized = self.headers.get("Authorization") == "Bearer " + gate
+            if is_messages:
+                authorized = authorized or self.headers.get("x-api-key") == gate
+            if not authorized or (not is_messages and path not in ("/v1/chat/completions", "/v1/responses")):
                 self.send_error(403)
                 return
             if len(records) >= limit or any(r.get("rejected") for r in records):
@@ -69,7 +71,12 @@ def handler(records, gate, headers, limit):
                 ):
                     raise ValueError("unexpected payload")
                 bridge = None
-                if self.path == "/v1/responses":
+                if is_messages:
+                    from .long_messages import MessagesBridge
+
+                    bridge = MessagesBridge(self.wfile)
+                    body = bridge.translate(body)
+                if path == "/v1/responses":
                     from .cross_bridge import Bridge
 
                     bridge = Bridge(self.wfile)
@@ -87,7 +94,7 @@ def handler(records, gate, headers, limit):
                     "enable_thinking",
                 ):
                     body.pop(k, None)
-                body["max_tokens"] = 32768
+                body["max_tokens"] = max_output
                 rec["upstream_limit"] = body["max_tokens"]
                 if rec["stream"]:
                     body["stream_options"] = {"include_usage": True}
@@ -107,7 +114,12 @@ def handler(records, gate, headers, limit):
                         collect(rec, json.loads(content))
                         self.wfile.write(content)
                         return
+                    tick = time.monotonic()
                     for line in res.iter_lines():
+                        if bridge and time.monotonic() - tick > 10:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            tick = time.monotonic()
                         if line.startswith("data:") and line[5:].strip().startswith("{"):
                             chunk = json.loads(line[5:])
                             collect(rec, chunk)
@@ -131,13 +143,14 @@ def handler(records, gate, headers, limit):
 
 
 @contextmanager
-def meter(records, limit=28):
+def meter(records, limit=28, *, max_output=32768, messages_api=False):
     key = os.environ.get("OPENCODE_API_KEY")
     if not key:
         raise RuntimeError("缺少 OPENCODE_API_KEY")
     headers = {"Authorization": "Bearer " + key, "x-opencode-session": secrets.token_hex(16)}
     gate = secrets.token_urlsafe(27)
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler(records, gate, headers, limit)) as srv:
+    request_handler = handler(records, gate, headers, limit, max_output, messages_api)
+    with ThreadingHTTPServer(("127.0.0.1", 0), request_handler) as srv:
         thread = threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:

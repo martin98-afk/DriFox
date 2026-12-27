@@ -1,7 +1,7 @@
 """只借用当前窗口的会话。切换、卸载或撤权不接管后端生命周期。"""
 
 from PyQt5.QtCore import QThread
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QFileDialog
 
 from drifox_zero.capabilities.providers._subscriptions import listen
 
@@ -11,7 +11,9 @@ def active_session(host, ctx):
 
     resolve = _window_active(host)
 
-    def invoke(action, *, session_id="", callback=None, text=None, expected=None, request_id=""):
+    def invoke(
+        action, *, session_id="", callback=None, text=None, expected=None, request_id="", with_attachments=False
+    ):
         app = QApplication.instance()
         if app is None or app.thread() is not QThread.currentThread():
             raise RuntimeError("session.active 只在 Qt 主线程使用")
@@ -22,6 +24,8 @@ def active_session(host, ctx):
         backend = win.backend
         if backend.selected_session_id != sid:
             raise PermissionError("正在切换会话")
+        if action == "attention":
+            return bool(getattr(win, "_pending_permission_id", None) or getattr(win, "_pending_question_key", None))
         if action in ("state", "open"):
             return dict(
                 backend.active_view(sid),
@@ -68,9 +72,25 @@ def active_session(host, ctx):
             raise ValueError("仅支持普通聊天正文")
         if win._is_streaming or win._deferred_send_pending or backend.session_removal_busy(sid):
             raise BlockingIOError("会话正在生成或保存")
+        paths = []
+        if with_attachments:
+            paths, _ = QFileDialog.getOpenFileNames(win, "选择要随本条消息发送的附件")
+            if not paths:
+                return {"accepted": False}
+            # 模态事件循环中可能切换会话或收到其他请求。
+            if (
+                resolve() is not win
+                or win._is_destroyed
+                or win._current_session_id != sid
+                or win.backend is not backend
+                or backend.selected_session_id != sid
+            ):
+                raise PermissionError("活动会话已切换，未发送附件")
+            if win._is_streaming or win._deferred_send_pending or backend.session_removal_busy(sid):
+                raise BlockingIOError("会话正在生成或保存")
         # 复用桌面发送链，保留原输入、附件和授权交互，不在隐藏的输入区模拟按键。
         token = getattr(win, "_reply_token", None)
-        win._on_send_clicked(user_text=text, preserve_input=True, attachment_paths=[])
+        win._on_send_clicked(user_text=text, preserve_input=True, attachment_paths=paths)
         return {"accepted": win._current_session_id == sid and getattr(win, "_reply_token", None) is not token}
 
     return invoke

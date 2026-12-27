@@ -157,6 +157,9 @@ def workspace(
     ui: str = "native",
     steps=None,
     report=None,
+    round_id="",
+    winner="",
+    reason="",
 ) -> str:
     drafts = base / "plugin-drafts"
     if drafts.resolve() != drafts:
@@ -190,6 +193,12 @@ def workspace(
             else []
         )
         return f"独立草稿目录 {drafts}\n" + "\n".join(sorted(existing))
+    if action == "review" and not name:
+        archive = base / "plugin-previews"
+        options = [entry.parent.name for entry in archive.glob("*/passed.json") if entry.resolve() == entry]
+        if len(options) != 1:
+            raise ValueError("请用 name 指定要查看的插件短名")
+        name = options[0]
     if (
         not isinstance(name, str)
         or not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", name)
@@ -208,9 +217,30 @@ def workspace(
         _create(dest, keys, title or name, position, ui)
         if ui in _FULL_WINDOW:
             if ui == "frontend":
-                return f"已创建空白前端 {dest}，按 guide 实现后调用 trial(name={name},ui=frontend) 运行、观察和修复。"
+                return f"已创建空白前端 {dest}，按 guide 从零做多套设计，用 compare(name={name},ui=frontend) 运行、观察和修复，再 choose 选优。单案可用 trial。"
             return f"已创建 {dest}。按照 ui={ui} 的 guide 声明所需能力并实现 ui/__init__.py，再用 check 检查，保留 ui={ui} 参数。"
         return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
+    multi = dest / "ui/designs.json"
+    if ui == "native" and action in ("compare", "review", "choose"):
+        ui = "frontend"
+    pointer = base / "plugin-previews" / name / "passed.json"
+    if (
+        action in ("compare", "review", "choose")
+        or action == "trial"
+        and ui == "frontend"
+        and (
+            multi.is_file()
+            or (pointer.is_file() and pointer.resolve() == pointer and json.loads(pointer.read_bytes()).get("round_id"))
+        )
+    ):
+        if ui != "frontend":
+            raise ValueError("多方案需要 ui=frontend")
+        review = runpy.run_path(str(PACKAGE / "scripts/frontend_review.py"))
+        if action == "review":
+            return review["review"](dest, report, winner)
+        if action == "choose":
+            return review["choose"](dest, round_id, winner, reason, report)
+        return review["compare"](dest, PACKAGE.parents[3], _check, steps, report)
     if action == "restore":
         if ui != "frontend":
             raise ValueError("restore 只恢复独立前端草稿")
@@ -226,4 +256,4 @@ def workspace(
             script = PACKAGE / "scripts/frontend_trial.py"
             return runpy.run_path(str(script))["trial"](dest, PACKAGE.parents[3], steps, report=report)
         return f"{dest} 的 {', '.join(keys)} 已通过清单、入口和静态导入检查。尚未运行或安装。"
-    raise ValueError("支持 list、guide、create、check、trial、restore")
+    raise ValueError("支持 list、guide、create、check、trial、compare、review、choose、restore")

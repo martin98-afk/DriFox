@@ -52,6 +52,15 @@ def test_declares_codebuddy_provider(fresh_provider_registry):
     assert "glm-5.3-flash" in provider.models
 
 
+def test_free_model_vision_is_specific_and_overridable(fresh_provider_registry):
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_model_capabilities
+
+    _load_codebuddy_plugin().register(fresh_provider_registry)
+    config={"模型名称":"hy4flash-free","provider_name":"CodeBuddy"}
+    assert resolve_model_capabilities(config)["supports_vision"] is True
+    assert resolve_model_capabilities(dict(config, 声明_支持图像="false"))["supports_vision"] is False
+
+
 def test_capabilities_carry_disguise_headers(fresh_provider_registry):
     """capabilities 声明伪装身份头四件套"""
     _load_codebuddy_plugin().register(fresh_provider_registry)

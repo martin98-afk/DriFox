@@ -7,7 +7,7 @@ import runpy
 def _preview_image(report, filename):
     import base64
 
-    if not report:
+    if not report.get("folder"):
         return None
     screen = Path(report["folder"]) / filename
     if screen.is_file() and screen.stat().st_size <= 3 * 1024 * 1024:
@@ -25,6 +25,9 @@ def _workspace(
     query: str = "",
     steps=None,
     image: bool = False,
+    round_id: str = "",
+    winner: str = "",
+    reason: str = "",
 ):
     from drifox_zero.sdk import ToolResult, get_app_data_dir
 
@@ -40,17 +43,37 @@ def _workspace(
                 raise ValueError("未找到公开契约，请尝试 session、模型、会话等关键词")
             return ToolResult(True, content="公开契约，不代表已授权或已加载。" + json.dumps(items, ensure_ascii=False))
         run = runpy.run_path(str(script))["workspace"]
-        content = run(Path(get_app_data_dir()).resolve(), action, name, components, title, position, ui, steps, report)
+        content = run(
+            Path(get_app_data_dir()).resolve(),
+            action,
+            name,
+            components,
+            title,
+            position,
+            ui,
+            steps,
+            report,
+            round_id,
+            winner,
+            reason,
+        )
         png = _preview_image(report, "scenario.png" if steps else "wide.png") if image else None
+        if report.get("detail"):
+            png = _preview_image(report, "scenario.png") or _preview_image(report, "wide.png")
+        if report.get("rows"):
+            png = _preview_image(report, "comparison.png")
         return ToolResult(True, content=content, data=report or None, image_data=png)
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         png = _preview_image(report, "failure.png") if image else None
+        for row in report.get("rows", []):
+            if png := _preview_image(report, row["name"] + "-failed.png"):
+                break
         return ToolResult(False, error=str(exc)[-2000:], data=report or None, image_data=png)
 
 
 def register(registry):
     name = "plugin_workspace"
-    description = "DriFox 插件制作。自主设计会话列表、消息和输入框的独立整窗前端用 ui=frontend，复用原控件用 ui=desktop。用 describe(query=能力名或关键词) 查询真实签名和示例。先 guide 再 create。check 仅静态检查。独立前端用 trial 在独立临时桌面运行可信草稿、自动收发校验和截图，按反馈修改直至通过。失败保留上次通过版，用户要求恢复时用 restore 恢复前端草稿。不会正式安装。"
+    description = "DriFox 插件制作。自主设计会话列表、消息和输入框的独立整窗前端用 ui=frontend，复用原控件用 ui=desktop。用 describe(query=能力名或关键词) 查询真实签名和示例。先 guide 再 create。check 仅静态检查。独立前端用 trial 在独立临时桌面运行可信草稿、自动收发校验和截图，按反馈修改直至通过。多方案必须写 ui/designs.json 与 api.design，执行 compare 看真实截图，再 choose 选优。review 重看。多方案改坏自动回滚。用户要求恢复时用 restore 恢复前端草稿。不会正式安装。"
     schema = {
         "type": "function",
         "function": {
@@ -61,9 +84,23 @@ def register(registry):
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "guide", "create", "check", "trial", "describe", "restore"],
+                        "enum": [
+                            "list",
+                            "guide",
+                            "create",
+                            "check",
+                            "trial",
+                            "describe",
+                            "restore",
+                            "compare",
+                            "choose",
+                            "review",
+                        ],
                     },
                     "name": {"type": "string", "description": "create、check 或 trial 使用的插件英文短名，不接收路径"},
+                    "round_id": {"type": "string", "description": "choose 使用本次对比返回的完整试验编号"},
+                    "winner": {"type": "string", "description": "choose 的获胜方案名，review 可传入单案看原尺寸实测图"},
+                    "reason": {"type": "string", "description": "choose 说明实际观察及界面取舍"},
                     "query": {
                         "type": "string",
                         "description": "describe 使用，例如 session.command、session.active、模型",
@@ -79,8 +116,14 @@ def register(registry):
                         "items": {
                             "type": "object",
                             "properties": {
-                                "action": {"enum": ["click", "type", "enter", "contains"], "type": "string"},
+                                "action": {"enum": ["click", "drag", "type", "enter", "contains"], "type": "string"},
                                 "target": {"type": "string"},
+                                "points": {
+                                    "type": "array",
+                                    "items": {"type": "number", "minimum": 0, "maximum": 1},
+                                    "maxItems": 4,
+                                    "description": "自绘控件内 click 为 [x,y]，drag 为 [x,y,to_x,to_y]，均为相对坐标",
+                                },
                                 "text": {"type": "string"},
                             },
                             "required": ["action", "target"],
