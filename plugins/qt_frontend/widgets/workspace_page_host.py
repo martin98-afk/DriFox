@@ -227,7 +227,10 @@ class WorkspacePageHost:
                 label = teams().get_team_label_by_run(run_id) if run_id else ""
                 if not label or label == run_id:
                     label = getattr(self._tab_window.get_current_window(), "_team_name", "")
-                context.update(team_run_id=run_id, team_label=label if label != run_id else "", window_id=wid, view_state=state)
+                context.update(
+                    team_run_id=run_id, team_label=label if label != run_id else "", window_id=wid, view_state=state,
+                    return_to_chat=self._tab_window._show_conversation_view,
+                )
             widget = info.widget_class(parent=self._tab_window._content_area, context=context)
             self._tab_window._content_area.addWidget(widget)
             self._loaded[page_id] = (info, widget, context)

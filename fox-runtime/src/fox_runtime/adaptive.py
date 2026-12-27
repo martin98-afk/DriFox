@@ -16,25 +16,35 @@ def select_plan(history):
         return True, "cold"
     if not history[0][1]:
         return not history[0][0], "recover"
-    if len(history) % 8 == 3:
+    # The journal has a rolling retention cap. Its length can stop advancing.
+    if len(history) == 3 or (len(history) >= 7 and all(r[0] == history[0][0] for r in history[:7])):
         return not history[0][0], "compare"
 
     window = history[:24]
     metered = all(row[3] for row in window if row[1])
 
-    def score(samples):
-        passed = [item for item in samples if item[1]]
-        return (
-            len(passed) / len(samples),
-            -median(r[4] for r in passed) if passed else 0,
-            -median(r[2] for r in passed) if passed else 0,
-            -median(r[3] for r in passed) if passed and metered else 0,
-        )
-
     arms = [[row for row in window if bool(row[0]) == arm] for arm in (False, True)]
     if not all(arms):
         return bool(history[0][0]), "retain"
-    return score(arms[1]) >= score(arms[0]), "measured"
+    successes = [[r for r in arm if r[1]] for arm in arms]
+    times = [[r[4] for r in passed] for passed in successes]
+    # A single timing inside the other plan's observed range is inconclusive.
+    # Prefer fewer round trips in that case. Verification always ranks first.
+    overlap = min(map(len, times)) == 1 and max(map(min, times)) <= min(map(max, times))
+
+    def score(index):
+        passed = successes[index]
+        if not passed:
+            return (0.0, 0, 0, 0)
+        rate = len(passed) / len(arms[index])
+        elapsed = -median(times[index])
+        requests = -median(r[2] for r in passed)
+        tokens = -median(r[3] for r in passed) if metered else 0
+        if overlap:
+            return rate, requests, tokens, elapsed
+        return rate, elapsed, requests, tokens
+
+    return score(1) >= score(0), "measured"
 
 
 class AdaptiveAudit(BoundAudit):
@@ -238,16 +248,36 @@ class DelegatedLease:
         self.identity = (session, task, role)
         self.allowed = frozenset(allowed)
         self.used = set()
-        self.audit = BoundAudit(session, task)
+        self.pending = set()
+        self.closed = False
+        self._reset()
+
+    def _reset(self, parent=""):
+        session, task, role = self.identity
+        self.pending.clear()
+        self.audit = BoundAudit(session, task, parent)
         self.audit.agent_id = reference(role)
         self.audit.run_id = uuid4().hex
+
+    def bind(self, session, task):
+        if self.identity[:2] != (session, task) or self.closed:
+            raise PermissionError("Invalid delegation")
+        if self.audit.closed:
+            self._reset(self.audit.run_id)
+        return self.audit
 
     def begin(self, identity, cid, name, scope):
         if self.audit.closed or self.identity != identity or name not in self.allowed or not cid or cid in self.used:
             return False
         self.used.add(cid)
+        self.pending.add(cid)
         self.audit.request(cid, name, scope)
         return True
+
+    def deny(self, cid, name, scope, state="denied"):
+        if cid in self.pending:
+            self.pending.remove(cid)
+            self.audit.decide(cid, name, scope, state)
 
     def approve(self, identity, cid, name, original, current):
         if self.identity != identity or name not in self.allowed or current != original or self.audit.closed:
@@ -255,9 +285,14 @@ class DelegatedLease:
         action = self.audit.actions.get(cid)
         if not action or action.metadata["target"] != original or action.value != name:
             return None
-        self.audit.actions.pop(cid)
+        if cid not in self.pending:
+            return None
+        self.pending.remove(cid)
         self.audit.decide(cid, name, original, "approved")
         return self.audit.consume(cid, name, current)
 
     def close(self):
-        self.audit.finish("closed")
+        self.closed = True
+        self.pending.clear()
+        if not self.audit.closed:
+            self.audit.finish("closed")

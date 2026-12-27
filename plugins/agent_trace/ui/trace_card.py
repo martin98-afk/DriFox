@@ -92,6 +92,26 @@ def _caps(cap_id):
     return caps_for(cap_id)
 
 
+def _fox_status(session_id):
+    """可选服务不缓存句柄，插件换代或卸载后下个心跳立即重取。"""
+    if session_id:
+        try:
+            from collections.abc import Mapping
+
+            from drifox_zero.sdk import pool_for
+
+            pool = pool_for(surface="ui") if callable(pool_for) else None
+            key = "service.fox-runtime:summary"
+            if isinstance(pool, Mapping) and key in pool and (row := pool[key](session_id)):
+                return (
+                    f"最近一次 Fox 运行 · {row['steps']} 步 · 已使用许可 {row['consumed']} 次 · "
+                    f"拒绝 {row['denied']} 次 · 已核验 {row['verified']} 项 · 复用读取 {row['reused']} 次"
+                )
+        except Exception:
+            pass
+    return ""
+
+
 def _tool_api(kind: str = "read"):
     """工具注册表只读面 / 注入面（实现见 sdk.tool_registry_api）。"""
     return tool_registry_api(kind, module_globals=globals())
@@ -942,7 +962,9 @@ class TraceCardWidget(QWidget):
             self._turn_list.repaint_pending()
         if c is not None:
             self._dot.set_state("busy" if c.has_pending else "idle")
-            self._status_label.setText("进行中" if c.has_pending else "已就绪")
+            info = _fox_status(self._active_sid)
+            self._status_label.setText(("进行中" if c.has_pending else "已就绪") + (" · Fox 记录" if info else ""))
+            self._status_label.setToolTip(info)
 
     # ──────────────────── 工具 schema / 系统提示词 ────────────────────
 

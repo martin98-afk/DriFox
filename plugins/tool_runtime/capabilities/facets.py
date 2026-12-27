@@ -70,6 +70,7 @@ _TEAM_READ = FacetSpec(
         "get_task_board_snapshot",
         "read_board_mail_page",
         "get_team_tasks",
+        "get_team_progress",
         "get_running_tasks",
         "get_pending_tasks",
         "get_mailbox_mails",

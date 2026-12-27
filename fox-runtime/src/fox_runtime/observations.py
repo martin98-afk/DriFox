@@ -1,0 +1,190 @@
+"""One read-only view per service generation. No audit, messages or tool values escape."""
+
+from collections import OrderedDict, deque
+from threading import RLock
+from uuid import uuid4
+from weakref import WeakValueDictionary
+
+from .governance import reference
+from .hooks import HookEventName
+
+
+_instances = WeakValueDictionary()
+_lock = RLock()
+SECTIONS = ("summary", "lineage", "context", "permissions", "evidence", "strategy", "hooks")
+NATIVE = ("run_start", "before_model", "after_model", "run_end", "run_error")
+BRIDGED = (
+    "run_cancelled",
+    "before_context",
+    "after_context",
+    "before_tool",
+    "after_tool",
+    "approval_requested",
+    "approval_resolved",
+    "delegation_start",
+    "delegation_end",
+)
+
+
+def observe(generation, audit, child):
+    # Resolve the same service generation as the caller's capability pool, including reload trials.
+    with _lock:
+        views = _instances.get(generation)
+    if views is not None:
+        views.attach(audit, child)
+
+
+class _Run:
+    def __init__(self, audit, child):
+        self.lock = RLock()
+        self.summary = dict(run_id="", status="running", steps=0, child=child)
+        self.lineage = dict(parent_run_id=audit.parent)
+        self.context = dict(projections=0, sends=0, estimated_request_tokens=0)
+        self.permissions = dict(requested=0, approved=0, denied=0, cancelled=0, consumed=0, invalid=0)
+        self.evidence = dict(nodes=0, edges=0, results=0, failed=0, verified=0, missing=0)
+        self.strategy = dict(accelerated=False, samples=0, reused=0, corrections=0)
+        self.hooks = deque(maxlen=256)
+        self.evicted_seq = 0
+        self.inflight = set()
+
+    def update(self, audit, event):
+        kind = event["kind"]
+        with self.lock:
+            self.summary.update(run_id=audit.run_id, steps=audit.step, status=audit.status)
+            self.evidence.update(nodes=len(audit.graph.nodes), edges=len(audit.graph.edges))
+            hook = ""
+            if kind == "finished":
+                self.inflight.clear()
+            elif kind == "runtime_hook":
+                hook = event["event"]
+            elif kind == "projection":
+                self.context["projections"] += 1
+                if event["stage"] == "send":
+                    self.context["sends"] += 1
+                    self.context["estimated_request_tokens"] += audit.ledgers[-1][2].request_tokens
+            elif kind == "permission_requested":
+                self.permissions["requested"] += 1
+                hook = "approval_requested"
+            elif kind == "permission_resolved":
+                decision = event["decision"]
+                self.permissions[decision if decision in ("approved", "cancelled") else "denied"] += 1
+                hook = "approval_resolved"
+            elif kind == "lease_denied":
+                self.permissions["invalid"] += 1
+            elif kind == "lease_consumed":
+                self.permissions["consumed"] += 1
+                self.inflight.add(event["call"])
+                hook = "before_tool"
+            elif kind == "tool_result":
+                self.evidence["results"] += 1
+                self.evidence["failed"] += int(not event["success"])
+                if event["call"] in self.inflight:
+                    self.inflight.remove(event["call"])
+                    hook = "after_tool"
+            elif kind in ("acceptance", "outcome"):
+                self.evidence.update(verified=event["verified"], missing=len(event["missing"]))
+            elif kind == "strategy":
+                self.strategy.update(accelerated=event["accelerated"], samples=event["samples"])
+            elif kind == "read_reused":
+                self.strategy["reused"] += 1
+            elif kind in ("tool_correction", "correction_requested"):
+                self.strategy["corrections"] += 1
+            if hook in NATIVE or hook in BRIDGED:
+                if len(self.hooks) == self.hooks.maxlen:
+                    self.evicted_seq = self.hooks[0]["seq"]
+                step = event["step"] + int(hook == "before_model")
+                self.hooks.append(dict(event=hook, seq=event["seq"], step=step, us=event["us"]))
+
+    def read(self, section, after, run_id):
+        with self.lock:
+            base = self.summary.copy()
+            if section == "summary":
+                return dict(
+                    base,
+                    consumed=self.permissions["consumed"],
+                    denied=self.permissions["denied"],
+                    verified=self.evidence["verified"],
+                    reused=self.strategy["reused"],
+                )
+            if section == "hooks":
+                reset = bool(run_id and run_id != base["run_id"])
+                events = [row.copy() for row in self.hooks if reset or row["seq"] > after]
+                return dict(base, reset=reset, truncated=self.evicted_seq > (0 if reset else after), events=events)
+            return dict(base, **getattr(self, section))
+
+
+class RuntimeViews:
+    def __init__(self):
+        self.generation = uuid4().hex
+        self.runs = OrderedDict()
+        self.parents = OrderedDict()
+        self.lock = RLock()
+        self.closed = False
+        with _lock:
+            _instances[self.generation] = self
+
+    def close(self):
+        with _lock:
+            _instances.pop(self.generation, None)
+        with self.lock:
+            self.closed = True
+            self.runs.clear()
+            self.parents.clear()
+
+    def describe(self):
+        if not self.closed:
+            return dict(
+                version=1,
+                generation=self.generation,
+                sections=list(SECTIONS),
+                read_only=True,
+                subscribe=True,
+                native_hooks=[event.value for event in HookEventName],
+                engine_hooks=list(NATIVE),
+                bridged_hooks=list(BRIDGED),
+                bound_hooks=list(NATIVE + BRIDGED),
+                hook_limit=256,
+            )
+
+    def attach(self, audit, child):
+        key = (audit.session, audit.turn if child else "")
+        with self.lock:
+            if self.closed:
+                return
+            view = self.runs[key] = _Run(audit, child)
+            self.runs.move_to_end(key)
+            if len(self.runs) > 128:
+                self.runs.popitem(last=False)
+
+            def update(current, event):
+                view.update(current, event)
+                # The child may already have finished when the parent receives the dispatch receipt.
+                if event["kind"] == "subtask" and event.get("delegated"):
+                    with self.lock:
+                        if not self.closed:
+                            self.parents[(current.session, event["ref"])] = current.run_id
+                            if len(self.parents) > 128:
+                                self.parents.popitem(last=False)
+
+            audit.observer = update
+
+    def reader(self, section):
+        if section not in SECTIONS:
+            raise ValueError(section)
+
+        def read(session_id, *, task_id="", after=0, run_id=""):
+            if not isinstance(session_id, str) or not session_id or not isinstance(task_id, str):
+                return None
+            if type(after) is not int or after < 0 or not isinstance(run_id, str):
+                raise ValueError("Invalid cursor")
+            key = (reference(session_id), reference(task_id) if task_id else "")
+            with self.lock:
+                view = self.runs.get(key)
+                if view:
+                    data = view.read(section, after, run_id)
+                    if section == "lineage":
+                        data["delegated_by"] = self.parents.get(key, "")
+                    return data
+            return None
+
+        return read

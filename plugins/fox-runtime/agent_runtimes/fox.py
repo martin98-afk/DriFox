@@ -12,6 +12,8 @@ from drifox_zero.sdk import AgentTurn, caps_for
 from fox_runtime import AgentEngine, AssistantResponse, RunStatus, ToolCall
 from fox_runtime.adaptive import AdaptiveAudit, DelegatedLease
 from fox_runtime.governance import RunJournal
+from fox_runtime.hooks import HookRegistry
+from fox_runtime.observations import NATIVE, observe
 from loguru import logger
 
 
@@ -102,11 +104,26 @@ class FoxRuntime:
             except OSError, sqlite3.Error:
                 logger.warning("[Fox Runtime] 无法打开审计库，本轮只保留内存审计")
         audit = AdaptiveAudit(turn.session_id, turn.turn_id, parent, journal)
+        self._run_bound(turn, audit, journal)
+
+    def run_child(self, turn: AgentTurn, grant: DelegatedLease) -> None:
+        audit = grant.bind(turn.session_id, turn.turn_id)
+        self._run_bound(turn, audit, child=True)
+
+    def _run_bound(self, turn, audit, journal=None, *, child=False):
         turn.bind_audit(audit)
+        if turn.session_id and not turn.temporary:
+            try:
+                describe = caps_for("service.fox-runtime:describe", surface="ui") if callable(caps_for) else None
+                if callable(describe) and (info := describe()) and isinstance(info, dict):
+                    observe(info["generation"], audit, child)
+            except Exception:
+                logger.debug("[Fox Runtime] 只读服务不可用，继续驱动本轮")
+
         port = _BoundTurn(turn, audit)
         status = "failed"
         try:
-            result = port.drive(self._drive(port))
+            result = port.drive(self._drive(port, child))
             status = result.status.value
         finally:
             audit.finish(status)
@@ -125,9 +142,29 @@ class FoxRuntime:
         logger.debug("[Fox Runtime] run={} steps={} audits={}", result.run_id, result.steps, len(result.audits))
 
     @staticmethod
-    async def _drive(port):
+    async def _drive(port, child):
+        def record(ctx):
+            name = ctx.event.value
+            if name == "run_error" and ctx.payload.get("status") == "cancelled":
+                name = "run_cancelled"
+            if child and name == "run_start":
+                port.audit.hook("delegation_start")
+            port.audit.hook(name)
+            if child and name in ("run_end", "run_error", "run_cancelled"):
+                port.audit.hook("delegation_end")
+
+        hooks = HookRegistry()
+        for event in NATIVE:
+            hooks.register(event, record, source="fox-runtime")
+
         # 轮数与总时限由宿主统一执行，不引入独立引擎默认的 32 步上限。
-        engine = AgentEngine(model=port, bound_turn=port, max_steps=sys.maxsize, agent_id="fox-runtime")
+        engine = AgentEngine(
+            model=port,
+            bound_turn=port,
+            hooks=hooks,
+            max_steps=sys.maxsize,
+            agent_id=port.audit.agent_id or "fox-runtime",
+        )
         session = await engine.create_session(port.turn.session_id or "ephemeral")
         return await engine.run(session, on_event=port.audit.event, parent_run_id=port.audit.parent)
 

@@ -206,3 +206,32 @@ def test_another_mail_from_same_sender_cannot_acknowledge_unanswered_task(inject
     check = OpenAIChatToolWindow._mail_was_responded
     assert check(None, session, MAIL)
     assert not check(None, session, {**MAIL, "id": "letter-2"})
+
+
+def test_new_team_mail_gets_its_own_reply_before_first_token():
+    """已有两份申请和一条回复时，切入正在预处理的第三份申请不能覆盖上轮卡片。"""
+    first, second, third, fourth = (message(True) for _ in range(4))
+    for i, item in enumerate((first, second, third, fourth), 1):
+        item["_team_mail"]["id"] = f"letter-{i}"
+        item["_delivery_id"] = f"team-mail:letter-{i}"
+    prior = [
+        {"role": "user", "content": "检查进展"},
+        {"role": "assistant", "content": "已核对分工。"},
+        first,
+        second,
+        {"role": "assistant", "content": "已完成两份审批。"},
+    ]
+    baseline = messages.group_messages_for_display(prior)
+    assert len(baseline) == 3
+    for incoming in ([third], [third, fourth]):
+        snapshot = [*prior, *incoming]
+        batches = messages.group_messages_for_display(snapshot)
+        assert batches[:-1] == baseline
+        assert [m["_quote_delivery_id"] for m in batches[-1]] == [m["_delivery_id"] for m in incoming]
+        worker = SimpleNamespace(_current_session_messages=snapshot, _response_content_blocks=[])
+        assert current_round(worker) == batches[-1]
+        finished = messages.group_messages_for_display(
+            [*snapshot, {"role": "assistant", "content": "已拒绝重复读取。"}]
+        )
+        assert finished[:-1] == baseline and finished[-1][:-1] == batches[-1]
+        assert len(messages.get_user_round_ranges(snapshot)) == 1

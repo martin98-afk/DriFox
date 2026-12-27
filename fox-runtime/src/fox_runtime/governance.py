@@ -226,6 +226,7 @@ class BoundAudit:
         self.tools_signature = None
         self._pool = {}
         self.status = "running"
+        self.observer = None
         self.closed = False
         self.start = time.monotonic_ns()
 
@@ -239,6 +240,20 @@ class BoundAudit:
                 **fields,
             )
         )
+
+        self._notify(self.events[-1])
+
+    def _notify(self, event):
+        if self.observer is not None:
+            try:
+                self.observer(self, event)
+            except Exception:
+                # A failed optional view must never prevent execution or change authorization.
+                self.observer = None
+
+    def hook(self, name):
+        with self.lock:
+            self._event("runtime_hook", event=name)
 
     def event(self, event):
         from .events import EventType
@@ -259,6 +274,7 @@ class BoundAudit:
 
     def project(self, stage, before, after, tools, *, policy, attempt=0):
         with self.lock:
+            self.hook("before_context")
             ledger = projection(stage, self.session, before, after, tools, policy, pool=self._pool)
             self.ledgers.append((self.step, attempt, ledger))
             self._event("projection", ledger=len(self.ledgers) - 1, stage=stage, attempt=attempt)
@@ -273,6 +289,7 @@ class BoundAudit:
                             "history", digest, run_id=self.run_id, metadata={"call": reference(cid)}
                         )
                     self.visible.append(node)
+            self.hook("after_context")
 
     def tier(self, stage, policy, before, after):
         with self.lock:
@@ -365,7 +382,10 @@ class BoundAudit:
                 for value in values:
                     ref = self.graph.add(kind, value, run_id=self.run_id)
                     self.graph.link(node, ref, relation="references", run_id=self.run_id)
-                    self._event(kind, parent=reference(cid), ref=value)
+                    if kind == "subtask" and name == "subagent" and success:
+                        self._event(kind, parent=reference(cid), ref=value, delegated=True)
+                    else:
+                        self._event(kind, parent=reference(cid), ref=value)
 
     def answer(self, digest):
         with self.lock:
@@ -379,6 +399,8 @@ class BoundAudit:
             self.closed = True
             self.grants.clear()
             self.status = status
+            self._notify({"kind": "finished"})
+            self.observer = None
 
     def export(self, *, native=False) -> dict:
         with self.lock:

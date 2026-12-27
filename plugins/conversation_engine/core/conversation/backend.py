@@ -834,12 +834,50 @@ class ChatBackend:
                 and item.get("_delivery_session_id") == session_id and item.get("_delivery_id")
             }
 
+    def watch_internal_delivery(self, session_id, delivery_id, *, retry, stopped):
+        """跟踪有时限的内部来信。只在上一轮错过队列项时续发，取消时不能重启会话。"""
+        from . import events as ev
+
+        def on_event(_sid, event):
+            if event.get("dropped") or event.get("type") not in (ev.RUN_FINISHED, ev.RUN_STOPPED):
+                return
+            if event["type"] == ev.RUN_STOPPED or not event.get("ok", True):
+                stopped()
+                return
+            # 只检查尚未被 worker 取走的原件。_internal_delivery_pending 还可能含有
+            # 已读但尚未持久化的投递号，单凭它不能开启新一轮。
+            q = self._hook_message_queue
+            with q.mutex:
+                queued = any(
+                    isinstance(item, dict)
+                    and item.get("_delivery_session_id") == session_id
+                    and item.get("_delivery_id") == delivery_id
+                    and not item.get("_defer_until_send")
+                    for item in q.queue
+                )
+            if queued:
+                retry()
+
+        sub = self._service_instance().subscribe(session_id, on_event)
+
+        def close():
+            sub.unsubscribe()
+            with self._internal_delivery_lock:
+                self._take_pending_delivery(session_id, delivery_id)
+                self._internal_delivery_pending.discard(delivery_id)
+
+        return close
+
     def _take_pending_delivery(self, session_id, delivery_id):
         """接管仅属目标会话的未消费条目，不影响其他会话或插话的次序。"""
         q = self._hook_message_queue
         with q.mutex:
             for index, item in enumerate(q.queue):
-                if item.get("_delivery_session_id") == session_id and item.get("_delivery_id") == delivery_id:
+                if (
+                    isinstance(item, dict)
+                    and item.get("_delivery_session_id") == session_id
+                    and item.get("_delivery_id") == delivery_id
+                ):
                     del q.queue[index]
                     q.not_full.notify()
                     break

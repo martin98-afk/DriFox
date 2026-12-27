@@ -23,15 +23,17 @@ session = await runtime.create_session("project-1")
 result = await runtime.run(session, user="inspect the failing test")
 ```
 
-See [`docs/architecture/fox-runtime.md`](../docs/architecture/fox-runtime.md)
+See the [Fox Runtime product definition](PRODUCT.md)
 for product positioning, design goals and the comparison with pi harness.
 
 ## DriFox integration
 
 The [DriFox plugin](../plugins/fox-runtime/agent_runtimes/fox.py) registers
 `fox-runtime` in the `agent_runtimes` component. Select **Fox Runtime** globally
-or in a conversation's model parameters. DriFox uses its built-in driver by
-default and binds the selection when a new turn starts.
+or in a conversation's model parameters. New configurations default to Fox. DriFox binds
+the selection at the start of each turn and falls back to the built-in driver
+if the selected plugin is unavailable. Isolated plugin sessions follow the
+same selection with in-memory auditing and their own tool and hook policies.
 
 Each selected turn runs `AgentEngine.run` with a `BoundTurnPort`. Fox drives
 model steps, retries, tool batches and continuations. DriFox retains the live
@@ -54,6 +56,15 @@ redundant tool results on send, check delivery receipts and request one
 bounded correction. Each built-in child has its own tool allowlist and lease
 scope. Standard chat still streams through DriFox. A draft subject to an
 outstanding delivery check may wait until verification finishes.
+
+Team sessions use their own runtime selection. Native DriFox children run a
+separate bound engine with a task-specific permission domain. Their in-memory
+observations are kept apart from the parent journal. The plugin publishes
+optional read-only services under `service.fox-runtime:` for runtime summaries,
+lineage, context, permissions, evidence, strategy and lifecycle events. Hook
+subscribers receive measurements on the host main loop. DriFox retains the
+approval and blocking hooks. The [service contract](../docs/plugins/runtime-engines.md#fox-可选服务与-hook)
+covers subscription lifetime, event semantics and retention.
 
 For matching file tasks the local journal compares prefetch with model-led
 tool selection. It ranks the last 24 matching observations by receipt success,

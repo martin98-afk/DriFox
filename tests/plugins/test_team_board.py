@@ -23,7 +23,7 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
     tm.join_team("a2", "build", run_id="a", team_label="甲")
     tm.join_team("b1", "leader", run_id="b", team_label="乙")
     private = tm.send_task("b1", "leader", "leader", "乙队私有任务")
-    shared = tm.save_team_task("a1", title="验证发布包", assignee="build")
+    shared = tm.save_team_task("a1", title="验证发布包", description="校验 <dist> 路径和输出", assignee="build")
     task = tm.get_pending_tasks("a2")[0]["id"]
     assert task == shared["assignment_mail_id"]
     greeting = tm.send_task("a1", "leader", "build", "团队问候 · 无需行动")
@@ -68,6 +68,9 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         board = area.currentWidget()
         qtbot.waitUntil(lambda: board.table.rowCount() == 1, timeout=7000)
         assert private not in board._tasks
+        board.table.selectRow(0)
+        assert "校验 <dist> 路径和输出" in board.detail.toPlainText()
+        assert board.return_button.text() == "回到对话"
         board.tabs.setCurrentIndex(1)
         qtbot.waitUntil(lambda: len(board.flow_model.mails) == 3, timeout=7000)
         events = [e for e in board.flow_model.events if e.mail_id != greeting]
@@ -499,6 +502,155 @@ def test_task_dependencies_delay_start_and_release_assignment(tmp_path, monkeypa
     unlocked = api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content
     ready_change = next(line for line in unlocked.splitlines() if line.startswith(f"- v3 {task['id']} "))
     assert f"· 前置 {first['id']} 已就绪" in ready_change
+
+
+def test_assignment_description_is_delivered_once_to_current_owner(
+    tmp_path, monkeypatch
+):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    for sid, role in (("l", "leader"), ("a", "build"), ("b", "review")):
+        tm.join_team(sid, role, run_id="one")
+    tm.join_team("c", "build", run_id="two")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+
+    def call(sid, action, **kw):
+        return api._team_task_impl({"team_window_id": sid}, action=action, **kw)
+
+    assert call("l", "create", title="缺少约束", description="x" * 4001).error
+    first = json.loads(
+        call(
+            "l",
+            "create",
+            title="产出报表",
+            description="填入本期数据",
+            assignee="build",
+        ).content
+    )
+    assert first["notification"] == "sent"
+    created = json.loads(
+        call(
+            "l",
+            "create",
+            title="核对",
+            description="旧要求",
+            assignee="review",
+            depends_on=[first["id"]],
+        ).content
+    )
+    task = created["id"]
+    assert created["notification"] == "waiting"
+    assert not tm.get_pending_tasks("b")
+    assert call("b", "read_mail", task_id=task).error
+    text = "按订单复算 <金额>\n核对表头"
+    receipt = json.loads(call("l", "update", task_id=task, description=text).content)
+    assert receipt["assignment_mail_id"] == created["assignment_mail_id"]
+    assert "复算" not in call("l", "list").content
+    assert "复算" in call("l", "list", task_id=task).content
+    assert not call("a", "update", task_id=first["id"], status="completed").error
+    (envelope,) = tm.get_pending_tasks("b")
+    assert envelope["id"] == created["assignment_mail_id"]
+    assert envelope["body"] == "核对\n\n" + text
+    for _ in range(2):
+        data = json.loads(call("b", "read_mail", task_id=task).content)
+        assert data["id"] == envelope["id"] and data["text"] == envelope["body"]
+    for sid in ("a", "l", "c"):
+        assert call(sid, "read_mail", task_id=task).error
+    assert not call("l", "update", task_id=task, assignee="build").error
+    assert call("b", "read_mail", task_id=task).error
+    assert (
+        json.loads(call("a", "read_mail", task_id=task).content)["text"]
+        == envelope["body"]
+    )
+
+
+def test_report_and_completion_are_one_retry_safe_change(tmp_path, monkeypatch):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    for mid, role in (("l", "leader"), ("a", "build"), ("b", "review")):
+        tm.join_team(mid, role, run_id="run")
+    tm.join_team("second", "leader", run_id="other")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+    task = tm.save_team_task("l", title="验收", assignee="build")
+
+    def submit(sid="a", report="结果 105，源表与汇总表相符", status="completed"):
+        return api._team_task_impl(
+            {"team_window_id": sid},
+            action="update",
+            task_id=task["id"],
+            status=status,
+            report=report,
+        )
+
+    for reason in (
+        submit("b"),
+        submit(report=""),
+        submit(report="x" * 4001),
+        submit(status="in_progress"),
+    ):
+        assert reason.error
+    assert tm.get_team_tasks("l")["items"][0]["status"] == "pending"
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("写邮箱失败")
+
+        patch.setattr(tm, "_write_mail", fail)
+        queued = json.loads(submit().content)
+        assert queued["notification"] == "queued" and queued["progress"] == 100
+        assert json.loads(submit().content)["outcome"] == "already_completed"
+    tm = TeamManager()
+    assert not tm.get_pending_tasks("l")
+    tm.retry_assignment_notifications("l")
+    tm.retry_assignment_notifications("l")
+    (mail,) = tm.get_mailbox_mails("l")
+    assert mail["completion_report"] and mail["team_task_id"] == task["id"]
+    assert mail["id"] == queued["report_mail_id"] and "结果 105" in mail["body"]
+    assert not tm.get_mailbox_mails("second")
+    assert not submit().error
+    assert submit(report="另一个结果").error
+    assert len(tm.get_mailbox_mails("l")) == 1
+    assert (
+        "结果 105"
+        in api._team_task_impl(
+            {"team_window_id": "l"}, action="list", task_id=task["id"]
+        ).content
+    )
+    assert (
+        "结果 105"
+        not in api._team_task_impl({"team_window_id": "l"}, action="list").content
+    )
+    own = tm.save_team_task("l", title="汇总", assignee="leader")
+    tm.save_team_task("l", task_id=own["id"], status="completed", report="交付")
+    assert len(tm.get_mailbox_mails("l")) == 1
+
+
+def test_pending_report_goes_only_to_acting_leader(tmp_path, monkeypatch):
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    for mid, role in (("lead", "leader"), ("r", "review"), ("b", "build")):
+        tm.join_team(mid, role, run_id="one")
+    task = tm.save_team_task("lead", title="汇报", assignee="build")
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("等待接任")
+
+        patch.setattr(tm, "_write_mail", fail)
+        receipt = tm.save_team_task(
+            "b", task_id=task["id"], status="completed", report="已完成"
+        )
+        assert receipt["notification"] == "queued"
+    tm.leave_team("lead")
+    assert tm.get_leader_window_id(run_id="one") == "r"
+    tm.retry_assignment_notifications("r")
+    (mail,) = tm.get_pending_tasks("r")
+    assert mail["to_agent"] == "review" and mail["id"] == receipt["report_mail_id"]
+    assert mail["to_run_id"] == "one"
 
 
 def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):

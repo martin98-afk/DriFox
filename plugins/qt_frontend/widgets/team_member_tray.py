@@ -45,6 +45,7 @@ class Member:
     role: str
     name: str
     state: str
+    detail: str = ""
 
     @property
     def status(self) -> str:
@@ -56,7 +57,15 @@ class Member:
 
     @property
     def hint(self) -> str:
-        return f"{self.label} · {self.status} · {self.window_id}"
+        base = f"{self.label} · {self.status} · {self.window_id}"
+        return f"{base}\n{self.detail}" if self.detail else base
+
+    @property
+    def role_label(self) -> str:
+        return _ROLES.get(self.role, self.role)
+
+    def icon(self, target, size: int = 17) -> QIcon:
+        return _member_icon(self, target, size)
 
     def accent(self) -> QColor:
         return parse_color(

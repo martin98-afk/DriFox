@@ -38,6 +38,14 @@
 
 最新结果见[原生 asyncio 与磁盘换代实测](../../benchmarks/zero-speed.md)。此前的复测步骤、失败恢复及适用范围见[异步目录和重启对照](../../benchmarks/zero-next.md)及[上一轮 Cordis 4 对照](../../benchmarks/zero-cordis.md)。
 
+### DriFox 桌面实际使用的能力
+
+桌面插件监听器将服务变更交给 `extension_host.builtin_reloaders._reload_services`，由 Zero 的 `reload_services` 试载、核验契约和提交。候选未通过时保留仍获授权的旧服务。能力池负责定向撤权和依赖重绑。独立 Qt 视图和原生 Qt 搭配后台进程的模式共用进程监管器，具体绘制、输入和窗口生命周期由 [Qt 前端](plugin-reload.md) 负责。
+
+前端网关已经使用 [Python 上下文管理器](../../drifox-zero/README.md#用-python-上下文管理器管理资源)。`frontend-gateway` 在 `pool.inject` 的当前绑定上调用 `ready.enter_context(open_transport(...))`，在该绑定结束时关闭监听器、连接和后台线程。手动调用返回的 `close` 仍有效。回归测试 `tests/plugins/test_scoped_python_resources.py` 使用随机分配的回环端口检查重载前后能否连接。
+
+独立宿主的 `PluginManager` 异步目录接口、事件循环选择和依赖排序缓存只影响使用这些路径的调用。桌面仍由 Qt 分派界面事件，普通聊天、模型请求及旧插件不会自动改成这些执行方式。`ctx.on_rollback` 适用于仍在试载的上下文。提交后运行的底层 `pool.inject` 通知不能撤销整批提交。
+
 ### 定向撤权与重试
 
 定向重扫会比较插件来源、启停和加载门禁、能力清单及 `system_services.uses` 请求的契约集合。移除契约时，已取得的相应操作同步失效。重新声明后需要重新取值。只调整契约顺序、重复列出同一契约或修改无关元数据不会触发这次授权重算。服务实现换代仍按组件规则单独处理。

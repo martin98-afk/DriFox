@@ -1204,6 +1204,10 @@ def _format_task_list(
             line += f" · 前置 {dependencies} {readiness}"
         if task.get("blocked_reason"):
             line += f" · 阻塞 {_markdown_cell(task['blocked_reason'])}"
+        if not truncate_title and task.get("description"):
+            line += f" · 说明 {_markdown_cell(task['description'])}"
+        if not truncate_title and task.get("report"):
+            line += f" · 交付 {_markdown_cell(task['report'])}"
         if task.get("assignment_history"):
             history = task["assignment_history"][-20:]
             details = "; ".join(
@@ -1263,6 +1267,8 @@ def _team_task_impl(
     since_version=None,
     depends_on=None,
     blocked_reason=None,
+    description=None,
+    report=None,
 ):
     wid = _resolve_window_id(tool_ctx)
     try:
@@ -1297,7 +1303,15 @@ def _team_task_impl(
                 )
             return ToolResult(True, content=content)
         elif action == "read_mail":
-            data = _get_team_manager().read_team_mail(
+            manager = _get_team_manager()
+            if isinstance(task_id, str) and task_id.startswith("T-"):
+                # 只允许负责人用任务号定位自己的现行指派。正文仍由邮箱按收件人校验。
+                items = manager.get_team_tasks(wid, task_id=task_id, include_history=False)["items"]
+                task = items[0] if items else {}
+                if task.get("window") != wid or not task.get("assignment_mail_id"):
+                    raise ValueError("当前没有这项任务的指派邮件。请用 list 和任务编号读取任务说明。")
+                task_id = task["assignment_mail_id"]
+            data = manager.read_team_mail(
                 wid,
                 mail_id=task_id,
                 offset=offset,
@@ -1314,6 +1328,8 @@ def _team_task_impl(
                 progress=progress,
                 depends_on=depends_on,
                 blocked_reason=blocked_reason,
+                **({"description": description} if description is not None else {}),
+                **({"report": report} if report is not None else {}),
             )
         else:
             raise ValueError("action 应为 list / create / update / claim / delete / read_mail")
@@ -1374,7 +1390,9 @@ def register(registry):
                 "name": "team_task",
                 "description": (
                     "团队任务。list 返回紧凑 Markdown 清单，按最近更新读取 20 项；since_version 读取变更清单，m=true 时用 offset 翻页，r=true 时全量刷新。"
-                    "depends_on 设置前置项，未完成时任务不会开工。read_mail 用 task_id 传邮件编号分页读取完整正文。"
+                    "创建时把完整要求写入 description，指定 assignee 会自动派单，不要再发同一份消息。"
+                    "depends_on 未完成时自动等待，完成后自动投递。list 指定 T-编号查详情，read_mail 用 mail_编号读长邮件。"
+                    "负责人完成时用 update + completed + report 一次性完成并回信，系统自动发给当前队长，不再另发。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -1384,8 +1402,13 @@ def register(registry):
                             "type": "string",
                             "enum": ["list", "create", "update", "claim", "delete", "read_mail"],
                         },
-                        "task_id": {"type": "string", "description": "任务编号；read_mail 时为邮件编号"},
-                        "title": {"type": "string"},
+                        "task_id": {"type": "string", "description": "任务编号 T-001，read_mail 时为邮件编号 mail_…"},
+                        "title": {"type": "string", "description": "任务简短名称"},
+                        "description": {"type": "string", "description": "发给负责人的目标、输入、产出、约束和验收条件，最多 4000 字"},
+                        "report": {
+                            "type": "string",
+                            "description": "负责人交付的结果和验证依据，使用 update 且 status=completed 时自动回信给队长。最多 4000 字",
+                        },
                         "assignee": {"type": "string", "description": "角色名或 角色@短ID（成员会话 ID 后 4 位）"},
                         "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
                         "progress": {

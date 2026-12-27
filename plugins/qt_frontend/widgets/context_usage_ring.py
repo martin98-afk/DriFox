@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 
-from math import sin, tau
+from math import cos, sin, tau
 
 from PyQt5.QtCore import QRectF, Qt, QTimer, QVariantAnimation
-from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PyQt5.QtWidgets import QAbstractButton
 
 from ..utils.design_tokens import Animations, Colors, qcolor_from_token
@@ -12,7 +12,7 @@ from .context_usage_tooltip import ContextBreakdownTooltip
 from .usage_feedback import USAGE_RING_RADIUS, USAGE_RING_SIZE, position_usage_tip
 
 
-_MIN_WATER_RATE = 0.05
+_WATER_RADIUS = USAGE_RING_RADIUS - 2.75  # 1× 屏对角像素也不侵入半径 9 的外环
 
 
 class ContextUsageRing(QAbstractButton):
@@ -34,6 +34,10 @@ class ContextUsageRing(QAbstractButton):
         self._cache_hit_rate = 0.0
         self._water_level = 0.0
         self._wave_phase = 0.0
+        self._cache_session_id = ""
+        self._cache_pending = False
+        self._cache_live = False
+        self._hit_flash = None
         self._wave_timer = QTimer(self)
         self._wave_timer.setInterval(50)
         self._wave_timer.timeout.connect(self._step_water)
@@ -157,8 +161,27 @@ class ContextUsageRing(QAbstractButton):
         cache_misses: int = 0,
         requests: int = 0,
         cache_unknown: int = 0,
+        *,
+        session_id: str = "",
+        pending: bool = False,
+        live: bool = False,
     ):
+        switched = session_id != self._cache_session_id
+        # 聚合命中率可能连续相同，按本轮新增命中次数触发，历史快照不重播。
+        new_hit = live and cache_hits > 0 and (
+            not self._cache_live or requests < self._requests or cache_hits > self._cache_hits
+        )
+        self._cache_session_id = session_id
+        self._cache_pending = pending
+        self._cache_live = live
         self._cache_hit_rate = max(0.0, min(1.0, hit_rate))
+        if switched:
+            self._water_level = self._cache_hit_rate
+            self._wave_phase = 0.0
+        if (switched and not live) or pending:
+            self._hit_flash = None
+        elif new_hit:
+            self._hit_flash = 0.0
         self._cache_per_request_hit_rate = max(0.0, min(1.0, per_request_hit_rate))
         self._cache_total_input_hit_rate = max(0.0, min(1.0, total_input_hit_rate))
         self._cache_read_tokens = read_tokens
@@ -192,19 +215,24 @@ class ContextUsageRing(QAbstractButton):
         self.update()
 
     def _sync_water(self):
-        if self._cache_hit_rate >= _MIN_WATER_RATE and self.isVisible() and Animations.motion_enabled():
+        if self._cache_hit_rate > 0 and self.isVisible() and Animations.motion_enabled():
             if not self._wave_timer.isActive():
                 self._wave_timer.start()
         else:
             self._wave_timer.stop()
             self._water_level = self._cache_hit_rate
             self._wave_phase = 0.0
+            self._hit_flash = None
 
     def _step_water(self):
         # 只插值绘制水位，命中率数字和颜色始终按最新统计显示。
         delta = self._cache_hit_rate - self._water_level
         self._water_level += delta if abs(delta) < 0.005 else delta * 0.35
-        self._wave_phase = (self._wave_phase + tau / 44) % tau
+        self._wave_phase = (self._wave_phase + (0.16 if self._cache_pending else 0.10)) % tau
+        if self._hit_flash is not None:
+            self._hit_flash += self._wave_timer.interval() / 800
+            if self._hit_flash >= 1:
+                self._hit_flash = None
         self.update()
 
     def _empty(self) -> bool:
@@ -327,6 +355,7 @@ class ContextUsageRing(QAbstractButton):
 
     def hideEvent(self, a0):
         self._wave_timer.stop()
+        self._hit_flash = None
         self._water_level = self._cache_hit_rate
         if self._arc_motion is not None:
             self._arc_motion.stop()
@@ -337,6 +366,88 @@ class ContextUsageRing(QAbstractButton):
     def wheelEvent(self, a0):
         if a0 is not None:
             a0.ignore()
+
+    def _paint_water(self, painter, center):
+        # 以球半径为单位。所有光带先淡至透明，再由球面暗边收光，不画外发光。
+        painter.save()
+        painter.translate(center)
+        painter.scale(_WATER_RADIUS, _WATER_RADIUS)
+        sphere = QPainterPath()
+        sphere.addEllipse(QRectF(-1, -1, 2, 2))
+        painter.setClipPath(sphere)
+        phase = self._wave_phase
+        level = self._water_level
+        if self._cache_hit_rate >= 0.8:
+            dark, light = "#04695c", "#55f6ba"
+        elif self._cache_hit_rate >= 0.5:
+            dark, light = "#ab6511", "#ffd669"
+        else:
+            dark, light = "#a54115", "#ffa05b"
+
+        # 两层反向水波；接近满载时逐渐收平波峰，避免顶端闪出空洞。
+        # 极低的正命中至少留约一像素；浮层始终使用原始数值。
+        surface = 1 - 2 * max(0.06, level)
+        amplitude = 0.085 * min(1.0, (1 - level) * 10) if self._wave_timer.isActive() else 0.0
+        for back in (True, False):
+            water = QPainterPath()
+            water.moveTo(-1, 1)
+            for i in range(17):
+                x = i / 8 - 1
+                if back:
+                    y = surface - 0.045 + amplitude * sin(3.1 * x - phase)
+                else:
+                    y = surface + amplitude * (sin(3.8 * x + phase) + 0.33 * sin(6.4 * x - phase))
+                water.lineTo(x, y)
+            water.lineTo(1, 1)
+            water.closeSubpath()
+            if back:
+                tint = QColor(light)
+                tint.setAlpha(110)
+                painter.fillPath(water, tint)
+        painter.setClipPath(water, Qt.IntersectClip)
+        base = QRadialGradient(-0.2, min(0.9, surface + 0.42), 1.45)
+        base.setColorAt(0, QColor(light))
+        base.setColorAt(1, QColor(dark))
+        painter.fillPath(sphere, base)
+
+        if level >= 0.9:
+            # 椭圆光斑绕球心交错，满载时也不依赖顶部仅剩的几个像素。
+            strength = min(1.0, (level - 0.9) * 20)
+            for offset, color in ((0, "#006777"), (2.1, "#66ffe0"), (4.2, "#c2ffdb")):
+                angle = phase + offset
+                painter.save()
+                painter.translate(0.36 * cos(angle), 0.46 * sin(angle))
+                painter.rotate(-32 + 22 * sin(angle))
+                painter.scale(1.25, 0.38 + 0.1 * cos(angle))
+                glow = QRadialGradient(0, 0, 1)
+                tint = QColor(color)
+                alpha = 215 if not offset else 155
+                if level >= 0.995:
+                    alpha *= 0.85 + 0.15 * sin(phase * 2)
+                tint.setAlpha(round(alpha * strength))
+                glow.setColorAt(0, tint)
+                tint.setAlpha(0)
+                glow.setColorAt(1, tint)
+                painter.fillRect(QRectF(-1, -1, 2, 2), glow)
+                painter.restore()
+        if self._hit_flash is not None:
+            progress = self._hit_flash
+            pos = 3.2 * progress - 1.6
+            beam = QLinearGradient(pos - 0.55, 0, pos + 0.33, -0.44)
+            peak = QColor(225, 255, 246, round(185 * sin(progress * tau / 2)))
+            beam.setColorAt(0, Qt.transparent)
+            beam.setColorAt(0.5, peak)
+            beam.setColorAt(1, Qt.transparent)
+            painter.fillPath(sphere, beam)
+        shade = QRadialGradient(0, 0, 1)
+        shade.setColorAt(0.58, Qt.transparent)
+        shade.setColorAt(1, QColor(0, 30, 39, 130))
+        painter.fillPath(sphere, shade)
+        glint = QRadialGradient(-0.38, -0.55, 0.32)
+        glint.setColorAt(0, QColor(223, 255, 246, 94))
+        glint.setColorAt(1, Qt.transparent)
+        painter.fillPath(sphere, glint)
+        painter.restore()
 
     def paintEvent(self, a0):
         painter = QPainter(self)
@@ -352,7 +463,7 @@ class ContextUsageRing(QAbstractButton):
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
 
         # 没有可画的进度和缓存水位时显示信息图标，避免空环看起来像单选框。
-        if not self._shown_percent and self._cache_hit_rate < _MIN_WATER_RATE:
+        if not self._shown_percent and not self._cache_hit_rate:
             ink = qcolor_from_token(Colors.TEXT_SECONDARY)
             painter.setPen(QPen(ink, stroke_w))
             painter.drawEllipse(rect)
@@ -362,42 +473,8 @@ class ContextUsageRing(QAbstractButton):
             painter.drawLine(0, 0, 0, 5)
             return
 
-        # === 水填效果：缓存命中率 ===
-        if self._cache_hit_rate >= _MIN_WATER_RATE:
-            inner_rect = rect.adjusted(1, 1, -1, -1)
-            surface = inner_rect.bottom() - inner_rect.height() * self._water_level
-
-            # 裁剪到圆形区域
-            clip_path = QPainterPath()
-            clip_path.addEllipse(inner_rect)
-            painter.setClipPath(clip_path)
-
-            # 渐变填充 (从底部向上)
-            grad = QLinearGradient(
-                inner_rect.center().x(), inner_rect.bottom(), inner_rect.center().x(), inner_rect.top()
-            )
-            token = (
-                Colors.REALTIME_SUCCESS
-                if self._cache_hit_rate >= 0.8
-                else (Colors.RING_WARNING if self._cache_hit_rate >= 0.5 else Colors.REALTIME_ERROR)
-            )
-            fill = QColor(qcolor_from_token(token))
-            fill.setAlpha(160)
-            grad.setColorAt(0.0, fill)
-            fill.setAlpha(60)
-            grad.setColorAt(1.0, fill)
-
-            water = QPainterPath()
-            water.moveTo(inner_rect.bottomLeft())
-            amplitude = 1.2 if self._wave_timer.isActive() else 0.0
-            for i in range(17):
-                t = i / 16
-                y = surface + amplitude * sin(tau * t - self._wave_phase)
-                water.lineTo(inner_rect.left() + t * inner_rect.width(), y)
-            water.lineTo(inner_rect.bottomRight())
-            water.closeSubpath()
-            painter.fillPath(water, grad)
-            painter.setClipping(False)
+        if self._cache_hit_rate > 0:
+            self._paint_water(painter, rect.center())
 
         # === 背景轨道 ===
         start_angle = 90 * 16

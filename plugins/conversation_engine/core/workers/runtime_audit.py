@@ -9,8 +9,10 @@ from pathlib import Path
 import orjson
 from loguru import logger
 
+from ...contracts.agent_runtime import AgentTurn
 
-active_turn = ContextVar("runtime_audit_turn", default=None)
+
+active_turn: ContextVar[AgentTurn | None] = ContextVar("runtime_audit_turn", default=None)
 
 
 def targets(arguments):

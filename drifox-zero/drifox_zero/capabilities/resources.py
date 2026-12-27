@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from contextlib import AbstractContextManager, ExitStack
 from time import perf_counter_ns
 
 from drifox_zero.capabilities import metrics
@@ -11,6 +12,18 @@ from drifox_zero.capabilities.injection import defer_activation
 from drifox_zero.capabilities.scope import _run_cleanup
 
 logger = logging.getLogger(__name__)
+
+
+def enter_context[T](register, manager: AbstractContextManager[T]) -> T:
+    """立即进入资源，登记与卸载并发时也不能漏掉刚获得的资源。"""
+    stack = ExitStack()
+    value = stack.enter_context(manager)
+    try:
+        register(stack.close)
+    except BaseException:
+        stack.close()
+        raise
+    return value
 
 
 class Activation:

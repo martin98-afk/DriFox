@@ -5,8 +5,9 @@ import os
 import secrets
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast
 
 from .protocol import Bridge
 
@@ -55,17 +56,16 @@ class _LocalServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     timeout = 10
 
-    def log_message(self, *_):
+    def log_message(self, format, *args):
         # 不把消息、凭据或请求路径输出到日志。
         pass
 
     def do_POST(self):
+        server = cast(_LocalServer, self.server)
         if self.path != "/v1" or "Origin" in self.headers:
             self.send_error(403)
             return
-        if not secrets.compare_digest(
-            self.headers.get("Authorization", "").encode("latin-1"), self.server.authorization
-        ):
+        if not secrets.compare_digest(self.headers.get("Authorization", "").encode("latin-1"), server.authorization):
             self.send_error(401)
             return
         if self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers:
@@ -82,7 +82,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(request) != size:
             self.send_error(400)
             return
-        data = self.server.bridge.exchange(request)
+        data = server.bridge.exchange(request)
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -91,7 +91,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def start(pool, *, port, stdio, output, stopped, token=""):
+@contextmanager
+def open_transport(pool, *, port, stdio, output, stopped, token=""):
     with ExitStack() as stack:
         bridge = Bridge(pool)
         stack.callback(stopped.set)
@@ -110,4 +111,4 @@ def start(pool, *, port, stdio, output, stopped, token=""):
             stack.callback(thread.join, 2)
             stack.callback(server.shutdown)
             address = {"transport": "http", "url": f"http://127.0.0.1:{server.server_port}/v1"}
-        return {"address": address, "close": stack.pop_all().close}
+        yield {"address": address, "close": stack.close}

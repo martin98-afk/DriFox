@@ -4,11 +4,9 @@
 def register_services(pool):
     def publish(ready):
         def serve(**options):
-            from .transport import start
+            from .transport import open_transport
 
-            bridge = start(ready, **options)
-            ready.on_dispose(bridge["close"])
-            return bridge
+            return ready.enter_context(open_transport(ready, **options))
 
         ready.provide("service.frontend-gateway:serve", serve)
 

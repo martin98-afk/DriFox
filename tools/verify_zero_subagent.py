@@ -54,6 +54,7 @@ class Delegation:
                 write(self.root / "data/delegation.json", json.dumps(self.steps))
                 return None
             if match and self.steps.count("subagent_status") < 4:
+                write(self.root / "data/delegated-task", match.group(0))
                 self.ready.wait(12)
                 time.sleep(0.35)
                 return tool("subagent_status", {"task_ids": [match.group(0)], "with_result": True})
@@ -78,10 +79,26 @@ def drive_subagent(app, root, chat, tm, wait):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
 
+    pool, disconnect = None, None
+    sid, seen = "", []
+    if (root / "verify-runtime").exists():
+        from drifox_zero.capabilities.registry import CapabilityRegistry
+
+        declared = {
+            "service.fox-runtime:hooks", "service.fox-runtime:summary",
+            "service.fox-runtime:subscribe", "service.fox-runtime:lineage",
+        }
+        pool = CapabilityRegistry.get_instance().build_pool(
+            plugin="zero-loopback", surface="ui", host=None, declared=declared
+        )
+        sid = chat.backend.get_current_session().session_id
+        chat._set_session_runtime(sid, (root / "verify-runtime").read_text())
+        disconnect = pool["service.fox-runtime:subscribe"](sid, seen.append)
+
     box = chat.input_area
     box.insertPlainText(PROMPT)
     assert box.send_btn.isEnabled()
-    QTest.mouseClick(box.send_btn, Qt.LeftButton)
+    QTest.mouseClick(box.send_btn, Qt.MouseButton.LeftButton)
     yield from wait(lambda: chat._is_streaming, "start")
     yield from wait(lambda: not chat._is_streaming, "finish", 24)
     yield 200
@@ -93,4 +110,12 @@ def drive_subagent(app, root, chat, tm, wait):
     assert SUMMARY in reply and "main.py" in reply and "plugins" in reply
     steps = json.loads(proof.read_bytes())
     assert steps[0] == "subagent" and steps.count("list") == 1 and steps[-1] == "received"
-    write(root / "result.json", json.dumps({"agent": "build", "steps": steps, "received": True}))
+    report = {"agent": "build", "steps": steps, "received": True}
+    if pool is not None and disconnect is not None:
+        disconnect()
+        report["subscribed"] = [e["event"] for row in seen for e in row["events"]]
+        task = (root / "data/delegated-task").read_text()
+        report["parent"] = pool["service.fox-runtime:summary"](sid)
+        report["child"] = pool["service.fox-runtime:hooks"](sid, task_id=task)
+        report["lineage"] = pool["service.fox-runtime:lineage"](sid, task_id=task)
+    write(root / "result.json", json.dumps(report))

@@ -6500,7 +6500,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             surface.mount_members(tray)
         set_recipient = getattr(getattr(current, "input_area", None), "set_team_recipient", None)
         if set_recipient:
-            set_recipient(getattr(tray, "recipient", ""))
+            recipient = getattr(tray, "recipient", "")
+            set_recipient(recipient)
+            for button in getattr(current, "_plugin_input_buttons", ()):
+                button.sync_plugin_caption(bool(recipient))
         if pages := getattr(self, "_workspace_page_host", None):
             pages.sync_return_action()
 
@@ -7298,9 +7301,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception as e:  # noqa: BLE001
             logger.error(f"[TabManager] 解散后同步活跃会话失败: {e}")
         try:
+            rearm = getattr(cur_win, "_start_team_watcher", None)
+            if callable(rearm) and tm.get_members():
+                rearm()
             self._sync_team_tray()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"[TabManager] 解散后刷新团队失败: {exc}")
+        notify = getattr(cur_win, "_notify_history_data_changed", None)
+        if callable(notify):
+            notify()
 
     def _on_team_add_member_requested(self, team_id: str):
         """团队框"快速新建成员"按钮回调：为当前团队新建成员会话（可重复角色，F14）

@@ -1780,6 +1780,25 @@ class TeamManager:
             self._task_lists[key] = board
         return key, path, self._task_lists[key]
 
+    def get_team_progress(self, window_id: str, known_version=None, team_name: str = DEFAULT_TEAM):
+        """输入区只取计数。写入期间或版本没变时跳过刷新，不复制任务说明与操作历史。"""
+        if not self._data_lock.acquire(blocking=False):
+            return None
+        try:
+            key, _, board = self._task_list(window_id, team_name)
+            if board["version"] == known_version:
+                return None
+            tasks = board["items"].values()
+            return {
+                "run_id": key[1],
+                "version": board["version"],
+                "total": len(tasks),
+                "completed": sum(t["status"] == "completed" for t in tasks),
+                "blocked": sum(t["status"] == "blocked" for t in tasks),
+            }
+        finally:
+            self._data_lock.release()
+
     def get_team_tasks(
         self,
         window_id: str,
@@ -1971,10 +1990,17 @@ class TeamManager:
         task = board.get("items", {}).get(mail.get("team_task_id"), {})
         if mail.get("assignment") and task and not self._task_dependencies_ready(task, board.get("items", {})):
             return False
-        if not any(m["window_id"] == mail["to_window"] for m in self.get_members(key[0], run_id=key[1])):
-            raise OSError("收件人当前不在此团队")
         dest = self._mailbox_dir(key[0], mail["to_window"]) / f"{mail['id']}.json"
-        if not dest.exists():
+        if not dest.exists() and mail.get("completion_report"):
+            # 补投前重新定位本团队的队长。已经交付的旧邮件不跨接任者重放。
+            leader = self.get_leader_window_id(key[0], run_id=key[1])
+            if not leader:
+                raise OSError("团队当前没有队长")
+            mail = dict(mail, to_window=leader, to_agent=self.get_member_agent_name(leader, key[0]))
+            dest = self._mailbox_dir(key[0], leader) / f"{mail['id']}.json"
+        if not dest.exists() and not (mail.get("completion_report") and mail["to_window"] == mail["from_window"]):
+            if not any(m["window_id"] == mail["to_window"] for m in self.get_members(key[0], run_id=key[1])):
+                raise OSError("收件人当前不在此团队")
             self._write_mail(key[0], mail["to_window"], mail)
         remaining = dict(board["outbox"])
         del remaining[delivery_key]
@@ -1988,8 +2014,19 @@ class TeamManager:
                 return
             key, path, board = self._task_list(window_id, team_name)
             for tid, mail in list(board.get("outbox", {}).items()):
-                if mail["to_window"] == window_id:
+                if mail["to_window"] == window_id or (
+                    mail.get("completion_report") and self.get_leader_window_id(team_name, run_id=key[1]) == window_id
+                ):
                     self._deliver_assignment(key, path, self._task_lists[key], tid)
+
+    @staticmethod
+    def _assignment_text(task: dict) -> dict:
+        title = task["title"]
+        description = task.get("description")
+        return {
+            "subject": f"任务指派 · {task['id']} · {title}"[:80],
+            "body": f"{title}\n\n{description}" if description else title,
+        }
 
     def _record_assignment(self, task, previous, window_id, actor, now, key, outbox):
         """一次负责人变更对应一条记录。两个收件人的通知可独立补投。"""
@@ -2033,8 +2070,7 @@ class TeamManager:
                     assignment=True,
                     to_window=next_wid,
                     to_agent=task["owner"],
-                    subject=f"任务指派 · {tid} · {task['title']}"[:80],
-                    body=task["title"],
+                    **self._assignment_text(task),
                 )
         if prior_wid and any(m["window_id"] == prior_wid for m in self.get_members(key[0], run_id=key[1])):
             target = member_label(task["owner"], next_wid) if next_wid else "待认领"
@@ -2048,12 +2084,42 @@ class TeamManager:
                 body=f"{actor} 已将「{task['title']}」的负责人从 {member_label(old['owner'], prior_wid)} 改为 {target}。请停止按原指派继续执行。",
             )
 
+    def _record_completion_report(self, task, window_id, actor, now, key, outbox):
+        """完成记录与回信使用同一份任务快照。重放已有回执不会再生成邮件。"""
+        leader = self.get_leader_window_id(key[0], run_id=key[1])
+        if not leader:
+            raise ValueError("团队当前没有队长，暂时无法交付汇报")
+        if leader == window_id:
+            return
+        tid = task["id"]
+        task["report_mail_id"] = self._next_mail_id()
+        outbox[f"{tid}:report"] = {
+            "id": task["report_mail_id"],
+            "type": "task",
+            "completion_report": True,
+            "team_name": key[0],
+            "team_task_id": tid,
+            "from_run_id": key[1],
+            "to_run_id": key[1],
+            "from_window": window_id,
+            "from_agent": actor,
+            "to_window": leader,
+            "to_agent": self.get_member_agent_name(leader, key[0]),
+            "subject": f"交付汇报 · {tid} · {task['title']}"[:80],
+            "body": "任务已完成，进度 100%。\n" + task["report"],
+            "status": "pending",
+            "created_at": now,
+            "result": "",
+        }
+
     def save_team_task(
         self,
         window_id: str,
         *,
         task_id=None,
         title=None,
+        description=None,
+        report=None,
         assignee=None,
         status=None,
         progress=None,
@@ -2102,8 +2168,16 @@ class TeamManager:
                     raise ValueError("请指定本团队已有的任务编号")
                 previous = items[task_id]
                 task = dict(previous)
+            if report is not None:
+                if action != "update" or status != "completed":
+                    raise ValueError("交付汇报只能在更新为 completed 时填写")
+                if not isinstance(report, str) or not report.strip() or len(report) > 4000:
+                    raise ValueError("交付汇报必须是 1 至 4000 字的字符串")
+                if task["window"] != window_id or assignee is not None:
+                    raise ValueError("只有本任务当前负责人可提交汇报，不能同时改派")
+                task["report"] = report.strip()
             if action in ("claim", "delete") and any(
-                v is not None for v in (title, assignee, status, progress, depends_on, blocked_reason)
+                v is not None for v in (title, description, assignee, status, progress, depends_on, blocked_reason)
             ):
                 raise ValueError("认领和删除仅需 task_id")
             if action == "delete":
@@ -2172,6 +2246,13 @@ class TeamManager:
                 if not isinstance(title, str) or not title.strip():
                     raise ValueError("任务标题不能为空")
                 task["title"] = title.strip()
+            if description is not None:
+                if not isinstance(description, str) or len(description) > 4000:
+                    raise ValueError("任务说明必须是 4000 字以内的字符串")
+                if description.strip():
+                    task["description"] = description.strip()
+                else:
+                    task.pop("description", None)
             if status is not None:
                 if status not in ("pending", "in_progress", "completed", "blocked"):
                     raise ValueError("状态应为 pending / in_progress / completed / blocked")
@@ -2207,13 +2288,20 @@ class TeamManager:
                 receipt.update(changed=False, outcome="already_completed" if status == "completed" else "unchanged")
                 if any(m["team_task_id"] == task_id for m in outbox.values()):
                     receipt["notification"] = "queued"
+                elif task.get("report_mail_id"):
+                    receipt["notification"] = "sent"
                 return receipt
             if previous and previous["status"] == "completed":
                 raise ValueError("任务已完成并锁定")
             if task["status"] == "completed":
                 task.update(completed_by=actor, completed_by_window=window_id, completed_at=now)
+                if report is not None:
+                    self._record_completion_report(task, window_id, actor, now, key, outbox)
             if task["window"] != (previous or {}).get("window", ""):
                 self._record_assignment(task, previous, window_id, actor, now, key, outbox)
+            elif task_id in outbox and (description is not None or title is not None):
+                # 前置项尚未完成或等待补投时，更新同一封邮件，保留其去重编号。
+                outbox[task_id] = {**outbox[task_id], **self._assignment_text(task)}
             if task["status"] == "completed":
                 outbox.pop(task_id, None)
                 task.pop("assignment_mail_id", None)
@@ -2258,8 +2346,8 @@ class TeamManager:
             for delivery_key, mail in list(outbox.items()):
                 try:
                     delivered = self._deliver_assignment(key, path, self._task_lists[key], delivery_key)
-                    if not delivered and mail["team_task_id"] == task_id:
-                        continue
+                    if delivery_key in (task_id, f"{task_id}:report"):
+                        receipt["notification"] = "sent" if delivered else "waiting"
                 except OSError as exc:
                     logger.warning(f"[TeamTask] {mail['team_task_id']} 的通知等待重试: {exc}")
                     if mail["team_task_id"] == task_id:

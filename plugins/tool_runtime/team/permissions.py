@@ -42,6 +42,14 @@ class TeamPermissions:
             req = self._pending.get(token)
             return req is not None and not req.ready.is_set() and time.monotonic() < req.expires and self._active(req)
 
+    def fail_delivery(self, token: str, reason: str) -> None:
+        """停止或投递失败只允许拒绝，不能覆盖已经给出的决定。"""
+        with self._team._data_lock:
+            req = self._pending.get(token)
+            if req is not None and not req.ready.is_set():
+                req.decision = (False, reason)
+                req.ready.set()
+
     def allows_cached_approval(self, session: str) -> bool:
         """仅普通会话和当前 Leader 能复用人工授权，成员加入团队前的授权不能带入。"""
         team = self._team

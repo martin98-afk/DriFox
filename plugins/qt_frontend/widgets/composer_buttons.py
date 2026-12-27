@@ -36,7 +36,28 @@ class ComposerButton(QToolButton):
     def sizeHint(self):
         if self.layout():
             return self.layout().sizeHint()
+        if self.text() and getattr(self, "_inline_caption", False):
+            return QSize(32 + self.fontMetrics().horizontalAdvance(self.text()), 28)
         return QSize(28, 28)
+
+    def sync_plugin_caption(self, has_recipient: bool):
+        """插件可为普通输入和指定收件人的输入提供短标签。空间不足时只绘图标。"""
+        info = self._plugin_input_info
+        options = info.metadata or {}
+        caption = options.get("inline_label")
+        if not caption:
+            return
+        alternate = has_recipient and options.get("recipient_label")
+        label = str(alternate or caption)
+        if label == self.text():
+            return
+        self._inline_caption = True
+        self.setMaximumWidth(16777215)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setText(label)
+        self.setAccessibleName(label)
+        self.setToolTip(label if alternate else info.tooltip or label)
+        self.updateGeometry()
 
     def minimumSizeHint(self):
         if self.layout():
@@ -84,8 +105,13 @@ class ComposerButton(QToolButton):
                 painter.setOpacity(0.78 + 0.22 * hover)
             icon = self.icon()
             size = self.iconSize().width()
-            inset = (self.width() - size) // 2
-            icon.paint(painter, inset, inset, size, size, Qt.AlignCenter, QIcon.Normal)
+            text = self.text() if getattr(self, "_inline_caption", False) else ""
+            show_label = bool(text) and self.width() >= self.sizeHint().width()
+            x = 6 if show_label else (self.width() - size) // 2
+            icon.paint(painter, x, (self.height() - size) // 2, size, size, Qt.AlignCenter, QIcon.Normal)
+            if show_label:
+                painter.setPen(qcolor_from_token(Colors.TEXT_ACCENT if hover > 0.5 else Colors.TEXT_PRIMARY))
+                painter.drawText(self.rect().adjusted(x + size + 4, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
 
 
 class AttachmentButton(ComposerButton):

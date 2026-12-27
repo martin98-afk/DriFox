@@ -79,13 +79,13 @@ def runtime_options() -> list[dict[str, str]]:
     return [{"value": driver.id, "label": driver.label} for driver in _available().values()]
 
 
-def resolve_runtime(session) -> AgentRuntime:
+def resolve_runtime(session, *, override: str = "") -> AgentRuntime:
     meta = getattr(session, "metadata", None)
-    selected = meta.get("agent_runtime") if isinstance(meta, dict) else None
+    selected = override or (meta.get("agent_runtime") if isinstance(meta, dict) else None)
     if not selected:
         # 基础服务可能因新增配置项需要重新装载，旧版没有这个设置。
         setting = getattr(base_settings(), "llm_agent_runtime", None)
-        selected = setting.value if setting is not None else BUILTIN.id
+        selected = (setting.value or setting.defaultValue) if setting is not None else BUILTIN.id
     if not selected or selected == BUILTIN.id:
         return BUILTIN
     if isinstance(selected, str):

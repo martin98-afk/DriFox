@@ -23,7 +23,9 @@
   "capabilities": [
     "agent.read",
     "team.read",
+    "service.fox-runtime:permissions",
     "team.member.open",
+    "team.session",
     "ui.notify",
     "team.send",
     "team.manage",

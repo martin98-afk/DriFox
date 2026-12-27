@@ -1,6 +1,6 @@
 """在发起工具调用的会话上等待 Leader 的一次性决定，不依赖前端或选中窗口。"""
 
-from concurrent.futures import Future
+from contextlib import ExitStack
 from copy import deepcopy
 import json
 import re
@@ -39,13 +39,16 @@ def review_member_tool(executor, member, tool_name, arguments, *, cancelled, dea
 
         backend = getattr(executor, "_backend", None)
         proposed = deepcopy(arguments)
-        workdir = ""
+        workdir = None
 
         def send(token, leader, run, role):
             nonlocal workdir
             if backend is None or teams() is not team or not team.permissions.can_deliver(token):
                 return False
-            workdir = str(backend.get_session_workdir(member) or "")
+            current = str(backend.get_session_workdir(member) or "")
+            if workdir is not None and current != workdir:
+                return False
+            workdir = current
             sender = tools_team_members.member_label(role, member)
             data = {"tool": tool_name, "arguments": _redact(proposed), "workdir": workdir}
             if context and context.get("user_goal"):
@@ -75,38 +78,40 @@ def review_member_tool(executor, member, tool_name, arguments, *, cancelled, dea
                 reply_options={},
             )
 
-        def deliver(token, *args):
-            # 会话运行器必须在事件循环所属线程启动。否则结束回调可能先于流式收尾，
-            # 令服务快照永远处于 running，后续请求全部滞留在空闲 Leader 的队列里。
-            if dispatch.is_owner_thread():
-                return send(token, *args)
-            sent = Future()
+        def deliver(token, leader, run, role):
+            def fail(reason):
+                team.permissions.fail_delivery(token, reason)
 
             def on_owner():
-                if not sent.set_running_or_notify_cancel():
-                    return
                 try:
-                    sent.set_result(not cancelled() and time.monotonic() < expires and send(token, *args))
+                    if not cancelled() and not send(token, leader, run, role):
+                        fail("未能将权限请求送达 Leader")
                 except Exception as exc:
-                    sent.set_exception(exc)
+                    logger.warning(f"[TeamPermission] 审批投递失败: {type(exc).__name__}")
+                    fail("Leader 审批服务不可用")
 
-            dispatch.post(on_owner)
-            while not cancelled() and time.monotonic() < expires:
-                if teams() is not team or not team.permissions.can_deliver(token):
-                    # 极快的答复可能先于 Future 到达；由 request 在同一把锁内作最终裁定。
-                    sent.cancel()
-                    return True
-                try:
-                    return sent.result(timeout=0.1)
-                except TimeoutError:
-                    if sent.done():
-                        return sent.result()
-            sent.cancel()
-            return False
+            # 先订阅再投递，覆盖最后一次排空之后入队、下一轮开始前的间隙。
+            watch = getattr(backend, "watch_internal_delivery", None)
+            if callable(watch):
+                cleanup.callback(
+                    watch(
+                        leader,
+                        f"team-mail:{token}",
+                        retry=lambda: dispatch.post(on_owner),
+                        stopped=lambda: fail("Leader 已停止本轮审批"),
+                    )
+                )
+            # 只有事件循环所属线程可以启动会话。由同一待决请求负责唤醒和超时。
+            if dispatch.is_owner_thread():
+                on_owner()
+            else:
+                dispatch.post(on_owner)
+            return True
 
-        result = team.permissions.request(
-            member, deliver=deliver, deadline=expires, cancelled=lambda: cancelled() or teams() is not team
-        )
+        with ExitStack() as cleanup:
+            result = team.permissions.request(
+                member, deliver=deliver, deadline=expires, cancelled=lambda: cancelled() or teams() is not team
+            )
         # 只允许原调用继续。比较脱敏前的完整参数，不能把对旧工作目录的批准转给新目录。
         if (
             result

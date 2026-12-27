@@ -79,6 +79,12 @@ class TeamRun:
                 if token in self.tickets:
                     continue
                 self.tickets.append(token)
+                if len(self.tickets) == 3:
+                    # 第三份申请已进入 Leader 上下文，切回来后才发第一个字节。
+                    write(self.root / "third-ready", "1")
+                    start = monotonic()
+                    while not (self.root / "leader-returned").exists() and monotonic() - start < 15:
+                        sleep(0.025)
                 allow = len(self.tickets) in (1, 4, 6)
                 return _tool(
                     "call_" + token,
@@ -133,14 +139,20 @@ class TeamRun:
         handler.reply = "已收到。"
 
 
-def _mail_view(chat, match):
+def _mail_quotes(chat):
     for i in range(chat.chat_layout.count()):
         card = chat.chat_layout.itemAt(i).widget()
-        data = getattr(card, "_content_data", None)
-        if isinstance(data, list) and any(b.get("custom_type") == "team_mail" and match(b["data"]) for b in data):
-            view = card.viewer
-            if view and getattr(view, "_is_js_ready", False):
-                return view
+        blocks = getattr(card, "_content_data", None)
+        if isinstance(blocks, list):
+            for block in blocks:
+                if block.get("custom_type") == "team_mail":
+                    yield card, block["data"]
+
+
+def _mail_view(chat, match):
+    for card, data in _mail_quotes(chat):
+        if match(data) and card.viewer and getattr(card.viewer, "_is_js_ready", False):
+            return card.viewer
 
 
 def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
@@ -183,18 +195,32 @@ def _exercise_review(root, chat, manager, by, wait, change, submit, snap):
     yield from wait(lambda: (root / "decisions").is_file() and (root / "decisions").read_text() == "2", "two decisions")
     yield 600
     yield from request(2)
-    yield from result(2)
-    yield from wait(lambda: (root / "decisions").read_text() == "3", "one-time decision")
-    assert not prompted and not manager.permissions._pending
+    yield from wait(lambda: (root / "third-ready").exists(), "leader before first token")
     assert chat._current_session_id == by["build"]
     yield from change(by["leader"])
-    yield from wait(lambda: not chat._is_streaming, "leader settled")
 
-    # 同一轮里第二位申请人的详情和跳转必须指向他自己的会话。
     def review_view():
         return _mail_view(chat, lambda data: data.get("review") and data.get("from_window") == by["plan"])
 
+    # 不能把第 3 份申请刷到第 1、2 份所在的回复卡上。
+    def visible_reviews():
+        return [data["from_window"] for _, data in _mail_quotes(chat) if data.get("review")]
+
+    expected = [by["build"], by["plan"], by["build"]]
+    try:
+        yield from wait(lambda: review_view() and visible_reviews() == expected, "three pending quotes", 8)
+        assert chat._is_streaming and len(manager.permissions._pending) == 1
+        yield 400
+        snap("before-reply")
+    finally:
+        write(root / "leader-returned", "1")
+    yield from result(2)
+    yield from wait(lambda: (root / "decisions").read_text() == "3", "one-time decision")
+    assert not prompted and not manager.permissions._pending
+    yield from wait(lambda: not chat._is_streaming, "leader settled")
+    # 同一轮里第二位申请人的详情和跳转必须指向他自己的会话。
     yield from wait(review_view, "review quote ready")
+    assert visible_reviews() == expected
     yield 450
     snap("leader")
     selector = (
@@ -505,6 +531,7 @@ def drive_team(root, chat, tm, wait):
                 "approved": 3,
                 "acting_leader": True,
                 "details_and_sender": True,
+                "switch_before_first_token": True,
                 "denied": 3,
                 "background_write": True,
                 "concurrent": True,

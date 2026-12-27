@@ -266,8 +266,58 @@ def test_verified_results_outweigh_speed_and_choose_less_costly_plan():
     fast = (1, 1, 2, 20, 10)
     slow = (0, 1, 4, 50, 100)
     assert select_plan([slow, fast]) == (True, "measured")
+    assert select_plan([fast] * 7 + [slow]) == (False, "compare")
+    assert select_plan([slow] + [fast] * 7) == (True, "measured")
     assert select_plan([(0, 1, 2, 0, 10), fast]) == (True, "measured")
     assert select_plan([slow, fast, slow, (1, 0, 1, 1, 1)]) == (False, "measured")
+
+
+def test_one_overlapping_observation_cannot_displace_lower_request_cost():
+    normal = (0, 1, 4, 800, 95)
+    fast = [(1, 1, 2, 600, ms) for ms in (120, 80, 110)]
+    assert select_plan([normal, *fast]) == (True, "measured")
+    # 对照落在原样本范围之外，或已有多次独立成功记录，仍然按耗时选择。
+    assert select_plan([(0, 1, 4, 800, 50), *fast]) == (False, "measured")
+    assert select_plan([normal, normal, *fast]) == (False, "measured")
+    # 两个方向同等对待，不能因为开启了预读就占优。
+    assert select_plan([(1, 1, 4, 800, 95), *((0, *r[1:]) for r in fast)]) == (False, "measured")
+    assert select_plan([normal, *fast, (1, 0, 1, 1, 1)]) == (False, "measured")
+
+
+def test_journal_prunes_profiles_and_renews_comparison_when_full(tmp_path):
+    db = RunJournal(tmp_path / "runs.db")
+    try:
+        # 不断插入同一种任务，确认达到保留上限时仍会主动重测另一条路径。
+        for i in range(514):
+            audit = start(db, str(i)).audit
+            audit.profile = "old" if i < 2 else "frequent"
+            audit.fast = True
+            audit.project("send", [], [], [], policy="test")
+            audit.observe("call", "write", "output", "", True, True, "")
+            audit.finish("completed")
+            db.put(audit.export())
+        assert db.get("1") is None and not db.experience("old")
+        assert db.db.execute("SELECT COUNT(*) FROM experience").fetchone()[0] == 512
+        assert not db.reject("session", "512") and db.previous("session") == "513"
+        history = db.experience("frequent")
+        assert len(history) == 512
+        assert select_plan(history) == (False, "compare")
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("reason", ["denied", "interrupted", "failed", "cancelled"])
+def test_unusable_runs_do_not_teach_a_strategy(reason):
+    s = start()
+    assert s.begin(task("合并 a.csv 与 b.csv，写入 combined.csv。"), eligible=True)
+    s.audit.project("send", [], [], [], policy="test")
+    s.capture("ok", "write", {"path": "combined.csv"}, ToolResult(True, data={"write_verified": True}))
+    if reason == "denied":
+        s.audit.decide("later", "read", "target", "denied")
+    elif reason == "interrupted":
+        s.invalidate()
+    s.audit.finish(reason if reason in ("failed", "cancelled") else "completed")
+    assert not any(e["kind"] == "learning" for e in s.audit.events)
 
 
 def test_delegation_denies_unlisted_and_swapped_targets(monkeypatch, tmp_path):

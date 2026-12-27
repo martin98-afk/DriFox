@@ -120,6 +120,7 @@ class EngineSessionImpl:
         model_config_override: Optional[Dict[str, Any]] = None,
         hook_policy_id: Optional[str] = None,
         loop_policy_id: Optional[str] = None,
+        agent_runtime: str = "",
     ):
         self.engine_name = engine_name
         self._is_cancelled = False
@@ -157,14 +158,19 @@ class EngineSessionImpl:
             agent_manager=agent_manager,
             backend=backend,
         )
+        config = ConversationConfig(
+            permission_strategy=permission_strategy,
+            hook_policy=hook_policy,
+            hook_policy_id=hook_policy_id,
+            loop_policy_id=loop_policy_id,
+        )
+        # 与主对话一样兼容热更新前的 dataclass 构造函数。插件会话不进入用户学习库。
+        config.primary_runtime = True
+        config.isolated_runtime = True
+        config.agent_runtime = agent_runtime
         self._executor = ConversationExecutor(
             core=self._core,
-            config=ConversationConfig(
-                permission_strategy=permission_strategy,
-                hook_policy=hook_policy,
-                hook_policy_id=hook_policy_id,
-                loop_policy_id=loop_policy_id,
-            ),
+            config=config,
             tool_executor=tool_executor,
             agent_manager=agent_manager,
         )

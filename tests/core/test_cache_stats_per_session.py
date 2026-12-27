@@ -121,6 +121,51 @@ def test_refresh_cache_stats_isolated_between_sessions():
     assert ring.set_cache_stats.call_args.kwargs == {}
 
 
+def test_pending_worker_keeps_only_its_session_water_until_real_usage(qtbot, monkeypatch):
+    from plugins.conversation_engine.core.workers.cache_tracker import AggregatedCacheStats
+    from plugins.qt_frontend.widgets.context_usage_ring import Animations, ContextUsageRing
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    backend = _CacheBackend()
+    holder = {"session": SimpleNamespace(session_id="a")}
+    window = _make_window(ring, backend, holder)
+    backend.by_session["a"] = _stats(0.98)
+    window._refresh_cache_stats()
+    ring.show()
+    backend.worker = _FakeWorker("a", AggregatedCacheStats())
+    window._refresh_cache_stats()
+    assert ring._cache_hit_rate == ring._water_level == 0.98
+    assert ring._cache_pending and ring._wave_timer.isActive()
+    assert ring._cache_data["read_tokens"] == 1000
+
+    # 新一轮恰好同样命中也应反馈一次；重复刷新和本轮未命中不重播。
+    backend.worker._stats = _stats(0.98)
+    window._refresh_cache_stats()
+    assert not ring._cache_pending and ring._hit_flash == 0
+    ring._step_water()
+    window._refresh_cache_stats()
+    assert ring._hit_flash > 0
+    backend.worker._stats = dict(_stats(0.75, 2), cache_hits=1, cache_misses=1)
+    window._refresh_cache_stats()
+    assert ring._hit_flash > 0
+    backend.worker._stats = dict(_stats(0.90, 3), cache_hits=2, cache_misses=1)
+    window._refresh_cache_stats()
+    assert ring._hit_flash == 0
+    backend.worker._stats = dict(_stats(0, 1, 0), cache_hits=0, cache_misses=1)
+    window._refresh_cache_stats()
+    assert ring._cache_hit_rate == 0 and not ring._wave_timer.isActive()
+
+    backend.worker._stats = _stats(0.96)
+    window._refresh_cache_stats()
+    holder["session"] = SimpleNamespace(session_id="b")
+    backend.worker = _FakeWorker("b", AggregatedCacheStats())
+    window._refresh_cache_stats()
+    assert ring._empty() and ring._water_level == 0
+    assert not ring._wave_timer.isActive()
+
+
 def test_refresh_cache_stats_ignores_worker_of_other_session():
     ring = MagicMock()
     backend = _CacheBackend()
@@ -276,6 +321,13 @@ def _make_engine(worker, backend, session_id="sess-a"):
     engine._callback_token = None
     engine._session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id=session_id))
     return engine
+
+
+def test_stop_before_first_usage_does_not_replace_last_cache_snapshot():
+    backend = _EngineBackend()
+    engine = _make_engine(_FakeWorker("sess-a", _stats(0, 0, 0)), backend)
+    engine.stop()
+    assert not backend.saved
 
 
 def test_ui_engine_error_saves_cache_stats_for_own_session():

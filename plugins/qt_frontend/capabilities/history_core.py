@@ -696,7 +696,9 @@ def _team_session(host: Any):
             return False
         return True
 
-    return {"restore": restore, "archive": archive, "enter_member": enter_member}
+    from .team_controls import team_controls
+
+    return {"restore": restore, "archive": archive, "enter_member": enter_member, **team_controls(host)}
 
 
 # ──────────────────── 注册 ────────────────────

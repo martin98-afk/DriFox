@@ -129,8 +129,10 @@ class ConversationExecutor:
         ):
             from ...registries.agent_runtime_registry import resolve_runtime
 
-            worker.agent_runtime = resolve_runtime(session)
-            worker.runtime_temporary = bool(getattr(session, "is_temp", False))
+            selected = getattr(self._config, "agent_runtime", "")
+            worker.agent_runtime = resolve_runtime(session, override=selected) if selected else resolve_runtime(session)
+            worker.runtime_isolated = bool(getattr(self._config, "isolated_runtime", False))
+            worker.runtime_temporary = worker.runtime_isolated or bool(getattr(session, "is_temp", False))
         self._current_worker = worker
         if session_ticket:
             self._current_worker._session_ticket = session_ticket

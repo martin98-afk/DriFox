@@ -112,6 +112,41 @@ def test_cache_water_moves_only_while_visible_and_enabled(qtbot, monkeypatch):
     assert water() != empty
 
 
+def test_jade_light_moves_inside_full_ball_without_touching_outer_ring(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    ring.setAttribute(Qt.WA_TranslucentBackground)
+    ring.setFocusPolicy(Qt.NoFocus)
+    ring.set_usage(38, 380, 1000)
+    ring.show()
+    empty = ring.grab().toImage()
+    for rate in (0.95, 0.98, 1.0):
+        ring.set_cache_stats(hit_rate=rate)
+        for _ in range(24):
+            ring._step_water()
+        first = ring.grab().toImage()
+        for _ in range(12):
+            ring._step_water()
+        last = ring.grab().toImage()
+        dpr = last.devicePixelRatio()
+        moving = 0
+        for y in range(last.height()):
+            for x in range(last.width()):
+                radius = ((x + 0.5) / dpr - 13) ** 2 + ((y + 0.5) / dpr - 13) ** 2
+                if radius >= 9 ** 2:
+                    assert empty.pixel(x, y) == first.pixel(x, y) == last.pixel(x, y)
+                if radius < 6 ** 2:
+                    moving += abs(first.pixelColor(x, y).green() - last.pixelColor(x, y).green()) >= 8
+        assert moving >= 8 * dpr ** 2
+    ring.set_cache_stats(hit_rate=0.02)
+    assert ring._wave_timer.isActive()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    ring.set_cache_stats(hit_rate=1.0)
+    assert not ring._wave_timer.isActive() and ring._water_level == 1.0
+    assert ring.grab().toImage() != empty
+
+
 def test_context_details_open_without_hover_and_reset(qtbot):
     ring = ContextUsageRing()
     qtbot.addWidget(ring)

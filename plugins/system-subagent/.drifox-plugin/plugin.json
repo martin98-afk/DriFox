@@ -51,6 +51,7 @@
         "service.session_storage:databases",
         "service.tool_runtime:registry",
         "service.system-subagent:runtime",
+        "service.fox-runtime:hooks",
         "service.tool_runtime:child_session"
     ],
     "config_schema": {

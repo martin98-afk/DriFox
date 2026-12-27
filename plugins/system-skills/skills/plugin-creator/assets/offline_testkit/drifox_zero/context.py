@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, contextmanager
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -103,6 +103,30 @@ class Context:
 
     def on_dispose(self, callback: Callable) -> Callable:
         return self._scope.on_dispose(callback)
+
+    def enter_context[T](self, manager: AbstractContextManager[T]) -> T:
+        """立即取得资源。异步插件统一在任务和下游退出后逆序释放。"""
+        from .capabilities.resources import enter_context
+
+        if self.closed or (self._execution is not None and self.signal.is_set()):
+            raise RuntimeError("插件已卸载")
+        return enter_context(self.on_dispose if self._execution is None else self.on_dispose_async, manager)
+
+    async def enter_async_context[T](self, manager: AbstractAsyncContextManager[T]) -> T:
+        """异步上下文管理器仅限异步插件。取得资源后即使同时卸载也保证收尾。"""
+        run = self._run()
+        if self.closed or run.signal.is_set():
+            raise RuntimeError("插件已卸载")
+        stack = AsyncExitStack()
+        value = await stack.enter_async_context(manager)
+        try:
+            if run.signal.is_set():
+                raise RuntimeError("插件正在卸载")
+            run.register(stack.aclose)
+        except BaseException:
+            await stack.aclose()
+            raise
+        return value
 
     def on_rollback(self, callback: Callable) -> None:
         """登记自己产生的副作用的撤销动作。提交时解除，正常卸载不会执行。"""

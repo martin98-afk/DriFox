@@ -3,12 +3,13 @@
 from collections import Counter, defaultdict
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QRect, QSize, Qt
+from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -32,6 +33,30 @@ def session_id(window):
     return getattr(session, "session_id", "") or ""
 
 
+def _permission_reader():
+    try:
+        from collections.abc import Mapping
+
+        from drifox_zero.sdk import pool_for
+
+        pool = pool_for(surface="ui") if callable(pool_for) else None
+        key = "service.fox-runtime:permissions"
+        if isinstance(pool, Mapping) and key in pool:
+            return pool[key]
+    except Exception:
+        pass
+    return None
+
+
+def _member_detail(reader, sid):
+    try:
+        if reader and (row := reader(sid)):
+            return f"最近一次 Fox 运行 · 许可 {row['approved']} 次 · 拒绝 {row['denied']} 次"
+    except Exception:
+        pass
+    return ""
+
+
 def button(parent, text, action):
     widget = QPushButton(text, parent)
     widget.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -51,13 +76,75 @@ class MemberDrawer(TeamMemberTray):
         self.back.setAccessibleName("返回发起会话")
         self.layout().insertWidget(0, self.back)
         self.can_return = False
+        self.progress = QLabel(self)
+        self.progress.setObjectName("teamProgress")
+        self.progress.hide()
+        self.layout().addWidget(self.progress)
+        self._room = 0
+        self._version = None
+        self._read = None
+        self._updates = QTimer(self)
+        self._updates.setInterval(1000)
+        self._updates.timeout.connect(self._progress)
+
+    def bind(self, team_id, members, current, collapsed):
+        if team_id != self.team_id:
+            self._version = None
+            self.progress.clear()
+            self.progress.hide()
+        super().bind(team_id, members, current, collapsed)
+        if self.isVisible():
+            self._progress()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._progress()
+        self._updates.start()
+
+    def hideEvent(self, event):
+        self._updates.stop()
+        super().hideEvent(event)
+
+    def _progress(self):
+        if not self.current:
+            return
+        try:
+            if self._read is None:
+                from drifox_zero.sdk import caps_for
+
+                factory = caps_for("team.read", plugin="system-team", surface="ui")
+                if not factory:
+                    return
+                self._read = factory()
+            counts = self._read.get_team_progress(self.current, self._version)
+            if not counts or counts["run_id"] != self.team_id:
+                return
+        except Exception:
+            self._read = self._version = None
+            self.progress.hide()
+            return
+        self._version = counts["version"]
+        total, done, blocked = counts["total"], counts["completed"], counts["blocked"]
+        text = f"已完成 {done}/{total}" if total else ""
+        if blocked:
+            text += f"  ·  {blocked} 受阻"
+        self.progress.setText(text)
+        self.progress.setToolTip(text)
+        color = Colors.WARNING if blocked else Colors.TEXT_SECONDARY
+        self.progress.setStyleSheet(f"background:transparent;color:{color};padding:0 6px;{font_size_css(12)}")
+        self._layout_progress()
+
+    def _layout_progress(self):
+        self.progress.setVisible(bool(self.progress.text()) and self._room >= 300 + self.progress.sizeHint().width())
 
     def set_context(self, width, available, queue_open):
         self.back.setVisible(self.can_return)
         self.back.setText("发起会话" if available > 460 else "")
         self.back.setToolTip("返回发起会话")
         reserved = self.back.sizeHint().width() + 3 if self.can_return else 0
-        super().set_context(width, available - reserved, queue_open)
+        self._room = available - reserved
+        self._layout_progress()
+        super().set_context(width, self._room, queue_open)
 
 
 class _RunDelegate(QStyledItemDelegate):
@@ -156,6 +243,11 @@ class OriginDrawer(QFrame):
         self.toggle = button(self, "", self._toggle)
         self.toggle.setCheckable(True)
         head.addWidget(self.toggle)
+        self.resume = button(self, "回到团队", self._open)
+        self.resume.setObjectName("resumeTeam")
+        self.resume.setIcon(AppIcon.CHEVRON_RIGHT_MED.qicon())
+        self.resume.setLayoutDirection(Qt.RightToLeft)
+        head.addWidget(self.resume)
         self.alert = button(self, "", self._attention)
         self.alert.setObjectName("teamAlert")
         self.strip = QFrame(self)
@@ -284,6 +376,10 @@ class OriginDrawer(QFrame):
         full = self.expanded and not queue_open
         self.toggle.setChecked(full)
         info = next(iter(self.runs.values()))
+        quick = len(self.runs) == 1 and bool(info["leader"]) and not full and available > 320 and not queue_open
+        self.resume.setVisible(quick)
+        if quick:
+            available -= self.resume.sizeHint().width() + 6
         title = f"我的团队 {len(self.runs)}"
         if len(self.runs) == 1 and available > 300:
             title = info["title"] + " · " + info["state"]
@@ -382,6 +478,7 @@ class TeamDrawers:
         counts = Counter(str(m.get("agent_name") or "") for m in records)
         cur_sid = session_id(self.host.get_current_window())
         members = []
+        reader = _permission_reader() if hasattr(Member, "detail") else None
         for m in sorted(records, key=lambda x: str(x.get("agent_name") or "") != "leader"):
             role = str(m.get("agent_name") or "")
             mid = str(m.get("window_id") or "")
@@ -389,7 +486,11 @@ class TeamDrawers:
                 continue
             name = role if counts[role] == 1 else f"{role} · {mid[:6]}"
             state = self._session_state(mid)
-            members.append(Member(window_id=mid, role=role, name=name, state=state))
+            fields = {}
+            if detail := _member_detail(reader, mid):
+                fields["detail"] = detail
+            if callable(Member):
+                members.append(Member(window_id=mid, role=role, name=name, state=state, **fields))
         return tuple(members)
 
     def _origin_session(self, rid: str) -> str:

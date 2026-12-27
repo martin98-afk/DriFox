@@ -14,7 +14,7 @@ import inspect
 import logging
 from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial, wraps
 from types import CoroutineType, FunctionType
@@ -426,6 +426,14 @@ class CapabilityPool(Mapping):
         if self._scope is None:
             raise RuntimeError("只有绑定插件的能力池能登记清理动作")
         return self._scope.on_dispose(callback)
+
+    def enter_context[T](self, manager: AbstractContextManager[T]) -> T:
+        """资源的生存期与当前插件或分支一致。"""
+        from drifox_zero.capabilities.resources import enter_context
+
+        if self._scope is None or self._scope.closed:
+            raise RuntimeError("只有有效的插件作用域能管理资源")
+        return enter_context(self.on_dispose, manager)
 
     def hold_reload(self) -> Callable[[], None]:
         """延后本服务的源码热更新，返回可提前调用的幂等释放函数。"""

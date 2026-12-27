@@ -1,0 +1,321 @@
+"""通过真实的能力池和 AgentEngine 验证可选服务、权限、子任务和换代。"""
+
+import importlib
+import json
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+from drifox_zero import sdk
+from drifox_zero.capabilities.registry import CapabilityRegistry
+from drifox_zero.loaders import service_loader
+from fox_runtime.adaptive import AdaptiveAudit, DelegatedLease
+from fox_runtime.observations import SECTIONS, RuntimeViews
+from plugins.conversation_engine.contracts.agent_runtime import AgentStep, AgentTurn
+from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.conversation_engine.registries import agent_runtime_registry as runtimes
+from plugins.qt_frontend.main_widget import _mw_team_runtime
+
+PREFIX = "service.fox-runtime:"
+NAME = "fox-runtime"
+PATH = Path(__file__).resolve().parents[2] / "plugins" / NAME
+
+
+@pytest.fixture
+def services(monkeypatch):
+    runtimes.runtime_options()
+    driver = runtimes.AgentRuntimeRegistry.get_instance().drivers()[NAME]
+    manifest = json.loads((PATH / ".drifox-plugin/plugin.json").read_bytes())
+    plugin = NS(name=NAME, path=PATH, manifest=manifest)
+    registry = CapabilityRegistry()
+    declared = {PREFIX + name for name in (*SECTIONS, "describe", "subscribe")}
+    pool = registry.build_pool(plugin="probe", host=None, surface="default", declared=declared)
+    assert PREFIX + "summary" not in pool
+
+    def load():
+        service_loader._load(registry, plugin, standalone=True)
+
+    def unload():
+        service_loader._unload(registry, NAME)
+
+    try:
+        load()
+        monkeypatch.setitem(
+            driver.run.__func__.__globals__, "caps_for", lambda cap, **_: pool[cap] if cap in pool else None
+        )
+        yield driver, pool, load, unload, registry
+    finally:
+        registry.clear()
+
+
+def make_turn(sid="private-session", *, task="", infer=None, temporary=False):
+    return AgentTurn(
+        sid,
+        infer or (lambda: AgentStep("answer")),
+        lambda: False,
+        lambda: False,
+        lambda: False,
+        temporary=temporary,
+        turn_id=task,
+    )
+
+
+def test_service_lifecycle_reload_and_manifest(services):
+    driver, pool, load, unload, registry = services
+    restricted = registry.build_pool(plugin="other", host=None, surface="default", declared={PREFIX + "summary"})
+    assert PREFIX + "hooks" not in restricted and PREFIX + "summary" in restricted
+    desc = pool[PREFIX + "describe"]()
+    assert len(desc["native_hooks"]) == 16 and len(desc["bound_hooks"]) == 14
+    assert "session_start" not in desc["bound_hooks"]
+    sid = "private-session"
+    driver.run(make_turn(temporary=True))
+    assert pool[PREFIX + "summary"](sid) is None
+    driver.run(make_turn())
+    assert restricted[PREFIX + "summary"](sid)["status"] == "completed"
+    assert pool[PREFIX + "summary"]("elsewhere") is None
+    old = pool[PREFIX + "summary"]
+    load()
+    assert pool[PREFIX + "describe"]()["generation"] != desc["generation"]
+    assert pool[PREFIX + "summary"](sid) is None
+    driver.run(make_turn())
+    assert pool[PREFIX + "summary"](sid)["steps"] == 1
+    unload()
+    assert PREFIX + "summary" not in pool
+    with pytest.raises(PermissionError):
+        old(sid)
+    driver.run(make_turn())
+
+
+def test_scoped_events_are_consumable_without_grant_or_content(services):
+    driver, pool, *_ = services
+    sid, task, agent = "private-session", "secret-task", "secret-role"
+    grant = driver.delegate(sid, task, agent, {"secret-tool"})
+
+    def infer():
+        assert pool[PREFIX + "summary"](sid, task_id=task)["status"] == "running"
+        assert grant.begin(grant.identity, "secret-call", "secret-tool", "secret-target")
+        assert grant.approve(grant.identity, "secret-call", "secret-tool", "secret-target", "secret-target")
+        assert not grant.approve(grant.identity, "secret-call", "secret-tool", "secret-target", "secret-target")
+        grant.audit.result("secret-call", "secret-tool", True, "secret-content", [], [])
+        grant.audit.project("send", [], [("tool", "secret-call", "secret-content", 21)], [], policy="private")
+        grant.audit.answer("secret-answer")
+        return AgentStep("answer")
+
+    driver.run_child(make_turn(task=task, infer=infer), grant)
+    rows = {key: pool[PREFIX + key](sid, task_id=task) for key in SECTIONS}
+    assert "secret" not in json.dumps(rows) and "private" not in json.dumps(rows)
+    assert rows["permissions"]["consumed"] == rows["permissions"]["approved"] == 1
+    assert rows["context"]["estimated_request_tokens"] == 21
+    assert rows["evidence"]["edges"] == 2
+    assert pool[PREFIX + "summary"](sid) is None
+    events = rows["hooks"]["events"]
+    names = [e["event"] for e in events]
+    assert names == [
+        "delegation_start",
+        "run_start",
+        "before_model",
+        "approval_requested",
+        "approval_resolved",
+        "before_tool",
+        "after_tool",
+        "before_context",
+        "after_context",
+        "after_model",
+        "run_end",
+        "delegation_end",
+    ]
+    read = pool[PREFIX + "hooks"]
+    events[0]["event"] = "mutated"
+    assert read(sid, task_id=task)["events"][0]["event"] == "delegation_start"
+    assert not read(sid, task_id=task, after=events[-1]["seq"])["events"]
+    driver.run_child(make_turn(task=task), grant)
+    prior = rows["lineage"]["run_id"]
+    assert read(sid, task_id=task, after=999, run_id=prior)["reset"]
+    assert pool[PREFIX + "lineage"](sid, task_id=task)["parent_run_id"] == prior
+    grant.close()
+    with pytest.raises(PermissionError):
+        driver.run_child(make_turn(task=task), grant)
+
+
+def test_hook_subscription_is_optional_and_disposed(services, monkeypatch):
+    driver, pool, load, *_ = services
+    ticks = []
+
+    def timer(fn, interval, *, repeat):
+        assert interval > 0 and repeat
+        ticks.append(fn)
+        return Mock()
+
+    monkeypatch.setitem(vars(sdk), "MainTimer", timer)
+    received = []
+    subscribe = pool[PREFIX + "subscribe"]
+    disconnect = subscribe("s", received.append)
+    subscribe("s", lambda _: 1 / 0)
+    driver.run(make_turn("s"))
+    assert not received
+    ticks[0]()
+    ticks[0]()
+    assert len(received) == 1 and received[0]["events"][-1]["event"] == "run_end"
+    driver.run(make_turn("s"))
+    ticks[0]()
+    assert len(received) == 2 and received[-1]["reset"]
+    disconnect()
+    disconnect()
+    driver.run(make_turn("s"))
+    ticks[0]()
+    assert len(received) == 2
+    subscribe("s", received.append)
+    load()
+    ticks[0]()
+    assert len(received) == 2
+
+
+@pytest.mark.parametrize("terminal", ["run_cancelled", "run_error"])
+def test_failed_and_cancelled_hook_without_exception_text(services, terminal):
+    driver, pool, *_ = services
+
+    def infer():
+        if terminal == "run_error":
+            raise ValueError("private-text")
+        return None
+
+    turn = make_turn(infer=infer)
+    if terminal == "run_error":
+        with pytest.raises(ValueError, match="private-text"):
+            driver.run(turn)
+    else:
+        turn._cancelled = lambda: True
+        driver.run(turn)
+    row = pool[PREFIX + "hooks"](turn.session_id)
+    assert [r["event"] for r in row["events"]][-1] == terminal
+    assert "private-text" not in json.dumps(row)
+
+
+def test_bounded_snapshot_and_independent_service_instances():
+    views = RuntimeViews()
+    other = RuntimeViews()
+    try:
+        for i in range(128):
+            grant = DelegatedLease(str(i), "t", "role", {"read"})
+            views.attach(grant.audit, False)
+        grant = DelegatedLease("128", "t", "role", {"read"})
+        views.attach(grant.audit, False)
+        assert not views.reader("summary")("0")
+        assert not other.reader("summary")("128")
+        for _ in range(270):
+            grant.audit.hook("after_model")
+        row = views.reader("hooks")("128")
+        assert row and row["truncated"] and len(row["events"]) == 256
+        views.close()
+        assert not views.reader("summary")("128")
+    finally:
+        views.close()
+        other.close()
+
+
+@pytest.mark.parametrize("runtime", ["fox-runtime", "builtin"])
+def test_explicit_parent_choice_for_members_and_children(runtime, services, monkeypatch):
+    _, pool, *_ = services
+    session = NS(metadata={"agent_runtime": runtime}, is_temp=False)
+    team = NS(get_leader_window_id=lambda run_id: "", origin_session=lambda run_id: "parent")
+    backend = NS(get_current_session=lambda sid: session if sid == "parent" else None)
+    assert _mw_team_runtime(team, backend, "run") == runtime
+    team.get_leader_window_id = lambda run_id: "leader"
+    assert _mw_team_runtime(team, backend, "run", "parent") == runtime
+    assert _mw_team_runtime(team, backend, "run") == ""
+    child = SubAgentExecutor("t", "role", "task", {}, None, tool_executor=NS(_backend=backend))
+    child._task_session_id = "parent"
+    child._runtime_grant = child._delegate([])
+    monkeypatch.setattr(child, "_serialize_for_api", lambda *a: NS(messages=[]))
+    monkeypatch.setattr(child, "_make_api_call", lambda *a: ("正文", [], "思考"))
+    monkeypatch.setattr(child, "_resolve_round_limit", lambda: 2)
+    hook = Mock()
+    monkeypatch.setattr(child, "_trigger_hook_sync", hook)
+    assert child._execute_agent_loop([], [], {}) == "正文"
+    assert [c.args[0] for c in hook.call_args_list] == ["PreAssistantMessage", "PostAssistantMessage"]
+    row = pool[PREFIX + "summary"]("parent", task_id="t")
+    assert bool(row) == (runtime == NAME)
+    if row:
+        assert row["steps"] == 1
+        assert isinstance(child._runtime_grant, DelegatedLease)
+        child._runtime_grant.close()
+
+
+def test_denial_cannot_be_upgraded_to_lease():
+    grant = DelegatedLease("s", "t", "role", {"read"})
+    with pytest.raises(PermissionError):
+        grant.bind("s", "other")
+    assert grant.begin(grant.identity, "call", "read", "target")
+    grant.deny("call", "read", "target")
+    assert not grant.approve(grant.identity, "call", "read", "target", "target")
+
+
+def test_consumer_hints_disappear_when_service_is_revoked(services, monkeypatch):
+    driver, pool, _, unload, _ = services
+    from plugins.agent_trace.ui.trace_card import _fox_status
+
+    team = importlib.import_module("plugins.system-team.ui.drawer")
+    subagent = importlib.import_module("plugins.system-subagent.ui.session_card")
+    monkeypatch.setitem(vars(sdk), "pool_for", lambda **kw: pool)
+    driver.run(make_turn("s"))
+    grant = driver.delegate("s", "task", "role", set())
+    driver.run_child(make_turn("s", task="task"), grant)
+    assert "Fox" in _fox_status("s")
+    assert "Fox" in team._member_detail(team._permission_reader(), "s")
+    assert "delegation_end" in subagent._runtime_hint("s", "task")
+    assert not subagent._runtime_hint("other", "task")
+    unload()
+    assert not _fox_status("s")
+    assert not team._member_detail(team._permission_reader(), "s")
+    assert not subagent._runtime_hint("s", "task")
+
+
+def test_host_denial_never_enters_tool_execution(services, monkeypatch, tmp_path):
+    driver, pool, *_ = services
+    session = NS(metadata={"agent_runtime": NAME}, is_temp=False)
+    executor = NS(
+        _backend=NS(get_current_session=lambda sid: session),
+        runtime_target=lambda sid, name: ("role", str(tmp_path), name),
+        execute=Mock(),
+    )
+    child = SubAgentExecutor("task", "role", "work", {}, None, tool_executor=executor)
+    child._task_session_id = "s"
+    child._runtime_grant = child._delegate([{"function": {"name": "read"}}])
+    monkeypatch.setattr(child, "_check_ui_tool_permission", lambda *a: "deny")
+    monkeypatch.setattr(child, "_serialize_for_api", lambda *a: NS(messages=[]))
+    calls = iter(
+        [("", [dict(id="r", function=dict(name="read", arguments={"path": "private.py"}))], ""), ("已拒绝", [], "")]
+    )
+    monkeypatch.setattr(child, "_make_api_call", lambda *a: next(calls))
+    monkeypatch.setattr(child, "_trigger_hook_sync", Mock())
+    monkeypatch.setattr(child, "_resolve_round_limit", lambda: 3)
+    assert child._execute_agent_loop([], [], {}) == "已拒绝"
+    executor.execute.assert_not_called()
+    row = pool[PREFIX + "permissions"]("s", task_id="task")
+    assert row["requested"] == row["denied"] == 1
+    assert row["approved"] == row["consumed"] == 0
+    events = [e["event"] for e in pool[PREFIX + "hooks"]("s", task_id="task")["events"]]
+    assert "approval_resolved" in events and "before_tool" not in events and "after_tool" not in events
+
+
+def test_strategy_and_evidence_show_only_counters(services):
+    driver, pool, *_ = services
+
+    def infer():
+        assert isinstance(turn.audit, AdaptiveAudit)
+        turn.audit.plan("private-profile", ["private-file"], set(), False)
+        turn.audit.reused("secret")
+        turn.audit.project("send", [], [], [], policy="private-policy")
+        turn.audit.observe("secret", "write", "secret", "secret", True, True, "")
+        turn.audit.assess(True, True)
+        return AgentStep("answer")
+
+    turn = make_turn("s", infer=infer)
+    driver.run(turn)
+    strategy = pool[PREFIX + "strategy"]("s")
+    evidence = pool[PREFIX + "evidence"]("s")
+    assert strategy["reused"] == 1 and strategy["accelerated"]
+    assert evidence["verified"] == 1
+    assert all(value not in json.dumps([strategy, evidence]) for value in ("private", "secret"))

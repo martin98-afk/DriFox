@@ -1726,7 +1726,12 @@ def group_messages_for_display(
 
 
 def _flush_orphan_quotes(batches: List[List[Dict[str, Any]]], pending: List[Dict[str, Any]]) -> None:
-    """孤儿信（前后没有非工具流 assistant 紧邻）保持 user / assistant 批次交替。"""
+    """尚无回复正文时也保持来信的回复边界，避免下一次补写覆盖上一张卡。"""
+    if any(proj.get("_team_quote") for proj in pending):
+        # 相邻团队来信共享下一段回复。即使还没收到第一个 token，也必须先给它们独立的批次。
+        batches.append(list(pending))
+        pending.clear()
+        return
     for proj in pending:
         if batches and batches[-1] and batches[-1][0].get("role") != "user":
             batches[-1].append(proj)

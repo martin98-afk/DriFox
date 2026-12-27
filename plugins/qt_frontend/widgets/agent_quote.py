@@ -182,11 +182,7 @@ def render_agent_quote(
     who = escape(label)
     status = f'<span class="smp-verb">{escape(description)}</span>'
     if answered is not None:
-        status = (
-            '<span class="smp-tag answered">已回复</span>'
-            if answered
-            else '<span class="smp-tag">待回复</span>'
-        )
+        status = '<span class="smp-tag answered">已回复</span>' if answered else '<span class="smp-tag">待回复</span>'
     body_html = _render_inline_body(body)
     expanded = "false" if collapsed or len(body) > 160 or body.count("\n") >= 4 else "true"
     first_line = body.partition("\n")[0].strip()

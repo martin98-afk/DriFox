@@ -163,3 +163,34 @@ def test_finish_does_not_finalize_next_queued_mail_in_the_previous_turn(members,
     assert not members.get_pending_tasks("window")
     assert ui._current_team_mail["mail"]["id"] == second
     assert ui._team_processing
+
+
+@pytest.mark.parametrize("mid", ["window", "background"])
+def test_failed_model_pauses_unanswered_mail_and_releases_member(members, qapp, mid):
+    ui = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    ui._current_session_id = "window"
+    ui._team_processing_sessions = {mid}
+    ui._is_streaming = False
+    ui._get_team_manager = lambda: members
+    ui._session_is_running = lambda _: False
+    ui.backend = SimpleNamespace(
+        get_current_session=lambda mid: SimpleNamespace(messages=[])
+    )
+    ui._check_and_process_pending = Mock()
+    token = send(members, mid, "未收到回复")
+    (mail,) = members.get_pending_tasks(mid)
+    assert members.mark_mail_running(token, mid)
+    members.set_member_runtime_status(mid, "busy")
+    ui._team_mail_ctx = {mid: {"mail": mail}}
+    ui._on_team_session_terminal(mid, "error")
+    ui._on_team_session_terminal(mid, "error")
+    assert not ui._team_processing_sessions and not ui._team_mail_ctx
+    assert not members.get_running_tasks(mid)
+    assert [m["id"] for m in members.get_pending_tasks(mid)] == [token]
+    assert members.get_member_runtime_status(mid) == "idle"
+    assert mid in ui._team_mail_errors
+    ui._check_and_process_pending.assert_not_called()
+    ui._current_session_id = mid
+    ui._is_destroyed = False
+    ui._on_error_retry_requested()
+    ui._check_and_process_pending.assert_called_once_with(mid)

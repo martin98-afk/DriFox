@@ -311,3 +311,148 @@ def test_history_member_entry_refreshes_team_titlebar_tab(ui_app, qtbot, drawer_
                 ]
             except Exception:
                 pass
+
+
+@pytest.mark.parametrize("carry", [True, False])
+def test_team_dialog_draft_return_and_exit(
+    ui_app, qtbot, drawer_plugins, team_manager, monkeypatch, tmp_path, carry
+):
+    """点击真正的输入按钮，验证附件、草稿、返回、忙碌保护和退出后历史。"""
+    from types import SimpleNamespace
+    from PyQt5.QtWidgets import QAbstractButton, QApplication
+    from plugins.qt_frontend.capabilities.team_controls import team_controls
+    from tools.eol_guard import write_text_keep_eol
+
+    host, view = ui_app["tm"], ui_app["chat_window"]
+    sid = f"tray-start-{carry}"
+    _seed_session(view, sid, "源会话", [{"role": "user", "content": "项目已有背景"}])
+    view._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: view._current_session_id == sid)
+    roles = ["leader", "plan", "build", "review"]
+    monkeypatch.setattr(
+        view.backend.agent_manager,
+        "list_agents",
+        lambda *a, **k: [SimpleNamespace(name=n, mode="all") for n in roles],
+    )
+    view._build_plugin_input_buttons()
+    host._sync_team_tray()
+    entry = next(
+        b for b in view._plugin_input_buttons if b.objectName() == "team-collaboration"
+    )
+
+    def button(name):
+        return next(
+            (
+                w
+                for w in QApplication.allWidgets()
+                if isinstance(w, QAbstractButton)
+                and w.isVisible()
+                and w.objectName() == name
+            ),
+            None,
+        )
+
+    def open_popup():
+        entry.click()
+        qtbot.waitUntil(lambda: button("teamConfirm") is not None, timeout=2000)
+        return button("teamConfirm")
+
+    api = team_controls(view)
+    path = tmp_path / "draft.txt"
+    write_text_keep_eol(path, "附件")
+    text = "保留这份草稿"
+    ids = []
+    try:
+        box = view.input_area
+        box.setPlainText(text)
+        assert view._add_attachment(str(path))
+        assert entry.text() == "团队"
+        open_popup()
+        button("teamCancel").click()
+        qtbot.waitUntil(lambda: button("teamConfirm") is None)
+        assert view._current_session_id == sid and not team_manager.get_members()
+        assert box.toPlainText() == text and view._attachments == [str(path)]
+        confirm = open_popup()
+        check = button("teamCarryDraft")
+        assert check.isChecked()
+        if not carry:
+            check.click()
+        confirm.click()
+        qtbot.waitUntil(lambda: len(team_manager.get_members()) == 4, timeout=4000)
+        ids = [m["window_id"] for m in team_manager.get_members()]
+        leader = view._current_session_id
+        run = team_manager.get_member_run_id(leader)
+        assert leader == team_manager.get_leader_window_id(run_id=run) and run
+        assert team_manager.origin_session(run) == sid
+        assert box.toPlainText() == (text if carry else "")
+        assert view._attachments == ([str(path)] if carry else [])
+        assert entry.text() == "离开团队"
+        task = team_manager.save_team_task(leader, title="测试进度条", assignee="leader")
+        tray = host._team_tray
+        qtbot.waitUntil(lambda: tray.progress.text() == "已完成 0/1", timeout=2500)
+        team_manager.save_team_task(leader, task_id=task["id"], status="blocked", blocked_reason="等待数据")
+        qtbot.waitUntil(lambda: "1 受阻" in tray.progress.text(), timeout=2500)
+        team_manager.save_team_task(leader, task_id=task["id"], status="completed")
+        qtbot.waitUntil(lambda: tray.progress.text() == "已完成 1/1", timeout=2500)
+        before = api["describe"](leader)
+        with pytest.raises(ValueError, match="已切换"):
+            api["describe"](sid)
+        with pytest.raises(ValueError, match="已变化"):
+            api["leave"](
+                expected_session_id=leader,
+                run_id=run,
+                members={},
+                leader=leader,
+                disband=True,
+            )
+        other = next(mid for mid in ids if mid != leader)
+        team_manager.set_member_runtime_status(other, "busy")
+        with pytest.raises(ValueError, match="处理任务"):
+            api["leave"](
+                expected_session_id=leader,
+                run_id=run,
+                members=before["members"],
+                leader=leader,
+                disband=True,
+            )
+        confirm = open_popup()
+        assert confirm.text() == "切回普通对话"
+        confirm.click()
+        qtbot.waitUntil(lambda: view._current_session_id == sid)
+        assert len(team_manager.get_members()) == 4
+        assert box.toPlainText() == ("" if carry else text)
+        assert view._attachments == ([] if carry else [str(path)])
+        team_manager.set_member_runtime_status(other, "idle")
+        assert not tray._updates.isActive()
+        qtbot.waitUntil(lambda: button("resumeTeam") is not None, timeout=2500)
+        button("resumeTeam").click()
+        qtbot.waitUntil(lambda: entry.text() == "离开团队")
+        confirm = open_popup()
+        assert button("teamDisband").isChecked()
+        confirm.click()
+        qtbot.waitUntil(lambda: not team_manager.get_members())
+        assert (
+            not view._team_agent_name
+            and not view._team_run_id
+            and entry.text() == "团队"
+        )
+        assert view._tool_permission_controller.get_active_agent_name() is None
+        for mid in ids:
+            rec = view.history_manager.get_session_by_session_id(mid)
+            assert (
+                rec
+                and not rec.get("team_run_id")
+                and not (rec.get("metadata") or {}).get("team")
+            )
+    finally:
+        if cancel := button("teamCancel"):
+            cancel.click()
+        view._clear_attachments()
+        view.input_area.clear()
+        view._create_new_session()
+        for mid in {sid, *ids, *(m["window_id"] for m in team_manager.get_members())}:
+            if team_manager.is_team_member(mid):
+                team_manager.leave_team(mid)
+            view.history_manager.delete_history_by_id(mid, missing_ok=True)
+        view._drop_session_workspace_states([sid, *ids])
+        host._sync_team_tray()

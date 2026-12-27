@@ -87,6 +87,23 @@ finally:
 
 通过 `ctx.inject` 挂载的功能和其中嵌套的子插件发布服务时，会记录上游绑定。上游被替换或撤销后，即使清理通知尚未送达，已保存的派生服务调用也会抛出 `PermissionError`。上游恢复后请从当前上下文重新获取调用入口。已开始执行的外部操作仍需插件自行处理取消。
 
+### 用 Python 上下文管理器管理资源
+
+可以用标准库的上下文管理器为每代插件申请独立资源。下面的临时目录在插件工作期间一直存在，替换、卸载或试载失败时由引擎删除。
+
+```python
+from tempfile import TemporaryDirectory
+
+
+def apply(ctx):
+    directory = ctx.enter_context(TemporaryDirectory(prefix="preview-"))
+    ctx.provide("directory", lambda: directory)
+```
+
+异步插件可以混用 `ctx.enter_context(...)` 和 `await ctx.enter_async_context(...)`，分别接收支持 `with` 和 `async with` 的对象。引擎按登记的逆序释放，同步入口只支持前者。资源在调用时立即取得，清理相当于正常退出上下文，不会把试载异常传给 `__exit__`。数据库事务等需要依据异常判断提交或回滚的代码应保留在自己的 `with` 语句内。
+
+使用能力池的插件可调用 `pool.enter_context(...)` 让资源随插件或分支退出。资源只依赖某一次 `pool.inject(..., callback)` 绑定时，在回调内调用 `ready.enter_context(...)`，依赖撤回或重绑会释放该次占用。旧的 `on_dispose` 入口继续可用。
+
 ### 试载失败时补偿外部操作
 
 优先用 `ctx.effect` 推迟外部写入。必须在试载中申请临时资源时，可以调用 `ctx.on_rollback(callback)`，只在本次候选失败或提交前被取消时撤销。提交成功后引擎释放回调引用，正常卸载不会触发这些回调。需要每次卸载都执行的动作仍用 `ctx.on_dispose` 或 `ctx.on_dispose_async`。

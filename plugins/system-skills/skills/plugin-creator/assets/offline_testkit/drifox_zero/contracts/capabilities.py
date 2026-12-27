@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, FrozenSet, List, Protocol, Tuple, runtime_checkable
@@ -108,6 +109,12 @@ class InjectedCapabilities(dict[str, Any]):
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         return self._register(callback)
+
+    def enter_context[T](self, manager: AbstractContextManager[T]) -> T:
+        """随这次依赖绑定退出，重新注入时使用全新的资源。"""
+        from drifox_zero.capabilities.resources import enter_context
+
+        return enter_context(self._register, manager)
 
 
 class ServiceGroupHandle(Protocol):

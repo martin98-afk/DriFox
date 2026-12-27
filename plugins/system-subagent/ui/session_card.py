@@ -205,6 +205,24 @@ def _result_is_failure(result: Any, error: Any, status: str = "") -> bool:
     return str(result or "").lstrip().startswith(_FAILED_RESULT_PREFIXES)
 
 
+def _runtime_hint(session_id, task_id):
+    """只在用户打开子任务卡时按本轮任务查询，历史记录和临时会话没有额外依赖。"""
+    if session_id and task_id:
+        try:
+            from collections.abc import Mapping
+
+            from drifox_zero.sdk import pool_for
+
+            key = "service.fox-runtime:hooks"
+            pool = pool_for(surface="ui") if callable(pool_for) else None
+            if isinstance(pool, Mapping) and key in pool and (row := pool[key](session_id, task_id=task_id)):
+                events = " → ".join(item["event"] for item in row["events"][-8:])
+                return f"Fox · {row['steps']} 步\n{events}"
+        except Exception:
+            pass
+    return ""
+
+
 def _current_facade():
     """取当前活跃窗口的子智能体门面与当前会话 id（插件未加载返回 (None, "")）。"""
     try:
@@ -980,6 +998,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._style_status()
         count = self._summary.get("tool_call_count", 0)
         self._tool_count_lbl.setText(f"{count} 次工具调用")
+        self._tool_count_lbl.setToolTip(_runtime_hint(self._bound_session_id, self._task_id))
         mins, secs = divmod(int(self._summary.get("elapsed_seconds") or 0), 60)
         self._elapsed_lbl.setText(f"{mins:02d}:{secs:02d}")
         desc = str(self._summary.get("task_description") or "").strip()

@@ -816,9 +816,17 @@ class SubAgentExecutor(dispatch.Worker):
         round_limit = self._resolve_round_limit()
         window = ContextWindow(llm_config)
 
-        while not self._is_cancelled:
+        from ...contracts.agent_runtime import AgentStep, AgentTurn
+        from ...registries.agent_runtime_registry import BUILTIN
+        from . import runtime_audit
+
+        tool_calls = []
+
+        def infer():
+            nonlocal response_content, iteration_count, llm_config, tool_calls
             if not self._wait_if_paused():
-                return ""
+                response_content = ""
+                return None
             if store is not None:
                 pending = self._consume_thread_input(current_messages)
                 if pending:
@@ -846,7 +854,8 @@ class SubAgentExecutor(dispatch.Worker):
                     self._revoke_vision_after_send(current_messages)
                     if store is not None:
                         store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
-                    return self._filter_thinking_content(response_content)
+                    response_content = self._filter_thinking_content(response_content)
+                    return AgentStep("answer")
 
             # ====== PreAssistantMessage hook：每次 API 调用前触发 ======
             # 同步触发，hook 输出追加到 current_messages，让 LLM 在下一轮请求中看到
@@ -875,7 +884,8 @@ class SubAgentExecutor(dispatch.Worker):
                 self._add_log("ai_response", response_content)
 
             if self._is_cancelled:
-                return ""
+                response_content = ""
+                return None
 
             # 没有工具调用，直接返回结果（提前有结果了）
             if not tool_calls:
@@ -885,7 +895,7 @@ class SubAgentExecutor(dispatch.Worker):
                         reply["reasoning_content"] = current_reasoning
                     store.checkpoint(self.task_id, [*current_messages, reply])
                 # 思考已单独记入本轮日志和检查点。收件箱、任务摘要和父模型只接收正文。
-                return response_content
+                return AgentStep("answer")
 
             # DeepSeek V4 thinking mode: 需要传递 reasoning_content
             assistant_msg = {
@@ -901,6 +911,11 @@ class SubAgentExecutor(dispatch.Worker):
             current_messages.append(assistant_msg)
             self._append_to_api_cache([assistant_msg])
 
+            calls = tuple((tc.get("id", ""), (tc.get("function") or {}).get("name", "")) for tc in tool_calls)
+            return AgentStep("tools", calls)
+
+        def execute_tools():
+            nonlocal response_content
             tool_results, hook_messages = self._execute_tools(tool_calls)
 
             if tool_results is None:
@@ -908,7 +923,8 @@ class SubAgentExecutor(dispatch.Worker):
                     time.sleep(0.1)
 
                 if self._is_cancelled:
-                    return ""
+                    response_content = ""
+                    return False
 
                 tool_results = [{
                     "role": "tool",
@@ -919,6 +935,16 @@ class SubAgentExecutor(dispatch.Worker):
 
             if tool_results:
                 from ..context.pipeline import ContextPipeline
+
+                if turn.audit:
+                    for row in tool_results:
+                        runtime_audit.result(
+                            turn.audit,
+                            row.get("tool_call_id", ""),
+                            row.get("name", ""),
+                            row.get("success", False),
+                            row.get("content", ""),
+                        )
 
                 try:
                     tool_results = ContextPipeline().ingest_tool_results(
@@ -941,20 +967,41 @@ class SubAgentExecutor(dispatch.Worker):
             if self._parent_questions:
                 self._await_parent_answers(current_messages)
                 if self._is_cancelled:
-                    return ""
+                    response_content = ""
+                    return False
                 # 答复要交给下一轮模型处理。
                 self._end_turn_requested = False
 
             # 工具请求本轮收尾（ToolResult.end_turn）：不再发起下一轮 API 调用
             if getattr(self, "_end_turn_requested", False):
                 self._add_log("progress", "工具要求本轮收尾，提前结束子代理循环")
-                return response_content
-            # [T4-3] 已删除 `QCoreApplication.processEvents()` 与 `time.sleep(0.2)`：
-            # 本循环运行在子智能体的 QThread 子线程里，子线程没有 Qt 事件循环，
-            # processEvents() 是纯空转；sleep 只阻塞子线程自己，对主线程无任何
-            # 让出效果，却让每轮工具循环多花 200ms。勿回加。
+                return False
+            return True
 
-        return response_content
+        def finish():
+            if turn.audit:
+                turn.audit.answer(runtime_audit.fingerprint(response_content))
+            return False
+
+        turn = AgentTurn(
+            str(getattr(self, "_task_session_id", "") or ""), infer, execute_tools, finish, lambda: self._is_cancelled,
+            temporary=getattr(self, "_runtime_temporary", True), turn_id=self.task_id,
+        )
+        drive = getattr(self, "_child_driver", None)
+        grant = getattr(self, "_runtime_grant", None)
+        # 内置子任务也要隔离父线程可能传下来的观察器。
+        token = runtime_audit.active_turn.set(turn)
+        try:
+            if drive and grant:
+                drive(turn, grant)
+            else:
+                BUILTIN.run(turn)
+            if not turn.done and not turn.cancelled:
+                raise RuntimeError("子代理运行时提前退出")
+            return response_content
+        finally:
+            runtime_audit.active_turn.reset(token)
+            turn.close()
 
     # ===== LoopPolicy 接入（scope="subagent"）=====
 
@@ -1607,6 +1654,10 @@ class SubAgentExecutor(dispatch.Worker):
             self.__dict__.pop("_request_context", None)
         if api_messages is None:
             raise RuntimeError("上下文投影未生成子代理 API 消息")
+        from . import runtime_audit
+
+        if audit := getattr(runtime_audit.active_turn.get(), "audit", None):
+            runtime_audit.project(audit, "send", messages, api_messages, tools, policy="subagent.request")
         materialized = self._materialize_for_send(api_messages)
         check_request_budget(materialized, tools, config, strict=project_request)
 
@@ -1829,7 +1880,10 @@ class SubAgentExecutor(dispatch.Worker):
         backend = getattr(self.tool_executor, "_backend", None)
         get_session = getattr(backend, "get_current_session", None)
         session = get_session(sid) if sid and callable(get_session) else None
-        factory = getattr(resolve_runtime(session), "delegate", None)
+        driver = resolve_runtime(session)
+        self._child_driver = getattr(driver, "run_child", None)
+        self._runtime_temporary = session is None or bool(getattr(session, "is_temp", False))
+        factory = getattr(driver, "delegate", None)
         if callable(factory):
             allowed = {t["function"]["name"] for t in tools or () if t.get("function", {}).get("name")}
             return factory(sid, task, role, allowed)
@@ -1979,7 +2033,10 @@ class SubAgentExecutor(dispatch.Worker):
             # 工具执行也算活跃（避免 stall 检测器误杀）
             self._last_activity_time = time.time()
 
+            deny = getattr(grant, "deny", None)
             if _ui_denied:
+                if callable(deny):
+                    deny(tool_call_id, tool_name, before)
                 # 跳过执行，回填失败 ToolResult（保持 tool_call_id 与消息顺序）
                 if _sandbox_verdict in ("deny", "confirm"):
                     # 沙箱拦截：明确告知原因 + 引导模型改走主对话（子智能体无审批 UI）
@@ -1995,6 +2052,8 @@ class SubAgentExecutor(dispatch.Worker):
                     result = tools_results.ToolResult(False, error=f"工具 {tool_name} 已被禁用或拒绝")
             else:
                 if not self._wait_if_paused():
+                    if callable(deny):
+                        deny(tool_call_id, tool_name, before, "cancelled")
                     tool_results.append(
                         {"role": "tool", "tool_call_id": tool_call_id, "content": "任务已停止，工具未执行"}
                     )
@@ -2014,6 +2073,8 @@ class SubAgentExecutor(dispatch.Worker):
                 if grant:
                     validator = self._authorize_child(grant, tool_call_id, tool_name, arguments, before)
                     if not validator:
+                        if callable(deny):
+                            deny(tool_call_id, tool_name, before)
                         tool_results.append({
                             "role": "tool", "tool_call_id": tool_call_id, "name": tool_name, "success": False,
                             "content": "子任务角色或工具目标发生变化，请重新请求授权。"

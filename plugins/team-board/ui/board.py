@@ -68,6 +68,7 @@ class TeamBoard(QWidget):
         heading = self.heading = QHBoxLayout()
         self.return_button = None
         self._return_action = None
+        self._return_to_chat = (context or {}).get("return_to_chat")
         self.team = QLabel((context or {}).get("team_label") or "团队任务板")
         self.team.setObjectName("teamName")
         self.team.setTextFormat(Qt.TextFormat.PlainText)
@@ -379,14 +380,15 @@ class TeamBoard(QWidget):
         self.update()
 
     def set_return_action(self, action):
-        self._return_action = action
-        if action and self.return_button is None:
+        self._return_action = action or self._return_to_chat
+        if self._return_action and self.return_button is None:
             self.return_button = QPushButton(AppIcon.LEFT_ARROW.qicon(), "发起会话", self)
             self.return_button.setCursor(Qt.CursorShape.PointingHandCursor)
             self.return_button.clicked.connect(self._return_to_source)
             self.heading.insertWidget(0, self.return_button)
         if self.return_button is not None:
-            self.return_button.setVisible(bool(action))
+            self.return_button.setText("发起会话" if action else "回到对话")
+            self.return_button.setVisible(bool(self._return_action))
 
     def _return_to_source(self):
         if self._return_action:
@@ -605,7 +607,17 @@ class TeamBoard(QWidget):
                 meta = f"{STATES.get(task['status'], task['status'])}　·　{owner}　·　{task['created_by']} 创建"
                 if task.get("progress") is not None:
                     meta += f"　·　{task['progress']}%"
-                body = f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}"
+                details = []
+                if task.get("description"):
+                    details.append(task["description"])
+                if task.get("depends_on"):
+                    state = "已就绪" if task.get("ready") else "等待中"
+                    details.append(f"前置任务　{'、'.join(task['depends_on'])}　·　{state}")
+                if task.get("blocked_reason"):
+                    details.append("受阻原因　" + task["blocked_reason"])
+                details.append(f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}")
+                body = "\n".join(details)
+                result = task.get("report") or ""
                 for change in task.get("assignment_history", ()):
                     old = _member_label(change["from_owner"], change["from_window"]) if change["from_window"] else "待认领"
                     new = _member_label(change["to_owner"], change["to_window"]) if change["to_window"] else "待认领"

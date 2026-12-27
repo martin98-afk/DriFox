@@ -38,8 +38,10 @@ def verify(
     team: bool = False,
     context: bool = False,
     backend_python: str = "",
+    scenario=None,
+    scenario_timeout: int = 65,
 ):
-    if sum((stream, stress, history, handoff, subagent, mailbox, team_mail, team, context)) > 1:
+    if sum((stream, stress, history, handoff, subagent, mailbox, team_mail, team, context, scenario is not None)) > 1:
         raise ValueError("不同场景需要分别验证")
     stream = stream or handoff or subagent or mailbox or team_mail or team or context
     project = Path(__file__).resolve().parents[1]
@@ -62,7 +64,10 @@ def verify(
             (root / path).mkdir()
         from tools.eol_guard import write_text_keep_eol
 
-        if history:
+        if scenario is not None:
+            # 调用方只在临时副本布置模型连接、项目样本和事件循环中的验收步骤。
+            stack.enter_context(scenario(project, root))
+        elif history:
             shutil.copy2(project / "tools/verify_zero_history.py", root / "tools")
         elif stream:
             from tools.verify_zero_stream import loopback
@@ -85,7 +90,8 @@ def verify(
                 "import os, sys\n"
                 'if os.path.basename(sys.argv[0]) == "main.py" and len(sys.argv) == 1:\n'
                 "    from tools.verify_zero_reload import _observe\n"
-                f"    _observe(stream={stream!r}, stress={stress!r}, history={history!r})\n"
+                f"    _observe(stream={stream!r}, stress={stress!r}, history={history!r}, "
+                f"scenario={scenario is not None!r}, timeout={scenario_timeout!r})\n"
             ),
         )
         env = {
@@ -129,7 +135,7 @@ def verify(
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
-            timeout=180 if stress else 85,
+            timeout=scenario_timeout + 20 if scenario is not None else (180 if stress else 85),
         )
         result = root / "result.json"
         if (handoff or mailbox or team_mail) and result.exists() and not run.returncode:
@@ -157,7 +163,7 @@ def verify(
         return json.loads(result.read_bytes())
 
 
-def _observe(*, stream=False, stress=False, history=False):
+def _observe(*, stream=False, stress=False, history=False, scenario=False, timeout=65):
     # 只有临时副本可以修改源码。此函数不从运行中的用户实例调用。
     root = Path.cwd().resolve()
     assert root.name.startswith("drifox-zero-") and (root / "observer/sitecustomize.py").is_file()
@@ -175,8 +181,12 @@ def _observe(*, stream=False, stress=False, history=False):
 
         app = QApplication.instance()
         assert app.platformName() == "offscreen"
-        deadline = time.monotonic() + (165 if stress else 65)
-        if history:
+        deadline = time.monotonic() + (timeout if scenario else (165 if stress else 65))
+        if scenario:
+            from tools.verify_zero_scenario import drive
+
+            steps = drive(app, root)
+        elif history:
             from tools.verify_zero_history import drive_history
 
             steps = drive_history(app, root)

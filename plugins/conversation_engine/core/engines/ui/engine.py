@@ -1316,6 +1316,9 @@ class UIEngine(BaseEngine):
                     if not isinstance(stats_dict, dict):
                         logger.debug("[_save_cache_stats] stats_dict is not dict")
                         return
+                    # 请求尚未返回 usage 时停止，不要抹掉该会话上一轮的真实读数。
+                    if stats_dict.get("requests") == 0:
+                        return
                     hit_rate = stats_dict.get("hit_rate", 0.0)
                     cache_read = stats_dict.get("cache_read_tokens", 0)
                     logger.debug(f"[_save_cache_stats] hit_rate={hit_rate}, read={cache_read}")
