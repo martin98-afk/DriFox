@@ -92,9 +92,48 @@ def test_generate_run_repair_and_restore(tmp_path, monkeypatch):
     write(entry, entry.read_text().replace("super().__init__(parent)", "raise RuntimeError('preview-broken')"))
     result = run("trial", **args)
     assert not result.success and "preview-broken" in result.error
+    write(
+        entry,
+        original.decode().replace(
+            "super().__init__(parent)", "from PyQt5.QtCore import Qt\n        Qt.WA_TransparentForMouseEvent"
+        ),
+    )
+    result = run("trial", **args)
+    assert not result.success and "WA_TransparentForMouseEvents" in result.error
     assert not (tmp_path / "plugins").exists() and entry.read_bytes() != original
     assert run("restore", **args).success and entry.read_bytes() == original
     assert list(passed.parent.glob("rejected-*/ui/__init__.py"))
     write(passed / "source" / draft.name / "ui/__init__.py", "tampered")
     assert not run("restore", **args).success
     assert entry.read_bytes() == original
+
+
+def test_preview_diagnostics(qapp):
+    from PyQt5.QtWidgets import QLabel, QPushButton, QWidget
+
+    driver = runpy.run_path(str(SCRIPTS / "frontend_driver.py"))
+    host = QWidget()
+    send = QPushButton(host)
+    send.setObjectName("frontSend")
+    send.setGeometry(10, 10, 150, 40)
+    cover = QWidget(host)
+    cover.setObjectName("sky")
+    cover.setGeometry(send.geometry())
+    host.show()
+    try:
+        with pytest.raises(ValueError, match="frontSend.*sky"):
+            driver["_click"](host, send)
+
+        class ShortLabel(QLabel):
+            def heightForWidth(self, a0):
+                return 16
+
+        label = ShortLabel("长文字测试" * 10, host)
+        label.setGeometry(12, 72, 92, max(label.fontMetrics().height(), 19))
+        label.setWordWrap(True)
+        label.show()
+        with pytest.raises(ValueError, match="换行需要"):
+            driver["_bubble"](host, label.text())
+    finally:
+        host.close()
+        host.deleteLater()

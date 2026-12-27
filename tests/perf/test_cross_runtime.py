@@ -7,7 +7,7 @@ import pytest
 
 from benchmarks.harness.cross_bridge import Bridge
 from benchmarks.harness.cross_meter import collect
-from benchmarks.harness.cross_report import CLIENTS, matrix, summary, verify
+from benchmarks.harness.cross_report import CLIENTS, history, known_usage, matrix, summary, verify
 from benchmarks.harness.cross_runtime import MODEL, ORDERS, URL, prepare, score, summarize
 
 
@@ -119,6 +119,13 @@ def test_replay_validates_digest_source_and_receipts():
         **score(task, ""),
     )
     assert verify(row) is None
+    partial = {"start": 1.0, "http": 200, "model": MODEL}
+    records = [receipt(), partial]
+    interrupted = {**row, "done": False, "records": records, **summarize(records)}
+    assert verify(interrupted) is None
+    assert known_usage([row, interrupted]) == {"known_tokens": 54, "missing_receipts": 1}
+    with pytest.raises(ValueError):
+        verify({**interrupted, "done": True})
     for changes in (
         dict(tokens=999),
         dict(score=32),
@@ -136,9 +143,11 @@ def test_pairing_includes_only_full_joint_success_and_preserves_unknown_usage():
         dict(
             case=k,
             client=n,
+            started="2026-12-27T23:55:00+08:00",
             seed=17,
             digest=k,
             passed=True,
+            records=[receipt(), receipt()],
             requests=2,
             score=32,
             elapsed_s=3,
@@ -158,6 +167,25 @@ def test_pairing_includes_only_full_joint_success_and_preserves_unknown_usage():
     assert result["all_passed"]["fox"]["tokens"] == 180
     assert result["all_passed"]["hana"]["seconds"] == 12
     assert len(result["common"]) == 4
+    lost = {
+        **rows[1],
+        "excluded_reason": "transport",
+        "started": "2026-12-27T23:52:00+08:00",
+        "records": [receipt(), dict(error="RemoteProtocolError")],
+        "metered": False,
+        "status": "error",
+        "tokens": None,
+        "score": 0,
+        "passed": False,
+    }
+    retry = history(rows, [lost])
+    assert retry["first"]["hana"]["score"] == 128
+    assert retry["including_retries"]["hana"]["runs"] == 6
+    assert retry["including_retries"]["hana"]["known_tokens"] == 27 * 11
+    assert retry["including_retries"]["hana"]["missing_receipts"] == 1
+    for invalid in ([lost, lost], [{**lost, "status": "timeout"}], [{**lost, "records": [receipt()]}]):
+        with pytest.raises(ValueError):
+            history(rows, invalid)
     for bad in (rows[:-1], rows + [rows[0]], [{**rows[0], "digest": "other"}, *rows[1:]]):
         with pytest.raises(ValueError):
             matrix(bad)

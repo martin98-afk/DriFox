@@ -29,9 +29,16 @@ def _check(condition, message):
 
 
 def _click(host, button):
-    _check(button.isEnabled(), f"{button.text()} 未启用")
-    under = host.childAt(button.mapTo(host, button.rect().center()))
-    _check(under is button or button.isAncestorOf(under), f"{button.text()} 中心被遮住")
+    name = button.objectName() or button.text() or type(button).__name__
+    _check(button.isEnabled(), f"{name} 未启用")
+    point = button.mapTo(host, button.rect().center())
+    under = host.childAt(point)
+    if under is None or not (under is button or button.isAncestorOf(under)):
+        hit = f"{type(under).__name__} {under.objectName()}" if under is not None else "窗口外"
+        raise ValueError(
+            f"{name} 中心被遮住。位置 ({point.x()}, {point.y()})，按钮 {button.width()}×{button.height()}，"
+            f"实际命中 {hit}。检查布局、叠放顺序和装饰层鼠标穿透"
+        )
     cast(Callable, QTest.mouseClick)(button, Qt.MouseButton.LeftButton)
 
 
@@ -63,9 +70,12 @@ def _position(label):
     while ancestor is not None:
         if isinstance(ancestor, QAbstractScrollArea):
             bar = ancestor.verticalScrollBar()
-            y = label.mapTo(ancestor.viewport(), label.rect().topLeft()).y()
+            viewport = ancestor.viewport()
+            if viewport is None or bar is None:
+                break
+            y = label.mapTo(viewport, label.rect().topLeft()).y()
             return (
-                f"正文顶部 y={y}，滚动区高 {ancestor.viewport().height()}，"
+                f"正文顶部 y={y}，滚动区高 {viewport.height()}，"
                 f"滚动位置 {bar.value()}/{bar.maximum()}。检查布局完成后的滚动位置、换行和消息区空间"
             )
         ancestor = ancestor.parentWidget()
@@ -85,7 +95,8 @@ def _bubble(view, phrase):
         f"内容区域 {w.contentsRect().width()}×{w.contentsRect().height()}。{_position(w)}",
     )
     if w.wordWrap():
-        needed = w.heightForWidth(w.width())
+        # 自绘子类可以覆盖 heightForWidth，额外核对 Qt 自身的实际换行高度。
+        needed = max(w.heightForWidth(w.width()), QLabel.heightForWidth(w, w.width()))
         _check(needed <= w.height() + 2, f"气泡仅高 {w.height()}，换行需要 {needed}")
     else:
         _check(
@@ -239,7 +250,20 @@ def register_ui(registry):
     previous = sys.excepthook
 
     def failure(exc, value, tb):
-        result.setdefault("error", "".join(traceback.format_exception(exc, value, tb))[-1350:])
+        if "error" in result:
+            return
+        detail = "".join(traceback.format_exception(exc, value, tb))[-1350:]
+        if isinstance(value, AttributeError) and value.name and value.obj is not None:
+            from difflib import get_close_matches
+
+            names = [
+                name
+                for name in dir(type(value.obj) if not isinstance(value.obj, type) else value.obj)
+                if not name.startswith("_")
+            ]
+            if hints := get_close_matches(value.name, names, n=3, cutoff=0.77):
+                detail += "本机运行时相近的公开成员 " + "、".join(hints)
+        result["error"] = detail
 
     def advance():
         sys.excepthook = failure

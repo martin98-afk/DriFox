@@ -40,8 +40,8 @@ def register_ui(registry):
 
 ## 自主运行和修复
 
-- 需要运行时只注册一个开关命令。唯一可编辑多行框用 QPlainTextEdit。发送、新建、停止、退出分别为始终可见的按钮，setObjectName 分别为 frontSend、frontNew、frontStop、frontExit。气泡正文用独立的可选择纯文本 QLabel，自动换行且高度足够。界面适应 1080×755 和 1320×870。
+- 需要运行时只注册一个开关命令。唯一可编辑多行框用 QPlainTextEdit。发送、新建、停止、退出分别为始终可见的按钮，setObjectName 分别为 frontSend、frontNew、frontStop、frontExit。气泡正文用独立的可选择纯文本 QLabel，让 Qt 布局按可用宽度自动计算换行和高度。不要按字符数估算高度或重写 heightForWidth。滚动区域上方的动画和装饰不能挡住按钮。界面适应 1080×755 和 1320×870。
 - 获得试运行授权后，调用 plugin_workspace(action="trial",name="草稿短名",ui="frontend")。真实离屏 DriFox 进程会加载草稿副本、点击发送，通过会话后端取得本地回环流式消息、检查气泡、缩放、新建、退出，返回元素信息和截图位置。长正文宽度建议至少 240px。animation_samples_changed 是间隔 360ms 的画面变化采样点数，0 表示未见运动，若需要动画请检查画布是否被背景遮挡。试运行不使用用户数据和外部模型，不等于真实模型验收。
 - 可传 image=true 让视觉模型看 PNG。也可在 trial 传 steps=[{"action":"click","target":"playButton"},{"action":"contains","target":"tip","text":"已启动"}] 验证自创功能。动作在新建会话后执行，target 是草稿内唯一可见 objectName，支持 click、type、enter、contains 共 12 步以内。
-- 有失败截图时查看 failure.png 和原草稿。在 Qt 布局中给滚动区分配 stretch=1，让消息列表从顶部排列，气泡允许自动换行，不要锁死高度。读取失败的步骤和异常，自己 edit 修复并重跑 trial，不能以 check 代替。必须以最后一次修改后的 trial 为准。通过后停止，不要自行安装。
+- 有失败截图时查看 failure.png 和原草稿。若相同错误反复出现，先读回相关方法和完整错误，核对实际控件尺寸再改。在 Qt 布局中给滚动区分配 stretch=1，让消息列表从顶部排列，气泡允许自动换行，不要锁死高度。读取失败的步骤和异常，自己 edit 修复并重跑 trial，不能以 check 代替。必须以最后一次修改后的 trial 为准。通过后停止，不要自行安装。
 - 试运行成功会原子保存通过的源码、截图和报告。失败不会替换它。只有用户要求恢复才用 restore(name=草稿短名,ui="frontend")，会另外保留失败稿。

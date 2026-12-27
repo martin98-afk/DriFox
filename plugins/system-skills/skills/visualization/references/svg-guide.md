@@ -20,7 +20,7 @@
 - `<script>` 死代码；`<style>` 标签经 innerHTML 注入有效，可定义图内 class。
 - 不引用外部资源，图形和样式随图提供。
 - **SVG 滤镜（`feGaussianBlur`/`feTurbulence`/`feDisplacementMap`）0.9.0 起真渲染**：模糊、噪点、位移纹理都可用，仍需 `<filter>` 定义并按 `filter="url(#id)"` 引用。
-- **`getBBox()` 方法不存在**，SVG 元素的 `getBoundingClientRect()` 也返回全 0；文字宽度一律用下方 CJK 公式手算，尺寸写显式属性。
+- 在 `widget` 里用 `getTotalLength()` 量路径，用 `getPointAtLength(s)` 定位沿线标记。文字仍按下方公式预留宽度。不要依赖 `getBBox()` 或读取 SVG 子元素的 DOM 矩形来排版。
 - **`clip-path: polygon()/path()` 不渲染**（CSS 与 SVG 属性均不可靠），SVG 裁剪用 `<clipPath>` 包 circle/ellipse/rect。
 - 消息正文及放大查看器的 SVG 动画由宿主播放器绘制，支持声明式属性变化和 CSS 关键帧，见下方示例。
 
@@ -52,10 +52,8 @@ rect_height = 单行 44 / 双行 56
 
 在 SVG 内放 `<style>`，选择器作用域限定到当前图；下例假设根元素有 `class="cache-diagram"`。
 
-**两条实测硬约束**：
-
-1. SVG 里的 `var(--x)` 全部失效（style 属性、图内 `<style>`、文档 `<style>`、父级定义变量均无效，写变量就是黑块）。颜色必须写具体色值。
-2. 中文字族用跨平台字体栈 `PingFang SC, Microsoft YaHei, sans-serif`。单写 `微软雅黑` 或 `Microsoft YaHei` 在 macOS 上会让整段文字消失（实测墨迹 0）；字体栈会正常回退。
+- 颜色可用呈现属性、图内样式和带回退值的 CSS 变量。独立消息 SVG 的样式应随图保存。widget 还可以从组件容器继承变量，样式选择器限定到当前组件。
+- 中文推荐 `PingFang SC, Microsoft YaHei, sans-serif`。当前 macOS 宿主可回退显示仅指定 Microsoft YaHei 的中文标签。字体和字宽仍会因平台而异。
 
 ```html
 <svg class="cache-diagram" width="680" height="220">
@@ -66,7 +64,7 @@ rect_height = 单行 44 / 双行 56
 </style>
 ```
 
-字重只用 400/500 两档。字号下限 11px。sentence case。深浅主题各用一套硬编码色值，靠消息背景判断用哪套。
+推荐正文 400、重点 500，字号下限 11px。可写 `fill:var(--text,#334155)`。独立打开时也要检查背景与文字对比度。
 
 ## Arrow marker（每个有箭头的 SVG 必须包含）
 
@@ -94,32 +92,28 @@ rect_height = 单行 44 / 双行 56
 
 ## 消息图中的 SVG 动画
 
-> 实测（0.9.0）：SMIL `<animate>` 仍不推进；SVG 元素上的 CSS `@keyframes` 也不推进（translateX 动画 900ms 只走 0.3px）。SVG 内部动效靠 JS `requestAnimationFrame` 改属性，或把 CSS 动画施加在包裹的 HTML 容器上（整图平移/旋转实测生效）。关键信息必须写在静止帧里。
-
-单属性变化若必须动，用 JS rAF 改属性名；声明式 `<animate>` 在当前宿主不生效：
+消息正文和放大查看器支持常用的声明式属性动画、图内 CSS 位移和匹配路径的关键帧。不要在独立 `svg` 中放脚本。保留完整静止图，减少动效时仍能读懂起点、终点和方向。
 
 ```svg
 <svg viewBox="0 0 300 68" width="100%" role="img" aria-label="信号从发送端向接收端传播">
   <title>信号传播方向</title>
-  <desc>圆点沿水平线从左侧发送端移向右侧接收端。</desc>
-  <path d="M30 24H270" fill="none" stroke="#3a4f6d" stroke-width="2"/>
-  <circle cx="30" cy="24" r="6" fill="#8fc7ff" id="dot"/>
-  <g fill="#c8d6ea" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="13">
+  <desc>信号从左侧发送端沿水平线到达右侧接收端。</desc>
+  <path d="M30 24H270M261 18L270 24L261 30" fill="none" stroke="var(--text-muted,#64748b)" stroke-width="2"/>
+  <circle cx="30" cy="24" r="6" fill="var(--accent,#28796d)">
+    <animate attributeName="cx" from="30" to="260" dur="2s" repeatCount="indefinite"/>
+  </circle>
+  <g fill="var(--text,#334155)" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="13">
     <text x="12" y="55">发送端</text>
-    <text x="288" y="55" text-anchor="end">接收端</text>
+    <text x="218" y="55">接收端</text>
   </g>
-  <script>
-    var dot=document.getElementById('dot'),t=0;
-    (function step(){t=(t+0.6)%100;dot.setAttribute('cx',30+t*2.4);requestAnimationFrame(step);})();
-  </script>
 </svg>
 ```
 
-注意：JS 只对一组连续的 rAF 属性写入有效（改了立刻重绘）；改 `fill` 这类绘制属性在实测中不生效，颜色必须静态写死。
+需要调节速度、拖动或单步执行时改用 `widget`。在组件的 SVG 外定义关键帧和图元选择器。脚本可修改位置和填色，按需用 rAF 合并更新。避免每帧重建整个 SVG，尽量让大面积投影、渐变和噪声背景保持静态。用高分屏复核实际变化的部位，不能只看脚本计数器。
 
 **旋转中心**：当前 Servo 宿主未识别 `transform-box: fill-box`。使用 viewBox 内的显式坐标，每个元素按需覆盖自己的 origin。
 
-> **以下骨骼/循环配方仍不可用**：它们把 CSS `@keyframes` 写在 SVG 元素上，0.9.0 实测不推进（停在起始帧）。要动效只能用 rAF 逐帧改属性，或改成静态多帧图；HTML 容器上的 keyframes 可用，但作用不到 SVG 内部几何。
+下面的编排用于消息 SVG 播放器。路径形变要逐帧检查。迁移到 `widget` 时，先验证需要的属性确实在变化，复杂的逐点联动用脚本驱动。
 
 ```html
 <path class="wing" style="transform-origin:264px 79px" d="..."/>

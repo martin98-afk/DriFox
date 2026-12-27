@@ -71,7 +71,7 @@
 | 发光/景深 | `filter: drop-shadow()` / `blur()`、多层 `text-shadow` | 发光层 ≤3 层；亮色主题减半透明度 |
 | 光效叠加 | `mix-blend-mode: multiply/screen` | 容器加 `isolation:isolate` 防串色 |
 | 圆形/椭圆裁剪 | `clip-path: circle()/ellipse()/inset()` | **polygon/path 不渲染**，异形用 SVG `<clipPath>` |
-| 动效 | CSS `@keyframes` + `animation`（0.9.0 实测推进）；SVG 内部用 rAF | 首帧能独立传达含义；持续运动的 widget 提供暂停。宿主 SVG 播放器单独读取减少动效偏好 |
+| 动效 | HTML 元素用 CSS。组件内 SVG 用 `<animate>`，或把图元选择器和 `@keyframes` 放到 SVG 外的组件样式表中。动态数据用 rAF | 首帧能独立传达含义，持续运动的 widget 提供暂停。消息 SVG 播放器单独读取减少动效偏好 |
 
 完整能力矩阵（含 WebGL/Canvas2D 与禁止清单）见 `servo-visual-capabilities.md`。
 

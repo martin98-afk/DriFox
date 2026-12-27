@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .challenge_stress import grade_stress
-from .cross_runtime import MODEL, ORDERS, URL, prepare, score, summarize
+from .cross_runtime import MODEL, ORDERS, URL, interrupted, prepare, score, summarize
 
 CLIENTS = ("fox", "hana", "codex")
 
@@ -28,7 +28,11 @@ def verify(row):
     require(row["elapsed_s"] > 0, label + " 无有效耗时")
     if row["records"]:
         require(
-            all(0 <= r["start"] <= r["end"] and r["start"] < row["elapsed_s"] for r in row["records"]),
+            all(
+                0 <= r["start"] < row["elapsed_s"]
+                and (r["start"] <= r["end"] if "end" in r else not row["metered"] and not row["done"])
+                for r in row["records"]
+            ),
             label + " 请求时序",
         )
     done = row["done"] and bool(row["records"]) and row["records"][-1].get("finish") == "stop"
@@ -42,6 +46,16 @@ def verify(row):
     if task.language != "json":
         return sum(grade_stress(case, row["source"]).values())
     return None
+
+
+def known_usage(rows):
+    """仅累计已拿到且通过校验的逐请求回执，另报缺失数。"""
+    records = [r for row in rows for r in row["records"]]
+    known = [r for r in records if summarize([r])["metered"]]
+    return {
+        "known_tokens": sum(r["total"] for r in known),
+        "missing_receipts": len(records) - len(known),
+    }
 
 
 def matrix(rows):
@@ -67,26 +81,65 @@ def summary(rows) -> dict:
                 for k in ("requests", "passed", "score", "input", "output", "tokens", "reasoning", "cached")
             }
             stats["seconds"] = round(sum(r["elapsed_s"] for r in batch), 4)
+            stats.update(known_usage(batch))
             out[client] = stats
         return out
 
     return dict(attempts=describe(ORDERS), common=common, all_passed=describe(common) if common else None)
 
 
+def history(rows, excluded) -> dict:
+    """分别保留首轮和包含网络重跑的实际消耗，作废的环境诊断不计入。"""
+    last = matrix(rows)
+    first = last.copy()
+    all_runs = list(rows)
+    for row in excluded:
+        key = (row["case"], row["client"])
+        require(row["digest"] == last[key]["digest"], "重测题面不一致")
+        require(row["started"] < last[key]["started"], "重测时间错误")
+        if row["excluded_reason"] == "nested_sandbox":
+            require(key == ("billing", "hana"), "沙箱记录错误")
+            continue
+        require(row["excluded_reason"] == "transport" and interrupted(row), "非传输异常重试")
+        if row["started"] < first[key]["started"]:
+            first[key] = row
+        all_runs.append(row)
+    require(len({(r["case"], r["client"], r["started"]) for r in all_runs}) == len(all_runs), "重复的尝试")
+    totals = {}
+    for client in CLIENTS:
+        batch = [r for r in all_runs if r["client"] == client]
+        totals[client] = dict(
+            runs=len(batch),
+            seconds=round(sum(r["elapsed_s"] for r in batch), 4),
+            requests=sum(r["requests"] for r in batch),
+            **known_usage(batch),
+        )
+    return dict(first=summary(list(first.values()))["attempts"], including_retries=totals)
+
+
+def read_rows(path: Path):
+    if path.is_dir():
+        return [json.loads(p.read_bytes()) for p in sorted(path.glob("*.json"))]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
-    path = parser.parse_args().file
-    if path.is_dir():
-        rows = [json.loads(p.read_bytes()) for p in sorted(path.glob("*.json"))]
-    else:
-        rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+    parser.add_argument("--excluded", type=Path, help="附带已作废的沙箱记录及触发重试的传输异常记录")
+    args = parser.parse_args()
+    rows = read_rows(args.file)
     result = summary(rows)
     stress = {}
     for row in rows:
         count = verify(row)
         if count is not None:
             stress.setdefault(row["case"], {})[row["client"]] = count
+    if args.excluded:
+        excluded = read_rows(args.excluded)
+        for row in excluded:
+            verify(row)
+        result.update(history(rows, excluded))
     print(json.dumps({**result, "extra_per_64": stress}, ensure_ascii=False, indent=2))
 
 

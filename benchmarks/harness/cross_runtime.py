@@ -85,7 +85,17 @@ def summarize(records):
     )
 
 
-def run(case, seed, client):
+def interrupted(row):
+    """仅传输中断允许独立复测，超时和判分失败不重测。"""
+    errors = {"RemoteProtocolError", "ReadTimeout", "ConnectTimeout", "ReadError", "BrokenPipeError", "WriteError"}
+    return (
+        not row["metered"]
+        and row["status"] != "timeout"
+        and any(r.get("error") in errors or r.get("http") in (502, 503, 504) for r in row["records"])
+    )
+
+
+def run(case, seed, client) -> dict:
     task, prompt, files, digest = prepare(case, seed)
     records = []
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -143,6 +153,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--live", action="store_true", required=True)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--transport-retries", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--case", nargs="+", choices=ORDERS, default=list(ORDERS))
     parser.add_argument("--client", choices=("fox", "hana", "codex"))
     args = parser.parse_args()
@@ -152,12 +163,21 @@ def main():
             path = args.out / f"{case}-{name}.json"
             if path.exists():
                 raise FileExistsError(path)
-            print("START", case, name, flush=True)
-            row = run(case, args.seed, name)
-            write(path, json.dumps(row, ensure_ascii=False, indent=2) + "\n")
-            print("DONE", case, name, row["status"], row["score"], row["elapsed_s"], row["tokens"], flush=True)
-            if not row["metered"] or row["status"] == "child_error":
-                raise SystemExit("任务未正常结束，请核实回执")
+            for n in range(1, args.transport_retries + 2):
+                print("START", case, name, n, flush=True)
+                row = run(case, args.seed, name)
+                print("DONE", case, name, row["status"], row["score"], row["elapsed_s"], row["tokens"], flush=True)
+                if n <= args.transport_retries and interrupted(row):
+                    archive = args.out / "excluded" / f"{case}-{name}-{n}.json"
+                    archive.parent.mkdir(exist_ok=True)
+                    if archive.exists():
+                        raise FileExistsError(archive)
+                    write(archive, json.dumps(dict(row, excluded_reason="transport"), ensure_ascii=False) + "\n")
+                    continue
+                write(path, json.dumps(row, ensure_ascii=False, indent=2) + "\n")
+                if any(r.get("http") in (401, 402, 403, 429) for r in row["records"]) or row["status"] == "child_error":
+                    raise SystemExit("客户端或渠道异常，请核实回执")
+                break
 
 
 if __name__ == "__main__":
