@@ -11,7 +11,9 @@ import sys
 import time
 import types
 import zlib
+from collections import Counter
 from contextlib import ExitStack, contextmanager
+from enum import EnumType
 from dataclasses import dataclass
 from importlib.machinery import PathFinder, SourceFileLoader
 from importlib.util import cache_from_source, decode_source, resolve_name, spec_from_file_location
@@ -91,6 +93,7 @@ class ReloadTransaction(ExitStack):
     def __init__(self):
         super().__init__()
         self._retire = ExitStack()
+        self.metrics = Counter()
 
     def after_commit(self, callback, /, *args, **kwargs):
         self._retire.callback(callback, *args, **kwargs)
@@ -525,16 +528,26 @@ def _signature(code, *, extra_keywords=0):
     )
 
 
+def _constant(module, node):
+    if isinstance(node, ast.Dict) and node.keys:
+        # 不接纳空缓存、解包、列表、集合或运行期工厂。
+        if None in node.keys:
+            raise ValueError("常量表不支持解包")
+        return {_literal(k): _constant(module, v) for k, v in zip(node.keys, node.values)}
+    if isinstance(node, ast.Tuple):
+        return tuple(_constant(module, value) for value in node.elts)
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        enum = vars(module).get(node.value.id)
+        if type(enum) is EnumType and node.attr in vars(enum)["_member_map_"]:
+            return vars(enum)["_member_map_"][node.attr]
+        raise ValueError("未确认枚举成员")
+    return _literal(node)
+
+
 def _declaration(module, node, name=""):
     """只构造已知声明值，不执行模块提供的工厂或任意 AST。"""
-    if isinstance(node, ast.Dict) and name.isupper() and node.keys:
-        # 非空常量表只允许不可变字面量键值；不接纳空缓存、解包和嵌套可变对象。
-        table = {}
-        for key, value in zip(node.keys, node.values):
-            if key is None:
-                raise ValueError("常量表不支持解包")
-            table[_literal(key)] = _literal(value)
-        return table
+    if name.isupper() and isinstance(node, (ast.Dict, ast.Attribute, ast.Tuple)):
+        return _constant(module, node)
     if not isinstance(node, ast.Call):
         return _literal(node)
     target = node.func
@@ -563,17 +576,21 @@ def _declaration(module, node, name=""):
     raise ValueError("不支持在线执行该初始化表达式")
 
 
-def _new_event(item, call):
+def _service_descriptor(item, call):
     from drifox_zero.application import _Link
 
     target = call.func
-    if not (isinstance(target, ast.Attribute) and target.attr == "Event" and isinstance(target.value, ast.Name)):
+    if not (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)) or target.attr.startswith('_'):
         return None
     provider = vars(item.module).get(target.value.id)
-    if type(provider) is not _Link or provider._cid != "service.foundation:dispatch" or call.args or call.keywords:
+    if type(provider) is not _Link or call.args or call.keywords:
         return None
-    # 通过现有插件授权获取描述符类型，不能用加载器身份，也不调用任意同名属性。
-    factory = provider.Event
+    owner, _, service = provider._cid.removeprefix('service.').partition(':')
+    options = bundled().get(owner, {}).get('system_services', {})
+    if f'{service}.{target.attr}' not in options.get('live_service_descriptors', ()):
+        return None
+    # 仍走消费者现有的授权链，且要求相同描述符类型已用在当前类上。
+    factory = getattr(provider, target.attr)
     if not isinstance(factory, type) or not any(type(v) is factory for v in vars(item.owner).values()):
         raise ValueError("未确认事件描述符类型")
     event = factory()
@@ -589,40 +606,110 @@ def _doc_value(node: ast.stmt | None) -> str | None:
     raise ValueError("文档字符串节点已改变")
 
 
+def _registered(value, specs):
+    if not isinstance(value, type):
+        return False
+    for spec in specs:
+        path, _, member = spec.partition(":")
+        module = sys.modules.get(path)
+        if type(module) is types.ModuleType and vars(module).get(member) is value:
+            return True
+    return False
+
+
+def _descriptor(call, namespace, specs):
+    return (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            and _registered(namespace.get(call.func.id), specs))
+
+
+def _structural_edits(module, plan, options):
+    """只有声明了适配器的插件才可把已登记描述符的变更升级为类替换。"""
+    specs = options.get("live_descriptors")
+    if not specs or not options.get("refresh"):
+        return plan.edits
+    namespace = vars(module).copy()
+    for edit in plan.edits:
+        if isinstance(edit.after, ast.ImportFrom):
+            try:
+                namespace[edit.name] = _import_value(edit.after)
+            except ValueError:
+                continue  # 正式替换阶段报告具体导入位置。
+    targets = {e.parents[0] for e in plan.edits if len(e.parents) == 1
+               and any(_descriptor(getattr(n, 'value', None), namespace, specs) for n in (e.before, e.after))}
+    if not targets:
+        return plan.edits
+    # 只有需要换类的少数事务才解析完整类体，普通方法更新仍使用预编译的小补丁。
+    def classes(data):
+        return {n.name: n for n in ast.parse(data).body if isinstance(n, ast.ClassDef) and n.name in targets}
+
+    old, new = classes(zlib.decompress(plan.previous)), classes(plan.source)
+    edits = []
+    for edit in plan.edits:
+        if not edit.parents or edit.parents[0] not in targets:
+            edits.append(edit)
+            continue
+        key = edit.parents[0]
+        if key in new:
+            node = new.pop(key)
+            edits.append(_Edit((), key, old[key], node))
+    return edits
+
+
 def _new_type(item, codes, undo):
     """仅接纳以清单指定的已加载类型为唯一基类的简单声明。禁用类体副作用和装饰器。"""
     module, node = item.module, item.after
     name = module.__name__.split(".")[1]
-    allowed = bundled()[name]["system_services"].get("live_type_bases", ())
+    options = bundled()[name]["system_services"]
+    allowed = options.get("live_type_bases", ())
     if (not allowed or node.decorator_list or node.keywords or node.type_params or len(node.bases) != 1
-            or not isinstance(node.bases[0], ast.Name) or node.name in vars(module) or node.name.startswith("__")):
+            or not isinstance(node.bases[0], ast.Name) or node.name.startswith("__")
+            or (item.before is None and node.name in vars(module))):
         raise ValueError(f"不能在线创建该类型 {node.name}")
     base = vars(module).get(node.bases[0].id)
-    for spec in allowed:
-        path, _, member = spec.partition(":")
-        if path in sys.modules and isinstance(base, type) and vars(sys.modules[path]).get(member) is base:
-            break
-    else:
+    if not _registered(base, allowed):
         raise ValueError(f"新类型的基类未登记 {node.name}")
+    if item.before is not None and (item.previous_type is not vars(module).get(node.name)
+                                    or item.previous_type.__bases__ != (base,)):
+        raise ValueError(f"旧类型的基类已改变 {node.name}")
+    descriptors = options.get("live_descriptors", ())
+    reserved = set()
     for stmt in _doc(node.body)[1]:
         if isinstance(stmt, ast.Pass):
             continue
-        if not isinstance(stmt, ast.FunctionDef) or stmt.decorator_list or stmt.type_params:
-            raise ValueError("新增类型只支持普通方法")
+        if descriptors and isinstance(stmt, ast.Assign) and _key(stmt):
+            field = _key(stmt)[0]
+            call = stmt.value
+            if field.startswith("__") or field in reserved:
+                raise ValueError("类体声明遮蔽已有名称")
+            if _descriptor(call, vars(module), descriptors):
+                if call.keywords or any(not isinstance(arg, ast.Name) or arg.id in vars(module)
+                                        or arg.id in reserved or arg.id not in ("str", "int", "float", "bool", "object", "bytes")
+                                        for arg in call.args) or call.func.id in reserved:
+                    raise ValueError("描述符仅支持未遮蔽的内置类型参数")
+            else:
+                _literal(call)
+            reserved.add(field)
+            continue
+        if not isinstance(stmt, ast.FunctionDef) or stmt.decorator_list or stmt.type_params or stmt.name in reserved:
+            raise ValueError("新增类型只支持普通方法及已登记的声明")
+        reserved.add(stmt.name)
         if stmt.name.startswith("__") and stmt.name != "__init__":
             raise ValueError("新增类型不支持特殊方法")
         for value in (*stmt.args.defaults, *stmt.args.kw_defaults):
             if value is not None:
                 _literal(value)
     namespace = {}
-    exec(codes[node.name, node.lineno], vars(module), namespace)
+    code = codes.get((node.name, node.lineno))
+    if code is None:
+        code = compile(ast.Module(body=[node], type_ignores=[]), module.__file__, "exec", dont_inherit=True)
+    exec(code, vars(module), namespace)
     _install(item, namespace[node.name], undo)
 
 
 def _replace(item: Change, codes, undo, *, previous_globals=None):
     owner, name, before, after = item.owner, item.name, item.before, item.after
     if isinstance(after, ast.ClassDef):
-        if before is None:
+        if before is None or _schema(before) == _schema(after):
             return _new_type(item, codes, undo)
         from drifox_zero.live import rebuild
 
@@ -677,7 +764,7 @@ def _replace(item: Change, codes, undo, *, previous_globals=None):
                 _install(item, _Link(call.args[0].value, plugin), undo)
                 return
         if before is None and isinstance(owner, type) and isinstance(after.value, ast.Call):
-            event = _new_event(item, after.value)
+            event = _service_descriptor(item, after.value)
             if event is not None:
                 _install(item, event, undo)
                 return
@@ -1024,7 +1111,7 @@ def _plan(name, directory, paths, record, checked):
             record.update(file=str(path.relative_to(directory)), reason="incompatible_structure")
             raise ValueError(plan.rejection)
         snapshots[path] = plan.snapshot
-        for edit in plan.edits:
+        for edit in _structural_edits(module, plan, bundled()[name]["system_services"]):
             changes.append((edit.bind(module), plan.codes))
     # 整批检查通过后再消费计划。后续插件回调能接触 AST，故一旦交给回调就不可复用。
     # 期间保存的新版本由下次提交处理。
@@ -1166,6 +1253,11 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
         _finish_stage(record, "definitions")
         record.update(files=len(snapshots), definitions=len(changes))
         from drifox_zero import turns
+        from drifox_zero.live import hold_instances, migrate_instances
+        from drifox_zero.live_instances import MigrationError
+
+        updates = tuple(item for item, _ in changes)
+        handles = hold_instances(updates, undo)
 
         namespaces = {}
         if bundled()[name]["system_services"].get("turn_bound") and turns.has_sessions():
@@ -1175,6 +1267,8 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
         for item, codes in changes:
             try:
                 _replace(item, codes, undo, previous_globals=namespaces.get(item.module))
+                if isinstance(item.after, _functions) and item.before is not None:
+                    undo.metrics["methods_replaced"] += 1
             except Exception as exc:
                 node = item.after or item.before
                 reason = "definition_rejected"
@@ -1192,12 +1286,23 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
                               line=getattr(node, "lineno", None), symbol=item.name[:128], reason=reason)
                 raise
         action = bundled()[name]["system_services"].get("refresh")
-        if action and changes:
-            from drifox_zero.application import _resolve
+        try:
+            if handles:
+                migrate_instances(handles, updates, undo)
+            if action and changes:
+                from drifox_zero.application import _resolve
 
-            _finish_stage(record, "views")
-            _resolve(f"service.{name}:{action}")(tuple(item for item, _ in changes), undo)
-            record["views"] = True
+                _finish_stage(record, "views")
+                if _resolve(f"service.{name}:{action}")(updates, undo) is False:
+                    raise MigrationError(updates[0], "migration_rejected")
+                record["views"] = True
+        except MigrationError as exc:
+            item = exc.change
+            symbol = f"{item.owner.__qualname__}.{exc.field or item.name}" if isinstance(item.owner, type) else item.name
+            record.update(file=str(Path(item.module.__file__).resolve().relative_to(directory)),
+                          line=getattr(item.after or item.before, "lineno", None), symbol=symbol[:128],
+                          reason=exc.reason, validation="failed")
+            raise
         from drifox_zero.loaders._entrypoint import check_health
 
         for module in dict.fromkeys(item.module for item, _ in changes):
@@ -1234,5 +1339,8 @@ def _apply_batch(name, directory, batch, reload, record, epoch, manual, checked)
             linecache.cache.pop(str(path), None)
         _sources.update(snapshots)
         undo.commit()
+        for key in ("methods_replaced", "fields_migrated", "instances_checked", "instances_rebuilt", "signals_connected"):
+            record[key] = undo.metrics[key]
+        record["validation"] = "passed" if record["instances_checked"] or record["instances_rebuilt"] else "not_applicable"
         logger.info("插件 %s 已更新 %d 份源码，替换 %d 项定义", name, len(snapshots), len(changes))
         return True

@@ -826,6 +826,7 @@
       "restart_application"
     ],
     "refresh": "refresh_views",
+    "live_descriptors": ["PyQt5.QtCore:pyqtSignal"],
     "live_type_bases": [
       "PyQt5.QtWidgets:QWidget", "PyQt5.QtWidgets:QLabel", "PyQt5.QtWidgets:QPushButton",
       "PyQt5.QtWidgets:QToolButton", "PyQt5.QtWidgets:QCheckBox", "PyQt5.QtWidgets:QFrame"

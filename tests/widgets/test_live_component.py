@@ -5,7 +5,7 @@ import sys
 
 import pytest
 from PyQt5 import sip
-from PyQt5.QtCore import QCoreApplication, QEvent, Qt
+from PyQt5.QtCore import QCoreApplication, QElapsedTimer, QEvent, Qt, QTimer
 from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QWidget
 
 from drifox_zero.loaders.live_source import Change, ReloadTransaction
@@ -220,6 +220,143 @@ def test_late_window_failure_restores_earlier_replacement_and_nested_data(qtbot)
     for owner, old in zip(owners, originals):
         assert owner.item is old and owner.layout().itemAt(0).widget() is old
         assert old.data == [{"values": [1]}] and owner.findChildren(Item) == [old]
+
+
+def test_timer_migration_and_rollback(qtbot):
+    class Panel(QWidget):
+        def tick(self):
+            self.ticks += 1
+
+    widget = Panel()
+    qtbot.addWidget(widget)
+    widget.ticks = 0
+    change = constructor(Panel, 'pass', '''self.clock = QElapsedTimer()
+self.timer = QTimer(self)
+self.timer.setSingleShot(True)
+self.timer.setTimerType(Qt.PreciseTimer)
+self.timer.timeout.connect(self.tick)''')
+    for commit in (False, True):
+        with ReloadTransaction() as undo:
+            live_ui.refresh([change], undo)
+            assert isinstance(widget.clock, QElapsedTimer)
+            assert widget.timer.isSingleShot() and widget.timer.timerType() == Qt.PreciseTimer
+            assert not widget.timer.isActive()
+            if commit:
+                undo.commit()
+        assert hasattr(widget, 'clock') is commit
+        assert len(widget.findChildren(QTimer)) == int(commit)
+    widget.timer.timeout.emit()
+    assert widget.ticks == 1
+
+
+def test_missing_resource_blocks_method_publication(qtbot):
+    class Panel(QWidget):
+        pass
+
+    widget = Panel()
+    qtbot.addWidget(widget)
+    method = ast.parse('def refresh(self): self.resource.start()').body[0]
+    with pytest.raises(ValueError, match='missing_instance_field'), ReloadTransaction() as undo:
+        live_ui.refresh([constructor(Panel, 'pass', 'self.resource = unknown_factory()'),
+                         Change(sys.modules[__name__], Panel, 'refresh', None, method)], undo)
+
+
+def test_signal_addition_rebuilds_through_source_loader(qtbot, tmp_path, monkeypatch):
+    import json
+    import types
+    from pathlib import Path
+    from drifox_zero.loaders import live_source as source
+    from plugins.qt_frontend import services
+
+    directory = tmp_path / 'sample'
+    directory.mkdir()
+    path = directory / 'button.py'
+    original = '''from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QPushButton
+class Button(QPushButton):
+    def export_live_state(self): return self.text()
+    def restore_live_state(self, text):
+        self.setText(text)
+        return True
+    def label(self): return 'old'
+'''
+    path.write_text(original, encoding='utf-8')
+    module = types.ModuleType('plugins.sample.button')
+    module.__file__ = str(path)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    exec(compile(original, str(path), 'exec'), vars(module))
+    manifest = json.loads((Path(live_ui.__file__).parent / '.drifox-plugin/plugin.json').read_text('utf-8'))
+    manifest['reload_paths'] = {'button.py': 'services'}
+    monkeypatch.setattr(source, 'bundled', lambda: {'sample': manifest})
+    monkeypatch.setattr(source, 'trusted_path', lambda p: p == directory)
+    for key in ('_sources', '_prepared', '_receipts', '_retry'):
+        monkeypatch.setattr(source, key, {})
+    monkeypatch.setattr('drifox_zero.application._resolve', lambda _: services._refresh_views)
+    source.track('sample', directory)
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.item = old = module.Button('保留状态', host)
+    QHBoxLayout(host).addWidget(old)
+    updated = original + '    chosen = pyqtSignal(str)\n'
+    path.write_text(updated.replace('return True', 'return False'), encoding='utf-8')
+    with pytest.raises(ValueError):
+        source.refresh('sample', directory, [path])
+    assert module.Button is type(old) and host.item is old and not hasattr(old, 'chosen')
+    assert source.reload_status('sample')['reason'] == 'rebuild_failed'
+    path.write_text(updated, encoding='utf-8')
+    source.prepare_changes('sample', directory, [path])
+    assert source.refresh('sample', directory, [path])
+    assert source.reload_status('sample')['instances_rebuilt'] == 1
+    button = host.item
+    assert type(button) is module.Button and button.text() == '保留状态'
+    values = []
+    button.chosen.connect(values.append)
+    button.chosen.emit('ok')
+    assert values == ['ok']
+    path.write_text(updated.replace("'old'", "'new'"), encoding='utf-8')
+    assert source.refresh('sample', directory, [path])
+    assert host.item is button and button.label() == 'new'
+
+
+def test_schema_upgrade_switches_only_owned_widgets(qtbot):
+    from types import ModuleType
+    from PyQt5.QtCore import pyqtSignal
+
+    class Old(QPushButton):
+        def export_live_state(self):
+            return self.text()
+
+        def restore_live_state(self, text):
+            self.setText(text)
+            return True
+
+    class New(QPushButton):
+        activated = pyqtSignal()
+        restore_live_state = Old.restore_live_state
+
+    module = ModuleType('sample')
+    module.Item = New
+    node = ast.parse('class Item: pass').body[0]
+    change = Change(module, module, 'Item', node, node, Old)
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.item = old = Old('保留输入', host)
+    row = QHBoxLayout(host)
+    row.addWidget(old)
+    for commit in (False, True):
+        with ReloadTransaction() as undo:
+            live_ui.refresh([change], undo)
+            assert type(host.item) is New and host.item.text() == '保留输入'
+            assert host.item.metaObject().indexOfSignal(b'activated()') >= 0
+            if commit:
+                undo.commit()
+        assert (host.item is old) is not commit
+        assert row.itemAt(0).widget() is host.item
+    qtbot.waitUntil(lambda: sip.isdeleted(old))
+    unmanaged = Old()
+    qtbot.addWidget(unmanaged)
+    with pytest.raises(ValueError, match='rebuild_required'), ReloadTransaction() as undo:
+        live_ui.refresh([change], undo)
 
 
 def test_ring_keeps_usage_and_recreates_only_its_own_timers(qtbot):

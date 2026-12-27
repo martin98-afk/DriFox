@@ -618,6 +618,47 @@ def __drifox_health__(): return False
         self.assertIs(seen[0].previous_type, old)
         self.assertIsNot(old, module.Leaf)
 
+    def test_enum_table_never_resolves_arbitrary_attributes(self):
+        from enum import Enum
+
+        class State(Enum):
+            READY = 1
+
+        self.view.State = State
+        self.make_file("view.py", SOURCE + 'STATES = {"a": {"b": (State.READY, 1)}}\n')
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(self.view.STATES["a"]["b"][0], State.READY)
+        self.make_file("view.py", SOURCE + 'STATES = {"a": {"b": (State.__name__, 1)}}\n')
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+
+    def test_managed_instance_cannot_publish_a_missing_dependency(self):
+        from drifox_zero.live import LiveObject
+
+        source = 'class Job:\n    LIVE_SCHEMA = 1\n    def __init__(self): pass\n    def read(self): return 1\n'
+        self.make_file("other.py", source)
+        module = self.load(self.extra)
+        live_source._sources.pop(self.extra)
+        live_source.track("example", self.directory)
+        handle = LiveObject(module.Job())
+        broken = source.replace("pass", "self.pending = False; self.clock = factory()").replace("return 1", "return self.clock")
+        self.make_file("other.py", broken)
+        with self.assertRaises(ValueError):
+            self.refresh(self.extra)
+        self.assertEqual(handle.current.read(), 1)
+        self.assertFalse(hasattr(handle.current, "pending"))
+        receipt = live_source.reload_status("example")
+        self.assertEqual((receipt["state"], receipt["reason"], receipt["symbol"]),
+                         ("retained", "missing_instance_field", "Job.clock"))
+        self.assertNotIn("fields_migrated", receipt)
+        self.make_file("other.py", broken.replace("factory()", "9"))
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual(handle.current.read(), 9)
+        receipt = live_source.reload_status("example")
+        self.assertEqual(receipt["fields_migrated"], 2)
+        self.assertEqual(receipt["validation"], "passed")
+        self.assertEqual(receipt["methods_replaced"], 2)
+
     def test_fake_event_and_shadowed_factories_are_never_called(self):
         calls = []
         self.view.dispatch = types.SimpleNamespace(Event=lambda: calls.append(1))

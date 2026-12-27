@@ -58,6 +58,55 @@ def _close(value):
         close()
 
 
+def _hold(handles, undo):
+    # 拒绝等待正在写入的对象。全部持有后才开始导出，直到提交或回滚才允许后续写入。
+    for handle in handles:
+        if handle._gate is not None:
+            if handle._migrating or not handle._gate.acquire(blocking=False):
+                raise RuntimeError("共享对象正在写入，保留原版本")
+            handle._migrating = True
+            undo.callback(handle._release_gate)
+
+
+def hold_instances(changes, undo):
+    """先隔离存量写入，再改动原有函数对象。"""
+    owners = {c.owner for c in changes if isinstance(c.owner, type)}
+    if not owners:
+        return ()
+    with _lock:
+        handles = [h for h in _handles if owners.intersection(type(h._value).__mro__)]
+    _hold(handles, undo)
+    return handles
+
+
+def migrate_instances(handles, changes, undo):
+    """同一类型的原地更新。只处理受管对象，不扫描解释器或重跑构造器。"""
+    from .live_instances import MigrationError, check_fields, count, instance_plan, seed_fields
+
+    plans = {}
+    for handle in handles:
+        instance = handle._value
+        cls = type(instance)
+        if cls not in plans:
+            relevant = tuple(c for c in changes if c.owner in cls.__mro__)
+            defaults, _, required = instance_plan(relevant)
+            plans[cls] = relevant, defaults, required
+        seed_fields(instance, plans[cls][1], undo)
+    for handle in handles:
+        instance = handle._value
+        relevant, _, required = plans[type(instance)]
+        migrate = getattr(instance, "migrate_live", None)
+        if migrate is not None and migrate(changes=relevant, undo=undo) is not True:
+            raise MigrationError(relevant[0], "migration_rejected")
+        check_fields(instance, required)
+        validate = getattr(instance, "validate_live", None)
+        if validate is not None and validate() is not True:
+            raise MigrationError(relevant[0], "validation_failed")
+        count(undo, "instances_checked")
+        if handle._gate is not None:
+            undo.after_commit(handle._release_gate)
+
+
 def rebuild(previous, candidate, undo):
     """JSON 复制切断嵌套引用。整组恢复通过后切换，失败仅释放已构建的候选。"""
     version = vars(previous).get("LIVE_SCHEMA")
@@ -67,13 +116,7 @@ def rebuild(previous, candidate, undo):
     with _lock:
         handles = [item for item in _handles if type(item._value) is previous]
     items = []
-    # 拒绝等待正在写入的对象。全部持有后才开始导出，直到提交或回滚才允许后续写入。
-    for handle in handles:
-        if handle._gate is not None:
-            if handle._migrating or not handle._gate.acquire(blocking=False):
-                raise RuntimeError("共享对象正在写入，保留原版本")
-            handle._migrating = True
-            undo.callback(handle._release_gate)
+    _hold(handles, undo)
     for handle in handles:
         old = handle._value
         state = json.loads(json.dumps(old.dump_live(), allow_nan=False))
@@ -92,6 +135,10 @@ def rebuild(previous, candidate, undo):
         items.append((handle, old, new))
     undo.callback(_swap, items, 1)
     _swap(items, 2)
+    if items:
+        from .live_instances import count
+
+        count(undo, "instances_rebuilt", len(items))
     for handle in handles:
         if handle._gate is not None:
             undo.after_commit(handle._release_gate)
