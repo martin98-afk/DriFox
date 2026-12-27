@@ -4,7 +4,7 @@
     "zh": "外部集成"
   },
   "description": "负责同步、本地 API、外部授权与平台兼容接口",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "system",
   "api_version": 2,
   "components": {
@@ -73,6 +73,16 @@
         "legacy": [
           "list_platform_sessions",
           "list_platforms"
+        ]
+      },
+      "platform.status": {
+        "level": "low",
+        "summary": "读取本插件注册的网关连接状态",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
         ]
       },
       "platform.control": {

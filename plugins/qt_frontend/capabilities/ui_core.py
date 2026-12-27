@@ -1222,8 +1222,105 @@ def _ui_artifacts_show(host: Any):
     return show
 
 
-def _ui_card_hide(host: Any):
-    return lambda card_id: host._card_manager.hide_card(card_id, host._window_id)
+def _ui_card_hide(host: Any, ctx: Any):
+    def hide(card_id, *, global_scope=False):
+        if global_scope:
+            from ..ui_plugin_registry import UIPluginRegistry
+
+            registry = UIPluginRegistry.get_instance()
+            info = registry.get_floating_cards().get(card_id)
+            if info is None or not ctx.plugin or info.plugin_name != ctx.plugin:
+                return False
+            if registry.hide_floating_card_globally(card_id):
+                return True
+            if host is None:
+                return False
+        return host._card_manager.hide_card(card_id, host._window_id)
+
+    return hide
+
+
+def _can_deliver(ctx: Any) -> bool:
+    if ctx.scope is not None and ctx.scope.closed:
+        return False
+    try:
+        if ctx.check_access is not None:
+            ctx.check_access()
+        return True
+    except PermissionError:
+        return False
+
+
+def _ui_post(host: Any, ctx: Any):
+    """后台任务只投递自己的工作。已排队的旧回调随入口卸载失效。"""
+    from .ui_bridge import _dispatch
+
+    def post(callback):
+        if not callable(callback):
+            raise TypeError("需要可调用的 UI 回调")
+
+        def run():
+            if _can_deliver(ctx):
+                callback()
+
+        _dispatch(run, wait=False)
+
+    return post
+
+
+def _tray_notify(host: Any):
+    def notify(title: str, message: str):
+        from ..tray_manager import TrayManager
+
+        TrayManager.get_instance().notify(title, message)
+
+    return notify
+
+
+def _project_roots(host: Any):
+    def roots():
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        registry = UIPluginRegistry.get_instance()
+        active = registry._resolve_active_window_provider()
+        providers = (active, *registry._context_providers.values(), registry._context_provider)
+        paths = []
+        for provider in providers:
+            if provider is None:
+                continue
+            try:
+                root = (provider() or {}).get("project_root")
+                if root and str(root) not in paths:
+                    paths.append(str(root))
+            except Exception:
+                # 窗口可能在提供上下文前关闭。
+                continue
+        return tuple(paths)
+
+    return roots
+
+
+def _welcome_refresh(host: Any, ctx: Any):
+    def refresh(mode_key: str) -> int:
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        registry = UIPluginRegistry.get_instance()
+        info = registry.get_welcome_tabs().get(mode_key)
+        if not ctx.plugin or info is None or info.plugin_name != ctx.plugin:
+            return 0
+        count = 0
+        for window in list(registry._window_main_widgets.values()):
+            try:
+                wid = getattr(window, "_window_id", None)
+                card = getattr(window, "_welcome_card_cache", {}).get(wid)
+                if card is not None and getattr(card, "_welcome_mode", None) == mode_key:
+                    card.set_welcome_mode(mode_key)
+                    count += 1
+            except RuntimeError:
+                continue
+        return count
+
+    return refresh
 
 
 def _ui_exclusive(host: Any):
@@ -1548,6 +1645,10 @@ def register(registry) -> None:
     registry.register("ui.url.open", _ui_url_open, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.open", _ui_settings_open, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.close", _ui_settings_close, surface="ui", owner="qt_frontend")
+    registry.register("ui.post", _ui_post, surface="ui", owner="qt_frontend")
+    registry.register("ui.tray.notify", _tray_notify, surface="ui", owner="qt_frontend")
+    registry.register("project.roots", _project_roots, surface="ui", owner="qt_frontend")
+    registry.register("ui.welcome.refresh", _welcome_refresh, surface="ui", owner="qt_frontend")
     registry.register("ui.card.show", _ui_card_show, surface="ui", owner="qt_frontend")
     registry.register("ui.card.hide", _ui_card_hide, surface="ui", owner="qt_frontend")
     registry.register("ui.artifacts.show", _ui_artifacts_show, surface="ui", owner="qt_frontend")

@@ -4,7 +4,7 @@
     "zh": "Qt 桌面前端"
   },
   "description": "负责桌面入口、窗口与界面模块、插件 UI 注册、主题、输入及交互服务",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "system",
   "api_version": 2,
   "components": {
@@ -210,6 +210,7 @@
       "MessageCard": "message_card.MessageCard",
       "ModelPickerRow": "model_picker.ModelPickerRow",
       "PasswordLineEdit": "controls.PasswordLineEdit",
+      "PluginConfigForm": "config_form.PluginConfigForm",
       "PrimaryPushButton": "controls.PrimaryPushButton",
       "PushButton": "controls.PushButton",
       "RadioButton": "controls.RadioButton",
@@ -411,10 +412,51 @@
           "guard"
         ]
       },
+      "ui.post": {
+        "level": "medium",
+        "summary": "将当前插件的回调投递到 Qt 主线程",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.tray.notify": {
+        "level": "medium",
+        "summary": "通过系统托盘发送通知",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "project.roots": {
+        "level": "medium",
+        "summary": "读取已打开窗口的项目根路径，优先当前窗口",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.welcome.refresh": {
+        "level": "low",
+        "summary": "请求刷新本插件当前显示的欢迎页",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
       "ui.card.show": {
         "level": "low",
         "summary": "显示浮动卡",
         "surfaces": [
+          "tool",
           "ui"
         ],
         "flags": [

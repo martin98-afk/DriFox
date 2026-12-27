@@ -6536,6 +6536,8 @@ class UIPluginRegistry:
         except Exception:
             pass
 
+        # 临时投影隐藏与用户关闭卡片的语义不同，调用时按当前状态生成快照。
+        ctx["tab_sync_in_progress"] = self._tab_sync_in_progress
         return ctx
 
     def _resolve_active_window_provider(self) -> Optional[Callable[[], Dict[str, Any]]]:

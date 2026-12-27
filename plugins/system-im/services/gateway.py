@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from contextvars import ContextVar
 from typing import Any, Dict, Optional
 
 from loguru import logger
@@ -24,6 +25,10 @@ def _pool():
     from drifox_zero.sdk import pool_for
 
     return pool_for(plugin="system-im", surface="ui")
+
+
+# set_enabled 可同步发布配置变化，当前调用已负责启停，避免重复触发。
+_switching = ContextVar("im_switching", default=None)
 
 
 class GatewayService:
@@ -177,7 +182,7 @@ class GatewayService:
             rebuild_plugin_platforms=forward("rebuild_plugin_platforms"),
         )
 
-    def control(self, action, platform_id="", enabled=True):
+    def control(self, action, platform_id="", enabled=True, *, plugin_name=""):
         name = str(action or "").lower()
         try:
             if name == "start":
@@ -187,6 +192,17 @@ class GatewayService:
                 return {"ok": True}
             if name == "status":
                 return {"ok": True, **(self.get_status() or {})}
+            if name == "plugin_status":
+                ids = catalog.get_platform_ids_by_source(f"plugin:{plugin_name}") if plugin_name else ()
+                if not ids:
+                    return {"ok": False}
+                state = self.get_status()
+                platforms = state.get("platforms") or {}
+                return {
+                    "ok": True,
+                    "running": bool(state.get("running")),
+                    "connected": all(bool(platforms.get(pid, {}).get("connected")) for pid in ids),
+                }
             if name == "set_platform_enabled":
                 return {"ok": bool(self.set_platform_enabled(platform_id, bool(enabled)))}
             if name == "restart_platform":
@@ -199,9 +215,19 @@ class GatewayService:
     def on_config_changed(self, payload):
         if not self._manager or not self._manager.get_status()["running"]:
             return
-        source = "plugin:" + payload.get("plugin_name", "")
+        name = payload.get("plugin_name", "")
+        source = "plugin:" + name
+        keys = payload.get("keys") or ()
+        if keys and payload.get("key") != keys[0]:
+            return
         for d in catalog.list_platforms():
             if d.source == source:
+                # 凭据批量保存只重建一次。开关变化沿用原有启停流程。
+                if keys and any(key != "enabled" for key in keys):
+                    self._manager.rebuild_plugin_platforms(name, restart_if_running=True)
+                    return
+                if _switching.get() == d.platform_id:
+                    continue
                 if d.is_enabled():
                     self._manager.start_platform_async(d.platform_id)
                 else:
@@ -226,11 +252,14 @@ class GatewayService:
             logger.warning(f"[GatewayService] 未注册平台: {platform_id}")
             return False
         if d.set_enabled is not None:
+            token = _switching.set(platform_id)
             try:
                 d.set_enabled(bool(enabled))
             except Exception as e:  # noqa: BLE001 - 配置写失败不拖垮开关
                 logger.warning(f"[GatewayService] {platform_id} 启用状态写入失败: {e}")
                 return False
+            finally:
+                _switching.reset(token)
         if self._manager is None or not self._manager.get_status().get("running"):
             return True
         try:

@@ -4,7 +4,7 @@
     "zh": "应用基础服务"
   },
   "description": "负责配置、运行环境、任务、网络、密钥及资源管理服务",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "system",
   "api_version": 2,
   "components": {
@@ -89,6 +89,36 @@
         "summary": "已安装插件列表/元数据",
         "surfaces": [
           "ui"
+        ]
+      },
+      "plugin.config.reset": {
+        "level": "medium",
+        "summary": "重置当前插件自己的配置",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "plugin.tools.manage": {
+        "level": "high",
+        "summary": "查询或切换当前插件自己的工具组件及指定工具",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "log.routes": {
+        "level": "low",
+        "summary": "读取宿主日志分流的子系统名，不含日志内容",
+        "surfaces": [
+          "tool"
+        ],
+        "flags": [
+          "guard"
         ]
       },
       "plugin.config.read": {

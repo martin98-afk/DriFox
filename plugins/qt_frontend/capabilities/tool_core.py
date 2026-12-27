@@ -60,7 +60,40 @@ def _rebuild(host):
     return rebuild_for_executor(host)
 
 
+def _card_show(host, ctx):
+    """工具只允许展开自己的卡片并投递数据。所有窗口解析与控件操作均在主线程。"""
+    from .ui_bridge import _dispatch
+    from .ui_core import _can_deliver, _ui_card_show
+
+    def show(card_id, *, reveal=True, payload=None):
+        if not reveal or not isinstance(card_id, str) or (payload is not None and not isinstance(payload, dict)):
+            return False
+        data = dict(payload) if payload is not None else None
+
+        def open_card():
+            from ..dependencies import extensions_capabilities
+            from ..ui_plugin_registry import UIPluginRegistry
+
+            if not _can_deliver(ctx):
+                return False
+            window_id = getattr(host, "_window_id", "") or getattr(getattr(host, "_backend", None), "_window_id", "")
+            if window_id:
+                window = UIPluginRegistry.get_instance()._window_main_widgets.get(window_id)
+                if window is None:
+                    return False
+            else:
+                window = extensions_capabilities.active_main_widget()
+            return _ui_card_show(window, ctx)(card_id, reveal=True, payload=data)
+
+        # 工作线程可能仍持有会话锁，不能等主线程操作控件。主线程直调保留实际结果。
+        result = _dispatch(open_card, wait=False)
+        return {"submitted": True} if result is None else result
+
+    return show
+
+
 def register(registry) -> None:
+    registry.register("ui.card.show", _card_show, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_rebuild", _rebuild, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_preview", _preview, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:inspect", _inspect, surface="tool", owner="qt_frontend")

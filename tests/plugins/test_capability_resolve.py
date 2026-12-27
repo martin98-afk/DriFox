@@ -334,6 +334,23 @@ def test_declared_for_reports_manifest(reg, monkeypatch):
     declared = resolve.declared_for(plugin="demo")
     assert declared is not None and "window.current" in declared
 
+
+def test_listener_uses_tool_owner_grants_and_tracks_revocation(reg, monkeypatch):
+    from plugins.conversation_engine import dependencies, session_events
+
+    def callback(event, ctx):
+        return {}
+
+    tool = SimpleNamespace(source="plugin:demo", metadata={"session_event": callback})
+    monkeypatch.setattr(dependencies, "tools_registry", lambda: SimpleNamespace(list=lambda: [tool, tool]))
+    _fake_pm(monkeypatch, ["session.read", "session.send", "storage.data_dir"])
+    assert list(session_events.listeners()) == [("demo", callback, frozenset({"session.read", "session.send"}))]
+
+    _fake_pm(monkeypatch, ["session.interrupt"])
+    reg.invalidate_declared("demo")
+    assert not list(session_events.listeners())
+
+
 def test_stale_bound_host_falls_back_to_active(reg, fake_tm, monkeypatch):
     """绑定窗口已销毁时必须回落活跃窗口，并清掉失效登记。
 

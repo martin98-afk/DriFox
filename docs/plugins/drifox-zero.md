@@ -105,6 +105,23 @@ def apply(ctx):
 
 其他插件可以声明和取用 `service.example-status:names`。不要把一个不受限制的注册表对象转发给调用方。
 
+### 社区插件接入 0.8.0
+
+新插件从 `drifox_zero.sdk` 导入公开类型，直接使用当前回调注入的 `ctx["capabilities"]`。没有回调上下文时，使用 `caps_for` 或 `pool_for` 指明调用入口。能力池中的 `agent.read` 是智能体管理器，`tool.execute` 是取得当前窗口执行器的工厂。
+
+| 能力 | 入口 | 约束 |
+| --- | --- | --- |
+| `plugin.config.reset` | UI | 仅清除本插件保存的配置并广播变更。批量写入使用 `plugin.config.write(dict)`，每个变更事件附本次的 `keys` |
+| `plugin.tools.manage` | UI | 高权限。查询本插件的工具是否注册，传入 `enabled` 切换本插件工具组件。启用失败时恢复原选择 |
+| `log.routes` | tool | 返回日志分流名，不读取日志内容 |
+| `platform.status` | UI | 仅返回本插件注册平台的运行和连接状态，未注册或 IM 不可用时返回空值 |
+| `ui.post`、`ui.tray.notify` | UI | 投递到 Qt 主线程或发送系统托盘通知。已撤权的排队回调不再执行 |
+| `project.roots`、`ui.welcome.refresh` | UI | 按活动窗口优先返回去重的项目根路径。只能刷新本插件正在显示的欢迎页 |
+
+`ui.card.show(id, reveal=True, payload=data)` 可从 UI 或工具展开本插件的浮动卡片，卡片通过 `on_card_revealed(data)` 接收参数。工具线程得到 `{"submitted": true}` 只表示请求已排队，实际交付前再核验窗口和授权。UI 单参数调用保持切换显隐的行为。`ui.card.hide(id, global_scope=True)` 限制在本插件的卡片。
+
+网关把平台定义放在 `services/`，注入 `service.system-im:register_platform` 并向引擎返回注销函数。需要保存群消息时可选注入 `service.system-im:capture_group`，仅传递消息字段。重新加载设置卡不影响连接。定时任务分别声明 `service.system-im:sessions`、`service.system-im:platforms` 和 `service.system-im:send`。平台凭据通过本插件的配置能力一次写入，IM 按批次重建一次适配器。
+
 ### 窗口组件如何发布服务
 
 窗口相关的操作随 `ui` 入口注册和撤销。历史面板发布 `service.history-manager:history`，工作树发布 `service.worktree-manager:worktree`，子代理发布 `service.system-subagent:subagent_session`。发布者和使用者都要在各自清单的 `capabilities` 里写出完整 ID。
