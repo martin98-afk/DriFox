@@ -278,6 +278,65 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(self.view.CAPTION, "a")
 
+    def test_docstrings_do_not_block_method_updates_and_roll_back_together(self):
+        instance = self.view.View()
+        changed = '"module doc"\n' + SOURCE.replace("class View:", 'class View:\n    "new doc"').replace(
+            "return CAPTION", 'return "changed"'
+        )
+        self.make_file("view.py", changed)
+        self.make_file("services/__init__.py", "pass\n")
+        self.assertFalse(self.refresh(self.path, self.entry, accepted=False))
+        self.assertIsNone(self.view.__doc__)
+        self.assertIsNone(instance.__doc__)
+        self.assertEqual(instance.label(), "a2")
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.__doc__, "module doc")
+        self.assertEqual(instance.__doc__, "new doc")
+        self.assertEqual(instance.label(), "changed2")
+        self.make_file("view.py", SOURCE)
+        self.assertTrue(self.refresh(self.path))
+        self.assertIsNone(instance.__doc__)
+        self.assertIsNone(self.view.__doc__)
+
+    def test_original_import_can_move_to_preloaded_module_but_not_lose_a_runtime_binding(self):
+        # 模拟已经启动的插件在同一模块内改用 module.name。
+        old = 'from sys import version as existing\n' + SOURCE.replace('return CAPTION', 'return existing + CAPTION')
+        self.make_file("view.py", old)
+        live_source.clear()
+        live_source.track("example", self.directory)
+        module = self.load(self.path)
+        instance = module.View()
+        self.make_file("view.py", old.split("\n", 1)[1])
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.make_file("view.py", SOURCE)
+        saved = module.existing
+        module.existing = "overridden"
+        with self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertEqual(instance.label(), "overriddena2")
+        module.existing = saved
+        self.make_file("services/__init__.py", "pass\n")
+        self.assertFalse(self.refresh(self.path, self.entry, accepted=False))
+        self.assertEqual(instance.label(), sys.version + "a2")
+        self.assertTrue(self.refresh(self.path))
+        self.assertFalse(hasattr(module, "existing"))
+        self.assertEqual(instance.label(), "a2")
+
+    def test_appending_optional_keyword_preserves_existing_slots(self):
+        slot = self.view.View.scale
+        update = SOURCE.replace("*, k=2", "*, k=2, offset=0").replace("return n*k", "return n*k + offset")
+        for incompatible in ("*, k=2, offset", "*, renamed=2, offset=0", "extra=0, *, k=2"):
+            self.make_file("view.py", SOURCE.replace("*, k=2", incompatible))
+            with self.assertRaises(ValueError):
+                self.refresh(self.path)
+            self.assertEqual(slot(3), 6)
+        self.make_file("view.py", update)
+        self.assertTrue(self.refresh(self.path))
+        self.assertIs(slot, self.view.View.scale)
+        self.assertEqual(slot(3), 6)
+        self.assertEqual(slot(3, offset=1), 7)
+
     def test_incompatible_updates_never_reset_state_or_execute_module(self):
         view = self.view.View()
         for source in (

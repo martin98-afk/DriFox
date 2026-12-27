@@ -12,6 +12,7 @@ def test_desktop_live_reload():
     result = verify()
     assert result["startup_edit"]["applied"]
     assert result["state_preserved"]
+    assert result["reload_warning"] == "qt_frontend 热重载未生效"
     assert result["consumer"] == {
         "published": [1, 44, 1, 0],
         "rejected": [1, 44, 1, 0],

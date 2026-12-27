@@ -57,3 +57,17 @@ def test_keys_includes_scope_buckets():
     reg.register("a", object(), scope="s1")
     reg.register("b", object())
     assert reg.keys() == ["a", "b"]
+
+
+def test_detaching_one_view_preserves_other_services_and_its_replacement():
+    reg = WindowServiceRegistry()
+    old, new, sibling = object(), object(), object()
+    reg.register("subagent", old, plugin_name="p", scope="chat")
+    reg.register("other", sibling, plugin_name="other", scope="chat")
+    reg.register("subagent", new, plugin_name="p", scope="chat")
+    assert not reg.unregister("subagent", old, scope="chat")
+    assert reg.get("subagent", scope="chat") is new
+    assert reg.unregister("subagent", new, scope="chat")
+    assert reg.get("other", scope="chat") is sibling
+    assert reg.unregister("other", sibling, scope="chat")
+    assert "chat" not in reg._by_scope

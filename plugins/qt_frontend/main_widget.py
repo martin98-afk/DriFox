@@ -11703,6 +11703,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except (RuntimeError, AttributeError):
             return False
 
+    def _show_reload_status(self, name):
+        """同一插件只显示一次失败提示，恢复或卸载时自动清掉。"""
+        from .dependencies import extensions_manager
+
+        snapshot = extensions_manager().runtime_snapshot(name) or {}
+        components = snapshot.get("components", {})
+        states = {components.get(key) for key in ("services", "ui")}
+        parent = TabManagerWindow.get_instance() or self.window()
+        existing = next(
+            (bar for bar in parent.findChildren(InfoBar) if bar.property("reloadPlugin") == name and bar.isVisible()),
+            None,
+        )
+        if "failed" in states:
+            text = "组件未能加载。请在插件设置中查看详情。"
+        elif "retained" in states:
+            text = "正在使用旧版。修正代码后保存可重试。"
+        else:
+            if existing is not None:
+                existing.close()
+            return
+        if existing is not None:
+            if existing.contentLabel.text() == text:
+                return
+            existing.close()
+        bar = InfoBar.warning(
+            f"{name} 热重载未生效", text, parent=parent, duration=6000, position=InfoBarPosition.BOTTOM
+        )
+        bar.setProperty("reloadPlugin", name)
+
     def _on_plugin_hot_reload(self, result: dict):
         """插件热更新完成时的回调（watchfiles 自动触发）
 
@@ -11730,7 +11759,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         def _mark(name: str) -> None:
             _marks.append((name, time.perf_counter()))
 
-        # 不弹 InfoBar，仅日志记录
+        # 常规成功不打断输入，只在失败或保留旧版时提示。
         logger.debug(
             f"[HotReload] plugin reloaded: agents={result.get('agents', 0)}, "
             f"commands={result.get('commands')}, themes={result.get('themes')}, "
@@ -11786,6 +11815,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 精准化只保留在**无状态可判定**的位置：右侧工作台页按插件归属定向重建
         # （见下方 refresh_workbench(force_plugin=...)）。
         _ui_plugin_name = (result.get("_plugin_name") or "").strip()
+        if _ui_plugin_name:
+            try:
+                self._show_reload_status(_ui_plugin_name)
+            except Exception as exc:  # 通知不可用不能阻断已有视图刷新
+                logger.debug(f"[HotReload] 无法显示重载状态 {exc}")
         if result.get("ui"):
             if _ui_plugin_name:
                 logger.debug(f"[HotReload] UI 刷新: plugin={_ui_plugin_name}")

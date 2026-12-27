@@ -1,6 +1,7 @@
 """插件运行监控。只在页面可见时读取汇总与选中行的详情，不访问插件实现。"""
 
 from PyQt5.QtCore import QEvent, QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -28,6 +29,7 @@ class PluginRuntimeMonitor(QWidget):
         self._page = 1
         self._detail_page = 1
         self._last_rows = None
+        self._has_more_detail = False
         self._timer = QTimer(self, interval=3000)
         self._timer.timeout.connect(self.refresh)
         layout = QVBoxLayout(self)
@@ -67,7 +69,9 @@ class PluginRuntimeMonitor(QWidget):
         splitter.setChildrenCollapsible(False)
         self._table = QTableWidget(0, 7, splitter)
         self._table.setAccessibleName("插件运行监控，按回车查看插件设置")
-        self._table.setHorizontalHeaderLabels(["插件", "装载状态", "发布项", "资源", "等待 / 失败", "最慢耗时", "历史错误"])
+        self._table.setHorizontalHeaderLabels(
+            ["插件", "装载状态", "发布项", "资源", "等待 / 失败", "最慢耗时", "历史错误"]
+        )
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -203,9 +207,7 @@ class PluginRuntimeMonitor(QWidget):
                         item = QTableWidgetItem(str(value))
                         item.setData(Qt.UserRole, row["name"])
                         item.setToolTip(row["name"])
-                        if col and row["attention"] and col in (1, 4):
-                            from PyQt5.QtGui import QColor
-
+                        if row["attention"] and col in (1, 4):
                             item.setForeground(QColor(Colors.ERROR))
                         self._table.setItem(i, col, item)
                 if rows:
@@ -221,7 +223,7 @@ class PluginRuntimeMonitor(QWidget):
         self._refresh_detail()
 
     def _next_detail(self):
-        self._detail_page = 1 if self._more.text() == "首屏详情" else self._detail_page + 1
+        self._detail_page = self._detail_page + 1 if self._has_more_detail else 1
         self._refresh_detail()
 
     def _refresh_detail(self):
@@ -237,13 +239,15 @@ class PluginRuntimeMonitor(QWidget):
             self._more.hide()
             self._detail.setPlainText(f"无法读取 {name} 的运行详情（{type(exc).__name__}）")
             return
-        self._more.setVisible(report["has_more"] or self._detail_page > 1)
+        self._has_more_detail = report["has_more"]
+        self._more.setVisible(self._has_more_detail or self._detail_page > 1)
         self._more.setText("更多详情" if report["has_more"] else "首屏详情")
         text = _describe(report)
         if self._detail.toPlainText() != text:
             scroll = self._detail.verticalScrollBar()
-            position = scroll.value() if self._detail.property("plugin") == name else 0
-            self._detail.setProperty("plugin", name)
+            key = f"{name}:{self._detail_page}"
+            position = scroll.value() if self._detail.property("pageKey") == key else 0
+            self._detail.setProperty("pageKey", key)
             self._detail.setPlainText(text)
             scroll.setValue(position)
 
@@ -259,16 +263,28 @@ def _describe(data):
     for key, reason in data["issues"].items():
         lines.append(f"异常 · {_component_display_name(key)}：{reason}")
     if data["components"]:
-        lines.append("组件：" + "，".join(f"{_component_display_name(k)} {_RUNTIME_TEXT[v]}" for k, v in data["components"].items()))
+        lines.append(
+            "组件："
+            + "，".join(f"{_component_display_name(k)} {_RUNTIME_TEXT[v]}" for k, v in data["components"].items())
+        )
     if data["dependencies"]:
-        lines.append("前置插件：" + "、".join(d["name"] + ("（可选）" if d["optional"] else "") for d in data["dependencies"]))
+        lines.append(
+            "前置插件：" + "、".join(d["name"] + ("（可选）" if d["optional"] else "") for d in data["dependencies"])
+        )
     for title, key in (("依赖此插件", "dependents"), ("使用其服务", "consumers")):
         if data[key]:
             lines.append(f"{title}：" + "、".join(data[key]))
+    labels = {
+        "active": "已绑定",
+        "waiting": "等待",
+        "failed": "绑定失败",
+        "updating": "更新中",
+        "pending": "待发布",
+    }
     for item in data["bindings"]:
-        labels = {"active": "已绑定", "waiting": "等待", "failed": "绑定失败", "updating": "更新中", "pending": "待发布"}
         detail = item["missing"] or item["required"]
-        lines.append(f"{labels.get(item['status'], item['status'])} [{item['surface']}] {'、'.join(detail)} {item['error_type']}")
+        status = labels.get(item["status"], item["status"])
+        lines.append(f"{status} [{item['surface']}] {'、'.join(detail)} {item['error_type']}")
     if data["published"]:
         lines.append("已发布：" + "、".join(f"{s['id']} [{s['surface']}]" for s in data["published"]))
     for task in data["tasks"]:

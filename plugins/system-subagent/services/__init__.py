@@ -69,7 +69,7 @@ class Managers:
         if first:
             self.module = load_manager_module()
         module = self.module
-        manager = module.create_manager(parent, caps=self.pool, parent=parent)
+        manager = module.create_manager(caps=self.pool, parent=parent)
         db = self.pool["storage.db"]
         store = module.SubAgentTaskStore(db)
         if first:

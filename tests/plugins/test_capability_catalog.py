@@ -8,7 +8,10 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 116
+    assert len(catalog.CATALOG) == 117
+    assert catalog.CATALOG["session.library"].surfaces == {"ui"}
+    # 插件自检是精确声明的服务，不能通过宿主能力通配符取得。
+    assert "service.extension_host:inspect" not in catalog.expand(["*"])
     for name in ("ui.settings.open", "ui.settings.close", "input.subscribe", "ui.clipboard.write", "ui.url.open"):
         assert catalog.CATALOG[name].surfaces == {"ui"}
         assert catalog.CATALOG[name].value_style == "factory"

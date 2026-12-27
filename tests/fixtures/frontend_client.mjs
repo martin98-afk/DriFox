@@ -210,6 +210,12 @@ async function delegate(client) {
   assert.match(reply, /main\.py/)
   assert.match(reply, /plugins/)
   assert.match(reply, /这是一个使用 Python 和插件架构的桌面对话项目。/)
+  // 已通过 subagent_status 读过完整结果，下一次收件箱处理不得再启动一轮。
+  const state = await client.state(sid)
+  const late = await client.call("session.events", { session_id: sid, after: state.seq, wait_ms: 1250 })
+  assert.equal(state.running, false)
+  assert.equal(state.messages.filter(m => m.role === "assistant" && m.content?.includes("main.py")).length, 1)
+  assert.equal(late.events.some(e => e.type === "run_started"), false)
   await client.close(sid)
 }
 

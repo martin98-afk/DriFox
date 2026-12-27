@@ -1,16 +1,5 @@
 # -*- coding: utf-8 -*-
-"""子智能体窗口宿主：每窗口一个管理器，并把它作为窗口级服务暴露给宿主。
-
-三件事，全部是「桥」而非业务（业务在 manager.py）：
-
-1. **窗口发现**：1s 心跳遍历窗口表，为每个窗口建管理器（依赖宿主已有的
-   agent_manager / tool_executor / session_store；模型解析走 ``model.config_for``
-   能力）。窗口消失即取消该窗口任务并摘除服务。
-2. **服务注册**：管理器写入 ``WindowServiceRegistry``（key = ``subagent``，
-   按 window_id 分桶），主程序与工具侧按窗口取用——主程序不再持有子智能体字段。
-3. **宿主回调**：完成归档、批次汇总开新轮、权限弹窗、停止、进入会话、日志展示。
-   这些原本是 main_widget 的槽位，随管理器一起迁入插件。
-"""
+"""将父会话的子任务服务绑定到 Qt 窗口。重载视图时只解绑订阅和本插件的窗口服务。"""
 
 from __future__ import annotations
 
@@ -43,7 +32,7 @@ def _alive(widget: Any) -> bool:
 class _WindowBinding:
     """单窗口绑定：管理器 + 能力池 + 信号连接表"""
 
-    __slots__ = ("window_id", "main_widget", "manager", "pool", "connections")
+    __slots__ = ("window_id", "main_widget", "manager", "pool", "connections", "facade")
 
     def __init__(self, window_id: str, main_widget: Any, manager: Any, pool: Any):
         self.window_id = window_id
@@ -51,6 +40,7 @@ class _WindowBinding:
         self.manager = manager
         self.pool = pool
         self.connections: List[tuple] = []
+        self.facade = None
 
 
 class _WindowFacade:
@@ -88,7 +78,7 @@ class _WindowFacade:
 
 
 class SubAgentHost(QObject):
-    """每窗口子智能体管理器的持有者与宿主门面。"""
+    """订阅各窗口所属连接的任务事件。"""
 
     def __init__(self, registry: Any, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -102,8 +92,6 @@ class SubAgentHost(QObject):
     # ── 生命周期 ──
 
     def start(self) -> None:
-
-
         self._services = ui_window_services.get_window_services()
         self._sync_windows()
         self._heartbeat.start()
@@ -111,7 +99,7 @@ class SubAgentHost(QObject):
     def stop(self) -> None:
         self._heartbeat.stop()
         for binding in list(self._bindings.values()):
-            self._teardown(binding, reason="子代理插件已卸载或重载")
+            self._teardown(binding)
         self._bindings.clear()
 
     # ── 窗口发现 ──
@@ -175,12 +163,11 @@ class SubAgentHost(QObject):
                 logger.warning(f"[system-subagent] 信号连接失败: {e}")
         self._bindings[window_id] = binding
         if self._services is not None:
-            self._services.register(
-                SERVICE_KEY, _WindowFacade(self, window_id), plugin_name=_PLUGIN_NAME, window_id=window_id
-            )
+            binding.facade = _WindowFacade(self, window_id)
+            self._services.register(SERVICE_KEY, binding.facade, plugin_name=_PLUGIN_NAME, window_id=window_id)
         logger.info(f"[system-subagent] 窗口 {window_id} 子代理管理器已就绪")
 
-    def _teardown(self, binding: Optional[_WindowBinding], reason="Task cancelled: window closed") -> None:
+    def _teardown(self, binding: Optional[_WindowBinding]) -> None:
         if binding is None:
             return
         for signal, slot in binding.connections:
@@ -190,21 +177,16 @@ class SubAgentHost(QObject):
                 pass
         # 仅撤销视图。会话关闭或服务卸载时由服务插件结束任务。
         binding.connections.clear()
-        if self._services is not None:
-            try:
-                self._services.drop_window(binding.window_id)
-            except Exception:
-                pass
+        unregister = getattr(self._services, "unregister", None)
+        if unregister and binding.facade is not None:
+            unregister(SERVICE_KEY, binding.facade, scope=binding.window_id)
+        binding.facade = None
 
     # ── 对外门面（主程序/工具侧按 window_id 调用） ──
 
     def manager_for(self, window_id: str) -> Optional[Any]:
         binding = self._bindings.get(window_id)
-        if binding is not None:
-            return binding.manager
-        if self._services is not None:
-            return self._services.get(SERVICE_KEY, window_id)
-        return None
+        return binding.manager if binding is not None else None
 
     def execute_task(self, window_id: str, **kwargs) -> bool:
         manager = self.manager_for(window_id)

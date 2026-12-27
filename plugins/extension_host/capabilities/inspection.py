@@ -40,13 +40,11 @@ def _capabilities(registry, plugin, query, surface, page, limit):
     ids = set(catalog.CATALOG) | registered.keys() | declared
     if plugin is not None and not query:
         ids = declared | (catalog.CATALOG.keys() if legacy else set())
-    elif catalog.service_owner(query):
-        ids.add(query)
     rows = []
     for cid in sorted(ids):
         spec = catalog.get(cid)
         if spec is None:
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}", cid) and query in cid.casefold():
+            if cid in declared and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}", cid) and query in cid.casefold():
                 rows.append({"id": cid, "declared": True, "registered": [], "status": "unknown"})
             continue
         owner = catalog.OWNERS.get(cid) or catalog.service_owner(cid)
@@ -66,7 +64,7 @@ def _capabilities(registry, plugin, query, surface, page, limit):
             "surfaces": supported,
             "registered": actual,
         }
-        status = "registered" if actual else "unavailable"
+        status = "registered" if actual and (not surface or surface in actual) else "unavailable"
         if plugin is not None:
             row["declared"] = cid in declared
             if plugin.disabled_by_user or plugin.load_blocked:
@@ -129,8 +127,7 @@ def _detail(row, status, info, plugins, graph, services, bindings, samples, task
     consumers = {
         b["plugin"]
         for b in graph["bindings"]
-        if b.get("status") == "active"
-        and any((b["surface"], cid) in provided for cid in b["required"] + b["optional"])
+        if b.get("status") == "active" and any((b["surface"], cid) in provided for cid in b["required"] + b["optional"])
     }
     # 清单前置关系与当前实际注入是两件事。输出只包含固定字段，不拷贝清单和配置。
     sections = {
@@ -202,8 +199,7 @@ def inspect_plugins(action="overview", *, plugin="", query="", surface="", issue
         "resources": sum(r["resources"] for r in rows),
     }
     filtered = [
-        r for r in rows
-        if (not issues_only or r["attention"]) and query in f"{r['name']} {r['title']}".casefold()
+        r for r in rows if (not issues_only or r["attention"]) and query in f"{r['name']} {r['title']}".casefold()
     ]
     filtered.sort(key=lambda r: (not r["attention"], r["name"]))
     return {"summary": summary, "tasks": tasks, **_page(filtered, page, limit)}

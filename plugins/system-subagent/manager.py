@@ -1,13 +1,7 @@
 # -*- coding: utf-8 -*-
-"""子智能体任务管理器（system-subagent 插件所有物）
+"""负责子任务派发、线程控制、归档和回信。
 
-从 ``plugins/conversation_engine/core/workers/subagent_worker.py`` 迁出：批次编排、完成链（单条与批次
-结果注入）、stall 检测、任务归档、任务状态查询。执行器 ``SubAgentExecutor``
-仍留主程序 core，本模块只按公开原语驱动它（``cancel`` /
-``respond_permission`` / ``get_logs`` / ``get_summary`` / 信号）。
-
-宿主依赖（agent_manager / tool_executor / session_store / 模型解析回调）由
-``ChatBackend`` 经工厂注入，插件不自行构造。
+运行时通过能力池取得父会话连接、执行器和存储。界面只订阅进度与审批事件。
 """
 
 import ast
@@ -39,6 +33,37 @@ _ARCHIVED_RESULT_MAX_CHARS = 32 * 1024
 _INJECTED_RESULT_MAX_CHARS = 16 * 1024
 
 
+def _tool_payload(raw):
+    """历史工具消息既有 JSON，也有 Python 字典的文本表示。"""
+    if isinstance(raw, str):
+        try:
+            raw = orjson.loads(raw)
+        except orjson.JSONDecodeError:
+            try:
+                raw = ast.literal_eval(raw)
+            except (SyntaxError, ValueError, RecursionError):
+                return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _queried_finals(message, finals):
+    if message.get("name") != "subagent_status" or not message.get("tool_call_id") or not message.get("success", True):
+        return
+    content = message.get("content")
+    # 大输出可能已落盘或被裁剪。无法证实已完整送达时，保留原始投递。
+    if isinstance(content, str) and (len(content) > 256 * 1024 or not any(tid in content for tid in finals)):
+        return
+    tasks = _tool_payload(content).get("tasks")
+    if not isinstance(tasks, list):
+        return
+    for task in tasks:
+        if not isinstance(task, dict) or task.get("status") != "finished":
+            continue
+        event = finals.get(str(task.get("task_id") or ""))
+        if event and task.get("result") and task["result"] == event["body"]:
+            yield event["event_id"]
+
+
 def _dispatch_receipts(messages, thread_id, turn_id=""):
     """定位主对话中真实派发的轮次，保留用户轮次和工具调用 ID 供来源核验。
 
@@ -56,17 +81,10 @@ def _dispatch_receipts(messages, thread_id, turn_id=""):
         ):
             continue
         data = msg.get("content")
-        if isinstance(data, str):
-            if thread_id not in data:
-                continue
-            try:
-                data = orjson.loads(data)
-            except orjson.JSONDecodeError:
-                try:
-                    data = ast.literal_eval(data)
-                except SyntaxError, ValueError, RecursionError:
-                    continue
-        if not isinstance(data, dict) or not isinstance(data.get("task_ids"), list):
+        if isinstance(data, str) and thread_id not in data:
+            continue
+        data = _tool_payload(data)
+        if not isinstance(data.get("task_ids"), list):
             continue
         if (
             msg["name"] in ("subagent", "subagent_para")
@@ -666,14 +684,14 @@ class SubAgentManager:
         return None
 
     def _get_session_send(self):
-        """session.send 裸 callable（由窗口宿主从能力池注入）。"""
+        """返回本连接的 session.send 能力。"""
         if self._session_send is None:
             logger.warning("[SubAgentManager] session.send 不可用，跳过结果注入")
             return None
         return self._session_send
 
     def set_session_send(self, send: Optional[Callable[..., Any]]) -> None:
-        """注入 session.send（host 从能力池取；不注入则结果注入降级为跳过）。"""
+        """由服务入口绑定父连接，投递时还需精确指定会话。"""
         self._session_send = send
 
     def deliver_parent_events(self):
@@ -721,13 +739,21 @@ class SubAgentManager:
         # 入队、出现在内存、真正保存到父会话是三个时刻，只有最后一步可确认。
         from drifox_zero.sdk import normalize_message
 
+        # 父模型可能已经通过查询工具拿到了完整结果。只认这个会话里真实的成功工具回执，
+        # 不能把「查到状态」当成「读过结果」，也不能顺带确认汇报或提问。
+        finals = {e["turn_id"]: e for e in pending if e["kind"] == "final" and e["terminal"] == "finished"}
+
         def received(messages):
             result = set()
             for raw in messages or []:
+                if not isinstance(raw, dict):
+                    continue
+                if finals and raw.get("role") == "tool":
+                    result.update(_queried_finals(raw, finals))
+                    continue
                 m = raw
                 if (
-                    isinstance(raw, dict)
-                    and raw.get("role") == "user"
+                    raw.get("role") == "user"
                     and raw.get("_hook_event") in {"SubAgentFinished", "SubAgentMessage"}
                     and raw.get("_hook_injected") is not True
                 ):
@@ -1575,7 +1601,10 @@ class SubAgentManager:
         agent = self._agent_manager.get_agent(row["agent"])
         external = bool(agent and getattr(agent, "executor", None) and agent.is_external())
         model = row["model"]
-        config = {"model": model} if external else self._get_llm_config()
+        if external:
+            config = {"model": model}
+        else:
+            config = self._get_llm_config(session_id) if self._parent_session else self._get_llm_config()
         current_model = (config or {}).get("模型名称") or (config or {}).get("model")
         if not external and model and (":" in model or current_model != model):
             config = self._model_config_for(model) if self._model_config_for else None
@@ -2195,12 +2224,10 @@ class SubAgentManager:
         return ToolResult(True, content={"tasks": tasks_info})
 
 
-def create_manager(backend: Any, caps: Any = None, *, parent=None) -> SubAgentManager:
-    """宿主工厂入口：窗口宿主 ``SubAgentHost`` 调用本函数建实例。
-
-    依赖全部取自宿主公开面：``agent_manager`` / ``tool_executor``（backend 属性）
-    与能力池（模型解析）。子智能体默认模型的解析属业务，留在本插件内。
-    """
+def create_manager(backend: Any = None, caps: Any = None, *, parent=None) -> SubAgentManager:
+    """服务按父连接创建实例，已有的独立调用方仍可传入 backend。"""
+    if parent is not None:
+        backend = parent
 
     def _get_llm_config(sid="") -> Dict:
         saved = ""

@@ -111,6 +111,7 @@ class Mailbox:
 def drive_mailbox(app, root, chat, tm, wait):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
+    from plugins.qt_frontend.window_services import get_window_services
 
     box = chat.input_area
     box.insertPlainText(START)
@@ -127,6 +128,9 @@ def drive_mailbox(app, root, chat, tm, wait):
     manager = facade.manager
     tasks = list(manager.get_running_tasks())
     assert len(tasks) == 1
+    services = get_window_services()
+    sibling = object()
+    services.register("sibling", sibling, plugin_name="acceptance", scope=chat._window_id)
     host = root / "plugins/system-subagent/ui/host.py"
     source = host.read_text(encoding="utf-8")
     assert "子代理管理器已就绪" in source
@@ -138,6 +142,8 @@ def drive_mailbox(app, root, chat, tm, wait):
 
     yield from wait(reloaded, "subagent view reloaded")
     assert manager.get_running_tasks() == tasks
+    assert services.get("sibling", scope=chat._window_id) is sibling
+    assert services.unregister("sibling", sibling, scope=chat._window_id)
     cards = [first]
     for marker, expected in (("idle", IDLE_READ), ("ask", ACK), ("finish", DONE)):
         write(data / marker, "yes")

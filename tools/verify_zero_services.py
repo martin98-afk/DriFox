@@ -67,13 +67,16 @@ def drive_services(root, chat, registry, report):
         results[key] = value
         return value
 
+    from plugins.tool_runtime.execution.workspace import executor_for
     from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
+    executor = executor_for(chat.backend.tool_executor.scope_id)
+    assert executor is not None
     entry = ToolRegistry.get_instance().get("plugin_inspect")
     assert entry is not None and entry.source == "plugin:system-diagnostics"
 
     def inspect_consumer():
-        run = chat.backend.tool_executor._execute_registered_tool(
+        run = executor._execute_registered_tool(
             entry, {"action": "detail", "plugin": "zero-consumer"}, chat.backend.selected_session_id
         )
         result = run()
@@ -87,7 +90,8 @@ def drive_services(root, chat, registry, report):
     yield from wait(lambda: _DOWNSTREAM in viewer)
     first = viewer[_DOWNSTREAM]
     assert snapshot("published") == (1, 44, 1, 0)
-    assert inspect_consumer()["waiting"] == 0
+    bound = inspect_consumer()
+    assert bound["waiting"] == 0
     # 入口试载失败不会撤销已绑定服务。
     write(
         target,
@@ -113,7 +117,8 @@ def drive_services(root, chat, registry, report):
     yield from wait(lambda: _DOWNSTREAM not in viewer)
     assert directory not in _retry
     results["withdrawn"] = True
-    assert inspect_consumer()["waiting"] == 1
+    withdrawn = inspect_consumer()
+    assert withdrawn["waiting"] == 1
     chat._open_settings_popup()
     settings = chat._settings_popup
     settings._set_active_page("plugins")
@@ -127,6 +132,10 @@ def drive_services(root, chat, registry, report):
     monitor._search.returnPressed.emit()
     assert monitor._selected() == "zero-consumer" and _QUERY in monitor._detail.toPlainText()
     assert monitor.grab().save(str(root / "stage-plugin-monitor.png"))
-    report["plugin_inspect"] = {"waiting": [1, 0, 1], "missing": _QUERY, "monitor": True}
+    report["plugin_inspect"] = {
+        "waiting": [check["waiting"] for check in (initial, bound, withdrawn)],
+        "missing": initial["bindings"][0]["missing"],
+        "monitor": monitor.isVisible(),
+    }
     monitor.back.emit()
     assert not monitor._timer.isActive()

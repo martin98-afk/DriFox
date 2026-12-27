@@ -436,12 +436,28 @@ def _drive(app, root, *, stress=False):
     while directory not in _retry:
         yield 50
     assert live_button() is button and button.isVisible()
+
+    def warnings():
+        return [w for w in app.allWidgets() if w.isVisible() and w.property("reloadPlugin") == "qt_frontend"]
+
+    for _ in range(60):
+        if warnings():
+            break
+        yield 25
+    assert len(warnings()) == 1, manager.runtime_snapshot("qt_frontend")
+    assert "旧版" in warnings()[0].contentLabel.text()
+    report["reload_warning"] = warnings()[0].titleLabel.text()
     button.click()
     assert chat.property("zeroClicks") == 2 + report.get("stress", {}).get("clicks", 0)
     snapshot("row-error")
     write_text_keep_eol(toolbar_file, valid_row)
     while directory in _retry:
         yield 50
+    for _ in range(60):
+        if not warnings():
+            break
+        yield 25
+    assert not warnings()
     assert live_button() is button
     write_text_keep_eol(paint_file, painted("#f26c34"))
     while box.send_btn._get_bg_colors()[0].name() != "#f26c34":

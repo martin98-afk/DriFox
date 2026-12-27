@@ -476,6 +476,38 @@ def test_parent_reply_between_child_finish_and_poll_is_not_a_new_user_turn(
     assert [params["event_id"] for _, params in sent] == ["final-first"]
 
 
+@pytest.mark.parametrize("encoding", ["mapping", "json", "repr"])
+def test_query_with_complete_result_is_a_receipt_only_after_save(store, manager, tmp_path, monkeypatch, encoding):
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="finished")
+    manager._engine_busy_getter = lambda: False
+    result = {"tasks": [{"task_id": "first", "status": "finished", "result": "boom"}]}
+    data = {"mapping": result, "json": json.dumps(result), "repr": repr(result)}[encoding]
+    message = {"role": "tool", "name": "subagent_status", "tool_call_id": "call", "success": True, "content": data}
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[message])
+    manager.deliver_parent_events()
+    assert not sent and store.deliveries("session")
+    assert manager._session_storage().save({"session_id": "session", "messages": [message]})
+    manager.deliver_parent_events()
+    assert not sent and not store.deliveries("session")
+
+
+@pytest.mark.parametrize("override", [
+    {"name": "other"}, {"tool_call_id": ""}, {"role": "user"}, {"success": False},
+    {"content": {"tasks": [{"task_id": "first", "status": "finished"}]}},
+    {"content": {"tasks": [{"task_id": "another", "status": "finished", "result": "boom"}]}},
+    {"content": {"tasks": [{"task_id": "first", "status": "finished", "result": "incomplete"}]}},
+])
+def test_query_without_result_does_not_swallow_final(store, manager, tmp_path, monkeypatch, override):
+    message = {
+        "role": "tool", "name": "subagent_status", "tool_call_id": "call", "success": True,
+        "content": {"tasks": [{"task_id": "first", "status": "finished", "result": "boom"}]}, **override,
+    }
+    sent = _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="finished", messages=[message])
+    manager._engine_busy_getter = lambda: False
+    manager.deliver_parent_events()
+    assert len(sent) == 1 and sent[0][1]["event_id"] == "final-first"
+
+
 def test_legacy_inbox_without_created_at_migrates(store):
     """旧库（无 created_at 列）自动补列；旧行 NULL 由投递侧按历史处理。"""
     store.execute(

@@ -55,6 +55,17 @@ class WindowServiceRegistry:
         if prev is not None and prev[0] != plugin_name:
             logger.info(f"[WindowServices] '{key}' 提供方由 {prev[0] or '内置'} 切换为 {plugin_name or '内置'}")
 
+    def unregister(self, key: str, instance: Any, *, scope: str = "") -> bool:
+        """只撤销指定实例的注册。迟到的旧视图清理不能移除已接管的服务。"""
+        with self._lock:
+            bucket = self._by_scope.get(scope) if scope else self._global
+            if not bucket or key not in bucket or bucket[key][1] is not instance:
+                return False
+            del bucket[key]
+            if scope and not bucket:
+                self._by_scope.pop(scope, None)
+            return True
+
     def unregister_plugin(self, plugin_name: str) -> List[Any]:
         """摘除某插件注册的全部服务（插件卸载/热重载）。
 

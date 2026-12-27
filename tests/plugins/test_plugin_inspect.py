@@ -112,7 +112,9 @@ def test_dependency_diagnosis_is_live_and_does_not_execute_or_grant(env):
     assert query("detail", plugin="reader")["waiting"] == 1
     before = len(reg.runtime_snapshot("faulty")["scopes"])
     output = json.dumps(query("detail", plugin="reader"))
-    assert all(value not in output for value in ("never-return-this", "private-value", str(pm.get_plugin("reader").path)))
+    assert all(
+        value not in output for value in ("never-return-this", "private-value", str(pm.get_plugin("reader").path))
+    )
     query("detail", plugin="faulty")
     assert len(reg.runtime_snapshot("faulty")["scopes"]) == before == 0
 
@@ -216,3 +218,29 @@ def test_overview_reads_switches_once_and_does_not_mix_component_errors(env, mon
     assert len(reads) == 1
     assert snapshot["summary"]["attention"] == 1
     assert snapshot["items"][0]["name"] == "faulty"
+
+
+def test_catalog_does_not_invent_providers_or_leak_registration_across_surfaces(env):
+    pm, reg = env
+    query = _query(reg)
+    cid = "plugin.config.read"
+    pm.get_plugin("reader").manifest["capabilities"].append(cid)
+    item = query("capabilities", plugin="reader", surface="ui", query=cid)["items"][0]
+    assert item["registered"] == ["tool"] and item["status"] == "unavailable"
+    assert query("capabilities", query="service.not-real:secret")["total"] == 0
+    control = query("capabilities", plugin="reader", query="plugin.control", surface="tool")["items"][0]
+    assert control["status"] == "unsupported_surface"
+    assert not query("capabilities", plugin="reader", surface="ui", query="service.store:read")["items"][0][
+        "registered"
+    ]
+    bootstrap.ensure_registered("ui")
+    item = query("capabilities", plugin="reader", surface="ui", query=cid)["items"][0]
+    assert item["status"] == "registered" and "ui" in item["registered"]
+
+
+def test_service_discovery_uses_preserved_case(env):
+    pm, reg = env
+    query = _query(reg)
+    pm.get_plugin("reader").manifest["capabilities"] = ["service.Store:read"]
+    rows = query("capabilities", plugin="reader", query="service.Store:read")["items"]
+    assert [r["id"] for r in rows] == ["service.Store:read"]
