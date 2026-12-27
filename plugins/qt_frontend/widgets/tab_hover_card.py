@@ -17,7 +17,7 @@ from __future__ import annotations
 import weakref
 from typing import List, Optional
 
-from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import (
     QColor,
     QCursor,
@@ -27,17 +27,19 @@ from PyQt5.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QTextLayout,
+    QTextOption,
 )
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from ..utils.appearance import get_unified_font
 from ..utils.app_icon import AppIcon
 from ..utils.color_parse import parse_color
-from ..utils.design_tokens import Colors, current_theme, scale_font_size
-from ..utils.appearance import get_unified_font
+from ..utils.design_tokens import Animations, Colors, current_theme, scale_font_size
+from ..utils.motion import retarget
 
 # 状态文案与配色（idle 走主题 muted，不占用彩色语义）
 _STATE_TEXT = {"streaming": "生成中", "question": "待回答", "error": "出错", "idle": "空闲"}
-_STATE_COLOR = {"streaming": "#3DDCFF", "question": "#F59E0B", "error": "#EF4444"}
 
 # 卡片几何（内容区；阴影由 SHADOW 四周留白自绘）
 # 宽度跟随字号缩放：用户把字号调大时（scale_font_size 增量可达 +7px），
@@ -90,6 +92,9 @@ class TabHoverCard(QWidget):
         self._anchor_tl = QPoint(0, 0)
         self._lines: List[str] = []
         self._theme: dict = {}
+        self._reveal = 1.0
+        self._motion = QVariantAnimation(self)
+        self._motion.valueChanged.connect(self._set_reveal)
         self._guard = QTimer(self)
         self._guard.setInterval(self.GUARD_MS)
         self._guard.timeout.connect(self._guard_tick)
@@ -104,8 +109,24 @@ class TabHoverCard(QWidget):
         self._panel_ref = weakref.ref(panel)
         self._prepare()
         self._place()
+        if not self.isVisible():
+            # 文字和窗口直接就位。只展开顶部的项目色带，避免透明浮窗牵动整窗合成。
+            if retarget(self._motion, 0, 1, duration=Animations.HOVER_MS, curve=Animations.EASE_ENTER):
+                self._set_reveal(0.0)
+            else:
+                self._set_reveal(1.0)
         self.show()
         self._guard.start()
+
+    def _set_reveal(self, progress):
+        self._reveal = progress
+        self.update(_SHADOW, _SHADOW, self.width() - 2 * _SHADOW, 4)
+
+    def hideEvent(self, event):
+        self._guard.stop()
+        self._motion.stop()
+        self._reveal = 1.0
+        super().hideEvent(event)
 
     def hide_card(self) -> None:
         self._guard.stop()
@@ -130,6 +151,8 @@ class TabHoverCard(QWidget):
         self._c_muted = parse_color(theme.get("text_muted", Colors.TEXT_MUTED))
         self._c_divider = parse_color(theme.get("divider_color", Colors.DIVIDER_COLOR))
 
+        self._branch_icon = AppIcon.BRANCH.icon(color=self._c_muted)
+        self._folder_icon = AppIcon.FOLDER.icon(color=self._c_muted) if self._payload.get("worktree") else None
         self._f_title = _card_font(14, bold=True)
         self._f_body = _card_font(11)
         self._f_small = _card_font(10)
@@ -165,34 +188,30 @@ class TabHoverCard(QWidget):
         title = str(self._payload.get("title") or "").strip() or "未命名会话"
         avail = self._content_width()
         fm = self._fm_title
-        if fm.horizontalAdvance(title) <= avail:
+        full = fm.horizontalAdvance(title)
+        if full <= avail:
             return [title]
 
-        # 贪心：累加到超宽，再回退到最近的可断点（空格后 / CJK 字符后）
-        def _is_cjk(ch: str) -> bool:
-            return "\u3000" <= ch <= "\u9fff" or "\uff00" <= ch <= "\uffef"
-
-        cut = 0
-        for i, ch in enumerate(title):
-            if fm.horizontalAdvance(title[: i + 1]) > avail:
-                break
-            cut = i + 1
-        # 回退到断点：优先空格，其次 CJK 边界
-        best = cut
-        for i in range(cut, 0, -1):
-            ch = title[i - 1]
-            if ch in " \t/·-—":
-                best = i
-                break
-            if _is_cjk(ch):
-                best = i
-                break
-        best = max(1, best)
-        first = title[:best].rstrip()
-        rest = title[best:].strip()
-        if not rest:
-            return [first or title[:cut]]
-        return [first, fm.elidedText(rest, Qt.ElideRight, avail)]
+        # 一行略放不下时平衡两行，避免末行只剩一两个字。Qt 负责字形簇和标点禁则。
+        layout = QTextLayout(title, self._f_title)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        line = layout.createLine()
+        line.setLineWidth(avail)
+        if full < avail * 1.5:
+            line.setLineWidth(full * 0.5)
+        # QTextLine 位置按 UTF-16 计数，不能直接切 Python 字符串。
+        encoded = title.encode("utf-16-le", errors="replace")
+        cut = line.textLength() * 2
+        if full < avail * 1.5 and fm.horizontalAdvance(encoded[cut:].decode("utf-16-le")) > avail:
+            line.setLineWidth(avail)
+            cut = line.textLength() * 2
+        layout.endLayout()
+        first = encoded[:cut].decode("utf-16-le").rstrip()
+        rest = encoded[cut:].decode("utf-16-le").strip()
+        return [first, fm.elidedText(rest, Qt.ElideRight, avail)] if rest else [first]
 
     # ── 定位 ──────────────────────────────────────────────
 
@@ -218,7 +237,9 @@ class TabHoverCard(QWidget):
             return panel.mapToGlobal(QPoint(panel.width(), 0)).x()
         parent_splitter = panel.parentWidget()
         if parent_splitter is not None and parent_splitter.metaObject().className().endswith("Splitter"):
-            visible = [w for w in parent_splitter.findChildren(QWidget, options=Qt.FindDirectChildrenOnly) if w.isVisible()]
+            visible = [
+                w for w in parent_splitter.findChildren(QWidget, options=Qt.FindDirectChildrenOnly) if w.isVisible()
+            ]
             if len(visible) > 1:
                 # 侧栏内部还有卡片区在显示：贴 TabPanel 自己的右缘
                 return panel.mapToGlobal(QPoint(panel.width(), 0)).x()
@@ -283,9 +304,7 @@ class TabHoverCard(QWidget):
                 continue
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(0, 0, 0, alpha))
-            painter.drawRoundedRect(
-                card.adjusted(-i, -i + 1, i, i + 2), _RADIUS + i, _RADIUS + i
-            )
+            painter.drawRoundedRect(card.adjusted(-i, -i + 1, i, i + 2), _RADIUS + i, _RADIUS + i)
 
         # 卡面
         painter.setBrush(self._c_bg)
@@ -302,7 +321,8 @@ class TabHoverCard(QWidget):
         clip = QPainterPath()
         clip.addRoundedRect(card, _RADIUS, _RADIUS)
         painter.setClipPath(clip)
-        grad = QLinearGradient(card.topLeft(), QPointF(card.left() + card.width() * 0.72, card.top()))
+        extent = card.width() * (0.18 + 0.54 * self._reveal)
+        grad = QLinearGradient(card.topLeft(), QPointF(card.left() + extent, card.top()))
         c0 = QColor(project_color)
         c0.setAlpha(235)
         c1 = QColor(project_color)
@@ -318,10 +338,13 @@ class TabHoverCard(QWidget):
         # ── 项目行：项目名 · 角色，右端状态 pill（项目身份由顶部色条承担，不再画色块）──
         state = str(payload.get("state") or "idle")
         state_text = _STATE_TEXT.get(state, "空闲")
-        if state in _STATE_COLOR:
-            state_color = QColor(_STATE_COLOR[state])
-        else:
-            state_color = QColor(self._c_muted)
+        state_color = parse_color(
+            {
+                "streaming": Colors.TEXT_ACCENT,
+                "question": Colors.RING_WARNING,
+                "error": Colors.REALTIME_ERROR,
+            }.get(state, self._c_muted.name())
+        )
         pill_h = self._pill_h
         dot_d = 6.0
         pill_w = 9 + dot_d + 5 + self._fm_small.horizontalAdvance(state_text) + 10
@@ -333,7 +356,7 @@ class TabHoverCard(QWidget):
         painter.drawRoundedRect(pill, pill_h / 2, pill_h / 2)
         painter.setBrush(state_color)
         painter.drawEllipse(QPointF(pill.left() + 9 + dot_d / 2, pill.center().y()), dot_d / 2, dot_d / 2)
-        painter.setPen(state_color)
+        painter.setPen(self._c_text)
         painter.setFont(self._f_small)
         text_rect = QRectF(pill.left() + 9 + dot_d + 5, pill.top(), pill.width() - 19 - dot_d, pill.height())
         painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, state_text)
@@ -370,7 +393,7 @@ class TabHoverCard(QWidget):
         # ── 分支 / 工作树 ──
         branch = str(payload.get("branch") or "").strip()
         icon_rect = QRectF(x0, y + 2.5, 13, 13)
-        AppIcon.BRANCH.icon(color=self._c_muted).paint(painter, icon_rect.toRect())
+        self._branch_icon.paint(painter, icon_rect.toRect())
         value_x = icon_rect.right() + 7
         painter.setFont(self._f_body)
         if branch:
@@ -386,15 +409,13 @@ class TabHoverCard(QWidget):
         y += self._info_h
 
         worktree = str(payload.get("worktree") or "").strip()
-        if worktree:
+        if worktree and self._folder_icon is not None:
             y += _GAP_INFO
             icon_rect = QRectF(x0, y + 2.5, 13, 13)
-            AppIcon.FOLDER.icon(color=self._c_muted).paint(painter, icon_rect.toRect())
+            self._folder_icon.paint(painter, icon_rect.toRect())
             value_x = icon_rect.right() + 7
             painter.setPen(self._c_secondary)
             painter.drawText(
                 QPointF(value_x, icon_rect.center().y() + self._fm_body.ascent() / 2 - 1),
-                self._fm_body.elidedText(
-                    worktree, Qt.ElideMiddle, int(card.right() - _PAD - value_x)
-                ),
+                self._fm_body.elidedText(worktree, Qt.ElideMiddle, int(card.right() - _PAD - value_x)),
             )

@@ -74,9 +74,11 @@ def _theme_css() -> str:
 
     theme = current_theme()
     knob = _knob_color()
+    motion = Animations.motion_enabled()
     pairs = (
-        ("--hover-ms", f"{Animations.HOVER_MS}ms"),
-        ("--press-ms", f"{Animations.PRESS_MS}ms"),
+        ("--hover-ms", f"{Animations.HOVER_MS if motion else 0}ms"),
+        ("--press-ms", f"{Animations.PRESS_MS if motion else 0}ms"),
+        ("--reorder-ms", f"{Animations.EXPAND_MS if motion else 0}ms"),
         ("--surface", _css_surface()),
         ("--panel", theme.get("card_bg_solid", "rgba(33,33,38,250)")),
         ("--border", theme.get("border", "#3d3d3d")),

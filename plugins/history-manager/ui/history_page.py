@@ -1289,7 +1289,7 @@ class HistoryPage(QWidget):
         sid = record.get("session_id")
         if sid:
             try:
-                api["select"](sid)
+                (api.get("request_select") or api["select"])(sid)
             except Exception as e:
                 logger.warning(f"[history-manager] 加载会话失败: {e}")
 

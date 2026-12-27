@@ -29,7 +29,12 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component, event):
     calls = []
 
     def record(n):
-        calls.append((n, ui._load_lock._is_owned(), watcher._scan_lock.locked()))
+        def observe(value):
+            calls.append((value, ui._load_lock._is_owned(), watcher._scan_lock.locked()))
+
+        # 退役后只能调用初始化时取得的释放函数，不能再调用已撤权的读取入口。
+        observe(n)
+        return lambda: observe(-n)
 
     monkeypatch.setattr("plugins.extension_host.capabilities.resolve._resolve_host", lambda *args: None)
     surface = "ui" if component == "ui" else "tool"
@@ -71,8 +76,7 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component, event):
     def start(ready):
         record = ready['session.read']
         n = ready[cid]()
-        record(n)
-        return lambda: record(-n)
+        return record(n)
     pool.inject([cid, 'session.read'], start)
 """,
         )

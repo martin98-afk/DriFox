@@ -10,7 +10,6 @@ from PyQt5.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
-    QToolButton,
     QVBoxLayout,
 )
 
@@ -18,40 +17,24 @@ from ..dependencies import base_state
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from ..utils.theme_style import ensure_theme_fresh
 from ..utils.appearance import get_font_family_css, get_icon
-from .inline_disclosure import DisclosureButton
+from .composer_buttons import HoverMotion
+from .inline_disclosure import DisclosureButton, PanelActionButton
 from .inline_panel_style import InlinePanelStyle as Style
 
 
 _STATE_KEY = "reply_panel_view"
 
 
-class _FlattenButton(QToolButton):
+class _FlattenButton(PanelActionButton):
     """铺平与收放是两个独立动作。"""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setCheckable(True)
-        self.setFixedSize(24, 24)
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setCursor(Qt.PointingHandCursor)
-
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            if not event.isAutoRepeat():
-                self.click()
-        else:
-            super().keyPressEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        highlight = self.hasFocus() or self.underMouse()
-        if highlight:
-            painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
-            painter.setPen(qcolor_from_token(Colors.TEXT_ACCENT) if self.hasFocus() else Qt.NoPen)
-            painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 5, 5)
-        color = Colors.TEXT_ACCENT if self.isChecked() else Colors.TEXT_PRIMARY if highlight else Colors.TEXT_SECONDARY
-        painter.setPen(QPen(qcolor_from_token(color), 1.4))
+        painter.setPen(QPen(self.paint_background(painter), 1.4))
         painter.setBrush(Qt.NoBrush)
         for y in (6.5, 13.5):
             painter.drawRoundedRect(QRectF(5.5, y, 13, 4), 1, 1)
@@ -78,9 +61,11 @@ class _Tab(QPushButton):
             row.addWidget(label)
         self.icon_label.setFixedSize(15, 15)
         self.marker.setFixedSize(5, 5)
-        self._icon = ""
+        self._icon = None
         self._failed = False
         self._flat = False
+        self._selection = 0.0
+        self._hover = HoverMotion(self)
 
     def sizeHint(self):
         return self.layout().sizeHint()
@@ -91,14 +76,15 @@ class _Tab(QPushButton):
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self.click()
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
         else:
             super().keyPressEvent(event)
 
     def sync(self, info, selected, flat):
         failed = bool(info.get("failed"))
-        restyle = self.isChecked() != selected or self._icon != info["icon"] or self._failed != failed
-        restyle |= self._flat != flat
+        restyle = self._icon != info["icon"] or self._failed != failed
         self._flat = flat
         self.setChecked(selected)
         self.title.setText(info["title"])
@@ -110,26 +96,48 @@ class _Tab(QPushButton):
             self._failed = failed
             self.restyle()
 
+    def advance_selection(self, fraction):
+        # 选中底色与正文裁剪共用时间线。中途改选从当前亮度续接。
+        target = float(self.isChecked() and not self._flat)
+        if self._selection != target:
+            self._selection += (target - self._selection) * fraction
+            self.update()
+
+    def paintEvent(self, event):
+        hover = self._hover.progress
+        if not (self._selection or hover or self.hasFocus() or self.isDown()):
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        painter.setPen(accent if self.hasFocus() else Qt.NoPen)
+        accent.setAlpha(round(30 * self._selection + 16 * hover) + 14 * self.isDown())
+        painter.setBrush(accent)
+        rect = QRectF(self.rect()).adjusted(0.5, 3.5, -0.5, -3.5)
+        painter.drawRoundedRect(rect, 7, 7)
+        if self._selection:
+            accent.setAlpha(round(220 * self._selection))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(accent)
+            half = min(9, rect.width() / 4) * self._selection
+            painter.drawRoundedRect(QRectF(rect.center().x() - half, rect.bottom() - 2, 2 * half, 2), 1, 1)
+
     def restyle(self):
-        selected = self.isChecked() and not self._flat
-        ink = Colors.TEXT_PRIMARY if selected else Colors.TEXT_SECONDARY
-        marker = Colors.SYNTAX_ERROR if self._failed else Colors.TEXT_ACCENT
-        self.title.setStyleSheet(f"color: {ink}; {font_size_css(12)}; font-weight: {500 if selected else 400};")
+        # 字重固定，选中时不重新测量标题或重建图标。
+        self.title.setStyleSheet(
+            f"background: transparent; border: none; color: {Colors.TEXT_PRIMARY}; "
+            f"{get_font_family_css()} {font_size_css(12)}; font-weight: 500;"
+        )
         self.count.setStyleSheet(Style.text_css(secondary=True))
+        marker = Colors.SYNTAX_ERROR if self._failed else Colors.TEXT_ACCENT
         self.marker.setStyleSheet(f"background: {marker}; border-radius: 2px;")
         pixmap = get_icon(self._icon).pixmap(15, 15)
         if not pixmap.isNull():
             painter = QPainter(pixmap)
             painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
-            painter.fillRect(pixmap.rect(), qcolor_from_token(Colors.TEXT_ACCENT if selected else ink))
+            painter.fillRect(pixmap.rect(), qcolor_from_token(Colors.TEXT_SECONDARY))
             painter.end()
         self.icon_label.setPixmap(pixmap)
-        self.setStyleSheet(f"""
-            QPushButton {{ background: transparent; border: 1px solid transparent; border-radius: 5px; }}
-            QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
-            QPushButton:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-            QLabel {{ background: transparent; border: none; {get_font_family_css()} }}
-        """)
 
 
 class _PageLayout(QVBoxLayout):
@@ -222,6 +230,7 @@ class ReplyPanels(QFrame):
         body.addWidget(panel)
         self.pages[key] = page
         button = _Tab(self.bar)
+        button.hide()
         button.clicked.connect(lambda: self._select(key))
         self.tabs[key] = button
         self._ordered = sorted(self.pages, key=lambda k: (self.panel(k).property("inlinePanelOrder"), k))
@@ -241,7 +250,6 @@ class ReplyPanels(QFrame):
             widget.setParent(None)
             widget.deleteLater()
         self._ordered.remove(key)
-        self._data.pop(key, None)
         self.sync()
         self.heightChanged.emit()
 
@@ -301,6 +309,8 @@ class ReplyPanels(QFrame):
             page.layout().bottom_aligned = False
             page.setMinimumHeight(0)
             page.setMaximumHeight(QWIDGETSIZE_MAX)
+        for tab in self.tabs.values():
+            tab.advance_selection(1.0)
         self._openness = float(bool(self._shown))
         self.fold.set_progress(self._openness)
 
@@ -358,6 +368,8 @@ class ReplyPanels(QFrame):
                 # 使用剩余进度插值，换行或数据更新改变终点时也从当前高度继续。
                 fraction = (progress - self._progress) / (1.0 - self._progress)
                 self._progress = progress
+                for tab in self.tabs.values():
+                    tab.advance_selection(fraction)
                 self._openness += (float(bool(self._shown)) - self._openness) * fraction
                 self.fold.set_progress(self._openness)
                 for key, height in self._heights.items():
@@ -372,12 +384,23 @@ class ReplyPanels(QFrame):
             self.syncing = False
         self.heightChanged.emit()
 
+    def hideEvent(self, event):
+        if self._heights:
+            self._settle()
+        super().hideEvent(event)
+
     def sync(self, *, animate=False):
         if self.syncing:
             return
         self.syncing = True
         try:
             data = {k: info for k in self._ordered if (info := self.panel(k).inline_tab())}
+            # 插件的正文高度变化不一定影响标题栏。仍让外层重新测量页面，
+            # 不重复切换控件显隐、计算每个标签宽度或重置正在播放的动画。
+            if not animate and data == self._data and not self._heights:
+                self.layout().invalidate()
+                self.updateGeometry()
+                return
             self.flat = self._prefer_flat and len(data) > 1 and not self._hide_flat
             if self._collapsed is True or (self._prefer_flat and self._hide_flat):
                 self.active = None
@@ -400,9 +423,10 @@ class ReplyPanels(QFrame):
                 tab = self.tabs[key]
                 tab.setVisible(key in data)
                 selected = key in data and (self.flat or key == self.active)
-                if key in data and (
-                    self._data.get(key) != data[key] or tab.isChecked() != selected or tab._flat != self.flat
-                ):
+                if key not in data:
+                    tab.setChecked(False)
+                    tab.advance_selection(1.0)
+                elif self._data.get(key) != data[key] or tab.isChecked() != selected or tab._flat != self.flat:
                     tab.sync(data[key], selected, self.flat)
                 if selected and page.isHidden():
                     ensure_theme_fresh(self.panel(key))

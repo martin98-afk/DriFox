@@ -10,6 +10,7 @@
 import bisect
 import html
 import math
+from itertools import groupby
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
@@ -64,6 +65,33 @@ def get_pinned_keys() -> set:
 # 避免命令/技能总数多时（100+ 项）每次敲键全量创建数百个 widget 导致卡顿。
 VIRTUAL_BUFFER_SLOTS = 2  # 可见窗口上下各多渲染的缓冲槽数（滚动提前量）
 VIRTUAL_POOL_SIZE = MAX_VISIBLE_ITEMS + VIRTUAL_BUFFER_SLOTS * 2  # item widget 池上限
+
+
+class _CommandSlots:
+    """只记录分隔线。等高的命令行按需计算位置，筛选时不为整本目录分配坐标。"""
+
+    def __init__(self, count, starts):
+        self._dividers = tuple(start + i for i, start in enumerate(starts[1:]))
+        self._size = count + len(self._dividers)
+        self.height = count * ITEM_HEIGHT + len(self._dividers)
+
+    def __len__(self):
+        return self._size
+
+    def __getitem__(self, slot):
+        if isinstance(slot, slice):
+            return [self[i] for i in range(*slot.indices(self._size))]
+        if slot < 0:
+            slot += self._size
+        if not 0 <= slot < self._size:
+            raise IndexError(slot)
+        before = bisect.bisect_left(self._dividers, slot)
+        index = slot - before
+        y = index * ITEM_HEIGHT + before
+        if before < len(self._dividers) and self._dividers[before] == slot:
+            return "divider", None, y
+        return "item", index, y
+
 
 # ── 矮窗口自适应参数 ──
 # 命令卡片高度本身不受窗口约束（tooltip + 至多 MAX_VISIBLE_ITEMS 项）。
@@ -787,8 +815,7 @@ class CommandCard(QWidget):
         self._free_item_widgets: List[CommandItemWidget] = []  # 未绑定槽的空闲池
         self._divider_pool: List[QFrame] = []  # 分隔线池（数量极少，复用免重建）
         self._slot_widgets: Dict[int, QWidget] = {}  # 虚拟槽索引 → 已绑定 widget
-        self._virtual_slots: List[tuple] = []  # (kind, item_idx/None, y)：kind ∈ {"item","divider"}
-        self._virtual_slot_ys: List[int] = []  # 每个槽的 y 偏移（bisect 快速定位可见范围）
+        self._virtual_slots = _CommandSlots(0, [])
         self._virtual_total_height: int = 0  # 虚拟内容总高度（含分隔线）
         self._divider_count: int = 0  # 分区分隔线数量
         self._group_starts: list[int] = []
@@ -800,7 +827,7 @@ class CommandCard(QWidget):
         self._current_query = ""
         self._current_text_query = ""  # 去除类别过滤器后的纯文本 query，用于 widget 高亮
         self._last_query = ""  # 置顶切换时复用完整查询
-        self._search_index = None
+        self._section_index = None
         self._current_selected_type: str = ""  # 当前选中项的 display_type（用于 detail 模式）
 
         # Detail mode：匹配到完整命令 + 空格后显示参数提示
@@ -1387,7 +1414,7 @@ class CommandCard(QWidget):
         detail 模式由 _adjust_detail_height 控制高度，此处不干预。
         """
         # 虚拟化后 _item_widgets 是固定大小的池，改用数据源计数
-        # 高度口径必须与 _build_virtual_layout 一致：
+        # 高度口径必须与 _CommandSlots 一致：
         # 视口高度 = 第 visible 个 item 槽的结束 y（其间分隔线自然包含）。
         # ⚠ 不能按 visible * ITEM_HEIGHT + divider_count 计：divider_count 是
         # 全列表分隔线数，位于末个可见项之后的分隔线会撑高视口 1~N px，
@@ -2514,13 +2541,13 @@ class CommandCard(QWidget):
         # 插件重载、工作目录切换都可能带来同一查询的新结果。
         self._last_query = ""
         self._all_items_cache = self._all_items
-        self._search_index = None
+        self._section_index = None
         self._cache_dirty = False
 
     def _search_catalog(self):
         """目录或置顶集合变更时才排序、合并搜索字段。插件重载和切项目会更换目录。"""
         items = self._all_items
-        cached = self._search_index
+        cached = self.__dict__.get("_section_index")
         if cached is not None:
             source, size, pins, rows = cached
             if source is items and size == len(items) and pins == self._pinned_keys:
@@ -2532,11 +2559,15 @@ class CommandCard(QWidget):
             rank = 1 if item.get("subtype") == "ui_plugin" else order.get(item["type"], 99)
             return (-1 if _pin_key(item) in self._pinned_keys else rank, item["name"])
 
-        rows = [
-            (item, (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower())
-            for item in sorted(items, key=sort_key)
-        ]
-        self._search_index = (items, len(items), frozenset(self._pinned_keys), rows)
+        # 在目录变更时划分区段。后续只统计各段匹配数量，置顶区仍可混合多种类型。
+        rows = []
+        for section, items_in_section in groupby(sorted(items, key=sort_key), self._item_section):
+            entries = [
+                (item, (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower())
+                for item in items_in_section
+            ]
+            rows.append((section, entries))
+        self._section_index = (items, len(items), frozenset(self._pinned_keys), rows)
         return rows
 
     @staticmethod
@@ -2662,11 +2693,19 @@ class CommandCard(QWidget):
         query = query.strip().lower()
         type_filter, text_query = self._parse_type_filter(query)
         self._pinned_keys = get_pinned_keys()
-        self._filtered_items = self._filter_text(self._search_catalog(), text_query)
-        if type_filter:
-            self._filtered_items = [
-                item for item in self._filtered_items if self._matches_type_filter(item, type_filter)
-            ]
+        matches = []
+        starts = []
+        previous = None
+        for section, entries in self._search_catalog():
+            group = self._filter_text(entries, text_query)
+            if type_filter:
+                group = [item for item in group if self._matches_type_filter(item, type_filter)]
+            if group:
+                if section != previous:
+                    starts.append(len(matches))
+                    previous = section
+                matches.extend(group)
+        self._filtered_items = matches
 
         self._last_query = query
         # 存储去除类别过滤器后的纯文本 query，供 _render 传给 widget 用于高亮
@@ -2676,12 +2715,12 @@ class CommandCard(QWidget):
         # 绑定复用行前确定新选中项，避免旧位置先点亮再淡出。
         self._last_selected_index = -1
         self._selected_index = 0
-        self._render(incremental=incremental)
+        self._render(incremental=incremental, starts=starts)
 
         if self._filtered_items:
             self._update_selection()
 
-    def _render(self, incremental: bool = False):
+    def _render(self, incremental: bool = False, *, starts=None):
         """渲染当前筛选结果（虚拟化：只创建可见窗口内的池 widget）
 
         Args:
@@ -2723,16 +2762,32 @@ class CommandCard(QWidget):
                 self._update_desc_tooltip()
             return
 
-        # ---- 全量路径：解绑全部池 widget，重建虚拟布局 ----
+        # 筛选时，命中范围变化不代表眼前这几行变化。相同位置保留控件和悬停态，
+        # 避免整屏先 hide 再 show。先解绑过期槽，再改内容高度，防止滚动回调读到旧行。
+        groups = self._collect_group_starts() if starts is None else starts
+        slots = _CommandSlots(len(new_items), groups)
+        same_pins = self._rendered_pins == self._pinned_keys
         for slot, w in list(self._slot_widgets.items()):
+            if same_pins and slot < len(slots) and slots[slot] == self._virtual_slots[slot]:
+                kind, index, _y = slots[slot]
+                if kind == "divider":
+                    continue
+                if w.item_data is new_items[index]:
+                    w.update_query(self._current_text_query)
+                    w.set_selected(index == self._selected_index, animate=False)
+                    continue
+            del self._slot_widgets[slot]
             if isinstance(w, CommandItemWidget):
                 self._free_item_widgets.append(w)
             else:
                 self._divider_pool.append(w)
             w.hide()
-        self._slot_widgets.clear()
 
-        self._build_virtual_layout()
+        self._group_starts = groups
+        self._virtual_slots = slots
+        self._virtual_total_height = slots.height
+        self._divider_count = max(0, len(groups) - 1)
+        self._scroll_content.setFixedHeight(max(1, slots.height))
         self._sync_visible_slots()
         self._rendered_items = list(new_items)
         self._rendered_pins = frozenset(self._pinned_keys)
@@ -2780,38 +2835,6 @@ class CommandCard(QWidget):
             return self._virtual_slots[slot][2]
         return None
 
-    def _build_virtual_layout(self):
-        """构建虚拟布局：items + 分隔线 → 槽列表（kind, item_idx, y）
-
-        分隔线算作独立槽（1px 高），与 item 槽统一按 y 偏移排列，
-        供 _sync_visible_slots 按滚动位置二分定位可见范围。
-        """
-        items = self._filtered_items
-
-        self._group_starts = self._collect_group_starts()
-        divider_positions = self._group_starts[1:]
-
-        slots: List[tuple] = []
-        ys: List[int] = []
-        y = 0
-        next_div_idx = 0
-        for i in range(len(items)):
-            if next_div_idx < len(divider_positions) and i == divider_positions[next_div_idx]:
-                slots.append(("divider", None, y))
-                ys.append(y)
-                y += 1
-                next_div_idx += 1
-            slots.append(("item", i, y))
-            ys.append(y)
-            y += ITEM_HEIGHT
-
-        self._virtual_slots = slots
-        self._virtual_slot_ys = ys
-        self._virtual_total_height = y
-        self._divider_count = len(divider_positions)
-        # 内容高度即虚拟总高度（QScrollArea 负责滚动）；空列表置 1 防 0 高度异常
-        self._scroll_content.setFixedHeight(max(1, y))
-
     def _sync_visible_slots(self):
         """按当前滚动位置绑定/解绑可见窗口（含缓冲）内的池 widget
 
@@ -2825,10 +2848,9 @@ class CommandCard(QWidget):
         view_h = max(1, self._scroll_area.viewport().height())
         y0 = sb.value()
         y1 = y0 + view_h
-        ys = self._virtual_slot_ys
         # 二分定位可见槽范围，上下各留缓冲（滚动提前量）
-        first = bisect.bisect_left(ys, y0) - VIRTUAL_BUFFER_SLOTS
-        last = bisect.bisect_right(ys, y1) + VIRTUAL_BUFFER_SLOTS - 1
+        first = bisect.bisect_left(slots, y0, key=lambda slot: slot[2]) - VIRTUAL_BUFFER_SLOTS
+        last = bisect.bisect_right(slots, y1, key=lambda slot: slot[2]) + VIRTUAL_BUFFER_SLOTS - 1
         first = max(0, first)
         last = min(len(slots) - 1, last)
 

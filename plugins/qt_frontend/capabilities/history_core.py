@@ -260,10 +260,20 @@ def _session_history_write(host: Any):
 def _session_manage(host: Any):
     """切换 / 新建当前会话。
 
-    - ``select(session_id)``：加载指定历史会话到当前窗口（含流式保护开新标签页）
+    - ``select(session_id)`` 同步绑定指定会话，供后续立即操作该会话的调用方使用。
+    - ``request_select(session_id, message_id="")`` 受理界面导航，允许后台读取和合并连点。
     - ``new()``：新建空会话（切项目后的「真切换」语义由 ``project.write.switch``
       承担，这里只做纯新建）
     """
+
+    def request_select(session_id: str, message_id: str = "") -> bool:
+        """用户点击时允许后台准备。返回已受理，当前会话仍以宿主绑定通知为准。"""
+        from ..widgets.tab_manager_window import TabManagerWindow
+
+        defer = getattr(TabManagerWindow.get_instance(), "defer_session_activation", None)
+        if callable(defer) and defer(session_id, message_id):
+            return True
+        return select(session_id, message_id)
 
     def select(session_id: str, message_id: str = "") -> bool:
         if not session_id:
@@ -412,6 +422,7 @@ def _session_manage(host: Any):
             return False
     return {
         "select": select,
+        "request_select": request_select,
         "new": new,
         "new_pinned": lambda project="": new_placed(project),
         "new_in_section": new_placed,

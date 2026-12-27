@@ -58,5 +58,13 @@ def current_round(worker, session=None) -> list:
         if text:
             partial["content"] = text
         round_messages.append(partial)
+    # 一次用户输入可能包含多次子代理唤醒，切回时只补当前回复。
+    # 与冷启动使用相同的引用投影，避免纯文本补水擦掉工具之间的来信。
+    from .message_content import group_messages_for_display
+    from .subagent_quote import QUOTE_HOOK_EVENTS
+
+    if any(m.get("_subagent_mail") or m.get("_hook_event") in QUOTE_HOOK_EVENTS for m in round_messages):
+        batches = group_messages_for_display(round_messages, consolidated=True)
+        return batches[-1] if batches else []
     return round_messages
 

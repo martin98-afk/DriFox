@@ -50,7 +50,12 @@ class SourceTests(unittest.TestCase):
         self.make_file(".drifox-plugin/plugin.json", '{"name":"example","system_services":{}}')
         self.path = self.make_file("view.py", SOURCE)
         self.extra = self.make_file("other.py", "size = 1\n")
+        # 第一次导入 application 可能触发分发目录缓存。不能把测试目录留给后续的宿主测试。
+        if distribution._root is not None:
+            distribution.bundled()
         self.enterContext(patch.object(distribution, "_root", root))
+        self.enterContext(patch.object(live_source, "_prepared", {}))
+        self.enterContext(patch.object(live_source, "_receipts", {}))
         self.info = {"reload_paths": {"view.py": "services", "other.py": "services"}, "system_services": {}}
         self.enterContext(patch.object(live_source, "bundled", return_value={"example": self.info}))
         self.enterContext(patch.object(live_source, "_sources", {}))
@@ -113,6 +118,121 @@ class SourceTests(unittest.TestCase):
         live_source.track_sources()
         self.assertIn(self.path, live_source._sources)
 
+    def test_nested_reload_cannot_overwrite_outer_transaction(self):
+        self.info["system_services"]["refresh"] = "sync"
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+
+        def reenter(changes, undo):
+            self.make_file("other.py", "size = 2\n")
+            self.refresh(self.extra)
+
+        with patch("drifox_zero.application._resolve", return_value=reenter):
+            with self.assertRaisesRegex(RuntimeError, "尚未结束"):
+                self.refresh(self.path)
+        self.assertEqual((self.view.CAPTION, self.extra_module.size), ("a", 1))
+        self.assertEqual(live_source.reload_status("example")["state"], "retained")
+        with patch("drifox_zero.application._resolve", return_value=lambda *_: None):
+            self.assertTrue(self.refresh(self.extra))
+        self.assertEqual((self.view.CAPTION, self.extra_module.size), ("b", 2))
+
+    def test_shutdown_during_view_refresh_does_not_restore_retired_state(self):
+        self.info["system_services"]["refresh"] = "sync"
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        with patch("drifox_zero.application._resolve", return_value=lambda *_: live_source.clear()):
+            with self.assertRaisesRegex(RuntimeError, "宿主已停止"):
+                self.refresh(self.path, self.entry)
+        self.assertEqual(self.view.CAPTION, "a")
+        self.assertFalse(self.reloads or live_source._retry or live_source._sources or live_source.reload_status("example"))
+
+    def test_worker_retains_only_the_changed_callable_and_rechecks_ownership(self):
+        changed = SOURCE.replace("return CAPTION", 'return "ok" + CAPTION')
+        self.make_file("view.py", changed)
+        live_source.prepare_changes("example", self.directory, [self.path])
+        self.assertEqual(len(live_source._prepared[self.path].codes), 1)
+        instance = self.view.View()
+        with patch.object(live_source, "_analyze", side_effect=AssertionError("recompiled")):
+            self.assertTrue(self.refresh(self.path))
+        self.assertEqual(instance.label(), "oka2")
+        self.make_file("view.py", changed + "\n    marker = 2\n")
+        live_source.prepare_changes("example", self.directory, [self.path])
+
+        class Foreign:
+            pass
+
+        with patch.object(self.view, "View", Foreign), self.assertRaises(ValueError):
+            self.refresh(self.path)
+        self.assertFalse(hasattr(Foreign, "marker"))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(instance.marker, 2)
+
+    def test_racing_same_length_save_does_not_apply_prepared_edit_or_diagnostic(self):
+        for candidate in ('"x"', "!!?"):
+            self.make_file("view.py", SOURCE.replace('"a"', candidate))
+            live_source.prepare_changes("example", self.directory, [self.path])
+            self.assertIn(self.path, live_source._prepared)
+            stamp = self.path.stat()
+            self.make_file("view.py", SOURCE.replace('"a"', '"y"'))
+            os.utime(self.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(self.path.stat().st_size, stamp.st_size)
+            self.assertTrue(self.refresh(self.path))
+            self.assertEqual(self.view.CAPTION, "y")
+            self.assertEqual(live_source.reload_status("example")["prepared"], 0)
+            self.make_file("view.py", SOURCE)
+            self.assertTrue(self.refresh(self.path))
+
+    def test_prepared_error_aborts_full_batch_and_reports_line_without_reparsing(self):
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.make_file("other.py", "# comment\nsize =\n")
+        live_source.prepare_changes("example", self.directory, [self.path, self.extra])
+        with patch.object(live_source, "_analyze", side_effect=AssertionError("recompiled")):
+            with self.assertRaises(SyntaxError):
+                self.refresh(self.path, self.extra)
+        receipt = live_source.reload_status("example")
+        self.assertEqual((receipt["file"], receipt["line"], receipt["state"]), ("other.py", 2, "retained"))
+        self.assertEqual(self.view.CAPTION, "a")
+        self.make_file("other.py", "size = 3\n")
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual((self.view.CAPTION, self.extra_module.size), ("b", 3))
+
+    def test_prepared_patch_rechecks_bytes_and_retains_only_the_edited_getter(self):
+        self.enterContext(patch.object(live_source, "_prepared", {}))
+        changed = SOURCE.replace("return self.raw + 1", "return self.raw + 2")
+        self.make_file("view.py", changed)
+        live_source.prepare_changes("example", self.directory, [self.path])
+        plan = live_source._prepared[self.path]
+        self.assertEqual([name for name, line in plan.codes], ["View.number"])
+        original = self.view.View().number
+        self.make_file("view.py", changed.replace("return self.raw + 2", "return self.raw + 3"))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(live_source.reload_status("example")["prepared"], 0)
+        self.assertEqual(self.view.View().number, original + 2)
+
+    def test_incompatible_preparation_checks_module_presence_and_source_again(self):
+        changed = SOURCE.replace("class View:", "class View(list):")
+        self.make_file("view.py", changed)
+        live_source.prepare_changes("example", self.directory, [self.path])
+        self.assertTrue(live_source._prepared[self.path].rejection)
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.view.CAPTION, "b")
+        self.make_file("view.py", changed)
+        live_source.prepare_changes("example", self.directory, [self.path])
+        del sys.modules[self.view.__name__]
+        # 源码仍然能编译。已不在运行中的模块无需原位更新，也不能被预检强行导入。
+        self.assertTrue(self.refresh(self.path))
+        self.assertNotIn(self.view.__name__, sys.modules)
+        self.assertFalse(live_source.missed_changes())
+
+    def test_manifest_change_requires_fresh_bindings_even_for_identical_providers(self):
+        manifest = self.directory / ".drifox-plugin/plugin.json"
+        with patch("drifox_zero.capabilities.bootstrap.reload_system", return_value=True) as publish:
+            self.make_file("services/__init__.py", "value = 1")
+            self.assertTrue(live_source.refresh("example", self.directory, [self.entry]))
+            self.assertTrue(publish.call_args.kwargs["_entry_only"])
+            self.make_file("services/__init__.py", "value = 2")
+            self.assertTrue(live_source.refresh("example", self.directory, [manifest, self.entry]))
+            self.assertFalse(publish.call_args.kwargs["_entry_only"])
+
     def test_existing_instances_and_slots_keep_their_identity(self):
         old = self.view.View
         v = old()
@@ -154,6 +274,21 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(self.refresh(self.path))
         self.assertFalse(hasattr(self.view, "inspect_plugins"))
 
+    def test_manifest_and_shared_source_commit_and_retry_together(self):
+        manifest = self.directory / ".drifox-plugin/plugin.json"
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.make_file("other.py", "size = 5\n")
+        self.assertFalse(self.refresh(self.path, manifest, accepted=False))
+        self.assertEqual(self.view.View().label(), "a2")
+        self.assertEqual(self.reloads, ["entry"])
+        self.assertTrue(self.refresh(self.path))
+        self.assertEqual(self.reloads, ["entry", "entry"])
+        self.assertEqual(self.view.View().label(), "b2")
+        self.assertEqual(self.extra_module.size, 1)
+        self.assertTrue(self.refresh(self.extra))
+        self.assertEqual(self.extra_module.size, 5)
+        self.assertEqual(self.reloads, ["entry", "entry"])
+
     def test_manual_retry_republishes_even_with_pending_sources(self):
         live_source.clear()
         live_source.track("example", self.directory)
@@ -194,6 +329,25 @@ class SourceTests(unittest.TestCase):
                 self.refresh(self.path)
         self.assertFalse(calls)
 
+    def test_reload_timing_only_reports_visited_stages_and_never_leaks_internal_clock(self):
+        self.make_file("view.py", SOURCE.replace('"a"', '"b"'))
+        self.info["system_services"]["refresh"] = "sync"
+        with patch("drifox_zero.application._resolve", return_value=lambda changes, undo: None):
+            self.assertTrue(self.refresh(self.path))
+        result = live_source.reload_status("example")
+        self.assertNotIn("_since", result)
+        self.assertNotIn("services_ms", result)
+        for stage in ("source", "definitions", "views", "commit"):
+            self.assertTrue(0 <= result[stage + "_ms"] <= result["elapsed_ms"])
+        self.make_file("services/__init__.py", "pass")
+        self.assertFalse(self.refresh(self.entry, accepted=False))
+        failed = live_source.reload_status("example")
+        self.assertEqual(failed["stage"], "services")
+        self.assertLessEqual(failed["services_ms"], failed["elapsed_ms"])
+        self.assertNotIn("views_ms", failed)
+        self.assertNotIn("commit_ms", failed)
+        self.assertNotIn("_since", failed)
+
     def test_reload_receipt(self):
         self.make_file("services/__init__.py", "pass\n")
         self.assertFalse(self.refresh(self.entry, accepted=False))
@@ -208,6 +362,49 @@ class SourceTests(unittest.TestCase):
         record = live_source.reload_status("example")
         self.assertEqual(record["error_type"], "SyntaxError")
         self.assertNotIn("private_secret", str(record))
+
+    def test_skip_identical_edits_only_outside_pending_transactions(self):
+        def unchanged(*files):
+            return live_source.prepare_changes("example", self.directory, files)
+
+        self.enterContext(patch.object(live_source, "_receipts", {}))
+        self.enterContext(patch.object(live_source, "_prepared", {}))
+        self.assertTrue(unchanged(self.path, self.extra))
+        self.assertFalse(unchanged(self.path, self.entry))
+        self.assertFalse(unchanged(self.directory / "missing.py"))
+        self.make_file("other.py", "size = 2\n")
+        self.assertFalse(unchanged(self.path, self.extra))
+        self.assertTrue(self.refresh(self.extra))
+        self.assertTrue(unchanged(self.extra))
+        self.make_file("view.py", "invalid =")
+        with self.assertRaises(SyntaxError):
+            self.refresh(self.path)
+        self.make_file("view.py", SOURCE)
+        self.assertFalse(unchanged(self.path))
+        self.assertTrue(self.refresh(self.path))
+        self.assertTrue(unchanged(self.path))
+
+    def test_repair_reuses_prior_analysis_and_prepares_expired_siblings(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired), patch.object(live_source, "_prepared", {}):
+                number = 3 if expired else 2
+                self.make_file("other.py", f"size = {number}\n")
+                self.make_file("view.py", "broken =")
+                live_source.prepare_changes("example", self.directory, [self.extra, self.path])
+                with self.assertRaises(SyntaxError):
+                    self.refresh(self.extra, self.path)
+                self.assertEqual(self.extra_module.size, number - 1)
+                if expired:
+                    live_source._prepared.clear()
+                self.make_file("view.py", SOURCE.replace('"a"', f'"{number}"'))
+                with patch.object(live_source, "_analyze", wraps=live_source._analyze) as analyze:
+                    self.assertFalse(live_source.prepare_changes("example", self.directory, [self.path]))
+                    self.assertEqual(analyze.call_count, 2 if expired else 1)
+                with patch.object(live_source, "_analyze", side_effect=AssertionError("主线程重复解析")):
+                    self.assertTrue(self.refresh(self.path))
+                self.assertEqual(self.extra_module.size, number)
+                self.assertEqual(self.view.CAPTION, str(number))
+                self.assertFalse(live_source._prepared)
 
     def test_batch_is_retried_on_single_file_fix(self):
         self.make_file("view.py", SOURCE.replace('"a"', '"b"'))

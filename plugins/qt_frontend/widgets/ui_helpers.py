@@ -587,6 +587,12 @@ class PreparedHistory:
         )
 
 
+def is_short_cached_history(record):
+    """仅短会话在主线程直接恢复。冷记录即使只有一轮也可能需要解压长回复。"""
+    messages = record.get("messages") if record else None
+    return bool(messages) and len(messages) < 200
+
+
 def prepare_history_display(session, *, consolidated=False):
     """从同一规范快照构建历史回复批次和提问预览。"""
     from ..dependencies import engine_messages

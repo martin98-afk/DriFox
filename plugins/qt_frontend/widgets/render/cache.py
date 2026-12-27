@@ -63,5 +63,9 @@ class BlockCache:
         return len(self._items)
 
     @property
+    def capacity(self) -> int:
+        return self._max
+
+    @property
     def stats(self) -> Dict[str, int]:
         return {"size": len(self._items), "hits": self.hits, "misses": self.misses}

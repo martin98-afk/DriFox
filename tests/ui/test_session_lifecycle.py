@@ -283,3 +283,24 @@ def test_archive_releases_only_removed_session(flow):
     assert be.session_runner(a) is None and not be.get_last_cache_stats(a)
     assert not mw._pending_entries_for(a) and a not in mw._input_draft_texts
     assert be._ui_session_id == b and mw._current_session_id == b and be.owns_session(b)
+
+
+def test_history_switch_refreshes_composer_once_with_final_project(flow, monkeypatch):
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    mw = flow["mw"]
+    for sid in ("tray-A", "tray-B"):
+        _seed_session(mw, sid, sid, [{"role": "user", "content": sid}, {"role": "assistant", "content": "ok"}])
+        flow["seeded"].add(sid)
+    mw._switch_to_session_by_id("tray-A")
+    flow["qtbot"].wait(100)
+    calls = []
+    notify = mw._composer_tray.notify_entries_refresh
+
+    def track():
+        calls.append((mw._current_project, mw._project_tray.project))
+        notify()
+
+    monkeypatch.setattr(mw._composer_tray, "notify_entries_refresh", track)
+    mw._switch_to_session_by_id("tray-B")
+    assert calls == [("UI测试项目", "UI测试项目")]

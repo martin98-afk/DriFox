@@ -12,6 +12,7 @@
 """
 
 import time
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
 
 from drifox_zero.sdk import (
@@ -475,9 +476,24 @@ class SubAgentSessionCard(BaseSettingsCard):
                 blocks.append(pending_tool)
                 pending_tool = None
 
+        result_index = None
+        current_turn = ""
         for log in self._logs:
             log_type = str(log.get("type", "progress") or "progress")
             content = str(log.get("content", "") or "")
+            if log_type == "turn":
+                flush_pending()
+                if current_turn and current_turn == self._task_id:
+                    result_index = len(blocks)
+                current_turn = log["turn_id"]
+                blocks.append({"type": "custom", "custom_type": "subagent_turn", "data": log["data"]})
+                continue
+            if current_turn and log_type == "progress" and content.startswith("开始执行子任务: "):
+                continue
+            if log_type == "input":
+                flush_pending()
+                blocks.append({"type": "custom", "custom_type": "subagent_input", "data": {"input": content}})
+                continue
             if log_type in ("ai_response", "thinking") and not content.strip():
                 continue
             if log_type == "thinking":
@@ -530,6 +546,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             return any(
                 candidate and candidate == str(log.get(field, "") or "").strip()
                 for log in self._logs
+                if log.get("turn_id", self._task_id) == self._task_id
                 for candidate in candidates
                 for field in ("content", "result")
             )
@@ -540,7 +557,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         if fallback:
             failed = _result_is_failure(result, error, self._summary.get("status", ""))
             title = "❌ 执行失败" if failed else "✅ 执行结果"
-            blocks.append({"type": "text", "text": f"{title}\n\n{fallback}"})
+            pos = len(blocks) if result_index is None else result_index
+            blocks.insert(pos, {"type": "text", "text": f"{title}\n\n{fallback}"})
         if not blocks:
             blocks.append({"type": "text", "text": "暂无会话日志"})
         return blocks
@@ -592,7 +610,15 @@ class SubAgentSessionCard(BaseSettingsCard):
         history = getattr(store, "history", None)
         if not callable(history) or not thread_id:
             return list(logs or [])
-        history_logs: List[Dict[str, Any]] = []
+        headers = {}
+        by_turn = {}
+        read_headers = getattr(store, "turn_headers", None)
+        if callable(read_headers):
+            try:
+                headers = {row["turn_id"]: row for row in read_headers(session_id, thread_id)}
+                by_turn = {key: [] for key in headers}
+            except (TypeError, ValueError, RuntimeError) as exc:
+                logger.debug(f"[system-subagent] 读取轮次标题失败: {exc}")
         after = 0
         # manager 对单页查询有 200 条上限，翻页读取，直到事件耗尽。
         for _ in range(50):
@@ -605,29 +631,47 @@ class SubAgentSessionCard(BaseSettingsCard):
             page_max = after
             for event in events:
                 page_max = max(page_max, int(event.get("seq", 0) or 0))
-                if event.get("kind") not in _LOG_EVENT_TYPES:
-                    continue
+                turn = str(event.get("turn_id") or "")
+                rows = by_turn.setdefault(turn, [])
                 payload = event.get("payload")
-                if isinstance(payload, dict):
-                    history_logs.append(dict(payload))
+                if event.get("kind") == "input" and isinstance(payload, str):
+                    rows.append({"type": "input", "content": payload})
+                elif event.get("kind") in _LOG_EVENT_TYPES and isinstance(payload, dict):
+                    rows.append(dict(payload))
             if page_max <= after:
                 break
             after = page_max
             if len(events) < 200:
                 break
 
-        if not history_logs:
+        # task_store 只覆盖当前 turn。按出现次数抵消已经记过的事件，
+        # 同一轮的重复输出和各轮同名工具均原样保留。
+        if not by_turn:
             return list(logs or [])
-        merged: List[Dict[str, Any]] = []
-        seen: set[tuple] = set()
-        for log in (*history_logs, *(logs or [])):
+        active = (self._task_id or next(reversed(by_turn))) if any(by_turn) else ""
+        rows = by_turn.setdefault(active, [])
+        overlap = Counter(self._log_key(log) for log in rows)
+        for log in logs or []:
             if not isinstance(log, dict):
                 continue
             key = self._log_key(log)
-            if key in seen:
+            if overlap[key]:
+                overlap[key] -= 1
+            else:
+                rows.append(dict(log))
+
+        merged = []
+        for number, (turn, entries) in enumerate(by_turn.items(), 1):
+            if not turn:
+                merged.extend(entries)
                 continue
-            seen.add(key)
-            merged.append(log)
+            header = headers.get(turn, {})
+            merged.append({
+                "type": "turn",
+                "turn_id": turn,
+                "data": {"number": number, "prompt": header.get("prompt", ""), "status": header.get("status", "")},
+            })
+            merged.extend(dict(entry, turn_id=turn) for entry in entries)
         return merged
 
     # ───────────────────────────────────────────────────────────
@@ -841,9 +885,10 @@ class SubAgentSessionCard(BaseSettingsCard):
                         self._auto_scroll_latest()
                 return
 
-            log_count = len(logs)
-            if log_count == self._last_log_count:
-                # 无新日志，检查任务是否结束
+            # 流式片段可能原位增长，终态也可能只更新结果和轮次标题。
+            if logs == self._logs and all(
+                summary.get(field) == self._summary.get(field) for field in ("status", "result", "error")
+            ):
                 self._summary = summary
                 self._update_summary_bar()
                 if status not in _ACTIVE_STATUSES:
@@ -871,8 +916,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _apply_update(self, logs, summary, status, near_bottom: bool):
         """增量更新 — 只追加新增日志，不重建页面，导航和滚动位置不变"""
-        new_logs = logs[self._last_log_count :]
-        has_new_logs = len(new_logs) > 0
+        has_new_logs = logs != self._logs
 
         # 检查是否有结果需要追加（任务刚完成）
         result = summary.get("result", "")

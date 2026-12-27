@@ -182,6 +182,8 @@ class _SlowThread:
     def __init__(self, join_cost_s: float):
         self._cost = join_cost_s
         self.joined = False
+        self.join_thread = None
+        self.join_started = threading.Event()
 
     def is_alive(self):
         return True
@@ -189,7 +191,9 @@ class _SlowThread:
     def join(self, timeout=None):
         import time
 
+        self.join_thread = threading.current_thread()
         self.joined = True
+        self.join_started.set()
         time.sleep(min(timeout or 0, self._cost))
 
 
@@ -204,7 +208,7 @@ def _bare_plugin_host():
     return svc
 
 
-def test_stop_plugin_watcher_wait_false_does_not_join():
+def test_stop_plugin_watcher_wait_false_does_not_join_on_caller():
     import time
 
     svc = _bare_plugin_host()
@@ -215,7 +219,12 @@ def test_stop_plugin_watcher_wait_false_does_not_join():
     svc._stop_plugin_watcher(wait=False)
     elapsed = time.perf_counter() - started
 
-    assert slow.joined is False, "退出路径不得在调用线程 join watcher"
+    # 退出必须等编译器回收，只有 Qt 调用线程不能等待。先量返回时间，再核对实际执行线程。
+    assert slow.join_started.wait(timeout=1)
+    assert slow.join_thread is not threading.current_thread(), "退出路径不得在调用线程 join watcher"
+    assert not slow.join_thread.daemon
+    slow.join_thread.join(timeout=1)
+    assert not slow.join_thread.is_alive()
     assert elapsed < 0.05, f"退出路径必须立即返回（实测 {elapsed * 1000:.0f}ms）"
     assert svc._plugin_watcher_stop.is_set() is True, "stop_event 仍须置位（线程自行退出）"
     assert svc._plugin_watcher_started is False, "标志必须复位，允许后续重开"
@@ -230,6 +239,7 @@ def test_stop_plugin_watcher_default_still_joins():
     svc._stop_plugin_watcher()
 
     assert slow.joined is True, "默认路径必须 join（托盘驻留重开场景）"
+    assert slow.join_thread is threading.current_thread()
 
 
 def test_stop_plugin_watcher_refcount_guard():

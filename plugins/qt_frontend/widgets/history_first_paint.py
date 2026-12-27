@@ -102,7 +102,10 @@ def capture_chat_frame(viewport: QWidget) -> QPixmap | None:
     if frame.isNull():
         return None
     frame.setDevicePixelRatio(dpr)
-    frame.fill(Qt.GlobalColor.transparent)
+    # 实底主题直接在底色上抓图，驻留会话同尺寸交接可以复用唯一一张图。
+    # 半透明主题仍保留原始 alpha，留待揭示时按实际视口合成。
+    background = qcolor_from_token(_cover_background())
+    frame.fill(background if background.alpha() == 255 else Qt.GlobalColor.transparent)
     viewport.render(frame, flags=QWidget.DrawChildren)
     return frame
 
@@ -126,14 +129,17 @@ class _FirstPaintCover(QLabel):
         self._frame_opacity = 1.0
         self._opacity = 1.0
         self._hint_phase: float | None = None
+        self._hint_opacity = 1.0
         self._background = self.palette().window().color()
         self._dot_color = self.palette().highlight().color()
         self._frame_anim: QVariantAnimation | None = None
         self.apply_theme()
 
-    def show_previous_frame(self, frame: QPixmap) -> None:
+    def show_previous_frame(self, frame: QPixmap, *, ready: bool = False) -> None:
         """等待期间逐渐淡去旧正文，慢加载提示出现前释放快照。"""
         self._frame = frame
+        if ready:
+            return
         anim = self._frame_anim = QVariantAnimation(self)
         anim.valueChanged.connect(self._set_frame_opacity)
         if not retarget(anim, 1.0, 0.0, duration=FRAME_FADE_MS, curve=Animations.EASE_IN_OUT, epsilon=0.01):
@@ -163,6 +169,7 @@ class _FirstPaintCover(QLabel):
             painter.setOpacity(self._frame_opacity * self._opacity)
             painter.drawPixmap(0, 0, self._frame)
         elif self.text():
+            painter.setOpacity(self._opacity * self._hint_opacity)
             y = self.height() // 2
             if self.height() > self.fontMetrics().height() + 46:
                 paint_waiting_dots(painter, self._dot_color, (self.width() - DOTS_WIDTH) / 2, y - 15, self._hint_phase)
@@ -180,7 +187,15 @@ class _FirstPaintCover(QLabel):
 
     def advance_hint(self, elapsed_ms: float) -> None:
         # 复用就绪检测节拍。短会话不启动加载动效，慢会话仅重绘三个点。
-        phase = elapsed_ms / PERIOD_MS % 1 if Animations.motion_enabled() else None
+        motion = Animations.motion_enabled()
+        phase = elapsed_ms / PERIOD_MS % 1 if motion else None
+        progress = min(1.0, elapsed_ms / Animations.HOVER_MS) if motion else 1.0
+        opacity = 1 - (1 - progress) ** 2
+        if self._hint_opacity != opacity:
+            self._hint_opacity = opacity
+            # 文字和三点一起淡入，只刷新提示所占的条带，落定后仍只刷新三点。
+            height = self.fontMetrics().height() + 46
+            self.update(0, (self.height() - height) // 2, self.width(), height)
         if self._hint_phase != phase:
             self._hint_phase = phase
             self.update((self.width() - DOTS_WIDTH) // 2 - 1, self.height() // 2 - 21, DOTS_WIDTH + 3, 12)
@@ -189,7 +204,14 @@ class _FirstPaintCover(QLabel):
         # 新会话就绪即允许操作。直接绘制淡出，不再为每一帧申请全屏临时表面。
         self._stop_frame_animation()
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        if self._frame is not None:
+        if (
+            self._frame is not None
+            and self._frame_opacity == 1.0
+            and not self._frame.hasAlphaChannel()
+            and self._frame.size() == self.size() * self._frame.devicePixelRatioF()
+        ):
+            self._composited = True
+        elif self._frame is not None:
             # 先按正在显示的透明度合一次底色。分别对底色和旧图淡出会在中途闪白。
             dpr = self._frame.devicePixelRatioF()
             size = self.size() * dpr
@@ -347,7 +369,7 @@ class HistoryFirstPaintGate(QObject):
     def transition_to_ready(self, previous_frame: QPixmap) -> None:
         """驻留会话已完成定位，直接交叉淡化，不轮询、不重复贴底。"""
         self.cancel()
-        if ENABLED and self._show_cover(previous_frame):
+        if ENABLED and Animations.motion_enabled() and self._show_cover(previous_frame, ready=True):
             self._remove_cover(animate=True)
 
     def cancel(self) -> bool:
@@ -387,7 +409,7 @@ class HistoryFirstPaintGate(QObject):
             self._finish_fade(self._fading)
 
     # ── 内部 ────────────────────────────────────────────
-    def _show_cover(self, previous_frame: QPixmap | None) -> bool:
+    def _show_cover(self, previous_frame: QPixmap | None, *, ready: bool = False) -> bool:
         try:
             parent = self._cover_parent()
         except Exception:
@@ -398,7 +420,7 @@ class HistoryFirstPaintGate(QObject):
             cover = _FirstPaintCover(parent)
             cover.setGeometry(parent.rect())
             if previous_frame is not None:
-                cover.show_previous_frame(previous_frame)
+                cover.show_previous_frame(previous_frame, ready=ready)
             cover.show()
             cover.raise_()
         except RuntimeError, AttributeError, TypeError:

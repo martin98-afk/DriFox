@@ -327,7 +327,16 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     text-align: left;
     cursor: pointer;
 }
-.models-cand-head:hover { color: var(--text); }
+.models-cand-head::before {
+    content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 10px 1px 3px;
+    border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg); transition: transform var(--hover-ms) ease-out;
+}
+.models-cand-head[aria-expanded=true]::before { transform: rotate(45deg); }
+.models-cand-head:hover { color: var(--text); background: var(--hover); border-radius: var(--r-sm); }
+.models-cand-head:focus-visible, .models-cand-chip:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: -2px;
+}
 .models-cand-body { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
 .models-cand-body[hidden] { display: none; }
 .models-cand-chip {
@@ -520,8 +529,8 @@ function makeModels(row) {
     const box = el('div', 'models');
     box.dataset.key = row.key;
 
-    let items = (row.items || []).slice();
-    // 以本次下发的条目为键。重新拉取模型时，同名的新条目也会重建价格、能力与开关。
+    let items = (row.items || []).map(item => ({...item}));
+    // 缓存以条目为键，保留同名的不同实例。
     const rowCache = new WeakMap();
     let visibleCount = 0;
     let keyword = '';
@@ -668,26 +677,47 @@ function makeModels(row) {
     box.appendChild(empty);
 
     const candidates = el('div', 'models-candidates');
-    const candHead = el('button', 'models-cand-head', '候选模型（' + (row.candidates || []).length + '）');
+    const candHead = el('button', 'models-cand-head');
     candHead.type = 'button';
     candHead.setAttribute('aria-expanded', 'false');
     const candBody = el('div', 'models-cand-body');
     candBody.hidden = true;
+    let choices = [];
+    // 折叠期间不创建数千个按钮。更新列表只移动有变化的候选，保留其余按钮的焦点。
+    const syncChoices = () => {
+        const keep = new Map(Array.from(candBody.children, node => [node.textContent, node]));
+        const wanted = new Set(choices.map(c => c.name));
+        for (const [name, node] of keep) if (!wanted.has(name)) node.remove();
+        let cursor = candBody.firstElementChild;
+        for (const cand of choices) {
+            let chip = keep.get(cand.name);
+            if (!chip) {
+                chip = el('button', 'models-cand-chip', cand.name);
+                chip.type = 'button';
+            }
+            if (chip.title !== (cand.reason || '')) chip.title = cand.reason || '';
+            if (chip === cursor) cursor = cursor.nextSibling;
+            else candBody.insertBefore(chip, cursor);
+        }
+    };
+    const updateChoices = next => {
+        choices = next;
+        candHead.textContent = '候选模型（' + choices.length + '）';
+        if (candBody.hidden) candBody.textContent = '';
+        else syncChoices();
+    };
+    updateChoices(row.candidates || []);
     candHead.addEventListener('click', () => {
         const open = candHead.getAttribute('aria-expanded') === 'true';
+        if (!open && !candBody.firstElementChild) syncChoices();
         candHead.setAttribute('aria-expanded', open ? 'false' : 'true');
         candBody.hidden = open;
         reportHeight();
     });
-    for (const cand of row.candidates || []) {
-        const chip = el('button', 'models-cand-chip', cand.name);
-        chip.type = 'button';
-        chip.title = cand.reason || '';
-        chip.addEventListener('click', () =>
-            bridge && bridge.invoke('pe:model:restore:' + cand.name)
-        );
-        candBody.appendChild(chip);
-    }
+    candBody.addEventListener('click', e => {
+        const chip = e.target.closest('.models-cand-chip');
+        if (chip && bridge) bridge.invoke('pe:model:restore:' + chip.textContent);
+    });
     candidates.appendChild(candHead);
     candidates.appendChild(candBody);
     box.appendChild(candidates);
@@ -929,7 +959,7 @@ function makeModels(row) {
                 else updateSummary();
             });
             line.appendChild(control);
-            rowCache.set(item, {line, name});
+            rowCache.set(item, {line, name, control});
             list.insertBefore(line, cursor);
         }
         // 排序只调整原有行的顺序，列宽、文字、总高度均未变。避免在点击回调内强制整表排版。
@@ -950,8 +980,29 @@ function makeModels(row) {
         reportHeight();
     };
 
-    box.__setItems = (next) => {
-        items = (next || []).slice();
+    box.__setItems = (next, nextChoices) => {
+        // 仅开关变化时原位更新。价格、能力或操作变化仍重建对应行。
+        const previous = new Map();
+        for (let i = items.length - 1; i >= 0; --i) {
+            const item = items[i];
+            if (!previous.has(item.name)) previous.set(item.name, []);
+            previous.get(item.name).push(item);
+        }
+        items = (next || []).map(item => {
+            const old = previous.get(item.name)?.pop();
+            // 开关由页面修改，不能让调用方复用的数组提前改掉上次的值。
+            if (!old || JSON.stringify({...old, enabled: item.enabled}) !== JSON.stringify(item)) return {...item};
+            if (old.enabled !== item.enabled) {
+                old.enabled = item.enabled;
+                const cached = rowCache.get(old);
+                if (cached) {
+                    cached.line.dataset.enabled = String(item.enabled);
+                    cached.control.setAttribute('aria-checked', String(item.enabled));
+                }
+            }
+            return old;
+        });
+        if (nextChoices) updateChoices(nextChoices);
         render();
     };
 
@@ -987,9 +1038,9 @@ function makeModels(row) {
     return box;
 }
 
-window.__setModels = function (items) {
+window.__setModels = function (items, candidates) {
     const box = document.querySelector('.models');
-    if (box && box.__setItems) box.__setItems(items || []);
+    if (box && box.__setItems) box.__setItems(items || [], candidates);
 };
 // 登录按钮：忙时改「中止」但保持可点（用户可随时退出，不等超时）
 window.__setLoginState = function (busy) {

@@ -3727,7 +3727,7 @@ class CodeWebViewer(ServoView):
 
         html = f"""
         <!DOCTYPE html>
-        <html>
+        <html{"" if svg_motion_enabled else " data-reduce-motion"}>
         <head>
             <meta charset="utf-8">
             {cdn_libs}
@@ -5692,23 +5692,25 @@ class CodeWebViewer(ServoView):
                 function animateCollapsible(block, expand) {{
                     const body = block.querySelector('.cm-collapsible__body');
                     if (!body) return;
-                    const from = body.getBoundingClientRect().height;
+                    const instant = window._streamingActive === true ||
+                        document.body.classList.contains('streaming-dock') || reduceFoldMotion();
+                    const from = instant ? 0 : body.getBoundingClientRect().height;
                     syncExpandedAttrs(block, expand);
                     body.style.transition = 'none';
                     body.style.height = expand ? 'auto' : '0px';
                     body.style.opacity = expand ? '1' : '0';
                     body.style.overflow = expand ? '' : 'hidden';
                     cancelFold(body);
-                    const to = body.getBoundingClientRect().height;
                     // 流式期间外层 Qt 卡片也在跟随网页高度增长。逐帧播放工具
                     // body 的开合动画会把中间高度交给 Qt，下一帧新内容又会改写
                     // 这个高度，导致页面内容跑到视口上方，卡片底部留下空白。
                     // 整卡立即上报终态，两帧后再复测，避免外层追踪动画中间值。
-                    if (window._streamingActive === true || document.body.classList.contains('streaming-dock')) {{
+                    if (instant) {{
                         if (document.documentElement.classList.contains('dfx-full-card')) reportHeight(true);
                         reportGroupHeightAfterLayout();
                         return;
                     }}
+                    const to = body.getBoundingClientRect().height;
                     // 收起过程仍需可见，完成后交还折叠态的透明度。
                     body.style.opacity = '1';
                     startFold(body, from, to, expand, function() {{
@@ -8829,7 +8831,7 @@ class CodeWebViewer(ServoView):
                     if (!e.defaultPrevented && detail?.localName === 'details' && !detail.hasAttribute('name') &&
                         detail.querySelector(':scope > summary') === detailSummary &&
                         !e.target.closest('a,button,input,select,textarea,[contenteditable]') &&
-                        !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
+                        !reduceFoldMotion()) {{
                         const previous = foldFrames.get(detail);
                         const opened = previous ? !previous.opened : !detail.open;
                         const from = detail.getBoundingClientRect().height;
@@ -11517,20 +11519,34 @@ class CodeWebViewer(ServoView):
             isinstance(b, dict) and b.get("type") not in ("text", "reasoning") for b in blocks[active + 1 :]
         )
 
-    def _defer_history_text(self, block, ctx) -> bool:
-        """长历史和流式末段的 Markdown 在渲染池转换，线程只读文本快照，不接触 Qt 和卡片缓存。"""
+    def _defer_history_text(self, blocks, ctx) -> bool:
+        """混排历史一次派发各段普通 Markdown。工具、思考及插件仍在原位置、原线程渲染。"""
         from .render.block_render import block_key
 
-        # 扩展渲染器可能访问 Qt，只派发普通 Markdown。
-        text = block["text"]
-        if ("<" in text and _text_has_protocol_tag(text)) or _contains_render_fence(text):
+        # 流式收尾只需结算末段，前面的块已经定型。短消息不做额外的围栏扫描。
+        candidates = [
+            block
+            for block in (blocks if self._is_history else blocks[-1:])
+            if block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        if sum(len(block["text"]) for block in candidates) < 12000:
             return False
-        _, key = block_key(block, ctx, True)
-        if self._block_cache.get(key) is not None:
+        snapshots = {}
+        # 固定预排范围，防止超长会话在工作线程和 LRU 之间反复淘汰、重新派发。
+        for block in candidates[: self._block_cache.capacity]:
+            _, key = block_key(block, ctx, True)
+            if key in snapshots or self._block_cache.get(key) is not None:
+                continue
+            text = block["text"]
+            # 扩展渲染器可能访问 Qt。协议段还依赖前面思考块的编号，不能独立转换。
+            if ("<" in text and _text_has_protocol_tag(text)) or _contains_render_fence(text):
+                continue
+            snapshots[key] = text
+        if sum(map(len, snapshots.values())) < 12000:
             return False
         # 收尾紧接着清流式缓存，沿用独立的负序号，复用卡片或再次发送才作废。
         seq = self._render_seq if self._is_history else self._final_render_seq
-        stamp = (seq, ctx, key)
+        stamp = (seq, ctx, tuple(snapshots))
         if pending := self.__dict__.get("_history_text_job"):
             if pending[0] == stamp:
                 return True
@@ -11546,12 +11562,16 @@ class CodeWebViewer(ServoView):
             timer.timeout.connect(self._perform_update)
         if self.__dict__.get("_history_text_scheduled") != stamp:
             self._history_text_scheduled = stamp
-            timer.start(12)
+            timer.start(0 if self._is_history and len(blocks) > 1 else 12)
             return True
         if timer.isActive():
             return True
+
+        def convert():
+            return tuple(render_block({"type": "text", "text": text}, ctx, True) for text in snapshots.values())
+
         try:
-            future = _RENDER_POOL.submit(render_block, {"type": "text", "text": block["text"]}, ctx, True)
+            future = _RENDER_POOL.submit(convert)
         except RuntimeError:
             return False
         self._history_text_job = (stamp, future)
@@ -11573,7 +11593,7 @@ class CodeWebViewer(ServoView):
         if not job or job[1] is not future:
             return
         stamp, _ = self.__dict__.pop("_history_text_job")
-        seq, ctx, key = stamp
+        seq, ctx, keys = stamp
         if seq < 0:
             if seq != self._final_render_seq or not self._final_render_pending or self._is_history:
                 return
@@ -11584,10 +11604,11 @@ class CodeWebViewer(ServoView):
         # 上下文变化时由正常渲染入口重新派发。即使原块就地修改也只能命中相同指纹。
         if self._v2_render_ctx() == ctx:
             try:
-                result = future.result()
-                if result.key != key:
+                results = future.result()
+                if tuple(item.key for item in results) != keys:
                     raise ValueError("长正文块指纹不一致")
-                self._block_cache.put(key, result)
+                for item in results:
+                    self._block_cache.put(item.key, item)
             except Exception:
                 logger.exception("长正文后台转换失败，本次回退到同步渲染")
                 self._history_text_failed = stamp
@@ -11662,10 +11683,8 @@ class CodeWebViewer(ServoView):
             self._v2_last = None
         if (
             not self._streaming
-            and (len(blocks) == 1 if self._is_history else self._final_render_pending)
-            and blocks[-1].get("type") == "text"
-            and len(blocks[-1].get("text") or "") >= 12000
-            and self._defer_history_text(blocks[-1], ctx)
+            and (self._is_history or self._final_render_pending)
+            and self._defer_history_text(blocks, ctx)
         ):
             return True
         # 内容整体替换 / 主题 / 字体等旧信号同样触发全量重落地

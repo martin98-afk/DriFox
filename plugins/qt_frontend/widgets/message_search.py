@@ -510,7 +510,9 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         return mark.getBoundingClientRect().top;
     }
     function highlight(mark, selected) {
-        mark.style.background = selected ? '#ffad42' : '#ffe08a';
+        if (!mark.hasAttribute('data-dfx-find-whole')) {
+            mark.style.background = selected ? '#ffad42' : '#ffe08a';
+        }
         if (selected) mark.dataset.dfxFindActive = 'true';
         else mark.removeAttribute('data-dfx-find-active');
     }
@@ -537,6 +539,10 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             const text = cache.plain.textContent;
             cache.plain.textContent = text;
         }
+    }
+    for (const el of root.querySelectorAll('[data-dfx-find-whole]')) {
+        el.removeAttribute('data-dfx-find-whole');
+        el.removeAttribute('data-dfx-find-active');
     }
     const parents = new Set();
     for (const mark of root.querySelectorAll('mark.dfx-find-hit')) {
@@ -628,6 +634,11 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     passive.className = 'dfx-find-hit';
     passive.style.color = '#1f2937';
     highlight(passive, false);
+    // 长段落内插入 mark 会让 Servo 对整段重新断行。独占内联元素的完整命中
+    // 可直接给原元素着色，保留其样式、事件和文本节点。部分匹配仍按片段标记。
+    const dense = parts.length >= 512;
+    let colorsReady = document.getElementById('dfx-find-colors');
+    const inline = new Set(['B', 'STRONG', 'I', 'EM', 'SPAN', 'CODE']);
     for (const {node, source, start, eligible} of parts) {
         const end = start + source.length;
         if (!match || (painted >= 256 && count > index)) break;
@@ -655,8 +666,25 @@ _SEARCH_JS = r"""((q, index, toolId) => {
                 continue;
             }
             painted++;
-            const mark = passive.cloneNode(false);
-            mark.textContent = source.slice(from, to);
+            const parent = node.parentElement;
+            const whole = dense && match.index === start && re.lastIndex === end && inline.has(parent.tagName)
+                && parent.childNodes.length === 1;
+            let mark;
+            if (whole) {
+                if (!colorsReady) {
+                    const style = document.createElement('style');
+                    style.id = 'dfx-find-colors';
+                    style.textContent = '[data-dfx-find-whole]{background:#ffe08a!important;color:#1f2937!important}' +
+                        '[data-dfx-find-whole][data-dfx-find-active]{background:#ffad42!important}';
+                    document.head.append(style);
+                    colorsReady = true;
+                }
+                mark = parent;
+                mark.setAttribute('data-dfx-find-whole', '');
+            } else {
+                mark = passive.cloneNode(false);
+                mark.textContent = source.slice(from, to);
+            }
             if (selected) {
                 highlight(mark, true);
                 if (!active) active = mark;
@@ -669,6 +697,11 @@ _SEARCH_JS = r"""((q, index, toolId) => {
                 }
             }
             // 着色代码和强调文字常整段命中，可直接替换这一个文本节点。
+            if (whole) {
+                if (eligible) count++;
+                match = re.exec(text);
+                break;
+            }
             if (!from && to === source.length) replacement = mark;
             else {
                 if (!replacement) replacement = document.createDocumentFragment();

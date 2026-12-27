@@ -17,10 +17,17 @@ from collections.abc import Set as AbstractSet
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial, wraps
+from types import CoroutineType, FunctionType
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from drifox_zero.capabilities import catalog
-from drifox_zero.contracts.capabilities import CapabilityLevel, InjectedCapabilities, InjectionHandle, PoolContext
+from drifox_zero.contracts.capabilities import (
+    CapabilityLevel,
+    InjectedCapabilities,
+    InjectionHandle,
+    PoolContext,
+    ServiceGroupHandle,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,17 +41,22 @@ def provider_arity(provider: Any) -> int:
     cached = getattr(provider, "_cap_arity", None)
     if cached is not None:
         return int(cached)
+    # 普通 Python 函数的 co_argcount 已包含仅限位置的参数，不必为每代工厂构造 Signature。
+    if (
+        type(provider) is FunctionType
+        and "__wrapped__" not in vars(provider)
+        and "__signature__" not in vars(provider)
+        and "__text_signature__" not in vars(provider)
+    ):
+        arity = provider.__code__.co_argcount
+    else:
+        try:
+            params = inspect.signature(provider).parameters.values()
+            arity = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+        except TypeError, ValueError:
+            arity = 1
     try:
-        params = [
-            p
-            for p in inspect.signature(provider).parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
-        arity = len(params)
-    except TypeError, ValueError:
-        arity = 1
-    try:
-        provider._cap_arity = arity
+        setattr(provider, "_cap_arity", arity)
     except AttributeError, TypeError:
         pass
     return arity
@@ -89,8 +101,9 @@ class PoolSpec:
     legacy: Mapping[str, Any]
     allowed: frozenset[str]
     stale: bool = False
-    # 只有显式订阅插件服务的规格才持有反向索引桶，最后一个规格释放时桶随之回收。
+    # 显式声明的反向索引随最后一个规格回收，兼容池不占用索引桶。
     service_groups: tuple = ()
+    has_service_grants: bool = False
 
 
 _GUARDED_ACTIONS = catalog.FLAGS.get("guard", frozenset())
@@ -99,42 +112,90 @@ _SELF_GUARDED = catalog.FLAGS.get("managed", frozenset())
 
 
 def _function(value: Any) -> bool:
+    if not callable(value) or isinstance(value, type):
+        return False
     return (
-        inspect.isfunction(value) or inspect.ismethod(value) or inspect.isbuiltin(value) or isinstance(value, partial)
+        inspect.isfunction(value)
+        or inspect.ismethod(value)
+        or inspect.isbuiltin(value)
+        or isinstance(value, partial)
+        or inspect.iscoroutinefunction(type(value).__call__)
     )
 
 
 def _guard_actions(actions: dict, check: Callable[[], None]) -> dict:
     """命令字典可被多个插件共享，保留数据和返回值语义，避免修改原对象。"""
-    guarded = {name: _guard_call(fn, check) for name, fn in actions.items() if _function(fn)}
+    # 命令表也可以用有状态的同步可调用对象实现，类型对象仍作为数据原样返回。
+    guarded = {
+        name: _guard_call(fn, check) for name, fn in actions.items() if callable(fn) and not isinstance(fn, type)
+    }
     return {**actions, **guarded} if guarded else actions
 
 
-def _guard_call(fn, check: Callable[[], None], *, factory: bool = False):
-    """检查绑定方法实际被调用的时刻，异步方法在开始 await 时再检查。"""
-    if inspect.iscoroutinefunction(fn):
+def _factory_result(value, check):
+    # 工厂初始化期间可能重入宿主或跨越一次重载。交付前复核，并保护以后取出的操作。
+    check()
+    if type(value) is dict:
+        return _guard_actions(value, check)
+    from drifox_zero.capabilities.facets import ReadOnlyFacade
 
-        @wraps(fn)
+    if type(value) is ReadOnlyFacade:
+        return value._guarded(lambda method: _guard_call(method, check))
+    return value
+
+
+class _DeferredCall:
+    """同步包装器已经创建了协程。外层 Task 若在首拍前取消，也要关闭尚未交付的内层协程。"""
+
+    __slots__ = ("pending",)
+
+    def __init__(self, pending):
+        self.pending = pending
+
+    def __del__(self):
+        if self.pending is not None:
+            self.pending.close()
+
+    async def run(self, check, factory, published):
+        pending, self.pending = self.pending, None
+        if pending is None:
+            raise RuntimeError("协程已交付，不能重复执行")
+        try:
+            if published:
+                check(deferred=True)
+            else:
+                check()
+        except BaseException:
+            pending.close()
+            raise
+        result = await pending
+        return _factory_result(result, check) if factory else result
+
+
+def _guard_call(fn, check: Callable[[], None], *, factory: bool = False, published: bool = False):
+    """同步命令、异步命令及返回协程的同步包装器共用同一代授权。"""
+    if published:
+        asynchronous = bool(fn.__code__.co_flags & inspect.CO_COROUTINE)
+    else:
+        asynchronous = inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
+    if asynchronous:
+
         async def invoke_async(*args, **kwargs):
             check()
-            return await fn(*args, **kwargs)
+            result = await fn(*args, **kwargs)
+            return _factory_result(result, check) if factory else result
 
-        return invoke_async
+        return invoke_async if published else wraps(fn)(invoke_async)
 
-    @wraps(fn)
     def invoke(*args, **kwargs):
         check()
         result = fn(*args, **kwargs)
-        if factory:
-            if type(result) is dict:
-                return _guard_actions(result, check)
-            from drifox_zero.capabilities.facets import ReadOnlyFacade
+        if isinstance(result, CoroutineType) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
+            # 只接管尚未执行的原生协程。外部 Task/Future 的调度和取消仍由原调用方管理。
+            return _DeferredCall(result).run(check, factory, published)
+        return _factory_result(result, check) if factory else result
 
-            if type(result) is ReadOnlyFacade:
-                return result._guarded(lambda method: _guard_call(method, check))
-        return result
-
-    return invoke
+    return invoke if published else wraps(fn)(invoke)
 
 
 class CapabilityPool(Mapping):
@@ -218,6 +279,20 @@ class CapabilityPool(Mapping):
         ):
             check = self._access_check(legacy, cap_id, binding)
         value = None if provider is None else self._call(provider, check)
+        # 元数据读取和包装可触发插件的属性访问器。先在锁外完成，最后一道检查之后只写缓存。
+        # 自管任务仍在入队和交付时复核，保留其已卸载时的 RuntimeError 契约。
+        if self._scope is not None and cap_id not in _SELF_GUARDED:
+            publication = None if legacy else getattr(binding, "publication", None)
+            if publication is not None and self._registry is not None:
+                # 插件服务统一返回引擎生成的同步或异步转发函数，无需为每个消费方重新反射和复制元数据。
+                assert check is not None
+                value = _guard_call(value, check, published=True)
+            elif _function(value):
+                check = check or self._access_check(legacy, cap_id, binding)
+                value = _guard_call(value, check, factory=cap_id in _GUARDED_FACTORIES)
+            elif type(value) is dict:
+                check = check or self._access_check(legacy, cap_id, binding)
+                value = _guard_actions(value, check)
         # provider 可能重入宿主。发布时核对注册条目，注销再装回同一个函数也属新一代。
         with self._registry._lock if self._registry is not None else nullcontext():
             if cap_id not in self._allowed():
@@ -225,12 +300,6 @@ class CapabilityPool(Mapping):
             current = self._legacy_providers.get(legacy) if legacy else self._providers.get(cap_id)
             if current is not binding:
                 raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
-            # 后台任务还要在入队与交付时复核，保留其已卸载时的 RuntimeError 契约。
-            if check is not None and cap_id not in _SELF_GUARDED:
-                if _function(value):
-                    value = _guard_call(value, check, factory=cap_id in _GUARDED_FACTORIES)
-                elif type(value) is dict:
-                    value = _guard_actions(value, check)
             return self._values.setdefault(key, value)
 
     def _access_check(self, legacy: str, cap_id: str, binding) -> Callable[[], None]:
@@ -240,23 +309,31 @@ class CapabilityPool(Mapping):
         plugin, surface = self._plugin, self._surface
         generation = self._surface_version
 
-        def check():
+        def check(*, deferred=False):
             nonlocal generation
             if scope.closed:
                 raise CapabilityDenied(plugin, cap_id, set(), reason="disposed")
             if grant.ceiling is not None and cap_id not in grant.ceiling and cap_id not in registry.UNGATED:
                 raise CapabilityDenied(plugin, cap_id, set())
-            if generation == registry._surface_versions.get(surface, 0):
+            if not deferred and generation == registry._surface_versions.get(surface, 0):
                 return
             with registry._lock:
                 entry = registry._entries.get((cap_id, surface))
                 current = registry._legacy_entries.get((legacy, surface)) if legacy else entry
                 if scope.closed:
                     raise CapabilityDenied(plugin, cap_id, set(), reason="disposed")
+                # 等待注册表锁期间可能恰好撤权，甚至重新授权。旧操作仍受原 grant 限制。
+                if grant.ceiling is not None and cap_id not in grant.ceiling and cap_id not in registry.UNGATED:
+                    raise CapabilityDenied(plugin, cap_id, set())
                 if entry is None:
                     raise CapabilityDenied(plugin, cap_id, set(), reason="unavailable")
                 if current is not binding:
                     raise CapabilityDenied(plugin, cap_id, set(), reason="replaced")
+                if deferred:
+                    # 同步服务返回的协程首次执行前，上游可能已换代而消费方仍在等待通知。
+                    source = binding.publication()
+                    if source is None or not source._live() or not source._dependencies_live():
+                        raise CapabilityDenied(plugin, cap_id, set(), reason="disposed")
                 generation = registry._surface_versions.get(surface, 0)
 
         return check
@@ -314,6 +391,7 @@ class CapabilityPool(Mapping):
 
                 scope = BranchScope(scope)
                 reg._branches.add(scope)
+                reg._index_scope(scope)
             child = reg._build_pool_locked(self._surface, self._host, self._plugin, limit, False, scope)
             if branch:
                 child._dispose_branch = scope.dispose
@@ -350,6 +428,17 @@ class CapabilityPool(Mapping):
         from drifox_zero.capabilities.services import publish
 
         return publish(self, {cap_id: action})
+
+    def provide_many(self, actions: Mapping[str, Callable[..., Any]]) -> ServiceGroupHandle:
+        """整组校验并一次发布。任一发布许可被撤回时，整组服务随之下线。"""
+        from drifox_zero.capabilities.services import publish_group
+
+        if not isinstance(actions, Mapping):
+            raise TypeError("需要服务 ID 到操作的映射")
+        snapshot = dict(actions)
+        if not snapshot:
+            raise ValueError("至少需要一个服务")
+        return publish_group(self, snapshot)
 
     def inject(
         self,
@@ -392,6 +481,7 @@ class CapabilityPool(Mapping):
         for cap_id in cap_ids:
             if cap_id not in allowed:
                 raise self._denied(cap_id)
+        providers = self._providers
         values = {cap_id: self[cap_id] for cap_id in cap_ids}
         if self._registry is not None:
             # 后面的 provider 可能重入宿主，撤销或替换前面取出的值，不能返回混合版本。
@@ -400,7 +490,11 @@ class CapabilityPool(Mapping):
                 for cap_id, value in values.items():
                     if cap_id not in allowed:
                         raise self._denied(cap_id)
-                    if cap_id not in self._values or self._values[cap_id] is not value:
+                    if (
+                        providers.get(cap_id) is not self._providers.get(cap_id)
+                        or cap_id not in self._values
+                        or self._values[cap_id] is not value
+                    ):
                         raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
         return values
 
@@ -409,12 +503,8 @@ class CapabilityPool(Mapping):
         return sorted(self._allowed())
 
     def group(self, group: str) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for cap_id in self._allowed():
-            spec = catalog.get(cap_id)
-            if spec is not None and spec.group == group:
-                out[cap_id] = self[cap_id]
-        return out
+        ids = [cid for cid in self._allowed() if (spec := catalog.get(cid)) is not None and spec.group == group]
+        return self.require(*ids)
 
     def declared(self) -> Optional[Set[str]]:
         self._allowed()
@@ -429,6 +519,11 @@ class CapabilityPool(Mapping):
         allowed = self._allowed()
         provider = self._legacy_providers.get(key)
         if provider is None:
+            # 共享规格只保存已获准的别名。其它能力占用该名称时，不能错误回退到调用方指定的主实现。
+            if self._spec is not None:
+                binding = self._registry._legacy_entries.get((key, self._surface))
+                if binding is not None:
+                    raise CapabilityDenied(self._plugin, binding[0], self._declared)
             return self[cap_id] if cap_id in allowed else None
         owner = cap_id
         if isinstance(provider, tuple):

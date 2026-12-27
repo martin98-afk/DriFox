@@ -29,6 +29,18 @@ def test_search_submit_and_switch_session(ui_app, qtbot, ui_capture):
         qtbot.waitUntil(lambda: bar.result_label.text() == "12/12")
         ui_capture(bar, "message-search")
         ui_capture(ui_app["tm"], "search-chat")
+        # 首屏尚在落高时连续定位首尾，旧的阅读保位高度不能压住新正文。
+        target = chat._message_search_active_card
+        qtbot.waitUntil(
+            lambda: target.viewer is not None and target.viewer.isVisible() and target.viewer._document_height > 0
+        )
+        qtbot.waitUntil(
+            lambda: (
+                target.viewer.height() <= target.viewer.parentWidget().height()
+                and chat.chat_container.height() >= chat.chat_layout.minimumSize().height()
+            ),
+            timeout=2000,
+        )
         bar.input.setText("不应跨会话执行")
         chat._create_new_session()
         qtbot.waitUntil(bar.isHidden)

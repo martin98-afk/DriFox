@@ -126,6 +126,10 @@ class PatchOps:
         }
 
 
+# 流式批次经常只更新正文，空工具容器无需每拍分配指令。
+_EMPTY_PATCH = PatchOps(0, 0, ())
+
+
 def diff_renders(old: Sequence[BlockRender], new: Sequence[BlockRender]) -> PatchOps:
     """按 identity 计算公共前缀/后缀，返回最小 splice 指令。
 
@@ -139,14 +143,23 @@ def diff_renders(old: Sequence[BlockRender], new: Sequence[BlockRender]) -> Patc
     """
     old_n = len(old)
     new_n = len(new)
+    if not old_n and not new_n:
+        return _EMPTY_PATCH
     limit = min(old_n, new_n)
 
+    # render_blocks 直接复用上一批的不可变块。相同对象跳过两次 identity 元组构造。
     prefix = 0
-    while prefix < limit and old[prefix].identity == new[prefix].identity:
+    while prefix < limit:
+        left, right = old[prefix], new[prefix]
+        if left is not right and left.identity != right.identity:
+            break
         prefix += 1
 
     suffix = 0
-    while suffix < limit - prefix and old[old_n - 1 - suffix].identity == new[new_n - 1 - suffix].identity:
+    while suffix < limit - prefix:
+        left, right = old[old_n - 1 - suffix], new[new_n - 1 - suffix]
+        if left is not right and left.identity != right.identity:
+            break
         suffix += 1
 
     tail = new_n - suffix if suffix else new_n

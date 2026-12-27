@@ -36,6 +36,7 @@ QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 _APP = QApplication.instance() or QApplication(sys.argv)
 
 
+from plugins.qt_frontend.widgets import card_viewers as cv  # noqa: E402
 from plugins.qt_frontend.widgets import message_card as mc  # noqa: E402
 from plugins.qt_frontend.widgets.message_card import CodeWebViewer, MessageCard  # noqa: E402
 
@@ -126,6 +127,8 @@ def _viewer_cls():
             self._tool_dom_dirty_gen = 0
             self._injected_pending_tools = set()
             self._render_seq = 0
+            self._final_render_seq = 0
+            self._render_v2 = False
             self._render_inflight = False
             self._render_pending = None
             self._render_deferred = False
@@ -141,6 +144,7 @@ def _viewer_cls():
             self._restore_finished_ids = set()
             self._finish_t0 = 0.0
             self._tool_compact_mode = False
+            self._tool_lazy_body = False
             self._tool_target_id = "tool-content"
             self._last_chunk_time = 0.0
             self._current_adaptive_interval = 300
@@ -154,6 +158,14 @@ def _viewer_cls():
 
         def isVisible(self):
             return True
+
+        def _arm_render_watchdog(self, restart=False):
+            pass
+
+        def _rdiag_hit(self, key):
+            pass
+
+        _mark_has_charts = CodeWebViewer._mark_has_charts
 
         def _refresh_viewer_font_css(self):
             pass
@@ -199,7 +211,7 @@ def _analyze_landing_js(js: str):
 
 def _submit_inflight_render(card, pool, monkeypatch):
     """制造「长正文 + 非流式」的在途异步渲染，返回提交时的 seq。"""
-    monkeypatch.setattr(mc, "_RENDER_POOL", pool)
+    monkeypatch.setattr(cv, "_RENDER_POOL", pool)
     card.viewer._markdown_text = "正文" * 4000  # > 6000 字符阈值
     card.viewer._perform_update()
     assert pool.jobs, "长正文的非流式渲染应走线程池（异步）"

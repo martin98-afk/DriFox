@@ -204,10 +204,13 @@ def _early_ui_grants(plugin: str, namespace: dict) -> dict:
     path = manager._manifest_file_for(directory)
     if path is None or path.resolve() != path:
         return {"declared": frozenset()}
-    manifest, _ = _load_manifest_file(path)
+    parsed = _load_manifest_file(path)
+    if parsed is None:
+        return {"declared": frozenset()}
+    manifest, _ = parsed
     if not manifest or manifest.get("name") != plugin:
         return {"declared": frozenset()}
-    if "capabilities" not in manifest and int(manifest.get("api_version", 1)) < 2:
+    if "capabilities" not in manifest and (manifest.get("api_version") or 1) < 2:
         return {}
     ids = manifest.get("capabilities")
     return {"declared": expand(ids) if isinstance(ids, list) else frozenset()}

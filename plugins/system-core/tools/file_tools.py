@@ -33,6 +33,36 @@ from typing import Dict, Optional
 
 from drifox_zero.sdk import ToolResult, check_restricted_write
 
+def _edit_fields(item):
+    """只折叠含义唯一的别名，冲突值和混用两种定位方式一律拒绝。"""
+    item = dict(item)
+    for key, aliases in (
+        ("oldString", ("old_string", "oldstring", "oldText")),
+        ("newString", ("new_string", "newstring", "newText")),
+        ("replaceAll", ("replace_all",)),
+    ):
+        for alias in aliases:
+            if alias in item:
+                value = item.pop(alias)
+                if key in item and (type(item[key]) is not type(value) or item[key] != value):
+                    raise ValueError(f"{key} 与 {alias} 冲突")
+                item[key] = value
+    if "line" in item and item.get("action", "replace") in ("replace", "delete"):
+        # 一些模型把替换的起始行也写成 line。两个字段同时出现时，仍按冲突处理。
+        if "start_line" not in item:
+            item["start_line"] = item.pop("line")
+    if "oldString" in item:
+        if item.get("action") == "replace":
+            item.pop("action")
+        if any(k in item for k in ("action", "start_line", "end_line", "line", "text", "anchor")):
+            raise ValueError("短串与行参数不可混用")
+    elif "start_line" in item and "newString" in item and item.get("action", "replace") == "replace":
+        if "text" in item and item["text"] != item["newString"]:
+            raise ValueError("text 与 newString 冲突")
+        item["text"] = item.pop("newString")
+    return item
+
+
 def _normalize_edits(raw):
     """兼容宿主 JSON 文本，但禁止丢弃坏项后部分提交。"""
     if raw is None:
@@ -44,7 +74,7 @@ def _normalize_edits(raw):
     items = [json.loads(item) if isinstance(item, str) else item for item in raw]
     if not all(isinstance(item, dict) for item in items):
         raise ValueError("每项必须是对象")
-    return items
+    return [_edit_fields(item) for item in items]
 
 
 _V2_CACHE = {}
@@ -597,19 +627,26 @@ def _write_impl(tool_ctx, **kwargs):
             raw_before = full_path.read_bytes() if full_path.exists() else None
             old_content = _edit_engine.decode(raw_before) if raw_before else ""
             _edit_engine._validate(full_path, old_content, content)
-            payload = _edit_engine._decode_write(content, raw_before)
+            payload = _edit_engine._decode_write(content, raw_before, original=old_content)
             if raw_before == payload:
                 # 重连、跨轮重发或并发同内容写入。沿用锁内实际读到的全文，保留文件身份与修改时间。
                 tool_ctx["write_verified"] = True
             else:
                 _edit_engine._write(full_path, raw_before, payload)
                 _edit_engine.verify_payload(tool_ctx, full_path, payload)
+            # write 提供了完整正文，后续行编辑可直接沿用这个版本。
+            ref = None
+            if len(payload) <= _edit_engine.MAX_BYTES and tool_ctx.get("write_verified", True) is True:
+                store, owner = _edit_engine.state(tool_ctx)
+                ref = store.issue(owner, full_path, payload, [], full=True)
         _record_mtime(tool_ctx, full_path)
         diff_str = "\n".join(_unified_diff_fast(old_content.splitlines(), content.splitlines(), path, path))
         display = _display_path(workdir, full_path, path)
-        if raw_before == payload:
-            return _write_result(tool_ctx, f"{display} 内容已经一致，未重复写入", diff_str)
-        return _write_result(tool_ctx, f"已写入 {display} ({len(content)} 字符)", diff_str)
+        message = (f"{display} 内容已经一致，未重复写入" if raw_before == payload
+                   else f"已写入 {display} ({len(content)} 字符)")
+        if ref:
+            message += f" [ref={ref}] 可直接 edit"
+        return _write_result(tool_ctx, message, diff_str, ref=ref)
     except Exception as e:
         return ToolResult(False, error=f"Write error: {str(e)}")
 
@@ -617,28 +654,33 @@ def _write_impl(tool_ctx, **kwargs):
 # ========== edit ==========
 
 
-def _normalize_eol_pair(old_content: str, old_s: str, new_s: str):
-    """行尾归一化：直配失败时按文件主导行尾翻转 oldString/newString 后重试。
+_LINE_BREAK = re.compile(r"\r\n?|\n")
 
-    读文件用 newline="" 保留原行尾后，CRLF 文件中 LLM 提供的 LF 文本无法直配
-    （反之亦然）。文件含 \\r\\n 即视为 CRLF：把待匹配文本统一按 LF 归一后再
-    翻成文件行尾。可匹配时返回 (old, new)，否则返回 None（调用方走原有错误路径）。
-    """
-    if old_s in old_content:
-        return None
-    if "\r\n" in old_content:
-        # CRLF 文件：文本先按 LF 归一，再整体翻成 CRLF 匹配
-        old_alt = old_s.replace("\r\n", "\n").replace("\n", "\r\n")
-        if old_alt == old_s or old_alt not in old_content:
-            return None
-        new_alt = new_s.replace("\r\n", "\n").replace("\n", "\r\n")
-        return old_alt, new_alt
-    # LF 文件：CRLF 文本翻成 LF 匹配
-    old_alt = old_s.replace("\r\n", "\n")
-    if old_alt == old_s or old_alt not in old_content:
-        return None
-    new_alt = new_s.replace("\r\n", "\n")
-    return old_alt, new_alt
+
+def _legacy_parts(search, old, new, many=False):
+    """无快照的兼容入口也按逻辑换行判重，不增加已读权限或返回原文。"""
+    current = search.current
+    old = old.replace("\r\n", "\n").replace("\r", "\n")
+    new = new.replace("\r\n", "\n").replace("\r", "\n")
+    found = False
+    line_end = None
+    fallback = None
+    for start, stop in search.matches(old, [(0, len(current))], many):
+        if found and not many:
+            raise ValueError("oldString 不唯一，请补充上下文")
+        found = True
+        replacement = new
+        if "\n" in new:
+            if fallback is None and (line_end is None or line_end.start() < start):
+                line_end = _LINE_BREAK.search(current, start)
+                if line_end is None:
+                    first = _LINE_BREAK.search(current)
+                    fallback = first[0] if first else "\n"
+            replacement = _edit_engine._local_endings(new, current[start:stop], fallback or line_end[0])
+        yield start, stop, replacement
+    if not found:
+        raise ValueError("oldString 未找到，请 grep 查独特片段")
+
 
 def _format_range_unified(start: int, stop: int) -> str:
     """与 ``difflib._format_range_unified`` 等价（不依赖私有 API）"""
@@ -724,7 +766,7 @@ def _write_result(ctx, content, diff, **data):
     if "write_verified" in ctx:
         verified = data["write_verified"] = ctx["write_verified"]
         if verified is True:
-            content += "（已校验全文，回读字节一致。仅核对落盘无需重复 read）"
+            content += "（回读字节一致，无需重复 read）"
         elif verified is False:
             content += "（回读不一致，可能有外部修改，请先核对现状，勿重复写入）"
         else:
@@ -738,16 +780,31 @@ def _reference_edit(ctx, path, ref, kwargs):
     items = _normalize_edits(kwargs.get("edits"))
     corrections = _normalize_edits(kwargs.get("corrections"))
     if sum(map(bool, (short, items, resume))) != 1 or bool(corrections) != bool(resume):
-        return ToolResult(False, error="请选用 oldString+newString、edits 或 resume+corrections 之一")
+        return ToolResult(False, error='未提交。传 oldString 和 newString，或 edits=[{"start_line":行号,"text":"整行"}]。续改只传 resume 和 corrections。')
+    suggested = []
     ok, _, note, token, details = _edit_engine.execute(
         ctx, path, [(ref, item) for item in ([short] if short else items)],
-        resume=resume, correction_ref=ref, corrections=corrections, diff_fn=_unified_diff_fast,
+        resume=resume, correction_ref=ref, corrections=corrections, suggested=suggested, diff_fn=_unified_diff_fast,
     )
     if not ok:
         failed = [number for number, _ in details if number]
-        return ToolResult(False, content=f"未提交，事务号 {token}",
-                          error=f"{note}\n事务号 {token}：用 resume 加 corrections（带原序号 id）只重提失败项",
-                          data={"transaction": token, "failed_edits": failed})
+        if len(details) > 3:
+            note = "\n".join(message for _, message in details[:3]) + f"\n另有 {len(details) - 3} 项失败"
+        hint = f"未提交。resume={token}，corrections 只传修改项（id=原序号）"
+        if suggested and len(suggested) == len(failed):
+            params = json.dumps({"resume": token, "corrections": suggested}, ensure_ascii=False, separators=(",", ":"))
+            step = "补读并核对" if any("oldString" not in item for item in suggested) else "核对"
+            hint = f"未提交。{step}后用原工具，保留 path 和 description，加 {params}。已缓存替换文本，勿重发"
+        elif len(failed) == 1 and not resume:
+            number = failed[0]
+            failed_item = (items or [short])[number - 1]
+            if set(failed_item) == {"oldString", "newString"} and "未找到 oldString" in note:
+                hint = (
+                    f'未提交。保留 path 和 description，加 "resume":"{token}",'
+                    f'"corrections":[{{"id":{number},"oldString":"正确原文"}}]。只改原片段，勿扩大到注释等上下文。若扩大须同时传完整 newString'
+                )
+        return ToolResult(False, content=hint, error=f"{note}\n{hint}",
+                          data={"transaction": token, "failed_edits": failed, "suggested_corrections": suggested})
     diff, new_ref, count = (entry[1] for entry in details)
     _record_mtime(ctx, path)
     tag = f" [ref={new_ref}]" if new_ref else "（超出快照上限）"
@@ -760,20 +817,19 @@ _EDIT_SCHEMA = {
     "function": {
         "name": "edit",
         "description": (
-            "改现有文件用 edit，成功后才能报告已修改。连续编辑无需重读，省略 ref 合并本会话该文件已读范围。"
-            "局部改用 oldString+newString，块改用 edits；冲突返回事务号。"
+            "改现有文件。传唯一原文 oldString 和 newString，或按已读行号传 edits。省略 ref 合并已读范围，连续改无需重读。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "ref": {"type": "string", "description": "通常省略。指定时只用工具头的 [ref=...] 限定范围，勿取正文里的值"},
+                "ref": {"type": "string", "description": "可选，工具头 ref 限定范围"},
                 **_SHORT_FIELDS,
                 "edits": {"type": "array", "items": {"type": "object"},
-                          "description": "单行用 start_line+text，多行加 end_line；action 默认 replace，删除用 delete，插入用 insert_before/insert_after+line+text，可选 anchor"},
+                          "description": "整行 start_line+text，可加 end_line 或原文 anchor。action 默认 replace，删除 delete，insert_before/insert_after 用 line+text"},
                 "resume": {"type": "string", "description": "失败事务号"},
                 "corrections": {"type": "array", "items": {"type": "object"},
-                                "description": "仅修正失败项，需带原序号 id"},
+                                "description": "单次替换补读后仅传 id，纠错加 oldString；其他项传 id 和完整修正"},
                 **_desc_param("修掉空列表导致的崩溃"),
             },
             "required": _desc_required(["path"]),
@@ -785,10 +841,11 @@ _EDIT_SCHEMA = {
 def _edit_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
-    old_string = kwargs.get("oldString", "")
-    new_string = kwargs.get("newString", "")
-    replace_all = kwargs.get("replaceAll", False)
     try:
+        kwargs = _edit_fields(kwargs)
+        old_string = kwargs.get("oldString", "")
+        new_string = kwargs.get("newString", "")
+        replace_all = kwargs.get("replaceAll", False)
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
@@ -807,23 +864,18 @@ def _edit_impl(tool_ctx, **kwargs):
         old_content = _edit_engine.decode(raw_bytes)
         if type(replace_all) is not bool or not isinstance(new_string, str) or "\0" in new_string:
             return ToolResult(False, error="replaceAll 必须为布尔值，newString 必须是不含 NUL 的字符串")
-        # 直配失败时按文件行尾风格归一化 oldString/newString 后重试
-        pair = _normalize_eol_pair(old_content, old_string, new_string)
-        old_used, new_used = pair if pair is not None else (old_string, new_string)
-        count = old_content.count(old_used)
-        if count == 0:
-            return ToolResult(
-                False,
-                error="The specified 'oldString' was not found in the file. "
-                "Ensure exact match including whitespace and indentation.",
-            )
-        if count > 1 and not replace_all:
-            return ToolResult(
-                False,
-                error=f"The 'oldString' appears {count} times in the file. "
-                f"Please provide a more specific context to ensure uniqueness, or set replaceAll=True.",
-            )
-        new_content = old_content.replace(old_used, new_used, -1 if replace_all else 1)
+        if not isinstance(old_string, str):
+            return ToolResult(False, error="oldString 必须为字符串")
+        if replace_all and not any(c in old_string or c in new_string for c in "\r\n"):
+            count = old_content.count(old_string)
+            if not count:
+                return ToolResult(False, error="oldString 未找到，请 grep 查独特片段")
+            new_content = old_content.replace(old_string, new_string)
+        else:
+            search = _edit_engine.TextSearch(old_content)
+            parts = [(a, b, text, 1) for a, b, text in _legacy_parts(search, old_string, new_string, replace_all)]
+            count = len(parts)
+            new_content = _edit_engine._render(old_content, parts)
         if new_content == old_content:
             return ToolResult(False, error="无有效修改")
         _edit_engine._validate(full_path, old_content, new_content)
@@ -852,17 +904,16 @@ _MULTI_EDIT_SCHEMA = {
     "function": {
         "name": "multi_edit",
         "description": (
-            "同一文件多处编辑，跨文件请逐个调用。连续编辑无需重读，省略 ref 自动合并本会话该文件已读范围。"
-            "短串和行操作按原快照定位，不可重叠，全有或全无；单行只填 start_line+text。"
+            "同文件多处修改传 edits。按原文定位，不可重叠，全部成功才写入。省略 ref 合并已读范围。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "ref": {"type": "string", "description": "通常省略。指定时只用工具头的 [ref=...] 限定范围，勿取正文里的值"},
+                "ref": {"type": "string", "description": "可选，工具头 ref 限定范围"},
                 "resume": {"type": "string", "description": "失败事务号"},
                 "corrections": {"type": "array", "items": {"type": "object"},
-                                "description": "仅修正失败项，需带原序号 id"},
+                                "description": "单次替换补读后仅传 id，纠错加 oldString；其他项传 id 和完整修正"},
                 "edits": {
                     "type": "array",
                     "description": "短串 oldString+newString 或单行 start_line+text，多行加 end_line",
@@ -897,18 +948,15 @@ def _multi_edit_impl(tool_ctx, **kwargs):
     - 原子写：临时文件 + os.replace，其他进程不会读到中间态
     - 落盘前检测语法、只读属性及原始字节是否变化，失败时不覆盖
 
-    EOL 归一化语义（`_normalize_eol_pair`，保留）：归一化**只影响匹配**；匹配
-    成功时写入的 newString 是归一化后的版本（与文件主导行尾一致）。即用户给
-    LF 而文件是 CRLF 时，写入的将是 CRLF 版本——这是现状语义，调用方需要
-    精确字节时请改用单条 edit 或 write。
+    匹配忽略换行表示差异，写入保留替换区域的局部行尾。
 
     读取使用 errors="strict"：非 UTF-8 字节直接报错，不再静默替换为 U+FFFD
     （旧实现会把坏字节写回文件，属数据损坏）。
     """
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
-    edits = kwargs.get("edits", [])
     try:
+        kwargs = _edit_fields(kwargs)
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
@@ -916,6 +964,9 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         store, owner = _edit_engine.state(tool_ctx)
         if ref or store.latest(owner, full_path) or any(k in kwargs for k in ("ref", "resume", "corrections", "identifier")):
             return _reference_edit(tool_ctx, full_path, ref, kwargs)
+        edits = _normalize_edits(kwargs.get("edits"))
+        if any(k in kwargs for k in _SHORT_FIELDS):
+            return ToolResult(False, error="批量编辑只传 edits 数组")
         if not edits or any(not isinstance(e, dict) or "start_line" in e or "line" in e for e in edits):
             return ToolResult(False, error="请先 read 或 grep 获取 ref")
         check = _check_modified(tool_ctx, workdir, full_path, path)
@@ -930,6 +981,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         # ── 第一步：全部 edit 在原文上定位（全有或全无：任何失败整体拒绝）──
         errors = []
         prepared = []  # (start, end, new_s, 序号)
+        search = _edit_engine.TextSearch(old_content)
         for i, edit in enumerate(edits or []):
             # 键名兼容：camelCase（schema 声明）/ 全小写 / snake_case
             # （上游某些参数规范化路径会把嵌套 dict 键折叠为全小写，历史 bug 免疫）
@@ -945,26 +997,11 @@ def _multi_edit_impl(tool_ctx, **kwargs):
                 # 空串 in 任意内容恒真，会把 replace("", x, 1) 伪装成成功——必须显式失败
                 errors.append(f"Edit #{i + 1}: oldString 为空（键名或内容缺失）")
                 continue
-            start = old_content.find(old_s)
-            if start < 0:
-                pair = _normalize_eol_pair(old_content, old_s, new_s)
-                if pair is not None:
-                    old_s, new_s = pair
-                    start = old_content.find(old_s)
-                if start < 0:
-                    snippet = old_s[:50].replace("\n", "\\n")
-                    errors.append(
-                        f"Edit #{i + 1}: oldString 未找到。oldString 开头: {snippet!r}"
-                    )
-                    continue
-            count = old_content.count(old_s)
-            if count > 1:
-                errors.append(
-                    f"Edit #{i + 1}: oldString 在原文出现 {count} 次，不唯一。"
-                    "请扩大上下文保唯一，或拆成多次单条 edit。"
-                )
-                continue
-            prepared.append((start, start + len(old_s), new_s, i + 1))
+            try:
+                [(start, stop, replacement)] = _legacy_parts(search, old_s, new_s)
+                prepared.append((start, stop, replacement, i + 1))
+            except ValueError as exc:
+                errors.append(f"Edit #{i + 1}: {exc}")
 
         if errors:
             return ToolResult(

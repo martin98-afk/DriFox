@@ -247,3 +247,15 @@ def test_new_chat_draft_isolated_per_project():
     assert "__draft__:项目A" not in host._input_draft_texts
     area.setPlainText("")
     assert "__draft__:项目A" not in host._input_draft_texts
+
+
+def test_input_after_first_send_belongs_to_streaming_session_before_user_is_saved(monkeypatch):
+    from plugins.qt_frontend import main_widget
+
+    host = _make_host()
+    host._is_streaming = True
+    monkeypatch.setattr(main_widget, "is_session_empty", lambda s: True)
+    assert host._input_draft_key(session=SimpleNamespace(session_id="sid-a")) == "sid-a"
+    assert host._input_draft_key(session=SimpleNamespace(session_id="sid-b")) == "__draft__:"
+    host._is_streaming = False
+    assert host._input_draft_key(session=SimpleNamespace(session_id="sid-a")) == "__draft__:"

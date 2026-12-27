@@ -140,3 +140,47 @@ def register(registry):
         assert registry.get("helper_version").impl() == 2
     finally:
         watcher.unload_plugin("probe")
+
+
+def test_watcher_skips_only_proven_identical_shared_source(plugin_reload_host, monkeypatch):
+    from drifox_zero import distribution
+    from drifox_zero.loaders import live_source
+
+    pm, svc = plugin_reload_host
+    pm._SYSTEM_PLUGIN_DIR = pm._SYSTEM_PLUGIN_DIR.with_name("plugins")
+    root = _setup(plugin_reload_host)
+    plugin = pm.get_plugin("probe")
+    plugin.components["services"] = True
+    plugin.manifest["reload_paths"]["manager.py"] = ["services"]
+    path = root / "manager.py"
+    write_text_keep_eol(path, "value = 1")
+    info = {"probe": {"system_services": {}, "reload_paths": {"manager.py": ["services"]}}}
+    monkeypatch.setattr(distribution, "root", lambda: root.parents[1])
+    monkeypatch.setattr(distribution, "bundled", lambda: info)
+    monkeypatch.setattr(live_source, "bundled", lambda: info)
+    monkeypatch.setattr(live_source, "trusted_path", lambda directory: directory == root)
+    for attr in ("_sources", "_prepared", "_receipts", "_retry"):
+        monkeypatch.setattr(live_source, attr, {})
+    live_source.track("probe", root)
+    svc._plugin_watcher_thread = threading.current_thread()
+    seen, notes = [], []
+    svc._hot_reload_requested.connect(lambda name, c: seen.append(c))
+    monkeypatch.setattr(svc, "_merge_source_paths", lambda sources: notes.extend(sources))
+    monkeypatch.setattr(svc, "_is_watcher_duplicate", lambda *_: False)
+
+    def emit(kind=2):
+        svc._emit_precise_known_changes([(kind, str(path))], svc._build_plugin_path_index())
+
+    emit()
+    assert not notes and not seen
+    write_text_keep_eol(path, "value = 2")
+    emit()
+    assert seen == ["services"] and notes == ["probe"]
+    write_text_keep_eol(path, "value = 1")
+    live_source._retry[root] = {path}
+    emit()
+    assert seen == ["services"] * 2 and notes == ["probe"] * 2
+    live_source._retry.clear()
+    write_text_keep_eol(path, "value = 1")
+    emit(1)
+    assert seen == ["services"] * 3 and notes == ["probe"] * 3

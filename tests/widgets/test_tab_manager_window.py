@@ -118,6 +118,36 @@ class TestTabManagerWindow:
         qtbot.addWidget(tm)
         assert TabManagerWindow.get_instance() is tm
 
+    def test_delete_later_unsubscribes_window_events(self, qapp, monkeypatch):
+        from plugins.qt_frontend.dependencies import base_events, event_bus
+
+        bus = event_bus()
+        unsubscribed = set()
+        original = bus.unsubscribe
+
+        def track(event, callback):
+            if getattr(callback, "__self__", None) is window:
+                unsubscribed.add(event)
+            original(event, callback)
+
+        window = TabManagerWindow.create_instance()
+        monkeypatch.setattr(bus, "unsubscribe", track)
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(window, QEvent.DeferredDelete)
+        assert {
+            base_events.EV_CARD_VISIBILITY_CHANGED,
+            base_events.EV_TEAM_MEMBERSHIP_CHANGED,
+            base_events.EV_COMPOSER_ENTRIES_CHANGED,
+            base_events.EV_SESSION_BOUND,
+        } <= unsubscribed
+
+        TabManagerWindow._instance = None
+        replacement = TabManagerWindow.create_instance()
+        received = []
+        replacement.teamMembershipChanged.connect(received.append)
+        bus.publish(base_events.EV_TEAM_MEMBERSHIP_CHANGED, window_id="active-test-session")
+        assert received == ["active-test-session"]
+
     def test_singleton_raises_on_second_init(self):
         TabManagerWindow._instance = None
         tm1 = TabManagerWindow.create_instance()
@@ -194,6 +224,29 @@ class TestReplaceTabCloseFromCardInside:
 
 class TestTabManagerWindowShowEvent:
     """T3: showEvent 补刷 UI 插件列表（隐藏期间热加载 → 重新显示时刷新）"""
+
+    def test_first_show_uses_final_size_and_reopen_keeps_user_size(self, qtbot):
+        from PyQt5.QtCore import QEvent, QObject, QSize
+
+        sizes = []
+
+        class ResizeEvents(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Resize:
+                    sizes.append(event.size())
+                return False
+
+        tm = TabManagerWindow.create_instance()
+        qtbot.addWidget(tm)
+        watcher = ResizeEvents(tm)
+        tm.installEventFilter(watcher)
+        tm.show()
+        assert sizes == [QSize(1100, 800)]
+        assert not tm._window_dragging_timer.isActive()
+        tm.resize(980, 710)
+        tm.hide()
+        tm.show()
+        assert tm.size() == QSize(980, 710)
 
     def test_show_event_refreshes_ui_plugins(self, qtbot):
         """窗口重新显示时必须调用 _tab_panel.refresh_ui_plugins 补刷"""

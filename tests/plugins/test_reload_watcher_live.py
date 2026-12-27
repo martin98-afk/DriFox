@@ -269,3 +269,36 @@ def test_required_dependency_and_disposers_follow_two_lifetimes(plugin_reload_ho
             provider.unlink()
             svc._reload_single_plugin("provider", "__manifest__")
         assert events == ["start", "early", "stop"] * (i + 1)
+
+
+def test_exit_waits_for_compiler_cleanup_outside_gui_thread(plugin_reload_host):
+    """隔离编译器在监听线程销毁。进程退出不能绕过 finally，Qt 线程也不能等监听超时。"""
+    _, svc = plugin_reload_host
+    stopped, joined, release = threading.Event(), threading.Event(), threading.Event()
+    joins = []
+
+    class Watcher:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout):
+            joins.append((threading.current_thread(), timeout, stopped.is_set()))
+            joined.set()
+            release.wait(timeout=2)
+
+    svc._plugin_watcher_stop = stopped
+    svc._plugin_watcher_thread = Watcher()
+    svc._plugin_watcher_refcount = 1
+    try:
+        svc._stop_plugin_watcher(wait=False)
+        assert stopped.is_set() and joined.wait(timeout=1)
+        worker, timeout, signalled = joins[0]
+        assert signalled and 0 < timeout <= 5
+        assert worker is not threading.current_thread() and not worker.daemon and worker.is_alive()
+        assert svc._plugin_watcher_thread is None
+        svc._stop_plugin_watcher(wait=False)
+        assert len(joins) == 1
+    finally:
+        release.set()
+        if joins and joins[0][0] is not threading.current_thread():
+            joins[0][0].join(timeout=2)

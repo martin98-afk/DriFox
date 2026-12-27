@@ -130,7 +130,7 @@ def _reload_lsp(ctx: ReloadContext) -> Any:
 def _reload_services(ctx: ReloadContext) -> bool:
     from drifox_zero.loaders.service_loader import reload_services
 
-    return reload_services(ctx.plugin_name, ctx.plugin)
+    return reload_services(ctx.plugin_name, ctx.plugin, source_paths=ctx.source_paths)
 
 
 def _reload_ui(ctx: ReloadContext) -> Any:

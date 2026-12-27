@@ -171,3 +171,39 @@ def test_sort_reuses_fitted_labels_without_forcing_layout(model_list):
     assert js("document.activeElement === header && header.dataset.order === 'desc'")
     assert js("label.isConnected && label.textContent === beforeText && label.scrollWidth <= label.clientWidth + 1")
     assert js("beforeHeight === label.closest('.models-list').offsetHeight")
+
+
+def test_model_refresh_preserves_switch_and_updates_candidates(model_list):
+    js = model_list
+    js("""
+        window.control = beta.querySelector('.switch');
+        control.focus();
+        window.applyList = (enabled, candidates) => __setModels(
+            [{name: 'beta', enabled}, {name: 'alpha', enabled: true}],
+            candidates.map(name => ({name, reason:'可恢复'}))
+        );
+        applyList(false, ['gamma', 'omega']);
+        window.candidateHead = document.querySelector('.models-cand-head');
+        window.chips = () => [...document.querySelectorAll('.models-cand-chip')];
+    """)
+    assert js("document.activeElement === control && rows()[0] === beta && names() === 'beta,alpha'")
+    assert js("control.getAttribute('aria-checked') === 'false' && beta.dataset.enabled === 'false'")
+    assert js("candidateHead.textContent.includes('2') && !chips().length")
+    js("candidateHead.click(); window.omega = chips()[1]")
+    assert js("omega.title === '可恢复' && omega.textContent === 'omega'")
+    js("applyList(true, ['omega', 'gamma2'])")
+    assert js("chips()[0] === omega && chips()[1].textContent === 'gamma2'")
+    assert js("control.getAttribute('aria-checked') === 'true'")
+    assert js("""
+        (() => {
+            const previous = bridge;
+            let action;
+            try {
+                bridge = {invoke(value) { action = value; }};
+                omega.click();
+            } finally { bridge = previous; }
+            return action;
+        })()
+    """) == "pe:model:restore:omega"
+    js("candidateHead.click(); applyList(true, [])")
+    assert js("candidateHead.getAttribute('aria-expanded') === 'false' && !chips().length")

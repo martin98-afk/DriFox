@@ -43,6 +43,60 @@ def start(store, turn="first", source=""):
     store.start(turn, "first", "session", "session", source, "explore", "question", "", "model")
 
 
+@pytest.mark.parametrize("kind", ["report", "question", "final"])
+def test_only_live_task_owner_can_consume_inbox(store, manager, kind):
+    """两个实例里打开同一会话，另一实例即使先轮询，也不能确认、领取或覆盖原实例的信。"""
+    import psutil
+
+    home = AgentThreadStore(store.db, f"{os.getpid()}@{psutil.Process().create_time():.3f}")
+    start(home)
+    if kind == "final":
+        assert home.finish("first", "finished", "结果")
+        key = "final-first"
+    else:
+        key = home.publish("first", kind, "内容")
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[])
+    manager._session_storage = lambda: {}
+    sent = []
+    manager.set_session_send(lambda text, **kw: sent.append(kw["event_id"]) or True)
+    manager.deliver_parent_events()
+    assert not sent
+    assert not store.claim(key)
+    store.hold_live(key)
+    store.acknowledge(key)
+    assert [row["event_id"] for row in home.deliveries("session")] == [key]
+    assert home.claim(key)
+    assert not home.claim(key)
+    store.hold_live(key)
+    store.acknowledge(key)
+    assert not store.claim(key)
+    assert home.deliveries("session")[0]["lease_owner"] == home.owner
+    home.acknowledge(key)
+    assert home.deliveries("session") == []
+
+
+def test_recovery_claim_exclusive_until_lease_expires_or_process_exits(store):
+    """原实例退出后有两个接管者，读取相同的旧事件也只能有一个成功。"""
+    import psutil
+
+    start(store)
+    assert store.finish("first", "finished", "结果")
+    key = "final-first"
+    assert store.claim(key)
+    live = AgentThreadStore(store.db, f"{os.getpid()}@{psutil.Process().create_time():.3f}")
+    rival = AgentThreadStore(store.db, "recovering")
+    assert live.deliveries("session") and rival.deliveries("session")
+    assert live.claim(key)
+    assert not rival.claim(key)
+    rival.hold_live(key)
+    rival.acknowledge(key)
+    assert live.deliveries("session")[0]["lease_owner"] == live.owner
+    store.execute(f"UPDATE {store.inbox} SET lease_until=0 WHERE event_id=?", (key,))
+    assert rival.claim(key)
+    rival.acknowledge(key)
+    assert live.deliveries("session") == []
+
+
 def test_recovery_isolation_and_concurrent_turns(store, tmp_path):
     start(store)
     store.checkpoint("first", [{"role": "user", "content": "question"}])
@@ -1233,3 +1287,89 @@ def test_task_snapshot_dedup_and_event_log_projection(store, manager):
     assert task.update_status("first", "finished", result="done", event_logs=True)
     assert task.get("first")["result"] == "done"
     assert task.get("first")["logs"] == projected
+
+
+def test_live_process_blocks_second_sqlite_connection_until_exit(tmp_path, store):
+    """两个真实 PID 共享 SQLite，进程退出后未确认的租约可以立即接管。"""
+    import subprocess
+    import sys
+
+    child = """
+import importlib.util
+import os
+import psutil
+import sys
+from plugins.session_storage.capabilities.db_guard import PluginDBProxy
+from plugins.session_storage.utils.db_manager import DatabaseManager
+
+spec = importlib.util.spec_from_file_location('thread_store', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+db = DatabaseManager()
+db.connect(sys.argv[2])
+store = mod.AgentThreadStore(PluginDBProxy("system-subagent"), f"{os.getpid()}@{psutil.Process().create_time():.3f}")
+store.start("remote", "remote", "session", "session", "", "explore", "检查", "", "model")
+report = store.publish("remote", "report", "进展")
+assert store.claim(report)
+assert store.finish("remote", "finished", "结果")
+print("REPORT " + report, flush=True)
+sys.stdin.readline()
+assert len(store.deliveries("session")) == 2
+db.close()
+"""
+    store.ensure()
+    with subprocess.Popen(
+        [sys.executable, "-c", child, str(PLUGIN / "services/thread_store.py"), str(tmp_path / "threads.sqlite")],
+        cwd=PLUGIN.parents[1],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as proc:
+        try:
+            report = next(line.strip().split()[1] for line in proc.stdout if line.startswith("REPORT "))
+            assert not store.pending_session_ids()
+            assert not store.deliveries("session")
+            assert not store.claim(report)
+            assert not store.claim("final-remote")
+            store.acknowledge(report)
+            store.acknowledge("final-remote")
+        finally:
+            proc.communicate("\n", timeout=10)
+        assert proc.returncode == 0
+    assert [row["event_id"] for row in store.deliveries("session")] == [report, "final-remote"]
+    assert store.claim(report)
+    store.acknowledge(report)
+    assert store.claim("final-remote")
+
+
+def test_busy_prewrite_is_not_a_receipt_and_idle_polled_again(store, manager):
+    start(store)
+    key = store.publish("first", "report", "进展")
+    message = {
+        "role": "user", "_delivery_id": key, "_hook_injected": True, "_hook_event": "SubAgentMessage",
+        "_subagent_mail": {"event_id": key, "kind": "report", "body": "进展", "pending": True},
+    }
+    assert store.claim(key)
+    store.extend_lease(key)
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=[message])
+    manager._session_storage = lambda: {"session": {"messages": [deepcopy(message)]}}
+    manager._engine_busy_getter = lambda sid: True
+    sent = []
+    manager.set_session_send(lambda text, **kw: sent.append(kw["event_id"]) or True)
+    manager.deliver_parent_events()
+    assert store.deliveries("session") and sent == []
+    manager._engine_busy_getter = lambda sid: False
+    manager.deliver_parent_events()
+    assert sent == [key]
+    message["_subagent_mail"].pop("pending")
+    manager.deliver_parent_events()
+    assert sent == [key] and not store.deliveries("session")
+
+
+def test_turn_headers_ordered_within_session_even_without_logs(store):
+    start(store)
+    assert store.finish_if_drained("first", "ok")
+    store.start("another", "first", "session", "session", "first", "explore", "follow", "", "model")
+    assert store.turn_headers("other", "first") == []
+    assert store.turn_headers("session", "foreign") == []
+    assert [(r["turn_id"], r["prompt"], r["status"]) for r in store.turn_headers("session", "first")] == [
+        ("first", "question", "finished"), ("another", "follow", "running"),
+    ]

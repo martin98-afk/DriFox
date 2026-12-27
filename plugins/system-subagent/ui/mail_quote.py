@@ -42,6 +42,7 @@ _QUOTE_CSS = """
 .smp-quote .smp-who { font-weight: 600; color: var(--text); font-size: calc(var(--dfx-font-size, 14px) - 1px); opacity: 0.86; }
 .smp-quote .smp-verb { color: var(--text-muted); }
 .smp-quote .smp-tag { font-size: calc(var(--dfx-font-size, 14px) - 1px); color: var(--accent-warm); font-weight: 500; margin-left: 4px; }
+.smp-quote .smp-tag.answered { color: var(--text-muted); }
 .smp-quote .smp-body {
     margin: 0; color: var(--text); opacity: 0.88;
     font-size: var(--dfx-font-size, 14px); line-height: 1.75;
@@ -110,8 +111,13 @@ def render_subagent_mail_quote(data: Dict[str, Any], context: Any = None) -> str
     cls = "smp-quote" + (" smp-q" if kind == "question" else (" smp-f" if kind == "final" else ""))
     who = escape(meta["label"])
     verb = escape(_VERB_LABELS[kind])
-    # 避免「· 任务完成 · 完成」「· 进展 · 进展」说两遍：只在提问时补一颗「待回复」
-    tag_html = '<span class="smp-tag">待回复</span>' if kind == "question" else ""
+    tag_html = ""
+    if kind == "question":
+        tag_html = (
+            '<span class="smp-tag answered">已回复</span>'
+            if data.get("answered") is True
+            else '<span class="smp-tag">待回复</span>'
+        )
     body_html = _render_inline_body(meta["body"])
     # data-content 仅放可安全穿越 console.log('pywebview_action:context|||..|||..') 的 ID token，
     # 不放包含中文/%/||| 的 JSON（JS 侧不做 encodeURIComponent）。

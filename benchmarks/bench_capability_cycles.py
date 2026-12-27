@@ -11,6 +11,10 @@ from time import perf_counter_ns
 
 from loguru import logger
 
+from drifox_zero import configure
+
+configure(Path(__file__).resolve().parents[1])
+
 from drifox_zero.capabilities.registry import CapabilityRegistry
 
 _WARMUP = 20

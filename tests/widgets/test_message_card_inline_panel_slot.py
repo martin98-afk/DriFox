@@ -415,10 +415,13 @@ def test_reply_motion_resumes_from_current_frame(card, registry, qtbot, monkeypa
     group.tabs["alpha"].click()
     advance(0.25)
     assert 0 < a.height() < a.sizeHint().height()
+    alpha, beta = group.tabs.values()
+    assert 0 < alpha._selection == group.fold._progress < 1 and beta._selection == 0
     midway = a.height(), group.fold._progress
     assert 0 < midway[1] < 1
     group.fold.click()
     assert (a.height(), group.fold._progress) == midway
+    assert alpha._selection == midway[1]
     advance(0.25)
     assert 0 < a.height() < midway[0]
     group.fold.click()
@@ -429,6 +432,8 @@ def test_reply_motion_resumes_from_current_frame(card, registry, qtbot, monkeypa
     group.tabs["beta"].click()
     advance(0.25)
     assert a.isVisible() and b.isVisible() and 0 < a.height() < a.sizeHint().height()
+    assert 0 < beta._selection < alpha._selection < 1
+    assert alpha._selection + beta._selection == pytest.approx(1)
     assert abs(a.height() + b.height() - a.sizeHint().height()) <= 1
     assert group.panel("alpha").height() == group.panel("beta").height() == 40
     assert group.panel("alpha").y() < 0
@@ -447,3 +452,11 @@ def test_reply_motion_resumes_from_current_frame(card, registry, qtbot, monkeypa
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
     group.fold.click()
     assert b.isHidden() and not group._heights and group.fold._progress == 0
+    assert beta._selection == 0
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    beta.click()
+    advance(0.25)
+    group.hide()
+    assert not group._heights and beta._selection == 1 and not motion.state()
+    group.show()
+    assert b.isVisible() and b.maximumHeight() == QWIDGETSIZE_MAX

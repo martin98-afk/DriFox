@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from time import perf_counter_ns
 from typing import Any, Callable, Dict, Set
 
@@ -54,6 +55,8 @@ class ReloadContext:
     is_new_plugin: bool
     # 仅回传错误类别，避免宿主持有插件异常、堆栈及其参数。
     error: str = ""
+    # 只有由文件监听触发的局部更新携带源码路径。空元组表示按组件完整加载。
+    source_paths: tuple[Path, ...] = ()
 
 
 class ComponentReloaderRegistry:

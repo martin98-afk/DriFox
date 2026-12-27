@@ -22,6 +22,14 @@ class HistorySpan(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.NoFocus)
 
+    def set_extent(self, count, step, gap):
+        # 单个槽要交给普通建卡路径，不能留下多批次标记。
+        if count > 1:
+            self._history_span = (count, step)
+        else:
+            self.__dict__.pop("_history_span", None)
+        self.setFixedHeight(max(1, count * step - max(0, gap)))
+
 
 class HistoryCardCover(QWidget):
     """网页首次排版期间，用卡片底色遮住复用的旧网页。"""

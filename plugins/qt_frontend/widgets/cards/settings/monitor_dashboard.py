@@ -5,7 +5,7 @@ from html import escape
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QTextEdit, QVBoxLayout
 
-from ....utils.design_tokens import Colors, get_ui_font_size
+from ....utils.design_tokens import Colors, get_ui_font_size, set_style_sheet_if_changed
 from .monitor_table import _tone
 
 
@@ -108,7 +108,7 @@ def summary(view, stats, active, queued):
         view._numbers[3].setText(f'{active}  /  排队 {queued}')
     view._numbers[3].setToolTip(f'运行 {active}，排队 {queued}')
     ink = _tone('alert' if stats['attention'] else 'ok').name()
-    view._numbers[1].setStyleSheet(f'color:{ink};')
+    set_style_sheet_if_changed(view._numbers[1], f"color:{ink};")
 
 
 def styles():
@@ -146,7 +146,7 @@ def detail_html(report, text):
     html = [f'<div style="font-size:{size + 2}px;font-weight:600">{title}</div>',
             f'<div style="color:{muted};font-size:{max(12, size - 3)}px">{meta}</div>']
     identity = lines[0].split('  ·  ')[-3:]
-    html.append(f'<p>{escape(" · ".join(identity))}</p>')
+    html.append("<p>" + "<br>".join(escape(" · ".join(group)) for group in (identity[:-1], identity[-1:])) + "</p>")
     for line in lines[1:]:
         key, sep, body = line.partition('：')
         if not sep and ' [' in line:

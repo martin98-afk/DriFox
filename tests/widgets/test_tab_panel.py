@@ -76,6 +76,44 @@ class TestTabPanel:
         known = [w for w in layout_widgets if w is not None]
         assert len(known) == 5
 
+    def test_batched_activity_rows_share_one_lazy_hover_timer_each(self, panel, qtbot):
+        from PyQt5.QtCore import QEvent
+
+        from plugins.qt_frontend.widgets.simple_hover_tooltip import (
+            _HoverTooltipFilter,
+            batch_install_hover_tooltips,
+        )
+
+        panel.begin_batch_add()
+        for i in range(4):
+            panel.add_tab(f"会话 {i}", session_id=str(i))
+            panel.update_tab_project(i, "项", "#778899")
+            panel.update_tab_streaming(i, True)
+        panel.end_batch_add()
+        item = panel._items[2]
+        assert isinstance(item, TabItem) and item._streaming and item._project_initials == "项"
+        assert item._hover_timer is None
+        item.set_compact(True)
+        for i in range(20):
+            item.set_title(f"标题 {i}")
+            item.set_question(i % 2 == 0)
+        batch_install_hover_tooltips(panel)
+        assert not item._icon_widget.findChildren(_HoverTooltipFilter)
+        assert item._icon_widget.toolTip() == "标题 19\n正在生成…"
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Enter))
+        timer = item._hover_timer
+        assert timer.interval() == 800 and timer.isActive()
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Leave))
+        assert not timer.isActive()
+        item._hover_card = MagicMock()
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Leave))
+        assert item._hover_timer is timer and timer.interval() == 140 and timer.isActive()
+        item.eventFilter(item._icon_widget, QEvent(QEvent.Enter))
+        assert timer.interval() == 800 and timer.isActive()
+        item._suppress_hover_card()
+        assert not timer.isActive()
+        item._hover_card.hide_card.assert_called_once()
+
     def test_batch_add_nested_balance(self, panel):
         """嵌套 begin/end 成对时仅最外层结束统一重建一次（C1）"""
         panel.begin_batch_add()

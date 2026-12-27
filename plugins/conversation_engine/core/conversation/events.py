@@ -34,7 +34,8 @@ QUESTION_ANSWERED = "question_answered"  # payload: {"answer": str}
 # ── 其它 ──
 ERROR = "error"  # payload: {"message": str}
 MESSAGES_UPDATED = "messages_updated"
-SUBAGENT_MAIL_DELIVERED = "subagent_mail_delivered"  # payload: delivery_id, mail
+SUBAGENT_MAIL_DELIVERED = "subagent_mail_delivered"  # payload: delivery_id, mail, pending?
+SUBAGENT_MAIL_UPDATED = "subagent_mail_updated"  # 同一 delivery_id 的答复状态，非新来信
 CONTEXT_UPDATED = "context_updated"  # token_count, limit, from_api
 CONTEXT_ACTIVITY = "context_activity"  # kind, model, trigger 和压缩统计
 

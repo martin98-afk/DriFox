@@ -45,6 +45,7 @@ def test_desktop_live_reload():
 def test_desktop_and_im_continue_while_editing_qt():
     result = verify(stream=True)
     assert 0 < result["before"] <= result["at_reload"] < result["delivered"]
+    assert result["service_recovered_while_streaming"]
     assert result["im"] == result["delivered"]
     assert result["stored"] and result["im_stored"] and result["distinct_sessions"]
     assert result["distinct_turns"] and result["reply_metadata_preserved"]
@@ -81,6 +82,9 @@ def test_child_report_question_and_completion_reach_parent_without_manual_pollin
     ]
     assert result["deliveries"] == 4
     assert result["draft"] and result["same_session"] and result["reloaded"]
+    assert len(result["switches"]) == 8 and result["background"] and result["order"]
+    assert result["total_deliveries"] == 5 and result["turns"] == 2
+    assert result["answered"] and result["opened_from_quote"]
 
 
 @pytest.mark.ui
@@ -88,5 +92,6 @@ def test_tool_loop_applies_changed_window_and_compacts_before_followup():
     result = verify(context=True)
     assert result["steps"] == ["seed", "list", "summary", "continue"]
     assert result["summary"] and not result["old"] and result["tool"]
+    assert result["changed_during_stream"]
     assert result["before"] > result["threshold"] > result["after"]
     assert result["budget"] == 522500

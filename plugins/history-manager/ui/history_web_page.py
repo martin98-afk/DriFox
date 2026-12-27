@@ -1241,7 +1241,7 @@ class HistoryPage(WebUIPage):
                 selected = False
         else:
             api = _api("session.manage")
-            select = api.get("select") if api else None
+            select = (api.get("request_select") or api.get("select")) if api else None
             if callable(select):
                 try:
                     selected = bool(select(session_id, message_id=message_id))

@@ -1589,10 +1589,19 @@ def group_messages_for_display(
         if role == "user" and (
             msg.get("_subagent_mail") or (msg.get("_hook_event") in _SUBAGENT_QUOTE_HOOK_EVENTS and _is_hook_message(msg))
         ):
+            envelope = msg.get("_subagent_mail")
+            if isinstance(envelope, dict) and envelope.get("pending"):
+                continue
             meta = extract_subagent_quote_meta(msg)
             if meta is not None:
                 proj = _subagent_quote_projection(meta, msg)
-                if current_batch:
+                if meta.get("starts_reply"):
+                    # 空闲时来信唤醒主会话，引用和这次回复共用一张卡，不占用户轮次。
+                    if current_batch:
+                        batches.append(current_batch)
+                    current_batch = [*pending_quotes, proj]
+                    pending_quotes = []
+                elif current_batch:
                     current_batch.append(proj)
                 else:
                     pending_quotes.append(proj)

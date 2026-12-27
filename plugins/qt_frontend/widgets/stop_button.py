@@ -12,6 +12,7 @@ from PyQt5.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPixmap,
     QRadialGradient,
 )
 from PyQt5.QtWidgets import QWidget
@@ -20,6 +21,16 @@ from ..utils.design_tokens import Animations, Colors, opaque_surface_color, qcol
 
 from ..utils.motion import LoopTimer, retarget
 from .composer_buttons import HoverMotion
+
+
+def _morph_rays(count):
+    """每条射线的方向和到单位正方形的距离只与顶点数有关。"""
+    rays = []
+    for i in range(count):
+        angle = math.tau * i / count - math.pi / 2
+        x, y = math.cos(angle), math.sin(angle)
+        rays.append((x, y, 1 / max(abs(x), abs(y))))
+    return tuple(rays)
 
 
 class SendStopButton(QWidget):
@@ -45,9 +56,10 @@ class SendStopButton(QWidget):
     # FRAME_INTERVAL_MS 换算，角速度与周期完全不变。
     FRAME_INTERVAL_MS = 50
     MORPH_VERTICES = 32  # 多边形顶点数（越多越平滑）
+    _RAYS = _morph_rays(MORPH_VERTICES)
     GLOW_STRENGTH = 0.55  # 辉光最大强度因子
 
-    # 停止方块颜色（深浅主题统一用白色）
+    # 停止方块优先白色，浅色按钮与箭头共用可读前景。
     SQUARE_COLOR = "#FFFFFF"
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -63,6 +75,7 @@ class SendStopButton(QWidget):
         self._activation = 1.0
         self._fade = QVariantAnimation(self)
         self._fade.valueChanged.connect(self._set_activation)
+        self._init_mode_motion()
 
         # 动画状态 — 两个独立连续累计的相位（弧度），保证 sin() 回绕点连续
         self._phase_scale = 0.0  # 缩放相位，每个 CYCLE_MS 走 2π
@@ -89,44 +102,86 @@ class SendStopButton(QWidget):
         except Exception:
             pass
 
+    def _init_mode_motion(self):
+        self._stop_level = float(self.is_stop_mode())
+        self._mode_motion = QVariantAnimation(self)
+        self._mode_motion.valueChanged.connect(self._set_stop_level)
+        self._surface = None
+        self._surface_key = None
+
+    def refresh_live(self, *, undo):
+        """绘制方法已替换，主题和尺寸相同也必须重新合成。回滚时恢复上次成功的画面。"""
+        if "_mode_motion" not in self.__dict__:
+            self._init_mode_motion()
+        for name in ("_surface", "_surface_key", "_send_icons", "_square_color"):
+            undo.callback(setattr, self, name, getattr(self, name))
+        self._surface_key = None
+        self._send_icons = {}
+        self.refresh_theme()
+
     def refresh_theme(self):
         """主题切换时清除图标缓存"""
         self._square_color = QColor(self.SQUARE_COLOR)
         self._send_icons.clear()
+        self._surface = None
         self.update()
 
     # ── 模式切换 ──────────────────────────────────────
 
     def set_send_mode(self):
         """切换到发送模式"""
+        if not self.is_stop_mode():
+            return
         self._mode = self.MODE_SEND
         self._timer.stop()
-        self._phase_scale = 0.0
-        self._phase_shape = 0.0
-        self.update()
+        self._transition_mode()
+        self.set_send_enabled(self._send_enabled)
 
     def set_stop_mode(self):
         """切换到停止模式并启动呼吸动画"""
+        if self.is_stop_mode():
+            return
         self._mode = self.MODE_STOP
         self._fade.stop()
         self._activation = 1.0
-        self._phase_scale = 0.0
-        self._phase_shape = 0.0
         self._timer.start()
+        self._transition_mode()
+
+    def _transition_mode(self):
+        # 点击语义立刻切换，只有图标过渡。停止后快速重发沿用当前呼吸相位。
+        target = float(self.is_stop_mode())
+        duration = Animations.HOVER_MS if self.isVisible() else 0
+        if not retarget(self._mode_motion, self._stop_level, target, duration=duration, epsilon=1 / 255):
+            self._set_stop_level(target)
+        self.update()
+
+    def _set_stop_level(self, value):
+        self._stop_level = value
         self.update()
 
     def set_send_enabled(self, enabled: bool):
         """设置发送模式下按钮是否可用"""
+        if self.is_stop_mode():
+            self._send_enabled = enabled
+            return
         target = float(enabled)
-        if self._send_enabled == enabled and (self._activation == target or self._fade.state() == self._fade.Running):
+        if self._mode_motion.state() == self._mode_motion.Running and not Animations.motion_enabled():
+            self._mode_motion.stop()
+            self._set_stop_level(0.0)
+        if self._send_enabled == enabled and (
+            self._activation == target or (self._fade.state() == self._fade.Running and Animations.motion_enabled())
+        ):
             return
         self._send_enabled = enabled
-        duration = Animations.FAST_MS if self.isVisible() and not self.is_stop_mode() else 0
+        duration = Animations.FAST_MS if self.isVisible() else 0
         if not retarget(self._fade, self._activation, target, duration=duration, epsilon=1 / 255):
             self._set_activation(target)
 
     def hideEvent(self, a0):
         self._fade.stop()
+        self._mode_motion.stop()
+        self._stop_level = float(self.is_stop_mode())
+        self._surface = None
         self._activation = float(self.is_stop_mode() or self._send_enabled)
         super().hideEvent(a0)
 
@@ -161,7 +216,6 @@ class SendStopButton(QWidget):
 
     def _get_bg_colors(self):
         """从当前主题取色。悬停时亮部滑向箭头，灰阶主题保留原来的明暗。"""
-        Colors.refresh()
         hover = round(255 * self._hover.progress)
         start = opaque_surface_color(Colors.SEND_BTN_HOVER_START, hover, Colors.SEND_BTN_START)
         end = opaque_surface_color(
@@ -169,16 +223,48 @@ class SendStopButton(QWidget):
             hover,
             Colors.SEND_BTN_END or Colors.SEND_BTN_START,
         )
-        if start.hslSaturation() > 45 and not self.is_stop_mode():
+        if start.hslSaturation() > 45 and self._stop_level < 1:
             # 少量偏移让同色系的起止色在小圆面上仍能分辨。
-            start.setHsl((start.hslHue() - 10) % 360, start.hslSaturation(), start.lightness())
-            end.setHsl((end.hslHue() + 21) % 360, end.hslSaturation(), end.lightness())
+            amount = 1 - self._stop_level
+            start.setHsl((start.hslHue() - round(10 * amount)) % 360, start.hslSaturation(), start.lightness())
+            end.setHsl((end.hslHue() + round(21 * amount)) % 360, end.hslSaturation(), end.lightness())
         return start, end
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        # 静止箭头和停止态底板只保留一帧。先在独立画布合成，缩短窗口绘制设备占用时间。
+        Colors.refresh()
+        ratio = self.devicePixelRatioF()
+        key = (
+            self.width(), self.height(), ratio, self._mode, self._send_enabled,
+            self._stop_level, self._hover.progress, self._activation,
+            Animations.motion_enabled(), Colors.SEND_BTN_START, Colors.SEND_BTN_END, Colors.SEND_BTN_HOVER_START,
+            Colors.SEND_BTN_HOVER_END, Colors.TEXT_PRIMARY, Colors.CARD_BG, Colors.INPUT_FOCUS_BG_END,
+        )
+        if self._surface is None or self._surface_key != key:
+            surface = QPixmap(math.ceil(self.width() * ratio), math.ceil(self.height() * ratio))
+            surface.setDevicePixelRatio(ratio)
+            surface.fill(Qt.transparent)
+            layer = QPainter(surface)
+            try:
+                self._paint_surface(layer)
+            finally:
+                layer.end()
+            self._surface = surface
+            self._surface_key = key
 
+        painter = QPainter(self)
+        try:
+            painter.drawPixmap(0, 0, self._surface)
+            level = self._stop_level
+            if level:
+                painter.setRenderHint(QPainter.Antialiasing)
+                painter.setOpacity(level * self._activation)
+                self._draw_stop_square(painter, self.width() / 2, self.height() / 2)
+        finally:
+            painter.end()
+
+    def _paint_surface(self, painter):
+        painter.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         center_x, center_y = w / 2, h / 2
         bg_path = QPainterPath()
@@ -195,7 +281,6 @@ class SendStopButton(QWidget):
             painter.fillPath(bg_path, muted)
             self._draw_send_icon(painter, center_x, center_y, arrow.name())
             if not self._activation:
-                painter.end()
                 return
             painter.setOpacity(self._activation)
 
@@ -207,7 +292,7 @@ class SendStopButton(QWidget):
 
         # 仅在激活和悬停过渡时扫过一道高光，静止时不启动循环计时器。
         progress = self._activation if self._activation < 1 else self._hover.progress
-        if not self.is_stop_mode() and 0 < progress < 1 and Animations.motion_enabled():
+        if self._stop_level == 0 and 0 < progress < 1 and Animations.motion_enabled():
             offset = (progress * 1.8 - 0.6) * w
             shine = QLinearGradient(offset, 0, offset + 0.44 * w, 0.16 * h)
             shine.setColorAt(0.0, QColor(255, 255, 255, 0))
@@ -222,14 +307,13 @@ class SendStopButton(QWidget):
             painter.setPen(rim)
             painter.drawPath(bg_path)
 
-        # 2. 根据模式绘制内容
-        if self._mode == self.MODE_SEND:
-            mid = opaque_surface_color(start_color.name(), 128, end_color.name())
-            self._draw_send_icon(painter, center_x, center_y - lift, readable_text_on(mid.name(), "#ffffff", 4.5))
-        else:
-            self._draw_stop_square(painter, center_x, center_y)
-
-        painter.end()
+        mid = opaque_surface_color(start_color.name(), 128, end_color.name())
+        ink = readable_text_on(mid.name(), self.SQUARE_COLOR, 4.5)
+        self._square_color = QColor(ink)
+        if self._stop_level < 1:
+            # 箭头先退场，避免两种符号长时间重叠。
+            painter.setOpacity(self._activation * (1 - self._stop_level) ** 2)
+            self._draw_send_icon(painter, center_x, center_y - lift - 3 * self._stop_level, ink)
 
     def _draw_send_icon(self, painter: QPainter, cx: float, cy: float, foreground: str):
         """绘制 AppIcon.SEND 发送图标（透明度由 paintEvent 统一控制）"""
@@ -252,10 +336,11 @@ class SendStopButton(QWidget):
         """
         scale = 1.0 + self.SCALE_AMPLITUDE * math.sin(self._phase_scale)
         base_size = 17
-        half = base_size * scale / 2.0
+        half = base_size * scale * (0.72 + 0.28 * self._stop_level) / 2.0
 
         # 1. 径向辉光脉冲（先画，在形状下层）
-        self._draw_glow_pulse(painter, cx, cy, half)
+        if self._square_color.lightness() > 128:
+            self._draw_glow_pulse(painter, cx, cy, half)
 
         # 2. 多边形变形：t=0 方形 → t=0.5 八角 → t=1 正圆
         t = (math.sin(self._phase_shape) + 1.0) / 2.0
@@ -273,21 +358,9 @@ class SendStopButton(QWidget):
         方形半径公式：half / max(|cos θ|, |sin θ|)
         圆形半径公式：half
         """
-        n = self.MORPH_VERTICES
         path = QPainterPath()
-
-        for i in range(n):
-            angle = 2.0 * math.pi * i / n - math.pi / 2.0  # 从 12 点钟开始
-            cos_a = math.cos(angle)
-            sin_a = math.sin(angle)
-
-            # 该角度上方形边界的距离
-            denom = max(abs(cos_a), abs(sin_a))
-            square_r = half / denom if denom > 0.001 else half * 1.42
-            circle_r = half
-
-            r = circle_r + (square_r - circle_r) * (1.0 - t)
-
+        for i, (cos_a, sin_a, square) in enumerate(self._RAYS):
+            r = half * (square + (1 - square) * t)
             x = r * cos_a
             y = r * sin_a
             if i == 0:

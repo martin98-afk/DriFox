@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import ast
+import re
+from array import array
+from bisect import bisect_left, bisect_right
 import codecs
 import difflib
 import io
@@ -49,28 +52,46 @@ class Snapshot(NamedTuple):
 
 
 class Store:
-    protocol = 5
+    protocol = 7
 
     def __init__(self):
         self.refs: OrderedDict[str, Snapshot] = OrderedDict()
         self.pending: OrderedDict[str, tuple] = OrderedDict()
         self.size = 0
+        # 相同原始字节只计一次，权限仍由各自的 owner/path/visible/windows 决定。
+        self._payloads: dict[bytes, tuple[bytes, int]] = {}
+
+    def _retain(self, key: str, item: Snapshot):
+        raw, count = self._payloads.get(item.raw, (item.raw, 0))
+        self._payloads[raw] = raw, count + 1
+        self.refs[key] = item if item.raw is raw else item._replace(raw=raw)
+        self.size += (0 if count else len(raw)) + 64 * (len(item.visible) + len(item.windows))
+        while self.size > MAX_CACHE or len(self.refs) > 128:
+            _, old = self.refs.popitem(last=False)
+            self.size -= 64 * (len(old.visible) + len(old.windows))
+            raw, count = self._payloads[old.raw]
+            if count == 1:
+                del self._payloads[raw]
+                self.size -= len(raw)
+            else:
+                self._payloads[raw] = raw, count - 1
 
     def issue(self, owner: tuple, path: Path, raw: bytes, visible: list[tuple[int, int]], *, full: bool = False, windows=()) -> str | None:
         if len(raw) > MAX_BYTES:
             return None
         item = Snapshot(owner, path.resolve(), raw, tuple(visible), full, tuple(windows))
+        if len(raw) + 64 * (len(item.visible) + len(item.windows)) > MAX_CACHE:
+            return None
         with _GUARD:
+            shared = self._payloads.get(raw)
+            if shared:
+                item = item._replace(raw=shared[0])
             for key, old in reversed(self.refs.items()):
                 if old == item:
                     self.refs.move_to_end(key)
                     return key
             key = "R" + uuid.uuid4().hex[:10]
-            self.refs[key] = item
-            self.size += len(raw) + 64 * (len(item.visible) + len(item.windows))
-            while self.size > MAX_CACHE or len(self.refs) > 128:
-                _, old = self.refs.popitem(last=False)
-                self.size -= len(old.raw) + 64 * (len(old.visible) + len(old.windows))
+            self._retain(key, item)
             return key
 
     def find(self, owner: tuple, path: Path, ref: str | None = None) -> Snapshot:
@@ -97,8 +118,11 @@ class Store:
             return ()
         target = path.resolve()
         with _GUARD:
+            shared = self._payloads.get(raw)
+            if shared is None:
+                return ()
             return tuple(value for value in self.refs.values()
-                         if value.owner == owner and value.path == target and value.raw == raw)
+                         if value.raw is shared[0] and value.owner == owner and value.path == target)
 
     def save(self, owner: tuple, path: Path, operations: list[tuple[str | None, dict]]) -> str:
         payload_size = sum(len(str(item)) for _, item in operations)
@@ -124,6 +148,25 @@ class Store:
             if type(number) is not int or not 1 <= number <= len(operations) or number in changed:
                 raise ValueError("修正项需要有效且唯一的 id（原操作序号，从 1 开始）")
             changed.add(number)
+            previous = operations[number - 1][1]
+            # 仅允许补全明确的单次替换。禁止继承 replaceAll，或把行号套到另一版文件上。
+            if set(previous) == {"oldString", "newString"} and all(isinstance(v, str) for v in previous.values()):
+                if set(item) == {"oldString"}:
+                    # 补充上下文以消歧时不能沿用更短的替换串，否则相邻代码或行尾注释会丢失。
+                    old, corrected = previous["oldString"], item["oldString"]
+                    if not isinstance(corrected, str) or not corrected:
+                        raise ValueError("修正项 oldString 必须为非空字符串")
+                    if corrected != old and (
+                        old in corrected
+                        or len(corrected.splitlines()) > len(old.splitlines())
+                        or any(corrected.count(mark) > old.count(mark) for mark in ("#", "//", "/*"))
+                    ):
+                        raise ValueError("扩大了原文范围，请同时提供保留上下文的 newString")
+                    item["newString"] = previous["newString"]
+                elif not item:
+                    item = dict(previous)
+            if not item:
+                raise ValueError("仅单次 oldString+newString 可只传 id 重试，其他操作请给出完整修正项")
             operations[number - 1] = (ref, item)
         return operations
 
@@ -147,18 +190,18 @@ def state(ctx: dict) -> tuple[Store, tuple]:
             or not callable(getattr(store, "latest", None))
             or not callable(getattr(store, "matching", None))
         ):
-            # v4 和 v5 的快照、事务格式相同。热重载只迁移数据，方法由当前模块提供。
+            # 兼容旧快照和事务。热重载只迁移数据，方法由当前模块提供。
             previous = store
             store = Store()
             if (
-                getattr(previous, "protocol", None) in (4, 5)
+                getattr(previous, "protocol", None) in (4, 5, 6, 7)
                 and isinstance(getattr(previous, "refs", None), OrderedDict)
                 and isinstance(getattr(previous, "pending", None), OrderedDict)
                 and isinstance(getattr(previous, "size", None), int)
             ):
-                store.refs = previous.refs.copy()
+                for key, item in previous.refs.items():
+                    store._retain(key, item)
                 store.pending = previous.pending.copy()
-                store.size = previous.size
             ws["set"]("file_edit_v2", store)
     return store, owner
 
@@ -172,49 +215,37 @@ def _visible(snapshot: Snapshot, first: int, last: int) -> bool:
     return snapshot.full_visible or any(a <= first <= last <= b for a, b in snapshot.visible)
 
 
-def _locate(base: list[str], live: list[str], first: int, last: int):
-    """定位完整原行区间：严格匹配优先，失败后再忽略行尾差异重试。
-
-    窗口从 0 行上下文逐步扩大；只有唯一命中才返回，重复样板行不会被猜位置。
-    """
+def _locate(base: list[str], live: list[str], first: int, last: int, frames=None):
+    """原版和现版都必须能唯一定位。换行风格不作为区分重复行的依据。"""
     if base is live or base == live:
         return first
-    stripped = None
-    for width in range(0, 9):
+
+    # 按行边界查找，避免对每个候选位置都复制整个目标区间。重叠命中也必须算重复。
+    def framed(rows):
+        return "\n" + "\n".join(row.rstrip("\r\n") for row in rows) + "\n"
+
+    # 批量重定位只构造一次各版本的全文。行列表由本次 execute 持有，缓存不跨事务。
+    if frames is None:
+        frames = {}
+    for rows in (base, live):
+        if id(rows) not in frames:
+            frames[id(rows)] = framed(rows)
+    original, current = frames[id(base)], frames[id(live)]
+    for width in range(9):
         lo, hi = max(0, first - width), min(len(base), last + 1 + width)
-        window = base[lo:hi]
-        if not window or not any(row.strip() for row in window):
+        window = framed(base[lo:hi])
+        if not window.strip():
             continue
-        span = len(window)
-        hits = [i for i in range(len(live) - span + 1) if live[i:i + span] == window]
-        if len(hits) == 1:
-            return hits[0] + (first - lo)
-        if not hits:
-            if stripped is None:
-                stripped = [row.rstrip("\r\n") for row in live]
-            plain = [row.rstrip("\r\n") for row in window]
-            hits = [i for i in range(len(live) - span + 1) if stripped[i:i + span] == plain]
-            if len(hits) == 1:
-                return hits[0] + (first - lo)
-            if not hits:
-                break
+        pos = current.find(window)
+        if pos < 0:
+            break
+        if original.find(window) != original.rfind(window) or current.find(window, pos + 1) >= 0:
+            continue
+        return current.count("\n", 0, pos) + first - lo
     return None
 
 
-def _replacement(text: str, action: str, ending: str, at_end: bool, keeps_newline: bool):
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", ending)
-    if normalized.endswith(ending):
-        normalized = normalized[: -len(ending)]
-    if action == "delete":
-        return ""
-    if action in ("insert_before", "insert_after"):
-        if at_end:
-            return ("" if keeps_newline else ending) + normalized + ending
-        return normalized + ending
-    return normalized + (ending if keeps_newline else "")
-
-
-def _line_part(base, live, snapshot, item, ending):
+def _line_part(base, live, snapshot, item, ending, frames=None):
     action = item.get("action", "replace")
     insert = action in ("insert_before", "insert_after")
     first = item.get("line") if insert else item.get("start_line")
@@ -237,14 +268,14 @@ def _line_part(base, live, snapshot, item, ending):
     if first < 1 or last < first or last > len(base):
         raise ValueError(f"快照行范围无效：{first}-{last}")
     if not _visible(snapshot, first, last):
-        raise ValueError("超出已读取区间，请先 read 对应代码")
+        raise ValueError(f"超出已读取区间，请 read(startline={first},endline={last}) 后重试")
     if insert and ("start_line" in item or "end_line" in item) or not insert and "line" in item:
         raise ValueError("插入用 line；替换和删除用 start_line/end_line")
     text = "" if action == "delete" else item.get("text")
     if not isinstance(text, str) or (insert and not text):
         raise ValueError("必须提供 text；整行删除使用 delete")
 
-    position = _locate(base, live, first - 1, last - 1)
+    position = _locate(base, live, first - 1, last - 1, frames)
     if position is None:
         raise ValueError(f"目标行 {first}-{last} 已被外部修改或位置不唯一")
     if insert:
@@ -252,16 +283,24 @@ def _line_part(base, live, snapshot, item, ending):
             if position and (first == 1 or live[position - 1].rstrip("\r\n") != base[first - 2].rstrip("\r\n")):
                 raise ValueError(f"插入位置 {first} 前一行已被外部修改")
             start = stop = position
-            keeps = bool(position and eol(live[position - 1]))
         else:
             if position + 1 < len(live) and (first == len(base) or live[position + 1].rstrip("\r\n") != base[first].rstrip("\r\n")):
                 raise ValueError(f"插入位置 {first} 后一行已被外部修改")
             start = stop = position + 1
-            keeps = bool(eol(live[position]))
-        return start, stop, _replacement(text, action, ending, start == len(live), keeps)
-    else:
-        start, stop = position, position + (last - first + 1)
-        return start, stop, _replacement(text, action, ending, False, bool(eol(live[stop - 1])))
+        local = eol(live[position]) or ending
+        prefix = local if start == len(live) and not eol(live[position]) else ""
+        body = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n")
+        return start, stop, prefix + body.replace("\n", local) + local
+    start, stop = position, position + (last - first + 1)
+    if action == "delete":
+        return start, stop, ""
+    # 替换整行时，区间末尾的分隔符属于原文件。内部新增行沿用局部行尾。
+    body = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n")
+    tail = eol(live[stop - 1])
+    if "\n" in body:
+        original = "".join(live[start:stop]).removesuffix(tail)
+        body = _local_endings(body, original, tail or ending)
+    return start, stop, body + tail
 
 
 def _ranges(snapshot, offsets):
@@ -282,7 +321,120 @@ def _coalesce(spans):
     return merged
 
 
-def _text_parts(item, snapshot, current, offsets, ending):
+def _preview(current, offsets, spans, pos):
+    """提示只能取自可见区间。长行、截断窗口均不得透出两侧的正文。"""
+    index = bisect_right(offsets, pos) - 1
+    for a, b in spans:
+        if a <= pos < b:
+            start = max(a, offsets[index], pos - 36)
+            stop = min(b, offsets[index + 1], start + 112)
+            return f"{index + 1}:{current[start:stop].rstrip(chr(10) + chr(13))}"
+    return ""
+
+
+class _TextMiss(ValueError):
+    """提示仅用于生成下一次调用，绝不将近似结果交给写入路径。"""
+
+    def __init__(self, hint, correction=None, read_range=None):
+        self.read_range = read_range
+        super().__init__("可见范围内未找到 oldString" + hint)
+        self.correction = correction
+
+
+def _miss_hint(old, current, spans, offsets, search, retry):
+    # 已给出精确原文但尚未读到时，只提示行号，不展示未读内容或授予编辑权限。
+    if retry and spans != [(0, len(current))]:
+        candidates = search.matches(old, [(0, len(current))])
+        hit = next(candidates, None)
+        if hit and next(candidates, None) is None:
+            first = bisect_right(offsets, hit[0])
+            last = bisect_right(offsets, hit[1] - 1)
+            return _TextMiss(f"。目标在已读范围外，请先 read(startline={first},endline={last})", {}, (first, last))
+
+    # 只作诊断，不把近似结果用作写入坐标。最多搜索两枚原文关键词。
+    words = sorted(set(re.findall(r"[\w$]{4,64}", old[:768])), key=lambda s: (-len(s), s))
+    for word in words[:2]:
+        hits = []
+        for a, b in spans:
+            pos = current.find(word, a, b)
+            if pos >= 0:
+                hits.append(pos)
+                if len(hits) > 1 or current.find(word, pos + 1, b) >= 0:
+                    hits.append(pos)
+                    break
+        if len(hits) == 1:
+            line = bisect_right(offsets, hits[0])
+            start, end = offsets[line - 1], offsets[line]
+            # 仅展示已完整读过、长度受限且只有行内空白差异的单行候选。
+            if retry and end - start <= 112 and any(a <= start and end <= b for a, b in spans):
+                candidate = current[start:end].rstrip("\r\n")
+                if old not in candidate and old.split() == candidate.split() and "\n" not in old:
+                    return _TextMiss(f"。请核对第 {line} 行空白", {"oldString": candidate})
+            preview = _preview(current, offsets, spans, hits[0])
+            return _TextMiss("。已读原文（行号不属于正文），核对后可直接修正\n" + preview)
+    return _TextMiss("。用 grep 查独特片段或按已读行号修改")
+
+
+class TextSearch:
+    """每次提交共用一个检索视图，只有跨行匹配混合行尾时才建立坐标映射。"""
+
+    def __init__(self, current):
+        self.current = current
+        self.text = None
+        self.ending = "\n"
+        self.original = self.projected = ()
+
+    def _prepare(self):
+        text = self.current
+        self.text = text
+        if "\r" not in text:
+            return
+        crlf = text.count("\r\n")
+        lf, cr = text.count("\n") - crlf, text.count("\r") - crlf
+        if bool(lf) + bool(cr) + bool(crlf) == 1:
+            self.ending = "\r\n" if crlf else "\r"
+            return
+        self.text = text.replace("\r\n", "\n").replace("\r", "\n")
+        # 用 CRLF 之后的位置作为边界，左闭右开区间可直接二分。
+        self.original = array("L", (m.end() for m in re.finditer("\r\n", text)))
+        self.projected = array("L", (pos - i for i, pos in enumerate(self.original, 1)))
+
+    def matches(self, old, spans, many=False):
+        text = self.current
+        mapped = False
+        if "\n" in old:
+            if self.text is None:
+                self._prepare()
+            text = self.text
+            old = old.replace("\n", self.ending)
+            mapped = bool(self.original)
+        for left, right in spans:
+            if mapped:
+                # 窗口边界若落在 CRLF 内部，排除不完整的换行。
+                left -= bisect_right(self.original, left)
+                right -= bisect_right(self.original, right + 1)
+            while (pos := text.find(old, left, right)) >= 0:
+                stop = pos + len(old)
+                if mapped:
+                    yield pos + bisect_right(self.projected, pos), stop + bisect_right(self.projected, stop)
+                else:
+                    yield pos, stop
+                # 单次替换必须检查相互重叠的候选，如 aaa 中的 aa。全替换保持非重叠语义。
+                left = stop if many else pos + 1
+
+
+def _local_endings(text, original, fallback):
+    """保留替换区间逐行的换行风格，新加行沿用该区间最后一个行尾。"""
+    if "\n" not in text:
+        return text
+    endings = [eol(row) for row in lines(original) if eol(row)]
+    if not endings:
+        return text.replace("\n", fallback)
+    chunks = text.split("\n")
+    return "".join(part + endings[min(i, len(endings) - 1)] for i, part in enumerate(chunks[:-1])) + chunks[-1]
+
+
+def _text_parts(item, snapshot, current, offsets, ending, *, hints=True, search=None):
     if set(item) - {'oldString', 'newString', 'old_string', 'new_string', 'replaceAll', 'identifier'}:
         raise ValueError('短串与行参数不可混用')
     old = item.get('oldString', item.get('old_string'))
@@ -302,19 +454,31 @@ def _text_parts(item, snapshot, current, offsets, ending):
                          if t.type == tokenize.NAME and t.string == old}
         except (tokenize.TokenError, IndentationError) as exc:
             raise ValueError(f'标识符解析失败：{exc}') from exc
-    old = old.replace('\r\n', '\n').replace('\r', '\n').replace('\n', ending)
-    new = new.replace('\r\n', '\n').replace('\r', '\n').replace('\n', ending)
+    old = old.replace("\r\n", "\n").replace("\r", "\n")
+    new = new.replace("\r\n", "\n").replace("\r", "\n")
+    spans = _ranges(snapshot, offsets)
     matches = []
-    for left, right in _ranges(snapshot, offsets):
-        while (pos := current.find(old, left, right)) >= 0:
-            left = pos + len(old)
-            if names and pos not in positions:
-                continue
-            if matches and not many:
-                raise ValueError('可见范围内 oldString 不唯一，请补充上下文或用 replaceAll')
-            matches.append((pos, left, new))
+    search = search or TextSearch(current)
+    for pos, stop in search.matches(old, spans, many):
+        if names and pos not in positions:
+            continue
+        if matches and not many:
+            hint = ""
+            if hints:
+                examples = [_preview(current, offsets, spans, p) for p in (matches[0][0], pos)]
+                hint = "。前两处已读原文如下，能区分时直接按行号修改，保留缩进\n" + "\n".join(examples)
+            raise ValueError("可见范围内 oldString 不唯一" + hint)
+        replacement = new
+        if "\n" in new:
+            i = bisect_right(offsets, pos) - 1
+            local = eol(current[max(offsets[i], offsets[i + 1] - 2):offsets[i + 1]]) or ending
+            replacement = _local_endings(new, current[pos:stop], local)
+        matches.append((pos, stop, replacement))
     if not matches:
-        raise ValueError('可见范围内未找到 oldString')
+        retry = set(item) == {"oldString", "newString"}
+        if hints:
+            raise _miss_hint(old, current, spans, offsets, search, retry)
+        raise _TextMiss("")
     return matches
 
 
@@ -366,9 +530,27 @@ def _next_scope(spans, parts, result):
         mapped.append((x + delta, x + delta + len(text)))
         delta += len(text) - (y - x)
     windows = _coalesce(mapped)
-    offsets = list(accumulate(map(len, lines(result)), initial=0))
+    if "\r" in result and result.count("\r") != result.count("\r\n"):
+        # 单独的 CR 也是换行，沿用 StringIO 的精确分行规则。
+        offsets = list(accumulate(map(len, lines(result)), initial=0))
+        return _scope_from_offsets(windows, offsets)
+
+    # 窗口已排序且互不相交。计数到窗口边界即可，不再为几行修改复制整份文件和行偏移表。
     visible = []
-    from bisect import bisect_left, bisect_right
+    cursor = breaks = 0
+    for a, b in windows:
+        breaks += result.count("\n", cursor, a)
+        first = breaks + 1 + int(a > 0 and result[a - 1] != "\n")
+        breaks += result.count("\n", a, b)
+        last = breaks + int(b == len(result) and result[b - 1] != "\n")
+        if first <= last:
+            visible.append((first, last))
+        cursor = b
+    return visible, windows
+
+
+def _scope_from_offsets(windows, offsets):
+    visible = []
     for a, b in windows:
         first, last = bisect_left(offsets, a) + 1, bisect_right(offsets, b) - 1
         if first <= last:
@@ -470,12 +652,45 @@ def verify_payload(ctx, path, payload):
         ctx["write_verified"] = None
 
 
-def _decode_write(text: str, baseline: bytes | None):
+def _mixed_write(text, original, fallback):
+    """整文件覆盖时保留同位置和未变尾段的行尾，插入/删除不使尾段换行整体错位。"""
+    before = lines(original)
+    after = lines(text)
+    delta = len(before) - len(after)
+    suffix = len(after)
+    if delta:
+        # 从末尾对齐相同的正文。避免重复行导致全文件 SequenceMatcher 退化。
+        for old, new in zip(reversed(before), reversed(after)):
+            if old.rstrip("\r\n") != new.removesuffix("\n"):
+                break
+            suffix -= 1
+    # 中段按位置沿用原行尾，多出的行沿用前一行。末尾是否换行由新正文决定。
+    for j, row in enumerate(after):
+        if not row.endswith("\n"):
+            continue
+        if j >= suffix:
+            fallback = eol(before[j + delta]) or fallback
+        elif j < suffix + delta:
+            fallback = eol(before[j]) or fallback
+        after[j] = row[:-1] + fallback
+    return "".join(after)
+
+
+def _decode_write(text: str, baseline: bytes | None, *, original: str | None = None):
     bom = codecs.BOM_UTF8 if baseline and baseline.startswith(codecs.BOM_UTF8) else b""
     if baseline:
-        old = decode(baseline)
-        ending = next((eol(line) for line in lines(old) if eol(line)), "\n")
-        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", ending)
+        old = decode(baseline) if original is None else original
+        if old == text:
+            return baseline
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if "\r" in old:
+            pairs = old.count("\r\n")
+            cr, lf = old.count("\r") - pairs, old.count("\n") - pairs
+            if bool(pairs) + bool(cr) + bool(lf) > 1:
+                ending = "\n" if lf >= max(pairs, cr) else ("\r\n" if pairs >= cr else "\r")
+                text = _mixed_write(text, old, ending)
+            else:
+                text = text.replace("\n", "\r\n" if pairs else "\r")
     return bom + text.encode("utf-8")
 
 
@@ -487,21 +702,38 @@ def execute(
     resume: str = "",
     correction_ref: str | None = None,
     corrections: list[dict] | None = None,
+    suggested: list[dict] | None = None,
     diff_fn=difflib.unified_diff,
 ):
     store, owner = state(ctx)
-    if resume:
-        operations = store.resume(owner, path, resume, correction_ref, corrections or [])
     with lock(path):
+        # 与 finish 在同一把锁内，避免并发重试重复消费成功的事务。
+        if resume:
+            operations = store.resume(owner, path, resume, correction_ref, corrections or [])
         expected = path.read_bytes() if path.exists() else None
         current = decode(expected) if expected is not None else ""
         rows = lines(current)
         offsets = list(accumulate(map(len, rows), initial=0))
         ending = next((eol(row) for row in rows if eol(row)), "\n")
-        errors, parts = [], []
+        errors, parts, missing_ranges = [], [], []
+        search = TextSearch(current)
         matching = store.matching(owner, path, expected)
-        spans = [span for snap in matching for span in _ranges(snap, offsets)]
+        spans = _coalesce(span for snap in matching for span in _ranges(snap, offsets))
+        full = spans == [(0, len(current))]
         snapshots = {}
+        frames = {}
+
+        def save_pending():
+            if None not in snapshots:
+                return store.save(owner, path, operations)
+            # 固定未显式修正项的快照。补读时不能扩大 replaceAll 范围，
+            # 也不能将旧行号套在新版上。失败项仍可在补读后修正。
+            original = snapshots[None][0]
+            key = store.issue(owner, path, original.raw, original.visible,
+                              full=original.full_visible, windows=original.windows)
+            pinned = [(ref if ref is not None else key, item) for ref, item in operations]
+            return store.save(owner, path, pinned)
+
         for number, (ref, item) in enumerate(operations, 1):
             try:
                 if ref not in snapshots:
@@ -510,28 +742,47 @@ def execute(
                         raise ValueError("文件自最近一次读取或编辑后已被外部修改，请先 read 或 grep 获取最新 ref")
                     if ref is None and len(matching) > 1:
                         # 省略 ref 时可跨已读区间操作，显式 ref 仍只匹配指定快照。
-                        visible, windows = _next_scope(spans, [], current)
-                        snap = snap._replace(visible=tuple(visible), windows=tuple(windows))
+                        if full:
+                            snap = snap._replace(full_visible=True)
+                        else:
+                            visible, windows = _scope_from_offsets(spans, offsets)
+                            snap = snap._replace(visible=tuple(visible), windows=tuple(windows))
                     base = rows if snap.raw == expected else lines(decode(snap.raw))
                     snapshots[ref] = snap, base
                 snap, base = snapshots[ref]
                 if any(k in item for k in ('oldString', 'old_string', 'newString', 'new_string', 'replaceAll', 'identifier')):
                     if base is not rows:
+                        if resume:
+                            raise ValueError("事务中的短串快照已变化，请核对后显式修正该项")
                         # 仅短串可在新版本重新匹配。旧行号始终以原快照为基准定位。
                         latest = store.latest(owner, path)
                         if latest is None or latest[1].raw != expected:
                             raise ValueError("短串快照已变化，请重新 grep 或 read")
                         snap = latest[1]
-                    for a, b, text in _text_parts(item, snap, current, offsets, ending):
+                    for a, b, text in _text_parts(
+                        item, snap, current, offsets, ending, hints=len(errors) < 3, search=search
+                    ):
                         parts.append((a, b, text, number))
                 else:
-                    a, b, text = _line_part(base, rows, snap, item, ending)
+                    a, b, text = _line_part(base, rows, snap, item, ending, frames)
                     parts.append((offsets[a], offsets[b], text, number))
             except ValueError as exc:
+                if isinstance(exc, _TextMiss) and exc.correction is not None and suggested is not None:
+                    suggested.append({"id": number, **exc.correction})
+                    if exc.read_range:
+                        missing_ranges.append(exc.read_range)
                 errors.append((number, f"#{number}: {exc}"))
         if errors:
-            token = store.save(owner, path, operations)
-            return False, current, "\n".join(message for _, message in errors), token, errors
+            token = save_pending()
+            note = "\n".join(message for _, message in errors)
+            # 多个相邻目标只需一次短读。远距离目标和超长行仍分开提示，避免大段无关内容。
+            if 1 < len(missing_ranges) == len(errors):
+                first = min(a for a, _ in missing_ranges)
+                last = max(b for _, b in missing_ranges)
+                if last - first < 16 and offsets[last] - offsets[first - 1] <= 1024:
+                    ids = "、".join(f"#{number}" for number, _ in errors)
+                    note = f"{ids} 在已读范围外。下一步只调用一次 read(startline={first},endline={last})，读完再续改"
+            return False, current, note, token, errors
         try:
             result = _render(current, _ordered(parts))
             if result == current:
@@ -540,15 +791,16 @@ def execute(
                 raise ValueError('拒绝写入 NUL')
             notes = _validate(path, current, result)
             data = (codecs.BOM_UTF8 if expected and expected.startswith(codecs.BOM_UTF8) else b'') + result.encode('utf-8')
-            visible, windows = _next_scope(spans, parts, result)
+            # 已读全文的修改无需再拆分整份结果计算可见区间。
+            visible, windows = ([], []) if full else _next_scope(spans, parts, result)
             _write(path, expected, data)
             verify_payload(ctx, path, data)
         except (ValueError, OSError, UnicodeDecodeError) as exc:
-            token = store.save(owner, path, operations)
+            token = save_pending()
             detail = [(0, str(exc))]
             return False, current, str(exc), token, detail
         store.finish(resume) if resume else None
-        ref = store.issue(owner, path, data, visible, windows=windows)
+        ref = store.issue(owner, path, data, visible, full=full, windows=windows)
         diff = "\n".join(
             diff_fn(current.splitlines(), result.splitlines(), fromfile=str(path), tofile=str(path), lineterm="")
         )

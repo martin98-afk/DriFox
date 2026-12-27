@@ -9,9 +9,38 @@ worker 完成后调用。私有性封装在主程序侧——PluginHostService �
 
 from __future__ import annotations
 
+from threading import Lock
 from typing import Any
 
 from loguru import logger
+
+
+def dispatch_control(ctx, action, *, wait: bool, timeout: float) -> bool:
+    """主线程认领后再核对原调用者。超时只取消尚未开始的操作，不打断已开始的事务。"""
+    from ..dependencies import extensions_host
+
+    check = getattr(ctx, "check_access", None)
+    lock = Lock()
+    pending = True
+
+    def execute():
+        nonlocal pending
+        with lock:
+            if not pending:
+                return
+            pending = False
+        if check is not None:
+            check()
+        action()
+
+    accepted = False
+    try:
+        accepted = extensions_host.run_on_main_thread(execute, wait=wait, timeout=timeout)
+        return accepted
+    finally:
+        if not accepted:
+            with lock:
+                pending = False
 
 
 def reload_components(host: Any):
@@ -64,6 +93,7 @@ def reload_components(host: Any):
             return {}
 
     return _reload
+
 
 def enable_disable(host: Any, ctx: Any = None):
     """插件启用/禁用宿主封装：``plugin.enable`` 的 provider。
@@ -130,9 +160,7 @@ def enable_disable(host: Any, ctx: Any = None):
                 logger.warning(f"[Capability:plugin.enable] 刷新侧栏失败 ({target}): {e}")
             box.update(ok=True, name=target, enabled=want, reason="")
 
-        from ..dependencies import extensions_host
-
-        dispatched = extensions_host.run_on_main_thread(_apply, wait=True, timeout=25.0)
+        dispatched = dispatch_control(ctx, _apply, wait=True, timeout=25.0)
         if box:
             return box
         return {

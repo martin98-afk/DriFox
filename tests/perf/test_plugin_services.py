@@ -101,7 +101,7 @@ def test_service_lifecycle_releases_old_generations():
             assert not implementations and not reg.registered()
             assert seen == retired == i + 1
             assert sum(len(scope._callbacks) for scope in reg._scopes.values()) == 2
-            assert not any(scope.service_keys for scope in reg._scopes.values())
+            assert not any(scope.publications for scope in reg._scopes.values())
             assert renderer.snapshot()["status"] == viewer.snapshot()["status"] == "waiting"
     finally:
         reg.clear()

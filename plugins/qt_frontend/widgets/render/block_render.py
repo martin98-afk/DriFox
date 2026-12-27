@@ -75,12 +75,44 @@ class _PlainTextNodes:
     """块解析后，纯文字节点不必再逐条运行行内规则。"""
 
     def run(self, root):
-        from markdown.util import AtomicString
+        from markdown.util import HTML_PLACEHOLDER_RE, AtomicString
 
         for node in root.iter():
             text = node.text
-            if type(text) is str and not _INLINE_SYNTAX.search(text):
+            # 单独一段的 HTML 占位符由后处理器还原，行内规则不会改写它。
+            if type(text) is str and (not _INLINE_SYNTAX.search(text) or HTML_PLACEHOLDER_RE.fullmatch(text)):
                 node.text = AtomicString(text)
+
+
+class _BatchedFences:
+    """原生围栏处理器每替换一处都复制整篇。长文按完整围栏分批，仍共用同一份 HTML 存储。"""
+
+    def __init__(self, processor):
+        self._processor = processor
+
+    def run(self, lines):
+        processor = self._processor
+        if len(lines) < 128:
+            return processor.run(lines)
+        text = "\n".join(lines)
+        if "```" not in text and "~~~" not in text:
+            return lines
+        ends = []
+        for n, match in enumerate(processor.FENCED_BLOCK_RE.finditer(text), 1):
+            # 属性语法可能被原解析器拒绝并从属性内部重试，不能预先划定边界。
+            if match["attrs"] is not None:
+                return processor.run(lines)
+            if n % 32 == 0 and match.end() < len(text):
+                ends.append(match.end())
+        if not ends:
+            return processor.run(lines)
+        result = []
+        start = 0
+        for end in (*ends, len(text)):
+            # 匹配结束于行尾。分批时去掉行间换行，由下游 join 恢复。
+            result.extend(processor.run(text[start:end].split("\n")))
+            start = end + 1
+        return result
 
 
 def _thread_markdown():
@@ -90,6 +122,8 @@ def _thread_markdown():
         from markdown import Markdown
 
         md = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5", safe=False)
+        fences = md.preprocessors["fenced_code_block"]
+        md.preprocessors.register(_BatchedFences(fences), "fenced_code_block", 25)
         # inline 的优先级为 20。保留原解析器处理所有可能包含语法的节点。
         md.treeprocessors.register(_PlainTextNodes(), "drifox_plain_text", 21)
         _tls.md = md

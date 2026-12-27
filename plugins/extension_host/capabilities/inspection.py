@@ -153,17 +153,17 @@ def _detail(row, status, info, plugins, graph, services, bindings, samples, task
 
 def inspect_plugins(action="overview", *, plugin="", query="", surface="", issues_only=False, page=1, limit=20):
     """单次查询复用一份注册表快照；不触发扫描、安装、重载或网络操作。"""
-    if action not in ("overview", "detail", "capabilities"):
-        raise ValueError("只支持 overview、detail、capabilities")
+    if action not in ("overview", "detail", "capabilities", "impact"):
+        raise ValueError("只支持 overview、detail、capabilities、impact")
     if type(page) is not int or page < 1 or type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("page 必须为正整数，limit 范围为 1–50")
     if not isinstance(plugin, str) or not isinstance(query, str) or type(issues_only) is not bool:
         raise ValueError("请检查插件名、查询词和筛选条件")
     if surface not in ("", "tool", "ui", "runtime"):
         raise ValueError("入口必须是 tool、ui 或 runtime")
-    plugin, query = plugin.strip(), query.strip().casefold()
-    if action == "detail" and not plugin:
-        raise ValueError("detail 需要插件名 plugin")
+    plugin, query = plugin.strip(), query.strip()
+    if action in ("detail", "impact") and not plugin:
+        raise ValueError(f"{action} 需要插件名 plugin")
     pm = PluginManager._instance
     if pm is None or not pm.is_initialized():
         raise RuntimeError("插件宿主尚未就绪")
@@ -171,6 +171,15 @@ def inspect_plugins(action="overview", *, plugin="", query="", surface="", issue
     if plugin and selected is None:
         raise ValueError("未发现该插件，请用 overview 按名称查询")
     registry = CapabilityRegistry.get_instance()
+    if action == "impact":
+        edges = registry.dependency_impact(plugin, surface=surface, cap_id=query)
+        return {
+            "plugin": plugin,
+            "consumers": len({row["consumer"] for row in edges}),
+            "depth": max((row["depth"] for row in edges), default=0),
+            **_page(edges, page, limit),
+        }
+    query = query.casefold()
     if action == "capabilities":
         return _capabilities(registry, selected, query, surface, page, limit)
 

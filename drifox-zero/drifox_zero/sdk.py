@@ -47,7 +47,8 @@ def use(cid: str):
     import sys
     from pathlib import Path
 
-    from drifox_zero.application import _grants, _Link
+    from drifox_zero.application import _grants, _Link, _ScopedLink
+    from drifox_zero.capabilities.registry import CapabilityRegistry
     from drifox_zero.distribution import root
 
     caller = sys._getframe(1)
@@ -60,4 +61,19 @@ def use(cid: str):
         raise PermissionError("运行时接口仅开放给分发目录中获授权的插件") from None
     if len(parts) < 2 or not cid.startswith("service.") or cid not in _grants(parts[0]):
         raise PermissionError(f"未声明运行时服务 {cid}")
-    return _Link(cid, parts[0])
+    name = parts[0]
+    namespace = caller.f_globals
+    if "__drifox_runtime_scope__" in namespace:
+        return _ScopedLink(cid, name, namespace["__drifox_runtime_scope__"])
+    if "__drifox_tool_scope__" in namespace:
+        return _ScopedLink(cid, name, namespace["__drifox_tool_scope__"]())
+    if "__drifox_service_origin__" in namespace:
+        owner, surface = namespace["__drifox_service_origin__"]
+        if owner != name:
+            raise PermissionError("未安装组件或组件身份不符")
+        module = sys.modules.get(namespace.get("__name__"))
+        if module is None or vars(module) is not namespace:
+            raise PermissionError("服务调用模块已卸载")
+        scope = CapabilityRegistry.get_instance().scope_for(name, surface)
+        return _ScopedLink(cid, name, scope, module=module)
+    return _Link(cid, name)

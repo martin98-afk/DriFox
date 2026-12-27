@@ -307,7 +307,8 @@ class AgentThreadStore:
         event_id = uuid.uuid4().hex
         rows = self.execute(
             f"INSERT INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,created_at) "
-            f"SELECT ?,session_id,thread_id,turn_id,?,?,datetime('now') FROM {self.turns} WHERE turn_id=? "
+            f"SELECT ?,session_id,thread_id,turn_id,?,?,strftime('%Y-%m-%d %H:%M:%f','now') "
+            f"FROM {self.turns} WHERE turn_id=? "
             f"AND status IN ('running','paused') AND NOT EXISTS "
             f"(SELECT 1 FROM {self.inbox} WHERE event_id='final-'||{self.turns}.turn_id)",
             (event_id, kind, message.strip(), turn_id),
@@ -347,55 +348,76 @@ class AgentThreadStore:
             (*turn_ids, after),
         )
 
+    def _eligible(self, rows):
+        """同一会话可在多个进程打开。发起进程存活期间只有它能收件，包括任务结束后。"""
+        live = {"": False, self.owner: False}
+        now = time.time()
+
+        def occupied(owner):
+            if owner not in live:
+                live[owner] = self._owner_alive(owner)
+            return live[owner]
+
+        for row in rows:
+            if occupied(row["turn_owner"]):
+                continue
+            if row["lease_until"] > now and occupied(row["lease_owner"]):
+                continue
+            yield row
+
     def deliveries(self, session_id):
         self.ensure()
-        return self.execute(
-            f"SELECT n.*,t.agent,t.prompt, "
+        rows = self.execute(
+            f"SELECT n.*,t.agent,t.prompt,t.owner AS turn_owner, "
             "ROUND((julianday(n.created_at)-2440587.5)*86400.0,3) AS created_ts "
             f"FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
             "WHERE n.session_id=? AND n.acknowledged=0 ORDER BY n.seq",
             (session_id,),
         )
+        return list(self._eligible(rows))
 
     def pending_session_ids(self):
-        """所有有未确认投递的会话 id（投递驱动要覆盖后台会话，不能只看当前会话）。"""
+        """覆盖后台会话，排除其他运行中实例的投递。"""
         self.ensure()
         rows = self.execute(
-            f"SELECT DISTINCT session_id FROM {self.inbox} "
-            "WHERE acknowledged=0 AND session_id<>'' ORDER BY session_id"
+            f"SELECT DISTINCT n.session_id,t.owner AS turn_owner,n.lease_owner,n.lease_until "
+            f"FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
+            "WHERE n.acknowledged=0 AND n.session_id<>'' ORDER BY n.session_id"
         )
-        out = []
-        for row in rows or []:
-            if isinstance(row, dict):
-                sid = row.get("session_id", "")
-            else:
-                try:
-                    sid = row[0]
-                except Exception:
-                    sid = ""
-            if sid:
-                out.append(str(sid))
-        return out
+        return list(dict.fromkeys(row["session_id"] for row in self._eligible(rows)))
+
+    def _update_delivery(self, event_id, *, acknowledge=False, hold=False):
+        # 轮询与写入之间另一个实例可能先接管了已退出进程的任务。
+        # 同时比对原租户和截止时间，确保只有一个接管者能改动同一版本。
+        rows = self.execute(
+            f"SELECT n.lease_owner,n.lease_until,t.owner AS turn_owner "
+            f"FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
+            "WHERE n.event_id=? AND n.acknowledged=0",
+            (event_id,),
+        )
+        row = next(self._eligible(rows), None)
+        if row is None:
+            return False
+        now = time.time()
+        previous = row["lease_owner"]
+        until = row["lease_until"]
+        if acknowledge:
+            update, params = "acknowledged=1", ()
+        else:
+            if previous == self.owner and until > now + (5 if hold else 0):
+                return False
+            update, params = "lease_owner=?,lease_until=?", (self.owner, now + 15)
+        return self.execute(
+            f"UPDATE {self.inbox} SET {update} WHERE event_id=? AND acknowledged=0 "
+            "AND lease_owner=? AND lease_until=?",
+            (*params, event_id, previous, until),
+        ) == 1
 
     def claim(self, event_id):
-        now = time.time()
-        return (
-            self.execute(
-                f"UPDATE {self.inbox} SET lease_owner=?,lease_until=? WHERE event_id=? AND acknowledged=0 "
-                "AND (lease_owner<>? OR lease_until<=?)",
-                (self.owner, now + 15, event_id, self.owner, now),
-            )
-            == 1
-        )
+        return self._update_delivery(event_id)
 
     def hold_live(self, event_id):
-        # 当前会话内存里已收到。持久化可能等长工具调用结束；抑制其他窗口重投。
-        now = time.time()
-        self.execute(
-            f"UPDATE {self.inbox} SET lease_owner=?,lease_until=? WHERE event_id=? AND acknowledged=0 "
-            "AND (lease_owner<>? OR lease_until<?)",
-            (self.owner, now + 15, event_id, self.owner, now + 5),
-        )
+        self._update_delivery(event_id, hold=True)
 
     def release(self, event_id):
         """释放未能入队的投递租约，允许下次心跳立即重试。"""
@@ -413,7 +435,7 @@ class AgentThreadStore:
         )
 
     def acknowledge(self, event_id):
-        self.execute(f"UPDATE {self.inbox} SET acknowledged=1 WHERE event_id=? AND acknowledged=0", (event_id,))
+        self._update_delivery(event_id, acknowledge=True)
 
     def _latest(self, field):
         """同一查询中优先取日志头的游标或初始长度，未升级时回落旧轮次列。"""
@@ -575,6 +597,14 @@ class AgentThreadStore:
         self.ensure()
         head = self._head(turn_id)
         return self._replay(turn_id, head["revision"]) if head else []
+
+    def turn_headers(self, session_id, thread_id):
+        """按派发顺序读取轮次信息，包含尚未产生日志的任务。"""
+        self.ensure()
+        return self.execute(
+            f"SELECT turn_id, prompt, status FROM {self.turns} WHERE session_id=? AND thread_id=? ORDER BY rowid",
+            (session_id, thread_id),
+        )
 
     def history(self, session_id, thread_id, after, limit, *, turn_id=""):
         self.ensure()

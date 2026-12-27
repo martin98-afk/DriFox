@@ -196,3 +196,102 @@ def test_late_history_does_not_reopen_dismissed_dropdown(start_page, qtbot, monk
     assert js("!panel.childElementCount && box.getAttribute('aria-expanded')==='false'")
     js("box.blur(); box.focus()")
     assert js("panel.classList.contains('recents') && panel.querySelector('.pop-item').title==='迟到的历史'")
+
+
+def test_manager_keeps_focus_and_scroll_across_preference_echo(start_page, qtbot):
+    page, entries, js = start_page
+
+    def echo(order, hidden):
+        catalog = {entry["key"]: entry for entry in entries}
+        page.set_entries([dict(catalog[key], hidden=key in hidden) for key in order])
+
+    page.prefsChanged.connect(echo)
+    js("""document.getElementById('manageBtn').click();
+        window.list=document.getElementById('mgrList');
+        list.scrollTop=850;
+        window.eye=list.children[19].querySelector('.eye');eye.focus();window.y=list.scrollTop;""")
+    for hidden in (True, False):
+        with qtbot.waitSignal(page.prefsChanged, timeout=3000):
+            js("eye.click()")
+        qtbot.waitUntil(lambda: not page._push_pending)
+        assert page._entries[19]["hidden"] is hidden
+        assert js("eye===document.activeElement && list.scrollTop===y && list.children.length===120")
+        assert js("eye.closest('.mrow').classList.contains('off')") is hidden
+        assert js("eye.getAttribute('aria-label')") == ("显示" if hidden else "隐藏") + "「工具 19」"
+        assert js("document.getElementById('mgrCount').textContent") == f"已显示 {118 if hidden else 119} / 120"
+    js("key('Escape')")
+    assert js("document.activeElement.id==='manageBtn' && document.querySelectorAll('.pcard').length===119")
+    js("document.getElementById('manageBtn').click()")
+    assert js("list.children[19].querySelector('.eye')===eye")
+
+
+def _begin_sort(js):
+    js("""document.getElementById('manageBtn').click();
+        window.list=document.getElementById('mgrList');
+        window.pointer=(target,type,y)=>target.dispatchEvent(new MouseEvent(type,{bubbles:true,clientY:y}));
+        window.row=list.firstElementChild;
+        window.topY=row.getBoundingClientRect().top;
+        window.bottomY=list.getBoundingClientRect().bottom;
+        pointer(row,'pointerdown',topY+4);""")
+    assert js("row.classList.contains('wds-dragging')")
+
+
+def test_manager_edge_scroll_cancel_and_reverse(start_page, qtbot):
+    page, _, js = start_page
+    saved = []
+    page.prefsChanged.connect(lambda *args: saved.append(args))
+    _begin_sort(js)
+    js("pointer(document,'pointermove',bottomY-2)")
+    qtbot.waitUntil(lambda: js("list.scrollTop > 75"), timeout=3000)
+    js("key('Escape')")
+    assert js("row===list.firstElementChild && list.scrollTop===0 && !document.querySelector('.wds-placeholder')")
+    assert not saved
+    js("""pointer(row,'pointerdown',topY+4);
+        pointer(document,'pointermove',topY+254);
+        pointer(document,'pointermove',topY+1);
+        pointer(document,'pointermove',topY+133);""")
+    assert js("list.children[2].classList.contains('wds-placeholder')")
+    with qtbot.waitSignal(page.prefsChanged, timeout=3000) as signal:
+        js("pointer(document,'pointerup',topY+133)")
+    assert signal.args[0][:4] == ["workbench:1", "workbench:2", "workbench:0", "workbench:3"]
+    assert signal.args[1] == ["workbench:1"]
+    assert js("list.children[2]===row && !document.querySelector('.wds-dragging') && list.children.length===120")
+    qtbot.wait(80)
+    assert len(saved) == 1 and js("list.scrollTop") == 0
+
+
+def test_manager_reduced_motion_and_pointer_cancel(start_page, qtbot, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    page, _, js = start_page
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    page.refresh_theme()
+    qtbot.waitUntil(lambda: not page._push_pending)
+    _begin_sort(js)
+    js("pointer(document,'pointermove',topY+170)")
+    assert js("list.children[3].classList.contains('wds-placeholder')")
+    assert js("Array.from(list.children).every(x=>!x.style.transform && !x.style.transition)")
+    with qtbot.assertNotEmitted(page.prefsChanged, wait=80):
+        js("pointer(document,'pointercancel',topY+170)")
+    assert js("list.firstElementChild===row && !document.querySelector('.wds-placeholder')")
+
+
+def test_search_reuses_rows_and_reindexes_after_filtering(start_page, qtbot):
+    page, entries, js = start_page
+    js("""window.searchFor=q=>{box.value=q;box.dispatchEvent(new Event('input'))};
+        window.tenth=panel.querySelectorAll('.pop-item')[9];
+        key('ArrowDown');searchFor('工具 10')""")
+    assert js("panel.querySelector('.sel')===tenth && tenth.dataset.pick==='0' && tenth.id==='hit-0'")
+    js("searchFor('<模糊>')")
+    assert js(
+        "panel.querySelectorAll('.pop-item').length===1 && panel.querySelector('.sel').textContent.includes('<模糊>')"
+    )
+    js("searchFor('工具')")
+    assert js("panel.querySelector('.sel')===first && panel.querySelectorAll('.sel').length===1")
+    assert js("tenth.dataset.pick==='9' && tenth.id==='hit-9'")
+    page.set_entries([{**entry, "title": entry["title"] + " 新"} for entry in entries])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    assert js("panel.querySelector('.sel')!==first && panel.querySelector('.sel').title==='工具 0 新'")
+    with qtbot.waitSignal(page.pluginRequested, timeout=3000) as signal:
+        js("panel.querySelector('#hit-9').click()")
+    assert signal.args == ["workbench", "10"]

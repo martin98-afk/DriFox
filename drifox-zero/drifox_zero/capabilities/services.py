@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from weakref import ref
 
 from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.injection import defer_activation, refresh_services
 from drifox_zero.capabilities.pool import CapabilityDenied, CapabilityPool
-from drifox_zero.capabilities.registry import _ProviderBatch
+from drifox_zero.capabilities.registry import _Entry, _ProviderBatch
 
 
-def publish(pool: CapabilityPool, actions: dict[str, Callable[..., Any]]) -> Callable[[], None]:
+def _validated(pool: CapabilityPool, actions: dict[str, Callable[..., Any]]) -> _Publication:
     if pool._scope is None or not pool._plugin or pool._registry is None:
         raise RuntimeError("只有绑定插件的能力池能发布服务")
     for cid, action in actions.items():
@@ -23,7 +23,70 @@ def publish(pool: CapabilityPool, actions: dict[str, Callable[..., Any]]) -> Cal
             raise pool._denied(cid)
         if not callable(action):
             raise TypeError("服务操作必须可调用")
-    return _Publication(pool, actions).start()
+    return _Publication(pool, actions)
+
+
+def publish(pool: CapabilityPool, actions: dict[str, Callable[..., Any]]) -> Callable[[], None]:
+    return _validated(pool, actions).start()
+
+
+def publish_derived(pool: CapabilityPool, actions: dict, dependencies: tuple) -> Callable[[], None] | None:
+    """依赖已过期时不交付空的撤销句柄，调用方需撤销本次 setup 并等待下一次通知。"""
+    publication = _validated(pool, dict(actions))
+    publication.dependencies += dependencies
+    withdraw = publication.start()
+    return withdraw if publication.actions else None
+
+
+def publish_group(pool: CapabilityPool, actions: dict[str, Callable[..., Any]]) -> _GroupHandle:
+    publication = _validated(pool, actions)
+    publication.start()
+    return _GroupHandle(publication)
+
+
+class _GroupHandle:
+    """句柄只持有弱引用，不能延长插件寿命，也不能按名称找回新一代发布者。"""
+
+    def __init__(self, publication: _Publication):
+        self._owner = ref(publication)
+
+    def __call__(self) -> None:
+        if publication := self._owner():
+            publication.dispose()
+
+    def replace(self, actions: Mapping[str, Callable[..., Any]]) -> None:
+        publication = self._owner()
+        if publication is None:
+            raise PermissionError("服务组已失效")
+        reg = publication.registry
+        with reg._lock:
+            if not publication._live() or not publication._dependencies_live():
+                raise PermissionError("服务组已失效")
+            before, original = publication.batch, publication.actions
+        if not isinstance(actions, Mapping):
+            raise TypeError("需要服务 ID 到操作的映射")
+        snapshot = dict(actions)
+        if snapshot.keys() != original.keys():
+            raise ValueError("替换时必须保留原服务组的全部 ID")
+        if not all(map(callable, snapshot.values())):
+            raise TypeError("服务操作必须可调用")
+        # 构造和检查插件传入的可调用对象可能重入宿主，提交时再次核对原发布记录。
+        changes = {cid: action for cid, action in snapshot.items() if action is not original[cid]}
+        batch = publication._build_batch(changes)
+        with reg._lock:
+            if publication.batch is not before or not publication._live() or not publication._dependencies_live():
+                raise PermissionError("服务组已失效或被替换")
+            if any(reg._entries.get(key) is not entry for key, entry in before.entries.items()):
+                raise PermissionError("服务组尚未提交或已被替换")
+            if not changes:
+                return
+            # 只发布变动的操作，保留其余绑定身份。整组授权、冲突检查和撤销仍共用一份记录。
+            current = _ProviderBatch()
+            current.entries = before.entries | batch.entries
+            publication.batch = current
+            publication.actions = snapshot
+            effects = reg._publish_providers(batch, replace=True)
+        refresh_services(reg, effects, withdrawing=True)
 
 
 class _Publication:
@@ -41,22 +104,36 @@ class _Publication:
         assert pool._grant is not None
         self.grant = pool._grant
         self.actions = actions
-        self.batch = _ProviderBatch()
+        self.dependencies: tuple[tuple[str, _Entry | None], ...] = self.scope.source_bindings
+        self.batch = self._build_batch(actions)
+
+    def _build_batch(self, actions):
+        batch = _ProviderBatch()
         for cid, action in actions.items():
             asynchronous = inspect.iscoroutinefunction(action) or inspect.iscoroutinefunction(type(action).__call__)
             provider = self._provider(cid, asynchronous)
-            self.batch.register(cid, provider, owner=self.plugin, surface=self.surface)
+            batch.register(cid, provider, owner=self.plugin, surface=self.surface)
+            batch.entries[cid, self.surface].publication = ref(self)
+        return batch
 
     def _provider(self, cid, asynchronous):
         owner = ref(self)
         plugin = self.plugin
+        key = cid, self.surface
 
         def resolve():
             publication = owner()
             if publication is not None:
-                action = publication.actions.get(cid)
-                if action is not None and publication._live():
-                    return action
+                # 查找、代际和依赖检查共用同一快照，实际调用始终在锁外。
+                with publication.registry._lock:
+                    entry = publication.batch.entries[key]
+                    if (
+                        entry.provider is generation()
+                        and publication.registry._entries.get(key) is entry
+                        and publication._live()
+                        and publication._dependencies_live()
+                    ):
+                        return publication.actions[cid]
             raise CapabilityDenied(plugin, cid, set(), reason="disposed")
 
         def invoke(*args, **kwargs):
@@ -65,7 +142,42 @@ class _Publication:
         async def invoke_async(*args, **kwargs):
             return await resolve()(*args, **kwargs)
 
-        return lambda _: invoke_async if asynchronous else invoke
+        def provider(_):
+            return invoke_async if asynchronous else invoke
+
+        generation = ref(provider)
+        return provider
+
+    def _dependencies_live(self) -> bool:
+        """在注册表锁内核对依赖链。只看绑定身份和授权，不构造实现，不执行插件代码。"""
+        # 最常见的是直接依赖宿主或叶子服务。仅在遇到间接依赖时分配遍历栈和去重集合。
+        registry = self.registry
+        current = self
+        pending = checked = None
+        while True:
+            ceiling = current.grant.ceiling
+            for cid, binding in current.dependencies:
+                if ceiling is not None and cid not in ceiling and cid not in registry.UNGATED:
+                    if binding is None:
+                        continue  # 已撤权的可选项仍不可见，不受后续发布影响。
+                    return False
+                if registry._entries.get((cid, current.surface)) is not binding:
+                    return False
+                if binding is None or binding.publication is None:
+                    continue
+                source = binding.publication()
+                if source is None or not source._live():
+                    return False
+                if source.dependencies:
+                    if pending is None:
+                        pending, checked = [], {self}
+                    assert checked is not None
+                    if source not in checked:
+                        checked.add(source)
+                        pending.append(source)
+            if not pending:
+                return True
+            current = pending.pop()
 
     def _live(self):
         ceiling = self.grant.ceiling
@@ -73,13 +185,16 @@ class _Publication:
 
     def start(self):
         with self.registry._lock:
-            if self.root.service_keys is None:
-                self.root.service_keys = set()
+            # 构造转发函数可能触发插件属性访问器。仅在原授权仍有效时预留名字。
+            if not self._live():
+                raise CapabilityDenied(self.plugin, next(iter(self.actions)), set())
+            if self.root.publications is None:
+                self.root.publications = {}
             for key in self.batch.entries:
-                if key in self.root.service_keys:
+                if key in self.root.publications:
                     raise RuntimeError(f"服务 {key[0]} 已注册，须先撤销旧实现")
             self.dispose = self.scope.on_dispose(self._close)
-            self.root.service_keys.update(self.batch.entries)
+            self.root.publications.update(dict.fromkeys(self.batch.entries, self))
             self.scope.effects[self] = None
             if defer_activation(self):
                 return self.dispose
@@ -90,7 +205,7 @@ class _Publication:
         reg = self.registry
         try:
             with reg._lock:
-                if not self._live():
+                if not self._live() or not self._dependencies_live():
                     self.dispose()
                     return
                 for key in self.batch.entries:
@@ -110,17 +225,86 @@ class _Publication:
         reg = self.registry
         with reg._lock:
             self.scope.effects.pop(self, None)
-            self.root.service_keys.difference_update(self.batch.entries)
+            for key in self.batch.entries:
+                if self.root.publications.get(key) is self:
+                    del self.root.publications[key]
             if self.scope.pending_setups is not None:
                 self.scope.pending_setups.pop(self._activate, None)
             self.actions = {}
-            changed = set()
-            effects = {}
-            for key, entry in self.batch.entries.items():
-                if reg._entries.get(key) is entry:
-                    del reg._entries[key]
-                    changed.add(key[0])
-                    effects.update(reg._effects.get(key, {}))
-            if changed:
-                reg._providers_changed({self.surface: changed}, set())
+            self.dependencies = ()
+            # 分支关闭时只在首个仍占有登记的清理动作上扫描同根发布项。
+            # 已被整批摘除的旧回调不应重复扫描，也不能摘除后来重新占用该 ID 的实现。
+            if not any(reg._entries.get(key) is entry for key, entry in self.batch.entries.items()):
+                return
+            scopes = (self.root,) if self.scope.closed else ()
+            effects = detach_inactive(reg, scopes, self.batch.entries)
         refresh_services(reg, effects, withdrawing=True)
+
+
+def detach_inactive(registry, scopes, entries=None):
+    """注册表锁内摘除已关闭或失去授权的服务。先撤完所有绑定，解锁后再统一通知。"""
+    retiring = dict(entries or {})
+    for scope in scopes:
+        if not scope.publications:
+            continue
+        # 服务组共用一个授权检查。逐 ID 检查整组会让一次撤权的开销随组大小平方增长。
+        for publication in dict.fromkeys(scope.publications.values()):
+            if publication._live():
+                continue
+            for key, entry in publication.batch.entries.items():
+                if scope.publications.get(key) is publication:
+                    del scope.publications[key]
+                    retiring[key] = entry
+    effects = {}
+    changed = {}
+    for key, entry in retiring.items():
+        if registry._entries.get(key) is entry:
+            del registry._entries[key]
+            changed.setdefault(key[1], set()).add(key[0])
+            effects.update(registry._effects.get(key, {}))
+    if changed:
+        registry._providers_changed(changed, set())
+    return effects
+
+
+def prepare_swap(registry, retired, candidates):
+    """锁内预检服务归属，交由加载器在组件表提交成功后一次切换。此处不执行插件回调。"""
+    before = {
+        key: publication.batch.entries[key]
+        for scope in retired
+        for key, publication in (scope.publications or {}).items()
+        if registry._entries.get(key) is publication.batch.entries[key]
+    }
+    incoming = {}
+    for scope in candidates:
+        for key, publication in (scope.publications or {}).items():
+            if not publication._live() or not publication._dependencies_live():
+                raise RuntimeError(f"试载服务 {key[0]} 已失效")
+            current = registry._entries.get(key)
+            if key in incoming or (current is not None and current is not before.get(key)):
+                raise RuntimeError(f"服务 {key[0]} 已被占用")
+            incoming[key] = publication
+
+    def commit():
+        # 组件注册表替换允许重入。若分支已被关闭或服务被第三方取代，不能复活已撤销的绑定。
+        for key, publication in incoming.items():
+            if not publication._live() or registry._entries.get(key) is not before.get(key):
+                raise RuntimeError(f"试载服务 {key[0]} 已失效")
+        changed = {}
+        effects = {}
+        for key, entry in before.items():
+            if key not in incoming and registry._entries.get(key) is entry:
+                del registry._entries[key]
+                changed.setdefault(key[1], set()).add(key[0])
+                effects.update(registry._effects.get(key, {}))
+        for key, publication in incoming.items():
+            publication.scope.pending_setups.pop(publication._activate, None)
+            registry._entries[key] = publication.batch.entries[key]
+            changed.setdefault(key[1], set()).add(key[0])
+            effects.update(registry._effects.get(key, {}))
+        if changed:
+            registry._providers_changed(changed, set())
+        # 依赖清理和重新绑定必须等组件锁释放后执行。
+        return lambda: refresh_services(registry, effects, withdrawing=True)
+
+    return commit

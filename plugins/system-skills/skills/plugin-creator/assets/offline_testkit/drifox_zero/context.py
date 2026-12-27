@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 from .capabilities import catalog
 from .capabilities.pool import CapabilityPool
@@ -42,6 +42,14 @@ class Service:
         pass
 
 
+class _Registration(dict):
+    """直接挂载的嵌套插件各有独立身份，最外层入口负责统一提交。"""
+
+    def __init__(self, scope: PluginScope):
+        super().__init__()
+        self.scopes = [scope]
+
+
 class Context:
     """独立根拥有自己的注册表。磁盘插件使用受清单约束的子上下文。"""
 
@@ -55,7 +63,7 @@ class Context:
                 raise ValueError("插件上下文需要有效的能力池")
             self.registry = pool._registry
             self._scope = pool._scope
-        self._accept = None
+        self._acceptors = {}
         self._ready = None
 
     @property
@@ -86,7 +94,9 @@ class Context:
         child = object.__new__(Context)
         child.registry = self.registry
         child._scope = PluginScope(name, "default")
-        child._pool = child._ready = child._accept = None
+        child._scope.source_bindings = self._scope.source_bindings
+        child._pool = child._ready = None
+        child._acceptors = {}
         return child
 
     def isolate(self) -> Context:
@@ -144,7 +154,7 @@ class Context:
             if self._ready is not None:
                 self._ready.provide(cid, action)
                 return None
-            withdraw = pool.provide(cid, action)
+            withdraw = pool.provide(cid, cast(Callable, action))
         except BaseException:
             if stop is not None:
                 stop()
@@ -166,11 +176,21 @@ class Context:
         if self._pool is not None or self._scope.pending_setups is not None:
             yield
             return
-        pending = self._scope.pending_setups = {}
+        pending = self._scope.pending_setups = _Registration(self._scope)
+        notify = None
         try:
             yield
+            with self.registry._lock:
+                if any(scope.publications for scope in pending.scopes):
+                    from .capabilities.services import prepare_swap
+
+                    commit = prepare_swap(self.registry, (), pending.scopes)
+                    notify = commit()
         finally:
-            self._scope.pending_setups = None
+            for scope in pending.scopes:
+                scope.pending_setups = None
+        if notify is not None:
+            notify()
         for start in tuple(pending):
             start()
 
@@ -179,9 +199,11 @@ class Context:
         ids = tuple(map(self._id, _names(required)))
         extras = tuple(map(self._id, _names(optional)))
 
-        def activate(ready):
+        def activate(ready, bindings):
             child = self._child(self.name)
             ready.on_dispose(child.dispose)
+            if bindings:
+                child._scope.source_bindings += bindings
             child._ready = ready if self._pool is not None else None
             try:
                 with child._registration():
@@ -189,14 +211,37 @@ class Context:
             finally:
                 child._ready = None
 
-        return self._view(ids + extras).inject(ids, activate, optional=extras)
+        from .capabilities.injection import inject
+
+        return inject(self._view(ids + extras), ids, activate, optional=extras, _context=True)
 
     def effect(self, setup: Callable):
         return self._view(()).activate(setup)
 
-    def accept(self, callback: Callable) -> None:
-        """允许插件原地处理配置。回调返回 False 时重新启动这一作用域。"""
-        self._accept = callback
+    def accept(self, callback: Callable, *, keys: str | Iterable[str] | None = None) -> Callable:
+        """只接收声明字段的变更。回调收到完整新配置，返回 False 时重新挂载。"""
+        if not callable(callback):
+            raise TypeError("配置接收器必须可调用")
+        fields = None if keys is None else frozenset(_names(keys))
+        if fields is not None and (not fields or any(not isinstance(key, str) or not key for key in fields)):
+            raise ValueError("配置字段必须是非空字符串")
+        token = object()
+        remove = self.on_dispose(lambda: self._acceptors.pop(token, None))
+        self._acceptors[token] = fields, callback
+        return remove
+
+    def _accept_update(self, changed, config):
+        handlers = tuple(self._acceptors.items())
+        if not any(fields is None for _, (fields, _) in handlers):
+            # 先核对整个差集。混合变更需要重启时，不能先让一部分回调改写旧实例。
+            if changed is None or changed.difference(*(fields for _, (fields, _) in handlers)):
+                return False
+        for token, (fields, callback) in handlers:
+            if token not in self._acceptors or (fields is not None and (changed is None or fields.isdisjoint(changed))):
+                continue
+            if _call(callback, config) is False:
+                return False
+        return True
 
     def on(self, event: str, callback: Callable, *, once: bool = False) -> Callable:
         if not callable(callback):
@@ -204,8 +249,15 @@ class Context:
         listeners = self.registry._listeners
         token = object()
 
-        def unsubscribe():
+        def subscribe():
             with self.registry._lock:
+                if not self.closed and not removed:
+                    listeners.setdefault(event, {})[token] = invoke
+
+        def unsubscribe():
+            nonlocal removed
+            with self.registry._lock:
+                removed = True
                 if handlers := listeners.get(event):
                     handlers.pop(token, None)
                     if not handlers:
@@ -220,8 +272,14 @@ class Context:
             return callback(*args, **kwargs)
 
         with self.registry._lock:
+            removed = False
             remove = self.on_dispose(unsubscribe)
-            listeners.setdefault(event, {})[token] = invoke
+            # 试载和嵌套挂载期间，旧实例仍是唯一可以接收事件的一代。
+            pending = self._scope.pending_setups
+            if pending is None:
+                subscribe()
+            else:
+                pending[subscribe] = None
         return remove
 
     def once(self, event: str, callback: Callable) -> Callable:
@@ -248,6 +306,37 @@ class Context:
         return Fork(self, name, callback, config, _names(inject), _names(optional))
 
 
+def _config_snapshot(config):
+    """单独保存比较基线，允许调用方复用配置字典，不调用插件对象的拷贝钩子。"""
+    if type(config) is not dict:
+        return _UNSET
+    copied = {}
+
+    def snapshot(value):
+        if type(value) not in (dict, list):
+            return value
+        key = id(value)
+        if key not in copied:
+            copied[key] = _UNSET  # 循环引用不是 JSON 值，下一次更新按变更处理。
+            copied[key] = (
+                {k: snapshot(v) for k, v in value.items()} if type(value) is dict else [snapshot(v) for v in value]
+            )
+        return copied[key]
+
+    return snapshot(config)
+
+
+def _same_config(left, right) -> bool:
+    """按 JSON 值比较，区分 False 与 0。自定义对象保留显式更新语义。"""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return left.keys() == right.keys() and all(_same_config(value, right[k]) for k, value in left.items())
+    if type(left) is list:
+        return len(left) == len(right) and all(_same_config(a, b) for a, b in zip(left, right))
+    return type(left) in (str, int, float, bool, type(None)) and left == right
+
+
 class Fork:
     """单次挂载的配置、依赖和清理边界。"""
 
@@ -255,8 +344,11 @@ class Fork:
         self.parent, self.name, self.callback = parent, name, callback
         self.required, self.optional = required, optional
         self.config = config
+        self._baseline = _config_snapshot(config)
+        self._updating = False
         self._container = self._active = self._handle = None
-        self.dispose = parent.on_dispose(self._close)
+        self._disposed = False
+        self.dispose = parent.on_dispose(self._dispose)
         try:
             self._start()
         except BaseException:
@@ -274,22 +366,25 @@ class Fork:
         # 清单加载的分支通过 BranchScope 自动共用试载队列。直接挂载的子插件
         # 有独立的发布者身份，也须等最外层 apply 成功后再发布服务和启动依赖。
         pending = self.parent._scope.pending_setups if scope._pool is None else None
-        if pending is not None:
+        if isinstance(pending, _Registration):
+            pending.scopes.append(scope._scope)
             scope._scope.pending_setups = pending
-        try:
-            if self.required or self.optional:
-                self._handle = scope.inject(self.required, self._apply, optional=self.optional)
-            else:
-                with scope._registration():
-                    self._apply(scope)
-        finally:
-            if pending is not None:
-                scope._scope.pending_setups = None
+        if self.required or self.optional:
+            self._handle = scope.inject(self.required, self._apply, optional=self.optional)
+        else:
+            with scope._registration():
+                self._apply(scope)
+
+    def _dispose(self):
+        self._disposed = True
+        self._close()
 
     def _close(self):
-        if self._container is not None:
-            self._container.dispose()
+        # 清理器可以反向调用 dispose()。先断开旧实例，避免重入时重复清理或重新挂载。
+        container = self._container
         self._active = self._container = self._handle = None
+        if container is not None:
+            container.dispose()
 
     @property
     def status(self) -> str:
@@ -298,19 +393,56 @@ class Fork:
         return self._handle.snapshot()["status"] if self._handle is not None else "active"
 
     def update(self, config) -> None:
+        self._update(config, restart=True)
+
+    def _update(self, config, *, restart: bool, baseline=_UNSET) -> bool:
+        """目录更新由加载器负责候选试载，未接受的配置不得先销毁旧作用域。"""
         if self.status == "disposed":
             raise RuntimeError("插件已卸载")
-        if self._active and not self._active.closed and self._active._accept:
-            if _call(self._active._accept, config) is not False:
-                self.config = config
-                return
-        old = self.config
-        self._close()
-        self.config = config
+        if self._updating:
+            raise RuntimeError("不能递归更新同一插件的配置")
+        self._updating = True
         try:
-            self._start()
-        except BaseException:
+            snapshot = _config_snapshot(config)
+            if self._try_accept(config, self._baseline if baseline is _UNSET else baseline):
+                self._baseline = snapshot
+                return True
+            if not restart:
+                return False
+            old = self.config
             self._close()
-            self.config = old
-            self._start()
-            raise
+            if self._disposed:
+                return False
+            self.config = config
+            try:
+                self._start()
+            except BaseException:
+                self._close()
+                self.config = old
+                if not self._disposed:
+                    self._start()
+                raise
+            self._baseline = snapshot
+            return True
+        finally:
+            self._updating = False
+
+    def _try_accept(self, config, old) -> bool:
+        changed = None
+        if type(old) is dict and type(config) is dict:
+            changed = {
+                key
+                for key in old.keys() | config.keys()
+                if not _same_config(old.get(key, _UNSET), config.get(key, _UNSET))
+            }
+            if not changed and self.status != "failed":
+                return True
+        active = self._active
+        if active is None or active.closed:
+            return False
+        accepted = active._accept_update(changed, config)
+        if self.status == "disposed":
+            return True
+        if accepted:
+            self.config = config
+        return accepted

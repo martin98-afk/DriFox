@@ -7,17 +7,18 @@ import logging
 import threading
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
+from functools import partial
 from typing import Any
 from weakref import ref
 
 from drifox_zero.capabilities.pool import CapabilityPool
-from drifox_zero.capabilities.scope import PluginScope
+from drifox_zero.capabilities.scope import CleanupStack
 from drifox_zero.contracts.capabilities import InjectedCapabilities, InjectionHandle
 
 logger = logging.getLogger(__name__)
 
 Cleanup = Callable[[], object]
-Setup = Callable[[InjectedCapabilities], Cleanup | None]
+Setup = Callable[[InjectedCapabilities], Cleanup | None] | Callable[[InjectedCapabilities, tuple], Cleanup | None]
 
 _deferred = threading.local()
 
@@ -101,7 +102,7 @@ def _ids(names: Iterable[str]) -> tuple[str, ...]:
 
 
 def inject(
-    pool: CapabilityPool, required: Iterable[str], setup: Setup, *, optional: Iterable[str] = ()
+    pool: CapabilityPool, required: Iterable[str], setup: Setup, *, optional: Iterable[str] = (), _context: bool = False
 ) -> InjectionHandle:
     """登记一个依赖项集合。缺少实现时等待，权限或入口有误则立即拒绝。"""
     if pool._scope is None:
@@ -112,7 +113,7 @@ def inject(
     extras = tuple(cid for cid in _ids(optional) if cid not in ids)
     if not ids and not extras:
         raise ValueError("至少需要一个有效的能力 ID")
-    effect = _Injection(pool, ids, extras, setup)
+    effect = _Injection(pool, ids, extras, setup, context_setup=_context)
     effect.start()
     return _Handle(effect)
 
@@ -138,7 +139,16 @@ class _Handle:
 
 
 class _Injection:
-    def __init__(self, pool: CapabilityPool, ids: tuple[str, ...], optional: tuple[str, ...], setup: Setup) -> None:
+    def __init__(
+        self,
+        pool: CapabilityPool,
+        ids: tuple[str, ...],
+        optional: tuple[str, ...],
+        setup: Callable[..., Cleanup | None],
+        *,
+        context_setup: bool = False,
+    ) -> None:
+        self.context_setup = context_setup
         self.pool = pool
         assert pool._scope is not None
         self.scope = pool._scope
@@ -246,11 +256,18 @@ class _Injection:
                 return True
             self.running = True
         if self._post and threading.current_thread() is not threading.main_thread():
-            if not self._post(self._drain):
-                with self.registry._lock:
-                    self.running = False
-                logger.warning(f"[Capability] {self.plugin} 无可用的主线程，跳过依赖更新")
-                return False
+            # 调度器切换时可能拒收或抛错。释放运行标志，允许主线程重试或下一次变更唤醒。
+            try:
+                if self._post(self._drain):
+                    return True
+                failure = "DispatchError"
+            except Exception as exc:
+                failure = type(exc).__name__
+            with self.registry._lock:
+                self.running = False
+                self.error_type = failure
+            logger.warning(f"[Capability] {self.plugin} 主线程派发失败，等待重试 ({failure})")
+            return False
         else:
             self._drain()
         return True
@@ -297,17 +314,53 @@ class _Injection:
             except Exception:
                 logger.exception(f"[Capability] {self.plugin} 清理依赖 {self.ids} 失败")
 
+    def _create_branch(self, ready, desired, activation, *ids):
+        from drifox_zero.capabilities.pool import CapabilityDenied
+
+        # ready 是可变字典，授权只认宿主留存的整轮快照。未请求的依赖也可能刚刚换代。
+        with self.registry._lock:
+            if self.closed or self.dirty or self.scope.closed or ready._branch is None:
+                raise RuntimeError("依赖绑定已过期")
+            expected = dict(desired)
+            allowed = self.pool._allowed()
+            for cid in ids:
+                if cid not in expected:
+                    raise CapabilityDenied(self.plugin, cid, set(expected), reason="restricted")
+            for cid in self.ids:
+                current = self.pool._providers.get(cid) if cid in allowed else None
+                if current is not expected.get(cid):
+                    raise CapabilityDenied(self.plugin, cid, set(), reason="replaced")
+            child = self.pool.branch(*ids)
+            try:
+                activation.on_dispose(child.close)
+            except BaseException:
+                child.close()
+                raise
+            return child
+
     def _update(self) -> bool | None:
         """返回 True 仅表示已将本次清理和后续核对移到服务通知栈。"""
         with self.registry._lock:
             pool = self.pool
             allowed = pool._allowed()
-            missing = [cid for cid in self.required if cid not in allowed]
-            denied = any(pool.status(cid) != "unavailable" for cid in missing)
-            # 可选项缺失时仍能启动。用 ID 和注册对象共同标识本次绑定，值为 None 也算可用。
-            desired = None
-            if not self.closed and not self.scope.closed and not missing:
-                desired = tuple((cid, pool._providers[cid]) for cid in self.ids if cid in allowed)
+            # 单项必需依赖是高频路径，直接记录注册对象，不为可选依赖构建临时集合。
+            single = len(self.ids) == len(self.required) == 1
+            if single:
+                cid = self.ids[0]
+                denied = cid not in allowed and pool.status(cid) != "unavailable"
+                desired = ((cid, pool._providers[cid]),) if not self.closed and cid in allowed else None
+            else:
+                missing = denied = False
+                for cid in self.required:
+                    if cid not in allowed:
+                        missing = True
+                        if pool.status(cid) != "unavailable":
+                            denied = True
+                            break
+                desired = None
+                if not self.closed and not self.scope.closed and not missing:
+                    desired = tuple((cid, pool._providers[cid]) for cid in self.ids if cid in allowed)
+            providers = pool._providers
         if denied and not self.closed:
             self.dispose()
         if self.bindings == desired:
@@ -321,36 +374,64 @@ class _Injection:
         self._stop()
         if desired is None or self.dirty or self.closed:
             return
-        values = pool.require(*(cid for cid, _ in desired))
+        # 上面已经预检全部必需项。逐项取值仍经过惰性构造和权限检查，
+        # 在下面一次性核对整份依赖快照（含可选项），避免重复执行 require 的整批检查。
+        if single:
+            key = self.ids[0]
+            values = {key: pool[key]}
+        else:
+            values = {cid: pool[cid] for cid, _ in desired}
         with self.registry._lock:
             if self.dirty or self.closed or self.scope.closed:
                 return
             # 回调可能重入宿主，或后台的通知尚未送达。本次不得混入前后两代实现。
             allowed = pool._allowed()
-            if desired != tuple((cid, pool._providers[cid]) for cid in self.ids if cid in allowed):
-                self.dirty = True
-                return
+            # 共享实现表只读。未换表时每个值仍来自同一次注册，换表后才逐项核对。
+            if pool._providers is not providers:
+                current = tuple((cid, pool._providers[cid]) for cid in self.ids if cid in allowed)
+                if current != desired or any(
+                    cid not in pool._values or pool._values[cid] is not value for cid, value in values.items()
+                ):
+                    self.dirty = True
+                    return
         # 每次启动独占清理栈。setup 分步申请资源时，后一步失败不能遗留前面的订阅。
-        activation = PluginScope(self.plugin)
+        activation = CleanupStack(self.plugin)
         try:
             ready = InjectedCapabilities(values, activation.on_dispose)
             exports = ready._exports = {}
+            ready._branch = partial(self._create_branch, ready, desired, activation)
+            # 独立 Context 在子作用域内发布服务，也必须沿用这次绑定，不能按名称重取新一代。
+            dependencies = desired
+            if len(desired) != len(self.ids):
+                dependencies += tuple((cid, None) for cid in self.ids if cid not in values)
             try:
-                cleanup = self.setup(ready)
+                cleanup = self.setup(ready, dependencies) if self.context_setup else self.setup(ready)
             except SystemExit as exc:
                 raise RuntimeError("插件初始化依赖时请求退出") from exc
             finally:
-                ready._exports = None
+                ready._branch = ready._exports = None
             if cleanup is not None:
                 if inspect.iscoroutine(cleanup):
                     cleanup.close()
-                if not callable(cleanup) or inspect.iscoroutinefunction(cleanup):
                     raise TypeError("setup 应返回同步清理函数或 None")
-                activation.on_dispose(cleanup)
-            if exports and not (self.closed or self.dirty or self.scope.closed):
-                from drifox_zero.capabilities.services import publish
+                try:
+                    activation.on_dispose(cleanup)
+                except TypeError as exc:
+                    raise TypeError("setup 应返回同步清理函数或 None") from exc
+            if exports:
+                from drifox_zero.capabilities.services import publish_derived
 
-                self.withdraw = publish(pool, exports)
+                if self.closed or self.dirty or self.scope.closed:
+                    activation.close()
+                    return
+
+                # 缺少可选项也是本次结果的前提。提供方已上线、通知未到时，不能发布旧的降级结果。
+                self.withdraw = publish_derived(pool, exports, dependencies)
+                if self.withdraw is None:
+                    # 可选项在两次通知间上线又下线时，下一次 desired 可能完全相同。
+                    # 未发布就不能记成已绑定，否则相等判断会跳过恢复。
+                    activation.close()
+                    return
         except BaseException:
             activation.close()
             raise

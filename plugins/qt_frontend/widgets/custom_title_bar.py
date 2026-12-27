@@ -329,34 +329,14 @@ class CustomTabButton(QWidget):
         anim.valueChanged.connect(slot)
         return anim
 
-    @staticmethod
-    def _start(anim: QVariantAnimation, current: float, target: float) -> None:
-        """从当前进度续接到目标进度（避免连续 hover 时跳变）
-
-        系统「减少动态效果」时直接落终值：hover 仍要给出状态反馈（颜色变化
-        必须可见），只是去掉过渡过程；落终值仍走动画自身的 valueChanged
-        通路，调用方无需感知两条路径的差异。
-
-        ★ 快速路径（current≈target）也必须先 ``anim.stop()``：enter 后不足
-        一帧就 leave 时，``_hover_t`` 缓存还停在 0，但上一发 0→1 动画仍在
-        跑——只 return 不 stop，旧动画会独自跑完把进度推到 1，hover 底色
-        永久残留（快速扫过一排 tab 必现，是残留类问题的直接根因）。
-        """
-        anim.stop()
-        if abs(current - target) < 0.001:
-            return
-        if not Animations.motion_enabled():
-            # QVariantAnimation 没有 setValue（2026-10-16 崩溃根因）：落终值
-            # 走「起止值同设 target + 推进到末尾」，valueChanged 以 target
-            # 发射一次后停在 Stopped，与动画跑完的终态一致。
-            anim.setStartValue(target)
-            anim.setEndValue(target)
-            anim.setCurrentTime(anim.duration())
-            return
-        with QSignalBlocker(anim):
-            anim.setStartValue(current)
-            anim.setEndValue(target)
-        anim.start()
+    def _start(self, anim: QVariantAnimation, current: float, target: float) -> None:
+        """快速扫过页签时按剩余色差收尾。即便一帧内折返，也要停掉原动画。"""
+        duration = round(self.ANIM_MS * max(1 / 3, abs(target - current)))
+        if not retarget(anim, current, target, duration=duration, curve=Animations.EASE_HOVER, epsilon=0.001):
+            if anim is self._anim_hover:
+                self._on_hover_value(target)
+            else:
+                self._on_active_value(target)
 
     def _on_hover_value(self, value) -> None:
         self._hover_t = float(value)
@@ -406,6 +386,13 @@ class CustomTabButton(QWidget):
         if self._press_fade is not None:
             self._press_fade.stop()
         self._press_t = 0.0
+        # 页签因折叠、切换视图被隐藏时可能没有 Leave，重现时只保留真实选中态。
+        self._anim_hover.stop()
+        self._anim_active.stop()
+        self._hovered = False
+        self._hover_t = 0.0
+        self._active_t = float(self._active)
+        self._apply_label_color()
         super().hideEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -486,7 +473,6 @@ class CustomTabButton(QWidget):
             return
         self._hovered = hovered
         self._start(self._anim_hover, self._hover_t, target)
-        self._apply_label_color()
 
     def set_active(self, active: bool) -> None:
         """切换选中态：底色 / 文字 / 字重全部走动画（幂等 + 自愈）"""

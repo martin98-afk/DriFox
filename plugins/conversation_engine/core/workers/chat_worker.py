@@ -1609,7 +1609,7 @@ class OpenAIChatWorker(dispatch.Worker):
                 self._emit_with_callback(
                     "finished_with_messages",
                     self.finished_with_messages,
-                    current_session_messages,
+                    list(current_session_messages),
                 )
                 logger.info("[LoopPolicy] 退出前检测到待注入 hook 消息，注入并续跑一轮")
                 return True
@@ -3169,7 +3169,13 @@ class OpenAIChatWorker(dispatch.Worker):
                     # CONTINUE：历史完整保留，不裁剪不改写（[A34] 静默清理已拆除）
 
                 # 消费队列中的 PostToolUse 等 hook 消息（来自 tool_executor）
+                boundary = len(current_session_messages)
                 self._inject_pending_hook_messages(session_messages_target=current_session_messages)
+                if any(m.get("_subagent_mail") for m in current_session_messages[boundary:]):
+                    # 先提交工具之后、下一段输出之前的准确位置。跨线程回调不能引用后续仍在增长的列表。
+                    self._emit_with_callback(
+                        "finished_with_messages", self.finished_with_messages, list(current_session_messages)
+                    )
 
                 # 工具返回时设置可能已变动。投影和发送前校验共用新窗口。
                 self.llm_config = window.refresh(self.llm_config)

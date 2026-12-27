@@ -11,6 +11,7 @@ import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from types import MethodType
 
 from loguru import logger
 
@@ -148,31 +149,63 @@ class Event:
         return vars(instance).setdefault(self._name, channel)
 
 
+def _argument_limit(callback):
+    """普通 Python 槽可直接读取参数个数，装饰器和可调用对象仍遵循签名协议。"""
+    bound = inspect.ismethod(callback)
+    fn = callback.__func__ if bound else callback
+    if inspect.isfunction(fn) and not hasattr(fn, "__wrapped__") and not hasattr(fn, "__signature__"):
+        code = fn.__code__
+        if code.co_flags & inspect.CO_VARARGS:
+            return None
+        if not bound or code.co_argcount:
+            return code.co_argcount - int(bound)
+    try:
+        parameters = inspect.signature(callback).parameters.values()
+        if not any(p.kind == p.VAR_POSITIONAL for p in parameters):
+            return sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 class Subscription:
-    def __init__(self, callback, mode, owner_thread):
+    def __init__(self, callback, mode, owner_thread, channel=None):
         self.active = True
         self.mode = mode
         self.owner_thread = owner_thread
-        # 一些订阅者只关心变更本身，声明的参数可以少于事件的字段。
-        self._limit = None
-        try:
-            parameters = inspect.signature(callback).parameters.values()
-            if not any(p.kind == p.VAR_POSITIONAL for p in parameters):
-                self._limit = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters)
-        except (ValueError, TypeError):
-            pass
+        self._limit = _argument_limit(callback)
         self._target = None
         self._function = None
         if inspect.ismethod(callback):
             try:
-                self._target = weakref.WeakMethod(callback)
+                # 控件随滚动和关页释放。弱回调不能反向保活通道或订阅自身。
+                cleanup = None
+                if channel is not None:
+                    owner = weakref.ref(channel)
+                    token = weakref.ref(self)
+
+                    def released(_):
+                        bus, sub = owner(), token()
+                        if bus is not None and sub is not None:
+                            bus.disconnect(sub)
+
+                    cleanup = released
+
+                # 析构时回调自身可能释放最后一份订阅。分别弱持有函数和实例，
+                # 避免解释器清理期间 WeakMethod 的内部自引用先于回调失效。
+                self._target = weakref.ref(callback.__self__, cleanup)
+                self._function = weakref.ref(callback.__func__, cleanup)
             except TypeError:
+                self._target = None
                 self._function = callback
         else:
             self._function = callback
 
     def resolve(self):
-        return self._target() if self._target is not None else self._function
+        if self._target is None or self._function is None:
+            return self._function
+        owner, fn = self._target(), self._function()
+        return MethodType(fn, owner) if owner is not None and fn is not None else None
 
     def deliver(self, args):
         callback = self.resolve()
@@ -186,27 +219,34 @@ class Subscription:
 class Channel:
     def __init__(self):
         self._lock = threading.RLock()
-        self._listeners = []
+        self._listeners = {}  # 保留连接顺序，按订阅句柄常数时间撤销
 
     def connect(self, callback, *, mode="auto"):
         if mode not in ("auto", "queued", "direct") or not callable(callback):
             raise ValueError("无效的事件订阅")
-        sub = Subscription(callback, mode, is_owner_thread())
+        sub = Subscription(callback, mode, is_owner_thread(), self)
         with self._lock:
-            self._listeners.append(sub)
+            self._listeners[sub] = None
         return sub
 
     def has_listeners(self, callback=None):
         with self._lock:
-            return any(fn is not None and (callback is None or callback == fn) for fn in (s.resolve() for s in self._listeners))
+            listeners = tuple(self._listeners)
+        return any(fn is not None and (callback is None or callback == fn) for fn in (s.resolve() for s in listeners))
 
     def disconnect(self, target=None):
         with self._lock:
-            for sub in self._listeners:
+            if isinstance(target, Subscription):
+                if target in self._listeners:
+                    target.active = False
+                    del self._listeners[target]
+                return
+            # 解析弱方法时可能同步触发接收者析构和撤销。
+            for sub in tuple(self._listeners):
                 fn = sub.resolve()
-                if target is None or sub is target or fn is None or fn == target:
+                if target is None or fn is None or fn == target:
                     sub.active = False
-            self._listeners[:] = [s for s in self._listeners if s.active]
+                    self._listeners.pop(sub, None)
 
     def emit(self, *args):
         with self._lock:

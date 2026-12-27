@@ -93,6 +93,8 @@ def _reset_icon_state(monkeypatch):
       等待在跑任务（生产正是因此把主线程冻死），测试里同样会把进程挂住。
       故先 shutdown + waitForDone，再丢引用；退役名单里的实例一并排水。
     """
+    # 该组使用替身模拟 Windows Shell，其他平台也须真实经过异步加载器。
+    monkeypatch.setattr(tree_widget_mod, "_IS_WIN", True)
     monkeypatch.setattr(tree_widget_mod, "_ICON_LOADER", None)
     monkeypatch.setattr(tree_widget_mod, "_ICON_CACHE", {})
     monkeypatch.setattr(tree_widget_mod, "_BREAKER_SLOW_STREAK", 0)

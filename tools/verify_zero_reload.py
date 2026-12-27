@@ -5,7 +5,7 @@
 --handoff 在同一个临时用户目录里由 Qt、独立 JS 子进程、HTTP 客户端依次续聊，再由 Qt 恢复。
 --history 在真实的侧栏点选会话，检查文件变更和异常回滚后仍然能切换。
 --context 在流式请求中调小窗口和阈值，检查同一轮的摘要、工具配对和用量圆环。
---stress 连续执行 50 次有效布局更新和 10 次回滚。
+--stress 测量 20 次大模块更新的界面延迟与心跳，另执行 50 次有效布局更新和 10 次回滚。
 不会写入开发工作树、载入用户配置或操作系统桌面。
 """
 
@@ -412,6 +412,8 @@ def _drive(app, root, *, stress=False):
 
     yield 450
     snapshot("original")
+    if stress:
+        yield from _stress_input_reload(box, target, source, report)
     yield from change_modules()
     snapshot("modules")
     assert inner.layout().spacing() == 6 and "#daf3e7" in inner.styleSheet()
@@ -532,6 +534,67 @@ def _drive(app, root, *, stress=False):
     assert registry._service_scopes.get("system-im") is im and not im.closed
     report["state_preserved"] = True
     write_text_keep_eol(root / "result.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+
+
+def _stress_input_reload(box, target, source, report):
+    """大模块连续等长保存，分别测量可见更新延迟和每次更新期间的最大 Qt 心跳间隔。"""
+    from statistics import median
+
+    from PyQt5.QtCore import QTimer, Qt
+
+    from tools.eol_guard import write_text_keep_eol
+
+    from drifox_zero.loaders.live_source import reload_status
+
+    tip = box.send_btn.toolTip()
+    assert tip == "发送（Enter）"
+    samples, stalls, ticks = [], [], []
+    idle, commits, prepared = [], [], 0
+    timer = QTimer()
+    timer.setTimerType(Qt.TimerType.PreciseTimer)
+    timer.timeout.connect(lambda: ticks.append(time.perf_counter()))
+    timer.start(2)
+    try:
+        # 相同的计时器和窗口，先观察不写文件时的调度抖动。每个样本保留该窗口内最长的间隔。
+        for _ in range(20):
+            ticks[:] = [time.perf_counter()]
+            yield 100
+            ticks.append(time.perf_counter())
+            idle.append(max(b - a for a, b in zip(ticks, ticks[1:])) * 1000)
+        generation = reload_status("qt_frontend").get("generation", 0)
+        for index in range(20):
+            label = tip if index == 19 else f"发送（Tag{index:02}）"
+            ticks[:] = [time.perf_counter()]
+            write_text_keep_eol(target, source.replace(tip, label))
+            while box.send_btn.toolTip() != label:
+                yield 5
+            ticks.append(time.perf_counter())
+            samples.append((ticks[-1] - ticks[0]) * 1000)
+            stalls.append(max(b - a for a, b in zip(ticks, ticks[1:])) * 1000)
+            receipt = reload_status("qt_frontend")
+            assert receipt["state"] == "committed" and receipt["generation"] > generation, receipt
+            generation = receipt["generation"]
+            # 旧版回执仅有状态和代号，缺失指标留空，不能把未采集的提交耗时当成零。
+            if "elapsed_ms" in receipt:
+                commits.append(receipt["elapsed_ms"])
+            prepared += int(receipt.get("prepared", 0) > 0)
+            yield 25
+    finally:
+        timer.stop()
+    report["input_reload"] = {
+        "edits": len(samples),
+        "median_ms": round(median(samples), 2),
+        "p95_ms": round(sorted(samples)[18], 2),
+        "prepared_edits": prepared if len(commits) == len(samples) else None,
+        "median_commit_ms": round(median(commits), 2) if len(commits) == len(samples) else None,
+        "p95_commit_ms": round(sorted(commits)[18], 2) if len(commits) == len(samples) else None,
+        "max_commit_ms": round(max(commits), 2) if len(commits) == len(samples) else None,
+        "idle_100ms_p95_gap_ms": round(sorted(idle)[18], 2),
+        "idle_100ms_max_gap_ms": round(max(idle), 2),
+        "median_gap_ms": round(median(stalls), 2),
+        "p95_gap_ms": round(sorted(stalls)[18], 2),
+        "max_gap_ms": round(max(stalls), 2),
+    }
 
 
 def _stress_toolbar(app, chat, source_file, source, live_button, report):

@@ -718,8 +718,8 @@ def install_hover_tooltip(widget: QWidget, text: str = "", delay_ms: int = 400):
         text: tooltip 文本。留空则读取 widget.toolTip()
         delay_ms: 悬停延迟（毫秒），默认 400
     """
-    # 避免重复安装
-    if id(widget) in _filters:
+    # 有专属信息卡的控件保留无障碍文本，自动挂载与整窗补装都跳过。
+    if id(widget) in _filters or widget.__dict__.get("_uses_hover_card"):
         return
     # 先登记显式时长。否则 setToolTip 会递归进入自动安装路径，丢失调用方传入的时长。
     f = _HoverTooltipFilter(widget, text or widget.toolTip() or "", delay_ms)

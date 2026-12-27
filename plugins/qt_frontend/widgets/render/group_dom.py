@@ -189,10 +189,14 @@ function stepFolds(now) {
 }
 let lastFoldHeight = -1;
 let lastFoldReportAt = 0;
+function reduceFoldMotion() {
+    return document.documentElement.hasAttribute('data-reduce-motion') ||
+        (window._dfxMotion || matchMedia('(prefers-reduced-motion: reduce)')).matches;
+}
 function startFold(node, from, to, opened, finish) {
     // 超长卡片避免连续移动数屏内容。减少动态效果时直接应用自然高度。
     if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||
-        matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        reduceFoldMotion()) {
         finish();
         if (document.documentElement.classList.contains('dfx-full-card')) reportHeight(true);
         reportGroupHeightAfterLayout();
@@ -210,12 +214,14 @@ function startFold(node, from, to, opened, finish) {
 function _setGroupVisibility(node, hidden, animate) {
     const previous = foldFrames.get(node);
     if (previous ? previous.opened === !hidden : node.hasAttribute('data-group-hidden') === hidden) return;
-    const from = node.getBoundingClientRect().height;
-    cancelFold(node);
+    // 历史回放和自动归组只写终态。逐个读取高度会迫使 Servo 在每组搬移后重新排版。
     if (!animate || !node.isConnected) {
+        if (previous) cancelFold(node);
         node.toggleAttribute('data-group-hidden', hidden);
         return;
     }
+    const from = node.getBoundingClientRect().height;
+    if (previous) cancelFold(node);
     node.removeAttribute('data-group-hidden');
     const to = hidden ? 0 : node.getBoundingClientRect().height;
     startFold(node, from, to, !hidden, function() {
@@ -298,25 +304,47 @@ window._applyMessageGroups = function(groups, streaming, layoutKey, interrupted)
         // 摘要由排版插件提供；紧凑时间线可用计数标题，分类详情仍可悬停查看。
         var detail = label + failed;
         var overview = toolCount ? '执行过程 · ' + toolCount + ' 次操作' : '';
-        if (b._description !== detail || b._overview !== overview) {
+        // 标题、操作数、失败数各自更新，流式补丁保留焦点和未改变的文字节点。
+        if (b._description !== detail) {
             b._description = detail;
-            b._overview = overview;
             b.title = detail;
-            b.textContent = '';
+        }
+        if (!b._summary) {
+            b._summary = document.createElement('span');
+            b._summary.className = 'dfx-group-label';
+            b.appendChild(b._summary);
+        }
+        if (b._label !== label) {
+            b._label = label;
+            b._summary.textContent = label;
+        }
+        if (b._overview !== overview) {
+            b._overview = overview;
             if (overview) {
-                var count = document.createElement('span');
-                count.className = 'dfx-group-overview';
-                count.style.display = 'none';
-                count.textContent = overview;
-                b.appendChild(count);
+                if (!b._count) {
+                    b._count = document.createElement('span');
+                    b._count.className = 'dfx-group-overview';
+                    b._count.style.display = 'none';
+                    b.insertBefore(b._count, b._summary);
+                }
+                b._count.textContent = overview;
+            } else if (b._count) {
+                b._count.remove();
+                b._count = null;
             }
-            var summary = document.createElement('span'); summary.className = 'dfx-group-label';
-            summary.textContent = label;
-            b.appendChild(summary);
+        }
+        if (b._failed !== failed) {
+            b._failed = failed;
             if (failed) {
-                var badge = document.createElement('span'); badge.className = 'dfx-group-fail';
-                badge.textContent = failed.replace(/^[，,、· ]+/, '');
-                b.appendChild(badge);
+                if (!b._badge) {
+                    b._badge = document.createElement('span');
+                    b._badge.className = 'dfx-group-fail';
+                    b.appendChild(b._badge);
+                }
+                b._badge.textContent = failed.replace(/^[，,、· ]+/, '');
+            } else if (b._badge) {
+                b._badge.remove();
+                b._badge = null;
             }
         }
         var last = b.getAttribute('aria-expanded');
@@ -348,9 +376,11 @@ window._applyMessageGroups = function(groups, streaming, layoutKey, interrupted)
         b._panel.remove(); b.remove(); manual.delete(k);
     });
     // 搬移或重排后，把仍在跟随的可见分组置底。
-    root.querySelectorAll('.dfx-group-body[data-live]').forEach(function(panel) {
-        if (_groupHasInternalScroll(panel) && panel._followTail && panel.clientHeight) _followGroupTail(panel);
-    });
+    if (streaming && _groupHasInternalScroll(root)) {
+        root.querySelectorAll(':scope > .dfx-group-body[data-live]:not([data-group-hidden])').forEach(function(panel) {
+            if (panel._followTail && panel.clientHeight) _followGroupTail(panel);
+        });
+    }
     // 完成态的插件分组会在这里直接隐藏过程块，不一定经过折叠动画。
     // 普通 ResizeObserver 可能先读到 Servo 缓存的旧 scrollHeight，因而在
     // DOM 已收缩后仍让 Qt 卡片保留原高度。等两帧布局后提交最终分组高度。

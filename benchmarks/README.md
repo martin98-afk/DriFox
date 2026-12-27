@@ -12,6 +12,8 @@
 
 | 脚本 | 测量项 | 复跑命令 |
 |---|---|---|
+| [`edit_reliability.py`](edit-reliability.md) | 编辑故障回放、分页快照、行号漂移和多模型用量对照。默认离线 | `.venv/bin/python benchmarks/edit_reliability.py --perf --rounds 7` |
+| [`bench_edit_tokens.py`](edit-retry.md) | 编辑冲突恢复、历史短串回放与多模型用量对照 | `.venv/bin/python -m benchmarks.bench_edit_tokens`（默认离线） |
 | `bench_common.py` | 公共工具（隔离/采样/斜率/判定），被其余脚本 import | — |
 | `bench_startup.py` | GUI 全链路启动耗时（python→主窗 show）+ 稳态 RSS/tracemalloc + Top20 大对象 | `uv run python benchmarks/bench_startup.py --runs 3` |
 | `bench_importtime.py` | `-X importtime` 导入耗时 Top20（累计/自身/一级包聚合） | `uv run python benchmarks/bench_importtime.py --top 20` |

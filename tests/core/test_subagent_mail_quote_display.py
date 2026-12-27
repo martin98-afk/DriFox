@@ -152,6 +152,35 @@ def test_group_places_quote_inline_in_real_context_position():
     assert proj["_quote_meta"] == mail["_subagent_mail"]
 
 
+def test_idle_mail_opens_its_own_reply_batch_and_busy_mail_stays_between_tools():
+    first = _mail(event_id="initial")
+    first["_subagent_mail"]["starts_reply"] = True
+    second = _mail(event_id="followup", kind="question")
+    final = _mail(event_id="last", kind="final")
+    final["_subagent_mail"]["starts_reply"] = True
+    raw = [
+        {"role": "user", "content": "检查目录"},
+        {"role": "assistant", "content": "已经分配。"},
+        first,
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "step1", "function": {"name": "list"}}]},
+        {"role": "tool", "content": "已列出", "tool_call_id": "step1"},
+        second,
+        {"role": "assistant", "content": "已回复提问。"},
+        final,
+        {"role": "assistant", "content": "全部完成。"},
+    ]
+    batches = group_messages_for_display(raw)
+    assert [_types(b) for b in batches] == [
+        ["user"], ["assistant"], ["mail", "assistant", "tool", "mail", "assistant"], ["mail", "assistant"]
+    ]
+    assert [m["_quote_delivery_id"] for b in batches for m in b if m.get("_subagent_quote")] == [
+        "initial", "followup", "last"
+    ]
+    assert len(get_user_round_ranges(raw)) == 1
+    # 真正的第一段正文尚未到达时也能重建来信。
+    assert _types(group_messages_for_display(raw[:3])[-1]) == ["mail"]
+
+
 def test_group_orphan_tail_mail_keeps_strict_role_alternation():
     msg_cli = {"role": "user", "content": "查一下", "timestamp": "t0"}
     asst_0 = {"role": "assistant", "content": "先跑着。", "timestamp": "t1"}
@@ -235,6 +264,9 @@ def test_quote_html_uses_inherits_body_font_and_no_duplicated_tail_tag():
     assert "<code>/Users/a</code>" in out_f
     out_q = mod.render_subagent_mail_quote(_mail(kind="question")["_subagent_mail"], None)
     assert "· 向你提问" in out_q and "待回复" in out_q and out_q.count("待回复") == 1
+    answered = dict(_mail(kind="question")["_subagent_mail"], answered=True)
+    out_done = mod.render_subagent_mail_quote(answered, None)
+    assert "已回复" in out_done and "待回复" not in out_done
 
 
 def test_mail_open_session_action_opens_subagent_session_card():

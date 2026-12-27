@@ -22,6 +22,32 @@ def _change(owner, name, before="pass", after="pass"):
     return Change(sys.modules[__name__], owner, name, parse(before), parse(after))
 
 
+def test_cached_button_repaints_on_code_change_and_restores_after_rollback(qtbot, monkeypatch):
+    from PyQt5.QtGui import QColor
+
+    from plugins.qt_frontend.widgets.stop_button import SendStopButton
+
+    button = SendStopButton()
+    qtbot.addWidget(button)
+    button.set_send_enabled(True)
+    button.show()
+
+    def sample():
+        frame = button.grab().toImage()
+        return frame.pixelColor(frame.width() // 4, frame.height() // 2).name()
+
+    initial = sample()
+    change = _change(SendStopButton, "_get_bg_colors")
+    for color, commit in (("#f26c34", False), ("#6a45de", True)):
+        with ReloadTransaction() as undo:
+            monkeypatch.setattr(SendStopButton, "_get_bg_colors", lambda self, c=color: (QColor(c), QColor(c)))
+            live_ui.refresh([change], undo)
+            assert sample() == color
+            if commit:
+                undo.commit()
+        assert sample() == (color if commit else initial)
+
+
 def test_refresh_does_not_evaluate_calls_or_write_user_text(qtbot):
     class Window(QWidget):
         pass

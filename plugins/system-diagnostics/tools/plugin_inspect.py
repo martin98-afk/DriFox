@@ -14,14 +14,15 @@ _SCHEMA = {
             "overview 查插件，issues_only=true 查装卸异常、等待及失败绑定；"
             "detail 查组件、热更新回执 reload、缺失服务 missing、上下游、占用和耗时；"
             "capabilities 按关键词查能力 ID、提供者、入口、风险与注册情况，指定 plugin 可对照声明。"
+            "impact 在重载前查当前注入链上的直接及间接使用者，按 surface 和完整能力 ID 筛选。只覆盖活跃绑定。"
             "已注册不等于获授权。历史统计不代表当前故障。不可执行能力或修改插件。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["overview", "detail", "capabilities"]},
-                "plugin": {"type": "string", "description": "插件标识名，detail 必填；非展示名"},
-                "query": {"type": "string", "description": "插件名或展示名；查能力时匹配 ID、说明、提供者"},
+                "action": {"type": "string", "enum": ["overview", "detail", "capabilities", "impact"]},
+                "plugin": {"type": "string", "description": "插件标识名，detail 和 impact 必填"},
+                "query": {"type": "string", "description": "impact 精确匹配能力 ID，其他查询可用关键词"},
                 "surface": {"type": "string", "enum": ["tool", "ui", "runtime"]},
                 "issues_only": {"type": "boolean", "description": "overview 仅列当前需关注的插件"},
                 "page": {"type": "integer", "minimum": 1, "description": "默认 1，has_more 为真时翻页"},
@@ -37,7 +38,7 @@ _SCHEMA = {
 def _impl(tool_ctx, **kwargs):
     pool = (tool_ctx or {}).get("capabilities")
     if pool is None or _INSPECT not in pool:
-        reason = pool.status(_INSPECT) if hasattr(pool, "status") else "missing_pool"
+        reason = pool.status(_INSPECT) if pool is not None and hasattr(pool, "status") else "missing_pool"
         return ToolResult(False, error=f"当前入口无法查询插件（{reason}），请核对宿主服务与诊断工具的授权。")
     try:
         report = pool[_INSPECT](**kwargs)
@@ -52,6 +53,8 @@ def _impl(tool_ctx, **kwargs):
 
 
 def _preview(args):
+    if args.get("action") == "impact":
+        return f"检查插件 {args.get('plugin') or ''} 的重载影响"
     if args.get("action") == "capabilities":
         return "查询插件能力池"
     return f"检查插件 {args.get('plugin') or '运行状态'}"

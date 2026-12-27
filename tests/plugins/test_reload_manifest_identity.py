@@ -210,3 +210,53 @@ def test_settings_read_failure_keeps_last_disabled_policy(host, monkeypatch):
     assert not pm.sync_disabled_gates()
     assert pm.get_plugin(_NAME).disabled_by_user
     assert caps.resolve_declared(_NAME) == frozenset()
+
+
+def test_malformed_api_version_cannot_expand_permissions_on_reload(host):
+    pm, _, path, _, _, caps = host
+    write(path, json.dumps({"name": _NAME, "api_version": 2}))
+    assert pm.rescan_plugin(_NAME)
+    for api in ("2", True, {}, [2]):
+        write(path, json.dumps({"name": _NAME, "api_version": api}))
+        assert pm.rescan_plugin(_NAME)
+        assert any("capabilities" in w for w in pm.get_plugin(_NAME).manifest_warnings)
+        assert caps.build_pool(surface="ui", plugin=_NAME, host=None).status("process.start") == "undeclared"
+    # 合法旧版插件仍能使用兼容授权，显式清单则继续按列表裁剪。
+    write(path, json.dumps({"name": _NAME}))
+    assert pm.rescan_plugin(_NAME)
+    assert caps.build_pool(surface="ui", plugin=_NAME, host=None)["process.start"]() == "ok"
+    write(path, json.dumps({"name": _NAME, "api_version": "2", "capabilities": ["session.read"]}))
+    assert pm.rescan_plugin(_NAME)
+    assert caps.build_pool(surface="ui", plugin=_NAME, host=None).declared() == {"session.read"}
+
+
+@pytest.mark.parametrize("body", ["{", '{"api_version":"2"}', "x" * (256 * 1024 + 1)], ids=["broken", "api", "size"])
+def test_invalid_early_ui_manifest_keeps_empty_grants(host, body):
+    from plugins.extension_host.capabilities.resolve import _early_ui_grants
+
+    pm, _, path, *_ = host
+    pm._initialized = False
+    write(path, body)
+    namespace = {"__file__": str(path.parents[1] / "ui/__init__.py")}
+    assert _early_ui_grants(_NAME, namespace) == {"declared": frozenset()}
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="需要 POSIX 命名管道")
+def test_manifest_swapped_to_fifo_at_open_fails_without_waiting(tmp_path, monkeypatch):
+    from plugins.extension_host.managers.plugin_manager import _manifest_bytes
+
+    path = tmp_path / "plugin.json"
+    write(path, "{}")
+    original_open = os.open
+
+    def swap_at_open(name, flags, *args, **kwargs):
+        if os.fspath(name) == str(path):
+            path.unlink()
+            os.mkfifo(path)
+            assert flags & os.O_NONBLOCK  # 若回归，立即报错以免测试挂住
+        return original_open(name, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", swap_at_open)
+        with pytest.raises(OSError, match="普通文件"):
+            _manifest_bytes(path)

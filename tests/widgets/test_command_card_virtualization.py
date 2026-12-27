@@ -236,3 +236,34 @@ class TestVirtualization:
                 f"槽 {slot} 宽度 {w.width()} 应同步为内容宽度 {content_w}"
             )
         _REF_HOLDER.append(parent)
+
+
+def test_large_catalog_layout_only_indexes_section_boundaries(qapp, monkeypatch):
+    from plugins.qt_frontend.widgets.cards.floating import command_card
+
+    monkeypatch.setattr(command_card, "get_pinned_keys", lambda: {"skill:skill000"})
+    card = _make_card(_make_items(9000))
+    probe = []
+    section = card._item_section
+
+    def counted(item):
+        probe.append(item)
+        return section(item)
+
+    monkeypatch.setattr(card, "_item_section", counted)
+    card.load_items("0", incremental=True)
+    assert len(probe) < 100
+    expected = []
+    previous = None
+    y = 0
+    for i, item in enumerate(card._filtered_items):
+        group = section(item)
+        if i and previous != group:
+            expected.append(("divider", None, y))
+            y += 1
+        previous = group
+        expected.append(("item", i, y))
+        y += command_card.ITEM_HEIGHT
+    assert list(card._virtual_slots) == expected
+    assert card._virtual_total_height == y
+    card.dismiss()

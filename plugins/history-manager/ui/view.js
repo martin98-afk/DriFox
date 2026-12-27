@@ -191,14 +191,30 @@ function resetSearch(next = '') {
     window.clearTimeout(contentSearchTimer);
 }
 
-function selectResult(item) {
+// 点击立即给出一次短反馈。实际选中态只跟随宿主，不提前改 aria-current。
+let pressRow = null;
+let pressTimer = 0;
+function clearPress() {
+    if (!pressRow) return;
+    window.clearTimeout(pressTimer);
+    pressRow.classList.remove('opening');
+    pressRow = null;
+}
+
+function selectResult(item, node) {
+    clearPress();
+    if (node && node.isConnected) {
+        pressRow = node;
+        node.classList.add('opening');
+        pressTimer = window.setTimeout(clearPress, 180);
+    }
     const hit = contentHits.get(item.session_id);
     act('select', {session_id:item.id, message_id:hit ? hit.message_id : ''});
 }
 
 function openResult(item, anchor) {
     if (item.kind === 'archived' || item.team) chatMenu(anchor, item);
-    else selectResult(item);
+    else selectResult(item, anchor === search ? host.querySelector('.key-active') : anchor.closest('.list-item'));
 }
 
 const rowKey = item => item.kind + (item.zone ? ':' + item.zone : '') + ':' + item.id;
@@ -238,6 +254,7 @@ const list = kit.list(host, {
     },
 });
 host.addEventListener('scroll', () => {
+    clearPress();
     if (slidingRow) stopCaptionSlide(slidingRow);
     host.classList.add('scrolling');
     scheduleResizeColumns();
@@ -573,43 +590,55 @@ function nameOf(project) {
     return Object.hasOwn(prefs.aliases, project) ? prefs.aliases[project] : project;
 }
 
-function matches(...fields) {
-    return fields.some(field => field && field.toLowerCase().includes(query));
+// 摘要中定位命中文字、合并空白和生成项目路径，只对实际挂载的结果做。
+function searchDetail(item) {
+    const snippet = item.desc.replace(/\s+/g, ' ');
+    const offset = item.term ? snippet.toLowerCase().indexOf(item.term) : -1;
+    const preview = offset > 6 ? '…' + snippet.slice(offset - 5) : snippet;
+    const context = [item.projectName, item.contextLabel].filter(Boolean).join(' · ');
+    const parts = item.bodyHit || offset >= 0 ? [preview, context] : [context, preview];
+    return parts.filter(Boolean).join(' · ');
 }
 
-// 搜索结果按会话去重，团队成员可独立进入。标题优先，同一档保留原始时间顺序。
+// 搜索结果按会话去重，团队成员可独立进入。同一档按时间顺序追加，不重新排序。
 function searchRows() {
     const filtered = state.filter !== state.filterAll;
     const archive = state.tab === 'archived';
-    const results = [];
+    const groups = [[], [], [], [], []];
     const seen = new Set();
+    const projects = new Map();
+    let keepActive = false;
     function add(row, parent) {
         if (statusFilter && !(statusFilter === 'unread' ? row.unread : stateKind(row.state) === statusFilter)) return;
         const project = parent.project;
-        const name = parent.temp ? '临时会话' : nameOf(project);
+        let info = projects.get(project);
+        if (!info) {
+            const name = nameOf(project);
+            info = {name, matched: !!query && (project.toLowerCase().includes(query) || name.toLowerCase().includes(query))};
+            projects.set(project, info);
+        }
         const member = row !== parent;
         const title = member ? row.name : row.title;
         const hit = contentHits.get(row.session_id);
         const desc = hit?.snippet || (member ? row.title : row.desc) || '';
-        const text = title.toLowerCase();
         let rank = 0;
-        if (query && text !== query) {
-            if (text.startsWith(query)) rank = 1;
+        if (query) {
+            const text = title.toLowerCase();
+            if (text === query) rank = 0;
+            else if (text.startsWith(query)) rank = 1;
             else if (text.includes(query)) rank = 2;
-            else if (hit || matches(desc, parent.branch)) rank = 3;
-            else if (matches(project, name, parent.title)) rank = 4;
+            else if (hit || desc.toLowerCase().includes(query) || parent.branch?.toLowerCase().includes(query)) rank = 3;
+            else if ((parent.temp ? '临时会话'.includes(query) || project.toLowerCase().includes(query) : info.matched)
+                || (member && parent.title.toLowerCase().includes(query))) rank = 4;
             else return;
         }
         if (seen.has(row.id)) return;
         seen.add(row.id);
-        // 正文片段最多有 80 字前缀；窄侧栏优先露出实际匹配位置。
-        const snippet = desc.replace(/\s+/g, ' ');
-        const offset = query ? snippet.toLowerCase().indexOf(query) : -1;
-        const preview = offset > 6 ? '…' + snippet.slice(offset - 5) : snippet;
-        const context = [name, member ? parent.title : parent.branch].filter(Boolean).join(' · ');
-        const detail = hit || offset >= 0 ? [preview, context] : [context, preview];
-        results.push({...row, title, desc, project, rank, detail:detail.filter(Boolean).join(' · '),
-            kind:archive ? 'archived' : member ? 'member' : 'history', flat:true, zone:'search'});
+        const item = {...row, title, desc, project, rank, term:query, bodyHit:!!hit,
+            projectName:parent.temp ? '临时会话' : info.name, contextLabel:member ? parent.title : parent.branch,
+            kind:archive ? 'archived' : member ? 'member' : 'history', flat:true, zone:'search'};
+        groups[rank].push(item);
+        if (activeKey && !keepActive && rowKey(item) === activeKey) keepActive = true;
     }
     for (const row of state.rows) {
         if (archiving.has(row.id)) continue;
@@ -618,8 +647,8 @@ function searchRows() {
             for (const member of row.members) add(member, row);
         } else add(row, row);
     }
-    if (query) results.sort((a,b) => a.rank - b.rank);
-    if (!results.some(item => rowKey(item) === activeKey)) activeKey = results.length ? rowKey(results[0]) : '';
+    const results = query ? groups[0].concat(groups[1], groups[2], groups[3], groups[4]) : groups[0];
+    if (!keepActive) activeKey = results.length ? rowKey(results[0]) : '';
     clearStatus.hidden = !statusFilter;
     clearStatus.firstChild.textContent = statusFilter ? statusNames[statusFilter] + ' ×' : '';
     filterButton.classList.toggle('filtered', !!statusFilter);
@@ -1203,9 +1232,13 @@ function updateRow(node, item) {
         setRowState(node, b, parts, item);
         return true;
     }
-    if (parts.detail && parts.detail.dataset.full !== item.detail) {
-        parts.detail.textContent = item.detail;
-        parts.detail.dataset.full = item.detail;
+    if (parts.detail) {
+        const detail = searchDetail(item);
+        if (parts.detail.dataset.full !== detail) {
+            parts.detail.textContent = detail;
+            parts.detail.dataset.full = detail;
+            parts.detail._fitSig = '';
+        }
     }
     if (parts.title !== item.title) {
         b.setAttribute('aria-label', item.title);
@@ -1239,6 +1272,7 @@ function chatRecycleKey(item, node) {
 
 function renderRow(node, item) {
     const prev = node._item;
+    if (pressRow === node && prev && prev.id !== item.id) clearPress();
     // 仅滚动回收会让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
     if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
@@ -1371,7 +1405,7 @@ function renderRow(node, item) {
         node.onpointerdown = e => beginDrag(e, node._item);
     } else if (item.kind === 'member' && item.zone !== 'search') {
         const b = control(item.name,null,() => {
-            selectResult(item);
+            selectResult(item, node);
         },'member-row');
         b.title = [item.name,item.desc,item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
         b.lastChild.dataset.fit = '';
@@ -1508,7 +1542,7 @@ function renderChat(node,item) {
             draw();
         } else if (cur.kind === 'archived') chatMenu(b, cur);
         else {
-            selectResult(cur);
+            selectResult(cur, node);
         }
     }, item.pinned || item.path || item.flat ? 'pick' : 'pick indent');
     b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
@@ -1518,7 +1552,7 @@ function renderChat(node,item) {
     let detail = null;
     if (item.zone === 'search') {
         const lines = el('span', 'result-lines');
-        detail = fit(item.detail, 'result-detail', true);
+        detail = fit(searchDetail(item), 'result-detail', true);
         lines.append(caption, detail);
         b.replaceChild(lines, b.lastChild);
     } else b.replaceChild(caption, b.lastChild);

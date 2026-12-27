@@ -6,7 +6,6 @@ from PyQt5.QtWidgets import (
     QButtonGroup,
     QFrame,
     QHBoxLayout,
-    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -16,6 +15,7 @@ from PyQt5.QtWidgets import (
 from .config import qconfig
 from .controls import BodyLabel, CaptionLabel, PushButton, SwitchButton, TransparentToolButton, _draw_chevron, _Styled
 from .icon import IconWidget
+from .selection import RadioButton
 
 
 class SimpleCardWidget(QFrame):
@@ -256,7 +256,7 @@ class OptionsSettingCard(ExpandSettingCard):
         self.choiceLabel = BodyLabel(self.card)
         self.addWidget(self.choiceLabel)
         for option, text in zip(configItem.options, texts or configItem.options):
-            button = QRadioButton(str(text), self.view)
+            button = RadioButton(str(text), self.view)
             button.setProperty(self.configName, option)
             self.buttonGroup.addButton(button)
             self.viewLayout.addWidget(button)

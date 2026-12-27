@@ -40,20 +40,20 @@ def _plugin_control(host: Any, ctx: Any = None):
         from ..dependencies import extensions_host
 
         def reload(name: str, action=None, *, wait=True, timeout=25.0) -> bool:
-            from ..dependencies import host_service, extensions_host
+            from ..dependencies import host_service
 
-            return extensions_host.run_on_main_thread(
+            return plugin_host.dispatch_control(
+                ctx,
                 lambda: host_service().reload_plugin_targeted(name, action=action),
                 wait=wait,
                 timeout=timeout,
             )
 
         def unload_ui(name: str, *, timeout=15.0) -> bool:
-            from ..dependencies import extensions_host
             from ..dependencies import frontend_plugins
 
-            return not frontend_plugins or extensions_host.run_on_main_thread(
-                lambda: frontend_plugins.unload(name), wait=True, timeout=timeout
+            return not frontend_plugins or plugin_host.dispatch_control(
+                ctx, lambda: frontend_plugins.unload(name), wait=True, timeout=timeout
             )
 
         def stop_gateways(name: str, *, wait=False) -> None:

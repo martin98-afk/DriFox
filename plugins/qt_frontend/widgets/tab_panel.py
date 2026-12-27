@@ -91,23 +91,6 @@ from .workspace_tree import (
 )
 
 
-def _detach_native_hover_tooltip(widget) -> None:
-    """摘掉全局自绘 hover tooltip filter（保留 toolTip 文本本身）
-
-    标签页改用专用信息卡（tab_hover_card）承载悬浮提示：全局 filter 会在
-    同一位置再弹一个系统风格气泡，与卡片同屏双弹。toolTip 文本保留，
-    供无障碍读取与既有测试断言。
-    """
-    try:
-        from .simple_hover_tooltip import _filters
-
-        f = _filters.pop(id(widget), None)
-        if f is not None:
-            widget.removeEventFilter(f)
-    except Exception:
-        pass
-
-
 def _stable_text_hue(text: str) -> int:
     """文本 → 稳定色相（0-359）：md5 替代内置 hash（进程级随机化致重启变色）"""
     return int(hashlib.md5(text.encode("utf-8")).hexdigest(), 16) % 360
@@ -921,15 +904,9 @@ class TabItem(_SidebarRow):
         # 点击抑制：点击本行后本次悬停不再弹卡（用户已选中该行，卡片属于事后干扰）。
         # 只在「移出整行」或「行被隐藏」时解除，重新进入即恢复纯 hover 行为。
         self._hover_suppressed = False
-        self._hover_timer = QTimer(self)
-        self._hover_timer.setSingleShot(True)
-        self._hover_timer.setInterval(800)
-        self._hover_timer.timeout.connect(self._show_hover_card)
-        # 收起延迟：光标从行内移到卡片上（跨 8px 间隙）时不至于闪断
-        self._hide_timer = QTimer(self)
-        self._hide_timer.setSingleShot(True)
-        self._hide_timer.setInterval(140)
-        self._hide_timer.timeout.connect(self._maybe_hide_hover_card)
+        # 首次悬停才建表，显示与跨间隙收起互斥。
+        self._hover_timer = None
+        self._hover_pending = False
         self._setup_ui()
         # 团队模式下标题隐藏、角色名（_capsule_label）接管文本区，两者都要监听
         for _w in (self._icon_widget, self._title_label):
@@ -952,8 +929,8 @@ class TabItem(_SidebarRow):
 
         # 图标 — _TabProjectIcon 直接 QPainter 绘制圆角矩形+文字，与 _SquareAvatar 一致
         self._icon_widget = _TabProjectIcon(self, size=self._icon_size)
+        self._icon_widget._uses_hover_card = True
         self._icon_widget.setToolTip(self._title)
-        _detach_native_hover_tooltip(self._icon_widget)
         self._apply_project_to_icon()
         layout.addWidget(self._icon_widget)
         # 外框恒留状态环位（折叠/展开都画环），方块尺寸由 block_inset 恒定
@@ -972,6 +949,7 @@ class TabItem(_SidebarRow):
         # 可丢信息），保证关闭按钮始终可见；悬停时全文横向滚动播放，
         # 不必再靠 tooltip 遮住行内容（全局开关 UI/HoverScrollText 可关）
         self._title_label = _ElidedLabel(self._title, self._body, elide_mode=Qt.ElideRight, hover_scroll=True)
+        self._title_label._uses_hover_card = True
         body_layout.addWidget(self._title_label)
 
         layout.addWidget(self._body, 1)
@@ -1096,6 +1074,7 @@ class TabItem(_SidebarRow):
         label.setVisible(False)
         label.setFixedHeight(20)
         self._capsule_label = label
+        label._uses_hover_card = True
         self.layout().insertWidget(self.layout().indexOf(self._body), label)
         label.installEventFilter(self)
         self._apply_title_style()
@@ -1225,6 +1204,8 @@ class TabItem(_SidebarRow):
         self.update()
 
     def set_title(self, title: str):
+        if self._title == title:
+            return
         self._title = title
         self._title_label.setText(title)
         if self._compact and not self._project_initials and not self._team_mode:
@@ -1244,8 +1225,8 @@ class TabItem(_SidebarRow):
             if role:
                 title = f"{role} · {title}"
         if not self._compact:
-            self._icon_widget.setToolTip(title)
-            _detach_native_hover_tooltip(self._icon_widget)
+            if self._icon_widget.toolTip() != title:
+                self._icon_widget.setToolTip(title)
             return
         if self._stream_error:
             state = "上次运行出错"
@@ -1258,7 +1239,6 @@ class TabItem(_SidebarRow):
         else:
             state = ""
         self._icon_widget.setToolTip(f"{title}\n{state}" if state else title)
-        _detach_native_hover_tooltip(self._icon_widget)
 
     # ── hover 信息卡（专用浮层，替代系统 tooltip）──────────────
 
@@ -1275,17 +1255,31 @@ class TabItem(_SidebarRow):
         ):
             t = event.type()
             if t in (QEvent.Enter, QEvent.HoverEnter):
-                self._hide_timer.stop()
-                # 点击后的抑制期内不重新起表（行内 icon→title 的子控件切换
-                # 也会发 Enter，不能让它把抑制顶掉）
-                if not self._hover_suppressed:
-                    self._hover_timer.start()
+                self._schedule_hover_card(True)
             elif t in (QEvent.Leave, QEvent.HoverLeave):
-                self._hover_timer.stop()
-                self._hide_timer.start()
+                self._schedule_hover_card(False)
             elif t == QEvent.ToolTip:
                 return True  # 拦截原生 tooltip：本行改用专用信息卡
         return super().eventFilter(obj, event)
+
+    def _schedule_hover_card(self, show: bool) -> None:
+        # 未弹出过信息卡时，快速划过只需取消显示，不必再起收起计时器。
+        if self._hover_suppressed or (not show and self._hover_card is None):
+            if self._hover_timer is not None:
+                self._hover_timer.stop()
+            return
+        if self._hover_timer is None:
+            self._hover_timer = QTimer(self)
+            self._hover_timer.setSingleShot(True)
+            self._hover_timer.timeout.connect(self._on_hover_timeout)
+        self._hover_pending = show
+        self._hover_timer.start(800 if show else 140)
+
+    def _on_hover_timeout(self):
+        if self._hover_pending:
+            self._show_hover_card()
+        else:
+            self._maybe_hide_hover_card()
 
     def _cursor_over_card(self) -> bool:
         """光标是否落在信息卡上（卡片在侧栏右侧，鼠标可移过去读）"""
@@ -1319,8 +1313,8 @@ class TabItem(_SidebarRow):
         「纯 hover 才显示」。解除点在 leaveEvent / hideEvent，重新进入照常弹。
         """
         self._hover_suppressed = True
-        self._hover_timer.stop()
-        self._hide_timer.stop()
+        if self._hover_timer is not None:
+            self._hover_timer.stop()
         self._hide_hover_card()
 
     def _show_hover_card(self) -> None:
@@ -2049,8 +2043,7 @@ class TabItem(_SidebarRow):
         # 移出 Tab 时若处于关闭确认态：取消确认（防止悬停残留误删）
         self._cancel_close_confirm()
         # 整行移出：起收起延迟（光标可能正移向右侧卡片）
-        self._hover_timer.stop()
-        self._hide_timer.start()
+        self._schedule_hover_card(False)
         # 移出即解除点击抑制：再次进入属于纯 hover，卡片照常弹
         self._hover_suppressed = False
         if self._tree_row:
@@ -2076,8 +2069,8 @@ class TabItem(_SidebarRow):
         super().hideEvent(event)
         # 行被隐藏（切树模式 / 团队折叠 / 列表重建）→ 卡片必须同步消失，
         # 否则会留在屏幕上指向一个已不可见的行
-        self._hover_timer.stop()
-        self._hide_timer.stop()
+        if self._hover_timer is not None:
+            self._hover_timer.stop()
         self._hide_hover_card()
         self._cancel_close_confirm()
         close = self.__dict__.get("_close_btn")
@@ -3836,16 +3829,19 @@ class TabPanel(QWidget):
             project_initials=state._project_initials,
             project_color=state._project_color,
         )
-        item._project_text_color = state._project_text_color
-        item._apply_project_to_icon()
+        if state._project_text_color:
+            item._project_text_color = state._project_text_color
+            item._apply_project_to_icon()
         if state._role_text:
             item.set_capsule(state._role_text, state._capsule_color)
         item.set_team_mode(state._team_mode)
         item.set_unified_title(state._unified_title)
         item.set_member_time(state._member_time_text)
         item.set_pinned(state._pinned)
-        item.set_streaming(state._streaming, state._stream_error)
-        item.set_question(state._question)
+        if state._streaming or state._stream_error:
+            item.set_streaming(state._streaming, state._stream_error)
+        if state._question:
+            item.set_question(True)
         item.set_unread(state._unread)
         item.set_compact(self._collapsed)
         item.set_selected(state._selected)
@@ -3881,7 +3877,8 @@ class TabPanel(QWidget):
     ) -> int:
         """Web 历史页和团队成员只登记状态，原生列表按需创建行。"""
         idx = len(self._items)
-        if team_id or not self._native_rows_active():
+        # 批量恢复时先收齐标题、项目图标与状态，结束后按最终值创建可见行。
+        if team_id or not self._native_rows_active() or (self._batch_adding() and icon is None):
             item = _TabState(
                 _team_mode=bool(team_id),
                 _title=title,

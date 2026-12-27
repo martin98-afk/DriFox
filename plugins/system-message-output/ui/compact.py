@@ -38,7 +38,17 @@ html.chart-dark .dfx-context-activity[data-state=interrupted] > summary > span {
  /* 首槽 22px、槽到文字 6px，左侧不留 padding：整个折叠框贴正文左缘，
     标题图标槽中心（11px）由组内容竖线承接（见 group_dom GROUP_CSS）。
     间距一律用 margin：Qt WebEngine 5.15(Chromium 83) 布局层不支持 flex gap。 */
- padding:4px 10px 4px 0; margin:2px 0; }
+ padding:4px 10px 4px 0; margin:2px 0; border-radius:var(--r-sm); }
+#content-placeholder > .dfx-group-button:hover { background-color:var(--accent-soft); }
+#content-placeholder > .dfx-group-button:active { background-color:var(--accent-soft-strong); }
+body.dfx-key-focus #content-placeholder > .dfx-group-button:focus {
+ outline:2px solid var(--accent); outline-offset:-2px; }
+@media(prefers-reduced-motion:no-preference) {
+ html:not([data-reduce-motion]) #content-placeholder > .dfx-group-button {
+   transition:background-color 120ms ease-out; }
+}
+html[data-reduce-motion] .dfx-group-button::before,
+html[data-reduce-motion] .dfx-group-button::after { transition:none !important; }
 /* 首槽固定 22px：箭头/图标无论多大都占同一格，后面文字左缘才稳定。
    箭头/图标自身宽 .38em / 1em，两侧 margin 各补一半余量 → 总占位恒为 22px。 */
 .dfx-group-button:not([data-group-complete])::before, .dfx-group-button[data-group-complete]::after {

@@ -34,8 +34,8 @@ def _format_cost_number(value) -> str:
     return str(value)
 
 
-def _model_row(model, provider, selected, index):
-    caps = model_metadata.resolve_capabilities_for_model(model, provider)
+def _model_row(model, provider, selected, index, resolve=None):
+    caps = (resolve or model_metadata.resolve_capabilities_for_model)(model, provider)
     cost = caps.get("cost") or {}
     prices = [_format_cost_number(cost.get(k)) or "—" for k in ("input", "output", "cache_read")]
     note = (caps.get("note") or "").strip()
@@ -279,6 +279,24 @@ class ModelSelectorCardContent(QWidget):
         self, provider_models, current_provider, current_model, display_to_provider_name=None, *, loading=False
     ):
         self._catalog_timer.stop()
+        with model_metadata.model_display_batch() as resolve:
+            groups, choices, self._icons, empty_provider = self._build_catalog(
+                provider_models, current_provider, current_model, display_to_provider_name, resolve
+            )
+        if groups:
+            empty_provider = ""
+        state_changed = loading != self._loading or empty_provider != self._empty_provider
+        if groups != self._groups or state_changed:
+            self._revision += 1
+            self._loading = loading
+            if state_changed or not _same_catalog(self._groups, groups):
+                self._catalog_revision = self._revision
+            self._empty_provider = empty_provider
+            self._groups, self._choices = groups, choices
+            self._push(reset=False)
+
+    @staticmethod
+    def _build_catalog(provider_models, current_provider, current_model, display_to_provider_name, resolve):
         names = display_to_provider_name or {}
         current_key = current_model.strip().casefold() if current_model else ""
         groups, choices, icons = [], [], []
@@ -294,23 +312,12 @@ class ModelSelectorCardContent(QWidget):
                     continue
                 seen.add(key)
                 selected = display == current_provider and key == current_key
-                rows.append(_model_row(model, provider, selected, len(choices)))
+                rows.append(_model_row(model, provider, selected, len(choices), resolve))
                 choices.append((display, model))
             if rows:
                 groups.append({"name": display, "icon": _provider_icon_uri(provider), "models": rows})
                 icons.append(provider)
-        self._icons = icons
-        if groups:
-            empty_provider = ""
-        state_changed = loading != self._loading or empty_provider != self._empty_provider
-        if groups != self._groups or state_changed:
-            self._revision += 1
-            self._loading = loading
-            if state_changed or not _same_catalog(self._groups, groups):
-                self._catalog_revision = self._revision
-            self._empty_provider = empty_provider
-            self._groups, self._choices = groups, choices
-            self._push(reset=False)
+        return groups, choices, icons, empty_provider
 
     def _push(self, *, reset):
         if not self._ready or not self.isVisible():

@@ -459,12 +459,14 @@ class ProviderEditWebCard(QWidget):
     def _candidates(self) -> list:
         """候选模型：词典 ∪ 拉取结果 ∪ 被过滤项，排除已在主列表的"""
         merged = constants.get_merged_provider_models().get(self._provider_type, []) or []
-        names = []
+        seen = set(self._models)
+        candidates = []
         for group in (merged, self._fetched_models, self._filtered_out_models):
             for name in group or []:
-                if name and name not in self._models and name not in names:
-                    names.append(name)
-        return [{"name": n, "reason": ""} for n in names]
+                if name and name not in seen:
+                    seen.add(name)
+                    candidates.append({"name": name, "reason": ""})
+        return candidates
 
     # ── 表单读写 ────────────────────────────────────
 
@@ -553,20 +555,23 @@ class ProviderEditWebCard(QWidget):
         elif action.startswith("pe:model:batch:"):
             self._batch_models(action)
 
-    def _refresh_models_js(self) -> None:
-        self._section.call_js("__setModels", self._model_items())
+    def _refresh_models_js(self, *, update_candidates: bool = True) -> None:
+        candidates = self._candidates() if update_candidates else None
+        self._section.call_js("__setModels", self._model_items(), candidates)
+
+    def _prepend_models(self, names: list) -> list:
+        """保留逐项头插的显示顺序，批量拉取时只移动一次原列表。"""
+        existing = set(self._models)
+        added = [name for name in dict.fromkeys(names) if name not in existing]
+        self._models[:0] = reversed(added)
+        return added
 
     def _add_models(self, raw: str) -> None:
         from ...model_list_edit_dialog import _split_model_input
 
-        added = 0
-        for name in _split_model_input(raw):
-            if name in self._models:
-                continue
-            self._models.insert(0, name)
-            self._disabled.discard(name)
-            added += 1
+        added = self._prepend_models(_split_model_input(raw))
         if added:
+            self._disabled.difference_update(added)
             self._refresh_models_js()
 
     def _remove_model(self, name: str) -> None:
@@ -593,18 +598,25 @@ class ProviderEditWebCard(QWidget):
         if not op or not names:
             return
         if op == "enable":
-            for n in names:
-                self._disabled.discard(n)
+            self._disabled.difference_update(names)
         elif op == "disable":
-            for n in names:
-                if n in self._models:
-                    self._disabled.add(n)
+            self._disabled.update(set(names).intersection(self._models))
         elif op == "delete":
-            for n in names:
-                if n in self._models:
-                    self._models.remove(n)
-                self._disabled.discard(n)
-        self._refresh_models_js()
+            # 旧配置可能有同名行，仍按勾选次数删除。
+            from collections import Counter
+
+            remaining = Counter(names)
+            kept = []
+            for name in self._models:
+                if remaining[name]:
+                    remaining[name] -= 1
+                else:
+                    kept.append(name)
+            self._models[:] = kept
+            self._disabled.difference_update(names)
+        else:
+            return
+        self._refresh_models_js(update_candidates=op == "delete")
 
     def _edit_caps(self, name: str) -> None:
         """能力声明编辑：沿用 Qt 弹窗，保存后只刷新该行 meta"""
@@ -623,7 +635,7 @@ class ProviderEditWebCard(QWidget):
             updated = model_declarations.apply_protocol_entry(updated, self._provider_def_name(), name, dialog.protocol_entry)
             settings.set(settings.llm_model_overrides, updated, save=True)
             self._caps_cache.pop(name, None)
-            self._refresh_models_js()
+            self._refresh_models_js(update_candidates=False)
         except Exception as e:  # noqa: BLE001
             logger.opt(exception=True).warning(f"[ProviderEditWeb] 能力声明编辑失败: {e}")
 
@@ -709,11 +721,7 @@ class ProviderEditWebCard(QWidget):
         from ....dependencies import model_discovery
 
         self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_OK}
-        added = 0
-        for name in self._fetched_models:
-            if name not in self._models:
-                self._models.insert(0, name)
-                added += 1
+        added = len(self._prepend_models(self._fetched_models))
         self._refresh_models_js()
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ...tab_manager_window import TabManagerWindow

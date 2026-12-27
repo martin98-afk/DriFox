@@ -46,6 +46,8 @@ def loopback(project, root, *, handoff=False, subagent=False, mailbox=False, con
 
         def do_POST(self):
             requests.append(self.path)
+            if len(requests) == 2 and not (subagent or mailbox or context):
+                write(root / "both-started", "yes")
             return super().do_POST()
 
     for name in ("fake_llm.py", "verify_zero_stream.py"):
@@ -214,6 +216,37 @@ def drive_stream(app, root):
     box.insertPlainText("第二条草稿，尚未发送")
     tm.grab().save(str(root / "stage-stream.png"))
     write(data / "inbox", "yes")
+    # 保持 Python 语法和注册函数合法，只漏掉已声明的会话命令，验证跨入口原子拒绝。
+    from drifox_zero.loaders.live_source import reload_status
+
+    engine = "conversation_engine"
+    entry = root / "plugins" / engine / "services/__init__.py"
+    original = entry.read_text(encoding="utf-8")
+    incomplete = original.replace('        services.provide("session_command", _command)', "")
+    assert incomplete != original and entry in _sources
+    previous = registry._service_modules[engine]
+    generation = reload_status(engine).get("generation", 0)
+    yield from wait(lambda: (root / "both-started").exists(), "both requests in flight")
+    background = registry._entries["session.background", "ui"]
+    write(entry, incomplete)
+    yield from wait(lambda: reload_status(engine).get("error_type") == "ServiceContractError", "partial entry rejected")
+    assert registry._service_modules[engine] is previous and chat._is_streaming
+    assert reload_status(engine)["generation"] == generation
+    assert reload_status(engine)["symbol"] == "service.conversation_engine:session_command"
+    write(
+        entry,
+        original.replace(
+            '        services.provide("session_command", _command)',
+            '        services.provide("session_command", _command)\n'
+            '        services.provide("stream_probe", lambda: 42)',
+        ),
+    )
+    yield from wait(lambda: reload_status(engine).get("generation", 0) > generation, "service recovered")
+    receipt = reload_status(engine)
+    assert receipt["services"] and receipt["prepared"] and registry._service_modules[engine] is not previous
+    assert registry._entries["session.background", "ui"] is background
+    assert registry.has("service.conversation_engine:stream_probe", "runtime")
+    assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
     updated = (
         source.replace("发送（Enter）", "运行中热更")
         .replace("new_height = max(44, min(300, content_height))", "new_height = max(77, min(300, content_height))")
@@ -279,6 +312,7 @@ def drive_stream(app, root):
                 stored=stored(session),
                 im=len(response),
                 im_stored=stored(im_session),
+                service_recovered_while_streaming=True,
                 distinct_sessions=True,
                 distinct_turns=True,
                 reply_metadata_preserved=True,

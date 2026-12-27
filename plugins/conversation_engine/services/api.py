@@ -343,6 +343,7 @@ def _model_metadata():
         "DECLARED_CAPABILITY_KEYS",
         "apply_model_defaults",
         "get_model_capabilities",
+        "model_display_batch",
         "normalize_reasoning_effort",
         "resolve_capabilities_for_model",
         "resolve_context_limit",

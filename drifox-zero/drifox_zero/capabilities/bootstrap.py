@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 from contextlib import ExitStack
-from functools import cache
 from threading import RLock
 from types import ModuleType
 
@@ -12,6 +11,7 @@ from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.registry import CapabilityRegistry, _ProviderBatch
 from drifox_zero.distribution import bundled, read_system, root, surfaces
 from drifox_zero.loaders._entrypoint import call_entry, execute_entry
+from drifox_zero.loaders._source_file import read_source
 
 _lock = RLock()
 _READY: dict[str, object] = {}
@@ -42,10 +42,19 @@ class SystemServices:
 
     def interface(self, action, factory):
         """只导出具名成员。每一代只初始化一次，工厂不得返回完整实现模块。"""
-        resolve = cache(factory)
+        if not callable(factory):
+            raise TypeError("接口工厂必须可调用")
+        resolve = None
 
         def member(name):
-            return resolve()(name)
+            nonlocal resolve
+            # 绝大多数接口在本代未被读取。只缓存成功创建的解析器，不为每项分配缓存包装器。
+            if resolve is None:
+                lookup = factory()
+                if not callable(lookup):
+                    raise TypeError("接口工厂必须返回成员查询函数")
+                resolve = lookup
+            return resolve(name)
 
         self.provide(action, member)
 
@@ -59,7 +68,52 @@ class SystemServices:
         self.batch.register(cid, lambda _: callback, surface=self.surface, owner=self.plugin)
 
 
-def _entry(name: str) -> ModuleType:
+class ServiceContractError(ValueError):
+    """合法的 Python 入口漏掉了已在使用的分发契约。"""
+
+    def __init__(self, surface, cid, alias=""):
+        self.surface = surface
+        self.cid = cid
+        super().__init__(f"{surface} 入口缺少 {cid}" + (f" 的原绑定 {alias}" if alias else ""))
+
+
+def _required_runtime(name, cid, registry):
+    # 只有出现缺项才检查消费者。沿用当前生效的授权，允许先迁移调用方、再撤掉旧服务。
+    manifests = bundled()
+    for consumer, info in manifests.items():
+        if consumer in registry._service_disabled:
+            continue
+        if cid in registry._runtime_policies.get(consumer, info.get("capabilities", ())):
+            return True
+    declarations = manifests[name]["system_services"]
+    action = cid.partition(":")[2]
+    return (
+        action == declarations.get("refresh")
+        or (action == "initialize" and bool(declarations.get("initialize")))
+        or action in declarations.get("extensions", {}).values()
+        or action in declarations.get("entries", {}).values()
+        or action in declarations.get("implements", {}).values()
+        or any(binding.partition(".")[0] == action for binding in declarations.get("sdk", {}).values())
+    )
+
+
+def _check_contracts(registry, updates):
+    # 只比较已成功发布的固定契约。动态服务仍可按需撤回，显式停用不受此检查影响。
+    for group, batch in updates.items():
+        previous = registry._service_batches.get(group)
+        if previous is None:
+            continue
+        name, surface = group
+        for cid, _ in previous.entries.keys() - batch.entries.keys():
+            if catalog.OWNERS.get(cid) == name or (surface == "runtime" and _required_runtime(name, cid, registry)):
+                raise ServiceContractError(surface, cid)
+        for key, (cid, _) in previous.aliases.items():
+            binding = batch.aliases.get(key)
+            if catalog.OWNERS.get(cid) == name and (not binding or binding[0] != cid):
+                raise ServiceContractError(surface, cid, key[0])
+
+
+def _entry(name: str, candidate=None) -> ModuleType:
     directory = root() / "plugins" / name
     read_system(directory)
     source = directory / "services/__init__.py"
@@ -68,7 +122,13 @@ def _entry(name: str) -> ModuleType:
         raise ImportError(str(source))
     module = importlib.util.module_from_spec(spec)
     # 不依赖 mtime 的秒级精度。入口既不覆盖已发布模块，也不在试载时对外执行注册。
-    execute_entry(compile(source.read_bytes(), str(source), "exec", dont_inherit=True), module)
+    if candidate is None:
+        code = compile(read_source(source), str(source), "exec", dont_inherit=True)
+    else:
+        code = candidate.entry_code
+        if code is None or code.co_filename != str(source) or read_source(source) != candidate.source:
+            raise RuntimeError(f"{name} 服务入口已改变，放弃本次试载")
+    execute_entry(code, module)
     if not callable(getattr(module, "register_system", None)):
         raise TypeError(f"系统插件 {name} 缺少 register_system")
     return module
@@ -110,26 +170,37 @@ def ensure_runtime() -> None:
     _ensure("runtime")
 
 
-def reload_system(name: str, *, enabled: bool = True) -> bool:
+def reload_system(name: str, *, enabled: bool = True, _candidate=None, _entry_only=False) -> bool:
     """只替换这一插件已启动的入口。失败保留旧批次，停用后 ensure 不会偷偷补回。"""
     registry = CapabilityRegistry.get_instance()
     with ExitStack() as cleanup, _lock:
         if name not in bundled() and name not in registry._service_modules:
             return False
         generation = registry._bootstrap_token
-        module = _entry(name) if enabled else None
+        prior = registry._service_modules.get(name)
+        module = _entry(name, _candidate) if enabled else None
         updates = {
             (name, side): _prepare(module, name, side) if module is not None else None
             for side, token in _READY.items()
             if token is generation
         }
-        registry.replace_services(updates, generation=generation, cleanup=cleanup)
-        if module is not None:
-            registry._service_modules[name] = module
-            registry._service_disabled.discard(name)
-        else:
-            registry._service_modules.pop(name, None)
-            registry._service_disabled.add(name)
+        if _candidate is not None:
+            if read_source(root() / "plugins" / name / "services/__init__.py") != _candidate.source:
+                raise RuntimeError(f"{name} 注册期间入口再次保存，放弃本次发布")
+        with registry._lock:
+            if registry._service_modules.get(name) is not prior:
+                raise RuntimeError(f"{name} 注册期间服务已换代")
+            if enabled:
+                _check_contracts(registry, updates)
+            registry.replace_services(
+                updates, generation=generation, cleanup=cleanup, retain_identical=_entry_only and _candidate is not None
+            )
+            if module is not None:
+                registry._service_modules[name] = module
+                registry._service_disabled.discard(name)
+            else:
+                registry._service_modules.pop(name, None)
+                registry._service_disabled.add(name)
     return True
 
 

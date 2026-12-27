@@ -252,3 +252,69 @@ def test_animation_fit_change_with_same_file(tm, monkeypatch):
         tm._apply_region_animation("window", tm, {"animation": {**ANIM, "fit": fit, "position": pos}})
         assert tm._window_anim_layer.cfg["animation"]["fit"] == fit
         assert tm._window_anim_layer.cfg["animation"]["position"] == pos
+
+
+def test_large_background_worker_shares_decode_and_ignores_removed_label(tm, qtbot, monkeypatch, tmp_path):
+    import threading
+
+    from PyQt5.QtCore import QCoreApplication, QEvent
+    from PyQt5.QtGui import QImage
+
+    from plugins.qt_frontend.widgets import area_background as bg
+
+    path = str(tmp_path / "large.png")
+    image = QImage(900, 600, QImage.Format_ARGB32)
+    image.fill(0xFF3366AA)
+    assert image.save(path)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    original = bg._premultiply_opacity
+
+    def slow(source, opacity):
+        calls.append(threading.current_thread())
+        started.set()
+        release.wait(5)
+        return original(source, opacity)
+
+    monkeypatch.setattr(bg, "_premultiply_opacity", slow)
+    cfg = {"image": path, "opacity": 0.72}
+    try:
+        tm._apply_area_bg("sidebar", tm._tab_frame, cfg)
+        tm._apply_area_bg("chat_area", tm._chat_frame, cfg)
+        assert started.wait(2)
+        assert len(calls) == 1 and calls[0] is not threading.main_thread()
+        assert tm._sidebar_bg_label.pixmap() is None
+        tm._apply_area_bg("sidebar", tm._tab_frame, {"color": "#fff"})
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: tm._chat_area_bg_label.pixmap() is not None, timeout=5000)
+    assert tm._sidebar_bg_label.pixmap() is None
+    pix = tm._chat_area_bg_label.pixmap()
+    assert pix.toImage().pixelColor(10, 10).alpha() == 184
+    tm._apply_area_bg("sidebar", tm._tab_frame, cfg)
+    assert tm._sidebar_bg_label.pixmap().cacheKey() == pix.cacheKey()
+    assert len(calls) == 1
+
+
+def test_replacing_pending_wallpaper_does_not_cache_old_pixels(qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtGui import QImage
+    from PyQt5.QtWidgets import QLabel
+
+    from plugins.qt_frontend.widgets import area_background as bg
+
+    path = tmp_path / "wallpaper.png"
+    image = QImage(900, 600, QImage.Format_ARGB32)
+    image.fill(0xFF3366AA)
+    assert image.save(str(path))
+    label = QLabel()
+    qtbot.addWidget(label)
+    version = 1
+    monkeypatch.setattr(bg, "_version", lambda _: version)
+    bg.apply_area_image(label, str(path), 1.0)
+    assert bg._pool.waitForDone(3000)
+    version = 2
+    image.fill(0xFF119933)
+    assert image.save(str(path))
+    qtbot.waitUntil(lambda: label.pixmap() is not None, timeout=5000)
+    assert label.pixmap().toImage().pixelColor(0, 0).name() == "#119933"

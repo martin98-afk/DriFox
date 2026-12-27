@@ -48,7 +48,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from drifox_zero.sdk import AppIcon
+from drifox_zero.sdk import Animations, AppIcon
 from drifox_zero.sdk import caps_for
 
 icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
@@ -542,7 +542,6 @@ def _get_dir_icon() -> QIcon:
     return icons.FOLDER.qicon()
 
 
-
 # ══════════════════════════════════════════════════════════
 # 数据节点
 # ══════════════════════════════════════════════════════════
@@ -740,15 +739,12 @@ class FileTreeModel(QAbstractItemModel):
     # ── QAbstractItemModel 接口 ──
 
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
-        if not self.hasIndex(row, column, parent):
+        # 展开与过滤后的布局会逐行询问索引。单列直接检查范围，避免经 hasIndex 再回调两次。
+        if column != 0 or row < 0:
             return QModelIndex()
-        if not parent.isValid():
-            if row < len(self._root_entries):
-                return self.createIndex(row, column, self._root_entries[row])
-        else:
-            parent_node: _FileNode = parent.internalPointer()
-            if parent_node.children is not None and row < len(parent_node.children):
-                return self.createIndex(row, column, parent_node.children[row])
+        rows = parent.internalPointer().children if parent.isValid() else self._root_entries
+        if rows and row < len(rows):
+            return self.createIndex(row, column, rows[row])
         return QModelIndex()
 
     def parent(self, index: QModelIndex) -> QModelIndex:
@@ -838,6 +834,10 @@ class FileTreeModel(QAbstractItemModel):
             [Qt.DecorationRole],
         )
 
+    _ITEM_FLAGS = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled | Qt.ItemIsEditable
+    _FILE_FLAGS = _ITEM_FLAGS | Qt.ItemNeverHasChildren
+    _DIR_FLAGS = _ITEM_FLAGS | Qt.ItemIsDropEnabled
+
     def flags(self, index: QModelIndex) -> Qt.ItemFlags:
         if not index.isValid():
             return Qt.ItemIsDropEnabled
@@ -846,10 +846,7 @@ class FileTreeModel(QAbstractItemModel):
         # 直接返回 False（不改任何可见状态、不报错），F2 / 右键「重命名」全部
         # 静默失效。视图 editTriggers 设为 NoEditTriggers 只是禁「自动」触发，
         # 不拦显式 edit()。
-        flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled | Qt.ItemIsEditable
-        if node.is_dir:
-            flags |= Qt.ItemIsDropEnabled
-        return flags
+        return self._DIR_FLAGS if node.is_dir else self._FILE_FLAGS
 
     def supportedDropActions(self) -> Qt.DropActions:
         return Qt.MoveAction | Qt.CopyAction
@@ -922,34 +919,49 @@ class FileTreeModel(QAbstractItemModel):
         """
         new_keys = {(e.name, e.is_dir) for e in entries}
 
-        # 1) 删除已消失的条目（从后往前，保持索引有效）
-        for row in range(len(container) - 1, -1, -1):
-            child = container[row]
-            if (child.name, child.is_dir) not in new_keys:
-                self.beginRemoveRows(parent_idx, row, row)
-                container.pop(row)
+        # 合并相邻删除，逆序提交。保留未变化的节点、持久索引和展开状态。
+        end = len(container)
+        while end:
+            start = end
+            while start and (container[start - 1].name, container[start - 1].is_dir) not in new_keys:
+                start -= 1
+            if start != end:
+                self.beginRemoveRows(parent_idx, start, end - 1)
+                del container[start:end]
                 self.endRemoveRows()
+            end = start - 1 if start else 0
 
-        # 2) 插入新增条目（按排序规则定位，保持目录在前、名称字母序）
+        # 一次归并新增项，整段插入只触发一轮视图布局。相同排序键仍排在原行之后。
         existing = {(c.name, c.is_dir) for c in container}
+        additions = []
         for entry in entries:
             key = (entry.name, entry.is_dir)
-            if key in existing:
-                continue
-            row = self._sorted_insert_pos(container, entry)
-            self.beginInsertRows(parent_idx, row, row)
-            container.insert(
-                row,
-                _FileNode(
-                    name=entry.name,
-                    path=entry.path,
-                    is_dir=entry.is_dir,
-                    parent_node=parent_node,
-                    loaded=False,
-                ),
-            )
+            if key not in existing:
+                additions.append(entry)
+                existing.add(key)
+
+        def order(item):
+            return not item.is_dir, item.name.lower()
+
+        additions.sort(key=order)
+        row = first = 0
+        while first < len(additions):
+            target = order(additions[first])
+            while row < len(container) and order(container[row]) <= target:
+                row += 1
+            stop = first + 1
+            if row == len(container):
+                stop = len(additions)
+            else:
+                limit = order(container[row])
+                while stop < len(additions) and order(additions[stop]) < limit:
+                    stop += 1
+            nodes = self._build_nodes(additions[first:stop], parent_node)
+            self.beginInsertRows(parent_idx, row, row + len(nodes) - 1)
+            container[row:row] = nodes
             self.endInsertRows()
-            existing.add(key)
+            row += len(nodes)
+            first = stop
 
     def _find_node(self, norm_path: str) -> Optional[_FileNode]:
         target = os.path.normpath(norm_path)
@@ -960,9 +972,11 @@ class FileTreeModel(QAbstractItemModel):
         return None
 
     def _find_node_recursive(self, node: _FileNode, target: str) -> Optional[_FileNode]:
-        if os.path.normpath(node.path) == target:
+        path = os.path.normpath(node.path)
+        if path == target:
             return node
-        if node.children:
+        # 只沿目标所在的目录链向下找，避免每展开一行就遍历此前加载的所有文件。
+        if node.children and target.startswith(path + os.sep):
             for child in node.children:
                 result = self._find_node_recursive(child, target)
                 if result:
@@ -1017,7 +1031,8 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
-        self.setRecursiveFilteringEnabled(True)
+        # 两条查询路径均显式提供完整祖先链，不再由 Qt 递归遍历未命中的子树。
+        self.setRecursiveFilteringEnabled(False)
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.setFilterRole(Qt.DisplayRole)
         self._search_text = ""
@@ -1028,30 +1043,28 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
     def _path_key(path: str) -> str:
         return os.path.normcase(os.path.normpath(path))
 
-    def set_search_text(self, text: str) -> None:
-        """开始/结束筛选（空串清除）；命中集合由 set_match_results 投递"""
+    def set_search_text(self, text: str, matches=(), dirs=()) -> None:
+        """查询词与命中集合在同一轮更新，避免逐键清空再重建代理。"""
         self._search_text = (text or "").strip()
-        self._match_paths = set()
-        self._match_dirs = set()
-        self.invalidateFilter()
+        self.set_match_results(matches, dirs)
 
     def set_match_results(self, match_paths, match_dirs) -> None:
-        """投递命中项与祖先目录集合（路径格式内部归一）"""
         self._match_paths = {self._path_key(p) for p in match_paths}
         self._match_dirs = {self._path_key(p) for p in match_dirs}
         self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        if not self._search_text:
+            return True
         model = self.sourceModel()
         if not isinstance(model, FileTreeModel):
             return super().filterAcceptsRow(source_row, source_parent)
 
-        if not self._search_text:
-            return True
-
-        idx = model.index(source_row, 0, source_parent)
-        path = model.data(idx, model.COL_PATH) or ""
-        key = self._path_key(path)
+        # 来源就是 FileTreeModel，直接读该层节点，省去逐行构造索引和 data 回调。
+        rows = source_parent.internalPointer().children if source_parent.isValid() else model._root_entries
+        if not rows or not 0 <= source_row < len(rows):
+            return False
+        key = self._path_key(rows[source_row].path)
         return key in self._match_paths or key in self._match_dirs
 
 
@@ -1153,7 +1166,8 @@ class FileTreeView(QTreeView):
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDefaultDropAction(Qt.MoveAction)
-        self.setAnimated(True)
+        self.setUniformRowHeights(True)
+        self.setAnimated(Animations.motion_enabled())
         self.setIndentation(20)
         self.setHeaderHidden(True)
         self.setIconSize(QSize(18, 18))

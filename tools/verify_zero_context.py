@@ -7,7 +7,9 @@ import time
 
 from tools.eol_guard import write_text_keep_eol as write
 
-START = "读取一次目录并继续处理当前任务"
+# 选用允许直接输出正文的提问，工具任务的完成声明可能会被核验插件暂存。
+START = "接着上一轮聊聊吧"
+IN_FLIGHT = "我先看看当前目录中的文件。"
 SEED = "以下为压缩前的历史记录"
 SUMMARY = "已记录测试目录，并保留本轮最新的任务信息"
 WINDOW = 550_000
@@ -61,6 +63,9 @@ class ContextRun:
             handler.prompt_tokens = 12000
         elif "list" not in self.steps:
             self.steps.append("list")
+            for piece in (IN_FLIGHT, "然后", "核对", "结果。"):
+                handler.send_delta({"content": piece})
+                time.sleep(0.08)
             write(self.data / "started", "1")
             self.wait_for_ui("changed")
             handler.prompt_tokens = 342189
@@ -100,7 +105,14 @@ def drive_context(app, root, chat, tm, wait):
         QTest.mouseClick(box.send_btn, Qt.LeftButton)
         yield from wait(lambda: chat._is_streaming, "start")
         if prompt == START:
-            yield from wait(lambda: (root / "data/started").exists(), "tool call")
+            yield from wait(
+                lambda: (root / "data/started").exists()
+                and chat._current_assistant_card
+                and IN_FLIGHT in chat._current_assistant_card._stream_text_snapshot(),
+                "正文已经到达，工具响应尚未结束",
+            )
+            assert chat._is_streaming
+            tm.grab().save(str(root / "stage-in-flight.png"))
             store = plugin_config_store.PluginConfigStore()
             assert store.set_values("system-context", {"codex_auto_compact_limit": "62"})
             cfg = chat.cfg
@@ -126,6 +138,7 @@ def drive_context(app, root, chat, tm, wait):
     inputs = [m["token_usage"]["input"] for m in original if m.get("token_usage")]
     assert inputs == [12000, 342189, 14125]
     proof.update(
+        changed_during_stream=True,
         before=inputs[-2],
         threshold=WINDOW * 62 // 100,
         after=current.last_api_prompt_tokens,

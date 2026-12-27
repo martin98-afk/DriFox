@@ -123,6 +123,29 @@ class LifecycleTests(unittest.TestCase):
         parent.dispose()
         self.assertIsNone(root.get("child:work"))
 
+    def test_nested_service_conflict_never_exposes_partial_publication(self):
+        ctx = Context()
+        self.addCleanup(ctx.dispose)
+        states = []
+
+        def observe(child):
+            states.append(tuple(child.get(key) is not None for key in ("first:read", "second:read")))
+
+        def mount(parent):
+            parent.plugin(lambda child: child.provide("read", lambda: 1), name="first")
+            parent.plugin(lambda child: child.provide("read", lambda: 2), name="second")
+
+        ctx.plugin(observe, optional=["first:read", "second:read"])
+        conflict = ctx.plugin(lambda child: child.provide("read", lambda: 0), name="second")
+        with self.assertRaises(RuntimeError):
+            ctx.plugin(mount)
+        self.assertEqual(states, [(False, False), (False, True)])
+        self.assertIsNone(ctx.get("first:read"))
+        conflict.dispose()
+        states.clear()
+        ctx.plugin(mount)
+        self.assertEqual(states, [(True, True)])
+
     def test_partial_apply_releases_acquired_resources(self):
         ctx = Context()
         log = []
@@ -231,6 +254,22 @@ class DirectoryTests(unittest.TestCase):
         self.assertFalse(ctx.registry._service_scopes)
         self.assertFalse(ctx.registry.registered())
 
+    def test_release_does_not_remove_a_replacement_with_the_same_import_name(self):
+        from types import ModuleType
+
+        entry = self.plugin(
+            "store",
+            ["service.store:read"],
+            "from . import helper\ndef apply(ctx): ctx.provide('read', lambda: helper.__name__)",
+        )
+        entry.with_name("helper.py").write_bytes(b"")
+        ctx = self.manager.start()
+        name = ctx["store:read"]()
+        self.addCleanup(sys.modules.pop, name, None)
+        replacement = sys.modules[name] = ModuleType(name)
+        self.manager.unload("store")
+        self.assertIs(sys.modules.get(name), replacement)
+
     def test_reload_from_disk(self):
         initial = set(sys.modules)
         self.plugin(
@@ -287,6 +326,23 @@ class DirectoryTests(unittest.TestCase):
         second.unlink()
         self.manager.start()
         self.assertIsNone(ctx.get("second:read"))
+
+    def test_optional_reader_sees_one_snapshot_for_two_directory_replacements(self):
+        files = [
+            self.plugin(name, [f"service.{name}:read"], "def apply(ctx): ctx.provide('read', lambda: 1)")
+            for name in ("left", "right")
+        ]
+        ctx = self.manager.start()
+        states = []
+        ctx.inject(
+            [],
+            lambda child: states.append((child["left:read"](), child["right:read"]())),
+            optional=["left:read", "right:read"],
+        )
+        for entry in files:
+            entry.write_bytes(b"def apply(ctx): ctx.provide('read', lambda: 2)")
+        self.manager.start()
+        self.assertEqual(states, [(1, 1), (2, 2)])
 
     def test_failed_initial_scan_does_not_leave_partial_services(self):
         self.plugin("a", ["service.a:read"], 'def apply(ctx): ctx.provide("read", lambda: 1)\n')

@@ -177,6 +177,7 @@ from .card_render_core import (
     STREAM_HEIGHT_TRACK_MAX_FACTOR,
     _count_think_tool_prefix,
     _CHART_FENCE_OPEN_RE,
+    _FENCE_MARKER_RE,
     _edit_tools,
     _extract_closed_segments,
     _extract_fenced_code,
@@ -1469,6 +1470,23 @@ class MessageCard(SimpleCardWidget):
             return seg
         return ""
 
+    @staticmethod
+    def _fence_candidates(st: dict, text: str):
+        """只保留最后一个完整行的尾窗和未完成行的开头，长历史无需切出全部正文行。"""
+        end = text.rfind("\n")
+        if end < 0:
+            st["fence_carry"] = text[: MessageCard._FENCE_CARRY_MAX]
+            return
+        st["fence_carry"] = text[end + 1 : end + 1 + MessageCard._FENCE_CARRY_MAX]
+        start = text.rfind("\n", max(0, end - 32), end) + 1
+        st["last_line"] = text[max(start, end - 32) : end]
+        if "`" not in text and "~" not in text:
+            return
+        for line in text[:end].split("\n"):
+            stripped = line.strip()
+            if stripped.startswith(("```", "~~~")):
+                yield stripped, line.startswith(stripped)
+
     def _proto_scan_chunk(self, st: dict, chunk: str) -> Tuple[bool, bool, bool, bool]:
         """增量扫描新段，推进协议状态机，返回 (think, tag, tool, fence_chart) 未闭合四元组。
 
@@ -1496,14 +1514,7 @@ class MessageCard(SimpleCardWidget):
                     st["tag_open"][name] = not closing
             st["carry"] = self._proto_carry_of(seg[max(last_end, len(seg) - self._PROTO_CARRY_MAX):], tag_names)
         # fence 逐行推进：完整行立即判定，不完整行存 fence_carry（封顶 256）
-        lines = (st["fence_carry"] + seg).split("\n")
-        fence_carry = lines[-1]
-        st["fence_carry"] = fence_carry[: self._FENCE_CARRY_MAX] if len(fence_carry) > self._FENCE_CARRY_MAX else fence_carry
-        for line in lines[:-1]:
-            st["last_line"] = line[-32:]
-            stripped = line.strip()
-            if not (stripped.startswith("```") or stripped.startswith("~~~")):
-                continue  # 非 fence 行不参与翻转（与 _CHART_FENCE_LINE_RE 语义一致）
+        for stripped, at_start in self._fence_candidates(st, st["fence_carry"] + chunk):
             if not st["fence_inside"]:
                 mo = _CHART_FENCE_OPEN_RE.match(stripped)
                 if mo:
@@ -1512,20 +1523,17 @@ class MessageCard(SimpleCardWidget):
                     st["fence_chart"] = _is_render_fence_lang(mo.group(2))
                 else:
                     st["fence_inside"] = True
-                    st["fence_marker"] = stripped[:3]
+                    st["fence_marker"] = _FENCE_MARKER_RE.match(stripped).group()
                     st["fence_chart"] = False
-            elif st["fence_marker"] and stripped.startswith(st["fence_marker"]):
+            elif at_start and stripped == st["fence_marker"]:
                 st["fence_inside"] = False
                 st["fence_chart"] = False
-        # 尾部宽松拦：与全文版 _PARTIAL_TAG_TAIL_RE / _PARTIAL_FENCE_TAIL_RE 对齐
-        # （carry 是 so_far 的尾部子串，$ 锚定下 search 尾窗与全文窗口严格等价；
-        # fence_carry 用 32 尾窗对齐全文窗口，截断安全。last_line：全文版对
-        # 「尾行恰为完整 fence 行（含 \n 终结）」同样 partial 命中（宽松宁误拦），
-        # 状态机逐行精确判定需显式补这一维度）
+        # 与全文扫描一致，完整闭合行不保留占位。未结束的行只读当前尾窗。
         tag_partial = bool(_PARTIAL_TAG_TAIL_RE.search(st["carry"]))
+        tail = st["fence_carry"] or st["last_line"]
+        partial = _PARTIAL_FENCE_TAIL_RE.search(tail[-32:])
         fence_partial = bool(
-            _PARTIAL_FENCE_TAIL_RE.search(st["fence_carry"][-32:])
-            or _PARTIAL_FENCE_TAIL_RE.search(st["last_line"][-32:])
+            partial and (partial.group().strip() not in ("```", "~~~") or st["fence_inside"] or st["fence_carry"])
         )
         return (
             st["think_open"],

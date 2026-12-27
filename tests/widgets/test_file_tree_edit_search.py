@@ -552,7 +552,7 @@ class TestTreeSearch:
                 time.sleep(0.01)
             QApplication.processEvents()
             assert card._source_model.find_node(hidden) is not None
-            assert card._name_index_thread is None
+            assert card._index_job is None
             card._close_search()
             assert proxy.rowCount(cards_mod.QModelIndex()) > 1
         finally:

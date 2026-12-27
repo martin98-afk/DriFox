@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, wraps
 from pathlib import Path
+from threading import Lock
 
 from .capabilities.catalog import service_owner
-from .context import Context
+from .context import Context, _same_config
+from .loaders._source_file import read_source
 from .loaders.service_loader import _load_batch, _unload
 from .plugin_deps import declared_of, evaluate, topo_order
 
@@ -35,14 +39,33 @@ class PluginInfo:
         return component == "services" and self.manifest.get("components", {}).get(component, True)
 
 
+def _exclusive_update(method):
+    """管理器一次只能提交一批目录状态。插件回调重入时立即失败，不能持锁等待用户代码。"""
+
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        if not self._updating.acquire(blocking=False):
+            raise RuntimeError("插件目录正在更新，请稍后重试")
+        try:
+            if self.ctx.closed:
+                raise RuntimeError("管理器已关闭")
+            return method(self, *args, **kwargs)
+        finally:
+            self._updating.release()
+
+    return run
+
+
 class PluginManager:
     """发现并加载 <root>/<name>/services/__init__.py，支持精确更新和幂等释放。"""
 
     def __init__(self, directory: str | Path | None = None):
         self.directory = Path(directory).resolve() if directory is not None else None
         self.ctx = Context()
+        self._updating = Lock()
         self._plugins: dict[str, PluginInfo] = {}
         self._disabled = set()
+        self._order: dict[str, int] = {}
         self._initialized = False
         self.ctx.on_dispose(self._shutdown)
 
@@ -76,9 +99,10 @@ class PluginManager:
             return None
         if path.is_symlink() or not manifest.resolve().is_relative_to(path) or (path / "services").is_symlink():
             raise ValueError(f"插件路径超出指定目录 {name}")
-        if manifest.stat().st_size > 256 * 1024:
+        raw = read_source(manifest, 256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
             raise ValueError(f"服务清单太大 {name}")
-        info = json.loads(manifest.read_bytes())
+        info = json.loads(raw)
         if not isinstance(info, dict) or info.get("name") != name or "system_services" in info:
             raise ValueError(f"无效的普通插件清单 {name}")
         caps, components = info.get("capabilities", []), info.get("components", {})
@@ -92,10 +116,29 @@ class PluginManager:
             if file.is_symlink() or not file.resolve().is_relative_to(path / "services"):
                 raise ValueError(f"服务源码不在插件目录内 {file}")
             revision.update(file.relative_to(path).as_posix().encode())
-            revision.update(hashlib.blake2b(file.read_bytes(), digest_size=16).digest())
+            revision.update(hashlib.blake2b(read_source(file), digest_size=16).digest())
         return PluginInfo(name, path, info, disabled_by_user=name in self._disabled, revision=revision.digest())
 
-    def _sync(self, plugins, changed):
+    def _accept_config(self, info: PluginInfo) -> bool:
+        old = self._plugins.get(info.name)
+        if old is None or info.revision != old.revision or "config" not in info.manifest:
+            return False
+        scope = self.ctx.registry._service_scopes.get(info.name)
+        if scope is None or scope.closed:
+            return False
+        ref = getattr(scope, "config_fork", None)
+        fork = ref() if ref is not None else None
+        if fork is None or fork.status != "active":
+            return False
+        # 改权限、依赖、入口或任何其它清单字段时必须重新试载。
+        if not _same_config({**old.manifest, "config": info.manifest["config"]}, info.manifest):
+            return False
+        accepted = fork._update(deepcopy(info.manifest["config"]), restart=False, baseline=old.manifest["config"])
+        if scope.closed or fork.status == "disposed":
+            raise RuntimeError("配置更新期间插件已卸载")
+        return accepted
+
+    def _sync(self, plugins, changed, *, accept_config=False):
         if self.ctx.closed:
             raise RuntimeError("管理器已关闭")
         reasons = evaluate(plugins, disabled=self._disabled)
@@ -108,13 +151,72 @@ class PluginManager:
         active = set(reg._service_scopes)
         order = topo_order(plugins, {name: declared_of(info) for name, info in plugins.items()})
         stage = [plugins[name] for name in order if name in enabled and (name in changed or name not in active)]
-        if stage or active - enabled:
-            _load_batch(reg, stage, standalone=True, remove=active - enabled)
+        removed = active - enabled
+        if accept_config and len(stage) == len(changed) == 1 and not removed and self._accept_config(stage[0]):
+            stage = []
+        if stage or removed:
+            _load_batch(reg, stage, standalone=True, remove=removed, owner=self.ctx)
+        if self.ctx.closed:
+            raise RuntimeError("管理器已关闭")
+        self._order = {name: i for i, name in enumerate(order)}
         self._plugins = plugins
         for name, info in plugins.items():
             info.blocked_reason = reasons.get(name, "")
         self._initialized = True
 
+    def _changed(self, info: PluginInfo) -> bool:
+        old = self._plugins.get(info.name)
+        return (
+            old is None
+            or info.revision != old.revision
+            or info.disabled_by_user != old.disabled_by_user
+            or not _same_config(info.manifest, old.manifest)
+        )
+
+    @_exclusive_update
+    def reload_changed(self, names: Iterable[str]) -> tuple[str, ...]:
+        """按监听器提供的目录名定向核对。整批通过后才切换，返回内容发生变化的插件名。"""
+        if isinstance(names, str):
+            names = (names,)
+        updates = {}
+        for name in dict.fromkeys(names):
+            if not isinstance(name, str):
+                raise TypeError("插件名必须为字符串")
+            info = self._read(name)
+            if info is None:
+                if name in self._plugins:
+                    updates[name] = None
+            elif self._changed(info):
+                updates[name] = info
+        if not updates:
+            return ()
+        # 只改服务源码时，清单、依赖顺序和禁用状态没有改变。保持已拦截的插件不激活。
+        if all(
+            info is not None
+            and (old := self._plugins.get(name)) is not None
+            and info.disabled_by_user == old.disabled_by_user
+            and _same_config(info.manifest, old.manifest)
+            for name, info in updates.items()
+        ):
+            active = self.ctx.registry._service_scopes
+            stage = [updates[name] for name in sorted(updates, key=self._order.__getitem__) if name in active]
+            if stage:
+                _load_batch(self.ctx.registry, stage, standalone=True, owner=self.ctx)
+                if self.ctx.closed:
+                    raise RuntimeError("管理器已关闭")
+            for name, info in updates.items():
+                self._plugins[name].revision = info.revision
+        else:
+            plugins = self._plugins.copy()
+            for name, info in updates.items():
+                if info is None:
+                    plugins.pop(name, None)
+                else:
+                    plugins[name] = info
+            self._sync(plugins, updates, accept_config=True)
+        return tuple(updates)
+
+    @_exclusive_update
     def start(self):
         """首次发现及加载，后续调用仅更新代码、清单或依赖发生变化的插件。"""
         if self.directory is None:
@@ -123,17 +225,15 @@ class PluginManager:
         for file in sorted(self.directory.glob("*/services/__init__.py")):
             if info := self._read(file.parent.parent.name):
                 plugins[info.name] = info
-        changed = {
-            name
-            for name, plugin in plugins.items()
-            if (old := self._plugins.get(name)) is None
-            or plugin.manifest != old.manifest
-            or plugin.revision != old.revision
-        }
-        self._sync(plugins, changed)
+        changed = {name for name, info in plugins.items() if self._changed(info)}
+        self._sync(plugins, changed, accept_config=True)
         return self.ctx
 
+    @_exclusive_update
     def reload(self, name: str):
+        return self._reload(name)
+
+    def _reload(self, name: str):
         plugins = self._plugins.copy()
         if info := self._read(name):
             plugins[name] = info
@@ -142,17 +242,19 @@ class PluginManager:
         self._sync(plugins, [name])
         return info
 
+    @_exclusive_update
     def unload(self, name: str):
         self._disabled.add(name)
         plugins = self._plugins.copy()
         plugins.pop(name, None)
         self._sync(plugins, [])
 
+    @_exclusive_update
     def enable(self, name: str):
         disabled = name in self._disabled
         self._disabled.discard(name)
         try:
-            return self.reload(name)
+            return self._reload(name)
         except BaseException:
             if disabled:
                 self._disabled.add(name)
@@ -162,6 +264,7 @@ class PluginManager:
         # start() 交出的根上下文与管理器共用生命周期，任一入口关闭均释放动态模块。
         for name in reversed(tuple(self.ctx.registry._service_scopes)):
             _unload(self.ctx.registry, name)
+        self._order.clear()
         self._plugins.clear()
         self._initialized = False
 

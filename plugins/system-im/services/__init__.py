@@ -24,8 +24,7 @@ def register_services(pool):
             lambda: [(item.platform_id, item.display_name) for item in platforms.list_platforms()],
         )
 
-        events = pool.branch("ui.events")
-        ready.on_dispose(events.close)
+        events = ready.branch("ui.events")
         subscribe = events["ui.events"]()["subscribe"]
         subscribe("plugin.config.changed", service.on_config_changed)
         subscribe("plugin.component.stopping", service.on_component_stopping)

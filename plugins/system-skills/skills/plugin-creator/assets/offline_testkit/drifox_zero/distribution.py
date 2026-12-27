@@ -6,6 +6,8 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from .loaders._source_file import read_source
+
 _root: Path | None = None
 _mode: str | None = None
 
@@ -48,9 +50,10 @@ def read_system(directory: Path) -> dict:
     if not trusted_path(directory):
         raise PermissionError(f"系统服务插件路径不可信 {directory}")
     path = directory / ".drifox-plugin/plugin.json"
-    if path.stat().st_size > 256 * 1024:
+    raw = read_source(path, 256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
         raise ValueError(f"服务清单太大 {path}")
-    manifest = json.loads(path.read_bytes())
+    manifest = json.loads(raw)
     if not isinstance(manifest, dict) or manifest.get("name") != directory.name:
         raise ValueError(f"服务插件目录与清单名称不一致 {directory}")
     if not isinstance(manifest.get("system_services"), dict):
@@ -70,8 +73,7 @@ def installed() -> dict[str, dict]:
     base = root() / "plugins"
     for entry in sorted(base.glob("*/services/__init__.py")):
         path = entry.parent.parent
-        if not trusted_path(path):
-            continue
+        # read_system 在读取前统一验证目录和入口。PermissionError 同样落入下面的跳过分支。
         try:
             result[path.name] = read_system(path)
         except ValueError, OSError:

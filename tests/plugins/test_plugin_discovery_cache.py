@@ -244,3 +244,25 @@ def test_plugins_dir_signature_detects_manifest_content_change(tmp_path, monkeyp
         "manifest 内容变更后 rescan 不得短路（旧实现正是走此分支吞掉变更）"
     )
     assert any("Rescan done" in m for m in logs), "rescan 应完成全量重扫"
+
+
+def test_startup_reuses_verified_signature_without_masking_a_later_save(tmp_path, monkeypatch):
+    from tools.eol_guard import write_text_keep_eol
+
+    env = _Env(tmp_path)
+    root = _make_plugin(env.system, "sample")
+    manifest = root / ".drifox-plugin/plugin.json"
+    for _ in range(2):
+        pm = _make_pm(env, monkeypatch)
+        monkeypatch.setattr(pm, "_schedule_preload_plugin_tools", lambda: None)
+        with patch.object(pm, "_plugins_dir_signature", wraps=pm._plugins_dir_signature) as calls:
+            pm.initialize(env.data)
+        assert calls.call_count == 1
+        assert pm._last_scan_signature == pm._plugins_dir_signature(include_mtime=False)
+
+    old = manifest.stat()
+    write_text_keep_eol(manifest, manifest.read_text().replace("1.0.0", "2.0.0"))
+    os.utime(manifest, ns=(old.st_atime_ns, old.st_mtime_ns))
+    pm._backfill_scan_signature()
+    assert [plugin.name for plugin in pm.rescan(load_ui=False)["changed"]] == ["sample"]
+    assert pm.get_plugin("sample").version == "2.0.0"

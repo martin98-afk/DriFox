@@ -299,6 +299,20 @@ class ContextBreakdownTooltip(QWidget):
         self._data = data or {}
         self._refresh(force=force)
 
+    def update_cache_stats(self, cache: Dict) -> bool:
+        """已有用量时只刷新统计行。空状态切换仍由整卡刷新处理。"""
+        if not self._data or self._data.get("empty"):
+            return False
+        if self._data.get("cache") == cache:
+            return True
+        self._data["cache"] = cache
+        if not self.isVisible():
+            self._refresh_pending = True
+        else:
+            self._rebuild_stats(cache, self._data.get("pruned_tokens", 0))
+            self.adjustSize()
+        return True
+
     def showEvent(self, a0):
         super().showEvent(a0)
         # show 前已确定最终尺寸，只有隐藏时暂缓的更新需要补刷。

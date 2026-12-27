@@ -90,6 +90,8 @@ class JankMonitor:
 
     def mark(self, scene: str) -> None:
         """切换场景：清空本场采样。"""
+        # 从操作开始重新计时。首跳前可能正是同步建卡最慢的一段，不能整段丢弃。
+        self._beat = time.perf_counter()
         self._pending_scene = scene
         self._gaps.clear()
         self._full_gc_ms.clear()
@@ -144,11 +146,10 @@ class JankMonitor:
 
     # ── 结果 ──
     def result(self, extra: dict | None = None) -> dict:
-        gaps = [g for g in self._gaps if g > 0]
-        # 首跳间隔含上一个场景尾巴，丢弃
-        samples = gaps[1:] if len(gaps) > 2 else gaps
+        samples = [g for g in self._gaps if g > 0]
         out = {
             "samples": len(samples),
+            "first_gap_ms": round(samples[0], 1) if samples else 0.0,
             "full_gc_ms": self._full_gc_ms.copy(),
             "frame_p50_ms": _pct(samples, 0.50),
             "frame_p95_ms": _pct(samples, 0.95),
@@ -538,6 +539,55 @@ def scene_switch(ctx: dict) -> dict:
         _pump(mw, 180)
         per.append(round((time.perf_counter() - t0) * 1000, 1))
     return {"action_ms": round(statistics.median(per), 1), "action_max_ms": max(per), "switches": len(per)}
+
+
+def scene_navigation(ctx: dict) -> dict:
+    """交替调用同一会话的同步和交互入口，计入点击到第一次心跳的停顿。"""
+    from PyQt5.QtCore import QEventLoop, Qt, QTimer
+
+    from plugins.qt_frontend.capabilities.history_core import _session_manage
+
+    mw = ctx["mw"]
+    api = _session_manage(mw)
+    target, _, short = ctx["session_ids"]
+    _pump(mw, 1200)
+    expected = 2 * ctx["session_rounds"]
+    methods = ("select", "request_select")
+    samples = {method: [] for method in methods}
+    for i in range(ctx["rounds"]):
+        for method in (methods if i % 2 == 0 else methods[::-1]):
+            if not api["select"](short) or mw._current_session_id != short:
+                raise RuntimeError("未能回到短会话")
+            _pump(mw, 300)
+            ticks = []
+            timer = QTimer()
+            timer.setTimerType(Qt.PreciseTimer)
+            timer.timeout.connect(lambda ticks=ticks: ticks.append(time.perf_counter()))
+            timer.start(8)
+            start = time.perf_counter()
+            ticks.append(start)
+            if not api[method](target):
+                raise RuntimeError("会话选择失败")
+            returned = time.perf_counter()
+            if mw._current_session_id != target:
+                # 使用现有完成信号，避免轮询反复唤醒主线程影响后台解压。
+                loop = QEventLoop()
+                mw._history_load_ready.connect(loop.quit)
+                try:
+                    QTimer.singleShot(5000, loop.quit)
+                    loop.exec_()
+                finally:
+                    mw._history_load_ready.disconnect(loop.quit)
+            bound = time.perf_counter()
+            if mw._displayed_session_id != target or len(mw._message_batch) != expected:
+                raise RuntimeError("目标会话未完整绑定")
+            _pump(mw, 350)
+            timer.stop()
+            gap = max(b - a for a, b in zip(ticks, ticks[1:]))
+            samples[method].append([round(ms * 1000, 2) for ms in (returned - start, bound - start, gap)])
+    for method, rows in samples.items():
+        print(f"[navigation] {method} return/bind/gap ms {rows}", flush=True)
+    return {"navigation_ms": samples}
 
 
 def scene_scroll(ctx: dict) -> dict:
@@ -1001,8 +1051,8 @@ def scene_startup_input(ctx: dict) -> dict:
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication
 
-    from plugins.foundation.infra.memory_governor import freeze_startup_objects
-    from plugins.foundation.infra.startup_idle import StartupFreezeTimer
+    from plugins.qt_frontend.utils.memory_governor import freeze_startup_objects
+    from plugins.qt_frontend.utils.startup_idle import StartupFreezeTimer
 
     if QApplication.platformName() != "offscreen":
         raise RuntimeError("启动输入探针仅在离屏平台运行")
@@ -1040,6 +1090,7 @@ SCENES = {
     "startup_input": scene_startup_input,
     "first_paint": scene_first_paint,
     "switch": scene_switch,
+    "navigation": scene_navigation,
     "scroll": scene_scroll,
     "stream": scene_stream,
     "layout": scene_layout,
@@ -1163,8 +1214,8 @@ def main() -> int:
 
     # startup_input 场景自己记录回收时刻，避免重复安装。
     if args.startup_idle and "startup_input" not in {s.strip() for s in args.scenes.split(",")}:
-        from plugins.foundation.infra.memory_governor import freeze_startup_objects
-        from plugins.foundation.infra.startup_idle import StartupFreezeTimer
+        from plugins.qt_frontend.utils.memory_governor import freeze_startup_objects
+        from plugins.qt_frontend.utils.startup_idle import StartupFreezeTimer
 
         def collect_startup() -> None:
             freeze_startup_objects()
@@ -1207,6 +1258,7 @@ def main() -> int:
         "tm": tm,
         "session_ids": session_ids,
         "heavy_session_id": heavy_sid,
+        "session_rounds": args.session_rounds,
         "rounds": args.rounds,
         "stream_chars": args.stream_chars,
         "chunk_interval_ms": args.chunk_interval_ms,
@@ -1238,8 +1290,8 @@ def main() -> int:
                 continue
             for rep in range(1, max(1, args.repeat) + 1):
                 scene_key = name if args.repeat <= 1 else f"{name}#{rep}"
-                monitor.mark(scene_key)
                 mem_before = _mem_private_mb()
+                monitor.mark(scene_key)
                 err = ""
                 extra: dict = {}
                 try:

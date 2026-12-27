@@ -397,6 +397,7 @@ def build_subagent_inbox_delivery(event: Dict[str, Any], *, label: str) -> tuple
         "turn_id": turn_id,
         "event_id": event_id,
         "terminal": terminal,
+        **({"answered": True} if kind == "question" and kwargs.get("answer") else {}),
     }
     text = f"{text}\n{body}"
     return envelope, text, hook_event
@@ -779,6 +780,8 @@ class SubAgentManager:
         # 不能把「查到状态」当成「读过结果」，也不能顺带确认汇报或提问。
         finals = {e["turn_id"]: e for e in pending if e["kind"] == "final" and e["terminal"] == "finished"}
 
+        waiting = set()
+
         def received(messages):
             result = set()
             for raw in messages or []:
@@ -795,7 +798,11 @@ class SubAgentManager:
                 ):
                     m = normalize_message(raw) or raw
                 if m.get("role") == "user" and m.get("_hook_injected") is True and m.get("_delivery_id"):
-                    result.add(m.get("_delivery_id"))
+                    mail = m.get("_subagent_mail")
+                    if isinstance(mail, dict) and mail.get("pending"):
+                        waiting.add(m["_delivery_id"])
+                    else:
+                        result.add(m["_delivery_id"])
             return result
 
         saved_messages = (self._session_storage().get(sid) or {}).get("messages") or []
@@ -816,9 +823,18 @@ class SubAgentManager:
                 store.acknowledge(key)
                 continue
             if key in live:
-                store.hold_live(key)
+                if getattr(current, "is_temp", False) is True:
+                    store.acknowledge(key)
+                else:
+                    store.hold_live(key)
                 continue
-            if self._suppress_delivery(event, activity_ts, sid):
+            if key in waiting:
+                # 预写占位不是 worker 的阅读回执。忙时继续等，空闲时可立即重新调度。
+                if self._engine_busy(sid):
+                    store.hold_live(key)
+                    continue
+                store.release(key)
+            elif self._suppress_delivery(event, activity_ts, sid):
                 # 历史/失败终态不作为新消息补发：开新轮会打断用户且浪费模型调用。
                 # 结果仍可在子代理面板与会话卡查看，收件箱只需标记已读。
                 logger.debug(
@@ -1564,6 +1580,12 @@ class SubAgentManager:
             if action != "send":
                 raise ValueError("只有 send 可以回答问题")
             store.answer_question(session_id, run_id, question_id, message)
+            mark_answered = getattr(self._parent_session, "mark_mail_answered", None)
+            if callable(mark_answered):
+                try:
+                    mark_answered(session_id, question_id)
+                except Exception as exc:  # noqa: BLE001 - 答复已保存，不能让客户端重复发送
+                    logger.warning(f"[SubAgentManager] 更新答复状态失败: {exc}")
             receipt = {"thread_id": thread_id, "turn_id": run_id, "answered": question_id}
             if row["status"] == "interrupted" and all(q["answer"] is not None for q in store.questions(run_id)):
                 try:

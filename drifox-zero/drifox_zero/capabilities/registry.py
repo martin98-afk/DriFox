@@ -10,12 +10,13 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import RLock, local
 from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
-from weakref import WeakSet, WeakValueDictionary
+from weakref import ReferenceType, WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.pool import CapabilityPool, PoolSpec
@@ -35,12 +36,13 @@ class _TrialState(local):
 
 
 class _Entry:
-    __slots__ = ("provider", "owner", "experimental")
+    __slots__ = ("provider", "owner", "experimental", "publication")
 
     def __init__(self, provider: CapabilityProvider, owner: str, experimental: bool):
         self.provider = provider
         self.owner = owner
         self.experimental = experimental
+        self.publication: ReferenceType | None = None
 
 
 class _ProviderBatch:
@@ -98,6 +100,7 @@ class CapabilityRegistry:
     def __init__(self) -> None:
         # 同步发布 provider、规格和作用域。provider、清理回调及 订阅断连均在锁外执行。
         self._lock = RLock()
+        self._clearing = False
         self._listeners: dict[str, dict[object, Any]] = {}
         # 引导就绪只属于当前实例的这次注册，不能跨 clear 或更换单例复用。
         self._bootstrap_token = object()
@@ -107,6 +110,9 @@ class CapabilityRegistry:
         # 各运行时入口的使用期由加载器管理，注册表只负责同步撤权和整插件释放。
         self._runtime_scopes: WeakSet[PluginScope] = WeakSet()
         self._branches: WeakSet[PluginScope] = WeakSet()
+        # 常驻、运行时、试载和子作用域共用插件索引。两端都用弱引用，不延长插件寿命。
+        self._scope_groups: WeakValueDictionary[str, WeakValueDictionary[int, PluginScope]] = WeakValueDictionary()
+        self._memberships: WeakKeyDictionary[PluginScope, WeakValueDictionary] = WeakKeyDictionary()
         self._scopes: dict[tuple[str, str], PluginScope] = {}
         self._entries: Dict[Tuple[str, str], _Entry] = {}
         # 按发布实例保存原始登记，卸载只移除仍指向本代的入口与兼容键。
@@ -117,6 +123,8 @@ class CapabilityRegistry:
         self._service_scopes: dict[str, PluginScope] = {}
         # 旧键具名变体：(legacy_key, surface) -> 有该旧键专属实现的 provider。
         self._legacy_entries: Dict[Tuple[str, str], tuple[str, CapabilityProvider]] = {}
+        # 反向索引只存键。重定向时旧实现不被索引持有，撤销和按声明建池无需扫过无关别名。
+        self._aliases_by_id: dict[str, set[tuple[str, str]]] = {}
         self._declared_cache: Dict[str, tuple] = {}
         self._plugin_subs: Dict[str, List[Tuple[Any, Any]]] = {}
         # host 无关的瞬时池缓存：(plugin, surface, declared 签名) -> pool。
@@ -130,7 +138,11 @@ class CapabilityRegistry:
         self._effects: dict[tuple[str, str], dict[Any, None]] = {}
         self._entries_version: int = 0
         self._surface_versions: dict[str, int] = {}
-        self._pool_specs: Dict[tuple, PoolSpec] = {}
+        self._pool_specs: OrderedDict[tuple, PoolSpec] = OrderedDict()
+        # 只指向有界强缓存中的键。失效一个共享规格时无需遍历两个缓存。
+        self._cache_users: dict[tuple, set[tuple]] = {}
+        # 反方向按插件清理。与规格缓存共用上限，逐插件卸载时不遍历其它插件的签名。
+        self._plugin_specs: dict[str, set[tuple]] = {}
         # 规格被有界缓存淘汰后，插件手里的长寿命池仍须收到撤销。弱索引不延长实现的寿命。
         self._live_specs: WeakValueDictionary[tuple, PoolSpec] = WeakValueDictionary()
         self._service_users: WeakValueDictionary[tuple, WeakValueDictionary] = WeakValueDictionary()
@@ -198,7 +210,14 @@ class CapabilityRegistry:
                 # 表已经发布，某个资源断开失败不能使后续订阅错过撤权或换代。
                 logger.exception(f"[Capability] {effect.plugin} 更新依赖失败，继续处理其余资源")
 
-    def _publish_providers(self, batch: _ProviderBatch, before=None, *, replace=False) -> dict:
+    def _remove_alias(self, key: tuple[str, str]) -> None:
+        owner, _ = self._legacy_entries.pop(key)
+        aliases = self._aliases_by_id[owner]
+        aliases.remove(key)
+        if not aliases:
+            del self._aliases_by_id[owner]
+
+    def _publish_providers(self, batch: _ProviderBatch, before=None, *, replace=False, removed=None) -> dict:
         with self._lock:
             if before is not None:
                 if self._bootstrap_token is not before[2]:
@@ -210,11 +229,11 @@ class CapabilityRegistry:
                     for key in updates:
                         if current.get(key) is not previous.get(key):
                             raise RuntimeError(f"能力 {key} 已被并发修改，取消本次注册")
-            changed: dict[str, set[str]] = {}
+            changed: dict[str, set[str]] = {} if removed is None else removed
             effects = {}
             for key, entry in batch.entries.items():
                 old = self._entries.get(key)
-                if (
+                if old is entry or (
                     not replace
                     and old
                     and old.provider is entry.provider
@@ -225,21 +244,50 @@ class CapabilityRegistry:
                 self._entries[key] = entry
                 changed.setdefault(key[1], set()).add(key[0])
                 effects.update(self._effects.get(key, {}))
-            aliases = set()
             for key, binding in batch.aliases.items():
                 previous = self._legacy_entries.get(key)
-                if not replace and previous and previous[0] == binding[0] and previous[1] is binding[1]:
+                if previous is binding or (
+                    not replace and previous and previous[0] == binding[0] and previous[1] is binding[1]
+                ):
                     continue
                 if previous is not None:
                     # 旧服务键也可建立长期订阅。旧绑定的资源立即复核，未变的主绑定不重启。
                     effects.update(self._effects.get((previous[0], key[1]), {}))
+                    changed.setdefault(key[1], set()).add(previous[0])
+                    if previous[0] != binding[0]:
+                        self._remove_alias(key)
                 self._legacy_entries[key] = binding
-                aliases.add(key[1])
-            if changed or aliases:
-                self._providers_changed(changed, aliases)
+                self._aliases_by_id.setdefault(binding[0], set()).add(key)
+                changed.setdefault(key[1], set()).add(binding[0])
+            if changed:
+                self._providers_changed(changed, set())
             return effects
 
-    def replace_services(self, updates: dict, *, generation: object, cleanup: ExitStack) -> None:
+    def _retain_factories(self, previous, candidate):
+        """仅单独编辑随包入口时保留同一工厂。手动装卸、跨所有者或已撤销的绑定始终换代。"""
+        for key, entry in candidate.entries.items():
+            prior = previous.entries.get(key)
+            if (
+                prior is not None
+                and self._entries.get(key) is prior
+                and prior.provider is entry.provider
+                and prior.owner == entry.owner
+                and prior.experimental == entry.experimental
+            ):
+                candidate.entries[key] = prior
+        for key, binding in candidate.aliases.items():
+            alias = previous.aliases.get(key)
+            if (
+                alias is not None
+                and self._legacy_entries.get(key) is alias
+                and alias[0] == binding[0]
+                and alias[1] is binding[1]
+            ):
+                candidate.aliases[key] = alias
+
+    def replace_services(
+        self, updates: dict, *, generation: object, cleanup: ExitStack, retain_identical: bool = False
+    ) -> None:
         """同一事务撤销旧版、提交新版。所有依赖在引导锁和注册表锁外看见最终结果。"""
         from drifox_zero.capabilities.injection import refresh_services
 
@@ -254,6 +302,8 @@ class CapabilityRegistry:
                     old.entries.update(previous.entries)
                     old.aliases.update(previous.aliases)
                 if candidate is not None:
+                    if retain_identical and previous is not None and group[1] != "runtime":
+                        self._retain_factories(previous, candidate)
                     for current, incoming in ((new.entries, candidate.entries), (new.aliases, candidate.aliases)):
                         collision = current.keys() & incoming.keys()
                         if collision:
@@ -267,7 +317,6 @@ class CapabilityRegistry:
                     if key in table and table[key] is not before.get(key):
                         raise RuntimeError(f"服务 {key} 已由其他发布者占用")
             changed: dict[str, set[str]] = {}
-            aliases: set[str] = set()
             effects = {}
             for key, entry in old.entries.items():
                 if self._entries.get(key) is entry and key not in new.entries:
@@ -276,104 +325,137 @@ class CapabilityRegistry:
                     effects.update(self._effects.get(key, {}))
             for key, binding in old.aliases.items():
                 if self._legacy_entries.get(key) is binding and key not in new.aliases:
-                    del self._legacy_entries[key]
-                    aliases.add(key[1])
+                    self._remove_alias(key)
+                    changed.setdefault(key[1], set()).add(binding[0])
                     effects.update(self._effects.get((binding[0], key[1]), {}))
             for group, candidate in updates.items():
                 if candidate is None:
                     self._service_batches.pop(group, None)
                 else:
                     self._service_batches[group] = candidate
-            # 组件换代须更换绑定对象。即使复用同一函数，旧依赖也必须释放。
-            effects.update(self._publish_providers(new, replace=True))
-            if changed or aliases:
-                self._providers_changed(changed, aliases)
+            effects.update(self._publish_providers(new, replace=True, removed=changed))
             cleanup.callback(refresh_services, self, effects, withdrawing=True)
 
     def _providers_changed(self, changed: dict[str, set[str]], full: set[str]) -> None:
-        """每次提交只扫描一次缓存。旧键重定向会改变回退语义，需要刷新整个对应入口。"""
+        """一次提交只失效一次。旧键重定向同时通知原能力和新能力的使用者。"""
         self._entries_version += 1
         for surface, ids in changed.items():
             if not ids.isdisjoint(self.UNGATED):
                 full.add(surface)
         for surface in full.union(changed):
             self._surface_versions[surface] = self._entries_version
-        # 服务 ID 随插件数增长。只遍历订阅该 ID 的规格，包含尚未获得实现的等待方。
-        if not full and all(cid.startswith("service.") for ids in changed.values() for cid in ids):
-            affected = {}
-            for side, ids in changed.items():
-                for cid in ids:
-                    if group := self._service_users.get((side, cid)):
-                        affected.update(group.items())
-            candidates = affected.items()
-        else:
-            candidates = tuple(self._live_specs.items())
-        invalidated = False
-        for key, spec in candidates:
+        # 显式声明包含暂时没有实现的能力。兼容池只跟随宿主实现，开放能力仍按入口刷新。
+        affected = {}
+        if full:
+            affected.update((key, spec) for key, spec in self._live_specs.items() if key[0] in full)
+        for side, ids in changed.items():
+            if side in full:
+                continue
+            legacy = False
+            for cid in ids:
+                legacy |= not cid.startswith("service.")
+                if group := self._service_users.get((side, cid)):
+                    affected.update(group.items())
+            if legacy and (spec := self._live_specs.get((side, None))) is not None:
+                affected[side, None] = spec
+        for key, spec in affected.items():
             if spec.stale:
                 continue
-            surface, grants = key
-            if surface not in full:
-                ids = changed.get(surface)
-                if not ids:
-                    continue
-                if grants is None:
-                    # 兼容期无清单的池始终看不到插件发布的服务。
-                    if all(cid.startswith("service.") for cid in ids):
-                        continue
-                elif ids.isdisjoint(grants):
-                    continue
             spec.stale = True
-            invalidated = True
             del self._live_specs[key]
-        if invalidated:
-            for sig, cached in tuple(self._pool_specs.items()):
-                if cached.stale:
-                    del self._pool_specs[sig]
-            for sig, pool in tuple(self._hostless_pools.items()):
-                if pool._spec is not None and pool._spec.stale:
-                    del self._hostless_pools[sig]
+            # 闲置旧池可能存活很久。只让新规格参与下一次发布，避免反复遍历已失效的订阅。
+            for group in spec.service_groups:
+                group.pop(key, None)
+            spec.service_groups = ()
+            for sig in tuple(self._cache_users.get(key, ())):
+                self._evict_spec(sig)
+
+    def _evict_spec(self, sig: tuple) -> None:
+        self._pool_specs.pop(sig, None)
+        self._hostless_pools.pop(sig, None)
+        key, plugin = sig[1:], sig[0]
+        users = self._cache_users[key]
+        users.discard(sig)
+        if not users:
+            del self._cache_users[key]
+        specs = self._plugin_specs[plugin]
+        specs.discard(sig)
+        if not specs:
+            del self._plugin_specs[plugin]
+
+    def _clear_specs(self) -> None:
+        self._pool_specs.clear()
+        self._hostless_pools.clear()
+        self._cache_users.clear()
+        self._plugin_specs.clear()
 
     def unregister(self, cap_id: str, *, surface: Optional[str] = None) -> None:
         with self._lock:
             affected = set()
-            aliases = set()
-            for key in tuple(self._entries):
-                if key[0] == cap_id and (surface is None or surface == key[1]):
-                    self._entries.pop(key, None)
+            keys = tuple(self._entries) if surface is None else ((cap_id, surface),)
+            for key in keys:
+                if key[0] == cap_id and self._entries.pop(key, None) is not None:
                     affected.add(key[1])
-            for key, (owner, _) in tuple(self._legacy_entries.items()):
-                if owner == cap_id and (surface is None or surface == key[1]):
-                    self._legacy_entries.pop(key, None)
+            for key in tuple(self._aliases_by_id.get(cap_id, ())):
+                if surface is None or surface == key[1]:
+                    self._remove_alias(key)
                     affected.add(key[1])
-                    aliases.add(key[1])
             if not affected:
                 return
-            self._providers_changed({side: {cap_id} for side in affected}, aliases)
+            self._providers_changed({side: {cap_id} for side in affected}, set())
             effects = [effect for side in affected for effect in self._effects.get((cap_id, side), ())]
         self._refresh_effects(effects)
+
+    def _index_scope(self, scope: PluginScope) -> None:
+        """在注册表锁内登记。桶只由仍存活的作用域持有，按创建顺序遍历。"""
+        group = self._scope_groups.get(scope.plugin)
+        if group is None:
+            group = self._scope_groups[scope.plugin] = WeakValueDictionary()
+        group[scope.generation] = scope
+        self._memberships[scope] = group
+
+    def _scopes_for(self, plugin: str | None) -> tuple[PluginScope, ...]:
+        """只有 None 表示全量。卸载空名称时不能触及其它插件。"""
+        if plugin is None:
+            return (*self._scopes.values(), *self._trials, *self._runtime_scopes, *self._branches)
+        group = self._scope_groups.get(plugin)
+        return tuple(group.values()) if group is not None else ()
 
     @contextmanager
     def stage_reload(self, plugin: str, cleanup: ExitStack, *, surface: str):
         """注册期间的资源仅对试载线程可见。组件表发布后再切换，失败时只释放候选资源。"""
+        from drifox_zero.capabilities.services import prepare_swap
+
         key = (plugin, surface)
         staged = self._loading.scopes
         if key in staged:
             raise RuntimeError(f"插件 {plugin} 重复进入组件注册")
-        candidate = staged[key] = PluginScope(plugin, surface)
+        candidate = PluginScope(plugin, surface)
         candidate.pending_setups = {}
         with self._lock:
+            self._ensure_open()
+            staged[key] = candidate
             self._trials.add(candidate)
+            self._index_scope(candidate)
+            previous = self._scopes.get(key)
+        notify = None
         retiring: PluginScope | None = candidate
+
+        def check_trial():
+            if candidate.closed or candidate not in self._trials or self._scopes.get(key) is not previous:
+                raise RuntimeError(f"插件 {plugin} 试载已失效")
 
         @contextmanager
         def publish():
-            nonlocal retiring
+            nonlocal retiring, notify
             # 仅覆盖已校验组件表的替换。通知、插件代码和资源回收均在锁外。
             with self._lock:
-                if candidate.closed or candidate not in self._trials:
-                    raise RuntimeError(f"插件 {plugin} 试载已失效")
+                check_trial()
+                commit = prepare_swap(self, [previous] if previous else [], [candidate])
                 yield
+                # 组件表替换期间可能同步重入卸载或清空。RLock 只隔离其它线程。
+                check_trial()
+                notify = commit()
                 self._trials.remove(candidate)
                 retiring = self._scopes.get(key)
                 if retiring is not None:
@@ -381,9 +463,9 @@ class CapabilityRegistry:
                 self._scopes[key] = candidate
                 # ExitStack 逆序执行，finally 登记的旧作用域清理先于候选依赖启动。
                 cleanup.callback(self._start_published_effects, candidate)
-                for sig in tuple(self._hostless_pools):
-                    if sig[:2] == key:
-                        del self._hostless_pools[sig]
+                for sig in self._plugin_specs.get(plugin, ()):
+                    if sig[1] == surface:
+                        self._hostless_pools.pop(sig, None)
 
         try:
             yield publish
@@ -394,6 +476,8 @@ class CapabilityRegistry:
                 if retiring is not None:
                     retiring.closed = True
                     cleanup.callback(retiring.close)
+                if notify is not None:
+                    cleanup.callback(notify)
 
     def _start_published_effects(self, scope: PluginScope) -> None:
         with self._lock:
@@ -411,33 +495,45 @@ class CapabilityRegistry:
         with self._lock:
             scope = self._scopes.get((plugin, surface))
             if scope is None:
+                self._ensure_open()
                 scope = self._scopes[plugin, surface] = PluginScope(plugin, surface)
+                self._index_scope(scope)
             return scope
 
+    def _ensure_open(self) -> None:
+        if self._clearing:
+            raise RuntimeError("能力注册表正在清空，不能创建新的插件资源")
+
     def clear(self) -> None:
+        """先整体撤销本代，再在锁外释放资源。清理回调不得把旧插件挂回下一代。"""
         with self._lock:
-            plugins = {name for name, _ in self._scopes} | set(self._plugin_subs)
-            plugins.update(scope.plugin for scope in self._trials)
-            plugins.update(scope.plugin for scope in self._runtime_scopes)
-        for plugin in plugins:
-            self.release_plugin(plugin)
-        with self._lock:
-            self._bootstrap_token = object()
-            self._providers_changed({}, set(self._surface_versions))
-            self._entries.clear()
-            self._service_batches.clear()
-            self._service_modules.clear()
-            self._service_disabled.clear()
-            self._runtime_policies.clear()
-            self._service_scopes.clear()
-            self._legacy_entries.clear()
-            self._declared_cache.clear()
-            self._plugin_subs.clear()
-            # S2：三处派生缓存随注册面全清（原实现漏清 _hostless_pools/_audited，
-            # 热重载后会残留旧池与旧审计记录），并递增版本戳使 _pool_specs 全失效。
-            self._hostless_pools.clear()
-            self._audited.clear()
-            self._pool_specs.clear()
+            if self._clearing:
+                return
+            scopes = self._scopes_for(None)
+            plugins = {scope.plugin for scope in scopes} | set(self._plugin_subs)
+            self._clearing = True
+            for scope in scopes:
+                scope.closed = True
+        try:
+            for plugin in plugins:
+                self.release_plugin(plugin)
+        finally:
+            with self._lock:
+                self._bootstrap_token = object()
+                self._providers_changed({}, set(self._surface_versions))
+                self._entries.clear()
+                self._service_batches.clear()
+                self._service_modules.clear()
+                self._service_disabled.clear()
+                self._runtime_policies.clear()
+                self._service_scopes.clear()
+                self._legacy_entries.clear()
+                self._aliases_by_id.clear()
+                self._declared_cache.clear()
+                self._plugin_subs.clear()
+                self._audited.clear()
+                self._clear_specs()
+                self._clearing = False
 
     def runtime_snapshot(self, plugin: str = "") -> dict:
         """仅供宿主诊断，返回作用域、任务压力与耗时，不构造实现。"""
@@ -447,8 +543,7 @@ class CapabilityRegistry:
         snapshot = extension("diagnostics")
 
         with self._lock:
-            scopes = (*self._scopes.values(), *self._trials, *self._runtime_scopes, *self._branches)
-            live = [s.snapshot() for s in scopes if not s.closed and (not plugin or s.plugin == plugin)]
+            live = [s.snapshot() for s in self._scopes_for(plugin or None) if not s.closed]
         return {"scopes": live, "tasks": snapshot(plugin) if snapshot else {}, "metrics": metrics.snapshot(plugin)}
 
     def dependency_snapshot(self, plugin: str = "") -> dict[str, list]:
@@ -463,11 +558,60 @@ class CapabilityRegistry:
                 and (not plugin or plugin == entry.owner)
             ]
             bindings = []
-            for scope in (*self._scopes.values(), *self._runtime_scopes, *self._branches):
-                if scope.closed or scope.pending_setups is not None or (plugin and scope.plugin != plugin):
+            for scope in self._scopes_for(plugin or None):
+                if scope.closed or scope.pending_setups is not None:
                     continue
                 bindings.extend(effect.snapshot() for effect in scope.effects if isinstance(effect, _Injection))
         return {"services": services, "bindings": bindings}
+
+    def dependency_impact(self, plugin: str, *, surface: str = "", cap_id: str = "") -> list[dict]:
+        """按当前绑定追踪服务换代的传播范围。只沿本次注入实际发布的服务继续，不执行插件。"""
+        from collections import Counter, deque
+
+        from drifox_zero.capabilities.injection import _Injection
+
+        edges = Counter()
+        with self._lock:
+            # 只索引当前代的实际发布。一次建立撤销句柄到导出项的映射，避免在宽依赖图中反复扫描。
+            exports = {}
+            visited = set()
+            for key, entry in self._entries.items():
+                if surface and key[1] != surface:
+                    continue
+                if entry.publication is not None:
+                    publication = entry.publication()
+                    if publication is None or not publication._live():
+                        continue
+                    exports.setdefault(publication.dispose, []).append(key)
+                if entry.owner == plugin and (not cap_id or key[0] == cap_id):
+                    visited.add(key)
+            queue = deque((key, 1) for key in visited)
+            while queue:
+                key, depth = queue.popleft()
+                cid, side = key
+                entry = self._entries[key]
+                for effect in self._effects.get(key, ()):
+                    if not isinstance(effect, _Injection) or effect.closed or effect.scope.closed:
+                        continue
+                    if effect.running or not effect.bindings or (cid, entry) not in effect.bindings:
+                        continue
+                    edges[depth, entry.owner, cid, side, effect.plugin, cid in effect.required] += 1
+                    for target in exports.pop(effect.withdraw, ()):
+                        if target not in visited:
+                            visited.add(target)
+                            queue.append((target, depth + 1))
+        return [
+            {
+                "depth": depth,
+                "provider": provider,
+                "id": cid,
+                "surface": side,
+                "consumer": consumer,
+                "required": required,
+                "bindings": count,
+            }
+            for (depth, provider, cid, side, consumer, required), count in sorted(edges.items())
+        ]
 
     def registered(self, surface: Optional[str] = None) -> List[str]:
         with self._lock:
@@ -511,13 +655,17 @@ class CapabilityRegistry:
     ) -> CapabilityPool:
         """运行时组件沿用清单和 provider，资源与该入口同寿，不能拿到 其他入口的常驻池。"""
         with self._lock:
+            self._ensure_open()
             if scope.closed or not plugin or plugin != scope.plugin:
                 raise PermissionError("运行时组件已卸载或来源不符")
-            self._runtime_scopes.add(scope)
+            if scope not in self._runtime_scopes:
+                self._runtime_scopes.add(scope)
+                self._index_scope(scope)
             allowed = self.resolve_declared(plugin) if declared is _UNSET else declared
             return self._build_pool_locked(surface, host, plugin, allowed, False, scope)
 
     def _build_pool_locked(self, surface, host, plugin, decl, reuse, scope=None) -> CapabilityPool:
+        self._ensure_open()
         # host 无关的调用（host=None 且声明显式给出）
         # 走缓存：避免每次调用重建池导致审计日志刷屏。
         # 试载不得从常驻缓存拿到旧池，也不能提前把候选池暴露给并行中的调用者。
@@ -540,11 +688,9 @@ class CapabilityRegistry:
             scope=scope,
             spec=spec,
         )
-        if pool._scope is not None and spec.service_groups:
+        if pool._scope is not None and spec.has_service_grants:
             pool._scope.has_service_grants = True
         if reuse:
-            if len(self._hostless_pools) >= _CACHE_MAX:
-                self._hostless_pools.clear()
             self._hostless_pools[sig] = pool
         return pool
 
@@ -563,14 +709,19 @@ class CapabilityRegistry:
                 MappingProxyType({cid: self._entries[cid, surface] for cid in ids}),
                 frozenset(ungated),
                 MappingProxyType(
-                    {k: binding for (k, side), binding in self._legacy_entries.items() if side == surface}
+                    {
+                        key[0]: self._legacy_entries[key]
+                        for cid in ids
+                        for key in self._aliases_by_id.get(cid, ())
+                        if key[1] == surface
+                    }
                 ),
                 ids,
             )
             groups = []
             for cid in declared or ():
-                if not cid.startswith("service."):
-                    continue
+                if cid.startswith("service."):
+                    spec.has_service_grants = True
                 group = self._service_users.get((surface, cid))
                 if group is None:
                     group = WeakValueDictionary()
@@ -580,7 +731,10 @@ class CapabilityRegistry:
             spec.service_groups = tuple(groups)
             self._live_specs[key] = spec
         if len(self._pool_specs) >= _CACHE_MAX:
-            self._pool_specs.clear()
+            # 缓存满时逐项淘汰。一次新增不能让其余插件的惰性实例同时失效。
+            self._evict_spec(next(iter(self._pool_specs)))
+        self._plugin_specs.setdefault(sig[0], set()).add(sig)
+        self._cache_users.setdefault(key, set()).add(sig)
         self._pool_specs[sig] = spec
         return spec
 
@@ -685,12 +839,17 @@ class CapabilityRegistry:
         plugin 为空 → 全量失效：declared/池规格/无 host 特例池三缓存全清并递增
         注册表版本戳（「重载插件」全量语义 / bootstrap 复位配套）。
         """
+        from drifox_zero.capabilities.injection import refresh_services
+        from drifox_zero.capabilities.services import detach_inactive
+
         with self._lock:
-            scopes = [*self._scopes.values(), *self._trials, *self._runtime_scopes, *self._branches]
+            scopes = self._scopes_for(plugin or None)
             policies = {}
             effects = []
-            for name in bundled():
-                if plugin and name != plugin:
+            manifests = bundled()
+            targets = (plugin,) if plugin else manifests
+            for name in targets:
+                if name not in manifests:
                     continue
                 try:
                     self._runtime_policies[name] = self.resolve_declared(name, runtime=True) or frozenset()
@@ -699,7 +858,7 @@ class CapabilityRegistry:
                     self._runtime_policies[name] = frozenset()
             for scope in scopes:
                 name = scope.plugin
-                if scope.closed or (plugin and name != plugin):
+                if scope.closed:
                     continue
                 if scope.surface == "runtime" and name in self._runtime_policies:
                     policy = self._runtime_policies[name]
@@ -721,22 +880,24 @@ class CapabilityRegistry:
                 scope.restrict(policy)
                 # 一个功能可同时依赖多项能力，按本次实例取快照，避免扫描其它插件和重复通知。
                 effects.extend(scope.effects)
+            # 所有分支先收窄许可，再统一摘除已失效的服务，避免逐项撤权触发半套重绑。
+            withdrawn = detach_inactive(self, scopes)
             if plugin:
                 self._declared_cache.pop(plugin, None)
-                for key in tuple(self._hostless_pools):
-                    if key[0] == plugin:
-                        self._hostless_pools.pop(key, None)
+                for key in self._plugin_specs.get(plugin, ()):
+                    self._hostless_pools.pop(key, None)
             else:
                 self._declared_cache.clear()
-                self._hostless_pools.clear()
-                self._pool_specs.clear()
+                self._clear_specs()
                 self._entries_version += 1
+        refresh_services(self, withdrawn, withdrawing=True)
         self._refresh_effects(effects)
 
     # ── 订阅跟踪（stream.subscribe 等需要显式释放的连接） ──
 
     def track_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
         with self._lock:
+            self._ensure_open()
             self._plugin_subs.setdefault(plugin or "", []).append((signal, slot))
 
     def forget_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
@@ -756,30 +917,44 @@ class CapabilityRegistry:
             scopes = []
             if surface is None:
                 self._service_scopes.pop(plugin, None)
-                for scope in tuple(self._runtime_scopes):
-                    if scope.plugin == plugin:
-                        self._runtime_scopes.discard(scope)
-                        scope.closed = True
-                        scopes.append(scope)
-            for trial in self._trials:
-                if trial.plugin == plugin and surface in (None, trial.surface):
-                    trial.closed = True
-            for key in tuple(self._scopes):
-                if key[0] == plugin and (surface is None or key[1] == surface):
-                    scope = self._scopes.pop(key)
+            # 子作用域跟随父级逆序回收，试载由加载线程自行收尾。空插件名不能扩大为全量释放。
+            for scope in self._scopes_for(plugin):
+                key = (plugin, scope.surface)
+                if surface is None and scope in self._runtime_scopes:
+                    self._runtime_scopes.discard(scope)
+                elif surface is not None and surface != scope.surface:
+                    continue
+                elif scope in self._trials:
                     scope.closed = True
-                    scopes.append(scope)
-            for cache in (self._hostless_pools, self._pool_specs):
-                for key in tuple(cache):
-                    if key[0] == plugin and (surface is None or key[1] == surface):
-                        del cache[key]
+                    continue
+                elif self._scopes.get(key) is scope:
+                    del self._scopes[key]
+                else:
+                    continue
+                scope.closed = True
+                scopes.append(scope)
+            for sig in tuple(self._plugin_specs.get(plugin, ())):
+                if surface is None or sig[1] == surface:
+                    self._evict_spec(sig)
             self._declared_cache.pop(plugin, None)
             pairs = self._plugin_subs.pop(plugin or "", []) if surface in (None, primary_surface()) else []
+            # 组件锁可能延迟清理。先原子撤掉服务表，防止订阅者看到已关闭的残缺版本。
+            notify = None
+            if any(scope.publications for scope in scopes):
+                from drifox_zero.capabilities.services import prepare_swap
+
+                commit = prepare_swap(self, scopes, ())
+                notify = commit()
+        if notify is not None and cleanup is None:
+            notify()
         for scope in scopes:
             if cleanup is None:
                 scope.close()
             else:
                 cleanup.callback(scope.close)
+        if notify is not None and cleanup is not None:
+            # ExitStack 逆序执行，先通知下游，再释放上游资源。
+            cleanup.callback(notify)
         n = 0
         for signal, slot in reversed(pairs):
             try:

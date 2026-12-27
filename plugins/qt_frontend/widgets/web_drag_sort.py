@@ -71,33 +71,23 @@ SCRIPT = (
     + repr(GRIP_HTML)
     + r""";
 
-  function reorderWithFlip(list, itemSelector, mutate) {
-    var nodes = [];
-    var kids = list.children;
-    for (var i = 0; i < kids.length; i++) {
-      if (kids[i].matches && kids[i].matches(itemSelector)) nodes.push(kids[i]);
-    }
-    // 先落定上一轮动画（清 transform）再测布局位置，避免叠加错位
-    for (var j = 0; j < nodes.length; j++) {
-      nodes[j].style.transition = 'none';
-      nodes[j].style.transform = '';
-    }
-    var tops = [];
-    for (var k = 0; k < nodes.length; k++) tops.push(nodes[k].getBoundingClientRect().top);
+  // 只对跨过的行做 FLIP。按阶段批量读写，快速反向时从当前屏幕位置续接。
+  function reorderWithFlip(list, nodes, mutate) {
+    var tops = nodes.map(function (row) { return row.getBoundingClientRect().top; });
+    nodes.forEach(function (row) {
+      row.style.transition = 'none';
+      row.style.transform = '';
+    });
     mutate();
-    for (var m = 0; m < nodes.length; m++) {
-      var n = nodes[m];
-      var after = n.getBoundingClientRect().top;
-      var d = tops[m] - after;
-      if (Math.abs(d) > 0.5) {
-        n.style.transform = 'translateY(' + d + 'px)';
-        void n.offsetHeight; // 强制回流：让过渡从偏移值起跳
-        n.style.transition = 'transform .18s cubic-bezier(.25,.46,.45,.94)';
-        n.style.transform = '';
-      } else {
-        n.style.transition = '';
-      }
-    }
+    var shifts = nodes.map(function (row, i) { return tops[i] - row.getBoundingClientRect().top; });
+    nodes.forEach(function (row, i) {
+      if (Math.abs(shifts[i]) > 0.5) row.style.transform = 'translateY(' + shifts[i] + 'px)';
+    });
+    void list.offsetHeight; // 一次提交全部起点，避免逐行强制布局
+    nodes.forEach(function (row) {
+      row.style.transition = 'transform var(--reorder-ms,180ms) cubic-bezier(.33,1,.68,1)';
+      row.style.transform = '';
+    });
   }
 
   function attach(list, options) {
@@ -112,13 +102,16 @@ SCRIPT = (
       var rows = [];
       var kids = list.children;
       for (var i = 0; i < kids.length; i++) {
-        if (kids[i].matches && kids[i].matches(itemSelector)) rows.push(kids[i]);
+        if ((!drag || kids[i] !== drag.ph) && kids[i].matches(itemSelector)) rows.push(kids[i]);
       }
       return rows;
     }
 
     function beginDrag(ev, row) {
       var rect = row.getBoundingClientRect();
+      var next = row.nextSibling;
+      var motion = getComputedStyle(list).getPropertyValue('--reorder-ms').trim() !== '0ms' &&
+        !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
       var ph = document.createElement(row.tagName);
       ph.className = 'wds-placeholder';
       ph.style.height = rect.height + 'px';
@@ -150,12 +143,20 @@ SCRIPT = (
       drag = {
         row: row,
         ph: ph,
-        list: list,
+        next: next,
+        slot: fromIndex,
+        motion: motion,
+        shifted: new Set(),
+        scrollFrame: null,
+        startScroll: list.scrollTop,
         startY: ev.clientY,
         top: rect.top,
         from: fromIndex,
         pointerId: ev.pointerId,
       };
+      // 移动到浮层之后再捕获指针，避免重挂节点时丢失捕获。
+      try { row.setPointerCapture(ev.pointerId); } catch (e) {}
+      window.addEventListener('blur', cancelDrag);
       document.addEventListener('pointermove', onPointerMove);
       document.addEventListener('pointerup', onPointerUp);
       document.addEventListener('pointercancel', onPointerCancel);
@@ -166,34 +167,63 @@ SCRIPT = (
 
     function placePlaceholder(clientY) {
       if (!drag) return;
-      var rows = directRows(); // 被拖行已移到 body，不在其中
-      var before = null;
-      for (var i = 0; i < rows.length; i++) {
-        var b = rows[i].getBoundingClientRect();
-        if (clientY < b.top + b.height / 2) {
-          before = rows[i];
-          break;
-        }
+      var rows = directRows();
+      // 用布局坐标命中，补位动画的 transform 不改变插槽边界。
+      var ph = drag.ph, parent = ph.offsetParent;
+      var origin = ph.getBoundingClientRect().top - ph.offsetTop;
+      var lo = 0, hi = rows.length;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1, row = rows[mid];
+        var top = row.offsetParent === parent ? origin + row.offsetTop : row.getBoundingClientRect().top;
+        if (clientY < top + row.offsetHeight / 2) hi = mid;
+        else lo = mid + 1;
       }
-      var curNext = drag.ph.nextElementSibling;
-      while (curNext && !(curNext.matches && curNext.matches(itemSelector))) curNext = curNext.nextElementSibling;
-      if ((before || null) === (curNext || null)) return;
-      reorderWithFlip(list, itemSelector, function () {
-        if (before) list.insertBefore(drag.ph, before);
-        else list.appendChild(drag.ph);
-      });
+      if (lo === drag.slot) return;
+      var affected = rows.slice(Math.min(lo, drag.slot), Math.max(lo, drag.slot));
+      drag.slot = lo;
+      function move() { list.insertBefore(ph, rows[lo] || null); }
+      if (!drag.motion) { move(); return; }
+      affected.forEach(function (node) { drag.shifted.add(node); });
+      reorderWithFlip(list, affected, move);
     }
+
+    // 仅由自带滚动区域的列表启用，设置页外层 Qt 滚动不在这里接管。
+    function edgeScroll(now) {
+      if (!drag) return;
+      drag.scrollFrame = null;
+      if (!list.isConnected || !list.clientHeight) { cancelDrag(); return; }
+      var rect = list.getBoundingClientRect(), edge = Math.min(36, rect.height / 4);
+      var y = drag.clientY;
+      var distance = y < rect.top + edge ? y - rect.top - edge : Math.max(0, y - rect.bottom + edge);
+      if (!distance) return;
+      var elapsed = Math.min(32, Math.max(1, now - drag.lastScroll));
+      drag.lastScroll = now;
+      var before = list.scrollTop;
+      var step = Math.max(1, Math.round(Math.min(1, Math.abs(distance) / edge) * elapsed * 0.75));
+      list.scrollTop = before + Math.sign(distance) * step;
+      if (list.scrollTop === before) return;
+      placePlaceholder(y);
+      drag.scrollFrame = requestAnimationFrame(edgeScroll);
+    }
+
+    function cancelDrag() { finishDrag(true); }
 
     function finishDrag(cancelled) {
       if (!drag) return;
       var current = drag;
       drag = null;
+      if (current.scrollFrame !== null) cancelAnimationFrame(current.scrollFrame);
+      window.removeEventListener('blur', cancelDrag);
       document.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('pointerup', onPointerUp);
       document.removeEventListener('pointercancel', onPointerCancel);
       var row = current.row;
       var ph = current.ph;
-      if (ph.parentNode === list) {
+      current.shifted.forEach(function (node) { node.style.transition = ''; });
+      if (cancelled && (!current.next || current.next.parentNode === list)) {
+        list.insertBefore(row, current.next);
+        ph.remove();
+      } else if (ph.parentNode === list) {
         list.insertBefore(row, ph);
         list.removeChild(ph);
       } else {
@@ -209,6 +239,7 @@ SCRIPT = (
       row.style.boxSizing = '';
       row.style.pointerEvents = '';
       row.classList.remove('wds-dragging');
+      if (cancelled && options.edgeScroll) list.scrollTop = current.startScroll;
       if (!cancelled) {
         var order = directRows();
         var to = order.indexOf(row);
@@ -241,22 +272,28 @@ SCRIPT = (
       if (handleSelector && !(target.closest && target.closest(handleSelector))) return;
       if (typeof ev.button === 'number' && ev.button !== 0) return;
       ev.preventDefault();
-      try { row.setPointerCapture(ev.pointerId); } catch (e) {}
       beginDrag(ev, row);
     });
 
     function onPointerMove(ev) {
-      if (!drag) return;
-      drag.row.style.top = (drag.top + ev.clientY - drag.startY) + 'px';
+      if (!drag || drag.pointerId !== ev.pointerId) return;
       placePlaceholder(ev.clientY);
+      drag.row.style.top = (drag.top + ev.clientY - drag.startY) + 'px';
+      if (options.edgeScroll) {
+        drag.clientY = ev.clientY;
+        if (drag.scrollFrame === null) {
+          drag.lastScroll = performance.now();
+          drag.scrollFrame = requestAnimationFrame(edgeScroll);
+        }
+      }
     }
-    function onPointerUp() { finishDrag(false); }
-    function onPointerCancel() { finishDrag(true); }
+    function onPointerUp(ev) { if (drag && drag.pointerId === ev.pointerId) finishDrag(false); }
+    function onPointerCancel(ev) { if (drag && drag.pointerId === ev.pointerId) finishDrag(true); }
 
     return {
       isDragging: function () { return !!drag; },
       finish: function () { finishDrag(false); },
-      cancel: function () { finishDrag(true); },
+      cancel: cancelDrag,
     };
   }
 

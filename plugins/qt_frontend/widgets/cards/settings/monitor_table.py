@@ -1,20 +1,34 @@
 """监控表格：按实际视口分配列宽，避免系统表头和选中调色板覆盖主题。"""
 
-from PyQt5.QtCore import QEvent, QRectF, Qt
+from functools import lru_cache
+
+from PyQt5.QtCore import QEvent, QRectF, Qt, QVariantAnimation
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate
 
-from ....utils.design_tokens import Colors, _rgba_to_qcolor
+from ....utils.design_tokens import Colors, opaque_surface_color, qcolor_from_token, readable_text_on
+from ....utils.motion import Animations, retarget
+
+
+@lru_cache(maxsize=8)
+def _palette(primary, accent, surface, hover):
+    """缓存当前主题的只读颜色，表格与详情使用同一组前景和选中底色。"""
+    light = qcolor_from_token(primary).lightness() < 128
+    selection = opaque_surface_color(accent, 25 if light else 42, surface)
+    return {
+        "alert": QColor("#b54708" if light else "#ffc077"),
+        "ok": QColor("#147459" if light else "#64d8af"),
+        "muted": opaque_surface_color(primary, 175, surface),
+        "accent": QColor(readable_text_on(selection.name(), accent, 3.0)),
+        "header": opaque_surface_color(primary, 10, surface),
+        "selection": selection,
+        "hover": qcolor_from_token(hover),
+        "primary": qcolor_from_token(primary),
+    }
 
 
 def _tone(role):
-    light = _rgba_to_qcolor(Colors.TEXT_PRIMARY).lightness() < 128
-    palette = {
-        'alert': ('#b54708', '#ffc077'), 'ok': ('#147459', '#64d8af'),
-        'muted': ('#647184', '#afb9c9'), 'accent': ('#2863b2', '#91bffa'),
-        'header': ('#f2f5f8', '#30343c'), 'selection': ('#eaf3ff', '#253c55'),
-    }
-    return QColor(palette[role][0 if light else 1])
+    return _palette(Colors.TEXT_PRIMARY, Colors.TEXT_ACCENT, Colors.CARD_BG.format(alpha=255), Colors.HOVER_BG)[role]
 
 
 class MonitorHeader(QHeaderView):
@@ -58,20 +72,54 @@ class MonitorHeader(QHeaderView):
 
 
 class MonitorCell(QStyledItemDelegate):
+    def __init__(self, table):
+        super().__init__(table)
+        self._level = 1.0
+        self._motion = QVariantAnimation(self)
+        self._motion.valueChanged.connect(self._repaint_row)
+
+    def _repaint_row(self, level):
+        self._level = level
+        table = self.parent()
+        row = table.currentRow()
+        if row >= 0:
+            table.viewport().update(0, table.rowViewportPosition(row), table.viewport().width(), table.rowHeight(row))
+
+    def select_row(self):
+        # 选中逻辑即时生效，短竖线与补全列表使用相同节奏。连按方向键只更新最新行。
+        table = self.parent()
+        if table.isVisible() and table.currentRow() >= 0 and retarget(
+            self._motion, 0.0, 1.0, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER
+        ):
+            self._repaint_row(0.0)
+        else:
+            self.finish_motion()
+
+    def finish_motion(self):
+        self._motion.stop()
+        self._level = 1.0
+
     def paint(self, painter, option, index):
         painter.save()
         rect = option.rect
         selected = option.state & QStyle.State_Selected
         col = index.column()
         if selected:
-            painter.fillRect(rect, _tone('selection'))
+            painter.setOpacity(0.55 + 0.45 * self._level)
+            painter.fillRect(rect, _tone("selection"))
+            painter.setOpacity(1.0)
             if col == 0:
-                painter.fillRect(rect.left(), rect.top() + 6, 3, rect.height() - 12, _tone('accent'))
+                height = (rect.height() - 14) * (0.5 + 0.5 * self._level)
+                rail = QRectF(rect.left() + 3, rect.top() + (rect.height() - height) / 2, 3, height)
+                painter.setRenderHint(painter.Antialiasing)
+                painter.setBrush(_tone("accent"))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(rail, 1.5, 1.5)
         elif option.state & QStyle.State_MouseOver:
-            painter.fillRect(rect, _rgba_to_qcolor(Colors.HOVER_BG))
-        text = index.data() or ''
+            painter.fillRect(rect, _tone("hover"))
+        text = index.data() or ""
         role = index.data(Qt.UserRole + 1)
-        ink = _tone(role) if role else _rgba_to_qcolor(Colors.TEXT_PRIMARY)
+        ink = _tone(role or "primary")
         font = option.font
         font.setBold(bool(selected and col == 0))
         painter.setFont(font)

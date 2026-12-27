@@ -116,19 +116,25 @@ def test_drag_flow_moves_tab_with_animation(qapp, monkeypatch):
         assert state["target"] == 2
         motion = panel._drop_motion
         motion.setCurrentTime(motion.duration() // 2)
+        panel._tab_shift.setCurrentTime(panel._tab_shift.duration() // 2)
+        midway = [b.x() for b in state["others"]]
         mid_x = panel._tab_drop_indicator.x()
         assert start_x < mid_x < state["placeholder"].x()
         panel._update_tab_drag(panel._tab_host.mapToGlobal(QPoint(1, 10)))
         assert panel._tab_drop_indicator.x() == mid_x
+        assert [b.x() for b in state["others"]] == midway
         assert state["target"] == 0
         panel._update_tab_drag(right_global)
         assert state["target"] == 2
-        assert state["anims"], "其它页签让位应创建 QPropertyAnimation"
+        assert state["anims"], "其它页签应有让位目标"
 
         # 松手收拢并落位
         panel._settle_tab_drag()
         assert state["settling"] is True
-        panel._finalize_tab_drag(state)
+        assert panel._tab_shift.state() == panel._tab_shift.Running
+        panel._tab_shift.setCurrentTime(panel._tab_shift.duration() // 2)
+        assert state["backplate"].geometry() == btn_a.geometry()
+        panel._tab_shift.setCurrentTime(panel._tab_shift.duration())
         assert panel._tab_drag is None
         assert panel._tab_order == ["b", "c", "a"]
         assert panel._tab_buttons[-1] is btn_a
@@ -203,3 +209,44 @@ def test_tab_wheel_prefers_trackpad_pixels(qapp):
         area.wheelEvent(event)
         assert bar.value() == expected
         assert event.isAccepted()
+
+
+def test_fast_drag_reuses_motion_and_finishes_before_next_press(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent, QPointF, QPropertyAnimation, Qt
+    from PyQt5.QtGui import QMouseEvent
+
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host, panel, _ = _make_panel()
+    qtbot.addWidget(host)
+    host.resize(700, 500)
+    panel.setGeometry(0, 0, 640, 400)
+    host.show()
+    panel._sync_tab_scroll()
+
+    def press(btn):
+        pos = QPointF(btn.rect().center())
+        event = QMouseEvent(QEvent.MouseButtonPress, pos, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        panel.eventFilter(btn, event)
+        panel._begin_tab_drag(panel._tab_drag)
+        return panel._tab_drag
+
+    initial = len(panel.findChildren(QPropertyAnimation))
+    state = press(panel._tab_buttons[0])
+    panel._set_tab_drag_target(state, 2)
+    for _ in range(10):
+        panel._set_tab_drag_target(state, 0)
+        panel._set_tab_drag_target(state, 2)
+    assert len(panel.findChildren(QPropertyAnimation)) <= initial + 3
+    panel._settle_tab_drag()
+    next_state = press(panel._tab_buttons[1])
+    assert panel._tab_order == _stack_order(panel) == ["b", "c", "a"]
+    assert state["placeholder"].parent() is None and state["backplate"].parent() is None
+    assert next_state["target"] == 0
+    panel._set_tab_drag_target(next_state, 1)
+    panel.hide()
+    assert panel._tab_drag is None
+    assert next_state["placeholder"].parent() is None
+    assert panel._tab_bar_layout.count() == 3
+    assert panel._tab_order == _stack_order(panel) == ["b", "c", "a"]

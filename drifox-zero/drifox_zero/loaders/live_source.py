@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import ast
 import inspect
-import re
 import linecache
 import logging
+import re
 import sys
+import time
 import types
 import zlib
 from contextlib import ExitStack
 from dataclasses import dataclass
-from importlib.util import cache_from_source, resolve_name
+from importlib.util import cache_from_source, decode_source, resolve_name
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from drifox_zero.distribution import bundled, root, trusted_path
+from drifox_zero.loaders._source_file import read_source as _read_source
 
 logger = logging.getLogger(__name__)
 _lock = RLock()
@@ -29,6 +31,8 @@ _functions = (ast.FunctionDef, ast.AsyncFunctionDef)
 # 只允许撤回本轮在线引入的名字，不能删除应用启动时已有的导出。
 _introduced = WeakKeyDictionary()
 _receipts: dict[str, dict] = {}
+# 视图和入口提交会调用插件。同一线程持有 RLock 时也不能再次提交同一插件。
+_refreshing: set[str] = set()
 
 
 def reload_status(name: str) -> dict:
@@ -66,6 +70,62 @@ class Change:
     after: ast.stmt | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Edit:
+    """预处理只保留定义路径和有差异的语法节点，不接触运行中的类和实例。"""
+
+    parents: tuple[str, ...]
+    name: str
+    before: ast.stmt | None
+    after: ast.stmt | None
+
+    def bind(self, module):
+        owner = module
+        for depth, part in enumerate(self.parents, 1):
+            owner = vars(owner).get(part)
+            if (
+                not isinstance(owner, type)
+                or owner.__module__ != module.__name__
+                or owner.__qualname__ != ".".join(self.parents[:depth])
+            ):
+                raise ValueError(f"运行时类已改变 {part}")
+        if self.after is None and not isinstance(self.before, (ast.Expr, ast.ImportFrom)):
+            if self.name not in _introduced.get(owner, {}):
+                raise ValueError(f"删除原始定义需要重新加载插件 {self.name}")
+        return Change(module, owner, self.name, self.before, self.after)
+
+
+@dataclass(frozen=True, slots=True)
+class _Prepared:
+    previous: bytes
+    source: bytes
+    snapshot: bytes
+    edits: tuple[_Edit, ...]
+    codes: dict
+    expires: float
+    # 只保留编译诊断，不缓存 traceback 和工作线程的局部对象。
+    syntax: tuple | None = None
+    # 代码可编译，但与运行中的模块结构不兼容。尚未导入的模块仍可正常惰性加载。
+    rejection: str = ""
+    entry_code: types.CodeType | None = None
+
+
+_prepared: dict[Path, _Prepared] = {}
+_prepare_lock = Lock()
+_MAX_FILES = 8
+_MAX_BYTES = 2 * 1024 * 1024
+_BATCH_BYTES = 4 * 1024 * 1024
+
+
+def expire_prepared():
+    with _prepare_lock:
+        if _prepared:
+            now = time.monotonic()
+            for path, plan in tuple(_prepared.items()):
+                if plan.expires <= now:
+                    del _prepared[path]
+
+
 def track(name: str, directory: Path, *, epoch=None) -> None:
     """在文件监听开始前留存源码。没有源码的冻结分发包只支持替换服务入口。"""
     if name not in bundled() or not trusted_path(directory):
@@ -82,7 +142,7 @@ def track(name: str, directory: Path, *, epoch=None) -> None:
                 path = path.resolve()
                 if not path.is_relative_to(directory.resolve()) or path in _sources:
                     continue
-                data = zlib.compress(path.read_bytes(), 1)
+                data = zlib.compress(_read_source(path), 1)
                 with _lock:
                     if epoch is not _epoch:
                         return
@@ -107,7 +167,7 @@ def missed_changes() -> set[Path]:
     changed = set()
     for path, previous in initial:
         try:
-            if path.is_symlink() or path.read_bytes() != zlib.decompress(previous):
+            if not path.is_file() or path.is_symlink() or _read_source(path) != zlib.decompress(previous):
                 changed.add(path)
         except FileNotFoundError:
             changed.add(path)
@@ -124,6 +184,8 @@ def clear() -> None:
         _retry.clear()
         _introduced.clear()
         _receipts.clear()
+        with _prepare_lock:
+            _prepared.clear()
 
 
 def _key(node):
@@ -183,11 +245,11 @@ def _import_map(nodes):
     return bindings, other
 
 
-def _import_changes(module, old_other, new_other, definitions):
+def _import_changes(module_name, package, old_other, new_other, definitions):
     old, before = _import_map(old_other)
     new, after = _import_map(new_other)
     if not _same(before, after):
-        raise ValueError(f"{module.__name__} 的导入或初始化语句改变，需要重新加载插件")
+        raise ValueError(f"{module_name} 的导入或初始化语句改变，需要重新加载插件")
     for name in sorted(old.keys() | new.keys()):
         if old.get(name) == new.get(name):
             continue
@@ -196,15 +258,14 @@ def _import_changes(module, old_other, new_other, definitions):
             raise ValueError(f"不能在线覆盖已有的名称 {name}")
         level, source, member = candidates[0]
         if level:
-            package = module.__package__ or module.__name__.rpartition(".")[0]
             source = resolve_name("." * level + source, package)
-        owner = ".".join(module.__name__.split(".")[:2])
+        owner = ".".join(module_name.split(".")[:2])
         if (source == "plugins" or source.startswith("plugins.")) and not (
             source == owner or source.startswith(owner + ".")
         ):
             raise ValueError("插件间必须通过已声明的服务协作")
         node = ast.ImportFrom(module=source, names=[ast.alias(name=member, asname=name)], level=0)
-        yield Change(module, module, name, node if name in old else None, node if name in new else None)
+        yield _Edit((), name, node if name in old else None, node if name in new else None)
 
 
 def _install(item, value, undo):
@@ -263,21 +324,36 @@ def _doc(nodes):
     return None, nodes
 
 
-def _diff(module, owner, before, after):
+def _same_definition(prev, node, lines):
+    # 两版均已完整解析。比较整个函数所在的物理行，避免对每个未修改的方法递归比较所有表达式。
+    # 装饰器可能从上一行开始，仍逐项核对。编码和换行已按 Python 源文件规则解码。
+    if lines and isinstance(node, _functions) and type(prev) is type(node):
+        before, after = lines
+        if (
+            prev.col_offset == node.col_offset
+            and prev.end_col_offset == node.end_col_offset
+            and before[prev.lineno - 1 : prev.end_lineno] == after[node.lineno - 1 : node.end_lineno]
+            and _same(prev.decorator_list, node.decorator_list)
+        ):
+            return True
+    return ast.compare(prev, node)
+
+
+def _diff(module_name, package, before, after, parents=(), *, lines=None):
     previous_doc, before = _doc(before)
     next_doc, after = _doc(after)
     if sys.flags.optimize < 2 and (
         (previous_doc is None) != (next_doc is None)
         or previous_doc and next_doc and previous_doc.value.value != next_doc.value.value
     ):
-        yield Change(module, owner, "__doc__", previous_doc, next_doc)
+        yield _Edit(parents, "__doc__", previous_doc, next_doc)
     old, old_other = _index(before)
     new, new_other = _index(after)
     if not _same(old_other, new_other):
-        if owner is not module:
-            raise ValueError(f"{owner.__name__} 的初始化语句改变，需要重新加载插件")
+        if parents:
+            raise ValueError(f"{parents[-1]} 的初始化语句改变，需要重新加载插件")
         definitions = {key[0] for key in old.keys() | new.keys()}
-        for change in _import_changes(module, old_other, new_other, definitions):
+        for change in _import_changes(module_name, package, old_other, new_other, definitions):
             if change.after is None and any(
                 isinstance(node, ast.Name) and node.id == change.name for stmt in after for node in ast.walk(stmt)
             ):
@@ -285,28 +361,27 @@ def _diff(module, owner, before, after):
             yield change
     for key in old.keys() - new.keys():
         name, kind = key
-        if name not in _introduced.get(owner, {}) or kind == "class" or any(k[0] == name for k in new):
+        if kind == "class" or any(k[0] == name for k in new):
             raise ValueError(f"删除或更换原始定义需要重新加载插件 {name}")
-        yield Change(module, owner, name, old[key], None)
+        yield _Edit(parents, name, old[key], None)
     for key, node in new.items():
         name, kind = key
         prev = old.get(key)
-        if prev is not None and ast.compare(prev, node):
+        # 类的头部和成员已分别比较，不能再对整个类递归比较一次。
+        if kind != "class" and prev is not None and _same_definition(prev, node, lines):
             continue
         if kind == "class":
-            cls = vars(owner).get(name)
             if (
                 not isinstance(prev, ast.ClassDef)
-                or not isinstance(cls, type)
                 or not _same(prev.bases, node.bases)
                 or not _same(prev.decorator_list, node.decorator_list)
                 or not _same(prev.keywords, node.keywords)
                 or not _same(prev.type_params, node.type_params)
             ):
                 raise ValueError(f"类的定义或继承关系变化，需重新创建 {name}")
-            yield from _diff(module, cls, prev.body, node.body)
+            yield from _diff(module_name, package, prev.body, node.body, (*parents, name), lines=lines)
         else:
-            yield Change(module, owner, name, prev, node)
+            yield _Edit(parents, name, prev, node)
 
 
 def _set(undo: ExitStack, owner, name, value):
@@ -392,15 +467,24 @@ def _new_event(item, call):
     return event
 
 
+def _doc_value(node: ast.stmt | None) -> str | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+        return node.value.value
+    raise ValueError("文档字符串节点已改变")
+
+
 def _replace(item: Change, codes, undo):
     owner, name, before, after = item.owner, item.name, item.before, item.after
     if name == "__doc__" and isinstance(before or after, ast.Expr):
         current = vars(owner).get(name)
-        old_doc = before.value.value if before else None
+        old_doc = _doc_value(before)
         if current == old_doc or (
             isinstance(current, str) and old_doc is not None and inspect.cleandoc(current) == inspect.cleandoc(old_doc)
         ):
-            _set(undo, owner, name, inspect.cleandoc(after.value.value) if after else None)
+            new_doc = _doc_value(after)
+            _set(undo, owner, name, inspect.cleandoc(new_doc) if new_doc is not None else None)
         return
     if after is None:
         _withdraw(item, undo)
@@ -429,10 +513,18 @@ def _replace(item: Change, codes, undo):
             if event is not None:
                 _install(item, event, undo)
                 return
-        if before is not None and vars(owner).get(name) != _declaration(item.module, before.value):
+        if before is not None and (
+            not isinstance(before, (ast.Assign, ast.AnnAssign))
+            or before.value is None
+            or vars(owner).get(name) != _declaration(item.module, before.value)
+        ):
             raise ValueError(f"运行时已更改 {name}，保留当前值")
         _install(item, _declaration(item.module, after.value), undo)
         return
+    if not isinstance(after, (ast.FunctionDef, ast.AsyncFunctionDef)) or (
+        before is not None and not isinstance(before, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ):
+        raise ValueError(f"无法替换非函数定义 {name}")
     qualname = name if owner is item.module else f"{owner.__qualname__}.{name}"
     # 同一属性的 getter 和 setter 有相同的限定名。用声明行区分，包含装饰器起始行。
     first = after.decorator_list[0].lineno if after.decorator_list else after.lineno
@@ -450,7 +542,10 @@ def _replace(item: Change, codes, undo):
         if isinstance(fn, (classmethod, staticmethod)):
             fn = fn.__func__
         if isinstance(fn, property):
-            fn = {"setter": fn.fset, "deleter": fn.fdel}.get(_key(after)[1], fn.fget)
+            key = _key(after)
+            if key is None:
+                raise ValueError(f"无法识别属性 {qualname}")
+            fn = {"setter": fn.fset, "deleter": fn.fdel}.get(key[1], fn.fget)
         fn = inspect.unwrap(fn)
         if not isinstance(fn, types.FunctionType) or fn.__globals__ is not vars(item.module):
             raise ValueError(f"{qualname} 由外部实现，不能替换")
@@ -478,20 +573,140 @@ def _replace(item: Change, codes, undo):
         _set(undo, fn, "__kwdefaults__", kw or None)
 
 
-def _loaded(name, directory, path):
+def _module_name(name, directory, path):
     parts = path.relative_to(directory).with_suffix("").parts
     if parts[-1] == "__init__":
         parts = parts[:-1]
-    module = sys.modules.get(".".join(("plugins", name, *parts)))
-    if module and Path(module.__file__).resolve() != path:
-        raise ImportError(f"插件源码位置发生变化 {path}")
-    return module
+    return ".".join(("plugins", name, *parts))
 
 
-def _plan(name, directory, paths):
+def _prepare_entry(path, previous, source, compiler=None):
+    # 入口单独试载，不需要为整个模块计算逐项替换计划。
+    code = compiler(source, str(path)) if compiler else compile(source, str(path), "exec", dont_inherit=True)
+    return _Prepared(previous, source, zlib.compress(source, 1), (), {}, time.monotonic() + 10, entry_code=code)
+
+
+# 仅独立编译解释器使用。宿主回调可修改 AST，宿主本地分析不得共享语法树。
+_worker_trees: dict[tuple[Path, bytes], tuple[float, ast.Module]] = {}
+
+
+def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
+    if path.name == "__init__.py" and module_name.split(".")[2:] == ["services"]:
+        return _prepare_entry(path, previous, source)
+    tree = ast.parse(source, str(path))
+    compiled = compile(tree, str(path), "exec", dont_inherit=True)
+    package = module_name if path.name == "__init__.py" else module_name.rpartition(".")[0]
+    lines = decode_source(old).split("\n"), decode_source(source).split("\n")
+    before = None
+    if tree_cache is not None:
+        # 连续保存同一大模块时，上次候选才可能是这次基线。回滚、跳版均以实际旧字节为准。
+        cached = tree_cache.pop((path, old), None)
+        tree_cache.clear()
+        if cached and cached[0] > time.monotonic():
+            before = cached[1]
+        if len(source) <= 256 * 1024:
+            tree_cache[path, source] = (time.monotonic() + 10, tree)
+    if before is None:
+        before = ast.parse(old, str(path))
+    try:
+        edits = tuple(_diff(module_name, package, before.body, tree.body, lines=lines))
+    except ValueError as exc:
+        # 仅缓存纯语法比较的结论，不缓存运行时归属检查。避免失败后主线程再次解析整份大模块。
+        return _Prepared(previous, source, zlib.compress(source, 1), (), {}, time.monotonic() + 10, rejection=str(exc))
+    # 只保留要替换的方法。嵌套函数已在父代码的 co_consts 中，避免把整份模块带回主线程。
+    wanted = set()
+    for edit in edits:
+        node = edit.after
+        if isinstance(node, _functions):
+            first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+            wanted.add((".".join((*edit.parents, edit.name)), first))
+    codes = {key: code for key, code in _codes(compiled) if key in wanted} if wanted else {}
+    return _Prepared(previous, source, zlib.compress(source, 1), edits, codes, time.monotonic() + 10)
+
+
+def prepare_changes(name, directory, paths, *, analyze=None) -> bool:
+    """在监听线程比较并预编译。仅整批共享源码与已提交版本完全相同时返回 True。"""
+    if not paths or len(paths) > _MAX_FILES:
+        return False
+    if name != directory.name or name not in bundled() or not trusted_path(directory):
+        return False
+    directory = directory.resolve()
+    epoch = _epoch
+    identical = {}
+    remaining = _BATCH_BYTES
+    # 修复其中一个文件会重试整个事务，旧批次的其它文件也要在后台准备。
+    # _retry 按批整体替换。先处理新通知，历史路径只能使用剩余预算。
+    retry = _retry.get(directory)
+    pending = list(paths)
+    if retry and len(retry) <= _MAX_FILES:
+        pending.extend(sorted(retry.difference(paths))[: _MAX_FILES - len(pending)])
+    for path in pending:
+        try:
+            if path.suffix != ".py" or path.is_symlink():
+                continue
+            path = path.resolve(strict=True)
+            if not path.is_relative_to(directory):
+                continue
+            previous = _sources.get(path)
+            if previous is None or not path.is_file() or path.stat().st_size > _MAX_BYTES:
+                continue
+            source = _read_source(path, _MAX_BYTES + 1)
+            if len(source) > _MAX_BYTES:
+                continue
+            with _prepare_lock:
+                cached = _prepared.get(path)
+            if cached and cached.previous is previous and cached.source == source and cached.expires > time.monotonic():
+                continue
+            old = zlib.decompress(previous)
+            if old == source:
+                if not path.is_relative_to(directory / "services"):
+                    identical[path] = previous
+                continue
+            size = max(len(old), len(source))
+            if size > min(_MAX_BYTES, remaining):
+                continue
+            remaining -= size
+            try:
+                plan = (analyze or _analyze)(path, _module_name(name, directory, path), previous, source, old)
+            except SyntaxError as exc:
+                plan = _Prepared(previous, source, b"", (), {}, time.monotonic() + 10, exc.args)
+            if plan is None:
+                continue
+            with _prepare_lock:
+                if epoch is not _epoch or _sources.get(path) is not previous:
+                    continue
+                _prepared.pop(path, None)
+                while _prepared and (
+                    len(_prepared) >= _MAX_FILES
+                    or sum(len(p.source) for p in _prepared.values()) + len(source) > _BATCH_BYTES
+                ):
+                    del _prepared[next(iter(_prepared))]
+                _prepared[path] = plan
+        except Exception:
+            # 未导入模块不需要符合在线替换规则，语法错误和路径异常由正式事务统一报告。
+            logger.debug("跳过源码预处理 %s", path, exc_info=True)
+    # 回退到旧内容可能是用户在修复失败的批次。事务忙、待重试、基线换代均保留通知。
+    if retry or len(identical) != len(paths) or not _lock.acquire(blocking=False):
+        return False
+    try:
+        return (
+            epoch is _epoch
+            and directory not in _retry
+            and _receipts.get(name, {}).get("state") != "retained"
+            and all(_sources.get(path) is previous for path, previous in identical.items())
+        )
+    finally:
+        _lock.release()
+
+
+def _plan(name, directory, paths, record):
     changes, snapshots = [], {}
+    used = {}
     reload_entry = False
+    candidate = None
     for path in sorted(paths):
+        if path.suffix == ".py" and path.is_symlink():
+            raise PermissionError(f"不能通过符号链接替换源码 {path.name}")
         path = path.resolve()
         if path.suffix != ".py":
             continue
@@ -500,50 +715,101 @@ def _plan(name, directory, paths):
         previous = _sources.get(path)
         if previous is None and not path.exists():
             continue
-        source = path.read_bytes()
-        if previous is not None and zlib.decompress(previous) == source:
-            continue
+        source = _read_source(path)
+        with _prepare_lock:
+            plan = _prepared.get(path)
+            if plan and (plan.previous is not previous or plan.source != source or plan.expires <= time.monotonic()):
+                del _prepared[path]
+                plan = None
+            if plan:
+                used[path] = plan
+        old = None
+        if plan is None:
+            old = zlib.decompress(previous) if previous is not None else None
+            if old == source:
+                continue
+        elif plan.syntax is not None:
+            record["prepared"] += 1
+            raise SyntaxError(*plan.syntax)
         # 同秒等长保存仍会命中时间戳字节码。运行中已打补丁的模块在下次启动也要读到新版。
         if not getattr(sys, "frozen", False):
             try:
-                Path(cache_from_source(str(path))).unlink(missing_ok=True)
+                cache = Path(cache_from_source(str(path)))
+                if not cache.parent.is_symlink() and cache.parent.resolve().is_relative_to(directory):
+                    cache.unlink(missing_ok=True)
             except OSError:
                 logger.warning("无法清除旧字节码 %s", path)
-        tree = ast.parse(source, str(path))
-        compiled = compile(tree, str(path), "exec", dont_inherit=True)
-        snapshots[path] = zlib.compress(source, 1)
         if path.is_relative_to(directory / "services"):
             reload_entry = True
+        module_name = _module_name(name, directory, path)
         if path == directory / "services/__init__.py":
-            # 入口单独试载，允许修改注册表和依赖。
+            if plan is None or plan.entry_code is None:
+                plan = _prepare_entry(path, previous, source)
+            else:
+                record["prepared"] += 1
+            candidate = plan
+            snapshots[path] = plan.snapshot
             continue
-        module = _loaded(name, directory, path)
+        module = sys.modules.get(module_name)
         if module is None:
-            # 未导入的代码保留惰性加载。
+            # 入口单独试载，未导入的代码保留惰性加载。
+            if plan is None:
+                compile(source, str(path), "exec", dont_inherit=True)
+            snapshots[path] = plan.snapshot if plan else zlib.compress(source, 1)
             continue
+        if not module.__file__ or Path(module.__file__).resolve() != path or module.__name__ != module_name:
+            raise ImportError(f"插件源码位置发生变化 {path}")
         if previous is None:
             raise RuntimeError(f"没有 {path.name} 的旧版本，无法安全更新现有对象")
-        old = ast.parse(zlib.decompress(previous), str(path))
-        codes = dict(_codes(compiled))
-        for item in _diff(module, module, old.body, tree.body):
-            changes.append((item, codes))
-    return changes, snapshots, reload_entry
+        if plan is None:
+            assert old is not None
+            plan = _analyze(path, module_name, previous, source, old)
+        else:
+            record["prepared"] += 1
+        if plan.rejection:
+            record.update(file=str(path.relative_to(directory)), reason="incompatible_structure")
+            raise ValueError(plan.rejection)
+        snapshots[path] = plan.snapshot
+        for edit in plan.edits:
+            changes.append((edit.bind(module), plan.codes))
+    # 整批检查通过后再消费计划。后续插件回调能接触 AST，故一旦交给回调就不可复用。
+    # 期间保存的新版本由下次提交处理。
+    if used:
+        with _prepare_lock:
+            for path, plan in used.items():
+                if _prepared.get(path) is plan:
+                    del _prepared[path]
+    return changes, snapshots, reload_entry, candidate
 
 
-def refresh(name: str, directory: Path, paths, reload):
+def _finish_stage(record, stage=None):
+    """以毫秒记录提交线程各阶段的墙钟耗时。失败时把回滚计在最后进入的阶段。"""
+    now = time.perf_counter_ns()
+    started = record.pop("_since")
+    record[record["stage"] + "_ms"] = round((now - started) / 1e6, 3)
+    if stage is not None:
+        record.update(stage=stage, _since=now)
+
+
+def refresh(name: str, directory: Path, paths, reload=None):
     """先编译整批变更，后提交。任何失败还原原有函数、声明和现有视图。"""
     if not trusted_path(directory) or directory.name != name:
         raise PermissionError(f"不可信的服务目录 {directory}")
     directory = directory.resolve()
     with _lock:
+        if name in _refreshing:
+            raise RuntimeError(f"插件 {name} 的源码更新尚未结束")
+        epoch = _epoch
         record = {
-            "stage": "source", "state": "retained", "error_type": "", "manual": not paths,
+            "stage": "source", "state": "retained", "error_type": "", "manual": not paths, "prepared": 0,
             "generation": _receipts.get(name, {}).get("generation", 0), "views": False, "services": False,
         }
+        _refreshing.add(name)
+        started = record["_since"] = time.perf_counter_ns()
         try:
-            accepted = _apply_batch(name, directory, paths, reload, record)
+            accepted = _apply_batch(name, directory, paths, reload, record, epoch)
             if accepted:
-                record.update(state="committed", stage="commit", generation=record["generation"] + 1)
+                record.update(state="committed", generation=record["generation"] + 1)
             else:
                 record["error_type"] = "RegistrationRejected"
             return accepted
@@ -551,10 +817,14 @@ def refresh(name: str, directory: Path, paths, reload):
             record["error_type"] = type(exc).__name__[:64]
             raise
         finally:
-            _receipts[name] = record
+            _refreshing.remove(name)
+            if epoch is _epoch:
+                _finish_stage(record)
+                record["elapsed_ms"] = round((time.perf_counter_ns() - started) / 1e6, 3)
+                _receipts[name] = record
 
 
-def _apply_batch(name, directory, paths, reload, record):
+def _apply_batch(name, directory, paths, reload, record, epoch):
     with ReloadTransaction() as undo:
         manual = not paths
         batch = set(paths or (path for path in _sources if path.is_relative_to(directory)))
@@ -564,12 +834,13 @@ def _apply_batch(name, directory, paths, reload, record):
         if not manual:
             _retry[directory] = batch
         try:
-            changes, snapshots, reload_entry = _plan(name, directory, batch)
+            changes, snapshots, reload_entry, candidate = _plan(name, directory, batch, record)
         except SyntaxError as exc:
             if exc.filename and Path(exc.filename).is_relative_to(directory):
                 record.update(file=str(Path(exc.filename).relative_to(directory)), line=exc.lineno, reason="syntax_error")
             raise
-        record.update(files=len(snapshots), definitions=len(changes), stage="definitions")
+        _finish_stage(record, "definitions")
+        record.update(files=len(snapshots), definitions=len(changes))
         for item, codes in changes:
             try:
                 _replace(item, codes, undo)
@@ -587,14 +858,35 @@ def _apply_batch(name, directory, paths, reload, record):
         if action and changes:
             from drifox_zero.application import _resolve
 
-            record["stage"] = "views"
+            _finish_stage(record, "views")
             _resolve(f"service.{name}:{action}")(tuple(item for item, _ in changes), undo)
             record["views"] = True
-        if reload_entry or manual:
-            record["stage"] = "services"
-            if not reload():
+        if epoch is not _epoch:
+            raise RuntimeError("源码更新期间宿主已停止")
+        # 清单与插件共享源码同批保存时，只重试这一批路径，也必须按最新清单重建服务。
+        manifest_changed = directory / ".drifox-plugin/plugin.json" in batch
+        if reload_entry or manual or manifest_changed:
+            _finish_stage(record, "services")
+            if reload is None:
+                from drifox_zero.capabilities.bootstrap import ServiceContractError, reload_system
+
+                # 清单也可能改变授权或契约，只有单独保存入口时才复用相同的提供者。
+                entry_only = not manual and not manifest_changed and candidate is not None and len(snapshots) == 1
+                try:
+                    accepted = reload_system(name, _candidate=candidate, _entry_only=entry_only)
+                except ServiceContractError as exc:
+                    record.update(
+                        reason="missing_service", file="services/__init__.py", symbol=exc.cid[:160], surface=exc.surface
+                    )
+                    raise
+            else:
+                accepted = reload()
+            if not accepted:
                 return False
             record["services"] = True
+            if epoch is not _epoch:
+                raise RuntimeError("服务更新期间宿主已停止")
+        _finish_stage(record, "commit")
         for path in snapshots:
             linecache.cache.pop(str(path), None)
         _sources.update(snapshots)

@@ -16,6 +16,10 @@ def test_workbench_keeps_painted_text(ui_app, qtbot, action):
     # 窗口由整组测试共用。历史虚拟列表可能把第一张卡挤到视口外并暂停分帧。
     _reset_to_empty_session(mw)
     viewport = mw.chat_scroll_area.viewport()
+    original_size = tm.size()
+    was_open = tm.is_workbench_visible()
+    width = tm._wb_width_memory
+    session_width = getattr(mw, "_workbench_width_memory", 0)
     tm.resize(1200, 700)
     tm.set_workbench_visible(action != 'open', animate=False)
     qtbot.wait(500)
@@ -65,6 +69,12 @@ def test_workbench_keeps_painted_text(ui_app, qtbot, action):
         mw.chat_layout.removeWidget(card)
         card.hide()
         card.deleteLater()
+        # 不让共享窗口在下一条长文换行用例里沿用本次拖动后的窄窗宽度。
+        tm.set_workbench_visible(False, animate=False, persist=False)
+        tm._wb_width_memory = width
+        mw._workbench_width_memory = session_width
+        tm.resize(original_size)
+        tm.set_workbench_visible(was_open, animate=False, persist=False)
     assert min(pixel_counts) > before * 0.12, f"正文像素基线={before}，逐帧={pixel_counts}"
     assert all(visible and no_placeholder and updates for visible, no_placeholder, updates in frames), (
         f"{action}: 对话区绘制中断：{frames}"

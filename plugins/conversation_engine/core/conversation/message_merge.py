@@ -114,7 +114,9 @@ def merge_worker_messages(
     if not incoming:
         return current
 
-    incoming_keys = {key for key in (worker_message_key(message) for message in incoming) if key is not None}
+    incoming_keys = {
+        key: index for index, message in enumerate(incoming) if (key := worker_message_key(message)) is not None
+    }
     # fingerprint -> 尚未被 current 认领的 incoming 下标（按顺序消费，重复消息各自独立）
     incoming_slots: Dict[Any, collections.deque] = collections.defaultdict(collections.deque)
     for index, message in enumerate(incoming):
@@ -130,6 +132,15 @@ def merge_worker_messages(
             continue
         key = worker_message_key(message)
         if key is not None and key in appended_keys:
+            # 答复可能在工作线程取得消息副本后才确认。保持回执单向推进，不修改 worker 原件。
+            mail = message.get("_subagent_mail")
+            if isinstance(mail, dict) and key in incoming_keys:
+                index = incoming_keys[key]
+                received = merged[index].get("_subagent_mail")
+                if not isinstance(received, dict):
+                    merged[index] = {**merged[index], "_subagent_mail": {**mail, "pending": False}}
+                elif mail.get("answered") and not received.get("answered"):
+                    merged[index] = {**merged[index], "_subagent_mail": {**received, "answered": True}}
             # worker 已消费的预写入插话会以同一 _turn_id 回传。以 worker
             # 版本替换 pending 标记，避免重复且清除临时状态。
             continue

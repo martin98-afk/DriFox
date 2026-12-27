@@ -42,6 +42,7 @@ async function desktopProcess() {
       await client.open({session_id: mailSid})
       const { subagent_mail, messages } = await client.state(mailSid)
       assert.deepEqual(subagent_mail.map(item => item.mail.kind), ["report", "report", "question", "final"])
+      assert.equal(subagent_mail[2].mail.answered, true)
       assert.equal(messages.filter(m => m.role === "user").length, 1)
       await client.close(mailSid)
     }
@@ -197,9 +198,14 @@ async function mobile(url) {
 async function mailbox(client) {
   const {session_id: sid} = await client.open({title: "父子回信"})
   await client.send(sid, "主会话投递验收", "mail")
-  const sources = [], completed = [], deliveries = []
+  const sources = [], completed = [], deliveries = [], answered = []
   for await (const event of client.events(sid)) {
     assert.ok(!["error", "permission_requested", "question_requested"].includes(event.type), JSON.stringify(event))
+    if (event.type === "subagent_mail_updated") {
+      assert.equal(event.payload.mail.kind, "question")
+      assert.equal(event.payload.mail.answered, true)
+      answered.push(event.payload.delivery_id)
+    }
     if (event.type === "subagent_mail_delivered") {
       const { delivery_id, mail } = event.payload
       assert.ok(delivery_id && mail.body)
@@ -227,7 +233,15 @@ async function mailbox(client) {
       assert.deepEqual(deliveries.map(row => row[1]), ["report", "report", "question", "final"])
       assert.equal(new Set(deliveries.map(row => row[0])).size, 4)
       assert.deepEqual(snapshot.subagent_mail.map(item => [item.delivery_id, item.mail.kind]), deliveries)
-      assert.ok(snapshot.subagent_mail.every(item => item.before_index <= snapshot.messages.length))
+      assert.ok(snapshot.subagent_mail.every(item => !item.pending && item.before_index <= snapshot.messages.length))
+      assert.deepEqual(answered, [deliveries[2][0]])
+      assert.equal(snapshot.subagent_mail[2].mail.answered, true)
+      assert.deepEqual(snapshot.subagent_mail.map(item => !!item.mail.starts_reply), [false, true, true, true])
+      for (const [i, text] of ["主会话已收到进展", "主会话已收到空闲时的汇报", "主会话已回答问题", "主会话已收到最终结果"].entries()) {
+        const {before_index} = snapshot.subagent_mail[i]
+        const end = snapshot.subagent_mail[i + 1]?.before_index ?? snapshot.messages.length
+        assert.ok(snapshot.messages.slice(before_index, end).some(m => m.role === "assistant" && m.content?.includes(text)))
+      }
       await writeFile("mail-sid", sid)
       break
     } else {
@@ -268,7 +282,7 @@ async function compression(client) {
   const { session_id: sid } = await client.open({ title: "上下文压缩" })
   const events = []
   let after = 0
-  for (const text of ["verify-context-history", "读取一次目录并继续处理当前任务"]) {
+  for (const text of ["verify-context-history", "接着上一轮聊聊吧"]) {
     const { request_id } = await client.send(sid, text)
     await writeFile("data/changed", "1")
     for await (const event of client.events(sid, after)) {
@@ -358,6 +372,7 @@ async function resumeViaHttp() {
       await client.open({session_id: mailSid})
       const { subagent_mail, messages } = await client.state(mailSid)
       assert.deepEqual(subagent_mail.map(item => item.mail.kind), ["report", "report", "question", "final"])
+      assert.equal(subagent_mail[2].mail.answered, true)
       assert.equal(messages.filter(m => m.role === "user").length, 1)
       await client.close(mailSid)
     }

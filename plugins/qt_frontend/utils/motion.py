@@ -52,6 +52,7 @@ from .design_tokens import Animations
 __all__ = [
     "Animations",
     "HeightAnimator",
+    "HoverMotion",
     "LoopTimer",
     "cross_fade",
     "fade_widget",
@@ -128,6 +129,40 @@ def retarget(
     except RuntimeError:
         return False  # 宿主已销毁
     return True
+
+
+class HoverMotion(QVariantAnimation):
+    """鼠标快速进出时从当前帧反向，隐藏时停止。"""
+
+    def __init__(self, button):
+        super().__init__(button)
+        self.progress = 0.0
+        self.valueChanged.connect(self._apply)
+        button.installEventFilter(self)
+
+    def _apply(self, value):
+        self.progress = value
+        self.parent().update()
+
+    def set_hovered(self, hovered: bool, *, animate: bool = True):
+        target = float(hovered)
+        if animate and self.state() == self.Running and self.endValue() == target and Animations.motion_enabled():
+            return
+        if not self.state() and self.progress == target:
+            return
+        # 只走过一小段时缩短回程，避免扫过一排按钮时同时留下多层高亮。
+        distance = max(1 / 3, abs(target - self.progress))
+        duration = round(Animations.HOVER_MS * distance) if animate else 0
+        if not retarget(self, self.progress, target, duration=duration, curve=Animations.EASE_HOVER, epsilon=1 / 255):
+            self._apply(target)
+
+    def eventFilter(self, button, event):
+        kind = event.type()
+        if kind in (QEvent.Type.Enter, QEvent.Type.Leave):
+            self.set_hovered(kind == QEvent.Type.Enter and button.isEnabled())
+        elif kind in (QEvent.Type.Hide, QEvent.Type.EnabledChange):
+            self.set_hovered(False, animate=False)
+        return False
 
 
 class _HeightDriver(QObject):

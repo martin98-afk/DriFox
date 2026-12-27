@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, FrozenSet, List, Protocol, Tuple, runtime_checkable
@@ -83,12 +83,19 @@ class ScopedCapabilityPoolView(CapabilityPoolView, Protocol):
 class InjectedCapabilities(dict[str, Any]):
     """一次 setup 的能力快照。清理跟随本轮绑定，初始化中途失败也会执行。"""
 
-    __slots__ = ("_exports", "_register")
+    __slots__ = ("_branch", "_exports", "_register")
 
     def __init__(self, values: dict[str, Any], register: Callable[[Callable[[], object]], Callable[[], None]]):
         super().__init__(values)
         self._register = register
+        self._branch: Callable[..., ManagedCapabilityPoolView] | None = None
         self._exports: dict[str, Callable[..., Any]] | None = None
+
+    def branch(self, *cap_ids: str) -> ManagedCapabilityPoolView:
+        """仅在 setup 期间从本轮已注入的能力中选取，随此次绑定自动关闭。"""
+        if self._branch is None:
+            raise RuntimeError("只能在 setup 期间创建依赖分支")
+        return self._branch(*cap_ids)
 
     def provide(self, cap_id: str, action: Callable[..., Any]) -> None:
         """在 setup 返回后一起发布，跟随本轮绑定释放。"""
@@ -100,6 +107,14 @@ class InjectedCapabilities(dict[str, Any]):
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         return self._register(callback)
+
+
+class ServiceGroupHandle(Protocol):
+    """调用句柄撤回整组，replace 只替换这次发布的相同 ID。"""
+
+    def __call__(self) -> None: ...
+
+    def replace(self, actions: Mapping[str, Callable[..., Any]]) -> None: ...
 
 
 class InjectionHandle(Protocol):
@@ -137,6 +152,13 @@ class ServiceCapabilityPoolView(RestrictableCapabilityPoolView, Protocol):
     """可在当前入口发布本插件的服务操作。"""
 
     def provide(self, cap_id: str, action: Callable[..., Any]) -> Callable[[], None]: ...
+
+
+@runtime_checkable
+class GroupedServicePoolView(ServiceCapabilityPoolView, Protocol):
+    """支持成组发布和原子替换的入口。原有单服务协议仍可独立实现。"""
+
+    def provide_many(self, actions: Mapping[str, Callable[..., Any]]) -> ServiceGroupHandle: ...
 
 
 @runtime_checkable

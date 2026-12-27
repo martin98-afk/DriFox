@@ -51,6 +51,22 @@ def register_ui(registry) -> None:
         from .mail_quote import register_mail_quote_renderer
 
         register_mail_quote_renderer(registry)
+        from .turn_divider import render_input, render_turn
+
+        registry.register_content_renderer(
+            plugin_name=_PLUGIN_NAME,
+            type_name="subagent_turn",
+            render_func=render_turn,
+            priority=20,
+            metadata={"description": "子代理任务轮次、说明和执行状态"},
+        )
+        registry.register_content_renderer(
+            plugin_name=_PLUGIN_NAME,
+            type_name="subagent_input",
+            render_func=render_input,
+            priority=20,
+            metadata={"description": "子代理执行中补充的任务说明"},
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 子代理消息引用段渲染器注册失败: {e}")
     try:

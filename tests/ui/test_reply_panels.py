@@ -123,6 +123,8 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
     group.tabs["file-changes"].click()
     qtbot.waitUntil(lambda: files.isVisible() and not group._heights)
     assert group.summary.isVisible() and "+1129" in group.summary.text()
+    assert [key for key, tab in group.tabs.items() if tab._selection] == ["file-changes"]
+    ui_capture(tm, "reply-selected-dark")
     ui_capture(group, "actual-files")
     ui_capture(card, "actual-inline-files")
 
@@ -221,6 +223,8 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
         panel._rows["id"].set_description(desc)
         group.flatten.click()
         qtbot.waitUntil(lambda: group.flat and not group._heights)
+        assert all(tab._selection == 0 for tab in group.tabs.values())
+        ui_capture(tm, "reply-flat-light")
         ui_capture(group, "actual-flat-light")
         tm.set_workbench_visible(False, animate=False)
         todo.update_todos([])

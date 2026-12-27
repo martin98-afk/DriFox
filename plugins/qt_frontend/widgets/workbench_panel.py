@@ -34,7 +34,6 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from PyQt5.QtCore import (
     QEvent,
     QPoint,
-    QPropertyAnimation,
     QRect,
     QSize,
     Qt,
@@ -409,6 +408,8 @@ class WorkbenchPanel(QWidget):
         self._tab_drop_indicator.setObjectName("workbenchTabDropIndicator")
         self._tab_drop_indicator.setFixedWidth(3)
         self._tab_drop_indicator.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._tab_shift = QVariantAnimation(self)
+        self._tab_shift.valueChanged.connect(self._move_drag_tabs)
         self._drop_motion = QVariantAnimation(self)
         self._drop_motion.valueChanged.connect(self._move_drop_indicator)
         self._tab_drop_indicator.setStyleSheet(
@@ -526,6 +527,7 @@ class WorkbenchPanel(QWidget):
 
     def hideEvent(self, event) -> None:
         """被外部隐藏（宽度动画/宿主切换）时也收敛滑动，防几何脱离布局残留"""
+        self._end_tab_gesture()
         self._slide.finish_now()
         super().hideEvent(event)
 
@@ -1389,12 +1391,12 @@ class WorkbenchPanel(QWidget):
         leaveEvent → hover 高亮残留（与标题栏居中 tab 同源，修复方式同款）。"""
         if not self._tab_buttons or not self.isVisible():
             return
-        global_pos = QCursor.pos()
-        hit_btn = None
-        for btn in self._tab_buttons:
-            if btn.isVisible() and btn.rect().contains(btn.mapFromGlobal(global_pos)):
-                hit_btn = btn
-                break
+        # 横向滚动后，裁剪区外的页签几何仍可能覆盖「更多」和窗口按钮。
+        viewport = self._tab_scroll.viewport()
+        pos = viewport.mapFromGlobal(QCursor.pos())
+        hit_btn = viewport.childAt(pos) if viewport.rect().contains(pos) else None
+        while hit_btn is not None and hit_btn is not viewport and not isinstance(hit_btn, CustomTabButton):
+            hit_btn = hit_btn.parentWidget()
         for btn in self._tab_buttons:
             btn.set_hover(btn is hit_btn)
 
@@ -1407,6 +1409,8 @@ class WorkbenchPanel(QWidget):
 
     def _run_tab_hover_sync(self) -> None:
         self._hover_sync_pending = False
+        if self._tab_drag and self._tab_drag.get("active"):
+            return
         self.sync_tab_hover()
         # 显式钉位：show() 首次布局走 QLayout 同步 activate，不产生
         # LayoutRequest，controller 的事件链接不到；showEvent 会调度到这里，
@@ -1450,10 +1454,13 @@ class WorkbenchPanel(QWidget):
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         """页签按钮事件：左键按下拖动超阈值开始跟手，松手后按落位动画收拢"""
-        if not isinstance(obj, CustomTabButton) or obj not in self._tab_buttons:
+        if not isinstance(obj, CustomTabButton):
             return super().eventFilter(obj, event)
         etype = event.type()
         if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            self._end_tab_gesture()
+            if obj not in self._tab_buttons:
+                return False
             self._tab_drag = {
                 "btn": obj,
                 "tab_id": obj.tab_id,
@@ -1499,7 +1506,6 @@ class WorkbenchPanel(QWidget):
         host_pos = self._tab_host.mapFromGlobal(state["start"])
         state["offset"] = host_pos.x() - btn.x()
         state["anims"] = {}
-        state["settle_anims"] = []
         placeholder = QWidget(self._tab_host)
         placeholder.setFixedSize(btn.width(), btn.height())
         placeholder.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -1580,86 +1586,71 @@ class WorkbenchPanel(QWidget):
             return
         layout = self._tab_bar_layout
         others = state["others"]
-        for anim in list(state.get("anims", {}).values()):
-            try:
-                anim.stop()
-                anim.deleteLater()
-            except Exception:
-                pass
-        state.setdefault("anims", {}).clear()
-        animate = Animations.motion_enabled()
-        old_pos = {b: b.geometry() for b in others} if animate else {}
+        self._tab_shift.stop()
+        shifts = state["anims"]
+        shifts.clear()
+        old_x = [(b, b.x()) for b in others] if Animations.motion_enabled() else ()
         layout.removeWidget(placeholder)
         layout.insertWidget(max(0, min(target, layout.count())), placeholder)
         layout.activate()
-        for b, start in old_pos.items():
-            end = b.geometry()
-            if start == end:
-                continue
-            b.setGeometry(start)
-            anim = QPropertyAnimation(b, b"geometry", self)
-            anim.setDuration(Animations.HOVER_MS)
-            anim.setEasingCurve(Animations.EASE_HOVER)
-            anim.setStartValue(start)
-            anim.setEndValue(end)
-            state["anims"][b] = anim
-            anim.start()
+        for button, start in old_x:
+            end = button.x()
+            if start != end:
+                shifts[button] = (start, end)
+                button.move(start, button.y())
+        self._start_tab_shift(state)
         self._show_tab_drop_indicator(placeholder.geometry())
 
+    def _move_drag_tabs(self, progress: float) -> None:
+        state = self._tab_drag
+        if not state:
+            return
+        for button, (start, end) in state["anims"].items():
+            x = round(start + (end - start) * progress)
+            if button.x() != x:
+                button.move(x, button.y())
+                if button is state["btn"]:
+                    self._sync_tab_drag_backplate(state, x)
+
+    def _start_tab_shift(self, state: Dict[str, Any]) -> None:
+        # 所有页签共享时间线，快速反向时以当前屏幕位置为起点。
+        if state["anims"] and retarget(
+            self._tab_shift, 0, 1, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER,
+            on_finished=self._finish_tab_shift,
+        ):
+            return
+        self._move_drag_tabs(1)
+        self._finish_tab_shift()
+
+    def _finish_tab_shift(self) -> None:
+        state = self._tab_drag
+        if not state:
+            return
+        if state.get("settling"):
+            self._finalize_tab_drag(state)
+        else:
+            state["anims"].clear()
+
     def _settle_tab_drag(self) -> None:
-        """松手：拖动页签与可能仍在让位的其它页签一起动画收拢到最终槽位"""
+        """沿用让位目标，只让拖动项和还没到位的页签参与收拢。"""
         state = self._tab_drag
         if state is None or not state.get("active") or state.get("settling"):
             return
+        self._tab_shift.stop()
         state["settling"] = True
-        for anim in list(state.get("anims", {}).values()):
-            try:
-                anim.stop()
-                anim.deleteLater()
-            except Exception:
-                pass
-        state.setdefault("anims", {}).clear()
-        target = max(0, min(int(state.get("target", 0)), len(state["others"])))
         btn = state["btn"]
-        y = state["y"]
-        spacing = max(0, self._tab_bar_layout.spacing())
-        seq = list(state["others"][:target]) + [btn] + list(state["others"][target:])
-        x = 0
-        anims = []
-        animate = Animations.motion_enabled()
-        for b in seq:
-            end = QRect(x, y, b.width(), b.height())
-            x += b.width() + spacing
-            start = b.geometry()
-            if not animate or start == end:
-                b.setGeometry(end)
-                if b is btn:
-                    self._sync_tab_drag_backplate(state, end.x())
-                continue
-            anim = QPropertyAnimation(b, b"geometry", self)
-            anim.setDuration(Animations.HOVER_MS)
-            anim.setEasingCurve(Animations.EASE_HOVER)
-            anim.setStartValue(start)
-            anim.setEndValue(end)
-            if b is btn:
-                backplate = state.get("backplate")
-                if backplate is not None:
-
-                    def _follow(value, bp=backplate):
-                        try:
-                            bp.setGeometry(value)
-                        except RuntimeError:
-                            pass
-
-                    anim.valueChanged.connect(_follow)
-            anim.start()
-            anims.append(anim)
-        state["settle_anims"] = anims
+        state["anims"][btn] = (btn.x(), state["placeholder"].x())
+        state["anims"] = {b: (b.x(), end) for b, (_, end) in state["anims"].items() if b.x() != end}
         self._hide_tab_drop_indicator()
-        if anims:
-            anims[-1].finished.connect(lambda: self._finalize_tab_drag(state))
-        else:
+        self._start_tab_shift(state)
+
+    def _end_tab_gesture(self) -> None:
+        # 新按下或工作台被隐藏时，已松手的排序应提交，仍在拖的要撤销。
+        state = self._tab_drag
+        if state and state.get("settling"):
             self._finalize_tab_drag(state)
+        else:
+            self._finish_tab_drag()
 
     def _finalize_tab_drag(self, state: Dict[str, Any]) -> None:
         """落位动画结束：清拖拽态，应用顺序变更（或强制重建恢复布局）"""
@@ -1691,14 +1682,8 @@ class WorkbenchPanel(QWidget):
         self._cleanup_tab_drag(state)
 
     def _cleanup_tab_drag(self, state: Dict[str, Any]) -> None:
-        for anim in list(state.get("anims", {}).values()) + list(state.get("settle_anims", [])):
-            try:
-                anim.stop()
-                anim.deleteLater()
-            except Exception:
-                pass
-        state.setdefault("anims", {}).clear()
-        state["settle_anims"] = []
+        self._tab_shift.stop()
+        state.pop("anims", None)
         try:
             self._indicator_ctl.indicator.show()
         except Exception:
@@ -1736,6 +1721,8 @@ class WorkbenchPanel(QWidget):
         if active and btn is not None and btn in self._tab_buttons:
             # 取消时回原位，落位时按新顺序更新。源按钮与其它页签一样复用。
             self._tab_bar_layout.insertWidget(self._tab_buttons.index(btn), btn)
+            self._tab_bar_layout.activate()
+            self._schedule_tab_hover_sync()
 
     def _show_tab_drop_indicator(self, slot_rect: QRect) -> None:
         indicator = self._tab_drop_indicator

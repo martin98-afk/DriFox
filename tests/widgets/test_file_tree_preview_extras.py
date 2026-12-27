@@ -4,7 +4,7 @@
 覆盖：
 - 语法高亮分桶（样式键命中、行号对齐、未知类型与超大文件降级）
 - 代码视图开关（高亮关闭后 spans 清空、换行状态可切、字号可缩放）
-- 打开方式（命令行占位符实例化、无占位符追加路径、非 Windows 空列表）
+- 打开方式（命令行占位符实例化、无占位符追加路径、无平台适配时空列表）
 """
 
 import importlib.util
@@ -258,10 +258,10 @@ class TestOpenWith:
         p.write_text("x\n", encoding="utf-8")
         openers = openwith_mod.list_openers(str(p))
         assert isinstance(openers, list)
-        if os.name != "nt":
+        if os.name != "nt" and sys.platform != "darwin":
             assert openers == []
             return
-        # Windows 上 python 文件一般至少有一个关联程序；字段完整性单独校验
+        # Windows 和 macOS 读取本机关联，逐项检查字段完整性
         for opener in openers:
             assert opener.label
             assert opener.exe

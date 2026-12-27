@@ -4,7 +4,7 @@ from functools import partial
 from pathlib import Path
 
 from PyQt5 import sip
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
 
 from ..qt.controls import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton, StrongBodyLabel
@@ -115,6 +115,8 @@ class FileUndoReview(QWidget):
         layout.addLayout(buttons)
 
         self.files.currentItemChanged.connect(self._preview_file)
+        # 初始状态只有可还原项被勾选，构造时已按路径去重。
+        self._checked = set(self.states)
         self.files.itemChanged.connect(self._update_selection)
         self.files.setCurrentRow(0)
         self._update_selection()
@@ -186,17 +188,24 @@ class FileUndoReview(QWidget):
         }
 
     def _toggle_all(self):
-        checked = len(self._selected_paths()) != len(self.states)
-        self.files.blockSignals(True)
-        for i in range(self.files.count()):
-            item = self.files.item(i)
-            if item.flags() & Qt.ItemIsUserCheckable:
-                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
-        self.files.blockSignals(False)
+        checked = len(self._checked) != len(self.states)
+        with QSignalBlocker(self.files):
+            for i in range(self.files.count()):
+                item = self.files.item(i)
+                if item.flags() & Qt.ItemIsUserCheckable:
+                    item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self._checked = set(self.states) if checked else set()
         self._update_selection()
 
-    def _update_selection(self):
-        count = len(self._selected_paths())
+    def _update_selection(self, item=None):
+        # 计数只处理本次变化。确认还原仍从列表读取实际选择并重新核验文件快照。
+        if item is not None:
+            path = item.data(Qt.UserRole)
+            if path in self.states and item.checkState() == Qt.Checked:
+                self._checked.add(path)
+            else:
+                self._checked.discard(path)
+        count = len(self._checked)
         total = len(self.states)
         self.select_all.setText(f"全选（已选 {count} / {total} 个文件）")
         state = Qt.Unchecked

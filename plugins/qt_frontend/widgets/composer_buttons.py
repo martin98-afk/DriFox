@@ -1,11 +1,11 @@
 """输入区按钮的绘制和短时悬停过渡。"""
 
-from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QVariantAnimation
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, QVariantAnimation
 from PyQt5.QtGui import QIcon, QLinearGradient, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QToolButton
 
 from ..utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
-from ..utils.motion import retarget
+from ..utils.motion import HoverMotion as HoverMotion, retarget
 from ..utils.appearance import get_font_family_css
 
 
@@ -14,29 +14,6 @@ def model_button_text(model_id: str) -> str:
     if "://" in model_id or model_id.startswith(("/", "./", "../")):
         return model_id
     return model_id.rsplit("/", 1)[-1] or model_id
-
-
-class HoverMotion(QVariantAnimation):
-    """鼠标快速进出时从当前帧反向，隐藏时停止。"""
-
-    def __init__(self, button):
-        super().__init__(button)
-        self.progress = 0.0
-        self.valueChanged.connect(self._apply)
-        button.installEventFilter(self)
-
-    def _apply(self, value):
-        self.progress = value
-        self.parent().update()
-
-    def eventFilter(self, button, event):
-        kind = event.type()
-        if kind in (QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.EnabledChange):
-            target = float(kind == QEvent.Type.Enter and button.isEnabled())
-            duration = Animations.HOVER_MS if kind in (QEvent.Type.Enter, QEvent.Type.Leave) else 0
-            if not retarget(self, self.progress, target, duration=duration, curve=Animations.EASE_HOVER, epsilon=1 / 255):
-                self._apply(target)
-        return False
 
 
 class ComposerButton(QToolButton):

@@ -173,6 +173,7 @@ class PluginRuntimeMonitor(QWidget):
     def hideEvent(self, event):  # noqa: N802
         self._timer.stop()
         self._debounce.stop()
+        self._table.itemDelegate().finish_motion()
         super().hideEvent(event)
 
     def eventFilter(self, obj, event):  # noqa: N802
@@ -238,11 +239,16 @@ class PluginRuntimeMonitor(QWidget):
             scroll = self._table.verticalScrollBar()
             position = scroll.value()
             target = 0
+            previous = self._last_rows or []
             with QSignalBlocker(self._table):
-                self._table.setRowCount(len(rows))
+                if self._table.rowCount() != len(rows):
+                    self._table.setRowCount(len(rows))
                 for i, row in enumerate(rows):
                     if row["name"] == selected:
                         target = i
+                    # 周期采样只更新发生变化的插件。原行对象、阅读位置和键盘当前列保持不变。
+                    if i < len(previous) and previous[i] == row:
+                        continue
                     values = (
                         row["title"],
                         {"discovered": "已发现", "partial": "部分确认"}.get(row["state"], _RUNTIME_TEXT[row["state"]]),
@@ -269,14 +275,18 @@ class PluginRuntimeMonitor(QWidget):
                         item.setData(Qt.UserRole + 1, tone)
                         self._table.setItem(i, col, item)
                 if rows:
-                    self._table.setCurrentCell(target, 0)
+                    if self._table.currentRow() != target or selected != rows[target]["name"]:
+                        self._table.setCurrentCell(target, 0)
                     scroll.setValue(position if self._selected() == selected else 0)
             if self._selected() != selected:
                 self._detail_page = 1
-            self._last_rows = rows
+            self._last_rows = [row.copy() for row in rows]
         self._refresh_detail()
 
-    def _selection_changed(self):
+    def _selection_changed(self, row, column, previous_row, previous_column):
+        if row == previous_row:
+            return
+        self._table.itemDelegate().select_row()
         self._detail_page = 1
         self._refresh_detail()
 
@@ -342,6 +352,7 @@ def _describe(data):
                 "definition_rejected": "定义不兼容或运行时绑定已改变",
                 "syntax_error": "源码存在语法错误",
                 "import_unavailable": "依赖模块或导出尚未加载",
+                "missing_service": f"{receipt.get('surface', '')} 入口缺少已发布的能力或旧键，请补齐注册后保存。",
             }
             if receipt.get("reason") in reasons:
                 lines.append(reasons[receipt["reason"]])

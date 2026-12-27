@@ -1,11 +1,12 @@
 """桌面基础控件。业务自定义的样式优先，控件只刷新自己仍在使用的默认样式。"""
 
+from functools import lru_cache
+
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QAbstractButton,
-    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -15,7 +16,6 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QProgressBar,
     QPushButton,
-    QRadioButton,
     QScrollArea,
     QScrollBar,
     QSizePolicy,
@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionComboBox,
+    QStyleOptionFrame,
     QStyleOptionSpinBox,
     QStylePainter,
     QTextEdit,
@@ -33,6 +34,7 @@ from PyQt5.QtWidgets import (
 
 from .config import isDarkTheme, qconfig
 from .icon import ThemeIcon, as_icon
+from .selection import CheckBox as CheckBox, RadioButton as RadioButton
 
 
 def setFont(widget, fontSize=14, weight=None):
@@ -95,20 +97,32 @@ class CaptionLabel(TextLabel):
     pixels = 12
 
 
+@lru_cache(maxsize=32)
+def _button_ink(bg, hover, preferred):
+    from ..utils.design_tokens import readable_text_on
+
+    fg = readable_text_on(bg, preferred)
+    return fg, readable_text_on(hover, fg)
+
+
 class _ButtonStyle(_Styled):
     primary = False
     transparent = False
+    _paint_hover = False
 
     def _style(self, c):
-        from ..utils.design_tokens import ControlMetrics, readable_text_on
+        from ..utils.design_tokens import ControlMetrics
 
         dark = isDarkTheme()
         base = "transparent" if self.transparent else ("rgba(255,255,255,0.07)" if dark else "rgba(255,255,255,0.82)")
         border = "transparent" if self.transparent else c.BORDER
         bg = c.TEXT_ACCENT if self.primary else base
         hover = c.SEND_BTN_END if self.primary else c.HOVER_BG
-        fg = readable_text_on(bg, c.BUTTON_TEXT_ON_ACCENT) if self.primary else c.TEXT_PRIMARY
-        hover_fg = readable_text_on(hover, fg) if self.primary else fg
+        if self._paint_hover:
+            hover = "transparent"
+        fg = hover_fg = c.TEXT_PRIMARY
+        if self.primary:
+            fg, hover_fg = _button_ink(bg, hover, c.BUTTON_TEXT_ON_ACCENT)
         pad = "3px" if isinstance(self, QToolButton) else "5px 13px"
         return f"""
         QAbstractButton {{background:{bg}; color:{fg}; border:1px solid {border};
@@ -153,7 +167,36 @@ class ToolButton(_ButtonStyle, QToolButton):
 
 
 class TransparentToolButton(ToolButton):
+    """默认工具按钮仅在自身范围内淡入底色，保留原生按下、选中和键盘反馈。"""
+
     transparent = True
+    _paint_hover = True
+    _tint_motion = None
+
+    def enterEvent(self, event):
+        # 设置、历史和侧栏会批量创建按钮，只有指针实际经过才安装动效。
+        if self._tint_motion is None and self.isEnabled() and self.styleSheet() == self._default_sheet:
+            from ..utils.motion import HoverMotion
+
+            self._tint_motion = HoverMotion(self)
+            self._tint_motion.set_hovered(True)
+        super().enterEvent(event)
+
+    def paintEvent(self, event):
+        progress = self._tint_motion.progress if self._tint_motion is not None else 0
+        if progress and self.isEnabled() and not self.isDown() and not self.isChecked():
+            if self.styleSheet() == self._default_sheet:
+                from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing)
+                painter.setOpacity(progress)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
+                radius = min(ControlMetrics.RADIUS, self.height() / 2, self.width() / 2)
+                painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
+                painter.end()
+        super().paintEvent(event)
 
 
 class PrimaryToolButton(ToolButton):
@@ -175,18 +218,26 @@ class HyperlinkButton(TransparentPushButton):
         QDesktopServices.openUrl(self.url)
 
 
+@lru_cache(maxsize=32)
+def _field_colors(base, text, focus):
+    """同一主题的表单共用合成色。仅缓存不可变色值，同名主题热更新也能失效。"""
+    from ..utils.design_tokens import opaque_surface_color, qcolor_from_token, readable_text_on
+
+    if qcolor_from_token(base).lightness() > 127:
+        base = opaque_surface_color("#ffffff", 185, base).name()
+    hover = opaque_surface_color(text, 10, base).name()
+    edge = opaque_surface_color(text, 64, base).name()
+    return base, hover, edge, readable_text_on(focus)
+
+
 class _Field(_Styled):
     _selector = "QLineEdit"
 
     def _style(self, c):
-        from ..utils.design_tokens import ControlMetrics, opaque_surface_color, qcolor_from_token, readable_text_on
+        from ..utils.design_tokens import ControlMetrics
 
         selector = self._selector
-        base = c.CONTENT_BG
-        if qcolor_from_token(base).lightness() > 127:
-            base = opaque_surface_color("#ffffff", 185, base).name()
-        hover = opaque_surface_color(c.TEXT_PRIMARY, 10, base).name()
-        edge = opaque_surface_color(c.TEXT_PRIMARY, 64, base).name()
+        base, hover, edge, selection = _field_colors(c.CONTENT_BG, c.TEXT_PRIMARY, c.INPUT_FOCUS_BORDER)
         # 底边始终占两像素，聚焦时只换色，光标与文字不会上下移动。
         return f"""
         {selector} {{
@@ -194,7 +245,7 @@ class _Field(_Styled):
             border: 1px solid {c.BORDER}; border-bottom: 2px solid {edge};
             border-radius: {ControlMetrics.RADIUS}px; padding: 5px 9px 4px;
             selection-background-color: {c.INPUT_FOCUS_BORDER};
-            selection-color: {readable_text_on(c.INPUT_FOCUS_BORDER)};
+            selection-color: {selection};
         }}
         {selector}:hover {{ background: {hover}; border-color: {edge}; }}
         {selector}:focus {{
@@ -223,7 +274,76 @@ def _draw_chevron(painter, rect, *, up, color, size=4):
 
 
 class LineEdit(_Field, QLineEdit):
-    pass
+    """默认输入框的焦点线从中间展开。只补画过渡帧，常态交还原生样式。"""
+
+    _focus_motion = None
+    _focus_level = 0.0
+
+    def _focus_to(self, target):
+        from ..utils.motion import Animations, retarget
+
+        motion = self._focus_motion
+        distance = abs(self._focus_level - target)
+        if distance and self.isVisible() and Animations.motion_enabled() and self.styleSheet() == self._default_sheet:
+            if motion is None:
+                motion = self._focus_motion = QVariantAnimation(self)
+                motion.valueChanged.connect(self._set_focus_level)
+            if retarget(
+                motion,
+                self._focus_level,
+                target,
+                duration=round(Animations.HOVER_MS * distance),
+                curve=Animations.EASE_HOVER,
+                epsilon=1 / 255,
+            ):
+                return
+        if motion is not None:
+            motion.stop()
+        self._set_focus_level(target)
+
+    def _set_focus_level(self, value):
+        self._focus_level = value
+        self.update(0, self.height() - 2, self.width(), 2)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._focus_to(1.0)
+
+    def focusOutEvent(self, event):
+        # editingFinished 可同步关闭行内编辑器，先安排反馈再转交 Qt。
+        self._focus_to(0.0)
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        if self._focus_motion is not None:
+            self._focus_motion.stop()
+        self._focus_level = 0.0
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._focus_motion is None or not self._focus_motion.state() or not self.isEnabled():
+            return
+        if self.styleSheet() != self._default_sheet or event.rect().bottom() < self.height() - 2:
+            return
+        from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+
+        inset = ControlMetrics.RADIUS
+        width = self.width() - 2 * inset
+        if width <= 0:
+            return
+        length = round(width * self._focus_level)
+        painter = QPainter(self)
+        if self.hasFocus():
+            # 用同一主题的未聚焦边缘遮住两侧圆角，避免强调色提前在两端露出。
+            option = QStyleOptionFrame()
+            self.initStyleOption(option)
+            option.state &= ~QStyle.State_HasFocus
+            painter.setClipRect(0, self.height() - 4, self.width(), 4)
+            self.style().drawPrimitive(QStyle.PE_PanelLineEdit, option, painter, self)
+        accent = qcolor_from_token(Colors.INPUT_FOCUS_BORDER)
+        painter.fillRect((self.width() - length) // 2, self.height() - 2, length, 2, accent)
+        painter.end()
 
 
 class PasswordLineEdit(LineEdit):
@@ -644,18 +764,26 @@ class IndeterminateProgressRing(QWidget):
         self.update()
 
     def showEvent(self, event):
-        self._timer.start(32)
+        from ..utils.design_tokens import Animations
+
+        if Animations.motion_enabled():
+            self._timer.start(32)
 
     def hideEvent(self, event):
         self._timer.stop()
 
     def paintEvent(self, event):
-        from ..utils.design_tokens import Colors
+        from ..utils.design_tokens import Colors, qcolor_from_token
 
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(Colors.INFO), 3, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(self.rect().adjusted(3, 3, -3, -3), self._angle * 16, 265 * 16)
+        rect = self.rect().adjusted(3, 3, -3, -3)
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        p.setPen(QPen(accent, 3, Qt.SolidLine, Qt.RoundCap))
+        p.setOpacity(0.15)
+        p.drawEllipse(rect)
+        p.setOpacity(1)
+        p.drawArc(rect, self._angle * 16, 240 * 16)
 
 
 class IndeterminateProgressBar(QProgressBar):
@@ -671,8 +799,6 @@ class IndeterminateProgressBar(QProgressBar):
         self.hide()
 
 
-CheckBox = QCheckBox
-RadioButton = QRadioButton
 Slider = QSlider
 ListWidget = QListWidget
 

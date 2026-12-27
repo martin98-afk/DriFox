@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 
-from PyQt5.QtCore import QRectF, Qt, QTimer
+from PyQt5.QtCore import QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QWidget
 
-from ..utils.design_tokens import Colors
+from ..utils.design_tokens import Animations, Colors, qcolor_from_token
+from ..utils.motion import retarget
 from .context_usage_tooltip import ContextBreakdownTooltip
 from .usage_feedback import position_usage_tip
 
@@ -13,8 +14,9 @@ class ContextUsageRing(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._percent = 0
-        self._ring_color = QColor("#5aa9ff")
-        self._compacted_color = QColor("#9b59b6")
+        self._shown_percent = 0.0
+        self._arc_motion = None
+        self._sync_colors()
         self._track_color = self._compute_track_color()
         self._normal_tokens = 0
         self._compacted_tokens = 0
@@ -77,6 +79,7 @@ class ContextUsageRing(QWidget):
         pruned_tokens: int = 0,
     ):
 
+        previous_budget = self._budget_tokens
         self._percent = max(0, min(100, int(percent)))
         self.setAccessibleDescription(f"已用 {used_tokens} / {budget_tokens} tokens，{self._percent}%")
         self._used_tokens = used_tokens
@@ -88,21 +91,42 @@ class ContextUsageRing(QWidget):
         self._pruned_tokens = max(0, int(pruned_tokens or 0))
 
         Colors.refresh()
-        ring_normal = QColor(Colors.RING_NORMAL)
-        ring_warning = QColor(Colors.RING_WARNING)
-        ring_danger = QColor(Colors.RING_DANGER)
-        ring_compacted = QColor(Colors.RING_COMPACTED)
-
-        if self._percent >= 90:
-            self._ring_color = ring_danger
-        elif self._percent >= 70:
-            self._ring_color = ring_warning
-        else:
-            self._ring_color = ring_normal
-        self._compacted_color = ring_compacted
-
+        self._sync_colors()
         self._rebuild_tooltip()
+        self._sync_arc(animate=previous_budget == budget_tokens)
+
+    def _sync_colors(self):
+        token = (
+            Colors.RING_DANGER
+            if self._percent >= 90
+            else (Colors.RING_WARNING if self._percent >= 70 else Colors.RING_NORMAL)
+        )
+        self._ring_color = qcolor_from_token(token)
+        self._compacted_color = qcolor_from_token(Colors.RING_COMPACTED)
+
+    def _set_arc(self, value):
+        self._shown_percent = value
         self.update()
+
+    def _sync_arc(self, *, animate):
+        # 文字和警戒色立即切换。首次显示、清空和不足一像素的变化都直接落位。
+        target = float(self._percent)
+        motion = self._arc_motion
+        if animate and self.isVisible() and self._budget_tokens and target and Animations.motion_enabled():
+            if motion is not None and motion.state() == motion.Running and motion.endValue() == target:
+                self.update()
+                return
+            if abs(target - self._shown_percent) >= 2:
+                if motion is None:
+                    motion = self._arc_motion = QVariantAnimation(self)
+                    motion.valueChanged.connect(self._set_arc)
+                if retarget(
+                    motion, self._shown_percent, target, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER
+                ):
+                    return
+        if motion is not None:
+            motion.stop()
+        self._set_arc(target)
 
     def set_cache_stats(
         self,
@@ -140,7 +164,13 @@ class ContextUsageRing(QWidget):
             "cache_unknown": cache_unknown,
         }
 
-        self._rebuild_tooltip()
+        # 缓存统计紧跟用量更新，不再重复构建图例、压缩明细和堆叠条。
+        tip = self._tooltip_obj
+        if tip is not None:
+            if not tip.update_cache_stats(self._cache_data):
+                self._rebuild_tooltip()
+            elif tip.isVisible():
+                position_usage_tip(self, tip)
         self.update()
 
     def _rebuild_tooltip(self, force: bool = False):
@@ -205,20 +235,7 @@ class ContextUsageRing(QWidget):
         调用者保证在调用前 Colors 已 refresh（dispatch_refresh 或 _apply_runtime_ui_settings
         的 preamble 中均会调用），因此此处直接读取 Colors 缓存值。
         """
-        # 重新读取环主色（Colors 随主题变化）
-        ring_normal = QColor(Colors.RING_NORMAL)
-        ring_warning = QColor(Colors.RING_WARNING)
-        ring_danger = QColor(Colors.RING_DANGER)
-        ring_compacted = QColor(Colors.RING_COMPACTED)
-
-        if self._percent >= 90:
-            self._ring_color = ring_danger
-        elif self._percent >= 70:
-            self._ring_color = ring_warning
-        else:
-            self._ring_color = ring_normal
-        self._compacted_color = ring_compacted
-
+        self._sync_colors()
         # 轨道颜色
         self._track_color = self._compute_track_color()
 
@@ -245,6 +262,9 @@ class ContextUsageRing(QWidget):
             self._tooltip_obj.hide()
 
     def hideEvent(self, a0):
+        if self._arc_motion is not None:
+            self._arc_motion.stop()
+        self._shown_percent = float(self._percent)
         self._tooltip_timer.stop()
         if self._tooltip_obj is not None:
             self._tooltip_obj.hide()
@@ -277,21 +297,20 @@ class ContextUsageRing(QWidget):
             grad = QLinearGradient(
                 inner_rect.center().x(), inner_rect.bottom(), inner_rect.center().x(), inner_rect.top()
             )
-            if self._cache_hit_rate >= 0.8:
-                grad.setColorAt(0.0, QColor(74, 222, 128, 160))
-                grad.setColorAt(1.0, QColor(74, 222, 128, 60))
-            elif self._cache_hit_rate >= 0.5:
-                grad.setColorAt(0.0, QColor(250, 204, 21, 160))
-                grad.setColorAt(1.0, QColor(250, 204, 21, 60))
-            else:
-                grad.setColorAt(0.0, QColor(248, 113, 113, 160))
-                grad.setColorAt(1.0, QColor(248, 113, 113, 60))
+            token = (
+                Colors.REALTIME_SUCCESS
+                if self._cache_hit_rate >= 0.8
+                else (Colors.RING_WARNING if self._cache_hit_rate >= 0.5 else Colors.REALTIME_ERROR)
+            )
+            fill = QColor(qcolor_from_token(token))
+            fill.setAlpha(160)
+            grad.setColorAt(0.0, fill)
+            fill.setAlpha(60)
+            grad.setColorAt(1.0, fill)
 
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(grad)
-            painter.drawRect(
-                int(inner_rect.left()), int(inner_rect.bottom() - fill_h), int(inner_rect.width()), int(fill_h) + 1
-            )
+            painter.drawRect(QRectF(inner_rect.left(), inner_rect.bottom() - fill_h, inner_rect.width(), fill_h))
 
             painter.setClipping(False)
 
@@ -303,7 +322,7 @@ class ContextUsageRing(QWidget):
         painter.drawArc(rect, 0, 360 * 16)
 
         total_tokens = self._normal_tokens + self._compacted_tokens
-        total_span = int(360 * 16 * (self._percent / 100.0))
+        total_span = int(360 * 16 * (self._shown_percent / 100.0))
 
         if total_tokens > 0 and self._compacted_tokens > 0 and total_span > 0:
             # 压缩段按真实比例只占已用弧的极小角（7% × 5% ≈ 1.2°，22px 环上不足

@@ -46,6 +46,8 @@ def clean_quote_envelope(raw: Any) -> Optional[Dict[str, Any]]:
         "agent": str(raw.get("agent") or "").strip(),
         "event_id": str(raw.get("event_id") or "").strip(),
         "terminal": str(raw.get("terminal") or "").strip(),
+        **({"starts_reply": True} if raw.get("starts_reply") is True else {}),
+        **({"answered": True} if kind == "question" and raw.get("answered") is True else {}),
         **({"ts_ms": int(raw["ts_ms"])} if isinstance(raw.get("ts_ms"), (int, float)) else {}),
     }
 
@@ -147,7 +149,11 @@ def public_delivery(message: dict) -> dict | None:
     if not meta:
         return None
     delivery_id = str(message.get("_delivery_id") or meta.get("event_id") or "")
-    return {"delivery_id": delivery_id, "mail": meta}
+    delivery = {"delivery_id": delivery_id, "mail": meta}
+    envelope = message.get("_subagent_mail")
+    if isinstance(envelope, dict) and envelope.get("pending"):
+        delivery["pending"] = True
+    return delivery
 
 
 def make_quote_projection(meta: Dict[str, Any], msg: Dict[str, Any]) -> Dict[str, Any]:
@@ -158,7 +164,7 @@ def make_quote_projection(meta: Dict[str, Any], msg: Dict[str, Any]) -> Dict[str
         "_subagent_quote": True,
         "_quote_meta": meta,
         "timestamp": str(msg.get("timestamp") or ""),
-        "_quote_delivery_id": str(meta.get("event_id") or msg.get("_delivery_id") or ""),
+        "_quote_delivery_id": str(msg.get("_delivery_id") or meta.get("event_id") or ""),
     }
 
 

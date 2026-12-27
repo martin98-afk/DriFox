@@ -107,3 +107,110 @@ def test_idle_deliver_persists_and_envelope_survives_merge():
     assert ok is True
     assert len(sess.messages) == 1 and q.qsize() == 0
     assert sess.messages[0]["_subagent_mail"]["body"] == "空闲正文"
+
+
+def test_busy_mail_waits_for_model_boundary_even_if_session_is_reopened():
+    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+
+    b, sess, q = _mk_backend()
+    body, hk, _, mail = _env_payload()
+    previous = [{"role": "user", "content": "开始"}, {"role": "assistant", "content": "正在检查"}]
+    sess.messages = list(previous)
+    assert b.deliver_internal_message(body, event_id="e1", hook_event=hk, expected_session_id="s1", subagent_mail=mail)
+    event = b._service.publish.call_args.args[2]["payload"]
+    assert event["pending"]
+    assert sess.messages[-1]["_subagent_mail"]["pending"]
+    assert not any(m.get("_subagent_quote") for batch in group_messages_for_display(sess.messages) for m in batch)
+    consumed = q.get_nowait()
+    assert not consumed["_subagent_mail"].get("pending")
+    assert consumed["_subagent_mail"]["event_id"] == "e1"
+    before = {"role": "assistant", "content": "请等待"}
+    after = {"role": "assistant", "content": "已读"}
+    merged = merge_worker_messages([*previous, before, consumed, after], sess.messages)
+    batch = group_messages_for_display(merged)[-1]
+    assert [m.get("_quote_delivery_id") or m["content"] for m in batch][-3:] == ["请等待", "e1", "已读"]
+
+
+def _route_parent(monkeypatch, backend):
+    from plugins.conversation_engine.capabilities import ui_core
+
+    host = SimpleNamespace(backend=backend, _window_id="w")
+    monkeypatch.setattr(ui_core, "_live_session", lambda *_: host)
+    send = ui_core._session_control(host)["send"]
+    body, hk, _, mail = _env_payload()
+    return lambda: send(body, mode="queue", expected_session_id="s1", event_id="e1", hook_event=hk, subagent_mail=mail)
+
+
+def test_idle_parent_wakeup_is_idempotent_and_retries_rejected_start(monkeypatch):
+    from unittest.mock import Mock
+
+    b, sess, q = _mk_backend(False)
+    b.get_current_session = lambda sid: sess
+    b.send_to_session = Mock(side_effect=[None, "r1"])
+    deliver = _route_parent(monkeypatch, b)
+    assert not deliver()
+    assert not sess.messages or sess.messages[-1]["_subagent_mail"].get("pending")
+    assert deliver()
+    assert deliver()
+    assert b.send_to_session.call_count == 2
+    assert len(sess.messages) == 1 and sess.messages[0]["_subagent_mail"]["starts_reply"]
+    assert not sess.messages[0]["_subagent_mail"].get("pending")
+    assert q.empty()
+
+
+def test_mail_between_worker_last_drain_and_release_starts_once(monkeypatch):
+    from unittest.mock import Mock
+
+    b, sess, q = _mk_backend()
+    b.get_current_session = lambda sid: sess
+    b.send_to_session = Mock(return_value="r1")
+    deliver = _route_parent(monkeypatch, b)
+    assert deliver()
+    assert not q.empty() and b.send_to_session.call_count == 0
+    # worker 最后一次排空在来信之前，随后带回了新的正文。
+    sess.messages = merge_worker_messages([{"role": "assistant", "content": "第一条回复"}], sess.messages)
+    b._internal_delivery_is_busy = lambda sid: False
+    assert deliver() and deliver()
+    assert b.send_to_session.call_count == 1
+    assert q.empty() and q.unfinished_tasks == 0
+    assert len(sess.messages) == 2 and sess.messages[-1]["_subagent_mail"]["starts_reply"]
+
+
+def test_owner_can_resume_evicted_parent_without_taking_over_other_windows(monkeypatch):
+    from unittest.mock import Mock
+
+    b, sess, q = _mk_backend(False)
+    b._session_by_id = lambda _: None
+    b._owned_session_ids = {"s1"}
+    b._session_runners = {}
+    b.ensure_session_runner = Mock(return_value=SimpleNamespace(session=sess))
+    b.get_current_session = lambda sid: sess
+    b.send_to_session = Mock(return_value="r1")
+    deliver = _route_parent(monkeypatch, b)
+    assert deliver()
+    assert sess.messages[0]["_delivery_id"] == "e1"
+    assert b.send_to_session.call_count == 1
+    b._service.runner_of = lambda _: SimpleNamespace(session=sess)
+    assert not b.owns_session("s1")
+
+
+def test_answer_receipt_replaces_only_its_quote_and_survives_old_worker_snapshot():
+    from copy import deepcopy
+
+    from plugins.conversation_engine.core.conversation.subagent_quote import public_delivery
+
+    b, sess, _ = _mk_backend(False)
+    body, hk, _, mail = _env_payload()
+    for key in ("q1", "q2"):
+        assert b.deliver_internal_message(body, expected_session_id="s1", event_id=key, hook_event=hk,
+                                          subagent_mail={**mail, "kind": "question"})
+    old = deepcopy(sess.messages)
+    b.mark_mail_answered("other", "q1")
+    b.mark_mail_answered("s1", "q1")
+    b.mark_mail_answered("s1", "q1")
+    merged = merge_worker_messages(old, sess.messages)
+    assert len(merged) == 2 and b._service.publish.call_count == 3
+    assert not old[0]["_subagent_mail"].get("answered")
+    assert public_delivery(merged[0])["mail"]["answered"]
+    assert not public_delivery(merged[1])["mail"].get("answered")
+    assert b._service.publish.call_args.args[1] == "subagent_mail_updated"

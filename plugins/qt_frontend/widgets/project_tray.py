@@ -1,7 +1,8 @@
 """输入框上沿的共享托盘与项目、成员选择浮层。"""
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -14,7 +15,14 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ..utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
+from ..utils.design_tokens import (
+    Animations,
+    Colors,
+    font_size_css,
+    get_unified_scrollbar_style,
+    set_style_sheet_if_changed,
+)
+from ..utils.motion import retarget
 from ..utils.appearance import get_font_family_css, get_icon
 from .choice_list import ChoiceList, ChoiceSearch
 
@@ -171,8 +179,8 @@ class TrayMenu(QWidget):
         line.setStyleSheet(f"background-color: {Colors.BORDER}; border: none;")
         return line
 
-    def _filter(self, query):
-        count = self.projects.filter_rows(query)
+    def _filter(self, query, *, keep_current=False):
+        count = self.projects.filter_rows(query, keep_current=keep_current)
         self.search.set_match_count(count, self.projects.count())
         self.projects.setVisible(count > 0)
         self.empty.setVisible(count == 0)
@@ -232,7 +240,52 @@ class TrayMenu(QWidget):
             super().keyPressEvent(event)
 
 
+class _ProjectChevron(QWidget):
+    """按钮尺寸固定，弹层开关只重绘箭头。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFixedSize(12, 12)
+        self.level = 0.0
+        self._turn = QVariantAnimation(self)
+        self._turn.valueChanged.connect(self._frame)
+
+    def _frame(self, value):
+        self.level = value
+        self.update()
+
+    def set_open(self, opened):
+        target = float(opened)
+        duration = round(Animations.HOVER_MS * abs(target - self.level)) if self.isVisible() else 0
+        if not retarget(
+            self._turn, self.level, target, duration=duration, curve=Animations.EASE_HOVER, epsilon=1 / 255
+        ):
+            self._frame(target)
+
+    def hideEvent(self, event):
+        self._turn.stop()
+        self.level = 0.0
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.translate(6, 6)
+        painter.rotate(self.level * 180)
+        get_icon("展开").paint(painter, QRect(-6, -6, 12, 12))
+
+
 class _ProjectMenu(TrayMenu):
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.tray._chevron.set_open(True)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if not sip.isdeleted(self.tray) and not sip.isdeleted(self.tray._chevron):
+            self.tray._chevron.set_open(False)
+
     def _populate(self, panel, layout):
         tray = self.tray
         names = list(dict.fromkeys([tray.project, *tray.list_projects()]))
@@ -501,8 +554,7 @@ class ProjectTray(QFrame):
         self.handle.setCursor(Qt.PointingHandCursor)
         self.handle.setIconSize(QSize(15, 15))
         self.handle.clicked.connect(self._open_menu)
-        self._chevron = QLabel(self.handle)
-        self._chevron.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._chevron = _ProjectChevron(self.handle)
         arrow_layout = QHBoxLayout(self.handle)
         arrow_layout.setContentsMargins(0, 0, 8, 0)
         arrow_layout.addWidget(self._chevron, 0, Qt.AlignRight | Qt.AlignVCenter)
@@ -516,16 +568,19 @@ class ProjectTray(QFrame):
         label = "临时会话" if temporary else project
         self.handle.setToolTip(f"切换项目 · {label}")
         self.handle.setAccessibleName(f"切换项目，当前为 {label}")
-        self.setStyleSheet(f"""
+        set_style_sheet_if_changed(
+            self,
+            f"""
             QFrame#projectTray {{ background: transparent; border: none; }}
             QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(11)} color: {Colors.TEXT_SECONDARY};
                 background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 6px; }}
             QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{
                 color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}
             QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
-        """)
+        """,
+        )
         self.handle.setIcon(get_icon("新建会话_temp" if temporary else "folder"))
-        self._chevron.setPixmap(get_icon("展开").pixmap(12, 12))
+        self._chevron.update()
         self.handle.ensurePolished()
         self._update_handle()
         parent = self.parentWidget()
@@ -541,9 +596,13 @@ class ProjectTray(QFrame):
         label = "临时会话" if self.temporary else self.project
         text = self.handle.fontMetrics().elidedText(label, Qt.ElideMiddle, 170)
         self._chevron.setVisible(not self._compact)
-        self.handle.setStyleSheet("QPushButton#projectTrayHandle { padding: 5px 7px; }" if self._compact else "")
+        set_style_sheet_if_changed(
+            self.handle, "QPushButton#projectTrayHandle { padding: 5px 7px; }" if self._compact else ""
+        )
         self._row.setContentsMargins(0, 4, 1 if self._compact else 4, 4)
-        self.handle.setText("" if self._compact else text.replace("&", "&&"))
+        display = "" if self._compact else text.replace("&", "&&")
+        if self.handle.text() != display:
+            self.handle.setText(display)
 
     def _open_menu(self):
         _ProjectMenu(self).open_above()

@@ -30,6 +30,9 @@ get_model_capabilities 返回值的优先级：
     该机制与本模块的"内置默认"是两个独立层：内置默认只是初值。
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cached_property
 from typing import Any, Dict, Optional
 
 from ...dependencies import constants
@@ -398,6 +401,41 @@ MODEL_CAPABILITIES: Dict[str, Dict[str, Any]] = {
 }
 
 
+class _DisplayBatch:
+    """只在一次同步构建展示目录期间复用。目录热更新后即使模型同名也重新解析。"""
+
+    def __init__(self):
+        self.profiles = {}
+        self.partitions = {}
+
+    @cached_property
+    def provider_ids(self):
+        return _get_models_dev_map()
+
+    def lookup_alias(self, provider_id, partition, lower):
+        cached = self.partitions.get(provider_id)
+        if cached is None or cached[0] is not partition:
+            aliases = {}
+            for key, value in partition.items():
+                # 与逐行扫描一样，重名时保留首个。精确名和全小写键仍优先。
+                aliases.setdefault(str(key).lower(), value)
+            cached = self.partitions[provider_id] = (partition, aliases)
+        return cached[1].get(lower)
+
+
+_display_batch: ContextVar[_DisplayBatch | None] = ContextVar("model_display_batch", default=None)
+
+
+@contextmanager
+def model_display_batch():
+    """提供与单行相同的查询入口，避免 UI 为每个模型反复读取服务映射和服务商档案。"""
+    token = _display_batch.set(_DisplayBatch())
+    try:
+        yield resolve_capabilities_for_model
+    finally:
+        _display_batch.reset(token)
+
+
 def _get_dynamic_model_capabilities(model_name: str) -> Optional[Dict[str, Any]]:
     """从 models.dev 动态缓存中查询模型能力，失败返回 None。"""
     try:
@@ -433,7 +471,9 @@ def _get_partitioned_model_capabilities(model_name: str, provider: str) -> Optio
         partitioned = getattr(dynamic, "model_capabilities_partitioned", None) or {}
         if not partitioned:
             return None
-        provider_id = _get_models_dev_map().get(provider, "")
+        batch = _display_batch.get()
+        mapping = batch.provider_ids if batch is not None else _get_models_dev_map()
+        provider_id = mapping.get(provider, "")
         if not provider_id:
             return None
         partition = partitioned.get(provider_id)
@@ -446,10 +486,13 @@ def _get_partitioned_model_capabilities(model_name: str, provider: str) -> Optio
         if found is None:
             # 分区键大小写不一（models.dev 偶有大写混写）→ 做一次归一化扫描
             lower = name.lower()
-            for key, value in partition.items():
-                if str(key).lower() == lower:
-                    found = value
-                    break
+            if batch is not None:
+                found = batch.lookup_alias(provider_id, partition, lower)
+            else:
+                for key, value in partition.items():
+                    if str(key).lower() == lower:
+                        found = value
+                        break
         return found if isinstance(found, dict) else None
     except Exception:
         return None
@@ -880,11 +923,17 @@ def resolve_model_capabilities(
 
     # L3：family 能力（providers 插件按 family 聚合声明）
     if any(src.get(f) is None for f in fields):
-        profile_cfg = {"provider_name": provider} if provider else dict(cfg)
-        try:
-            profile = get_provider_profile(profile_cfg)
-        except Exception:
-            profile = {}
+        # 未指定服务商时按模型配置推断，不能在不同模型之间共用档案。
+        batch = _display_batch.get() if provider else None
+        if batch is not None and provider in batch.profiles:
+            profile = batch.profiles[provider]
+        else:
+            try:
+                profile = get_provider_profile({"provider_name": provider} if provider else dict(cfg))
+                if batch is not None:
+                    batch.profiles[provider] = profile
+            except Exception:
+                profile = {}
         for field in fields:
             if field in out:
                 continue

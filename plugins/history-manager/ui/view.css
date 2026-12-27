@@ -127,6 +127,30 @@ html, body { overflow: hidden; }
     background: var(--hover);
     background: color-mix(in srgb, var(--text) 7%, transparent);
 }
+/* 点选后在行内给出短促的强调色反馈，不移动文字和右侧操作列。 */
+#root .tree-body .opening .pick, #root .tree-body .opening .member-row { position: relative; }
+#root .tree-body .list-item.opening {
+    background: var(--selected);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.tree-body .opening .pick::before, .tree-body .opening .member-row::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    left: 0;
+    top: 24%;
+    height: 52%;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+}
+.tree-body.motion .opening .pick::before, .tree-body.motion .opening .member-row::before {
+    animation: history-press 120ms ease-out;
+}
+@keyframes history-press {
+    from { transform: scaleY(.35); }
+    to { transform: scaleY(1); }
+}
 #root .tree-body .project-name { font-weight: 600; }
 .tree-body .draft { font-size: .94em; }
 .tree-body .draft-note { color: var(--text-secondary); font-size: .85em; padding-right: 4px; }

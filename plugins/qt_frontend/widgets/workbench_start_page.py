@@ -202,6 +202,7 @@ def theme_snapshot() -> Tuple[str, bool]:
     from ..utils.design_tokens import Animations
 
     motion = Animations.motion_enabled()
+    pairs.append(("--reorder-ms", f"{Animations.EXPAND_MS if motion else 0}ms"))
     pairs.append(("--feedback", f"{Animations.HOVER_MS if motion else 0}ms"))
     body = "; ".join(f"{name}: {value}" for name, value in pairs)
     css = f":root {{ {body}; }}"
@@ -239,6 +240,7 @@ _START_HTML = """
   <div class="manager" id="manager">
     <div class="mgr-head">
       <span class="mgr-title">管理插件</span>
+      <span class="mgr-count" id="mgrCount" role="status"></span>
       <button type="button" class="done-btn" id="mgrDone">完成</button>
     </div>
     <div class="mgr-hint">拖动排序 · 点眼睛隐藏 / 恢复</div>
@@ -295,7 +297,7 @@ button{font-family:inherit}
 .pop-item.sel{background:var(--selected);box-shadow:inset 3px 0 var(--accent)}
 .pop-item>span:nth-child(2){min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pop-item,.ghost-btn{transition:background-color var(--feedback,120ms) ease-out}
-.pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible{
+.pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible,.linkbtn:focus-visible{
   outline:2px solid var(--accent);outline-offset:-2px}
 .pop-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
   color:var(--text-2);flex:0 0 auto}
@@ -307,6 +309,7 @@ button{font-family:inherit}
 
 .sec-head{display:flex;align-items:center;justify-content:space-between;margin:22px 2px 10px}
 .sec-title{font-size:var(--fs-13);font-weight:600;color:var(--text);letter-spacing:.01em}
+.ghost-btn:hover,.done-btn:hover{background:var(--hover);color:var(--accent)}
 .ghost-btn{appearance:none;border:0;background:transparent;color:var(--text-3);font-size:var(--fs-12);
   cursor:pointer;border-radius:6px;padding:3px 7px;display:inline-flex;align-items:center;gap:5px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px}
@@ -330,7 +333,8 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
   .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 
-.mgr-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:2px}
+.mgr-head{display:flex;align-items:center;gap:8px;margin-bottom:2px}
+.mgr-count{margin-right:auto;color:var(--text-2);font-size:var(--fs-11);font-variant-numeric:tabular-nums}
 .mgr-title{font-size:var(--fs-13);font-weight:600}
 .done-btn{appearance:none;border:0;font-family:inherit;font-size:var(--fs-12);font-weight:500;
   color:var(--accent);background:var(--selected);padding:4px 10px;border-radius:7px;cursor:pointer}
@@ -340,13 +344,18 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 .mrow{display:flex;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--divider);
   border-radius:9px;background:var(--surface);font-size:var(--fs-12-5);cursor:grab;
   user-select:none;-webkit-user-select:none;touch-action:none;
-  transition:transform .18s cubic-bezier(.25,.46,.45,.94),border-color .14s}
+  flex:0 0 auto;transition:border-color var(--feedback,120ms) ease-out}
+.mrow:hover,.mrow:focus-within{border-color:var(--accent)}
+.mrow .mpic,.mrow .mname{transition:opacity var(--feedback,120ms) ease-out}
 .mrow .grip{display:inline-flex;align-items:center;color:var(--text-2);cursor:grab;padding:2px 0;opacity:1}
 .mrow .mpic{width:24px;height:24px;border-radius:7px;background:var(--hover);color:var(--accent);
   display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;overflow:hidden}
 .mrow .mpic img.ic{width:15px;height:15px}
 .mrow .mname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mrow.off{opacity:.5}
+.mrow.off{border-style:dashed}
+.mrow.off .mpic,.mrow.off .mname{opacity:.58}
+.mrow.off .eye{color:var(--accent);background:var(--selected)}
+.eye,.done-btn{transition:background-color var(--feedback,120ms) ease-out}
 .eye{appearance:none;border:0;background:transparent;color:var(--text-3);width:26px;height:26px;
   border-radius:6px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto}
 .eye:hover{background:var(--hover);color:var(--text)}
@@ -354,6 +363,10 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 .linkbtn{appearance:none;border:0;background:transparent;font-family:inherit;font-size:var(--fs-12);
   color:var(--text-3);cursor:pointer;padding:2px 0}
 .linkbtn:hover{color:var(--text);text-decoration:underline}
+@media (prefers-reduced-motion:reduce){
+  *{transition:none!important}
+  .pcard:hover{transform:none}
+}
 """
 
 _START_JS = r"""
@@ -369,6 +382,7 @@ _START_JS = r"""
   var options = [];
   var bridge = null;
   var mgrSort = null;
+  var managerDirty = true, gridDirty = true;
 
   var ICON_EYE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
   var ICON_EYE_OFF = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.4 10.4 0 0 1 12 5c6.5 0 10 7 10 7a13 13 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13 13 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.39-1.61"/><path d="m2 2 20 20"/></svg>';
@@ -406,6 +420,8 @@ _START_JS = r"""
     } catch (e) {
       entries = [];
     }
+    searchRows.clear();
+    managerDirty = gridDirty = true;
     renderAll();
   };
 
@@ -416,6 +432,7 @@ _START_JS = r"""
   };
 
   window.__startApplyTheme = function (css, dark) {
+    searchRows.clear();
     var style = $('theme');
     if (style) style.textContent = css;
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
@@ -445,6 +462,8 @@ _START_JS = r"""
   }
 
   function renderGrid() {
+    if (!gridDirty) return;
+    gridDirty = false;
     var grid = $('grid');
     var items = entries.filter(function (e) { return !e.hidden; });
     grid.innerHTML = items.map(function (e) {
@@ -456,8 +475,18 @@ _START_JS = r"""
     $('empty').style.display = items.length ? 'none' : 'block';
   }
 
+  function updateCount() {
+    var shown = entries.filter(function (e) { return !e.hidden; }).length;
+    $('mgrCount').textContent = '已显示 ' + shown + ' / ' + entries.length;
+  }
+
+  function eyeLabel(e) { return (e.hidden ? '显示' : '隐藏') + '「' + e.title + '」'; }
+
   function renderManager() {
-    if (mgrSort && mgrSort.isDragging()) mgrSort.finish();
+    if (!managerDirty) return;
+    managerDirty = false;
+    updateCount();
+    if (mgrSort && mgrSort.isDragging()) mgrSort.cancel();
     var list = $('mgrList');
     list.innerHTML = entries.map(function (e) {
       return '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '">' +
@@ -465,7 +494,8 @@ _START_JS = r"""
         '<span class="mpic">' + iconHtml(e) + '</span>' +
         '<span class="mname">' + esc(e.title) + '</span>' +
         '<button type="button" class="eye" data-eye="' + esc(e.key) + '" title="' +
-          (e.hidden ? '显示' : '隐藏') + '">' + (e.hidden ? ICON_EYE_OFF : ICON_EYE) + '</button>' +
+          esc(eyeLabel(e)) + '" aria-label="' + esc(eyeLabel(e)) + '">' +
+          (e.hidden ? ICON_EYE_OFF : ICON_EYE) + '</button>' +
       '</li>';
     }).join('');
   }
@@ -510,20 +540,49 @@ _START_JS = r"""
     return html + '</div>';
   }
 
-  function searchHtml(q) {
-    var html = '';
-    if (hits.length) {
-      html += '<div class="pop-label">插件</div><div class="pop-results" id="popResults">';
-      html += hits.map(hitHtml).join('');
-      html += '</div><div class="pop-divider"></div>';
+  // 仅本次下拉中复用条目。清单、主题切换和收起都会释放旧图标。
+  var searchRows = new Map();
+
+  function renderSearch(pop, q) {
+    if (!pop.classList.contains('searching')) {
+      pop.className = 'pop open searching';
+      pop.innerHTML = '<div id="pluginHits"><div class="pop-label">插件</div>' +
+        '<div class="pop-results" id="popResults"></div><div class="pop-divider"></div></div>' +
+        '<div class="pop-label">网页</div>' +
+        '<button type="button" class="pop-item" role="option" tabindex="-1">' +
+        '<span class="pop-ic">' + ICON_GLOBE + '</span><span id="searchText"></span></button>' + FOOT;
     }
-    return html + '<div class="pop-label">网页</div>' +
-      '<button type="button" class="pop-item" role="option" tabindex="-1" id="hit-' + hits.length +
-      '" data-pick="' + hits.length + '">' +
-        '<span class="pop-ic">' + ICON_GLOBE + '</span>' +
-        '<span>在浏览器中搜索“' + esc(q) + '”</span>' +
-      '</button>';
+    var selected = pop.querySelector('.sel');
+    if (selected) {
+      selected.classList.remove('sel');
+      selected.setAttribute('aria-selected', 'false');
+    }
+    var text = $('searchText'), web = text.parentNode, list = $('popResults');
+    text.textContent = '在浏览器中搜索“' + q + '”';
+    web.id = 'hit-' + hits.length;
+    web.setAttribute('data-pick', hits.length);
+    $('pluginHits').hidden = !hits.length;
+    var missing = hits.filter(function (entry) { return !searchRows.has(entry); });
+    if (missing.length) {
+      var tmp = document.createElement('div');
+      tmp.innerHTML = missing.map(hitHtml).join('');
+      missing.forEach(function (entry, i) { searchRows.set(entry, tmp.children[i]); });
+    }
+    var rows = hits.map(function (entry, i) {
+      var row = searchRows.get(entry);
+      if (row.id !== 'hit-' + i) {
+        row.id = 'hit-' + i;
+        row.setAttribute('data-pick', i);
+      }
+      return row;
+    });
+    if (rows.length !== list.children.length || rows.some(function (r,i) { return r !== list.children[i]; })) {
+      list.replaceChildren.apply(list, rows);
+    }
+    return rows.concat(web);
   }
+
+  var FOOT = '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
 
   function fitRecentList() {
     if (!$('pop').classList.contains('recents')) return;
@@ -545,10 +604,14 @@ _START_JS = r"""
     }
     if (previous) sel = Math.max(0, hits.findIndex(function (e) { return e.key === previous.key; }));
     else if (web) sel = hits.length;
-    pop.innerHTML = (q ? searchHtml(q) : recentHtml()) +
-      '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
-    pop.className = q ? 'pop open' : 'pop open recents';
-    options = pop.querySelectorAll('.pop-item');
+    if (q) {
+      options = renderSearch(pop, q);
+    } else {
+      searchRows.clear();
+      pop.innerHTML = recentHtml() + FOOT;
+      pop.className = 'pop open recents';
+      options = pop.querySelectorAll('.pop-item');
+    }
     $('q').setAttribute('aria-expanded', 'true');
     if (!q) fitRecentList();
     selectHit(sel);
@@ -568,9 +631,10 @@ _START_JS = r"""
     $('q').setAttribute('aria-activedescendant', row.id);
     // 推荐和搜索共用键盘导航。网页搜索操作和键盘提示始终在滚动区域外。
     if (index === hits.length) return;
-    var list = $('popResults'), top = row.offsetTop, end = top + row.offsetHeight;
-    if (index === 0) list.scrollTop = 0;
-    else if (top < list.scrollTop) list.scrollTop = top;
+    var list = $('popResults');
+    if (index === 0) { list.scrollTop = 0; return; }
+    var top = row.offsetTop, end = top + row.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
     else if (end > list.scrollTop + list.clientHeight) list.scrollTop = end - list.clientHeight;
   }
 
@@ -584,6 +648,7 @@ _START_JS = r"""
 
   function hidePop(waiting) {
     // 历史异步返回前可能没有任何推荐。失焦或 Esc 后的迟到结果不能重新展开。
+    searchRows.clear();
     popRequested = waiting === true;
     sel = 0;
     hits = [];
@@ -714,10 +779,13 @@ _START_JS = r"""
       closePop();
       $('app').classList.add('managing');
       renderManager();
+      $('mgrDone').focus();
     });
     $('mgrDone').addEventListener('click', function () {
+      if (mgrSort && mgrSort.isDragging()) mgrSort.finish();
       $('app').classList.remove('managing');
       renderAll();
+      $('manageBtn').focus();
     });
     $('mgrReset').addEventListener('click', function () {
       if (bridge && bridge.resetPrefs) bridge.resetPrefs();
@@ -729,7 +797,12 @@ _START_JS = r"""
       var e = findEntry(eye.getAttribute('data-eye'));
       if (!e) return;
       e.hidden = !e.hidden;
-      renderManager();
+      gridDirty = true;
+      eye.closest('.mrow').classList.toggle('off', e.hidden);
+      eye.title = eyeLabel(e);
+      eye.setAttribute('aria-label', eye.title);
+      eye.innerHTML = e.hidden ? ICON_EYE_OFF : ICON_EYE;
+      updateCount();
       savePrefs();
     });
 
@@ -737,6 +810,7 @@ _START_JS = r"""
     mgrSort = window.WebDragSort.attach($('mgrList'), {
       itemSelector: '.mrow',
       ignoreSelector: '[data-eye]',
+      edgeScroll: true,
       onReorder: function (info) {
         var rows = info.order || [];
         var byKey = {};
@@ -748,12 +822,21 @@ _START_JS = r"""
         }
         if (next.length === entries.length && !sameOrder(next, entries)) {
           entries = next;
+          gridDirty = true;
           savePrefs();
         }
       },
     });
 
     document.addEventListener('keydown', function (ev) {
+      if ($('app').classList.contains('managing')) {
+        if (ev.key === 'Escape' && !ev.isComposing) {
+          ev.preventDefault();
+          if (mgrSort && mgrSort.isDragging()) mgrSort.cancel();
+          else $('mgrDone').click();
+        }
+        return;
+      }
       if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
         ev.preventDefault();
         input.focus();
@@ -1087,6 +1170,16 @@ class WorkbenchStartPage(QWidget):
             return
         order = [str(x) for x in data.get("order", []) if isinstance(x, str)]
         hidden = [str(x) for x in data.get("hidden", []) if isinstance(x, str)]
+        # 页面已就地更新。只接受当前完整清单的排列，图标、标题和操作目标仍由宿主提供。
+        # 同步回传相同清单时 set_entries 可直接返回，保留键盘焦点和拖排后的行。
+        if self._ready and not self._entries_dirty:
+            by_key = {entry["key"]: entry for entry in self._entries}
+            if len(order) == len(by_key) and set(order) == by_key.keys():
+                excluded = set(hidden)
+                browser = by_key.get("card:browser")
+                self._entries = [dict(by_key[key], hidden=key in excluded) for key in order]
+                if browser and bool(browser.get("hidden")) != ("card:browser" in excluded) and self.isVisible():
+                    self._refresh_web_pages()
         self.prefsChanged.emit(order, hidden)
 
     def _on_reset_prefs(self) -> None:

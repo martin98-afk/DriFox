@@ -1,0 +1,59 @@
+"""历史列表点击的即时反馈和按需生成的搜索摘要。"""
+
+from importlib import import_module
+
+import pytest
+
+from plugins.qt_frontend.widgets.servo_view import servo_host_path
+from tests.plugins.test_history_web_switcher import _reader
+
+pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+
+
+@pytest.mark.parametrize("motion", [False, True])
+def test_history_press_keeps_current_and_geometry(qtbot, monkeypatch, motion):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [
+        {"session_id": f"s{i}", "project": "DriFox", "title": f"会话 {i}", "preview": f"摘要 {i}  进展"}
+        for i in range(160)
+    ]
+    requests = []
+    apis = {
+        "session.history": {"list": lambda *a: list(records)},
+        "session.manage": {"request_select": lambda sid, **kw: requests.append(sid) or True},
+    }
+    monkeypatch.setattr(web, "_api", apis.get)
+    monkeypatch.setattr(web, "_motion_enabled", lambda: motion)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(lambda: {"session_id": "s0"}))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(380, 540)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history.current')"), timeout=10000)
+    assert js("""(() => {
+        const [current, first, second] = host.querySelectorAll('.pick');
+        const rect = () => second.querySelector('.caption').getBoundingClientRect();
+        const before = rect();
+        first.click();
+        second.click();
+        return [host.classList.contains('motion'), current.getAttribute('aria-current'),
+            host.querySelectorAll('.opening').length, pressRow._item.id,
+            before.x === rect().x && before.width === rect().width];
+    })()""") == [motion, "true", 1, "s2", True]
+    qtbot.waitUntil(lambda: requests == ["s1", "s2"])
+    qtbot.waitUntil(lambda: js("!host.querySelector('.opening')"))
+    assert js("host.querySelector('.current')._item.id") == "s0"
+    page.open_search()
+    qtbot.waitUntil(lambda: js("!!host.querySelector('.result-detail')"))
+    assert js("host.querySelector('.result-detail').textContent") == "DriFox · 摘要 0 进展"
+    page.run_js("""
+        search.input.value = '进展';
+        search.input.dispatchEvent(new Event('input'));
+        host.scrollTop = 100 * rowHeight();
+    """)
+    qtbot.waitUntil(
+        lambda: js("""Array.from(host.querySelectorAll('.result-detail'))
+        .some(n => n.textContent === '… 101 进展 · DriFox')""")
+    )

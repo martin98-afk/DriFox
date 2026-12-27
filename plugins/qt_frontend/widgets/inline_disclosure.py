@@ -1,29 +1,25 @@
 """消息底部面板共用的高度过渡与键盘折叠按钮。"""
 
-from PyQt5.QtCore import QAbstractAnimation, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
+from PyQt5.QtCore import QAbstractAnimation, QObject, QPointF, QRectF, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout
 
 from ..utils.design_tokens import Animations, BorderRadius, Colors, font_size_css, qcolor_from_token
 from ..utils.motion import retarget
 from ..utils.appearance import get_font_family_css, get_icon
+from .composer_buttons import HoverMotion
 
 
-class DisclosureButton(QToolButton):
-    """箭头与内容共用进度，按钮始终可用 Tab 聚焦。"""
+class PanelActionButton(QToolButton):
+    """铺平与折叠共用悬停、按压和键盘焦点反馈。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._progress = 0.0
         self.setFixedSize(24, 24)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setAutoRaise(True)
-        self.setAccessibleName("展开或折叠列表")
-
-    def set_progress(self, progress):
-        self._progress = progress
-        self.update()
+        self._hover = HoverMotion(self)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
@@ -33,16 +29,36 @@ class DisclosureButton(QToolButton):
             return
         super().keyPressEvent(event)
 
+    def paint_background(self, painter):
+        painter.setRenderHint(QPainter.Antialiasing)
+        hover = self._hover.progress
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        if hover or self.hasFocus() or self.isDown() or self.isChecked():
+            painter.setPen(accent if self.hasFocus() else Qt.NoPen)
+            accent.setAlpha(round(18 * hover) + 22 * self.isChecked() + 16 * self.isDown())
+            painter.setBrush(accent)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+        if self.isChecked():
+            return qcolor_from_token(Colors.TEXT_ACCENT)
+        return qcolor_from_token(Colors.TEXT_PRIMARY if hover or self.hasFocus() else Colors.TEXT_SECONDARY)
+
+
+class DisclosureButton(PanelActionButton):
+    """箭头与内容共用进度，按钮始终可用 Tab 聚焦。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._progress = 0.0
+        self.setAccessibleName("展开或折叠列表")
+
+    def set_progress(self, progress):
+        if self._progress != progress:
+            self._progress = progress
+            self.update()
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        color = qcolor_from_token(Colors.TEXT_PRIMARY if self.underMouse() else Colors.TEXT_SECONDARY)
-        if self.hasFocus() or self.underMouse():
-            fill = QColor(color)
-            fill.setAlpha(30 if self.isDown() else 18)
-            painter.setBrush(fill)
-            painter.setPen(qcolor_from_token(Colors.TEXT_ACCENT) if self.hasFocus() else Qt.NoPen)
-            painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 5, 5)
+        color = self.paint_background(painter)
         painter.translate(self.width() / 2, self.height() / 2)
         painter.rotate(90 * self._progress)
         painter.setPen(QPen(color, 1.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))

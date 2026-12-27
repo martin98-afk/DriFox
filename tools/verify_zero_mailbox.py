@@ -20,6 +20,9 @@ FINAL = "子任务已读答复丙"
 READ = "主会话已收到进展"
 ACK = "主会话已回答问题"
 DONE = "主会话已收到最终结果"
+FOLLOW = "再确认一次目录是否可用"
+CHECKED = "乙目录可以使用"
+CLOSED = "已收到第二轮核对结果"
 
 
 class Mailbox:
@@ -56,6 +59,10 @@ class Mailbox:
             }
 
         if START in body:
+            if CHECKED in body:
+                self.mark("followup_read")
+                handler.reply = CLOSED
+                return None
             if "dispatch" not in self.steps:
                 self.mark("dispatch")
                 return tool("subagent", {"agent": "build", "task": TASK})
@@ -75,6 +82,9 @@ class Mailbox:
                 handler.reply = ACK
             elif SECOND in body:
                 self.mark("idle_read")
+                if (self.data / "desktop").exists():
+                    write(self.data / "reading", "yes")
+                    self.wait_for("continue")
                 handler.reply = IDLE_READ
             elif PROGRESS in body:
                 self.mark("read")
@@ -85,6 +95,12 @@ class Mailbox:
                 handler.reply = "等待子任务。"
             return None
 
+        if FOLLOW in body:
+            self.mark("followup")
+            write(self.data / "followup", "yes")
+            self.wait_for("complete")
+            handler.reply = CHECKED
+            return None
         if TASK not in body:
             return None
         if "report" not in self.steps:
@@ -113,17 +129,50 @@ def drive_mailbox(app, root, chat, tm, wait):
     from PyQt5.QtTest import QTest
     from plugins.qt_frontend.window_services import get_window_services
 
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+
+    def cards():
+        widgets = [chat.chat_layout.itemAt(i).widget() for i in range(chat.chat_layout.count())]
+        return [w for w in widgets if isinstance(w, MessageCard) and w.role == "assistant"]
+
+    def blocks(card):
+        return card._content_data or card._pending_content or []
+
+    def timeline():
+        return [
+            [b.get("data", {}).get("body") for b in blocks(card) if b.get("custom_type") == "subagent_mail"]
+            for card in cards()
+        ]
+
+    def assert_replies(*pairs):
+        assert timeline() == [[body] for body, _ in pairs], timeline()
+        for card, (body, reply) in zip(cards(), pairs, strict=True):
+            raw = json.dumps(blocks(card), ensure_ascii=False)
+            assert raw.index(body) < raw.index(reply), raw[-500:]
+            assert reply in card.get_plain_text(), card.get_plain_text()[-160:]
+            if body == PROGRESS:
+                assert raw.index("等待子任务") < raw.index(body), raw[-500:]
+            if body == QUESTION:
+                assert raw.index(body) < raw.index("subagent_thread") < raw.index(reply), raw[-500:]
+                question = next(b["data"] for b in blocks(card) if b.get("custom_type") == "subagent_mail")
+                assert question.get("answered"), question
+        assert box.toPlainText() == "未发送的草稿"
+
+    data = root / "data"
+    write(data / "desktop", "yes")
     box = chat.input_area
     box.insertPlainText(START)
     QTest.mouseClick(box.send_btn, Qt.LeftButton)
     yield from wait(lambda: chat._is_streaming, "start")
     sid = chat.backend.selected_session_id
-    session = chat.backend.get_current_session()
     box.insertPlainText("未发送的草稿")
     first = chat._current_assistant_card
     yield from wait(lambda: not chat._is_streaming, "parent idle", 12)
     assert READ in first.get_plain_text(), first.get_plain_text()[-160:]
-    data = root / "data"
+    pairs = [(PROGRESS, READ)]
+    assert_replies(*pairs)
+    yield 450
+    assert tm.grab().save(str(root / "stage-mail-inline.png"))
     facade = chat._subagent_service()
     manager = facade.manager
     tasks = list(manager.get_running_tasks())
@@ -144,22 +193,69 @@ def drive_mailbox(app, root, chat, tm, wait):
     assert manager.get_running_tasks() == tasks
     assert services.get("sibling", scope=chat._window_id) is sibling
     assert services.unregister("sibling", sibling, scope=chat._window_id)
-    cards = [first]
-    for marker, expected in (("idle", IDLE_READ), ("ask", ACK), ("finish", DONE)):
-        write(data / marker, "yes")
+    history = chat.history_manager
+    other = "zero-mail-other"
+    history.save_session(
+        title="另一个会话", session_id=other, project=chat._current_project or "默认项目",
+        messages=[{"role": "user", "content": "另一轮"}, {"role": "assistant", "content": "消息隔离测试"}],
+    )
+    history.flush()
+    chat._notify_history_data_changed()
+    switches = []
 
-        def received(text=expected):
-            return not chat._is_streaming and any(
-                text in str(m.get("content")) for m in session.messages if m["role"] == "assistant"
-            )
+    def switch(target, step):
+        chat._switch_to_session_by_id(target)
+        yield from wait(lambda: chat.backend.selected_session_id == target and bool(cards()), step)
+        yield 500
+        switches.append(step)
+        if target == other:
+            assert timeline() == [[]] and box.toPlainText() == "", timeline()
+            assert "消息隔离测试" in cards()[0].get_plain_text()
 
-        yield from wait(received, marker, 16)
-        card = chat._current_assistant_card
-        assert card not in cards and expected in card.get_plain_text()
-        cards.append(card)
-        assert box.toPlainText() == "未发送的草稿"
-    yield 300
-    tm.grab().save(str(root / "stage-mailbox.png"))
+    def received(text):
+        messages = chat.backend.session_store.get_full_messages(sid)
+        state = chat.backend.session_snapshot(sid)
+        return not state["running"] and not state["queued"] and any(
+            text in str(m.get("content")) for m in messages if m["role"] == "assistant"
+        )
+
+    yield from switch(other, "away")
+    yield from switch(sid, "back")
+    assert_replies(*pairs)
+    write(data / "idle", "yes")
+    yield from wait(lambda: (data / "reading").exists(), "idle model reading")
+    yield from switch(other, "away-during-reply")
+    yield from switch(sid, "back-during-reply")
+    assert timeline() == [[PROGRESS], [SECOND]], timeline()
+    write(data / "continue", "yes")
+    yield from wait(lambda: received(IDLE_READ) and not chat._is_streaming, "idle reply")
+    pairs.append((SECOND, IDLE_READ))
+    assert_replies(*pairs)
+
+    yield from switch(other, "away-question")
+    write(data / "ask", "yes")
+    yield from wait(lambda: received(ACK), "background answer", 16)
+    assert timeline() == [[]] and chat.backend.selected_session_id == other
+    yield from switch(sid, "back-after-answer")
+    pairs.append((QUESTION, ACK))
+    assert_replies(*pairs)
+    write(data / "finish", "yes")
+    yield from wait(lambda: received(DONE) and not chat._is_streaming, "finish")
+    pairs.append((FINAL, DONE))
+    assert_replies(*pairs)
+    yield from switch(other, "away-final")
+    yield from switch(sid, "back-final")
+    # 历史列表按视口加载。上下滚动检查离屏的第一段也能按原锚点恢复。
+    scrollbar = chat.chat_scroll_area.verticalScrollBar()
+    scrollbar.setValue(0)
+    yield from wait(lambda: [PROGRESS] in timeline(), "restore first quote")
+    yield 450
+    assert tm.grab().save(str(root / "stage-mail-top.png"))
+    scrollbar.setValue(scrollbar.maximum())
+    yield from wait(lambda: [FINAL] in timeline(), "restore final quote")
+    yield 500
+    assert_replies(*pairs)
+    assert tm.grab().save(str(root / "stage-mailbox.png"))
     steps = json.loads((data / "mailbox.json").read_bytes())
     assert steps.count("answer") == steps.count("child_resumed") == 1, steps
     assert "done" in steps and "no_answer" not in steps
@@ -167,9 +263,66 @@ def drive_mailbox(app, root, chat, tm, wait):
     assert sum(m.get("role") == "user" and m.get("content") == START for m in saved) == 1
     delivered = [m for m in saved if m.get("_delivery_id") and m.get("_hook_injected")]
     assert len({m["_delivery_id"] for m in delivered}) == len(delivered) == 4, len(delivered)
-    assert box.toPlainText() == "未发送的草稿"
-    assert READ in first.get_plain_text() and DONE not in first.get_plain_text()
-    assert chat._current_assistant_card is not first
-    assert DONE in chat._current_assistant_card.get_plain_text()
+    assert all(not m["_subagent_mail"].get("pending") for m in delivered)
+    assert delivered[2]["_subagent_mail"]["answered"]
+
+    def dom(card, expr):
+        result = []
+        card.viewer.page().runJavaScript(expr, result.append)
+        yield from wait(lambda: bool(result), "chat DOM")
+        return result[0]
+
+    label = yield from dom(cards()[-2], "document.querySelector('.smp-tag')?.textContent")
+    assert label == "已回复", label
+    clicked = yield from dom(
+        cards()[-1], """(() => {
+            const link = document.querySelector('.smp-foot .context-tag');
+            if (!link) return false;
+            link.click();
+            return true;
+        })()""",
+    )
+    assert clicked
+
+    def find_panel():
+        return next((w for w in app.allWidgets() if type(w).__name__ == "SubAgentSessionCard" and w.isVisible()), None)
+
+    yield from wait(find_panel, "child panel")
+    panel = find_panel()
+
+    def headers():
+        return [b["data"] for b in blocks(panel._message_card) if b.get("custom_type") == "subagent_turn"]
+
+    yield from wait(lambda: len(headers()) == 1, "first turn")
+    assert headers()[0]["prompt"] == TASK, headers()
+    panel._message.setText(FOLLOW)
+    QTest.mouseClick(panel._apply_button, Qt.LeftButton)
+    yield from wait(lambda: (data / "followup").exists() and len(headers()) == 2, "followup")
+    assert [h["prompt"] for h in headers()] == [TASK, FOLLOW], headers()
+    assert [h["status"] for h in headers()] == ["finished", "running"]
+    yield 550
+    assert tm.grab().save(str(root / "stage-turn-running.png"))
+    write(data / "complete", "yes")
+    yield from wait(lambda: received(CLOSED) and not chat._is_streaming, "second receipt", 16)
+    yield from wait(lambda: [h["status"] for h in headers()] == ["finished", "finished"], "two completed turns")
+    yield 500
+    assert tm.grab().save(str(root / "stage-turns.png"))
+    assert [h["number"] for h in headers()] == [1, 2]
+    assert CHECKED in panel._message_card.get_plain_text()
+    titles = yield from dom(
+        panel._message_card,
+        "JSON.stringify(Array.from(document.querySelectorAll('.subagent-turn'), el => el.textContent))",
+    )
+    titles = json.loads(titles)
+    assert len(titles) == 2 and TASK in titles[0] and FOLLOW in titles[1], titles
+    assert all("已完成" in title for title in titles)
+    pairs.append((CHECKED, CLOSED))
+    assert_replies(*pairs)
+    all_steps = json.loads((data / "mailbox.json").read_bytes())
+    assert all_steps == steps + ["followup", "followup_read"], all_steps
     assert sid == chat.backend.selected_session_id
-    write(root / "result.json", json.dumps(dict(steps=steps, deliveries=len(delivered), draft=True, same_session=True, reloaded=True)))
+    write(root / "result.json", json.dumps(dict(
+        steps=steps, deliveries=len(delivered), draft=True, same_session=True, reloaded=True,
+        switches=switches, background=True, order=True, turns=len(headers()), total_deliveries=len(pairs),
+        answered=True, opened_from_quote=True,
+    )))

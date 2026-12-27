@@ -1,5 +1,6 @@
 """真实宿主跨 Qt 分片。一个插件只重扫、广播一次，旧批次不能跨实例运行。"""
 
+import os
 import threading
 
 import pytest
@@ -161,3 +162,81 @@ def test_settings_sync_between_slices_stops_only_affected_work(split, monkeypatc
     assert calls == (list(_COMPONENTS) if disabled_name == "unrelated" else ["commands"])
     assert [name for name, _ in signals] == (["unrelated", _NAME] if disabled_name == "unrelated" else stopped)
     assert not svc._reload_pending
+
+
+@pytest.mark.parametrize("replacement", ["same-stamp", "invalid", "removed", "identical"])
+def test_resume_checks_manifest_before_watcher_notification(split, replacement):
+    pm, svc, calls, scans, signals, timers = split
+    timers.pop()()
+    path = pm.get_plugin(_NAME).path / ".drifox-plugin/plugin.json"
+    stamp = path.stat()
+    if replacement == "removed":
+        path.unlink()
+    elif replacement == "invalid":
+        write(path, "{")
+    else:
+        body = path.read_text()
+        if replacement == "same-stamp":
+            body = body.replace('"capabilities":[]', '"api_version":2  ')
+        write(path, body)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert path.stat().st_size == stamp.st_size
+    timers.pop()()
+    if replacement == "identical":
+        assert calls == ["commands", "skills"]
+    else:
+        assert calls == ["commands"] and not signals
+        assert (_NAME, "__manifest__") in svc._pending_reload_targets
+    while timers:
+        timers.pop()()
+    if replacement == "invalid":
+        assert calls == ["commands"] and pm.has_plugin(_NAME)
+    elif replacement == "removed":
+        assert not pm.has_plugin(_NAME)
+    elif replacement == "identical":
+        assert scans == [_NAME] and calls == list(_COMPONENTS)
+    else:
+        assert scans == [_NAME, _NAME] and calls == ["commands", *_COMPONENTS]
+    assert not svc._reload_pending
+
+
+def test_revocation_is_applied_before_next_component_even_without_watch_event(split, monkeypatch):
+    from drifox_zero.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    pm, _, calls, scans, _, timers = split
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
+    path = pm.get_plugin(_NAME).path / ".drifox-plugin/plugin.json"
+    initial = path.read_text().replace("[]", '["process.start"]')
+    write(path, initial)
+    assert pm.rescan_plugin(_NAME)
+    scans.clear()
+
+    def pool():
+        return reg.build_pool(surface="ui", plugin=_NAME, host=None)
+
+    reg.register("process.start", lambda _: lambda: "ok", surface="ui")
+    saved = pool()["process.start"]
+    checked = []
+
+    def next_component(ctx):
+        checked.append(pool().status("process.start"))
+        return True
+
+    get_reloader_registry().register("skills", next_component)
+    try:
+        timers.pop()()
+        assert calls == ["commands"] and saved() == "ok"
+        stamp = path.stat()
+        write(path, initial.replace("process.start", "session.write"))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert path.stat().st_size == stamp.st_size
+        while timers:
+            timers.pop()()
+        assert checked == ["undeclared"]
+        assert scans == [_NAME, _NAME]
+        with pytest.raises(CapabilityDenied):
+            saved()
+    finally:
+        reg.clear()

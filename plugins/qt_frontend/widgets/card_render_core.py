@@ -4263,7 +4263,8 @@ _SKELETON_CACHE_MAX = 48
 # v176：流式长表格保留滚动容器和稳定行。
 # v177：单层列表追加时保留已显示的完整条目。
 # v178：多段思考摘要的收起和展开样式。
-_SKELETON_CACHE_VERSION = 178
+# v179：消息分组按需测高，手动折叠遵循桌面减少动效设置。
+_SKELETON_CACHE_VERSION = 179
 
 
 def _js_literal(value) -> str:

@@ -29,6 +29,9 @@ class ChoiceSearch(QLineEdit):
         self.setFixedHeight(max(ControlMetrics.HEIGHT, scale_font_size(13) + 18))
         self._lens = get_icon("Search")
         self._count = ""
+        self._count_level = 1.0
+        self._count_anim = QVariantAnimation(self)
+        self._count_anim.valueChanged.connect(self._set_count_level)
         self._focus_level = 0.0
         self._focus_anim = QVariantAnimation(self)
         self._focus_anim.valueChanged.connect(self._set_level)
@@ -46,14 +49,36 @@ class ChoiceSearch(QLineEdit):
         self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def set_match_count(self, count, total):
+        self.set_feedback(str(count), f"共 {total} 项，匹配 {count} 项", digits=len(str(total)))
+
+    def set_feedback(self, label: str, description: str, *, digits: int = 5):
+        """支持分阶段搜索。数字区预留固定宽度，状态变化只过渡文字。"""
         self.clear_button.setVisible(bool(self.text()))
-        self._count = str(count)
-        self.setAccessibleDescription(f"共 {total} 项，匹配 {count} 项")
-        # 为最大位数预留空间，连续输入时不反复改变编辑区宽度。
-        width = self.fontMetrics().horizontalAdvance("8" * len(str(total))) + 44
+        self.setAccessibleDescription(description)
+        width = self.fontMetrics().horizontalAdvance("8" * digits) + 44
         if self.textMargins().right() != width:
             self.setTextMargins(24, 0, width, 0)
+        if self._count != label:
+            self._count = label
+            # 连续输入不重复拉低透明度，最新结果始终可读。
+            if not label or not self.isVisible() or not Animations.motion_enabled():
+                self._count_anim.stop()
+                self._count_level = 1.0
+            elif not self._count_anim.state():
+                retarget(
+                    self._count_anim,
+                    0.55,
+                    1.0,
+                    duration=Animations.HOVER_MS,
+                    curve=Animations.EASE_HOVER,
+                    epsilon=1 / 255,
+                )
         self.update()
+
+    def _set_count_level(self, value):
+        self._count_level = value
+        width = self.textMargins().right()
+        self.update(self.width() - width, 0, width, self.height())
 
     def resizeEvent(self, a0):
         super().resizeEvent(a0)
@@ -84,6 +109,8 @@ class ChoiceSearch(QLineEdit):
 
     def hideEvent(self, a0):
         super().hideEvent(a0)
+        self._count_anim.stop()
+        self._count_level = 1.0
         self._focus_anim.stop()
         self._focus_level = 0.0
 
@@ -103,6 +130,7 @@ class ChoiceSearch(QLineEdit):
             painter.drawRoundedRect(rect, radius, radius)
         self._lens.paint(painter, 9, (self.height() - 14) // 2, 14, 14)
         painter.setPen(qcolor_from_token(Colors.TEXT_SECONDARY))
+        painter.setOpacity(self._count_level)
         right = self.width() - (34 if self.text() else 10)
         painter.drawText(
             QRect(0, 0, right, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._count

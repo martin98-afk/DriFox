@@ -5,20 +5,28 @@ from __future__ import annotations
 from typing import Any, Dict
 
 
-def _card_has_delivery(card: Any, delivery_id: str) -> bool:
+def _mail_block(card: Any, delivery_id: str) -> dict | None:
     blocks = getattr(card, "_content_data", None) or getattr(card, "_pending_content", None)
-    if not isinstance(blocks, list):
-        return False
+    if not isinstance(blocks, list) or not delivery_id:
+        return None
     for block in blocks:
         if not isinstance(block, dict) or block.get("type") != "custom":
             continue
-        if str(block.get("_delivery_id") or "") == delivery_id:
-            return True
         data = block.get("data")
         if block.get("custom_type") == "subagent_mail" and isinstance(data, dict):
-            if str(data.get("event_id") or "") == delivery_id:
-                return True
-    return False
+            if str(block.get("_delivery_id") or data.get("event_id") or "") == delivery_id:
+                return block
+    return None
+
+
+def update_mail_custom_block(card: Any, delivery_id: str, meta: dict) -> bool:
+    block = _mail_block(card, delivery_id)
+    if block is None:
+        return False
+    if block["data"] != meta:
+        block["data"] = dict(meta)
+        _refresh_mail(card, card._content_data or card._pending_content, True)
+    return True
 
 
 def append_mail_custom_block(
@@ -32,7 +40,7 @@ def append_mail_custom_block(
     if not isinstance(meta, dict) or not meta.get("body"):
         return False
     delivery_id = str(delivery_id or meta.get("event_id") or "")
-    if delivery_id and _card_has_delivery(card, delivery_id):
+    if delivery_id and _mail_block(card, delivery_id) is not None:
         return False
 
     if hasattr(card, "_solidify_text_blocks"):
@@ -57,6 +65,11 @@ def append_mail_custom_block(
 
     if hasattr(card, "_dismiss_waiting_indicator"):
         card._dismiss_waiting_indicator()
+    _refresh_mail(card, cd, immediate_end)
+    return True
+
+
+def _refresh_mail(card, cd, immediate_end):
     viewer = getattr(card, "viewer", None)
     lazy_rendered = getattr(card, "_lazy_rendered", False)
     if lazy_rendered and viewer is not None:
@@ -75,4 +88,3 @@ def append_mail_custom_block(
     if hasattr(card, "_height_cache") and isinstance(card._height_cache, dict):
         card._height_cache.clear()
     card._content_just_loaded = True
-    return True

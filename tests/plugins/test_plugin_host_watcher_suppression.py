@@ -284,6 +284,15 @@ class TestCrossPluginBatchEmit:
             staticmethod(lambda: _FakePM()),
         )
 
+        # 共享启动基线中可能有旧监听根留下的修改，不能让它触发当前根的发现逻辑。
+        from drifox_zero.loaders import live_source
+
+        monkeypatch.setattr(
+            live_source,
+            "missed_changes",
+            lambda: {tmp_path / "sys-plugins-old/other/ui/old.py", plug_b / "commands/early.json"},
+        )
+
         # ── 假 watch：yield 一批跨插件变更后挂起，等测试侧放行 ──
         batch = {
             (Change.added, str(plug_a / "ui" / "card.py")),
@@ -307,6 +316,8 @@ class TestCrossPluginBatchEmit:
         svc = PluginHostService.__new__(PluginHostService)
         # 拦截真实重载槽：只收集 emit，不触发 rescan/子系统重载
         received: list = []
+        unexpected = []
+        monkeypatch.setattr(svc, "_identify_new_plugin_names", lambda changes: unexpected.extend(changes) or set())
         monkeypatch.setattr(svc, "_on_hot_reload_requested", lambda p, c: received.append((p, c)))
 
         svc._start_plugin_watcher()
@@ -317,11 +328,31 @@ class TestCrossPluginBatchEmit:
         try:
             assert entered.wait(5.0), "watcher 线程未在超时内消费测试批次"
             qtbot.wait_until(lambda: len(received) >= 1, timeout=5000)
+            assert not unexpected
             assert received == [
                 ("plug-a", "commands"),
                 ("plug-a", "ui"),
+                ("plug-b", "commands"),
                 ("plug-b", "skills"),
                 ("plug-b", "ui"),
             ], f"跨插件批次应按插件和组件精准派发，实际: {received}"
         finally:
             svc._stop_plugin_watcher()
+
+
+def test_discovery_failure_keeps_known_component_batch(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR
+    seen = []
+    svc._hot_reload_requested.connect(lambda name, component: seen.append((name, component)))
+    prefixes = {str(root / "known"): "known"}
+    monkeypatch.setattr(svc, "_build_plugin_path_index", lambda: prefixes)
+
+    def fail(_):
+        raise OSError("directory disappeared")
+
+    monkeypatch.setattr(svc, "_identify_new_plugin_names", fail)
+    svc._dispatch_watcher_changes(
+        [(2, str(root / "known/skills/SKILL.md")), (1, str(root / "other/.drifox-plugin/plugin.json"))], prefixes
+    )
+    assert seen == [("known", "skills")]

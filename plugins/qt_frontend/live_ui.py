@@ -328,12 +328,23 @@ def refresh(changes, undo):
             affected[item.module.__name__].append(item)
         if item.module.__name__.endswith((".design_tokens", ".theme_style", ".theme_mode", ".appearance")):
             global_style = True
-    widgets = tuple(app.allWidgets())
+    # 只有 ui_composition.mount 登记的模块需要按宿主查询。普通控件改动无需读取所有窗口的实例字典。
+    widget_only = not global_style and all(
+        isinstance(owner, type)
+        and issubclass(owner, QWidget)
+        and not owner.__module__.startswith(__package__ + ".widgets.modules.")
+        for owner in affected
+    )
+    targets = tuple(affected) if widget_only else ()
     by_type = defaultdict(list)
-    for widget in widgets:
-        if not sip.isdeleted(widget):
+    for widget in app.allWidgets():
+        if widget_only and not isinstance(widget, targets):
+            continue
+        if sip.isdeleted(widget):
+            continue
+        if not widget_only:
             _refresh_modules(widget, affected, undo)
-            by_type[type(widget)].append(widget)
+        by_type[type(widget)].append(widget)
     for cls, instances in by_type.items():
         relevant = [item for base in cls.__mro__ for item in affected.get(base, ())]
         if not relevant and not (global_style and cls.__module__.startswith(__package__ + ".")):

@@ -6,10 +6,12 @@ import json
 import sys
 from functools import lru_cache
 from pathlib import Path
+from weakref import ref
 
 from drifox_zero.capabilities.bootstrap import ensure_runtime
 from drifox_zero.capabilities.registry import CapabilityRegistry
 from drifox_zero.distribution import bundled, implementations, root
+from drifox_zero.loaders._source_file import read_source
 
 
 def exports(source, *names: str, **aliases: str):
@@ -52,14 +54,10 @@ def _consumer(frame) -> str:
     return name
 
 
-@lru_cache(maxsize=256)
-def _distribution_grants(name: str, revision: int, size: int) -> frozenset[str]:
-    path = (root() / "plugins").resolve() / name / ".drifox-plugin/plugin.json"
-    if path.resolve(strict=True) != path or size > 256 * 1024:
-        raise PermissionError(f"非分发插件清单 {path}")
-    manifest = json.loads(path.read_bytes())
-    grants = manifest.get("capabilities")
-    if manifest.get("name") != name or not isinstance(grants, list):
+def _distribution_grants(name: str, source: bytes) -> frozenset[str]:
+    manifest = json.loads(source)
+    grants = manifest.get("capabilities") if isinstance(manifest, dict) else None
+    if not isinstance(grants, list) or manifest.get("name") != name or not all(isinstance(cid, str) for cid in grants):
         raise PermissionError(f"{name} 未声明可用的服务")
     return frozenset(grants)
 
@@ -70,8 +68,13 @@ def _grants(name: str):
         policy = CapabilityRegistry.get_instance()._runtime_policies.get(name)
         return policy if policy is not None else bundled()[name]["capabilities"]
     path = (root() / "plugins").resolve() / name / ".drifox-plugin/plugin.json"
-    stat = path.stat()
-    return _distribution_grants(name, stat.st_mtime_ns, stat.st_size)
+    # 仅首次绑定和重新授权时读取。等长覆盖、保留时间戳和符号链接都不能复用旧许可。
+    if path.resolve(strict=True) != path:
+        raise PermissionError(f"非分发插件清单 {path}")
+    source = read_source(path, 256 * 1024 + 1)
+    if len(source) > 256 * 1024:
+        raise PermissionError(f"分发插件清单过大 {path}")
+    return _distribution_grants(name, source)
 
 
 def _resolve(cid: str, name: str = ""):
@@ -130,6 +133,52 @@ class _Link:
             return self(key)
         except KeyError:
             raise AttributeError(f"{self._cid} 未发布 {key}") from None
+
+
+class _ScopedLink(_Link):
+    """组件可跟随提供者换代，但已卸载的调用方不能通过同名新实例重新取池。"""
+
+    __slots__ = ("_module", "_restore")
+
+    def __init__(self, cid, name, scope, *, module=None):
+        super().__init__(cid, name)
+        self._module = ref(module) if module is not None else None
+        self._restore = vars(module).get("__drifox_service_restore__") if module is not None else None
+        reg = CapabilityRegistry.get_instance()
+        with reg._lock:
+            self._registry = reg._bootstrap_token
+            # 先绑定此刻的权限上限，首次调用之前发生的撤权也不能漏掉。实现仍按需创建。
+            if scope is None or scope.closed or scope.plugin != name:
+                raise PermissionError("服务调用方已失效或来源不符")
+            if scope in reg._trials or reg._scopes.get((name, scope.surface)) is scope:
+                self._pool = reg._build_pool_locked("runtime", None, name, {cid}, False, scope)
+            else:
+                self._pool = reg.runtime_pool(scope, name, "runtime", None, declared={cid})
+
+    def _bind(self):
+        reg = CapabilityRegistry.get_instance()
+        if self._registry is not reg._bootstrap_token or self._name in reg._service_disabled:
+            raise PermissionError("服务调用方已失效")
+        pool = self._pool
+        if self._module is not None:
+            module = self._module()
+            if module is None or sys.modules.get(module.__name__) is not module:
+                raise PermissionError("服务调用模块已卸载")
+            # 仅允许加载器显式恢复的原模块重新登记，卸载到移除模块之间不能按名称复活。
+            restored = vars(module).get("__drifox_service_restore__")
+            if pool._scope.closed and restored is not self._restore:
+                if not self._permitted():
+                    raise PermissionError(f"{self._name} 未声明运行时依赖 {self._cid}")
+                with reg._lock:
+                    if sys.modules.get(module.__name__) is not module:
+                        raise PermissionError("服务调用模块已卸载")
+                    scope = reg.scope_for(self._name, pool._scope.surface)
+                    pool = reg._build_pool_locked("runtime", None, self._name, {self._cid}, False, scope)
+                    self._pool, self._restore = pool, restored
+        if pool._scope.closed:
+            raise PermissionError("服务调用方已卸载")
+        ensure_runtime()
+        return pool
 
 
 def link(cid: str):

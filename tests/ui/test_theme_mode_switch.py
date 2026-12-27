@@ -26,6 +26,7 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch)
     # 主题测试需要验证已装配的提及卡，先实际触发一次文件补全。
     host.input_area.atTriggered.emit("")
     host.input_area.atDismissed.emit()
+    created_settings = host._settings_popup is None
     host._open_settings_popup()
     settings = host._settings_popup
     settings._set_active_page("common")
@@ -88,6 +89,11 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch)
         if existing is None:
             panel._close_start_tab(start_id, user=False)
         settings._on_close()
+        if created_settings:
+            # 共享整窗。仅清理本例首次打开的设置卡，后续首次悬停仍能走冷启动。
+            from plugins.qt_frontend.widgets.cards.global_card_controller import get_global_card_controller
+
+            get_global_card_controller().invalidate_settings_popup()
         epoch = ThemeRefreshCoordinator.get_appearance_epoch()
         theme_mode.set_mode(original_mode, save=False)
         qtbot.waitUntil(lambda: ThemeRefreshCoordinator.get_appearance_epoch() > epoch)

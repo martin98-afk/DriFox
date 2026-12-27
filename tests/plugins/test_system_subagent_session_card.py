@@ -512,3 +512,76 @@ def test_card_theme_controls_and_targeted_reply(card, monkeypatch):
     card._thread_controls.findChild(PrimaryPushButton).click()
     assert calls[-1] == ("parent", "send", "thread", {"turn_id": "turn", "question_id": "q2", "message": "main.py"})
     assert not card._message.text()
+
+
+def test_followup_turns_keep_repeated_content_and_split_tool_pairs(card):
+    from types import SimpleNamespace
+
+    turns = [
+        {"turn_id": "t1", "prompt": "查看目录", "status": "finished"},
+        {"turn_id": "t2", "prompt": "再看一次", "status": "running"},
+    ]
+    text = {"type": "ai_response", "content": "相同", "timestamp": 1}
+    events = [
+        {"seq": 1, "turn_id": "t1", "kind": "ai_response", "payload": text},
+        {"seq": 2, "turn_id": "t1", "kind": "tool_call", "payload": {"type": "tool_call", "content": "list"}},
+        {"seq": 3, "turn_id": "t2", "kind": "tool_result",
+         "payload": {"type": "tool_result", "content": "list", "result": "ok"}},
+        {"seq": 4, "turn_id": "t2", "kind": "ai_response", "payload": text},
+        {"seq": 5, "turn_id": "t2", "kind": "input", "payload": "补充路径"},
+    ]
+    store = SimpleNamespace(history=lambda *_: events, turn_headers=lambda *_: turns)
+    card._task_id = "t2"
+    card._summary = {"result": "相同"}
+    card._logs = card._merge_thread_logs(SimpleNamespace(thread_store=store), "s", "th", [text])
+    blocks = card._logs_to_message_blocks()
+    headers = [m["data"] for m in blocks if m.get("custom_type") == "subagent_turn"]
+    assert [(h["number"], h["prompt"], h["status"]) for h in headers] == [
+        (1, "查看目录", "finished"), (2, "再看一次", "running")
+    ]
+    assert [b["type"] for b in blocks[:6]] == ["custom", "text", "tool_result", "custom", "tool_result", "text"]
+    assert blocks[2]["result"] == "" and blocks[4]["result"] == "ok"
+    assert sum(b.get("text") == "相同" for b in blocks) == 2
+    assert "补充路径" in str(blocks[-1])
+    assert text == {"type": "ai_response", "content": "相同", "timestamp": 1}
+
+
+def test_new_turn_with_no_output_and_same_result_as_previous(card):
+    from types import SimpleNamespace
+
+    turns = [
+        {"turn_id": "t1", "prompt": "原任务", "status": "finished"},
+        {"turn_id": "t2", "prompt": "追问", "status": "finished"},
+    ]
+    event = {"seq": 1, "turn_id": "t1", "kind": "ai_response", "payload": {"type": "ai_response", "content": "相同"}}
+    facade = SimpleNamespace(thread_store=SimpleNamespace(history=lambda *_: [event], turn_headers=lambda *_: turns))
+    card._task_id = "t2"
+    card._summary = {"result": "相同", "status": "finished"}
+    card._logs = card._merge_thread_logs(facade, "s", "th", [])
+    blocks = card._logs_to_message_blocks()
+    assert blocks[-2]["data"]["number"] == 2
+    assert "相同" in blocks[-1]["text"]
+
+
+def test_same_size_partial_or_terminal_update_refreshes_turn(card, monkeypatch):
+    logs = [{"type": "ai_response", "content": "正在"}]
+    update = {"found": True, "logs": [{"type": "ai_response", "content": "完成"}], "status": "running"}
+    card.load("t1", "build", logs, {"status": "running"}, lambda: update)
+    updates = []
+    monkeypatch.setattr(card, "_sync_message_card", lambda: updates.append(card._logs_to_message_blocks()))
+    card._poll_update()
+    assert updates[-1][-1]["text"] == "完成"
+    update["status"] = "finished"
+    update["summary"] = {"result": "完整结论"}
+    card._poll_update()
+    assert "完整结论" in updates[-1][-1]["text"] and card._poll_timer is None
+
+
+def test_turn_renderer_escapes_prompt_and_status():
+    mod = importlib.import_module(f"{_PKG}.turn_divider")
+    data = {"number": 2, "prompt": "核对 <img onerror=abc> & 项目", "status": "finished"}
+    html = mod.render_turn(data)
+    assert "第 2 轮" in html and "已完成" in html and "&lt;img" in html and "&amp;" in html
+    assert "<img" not in html and "subagent-turn" in html
+    data["status"] = 'a"><script>bad</script>'
+    assert "<script>" not in mod.render_turn(data)

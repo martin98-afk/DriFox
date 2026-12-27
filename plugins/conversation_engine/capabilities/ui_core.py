@@ -517,6 +517,14 @@ def _session_control(host: Any):
             # 先可靠写入。空闲会话通过同一个运行器承接后续回复，不伪造用户轮次。
             backend_delivery = getattr(type(target.backend), "deliver_internal_message", None)
             if callable(backend_delivery):
+                from ..core.conversation.backend import ChatBackend
+
+                if isinstance(target.backend, ChatBackend) and mode == "queue" and subagent_mail:
+                    return target.backend.deliver_internal_message(
+                        str(text), event_id=str(event_id), hook_event=hook_event,
+                        expected_session_id=str(expected_session_id), subagent_mail=subagent_mail,
+                        reply_options=options,
+                    )
                 # mailbox 内部已经按 expected_session_id 判断忙态。这里沿用同一
                 # 判据，避免窗口当前引擎与后台目标会话不一致时错误启动新轮次。
                 busy_checker = getattr(target.backend, "_internal_delivery_is_busy", None)

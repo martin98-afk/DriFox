@@ -37,9 +37,11 @@
 """
 
 import ast
+import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -63,7 +65,8 @@ from ..runtime_status import PluginRuntime
 _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # [T26/H2] 插件发现缓存 schema 版本：缓存结构变化时递增（整体失效）
-_DISCOVERY_CACHE_SCHEMA_VERSION = 5
+# v6 重新解析错误类型的 api_version，避免沿用早期缓存中的兼容授权。
+_DISCOVERY_CACHE_SCHEMA_VERSION = 6
 
 
 def _normalize_plugin_name(raw: object, fallback: str) -> Optional[str]:
@@ -188,25 +191,31 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
 _MANIFEST_MAX_BYTES = 256 * 1024
 
 
-def _load_manifest_file(manifest_path: Path):
-    """读取插件清单 JSON（P1-2：文件 ≤256KB，超限拒载 + 明确报错）。
+def _manifest_bytes(path: Path) -> bytes:
+    """读取有上限的同一份字节，避免 stat 后文件被替换导致超量读取。"""
+    # 直接检查打开的描述符。POSIX 上即使清单被临时替换为 FIFO，也不会阻塞事件循环。
+    def open_manifest(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
-    Returns:
-        (manifest, schema_warnings)；文件不可读 / 超限 / 解析失败 / 根节点非对象
-        → (None, [])。
-    """
+    with open(path, "rb", opener=open_manifest) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("清单不是普通文件")
+        raw = stream.read(_MANIFEST_MAX_BYTES + 1)
+    if len(raw) > _MANIFEST_MAX_BYTES:
+        raise ValueError("清单文件超过上限 256KB，拒载")
+    return raw
+
+
+def _load_manifest_file(manifest_path: Path):
+    """返回清单和警告，无法读取或通过校验时返回 None。"""
+    parsed = _read_manifest_revision(manifest_path)
+    return parsed[:2] if parsed is not None else None
+
+
+def _read_manifest_revision(manifest_path: Path):
     try:
-        size = manifest_path.stat().st_size
-    except OSError as e:
-        logger.error(f"[PluginManager] 清单不可读: {manifest_path} {e}")
-        return None
-    if size > _MANIFEST_MAX_BYTES:
-        logger.error(
-            f"[PluginManager] 清单文件 {size} 字节超过上限 {_MANIFEST_MAX_BYTES}（256KB），拒载: {manifest_path}"
-        )
-        return None
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw = _manifest_bytes(manifest_path)
+        manifest = json.loads(raw.decode("utf-8"))
     except Exception as e:
         logger.error(f"[PluginManager] 清单解析失败: {manifest_path} {e}")
         return None
@@ -229,7 +238,7 @@ def _load_manifest_file(manifest_path: Path):
         schema_warnings.append(
             f"[CapabilityManifest] 未知能力 ID {bad!r}（catalog 无此项，运行期不可用，检查拼写或改用组通配）"
         )
-    return manifest, schema_warnings
+    return manifest, schema_warnings, (manifest_path, hashlib.blake2b(raw, digest_size=16).digest())
 
 
 def _enforce_manifest_limits(manifest: dict, manifest_path: Path) -> dict:
@@ -313,6 +322,21 @@ class PluginInfo:
     # 会调 declared_of，不缓存会重复解析并重复打 warning。随实例重建而丢弃。
     _declared_deps_cache: Any = field(default=None, repr=False, compare=False)
 
+    # 仅进程内的新扫描结果可用于跨事件循环继续装载，不从发现缓存继承授权凭证。
+    _manifest_revision: tuple[Path, bytes] | None = field(default=None, repr=False, compare=False)
+
+    def manifest_matches_disk(self) -> bool:
+        """分片期间文件通知可能尚未送达，恢复前核对有效清单的来源与内容。"""
+        if self._manifest_revision is None:
+            return False
+        path, digest = self._manifest_revision
+        try:
+            if PluginManager._manifest_file_for(self.path) != path:
+                return False
+            return hashlib.blake2b(_manifest_bytes(path), digest_size=16).digest() == digest
+        except (OSError, ValueError):
+            return False
+
     @property
     def description(self) -> str:
         return self.manifest.get("description", "")
@@ -392,6 +416,13 @@ class PluginInfo:
         return result
 
 
+def _runtime_uses(manifest: dict) -> frozenset[str]:
+    """只比较调用方请求的契约。发布目录、显示信息和契约顺序不改变当前授权。"""
+    services = manifest.get("system_services")
+    uses = services.get("uses") if isinstance(services, dict) else None
+    return frozenset(role for role in uses if isinstance(role, str)) if isinstance(uses, list) else frozenset()
+
+
 def _hard_gate_blocked(p: PluginInfo) -> bool:
     """只校验本插件的清单与兼容性，不受依赖裁决结果影响。"""
     return p.manifest_pending or not (p.platform_compatible and p.version_compatible and p.api_compatible)
@@ -467,6 +498,7 @@ class PluginManager:
 
     def __init__(self):
         self._plugins: Dict[str, PluginInfo] = {}
+        self.watch_path_epoch = object()
         self._discovery_candidates: dict[str, dict[str, PluginInfo]] = {}
         self._discovery_paths: dict[tuple[str, str], Path] = {}
         self._initialized = False
@@ -539,24 +571,27 @@ class PluginManager:
             self._prepare_mcp_imports()
             self._initialized = True
             self._restore_enabled_from_settings()
-            # perf: (#31) 命中路径不再同步算目录签名（67 插件 ≈134 stat，估
-            # 7-40ms 白占启动关键路径）：置 None 后延迟 2s 后台补算；签名唯一
-            # 用途是启动 3 秒后的 rescan 短路，补算前 rescan 入口现场算兜底
-            # （最坏打穿一次全扫，检测语义不变）
-            self._last_scan_signature = None
-            try:
-                from ..dependencies import dispatch
+            # 正常命中路径已经复用读缓存时的目录快照。仅没有快照的适配实现需要补算。
+            if self._last_scan_signature is None:
+                try:
+                    from ..dependencies import dispatch
 
-                dispatch.call_later(2000, self._backfill_scan_signature)
-            except Exception:
-                self._backfill_scan_signature()
-            # perf: 优化点（#5a）：工具预载后台化——同步段实测 161ms（T3c 弹着点），
-            # 照 _backfill_scan_signature 同款 QTimer 2s 延迟，启动段直减
+                    dispatch.call_later(2000, self._backfill_scan_signature)
+                except Exception:
+                    self._backfill_scan_signature()
             self._schedule_preload_plugin_tools()
             return
 
+        # 在读取清单前固定目录版本。扫描途中再次保存时，下次重扫不能把新文件当作已加载。
+        cache_key = None
+        try:
+            cache_key = self._discovery_cache_key()
+            self._last_scan_signature = self._rescan_signature(cache_key[3])
+        except Exception:
+            self._last_scan_signature = None
         selected, _ = self._scan_selected_plugins()
         self._plugins.update(selected)
+        self.watch_path_epoch = object()
         self._apply_deps_conflict_gate(self._plugins)
         self._apply_plugin_deps_gate(self._plugins)
         for plugin in self._plugins.values():
@@ -569,16 +604,8 @@ class PluginManager:
         # 自动从 Settings 恢复已启用状态
         self._restore_enabled_from_settings()
 
-        # 记录首次扫描的目录签名：让启动期那次 rescan（ConfigSync 合并重载兜底）
-        # 能直接短路，省掉一次全量重扫（实测 ~450ms）。口径与 ：919 rescan 短路
-        # 统一用弱签名（include_mtime=False），否则强签名≠弱签名永不命中（#F17）
-        try:
-            self._last_scan_signature = self._plugins_dir_signature(include_mtime=False)
-        except Exception:
-            self._last_scan_signature = None
-
-        # [T26] 全扫成功 → 回写发现缓存（下次启动命中；含损坏自修复）
-        self._save_discovery_cache()
+        if cache_key is not None:
+            self._save_discovery_cache(key=cache_key)
         # perf: 优化点（#5a）：同命中路径，预载后台化
         self._schedule_preload_plugin_tools()
 
@@ -818,6 +845,7 @@ class PluginManager:
     def reset(self):
         """重置（主要用于测试）"""
         self._plugins.clear()
+        self.watch_path_epoch = object()
         self._discovery_candidates = {}
         self._discovery_paths = {}
         self._initialized = False
@@ -899,6 +927,14 @@ class PluginManager:
         """目录签名包含清单元数据，供发现缓存使用。"""
         return self._plugins_dir_signature()
 
+    def _rescan_signature(self, signature: tuple) -> tuple:
+        """复用已读取的清单身份，剔除目录时间，与 include_mtime=False 的现场结果对齐。"""
+        roots = tuple(
+            (path, exists, 0, tuple((name, 0) for name, _ in entries))
+            for path, exists, _, entries in signature[:-1]
+        )
+        return (*roots, (self._allow_user_override(), frozenset(self._get_disabled_set())), signature[-1])
+
     def _discovery_cache_key(self) -> list:
         """缓存键四元组：schema 版本 + 宿主版本 + 插件 API 契约版本 + 目录/清单签名。"""
         from drifox_zero.distribution import inactive_services
@@ -948,7 +984,7 @@ class PluginManager:
         except Exception:
             return None
 
-    def _save_discovery_cache(self) -> None:
+    def _save_discovery_cache(self, *, key: list | None = None) -> None:
         """原子回写发现缓存（tmp + replace）；写失败吞异常（缓存永不致命）。
 
         [T10g] 空插件守卫：_plugins 为空时（如测试隔离目录实例）直接不写，
@@ -967,7 +1003,7 @@ class PluginManager:
             for group in self._discovery_candidates.values():
                 for plugin in group.values():
                     groups[plugin.plugin_type].append(self._serialize_plugin_info(plugin))
-            payload = {"key": self._discovery_cache_key(), "groups": groups}
+            payload = {"key": key if key is not None else self._discovery_cache_key(), "groups": groups}
             cache_file = self._discovery_cache_path()
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache_file.with_name(cache_file.name + ".tmp")
@@ -993,9 +1029,8 @@ class PluginManager:
             payload = json.loads(cache_file.read_text(encoding="utf-8"))
             # [T26] 键比较用规范化 JSON 串：signature 含 tuple，JSON roundtrip 后
             # tuple→list，直接 != 会恒不等导致缓存永不命中
-            if json.dumps(payload.get("key"), sort_keys=True) != json.dumps(
-                self._discovery_cache_key(), sort_keys=True
-            ):
+            key = self._discovery_cache_key()
+            if json.dumps(payload.get("key"), sort_keys=True) != json.dumps(key, sort_keys=True):
                 logger.info("[PluginManager] 插件发现缓存键不匹配，full scan")
                 return False
             groups = payload.get("groups", {})
@@ -1020,15 +1055,19 @@ class PluginManager:
             if not rebuilt["system"]:
                 return False
             # 合并重跑（与 rescan 同源语义，[T26]）
+            signature = self._rescan_signature(key[3])
+            allow_override, disabled = signature[-2]
             self._discovery_candidates = rebuilt
             new_plugins, _changed = self._merge_discovered(
-                rebuilt["system"], rebuilt["claude"], rebuilt["user"], self._allow_user_override()
+                rebuilt["system"], rebuilt["claude"], rebuilt["user"], allow_override
             )
             self._plugins.update(new_plugins)
+            self.watch_path_epoch = object()
             # L2：先跑依赖冲突裁决，replay 注入循环会自然跳过被裁为让出方的插件
             self._apply_deps_conflict_gate(new_plugins)
             # L3：前置插件门禁（同上，必须在 L2 之后）
-            self._apply_plugin_deps_gate(new_plugins)
+            self._apply_plugin_deps_gate(new_plugins, disabled=set(disabled))
+            self._last_scan_signature = signature
             # 副作用重放（幂等）：deps 注入仅门禁通过插件（G3 对齐）；config_schema 注册
             startup_probe.mark("p2.replay.start")
             for p in self._plugins.values():
@@ -1341,7 +1380,7 @@ class PluginManager:
         removed_names = old_names - new_names
 
         for plugin in new_plugins.values():
-            self._plugins[plugin.name] = plugin
+            self._index_plugin(plugin)
             if plugin is not old_plugins.get(plugin.name):
                 self._activate_discovery(plugin)
 
@@ -1361,6 +1400,7 @@ class PluginManager:
                 self._unload_plugin_ui(name)
             self._unregister_config_schema(name)
             del self._plugins[name]
+            self.watch_path_epoch = object()
             logger.info(f"[PluginManager] Rescan: plugin '{name}' removed")
 
         # 5. 确保新增插件自动启用
@@ -1462,6 +1502,7 @@ class PluginManager:
             self._unload_plugin_ui(name)
             self._unregister_config_schema(name)
             del self._plugins[name]
+            self.watch_path_epoch = object()
             self._apply_deps_conflict_gate(self._plugins)
             self._apply_plugin_deps_gate(self._plugins)
             self._record_gate_changes(before, name)
@@ -1469,9 +1510,12 @@ class PluginManager:
             old is None
             or selected is None
             or old.path != selected.path
+            or old.plugin_type != selected.plugin_type
             or old.load_blocked != selected.load_blocked
             or old.disabled_by_user != selected.disabled_by_user
+            # 随包插件还通过 system_services.uses 取得运行时授权。仅改契约也须撤销已发出的句柄。
             or any(old.manifest.get(field) != selected.manifest.get(field) for field in ("api_version", "capabilities"))
+            or _runtime_uses(old.manifest) != _runtime_uses(selected.manifest)
         ):
             self.invalidate_capability_declared(name)
         self.invalidate_mcp_cache()
@@ -1531,7 +1575,7 @@ class PluginManager:
                 return plugin
             # 只有重算门禁才可能改变其它插件。普通编辑避免两次逐插件查询 load_blocked。
             before = self._blocked_names()
-            self._plugins[name] = plugin
+            self._index_plugin(plugin)
             old_specs = resolve_pip_deps(old.manifest) if old else []
             new_specs = resolve_pip_deps(plugin.manifest)
             if (old_specs or new_specs) and (
@@ -2039,10 +2083,10 @@ class PluginManager:
             return None
 
         try:
-            parsed = _load_manifest_file(manifest_path)
+            parsed = _read_manifest_revision(manifest_path)
             if parsed is None:
                 return None
-            manifest, schema_warnings = parsed
+            manifest, schema_warnings, revision = parsed
             for _w in schema_warnings:
                 logger.warning(f"[PluginManager] {_w}")
             plugin_name = _normalize_plugin_name(manifest.get("name"), plugin_dir.name)
@@ -2103,6 +2147,7 @@ class PluginManager:
                 api_compatible=api_ok,
                 api_reason=api_reason,
                 manifest_warnings=schema_warnings,
+                _manifest_revision=revision,
             )
             # 组件重扫会重建 PluginInfo；仅同一目录、同一来源继承本进程的回执。
             if old is not None and old.path == info.path and old.plugin_type == info.plugin_type:
@@ -2246,11 +2291,18 @@ class PluginManager:
         except Exception as e:
             logger.warning(f"[PluginManager] config_schema 设置卡清理失败({plugin_name}): {e}")
 
+    def _index_plugin(self, plugin: PluginInfo) -> None:
+        """普通编辑仅替换元数据。新增、删除或切换生效目录才使文件监听快照过期。"""
+        old = self._plugins.get(plugin.name)
+        self._plugins[plugin.name] = plugin
+        if old is None or old.path != plugin.path:
+            self.watch_path_epoch = object()
+
     def _discover_system_plugins(self):
         """扫描系统插件目录 drifox-zero/drifox_zero/"""
         plugins = self._scan_plugins(self._SYSTEM_PLUGIN_DIR, "system")
         for p in plugins:
-            self._plugins[p.name] = p
+            self._index_plugin(p)
             self._activate_discovery(p)
 
     def _discover_user_plugins(self, app_data_dir: Path):
@@ -2264,7 +2316,7 @@ class PluginManager:
                 continue
             if previous is not None:
                 plugin.overridden_by = previous.overridden_by if previous.plugin_type == "user" else previous.plugin_type
-            self._plugins[plugin.name] = plugin
+            self._index_plugin(plugin)
             self._activate_discovery(plugin)
 
     def _discover_claude_plugins(self):
@@ -2288,7 +2340,7 @@ class PluginManager:
                     existing = self._plugins[p.name]
                     if existing.is_system:
                         logger.info(f"[PluginManager] Claude plugin '{p.name}' overrides system plugin")
-                self._plugins[p.name] = p
+                self._index_plugin(p)
                 self._activate_discovery(p)
 
     # ============================================================

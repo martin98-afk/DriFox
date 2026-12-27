@@ -18,9 +18,20 @@ def normalize_path(path) -> str:
     return raw.rstrip("/").lower()
 
 
+class PathIndex(dict[str, str]):
+    """宿主整份替换的规范化路径快照。监听线程只读，不保留插件对象。"""
+
+    def __init__(self, plugins, epoch):
+        self.paths = {plugin.name: plugin.path for plugin in plugins}
+        super().__init__((normalize_path(path), name) for name, path in self.paths.items())
+        self.epoch = epoch
+
+
 def partition(changes, prefixes):
     """每条路径只归一一次。逐级查父目录，未知路径单列，避免混合批次丢新插件。"""
-    index = {normalize_path(path): name for path, name in prefixes.items()}
+    index = (
+        prefixes if isinstance(prefixes, PathIndex) else {normalize_path(path): name for path, name in prefixes.items()}
+    )
     groups = {}
     shared = {}
     unknown = []

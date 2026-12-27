@@ -122,7 +122,7 @@ class _FakeScanner:
 class TestWatcherRootProtection:
     """_DirWatcher 监听上限淘汰时保护根目录"""
 
-    def test_root_not_evicted_when_over_limit(self, tmp_path):
+    def test_root_not_evicted_when_over_limit(self, tmp_path, qtbot):
         w = _DirWatcher()
         root = tmp_path / "root"
         root.mkdir()
@@ -135,8 +135,9 @@ class TestWatcherRootProtection:
             d.mkdir()
             w.add_path(str(d))
 
-        assert len(w._watcher.directories()) <= _MAX_WATCH_PATHS
-        assert str(root) in w._watcher.directories()
+        qtbot.waitUntil(lambda: len(w.active_paths) == _MAX_WATCH_PATHS and str(d) in w.active_paths)
+        assert str(root) in w.active_paths
+        w.clear()
 
     def test_retired_timer_cannot_consume_reopened_path(self, qapp, tmp_path):
         watcher = _DirWatcher()

@@ -2114,6 +2114,9 @@ class ServoView(QWidget):
 
     def hideEvent(self, event):
         """隐藏即暂停帧。子类自带延迟冻结策略时用 ``_manage_hidden_frame_pause=False`` 接管。"""
+        # 父窗口销毁时，Qt 仍可能向已清空 Python 状态的包装对象发送隐藏和失焦事件。
+        if self.__dict__.get("_closed", True):
+            return super().hideEvent(event)
         if self._lock_anchor is not None:
             self._send("focus", focused=False)
         self._release_pointer()
@@ -2537,6 +2540,8 @@ class ServoView(QWidget):
         self._send("focus", focused=True)
 
     def focusOutEvent(self, event):
+        if self.__dict__.get("_closed", True):
+            return super().focusOutEvent(event)
         self._release_pointer()
         super().focusOutEvent(event)
         # Qt 表单对话框接管键盘期间，保留网页焦点直到 Servo 收到选择结果。

@@ -487,7 +487,7 @@ def test_packaged_compute_uses_limited_thread_once(reg, monkeypatch):
 
 def test_file_tree_index_only_accepts_current_project(reg, monkeypatch, qtbot, tmp_path):
     from importlib import import_module
-    from PyQt5.QtWidgets import QWidget
+    from PyQt5.QtWidgets import QLineEdit, QWidget
 
     cards = import_module("plugins.file-tree.ui.cards")
     monkeypatch.setattr(cards, "pool_for", lambda *a, **kw: caps(reg, "file-tree", "ui"))
@@ -510,7 +510,7 @@ def test_file_tree_index_only_accepts_current_project(reg, monkeypatch, qtbot, t
     class Tree(QWidget):
         _index_tasks = _index_job = None
         _project_root = str(old)
-        _search_edit = cards.QLineEdit()
+        _search_edit = QLineEdit()
         _accept_name_index = cards.FileTreeCard._accept_name_index
         _index_failed = cards.FileTreeCard._index_failed
 

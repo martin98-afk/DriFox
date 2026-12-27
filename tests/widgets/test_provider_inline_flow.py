@@ -164,6 +164,28 @@ def test_settings_side_nav_background_transparent():
     assert "TOOLBAR_BG" not in qss
 
 
+def test_model_batch_actions_refresh_candidates_only_when_membership_changes(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
+
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    card._models = ["old", "old", "keep"]
+    card._fetched_models = ["old", "keep", "restore"]
+    card._filtered_out_models = ["restore", "filtered"]
+    monkeypatch.setattr(mod, "constants", SimpleNamespace(get_merged_provider_models=lambda: {}))
+    monkeypatch.setattr(card, "_caps_for", lambda name: {})
+    card._dispatch('pe:model:batch:disable:["keep","missing"]')
+    assert "keep" in card._disabled and "missing" not in card._disabled
+    assert card._section.events[-1][1][1] is None
+    card._dispatch('pe:model:batch:delete:["old","keep"]')
+    assert card._models == ["old"]
+    assert "keep" not in card._disabled
+    assert [row["name"] for row in card._section.events[-1][1][1]] == ["keep", "restore", "filtered"]
+    card._dispatch("pe:model:restore:restore")
+    assert card._models == ["restore", "old"]
+    assert [row["name"] for row in card._section.events[-1][1][1]] == ["keep", "filtered"]
+
+
 def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     """页内编辑表单复用统一 Web 页，不创建独立 SettingsWebPage / Qt 页。"""
     from plugins.foundation.utils.config import Settings

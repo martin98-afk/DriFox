@@ -956,3 +956,15 @@ def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
         process._diag_timer.stop()
         process.retiring = True
         process.deleteLater()
+
+
+def test_late_hide_and_focus_out_after_wrapper_cleanup(qapp):
+    """Qt 销毁父窗口期间仍可能对只剩 QWidget 的 Python 包装发送事件。"""
+    from PyQt5.QtGui import QFocusEvent, QHideEvent
+    from PyQt5.QtWidgets import QWidget
+
+    view = ServoView.__new__(ServoView)
+    QWidget.__init__(view)
+    view.focusOutEvent(QFocusEvent(QEvent.FocusOut))
+    view.hideEvent(QHideEvent())
+    view.deleteLater()

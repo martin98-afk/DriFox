@@ -128,3 +128,51 @@ def test_stream_wave_pauses_while_clipped_and_resumes_on_repaint(qtbot, monkeypa
     actions.move(0, 0)
     qtbot.waitUntil(lambda: anim.state() == QAbstractAnimation.Stopped)
     assert actions.action_opacity == 1 and not actions.streaming
+
+
+def test_opaque_ready_snapshot_is_reused_and_wait_hint_fades_in(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets import history_first_paint
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    monkeypatch.setattr(history_first_paint, "_cover_background", lambda: "#212126")
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(320, 140)
+    viewport.show()
+    gate = HistoryFirstPaintGate(lambda: viewport, lambda: None, lambda *_: None)
+    frame = capture_chat_frame(viewport)
+    assert frame is not None
+    gate.transition_to_ready(frame)
+    assert gate._fading._frame is frame and gate._fading._frame_anim is None
+    gate.begin("next")
+    cover = gate._cover
+    cover.set_hint_visible(True)
+    intensities = []
+    for elapsed in (0, Animations.HOVER_MS / 2, Animations.HOVER_MS):
+        cover.advance_hint(elapsed)
+        image = viewport.grab().toImage()
+        intensities.append(
+            sum(
+                abs(image.pixelColor(x, y).red() - 33)
+                for x in range(image.width())
+                for y in range(image.height() // 2, image.height())
+            )
+        )
+    assert intensities[0] == 0 < intensities[1] < intensities[2]
+    gate.cancel()
+
+
+def test_translucent_snapshot_still_composites(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets import history_first_paint
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    monkeypatch.setattr(history_first_paint, "_cover_background", lambda: "rgba(12, 35, 44, 100)")
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.show()
+    gate = HistoryFirstPaintGate(lambda: viewport, lambda: None, lambda *_: None)
+    frame = capture_chat_frame(viewport)
+    assert frame.hasAlphaChannel()
+    gate.transition_to_ready(frame)
+    assert gate._fading._frame is not frame
+    gate.cancel()

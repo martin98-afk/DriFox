@@ -40,7 +40,7 @@ def env(monkeypatch, tmp_path):
         elif name == "system-diagnostics":
             manifest = json.loads((ROOT / "plugins/system-diagnostics/.drifox-plugin/plugin.json").read_text())
         pm._plugins[name] = PluginInfo(name, manifest, tmp_path / name)
-    bad = pm.get_plugin("faulty").runtime
+    bad = pm._plugins["faulty"].runtime
     bad.finish("tools", bad.begin("tools"), False, retained=True, error="ValueError")
     yield pm, reg
     reg.clear()
@@ -63,15 +63,16 @@ def test_live_dispatch_event_on_existing_object(env):
         ready = dispatch.Event()
 
     module = types.ModuleType("plugins.conversation_engine.example")
-    module.dispatch = dispatch
+    vars(module)["dispatch"] = dispatch
     instance = Publisher()
     old = instance.ready
     node = ast.parse("delivered = dispatch.Event()").body[0]
     change = Change(module, Publisher, "delivered", None, node)
     with ReloadTransaction() as undo:
         _replace(change, {}, undo)
-        assert instance.delivered is instance.delivered
-        assert instance.delivered is not Publisher().delivered
+        delivered = getattr(instance, "delivered")
+        assert delivered is getattr(instance, "delivered")
+        assert delivered is not getattr(Publisher(), "delivered")
     assert "delivered" not in vars(Publisher)
     assert old is instance.ready
 
@@ -165,6 +166,50 @@ def test_dependency_diagnosis_is_live_and_does_not_execute_or_grant(env):
     assert len(reg.runtime_snapshot("faulty")["scopes"]) == before == 0
 
 
+def test_impact_follows_only_active_exports_and_preserves_surface_and_case(env):
+    _, reg = env
+    query = _query(reg)
+    out = "service.reader:format"
+    other = "service.reader:other"
+
+    def pool(name, *ids, side="tool"):
+        return reg.build_pool(plugin=name, host=None, surface=side, declared=ids)
+
+    def never():
+        pytest.fail("诊断执行了服务")
+
+    reader = pool("reader", READ, out, other)
+    reader.provide(other, never)
+    pool("other-client", other).inject(other, lambda _: None)
+    pool("waiting", READ, "service.wait:missing").inject([READ, "service.wait:missing"], lambda _: None)
+    pool("ui-client", READ, side="ui").inject(READ, lambda _: None)
+    pool("store", READ, side="ui").provide(READ, never)
+    leaf = pool("leaf", out)
+    for _ in range(2):
+        leaf.inject([], lambda _: None, optional=out)
+    branch = reader.branch(READ, out)
+    branch.inject(READ, lambda ready: ready.provide(out, never))
+    assert query("impact", plugin="store", surface="tool")["total"] == 0
+    remove = pool("store", READ).provide(READ, never)
+    first, second = (query("impact", plugin="store", surface="tool", limit=1, page=p) for p in (1, 2))
+    assert first["consumers"] == first["depth"] == first["total"] == 2
+    assert first["has_more"] and not second["has_more"]
+    assert first["items"] == [
+        dict(provider="store", consumer="reader", id=READ, surface="tool", required=True, bindings=1, depth=1)
+    ]
+    assert second["items"] == [
+        dict(provider="reader", consumer="leaf", id=out, surface="tool", required=False, bindings=2, depth=2)
+    ]
+    assert query("impact", plugin="store", query=READ.upper())["total"] == 0
+    assert query("impact", plugin="store", query=READ)["total"] == 3
+    branch.close()
+    assert query("impact", plugin="store", surface="tool")["items"] == []
+    remove()
+    assert query("impact", plugin="store")["items"][0]["consumer"] == "ui-client"
+    with pytest.raises(ValueError):
+        query("impact")
+
+
 def test_capability_catalog_is_metadata_only_and_surface_specific(env):
     _, reg = env
     query = _query(reg)
@@ -190,8 +235,10 @@ def test_real_tool_uses_only_injected_capability_and_structured_data(env):
     tool = ROOT / "plugins/system-diagnostics/tools/plugin_inspect.py"
     module = _load_module("system-diagnostics", tool, "system")
     registry = ToolRegistry()
+    assert module is not None
     module.register(_PluginRegistryProxy(registry, "system-diagnostics", ROOT / "plugins"))
     entry = registry.get("plugin_inspect")
+    assert entry is not None and entry.impl is not None
     assert entry.danger == "safe" and entry.source == "plugin:system-diagnostics"
     assert not entry.impl({}).success
     pool = reg.build_pool(plugin="system-diagnostics", surface="tool", host=None)
@@ -199,6 +246,9 @@ def test_real_tool_uses_only_injected_capability_and_structured_data(env):
     result = entry.impl(ctx, action="detail", plugin="faulty")
     assert result.success and result.data == json.loads(result.content)
     assert result.data["components"]["tools"] == "retained"
+    impact = entry.impl(ctx, action="impact", plugin="store")
+    assert impact.success and impact.data["items"] == []
+    assert not entry.impl(ctx, action="impact").success
     assert not entry.impl(ctx, action="detail", plugin="absent").success
     assert not entry.impl(ctx, action="reload", plugin="reader").success
     assert not entry.impl(ctx, action="overview", execute=True).success
@@ -219,11 +269,13 @@ def test_worker_executor_resolves_only_the_inspection_service(env, tmp_path, mon
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", registry)
     tool = ROOT / "plugins/system-diagnostics/tools/plugin_inspect.py"
-    _load_module("system-diagnostics", tool, "system").register(_PluginRegistryProxy(registry, "system-diagnostics"))
+    module = _load_module("system-diagnostics", tool, "system")
+    assert module is not None
+    module.register(_PluginRegistryProxy(registry, "system-diagnostics"))
     assert can_discover("plugin_inspect", "monitor", set())
     assert not can_discover("plugin_inspect", "monitor", {"plugin_inspect"})
     entry = registry.get("plugin_inspect")
-    assert entry.metadata["legacy_services"] == ()
+    assert entry is not None and entry.metadata["legacy_services"] == ()
     executor = ToolExecutor.__new__(ToolExecutor)
     executor._builtin_tools = None
     executor._backend = SimpleNamespace(_window_id="test-inspection")

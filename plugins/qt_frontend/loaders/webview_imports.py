@@ -18,6 +18,7 @@ class WebViewImports:
     def __init__(self, ui_path):
         self.ui_path = Path(ui_path)
         self.root_name = ""
+        self.owner = ""
         self.members = WeakValueDictionary()
         self.namespaces = WeakValueDictionary()
         self.builtins = {**vars(builtins), "__import__": self.import_module}
@@ -78,6 +79,7 @@ class WebViewImports:
     def bind(self, module):
         self.members[module.__name__] = module
         module.__dict__[_POLICY] = self
+        module.__dict__["__drifox_service_origin__"] = (self.owner, "ui")
         module.__dict__["__builtins__"] = self.builtins
         from ..dependencies import bind_imports
 
@@ -177,6 +179,9 @@ def restore_ui_package(name: str, root: ModuleType, modules: dict):
     if name in _packages or any(sys.modules.get(key, obj) is not obj for key, obj in modules.items()):
         raise RuntimeError(f"插件 {name} 的模块已被替换，放弃恢复")
     _packages[name] = getattr(root, _POLICY)
+    restored = object()
+    for module in modules.values():
+        module.__dict__["__drifox_service_restore__"] = restored
     sys.modules.update(modules)
 
 
@@ -204,6 +209,7 @@ def bind_ui_webview_imports(module, ui_path, *, owner: str = ""):
         sys.meta_path.insert(index, _finder)
     policy = WebViewImports(ui_path)
     policy.root_name = module.__name__
+    policy.owner = owner
     policy.bind(module)
     if owner:
         _packages[owner] = policy

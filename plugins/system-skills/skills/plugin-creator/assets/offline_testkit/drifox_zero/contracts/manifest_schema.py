@@ -65,6 +65,11 @@ def validate_manifest(manifest: dict, source: str = "", fallback_name: Optional[
             warnings.append(f"{tag}字段 name 缺失或为空，回退目录名: {fallback_name!r}")
             out["name"] = fallback_name
 
+    # 错写成字符串 "2" 会按兼容约定回退版本号，不能同时把空授权扩大成旧版全量授权。
+    api = out.get("api_version")
+    if api is not None and type(api) is not int and "capabilities" not in out:
+        warnings.append(f"{tag}api_version 类型无效且未声明 capabilities，按空授权清单处理")
+        out["capabilities"] = []
     if "capabilities" in out and not isinstance(out["capabilities"], list):
         warnings.append(f"{tag}字段 capabilities 类型应为 list，按空授权清单处理")
         out["capabilities"] = []
