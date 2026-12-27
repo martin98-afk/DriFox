@@ -177,6 +177,18 @@ def test_real_web_desktop_settings_and_native_panels(tmp_path, monkeypatch):
         if(changed!==87)throw Error("配置读回类型错误");
         await mount(area,"settings:common");
         await unmount(area);
+        await mount(area,"settings-card:system-context:system-context-config");
+        ctl.textContent="配置已打开";
+      }catch(e){ctl.textContent=String(e)}
+    };
+    const again=document.createElement("button");
+    again.id="again";
+    again.style.cssText="position:fixed;right:10px;bottom:40px";
+    again.textContent="换个插件";
+    document.body.appendChild(again);
+    again.onclick=async()=>{
+      try{
+        const {call,mount}=window.drifox;
         await mount(area,"card:plugin-hub");
         area.style.display="none";
         await new Promise(resolve=>setTimeout(resolve,300));
@@ -193,6 +205,9 @@ def test_real_web_desktop_settings_and_native_panels(tmp_path, monkeypatch):
             dict(action="click", target="far"),
             dict(action="contains", target="far", text="到达"),
             dict(action="click", target="star"),
+            dict(action="contains", target="star", text="配置已打开"),
+            dict(action="panel", target="settings-card:system-context:system-context-config"),
+            dict(action="click", target="again"),
             dict(action="contains", target="star", text="你好桌面"),
             dict(action="panel", target="card:plugin-hub"),
         ],
